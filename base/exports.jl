@@ -137,6 +137,7 @@ export
     StridedVecOrMat,
     StridedVector,
     SubArray,
+    SubVector,
     SubString,
     StringView,
     SubstitutionString,
