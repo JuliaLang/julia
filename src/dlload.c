@@ -99,7 +99,7 @@ void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 
 typedef void* (*dlopen_prototype)(const char* filename, int flags) JL_CANCALLBACK;
 
-#if defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)
+#if (defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)) && defined(__GLIBC__)
 struct link_map;
 
 /* This function is copied from the memory sanitizer runtime.
