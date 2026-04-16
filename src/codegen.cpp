@@ -81,7 +81,7 @@
 #include "llvm/Support/Path.h" // for llvm::sys::path
 #include <llvm/Support/TimeProfiler.h>
 #include <llvm/Bitcode/BitcodeReader.h>
-#include <llvm/Linker/Linker.h>
+#include "llvm-linker.h"
 #include <llvm/CodeGen/MachineModuleInfo.h>
 #include <llvm/CodeGen/MIRPrinter.h>
 
@@ -11444,7 +11444,7 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
     // so that they don't conflict when they show up in the execution engine.
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
-        Linker L{M};
+        julia::Linker L{M};
         for (auto &Mod : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
             for (const auto &F : Mod->functions())
