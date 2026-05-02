@@ -291,6 +291,12 @@ precompile_test_harness(false) do dir
               precompile(ptrmem_ptr, ())
               precompile(ptrref_ptr, ())
 
+              # Exercise a stdcall stub in the image. On x86-64, stdcall uses the C ABI.
+              @static if Sys.ARCH === :x86_64
+                  strlen_stdcall(s) = ccall(:strlen, stdcall, Csize_t, (Cstring,), s)
+                  precompile(strlen_stdcall, (String,))
+              end
+
               # create a backedge that includes Type{Union{}}, to ensure lookup can handle that
               call_bottom() = show(stdout, Union{})
               Core.Compiler.return_type(call_bottom, Tuple{})
@@ -394,6 +400,7 @@ precompile_test_harness(false) do dir
         # relocated pointers are not folded at precompile-time
         @test Foo.ptrmem_ptr() === Foo.ptrmem.ptr
         @test Foo.ptrref_ptr() === Foo.ptrref.ptr_or_offset
+        Sys.ARCH === :x86_64 && @test Foo.strlen_stdcall("abcd") == 4
 
         @test !isopen(Foo.ch1)
         @test !isopen(Foo.ch2)
