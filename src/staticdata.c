@@ -805,6 +805,39 @@ static uint32_t abi_adapter_native_code(jl_value_t *adapter)
     return id == HT_NOTFOUND ? 0 : (uint32_t)((uintptr_t)id - ADAPTER_FPTR_ID_BIAS);
 }
 
+// Create the ABIAdapters for the thunks in `native_functions`. Returns the objects to add to the
+// image for them.
+static jl_array_t *create_abi_adapters(void) JL_CANSAFEPOINT
+{
+    size_t n = 0;
+    if (native_functions)
+        jl_get_llvm_adapters(native_functions, &n, NULL);
+    jl_emitted_adapter_t *records = (jl_emitted_adapter_t*)malloc_s((n + 1) * sizeof(jl_emitted_adapter_t));
+    if (n)
+        jl_get_llvm_adapters(native_functions, &n, records);
+    jl_array_t *adapters = NULL;
+    jl_dispatch_trampoline_t *tr = NULL;
+    jl_code_instance_t *ci = NULL;
+    jl_value_t *invokee = NULL;
+    JL_GC_PUSH4(&adapters, &tr, &ci, &invokee);
+    adapters = jl_alloc_vec_any(n);
+    for (size_t i = 0; i < n; i++) {
+        tr = records[i].trampoline;
+        ci = records[i].ci;
+        invokee = (jl_value_t*)ci;
+        if (records[i].fptr_id) {
+            invokee = (jl_value_t*)jl_new_abi_adapter(tr->sigt, tr->rt, ci, tr->specsig,
+                                                      (jl_abi_kind_t)tr->kind, /*fptr*/NULL);
+            ptrhash_put(&adapter_fptr_ids, invokee,
+                        (void*)((uintptr_t)records[i].fptr_id + ADAPTER_FPTR_ID_BIAS));
+        }
+        jl_array_ptr_set(adapters, i, invokee);
+    }
+    free(records);
+    JL_GC_POP();
+    return adapters;
+}
+
 static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
     if (max_world == ~(size_t)0)
@@ -1068,12 +1101,12 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     if (jl_is_dispatch_trampoline(v)) {
         jl_dispatch_trampoline_t *tr = (jl_dispatch_trampoline_t*)v;
         record_field_change(v, (jl_value_t**)&tr->next, NULL); // don't follow cache-only edge
+        // Invokee is resolved on first use after load.
+        record_field_change(v, (jl_value_t**)&tr->last_invokee, NULL);
     }
     if (jl_is_abi_adapter(v)) {
-        // Like the cache itself, the adapter's `sigt` bucket chain is process-local and
-        // rebuilt on load (jl_reinsert_abi_adapter), so drop `next`.
         jl_abi_adapter_t *ad = (jl_abi_adapter_t*)v;
-        record_field_change(v, (jl_value_t**)&ad->next, NULL);
+        record_field_change(v, (jl_value_t**)&ad->next, NULL); // don't follow cache-only edge
     }
     if (jl_is_code_instance(v)) {
         jl_code_instance_t *ci = (jl_code_instance_t*)v;
@@ -3262,7 +3295,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                                            jl_array_t *module_init_order,
                                            jl_array_t *worklist, jl_array_t *extext_methods,
                                            jl_array_t *extext_records, jl_array_t *new_ext,
-                                           jl_query_cache *query_cache) JL_CANSAFEPOINT
+                                           jl_array_t *adapters, jl_query_cache *query_cache) JL_CANSAFEPOINT
 {
     htable_new(&serialization_order, 25000);
     htable_new(&field_replace, 0);
@@ -3446,6 +3479,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             // Queue the new specializations
             jl_queue_for_serialization(&s, new_ext);
         }
+        // Nothing else might refer to the ABIAdapters
+        for (size_t i = 0; i < jl_array_nrows(adapters); i++)
+            jl_queue_for_serialization(&s, jl_array_ptr_ref(adapters, i));
         jl_serialize_reachable(&s);
         // step 1.2: ensure all gvars are part of the sysimage too
         record_gvars(&s, &gvars);
@@ -3757,8 +3793,8 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     bool_t emit_split = opts->emit_split;
     jl_task_t *ct = jl_current_task;
 
-    jl_array_t *extext_methods = NULL, *extext_records = NULL, *new_ext = NULL;
-    JL_GC_PUSH3(&extext_methods, &extext_records, &new_ext);
+    jl_array_t *extext_methods = NULL, *extext_records = NULL, *new_ext = NULL, *adapters = NULL;
+    JL_GC_PUSH4(&extext_methods, &extext_records, &new_ext, &adapters);
     jl_ji_header_t h; // as `jl_prepare_system_image` wrote it
     memcpy(&h, f->buf, sizeof(h));
 
@@ -3777,6 +3813,7 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     assert((ct->reentrant_timing & 0b1110) == 0);
     ct->reentrant_timing |= 0b1000;
     htable_new(&adapter_fptr_ids, 0);
+    adapters = create_abi_adapters();
     if (worklist) {
         // new_exts: [code_instances, ...], anything to add to the image just for side-effects
         // Save the inferred code from newly inferred, external methods
@@ -3833,7 +3870,7 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     jl_query_cache query_cache;
     init_query_cache(&query_cache);
     jl_save_system_image_to_stream(f, &h, mod_array, module_init_order, worklist,
-                                   extext_methods, extext_records, new_ext, &query_cache);
+                                   extext_methods, extext_records, new_ext, adapters, &query_cache);
     htable_free(&adapter_fptr_ids);
     native_functions = NULL;
     image_code = NULL;
