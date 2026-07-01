@@ -414,12 +414,24 @@ static inline void memassign_safe(int hasptr, char *dst, const jl_value_t *src, 
 #define GC_PERM_BITS (GC_OLD_MARKED | GC_PERM | GC_PERM_NOT_REMSET) // a new permanent object
 
 // data structures for runtime codegen
+
+// Calling-convention details of a caller ABI beyond its argument / return types,
+// e.g. world-handling and arg0 unpacking (type-erasure).
+//
+// XXX: These could be moved to the caller if `arg0` were type-erased by default,
+// which would also let TypedCallable / OpaqueClosure skip ABIAdapters in many cases.
+typedef enum {
+    // no special type-erasure or world-handling
+    JL_ABI_STD = 0,
+    // slot 0 of `sigt` is the captures environment and type-erased (::Any ABI)
+    JL_ABI_OPAQUE_CLOSURE = 1,
+} jl_abi_kind_t;
+
 typedef struct _jl_abi_t {
     jl_value_t *sigt;
     jl_value_t *rt;
     int specsig; // bool
-    // OpaqueClosure Methods override the first argument of their signature
-    int is_opaque_closure;
+    jl_abi_kind_t kind;
 } jl_abi_t;
 
 // The compiler uses the specific integer values returned by jl_invoke_api
@@ -859,6 +871,13 @@ STATIC_INLINE jl_method_instance_t *jl_get_ci_mi(jl_code_instance_t *ci JL_PROPA
         return ((jl_abi_override_t*)def)->def;
     assert(jl_is_method_instance(def));
     return (jl_method_instance_t*)def;
+}
+// the signature `ci` was compiled for
+STATIC_INLINE jl_value_t *jl_get_ci_abi(jl_code_instance_t *ci JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (jl_is_abioverride(ci->def))
+        return ((jl_abi_override_t*)ci->def)->abi;
+    return jl_get_ci_mi(ci)->specTypes;
 }
 
 // Resolve a static-parameter env slot for a direct (defined) read: a plain
@@ -2260,7 +2279,20 @@ JL_DLLEXPORT jl_value_t *jl_get_cfunction_trampoline(
     void *(*init_trampoline)(void *tramp, void **nval),
     jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 JL_DLLEXPORT void *jl_get_abi_converter(jl_task_t *ct, void *data) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
+
+JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT;
+
+JL_DLLEXPORT jl_abi_adapter_cache_t *jl_new_abi_adapter_cache(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_reinit_abi_adapter_cache(jl_abi_adapter_cache_t *c) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_abi_matches_invoke_api(jl_abi_t from_abi, jl_invoke_api_t api,
+        jl_code_instance_t *ci) JL_CANSAFEPOINT;
+JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+        void **target, int *target_specsig, jl_callptr_t *invoke, jl_value_t **invokee) JL_CANSAFEPOINT;
+JL_DLLEXPORT void *jl_insert_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+        void *fptr, jl_value_t **invokee) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_abi_adapter_t *jl_new_abi_adapter(jl_value_t *sigt, jl_value_t *rt,
+        jl_code_instance_t *ci, int specsig, jl_abi_kind_t kind, void *fptr) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_reinsert_abi_adapter(jl_abi_adapter_t *e) JL_CANSAFEPOINT;
 
 
 // Special filenames used to refer to internal julia libraries

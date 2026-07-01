@@ -195,7 +195,20 @@ JL_DLLEXPORT uint64_t jl_getUnwindInfo_fallback(uint64_t dwAddr) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT void jl_register_passbuilder_callbacks_fallback(void *PB) { }
 
-JL_DLLEXPORT void *jl_jit_abi_converter_fallback(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst) UNAVAILABLE
+JL_DLLEXPORT void *jl_jit_abi_converter_fallback(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT
+{
+    // Only adapters from loaded images are available. If there is none for `codeinst`,
+    // use the dynamic-dispatch adapter instead (see #61949).
+    (void)ct;
+    void *f = jl_lookup_abi_adapter(from_abi, codeinst, NULL, NULL, NULL, invokee);
+    if (f == NULL && codeinst != NULL)
+        f = jl_lookup_abi_adapter(from_abi, NULL, NULL, NULL, NULL, invokee);
+    if (f != NULL)
+        return f;
+    jl_errorf("cfunction: no ABI adapter is available for this signature in a build without "
+              "codegen (none was compiled into a loaded image)");
+    return NULL;
+}
 
 //LLVM C api to the julia JIT
 JL_DLLEXPORT void* JLJITGetLLVMOrcExecutionSession_fallback(void* JIT) UNAVAILABLE
