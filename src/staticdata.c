@@ -363,6 +363,9 @@ static htable_t fptr_to_id;
 #define BUILTIN_IDX_BIAS 2
 
 void *native_functions;   // opaque jl_native_code_desc_t blob used for fetching data from LLVM
+// ABIAdapters created for the thunks in `native_functions` => function index + ADAPTER_FPTR_ID_BIAS
+static htable_t adapter_fptr_ids;
+#define ADAPTER_FPTR_ID_BIAS 1 // so that no value is HT_NOTFOUND
 static jl_value_t *image_code; // svec(codeinfos, ci_order, ...) collected for the image (see `Compiler.collect_and_infer_code`)
 static jl_image_options_t image_options; // of the image being serialized
 
@@ -795,6 +798,13 @@ static ci_fptrs_t ci_native_code(jl_code_instance_t *ci)
     return r;
 }
 
+// Index of an ABIAdapter's thunk in the table of native functions for this image, or 0
+static uint32_t abi_adapter_native_code(jl_value_t *adapter)
+{
+    void *id = ptrhash_get(&adapter_fptr_ids, adapter);
+    return id == HT_NOTFOUND ? 0 : (uint32_t)((uintptr_t)id - ADAPTER_FPTR_ID_BIAS);
+}
+
 static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
     if (max_world == ~(size_t)0)
@@ -1044,6 +1054,17 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
                 }
             }
         }
+    }
+    if (jl_typetagis(v, jl_abi_adapter_cache_type)) {
+        // rebuilt on load by reinserting its ABIAdapters
+        jl_abi_adapter_cache_t *c = (jl_abi_adapter_cache_t*)v;
+        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+    }
+    if (jl_is_abi_adapter(v)) {
+        // Like the cache itself, the adapter's `sigt` bucket chain is process-local and
+        // rebuilt on load (jl_reinsert_abi_adapter), so drop `next`.
+        jl_abi_adapter_t *ad = (jl_abi_adapter_t*)v;
+        record_field_change(v, (jl_value_t**)&ad->next, NULL);
     }
     if (jl_is_code_instance(v)) {
         jl_code_instance_t *ci = (jl_code_instance_t*)v;
@@ -1387,8 +1408,8 @@ static void write_pointer(ios_t *s) JL_NOTSAFEPOINT
     write_uint(s, 0);
 }
 
-// The fptrs section contains heap offsets of the CodeInstance associated with
-// each native function.  If the native function is an invoke wrapper, the
+// The fptrs section contains heap offsets of the CodeInstance or ABIAdapter associated
+// with each native function.  If the native function is an invoke wrapper, the
 // lowest bit (FPTR_INVOKE) is set.
 #define FPTR_INVOKE ((uintptr_t)1)
 
@@ -1755,7 +1776,8 @@ static void write_ci_fptr(jl_serializer_state *s, uintptr_t ci_offset, size_t fi
 //   PASS_WRITTEN
 //     We know these objects will be written to when we load the system image:
 //     Modules, which have their build ID set on startup, and CodeInstances with
-//     their invoke/specptr set, since these have randomized addresses.
+//     their invoke/specptr set, since these have randomized addresses (and
+//     ABIAdapters, for the same reason).
 //     CodeInstances in incremental images with max_world == ~0 are also placed
 //     here, since the loader has to activate them.
 //
@@ -1779,6 +1801,8 @@ static int write_pass(jl_serializer_state *s, jl_value_t *v)
         return PASS_WRITTEN;
     if (jl_is_symbol(v))
         return PASS_SYMBOLS;
+    if (jl_is_abi_adapter(v) && abi_adapter_native_code(v))
+        return PASS_WRITTEN;
     if (!jl_is_code_instance(v))
         return PASS_OTHERS;
     jl_code_instance_t *ci = (jl_code_instance_t*)v;
@@ -2210,6 +2234,23 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, invoke), FPTR_INVOKE, fptrs.invoke);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, specptr.fptr), 0, fptrs.specptr);
             }
+            else if (jl_is_abi_adapter(v)) {
+                assert(f == s->s);
+                jl_abi_adapter_t *newad = (jl_abi_adapter_t*)&f->buf[reloc_offset];
+                jl_atomic_store_relaxed(&newad->fptr, NULL);
+                // jl_update_all_fptrs restores `fptr`, then the adapter re-enters the cache.
+                // An adapter with no thunk in this image (e.g. one created at runtime and
+                // reached through user data) is inert data, and is never cached.
+                uint32_t fptr_id = abi_adapter_native_code(v);
+                if (fptr_id) {
+                    write_fptr(s->fptr_record, fptr_id, reloc_offset);
+                    arraylist_push(&s->fixup_objs, (void*)reloc_offset);
+                }
+            }
+            else if (jl_typetagis(v, jl_abi_adapter_cache_type)) {
+                assert(f == s->s);
+                write_padding(f, sizeof(jl_abi_adapter_cache_t) - tot); // hidden fields
+            }
             else if (jl_is_datatype(v)) {
                 assert(f == s->s);
                 jl_datatype_t *newdt = (jl_datatype_t*)&f->buf[reloc_offset];
@@ -2511,26 +2552,24 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
     uintptr_t base = (uintptr_t)heap;
     if (fvars.nptrs == 0) {
         // the native code is not used, so these CodeInstances must be compiled again
+        // (ABIAdapters are left without an `fptr`)
         for (i = 0; i < img_fvars_max; i++) {
-            if (offsets[i])
-                jl_atomic_store_relaxed(&((jl_code_instance_t*)(base + (offsets[i] & ~FPTR_INVOKE)))->invoke, NULL);
+            jl_value_t *obj = (jl_value_t*)(base + (offsets[i] & ~FPTR_INVOKE));
+            if (offsets[i] && !jl_is_abi_adapter(obj))
+                jl_atomic_store_relaxed(&((jl_code_instance_t*)obj)->invoke, NULL);
         }
         return;
     }
 
     memcpy(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
-    // the CodeInstance of each function, kept for the debug info
+    // the CodeInstance of each function (NULL for an ABIAdapter), kept for the debug info
     jl_code_instance_t **linfos = (jl_code_instance_t**)calloc_s(img_fvars_max * sizeof(void*));
     uint32_t clone_idx = 0;
     for (i = 0; i < img_fvars_max; i++) {
         uintptr_t offset = offsets[i];
         if (offset != 0) {
             int specfunc = !(offset & FPTR_INVOKE);
-            jl_code_instance_t *codeinst = (jl_code_instance_t*)(base + (offset & ~FPTR_INVOKE));
-            linfos[i] = codeinst;
-            assert(jl_is_method(jl_get_ci_mi(codeinst)->def.method) && jl_atomic_load_relaxed(&codeinst->invoke) != jl_fptr_const_return);
-            // Check that the invoke wrapper was installed before the corresponding specptr.
-            assert(specfunc ? jl_atomic_load_relaxed(&codeinst->invoke) != NULL : jl_atomic_load_relaxed(&codeinst->invoke) == NULL);
+            jl_value_t *obj = (jl_value_t*)(base + (offset & ~FPTR_INVOKE));
             void *fptr = fvars.ptrs[i];
             for (; clone_idx < fvars.nclones; clone_idx++) {
                 uint32_t idx = fvars.clone_idxs[clone_idx] & jl_sysimg_val_mask;
@@ -2540,6 +2579,18 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
                     fptr = fvars.clone_ptrs[clone_idx];
                 break;
             }
+            if (jl_is_abi_adapter(obj)) {
+                jl_abi_adapter_t *adapter = (jl_abi_adapter_t*)obj;
+                assert(specfunc && fptr != NULL && jl_atomic_load_relaxed(&adapter->fptr) == NULL);
+                jl_atomic_store_relaxed(&adapter->fptr, fptr);
+                continue;
+            }
+            jl_code_instance_t *codeinst = (jl_code_instance_t*)obj;
+            assert(jl_is_code_instance(codeinst));
+            linfos[i] = codeinst;
+            assert(jl_is_method(jl_get_ci_mi(codeinst)->def.method) && jl_atomic_load_relaxed(&codeinst->invoke) != jl_fptr_const_return);
+            // Check that the invoke wrapper was installed before the corresponding specptr.
+            assert(specfunc ? jl_atomic_load_relaxed(&codeinst->invoke) != NULL : jl_atomic_load_relaxed(&codeinst->invoke) == NULL);
             if (specfunc) {
                 uint8_t flags = jl_atomic_load_relaxed(&codeinst->flags);
                 flags |= JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR | JL_CI_FLAGS_FROM_IMAGE;
@@ -3188,7 +3239,8 @@ static void write_relocs_section(ios_t *f, size_t payload, jl_image_section_t *o
 static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array_t *mod_array,
                                            jl_array_t *module_init_order,
                                            jl_array_t *worklist, jl_array_t *extext_methods,
-                                           jl_array_t *extext_records, jl_array_t *new_ext, jl_query_cache *query_cache) JL_CANSAFEPOINT
+                                           jl_array_t *extext_records, jl_array_t *new_ext,
+                                           jl_query_cache *query_cache) JL_CANSAFEPOINT
 {
     htable_new(&serialization_order, 25000);
     htable_new(&field_replace, 0);
@@ -3702,6 +3754,7 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     //jl_safepoint_suspend_all_threads(ct);
     assert((ct->reentrant_timing & 0b1110) == 0);
     ct->reentrant_timing |= 0b1000;
+    htable_new(&adapter_fptr_ids, 0);
     if (worklist) {
         // new_exts: [code_instances, ...], anything to add to the image just for side-effects
         // Save the inferred code from newly inferred, external methods
@@ -3759,6 +3812,7 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     init_query_cache(&query_cache);
     jl_save_system_image_to_stream(f, &h, mod_array, module_init_order, worklist,
                                    extext_methods, extext_records, new_ext, &query_cache);
+    htable_free(&adapter_fptr_ids);
     native_functions = NULL;
     image_code = NULL;
     // TODO: same as above, lock-aware suspend here
@@ -4553,6 +4607,9 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             // child links were dropped at serialization)
             jl_cancel_source_relink((jl_cancel_source_t*)obj);
         }
+        else if (jl_is_abi_adapter(obj)) {
+            // reinserted into the cache below, once its fptr is restored
+        }
         else {
             abort();
         }
@@ -4630,6 +4687,18 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_sysimage_size = sizeof_sysimg;
     }
     jl_timing_counter_inc(JL_TIMING_COUNTER_ImageSize, sizeof_sysimg);
+
+    if (!pkg)
+        jl_reinit_abi_adapter_cache(jl_abi_adapters);
+    for (size_t i = 0; i < nfixup_objs; i++) {
+        jl_value_t *obj = (jl_value_t*)(image_base + fixup_objs[i]);
+        if (jl_is_abi_adapter(obj)) {
+            // Skip ABIAdapters whose fptr was not restored (the JIT rebuilds them on demand)
+            jl_abi_adapter_t *adapter = (jl_abi_adapter_t*)obj;
+            if (jl_atomic_load_relaxed(&adapter->fptr) != NULL)
+                jl_reinsert_abi_adapter(adapter);
+        }
+    }
 
     jl_gc_enable(en);
 }
