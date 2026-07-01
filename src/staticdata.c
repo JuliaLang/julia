@@ -1060,6 +1060,15 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         jl_abi_adapter_cache_t *c = (jl_abi_adapter_cache_t*)v;
         record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
     }
+    if (jl_typetagis(v, jl_dispatch_trampoline_cache_type)) {
+        // rebuilt on load by reinserting its DispatchTrampolines
+        jl_dispatch_trampoline_cache_t *c = (jl_dispatch_trampoline_cache_t*)v;
+        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+    }
+    if (jl_is_dispatch_trampoline(v)) {
+        jl_dispatch_trampoline_t *tr = (jl_dispatch_trampoline_t*)v;
+        record_field_change(v, (jl_value_t**)&tr->next, NULL); // don't follow cache-only edge
+    }
     if (jl_is_abi_adapter(v)) {
         // Like the cache itself, the adapter's `sigt` bucket chain is process-local and
         // rebuilt on load (jl_reinsert_abi_adapter), so drop `next`.
@@ -1779,7 +1788,8 @@ static void write_ci_fptr(jl_serializer_state *s, uintptr_t ci_offset, size_t fi
 //     their invoke/specptr set, since these have randomized addresses (and
 //     ABIAdapters, for the same reason).
 //     CodeInstances in incremental images with max_world == ~0 are also placed
-//     here, since the loader has to activate them.
+//     here, since the loader has to activate them, as are DispatchTrampolines,
+//     which the loader adds to their cache.
 //
 //   PASS_SYMBOLS
 //     It's good to have these packed together, since they're traversed together
@@ -1801,7 +1811,7 @@ static int write_pass(jl_serializer_state *s, jl_value_t *v)
         return PASS_WRITTEN;
     if (jl_is_symbol(v))
         return PASS_SYMBOLS;
-    if (jl_is_abi_adapter(v) && abi_adapter_native_code(v))
+    if (jl_is_dispatch_trampoline(v) || (jl_is_abi_adapter(v) && abi_adapter_native_code(v)))
         return PASS_WRITTEN;
     if (!jl_is_code_instance(v))
         return PASS_OTHERS;
@@ -2234,6 +2244,14 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, invoke), FPTR_INVOKE, fptrs.invoke);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, specptr.fptr), 0, fptrs.specptr);
             }
+            else if (jl_is_dispatch_trampoline(v)) {
+                assert(f == s->s);
+                // The invokee is resolved on first use after load, so mark it as unresolved.
+                jl_dispatch_trampoline_t *newtr = (jl_dispatch_trampoline_t*)&f->buf[reloc_offset];
+                jl_atomic_store_relaxed(&newtr->fptr, NULL);
+                jl_atomic_store_relaxed(&newtr->last_world, 0);
+                arraylist_push(&s->fixup_objs, (void*)reloc_offset);
+            }
             else if (jl_is_abi_adapter(v)) {
                 assert(f == s->s);
                 jl_abi_adapter_t *newad = (jl_abi_adapter_t*)&f->buf[reloc_offset];
@@ -2250,6 +2268,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
             else if (jl_typetagis(v, jl_abi_adapter_cache_type)) {
                 assert(f == s->s);
                 write_padding(f, sizeof(jl_abi_adapter_cache_t) - tot); // hidden fields
+            }
+            else if (jl_typetagis(v, jl_dispatch_trampoline_cache_type)) {
+                assert(f == s->s);
+                write_padding(f, sizeof(jl_dispatch_trampoline_cache_t) - tot); // hidden fields
             }
             else if (jl_is_datatype(v)) {
                 assert(f == s->s);
@@ -4607,8 +4629,8 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             // child links were dropped at serialization)
             jl_cancel_source_relink((jl_cancel_source_t*)obj);
         }
-        else if (jl_is_abi_adapter(obj)) {
-            // reinserted into the cache below, once its fptr is restored
+        else if (jl_is_dispatch_trampoline(obj) || jl_is_abi_adapter(obj)) {
+            // reinserted into their caches below, once the fptrs are restored
         }
         else {
             abort();
@@ -4688,11 +4710,16 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     }
     jl_timing_counter_inc(JL_TIMING_COUNTER_ImageSize, sizeof_sysimg);
 
-    if (!pkg)
+    if (!pkg) {
         jl_reinit_abi_adapter_cache(jl_abi_adapters);
+        jl_reinit_dispatch_trampoline_cache(jl_dispatch_trampolines);
+    }
     for (size_t i = 0; i < nfixup_objs; i++) {
         jl_value_t *obj = (jl_value_t*)(image_base + fixup_objs[i]);
-        if (jl_is_abi_adapter(obj)) {
+        if (jl_is_dispatch_trampoline(obj)) {
+            jl_insert_dispatch_trampoline((jl_dispatch_trampoline_t*)obj);
+        }
+        else if (jl_is_abi_adapter(obj)) {
             // Skip ABIAdapters whose fptr was not restored (the JIT rebuilds them on demand)
             jl_abi_adapter_t *adapter = (jl_abi_adapter_t*)obj;
             if (jl_atomic_load_relaxed(&adapter->fptr) != NULL)
