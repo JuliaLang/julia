@@ -172,6 +172,8 @@ typedef struct {
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
+    // ABI adapters emitted for the DispatchTrampolines used by this image
+    SmallVector<jl_emitted_adapter_t, 0> jl_adapters;
 } jl_native_code_desc_t;
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -204,6 +206,19 @@ jl_get_llvm_cis_impl(void *native_code, size_t *num_elements, jl_code_instance_t
     for (auto &ci : map) {
         data[i++] = ci.first;
     }
+}
+
+// get the list of ABI adapters emitted by the compiler
+extern "C" JL_DLLEXPORT_CODEGEN void
+jl_get_llvm_adapters_impl(void *native_code, size_t *num_elements, jl_emitted_adapter_t *data)
+{
+    jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
+    if (data == NULL) {
+        *num_elements = desc->jl_adapters.size();
+        return;
+    }
+    assert(*num_elements == desc->jl_adapters.size());
+    llvm::copy(desc->jl_adapters, data);
 }
 
 // get the list of global variables managed by the compiler
@@ -543,8 +558,71 @@ static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, 
     return F;
 }
 
+// Resolve a trampoline's invokee at the build world: the compiled CodeInstance for the
+// current dispatch target, or NULL if calls must go through dynamic dispatch (no single
+// fully-covering method, or its target is not compiled in this image).
+static jl_code_instance_t *resolve_trampoline_invokee(jl_abi_t from_abi,
+        DenseMap<jl_method_instance_t*, jl_code_instance_t*> &compiled_mi,
+        size_t latestworld) JL_CANSAFEPOINT
+{
+    jl_value_t *sigt = from_abi.sigt;
+    JL_GC_PROMISE_ROOTED(sigt);
+    jl_value_t *declrt = from_abi.rt;
+    JL_GC_PROMISE_ROOTED(declrt);
+    jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
+    if ((jl_value_t*)mi == jl_nothing)
+        return nullptr;
+    auto it = compiled_mi.find(mi);
+    if (it == compiled_mi.end())
+        return nullptr;
+    jl_code_instance_t *codeinst = it->second;
+    JL_GC_PROMISE_ROOTED(codeinst);
+    jl_value_t *astrt = codeinst->rettype;
+    if (astrt != (jl_value_t*)jl_bottom_type &&
+        jl_type_intersection(astrt, declrt) == jl_bottom_type) {
+        // Do not warn if the function never returns since it is occasionally required by
+        // the C API (typically error callbacks) even though we're likely to encounter
+        // memory errors in that case.
+        jl_printf(JL_STDERR, "WARNING: cfunction: return type of %s does not match\n", name_from_method_instance(mi));
+    }
+    return codeinst;
+}
+
+// Emit the ABI thunk for `codeinst`, or an "unspecialized" thunk to dynamic dispatch if
+// `codeinst` is NULL.
+static Function *emit_abi_adapter(jl_codegen_output_t &out, jl_abi_t from_abi,
+        jl_code_instance_t *codeinst) JL_CANSAFEPOINT
+{
+    if (codeinst) {
+        JL_GC_PROMISE_ROOTED(codeinst);
+        const auto &decls = out.ci_funcs.find(codeinst)->second;
+        if (decls.invoke_api == JL_INVOKE_CONST) {
+            std::string n = emit_abi_constreturn(out, from_abi, codeinst->rettype_const);
+            Function *F = out.get_module().getFunction(n);
+            assert(F);
+            return F;
+        }
+        else if (decls.invoke_api == JL_INVOKE_SPARAM) {
+            // No specptr prototype; route through jl_invoke.
+            return aot_abi_converter(out, from_abi, codeinst, nullptr, nullptr, false);
+        }
+        else if (decls.invoke_api == JL_INVOKE_ARGS) {
+            assert(decls.specptr);
+            return aot_abi_converter(out, from_abi, codeinst, nullptr, decls.specptr, false);
+        }
+        else {
+            assert(decls.specptr);
+            return aot_abi_converter(out, from_abi, codeinst, nullptr, decls.specptr, true);
+        }
+    }
+    return aot_abi_converter(out, from_abi, nullptr, nullptr, nullptr, false);
+}
+
+// Emit the adapters for each trampoline.
 static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
+    if (out.cfuncs.empty())
+        return;
     DenseMap<jl_method_instance_t*, jl_code_instance_t*> compiled_mi;
     for (auto &[ci, _] : out.ci_funcs) {
         jl_method_instance_t *mi = jl_get_ci_mi(ci);
@@ -553,78 +631,26 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
             compiled_mi[mi] = ci;
     }
     size_t latestworld = jl_atomic_load_acquire(&jl_world_counter);
-    for (cfunc_decl_t &cfunc : out.cfuncs) {
-        jl_value_t *sigt = cfunc.abi.sigt;
-        JL_GC_PROMISE_ROOTED(sigt);
-        jl_value_t *declrt = cfunc.abi.rt;
-        JL_GC_PROMISE_ROOTED(declrt);
-        Function *unspec = aot_abi_converter(out, cfunc.abi, nullptr, nullptr, nullptr, false);
+    DenseSet<jl_dispatch_trampoline_t*> seen;
+    for (jl_dispatch_trampoline_t *tr : out.cfuncs) {
+        if (!seen.insert(tr).second)
+            continue; // another call site already emitted this trampoline's adapter
+        jl_abi_t abi = jl_trampoline_abi(tr);
         jl_code_instance_t *codeinst = nullptr;
-        auto assign_fptr = [&out, &cfunc, &codeinst, &unspec](Function *f) JL_CANSAFEPOINT {
-            ConstantArray *init = cast<ConstantArray>(cfunc.cfuncdata->getInitializer());
-            SmallVector<Constant*,8> initvals;
-            for (unsigned i = 0; i < init->getNumOperands(); ++i)
-                initvals.push_back(init->getOperand(i));
-            assert(initvals.size() == 8);
-            assert(initvals[0]->isNullValue());
-            assert(initvals[2]->isNullValue());
-            if (codeinst) {
-                Constant *llvmcodeinst = literal_pointer_val_slot(out, (jl_value_t*)codeinst);
-                initvals[2] = llvmcodeinst; // plast_codeinst
-            }
-            assert(initvals[4]->isNullValue());
-            initvals[4] = unspec;
-            initvals[0] = f;
-            cfunc.cfuncdata->setInitializer(ConstantArray::get(init->getType(), initvals));
-        };
-        jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
-        Function *func = nullptr;
-        if ((jl_value_t*)mi != jl_nothing) {
-            auto it = compiled_mi.find(mi);
-            if (it != compiled_mi.end()) {
-                codeinst = it->second;
-                JL_GC_PROMISE_ROOTED(codeinst);
-                const auto &decls = out.ci_funcs.find(codeinst)->second;
-                jl_value_t *astrt = codeinst->rettype;
-                if (astrt != (jl_value_t*)jl_bottom_type &&
-                    jl_type_intersection(astrt, declrt) == jl_bottom_type) {
-                    // Do not warn if the function never returns since it is
-                    // occasionally required by the C API (typically error callbacks)
-                    // even though we're likely to encounter memory errors in that case
-                    jl_printf(JL_STDERR, "WARNING: cfunction: return type of %s does not match\n", name_from_method_instance(mi));
-                }
-                if (decls.invoke_api == JL_INVOKE_CONST) {
-                    std::string gf_thunk_name = emit_abi_constreturn(out, cfunc.abi, codeinst->rettype_const);
-                    auto F = out.get_module().getFunction(gf_thunk_name);
-                    assert(F);
-                    assign_fptr(F);
-                    continue;
-                }
-                else if (decls.invoke_api == JL_INVOKE_ARGS) {
-                    assert(decls.specptr);
-                    if (!cfunc.abi.specsig && jl_subtype(astrt, declrt)) {
-                        assign_fptr(decls.specptr);
-                        continue;
-                    }
-                    assign_fptr(aot_abi_converter(out, cfunc.abi, codeinst, nullptr, decls.specptr, false));
-                    continue;
-                }
-                else if (decls.invoke_api == JL_INVOKE_SPARAM) {
-                    func = nullptr; // use jl_invoke instead for these, since we don't declare these prototypes
-                }
-                else {
-                    assert(decls.specptr);
-                    if (jl_egal(mi->specTypes, sigt) && jl_egal(declrt, astrt)) {
-                        assign_fptr(decls.specptr);
-                        continue;
-                    }
-                    assign_fptr(aot_abi_converter(out, cfunc.abi, codeinst, func, decls.specptr, true));
-                    continue;
-                }
-            }
-        }
-        Function *f = codeinst ? aot_abi_converter(out, cfunc.abi, codeinst, func, nullptr, false) : unspec;
-        assign_fptr(f);
+        JL_GC_PUSH1(&codeinst);
+        codeinst = resolve_trampoline_invokee(abi, compiled_mi, latestworld);
+        // No adapter is needed if the target's compiled ABI already matches.
+        if (codeinst && jl_abi_matches_invoke_api(abi, out.ci_funcs.find(codeinst)->second.invoke_api, codeinst))
+            out.adapters.push_back({tr, codeinst, nullptr});
+        else
+            out.adapters.push_back({tr, codeinst, emit_abi_adapter(out, abi, codeinst)});
+        // Images rely on having "unspecialized" ABIAdapters (which branch directly
+        // to a dynamic dispatch) available in the cache. This is used to enter the interpreter
+        // from a compiled ABI if the JIT is unavailable and the invokee is invalidated.
+        // (If resolution failed above, the invokee adapter is already unspecialized.)
+        if (codeinst != nullptr)
+            out.adapters.push_back({tr, nullptr, emit_abi_adapter(out, abi, nullptr)});
+        JL_GC_POP();
     }
 }
 
@@ -1028,6 +1054,14 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
             specptr_id = data->jl_sysimg_fvars.size();
         }
         data->jl_fvar_map[ci] = {invoke_id, specptr_id};
+    }
+    for (auto &[tr, codeinst, F] : out.adapters) {
+        uint32_t fptr_id = 0;
+        if (F) {
+            data->jl_sysimg_fvars.push_back(F);
+            fptr_id = data->jl_sysimg_fvars.size();
+        }
+        data->jl_adapters.push_back({tr, codeinst, fptr_id});
     }
 }
 
@@ -2761,8 +2795,8 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
             // since otherwise it is challenging to see all relevant codes
             // jl_compiled_functions_t compiled_functions;
             size_t latestworld = jl_atomic_load_acquire(&jl_world_counter);
-            for (cfunc_decl_t &cfunc : output.cfuncs) {
-                jl_value_t *sigt = cfunc.abi.sigt;
+            for (jl_dispatch_trampoline_t *tr : output.cfuncs) {
+                jl_value_t *sigt = tr->sigt;
                 JL_GC_PROMISE_ROOTED(sigt);
                 jl_value_t *mi = jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
                 if (mi == jl_nothing)

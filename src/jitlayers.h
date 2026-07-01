@@ -316,11 +316,11 @@ struct jl_codegen_call_target_t {
     // neither = unused
 };
 
-// reification of a call to jl_jit_abi_converter, so that it isn't necessary to parse the Modules to recover this info
-struct cfunc_decl_t {
-    jl_abi_t abi;
-    llvm::GlobalVariable *cfuncdata;
-};
+// The caller ABI of a DispatchTrampoline's `fptr`.
+inline jl_abi_t jl_trampoline_abi(jl_dispatch_trampoline_t *tr) JL_NOTSAFEPOINT
+{
+    return {tr->sigt, tr->rt, tr->specsig != 0, (jl_abi_kind_t)tr->kind};
+}
 
 std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &ctx,
                                               const DataLayout &DL, const Triple &triple,
@@ -414,7 +414,10 @@ public:
     DenseMap<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
 
-    SmallVector<cfunc_decl_t,0> cfuncs;
+    // Trampolines for reified @cfunction/@ccallable constructions.
+    SmallVector<jl_dispatch_trampoline_t*,0> cfuncs;
+    // The ABI thunks emitted for `cfuncs` (see jl_emitted_adapter_t)
+    SmallVector<std::tuple<jl_dispatch_trampoline_t*, jl_code_instance_t*, Function*>, 0> adapters;
     std::map<void*, GlobalVariable*> global_targets;
     // Module-local coverage counter globals, keyed by their runtime slots.
     DenseMap<_Atomic(uint64_t) *, GlobalVariable*> coverage_counters;
