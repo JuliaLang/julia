@@ -21,6 +21,22 @@ static jl_dispatch_trampoline_t *typed_callable_trampoline(jl_value_t *sigt, jl_
     return tr;
 }
 
+// Return the shared trampoline for `Tuple{ftype, argt...}`.
+JL_DLLEXPORT jl_dispatch_trampoline_t *jl_get_typed_callable_trampoline(jl_value_t *ftype, jl_value_t *argt, jl_value_t *rt) JL_CANSAFEPOINT
+{
+    if (!jl_is_tuple_type(argt))
+        jl_error("TypedCallable argument tuple must be a tuple type");
+    JL_TYPECHK(TypedCallable, type, rt);
+    jl_value_t *sigt = NULL;
+    jl_value_t *tc_type = NULL;
+    JL_GC_PUSH2(&sigt, &tc_type);
+    sigt = jl_argtype_with_function_type(ftype, argt);
+    tc_type = jl_apply_type2((jl_value_t*)jl_typed_callable_type, argt, rt);
+    jl_dispatch_trampoline_t *tr = typed_callable_trampoline(sigt, tc_type, argt, rt);
+    JL_GC_POP();
+    return tr;
+}
+
 // Construct a TypedCallable, using `tr` when the optimizer supplied one.
 static jl_typed_callable_t *typed_callable_construct(jl_task_t *ct, jl_value_t *f,
         jl_tupletype_t *argt, jl_value_t *rt, jl_dispatch_trampoline_t *tr) JL_CANSAFEPOINT
