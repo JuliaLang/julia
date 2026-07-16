@@ -583,7 +583,7 @@ static jl_code_instance_t *resolve_trampoline_invokee(jl_dispatch_trampoline_t *
     jl_code_instance_t *codeinst = it->second;
     JL_GC_PROMISE_ROOTED(codeinst);
     jl_value_t *astrt = codeinst->rettype;
-    if (astrt != (jl_value_t*)jl_bottom_type &&
+    if ((jl_abi_kind_t)tr->caller_abi->kind == JL_ABI_STD && astrt != (jl_value_t*)jl_bottom_type &&
         jl_type_intersection(astrt, declrt) == jl_bottom_type) {
         // Do not warn if the function never returns since it is occasionally required by
         // the C API (typically error callbacks) even though we're likely to encounter
@@ -637,23 +637,24 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
     size_t latestworld = jl_atomic_load_acquire(&jl_world_counter);
     DenseSet<jl_dispatch_trampoline_t*> seen;
+    DenseSet<jl_call_abi_t*> seen_abis;
     for (jl_dispatch_trampoline_t *tr : out.cfuncs) {
         if (!seen.insert(tr).second)
             continue; // another call site already emitted this trampoline's adapter
         jl_call_abi_t *abi = tr->caller_abi;
         jl_code_instance_t *codeinst = nullptr;
-        JL_GC_PUSH1(&codeinst);
+        JL_GC_PUSH2(&abi, &codeinst);
         codeinst = resolve_trampoline_invokee(tr, compiled_mi, latestworld);
         // No adapter is needed if the target's compiled ABI already matches.
         if (codeinst && jl_abi_matches_invoke_api(abi, out.ci_funcs.find(codeinst)->second.invoke_api, codeinst))
             out.adapters.push_back({abi, codeinst, nullptr});
-        else
+        else if (codeinst)
             out.adapters.push_back({abi, codeinst, emit_abi_adapter(out, abi, codeinst)});
-        // Images rely on having "unspecialized" ABIAdapters (which branch directly
-        // to a dynamic dispatch) available in the cache. This is used to enter the interpreter
-        // from a compiled ABI if the JIT is unavailable and the invokee is invalidated.
-        // (If resolution failed above, the invokee adapter is already unspecialized.)
-        if (codeinst != nullptr)
+        // Images rely on every ABI having an "unspecialized" adapter (which branches directly
+        // to a dynamic dispatch). This is used if resolution failed above, and to enter the
+        // interpreter from a compiled ABI if the JIT is unavailable and the invokee is
+        // invalidated.
+        if (seen_abis.insert(abi).second)
             out.adapters.push_back({abi, nullptr, emit_abi_adapter(out, abi, nullptr)});
         JL_GC_POP();
     }
