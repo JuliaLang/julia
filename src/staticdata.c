@@ -819,15 +819,17 @@ static jl_array_t *create_abi_adapters(void) JL_CANSAFEPOINT
     jl_dispatch_trampoline_t *tr = NULL;
     jl_code_instance_t *ci = NULL;
     jl_value_t *invokee = NULL;
-    JL_GC_PUSH4(&adapters, &tr, &ci, &invokee);
+    jl_abi_t abi = { NULL };
+    JL_GC_PUSH5(&adapters, &tr, &ci, &invokee, &abi.sigt);
     adapters = jl_alloc_vec_any(n);
     for (size_t i = 0; i < n; i++) {
         tr = records[i].trampoline;
         ci = records[i].ci;
         invokee = (jl_value_t*)ci;
         if (records[i].fptr_id) {
-            invokee = (jl_value_t*)jl_new_abi_adapter(tr->sigt, tr->rt, ci, tr->specsig,
-                                                      (jl_abi_kind_t)tr->kind, /*fptr*/NULL);
+            abi = jl_trampoline_abi(tr);
+            invokee = (jl_value_t*)jl_new_abi_adapter(abi.sigt, abi.rt, ci, abi.specsig,
+                                                      abi.kind, /*fptr*/NULL);
             ptrhash_put(&adapter_fptr_ids, invokee,
                         (void*)((uintptr_t)records[i].fptr_id + ADAPTER_FPTR_ID_BIAS));
         }
