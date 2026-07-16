@@ -641,7 +641,8 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
             continue; // another call site already emitted this trampoline's adapter
         jl_abi_t abi = jl_trampoline_abi(tr);
         jl_code_instance_t *codeinst = nullptr;
-        JL_GC_PUSH1(&codeinst);
+        // `abi.sigt` is freshly derived for a TypedCallable.
+        JL_GC_PUSH2(&abi.sigt, &codeinst);
         codeinst = resolve_trampoline_invokee(abi, compiled_mi, latestworld);
         // No adapter is needed if the target's compiled ABI already matches.
         if (codeinst && jl_abi_matches_invoke_api(abi, out.ci_funcs.find(codeinst)->second.invoke_api, codeinst))
