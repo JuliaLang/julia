@@ -287,6 +287,8 @@ include("irrationals.jl")
 include("mathconstants.jl")
 using .MathConstants: ℯ, π, pi
 
+include("typed_callable.jl")
+
 # experimental APIs
 include("experimental.jl")
 
