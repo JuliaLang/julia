@@ -469,8 +469,9 @@ void *jl_update_dispatch_trampoline(jl_task_t *ct, jl_dispatch_trampoline_t *tr)
     }
     // @cfunction warns when the declared C return type cannot match the resolved target's
     // rettype (skip must-not-return targets, occasionally required by the C API for error
-    // callbacks even though memory errors are then likely).
-    if (codeinst != NULL) {
+    // callbacks even though memory errors are then likely). TypedCallable adapters enforce
+    // their declared return type instead.
+    if ((jl_abi_kind_t)tr->caller_abi->kind == JL_ABI_STD && codeinst != NULL) {
         jl_value_t *astrt = codeinst->rettype;
         if (astrt != (jl_value_t*)jl_bottom_type &&
             jl_type_intersection(astrt, rt) == jl_bottom_type)
