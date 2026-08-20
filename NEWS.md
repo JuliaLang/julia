@@ -4,6 +4,14 @@ Julia v1.15 Release Notes
 New language features
 ---------------------
 
+* A new internal *RCJulia* (restricted-capability Julia) evaluation mode
+  (`Core._rcjulia_call(world, f, args...)`) executes a call with the world age frozen and every
+  primitive operation requiring a withheld capability trapped (throwing the new `CapabilityError`):
+  no mutable-memory reads or writes, no I/O, no world mutation, and only structurally terminating
+  control flow — loops are rejected and recursion must decrease in a built-in well-founded order.
+  Any call that completes under the mode is `:foldable` by construction, making its result safe to
+  constant-fold and cache across sessions without relying on effects proofs.
+
 Language changes
 ----------------
 
