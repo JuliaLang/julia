@@ -2514,6 +2514,13 @@ JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
     return jl_atomic_cmpswap(&ci->inferred, &src, jl_nothing);
 }
 
+// number of code instances invalidated so far, for `@time_imports`
+static _Atomic(size_t) n_invalidated_code_instances = 0;
+JL_DLLEXPORT size_t jl_invalidation_count(void) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&n_invalidated_code_instances);
+}
+
 // recursively invalidate cached methods that had an edge to a replaced method
 static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_world, int depth) JL_CANSAFEPOINT
 {
@@ -2537,6 +2544,7 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
         jl_atomic_store_release(&replaced->max_world, max_world);
         // it will not be compiled for the worlds it was kept for
         jl_drop_deferred_source(replaced);
+        jl_atomic_fetch_add_relaxed(&n_invalidated_code_instances, 1);
         // recurse to all backedges to update their valid range also
         _invalidate_backedges(replaced_mi, replaced, max_world, depth + 1);
         // TODO: should we visit all forward edges now and delete ourself from all of those lists too?
