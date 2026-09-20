@@ -109,6 +109,10 @@ Standard library changes
 
 #### InteractiveUtils
 
+* `@time_imports invalidations=true` reports, for each loaded package, how many method instances
+  were invalidated while loading it and the 5 method definitions responsible for the most of
+  them; `invalidations=:all` lists every trigger.
+
 #### JuliaSyntaxHighlighting
 
 #### Libdl
