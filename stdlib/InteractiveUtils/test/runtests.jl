@@ -1103,7 +1103,7 @@ file, ln = functionloc(Core.Compiler.tmeet, Tuple{Int, Float64})
     m = @which versioninfo()
     s = sprint(showerror, e)
     m = match(Regex("@ .+ (.*?):$(m.line)"), s)
-    @test isfile(expanduser(m.captures[1]))
+    @test isfile(replace(expanduser(m.captures[1]), "@stdlib" => Sys.STDLIB))
 
     g() = x
     e, bt = try code_llvm(g, Tuple{Int})
@@ -1114,7 +1114,7 @@ file, ln = functionloc(Core.Compiler.tmeet, Tuple{Int, Float64})
     s = sprint(showerror, e, bt)
     # the frame may print as `file:line:col`
     m = match(r"(\S*InteractiveUtils[\/\\]src[^\s:]*):", s)
-    @test isfile(expanduser(m.captures[1]))
+    @test isfile(replace(expanduser(m.captures[1]), "@stdlib" => Sys.STDLIB))
 end
 
 @testset "Issue #34434" begin
