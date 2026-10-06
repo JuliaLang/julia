@@ -17,6 +17,11 @@ Language changes
 Compiler/Runtime improvements
 -----------------------------
 
+* `Core.GeneratedFunctionTransform` is a new, experimental kind of generator for `@generated`
+  methods: instead of returning an expression, it infers and compiles the call with a custom
+  `Compiler.AbstractInterpreter` and emits a body that `invoke`s the resulting `CodeInstance`,
+  which is cached and invalidated like any other method body and, if the interpreter retains its
+  code, carried by package images ([#XXXXX]).
 * After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
