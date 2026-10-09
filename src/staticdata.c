@@ -791,7 +791,7 @@ static int should_store_source(jl_code_instance_t *ci, jl_value_t *inferred, int
     if (jl_ir_inlining_cost(inferred) != UINT16_MAX) // don't delete inlineable code
         return 1;
     if (has_native) {
-        if (ci->owner != jl_nothing && ci->owner != (jl_value_t*)jl_trim_sym) // don't delete code for external interpreters
+        if (!jl_is_native_ci_owner(ci->owner)) // don't delete code for external interpreters
             return 1;
         // delete the code now: if we thought it was worth keeping, it would have been converted to object code
         return effects_foldable(jl_atomic_load_relaxed(&ci->ipo_purity_bits)); // don't delete code we may want for irinterp
