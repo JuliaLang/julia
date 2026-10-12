@@ -1298,6 +1298,24 @@ let f = include_string(@__MODULE__, "difile_user_code(x) = x + 1", "int.jl")
     ir = sprint(io -> code_llvm(io, f, Tuple{Int}, dump_module=true, raw=true))
     @test occursin("!DIFile(filename: \"int.jl\", directory: \".\")", ir)
 end
+# Image codegen uses the same sources as the JIT, also after installation.
+let code = "using InteractiveUtils; code_llvm(normpath, Tuple{String}, dump_module=true, raw=true)"
+    ir = read(`$(Base.julia_cmd()) --startup-file=no --color=no --image-codegen -e $code`, String)
+    m = match(r"!DIFile\(filename: \"path\.jl\", directory: \"([^\"]*)\"", replace(ir, "\\5C" => "\\"))
+    @test m !== nothing && samefile(joinpath(m[1], "path.jl"),
+                                    joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "path.jl"))
+end
+# At a function entry, lookup normally reads the system image's native line table.
+# Skip if there is no native location or lookup used Julia's own DebugInfo instead.
+let mi = Base.method_instance(normpath, Tuple{String})
+    frame = if Base.JLOptions().use_sysimage_native_code != 0 && isdefined(mi, :cache) &&
+               mi.cache.specptr != C_NULL && ccall(:jl_object_in_image, UInt8, (Any,), mi.cache) != 0
+        last(Base.StackTraces.lookup(mi.cache.specptr))
+    end
+    native = frame !== nothing && frame.line > 0 && frame.debuginfo === nothing
+    expected = normpath(Sys.BUILD_STDLIB_PATH, "..", "..", "base", "path.jl")
+    @test normpath(String(frame.file)) == expected skip=!native
+end
 # ... and keep the recorded file names, which is what `code_llvm` and `code_native` print
 let str = sprint(io -> code_llvm(io, findnext, Tuple{Base.Fix2{typeof(==),UInt8}, Vector{UInt8}, Int}; debuginfo=:source))
     @test occursin(r"@ strings[/\\]search\.jl:\d+", str)

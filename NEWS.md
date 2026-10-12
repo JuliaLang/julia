@@ -179,6 +179,10 @@ External dependencies
 Tooling Improvements
 --------------------
 
+* System and package images now record absolute paths to Julia's sources in their debug info.
+  One debugger source mapping covers the system image and bundled package images after installation
+  ([#63779]).
+
 Deprecated or removed
 ---------------------
 

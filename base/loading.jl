@@ -1445,9 +1445,9 @@ function find_source_file(path::AbstractString)
     return isfile(base_path) ? normpath(base_path) : nothing
 end
 
-# Let codegen map the source paths recorded in the system image (see `find_source_file`
-# and `fixup_stdlib_path`) onto the installed sources, so that the debug info of
-# JIT-compiled code refers to files that exist on this machine.
+# Map the paths recorded in the system image onto the sources of the running Julia
+# (see `find_source_file` and `fixup_stdlib_path`). Codegen copies the map and still
+# needs it after `__uninit_build`, when it emits the system image.
 function init_debuginfo_source_paths()
     share = joinpath(abspath(Sys.BINDIR, DATAROOTDIR, "julia"), "")
     paths = String[]
@@ -1457,10 +1457,6 @@ function init_debuginfo_source_paths()
     isempty(DATAROOT) || push!(paths, DATAROOT * "julia/", share)
     push!(paths, "", joinpath(share, "base"))
     ccall(:jl_set_debuginfo_source_paths, Cvoid, (Any,), Core.svec(paths...))
-end
-
-function uninit_debuginfo_source_paths()
-    ccall(:jl_set_debuginfo_source_paths, Cvoid, (Any,), Core.svec())
 end
 
 function cache_file_entry(pkg::PkgId)
