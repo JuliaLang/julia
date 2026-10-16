@@ -686,6 +686,11 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
         jl_error("attempt to switch to exited task");
     if (!jl_set_task_tid(t, jl_atomic_load_relaxed(&ct->tid))) // manually yielding to a task
         jl_error("cannot switch to task running on another thread");
+    // A request to sleep on the scheduler task (see jl_task_get_next) is for
+    // the switch to that task. It ends if that task, which is sticky like any
+    // other that would consume the request, runs another task instead.
+    if (ct->sticky)
+        ptls->park_now = 0;
 
     JL_PROBE_RT_PAUSE_TASK(ct);
 
