@@ -431,11 +431,14 @@ generate_precompile_statements()
 
 println("Outputting sysimage file...")
 
-# Print report after sysimage has been saved so all time spent can be captured
-let pre_output_time = time_ns()
+# Print report after the heap image has been serialized. The native code is
+# compiled after the heap is released, when no more Julia code can run, so
+# record the time for sysimage.mk to report that part.
+let timing_file = get(ENV, "JULIA_SYSIMG_TIMING_FILE", nothing), pre_output_time = time_ns()
     Base.postoutput() do
         output_time = time_ns() - pre_output_time
-        print(Core.stdout, "Output ────── "); Base.time_print(Core.stdout, output_time); println(Core.stdout)
+        print(Core.stdout, "Serialize ─── "); Base.time_print(Core.stdout, output_time); println(Core.stdout)
+        timing_file === nothing || write(timing_file, string(time()))
     end
 end
 
