@@ -187,8 +187,10 @@ end
 # verification should fail if an imprecise library type blocks dispatch resolution
 global loose_trim_lib = static_trim_lib
 trim_ccall_loose_lib() = ccall((:jl_getpid, loose_trim_lib), Int32, ())
+trim_cglobal_loose_lib() = cglobal((:jl_n_threads, loose_trim_lib))
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(trim_ccall_loose_lib)})],
+for (f, rt, head) in ((trim_ccall_loose_lib, Int32, "ccall"), (trim_cglobal_loose_lib, Ptr{Cvoid}, "cglobal"))
+    infos = typeinf_ext_toplevel(Any[Core.svec(rt, Tuple{typeof(f)})],
                                  [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     (warn, desc) = only(errors)
@@ -197,6 +199,22 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(trim_ccall_lo
     @test desc.desc == "unresolved dlopen for ccall / cglobal"
     repr = sprint(verify_print_error, desc, parents, warn)
     @test occursin("unresolved dlopen for ccall / cglobal", repr)
+    @test occursin(head * "(", repr)
+end
+
+# a non-constant library is fine if its type resolves the `dlopen`, as is a non-constant name
+global typed_trim_lib::StaticTrimLib = static_trim_lib
+trim_ccall_typed_lib() = ccall((:jl_getpid, typed_trim_lib), Int32, ())
+global trim_libname::String = static_trim_libname
+trim_ccall_named_lib() = ccall((:jl_getpid, trim_libname), Int32, ())
+global trim_symname::Symbol = :jl_getpid
+trim_ccall_loose_name() = ccall((trim_symname, static_trim_libname), Int32, ())
+
+for f in (trim_ccall_typed_lib, trim_ccall_named_lib, trim_ccall_loose_name)
+    infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(f)})],
+                                 [Base.get_world_counter()], true, false)[1]
+    errors, _ = get_verify_typeinf_trim(infos)
+    @test isempty(errors)
 end
 
 # `LazyLibrary` on-load callbacks are called dynamically, but `--trim` compiles every
