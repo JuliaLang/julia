@@ -948,6 +948,7 @@ must be either:
   `Type{U}` slot is not enough, since it also admits `==`-equal but non-`===`
   argument values; `Type{Union{}}` is the exception, the bottom object being
   unique)
+- `typeof(Union{})`, the other spelling of `Type{Union{}}`
 
 !!! note
     A dispatch tuple is relevant for method dispatch because it has no inhabited
@@ -1572,9 +1573,7 @@ function hint_call_signature(@nospecialize(sig::Type))
     newparams = nothing
     for i = 1:length(params)
         p = params[i]
-        if p === Core.TypeofBottom
-            q = Type{Union{}}
-        elseif isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
+        if isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
             q = Core.TypeEgal{type_parameter(p)}
         else
             continue
