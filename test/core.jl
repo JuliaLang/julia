@@ -699,6 +699,51 @@ let m = only(methods(anytype_compilesig_61915))
     end
 end
 
+# the compilation signature of a dispatch tuple is compileable, and all spellings of
+# `Union{}`'s type (`typeof(Union{})` and `Type{Union{}}`) give the same result
+compilesig_any(x) = 1
+compilesig_called(x) = x()
+compilesig_nospec(@nospecialize(x::Union{DataType,Int})) = 1
+compilesig_typeT(::Type{T}) where {T} = 1
+compilesig_typeunion(x::Union{Type,Int}) = 1
+compilesig_typetypeT(::Type{Type{T}}) where {T} = 1
+compilesig_typeTtype(::Type{T}) where {T<:Type} = 1
+compilesig_typetypes(x::Union{Type{Type{Int}},Type{Type{Float64}}}) = 1
+compilesig_kind(x::Union{DataType,Int}) = 1
+let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)[2],
+    compsig(m, sig) = ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint), sig, sparams(m, sig), m, 0),
+    iscompileable(m, sig) = ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, sparams(m, sig), m) == 1
+    for (f, x) in ((compilesig_any, Union{}), (compilesig_called, Type{Int}),
+                   (compilesig_nospec, Int), (compilesig_typeT, Type{Type{Int}}),
+                   (compilesig_typeunion, Type{Int}), (compilesig_typetypeT, Type{Type{Int}}),
+                   (compilesig_typeTtype, Type{Type{Int}}), (compilesig_typetypes, Type{Int}),
+                   (compilesig_kind, Int))
+        m = only(methods(f))
+        S = compsig(m, Tuple{typeof(f), Core.TypeEgal{x}})
+        @test iscompileable(m, S)
+        @test compsig(m, S) == S
+    end
+    m = only(methods(compilesig_any))
+    @test compsig(m, Tuple{typeof(compilesig_any), Core.TypeofBottom}) == Tuple{typeof(compilesig_any), Type}
+    @test compsig(m, Tuple{typeof(compilesig_any), Type{Union{}}}) == Tuple{typeof(compilesig_any), Type}
+    m = only(methods(compilesig_typeT))
+    for x in (Core.TypeofBottom, Type{Union{}})
+        S = Tuple{typeof(compilesig_typeT), x}
+        @test compsig(m, S) === S
+        @test iscompileable(m, S)
+    end
+    # `typeof(Union{})` is `Type{Union{}}` for the nesting of `Type{Type{...}}`
+    @test compsig(m, Tuple{typeof(compilesig_typeT), Core.TypeEgal{Type{Core.TypeofBottom}}}) == Tuple{typeof(compilesig_typeT), Type}
+    m = only(methods(compilesig_typeunion))
+    @test compsig(m, Tuple{typeof(compilesig_typeunion), Core.TypeEgal{Core.TypeofBottom}}) == Tuple{typeof(compilesig_typeunion), Type}
+    # only the egality key narrows to the kind: `Type{A}` also admits the `Union` that is `== A`
+    m = only(methods(compilesig_kind))
+    @test compsig(m, Tuple{typeof(compilesig_kind), Core.TypeEgal{Int}}) == Tuple{typeof(compilesig_kind), DataType}
+    S = Tuple{typeof(compilesig_kind), Type{Tuple{Union{Int,String}}}}
+    @test compsig(m, S) == S
+    @test !iscompileable(m, S)
+end
+
 @test promote_type(Bool,Bottom) === Bool
 
 # type declarations
