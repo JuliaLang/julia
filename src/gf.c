@@ -1568,10 +1568,15 @@ static void jl_compilation_sig(
                 break;
             }
         }
-        if (all_are_subtypes) {
-            // avoid Vararg{Type{Type{...}}}
-            if (is_nested_Type(type_i, 1))
-                type_i = (jl_value_t*)jl_type_type;
+        if (all_are_subtypes && is_nested_Type(type_i, 1)) {
+            // avoid Vararg{Type{Type{...}}}: limit it to `Vararg{Type}` only if the
+            // declared tail admits that, else to the declared tail (such as `Type{T}...`
+            // with `T` fixed by the prefix), which is what renormalizing it would give
+            type_i = inst_varargp_in_env(decl, sparams);
+            if (jl_subtype((jl_value_t*)jl_type_type, jl_unwrap_vararg(type_i)))
+                type_i = (jl_value_t*)jl_wrap_vararg((jl_value_t*)jl_type_type, (jl_value_t*)NULL, 1, 0); // this cannot throw for these inputs
+        }
+        else if (all_are_subtypes) {
             type_i = (jl_value_t*)jl_wrap_vararg(type_i, (jl_value_t*)NULL, 1, 0); // this cannot throw for these inputs
         }
         else {
@@ -1656,6 +1661,10 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
             if (is_nested_Type(elt, 1)) {
                 JL_GC_POP();
                 return 0; // elt would be set equal to jl_type_type instead
+            }
+            if (!jl_subtype(elt, jl_unwrap_vararg(type_i))) {
+                JL_GC_POP();
+                return 0; // the tail would be limited to the declared one instead
             }
             // else, elt also needs to meet the usual rules
         }
