@@ -7,6 +7,12 @@ New language features
 Language changes
 ----------------
 
+* In a command literal, unquoted words of the form `NAME=value` before the program name now
+  set environment variables for the command when it is run, as in a shell: ``` `FOO=bar cmd` ```
+  runs `cmd` with `FOO` set to `bar`. The assignments remain words of the command, so a command
+  interpolated in front of another keeps them, and one interpolated after a program name, as in
+  ``` `env $c` ```, passes them as arguments. Such words used to be the program name and its
+  first arguments; quoting them, as in ``` `'FOO=bar' cmd` ```, keeps that meaning.
 * On Windows, code loading now requires the names of project, manifest and source files to have
   the same case as the name that is looked up, also when the name does not fit the 8.3 format
   (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
