@@ -5146,12 +5146,27 @@ STATIC_INLINE int sig_match_fast_type(jl_value_t *F, jl_value_t **args, jl_value
 }
 
 // Whether `entry` can go in the call-site cache, which matches only by pointer comparison
-// (`isleafsig`), and `TypeEgal{T}` slots and a `Vararg` tail by egality (`isegalsig`). Not any
-// other, since rejecting one there would cost an `isa` on every probe of its slot, while the
-// typemap already splits those by typename more efficiently.
+// (`isleafsig`), and `TypeEgal{T}` slots and a `Vararg` tail by egality (`isegalsig`): 0 for
+// any other, since rejecting one there would cost an `isa` on every probe of its slot, while the
+// typemap already splits those by typename more efficiently; else 2 for one with a `TypeEgal{T}`
+// slot, whose callee then keys the cache by type values, and 1 for one without.
 static int call_cache_admissible(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
 {
-    return (entry->isleafsig || entry->isegalsig) && entry->guardsigs == jl_emptysvec;
+    if (entry->guardsigs != jl_emptysvec)
+        return 0;
+    if (entry->isleafsig)
+        return 1;
+    if (!entry->isegalsig)
+        return 0;
+    if (!entry->va)
+        return 2;
+    jl_svec_t *sig = entry->sig->parameters;
+    for (size_t i = 0, l = jl_svec_len(sig); i < l; i++) {
+        jl_value_t *decl = jl_svecref(sig, i);
+        if (jl_is_typeegal(i == l - 1 ? jl_unwrap_vararg(decl) : decl))
+            return 2;
+    }
+    return 1;
 }
 
 _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
@@ -5160,29 +5175,86 @@ static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 size_t ncalls;
 void call_cache_stats()
 {
-    int pick_which_stat[4] = {0, 0, 0, 0};
     int i, count = 0;
     for (i = 0; i < N_CALL_CACHE; i++) {
         if (jl_atomic_load_relaxed(&call_cache[i]))
             count++;
-        ++pick_which_stat[jl_atomic_load_relaxed(&pick_which[i]) & 3];
     }
-    jl_safe_printf("cache occupied: %d / %d; pick_which stats: {%d, %d, %d, %d}\n",
-            count, N_CALL_CACHE,
-            pick_which_stat[0], pick_which_stat[1], pick_which_stat[2], pick_which_stat[3]);
+    jl_safe_printf("cache occupied: %d / %d\n", count, N_CALL_CACHE);
 }
 #endif
 
-// compute the entry hashes
-// use different parts of the value
-// so that a collision across all of
-// them is less likely
-STATIC_INLINE void call_cache_indices(uint32_t callsite, uint32_t cache_idx[4]) JL_NOTSAFEPOINT
+// The cache has two levels. A call site has four slots of its own, each at the low bits of
+// the next byte of `callsite`, which are probed inline. Behind them are two slots shared by
+// every site, keyed by the callee and its first three arguments (for a site cycling through
+// more types than its own slots hold, and for a site calling what another site called). An
+// entry found in the typemap goes into the calling site's slots and into one of the shared
+// slots, and one found in the shared slots is copied into the calling site's slots. A site
+// takes turns among its slots, rather than first evicting what looks like another site's
+// entry, so that two sites whose slots coincide share them instead of evicting each other.
+// A value's key is its type, or, for a callee whose entries can have a `TypeEgal{T}` slot, a
+// type value itself. `nargs` includes F.
+#define CALL_CACHE_SITE_SLOTS 4
+FORCE_INLINE uint32_t call_cache_next_site(uint32_t h) JL_NOTSAFEPOINT
 {
-    cache_idx[0] = (callsite) & (N_CALL_CACHE - 1);
-    cache_idx[1] = (callsite >> 8) & (N_CALL_CACHE - 1);
-    cache_idx[2] = (callsite >> 16) & (N_CALL_CACHE - 1);
-    cache_idx[3] = (callsite >> 24 | callsite << 8) & (N_CALL_CACHE - 1);
+    return h >> 8 | h << 24;
+}
+
+FORCE_INLINE uintptr_t call_cache_key(jl_value_t *a, int typevalues) JL_NOTSAFEPOINT
+{
+    return typevalues && jl_is_type(a) ? (uintptr_t)a : (uintptr_t)jl_typeof(a);
+}
+
+// The hash of the two shared slots: one in its low bits, the other in its high half. Its
+// terms are summed as a tree, each key xored with its own constant first so that the order
+// of the arguments counts, and mixed by one multiply, so that it costs a short chain of
+// operations after the loads of the keys.
+FORCE_INLINE uint32_t call_cache_type_hash(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+                                           int typevalues) JL_NOTSAFEPOINT
+{
+    uintptr_t a0 = nargs > 1 ? call_cache_key(args[0], typevalues) : 0;
+    uintptr_t a1 = nargs > 2 ? call_cache_key(args[1], typevalues) : 0;
+    uintptr_t a2 = nargs > 3 ? call_cache_key(args[2], typevalues) : 0;
+    uint64_t h = ((a0 ^ 0x2545f4914f6cdd1dull) + (a1 ^ 0x9e3779b97f4a7c15ull)) +
+                 ((call_cache_key(F, typevalues) ^ nargs) + (a2 ^ 0xbf58476d1ce4e5b9ull));
+    return (uint32_t)((h * 0x94d049bb133111ebull) >> 32);
+}
+
+// put `entry` in one of the call site's slots, taking turns among them by `pick_which`
+// (intentionally not atomically synchronized, since it is only a source of variety)
+// TODO: use the thread's `cong` instead as a source of randomness
+FORCE_INLINE void call_cache_store_site(uint32_t callsite, jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
+{
+    uint32_t i = callsite & (N_CALL_CACHE - 1);
+    uint8_t which = jl_atomic_load_relaxed(&pick_which[i]) + 1;
+    jl_atomic_store_relaxed(&pick_which[i], which);
+    uint32_t h = callsite;
+    for (which %= CALL_CACHE_SITE_SLOTS; which; which--)
+        h = call_cache_next_site(h);
+    jl_atomic_store_release(&call_cache[h & (N_CALL_CACHE - 1)], entry);
+}
+
+// whether `entry` matches the call, by pointer comparison alone unless its callee has
+// `DISPATCH_HINT_NONLEAF` (for any other, an entry that is not `isleafsig` never matches:
+// no value has the type `TypeEgal{T}` or `Vararg`)
+FORCE_INLINE int call_cache_match(jl_typemap_entry_t *entry, jl_value_t *F, jl_value_t *FT, jl_value_t **args,
+                                  uint32_t nargs, size_t world, int nonleaf) JL_NOTSAFEPOINT
+{
+    if (entry == NULL)
+        return 0;
+    jl_svec_t *sig = entry->sig->parameters;
+    size_t nparams = jl_svec_len(sig);
+    if (!nonleaf) {
+        if (nargs != nparams || !sig_match_fast(FT, args, jl_svec_data(sig), nargs))
+            return 0;
+    }
+    else if (!(entry->va ? nargs + 1 >= nparams : nargs == nparams) ||
+             !(entry->isleafsig ?
+                 sig_match_fast(FT, args, jl_svec_data(sig), nargs) :
+                 sig_match_fast_type(F, args, jl_svec_data(sig), nparams - entry->va, nargs))) {
+        return 0;
+    }
+    return world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world);
 }
 
 // The lookup beyond the call-site cache, kept out of line so that the frame of
@@ -5191,10 +5263,6 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
                                                              uint32_t callsite, size_t world, int for_call,
                                                              jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
 {
-    // recomputed rather than passed in: taking the address of the caller's array
-    // would put it on the stack and add a stack-protector check to `jl_apply_generic`
-    uint32_t cache_idx[4];
-    call_cache_indices(callsite, cache_idx);
     jl_typemap_entry_t *entry = NULL;
     jl_tupletype_t *tt = NULL;
     int64_t last_alloc = 0;
@@ -5211,21 +5279,28 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
         last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
         tt = arg_type_tuple(F, args, nargs);
     }
-    if (entry != NULL && call_cache_admissible(entry)) {
-        // put the entry into the cache if it's valid for a lookup there,
-        // using pick_which to slightly randomize where it ends up
-        // (intentionally not atomically synchronized, since we're just using it for randomness)
-        // TODO: use the thread's `cong` instead as a source of randomness
-        int which = jl_atomic_load_relaxed(&pick_which[cache_idx[0]]) + 1;
-        jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
-        jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
+    int admissible = entry != NULL ? call_cache_admissible(entry) : 0;
+    if (admissible) {
+        // (a builtin's entry is never admitted, and its hint holds an index instead)
+        jl_datatype_t *ft = (jl_datatype_t*)jl_typeof(F);
+        uint8_t hint = jl_atomic_load_relaxed(&ft->dispatch_hint);
         if (!entry->isleafsig) {
             // update that hint on F that `jl_lookup_generic_nonleaf` is needed to match it
-            jl_datatype_t *ft = (jl_datatype_t*)jl_typeof(F);
-            uint8_t hint = jl_atomic_load_relaxed(&ft->dispatch_hint);
             assert(!(hint & DISPATCH_HINT_BUILTIN)); // whose entry has an `Any` tail
-            if (!(hint & DISPATCH_HINT_NONLEAF))
-                jl_atomic_store_relaxed(&ft->dispatch_hint, hint | DISPATCH_HINT_NONLEAF);
+            uint8_t newhint = hint | DISPATCH_HINT_NONLEAF | (admissible == 2 ? DISPATCH_HINT_TYPE_VALUES : 0);
+            if (newhint != hint)
+                jl_atomic_store_relaxed(&ft->dispatch_hint, hint = newhint);
+        }
+        // put the entry in this site's slots, and in one of the shared slots, from which other
+        // sites copy it into theirs; but not an entry with a `Vararg` tail, since the hash of
+        // the shared slots has the argument count, so that calls of other lengths would never
+        // find it there
+        call_cache_store_site(callsite, entry);
+        if (!entry->va) {
+            uint32_t x = call_cache_type_hash(F, args, nargs, hint & DISPATCH_HINT_TYPE_VALUES);
+            uint8_t which = jl_atomic_load_relaxed(&pick_which[x & (N_CALL_CACHE - 1)]) + 1;
+            jl_atomic_store_relaxed(&pick_which[x & (N_CALL_CACHE - 1)], which);
+            jl_atomic_store_release(&call_cache[(which & 1 ? x : x >> 16) & (N_CALL_CACHE - 1)], entry);
         }
     }
 
@@ -5262,6 +5337,29 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     return mfunc;
 }
 
+// The probes of the shared slots, once the call site's have missed, out of line so that the
+// inlined probe of a site's slots stays small. A hit is copied into one of the site's slots.
+static NOINLINE jl_method_instance_t *jl_lookup_generic_shared(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+                                                               uint32_t callsite, size_t world, int for_call,
+                                                               jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+{
+    jl_value_t *FT = jl_typeof(F);
+    uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->dispatch_hint);
+    int nonleaf = hint & DISPATCH_HINT_NONLEAF;
+    int typevalues = hint & DISPATCH_HINT_TYPE_VALUES;
+    uint32_t x = call_cache_type_hash(F, args, nargs, typevalues);
+    jl_typemap_entry_t *entry = jl_atomic_load_relaxed(&call_cache[x & (N_CALL_CACHE - 1)]);
+    if (!call_cache_match(entry, F, FT, args, nargs, world, nonleaf)) {
+        entry = jl_atomic_load_relaxed(&call_cache[(x >> 16) & (N_CALL_CACHE - 1)]);
+        if (!call_cache_match(entry, F, FT, args, nargs, world, nonleaf))
+            return jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
+    }
+    call_cache_store_site(callsite, entry);
+    if (entry_out)
+        *entry_out = entry;
+    return typemap_entry_linfo(entry);
+}
+
 // The probes of the call site's slots for a callee with `DISPATCH_HINT_NONLEAF`, out of line
 // so that the matching by the call to `===` costs the other callees no stack spills
 static NOINLINE jl_method_instance_t *jl_lookup_generic_nonleaf(jl_value_t *F, jl_value_t **args, uint32_t nargs,
@@ -5269,23 +5367,15 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_nonleaf(jl_value_t *F, j
                                                                 jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
 {
     jl_value_t *FT = jl_typeof(F);
-    // the slots of `call_cache_indices`, each the next byte of `callsite`
-    for (uint32_t i = 0, h = callsite; i < 4; i++, h = h >> 8 | h << 24) {
+    for (uint32_t i = 0, h = callsite; i < CALL_CACHE_SITE_SLOTS; i++, h = call_cache_next_site(h)) {
         jl_typemap_entry_t *entry = jl_atomic_load_relaxed(&call_cache[h & (N_CALL_CACHE - 1)]);
-        if (entry == NULL)
-            continue;
-        size_t nparams = jl_svec_len(entry->sig->parameters);
-        if ((entry->va ? nargs + 1 >= nparams : nargs == nparams) &&
-            (entry->isleafsig ?
-                sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) :
-                sig_match_fast_type(F, args, jl_svec_data(entry->sig->parameters), nparams - entry->va, nargs)) &&
-            world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) {
+        if (call_cache_match(entry, F, FT, args, nargs, world, 1)) {
             if (entry_out)
                 *entry_out = entry;
             return typemap_entry_linfo(entry);
         }
     }
-    return jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
+    return jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call, entry_out);
 }
 
 // Returns NULL for a call when F is a builtin: see `call_builtin`
@@ -5331,15 +5421,15 @@ FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t 
         }
         goto lookup;
     }
-    // check each cache entry to see if it matches, in the slots of `call_cache_indices`
+    // check each of the call site's slots for an entry that matches
     // (the hint above implies that all entries that could match qualify for sig_match_fast)
-    for (uint32_t i = 0, h = callsite; i < 4; i++, h = h >> 8 | h << 24) {
+    for (uint32_t i = 0, h = callsite; i < CALL_CACHE_SITE_SLOTS; i++, h = call_cache_next_site(h)) {
         entry = jl_atomic_load_relaxed(&call_cache[h & (N_CALL_CACHE - 1)]);
-        if (entry && nargs == jl_svec_len(entry->sig->parameters) &&
-            sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) &&
-            world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world))
+        if (call_cache_match(entry, F, FT, args, nargs, world, 0))
             goto have_entry;
     }
+    mfunc = jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call, entry_out);
+    goto done;
 lookup:
     mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
     goto done;
