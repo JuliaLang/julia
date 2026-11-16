@@ -46,7 +46,6 @@ JL_DLLEXPORT jl_methcache_t *jl_new_method_cache(void)
     jl_methcache_t *mc =
         (jl_methcache_t*)jl_gc_alloc(ct->ptls, sizeof(jl_methcache_t),
                                      jl_methcache_type);
-    jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
     jl_atomic_store_relaxed(&mc->cache, jl_nothing);
     JL_MUTEX_INIT(&mc->writelock, "methodtable->writelock");
     return mc;
@@ -94,7 +93,6 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     tn->constfields = NULL;
     tn->max_methods = 0;
     jl_atomic_store_relaxed(&tn->max_args, 0);
-    jl_atomic_store_relaxed(&tn->cache_entry_count, 0);
     tn->constprop_heustic = 0;
     tn->concrete_only = 0;
     return tn;
