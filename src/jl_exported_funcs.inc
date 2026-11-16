@@ -351,8 +351,8 @@
     XX(jl_no_exc_handler) \
     XX(jl_object_id) \
     XX(jl_object_id_) \
+    XX(jl_obvious_cmp) \
     XX(jl_obvious_subtype) \
-    XX(jl_obviously_unequal) \
     XX(jl_parse) \
     XX(jl_parse_opts) \
     XX(jl_pathname_for_handle) \

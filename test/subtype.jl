@@ -3317,6 +3317,18 @@ let N = TypeVar(:N), S = Tuple{String}
     @test Union{Tuple{Int,Vararg{Int,N}}, S} <: Union{S, Tuple{Int,Vararg{Int}}}
 end
 
+# a free TypeVar that is the same object as a `where` variable of the other side is not captured
+# by it: being an atom, it is not within that variable's bounds
+let T = TypeVar(:T, Integer)
+    @test !(Ref{T} <: UnionAll(T, Ref{T}))
+    @test !(Wrapper61876.body <: Wrapper61876)
+end
+# a typevar parameter whose choices are not all matched, or that has several values
+@test !((Ref{S} where S<:Real) <: (Ref{T} where T<:Integer))
+@test (Ref{T} where T<:Integer) <: (Ref{S} where S<:Real)
+@test !(Val <: Val{1}) && Val{:a} <: Val && (Ref{T} where Int<:T<:Int) <: Ref{Int}
+@test (Ref{T} where T<:Integer) != (Ref{S} where S<:Real) && Val != Val{1}
+
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
 # inhabits the LHS but not the RHS, so the `UnionAll`s are not in a subtype relation.
@@ -3931,8 +3943,9 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     @test @elapsed(typeintersect(A, B)) < 10
 end
 
-# `obviously_unequal` looks inside `Type{X}`
-let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
+# `obvious_cmp` looks inside `Type{X}`: for query 1 (`==`), 1 and 2 mean unequal
+let unequal(a, b) = ccall(:jl_obvious_cmp, Cint, (Any, Any, Cint), a, b, 1) in (1, 2)
+    @test unequal(Core.TypeofBottom, Type{Int})
     @test unequal(Type{Int}, Type{Integer})
     @test unequal(Type{Int}, Type{Union{}})
     @test !unequal(Type{Int}, Type{Int})

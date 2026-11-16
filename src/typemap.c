@@ -1233,31 +1233,8 @@ static jl_typemap_entry_t *jl_typemap_entry_lookup_by_type(
     for (; ml != (void*)jl_nothing; ml = jl_atomic_load_relaxed(&ml->next)) {
         if (search->world < jl_atomic_load_relaxed(&ml->min_world) || search->world > jl_atomic_load_relaxed(&ml->max_world))
             continue;
-        // unroll the first few cases here, to the extent that is possible to do fast and easily
         jl_value_t *types = search->types;
         JL_GC_PROMISE_ROOTED(types);
-        jl_value_t *a = jl_unwrap_unionall(types);
-        jl_value_t *b = jl_unwrap_unionall((jl_value_t*)ml->sig);
-        size_t na = jl_nparams(a);
-        size_t nb = jl_nparams(b);
-        int va_a = na > 0 && jl_is_vararg(jl_tparam(a, na - 1));
-        int va_b = nb > 0 && jl_is_vararg(jl_tparam(b, nb - 1));
-        if (!va_a && !va_b) {
-            if (na != nb)
-                continue;
-        }
-        if (na - va_a > 0 && nb - va_b > 0) {
-            if (jl_obviously_unequal(jl_tparam(a, 0), jl_tparam(b, 0)))
-                continue;
-            if (na - va_a > 1 && nb - va_b > 1) {
-                if (jl_obviously_unequal(jl_tparam(a, 1), jl_tparam(b, 1)))
-                    continue;
-                if (na - va_a > 2 && nb - va_b > 2) {
-                    if (jl_obviously_unequal(jl_tparam(a, 2), jl_tparam(b, 2)))
-                        continue;
-                }
-            }
-        }
         if (jl_types_equal(types, (jl_value_t*)ml->sig)) {
             JL_GC_POP();
             return ml;
