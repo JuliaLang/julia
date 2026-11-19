@@ -2385,9 +2385,10 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     codeinsts, srcs, deferred = Any[], Any[], Any[]
     eager = IdSet{Any}()
     # Compile along with `ci` only the code sure to run when it does; a callee called only
-    # where it might not run is compiled the first time it is called. Not when generating
-    # output, so as not to change what goes into it.
-    defer = iszero(ccall(:jl_generating_output, Cint, ()))
+    # where it might not run is compiled the first time it is called. Also when generating
+    # a package image: what goes into it is decided by what was inferred, not by what the
+    # JIT compiled while its workload ran. Not when building a system image.
+    defer = iszero(ccall(:jl_generating_output, Cint, ())) || JLOptions().incremental != 0
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
@@ -2475,8 +2476,12 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
         src isa CodeInfo || continue
         def = get_ci_mi(callee).def
         def isa Method || continue
-        compressed = ccall(:jl_compress_ir, String, (Any, Any), def, src)
-        (@atomicreplace :release :monotonic callee.inferred nothing => compressed).success || continue
+        # Compressing adds roots to the method, which an image keeps even if it drops the
+        # source, so keep source that it drops uncompressed (see maybe_compress_codeinfo)
+        kept = ccall(:jl_generating_output, Cint, ()) != 0 &&
+            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, callee.ipo_purity_bits) != 0 ?
+            src : ccall(:jl_compress_ir, String, (Any, Any), def, src)
+        (@atomicreplace :release :monotonic callee.inferred nothing => kept).success || continue
         for stmt in src.code
             isexpr(stmt, :(=)) && (stmt = stmt.args[2])
             isexpr(stmt, :invoke) && push!(deferred, stmt.args[1])
