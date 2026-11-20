@@ -1378,7 +1378,14 @@ Base.@assume_effects :terminates_locally function binomial(n::T, k::T) where T<:
     k < 0 && return zero(T)
     sgn = one(T)
     if n < 0
-        n = -n + k - one(T)
+        # binomial(n, k) == (-1)^k * binomial(k - 1 - n, k), where k - 1 - n can overflow.
+        # The result is then representable only for binomial(typemin(T), 1) and
+        # binomial(-2, typemax(T)), which both equal typemin(T).
+        if hastypemax(T) && k - one(T) > typemax(T) + n
+            (k == one(T) || n == -2) && return typemin(T)
+            throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
+        end
+        n = k - one(T) - n
         if isodd(k)
             sgn = -sgn
         end
