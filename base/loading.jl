@@ -2296,6 +2296,29 @@ function parse_image_targets(targets::Vector{UInt8})
     return targets
 end
 
+# Clone targets come from a cache file that may be damaged, and the C reader trusts the counts
+# and lengths stored in them. Check that they describe exactly the bytes present.
+function clone_targets_wellformed(data::Vector{UInt8})
+    io = IOBuffer(data)
+    u32() = bytesavailable(io) >= 4 ? read(io, UInt32) : nothing
+    # divides, because the product can overflow on 32-bit systems
+    skipn(n, size=1) = n <= bytesavailable(io) ÷ size && (skip(io, n * size); true)
+    ntargets = u32()
+    ntargets === nothing && return false
+    for _ in 1:ntargets
+        skipn(8) || return false # flags and base
+        nwords = u32()
+        nwords === nothing && return false
+        skipn(nwords, 16) || return false # enabled and disabled feature words
+        for _ in 1:2 # cpu name, then extra features
+            len = u32()
+            len === nothing && return false
+            skipn(len) || return false
+        end
+    end
+    return eof(io)
+end
+
 function current_image_targets()
     targets = @ccall jl_reflect_clone_targets()::Vector{UInt8}
     return parse_image_targets(targets)
@@ -5050,6 +5073,7 @@ const CACHE_REJECT_REASONS = Dict{Symbol,Pair{Symbol,String}}(
     :flags_mismatch          => :actionable  => "different compilation options",
     :pkgimages_disabled      => :actionable  => "native code caching disabled",
     :cpu_target              => :actionable  => "different system or CPU target",
+    :clone_targets_invalid   => :actionable  => "cache file CPU target data is damaged",
     :ocachefile_missing      => :actionable  => "native code cache file not found",
     :dep_loaded_incompatible => :actionable  => "a dependency is already loaded at a different version",
     :dep_missing             => :actionable  => "dependency source file not found",
@@ -5336,6 +5360,11 @@ end
         # a cache written with `--pkgimages=yes` records its CPU target even if it has no
         # code, since its heap may depend on it
         if !isempty(clone_targets)
+            if !clone_targets_wellformed(clone_targets)
+                @debug "Rejecting cache file $cachefile for $modkey since its CPU target data is damaged"
+                record_reason(reasons, :clone_targets_invalid)
+                return true
+            end
             rejection_reasons = check_clone_targets(clone_targets)
             if !isnothing(rejection_reasons)
                 @debug("Rejecting cache file $cachefile for $modkey:",
