@@ -2121,11 +2121,7 @@ path_is_tracked(path::String, tracked::String) =
 # they were included. `nothing` if some package did not record its files.
 const sysimage_sources = OncePerProcess{Union{Nothing,Tuple{Vector{String},Vector{String}}}}() do
     datadir = abspath(Sys.BINDIR, DATAROOTDIR, "julia")
-    dirs = String[]
-    for dir in (joinpath(datadir, "base"), joinpath(datadir, "Compiler"))
-        push!(dirs, dir)
-        ispath(dir) && push!(dirs, realpath(dir))
-    end
+    dirs = String[joinpath(datadir, "base"), joinpath(datadir, "Compiler")]
     files = unique!(String[file for (_, file) in _included_files])
     included = Set(files)
     for pkg in _sysimage_modules

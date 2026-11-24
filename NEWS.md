@@ -29,6 +29,10 @@ Command-line option changes
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* `--code-coverage=@<paths>` and `--track-allocation=@<paths>` no longer resolve symbolic links
+  in the given paths, which are made absolute and normalized as `abspath` does and then compared
+  with the paths of source files as strings. A path given through a symbolic link now selects the
+  files loaded through that link, and no longer those loaded through its target ([#64855]).
 
 Multi-threading changes
 -----------------------
