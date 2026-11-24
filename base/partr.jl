@@ -661,10 +661,21 @@ end
     return false
 end
 
-function multiq_insert(task::Task, priority::UInt16)
+# Inlined into `enq_work`: with nothing marked, stock's insert is one call deep, and this wrapper
+# adds no frame, safepoint or call of its own.
+@inline function multiq_insert(task::Task, priority::UInt16)
     c = sched_class(task)
+    if c == C_NONE && !(@atomic :monotonic fl.on)
+        return stock_multiq_insert(task, priority)
+    end
+    return fair_insert_entry(task, priority, c)
+end
+
+# The rest of the insert, out of line: a task with no class while the flag is set (a descendant, or
+# stock's), and every classed task.
+@noinline function fair_insert_entry(task::Task, priority::UInt16, c::UInt8)
     if c == C_NONE
-        if !(@atomic :monotonic fl.on) || !fair_descendant(task)
+        if !fair_descendant(task)
             return stock_multiq_insert(task, priority)
         end
         c = C_R
