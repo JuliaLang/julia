@@ -2385,7 +2385,6 @@ end
 @testset "coverage of an inlined function with a compiled copy in a package image" begin
     mkdepottempdir() do depot
         mktempdir() do dir
-            dir = realpath(dir) # the tracked path is resolved but the source paths are not
             pkgdir = joinpath(dir, "CovInline")
             mkpath(joinpath(pkgdir, "src"))
             write(joinpath(pkgdir, "Project.toml"), """
