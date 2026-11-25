@@ -350,6 +350,11 @@ operator_precedence(s::Symbol) = Int(JuliaSyntax.operator_info(s).prec)
 
 include(@__MODULE__, string(DATAROOT, "julia/JuliaLowering/src/JuliaLowering.jl"))
 JuliaLowering.activate!(true; freeze_world_age=false)
+# Expand macros (`macroexpand` etc.) with JuliaLowering from now on, rather than with
+# the runtime's frontend, which the definition of this in expr.jl calls for bootstrapping
+delete_method(which(_macroexpand, (Module, Any, Bool, Bool, Bool)))
+_macroexpand(m::Module, @nospecialize(x), recursive::Bool, inplace::Bool, legacyscope::Bool) =
+    _lowering_macroexpand(m, x, recursive, legacyscope)
 
 # Documentation -- should always be included last in sysimg.
 include("docs/Docs.jl")
