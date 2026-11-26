@@ -4643,7 +4643,7 @@ static bool emit_f_opmemory(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         return false;
 
     jl_value_t *kind = jl_tparam0(mty_dt);
-    jl_value_t *ety = jl_tparam1(mty_dt);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam1(mty_dt));
     jl_value_t *addrspace = jl_tparam2(mty_dt); (void)addrspace; // TODO
     mty_dt = jl_field_type_concrete((jl_datatype_t*)mty_dt, 1);
     if (kind != (jl_value_t*)jl_not_atomic_sym && kind != (jl_value_t*)jl_atomic_sym)
@@ -5198,7 +5198,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         jl_value_t *mty_dt = jl_unwrap_unionall(ref.typ);
         if (jl_is_genericmemoryref_type(mty_dt) && jl_is_concrete_type(mty_dt)) {
             jl_value_t *kind = jl_tparam0(mty_dt);
-            jl_value_t *ety = jl_tparam1(mty_dt);
+            jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam1(mty_dt));
             jl_value_t *addrspace = jl_tparam2(mty_dt); (void)addrspace; // TODO
             mty_dt = jl_field_type_concrete((jl_datatype_t*)mty_dt, 1);
             if (kind != (jl_value_t*)jl_not_atomic_sym && kind != (jl_value_t*)jl_atomic_sym)

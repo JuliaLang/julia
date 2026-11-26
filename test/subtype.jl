@@ -179,7 +179,8 @@ function test_diagonal()
         B = Tuple{T,T,Vector{T}} where T>:Integer,
         C = Tuple{T,T,Vector{Union{Integer,T}}} where T
         @test A <: B
-        @test B == C
+        # `Vector{Union{Integer,T}}` respells `Vector{T}` only through normalization
+        @test C <: B && !(B <: C)
         @test A <: C
         @test Tuple{Int,Int8,Vector{Any}} <: C
     end
@@ -2207,10 +2208,11 @@ end
     Type{S} where S<:(Base.IteratorsMD.CartesianIndices{A, B} where B<:Tuple{Vararg{Any, A}} where A),
     Type{S} where {N, S<:(Base.IteratorsMD.CartesianIndices{N, B} where B<:Tuple{Vararg{Any, N}})})
 
-# issue #39948
-@testintersect(Tuple{Vector{Pair{T, JT} where JT<:Ref{T}} where T, Vector},
-    Tuple{Vararg{Vector{T}}} where T,
-    Tuple{Vector{Pair{T, JT} where JT<:Ref{T}}, Vector{Pair{T, JT} where JT<:Ref{T}}} where T)
+# issue #39948: the meet keeps a var whose bounds are an equal `UnionAll`, which has spellings
+let A = Tuple{Vector{Pair{T, JT} where JT<:Ref{T}} where T, Vector}, B = Tuple{Vararg{Vector{T}}} where T,
+    M = Tuple{Vector{Pair{T, JT} where JT<:Ref{T}}, Vector{Pair{T, JT} where JT<:Ref{T}}} where T
+    @test M <: typeintersect(A, B) && M <: typeintersect(B, A)
+end
 
 # issue #8915
 struct D8915{T<:Union{Float32,Float64}}
@@ -3829,4 +3831,116 @@ end
     # `T = U`, not the `T = VB` that matching the first parameter alone finds
     @test Pair{U,U} <: Pair{Union{T,VA},T} where T
     @test Pair{U,Ref{U}} <: Pair{Union{T,VA},Ref{T}} where T
+end
+
+# a singleton once defined, so it sorts first only then
+struct UnionOrderLate <: Ref{Union{UnionOrderLate,Int}} end
+@testset "concrete types are subtypes only of themselves" begin
+    VI = Vector{Int}
+    SP = Union{A,B} where {A<:VI,B<:VI} # `== VI`, but a different object
+    @test SP == VI && SP !== VI
+    # `Type{}` parameters keep the spelling, so these are two distinct concrete types
+    RA = Base.RefValue{Type{VI}}
+    RB = Base.RefValue{Type{SP}}
+    @test isconcretetype(RA) && isconcretetype(RB) && RA !== RB
+    @test !(RA <: RB) && !(RB <: RA) && RA != RB
+    @test typeintersect(RA, RB) === Union{}
+    @test !(Vector{Type{SP}} <: Vector{Type{VI}})
+    @test !(Vector{Type{SP}}() isa Vector{Type{VI}})
+    # both are still members of the same non-concrete types
+    @test RB <: (Base.RefValue{T} where T<:Type{VI})
+    @test RB <: Base.RefValue && RA <: Base.RefValue
+    # equal bounds do not pin a parameter of a concrete type to one spelling
+    A = Base.RefValue{T} where Type{VI}<:T<:Type{VI}
+    @test RA <: A && RB <: A
+    @test !(A <: RA)
+    @test RB <: typeintersect(Base.RefValue{T} where T<:Type{VI}, Base.RefValue{T} where T>:Type{VI})
+    @test typeintersect(A, RA) == RA
+    # nor does normalizing a parameter, with the bound closed or not
+    @test Vector{A} !== Vector{RA}
+    @test (Vector{Base.RefValue{T} where S<:T<:S} where S){Type{VI}} !== Vector{RA}
+    # a `Vararg` whose `N` the match fixes stands for its expansion, as in construction
+    VV = Base.RefValue{Tuple{Vector{T},Vector{T}} where T}
+    @test Pair{VV,Val{2}} <: Pair{Base.RefValue{Tuple{Vararg{Vector{T},N}} where T},Val{N}} where N
+    @test !(Pair{VV,Val{3}} <: Pair{Base.RefValue{Tuple{Vararg{Vector{T},N}} where T},Val{N}} where N)
+    # rechecking a var with its value fixed keeps the env of the vars inside it
+    let q = Tuple{Type{Pair{A,Vector{Val{N}}}}} where {N, Val{N}<:A<:Val{N}}
+        ti, env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), q,
+                        Tuple{Type{Pair{T,V}}} where {T, V<:AbstractVector{T}})::Core.SimpleVector
+        @test ti == q
+        @test !(env[2][1] isa TypeVar)
+    end
+    # nor where the var is a `Union` member or `Tuple` element of the parameter
+    U = Base.RefValue{Union{Nothing,T}} where Type{VI}<:T<:Type{VI}
+    UA, UB = Base.RefValue{Union{Nothing,Type{VI}}}, Base.RefValue{Union{Nothing,Type{SP}}}
+    @test UA <: U && UB <: U && !(U <: UA)
+    @test typeintersect(U, UA) == UA
+    @test !((Base.RefValue{Tuple{T}} where Type{VI}<:T<:Type{VI}) <: Base.RefValue{Tuple{Type{VI}}})
+    # a closed parameter of a concrete type is compared by identity even when another is free
+    @test !(Pair{Type{SP},Int} <: Pair{Type{VI},T} where T)
+    @test !((Pair{Type{SP},T} where T) <: Pair{Type{VI},T} where T)
+    @test typeintersect(Pair{Type{SP},Int}, Pair{Type{VI},T} where T) === Union{}
+    # and fixes the object an existential var takes there
+    @test !(Pair{Type{SP},Type{VI}} <: Pair{T,T} where T)
+    @test Pair{Type{SP},Type{SP}} <: Pair{T,T} where T
+    @test typeintersect(Pair{Type{SP},Type{VI}}, Pair{T,T} where T) === Union{}
+    # wherever in the parameter the var occurs
+    @test !(Pair{Type{SP},Union{Nothing,Type{VI}}} <: Pair{T,Union{Nothing,T}} where T)
+    @test !(Pair{Union{Nothing,Type{VI}},Type{SP}} <: Pair{Union{Nothing,T},T} where T)
+    @test Pair{Type{SP},Union{Nothing,Type{SP}}} <: Pair{T,Union{Nothing,T}} where T
+    # and once its value is known, if a parameter leaves it a range
+    PU = Pair{Union{Nothing,T},T} where T
+    @test Pair{Union{Nothing,Type{VI}},Union{Nothing,Type{VI}}} <: PU
+    @test !(Pair{Union{Nothing,Type{VI}},Union{Nothing,Type{SP}}} <: PU)
+    # a `Union` built while its member was being defined is put in order once it is
+    @test supertype(UnionOrderLate) === Ref{Union{UnionOrderLate,Int}}
+    # `where S` asks for any value of `S`, so a `Union` it goes into has no order of its own
+    let T = TypeVar(:T)
+        x = UnionAll(T, Pair{Union{Nothing,Some{T},Some{Vector{T}}}, Union{Missing,Some{Vector{T}},Some{T}}})
+        @test x <: (Pair{Union{Nothing,S},Union{Missing,S}} where S)
+    end
+    # but a var that is the whole parameter has its value's order
+    VA, VB = Vector{<:Integer}, Vector{<:AbstractFloat}
+    @test Union{VA,VB} !== Union{VB,VA} && !(Pair{Union{VA,VB},Union{VB,VA}} <: Pair{T,T} where T)
+    # a var member may also be `Union{}`
+    @test Pair{Union{VA,VB},Union{VA,VB}} <: Pair{Union{T,S},T} where {T,S}
+    # checked once its value is final, however the check was deferred
+    @test !(Pair{Union{Nothing,Type{VI}},Union{Nothing,Type{SP}}} <: Pair{Union{Nothing,T},Union{Nothing,T}} where T)
+    # spellings that survive normalization, such as these, are distinct objects
+    X1, X2 = Tuple{Ref}, Tuple{Ref{T}} where T
+    @test X1 == X2 && X1 !== X2 && !(Pair{X1,X2} <: Pair{S,S} where S)
+    @test !((Base.RefValue{V} where X1<:V<:X1) <: Base.RefValue{X1})
+    # and a forall var ranges over the spellings of everything in its range
+    @test !((Base.RefValue{V} where V>:Nothing) <: Base.RefValue{Union{Nothing,T}} where T)
+    # an intersection keeps the meet a parameter's var reaches through another var's bound
+    @test Pair{Type{SP},Type{SP}} <: typeintersect(Pair{Type{SP},T} where T<:Type{VI}, Pair{Type{T},Type{T}} where T)
+    @test Pair{Type{SP},Type{SP}} <: typeintersect(Pair{Type{SP},T} where T<:Type{VI}, Pair{Type{SP},Type{T}} where T)
+    # inside `Type{}` every spelling of a var's value survives
+    @test !((Base.RefValue{Type{T}} where VI<:T<:VI) <: Base.RefValue{Type{VI}})
+    # as is the order of `Union` members that do not sort, here kept as written
+    W = Union{Ref{T},Ref{Vector{T}}} where T
+    @test !((Base.RefValue{X} where W<:X<:W) <: Base.RefValue{W})
+    # spellings in a bound, and of a `Union` over `Tuple` elements
+    B = Vector{U} where U<:Type{VI}
+    @test !((Base.RefValue{T} where B<:T<:B) <: Base.RefValue{B})
+    X, Y = Tuple{Union{Int,Int8},Int16}, Union{Tuple{Int,Int16},Tuple{Int8,Int16}}
+    @test X == Y && Base.RefValue{X} !== Base.RefValue{Y}
+    @test !((Base.RefValue{T} where Y<:T<:Y) <: Base.RefValue{Y})
+    YT = Base.RefValue{Union{Tuple{Int,Int16,T},Tuple{Int8,Int16,T}}} where T
+    @test !(Base.RefValue{Tuple{Union{Int,Int8},Int16,Int}} <: YT)
+    @test !((Base.RefValue{Tuple{Union{Int,Int8},Int16,T}} where T) <: YT)
+    # bare spellings are unaffected
+    S = Union{U,W} where {U<:Int,W<:Int}
+    @test S !== Int && S == Int
+    @test S <: Union{Int,String} && S <: Union{Int,Float64}
+    @test S <: typeintersect(Union{Int,String}, Union{Int,Float64})
+    # kinds are concrete and compare by identity as well
+    @test DataType <: DataType && !(DataType <: UnionAll)
+    @test Tuple{Type{Union{}}} == Tuple{Core.TypeofBottom}
+    # spellings of a parameter that are canonicalized on construction
+    @test Vector{Type} === Vector{Core.AnyType}
+    @test Val{Tuple{Int, Vararg{Int, N}} where N} === Val{Tuple{Int, Vararg{Int}}}
+    # while the `Type{Union{}}`/`TypeofBottom` spelling is kept (#62001)
+    @test Vector{Type{Union{}}} !== Vector{Core.TypeofBottom}
+    @test !(Vector{Type{Union{}}} <: Vector{Core.TypeofBottom})
 end
