@@ -317,7 +317,7 @@ function ir_prepare_inlining!(insert_node!::Inserter, inline_target::Union{IRCod
         end
     end
     spvals_ssa = nothing
-    if !validate_sparams(mi.sparam_vals)
+    if !validate_sparams(mi)
         # N.B. This works on the caller-side argexprs, (i.e. before the va fixup below)
         spvals_ssa = insert_node!(
             removable_if_unused(NewInstruction(Expr(:call, Core._compute_sparams, def, argexprs...), SimpleVector, topline)))
@@ -880,6 +880,17 @@ function validate_sparams(sparams::SimpleVector)
     return true
 end
 
+# also require every closed value to be the object each covered call binds
+function validate_sparams(mi::MethodInstance)
+    sparams = mi.sparam_vals
+    for i = 1:length(sparams)
+        spᵢ = sparams[i]
+        (isa(spᵢ, SimpleVector) || has_free_typevars(spᵢ) || isvarargtype(spᵢ)) && return false
+        sparam_val_exact(mi, i) || return false
+    end
+    return true
+end
+
 function may_have_fcalls(m::Method)
     isdefined(m, :source) || return true
     src = m.source
@@ -1205,7 +1216,7 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
         argtypes = invoke_rewrite(sig.argtypes)
         if isa(result, LocalInferenceResult)
             mi = result.result.linfo
-            validate_sparams(mi.sparam_vals) || return nothing
+            validate_sparams(mi) || return nothing
             if Union{} !== argtypes_to_type(argtypes) <: mi.def.sig
                 item = resolve_todo(mi, result, info.edge, info, flag, state)
                 handle_single_case!(todo, ir, idx, stmt, item, true)
@@ -1511,7 +1522,7 @@ end
 function handle_semi_concrete_result!(cases::Vector{InliningCase}, result::SemiConcreteResult,
     match::MethodMatch, @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
     mi = get_ci_mi(result.edge)
-    validate_sparams(mi.sparam_vals) || return false
+    validate_sparams(mi) || return false
     item = semiconcrete_result_item(result, info, flag, state)
     item === nothing && return false
     push!(cases, InliningCase(match.spec_types, item))
@@ -1880,12 +1891,13 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
         if head === :static_parameter
             spidx = e.args[1]::Int
             val = sparam_vals[spidx]
-            val_uncertain = isa(val, SimpleVector) || has_free_typevars(val)
+            val_uncertain = isa(val, SimpleVector) || has_free_typevars(val) ||
+                !sparam_val_exact(ssa_substitute.mi, spidx)
             if !val_uncertain && val !== Vararg
                 return quoted(val)
             else
                 flag = subst_inst[:flag]
-                if isa(val, SimpleVector)
+                if isa(val, SimpleVector) || !has_free_typevars(val)
                     spstate = cached_sptypes(ssa_substitute)[spidx]
                     maybe_undef = spstate.undef && !has_flag(flag, IR_FLAG_NOTHROW)
                     typ = spstate.undef ? Any : spstate.typ

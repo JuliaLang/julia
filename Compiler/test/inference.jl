@@ -9182,4 +9182,23 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# a sparam bound only through an abstract argument type is known up to `==`: the
+# argument may hold another spelling of it, which the runtime binds instead
+module SparamEqOnly
+const VI = Vector{Int}
+const SP = Union{A,B} where {A<:VI,B<:VI}
+isvi(x::AbstractVector{T}) where {T} = T === Type{VI}
+elof(::Type{Tuple{T}}) where {T} = Val(T)
+callisvi(v::Vector{AbstractVector{Type{VI}}}) = isvi(v[1])
+end
+let v = SparamEqOnly.SP
+    @test SparamEqOnly.isvi(Type{v}[]) === false
+    @test SparamEqOnly.callisvi(AbstractVector{Type{SparamEqOnly.VI}}[Type{v}[]]) === false
+    # a concrete argument type does pin it exactly
+    @test Base.code_typed(SparamEqOnly.isvi, (Vector{Type{SparamEqOnly.VI}},))[1][1].code[end] == Core.ReturnNode(true)
+    @test Base.code_typed(SparamEqOnly.isvi, (AbstractVector{Type{SparamEqOnly.VI}},))[1][1].code[end] != Core.ReturnNode(true)
+    # a parameter compared by identity is the only object `==` to itself
+    @test Base.return_types(SparamEqOnly.elof, (Type{Tuple{Base.RefValue{Vector}}},)) == Any[Val{Base.RefValue{Vector}}]
+end
+
 end # module inference
