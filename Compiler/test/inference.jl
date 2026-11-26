@@ -9201,4 +9201,24 @@ let v = SparamEqOnly.SP
     @test Base.return_types(SparamEqOnly.elof, (Type{Tuple{Base.RefValue{Vector}}},)) == Any[Val{Base.RefValue{Vector}}]
 end
 
+
+# applying a concrete type to a parameter known only up to `==` gives the type for
+# some spelling of it, not that spelling's type
+module ApplyTypeEqOnly
+const VI = Vector{Int}
+const SP = Union{A,B} where {A<:VI,B<:VI}
+refof(x::AbstractVector{T}) where {T} = Base.RefValue{T}
+callrefof(v::Vector{AbstractVector{Type{VI}}}) = refof(v[1])
+end
+let v = AbstractVector{Type{ApplyTypeEqOnly.VI}}[Type{ApplyTypeEqOnly.SP}[]]
+    @test ApplyTypeEqOnly.callrefof(v) === Base.RefValue{Type{ApplyTypeEqOnly.SP}}
+    @test ApplyTypeEqOnly.callrefof(v) isa only(Base.return_types(ApplyTypeEqOnly.callrefof, (typeof(v),)))
+end
+let 𝕃 = Compiler.fallback_lattice, VI = Vector{Int}
+    @test !isa(Compiler.apply_type_tfunc(𝕃, Const(Base.RefValue), Type{Type{VI}}), Const)
+    @test Compiler.apply_type_tfunc(𝕃, Const(Base.RefValue), Type{Int}) === Const(Base.RefValue{Int})
+    # an element of a `Tuple` alias does not tell spellings apart
+    @test Compiler.apply_type_tfunc(𝕃, Const(NTuple), Const(2), Type{Type{VI}}) == Type{NTuple{2,Type{VI}}}
+end
+
 end # module inference
