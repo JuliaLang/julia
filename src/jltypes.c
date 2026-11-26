@@ -430,7 +430,7 @@ JL_DLLEXPORT int jl_get_size(jl_value_t *val, size_t *pnt)
 
 // --- type union ---
 
-int jl_count_union_components(jl_value_t *v)
+int jl_count_union_components(jl_value_t *v) JL_NOTSAFEPOINT
 {
     size_t c = 0;
     while (jl_is_uniontype(v)) {
@@ -634,6 +634,20 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
             return 1;
         return datatype_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
     }
+}
+
+// whether every construction of `u`'s members lists them in this order: a pair that
+// `union_sort_cmp` does not order (a tie) keeps the order written
+JL_DLLEXPORT int jl_union_order_forced(jl_value_t *u) JL_NOTSAFEPOINT
+{
+    int n = jl_count_union_components(u);
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (!(union_sort_cmp(jl_nth_union_component(u, i), jl_nth_union_component(u, j)) < 0))
+                return 0;
+        }
+    }
+    return 1;
 }
 
 static int count_union_components(jl_value_t **types, size_t n, int widen)
@@ -1116,6 +1130,38 @@ JL_DLLEXPORT jl_value_t *jl_type_unionall(jl_tvar_t *v, jl_value_t *body)
 
 // --- type instantiation and cache ---
 
+// `Tuple{..., Vararg{T,N}} where N` (with `N` free and only there) is `Tuple{..., Vararg{T}}`
+static jl_value_t *drop_vararg_length_var(jl_value_t *t) JL_CANSAFEPOINT
+{
+    if (!jl_is_unionall(t))
+        return t;
+    jl_unionall_t *u = (jl_unionall_t*)t;
+    jl_value_t *body = u->body;
+    if (!jl_is_tuple_type(body) || u->var->lb != jl_bottom_type || u->var->ub != (jl_value_t*)jl_any_type)
+        return t;
+    size_t i, np = jl_nparams(body);
+    jl_value_t *last = np ? jl_tparam(body, np - 1) : NULL;
+    if (!last || !jl_is_vararg(last) || jl_unwrap_vararg_num(last) != (jl_value_t*)u->var ||
+            jl_unwrap_vararg(last) == jl_bottom_type || jl_has_typevar(jl_unwrap_vararg(last), u->var))
+        return t;
+    for (i = 0; i < np - 1; i++)
+        if (jl_has_typevar(jl_tparam(body, i), u->var))
+            return t;
+    jl_svec_t *p = jl_svec_copy(((jl_datatype_t*)body)->parameters);
+    JL_GC_PUSH1(&p);
+    jl_svecset(p, np - 1, jl_wrap_vararg(jl_unwrap_vararg(last), NULL, 1, 0));
+    jl_value_t *res = jl_apply_tuple_type(p, 1); // closed, so cached and rooted
+    JL_GC_POP();
+    return res;
+}
+
+// structural equality of type-cache key parameters; `Union` members may be in any
+// order, since a member defined later (e.g. in a `typegroup`) can sort differently
+int jl_type_param_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    return a == b || (jl_typeof(a) == jl_typeof(b) && jl_types_struct_equiv(a, b));
+}
+
 static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n) JL_CANSAFEPOINT
 {
     size_t j;
@@ -1137,7 +1183,9 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n) JL_CANSAFEP
             }
             if (jl_type_equality_is_identity(tj, kj))
                 return 0;
-            if (!jl_types_equal(tj, kj))
+            // keys are compared structurally (egal up to renaming of type variables),
+            // so `==` spellings of a parameter give distinct types
+            if (!jl_type_param_equiv(tj, kj))
                 return 0;
         }
     }
@@ -2853,7 +2901,10 @@ static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_
             u = (jl_unionall_t*)t;
         }
 
-        if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var)) {
+        // equal bounds fix one object only if no other spelling is `==` to it
+        jl_value_t *lb = u->var->lb;
+        int fixed = lb == u->var->ub && !jl_has_free_typevars(lb) && !jl_param_may_have_spellings(lb);
+        if (fixed || may_substitute_ub(body, u->var)) {
             body = (jl_value_t*)u;
             JL_TRY {
                 jl_typeenv_t env = { u->var, u->var->ub, NULL };
@@ -2971,8 +3022,62 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
 static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
                                         jl_typeenv_t *env, int check, int nothrow, int low) JL_CANSAFEPOINT;
 
+static jl_value_t *inst_datatype_inner_(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
+                                        jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow) JL_CANSAFEPOINT;
+
+// `Tuple{..., Vararg{T,3}} where T` as a parameter is spelled `Tuple{..., T, T, T} where T`
+// (bare tuples keep the `Vararg` when `T` is free, see `inst_datatype_inner_`)
+static int needs_vararg_expansion(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (!jl_is_unionall(t))
+        return 0;
+    jl_value_t *body = jl_unwrap_unionall(t);
+    if (!jl_is_tuple_type(body) || jl_nparams(body) == 0)
+        return 0;
+    jl_value_t *last = jl_tparam(body, jl_nparams(body) - 1);
+    return jl_is_vararg(last) && jl_unwrap_vararg_num(last) && jl_is_long(jl_unwrap_vararg_num(last)) &&
+        jl_unbox_long(jl_unwrap_vararg_num(last)) > 0;
+}
+
+static jl_value_t *expand_vararg_param(jl_value_t *t) JL_CANSAFEPOINT
+{
+    jl_datatype_t *body = (jl_datatype_t*)jl_unwrap_unionall(t);
+    size_t np = jl_nparams(body);
+    jl_value_t *last = jl_tparam(body, np - 1);
+    size_t nt = jl_unbox_long(jl_unwrap_vararg_num(last));
+    jl_svec_t *p = jl_alloc_svec(np - 1 + nt);
+    jl_value_t *res = (jl_value_t*)p;
+    JL_GC_PUSH1(&res);
+    for (size_t i = 0; i < np - 1; i++)
+        jl_svecset(p, i, jl_tparam(body, i));
+    for (size_t i = 0; i < nt; i++)
+        jl_svecset(p, np - 1 + i, jl_unwrap_vararg(last));
+    res = jl_apply_tuple_type(p, 0);
+    res = jl_rewrap_unionall(res, t);
+    JL_GC_POP();
+    return res;
+}
+
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
                                        jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow)
+{
+    size_t i;
+    for (i = 0; check && i < ntp; i++)
+        if (needs_vararg_expansion(iparams[i]))
+            break;
+    if (!check || i == ntp)
+        return inst_datatype_inner_(dt, p, iparams, ntp, stack, env, check, nothrow);
+    jl_value_t **nparams;
+    JL_GC_PUSHARGS(nparams, ntp);
+    for (i = 0; i < ntp; i++)
+        nparams[i] = needs_vararg_expansion(iparams[i]) ? expand_vararg_param(iparams[i]) : iparams[i];
+    jl_value_t *res = inst_datatype_inner_(dt, NULL, nparams, ntp, stack, env, check, nothrow);
+    JL_GC_POP();
+    return res;
+}
+
+static jl_value_t *inst_datatype_inner_(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
+                                        jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow)
 {
     jl_typestack_t top;
     jl_typename_t *tn = dt->name;
@@ -3047,6 +3152,15 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             jl_value_t *pi = iparams[i];
             if (pi == jl_bottom_type)
                 continue;
+            // spell `AnyType` as `Type` (the same set), except in tuples,
+            // where `Type{}` elements are kept exactly
+            if (!istuple && pi == (jl_value_t*)jl_anytype_type) {
+                if (p)
+                    jl_gc_write(p, iparams[i], jl_value_t, (jl_value_t*)jl_type_type);
+                else
+                    iparams[i] = (jl_value_t*)jl_type_type;
+                continue;
+            }
             if (jl_is_datatype(pi))
                 continue;
             if (jl_is_vararg(pi))
@@ -3054,6 +3168,14 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                 continue;
             if (!cacheable && jl_has_free_typevars(pi))
                 continue;
+            jl_value_t *pn = drop_vararg_length_var(pi);
+            if (pn != pi) {
+                if (p)
+                    jl_gc_write(p, iparams[i], jl_value_t, pn);
+                else
+                    iparams[i] = pn;
+                pi = pn;
+            }
             // normalize types equal to wrappers
             jl_value_t *tw = extract_wrapper(pi);
             if (tw && tw != pi &&
@@ -4187,16 +4309,120 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
 
 // Once `t` has its layout, give it to the instantiations made during its
 // definition that take it, as it is given to those made afterwards
-void jl_finish_inner_types(jl_datatype_t *t)
+// rebuild `t` with each `Union` in it in the order construction now gives: a component's
+// sort key (singleton, bits) is known only once its layout is, so a `Union` built while
+// that type was defined may list it elsewhere. Returns `t` itself when nothing moves.
+static jl_value_t *renormalize_unions(jl_value_t *t) JL_CANSAFEPOINT
+{
+    jl_value_t *r = t;
+    if (jl_is_uniontype(t)) {
+        size_t i, n = jl_count_union_components(t);
+        jl_value_t **c;
+        JL_GC_PUSHARGS(c, n);
+        int moved = 0;
+        for (i = 0; i < n; i++) {
+            jl_value_t *ci = jl_nth_union_component(t, i);
+            c[i] = renormalize_unions(ci);
+            moved |= c[i] != ci;
+        }
+        for (i = 1; i < n && !moved; i++)
+            moved = union_sort_cmp(c[i], c[i - 1]) < 0;
+        if (moved)
+            r = jl_type_union(c, n);
+        JL_GC_POP();
+    }
+    else if (jl_is_unionall(t)) {
+        jl_unionall_t *ua = (jl_unionall_t*)t;
+        jl_value_t *body = renormalize_unions(ua->body);
+        if (body != ua->body) {
+            JL_GC_PUSH1(&body);
+            r = jl_new_unionall(ua->var, body);
+            JL_GC_POP();
+        }
+    }
+    else if (jl_is_vararg(t)) {
+        jl_vararg_t *v = (jl_vararg_t*)t;
+        jl_value_t *T = v->T ? renormalize_unions(v->T) : NULL;
+        if (T != v->T) {
+            JL_GC_PUSH1(&T);
+            r = (jl_value_t*)jl_wrap_vararg(T, v->N, 1, 0);
+            JL_GC_POP();
+        }
+    }
+    else if (jl_is_typeeq(t)) {
+        jl_value_t *T = renormalize_unions(jl_typeeq_T(t));
+        if (T != jl_typeeq_T(t)) {
+            JL_GC_PUSH1(&T);
+            r = (jl_value_t*)jl_wrap_Type(T);
+            JL_GC_POP();
+        }
+    }
+    else if (jl_is_datatype(t) && jl_nparams(t) != 0) {
+        jl_datatype_t *dt = (jl_datatype_t*)t;
+        size_t i, np = jl_nparams(dt);
+        jl_value_t **p;
+        JL_GC_PUSHARGS(p, np);
+        int moved = 0;
+        for (i = 0; i < np; i++) {
+            p[i] = renormalize_unions(jl_tparam(dt, i));
+            moved |= p[i] != jl_tparam(dt, i);
+        }
+        if (moved)
+            r = jl_is_tuple_type(dt) ? jl_apply_tuple_type_v(p, np) : jl_apply_type(dt->name->wrapper, p, np);
+        JL_GC_POP();
+    }
+    return r;
+}
+
+static void renormalize_type_body(jl_datatype_t *dt) JL_CANSAFEPOINT
+{
+    jl_value_t *super = (jl_value_t*)jl_atomic_load_relaxed(&dt->super);
+    if (super != NULL) {
+        jl_value_t *s2 = renormalize_unions(super);
+        if (s2 != super) {
+            assert(jl_is_datatype(s2));
+            jl_gc_write_atomic(dt, dt->super, jl_datatype_t, (jl_datatype_t*)s2, release);
+        }
+    }
+    jl_svec_t *types = dt->types;
+    for (size_t i = 0; types != NULL && i < jl_svec_len(types); i++) {
+        jl_value_t *ft = jl_svecref(types, i);
+        jl_value_t *f2 = renormalize_unions(ft);
+        if (f2 != ft)
+            jl_svecset(types, i, f2);
+    }
+}
+
+// once the layouts of `t` and of its instantiations made meanwhile are known (before any
+// instance has fields), put the `Union`s in their supertypes and field types in the order
+// construction now gives; a layout counts an inline union's components, not their order
+void jl_renormalize_defined_type(jl_datatype_t *t)
+{
+    renormalize_type_body(t);
+    jl_array_t *partial = t->name->partial;
+    for (size_t j = 0; partial != NULL && j < jl_array_nrows(partial); j++) {
+        jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
+        if (ndt != NULL)
+            renormalize_type_body(ndt);
+    }
+}
+
+// compute the layouts of the instantiations of `t` made while it was being defined
+void jl_layout_inner_types(jl_datatype_t *t)
 {
     jl_array_t *partial = t->name->partial;
-    if (partial == NULL)
-        return;
-    for (size_t j = 0; t->layout && j < jl_array_nrows(partial); j++) {
+    for (size_t j = 0; partial != NULL && t->layout && j < jl_array_nrows(partial); j++) {
         jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
         if (ndt != NULL && ndt->layout == NULL)
             jl_compute_field_offsets(ndt);
     }
+}
+
+void jl_finish_inner_types(jl_datatype_t *t)
+{
+    if (t->name->partial == NULL)
+        return;
+    jl_layout_inner_types(t);
     jl_gc_write(t->name, t->name->partial, jl_array_t, NULL);
 }
 

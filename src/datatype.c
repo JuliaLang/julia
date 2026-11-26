@@ -3173,17 +3173,34 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
             JL_GC_POP();
         }
 
-        // Step 6: Compute layouts
+        // Step 6: Compute the layouts of the members and of their inner types, which fix
+        // their `Union` sort keys, then put the `Union`s built meanwhile in that order
         for (size_t i = 0; i < n; i++) {
             jl_datatype_t *dt = unwrap_to_datatype(results[i]);
             JL_GC_PUSH1(&dt);
             if (dt->types != NULL) {
                 jl_compute_field_offsets(dt);
             }
-            jl_finish_inner_types(dt);
-
             jl_precompute_memoized_dt(dt, 0);
             jl_maybe_allocate_singleton_instance(dt);
+            JL_GC_POP();
+        }
+        for (size_t i = 0; i < n; i++) {
+            jl_datatype_t *dt = unwrap_to_datatype(results[i]);
+            JL_GC_PUSH1(&dt);
+            jl_layout_inner_types(dt);
+            JL_GC_POP();
+        }
+        for (size_t i = 0; i < n; i++) {
+            jl_datatype_t *dt = unwrap_to_datatype(results[i]);
+            JL_GC_PUSH1(&dt);
+            jl_renormalize_defined_type(dt);
+            JL_GC_POP();
+        }
+        for (size_t i = 0; i < n; i++) {
+            jl_datatype_t *dt = unwrap_to_datatype(results[i]);
+            JL_GC_PUSH1(&dt);
+            jl_finish_inner_types(dt);
             JL_GC_POP();
         }
     }

@@ -2923,6 +2923,8 @@ JL_CALLABLE(jl_f__typebody)
     }
     if (jl_is_structtype(dt))
         jl_compute_field_offsets(dt);
+    jl_layout_inner_types(dt);
+    jl_renormalize_defined_type(dt);
     jl_finish_inner_types(dt);
     return args[0];
 }
