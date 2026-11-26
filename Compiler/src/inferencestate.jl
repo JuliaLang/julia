@@ -1027,7 +1027,31 @@ function has_invariant_sparam_occurrence(@nospecialize(t), v::TypeVar)
     t isa DataType || return false
     t.name === Tuple.name && return false
     for p in t.parameters
-        has_typevar(p, v) && return true
+        pins_sparam(p, v) && return true
+    end
+    return false
+end
+
+# whether `v` occurs in `p`, a parameter compared by identity, other than as a member of a
+# `Union`: matching leaves free the order of a `Union` that `v` is replaced into, so such a
+# member binds `v` only up to the order of its own members
+function pins_sparam(@nospecialize(p), v::TypeVar)
+    p === v && return true
+    if p isa Union
+        for m in uniontypes(p)
+            m !== v && pins_sparam(m, v) && return true
+        end
+        return false
+    end
+    if p isa UnionAll
+        p.var === v && return false
+        return pins_sparam(p.var.lb, v) || pins_sparam(p.var.ub, v) || pins_sparam(p.body, v)
+    end
+    isvarargtype(p) && return (isdefined(p, :T) && pins_sparam(p.T, v)) || (isdefined(p, :N) && p.N === v)
+    isType(p) && return pins_sparam(type_parameter(p), v)
+    p isa DataType || return false
+    for q in p.parameters
+        pins_sparam(q, v) && return true
     end
     return false
 end
@@ -1067,6 +1091,50 @@ function sparam_definitely_egal_from_spec(v::TypeVar, sigtypes::Core.SimpleVecto
         has_invariant_sparam_occurrence(sig_type_arg, v) && return true
     end
     return false
+end
+
+# whether a parameter `==` to `t` may be a different object (the runtime's rule)
+may_hold_spellings(@nospecialize(t)) = ccall(:jl_param_may_have_spellings, Cint, (Any,), t) != 0
+
+# whether every call covered by `specTypes` binds `v` to the same object: an invariant
+# occurrence reads the parameter object of the argument's type, which is `specarg`
+# itself only when that is concrete, and a `Type{}` argument is the exact object only
+# when matched by egality
+function sparam_spelling_pinned(v::TypeVar, sigtypes::Core.SimpleVector, @nospecialize(specTypes))
+    spec = unwrap_unionall(specTypes)
+    spec isa DataType || return false
+    for i = 1:min(length(sigtypes), length(spec.parameters))
+        sigarg = sigtypes[i]
+        specarg = spec.parameters[i]
+        sigarg_unwrapped = unwrap_unionall(sigarg)
+        if isconcretetype(specarg)
+            sigarg_unwrapped === v && return true
+            if sigarg_unwrapped isa TypeVar && has_invariant_sparam_occurrence(sigarg_unwrapped.ub, v)
+                return true
+            end
+            has_invariant_sparam_occurrence(sigarg, v) && return true
+        end
+        specarg isa Core.TypeEgal || continue
+        sig_type_arg = type_arg_parameter(sigarg)
+        sig_type_arg === nothing && continue
+        sig_type_arg === v && return true
+        if sig_type_arg isa TypeVar && has_invariant_sparam_occurrence(sig_type_arg.ub, v)
+            return true
+        end
+        has_invariant_sparam_occurrence(sig_type_arg, v) && return true
+    end
+    return false
+end
+
+# whether `mi.sparam_vals[i]`, a closed value, is the object every covered call binds
+function sparam_val_exact(mi::MethodInstance, i::Int)
+    v = mi.sparam_vals[i]
+    (isa(v, Type) && may_hold_spellings(v)) || return true
+    sig = mi.def.sig
+    for _ = 1:(i - 1)
+        sig = (sig::UnionAll).body
+    end
+    return sparam_spelling_pinned((sig::UnionAll).var, (unwrap_unionall(mi.def.sig)::DataType).parameters, mi.specTypes)
 end
 
 function is_free_typevar_in_spec(v::TypeVar, @nospecialize(specTypes))
@@ -1131,6 +1199,12 @@ function sptypes_from_meth_instance(mi::MethodInstance)
             # this parameter came from `func(..., ::Vararg{T,v})`,
             # so the type is known to be `Int`
             ty = Int
+            undef = false
+            v_egal = false
+        elseif isa(v, Type) && may_hold_spellings(v) &&
+                !sparam_spelling_pinned((temp::UnionAll).var, sigtypes, mi.specTypes)
+            # only known up to `==`: a covered argument type may hold another spelling
+            ty = TypeEq{v}
             undef = false
             v_egal = false
         else
