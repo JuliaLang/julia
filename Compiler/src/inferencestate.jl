@@ -1097,9 +1097,9 @@ end
 may_hold_spellings(@nospecialize(t)) = ccall(:jl_param_may_have_spellings, Cint, (Any,), t) != 0
 
 # whether every call covered by `specTypes` binds `v` to the same object: an invariant
-# occurrence reads the parameter object of the argument's type, which is `specarg`
-# itself only when that is concrete, and a `Type{}` argument is the exact object only
-# when matched by egality
+# occurrence reads the parameter object of the argument's type, which agrees with that
+# of a closed `specarg` (other than `Type{}`, an `==` class), and a `Type{}` argument is
+# the exact object only when matched by egality
 function sparam_spelling_pinned(v::TypeVar, sigtypes::Core.SimpleVector, @nospecialize(specTypes))
     spec = unwrap_unionall(specTypes)
     spec isa DataType || return false
@@ -1107,8 +1107,8 @@ function sparam_spelling_pinned(v::TypeVar, sigtypes::Core.SimpleVector, @nospec
         sigarg = sigtypes[i]
         specarg = spec.parameters[i]
         sigarg_unwrapped = unwrap_unionall(sigarg)
-        if isconcretetype(specarg)
-            sigarg_unwrapped === v && return true
+        if isa(specarg, DataType) && !has_free_typevars(specarg) && !isTypeEq(specarg)
+            sigarg_unwrapped === v && isconcretetype(specarg) && return true
             if sigarg_unwrapped isa TypeVar && has_invariant_sparam_occurrence(sigarg_unwrapped.ub, v)
                 return true
             end

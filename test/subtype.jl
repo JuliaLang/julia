@@ -450,12 +450,13 @@ function test_5()
     @test  issub(Tuple{Union{Ref{Int},Ref{Int8}}}, @UnionAll T Tuple{Ref{T}})
     @test !issub(Ref{Union{Ref{Int},Ref{Int8}}}, Union{Ref{Ref{Int}}, Ref{Ref{Int8}}})
 
-    @test isequal_type(Ref{Tuple{Union{Int,Int8},Int16}}, Ref{Union{Tuple{Int,Int16},Tuple{Int8,Int16}}})
+    # `==` parameters spelled differently are different objects
+    @test !issub(Ref{Tuple{Union{Int,Int8},Int16}}, Ref{Union{Tuple{Int,Int16},Tuple{Int8,Int16}}})
     @test isequal_type(Ref{T} where T<:Tuple{Union{Int,Int8},Int16},
                        Ref{T} where T<:Union{Tuple{Int,Int16},Tuple{Int8,Int16}})
 
-    @test isequal_type(Ref{Tuple{Union{Int,Int8},Int16,T}} where T,
-                       Ref{Union{Tuple{Int,Int16,S},Tuple{Int8,Int16,S}}} where S)
+    @test !issub(Ref{Tuple{Union{Int,Int8},Int16,T}} where T,
+                 Ref{Union{Tuple{Int,Int16,S},Tuple{Int8,Int16,S}}} where S)
 
     # issue #32726
     @test Tuple{Type{Any}, Int, Float64, String} <: Tuple{Type{T}, Vararg{T}} where T
@@ -705,6 +706,9 @@ push!(easy_menagerie, @UnionAll S<:Bottom Ref{S})
 
 const menagerie = [easy_menagerie; hard_menagerie]
 
+# whether a parameter `==` to `t` can be another object (the runtime's rule)
+spelled(@nospecialize t) = ccall(:jl_param_may_have_spellings, Cint, (Any,), t) != 0
+
 function test_properties()
     x→y = !x || y
     ¬T = @UnionAll X>:T Ref{X}
@@ -718,7 +722,9 @@ function test_properties()
 
         # unionall identity
         @test isequal_type(T, @UnionAll S<:T S)
-        @test isequal_type(Ref{T}, @UnionAll T<:U<:T Ref{U})
+        # the var also ranges over the other spellings of `T`
+        @test issub(Ref{T}, @UnionAll T<:U<:T Ref{U})
+        @test issub((@UnionAll T<:U<:T Ref{U}), Ref{T}) == !spelled(T)
 
         # equality under renaming
         if isa(T, UnionAll)
@@ -1981,7 +1987,8 @@ end
 @test isequal_type(Tuple{T, Vararg{T, 2}} where T<:Real, Tuple{Vararg{T, 3}} where T<: Real)
 @test !issub(Tuple{Vararg{T, 3}} where T<:Real, Tuple{Any, Any, Any, Any, Vararg{Any}})
 @test !issub(Tuple{Vararg{T, 3}} where T<:Real, Tuple{Any, Any, Any, Any, Vararg{Any, N}} where N)
-@test issub_strict(Ref{Tuple{Int, Vararg{Int, N}}} where N, Ref{Tuple{Vararg{Int, N}}} where N)
+# `Tuple{Int, Vararg{Int, N}}` is never the parameter `Tuple{Vararg{Int, M}}`
+@test !issub(Ref{Tuple{Int, Vararg{Int, N}}} where N, Ref{Tuple{Vararg{Int, N}}} where N)
 let T31805 = Tuple{Type{Tuple{}}, Tuple{Vararg{Int8, A}}} where A,
     S31805 = Tuple{Type{Tuple{Vararg{Int32, A}}}, Tuple{Vararg{Int16, A}}} where A
     @test !issub(T31805, S31805)
@@ -3929,6 +3936,12 @@ struct UnionOrderLate <: Ref{Union{UnionOrderLate,Int}} end
     YT = Base.RefValue{Union{Tuple{Int,Int16,T},Tuple{Int8,Int16,T}}} where T
     @test !(Base.RefValue{Tuple{Union{Int,Int8},Int16,Int}} <: YT)
     @test !((Base.RefValue{Tuple{Union{Int,Int8},Int16,T}} where T) <: YT)
+    # parameters of abstract types compare by identity as well, but not that of `Type{}`
+    AA, AB = AbstractVector{Type{VI}}, AbstractVector{Type{SP}}
+    @test !(AA <: AB) && !(AB <: AA) && typeintersect(AA, AB) === Union{}
+    @test !(RB.super <: Ref{Type{VI}}) && !(Vector{Type{SP}} <: AA) && Vector{Type{SP}} <: AB
+    @test !((AbstractVector{T} where Type{VI}<:T<:Type{VI}) <: AA)
+    @test Type{SP} == Type{VI}
     # bare spellings are unaffected
     S = Union{U,W} where {U<:Int,W<:Int}
     @test S !== Int && S == Int
