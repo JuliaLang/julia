@@ -2157,9 +2157,8 @@ end
             anyeq = true
             if !has_free_typevars(aip1) && may_hold_spellings(aip1)
                 anyspell = true
-                if !istuple && !(uw isa DataType && isabstracttype(uw)) &&
-                        !(isa(ua, UnionAll) && tuple_element_only(uw, ua.var))
-                    # a parameter of a concrete type tells `==` spellings apart:
+                if !istuple && !isTypeEq(uw) && !(isa(ua, UnionAll) && tuple_element_only(uw, ua.var))
+                    # a parameter compared by identity tells `==` spellings apart:
                     # the result is that type for some `S == aip1`
                     tvname = varnamectr <= length(_tvarnames) ? _tvarnames[varnamectr] : :_Z
                     varnamectr += 1

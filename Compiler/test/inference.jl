@@ -9189,30 +9189,30 @@ const VI = Vector{Int}
 const SP = Union{A,B} where {A<:VI,B<:VI}
 isvi(x::AbstractVector{T}) where {T} = T === Type{VI}
 elof(::Type{Tuple{T}}) where {T} = Val(T)
-callisvi(v::Vector{AbstractVector{Type{VI}}}) = isvi(v[1])
 end
 let v = SparamEqOnly.SP
     @test SparamEqOnly.isvi(Type{v}[]) === false
-    @test SparamEqOnly.callisvi(AbstractVector{Type{SparamEqOnly.VI}}[Type{v}[]]) === false
-    # a concrete argument type does pin it exactly
-    @test Base.code_typed(SparamEqOnly.isvi, (Vector{Type{SparamEqOnly.VI}},))[1][1].code[end] == Core.ReturnNode(true)
-    @test Base.code_typed(SparamEqOnly.isvi, (AbstractVector{Type{SparamEqOnly.VI}},))[1][1].code[end] != Core.ReturnNode(true)
+    @test !(Type{v}[] isa AbstractVector{Type{SparamEqOnly.VI}})
+    # an abstract argument type pins it exactly as well
+    @test Base.code_typed(SparamEqOnly.isvi, (AbstractVector{Type{SparamEqOnly.VI}},))[1][1].code[end] == Core.ReturnNode(true)
     # a parameter compared by identity is the only object `==` to itself
     @test Base.return_types(SparamEqOnly.elof, (Type{Tuple{Base.RefValue{Vector}}},)) == Any[Val{Base.RefValue{Vector}}]
 end
-
 
 # applying a concrete type to a parameter known only up to `==` gives the type for
 # some spelling of it, not that spelling's type
 module ApplyTypeEqOnly
 const VI = Vector{Int}
 const SP = Union{A,B} where {A<:VI,B<:VI}
-refof(x::AbstractVector{T}) where {T} = Base.RefValue{T}
-callrefof(v::Vector{AbstractVector{Type{VI}}}) = refof(v[1])
+refof(::Type{T}) where {T} = Base.RefValue{T}
+callrefof(v::Vector{Type{Type{VI}}}) = refof(v[1])
+aref(v::Vector{Type{Type{VI}}}) = Ref{v[1]}
 end
-let v = AbstractVector{Type{ApplyTypeEqOnly.VI}}[Type{ApplyTypeEqOnly.SP}[]]
+let v = Type{Type{ApplyTypeEqOnly.VI}}[Type{ApplyTypeEqOnly.SP}]
     @test ApplyTypeEqOnly.callrefof(v) === Base.RefValue{Type{ApplyTypeEqOnly.SP}}
     @test ApplyTypeEqOnly.callrefof(v) isa only(Base.return_types(ApplyTypeEqOnly.callrefof, (typeof(v),)))
+    # an abstract head as well
+    @test ApplyTypeEqOnly.aref(v) isa only(Base.return_types(ApplyTypeEqOnly.aref, (typeof(v),)))
 end
 let 𝕃 = Compiler.fallback_lattice, VI = Vector{Int}
     @test !isa(Compiler.apply_type_tfunc(𝕃, Const(Base.RefValue), Type{Type{VI}}), Const)

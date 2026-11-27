@@ -2287,10 +2287,11 @@ static int forall_exists_equal(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_C
 static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL_CANSAFEPOINT;
 
 // whether each closed instance of `dt`'s name is a distinct object unless its parameters
-// are cache-equivalent, so those parameters compare by identity
+// are cache-equivalent, so those parameters compare by identity: all but `Type{}`, whose
+// parameter is an `==` class
 static int params_by_identity(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
-    return !dt->name->abstract;
+    return !jl_is_typeeq((jl_value_t*)dt);
 }
 
 static int is_slot_var(jl_value_t *t) JL_NOTSAFEPOINT
@@ -5260,7 +5261,7 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         jl_value_t *ub = NULL;
         JL_GC_PUSH1(&ub);
         if (!jl_has_free_typevars(a)) {
-            // a parameter of a concrete type already fixed this var's object
+            // a parameter compared by identity already fixed this var's object
             if (tag && bb->value_pinned == 2 &&
                 !jl_type_param_equiv(bb->ub, a) && !jl_type_param_equiv(bb->lb, a)) {
                 JL_GC_POP();
@@ -5536,7 +5537,7 @@ static int var_under_typeeq(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 }
 
 // Caller might not have rooted `res`
-// whether `v` occurs in a parameter of a non-abstract, non-`Tuple` type in `t`
+// whether `v` occurs in a parameter of a type compared by identity (not `Tuple`) in `t`
 static int var_is_concrete_param(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 {
     if (jl_is_unionall(t)) {
@@ -5580,7 +5581,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     if (jl_is_long(vb->ub) && jl_is_typevar(vb->lb)) {
         varval = vb->ub;
     }
-    // a parameter of a concrete type distinguishes `==` spellings of x, so only a
+    // a parameter compared by identity distinguishes `==` spellings of x, so only a
     // closed value matched there pins T to the object x
     else if (!vb->value_pinned && jl_is_type(vb->ub) &&
              (may_have_param_spellings(vb->ub) || var_under_typeeq(res, vb->var)) &&
