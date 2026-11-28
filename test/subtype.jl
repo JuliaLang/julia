@@ -3822,3 +3822,11 @@ end
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
+
+@testset "left UnionAll matching a var member of a Union whole" begin
+    VA, VB = Vector{<:Integer}, Vector{<:AbstractFloat}
+    U = Union{VA,VB}
+    # `T = U`, not the `T = VB` that matching the first parameter alone finds
+    @test Pair{U,U} <: Pair{Union{T,VA},T} where T
+    @test Pair{U,Ref{U}} <: Pair{Union{T,VA},Ref{T}} where T
+end

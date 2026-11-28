@@ -2970,6 +2970,20 @@ static int typeeq_is_dangling_key(jl_value_t *t, jl_stenv_t *e, typeeq_varctx_t 
     return jl_has_free_typevars(t) && !typeeq_vars_bound_in_env(t, e, wenv);
 }
 
+static int union_has_existential_var(jl_value_t *u, jl_stenv_t *e)
+{
+    int n = jl_count_union_components(u);
+    for (int i = 0; i < n; i++) {
+        jl_value_t *c = jl_nth_union_component(u, i);
+        if (jl_is_typevar(c)) {
+            jl_varbinding_t *vb = lookup(e, (jl_tvar_t*)c);
+            if (vb && vb->existential)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (jl_is_uniontype(x)) {
@@ -3020,7 +3034,8 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 typeeq_subtype_kind_cover(xp0, y))
                 return 1;
         }
-        if (jl_is_unionall(x))
+        // a left `UnionAll` may also match an existential var member of `y` whole
+        if (jl_is_unionall(x) && (!union_has_existential_var(y, e) || pick_union_decision(e, 1) == 0))
             return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
         int ui = 1;
         if (jl_is_typevar(x)) {
