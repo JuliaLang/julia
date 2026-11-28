@@ -391,6 +391,35 @@ inline int jl_egal__bits(const jl_value_t *a JL_MAYBE_UNROOTED, const jl_value_t
 
 // object_id ------------------------------------------------------------------
 
+// While an image is being written, the id of a mutable object that is not
+// already in an image comes from a counter, in the order ids are first asked
+// for, instead of from its address. The image stores this id for each mutable
+// object, and the hash tables in it are laid out by it, so with address hashes
+// the bytes of the image change whenever an allocation lands elsewhere.
+// The table is keyed by address, so a freed object can pass its id on to a new
+// one at the same address. That only costs a repeated hash.
+static htable_t output_object_ids;
+static jl_mutex_t output_object_ids_lock;
+static uintptr_t output_object_ids_next;
+
+static uintptr_t mutable_object_id(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    uintptr_t bits = jl_astaggedvalue(v)->header;
+    if (bits & GC_PERM)
+        return ((uintptr_t*)v)[-2];
+    if (!jl_generating_output())
+        return inthash((uintptr_t)v);
+    JL_LOCK_NOGC(&output_object_ids_lock);
+    if (output_object_ids.table == NULL)
+        htable_new(&output_object_ids, 0);
+    void **bp = ptrhash_bp(&output_object_ids, v);
+    if (*bp == HT_NOTFOUND)
+        *bp = (void*)inthash(~++output_object_ids_next);
+    uintptr_t id = (uintptr_t)*bp;
+    JL_UNLOCK_NOGC(&output_object_ids_lock);
+    return id;
+}
+
 static uintptr_t bits_hash(const void *b, size_t sz) JL_NOTSAFEPOINT
 {
     switch (sz) {
@@ -444,10 +473,7 @@ static uintptr_t type_object_id_(jl_value_t *v, jl_varidx_t *env) JL_NOTSAFEPOIN
             i++;
             pe = pe->prev;
         }
-        uintptr_t bits = jl_astaggedvalue(v)->header;
-        if (bits & GC_PERM)
-            return ((uintptr_t*)v)[-2];
-        return inthash((uintptr_t)v);
+        return mutable_object_id(v);
     }
     if (tv == jl_uniontype_type) {
         return bitmix(bitmix(jl_object_id((jl_value_t*)tv),
@@ -569,10 +595,7 @@ static uintptr_t NOINLINE jl_object_id__cold(uintptr_t tv, jl_value_t *v) JL_NOT
             jl_module_t *m = (jl_module_t*)v;
             return m->hash;
         }
-        uintptr_t bits = jl_astaggedvalue(v)->header;
-        if (bits & GC_PERM)
-            return ((uintptr_t*)v)[-2];
-        return inthash((uintptr_t)v);
+        return mutable_object_id(v);
     }
     return immut_id_(dt, v, dt->hash);
 }

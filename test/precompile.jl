@@ -6502,6 +6502,32 @@ Sys.iswindows() && @testset "precompile jobserver skips a stale pool" begin
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "1"
 end
 
+@testset "objectid of a mutable object does not depend on its address while a cache file is written" begin
+    mkdepottempdir() do depot; mktempdir() do dir
+        mkpath(joinpath(dir, "src"))
+        write(joinpath(dir, "Project.toml"), "name = \"IdProbe\"\nuuid = \"a1a1a1a1-0000-0000-0000-000000000002\"\nversion = \"0.1.0\"\n")
+        write(joinpath(dir, "src", "IdProbe.jl"), """
+            module IdProbe
+            let junk = [Vector{UInt8}(undef, 100 + i) for i in 1:parse(Int, ENV["ID_PROBE_JUNK"])]
+                refs = Base.inferencebarrier([Ref(1), Ref(2), Ref(3)])
+                write(ENV["ID_PROBE_OUT"], join(objectid.(refs), ","))
+            end
+            end
+            """)
+        # the two builds allocate different amounts first, so the objects land at different addresses
+        ids = map((5, 2000)) do junk
+            out = joinpath(dir, "ids_$junk")
+            @test success(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir -e "using IdProbe"`,
+                                 "JULIA_DEPOT_PATH" => joinpath(depot, string(junk)),
+                                 "ID_PROBE_JUNK" => string(junk),
+                                 "ID_PROBE_OUT" => out))
+            read(out, String)
+        end
+        @test !isempty(ids[1])
+        @test ids[1] == ids[2]
+    end end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
