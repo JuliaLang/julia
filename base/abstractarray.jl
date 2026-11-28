@@ -1077,6 +1077,14 @@ function copyto!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyl
     copyto_unaliased!(deststyle, dest, srcstyle, src′)
 end
 
+_isboxcopy(axd::Tuple{Any}, axs::Tuple{Any}) = false
+_isboxcopy(axd::NTuple{N,Any}, axs::NTuple{N,Any}) where {N} = _boxprefix(axd, axs)
+_isboxcopy(axd, axs) = false
+_boxprefix(::Tuple{}, ::Tuple{}) = true
+_boxprefix(axd::Tuple{Any}, axs::Tuple{Any}) =
+    first(axs[1]) == first(axd[1]) && last(axs[1]) <= last(axd[1])
+_boxprefix(axd::Tuple, axs::Tuple) = axd[1] == axs[1] && _boxprefix(tail(axd), tail(axs))
+
 function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyle, src::AbstractArray)
     isempty(src) && return dest
     destinds, srcinds = LinearIndices(dest), LinearIndices(src)
