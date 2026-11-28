@@ -3904,3 +3904,11 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
     @test @elapsed(typeintersect(A, B)) < 10
 end
+
+@testset "left UnionAll matching a var member of a Union whole" begin
+    VA, VB = Vector{<:Integer}, Vector{<:AbstractFloat}
+    U = Union{VA,VB}
+    # `T = U`, not the `T = VB` that matching the first parameter alone finds
+    @test Pair{U,U} <: Pair{Union{T,VA},T} where T
+    @test Pair{U,Ref{U}} <: Pair{Union{T,VA},Ref{T}} where T
+end
