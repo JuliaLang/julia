@@ -6640,6 +6640,8 @@ struct UnionOrderW{T} end
 primitive type UnionOrder24 24 end
 module UnionOrderA; module Inner; struct T end; end; end
 module UnionOrderB; module Inner; struct T end; end; end
+# isbits, although its field is a union
+struct UnionOrderSel{T}; x::Union{Int8,UInt8}; end
 for (a, b) in Any[
         # beyond the third parameter
         (UnionOrder4{1,1,1,1}, UnionOrder4{1,1,1,2}),
@@ -6648,6 +6650,8 @@ for (a, b) in Any[
         (UnionOrderW{Type{Int8}}, UnionOrderW{Type{Int16}}),
         (UnionOrderW{Type{Int}}, UnionOrderW{Core.TypeEgal{Int}}),
         (UnionOrderW{Tuple{Int,Vararg{Int8}}}, UnionOrderW{Tuple{Int,Vararg{Int16}}}),
+        # parameters that the type cache cannot hash, which are compared as before
+        (UnionOrderW{Tuple{Int8,Union{Float32,Float64}}}, UnionOrderW{Tuple{Int16,Union{Float32,Float64}}}),
         # parameters of two kinds
         (UnionOrderW{Int8}, UnionOrderW{Union{Int8,Int16}}),
         (UnionOrderW{Union{}}, UnionOrderW{Union{Int8,Int16}}),
@@ -6661,6 +6665,8 @@ for (a, b) in Any[
         (UnionOrderW{reinterpret(UnionOrder24, (0x01, 0x00, 0x00))},
          UnionOrderW{reinterpret(UnionOrder24, (0x02, 0x00, 0x00))}),
         (UnionOrderW{Base}, UnionOrderW{Core}),
+        (UnionOrderW{Type{1}}, UnionOrderW{Type{2}}),
+        (UnionOrderW{UnionOrderSel{1}(Int8(1))}, UnionOrderW{UnionOrderSel{1}(UInt8(1))}),
         # the same name in two modules of the same name
         (UnionOrderA.Inner.T, UnionOrderB.Inner.T),
         (UnionOrderW{UnionOrderA.Inner}, UnionOrderW{UnionOrderB.Inner}),
@@ -6668,9 +6674,10 @@ for (a, b) in Any[
     @test Union{a, b} === Union{b, a}
 end
 @test Base.uniontypes(Union{UnionOrderB.Inner.T, UnionOrderA.Inner.T}) == Any[UnionOrderA.Inner.T, UnionOrderB.Inner.T]
-# The order cannot tell these pairs apart, so they keep the order they are written in. A
-# package image can merge a type with one whose parameters are only `==` to its own, so the
-# order does not look into a union, and sees a type variable as its upper bound.
+# Neither the order nor the comparison before it can tell these pairs apart, so they keep
+# the order they are written in. A package image can merge a type with one whose parameters
+# are only `==` to its own, so the order does not look into a union, and sees a type
+# variable as its upper bound.
 for (a, b) in Any[(UnionOrderW{Union{Int8,Int16}}, UnionOrderW{Union{Int8,Int32}}),
                   (UnionOrderW{Vector{Integer}}, UnionOrderW{Vector{<:Integer}})]
     @test Union{a, b}.a === a
@@ -6689,14 +6696,18 @@ for ts in ((UnionOrderW{Int8}, UnionOrderW{Vector}, UnionOrderW{Int16}),
         @test Union{ts[i], ts[j], ts[k]} === Union{ts...}
     end
 end
-# The order is a strict weak order: `lt[i, j]` says that `ts[i]` comes first in both
-# `Union{ts[i], ts[j]}` and `Union{ts[j], ts[i]}`, `eq[i, j]` that each keeps its order.
+# On these components the order is a strict weak order: `lt[i, j]` says that `ts[i]` comes
+# first in both `Union{ts[i], ts[j]}` and `Union{ts[j], ts[i]}`, `eq[i, j]` that each keeps
+# its order. Components with a parameter that the type cache cannot hash, e.g. a union, are
+# left out: the order cannot tell them apart and compares them as before, which is not
+# transitive.
 let ts = Any[UnionOrderW{p} for p in Any[
-        Int8, Int16, Union{}, Union{Int8,Int16}, Union{Int8,Int32}, Vector, Vector{Int},
+        Int8, Int16, Union{}, Vector, Vector{Int},
         Vector{Integer}, Vector{<:Integer}, Vector{<:AbstractFloat}, Vector{T} where T>:Int8,
         Tuple{Ref{T},Ref{T},Ref{S}} where {T,S}, Type{Int}, Type, Core.AnyType, Core.TypeEgal{Int},
         Tuple{Int,Vararg{Int8}}, NTuple{N,Int8} where N, 1, 2, :a, (:a, 1), (0x01, 2),
-        Base, Core, UnionOrderA.Inner, UnionOrderB.Inner,
+        Base, Core, UnionOrderA.Inner, UnionOrderB.Inner, Type{1}, Type{2},
+        UnionOrderSel{1}(Int8(1)), UnionOrderSel{1}(UInt8(1)),
         UnionOrderMarkA(1), UnionOrderMarkA(2), UnionOrderMarkB(1)]]
     n = length(ts)
     kept = [Base.uniontypes(Union{ts[i], ts[j]})[1] === ts[i] for i in 1:n, j in 1:n]

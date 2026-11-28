@@ -5470,27 +5470,40 @@ end
 
 # A package image stores the selector of an isbits union as an index into its components,
 # so two packages that write the same union in different orders must agree on that order.
+# The second pair, whose components the order compares as before, is loaded the other way
+# round.
 precompile_test_harness("union component order") do dir
-    for (name, union) in ("UnionOrderLeft" => "Union{X, Y}", "UnionOrderRight" => "Union{Y, X}")
+    pairs = ((("UnionOrderLeft", "UnionOrderRight"),
+              "@NamedTuple{a::Int8}", "@NamedTuple{b::Int8}", "X((1,))", "Y((2,))"),
+             (("UnionOrderLeft2", "UnionOrderRight2"),
+              "Val{Tuple{Int8,Union{Float32,Float64}}}", "Val{Tuple{Int16,Union{Float32,Float64}}}", "X()", "Y()"))
+    for ((left, right), X, Y, x, y) in pairs, (name, union) in (left => "Union{X, Y}", right => "Union{Y, X}")
         write(joinpath(dir, "$name.jl"),
               """
               module $name
-                  const X = @NamedTuple{a::Int8}
-                  const Y = @NamedTuple{b::Int8}
+                  const X = $X
+                  const Y = $Y
+                  const x = $x
+                  const y = $y
                   const U = $union
-                  const M = U[(a=Int8(1),), (b=Int8(2),)]
-                  const R = Ref{U}((a=Int8(1),))
+                  const M = U[x, y]
+                  const R = Ref{U}(x)
               end
               """)
         @test Base.compilecache(Base.PkgId(name)) isa Tuple
     end
-    @eval using UnionOrderLeft, UnionOrderRight
-    invokelatest() do
-        @test UnionOrderLeft.U === UnionOrderRight.U
-        for m in (UnionOrderLeft, UnionOrderRight)
-            @test m.M[1] === (a=Int8(1),)
-            @test m.M[2] === (b=Int8(2),)
-            @test m.R[] === (a=Int8(1),)
+    for (i, (names, _)) in enumerate(pairs)
+        for name in (i == 1 ? names : reverse(names))
+            @eval using $(Symbol(name))
+        end
+        invokelatest() do
+            ms = [Base.root_module(Base.PkgId(name)) for name in names]
+            @test ms[1].U === ms[2].U
+            for m in ms
+                @test m.M[1] === m.x
+                @test m.M[2] === m.y
+                @test m.R[] === m.x
+            end
         end
     end
 end
