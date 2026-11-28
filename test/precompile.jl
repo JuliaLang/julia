@@ -5567,6 +5567,38 @@ precompile_test_harness("union component order") do dir
     end
 end
 
+# The type cache merges two types whose parameters are only `==`, such as the `X` of the two
+# packages of each pair, so both images must order `Union{X, Y}` alike whichever spelling
+# they see. The second pair is loaded the other way round.
+precompile_test_harness("union component order of merged types") do dir
+    pairs = (("UnionOrderSpell1" => "Union{Tuple{Int8},Tuple{Int16}}", "UnionOrderSpell2" => "Tuple{Union{Int8,Int16}}"),
+             ("UnionOrderSpell3" => "Tuple{Union{Int32,Int64}}", "UnionOrderSpell4" => "Union{Tuple{Int32},Tuple{Int64}}"))
+    for pair in pairs, (name, param) in pair
+        write(joinpath(dir, "$name.jl"),
+              """
+              module $name
+                  const X = Val{$param}
+                  const Y = Val{Vector}
+                  const M = Union{X, Y}[X(), Y()]
+              end
+              """)
+        @test Base.compilecache(Base.PkgId(name)) isa Tuple
+    end
+    for pair in pairs
+        for (name, _) in pair
+            @eval using $(Symbol(name))
+        end
+        invokelatest() do
+            ms = [Base.root_module(Base.PkgId(name)) for (name, _) in pair]
+            @test ms[1].X === ms[2].X
+            for m in ms
+                @test m.M[1] === m.X()
+                @test m.M[2] === m.Y()
+            end
+        end
+    end
+end
+
 # Interactive precompile output has to keep its colors: a TTY's implied `:color` must survive
 # the driver's conversion of a raw stream to `IOContext{IO}` (#62970 dropped it). Run a real
 # precompile in a child whose stderr is a pty and look for the color escapes in its output.
