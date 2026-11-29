@@ -8251,6 +8251,48 @@ let T = T44614_3{L,2} where L
     @test fieldoffset(T{1}, 2) == 24
 end
 
+# union members that become one type once a parameter is substituted
+struct CoincidingUnion{A,B}
+    a::A
+    b::Union{Val{B},Val{1}}
+    c::Int8
+end
+let T = CoincidingUnion{Int8}
+    @test_throws ErrorException sizeof(T.body)
+    @test fieldoffset(T{1}, 3) == 1
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(T{1}(5, Val(1), 7))) === Int8(7)
+end
+# a field whose `UnionAll` bounds mention a parameter
+struct BoundedUnionAllField{B}
+    b::(Val{S} where B<:S<:B)
+end
+@test_throws ErrorException sizeof(BoundedUnionAllField.body)
+# members with different type names merge when one becomes a subtype of the other
+abstract type AbsorbingUnionAbs{T} end
+struct AbsorbingUnionConc <: AbsorbingUnionAbs{Int}
+    x::Int8
+end
+struct AbsorbingUnion{T}
+    a::Union{AbsorbingUnionConc,AbsorbingUnionAbs{T}}
+    c::Int8
+end
+@test fieldtype(AbsorbingUnion{Int}, 1) === AbsorbingUnionAbs{Int}
+@test_throws ErrorException sizeof(AbsorbingUnion.body)
+# a field `UnionAll` with no free typevars is unchanged by substitution
+struct ClosedUnionAllField{X}
+    a::Ptr{X}
+    b::(Union{Val{A},Val{1}} where A)
+    c::Int8
+end
+@test sizeof(ClosedUnionAllField.body) == sizeof(ClosedUnionAllField{Int})
+# boxed members that merge leave the layout alone
+struct BoxedMergeUnion{T}
+    a::Union{Nothing,Vector{T},Vector{Int}}
+    c::Int8
+end
+@test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
+
 # Issue #34206/34207
 function mre34206(a, n)
     va = view(a, :)
