@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")

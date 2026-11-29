@@ -9,10 +9,15 @@ if Sys.isunix() && !Sys.isapple()
     # assume case-sensitive filesystems, don't have to do anything
     isfile_casesensitive(path) = isaccessiblefile(path)
 elseif Sys.iswindows()
-    # GetLongPathName Win32 function returns the case-preserved filename on NTFS.
+    # Compare against the case-preserved filename in the directory entry.
     function isfile_casesensitive(path)
         isaccessiblefile(path) || return false  # Fail fast
-        basename(Filesystem.longpath(path)) == basename(path)
+        name = basename(path)
+        isempty(name) && return false # e.g. a trailing path separator, which `stat` ignores
+        # Filesystem queries can block.
+        matches = @ccall gc_safe=true jl_win_filename_matches(path::Cwstring, name::Cwstring)::Cint
+        # Accept existing files if the directory entry cannot be read (e.g. permission denied).
+        return matches != 0
     end
 elseif Sys.isapple()
     # HFS+ filesystem is case-preserving. The getattrlist API returns
