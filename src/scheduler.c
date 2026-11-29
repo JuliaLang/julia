@@ -9,10 +9,35 @@
 #include "julia_internal.h"
 #include "threading.h"
 
+#ifdef _OS_WINDOWS_
+#include <mmsystem.h> // hidden by LEAN_AND_MEAN
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+
+#ifdef _OS_WINDOWS_
+// Windows wakes a thread from a timed wait on its clock interrupt, which by
+// default arrives every 15.625 ms. A timer therefore fires up to that much late:
+// `sleep(0.001)` takes 15 ms. While the event loop waits for a timer that is due
+// soon, ask for an interrupt every millisecond instead. The request is confined
+// to that wait, because a higher interrupt rate costs power.
+#define JL_SHORT_TIMEOUT_MS 50
+
+// Returns non-zero if `uv_run` is about to wait on `loop` for a timer that is
+// due soon and the clock interrupt period was shortened for it, in which case
+// the caller must call `timeEndPeriod(1)` once `uv_run` returns.
+static int shorten_clock_period_for_timeout(uv_loop_t *loop) JL_NOTSAFEPOINT
+{
+    uv_update_time(loop); // `uv_backend_timeout` is relative to the loop's cached time
+    int timeout = uv_backend_timeout(loop); // 0: will not wait, -1: no timer
+    if (timeout <= 0 || timeout > JL_SHORT_TIMEOUT_MS)
+        return 0;
+    return timeBeginPeriod(1) == TIMERR_NOERROR;
+}
+#endif
 
 // thread sleep state
 
@@ -583,9 +608,16 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         uv_loop_t *loop = jl_global_event_loop();
                         loop->stop_flag = 0;
                         jl_uv_loop_unwatched = 0;
+#ifdef _OS_WINDOWS_
+                        int short_period = shorten_clock_period_for_timeout(loop);
+#endif
                         JULIA_DEBUG_SLEEPWAKE( ptls->uv_run_enter = cycleclock() );
                         active = uv_run(loop, UV_RUN_ONCE);
                         JULIA_DEBUG_SLEEPWAKE( ptls->uv_run_leave = cycleclock() );
+#ifdef _OS_WINDOWS_
+                        if (short_period)
+                            timeEndPeriod(1);
+#endif
                         jl_gc_safepoint();
                     }
                     JL_UV_UNLOCK();
