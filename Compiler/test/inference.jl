@@ -6717,6 +6717,18 @@ end |> Compiler.is_foldable
     @invoke invoke_concretized2(42::Integer)
 end === :integer
 
+# Semi-concrete evaluation must fold the target of `:invoke`, not the ordinary dispatch target (#65302).
+function irinterp_invoke_pair(value::Int, other)
+    tag = @noinline invoke(invoke_concretized2, Tuple{Integer}, value)
+    return tag, other
+end
+for owner in (nothing, Ref(nothing))
+    interp = Compiler.NativeInterpreter(; inf_params=Compiler.InferenceParams(; cache_owner=owner))
+    @test fully_eliminated((Int,); interp, retval=:integer) do other
+        first(irinterp_invoke_pair(42, other))
+    end
+end
+
 # Test that abstract_apply doesn't fail to fully infer if the result is unused
 struct FiniteIteration
     n::Int

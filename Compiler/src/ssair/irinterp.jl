@@ -14,14 +14,24 @@ function collect_limitations!(@nospecialize(typ), sv::IRInterpretationState)
     return typ
 end
 
+function concrete_eval_invoke_target(interp::AbstractInterpreter, ci::CodeInstance, world::UInt)
+    (ci.owner === nothing || ci_has_invoke(ci)) && return ci
+    if ci.owner === cache_owner(interp) && ci.def isa MethodInstance
+        return get(InternalCodeCache(nothing, world), ci.def, nothing)
+    end
+    return nothing
+end
+
 function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, argtypes::Vector{Any}, parent::IRInterpretationState)
     world = get_inference_world(interp)
     effects = decode_effects(ci.ipo_purity_bits)
     if (is_foldable(effects) && is_all_const_arg(argtypes, #=start=#1) &&
-        (is_nonoverlayed(interp) || is_nonoverlayed(effects)))
-        args = collect_const_args(argtypes, #=start=#1)
+        (is_nonoverlayed(interp) || is_nonoverlayed(effects)) &&
+        (target = concrete_eval_invoke_target(interp, ci, world)) !== nothing)
+        callee = singleton_type(argtypes[1])
+        args = collect_const_args(argtypes, #=start=#2)
         value = try
-            Core._call_in_world_total(world, args...)
+            Core._call_in_world_total(world, invoke, callee, target, args...)
         catch
             return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
         end
