@@ -1034,6 +1034,8 @@ end
 function _generate_unsafe_getindex!_body(N::Int)
     quote
         @inline
+        R = _boxregion(src, I)
+        R === nothing || _getindex_hooks!(dest, src, R) === nothing || return dest
         D = eachindex(dest)
         Dy = _prechecked_iterate(D)
         @inbounds @nloops $N j d->I[d] begin
@@ -1061,6 +1063,33 @@ end
 
 @noinline throw_checksize_error(A, sz) = throw(DimensionMismatch("output array is the wrong size; expected $sz, got $(size(A))"))
 
+_boxregion(A::AbstractArray, I::Tuple) = nothing
+_boxregion(A::AbstractArray{<:Any,N}, I::NTuple{N,Union{Int,OrdinalRange{Int,Int}}}) where {N} =
+    CartesianIndices(map(_boxrange, I))
+_boxregion(A::AbstractArray, I::Tuple{AbstractUnitRange{Int}}) = UnitRange{Int}(I[1])
+_boxregion(A::AbstractVector, I::Tuple{AbstractUnitRange{Int}}) = UnitRange{Int}(I[1])
+_boxrange(i::Int) = i:i
+_boxrange(r::OrdinalRange{Int,Int}) = r
+
+function _getindex_hooks!(dest::AbstractArray, src::AbstractArray, R)
+    @inline
+    isempty(R) && return nothing
+    Rdest = _prefix(dest, length(dest))
+    copyto_dest!(dest, Rdest, src, R) === nothing || return dest
+    return copyto_src!(dest, Rdest, src, R)
+end
+
+_setindex_box!(A::AbstractArray, R, x, I::Tuple) = nothing
+function _setindex_box!(A::AbstractArray, R::Union{UnitRange{Int},CartesianIndices}, x::AbstractArray, I::Tuple)
+    setindex_shape_check(x, index_sizes(I...))
+    isempty(R) || _setindex_regions!(A, R, _unreshape(x))
+    return A
+end
+
+_setindex_regions!(A::AbstractArray, R, x::AbstractArray) = _copyregions!(A, R, x, _prefix(x, length(x)))
+_setindex_regions!(A::AbstractArray, R::CartesianIndices{N}, x::AbstractArray{<:Any,N}) where {N} =
+    size(R) == size(x) ? _copyregions!(A, R, x, CartesianIndices(x)) : _copyregions!(A, R, x, _prefix(x, length(x)))
+
 ## setindex! ##
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
     @inline
@@ -1071,6 +1100,7 @@ end
 
 function _generate_unsafe_setindex!_body(N::Int)
     quote
+        _setindex_box!(A, _boxregion(A, I), x, I) === nothing || return A
         x′ = unalias(A, x)
         @nexprs $N d->(I_d = unalias(A, I[d]))
         setindex_shape_check(x′, @ncall $N index_sizes I)
