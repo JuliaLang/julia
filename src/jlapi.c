@@ -1086,6 +1086,40 @@ static void lock_low32(void) JL_NOTSAFEPOINT
     return;
 }
 
+// Windows lowers the quality of service of a process it considers to be doing
+// background work: its threads are then scheduled on the efficiency cores of a
+// hybrid CPU, and at a reduced clock frequency, even while they are busy. A
+// `julia` process without a focused window (a precompilation worker, a process
+// started by an editor or over ssh) is classified this way once it has been idle
+// for a moment. Opt out, so that the scheduler treats our threads as it would
+// those of a foreground program.
+static void disable_power_throttling(void) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    // `PROCESS_POWER_THROTTLING_STATE` (processthreadsapi.h), which older
+    // mingw-w64 headers do not declare
+    struct {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } state = {
+        1, // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        0x1, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED: take control of this policy...
+        0 // ...and turn it off
+    };
+    typedef BOOL (WINAPI *set_process_information_t)(HANDLE, int, LPVOID, DWORD);
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32 == NULL)
+        return;
+    set_process_information_t set_process_information =
+        (set_process_information_t)(void(*)(void))GetProcAddress(kernel32, "SetProcessInformation");
+    // This information class exists since Windows 10 version 1709. The call
+    // fails on older versions, which do not throttle processes this way.
+    if (set_process_information != NULL)
+        set_process_information(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &state, sizeof(state));
+#endif
+}
+
 #ifdef _OS_LINUX_
 static void rr_detach_teleport(void) JL_NOTSAFEPOINT {
 #define RR_CALL_BASE 1000
@@ -1148,6 +1182,7 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTE
 
     // No-op on non-windows
     lock_low32();
+    disable_power_throttling();
 
     libsupport_init();
     int lisp_prompt = (argc >= 2 && strcmp((char*)argv[1],"--lisp") == 0);

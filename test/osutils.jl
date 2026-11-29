@@ -61,6 +61,22 @@ if Sys.iswindows()
             @test !occursin("\\\\", path)
         end
     end
+
+    @testset "julia opts out of power throttling" begin
+        # a `PROCESS_POWER_THROTTLING_STATE`: version, control mask, state mask
+        state = Ref((UInt32(1), UInt32(0), UInt32(0)))
+        ok = ccall((:GetProcessInformation, "kernel32"), stdcall, Cint,
+                   (Ptr{Cvoid}, Cint, Ptr{Cvoid}, UInt32),
+                   ccall(:GetCurrentProcess, stdcall, Ptr{Cvoid}, ()),
+                   4 #= ProcessPowerThrottling =#, state, sizeof(state))
+        # this information class does not exist before Windows 10 version 1709
+        if ok != 0
+            _, control_mask, state_mask = state[]
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x00000001
+            @test control_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
+            @test state_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED == 0
+        end
+    end
 end
 
 if Sys.islinux() && Sys.which("readelf") !== nothing
