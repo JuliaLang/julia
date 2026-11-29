@@ -510,6 +510,14 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
         }
 
         jl_cpu_pause();
+#ifdef _OS_WINDOWS_
+        // Windows parks idle cores, and prefers to place a thread that becomes
+        // ready on a core that is already running something rather than to wake
+        // a parked one. A thread that one of us just woke up can thereby end up
+        // waiting for the core that we are spinning on. Let it run: this returns
+        // immediately if no thread is ready to run on our core.
+        SwitchToThread();
+#endif
         jl_ptls_t ptls = ct->ptls;
         if (sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
             // acquire sleep-check lock
