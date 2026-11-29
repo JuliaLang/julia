@@ -1062,10 +1062,6 @@ function copyto!(dest::AbstractArray, src::AbstractArray)
     isempty(src) && return dest
     @boundscheck length(src) <= length(dest) || throw_boundserror(dest, LinearIndices(src))
     src′ = unalias(dest, src)
-    if dest isa BitArray
-        # avoid ambiguities with other copyto!(::AbstractArray, ::SourceArray) methods
-        return _copyto_bitarray!(dest, src′)
-    end
     copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(src′), src′)
 end
 
@@ -1112,9 +1108,20 @@ _rangestyle(A::AbstractArray) = IndexStyle(A)
 _rangestyle(A::AbstractVector) = IndexLinear()
 
 _copyregions!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
-    _copyto_loops!(dest, Rdest, unalias(dest, src), Rsrc)
+    _copyto_hooks!(dest, Rdest, unalias(dest, src), Rsrc)
 _copyregions_unaliased!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
-    _copyto_loops!(dest, Rdest, src, Rsrc)
+    _copyto_hooks!(dest, Rdest, src, Rsrc)
+
+function _copyto_hooks!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
+    copyto_dest!(dest, Rdest, src, Rsrc) === nothing || return dest
+    copyto_src!(dest, Rdest, src, Rsrc) === nothing || return dest
+    return _copyto_loops!(dest, Rdest, src, Rsrc)
+end
+
+_contiguous_start(A::AbstractArray, R::AbstractUnitRange{Int}) = first(R)
+
+copyto_dest!(dest, Rdest, src, Rsrc) = nothing
+copyto_src!(dest, Rdest, src, Rsrc) = nothing
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray)
     @_propagate_inbounds_meta

@@ -901,11 +901,19 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool,
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 
-function copyto_unaliased!(::IndexLinear, dest::AbstractArray, ::IndexStyle, src::LogicalIndex)
-    isempty(src) && return dest
-    i = first(LinearIndices(dest)) - 1
-    @inbounds for a in src
-        dest[i+=1] = a
+function copyto_src!(dest::AbstractArray, Rdest, src::LogicalIndex, Rsrc::AbstractUnitRange{Int})
+    skip, n = first(Rsrc) - 1, length(Rsrc)
+    F = _cursor(dest, Rdest)
+    y = _prechecked_iterate(F)
+    for x in src
+        if skip > 0
+            skip -= 1
+            continue
+        end
+        (I, st) = y::NTuple{2,Any}
+        @inbounds dest[I] = x
+        (n -= 1) == 0 && break
+        y = _prechecked_iterate(F, st)
     end
     return dest
 end
@@ -1211,6 +1219,17 @@ function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
     @boundscheck checkbounds(src, last(Rsrc))
     return _copyregions!(dest, Rdest, src, Rsrc)
 end
+
+function _contiguous_start(A::AbstractArray{<:Any,N}, R::CartesianIndices{N}) where {N}
+    _iscontiguousbox(axes(A), R.indices) || return nothing
+    return @inbounds LinearIndices(A)[first(R)]
+end
+_contiguous_start(A::AbstractArray, R::CartesianIndices) = nothing
+
+_iscontiguousbox(::Tuple{}, ::Tuple{}) = true
+_iscontiguousbox(axs::Tuple, inds::Tuple) =
+    inds[1] == axs[1] ? _iscontiguousbox(tail(axs), tail(inds)) :
+        (step(inds[1]) == 1 || length(inds[1]) == 1) && all(r -> length(r) == 1, tail(inds))
 
 function _copyto_loops!(dest::AbstractArray, Rdest::CartesianIndices{N},
                         src::AbstractArray, Rsrc::CartesianIndices{N}) where {N}

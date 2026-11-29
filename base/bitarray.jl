@@ -469,9 +469,15 @@ function copyto!(dest::BitArray, src::Array)
     return unsafe_copyto!(dest, 1, src, 1, length(src))
 end
 
-function _copyto_loops!(dest::BitArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
-    copy_to_bitarray_chunks!(dest.chunks, first(Rdest), src, first(Rsrc), length(Rsrc))
+function copyto_dest!(dest::BitArray, Rdest::AbstractUnitRange{Int}, src::Array, Rsrc::AbstractUnitRange{Int})
+    copy_to_bitarray_chunks!(dest.chunks, first(Rdest), src, first(Rsrc), length(Rdest))
     return dest
+end
+
+function copyto_dest!(dest::BitArray, Rdest, src::AbstractArray, Rsrc)
+    d = _contiguous_start(dest, Rdest)
+    d === nothing && return nothing
+    return _copyto_bitarray!(dest, d, src, Rsrc)
 end
 
 function reshape(B::BitArray{N}, dims::NTuple{N,Int}) where N
@@ -509,29 +515,38 @@ function BitArray{N}(A::AbstractArray{T,N}) where N where T
     return B::BitArray{N}
 end
 
-function _copyto_bitarray!(B::BitArray, A::AbstractArray)
-    l = length(A)
-    l == 0 && return B
+_copyto_bitarray!(B::BitArray, A::AbstractArray) =
+    isempty(A) ? B : _copyto_bitarray!(B, 1, A, _prefix(A, length(A)))
+
+function _copyto_bitarray!(B::BitArray, d::Int, A::AbstractArray, R)
     Bc = B.chunks
-    nc = num_bit_chunks(l)
-    Ai = first(eachindex(A))
-    @inbounds begin
-        for i = 1:nc-1
-            c = UInt64(0)
+    F = _cursor(A, R)
+    y = _prechecked_iterate(F)
+    k = d - 1
+    n = length(R)
+    @inbounds while n > 0
+        i = _div64(k) + 1
+        j0 = _mod64(k)
+        w = min(64 - j0, n)
+        c = UInt64(0)
+        if w == 64
             for j = 0:63
-                c |= (UInt64(convert(Bool, A[Ai])::Bool) << j)
-                Ai = nextind(A, Ai)
+                (I, st) = y::NTuple{2,Any}
+                c |= UInt64(convert(Bool, A[I])::Bool) << j
+                y = _prechecked_iterate(F, st)
             end
             Bc[i] = c
+        else
+            for j = j0:j0+w-1
+                (I, st) = y::NTuple{2,Any}
+                c |= UInt64(convert(Bool, A[I])::Bool) << j
+                y = _prechecked_iterate(F, st)
+            end
+            msk = _msk_end(w) << j0
+            Bc[i] = c | (Bc[i] & ~msk)
         end
-        c = UInt64(0)
-        tail = _mod64(l - 1) + 1
-        for j = 0:tail-1
-            c |= (UInt64(convert(Bool, A[Ai])::Bool) << j)
-            Ai = nextind(A, Ai)
-        end
-        msk = _msk_end(tail)
-        Bc[nc] = (c & msk) | (Bc[nc] & ~msk)
+        k += w
+        n -= w
     end
     return B
 end
