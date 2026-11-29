@@ -744,6 +744,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
         jl_atomic_store_relaxed(&codeinst->invoke, jl_fptr_const_return);
     }
     codeinst->time_infer_total = 0;
+    codeinst->time_infer_cache_saved = 0;
     codeinst->time_infer_self = 0;
     jl_atomic_store_relaxed(&codeinst->time_compile, 0);
     jl_atomic_store_relaxed(&codeinst->flags, 0);
