@@ -3154,11 +3154,10 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             }
             size_t nf = jl_nfields(names_tup);
             size_t first_dup = nf;
-            if (nf > 32) {
-                // find the first repeated name with a hash table instead of the
-                // quadratic scan below, up to the first name that is not a Symbol
-                // (the loop below reports it); nothing here allocates or throws
-                // while `seen` is live
+            if (nf > 1) {
+                // find the first repeated name with a hash table, up to the first
+                // name that is not a Symbol (the loop below reports it); nothing
+                // here allocates or throws while `seen` is live
                 jl_datatype_t *names_dt = (jl_datatype_t*)jl_typeof(names_tup);
                 htable_t seen;
                 htable_new(&seen, nf);
@@ -3182,13 +3181,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                         jl_type_error_rt("NamedTuple", "name", (jl_value_t*)jl_symbol_type, ni);
                     invalid = 1; break;
                 }
-                int dup = 0;
-                if (nf > 32)
-                    dup = (i == first_dup);
-                else
-                    for (size_t j = 0; j < i && !dup; j++)
-                        dup = (ni == jl_fieldref_noalloc(names_tup, j));
-                if (dup) {
+                if (i == first_dup) {
                     if (!nothrow)
                         jl_errorf("duplicate field name in NamedTuple: \"%s\" is not unique", jl_symbol_name((jl_sym_t*)ni));
                     invalid = 1; break;
