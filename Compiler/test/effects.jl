@@ -1129,6 +1129,17 @@ function isdefined_alias_loop(t::Tuple)
 end
 @test Compiler.is_nothrow(Base.infer_effects(isdefined_alias_loop, (Tuple{String,String},)))
 
+# ... and when two `@isdefined` results of the same slot merge
+function isdefined_merged(b1::Bool, b2::Bool)
+    if b1
+        x = 1
+    end
+    c = b2 ? @isdefined(x) : @isdefined(x)
+    c && return x
+    return 0
+end
+@test Compiler.is_nothrow(Base.infer_effects(isdefined_merged, (Bool, Bool)))
+
 # Effects of Base.hasfield (#50198)
 hf50198(s) = hasfield(typeof((;x=1, y=2)), s)
 f50198() = (hf50198(Ref(:x)[]); nothing)
@@ -1799,6 +1810,7 @@ const const_field_effects = ConstFieldEffects("a", "b", C_NULL)
 @test !Compiler.is_consistent(Base.infer_effects(() -> const_field_effects.b, ()))
 abstract type AbstractConstFieldEffects end
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, 1), (Any,)))
+@test !Compiler.is_immutable_type(Union{Nothing, T} where T)
 @test !Compiler.is_consistent(Base.infer_effects(x -> x.a, (AbstractConstFieldEffects,)))
 # `Memory` and `MemoryRef` data pointers are relocated by staticdata.c
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
@@ -1827,4 +1839,22 @@ relocatable_ptr(m) = m.ptr
 @test !fully_eliminated(() -> getfield(relocatable_refs[1], :ptr_or_offset), ())
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
+end
+
+# comparing effects whose `:consistent` conditions differ
+let c(v) = Compiler.Effects(Compiler.EFFECTS_TOTAL; consistent=v)
+    NR = Compiler.CONSISTENT_IF_NOTRETURNED
+    IM = Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY
+    AF = Compiler.ALWAYS_FALSE
+    @test !Compiler.is_better_effects(c(NR), c(IM))
+    @test !Compiler.is_better_effects(c(IM), c(NR))
+    @test !Compiler.is_better_effects(c(NR | IM), c(IM))
+    @test Compiler.is_better_effects(c(NR), c(NR | IM))
+    @test Compiler.is_better_effects(c(AF), Compiler.Effects(c(AF); nothrow=false))
+end
+
+# `GC.@preserve` markers are effect-free globally, not effect-free if inaccessiblememonly
+let src = code_typed1(x -> GC.@preserve(x, 1), (Vector{Int},); optimize=false)
+    i = findfirst(x -> isexpr(x, :gc_preserve_begin), src.code)::Int
+    @test iszero(src.ssaflags[i] & Compiler.IR_FLAG_EFIIMO)
 end

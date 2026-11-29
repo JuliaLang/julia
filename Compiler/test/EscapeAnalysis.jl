@@ -288,6 +288,21 @@ end
         @test has_return_escape(result.state[Argument(2)], r)
         @test !has_all_escape(result.state[Argument(2)])
     end
+
+    let # setfield! with an explicit ordering
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :not_atomic)
+            nothing
+        end
+        @test !has_thrown_escape(result.state[Argument(2)])
+        @test !has_thrown_escape(result.state[Argument(3)])
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :release) # throws since `x` is not an atomic field
+            nothing
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+        @test has_thrown_escape(result.state[Argument(3)])
+    end
 end
 
 @testset "flow-sensitivity" begin
@@ -1726,6 +1741,53 @@ end
     @test allunique(hash.([NoEscape(), ArgEscape(), ReturnEscape(1), ThrownEscape(1),
                            AllEscape(), EscapeInfo(NoEscape(), IndexableFields(2)),
                            EscapeInfo(NoEscape(), Unindexable())]))
+end
+
+@testset "⊑ₑ respects ==" begin
+    ⊑ₑ, ⊥ = EscapeAnalysis.:⊑ₑ, EscapeAnalysis.⊥
+    x = ignore_argescape(⊥)
+    @test x == ⊥ && x !== ⊥
+    @test x ⊑ₑ ⊥
+end
+
+# escape information has to reach every element of an alias set, however the set was merged
+@testset "alias set propagation" begin
+    EA = EscapeAnalysis
+    isalltop(estate, idxs) = all(i -> estate.escapes[i] === EA.⊤, idxs)
+    let estate = EA.EscapeState(0, 4)
+        EA.propagate_changes!(estate, EA.Change[
+            EA.AliasChange(1, 2), EA.AliasChange(3, 4), EA.AliasChange(2, 4)])
+        @test sort!(EA.getaliases(1, estate)) == 1:4
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(1, EA.ReturnEscape(1))])
+        @test all(i -> has_return_escape(estate.escapes[i]), 1:4)
+        @test !isalltop(estate, 1:4)
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(4, EA.⊤)])
+        @test isalltop(estate, 1:4)
+        @test !EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(3, EA.ReturnEscape(2))])
+        @test isalltop(estate, 1:4)
+    end
+    let estate = EA.EscapeState(0, 7)
+        EA.propagate_changes!(estate, EA.Change[EA.AliasChange(1, 2), EA.EscapeChange(1, EA.⊤)])
+        EA.propagate_changes!(estate, EA.Change[EA.AliasChange(3, 4), EA.AliasChange(4, 5)])
+        @test isalltop(estate, 1:2) && !any(i -> estate.escapes[i] === EA.⊤, 3:7)
+        @test EA.propagate_changes!(estate, EA.Change[EA.AliasChange(2, 5), EA.AliasChange(5, 6)])
+        @test sort!(EA.getaliases(3, estate)) == 1:6
+        @test isalltop(estate, 1:2) && !any(i -> estate.escapes[i] === EA.⊤, 3:7)
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(1, EA.ReturnEscape(1))])
+        @test all(i -> has_return_escape(estate.escapes[i]), 3:6)
+        @test !any(i -> estate.escapes[i] === EA.⊤, 3:6)
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(2, EA.⊤)])
+        @test isalltop(estate, 1:6)
+        @test estate.escapes[7] === EA.⊥ && EA.getaliases(7, estate) === nothing
+        EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(7, EA.⊤)])
+        EA.propagate_changes!(estate, EA.Change[EA.AliasChange(7, 1)])
+        @test !EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(7, EA.ReturnEscape(1))])
+        @test isalltop(estate, 1:7)
+        estate[SSAValue(3)] = EA.⊥
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(7, EA.ReturnEscape(1))])
+        @test has_return_escape(estate.escapes[3]) && estate.escapes[3] !== EA.⊤
+        @test isalltop(estate, [1, 2, 4, 5, 6, 7])
+    end
 end
 
 end # module test_EA

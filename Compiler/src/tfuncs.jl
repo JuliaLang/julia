@@ -189,8 +189,12 @@ add_tfunc(fpext, 2, 2, conversion_tfunc, 1)
 # arithmetic
 # ----------
 
-@nospecs math_tfunc(𝕃::AbstractLattice, args...) = math_tfunc(widenlattice(𝕃), args...)
-@nospecs math_tfunc(::JLTypeLattice, x, xs...) = widenconst(x)
+@nospecs math_tfunc(𝕃::AbstractLattice, x) = math_tfunc(widenlattice(𝕃), x)
+@nospecs math_tfunc(𝕃::AbstractLattice, x, y) = math_tfunc(widenlattice(𝕃), x, y)
+@nospecs math_tfunc(𝕃::AbstractLattice, x, y, z) = math_tfunc(widenlattice(𝕃), x, y, z)
+@nospecs math_tfunc(::JLTypeLattice, x) = widenconst(x)
+@nospecs math_tfunc(::JLTypeLattice, x, y) = widenconst(x)
+@nospecs math_tfunc(::JLTypeLattice, x, y, z) = widenconst(x)
 
 add_tfunc(neg_int, 1, 1, math_tfunc, 0)
 add_tfunc(add_int, 2, 2, math_tfunc, 1)
@@ -667,8 +671,6 @@ end
 end
 add_tfunc(Core._svec_ref, 2, 2, _svec_ref_tfunc, 1)
 @nospecs function typevar_tfunc(::AbstractLattice, n, lb_arg, ub_arg)
-    lb = Union{}
-    ub = Any
     ub_certain = lb_certain = true
     if isa(n, Const)
         nval = n.val
@@ -1004,17 +1006,16 @@ add_tfunc(isa, 2, 2, isa_tfunc, 1)
 end
 
 @nospecs function subtype_tfunc(𝕃::AbstractLattice, a, b)
-    a, isexact_a = instanceof_tfunc(a, false)
+    a′, isexact_a = instanceof_tfunc(a, false)
     b, isexact_b = instanceof_tfunc(b, false)
-    if !has_free_typevars(a) && !has_free_typevars(b)
-        if a <: b
-            if isexact_b || a === Bottom
+    if !has_free_typevars(a′) && !has_free_typevars(b)
+        if a′ <: b
+            if isexact_b || a′ === Bottom
                 return Const(true)
             end
-        else
-            if isexact_a || (b !== Bottom && !hasintersect(a, b))
-                return Const(false)
-            end
+        elseif isexact_a || (b !== Bottom && !hasintersect(a′, b))
+            # `a` may still be `Union{}`, which is a subtype of every `b`
+            hasintersect(widenconst(a), Core.TypeofBottom) || return Const(false)
         end
     end
     return Bool
@@ -1175,10 +1176,10 @@ end
     return getfield_tfunc(𝕃, s00, name)
 end
 @nospecs function getfield_tfunc(𝕃::AbstractLattice, s00, name, order, boundscheck)
+    # the `Vararg` may be empty, and then `order` is the boundscheck flag
+    isvarargtype(boundscheck) && return getfield_tfunc(𝕃, s00, name, order)
     hasintersect(widenconst(order), Symbol) || return Bottom
-    if !isvarargtype(boundscheck)
-        hasintersect(widenconst(boundscheck), Bool) || return Bottom
-    end
+    hasintersect(widenconst(boundscheck), Bool) || return Bottom
     return getfield_tfunc(𝕃, s00, name)
 end
 @nospecs function getfield_tfunc(𝕃::AbstractLattice, s00, name)
@@ -1568,18 +1569,19 @@ end
     else
         @assert false "unreachable"
     end
-    info = NoCallInfo()
     if nargs >= v_argi && RT !== Bottom
         # we may be able to refine this to a PartialStruct by analyzing `op(o.f, v)::T`
         # as well as compute the info for the method matches
         op = unwrapva(argtypes[op_argi])
         v = unwrapva(argtypes[v_argi])
         callinfo = abstract_call(interp, ArgInfo(nothing, Any[op, TF, v]), StmtInfo(true, si.saw_latestworld), vtypes, sv, #=max_methods=#1)
-        TF = Core.Box(TF)
-        RT = Core.Box(RT)
-        return Future{CallMeta}(callinfo, interp, sv) do callinfo, interp, sv
-            TF = TF.contents
-            RT = RT.contents
+        # `TF` and `RT` are not statically typed, so capture them in explicit boxes
+        # to make the type of the closure statically known
+        TF_box = Core.Box(TF)
+        RT_box = Core.Box(RT)
+        return Future{CallMeta}(callinfo, interp, sv) do callinfo, interp, _
+            local TF = TF_box.contents
+            local RT = RT_box.contents
             TF2 = tmeet(ipo_lattice(interp), callinfo.rt, widenconst(TF))
             if TF2 === Bottom
                 RT = Bottom
@@ -1590,7 +1592,7 @@ end
             return CallMeta(RT, Any, Effects(), info)
         end
     end
-    return Future(CallMeta(RT, Any, Effects(), info))
+    return Future(CallMeta(RT, Any, Effects(), NoCallInfo()))
 end
 
 # we could use tuple_tfunc instead of widenconst, but `o` is mutable, so that is unlikely to be beneficial
@@ -2331,32 +2333,41 @@ function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         if isa(x, Const)
             params[i] = typeof(x.val)
         else
-            x = isvarargtype(x) ? x : widenconst_split(x)
+            va = isvarargtype(x) ? x : nothing
+            x = va === nothing ? widenconst_split(x) : unwrapva(va)
             # since there don't exist any values whose runtime type are `Tuple{Type{...}}`,
             # here we should turn such `Type{...}`-parameters to valid parameters, e.g.
             # (::Type{Int},) -> Tuple{DataType} (or PartialStruct for more accuracy)
             # (::Union{Type{Int32},Type{Int64}}) -> Tuple{Type}
+            # and the same for the element type of a trailing `Vararg`
             if isTypeEgal(x)
-                anyinfo = true
-                params[i] = typeof(type_parameter(x))
+                anyinfo |= va === nothing
+                param = typeof(type_parameter(x))
             elseif isTypeEq(x)
-                anyinfo = true
+                anyinfo |= va === nothing
                 xparam = type_parameter(x)
                 # an `==`-only type value has no pinned `typeof` (#61323), except
                 # `Type{Union{}}` whose only value is `Union{}`
                 if xparam === Bottom
-                    params[i] = typeof(xparam)
+                    param = typeof(xparam)
                 else
-                    params[i] = Type
+                    param = Type
                 end
             elseif iskindtype(x)
-                params[i] = x
-            elseif !isvarargtype(x) && hasintersect(x, Type)
-                params[i] = Union{x, Type}
+                param = x
+            elseif hasintersect(x, Type)
+                param = Union{x, Type}
             elseif x === Union{}
                 return Bottom # argtypes is malformed, but try not to crash
             else
-                params[i] = x
+                param = x
+            end
+            if va === nothing
+                params[i] = param
+            elseif isdefined(va, :N)
+                params[i] = Vararg{param, va.N}
+            else
+                params[i] = Vararg{param}
             end
         end
     end
@@ -2532,7 +2543,7 @@ end
         lbt = Union{}
     end
 
-    ubt, ub_exact = instanceof_tfunc(ub)
+    ubt, _ub_exact = instanceof_tfunc(ub)
 
     t = (argt_exact ? Core.OpaqueClosure{argt, T} : Core.OpaqueClosure{<:argt, T}) where T
     t = lbt == ubt ? t{ubt} : (t{T} where lbt <: T <: ubt)
@@ -3307,7 +3318,7 @@ function current_scope_tfunc(::AbstractInterpreter, sv::InferenceState)
         pc = pchandler.enter_idx
     end
 end
-current_scope_tfunc(::AbstractInterpreter, ::IRInterpretationState) = Any
+current_scope_tfunc(::AbstractInterpreter, ::Union{IRInterpretationState,Nothing}) = Any
 
 hasvarargtype(argtypes::Vector{Any}) = !isempty(argtypes) && isvarargtype(argtypes[end])
 
@@ -3701,11 +3712,11 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
             if !hasintersect(af_argtype, ocargt)
                 return Future(CallMeta(Const(Union{}), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             end
-            rt = rewrap_unionall(uaft.parameters[2], aftw)
+            ocrt = rewrap_unionall(uaft.parameters[2], aftw)
             if aftw isa DataType
-                return Future(CallMeta(Const(rt), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
+                return Future(CallMeta(Const(ocrt), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             else
-                return Future(CallMeta(Type{<:rt}, Union{}, RT_CALL_EFFECTS, NoCallInfo()))
+                return Future(CallMeta(Type{<:ocrt}, Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             end
         end
     end
@@ -3721,8 +3732,8 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
     # Run the abstract_call without restricting abstract call
     # sites. Otherwise, our behavior model of abstract_call
     # below will be wrong.
+    old_restrict = isa(sv, InferenceState) && sv.restrict_abstract_call_sites
     if isa(sv, InferenceState)
-        old_restrict = sv.restrict_abstract_call_sites
         sv.restrict_abstract_call_sites = false
     end
     # TODO: Could pass vtypes here to enable Conditional/MustAlias refinements
@@ -3730,7 +3741,7 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
     # slot-dependent refinements will be widened. This is conservative but
     # may miss some precision opportunities.
     call = abstract_call(interp, ArgInfo(nothing, argtypes_vec), si, nothing, sv, #=max_methods=#-1)
-    tt = Core.Box(tt)
+    input_known = isa(tt, Const) || isconstType(tt)
     return Future{CallMeta}(call, interp, sv) do call, _, sv
         if isa(sv, InferenceState)
             sv.restrict_abstract_call_sites = old_restrict
@@ -3750,7 +3761,7 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
             # in two ways: both as being a subtype of this, and
             # because of LimitedAccuracy causes
             return CallMeta(Type{<:rt}, Union{}, RT_CALL_EFFECTS, info)
-        elseif isa(tt.contents, Const) || isconstType(tt.contents)
+        elseif input_known
             # input arguments were known for certain
             # XXX: this doesn't imply we know anything about rt
             return CallMeta(Const(rt), Union{}, RT_CALL_EFFECTS, info)
@@ -3768,12 +3779,12 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
     isvarargtype(argtypes[2]) && return Future(CallMeta(Bool, ArgumentError, EFFECTS_THROWS, NoCallInfo()))
     argtypes = argtypes[2:end]
     atype = argtypes_to_type(argtypes)
+    info = NoCallInfo()
     if atype === Union{}
         rt = Union{} # accidentally unreachable code
     else
         max_methods = get_max_methods(interp, max_methods_callee(singleton_type(argtypes[1]), argtypes), sv)
         matches = find_method_matches(interp, argtypes, atype; max_methods)
-        info = NoCallInfo()
         if isa(matches, FailedMethodMatch)
             rt = Bool # too many matches to analyze
         else
@@ -3805,6 +3816,7 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
         ft === Bottom && return CallMeta(Bool, Any, EFFECTS_THROWS, NoCallInfo())
         typeidx = 3
     elseif length(argtypes) == 2 && !isvarargtype(argtypes[2])
+        ft = nothing
         typeidx = 2
     else
         return CallMeta(Any, Any, Effects(), NoCallInfo())
@@ -3815,7 +3827,7 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
     if types === Bottom || !(unwrapped isa DataType) || unwrapped.name !== Tuple.name
         return CallMeta(Bool, Any, EFFECTS_THROWS, NoCallInfo())
     end
-    if typeidx == 3
+    if ft !== nothing
         isdispatchelem(ft) || return CallMeta(Bool, Any, Effects(), NoCallInfo()) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         types = rewrap_unionall(Tuple{ft, unwrapped.parameters...}, types)::Type
     end

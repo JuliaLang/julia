@@ -2190,7 +2190,7 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Type{<:Array}, Const(AbstractArray)) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray}) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray{Int}}) == Bool
-    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Const(false)
+    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Bool # Union{} <: AbstractArray{Int}
     @test subtype_tfunc(Type{<:Array{Real, 2}}, Const(AbstractArray{Real, 2})) === Const(true)
     @test subtype_tfunc(Type{Array{Real, 2}}, Const(AbstractArray{Int, 2})) === Const(false)
     @test subtype_tfunc(DataType, Int) === Bool
@@ -2234,6 +2234,8 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{Real}) === Const(true)
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{Integer}) === Bool
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{AbstractArray}) === Const(false)
+    @test subtype_tfunc(Type{<:Integer}, Type{String}) === Bool # Union{} <: String
+    @test subtype_tfunc(Union{Type{Int}, typeof(Union{})}, Type{String}) === Bool # Union{} <: String
 end
 
 let egal_tfunc
@@ -2511,7 +2513,13 @@ let tuple_tfunc(@nospecialize xs...) =
     @test tuple_tfunc(Union{Type{Int32},Type{Int64}}) === Tuple{Type}
     @test tuple_tfunc(DataType) === Tuple{DataType}
     @test tuple_tfunc(UnionAll) === Tuple{UnionAll}
+    # the element type of a trailing `Vararg` gets the same rewrite
+    @test tuple_tfunc(Vararg{Type{Int}}) === Tuple{Vararg{Type}}
+    @test tuple_tfunc(Vararg{Core.TypeEgal{Int}}) === Tuple{Vararg{DataType}}
+    @test tuple_tfunc(Int, Vararg{Union{Int,Type{Int}}, 2}) === Tuple{Int, Vararg{Union{Int,Type}, 2}}
 end
+tuple_splat_isa(v::Vector{Type{Int}}) = tuple(v...) isa Tuple{Vararg{Type{Int}}}
+@test !tuple_splat_isa(Type{Int}[Int, Int])
 
 function f23024(::Type{T}, ::Int) where T
     1 + 1
@@ -4806,6 +4814,17 @@ const DenseIdx = Union{IntRange,Integer}
 
 # Non uniformity in expressions with PartialTypeVar
 @test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), TypeVar)
+@test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), Union{Nothing, TypeVar})
+@test Compiler.:⊑(Compiler.optimizer_lattice(Compiler.NativeInterpreter()),
+                  Compiler.PartialTypeVar(TypeVar(:N), true, true), Any)
+# a `TypeVar` assigned in two merge blocks of a loop
+function partialtypevar_merge_loop(q)
+    h = nothing
+    q && @goto a
+    @label b; h = TypeVar(:T)
+    @label a; h = TypeVar(:T); @goto b
+end
+@test Base.infer_return_type(partialtypevar_merge_loop, (Bool,)) === Union{}
 let N = TypeVar(:N)
     𝕃 = Compiler.SimpleInferenceLattice.instance
     argtypes = Any[Compiler.Const(NTuple),
@@ -4944,6 +4963,10 @@ end
 @test Compiler.typesubtract(Tuple{String,Vararg{Int}}, Tuple{String,Int}, 0) == Tuple{String,Vararg{Int}}
 @test Compiler.typesubtract(NTuple{3, Real}, NTuple{3, Char}, 0) == NTuple{3, Real}
 @test Compiler.typesubtract(NTuple{3, Union{Real, Char}}, NTuple{2, Char}, 0) == NTuple{3, Union{Real, Char}}
+# `T` is diagonal in the first member alone but not in the whole union
+abstract type TypeSubtractAbstract end
+abstract type TypeSubtractParam{T} <: TypeSubtractAbstract end
+@test (Int8(1), 2) isa Compiler.typesubtract(Union{Tuple{T,T}, TypeSubtractParam{T}} where T, TypeSubtractAbstract, 4)
 
 @test Compiler.compatible_vatuple(Tuple{String,Vararg{Int}}, Tuple{String,Vararg{Int}})
 @test !Compiler.compatible_vatuple(Tuple{String,Int}, Tuple{String,Vararg{Int}})
@@ -6923,6 +6946,8 @@ fapplicable(; x) = x
 @test only(Base.return_types(gapplicable, (Int,))) === Val{true}
 @test only(Base.return_types(()) do; applicable(); end) === Union{}
 @test only(Base.return_types((Any,)) do x; Val(applicable(x...)); end) == Val
+# an argument type that no object has forms no signature
+@test only(Base.return_types((Some{Union{}},)) do x; applicable(sin, x); end) === Union{}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(+, 1, 2, x...)); end) == Val # could be improved to Val{true}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(+, 1, 2, 3, x...)); end) === Val{true}
 @test only(Base.return_types((Int,)) do x; Val(applicable(+, 1, x)); end) === Val{true}
@@ -7227,7 +7252,7 @@ end |> only == Val{true}
 
 # https://github.com/JuliaLang/julia/issues/51310
 @test code_typed() do
-    b{c} = d...
+    b = UnionAll(TypeVar(:c), d...)
 end |> only |> first isa Core.CodeInfo
 
 abstract_call_unionall_vararg(some::Some{Any}) = UnionAll(some.value...)
@@ -7712,6 +7737,20 @@ let interp = CachedConditionalInterp();
     end == 1
 end
 
+# inference local cache lookup with argument types that end in `Vararg`
+@newinterp CachedVarargInterp
+const CACHED_VARARG_SIDE_EFFECT = Ref(0)
+# the side effect forces constprop rather than semi-concrete evaluation
+func_cached_vararg(a, b...) = (CACHED_VARARG_SIDE_EFFECT[] = 1; a == 1 ? length(b) : "s")
+test_func_cached_vararg(v) = (func_cached_vararg(1, v...), func_cached_vararg(1, v...))
+let interp = CachedVarargInterp()
+    @test Base.infer_return_type(test_func_cached_vararg, (Vector{Int},); interp) == Tuple{Int, Int}
+    @test count(interp.inf_cache) do entry
+        result = entry isa Compiler.LocalInferenceResult ? entry.result : entry
+        result.linfo.def.name === :func_cached_vararg && result.overridden_by_const !== nothing
+    end == 1
+end
+
 # fieldcount on `Tuple` should constant fold, even though `.fields` not const
 # (only for the egality kind; an `==`-only `Type{T}` no longer folds, #61323)
 @test fully_eliminated(Base.fieldcount, Tuple{Core.TypeEgal{Tuple{Nothing, Int, Int}}})
@@ -7957,6 +7996,13 @@ end === Union{}
 @test Base.infer_return_type() do
     TypeVar(:Issue56248, Any, 1)
 end === Union{}
+# a `TypeVar` call with a wrong number of arguments throws a `MethodError`
+@test Base.infer_return_type() do
+    TypeVar()
+end === Union{}
+@test Base.infer_return_type((Symbol,Any,Any,Any)) do name, lb, ub, x
+    TypeVar(name, lb, ub, x)
+end === Union{}
 
 @test Base.infer_return_type((Nothing,)) do x
     @atomic x.count += 1
@@ -8111,6 +8157,10 @@ f57292(xs::Union{Tuple{String}, Int}...) = getfield(xs...)
 g57292(xs::String...) = getfield(("abc",), 1, :not_atomic, xs...)
 @test Base.infer_return_type(f57292) == String
 @test Base.infer_return_type(g57292) == String
+# a `Vararg` that may be empty, after fewer arguments than the most `getfield` takes
+getfield_maybe_empty_vararg(x, b::Bool...) = (getfield(x, 1, false, b...); :reached)
+@test Base.infer_return_type(getfield_maybe_empty_vararg, (Tuple{Int}, Vararg{Bool})) === Symbol
+@test getfield_maybe_empty_vararg((1,)) === :reached
 
 mutable struct Issue57673{C<:Union{Int,Float64}}
     c::C
@@ -8697,6 +8747,8 @@ end == Type
 @test Base.infer_return_type() do
     Compiler.return_type(Tuple)
 end == Type
+
+@test Compiler._return_type(Compiler.NativeInterpreter(), Tuple{typeof(Core.current_scope)}) === Any
 
 @test Base.infer_return_type(Core.task_result_type, (Task,)) === Type
 task_returner() = Task(() -> "hello")
