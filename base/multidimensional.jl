@@ -1209,28 +1209,44 @@ function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
     @boundscheck checkbounds(dest, last(Rdest))
     @boundscheck checkbounds(src, first(Rsrc))
     @boundscheck checkbounds(src, last(Rsrc))
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+    return _copyregions!(dest, Rdest, src, Rsrc)
 end
 
-function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
-                        src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    CRdest = CartesianIndices(Rdest)
-    CRsrc = CartesianIndices(Rsrc)
-    ΔI = first(CRdest) - first(CRsrc)
+function _copyto_loops!(dest::AbstractArray, Rdest::CartesianIndices{N},
+                        src::AbstractArray, Rsrc::CartesianIndices{N}) where {N}
+    size(Rdest) == size(Rsrc) || return _copyto_zip!(dest, Rdest, src, Rsrc)
+    ΔI = first(CartesianIndices(Rdest)) - first(CartesianIndices(Rsrc))
     if @generated
         quote
-            @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src,n->Rsrc.indices[n][i_n])
+            @nloops $N i (n->axes(Rsrc, n)) begin
+                @inbounds @nref($N, dest, n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N, src, n->Rsrc.indices[n][i_n])
             end
         end
     else
-        for I in CRsrc
+        for I in CartesianIndices(Rsrc)
             @inbounds dest[Rdest[I + ΔI]] = src[Rsrc[I]]
         end
     end
     dest
 end
+_copyto_loops!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
+    _copyto_zip!(dest, _cursor(dest, Rdest), src, _cursor(src, Rsrc))
+_copyto_ranges!(::IndexStyle, dest::AbstractArray, Rdest, ::IndexStyle, src::AbstractArray, Rsrc) =
+    _copyto_zip!(dest, _cursor(dest, Rdest), src, _cursor(src, Rsrc))
+
+function _copyto_zip!(dest::AbstractArray, F, src::AbstractArray, G)
+    for (I, J) in zip(F, G)
+        @inbounds dest[I] = src[J]
+    end
+    return dest
+end
+
+_cursor(A::AbstractArray, R::CartesianIndices) = R
+_cursor(A::AbstractArray, R::AbstractUnitRange{Int}) = _cursor(_rangestyle(A), A, R)
+_cursor(::IndexLinear, A::AbstractArray, R::AbstractUnitRange{Int}) = R
+_cursor(::IndexLinear, A::AbstractArray, R::OneTo{Int}) = R
+_cursor(::IndexStyle, A::AbstractArray, R::OneTo{Int}) = CartesianIndices(A)
+_cursor(::IndexStyle, A::AbstractArray, R::AbstractUnitRange{Int}) = R
 
 """
     copyto!(dest, Rdest::CartesianIndices, src, Rsrc::CartesianIndices) -> dest

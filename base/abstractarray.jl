@@ -1087,43 +1087,34 @@ _boxprefix(axd::Tuple, axs::Tuple) = axd[1] == axs[1] && _boxprefix(tail(axd), t
 
 function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyle, src::AbstractArray)
     isempty(src) && return dest
-    destinds, srcinds = LinearIndices(dest), LinearIndices(src)
-    idf, isf = first(destinds), first(srcinds)
-    Δi = idf - isf
-    if deststyle isa IndexLinear
-        if srcstyle isa IndexLinear
-            # Single-index implementation
-            @inbounds for i in srcinds
-                dest[i + Δi] = src[i]
-            end
-        else
-            # Dual-index implementation
-            i = idf - 1
-            @inbounds for I in eachindex(src)
-                dest[i+=1] = src[I]
-            end
-        end
-    else
-        iterdest, itersrc = eachindex(dest), eachindex(src)
-        if iterdest == itersrc
-            # Shared-iterator implementation
-            for I in iterdest
-                @inbounds dest[I] = src[I]
-            end
-        elseif axes(dest) == axes(src)
-            # Same shape: one Cartesian iteration keeps the inner loop contiguous
-            for I in CartesianIndices(dest)
-                @inbounds dest[I] = src[I]
-            end
-        else
-            # Dual-iterator implementation
-            for (Idest, Isrc) in zip(iterdest, itersrc)
-                @inbounds dest[Idest] = src[Isrc]
-            end
-        end
-    end
-    return dest
+    return _copyto_linear!(_copyregions_unaliased!, dest, src)
 end
+
+function _copyto_linear!(cp::F, dest::AbstractArray, src::AbstractArray) where {F}
+    s = _unreshape(src)
+    return _copyto_linear!(cp, IndexStyle(dest, s), dest, s)
+end
+_copyto_linear!(cp::F, ::IndexLinear, dest::AbstractArray, src::AbstractArray) where {F} =
+    cp(dest, _prefix(dest, length(src)), src, _prefix(src, length(src)))
+function _copyto_linear!(cp::F, ::IndexStyle, dest::AbstractArray, src::AbstractArray) where {F}
+    _isboxcopy(axes(dest), axes(src)) &&
+        return cp(dest, CartesianIndices(axes(src)), src, CartesianIndices(src))
+    return cp(dest, _prefix(dest, length(src)), src, _prefix(src, length(src)))
+end
+
+_unreshape(A::AbstractArray) = A
+
+_prefix(A::AbstractArray, n::Integer) = _prefix(axes(A), Int(n))
+_prefix(::Tuple{Vararg{OneTo}}, n::Int) = OneTo(n)
+_prefix(axs::Tuple, n::Int) = (i = Int(first(LinearIndices(axs))); i:i+n-1)
+
+_rangestyle(A::AbstractArray) = IndexStyle(A)
+_rangestyle(A::AbstractVector) = IndexLinear()
+
+_copyregions!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
+    _copyto_loops!(dest, Rdest, unalias(dest, src), Rsrc)
+_copyregions_unaliased!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
+    _copyto_loops!(dest, Rdest, src, Rsrc)
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray)
     @_propagate_inbounds_meta
@@ -1150,14 +1141,15 @@ function copyto!(dest::AbstractArray, dstart::Integer,
     dstart = Int(dstart)
     sstart = Int(sstart)
     n = Int(n)
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, dstart:dstart+n-1, src′, sstart:sstart+n-1)
+    return _copyregions!(dest, dstart:dstart+n-1, src, sstart:sstart+n-1)
 end
 
-function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
-    Δi = first(Rsrc) - first(Rdest)
-    for i in Rdest
-        @inbounds dest[i] = src[i + Δi]
+_copyto_loops!(dest::AbstractArray, Rdest::AbstractUnitRange{Int}, src::AbstractArray, Rsrc::AbstractUnitRange{Int}) =
+    _copyto_ranges!(_rangestyle(dest), dest, Rdest, _rangestyle(src), src, Rsrc)
+function _copyto_ranges!(::IndexLinear, dest::AbstractArray, Rdest, ::IndexLinear, src::AbstractArray, Rsrc)
+    Δi = first(Rdest) - first(Rsrc)
+    @inbounds for i in Rsrc
+        dest[i + Δi] = src[i]
     end
     return dest
 end
@@ -1180,22 +1172,8 @@ function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::A
     end
     @boundscheck checkbounds(B, ir_dest, jr_dest)
     @boundscheck checkbounds(A, ir_src, jr_src)
-    A′ = unalias(B, A)
-    return _copyto_loops!(B, ir_dest, jr_dest, A′, ir_src, jr_src)
-end
-
-function _copyto_loops!(B::AbstractVecOrMat, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},
-                        A::AbstractVecOrMat, ir_src::AbstractRange{Int}, jr_src::AbstractRange{Int})
-    jdest = first(jr_dest)
-    for jsrc in jr_src
-        idest = first(ir_dest)
-        for isrc in ir_src
-            @inbounds B[idest,jdest] = A[isrc,jsrc]
-            idest += step(ir_dest)
-        end
-        jdest += step(jr_dest)
-    end
-    return B
+    (isempty(ir_dest) || isempty(jr_dest)) && return B
+    return _copyregions!(B, CartesianIndices((ir_dest, jr_dest)), A, CartesianIndices((ir_src, jr_src)))
 end
 
 @noinline _checkaxs(axd, axs) = axd == axs || throw(DimensionMismatch("axes must agree, got $axd and $axs"))
