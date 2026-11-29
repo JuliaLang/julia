@@ -1061,6 +1061,7 @@ function copyto!(dest::AbstractArray, src::AbstractArray)
     @_propagate_inbounds_meta
     isempty(src) && return dest
     @boundscheck length(src) <= length(dest) || throw_boundserror(dest, LinearIndices(src))
+    _copyto_linear!(_copyto_storage!, dest, src) === nothing || return dest
     src′ = unalias(dest, src)
     copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(src′), src′)
 end
@@ -1107,10 +1108,15 @@ _prefix(axs::Tuple, n::Int) = (i = Int(first(LinearIndices(axs))); i:i+n-1)
 _rangestyle(A::AbstractArray) = IndexStyle(A)
 _rangestyle(A::AbstractVector) = IndexLinear()
 
-_copyregions!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
-    _copyto_hooks!(dest, Rdest, unalias(dest, src), Rsrc)
-_copyregions_unaliased!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
-    _copyto_hooks!(dest, Rdest, src, Rsrc)
+function _copyregions!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
+    _copyto_storage!(dest, Rdest, src, Rsrc) === nothing || return dest
+    return _copyto_hooks!(dest, Rdest, unalias(dest, src), Rsrc)
+end
+
+function _copyregions_unaliased!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
+    _copyto_storage!(dest, Rdest, src, Rsrc) === nothing || return dest
+    return _copyto_hooks!(dest, Rdest, src, Rsrc)
+end
 
 function _copyto_hooks!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
     copyto_dest!(dest, Rdest, src, Rsrc) === nothing || return dest
@@ -1118,6 +1124,20 @@ function _copyto_hooks!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
     return _copyto_loops!(dest, Rdest, src, Rsrc)
 end
 
+function _copyto_storage!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc)
+    dp, doff = _unwrap_contiguous(dest)
+    sp, soff = _unwrap_contiguous(src)
+    _is_storage_pair(dp, sp) || return nothing
+    d = _contiguous_start(dest, Rdest)
+    d === nothing && return nothing
+    s = _contiguous_start(src, Rsrc)
+    s === nothing && return nothing
+    _copy_storage!(dp, d + doff, sp, s + soff, length(Rdest))
+    return dest
+end
+
+_unwrap_contiguous(A::AbstractArray) = (A, 0)
+_is_storage_pair(dest, src) = false
 _contiguous_start(A::AbstractArray, R::AbstractUnitRange{Int}) = first(R)
 
 copyto_dest!(dest, Rdest, src, Rsrc) = nothing

@@ -75,6 +75,7 @@ New library features
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
+* `@inbounds` skips the bounds checks of `copyto!` into a `BitArray`.
 
 Standard library changes
 ------------------------
