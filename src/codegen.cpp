@@ -56,8 +56,6 @@
 #include <llvm/Support/SourceMgr.h> // for llvmcall
 #include <llvm/Transforms/Utils/Cloning.h> // for llvmcall inlining
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
-#include <llvm/Transforms/Utils/Local.h>
-#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Verifier.h> // for llvmcall validation
 #include <llvm/IR/PassTimingInfo.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -9189,26 +9187,6 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 // be emitted into a module with other code, so that is done first for those,
 // and then again without `check`.
 
-// Remove what is trivially dead from the code that codegen emitted for `F`
-// (it emits both sides of a branch on a constant), so that
-// jl_verify_runtime_free does not see it. This does no more than every
-// pipeline does first.
-static void runtime_free_cleanup(Function &F) JL_NOTSAFEPOINT
-{
-    bool changed;
-    do {
-        changed = false;
-        for (BasicBlock &BB : F)
-            changed |= ConstantFoldTerminator(&BB, /*DeleteDeadConditions*/true);
-        changed |= removeUnreachableBlocks(F);
-        SmallVector<WeakTrackingVH, 16> dead;
-        for (Instruction &I : instructions(F))
-            if (isInstructionTriviallyDead(&I))
-                dead.push_back(&I);
-        changed |= RecursivelyDeleteTriviallyDeadInstructionsPermissive(dead);
-    } while (changed);
-}
-
 Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *declrt, jl_value_t *sigt,
                                       jl_code_instance_t *codeinst,
                                       function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
@@ -9299,12 +9277,18 @@ Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *decl
                 F->setLinkage(GlobalValue::InternalLinkage);
         }
     }
-    // The verdict, for all of these functions together: what they call is each other
-    for (auto &[F, ci] : fns) {
-        if (!check || !err.empty())
-            break;
-        runtime_free_cleanup(*F);
-        refuse(ci, jl_verify_runtime_free(*F));
+    if (check && err.empty()) {
+        // The verdict, for all of these functions together: what they call is
+        // each other. Code that is trivially dead does not count (codegen
+        // emits both sides of a branch on a constant), so the first stage of
+        // the pipeline, which removes it, goes first.
+        OptimizationOptions opts = OptimizationOptions::defaults();
+        opts.lower_intrinsics = opts.always_inline = opts.cleanup = false;
+        opts.enable_early_optimizations = opts.enable_scalar_optimizations = false;
+        opts.enable_loop_optimizations = opts.enable_vector_pipeline = false;
+        NewPM(jl_ExecutionEngine->cloneTargetMachine(), OptimizationLevel::O0, opts).run(*M);
+        for (auto &[F, ci] : fns)
+            refuse(ci, jl_verify_runtime_free(*F));
     }
     return err.empty() ? cw : nullptr;
 }
