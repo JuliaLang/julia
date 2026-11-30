@@ -58,6 +58,11 @@ Language changes
   of structs follow the new size: `unsafe_store!` through a `Ptr{Int24}` now writes 4 bytes.
   Such types now report `Base.datatype_haspadding`; the trailing padding is not part of the
   value and does not affect `===` or `objectid` ([#61361]).
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
 
 Compiler/Runtime improvements
