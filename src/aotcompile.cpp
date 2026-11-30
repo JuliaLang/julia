@@ -609,7 +609,7 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             // that it calls (emit_runtime_free_cfunction). Do that here if
             // that code is to be compiled here, so that the runtime only has
             // to see that this is still the code to call
-            // (jl_get_runtime_free_cfunction). Otherwise, and if the code
+            // (jl_get_abi_converter). Otherwise, and if the code
             // cannot be such a callback, leave it to the runtime, which then
             // says why.
             jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);

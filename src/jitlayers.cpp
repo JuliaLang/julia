@@ -391,17 +391,16 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
     return (void*)Addr;
 }
 
-// Return a C-callable function for `sigt` that returns `declrt`, runs the code
-// of `codeinst`, and does not need the runtime (see `@cfunction`'s
-// `runtime_free`). `codeinfos` has the CodeInstances of all the code that this
-// runs, each followed by its source (see jl_type_infer_runtime_free). If that
-// code cannot be compiled that way, return NULL and set `*err` to a String that
-// says why.
+// Return a function with the ABI `from_abi` that does not need the runtime (see
+// `@cfunction`'s `runtime_free`). `codeinfos` has the CodeInstances of all the
+// code that it runs, each followed by its source, with that of the function
+// itself first (see jl_type_infer_runtime_free). If that code cannot be
+// compiled that way, return NULL and set `*err` to a String that says why.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_jit_runtime_free_cfunction_impl(jl_value_t *declrt, jl_value_t *sigt,
-                                         jl_code_instance_t *codeinst, jl_array_t *codeinfos,
-                                         jl_value_t **err)
+void *jl_jit_runtime_free_cfunction_impl(jl_abi_t from_abi, jl_array_t *codeinfos, jl_value_t **err)
 {
+    jl_value_t *declrt = from_abi.rt, *sigt = from_abi.sigt;
+    jl_code_instance_t *codeinst = (jl_code_instance_t*)jl_array_ptr_ref(codeinfos, 0);
     DenseMap<jl_code_instance_t *, jl_code_info_t *> srcs;
     for (size_t i = 0, l = jl_array_nrows(codeinfos); i + 1 < l; i++) {
         jl_value_t *item = jl_array_ptr_ref(codeinfos, i);

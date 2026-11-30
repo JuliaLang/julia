@@ -404,9 +404,19 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     jl_value_t *declrt = *cfuncdata->declrt;
     JL_GC_PROMISE_ROOTED(declrt);
     int specsig = cfuncdata->flags & 1;
+    // A `cfunction` expression for a callback that does not need the runtime,
+    // rather than a C function that is to call Julia code: its fptr is not an
+    // adapter for that code, but the code itself, compiled for this with all
+    // that it calls (jl_jit_runtime_free_cfunction), and it is an error if
+    // that code needs the runtime. A pointer that was returned before then
+    // keeps calling the code that it was compiled from.
+    int runtime_free = cfuncdata->flags & 2;
     jl_value_t *mi;
     jl_code_instance_t *codeinst;
+    jl_array_t *codeinfos = NULL;
+    jl_value_t *err = NULL;
     size_t world;
+    JL_GC_PUSH2(&codeinfos, &err);
     // check first, while behind this lock, of the validity of the current contents of this cfunc thunk
     JL_LOCK(&cfun_lock);
     do {
@@ -415,9 +425,11 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
         jl_code_instance_t *last_ci = cfuncdata->plast_codeinst ? *cfuncdata->plast_codeinst : NULL;
         JL_GC_PROMISE_ROOTED(last_ci); // cached CI is retained by the MI cache or by an image literal root slot
         world = jl_atomic_load_acquire(&jl_world_counter);
-        ct->world_age = world;
+        if (!runtime_free)
+            ct->world_age = world;
         if (world == last_world_v) {
             JL_UNLOCK(&cfun_lock);
+            JL_GC_POP();
             return f;
         }
         mi = jl_get_specialization1((jl_tupletype_t*)sigt, world);
@@ -426,6 +438,7 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
                 if (mi == jl_nothing) {
                     jl_atomic_store_release(&cfuncdata->last_world, world);
                     JL_UNLOCK(&cfun_lock);
+                    JL_GC_POP();
                     return f;
                 }
             }
@@ -433,13 +446,21 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
                 if ((jl_value_t*)jl_get_ci_mi(last_ci) == mi && jl_atomic_load_relaxed(&last_ci->max_world) >= world) { // same dispatch and source
                     jl_atomic_store_release(&cfuncdata->last_world, world);
                     JL_UNLOCK(&cfun_lock);
+                    JL_GC_POP();
                     return f;
                 }
             }
         }
         JL_UNLOCK(&cfun_lock);
         // next, try to figure out what the target should look like (outside of the lock since this is very slow)
-        codeinst = mi != jl_nothing ? jl_type_infer((jl_method_instance_t*)mi, world, SOURCE_MODE_ABI, jl_options.trim) : NULL;
+        if (runtime_free) {
+            // all the code that the callback is, with the CodeInstance of the method first
+            codeinfos = mi != jl_nothing ? jl_type_infer_runtime_free((jl_method_instance_t*)mi, world) : NULL;
+            codeinst = codeinfos != NULL ? (jl_code_instance_t*)jl_array_ptr_ref(codeinfos, 0) : NULL;
+        }
+        else {
+            codeinst = mi != jl_nothing ? jl_type_infer((jl_method_instance_t*)mi, world, SOURCE_MODE_ABI, jl_options.trim) : NULL;
+        }
         // relock for the remainder of the function
         JL_LOCK(&cfun_lock);
     } while (jl_atomic_load_acquire(&jl_world_counter) != world); // restart entirely, since jl_world_counter changed thus jl_get_specialization1 might have changed
@@ -448,11 +469,23 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     void *f = jl_atomic_load_relaxed(&cfuncdata->fptr);
     if (world == last_world_v) {
         JL_UNLOCK(&cfun_lock);
+        JL_GC_POP();
         return f; // another thread fixed this up while we were away
     }
     int is_opaque_closure = 0;
     jl_abi_t from_abi = { sigt, declrt, specsig, is_opaque_closure };
-    if (codeinst == NULL) {
+    if (runtime_free) {
+        const char *why = mi == jl_nothing ? "no unique matching method found for the specified argument types" :
+                          codeinst == NULL ? "its code could not be inferred" : NULL;
+        f = why ? NULL : jl_jit_runtime_free_cfunction(from_abi, codeinfos, &err);
+        if (f == NULL) {
+            JL_UNLOCK(&cfun_lock);
+            jl_errorf("cfunction: `%s` cannot be a runtime-free callback: %s",
+                      jl_symbol_name(((jl_datatype_t*)jl_tparam0(sigt))->name->singletonname),
+                      why ? why : jl_string_data(err));
+        }
+    }
+    else if (codeinst == NULL) {
         // Generate an adapter to a dynamic dispatch
         if (cfuncdata->unspecialized == NULL)
             cfuncdata->unspecialized = jl_jit_abi_converter(ct, from_abi, NULL);
@@ -475,162 +508,6 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     jl_atomic_store_release(&cfuncdata->fptr, f);
     jl_atomic_store_release(&cfuncdata->last_world, world);
     JL_UNLOCK(&cfun_lock);
-    return f;
-}
-
-// The runtime-free callbacks that there are, by the CodeInstance that each is
-// the code of. That determines the callback: it takes the arguments of the
-// CodeInstance's MethodInstance, and returns what the CodeInstance does. So
-// every `cfunction` expression that is for this code evaluates to this one
-// function. (protected by the cfun_lock; a CodeInstance here is never freed)
-static htable_t runtime_free_cfunctions;
-
-// The C function of a `cfunction` expression that is `runtime_free`: one that
-// does not need the runtime, so that C may call it anywhere. That is the code
-// of the method that the function calls in the latest world, with all the
-// code that this can call, compiled for this purpose
-// (see emit_runtime_free_cfunction). This does that when the expression is
-// evaluated: once for as long as that stays the code to call (either here,
-// with the JIT, or already with an image), and again when it changes. A
-// callback that was returned before then keeps calling the code that it was
-// compiled from.
-//
-// The code is that of a CodeInstance that inference keeps for this, under the
-// owner `jl_runtime_free_sym`, with those of what it calls as its edges. So
-// it stops being the code to call when any of that is invalidated, as for any
-// other CodeInstance.
-//
-// Throws if that code cannot be compiled so that it does not need the runtime.
-//
-// (the dispatch site and its ordering requirements are those of
-// jl_get_abi_converter, except that it is the `cfunction` expression instead
-// of the C function)
-JL_DLLEXPORT
-void *jl_get_runtime_free_cfunction(void *data)
-{
-    struct cfuncdata_t *cfuncdata = (struct cfuncdata_t*)data;
-    jl_value_t *sigt = *cfuncdata->sigt;
-    JL_GC_PROMISE_ROOTED(sigt);
-    jl_value_t *declrt = *cfuncdata->declrt;
-    JL_GC_PROMISE_ROOTED(declrt);
-    jl_value_t *mi = NULL;
-    jl_code_instance_t *codeinst = NULL;
-    jl_array_t *codeinfos = NULL;
-    jl_value_t *err = NULL;
-    size_t world;
-    void *f;
-    JL_GC_PUSH4(&mi, &codeinst, &codeinfos, &err);
-    JL_LOCK(&cfun_lock);
-    do {
-        size_t last_world_v = jl_atomic_load_relaxed(&cfuncdata->last_world);
-        f = jl_atomic_load_relaxed(&cfuncdata->fptr);
-        jl_code_instance_t *last_ci = cfuncdata->plast_codeinst ? *cfuncdata->plast_codeinst : NULL;
-        JL_GC_PROMISE_ROOTED(last_ci); // cached CI is retained by the MI cache or by an image literal root slot
-        world = jl_atomic_load_acquire(&jl_world_counter);
-        if (world == last_world_v) {
-            JL_UNLOCK(&cfun_lock);
-            JL_GC_POP();
-            return f;
-        }
-        mi = jl_get_specialization1((jl_tupletype_t*)sigt, world);
-        if (f != NULL && last_ci != NULL && (jl_value_t*)jl_get_ci_mi(last_ci) == mi &&
-            jl_atomic_load_relaxed(&last_ci->max_world) >= world) { // same dispatch and source
-            // (this may be the callback of an image, which is not known yet,
-            // or which another expression has compiled in the meantime)
-            void **known = ptrhash_bp(&runtime_free_cfunctions, last_ci);
-            if (*known == HT_NOTFOUND)
-                *known = f;
-            else if (*known != f)
-                jl_atomic_store_release(&cfuncdata->fptr, (f = *known));
-            jl_atomic_store_release(&cfuncdata->last_world, world);
-            JL_UNLOCK(&cfun_lock);
-            JL_GC_POP();
-            return f;
-        }
-        // or the callback of another `cfunction` expression for this code
-        codeinst = NULL;
-        f = NULL;
-        if (mi != jl_nothing && jl_egal(((jl_method_instance_t*)mi)->specTypes, sigt)) {
-            jl_code_instance_t *ci = jl_atomic_load_relaxed(&((jl_method_instance_t*)mi)->cache);
-            for (; ci != NULL && f == NULL; ci = jl_atomic_load_relaxed(&ci->next)) {
-                if (ci->owner == (jl_value_t*)jl_runtime_free_sym &&
-                    jl_atomic_load_relaxed(&ci->min_world) <= world &&
-                    jl_atomic_load_relaxed(&ci->max_world) >= world &&
-                    jl_egal(ci->rettype, declrt)) {
-                    f = ptrhash_get(&runtime_free_cfunctions, ci);
-                    if (f == HT_NOTFOUND)
-                        f = NULL;
-                    else
-                        codeinst = ci;
-                }
-            }
-        }
-        if (f != NULL) {
-            cfuncdata->plast_codeinst = &cfuncdata->last_codeinst;
-            cfuncdata->last_codeinst = codeinst;
-            jl_atomic_store_release(&cfuncdata->fptr, f);
-            jl_atomic_store_release(&cfuncdata->last_world, world);
-            JL_UNLOCK(&cfun_lock);
-            JL_GC_POP();
-            return f;
-        }
-        JL_UNLOCK(&cfun_lock);
-        // next, get the code to compile (outside of the lock since this is very slow)
-        codeinst = NULL;
-        codeinfos = NULL;
-        if (mi != jl_nothing)
-            codeinfos = jl_type_infer_runtime_free((jl_method_instance_t*)mi, world);
-        if (codeinfos != NULL) {
-            // the CodeInstance of the function itself
-            size_t i, l = jl_array_nrows(codeinfos);
-            for (i = 0; i < l && codeinst == NULL; i++) {
-                jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
-                if (jl_is_code_instance(item) && (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)item) == mi)
-                    codeinst = (jl_code_instance_t*)item;
-            }
-        }
-        // relock for the remainder of the function
-        JL_LOCK(&cfun_lock);
-    } while (jl_atomic_load_acquire(&jl_world_counter) != world); // restart entirely, since jl_world_counter changed thus jl_get_specialization1 might have changed
-    // double-check if the values were set on another thread
-    if (world == jl_atomic_load_relaxed(&cfuncdata->last_world)) {
-        f = jl_atomic_load_relaxed(&cfuncdata->fptr);
-        JL_UNLOCK(&cfun_lock);
-        JL_GC_POP();
-        return f; // another thread fixed this up while we were away
-    }
-    f = NULL;
-    if (mi == jl_nothing) {
-        err = jl_cstr_to_string("no unique matching method found for the specified argument types");
-    }
-    else if (codeinst == NULL) {
-        err = jl_cstr_to_string(jl_typeinf_func != NULL ? "its code could not be inferred" :
-                                "it was not compiled with the image, and there is no compiler to do that now");
-    }
-    else if (jl_egal(codeinst->rettype, declrt) && jl_egal(((jl_method_instance_t*)mi)->specTypes, sigt)) {
-        // this code may be compiled already, for another `cfunction` expression
-        f = ptrhash_get(&runtime_free_cfunctions, codeinst);
-        if (f == HT_NOTFOUND)
-            f = NULL;
-    }
-    if (f == NULL && err == NULL)
-        f = jl_jit_runtime_free_cfunction(declrt, sigt, codeinst, codeinfos, &err);
-    if (f == NULL) {
-        JL_UNLOCK(&cfun_lock);
-        jl_value_t *ft = jl_tparam0(sigt);
-        jl_errorf("cfunction: `%s` cannot be a runtime-free callback: %s",
-                  jl_is_datatype(ft) ? jl_symbol_name(((jl_datatype_t*)ft)->name->singletonname) : "the function",
-                  jl_string_data(err));
-    }
-    // the CodeInstance is kept by its MethodInstance, if that has it
-    if (!jl_mi_cache_has_ci((jl_method_instance_t*)mi, codeinst))
-        jl_as_global_root((jl_value_t*)codeinst, 1);
-    ptrhash_put(&runtime_free_cfunctions, codeinst, f);
-    cfuncdata->plast_codeinst = &cfuncdata->last_codeinst;
-    cfuncdata->last_codeinst = codeinst;
-    jl_atomic_store_release(&cfuncdata->fptr, f);
-    jl_atomic_store_release(&cfuncdata->last_world, world);
-    JL_UNLOCK(&cfun_lock);
     JL_GC_POP();
     return f;
 }
@@ -639,6 +516,5 @@ void jl_init_runtime_ccall(void)
 {
     JL_MUTEX_INIT(&libmap_lock, "libmap_lock");
     strhash_new(&libMap, 16);
-    htable_new(&runtime_free_cfunctions, 0);
     uv_mutex_init(&trampoline_lock);
 }

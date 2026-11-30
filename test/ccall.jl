@@ -2479,7 +2479,8 @@ constant() = Cint(7)
         @test ccall(@cfunction(lookup, UInt32, (Cint,), runtime_free=true), UInt32, (Cint,), 6) === 0x00000008
     end
     # it is one function for as long as its code is the same
-    getadd() = @cfunction(add, Cint, (Cint, Cint), runtime_free=true)
+    # (for one expression: where this is inlined, that is another)
+    @noinline getadd() = @cfunction(add, Cint, (Cint, Cint), runtime_free=true)
     @test getadd() === getadd() != C_NULL
 end
 
@@ -2622,7 +2623,7 @@ end
 
 # It is the code of the method in the world in which the `@cfunction` is evaluated
 redefined(x::Cint) = x + Cint(1)
-getredefined() = @cfunction(redefined, Cint, (Cint,), runtime_free=true)
+@noinline getredefined() = @cfunction(redefined, Cint, (Cint,), runtime_free=true)
 let before = getredefined()
     @test ccall(before, Cint, (Cint,), 1) === Cint(2)
     @eval redefined(x::Cint) = x + Cint(2)
@@ -2641,7 +2642,7 @@ end
 # what it calls for edges, and is invalidated with them
 @noinline changes(x::Cint) = x + Cint(1)
 calls_changes(x::Cint) = changes(x) * Cint(2)
-getcalls_changes() = @cfunction(calls_changes, Cint, (Cint,), runtime_free=true)
+@noinline getcalls_changes() = @cfunction(calls_changes, Cint, (Cint,), runtime_free=true)
 let before = getcalls_changes()
     @test ccall(before, Cint, (Cint,), 1) === Cint(4)
     codeinst = only(codeinstances(calls_changes, (Cint,)))

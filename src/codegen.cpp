@@ -1507,14 +1507,6 @@ static const auto jlgetabiconverter_func = new JuliaFunction<TypeFnContextAndSiz
     },
     nullptr,
 };
-static const auto jlgetruntimefreecfunction_func = new JuliaFunction<>{
-    XSTR(jl_get_runtime_free_cfunction),
-    [](LLVMContext &C) {
-        Type *T_ptr = getPointerTy(C);
-        return FunctionType::get(T_ptr, {T_ptr}, false);
-    },
-    nullptr,
-};
 static const auto diff_gc_total_bytes_func = new JuliaFunction<>{
     XSTR(jl_gc_diff_total_bytes),
     [](LLVMContext &C) { return FunctionType::get(getInt64Ty(C), false); },
@@ -9013,7 +9005,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     if (runtime_free) {
         // A callback that does not need the runtime is not compiled here, but
-        // when this expression is evaluated (jl_get_runtime_free_cfunction),
+        // when this expression is evaluated (jl_get_abi_converter),
         // or with the code of an image (generate_cfunc_thunks): that is when
         // the code that it calls is known. It is that code from then on, so
         // this asks again in every new world, as a call of an ordinary
@@ -9058,8 +9050,8 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         LoadInst *world_v = emit_world_counter_load(ctx, AtomicOrdering::Monotonic);
         Value *age_not_ok = ctx.builder.CreateICmpNE(last_world_v, world_v);
         Value *F = emit_guarded_test(ctx, age_not_ok, callback, [&] () {
-                Function *getcallback = prepare_call(jlgetruntimefreecfunction_func);
-                CallInst *cw = ctx.builder.CreateCall(getcallback, {generic_global_ptr(cfuncdata)});
+                Function *getcallback = prepare_call(jlgetabiconverter_func);
+                CallInst *cw = ctx.builder.CreateCall(getcallback, {get_current_task(ctx), generic_global_ptr(cfuncdata)});
                 cw->setAttributes(getcallback->getAttributes());
                 return cw;
             });
@@ -11986,7 +11978,6 @@ static void init_jit_functions(void)
     add_named_global(jllockfield_func, &jl_lock_field);
     add_named_global(jlunlockfield_func, &jl_unlock_field);
     add_named_global(jlgetabiconverter_func, &jl_get_abi_converter);
-    add_named_global(jlgetruntimefreecfunction_func, &jl_get_runtime_free_cfunction);
 
     // the JIT's counterpart of an image's `jl_ptls_table`
     static jl_get_pgcstack_func_t pgcstack_func_slot;

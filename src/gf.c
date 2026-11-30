@@ -573,7 +573,11 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
 // caller must root the result.
 jl_array_t *jl_type_infer_runtime_free(jl_method_instance_t *mi, size_t world)
 {
-    return (jl_array_t*)jl_type_infer_(mi, world, SOURCE_MODE_RUNTIME_FREE, 0);
+    jl_array_t *code = (jl_array_t*)jl_type_infer_(mi, world, SOURCE_MODE_RUNTIME_FREE, 0);
+    if (code == NULL || jl_array_nrows(code) == 0)
+        return NULL;
+    jl_value_t *ci = jl_array_ptr_ref(code, 0);
+    return jl_is_code_instance(ci) && jl_get_ci_mi((jl_code_instance_t*)ci) == mi ? code : NULL;
 }
 
 // Attempt to run `Core.Compiler.code_typed` on the lambda "mi"
