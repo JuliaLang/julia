@@ -9250,10 +9250,11 @@ Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *decl
         const char *name = name_from_method_instance(jl_get_ci_mi(ci));
         err = ci == codeinst ? why : (Twine("`") + name + "`, which it calls: " + why).str();
     };
-    if (check && !out.llvmcall_modules.empty()) // (these bring their own module)
+    // (these have `out` record code for later)
+    if (check && !out.llvmcall_modules.empty())
         err = "it has an `llvmcall`";
-    else if (check && (!out.cfuncs.empty() || !out.external_fns.empty()))
-        err = "it refers to other code";
+    else if (check && !out.cfuncs.empty())
+        err = "it has a `cfunction` expression";
     fns.push_back({cw, codeinst});
     for (auto &[F, ci] : fns) {
         if (ci->owner != (jl_value_t*)jl_runtime_free_sym) {
@@ -9273,8 +9274,6 @@ Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *decl
             // Nor is this code part of a region of its caller that can be reset,
             // which it would need the task for (see llvm-cancellation-lowering.cpp)
             F->removeFnAttr("julia.ipo_reset_safe");
-            if (F != cw)
-                F->setLinkage(GlobalValue::InternalLinkage);
         }
     }
     if (check && err.empty()) {

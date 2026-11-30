@@ -59,9 +59,9 @@ runtime is thrown (when `@cfunction` is evaluated) unless all of this holds:
   exception. Use `@inbounds` and unchecked arithmetic where the compiler cannot prove an
   error impossible. (With `--check-bounds=yes`, an index is always checked, so only code
   that has none can be compiled.)
-* Every call in it is resolved statically, without dynamic dispatch, and it has no `ccall`,
-  `try` or task-local state: it consists of arithmetic, control flow and loads and stores
-  of memory.
+* Every call in it is resolved statically, without dynamic dispatch, and it has no `try`,
+  task-local state or `ccall` (but for one that the compiler turns into plain code, such
+  as `memcpy`): it consists of arithmetic, control flow and loads and stores of memory.
 
 That goes for the functions that `callable` calls as it does for `callable`. They do not
 have to be inlined: all of that code is compiled for the callback, as one closed set, apart

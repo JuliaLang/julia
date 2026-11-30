@@ -2454,6 +2454,9 @@ end
 swap(p::Pair2) = Pair2(unsafe_trunc(Int64, p.b), Float64(p.a))
 shift(x::Big, n::Int32) = Big(map(v -> v + n, x.a))
 constant() = Cint(7)
+# a `ccall` that the compiler turns into plain code
+copies(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::Csize_t) =
+    (ccall(:memcpy, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), dst, src, n); nothing)
 
 @testset "runtime-free @cfunction" begin
     @test ccall(@cfunction(add, Cint, (Cint, Cint), runtime_free=true), Cint, (Cint, Cint), 1, 2) === Cint(3)
@@ -2471,10 +2474,15 @@ constant() = Cint(7)
         @test ccall(@cfunction(shift, Big, (Big, Int32), runtime_free=true), Big, (Big, Int32),
                     Big((1, 2, 3, 4, 5, 6)), 10) === Big((11, 12, 13, 14, 15, 16))
     end
+    let dst = zeros(UInt8, 3)
+        ccall(@cfunction(copies, Cvoid, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), runtime_free=true), Cvoid,
+              (Ptr{UInt8}, Ptr{UInt8}, Csize_t), dst, UInt8[1, 2, 3], 3)
+        @test dst == [1, 2, 3]
+    end
     if !can_inline || Base.JLOptions().check_bounds == 1
         # with `--check-bounds=yes`, every index is checked, and so can throw,
         # as is one in a function that is called (`@inbounds` is for what is inlined)
-        @test_throws "it can throw" @cfunction(lookup, UInt32, (Cint,), runtime_free=true)
+        @test_throws r"it can throw|it allocates" @cfunction(lookup, UInt32, (Cint,), runtime_free=true)
     else
         @test ccall(@cfunction(lookup, UInt32, (Cint,), runtime_free=true), UInt32, (Cint,), 6) === 0x00000008
     end

@@ -1097,7 +1097,8 @@ reads and writes of memory only:
   * It does not allocate and cannot throw. A check that can fail, such as that of an array index
     or of a division, has to be avoided (for example with `@inbounds`, which has no effect with
     `--check-bounds=yes`, however, nor in a function that is called without being inlined).
-  * It has no `ccall`, `try` block or use of the current task.
+  * It has no `try` block, use of the current task, or `ccall` (but for one that the compiler
+    turns into plain code, such as `memcpy`).
   * Every call in it is resolved statically, to code that these rules hold for as well. The
     functions that the callback calls do not have to be inlined into it: they are compiled a
     second time with it, as part of it, apart from the code that Julia otherwise calls for them.
