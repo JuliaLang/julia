@@ -4081,6 +4081,19 @@ let apply_type_tfunc = Compiler.apply_type_tfunc
     @test apply_type_tfunc(𝕃, Const(Pair), Base.rewrap_unionall(Type{Pair.body.body},Pair), Type{Pair{Pair{Pair{Pair{A,B},C},D},E}} where {A,B,C,D,E}) == Type{Pair{Pair{A, B}, Pair{C, D}}} where {A, B, C, D}
     @test apply_type_tfunc(𝕃, Const(Val), Type{Union{Int,Pair{Pair{Pair{Pair{A,B},C},D},E}}} where {A,B,C,D,E}) == Type{Val{_A}} where _A
 end
+
+# Partially applied types must remain within the inferred result after complexity widening (#61839).
+struct Issue61839Level{A,B,C,D,E} end
+struct Issue61839Wrapper{A,B} end
+issue61839(x::T) where T = Vector{Issue61839Level{T,T,Issue61839Wrapper{T,T}}}()
+issue61839_full(x::T) where T = Vector{Issue61839Level{T,T,Issue61839Wrapper{T,T},Int,Float64}}()
+let
+    for f in (issue61839, issue61839_full), x in (:foo, 1, 1.0, "x")
+        inferred = only(Base.return_types(f, Tuple{Any}))
+        @test typeof(f(x)) <: inferred
+        @test inferred <: Vector{<:Issue61839Level}
+    end
+end
 @test only(Base.return_types(keys, (Dict{String},))) == Base.KeySet{String, T} where T<:(Dict{String})
 @test only(Base.return_types((r)->similar(Array{typeof(r[])}, 1), (Base.RefValue{Array{Int}},))) == Vector{Array{Int, N}} where N
 @test only(Base.return_types((r)->similar(Array{typeof(r[])}, 1), (Base.RefValue{Array{<:Real}},))) == Vector{Array{T, N}} where {T<:Real, N}

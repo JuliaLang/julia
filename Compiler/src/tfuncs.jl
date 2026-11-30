@@ -2175,8 +2175,16 @@ end
                     ub = unwrap_unionall(type_parameter(unw))
                     if ub isa DataType
                         ub = ub.name.wrapper
-                        unw = Type{unwrap_unionall(ub)}
-                        ai = rewrap_unionall(unw, ub)
+                        if type_parameter(unw) isa UnionAll
+                            # A partially applied type can itself be a UnionAll.
+                            # Unwrapping the wrapper would exclude such values.
+                            v = TypeVar(:T, ub)
+                            unw = Type{v}
+                            ai = UnionAll(v, unw)
+                        else
+                            unw = Type{unwrap_unionall(ub)}
+                            ai = rewrap_unionall(unw, ub)
+                        end
                     else
                         isT = false
                         ai = unw = ub = Any
