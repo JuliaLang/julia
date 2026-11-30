@@ -9535,6 +9535,15 @@ let a = TypeofBottomUnionField(1, Union{}), b = TypeofBottomUnionField(1, Union{
     @test hash(a) == hash(b)
 end
 
+# the runtime `memoryrefget`, which compiled indexing bypasses, must read a
+# Type{Union{}} union arm as the typeof(Union{}) singleton
+let getref = Base.inferencebarrier(Core.memoryrefget)
+    for m in (Memory{Union{Nothing,Type{Union{}}}}(undef, 2), Memory{Union{Int8,Type{Union{}}}}(undef, 2))
+        m[2] = Union{}
+        @test getref(Core.memoryrefnew(Core.memoryrefnew(m), 2, false), :not_atomic, false) === Union{}
+    end
+end
+
 # Pinned static-parameter uncertainty markers (`==`-only bindings) must be
 # defined and read as their `==`-representative in every runtime consumer
 # (compiled sparam loads, the inlined `_compute_sparams` path, generated
