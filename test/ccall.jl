@@ -198,6 +198,17 @@ end
 test_struct1(Struct1)
 test_struct1(Struct1I)
 
+# the zero-size `Type{Union{}}` field leaves the C layout of `struct1`
+struct Struct1TypeofBottom
+    x::Float32
+    z::Type{Union{}}
+    y::Float64
+end
+let a = Struct1TypeofBottom(1.5f0, Union{}, 2.5)
+    x = ccall((:test_1, libccalltest), Struct1TypeofBottom, (Struct1TypeofBottom, Float32), a, 0.25f0)
+    @test (x.x, x.y) === (1.75f0, 2.0)
+end
+
 let a, b, x
     a = Struct1(352.39422f23, 19.287577)
     b = Float32(123.456)
