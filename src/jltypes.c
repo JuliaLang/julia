@@ -462,6 +462,18 @@ static int value_param_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     return 0;
 }
 
+// compare two datatypes by module name, type name and number of parameters
+static int datatype_name_nparams_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    int cmp = strcmp(str_(datatype_module_name(a)), str_(datatype_module_name(b)));
+    if (cmp != 0)
+        return cmp;
+    cmp = strcmp(str_(jl_typename_str(a)), str_(jl_typename_str(b)));
+    if (cmp != 0)
+        return cmp;
+    return cmp_(jl_nparams(a), jl_nparams(b));
+}
+
 // a/b are jl_datatype_t* & not NULL
 static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 {
@@ -469,13 +481,7 @@ static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
         return jl_is_datatype(b) ? 1 : 0;
     if (!jl_is_datatype(b))
         return -1;
-    int cmp = strcmp(str_(datatype_module_name(a)), str_(datatype_module_name(b)));
-    if (cmp != 0)
-        return cmp;
-    cmp = strcmp(str_(jl_typename_str(a)), str_(jl_typename_str(b)));
-    if (cmp != 0)
-        return cmp;
-    cmp = cmp_(jl_nparams(a), jl_nparams(b));
+    int cmp = datatype_name_nparams_cmp(a, b);
     if (cmp != 0)
         return cmp;
     // compare up to 3 type parameters
@@ -513,9 +519,11 @@ static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 // A package image stores each value of an isbits union, e.g. in a
 // `Vector{Union{Int8,Int16}}`, with the index of its type among the components of the
 // union, so all images must order these components alike, however each one writes the
-// union. This order covers singletons and isbits types. Other immutable types without
-// pointers, e.g. one with a field that holds a union, are stored the same way, but keep
-// the order of `datatype_name_cmp` (see `union_sort_cmp`).
+// union. `datatype_name_cmp` compares two components of the same name by their first
+// three parameters, and only by some kinds of parameters, so `isort_union` sorts
+// singletons and isbits types once more by `datatype_key_cmp`, which compares all their
+// parameters. Other immutable types without pointers, e.g. one with a field that holds a
+// union, are stored the same way, but keep the order of `datatype_name_cmp`.
 //
 // When an image is loaded, the type cache merges each of its types with an equal one
 // that is already loaded, and the parameters of two merged types need only be `==`: for
@@ -534,11 +542,7 @@ static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 //
 // Each key (a name, a number of parameters, the bits of a value) is taken from one of
 // the two components alone, and the comparison returns at the first key that differs,
-// so this order is transitive. Components whose keys are all equal are compared as they
-// were before, by `datatype_name_cmp`: it tells apart, e.g.,
-// `Val{Tuple{Int8,Union{Int8,Int16}}}` and `Val{Tuple{Int16,Union{Int8,Int16}}}`, but
-// keeps `Val{Vector{Integer}}` and `Val{Vector{<:Integer}}` in the order they are
-// written in.
+// so this order is transitive.
 
 STATIC_INLINE int cmp_u64(uint64_t a, uint64_t b) JL_NOTSAFEPOINT
 {
@@ -687,7 +691,7 @@ static void value_bits_append(value_bits_t *b, jl_datatype_t *dt, const char *v)
             value_bits_push(b, &sel, 1);
             ft = jl_nth_union_component(ft, sel);
         }
-        value_bits_append(b, (jl_datatype_t*)ft, f);
+        value_bits_append(b, (jl_datatype_t*)normalize_typeofbottom_layout_alias(ft), f);
     }
 }
 
@@ -737,6 +741,9 @@ static int hashable_params(jl_datatype_t *dt, size_t begin, size_t end) JL_NOTSA
         jl_value_t *p = jl_tparam(dt, i);
         if (jl_is_vararg(p))
             p = jl_unwrap_vararg(p);
+        // most parameters are datatypes with a hash, which `type_hash` returns
+        if (jl_is_datatype(p) && ((jl_datatype_t*)p)->hash != 0)
+            continue;
         // a value is hashed by its `objectid`, which is never 0
         if (!is_value_param(p) && type_hash(p, 0) == 0)
             return 0;
@@ -822,8 +829,8 @@ static int shape_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 
 // Order two datatypes by name, number of parameters, then parameters: singleton or
 // isbits union components, the types of two value parameters, or datatypes in type
-// parameters.
-static int datatype_key_cmp(jl_datatype_t *a, jl_datatype_t *b) JL_NOTSAFEPOINT
+// parameters. `hashable` says that the type cache can hash the parameters of both.
+static int datatype_key_cmp_(jl_datatype_t *a, jl_datatype_t *b, int hashable) JL_NOTSAFEPOINT
 {
     if (a == b)
         return 0;
@@ -841,8 +848,12 @@ static int datatype_key_cmp(jl_datatype_t *a, jl_datatype_t *b) JL_NOTSAFEPOINT
         same++;
     if (same == n)
         return 0;
-    int hashable = hashable_params(a, 0, same);
-    int ha = hashable && hashable_params(a, same, n), hb = hashable && hashable_params(b, same, n);
+    int ha = 1, hb = 1;
+    if (!hashable) {
+        int prefix = hashable_params(a, 0, same);
+        ha = prefix && hashable_params(a, same, n);
+        hb = prefix && hashable_params(b, same, n);
+    }
     // The kinds of parameters, in their order. A type parameter of a datatype whose
     // parameters the type cache cannot hash is of the second kind.
     enum { KEY_PARAM_TYPE, KEY_PARAM_UNHASHED_TYPE, KEY_PARAM_VALUE };
@@ -861,20 +872,13 @@ static int datatype_key_cmp(jl_datatype_t *a, jl_datatype_t *b) JL_NOTSAFEPOINT
     return 0;
 }
 
-// Order two singleton or isbits union components by `datatype_key_cmp`, and as before
-// if that cannot tell them apart.
-static int bits_component_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+static int datatype_key_cmp(jl_datatype_t *a, jl_datatype_t *b) JL_NOTSAFEPOINT
 {
-    int cmp = datatype_key_cmp((jl_datatype_t*)a, (jl_datatype_t*)b);
-    return cmp != 0 ? cmp : datatype_name_cmp(a, b);
+    return datatype_key_cmp_(a, b, 0);
 }
 
-// Sort singletons first, then isbits types, other datatypes, `Type{T}` and the rest.
-// Singletons and isbits types are ordered by `bits_component_cmp`, the others by
-// `datatype_name_cmp`, whose ties keep the order they are written in. A method takes
-// its static parameters from the first component of its signature that matches, so
-// ordering those others differently would change them. Singletons and isbits types
-// have no type variables, so they bind none.
+// sort singletons first, then DataTypes, then UnionAlls,
+// ties broken alphabetically including module name & type parameters
 static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 {
     if (a == NULL)
@@ -886,7 +890,7 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
             return -1;
         if (jl_is_datatype_singleton((jl_datatype_t*)a)) {
             if (jl_is_datatype_singleton((jl_datatype_t*)b))
-                return bits_component_cmp(a, b);
+                return datatype_name_cmp(a, b);
             return -1;
         }
         else if (jl_is_datatype_singleton((jl_datatype_t*)b)) {
@@ -894,7 +898,7 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
         }
         else if (jl_isbits(a)) {
             if (jl_isbits(b))
-                return bits_component_cmp(a, b);
+                return datatype_name_cmp(a, b);
             return -1;
         }
         else if (jl_isbits(b)) {
@@ -973,6 +977,83 @@ static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, s
 }
 
 
+// the groups of union components that `isort_union` sorts once more
+enum { BITS_GROUP_NONE, BITS_GROUP_SINGLETON, BITS_GROUP_ISBITS };
+
+static int bits_group(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (t == NULL || !jl_is_datatype(t))
+        return BITS_GROUP_NONE;
+    if (jl_is_datatype_singleton((jl_datatype_t*)t))
+        return BITS_GROUP_SINGLETON;
+    return jl_isbits(t) ? BITS_GROUP_ISBITS : BITS_GROUP_NONE;
+}
+
+// Whether two datatypes have the same module name, type name and number of parameters.
+// Two names are equal only if they are the same symbol.
+static int same_name_nparams(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    jl_typename_t *ta = ((jl_datatype_t*)a)->name, *tb = ((jl_datatype_t*)b)->name;
+    if (ta == tb)
+        return jl_nparams(a) == jl_nparams(b);
+    if (ta->name != tb->name)
+        return 0;
+    return datatype_name_nparams_cmp(a, b) == 0;
+}
+
+// Sort `n` singletons, or `n` isbits types, by `datatype_key_cmp`, unless the type cache
+// cannot hash the type parameters of one of them or two of them have equal keys: then
+// keep their order.
+static void sort_bits_run(jl_value_t **r, size_t n) JL_NOTSAFEPOINT
+{
+    size_t i, j, np = jl_nparams(r[0]);
+    if (!hashable_params((jl_datatype_t*)r[0], 0, np))
+        return;
+    // the others have as many parameters, and mostly the same ones
+    for (i = 1; i < n; i++) {
+        for (j = 0; j < np; j++) {
+            if (jl_tparam(r[i], j) != jl_tparam(r[0], j) && !hashable_params((jl_datatype_t*)r[i], j, j + 1))
+                return;
+        }
+    }
+    jl_value_t *buf[16];
+    jl_value_t **saved = n <= sizeof(buf) / sizeof(*buf) ? buf : (jl_value_t**)malloc_s(n * sizeof(*saved));
+    memcpy(saved, r, n * sizeof(*r));
+    int tie = 0;
+    for (i = 1; i < n && !tie; i++) {
+        jl_value_t *x = r[i];
+        for (j = i; j > 0; j--) {
+            int cmp = datatype_key_cmp_((jl_datatype_t*)x, (jl_datatype_t*)r[j - 1], 1);
+            tie = cmp == 0;
+            if (cmp >= 0)
+                break;
+            r[j] = r[j - 1];
+        }
+        r[j] = x;
+    }
+    if (tie)
+        memcpy(r, saved, n * sizeof(*r));
+    if (saved != buf)
+        free(saved);
+}
+
+// Sort the components of a union by `union_sort_cmp`, then each run of singletons, or of
+// isbits types, with the same module name, type name and number of parameters by
+// `sort_bits_run`. A method takes its static parameters from the first component of its
+// signature that matches, so ordering other components differently would change them;
+// singletons and isbits types have no type variables, so they bind none.
+//
+// `datatype_name_cmp` is not transitive: with `R = Union{Float32,Float64}`, it puts
+// `Val{Tuple{Vector,Int16,R}}` before `Val{Tuple{Float32,Int8,R}}`, that before
+// `Val{Tuple{Int8,Int16,R}}`, and cannot tell the last from the first. Whether its order
+// of a run is the same however the union is written is decided by all components of the
+// run together, so `sort_bits_run` orders the whole run by `datatype_key_cmp` or none of
+// it.
+//
+// A union with another union inside, e.g. `Union{Union{X, Y}, Z}`, sorts the components of
+// the inner one first. If `sort_bits_run` orders `X` and `Y` by key there, but not together
+// with `Z`, the outer union can differ from `Union{X, Y, Z}`, e.g. for `X = Val{(:b,)}`,
+// `Y = Val{(:a,)}` and `Z = Val{Union{Int8,Int16}}`.
 static void isort_union(jl_value_t **a, size_t len) JL_NOTSAFEPOINT
 {
     size_t i, j;
@@ -985,6 +1066,20 @@ static void isort_union(jl_value_t **a, size_t len) JL_NOTSAFEPOINT
             a[j] = y;
         }
         a[j] = x;
+    }
+    // the NULLs, if any, are last
+    for (i = 0; i + 1 < len && a[i + 1] != NULL; i = j) {
+        j = i + 1;
+        // most components differ in name from the next one
+        if (!jl_is_datatype(a[i]) || !jl_is_datatype(a[j]) || !same_name_nparams(a[i], a[j]))
+            continue;
+        int group = bits_group(a[i]);
+        if (group == BITS_GROUP_NONE)
+            continue;
+        while (j < len && bits_group(a[j]) == group && same_name_nparams(a[i], a[j]))
+            j++;
+        if (j - i > 1)
+            sort_bits_run(a + i, j - i);
     }
 }
 

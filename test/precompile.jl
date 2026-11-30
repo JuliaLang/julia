@@ -5542,39 +5542,41 @@ end
 
 # A package image stores the selector of an isbits union as an index into its components,
 # so two packages that write the same union in different orders must agree on that order.
-# The second pair, whose components the order compares as before, is loaded the other way
-# round.
+# The components of the second and third pair are compared as before, and the third pair
+# checks the order of a whole union, not only of two of its components. The second pair is
+# loaded the other way round.
 precompile_test_harness("union component order") do dir
-    pairs = ((("UnionOrderLeft", "UnionOrderRight"),
-              "@NamedTuple{a::Int8}", "@NamedTuple{b::Int8}", "X((1,))", "Y((2,))"),
-             (("UnionOrderLeft2", "UnionOrderRight2"),
-              "Val{Tuple{Int8,Union{Float32,Float64}}}", "Val{Tuple{Int16,Union{Float32,Float64}}}", "X()", "Y()"))
-    for ((left, right), X, Y, x, y) in pairs, (name, union) in (left => "Union{X, Y}", right => "Union{Y, X}")
+    R = "Union{Float32,Float64}"
+    pairs = ((("UnionOrderLeft", "UnionOrderRight"), ([1, 2], [2, 1]),
+              ["@NamedTuple{a::Int8}" => "((1,))", "@NamedTuple{b::Int8}" => "((2,))"]),
+             (("UnionOrderLeft2", "UnionOrderRight2"), ([1, 2], [2, 1]),
+              ["Val{Tuple{Int8,$R}}" => "()", "Val{Tuple{Int16,$R}}" => "()"]),
+             (("UnionOrderLeft3", "UnionOrderRight3"), ([2, 4, 1, 3], [2, 4, 3, 1]),
+              ["Val{Tuple{Float32,Int8,$R}}" => "()", "Val{Tuple{Int8,Int16,$R}}" => "()",
+               "Val{Tuple{Vector,Int16,$R}}" => "()", "Val{Tuple{Type{Int},Int16,Float32}}" => "()"]))
+    for (names, orders, cs) in pairs, (name, order) in zip(names, orders)
         write(joinpath(dir, "$name.jl"),
               """
               module $name
-                  const X = $X
-                  const Y = $Y
-                  const x = $x
-                  const y = $y
-                  const U = $union
-                  const M = U[x, y]
-                  const R = Ref{U}(x)
+                  const T = ($(join(first.(cs), ", ")),)
+                  const V = ($(join(("T[$i]$(c[2])" for (i, c) in enumerate(cs)), ", ")),)
+                  const U = Union{$(join(("T[$i]" for i in order), ", "))}
+                  const M = U[V...]
+                  const R = Ref{U}(V[1])
               end
               """)
         @test Base.compilecache(Base.PkgId(name)) isa Tuple
     end
-    for (i, (names, _)) in enumerate(pairs)
-        for name in (i == 1 ? names : reverse(names))
+    for (i, (names, _, _)) in enumerate(pairs)
+        for name in (i == 2 ? reverse(names) : names)
             @eval using $(Symbol(name))
         end
         invokelatest() do
             ms = [Base.root_module(Base.PkgId(name)) for name in names]
             @test ms[1].U === ms[2].U
             for m in ms
-                @test m.M[1] === m.x
-                @test m.M[2] === m.y
-                @test m.R[] === m.x
+                @test all(m.M[j] === m.V[j] for j in eachindex(m.V))
+                @test m.R[] === m.V[1]
             end
         end
     end
