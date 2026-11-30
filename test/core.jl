@@ -6653,8 +6653,6 @@ for (a, b) in Any[
         # parameters that the type cache cannot hash, which are compared as before
         (UnionOrderW{Tuple{Int8,Union{Float32,Float64}}}, UnionOrderW{Tuple{Int16,Union{Float32,Float64}}}),
         # parameters of two kinds
-        (UnionOrderW{Int8}, UnionOrderW{Union{Int8,Int16}}),
-        (UnionOrderW{Union{}}, UnionOrderW{Union{Int8,Int16}}),
         (UnionOrderW{Vector{Int}}, UnionOrderW{Vector}),
         (UnionOrderW{Int}, UnionOrderW{Type{Int}}),
         (UnionOrderW{Int}, UnionOrderW{1}),
@@ -6674,11 +6672,13 @@ for (a, b) in Any[
     @test Union{a, b} === Union{b, a}
 end
 @test Base.uniontypes(Union{UnionOrderB.Inner.T, UnionOrderA.Inner.T}) == Any[UnionOrderA.Inner.T, UnionOrderB.Inner.T]
-# Neither the order nor the comparison before it can tell these pairs apart, so they keep
-# the order they are written in. A package image can merge a type with one whose parameters
-# are only `==` to its own, so the order does not look into a union, and sees a type
-# variable as its upper bound.
+# These pairs keep the order they are written in, as before. A package image can merge a
+# type with one whose parameters are only `==` to its own, so the order sees a type variable
+# as its upper bound, and leaves components with a parameter that the type cache cannot
+# hash, e.g. a union, to the comparison before.
 for (a, b) in Any[(UnionOrderW{Union{Int8,Int16}}, UnionOrderW{Union{Int8,Int32}}),
+                  (UnionOrderW{Int8}, UnionOrderW{Union{Int8,Int16}}),
+                  (UnionOrderW{Union{}}, UnionOrderW{Union{Int8,Int16}}),
                   (UnionOrderW{Vector{Integer}}, UnionOrderW{Vector{<:Integer}})]
     @test Union{a, b}.a === a
     @test Union{b, a}.a === b
@@ -6716,6 +6716,19 @@ let ts = Any[UnionOrderW{p} for p in Any[
     @test all(kept[i, j] || kept[j, i] for i in 1:n, j in 1:n)
     @test all(!(lt[i, j] && lt[j, k]) || lt[i, k] for i in 1:n, j in 1:n, k in 1:n)
     @test all(!(eq[i, j] && eq[j, k]) || eq[i, k] for i in 1:n, j in 1:n, k in 1:n)
+    # a union of components no two of which are `eq` is the same however it is written
+    free = [i for i in 1:n if !any(eq[i, j] for j in 1:n if j != i)]
+    @test Union{ts[reverse(free)]...} === Union{ts[free]...}
+    @test all(Union{ts[i], ts[j], ts[k]} === Union{ts[j], ts[k], ts[i]} === Union{ts[k], ts[j], ts[i]}
+              for i in free, j in free, k in free if i < j < k)
+end
+# The type cache cannot hash a parameter of `A`, `B` or `C`, so all four components keep
+# the order they had before, which here does not depend on how the union is written.
+# Ordering only `D` by the keys would: the comparison before puts `C` before `A`, `A`
+# before `B`, and ties `B` and `C`.
+let R = Union{Float32,Float64}, A = UnionOrderW{Tuple{Float32,Int8,R}}, B = UnionOrderW{Tuple{Int8,Int16,R}},
+    C = UnionOrderW{Tuple{Vector,Int16,R}}, D = UnionOrderW{Tuple{Type{Int},Int16,Float32}}
+    @test Union{B, D, A, C} === Union{B, D, C, A}
 end
 # Other components are compared only by kind, name and first three parameters, as before.
 # A method takes its static parameters from the first component of its signature that
