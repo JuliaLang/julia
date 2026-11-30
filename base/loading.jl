@@ -15,7 +15,8 @@ elseif Sys.iswindows()
         name = basename(path)
         isempty(name) && return false # e.g. a trailing path separator, which `stat` ignores
         # Filesystem queries can block.
-        matches = @ccall gc_safe=true jl_win_filename_matches(path::Cwstring, name::Cwstring)::Cint
+        # Not `Cwstring`, whose conversion calls `repr(::Vector{UInt16})` that `--trim` cannot verify.
+        matches = @ccall gc_safe=true jl_win_filename_matches(cwstring(path)::Ptr{UInt16}, cwstring(name)::Ptr{UInt16})::Cint
         # Accept existing files if the directory entry cannot be read (e.g. permission denied).
         return matches != 0
     end
