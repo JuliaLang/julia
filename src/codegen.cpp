@@ -8475,49 +8475,59 @@ std::string emit_abi_constreturn(jl_codegen_output_t &out, bool specsig, jl_code
 // if (last_world_v != jl_world_counter)
 //   fptr = compute_new_fptr(&last_world_v)
 // return fptr()
+//
+// This emits the dispatch site for `abi`, up to the fptr. That is the code to
+// call for a C function, or what a `cfunction` expression that is
+// `runtime_free` evaluates to (see jl_get_abi_converter).
+static Value *emit_abi_fptr(jl_codectx_t &ctx, jl_abi_t abi, bool runtime_free) JL_CANSAFEPOINT
+{
+    jl_temporary_root(ctx, abi.rt);
+    jl_temporary_root(ctx, abi.sigt);
+    PointerType *T_ptr = ctx.types().T_ptr;
+    Type *T_size = ctx.types().T_size;
+    Constant *Vnull = ConstantPointerNull::get(T_ptr);
+    ArrayType *T_cfuncdata = ArrayType::get(T_ptr, 8);
+    size_t flags = abi.specsig | (runtime_free ? 2 : 0);
+    GlobalVariable *cfuncdata = new GlobalVariable(*jl_Module, T_cfuncdata, false,
+            GlobalVariable::PrivateLinkage,
+            ConstantArray::get(T_cfuncdata, {
+                Vnull,
+                Vnull,
+                Vnull,
+                Vnull,
+                Vnull,
+                generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, abi.rt)),
+                generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, abi.sigt)),
+                literal_static_pointer_val((void*)flags, T_ptr)}));
+    Value *last_world_p = ctx.builder.CreateConstInBoundsGEP1_32(ctx.types().T_size, cfuncdata, 1);
+    LoadInst *last_world_v = ctx.builder.CreateAlignedLoad(T_size, last_world_p, ctx.types().alignof_ptr);
+    last_world_v->setOrdering(AtomicOrdering::Acquire);
+    LoadInst *callee = ctx.builder.CreateAlignedLoad(T_ptr, cfuncdata, ctx.types().alignof_ptr);
+    callee->setOrdering(AtomicOrdering::Acquire);
+    LoadInst *world_v = emit_world_counter_load(ctx, AtomicOrdering::Monotonic);
+    if (!runtime_free) // (the expression is evaluated by code that has its own world)
+        emit_tls_world_age_store(ctx, world_v);
+    Value *age_not_ok = ctx.builder.CreateICmpNE(last_world_v, world_v);
+    Value *target = emit_guarded_test(ctx, age_not_ok, callee, [&] () {
+            Function *getcaller = prepare_call(jlgetabiconverter_func);
+            CallInst *cw = ctx.builder.CreateCall(getcaller, {get_current_task(ctx), generic_global_ptr(cfuncdata)});
+            cw->setAttributes(getcaller->getAttributes());
+            return cw;
+        });
+    ctx.emission_context.cfuncs.push_back({abi, cfuncdata, runtime_free});
+    return target;
+}
+
 static jl_cgval_t emit_abi_call(jl_codectx_t &ctx, jl_value_t *declrt, jl_value_t *sigt, ArrayRef<jl_cgval_t> inputargs, size_t nargs) JL_CANSAFEPOINT
 {
     jl_cgval_t retval;
     if (sigt) {
-        jl_temporary_root(ctx, declrt);
-        jl_temporary_root(ctx, sigt);
         assert(nargs == jl_nparams(sigt));
         bool needsparams = false;
         bool is_opaque_closure = false;
         bool specsig = uses_specsig(sigt, needsparams, declrt, ctx.params->prefer_specsig);
-        PointerType *T_ptr = ctx.types().T_ptr;
-        Type *T_size = ctx.types().T_size;
-        Constant *Vnull = ConstantPointerNull::get(T_ptr);
         Module *M = jl_Module;
-        ArrayType *T_cfuncdata = ArrayType::get(T_ptr, 8);
-        size_t flags = specsig;
-        GlobalVariable *cfuncdata = new GlobalVariable(*M, T_cfuncdata, false,
-                GlobalVariable::PrivateLinkage,
-                ConstantArray::get(T_cfuncdata, {
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, declrt)),
-                    generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, sigt)),
-                    literal_static_pointer_val((void*)flags, T_ptr)}));
-        Value *last_world_p = ctx.builder.CreateConstInBoundsGEP1_32(ctx.types().T_size, cfuncdata, 1);
-        LoadInst *last_world_v = ctx.builder.CreateAlignedLoad(T_size, last_world_p, ctx.types().alignof_ptr);
-        last_world_v->setOrdering(AtomicOrdering::Acquire);
-        LoadInst *callee = ctx.builder.CreateAlignedLoad(T_ptr, cfuncdata, ctx.types().alignof_ptr);
-        callee->setOrdering(AtomicOrdering::Acquire);
-        LoadInst *world_v = emit_world_counter_load(ctx, AtomicOrdering::Monotonic);
-        emit_tls_world_age_store(ctx, world_v);
-        Value *age_not_ok = ctx.builder.CreateICmpNE(last_world_v, world_v);
-        Value *target = emit_guarded_test(ctx, age_not_ok, callee, [&] () {
-                Function *getcaller = prepare_call(jlgetabiconverter_func);
-                CallInst *cw = ctx.builder.CreateCall(getcaller, {get_current_task(ctx), generic_global_ptr(cfuncdata)});
-                cw->setAttributes(getcaller->getAttributes());
-                return cw;
-            });
-        jl_abi_t cfuncabi = {sigt, declrt, specsig, is_opaque_closure};
-        ctx.emission_context.cfuncs.push_back({cfuncabi, cfuncdata});
+        Value *target = emit_abi_fptr(ctx, {sigt, declrt, specsig, is_opaque_closure}, false);
         if (specsig) {
             // TODO: could we force this to guarantee passing a box for `f` here (since we
             // know we had it here) and on the receiver end (emit_abi_converter /
@@ -9023,41 +9033,8 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
             JL_GC_POP();
             return jl_cgval_t();
         }
-        jl_temporary_root(ctx, declrt);
-        jl_temporary_root(ctx, sigt);
-        PointerType *T_ptr = ctx.types().T_ptr;
-        Type *T_size = ctx.types().T_size;
-        Constant *Vnull = ConstantPointerNull::get(T_ptr);
-        // a `cfuncdata_t` (see runtime_ccall.c), as for a `cfunction`'s target (emit_abi_call)
-        ArrayType *T_cfuncdata = ArrayType::get(T_ptr, 8);
-        size_t flags = 2; // runtime-free
-        GlobalVariable *cfuncdata = new GlobalVariable(*jl_Module, T_cfuncdata, false,
-                GlobalVariable::PrivateLinkage,
-                ConstantArray::get(T_cfuncdata, {
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    Vnull,
-                    generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, declrt)),
-                    generic_global_ptr(literal_pointer_val_slot(ctx.emission_context, sigt)),
-                    literal_static_pointer_val((void*)flags, T_ptr)}));
-        Value *last_world_p = ctx.builder.CreateConstInBoundsGEP1_32(T_size, cfuncdata, 1);
-        LoadInst *last_world_v = ctx.builder.CreateAlignedLoad(T_size, last_world_p, ctx.types().alignof_ptr);
-        last_world_v->setOrdering(AtomicOrdering::Acquire);
-        LoadInst *callback = ctx.builder.CreateAlignedLoad(T_ptr, cfuncdata, ctx.types().alignof_ptr);
-        callback->setOrdering(AtomicOrdering::Acquire);
-        LoadInst *world_v = emit_world_counter_load(ctx, AtomicOrdering::Monotonic);
-        Value *age_not_ok = ctx.builder.CreateICmpNE(last_world_v, world_v);
-        Value *F = emit_guarded_test(ctx, age_not_ok, callback, [&] () {
-                Function *getcallback = prepare_call(jlgetabiconverter_func);
-                CallInst *cw = ctx.builder.CreateCall(getcallback, {get_current_task(ctx), generic_global_ptr(cfuncdata)});
-                cw->setAttributes(getcallback->getAttributes());
-                return cw;
-            });
-        jl_abi_t cfuncabi = {sigt, declrt, true, false};
-        ctx.emission_context.cfuncs.push_back({cfuncabi, cfuncdata, true});
-        F = ctx.builder.CreatePtrToInt(F, T_size);
+        Value *F = emit_abi_fptr(ctx, {sigt, declrt, true, false}, true);
+        F = ctx.builder.CreatePtrToInt(F, ctx.types().T_size);
         JL_GC_POP();
         return mark_julia_type(ctx, F, false, output_type);
     }
