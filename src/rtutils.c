@@ -1465,7 +1465,8 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         else if (layout->flags.arrayelem_isunion) {
             typetagdata = jl_genericmemory_typetagdata(m);
         }
-        if (layout->size == 0 && tlen >= 3) {
+        // zero-size union elements share an address but not a selector
+        if (layout->size == 0 && tlen >= 3 && typetagdata == NULL) {
             n += jl_static_show_x_(out, (jl_value_t*)m->ptr, (jl_datatype_t*)el_type, depth, ctx);
             n += jl_printf(out, ", ...");
         }

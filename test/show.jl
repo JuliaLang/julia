@@ -1879,6 +1879,14 @@ let m = Memory{Union{Int8,Type{Union{}}}}(undef, 2)
     @test endswith(static_shown(m), "[Int8(1), Union{}]")
 end
 
+# zero-size union elements share an address but each has its own selector
+let m = Memory{Union{Nothing,Type{Union{}}}}(undef, 3)
+    m[1] = nothing
+    m[2] = Union{}
+    m[3] = nothing
+    @test endswith(static_shown(m), "[nothing, Union{}, nothing]")
+end
+
 # a damaged union selector is reported, not followed
 struct StaticShowBadSelector
     x::Int64
