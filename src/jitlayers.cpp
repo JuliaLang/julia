@@ -419,7 +419,7 @@ void *jl_jit_runtime_free_cfunction_impl(jl_abi_t from_abi, jl_array_t *codeinfo
     std::string why;
     std::string name;
     Function *F = emit_runtime_free_cfunction(out, declrt, sigt, codeinst,
-            [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why);
+            [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why, true);
     if (F != nullptr) {
         // this is looked up by name below, so it needs one that is its own
         name = make_name_unique(F->getName(), "_");

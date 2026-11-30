@@ -170,10 +170,6 @@ typedef struct {
     // were presented in `codeinfos`; consumed by staticdata.c to rewrite each
     // MethodInstance's `cache` field into a `next`-linked list
     SmallVector<jl_code_instance_t*, 0> jl_ci_order;
-    // the CodeInstances of the runtime-free callbacks of this image (those of
-    // the functions that its `cfunction` expressions name), which have no
-    // function in it that is theirs (see emit_runtime_free_cfunction)
-    SmallVector<jl_code_instance_t*, 0> jl_runtime_free_cis;
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
@@ -198,24 +194,16 @@ jl_get_llvm_cis_impl(void *native_code, size_t *num_elements, jl_code_instance_t
 {
     jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
     auto &map = desc->jl_fvar_map;
-    // A trimmed image only keeps the methods of these, and a `cfunction`
-    // expression looks up the method of its function when it is evaluated: so
-    // that of a runtime-free callback counts, although its CodeInstance has
-    // no function of the image for itself.
-    size_t nruntime_free = jl_options.trim ? desc->jl_runtime_free_cis.size() : 0;
 
     if (data == NULL) {
-        *num_elements = map.size() + nruntime_free;
+        *num_elements = map.size();
         return;
     }
 
-    assert(*num_elements == map.size() + nruntime_free);
+    assert(*num_elements == map.size());
     size_t i = 0;
     for (auto &ci : map) {
         data[i++] = ci.first;
-    }
-    for (size_t j = 0; j < nruntime_free; j++) {
-        data[i++] = desc->jl_runtime_free_cis[j];
     }
 }
 
@@ -580,12 +568,11 @@ static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, 
 // For the runtime-free callbacks of `out`: `runtime_free` has the CodeInstance
 // that such a callback of a MethodInstance is compiled from, if there is one to
 // compile with `out`, and `get_src` gives the source of it and of the
-// CodeInstances that it calls. Those that there are callbacks for are added to
-// `runtime_free_roots`.
+// CodeInstances that it calls.
+typedef DenseMap<jl_method_instance_t*, jl_code_instance_t*> jl_runtime_free_cis_t;
 static void generate_cfunc_thunks(jl_codegen_output_t &out,
-                                  const DenseMap<jl_method_instance_t*, jl_code_instance_t*> &runtime_free,
-                                  function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
-                                  SmallVectorImpl<jl_code_instance_t*> *runtime_free_roots = nullptr) JL_CANSAFEPOINT
+                                  const jl_runtime_free_cis_t &runtime_free = jl_runtime_free_cis_t(),
+                                  function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src = nullptr) JL_CANSAFEPOINT
 {
     DenseMap<jl_method_instance_t*, jl_code_instance_t*> compiled_mi;
     for (auto &[ci, _] : out.ci_funcs) {
@@ -595,65 +582,14 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             compiled_mi[mi] = ci;
     }
     size_t latestworld = jl_atomic_load_acquire(&jl_world_counter);
-    // the runtime-free callbacks of each CodeInstance, which several `cfunction`s may be for
-    DenseMap<jl_code_instance_t*, SmallVector<std::pair<jl_value_t*, Function*>, 1>> runtime_free_thunks;
-    for (size_t i = 0; i < out.cfuncs.size(); i++) {
-        cfunc_decl_t cfunc = out.cfuncs[i];
+    // the runtime-free callback of each CodeInstance, which several `cfunction`s may be for
+    DenseMap<jl_code_instance_t*, Function*> runtime_free_thunks;
+    for (cfunc_decl_t &cfunc : out.cfuncs) {
         jl_value_t *sigt = cfunc.abi.sigt;
         JL_GC_PROMISE_ROOTED(sigt);
         jl_value_t *declrt = cfunc.abi.rt;
         JL_GC_PROMISE_ROOTED(declrt);
-        if (cfunc.runtime_free) {
-            // A callback that does not need the runtime is compiled from the
-            // CodeInstance that inference has for that, with all the code
-            // that it calls (emit_runtime_free_cfunction). Do that here if
-            // that code is to be compiled here, so that the runtime only has
-            // to see that this is still the code to call
-            // (jl_get_abi_converter). Otherwise, and if the code
-            // cannot be such a callback, leave it to the runtime, which then
-            // says why.
-            jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
-            if ((jl_value_t*)mi == jl_nothing)
-                continue;
-            jl_code_instance_t *codeinst = runtime_free.lookup(mi);
-            if (codeinst == nullptr)
-                continue;
-            JL_GC_PROMISE_ROOTED(codeinst);
-            if (runtime_free_roots && !runtime_free_thunks.count(codeinst))
-                runtime_free_roots->push_back(codeinst);
-            auto &thunks = runtime_free_thunks[codeinst];
-            Function *f = nullptr;
-            bool known = false;
-            for (auto &[rt, known_f] : thunks) {
-                if (jl_egal(rt, declrt)) {
-                    f = known_f;
-                    known = true;
-                }
-            }
-            if (!known) {
-                std::string err;
-                f = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err);
-                // (an image without a compiler cannot say so later)
-                if (f == nullptr && jl_options.trim != JL_TRIM_NO)
-                    jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
-                              name_from_method_instance(mi), err.c_str());
-                thunks.push_back({declrt, f});
-            }
-            if (f == nullptr)
-                continue;
-            ConstantArray *init = cast<ConstantArray>(cfunc.cfuncdata->getInitializer());
-            SmallVector<Constant*,8> initvals;
-            for (unsigned j = 0; j < init->getNumOperands(); ++j)
-                initvals.push_back(init->getOperand(j));
-            assert(initvals.size() == 8);
-            assert(initvals[0]->isNullValue());
-            assert(initvals[2]->isNullValue());
-            initvals[0] = f;
-            initvals[2] = literal_pointer_val_slot(out, (jl_value_t*)codeinst); // plast_codeinst
-            cfunc.cfuncdata->setInitializer(ConstantArray::get(init->getType(), initvals));
-            continue;
-        }
-        Function *unspec = aot_abi_converter(out, cfunc.abi, nullptr, nullptr, nullptr, false);
+        Function *unspec = cfunc.runtime_free ? nullptr : aot_abi_converter(out, cfunc.abi, nullptr, nullptr, nullptr, false);
         jl_code_instance_t *codeinst = nullptr;
         auto assign_fptr = [&out, &cfunc, &codeinst, &unspec](Function *f) JL_CANSAFEPOINT {
             ConstantArray *init = cast<ConstantArray>(cfunc.cfuncdata->getInitializer());
@@ -668,11 +604,45 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
                 initvals[2] = llvmcodeinst; // plast_codeinst
             }
             assert(initvals[4]->isNullValue());
-            initvals[4] = unspec;
+            if (unspec)
+                initvals[4] = unspec;
             initvals[0] = f;
             cfunc.cfuncdata->setInitializer(ConstantArray::get(init->getType(), initvals));
         };
         jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
+        if (cfunc.runtime_free) {
+            // A callback that does not need the runtime is compiled from the
+            // CodeInstance that inference has for that, with all the code
+            // that it calls (emit_runtime_free_cfunction). Do that here if
+            // that code is to be compiled here, so that the runtime only has
+            // to see that this is still the code to call
+            // (jl_get_abi_converter). Otherwise, and if the code cannot be
+            // such a callback, leave it to the runtime, which then says why.
+            codeinst = (jl_value_t*)mi == jl_nothing ? nullptr : runtime_free.lookup(mi);
+            if (codeinst == nullptr || !jl_egal(codeinst->rettype, declrt))
+                continue;
+            JL_GC_PROMISE_ROOTED(codeinst);
+            auto [thunk, isnew] = runtime_free_thunks.insert({codeinst, nullptr});
+            if (isnew) {
+                // Whether the code can be that is decided in a module of its
+                // own, as it is with the JIT, so that this one does not get
+                // code that is refused, or what such code has it record.
+                auto mod = jl_create_llvm_module("cfunction", out.get_context(), out.DL, out.TargetTriple, &out.get_module());
+                jl_codegen_output_t trial{*mod};
+                trial.params = out.params;
+                trial.external_linkage = out.external_linkage;
+                trial.temporary_roots = out.temporary_roots;
+                std::string err;
+                if (emit_runtime_free_cfunction(trial, declrt, sigt, codeinst, get_src, err, true))
+                    thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err, false);
+                else if (jl_options.trim != JL_TRIM_NO) // (an image without a compiler cannot say so later)
+                    jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
+                              name_from_method_instance(mi), err.c_str());
+            }
+            if (thunk->second)
+                assign_fptr(thunk->second);
+            continue;
+        }
         Function *func = nullptr;
         if ((jl_value_t*)mi != jl_nothing) {
             auto it = compiled_mi.find(mi);
@@ -1053,7 +1023,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     // compile all methods for the current world and type-inference world
     DenseMap<jl_code_instance_t *, jl_code_info_t *> ci_infos;
     // the code of the runtime-free callbacks, which is compiled for those (see generate_cfunc_thunks)
-    DenseMap<jl_method_instance_t *, jl_code_instance_t *> runtime_free;
+    jl_runtime_free_cis_t runtime_free;
     egal_set method_roots;
     out.params = &target_cgparams;
     assert(out.imaging_mode); // `_imaging_mode` controls if broken features like code-coverage are disabled
@@ -1082,6 +1052,12 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                 if (jl_atomic_load_relaxed(&codeinst->max_world) == ~(size_t)0 && codeinst->def == (jl_value_t*)mi)
                     runtime_free.insert({mi, codeinst});
                 record_method_roots(method_roots, mi);
+                // A trimmed image only keeps the methods of the code that it
+                // has, and a `cfunction` expression looks up the method of
+                // its function when it is evaluated: so this counts as that,
+                // although the CodeInstance has no function for itself.
+                if (jl_options.trim != JL_TRIM_NO)
+                    data->jl_fvar_map[codeinst] = {0, 0};
                 continue;
             }
 
@@ -1123,8 +1099,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     aot_link_output(out);
     // including generating cfunction thunks
     generate_cfunc_thunks(out, runtime_free,
-                          [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); },
-                          &data->jl_runtime_free_cis);
+                          [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
     aot_optimize_roots(out, method_roots);
     out.temporary_roots = nullptr;
     out.temporary_roots_set.clear();
@@ -2886,8 +2861,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                     continue;
                 jl_emit_codedecls(output, codeinst);
             }
-            // (the code of runtime-free callbacks is not known here)
-            generate_cfunc_thunks(output, DenseMap<jl_method_instance_t*, jl_code_instance_t*>(), jl_get_method_ir);
+            generate_cfunc_thunks(output);
             output.temporary_roots_set.clear();
             output.temporary_roots = nullptr;
             JL_GC_POP(); // GC the global_targets array contents now since reflection doesn't need it

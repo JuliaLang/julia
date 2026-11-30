@@ -2601,7 +2601,7 @@ takes_ref(x::Cint) = x
     @test_throws refused("`divides_by_itself`, which it calls: it can throw", "`div`, which it calls: it can throw") @cfunction(calls_divides, Cint, (Cint,), runtime_free=true)
     # (what it finds first: the check that `sink` is assigned, the box for `x`, or the call)
     @test_throws refused("(it can throw|it allocates|not resolved statically)") @cfunction(dispatches, Cint, (Cint,), runtime_free=true)
-    @test_throws refused("it has a `ccall`") @cfunction(ccalls, Csize_t, (Ptr{UInt8},), runtime_free=true)
+    @test_throws refused("as a `ccall` does") @cfunction(ccalls, Csize_t, (Ptr{UInt8},), runtime_free=true)
     @test_throws refused("it has a `try` block") @cfunction(catches, Cint, (Cint,), runtime_free=true)
     @test_throws refused("declared return type") @cfunction(add, Cdouble, (Cint, Cint), runtime_free=true)
     @test_throws refused("declared return type") @cfunction(add, Cvoid, (Cint, Cint), runtime_free=true)

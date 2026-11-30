@@ -130,6 +130,8 @@ static const char *describeRuntimeCall(StringRef name) JL_NOTSAFEPOINT
         name.starts_with("jl_box_") || name.starts_with("jl_alloc_") ||
         name.starts_with("jl_new_") || name == "jl_copy_ast" || name.contains("genericmemory"))
         return "it allocates";
+    if (name == "jl_excstack_state" || name == "jl_enter_handler" || name.starts_with("jl_pop_handler"))
+        return "it has a `try` block";
     if (name.contains("throw") || name.contains("error") || name.contains("_checked") || name == "jl_typeassert")
         return "it can throw";
     if (name.starts_with("julia.call") || name == "jl_apply_generic" || name.starts_with("jl_invoke") ||
@@ -165,7 +167,7 @@ static std::string violation(const Instruction &I, const Twine &what, const char
     return msg;
 }
 
-std::string jl_verify_runtime_free(const Function &F, StringRef calleeAttr)
+std::string jl_verify_runtime_free(const Function &F)
 {
     assert(!F.isDeclaration());
     // Most of what needs the runtime needs the task for it, so a use of the
@@ -192,7 +194,7 @@ std::string jl_verify_runtime_free(const Function &F, StringRef calleeAttr)
         const Function *Callee = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
         if (!Callee)
             // n.b. this is also how the lowered code finds the current task
-            return violation(I, "it calls a function pointer, or uses the current task");
+            return violation(I, "it calls a function pointer (as a `ccall` does), or uses the current task");
         StringRef name = Callee->getName();
         if (name == "julia.get_pgcstack") {
             // codegen emits this for every function, and it is removed if unused
@@ -209,8 +211,7 @@ std::string jl_verify_runtime_free(const Function &F, StringRef calleeAttr)
         }
         if (isPlainLibcall(name))
             continue;
-        if (Callee->hasFnAttribute("julia.runtime_free") ||
-            (!calleeAttr.empty() && Callee->hasFnAttribute(calleeAttr)))
+        if (Callee->hasFnAttribute("julia.runtime_free"))
             continue;
         StringRef shown = name;
         if (name.starts_with("julia.call") && CI->arg_size() > 0) {
