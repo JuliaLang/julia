@@ -5010,6 +5010,9 @@ function in_package_store(path::String)
     return false
 end
 
+# Check for stdlibs bundled with this Julia build.
+in_stdlib(path::String) = startswith(path, joinpath(Sys.STDLIB, ""))
+
 function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::String, reasons::Union{Dict{Symbol,Int},Nothing}=nothing)
     for chi in includes
         f, fsize_req, hash_req, ftime_req = chi.filename, chi.fsize, chi.hash, chi.mtime
@@ -5052,9 +5055,9 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
                 record_reason(reasons, :fsize_changed)
                 return true
             end
-            # a read-only file in the content-addressed package store cannot have
-            # changed since precompilation, so trust the recorded hash
-            if !isdir(fstat) && filemode(fstat) & 0o222 == 0 && in_package_store(f)
+            # Trust read-only package and stdlib sources. Cache headers already
+            # exclude other Julia builds.
+            if !isdir(fstat) && filemode(fstat) & 0o222 == 0 && (in_package_store(f) || in_stdlib(f))
                 continue
             end
             hash = isdir(fstat) ? _crc32c(join(readdir(f))) : open(_crc32c, f, "r")
