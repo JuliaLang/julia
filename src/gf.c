@@ -3422,6 +3422,8 @@ static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arra
 {
     if (m2 == NULL)
         return 0;
+    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+        return 0; // not strictly morespecific than anything
     int idx = find_method_in_matches(t, m2);
     if (idx < 0)
         return 0;
@@ -6019,6 +6021,8 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 
                     if (m2 == NULL)
                         continue;
+                    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+                        continue; // not strictly morespecific than anything
 
                     int childidx = find_method_in_matches(t, m2);
                     if (childidx < 0 || (size_t)childidx == current->idx)
