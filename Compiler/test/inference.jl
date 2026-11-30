@@ -4088,6 +4088,9 @@ struct Issue61839Wrapper{A,B} end
 issue61839(x::T) where T = Vector{Issue61839Level{T,T,Issue61839Wrapper{T,T}}}()
 issue61839_full(x::T) where T = Vector{Issue61839Level{T,T,Issue61839Wrapper{T,T},Int,Float64}}()
 let
+    arg = Type{Issue61839Level{A,B,Issue61839Wrapper{C,D}}} where {A,B,C,D}
+    result = Compiler.apply_type_tfunc(Compiler.fallback_lattice, Const(Vector), arg)
+    @test Vector{Issue61839Level{Int,Symbol,Issue61839Wrapper{Float64,String}}} isa result
     for f in (issue61839, issue61839_full), x in (:foo, 1, 1.0, "x")
         inferred = only(Base.return_types(f, Tuple{Any}))
         @test typeof(f(x)) <: inferred
