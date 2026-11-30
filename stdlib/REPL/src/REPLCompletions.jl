@@ -1196,7 +1196,7 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
         s = string[intersect(r2, 1:pos)]
     elseif cur.parent !== nothing && kind(cur.parent) === K"macro_name"
         # Include the `@`
-        r = intersect(prevind(string, char_first(cur)):char_last(cur), 1:pos)
+        r = intersect(char_range(cur.parent), 1:pos)
         s = string[r]
     elseif looks_like_ident || kind(cur) in KSet"Bool Identifier @"
         r = intersect(char_range(cur), 1:pos)

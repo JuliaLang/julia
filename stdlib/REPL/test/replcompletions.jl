@@ -292,6 +292,20 @@ let s = "Main.CompletionFoo.@f"
     @test !("foo" in c)
 end
 
+let s = "Base.@"
+    c, r = test_complete(s)
+    @test "@time" in c
+    @test r == 6:6
+    @test s[r] == "@"
+end
+
+let s = "x = @"
+    c, r = test_complete(s)
+    @test "@time" in c
+    @test r == 5:5
+    @test s[r] == "@"
+end
+
 let s = "Main.CompletionFoo.type_test.x"
     c, r = test_complete(s)
     @test "xx" in c
