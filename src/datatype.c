@@ -2010,7 +2010,7 @@ inline void set_nth_field(jl_datatype_t *st, jl_value_t *v, size_t i, jl_value_t
             hasptr = ((jl_datatype_t*)layout_ty)->layout->first_ptr >= 0;
         }
         size_t fsz = jl_datatype_size((jl_datatype_t*)rty); // need to shrink-wrap the final copy
-        assert(!isatomic || jl_typeis(rhs, ty));
+        assert(!isatomic || jl_typeis(rhs, layout_ty));
         int needlock = (isatomic && fsz > MAX_ATOMIC_SIZE);
         if (hasptr)
             jl_gc_multi_wb(v, (char*)v + offs, rhs); // rhs is immutable
@@ -2043,7 +2043,7 @@ inline jl_value_t *swap_bits(jl_value_t *ty, char *v, uint8_t *psel, jl_value_t 
     }
     size_t fsz = jl_datatype_size((jl_datatype_t*)rty); // need to shrink-wrap the final copy
     int needlock = (isatomic && fsz > MAX_ATOMIC_SIZE);
-    assert(!isatomic || jl_typeis(rhs, ty));
+    assert(!isatomic || jl_typeis(rhs, layout_ty));
     jl_value_t *r;
     if (isatomic && !needlock) {
         if (hasptr) {
@@ -2217,7 +2217,7 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
                     fsz = jl_datatype_size((jl_datatype_t*)yty); // need to shrink-wrap the final copy
                 }
                 else {
-                    assert(jl_typeis(y, ty) && rty == layout_ty);
+                    assert(jl_typeis(y, layout_ty) && rty == layout_ty);
                 }
                 if (hasptr)
                     jl_gc_multi_wb(parent, px, y); // y is immutable
@@ -2292,7 +2292,7 @@ inline jl_value_t *replace_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value
     else {
         rty = layout_ty;
         hasptr = ((jl_datatype_t*)layout_ty)->layout->first_ptr >= 0;
-        assert(jl_typeis(rhs, ty));
+        assert(jl_typeis(rhs, layout_ty));
     }
     int success;
     jl_task_t *ct = jl_current_task;

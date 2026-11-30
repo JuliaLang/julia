@@ -423,6 +423,18 @@ _test_once_dirty(once_fresh(1000))
 once_dirty_heap(1000)
 _test_once_dirty(Any[once_fresh(1000)...])
 
+# runtime field updates of a Type{Union{}} field, whose value has the type typeof(Union{})
+mutable struct TypeofBottomUpdate
+    y::Type{Union{}}
+    @atomic z::Type{Union{}}
+end
+let x = TypeofBottomUpdate(Union{}, Union{}), f = Base.inferencebarrier
+    @test f(setfield!)(x, :z, Union{}, :sequentially_consistent) === Union{}
+    @test f(swapfield!)(x, :z, Union{}, :sequentially_consistent) === Union{}
+    @test f(modifyfield!)(x, :y, (old, new) -> new, Union{}, :not_atomic) === Pair{Type{Union{}},Type{Union{}}}(Union{}, Union{})
+    @test f(replacefield!)(x, :y, Union{}, Union{}, :not_atomic, :not_atomic) === replaceresult(Type{Union{}}, Union{}, true)
+end
+
 @test_throws ErrorException @macroexpand @atomic foo()
 @test_throws ErrorException @macroexpand @atomic foo += bar
 @test_throws ErrorException @macroexpand @atomic foo +%= bar
