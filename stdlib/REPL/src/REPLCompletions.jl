@@ -1288,8 +1288,8 @@ function node_prefix(node::CursorNode, context_module::Module)
     node.parent !== nothing || return nothing
     p = node.parent
     # In x.var"y", the parent is the "var" when the cursor is on "y".
-    kind(p) == K"var" && (p = p.parent)
-    kind(p) == K"macro_name" && (p = p.parent)
+    kind(p) == K"var" && (node = p; p = p.parent)
+    kind(p) == K"macro_name" && (node = p; p = p.parent)
 
     # expr.node => expr
     if kind(p) == K"."

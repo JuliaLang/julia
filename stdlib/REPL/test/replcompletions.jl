@@ -2600,6 +2600,19 @@ let s = "using Base.Sort, Base.Th"
     @test res
     @test "Threads" in c
 end
+let s = "import Base.@ti"
+    c, r, res = test_complete_context(s)
+    @test res
+    @test "@time" in c
+    @test r == 13:15
+    @test s[r] == "@ti"
+end
+let s = "import Base.var\"sigatomic_b"
+    c, r, res = test_complete_context(s)
+    @test res
+    @test "sigatomic_begin" in c
+    @test r == 13:27
+end
 # test cases with the `.` accessor
 module Issue52922
 module Inner1
