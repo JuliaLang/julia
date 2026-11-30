@@ -974,6 +974,13 @@ gft_target(x::Int) = owner_swap_leaf(x) * 100
 @test gft_overdub(gft_target, 2) == 100
 @test gft_caller(2) == 101
 @test_throws "no unique method" gft_overdub(gft_target, "not an Int")
+# the lookup in the overlay table is an edge too: an overlay method added later, which the
+# lookup would now find, regenerates the body
+gft_overlaid(x::Integer) = 1
+gft_overlaid_caller(x::Int) = gft_overdub(gft_overlaid, x)
+@test gft_overlaid_caller(2) == 1
+@overlay OWNER_SWAP_MT gft_overlaid(x::Int) = 2
+@test gft_overlaid_caller(2) == 2
 # varargs are splatted back out: zero, one and several trailing arguments
 const gft_va_zero = Ref(0)  # keeps the zero-argument call from being constant folded
 gft_va() = owner_swap_leaf(gft_va_zero[])
