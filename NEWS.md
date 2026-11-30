@@ -7,6 +7,11 @@ New language features
 Language changes
 ----------------
 
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
 
 Compiler/Runtime improvements
@@ -45,6 +50,8 @@ Multi-threading changes
 Build system changes
 --------------------
 
+* `make install` now makes standard library files read-only, like the sources of `Base`
+  and the files of installed packages.
 * `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.

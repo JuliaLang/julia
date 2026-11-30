@@ -9,10 +9,16 @@ if Sys.isunix() && !Sys.isapple()
     # assume case-sensitive filesystems, don't have to do anything
     isfile_casesensitive(path) = isaccessiblefile(path)
 elseif Sys.iswindows()
-    # GetLongPathName Win32 function returns the case-preserved filename on NTFS.
+    # Compare against the case-preserved filename in the directory entry.
     function isfile_casesensitive(path)
         isaccessiblefile(path) || return false  # Fail fast
-        basename(Filesystem.longpath(path)) == basename(path)
+        name = basename(path)
+        isempty(name) && return false # e.g. a trailing path separator, which `stat` ignores
+        # Filesystem queries can block.
+        # Not `Cwstring`, whose conversion calls `repr(::Vector{UInt16})` that `--trim` cannot verify.
+        matches = @ccall gc_safe=true jl_win_filename_matches(cwstring(path)::Ptr{UInt16}, cwstring(name)::Ptr{UInt16})::Cint
+        # Accept existing files if the directory entry cannot be read (e.g. permission denied).
+        return matches != 0
     end
 elseif Sys.isapple()
     # HFS+ filesystem is case-preserving. The getattrlist API returns
@@ -3801,12 +3807,6 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
     end
 
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), newly_inferred)
-    # When this worker is producing a native object pkgimage, retain raw
-    # inferred IR on `CodeInstance.inferred` for the non-inlineable methods
-    # that would otherwise be discarded, so the irgen pass can short-circuit
-    # `typeinf_ext` instead of re-inferring. The image leaves them out.
-    keep_ir = JLOptions().outputo != C_NULL
-    keep_ir && ccall(:jl_set_precompile_keep_ir, Cvoid, (Int8,), 1)
     # This one changes the parser behavior
     Core.set_edition(__toplevel__, edition)
     # This one is the compatibility marker for cache loading
@@ -3836,7 +3836,6 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
                     " methods=", length(newly_inferred))
         end
         ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
-        keep_ir && ccall(:jl_set_precompile_keep_ir, Cvoid, (Int8,), 0)
     end
     # check that the package defined the expected module so we can give a nice error message if not
     m = maybe_root_module(pkg)
@@ -5000,6 +4999,9 @@ function in_package_store(path::String)
     return false
 end
 
+# Check for stdlibs bundled with this Julia build.
+in_stdlib(path::String) = startswith(path, joinpath(Sys.STDLIB, ""))
+
 function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::String, reasons::Union{Dict{Symbol,Int},Nothing}=nothing)
     for chi in includes
         f, fsize_req, hash_req, ftime_req = chi.filename, chi.fsize, chi.hash, chi.mtime
@@ -5036,14 +5038,15 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
             end
         else
             fsize = filesize(fstat)
-            if fsize != fsize_req
+            # a directory's size depends on the file system, not on its listing
+            if !isdir(fstat) && fsize != fsize_req
                 @debug "Rejecting stale cache file $cachefile because file size of $f has changed (file size $fsize, before $fsize_req)"
                 record_reason(reasons, :fsize_changed)
                 return true
             end
-            # a read-only file in the content-addressed package store cannot have
-            # changed since precompilation, so trust the recorded hash
-            if !isdir(fstat) && filemode(fstat) & 0o222 == 0 && in_package_store(f)
+            # Trust read-only package and stdlib sources. Cache headers already
+            # exclude other Julia builds.
+            if !isdir(fstat) && filemode(fstat) & 0o222 == 0 && (in_package_store(f) || in_stdlib(f))
                 continue
             end
             hash = isdir(fstat) ? _crc32c(join(readdir(f))) : open(_crc32c, f, "r")

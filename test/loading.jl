@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")
@@ -3026,8 +3077,8 @@ module M58272_to end
     end
 
     # Test that the selected project affects code evaluation in `Main` for both `-e` and scripts
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.13"
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.14"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.13"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.14"
 
     syntax_version_script = joinpath(@__DIR__, "testhelpers", "print_syntax_version.jl")
     @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) $syntax_version_script`, String)) == v"1.13"
@@ -3035,10 +3086,10 @@ module M58272_to end
 
     function include_world_age()
        m = @eval(module IncludeWorldAgeTest end)
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == (Base.Experimental.@VERSION).syntax
-       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == (Base.Experimental.@VERSION).syntax
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == VersionNumber(Core.get_edition(@__MODULE__)...)
+       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == VersionNumber(Core.get_edition(@__MODULE__)...)
        Base.set_syntax_version(m, v"1.13")
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == v"1.13"
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
        @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == v"1.13"
     end
     include_world_age()
@@ -3048,7 +3099,7 @@ module M58272_to end
         Base.set_syntax_version(m, v"1.13")
         include_string(m, "module NoSlot end")
         noslot = invokelatest(getglobal, m, :NoSlot)
-        @test invokelatest(include_string, noslot, "Base.Experimental.@VERSION").syntax == v"1.13"
+        @test invokelatest(include_string, noslot, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
     end
 end
 

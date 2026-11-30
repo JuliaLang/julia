@@ -676,7 +676,7 @@ contains a fixed sequence of relocs to these objects:
 - `jl_method_table`
 - `jl_module_init_order`
 - `jl_typeinf_func`
-- `jl_compile_and_emit_func`
+- `jl_collect_and_infer_func`
 - `jl_libdl_dlopen_func`
 - All `Builtin`s, in ascending order
 - `jl_global_roots_list`

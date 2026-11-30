@@ -660,6 +660,9 @@ function test_typed_ir_printing(Base.@nospecialize(f), Base.@nospecialize(types)
         for var in must_used_vars
             @test occursin(string(var), str)
         end
+        # _$i can happen in the path to the file to skip it
+        pos = findfirst("reflection.jl", str)
+        pos !== nothing && (str = str[last(pos)+1:end])
         # Check that we are not printing the bare slot numbers
         for i in 1:length(src.slotnames)
             name = src.slotnames[i]

@@ -168,7 +168,7 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
                     resize!(inferred_result.slottypes::Vector{Any}, nslots)
                     resize!(inferred_result.slotnames, nslots)
                 end
-                inferred_result = maybe_compress_codeinfo(interp, mi, inferred_result)
+                inferred_result = maybe_compress_codeinfo(interp, mi, inferred_result, result.ipo_effects)
             elseif ci.owner === nothing
                 # The global cache can only handle objects that codegen understands (nothing or CodeInfo)
                 inferred_result = nothing
@@ -231,6 +231,8 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
         end
         if !iszero(caller.cache_mode & CACHE_MODE_GLOBAL)
             code_cache(interp)[mi] = ci
+        elseif !iszero(caller.cache_mode & CACHE_MODE_ROOT)
+            InternalCodeCache(ci.owner, caller.valid_worlds)[mi] = ci
         end
         # A globally committed exact CI becomes visible before its reservation is
         # released and any waiters wake. A publication loser is still filled as a
@@ -326,7 +328,7 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
     validation_world = get_world_counter()
     time_before = finish!(interp::I, frame, validation_world, time_before)
     promotecache!(interp::I, frame)
-    if (!iszero(frame.cache_mode & CACHE_MODE_GLOBAL) &&
+    if (!iszero(frame.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) &&
             isdefined(frame.result, :ci))
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
@@ -576,17 +578,17 @@ function inline_cost_model(interp::AbstractInterpreter, result::InferenceResult,
         params = OptimizationParams(interp)
         cost_threshold = default = params.inline_cost_threshold
         if ⊑(optimizer_lattice(interp), rt, Tuple) && !isconcretetype(widenconst(rt))
-            cost_threshold += params.inline_tupleret_bonus
+            cost_threshold = plus_saturate(cost_threshold, params.inline_tupleret_bonus)
         end
         # if the method is declared as `@inline`, increase the cost threshold 20x
         if declared_inline
-            cost_threshold += 19*default
+            cost_threshold = plus_saturate(cost_threshold, times_saturate(19, default))
         end
         # a few functions get special treatment
         if def.module === _topmod(def.module)
             name = def.name
             if name === :iterate || name === :unsafe_convert || name === :cconvert
-                cost_threshold += 4*default
+                cost_threshold = plus_saturate(cost_threshold, times_saturate(4, default))
             end
         end
         return inline_cost_model(ir, params, cost_threshold)
@@ -630,27 +632,30 @@ end
 function discard_optimized_result(interp::AbstractInterpreter, mi::MethodInstance, inlining_cost::InlineCostType)
     may_discard_trees(interp) || return false
     inlining_cost == MAX_INLINE_COST || return false
-    precompile_keep_ir(interp) && return false
     keep_source_for_output(mi) && return false
     return true
 end
 
-# A cache without native code needs the source of every compileable signature, or
-# loading it means inferring them all again. Caches with native code drop it on save.
+# The source of every compileable signature is kept while generating output, so that
+# collecting the code for the image does not infer it again. A cache without native
+# code stores it, or loading it means inferring them all again. Caches with native
+# code drop it on save (see should_store_source in staticdata.c).
 keep_source_for_output(mi::MethodInstance) =
     ccall(:jl_generating_output, Cint, ()) != 0 && isa_compileable_sig(mi)
 
-function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInfo)
+function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInfo,
+                                 ipo_effects::Effects)
     def = mi.def
     isa(def, Method) || return ci # don't compress toplevel code
     can_discard_trees = may_discard_trees(interp)
     inlineable = is_inlineable(ci)
     if can_discard_trees && !inlineable
-        # Precompile-keep-ir mode: retain non-inlineable IR as raw CodeInfo so
-        # irgen's typeinf_ext can reuse it instead of re-inferring.
-        # The image leaves it out.
-        precompile_keep_ir(interp) && return ci
         keep_source_for_output(mi) || return nothing
+        # Compressing adds roots to the method, which the image keeps even if it drops
+        # the source, so keep source that it drops uncompressed.
+        cache_owner(interp) === nothing &&
+            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, encode_effects(ipo_effects)) != 0 &&
+            return ci
     end
     # TODO: do we want to augment edges here with any :invoke targets that we got from inlining (such that we didn't have a direct edge to it already)?
     may_compress(interp) && return ccall(:jl_compress_ir, String, (Any, Any), def, ci)
@@ -828,7 +833,7 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         # const-prop work that would hit the same limit.
         result.src = nothing
         result.tombstone = true
-        me.cache_mode &= ~CACHE_MODE_GLOBAL
+        me.cache_mode &= ~(CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)
         set_inlineable!(src, false)
     else
         # annotate fulltree with type information,
@@ -1951,6 +1956,73 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     return ci
 end
 
+"""
+    typeinf_ext(interp::AbstractInterpreter, result::InferenceResult, root_owner,
+                source_mode::UInt8) -> Union{CodeInstance, Nothing}
+
+Infer `result` as a root of its own, typically with argument types overridden by
+constants (`result.overridden_by_const`), and return its `CodeInstance`. Unlike a
+constant-propagated result, that `CodeInstance` carries the edges and valid worlds of
+this inference, and is cached for later use. It is looked up, reserved and published
+under `root_owner`, while callees are cached under `cache_owner(interp)` as usual.
+
+Lookups only compare the owner and the `MethodInstance`, so `root_owner` must be
+dedicated to this root: distinct from `cache_owner(interp)`, and identifying both that
+owner and the argument types of `result`, e.g. by containing them. Owners are compared
+with `===`, also when the `CodeInstance` was loaded from a package image, so a root is
+only found there again if the caller can reconstruct an `===` owner, e.g. an immutable
+value with immutable contents. The `CodeInstance` is only valid for the seeded
+arguments. `result` must be fresh, and not for the method's `unspecialized` instance,
+whose code the runtime may call without checking its owner. Returns `nothing` if
+inference failed.
+
+As inference reserves a root by the identity of its owner, callers that infer the same
+root concurrently with separately constructed, equal owners must serialize these calls
+to get a single `CodeInstance`.
+"""
+function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
+                     @nospecialize(root_owner), source_mode::UInt8)
+    @assert !isdefined(result, :ci) "`result` has already been inferred"
+    @assert root_owner !== nothing && root_owner !== cache_owner(interp) "`root_owner` must be dedicated to the root"
+    mi = result.linfo
+    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
+    valid_worlds = WorldRange(get_inference_world(interp))
+    cache = InternalCodeCache(root_owner, valid_worlds)
+    let code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
+        if code !== nothing
+            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+            return code
+        end
+    end
+    ci = engine_reserve(mi, root_owner)
+    # `result` refers to `ci` once inference starts, so make sure the reservation is
+    # released even if it fails
+    try
+        # check cache again if it is still new after reserving in the engine
+        code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
+        code === nothing || return code
+        def = mi.def
+        if (!InferenceParams(interp).force_enable_inference && isa(def, Method) &&
+                ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0)
+            # without inference, there are no constants to propagate
+            return nothing
+        end
+        result.ci = ci
+        frame = InferenceState(result, CACHE_MODE_ROOT, interp)
+        frame === nothing && return nothing
+        typeinf(interp, frame)
+        # a limited result is not published
+        iszero(frame.cache_mode & CACHE_MODE_ROOT) && return nothing
+        codegen = codegen_cache(interp)
+        @assert isdefined(ci, :inferred) "interpreter did not fulfill our expectations"
+        @assert codegen === nothing || ci_meets_requirement(interp, ci, source_mode)
+        return ci
+    finally
+        engine_reject(interp, ci) # a no-op after successful inference
+        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+    end
+end
+
 # compute (and cache) an inferred AST and return the inferred return type
 function typeinf_type(interp::AbstractInterpreter, method::Method, @nospecialize(atype), sparams::SimpleVector)
     if contains_is(unwrap_unionall(atype).parameters, Union{})
@@ -2420,7 +2492,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     # (see jl_rewrite_mi_caches in staticdata.c).
     #
     # First the compiled entries, in compilation order: every entry paired with a
-    # CodeInfo in `codeinfos` is inferred and about to be compiled, so it lands in
+    # CodeInfo in `codeinfos` is inferred and selected for compilation, so it lands in
     # the single invoke+inferred group that jl_mi_cache_insert (gf.c) keeps at the
     # front, and the compilation order already lists higher-`max_world` entries
     # first (worlds are processed newest-first).
