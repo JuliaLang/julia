@@ -14,7 +14,7 @@ This mechanism is still under development as of 1.14:
 - Unlike Rust, there's no automated tooling for migration yet (fortunately,
   there is also a lack of migrations to make).
 - The points on this page about editions stored in the AST, or being inspected
-  by macros, requires hygienic macros, which are not present in edition 1.14.
+  by macros, require hygienic macros, which are not present in edition 1.14.
   Reading these is still useful for understanding the goals of the system.
 
 ## What do edition numbers mean?
@@ -85,7 +85,7 @@ more precise definition.
 The edition of code is known by parse time and attached to each AST node.  A
 node might have a different meaning in another edition, so it's unsupported to
 blindly change the edition of parsed code, but this can be done correctly for
-specific node kinds and edition numbers.  However, this allows macros to
+specific node kinds and edition numbers.  This restriction gives macros the freedom to
 correctly read the edition of any syntax they're given.
 
 If you call a macro with a different edition than that of the macrocall, you are
