@@ -318,14 +318,20 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
 //
 // If `codeinst` is NULL, the returned specptr instead performs a standard `apply_generic`
 // call via a dynamic dispatch.
+//
+// With `codeinfos`, it does not invoke `codeinst`, but is its code, compiled with all the
+// code that it calls so that it does not need the runtime (see `@cfunction`'s
+// `runtime_free`): `codeinfos` has the CodeInstances of that code, each followed by its
+// source (see jl_type_infer_runtime_free). If the code cannot be compiled that way, this
+// returns NULL and sets `*err` to a String that says why.
 extern "C" JL_DLLEXPORT_CODEGEN
 void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
-                                jl_code_instance_t *codeinst)
+                                jl_code_instance_t *codeinst, jl_array_t *codeinfos, jl_value_t **err)
 {
     void *target = nullptr;
     bool target_specsig = false;
     jl_callptr_t invoke = nullptr;
-    if (codeinst != nullptr) {
+    if (codeinst != nullptr && codeinfos == nullptr) {
         uint8_t specsigflags;
         jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
         void *specptr = nullptr;
@@ -367,7 +373,30 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
     {
         ctx->setDiscardValueNames(true);
         out.imaging_mode = 0;
-        if (target) {
+        if (codeinfos) {
+            assert(codeinst);   // Convince the static analyzer
+            DenseMap<jl_code_instance_t *, jl_code_info_t *> srcs;
+            for (size_t i = 0, l = jl_array_nrows(codeinfos); i + 1 < l; i += 2)
+                srcs[(jl_code_instance_t*)jl_array_ptr_ref(codeinfos, i)] = (jl_code_info_t*)jl_array_ptr_ref(codeinfos, i + 1);
+            std::string why;
+            Function *F = emit_runtime_free_cfunction(out, from_abi.rt, from_abi.sigt, codeinst,
+                    [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why, true);
+            if (F == nullptr) {
+                *err = jl_cstr_to_string(why.c_str());
+            }
+            else {
+                // this is looked up by name below, so it needs one that is its own
+                gf_thunk_name = make_name_unique(F->getName(), "_");
+                F->setName(gf_thunk_name);
+                F->setLinkage(GlobalValue::ExternalLinkage);
+                // The functions of the CodeInstances are part of this module, where
+                // they call each other, and there is nothing for the JIT to link: it
+                // does not come to know these CodeInstances.
+                out.call_targets.clear();
+                jl_promote_method_roots(out, jl_get_ci_mi(codeinst));
+            }
+        }
+        else if (target) {
             Value *llvmtarget = literal_static_pointer_val((void*)target, PointerType::get(*ctx, 0));
             gf_thunk_name = emit_abi_converter(out, from_abi, codeinst, llvmtarget, target_specsig);
         }
@@ -385,63 +414,10 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
     out.temporary_roots = nullptr;
     out.temporary_roots_set.clear();
     JL_GC_POP();
+    if (gf_thunk_name.empty())
+        return nullptr; // (the code needs the runtime)
     jl_ExecutionEngine->addOutput(std::move(emitted));
     uintptr_t Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
-    assert(Addr);
-    return (void*)Addr;
-}
-
-// Return a function with the ABI `from_abi` that does not need the runtime (see
-// `@cfunction`'s `runtime_free`). `codeinfos` has the CodeInstances of all the
-// code that it runs, each followed by its source, with that of the function
-// itself first (see jl_type_infer_runtime_free). If that code cannot be
-// compiled that way, return NULL and set `*err` to a String that says why.
-extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_jit_runtime_free_cfunction_impl(jl_abi_t from_abi, jl_array_t *codeinfos, jl_value_t **err)
-{
-    jl_value_t *declrt = from_abi.rt, *sigt = from_abi.sigt;
-    jl_code_instance_t *codeinst = (jl_code_instance_t*)jl_array_ptr_ref(codeinfos, 0);
-    DenseMap<jl_code_instance_t *, jl_code_info_t *> srcs;
-    for (size_t i = 0, l = jl_array_nrows(codeinfos); i + 1 < l; i++) {
-        jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
-        jl_value_t *src = jl_array_ptr_ref(codeinfos, i + 1);
-        if (jl_is_code_instance(item) && jl_is_code_info(src))
-            srcs[(jl_code_instance_t*)item] = (jl_code_info_t*)src;
-    }
-    auto ctx = std::make_unique<LLVMContext>();
-    auto mod = jl_create_llvm_module("cfunction", *ctx, jl_ExecutionEngine->getDataLayout(),
-                                     jl_ExecutionEngine->getTargetTriple());
-    jl_codegen_output_t out{*mod};
-    out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
-    JL_GC_PUSH1(&out.temporary_roots);
-    ctx->setDiscardValueNames(true);
-    out.imaging_mode = 0;
-    std::string why;
-    std::string name;
-    Function *F = emit_runtime_free_cfunction(out, declrt, sigt, codeinst,
-            [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why, true);
-    if (F != nullptr) {
-        // this is looked up by name below, so it needs one that is its own
-        name = make_name_unique(F->getName(), "_");
-        F->setName(name);
-        F->setLinkage(GlobalValue::ExternalLinkage);
-        // The functions of the CodeInstances are part of this module, where
-        // they call each other, and there is nothing for the JIT to link: it
-        // does not come to know these CodeInstances.
-        out.call_targets.clear();
-        jl_promote_method_roots(out, jl_get_ci_mi(codeinst));
-    }
-    out.temporary_roots = nullptr;
-    out.temporary_roots_set.clear();
-    JL_GC_POP();
-    if (F == nullptr) {
-        *err = jl_cstr_to_string(why.c_str());
-        return nullptr;
-    }
-    auto &ES = jl_ExecutionEngine->getExecutionSession();
-    auto emitted = out.finish(std::move(ctx), std::move(mod), *ES.getSymbolStringPool());
-    jl_ExecutionEngine->addOutput(std::move(emitted));
-    uintptr_t Addr = jl_ExecutionEngine->getFunctionAddress(name);
     assert(Addr);
     return (void*)Addr;
 }

@@ -2187,8 +2187,7 @@ JL_DLLEXPORT jl_value_t *jl_get_cfunction_trampoline(
     void *(*init_trampoline)(void *tramp, void **nval),
     jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 JL_DLLEXPORT void *jl_get_abi_converter(jl_task_t *ct, void *data) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_jit_runtime_free_cfunction(jl_abi_t from_abi, jl_array_t *codeinfos, jl_value_t **err) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst, jl_array_t *codeinfos, jl_value_t **err) JL_CANSAFEPOINT;
 
 
 // Special filenames used to refer to internal julia libraries

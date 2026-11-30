@@ -407,9 +407,9 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     // A `cfunction` expression for a callback that does not need the runtime,
     // rather than a C function that is to call Julia code: its fptr is not an
     // adapter for that code, but the code itself, compiled for this with all
-    // that it calls (jl_jit_runtime_free_cfunction), and it is an error if
-    // that code needs the runtime. A pointer that was returned before then
-    // keeps calling the code that it was compiled from.
+    // that it calls, and it is an error if that code needs the runtime. A
+    // pointer that was returned before then keeps calling the code that it
+    // was compiled from.
     int runtime_free = cfuncdata->flags & 2;
     jl_value_t *mi;
     jl_code_instance_t *codeinst;
@@ -477,7 +477,7 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     if (runtime_free) {
         const char *why = mi == jl_nothing ? "no unique matching method found for the specified argument types" :
                           codeinst == NULL ? "its code could not be inferred" : NULL;
-        f = why ? NULL : jl_jit_runtime_free_cfunction(from_abi, codeinfos, &err);
+        f = why ? NULL : jl_jit_abi_converter(ct, from_abi, codeinst, codeinfos, &err);
         if (f == NULL) {
             JL_UNLOCK(&cfun_lock);
             jl_errorf("cfunction: `%s` cannot be a runtime-free callback: %s",
@@ -488,7 +488,7 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
     else if (codeinst == NULL) {
         // Generate an adapter to a dynamic dispatch
         if (cfuncdata->unspecialized == NULL)
-            cfuncdata->unspecialized = jl_jit_abi_converter(ct, from_abi, NULL);
+            cfuncdata->unspecialized = jl_jit_abi_converter(ct, from_abi, NULL, NULL, NULL);
 
         f = cfuncdata->unspecialized;
     } else {
@@ -500,7 +500,7 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
             // even though we're likely to encounter memory errors in that case
             jl_printf(JL_STDERR, "WARNING: cfunction: return type of %s does not match\n", name_from_method_instance((jl_method_instance_t*)mi));
         }
-        f = jl_jit_abi_converter(ct, from_abi, codeinst);
+        f = jl_jit_abi_converter(ct, from_abi, codeinst, NULL, NULL);
     }
 
     cfuncdata->plast_codeinst = &cfuncdata->last_codeinst;

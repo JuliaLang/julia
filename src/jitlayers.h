@@ -316,7 +316,7 @@ struct jl_codegen_call_target_t {
 };
 
 // reification of a call to jl_jit_abi_converter, so that it isn't necessary to parse the Modules to recover this info
-// (or of a call to jl_jit_runtime_free_cfunction, if runtime_free)
+// (`runtime_free`: for the callback of such a `cfunction` expression, instead of the code to call from a C function)
 struct cfunc_decl_t {
     jl_abi_t abi;
     llvm::GlobalVariable *cfuncdata;
