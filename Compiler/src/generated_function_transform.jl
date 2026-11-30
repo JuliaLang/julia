@@ -128,9 +128,10 @@ function generated_argnames(source::Method)
 end
 
 # The body `invoke(f, ci, args...)` of a specialization of `source`, where `f, args...` are
-# its arguments from the one at `from` on, with `ci` as its edge.
+# its arguments from the one at `from` on, with `ci` as its edge, and the lookup `lookup`
+# that found the method of `ci` unless it is `nothing`.
 function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple), ci::CodeInstance,
-                     valid_worlds::WorldRange, from::Int)
+                     valid_worlds::WorldRange, from::Int, @nospecialize(lookup=nothing))
     argnames = generated_argnames(source)
     # the number of varargs is known, so each is spread out with `getfield`
     args = Any[argnames[from:end]...]
@@ -143,7 +144,7 @@ function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple),
     body = Expr(:call, GlobalRef(Core, :invoke), args[1], ci, args[2:end]...)
     stub = Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())
     src = stub(world, source, body)::CodeInfo
-    src.edges = Core.svec(ci)
+    src.edges = lookup === nothing ? Core.svec(ci) : Core.svec(ci, lookup, Core.methodtable)
     src.min_world = max(ci.min_world, valid_worlds.min_world)
     src.max_world = min(ci.max_world, valid_worlds.max_world)
     return src
@@ -447,6 +448,12 @@ function generate_transformed_body(interp::AbstractInterpreter, world::UInt, sou
             callsig, ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")))
     end
     # also bounded by the lookup: a replaced method's own instances are never capped, so a
-    # body generated in an old world must not be valid for the current one
-    return invoke_body(world, source, genargs, ci, valid_worlds, 2)
+    # body generated in an old world must not be valid for the current one. As for a call
+    # that inference resolves by dispatch to its only match, the edge `ci` stands for the
+    # code and for the lookup that found its method. Its backedge is checked only against
+    # methods added to the table that holds that method, and a lookup in an overlay table
+    # may fall through to the native one, so that lookup is recorded as well. A package
+    # image does not check it when it is loaded.
+    return invoke_body(world, source, genargs, ci, valid_worlds, 2,
+        isoverlayed(method_table(interp)) ? callsig : nothing)
 end
