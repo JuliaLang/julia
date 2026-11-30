@@ -1864,6 +1864,36 @@ let m = Memory{StaticShowUInt24}(undef, 1), m17 = Memory{StaticShowUInt17}(undef
     @test occursin("StaticShowUInt17(0x01ffff)", static_shown(m17))
 end
 
+# Type{Union{}} stored inline: a struct field, a union arm and memory elements
+struct StaticShowTypeofBottom
+    x::Int8
+    y::Type{Union{}}
+    z::Union{Int8,Type{Union{}}}
+end
+@test endswith(static_shown(StaticShowTypeofBottom(1, Union{}, Union{})),
+               "StaticShowTypeofBottom(x=Int8(1), y=Union{}, z=Union{})")
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 3)), "[Union{}, ...]")
+let m = Memory{Union{Int8,Type{Union{}}}}(undef, 2)
+    m[1] = Int8(1)
+    m[2] = Union{}
+    @test endswith(static_shown(m), "[Int8(1), Union{}]")
+end
+
+# a damaged union selector is reported, not followed
+struct StaticShowBadSelector
+    x::Int64
+    y::Union{Int8,Nothing}
+end
+let r = Ref(StaticShowBadSelector(1, Int8(2))), m = Memory{Union{Int8,Nothing}}(undef, 1)
+    m[1] = Int8(1)
+    GC.@preserve r m begin
+        unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)) + fieldoffset(StaticShowBadSelector, 2) + 1, 0x07)
+        unsafe_store!(Ptr{UInt8}(pointer(m)) + 1, 0x07)  # selector bytes follow the element bytes
+    end
+    @test occursin(r"y=<\?#[^>]*>\)$", static_shown(r[]))
+    @test occursin(r"\[<\?#[^>]*>\]$", static_shown(m))
+end
+
 # PR #22160
 @test static_shown(:aa) == ":aa"
 @test static_shown(:+) == ":+"

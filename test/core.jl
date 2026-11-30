@@ -9508,6 +9508,33 @@ let v = Vector{Type{Union{}}}()
     @test u[1] === 3 && u[2] === Union{}
 end
 
+# Inline struct fields of type Type{Union{}}, alone and as a union arm: `===`
+# and `objectid` must walk them as the typeof(Union{}) singleton. Padding makes
+# both structs take the field-by-field path.
+struct TypeofBottomField
+    x::Int8
+    z::Int64
+    y::Type{Union{}}
+end
+struct TypeofBottomUnionField
+    x::Int64
+    y::Union{Int8,Type{Union{}}}
+end
+let a = TypeofBottomField(1, 2, Union{}), b = TypeofBottomField(1, 2, Union{})
+    @test a === b
+    @test Base.inferencebarrier(===)(a, b)
+    @test a !== TypeofBottomField(1, 3, Union{})
+    @test objectid(a) == objectid(b)
+    @test hash(a) == hash(b)
+end
+let a = TypeofBottomUnionField(1, Union{}), b = TypeofBottomUnionField(1, Union{})
+    @test a === b
+    @test Base.inferencebarrier(===)(a, b)
+    @test a !== TypeofBottomUnionField(1, Int8(0))
+    @test objectid(a) == objectid(b)
+    @test hash(a) == hash(b)
+end
+
 # Pinned static-parameter uncertainty markers (`==`-only bindings) must be
 # defined and read as their `==`-representative in every runtime consumer
 # (compiled sparam loads, the inlined `_compute_sparams` path, generated

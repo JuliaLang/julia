@@ -962,6 +962,16 @@ static size_t jl_static_show_float(JL_STREAM *out, double v,
     return n;
 }
 
+// The arm of `union_type` that selector `sel` picks, in layout form. A damaged
+// selector yields NULL, which jl_static_show_x_ prints as an unknown type.
+static jl_datatype_t *static_show_union_arm(jl_value_t *union_type JL_PROPAGATES_ROOT, uint8_t sel) JL_NOTSAFEPOINT
+{
+    jl_value_t *arm = jl_nth_union_component(union_type, sel);
+    if (arm == NULL)
+        return NULL;
+    return (jl_datatype_t*)normalize_typeofbottom_layout_alias(arm);
+}
+
 // `v` might be pointing to a field inlined in a structure therefore
 // `jl_typeof(v)` may not be the same with `vt` and only `vt` should be
 // used to determine the type of the value.
@@ -1237,7 +1247,9 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     else if (vt == jl_string_type) {
         n += jl_static_show_string(out, jl_string_data(v), jl_string_len(v), 1, 0);
     }
-    else if (v == jl_bottom_type) {
+    // an inline `Union{}` (zero-size field or memory element) arrives as its
+    // address, not as the `Union{}` object, so test the type as well
+    else if (v == jl_bottom_type || vt == jl_typeofbottom_type) {
         n += jl_printf(out, "Union{}");
     }
     else if (vt == jl_uniontype_type) {
@@ -1422,7 +1434,7 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     else if (jl_genericmemory_type && jl_is_genericmemory_type(vt)) {
         jl_genericmemory_t *m = (jl_genericmemory_t*)v;
         //jl_value_t *isatomic = jl_tparam0(vt);
-        jl_value_t *el_type = jl_tparam1(vt);
+        jl_value_t *el_type = normalize_typeofbottom_layout_alias(jl_tparam1(vt));
         jl_value_t *addrspace = jl_tparam2(vt);
         n += jl_static_show_x(out, (jl_value_t*)vt, depth, ctx);
         size_t j, tlen = m->length;
@@ -1473,7 +1485,7 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
                         ptr += lock_size;
                     }
                     n += jl_static_show_x_(out, (jl_value_t*)ptr,
-                            (jl_datatype_t*)(typetagdata ? jl_nth_union_component(el_type, typetagdata[j]) : el_type),
+                            typetagdata ? static_show_union_arm(el_type, typetagdata[j]) : (jl_datatype_t*)el_type,
                             depth, ctx);
                 }
                 if (j != tlen - 1)
@@ -1573,10 +1585,10 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
                     n += jl_static_show_x(out, *(jl_value_t**)fld_ptr, depth, ctx);
                 }
                 else {
-                    jl_datatype_t *ft = (jl_datatype_t*)jl_field_type_concrete(vt, i);
+                    jl_datatype_t *ft = (jl_datatype_t*)normalize_typeofbottom_layout_alias(jl_field_type_concrete(vt, i));
                     if (jl_is_uniontype(ft)) {
                         uint8_t sel = ((uint8_t*)fld_ptr)[jl_field_size(vt, i) - 1];
-                        ft = (jl_datatype_t*)jl_nth_union_component((jl_value_t*)ft, sel);
+                        ft = static_show_union_arm((jl_value_t*)ft, sel);
                     }
                     n += jl_static_show_x_(out, (jl_value_t*)fld_ptr, ft, depth, ctx);
                 }
