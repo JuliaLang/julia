@@ -4359,10 +4359,11 @@ compiles. A generated body depends on `ci` and on nothing else, so:
   specializations.
 - While the body of a specialization is generated, the thread holds a reservation of
   that specialization, and a request for the same body on that thread throws instead of
-  generating it again. A reservation belongs to a thread, not to a task: if `gen` or a
-  method of the interpreter switches tasks, for example by waiting for a lock, another
-  task that runs on that thread meanwhile and needs the same body gets that error. A tool
-  must not let two of its tasks transform on one thread at once.
+  generating it again. A reservation belongs to a thread, not to a task: if a method of
+  the interpreter switches tasks, for example by waiting for a lock, another task that
+  runs on that thread meanwhile and needs the same body gets that error. A tool must not
+  let two of its tasks transform on one thread at once. `gen` runs before the reservation
+  is taken and may switch tasks.
 
 Generating a body may lead back to a request for the same body. With the default, the
 transformed body of a callee may call the generated method for a callee whose transformed
@@ -4383,8 +4384,9 @@ derived again in a later world.
 - As for every generator, the arguments' types must be concrete; a caller that does not
   know them infers `Any`.
 - Methods with keyword arguments are not supported.
-- Adding a method to an overlay method table does not invalidate bodies generated before
-  it; replacing a method does.
+- A body generated with an overlay method table is regenerated when a method is added to
+  that table that its lookup would find. Loading a package image does not check this, so
+  a body the image carries is kept if such a method was added before the image is loaded.
 - A package image can only carry `ci` with its code. Inference keeps the code of a
   compileable signature while generating output; if the interpreter has discarded it
   nonetheless, the body is regenerated at run time.

@@ -171,7 +171,7 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
     if ci === nothing || discarded_for_output(ci)
         validation_world = get_world_counter()
         result = generate_transformed_body(interp, world, source, genargs)
-        result isa Tuple{IRCode,Union{SimpleVector,Vector{Any}}} || return result
+        result isa Tuple{IRCode,Any} || return result
         ir, edges = result
         valid_worlds = ir.valid_worlds
         ci = publish_transformed_ir!(interp, mi, ir, edges, validation_world)
@@ -184,11 +184,55 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
     return invoke_body(world, source, genargs, ci, valid_worlds, 1)
 end
 
+# Check that `edges`, returned with IR for `mi`, are in the format of `CodeInstance.edges`
+# that `ForwardToBackedgeIterator` and `jl_code_for_staged` decode. Anything else would be
+# misread: an edge taken for an invoke signature or a callee is not registered as the
+# backedge it stands for, and nothing reports it.
+function check_declared_edges(mi::MethodInstance, @nospecialize(edges))
+    if !(edges isa Union{SimpleVector,Vector{Any}})
+        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the edges returned with the IR for ", mi,
+            " must be a `SimpleVector` or a `Vector{Any}`, not a `", typeof(edges), "`")))
+    end
+    bad(i, what) = throw(ArgumentError(LazyString("GeneratedFunctionTransform: edge ", i, " of the edges returned with the IR for ",
+        mi, ", `", edges[i], "`, ", what)))
+    n = length(edges)
+    i = 1
+    while i <= n
+        edge = edges[i]
+        if edge isa PossiblyAmbiguous
+            i < n || bad(i, "marks no edge after it")
+            i += 1
+        elseif edge isa Int
+            # `nmatches, atype, matches...`, with `nmatches` negative if the matches do not
+            # cover `atype`
+            last = i + 1 + abs(edge)
+            last <= n || bad(i, LazyString("starts a lookup of ", abs(edge), " matches, which the edges do not hold"))
+            edges[i+1] isa Type || bad(i + 1, "is not the signature of a lookup")
+            for j in i+2:last
+                edges[j] isa Union{Method,MethodInstance,CodeInstance} || bad(j, "is not a match of a lookup")
+            end
+            i = last + 1
+        elseif edge isa Union{Method,MethodInstance,CodeInstance,Core.Binding}
+            i += 1
+        elseif edge isa Type
+            # `invokesig, callee` for an `invoke`, or `sig, Core.methodtable` for a lookup
+            i < n || bad(i, "is a signature without a `MethodTable` or callee after it")
+            edges[i+1] isa Union{MethodTable,Method,MethodInstance,CodeInstance} ||
+                bad(i + 1, "follows a signature, but is not a `MethodTable` or callee")
+            i += 2
+        else
+            bad(i, "is not an edge")
+        end
+    end
+    return nothing
+end
+
 # Finish `ir`, typed IR that `generate_transformed_body` returned for the specialization
 # `mi`, and publish it as the code of `mi` in the cache of `interp`, as inference
 # publishes a result. `declared` are the edges only the tool knows.
 function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance, ir::IRCode,
-                                 declared::Union{SimpleVector,Vector{Any}}, validation_world::UInt)
+                                 @nospecialize(declared), validation_world::UInt)
+    check_declared_edges(mi, declared)
     world = get_inference_world(interp)
     def = mi.def::Method
     nargs = Int(def.nargs)
@@ -311,9 +355,20 @@ arguments, adds a method for its own type.
 as `method` receives them, the function first and trailing varargs packed in a tuple, and
 `edges`, a `SimpleVector` or `Vector{Any}` in the format of `CodeInstance.edges`, hold
 what the IR depends on in the world that the compiler cannot see in it: the
-`CodeInstance`s it was derived from, and every method lookup that decided what it was
-derived from, as `(signature, Core.methodtable)`. `ir.valid_worlds` is the range in which
-those lookups hold (see `findsup`) and must contain `world`. The IR is consumed.
+`CodeInstance`s it was derived from and, as inference writes them, everything else that
+decided what it was derived from:
+- A lookup of a signature `sig` that found one method in the native method table is
+  covered by the `CodeInstance` of that method's code. If `sig` is not concrete,
+  `sig, ci` states exactly what was looked up; `ci` alone is correct and has the IR
+  derived again more often.
+- A lookup that found no method is `sig, Core.methodtable, 0, sig`.
+- A lookup through an overlay method table needs `sig, Core.methodtable` as well, which
+  a method added to the overlay table invalidates.
+- A constant or an import that was resolved is its `Core.Binding`. No edge covers the
+  value of a global that is not constant, which therefore must not decide anything.
+
+`ir.valid_worlds` is the range in which those lookups hold (see `findsup`) and must
+contain `world`. The IR is consumed.
 
 The compiler then does what it does for inferred code:
 - It types every statement flagged `IR_FLAG_REFINED`, with `interp`, as for IR that is
@@ -339,7 +394,7 @@ The compiler then does what it does for inferred code:
 - It returns the body `invoke(self, ci, args...)` with that `CodeInstance` as its edge.
 
 What the tool must ensure, and nothing checks beyond the number and types of the
-arguments and the well-formedness of the IR (`verify_ir`):
+arguments, the format of `edges` and the well-formedness of the IR (`verify_ir`):
 - The type and flags of a statement that is not flagged `IR_FLAG_REFINED` are right, and
   the type given to one that is flagged is right too: it is kept unless typing finds one
   that is more precise. Callers and the code itself are compiled against these types and

@@ -1470,7 +1470,11 @@ function Compiler.generate_transformed_body(interp::GFTIRInterp, world::UInt, me
     call = Compiler.insert_node!(ir, Core.SSAValue(idx), Compiler.NewInstruction(
         Expr(:call, gft_ir_extra, ir[Core.SSAValue(idx)][:stmt].val), Any, Compiler.NoCallInfo(), nothing, Compiler.IR_FLAG_REFINED))
     ir[Core.SSAValue(idx)][:stmt] = Core.ReturnNode(call)
-    return Compiler.IRCode(ir, valid_worlds), Core.svec(dep, sig, Core.methodtable)
+    edges = interp.meta === :vector   ? CodeInstance[dep] :
+            interp.meta === :trailing ? Core.svec(dep, sig) :
+            interp.meta === :notedge  ? Core.svec(:dep, dep) :
+            Core.svec(dep, sig, Core.methodtable)
+    return Compiler.IRCode(ir, valid_worlds), edges
 end
 gft_ir_code(world::UInt = Base.get_world_counter()) = Compiler.find_typeinf_cached_ci(GFTIRInterp(; world),
     Base.method_instance(GFTIRRule(), (Float64, Float64); world), Compiler.WorldRange(world), Compiler.SOURCE_MODE_ABI)
@@ -1520,9 +1524,13 @@ gft_ir_extra(x::Float64) = (x, gft_ir_callee(x) + 1.0)
 @noinline gft_ir_callee(x::Float64) = x + 10.0
 @test GFTIRRule()(3.0, 1.0) === (10.0, 21.0)
 @test gft_ir_derivations[] == 4
-# the IR must be that of the specialization
+# the IR must be that of the specialization, and its edges in the format of
+# `CodeInstance.edges`
 for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; world)),
-                    (:gft_ir_bad_result, (world::UInt) -> GFTIRInterp(:notir; world)))
+                    (:gft_ir_bad_result, (world::UInt) -> GFTIRInterp(:notir; world)),
+                    (:gft_ir_bad_vector, (world::UInt) -> GFTIRInterp(:vector; world)),
+                    (:gft_ir_bad_trailing, (world::UInt) -> GFTIRInterp(:trailing; world)),
+                    (:gft_ir_bad_notedge, (world::UInt) -> GFTIRInterp(:notedge; world)))
     @eval function $name(x::Float64, y::Float64)
         $(Expr(:meta, :generated_only))
         $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
@@ -1530,3 +1538,6 @@ for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; wor
 end
 @test_throws "takes 2 arguments" gft_ir_bad_arity(3.0, 1.0)
 @test_throws "must return a `CodeInfo`" gft_ir_bad_result(3.0, 1.0)
+@test_throws "must be a `SimpleVector` or a `Vector{Any}`" gft_ir_bad_vector(3.0, 1.0)
+@test_throws "is a signature without a `MethodTable` or callee after it" gft_ir_bad_trailing(3.0, 1.0)
+@test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)
