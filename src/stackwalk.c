@@ -1009,9 +1009,12 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
     // frame, rebuild the inlined frames from the CodeInstance debuginfo, since image
     // code may have no DWARF inline scopes.
+    // The CodeInstance of a JIT frame is gone once the heap has been released
+    // (see jl_write_native_output_at_exit), so only DWARF is available then.
     jl_debuginfo_t *di = NULL;
     jl_frame_t *outer = &frames[n - 1];
-    if (outer->func_name && !outer->fromC && outer->pc > 0 && outer->ci)
+    if (outer->func_name && !outer->fromC && outer->pc > 0 && outer->ci &&
+        !jl_atomic_load_relaxed(&jl_heap_released))
         di = jl_atomic_load_relaxed(&outer->ci->debuginfo);
     if (di && jl_is_debuginfo(di)) {
         jl_value_t *def = outer->ci->def;
