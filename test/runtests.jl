@@ -101,14 +101,6 @@ if isempty(tests)
     exit()
 end
 
-const max_worker_rss = 2^20 * if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
-    parse(Int, ENV["JULIA_TEST_MAXRSS_MB"])
-elseif Sys.WORD_SIZE == 64
-    3800
-else # 32-bit
-    1536
-end
-
 # Check all test files exist
 isfiles = isfile.(test_path.(tests) .* ".jl")
 if !all(isfiles)
@@ -189,6 +181,19 @@ cd(@__DIR__) do
     # not use them and run all tests in this process, e.g. to run a test under a debugger.
     # Otherwise, we use worker processes if and only if `net_on` is true.
     use_workers = Base.get_bool_env("JULIA_TEST_USE_MULTIPLE_WORKERS", net_on; throw=true)
+    # Workers whose RSS exceeds this are replaced. Without workers nothing can replace
+    # this process, so there is no limit unless one is requested.
+    max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
+        parse(Int, ENV["JULIA_TEST_MAXRSS_MB"]) * 2^20
+    elseif !use_workers
+        typemax(Csize_t)
+    else
+        2^20 * if Sys.WORD_SIZE == 64
+            3800
+        else # 32-bit builds
+            1536
+        end
+    end
     # Number of workers that run tests. A serial run still uses one worker, so that this
     # process only coordinates and the worker can be replaced (see `max_worker_rss` and
     # `recycle_worker_tests`). If workers are not allowed, or if all tests only run on
