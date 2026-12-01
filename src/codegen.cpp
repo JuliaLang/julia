@@ -9191,15 +9191,19 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 // (emit_invoke asks for them, and emit_always_inline emits them), so that
 // every call between them is one that can be seen, and checked, here.
 //
-// Whether the code can be a callback is decided in a module of its own, which
-// has nothing but the callback (`check`): a module with other code does not
-// get code that is refused, or what such code has its `out` record. That
-// module is dropped, and code that is accepted is emitted again.
+// Nothing is rooted in this code: it has no safepoints, so GC lowering gives
+// it no GC frame, which would be the task's (see LateLowerGCFrame). The
+// objects that it reads are for something else to keep alive.
+//
+// With `check`, `out` is a module that has nothing but this callback, and it
+// is decided here whether the code can be one. Code that is refused is not to
+// be emitted into a module with other code, so that is done first for those,
+// and then again without `check`.
 
-static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *declrt, jl_value_t *sigt,
-                                        jl_code_instance_t *codeinst,
-                                        function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
-                                        std::string &err, bool check) JL_CANSAFEPOINT
+Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *declrt, jl_value_t *sigt,
+                                      jl_code_instance_t *codeinst,
+                                      function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
+                                      std::string &err, bool check)
 {
     // The function is a constant: the instance of its type, or, if it is a
     // type (which a constructor is called as), what the `Type` wrapper that
@@ -9269,8 +9273,6 @@ static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *de
     else if (check && !out.cfuncs.empty())
         err = "it has a `cfunction` expression";
     fns.push_back({cw, codeinst});
-    // (the functions of a module that is checked are only marked as that)
-    const char *runtime_free = check ? "julia.runtime_free.check" : "julia.runtime_free";
     for (auto &[F, ci] : fns) {
         if (ci->owner != (jl_value_t*)jl_runtime_free_sym) {
             if (err.empty())
@@ -9282,7 +9284,7 @@ static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *de
         }
         else {
             // VerifyRuntimeFreePass checks these again once they are lowered
-            F->addFnAttr(runtime_free);
+            F->addFnAttr("julia.runtime_free");
             // And keep LLVM from making calls of `libc` functions of its loops
             // (`strlen`, `memset`), so that the code is all there is to it.
             F->addFnAttr("no-builtins");
@@ -9301,46 +9303,10 @@ static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *de
         opts.enable_early_optimizations = opts.enable_scalar_optimizations = false;
         opts.enable_loop_optimizations = opts.enable_vector_pipeline = false;
         NewPM(jl_ExecutionEngine->cloneTargetMachine(), OptimizationLevel::O0, opts).run(*M);
-        SmallVector<std::pair<std::string, jl_code_instance_t*>, 8> names;
-        for (auto &[F, ci] : fns) {
-            refuse(ci, jl_verify_runtime_free(*F, runtime_free));
-            names.push_back({F->getName().str(), ci});
-        }
-        // And the same for what the last stage of the pipeline makes of it,
-        // which is the code that runs. All that this stage can add is a GC
-        // frame, which is the task's: a function has one for the values that
-        // are live across a call, as that is where the GC may run.
-        // (n.b. it replaces the functions)
-        opts.enable_early_simplifications = false;
-        opts.lower_intrinsics = true;
-        if (err.empty())
-            NewPM(jl_ExecutionEngine->cloneTargetMachine(), OptimizationLevel::O0, opts).run(*M);
-        for (auto &[name, ci] : names) {
-            Function *F = err.empty() ? M->getFunction(name) : nullptr;
-            std::string why = F ? jl_verify_runtime_free(*F, runtime_free) : "";
-            if (!why.empty())
-                refuse(ci, "it keeps a value that the garbage collector tracks alive across a call (once compiled, " + why + ")");
-        }
+        for (auto &[F, ci] : fns)
+            refuse(ci, jl_verify_runtime_free(*F));
     }
     return err.empty() ? cw : nullptr;
-}
-
-Function *emit_runtime_free_cfunction(jl_codegen_output_t &out, jl_value_t *declrt, jl_value_t *sigt,
-                                      jl_code_instance_t *codeinst,
-                                      function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
-                                      std::string &err)
-{
-    { // scope block for the module in which it is checked
-        auto mod = jl_create_llvm_module("cfunction", out.get_context(), out.DL, out.TargetTriple, &out.get_module());
-        jl_codegen_output_t check{*mod};
-        check.params = out.params;
-        check.imaging_mode = out.imaging_mode;
-        check.external_linkage = out.external_linkage;
-        check.temporary_roots = out.temporary_roots;
-        if (!emit_runtime_free_code(check, declrt, sigt, codeinst, get_src, err, true))
-            return nullptr;
-    }
-    return emit_runtime_free_code(out, declrt, sigt, codeinst, get_src, err, false);
 }
 
 // generate a julia-callable function that calls f (AKA lam)

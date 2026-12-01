@@ -632,8 +632,19 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             }
             else {
                 auto [thunk, isnew] = runtime_free_thunks.insert({codeinst, nullptr});
-                if (isnew)
-                    thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err);
+                if (isnew) {
+                    // Whether the code can be that is decided in a module of
+                    // its own, as it is with the JIT, so that this one does
+                    // not get code that is refused, or what such code has it
+                    // record.
+                    auto mod = jl_create_llvm_module("cfunction", out.get_context(), out.DL, out.TargetTriple, &out.get_module());
+                    jl_codegen_output_t trial{*mod};
+                    trial.params = out.params;
+                    trial.external_linkage = out.external_linkage;
+                    trial.temporary_roots = out.temporary_roots;
+                    if (emit_runtime_free_cfunction(trial, declrt, sigt, codeinst, get_src, err, true))
+                        thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err, false);
+                }
                 if (thunk->second)
                     assign_fptr(thunk->second);
             }

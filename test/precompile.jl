@@ -3061,7 +3061,7 @@ precompile_test_harness("runtime-free callbacks") do load_path
             # a function that is a type (a constructor)
             get_constructor() = @cfunction(Int32, Int32, (Int32,), runtime_free=true)
             precompile(get_constructor, ())
-            # code that cannot be one (it would have a GC frame), which the image is not to have
+            # an object across a call, which other code would have a GC frame for
             @noinline poke(p::Ptr{Int}) = (unsafe_store!(p, 7); nothing)
             keeps(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); GC.@preserve r poke(p); nothing)
             get_keeps() = @cfunction(keeps, Cvoid, (Ptr{Any}, Ptr{Int}), runtime_free=true)
@@ -3076,9 +3076,14 @@ precompile_test_harness("runtime-free callbacks") do load_path
         @test ccall(callback, Cint, (Cint,), 4) === Cint(29)
         constructor = invokelatest(RuntimeFreeCallback.get_constructor)
         @test ccall(constructor, Int32, (Int32,), 4) === Int32(4)
+        keeps = invokelatest(RuntimeFreeCallback.get_keeps)
+        let q = Ref{Any}(nothing), r = Ref(0)
+            ccall(keeps, Cvoid, (Ptr{Any}, Ptr{Int}), q, r)
+            @test r[] == 7
+        end
         if ocachefile !== nothing && !Sys.iswindows()
             # they are code of the image
-            for ptr in (callback, constructor)
+            for ptr in (callback, constructor, keeps)
                 info = Ref{NTuple{4,Ptr{Cvoid}}}() # a `Dl_info`
                 @test ccall(:dladdr, Cint, (Ptr{Cvoid}, Ptr{NTuple{4,Ptr{Cvoid}}}), ptr, info) != 0
                 @test samefile(unsafe_string(Ptr{UInt8}(info[][1])), ocachefile)
@@ -3102,8 +3107,6 @@ precompile_test_harness("runtime-free callbacks") do load_path
         @test new_callback != callback
         @test ccall(new_callback, Cint, (Cint,), 4) === Cint(30)
         @test ccall(callback, Cint, (Cint,), 4) === Cint(29)
-        # what the image could not have is refused when it is asked for
-        @test_throws "alive across a call" invokelatest(RuntimeFreeCallback.get_keeps)
     end
 end
 

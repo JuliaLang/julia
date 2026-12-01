@@ -1318,10 +1318,10 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                         continue;
                 }
                 // The code of a runtime-free callback has no safepoints: all
-                // that it calls is such code, and it has no task to keep a
-                // GC frame in (see llvm-runtime-free.cpp). Codegen refuses
-                // code that would have a root; this is for what the passes
-                // before this one make of the rest.
+                // that it calls is such code. So nothing is rooted in it, and
+                // it has no GC frame, for which it has no task (see
+                // llvm-runtime-free.cpp): what it uses is kept alive by
+                // something else, if it is.
                 if (F.hasFnAttribute("julia.runtime_free"))
                     continue;
                 SmallVector<int, 0> CalleeRoots;

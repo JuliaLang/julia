@@ -20,14 +20,13 @@
 // `jl_verify_runtime_free` decides that for one function, from its LLVM IR:
 // everything that is not known to be fine is a violation. Codegen
 // (`emit_runtime_free_cfunction`) asks it about the code that it emitted, to
-// refuse a function that it cannot compile that way: before that code is
-// lowered, which is where what is wrong can be told best, and after, where a
-// function has a GC frame (the task's) if a value that the GC tracks is live
-// across a call. That is code that is not optimized, in a module that is
-// dropped. So the `VerifyRuntimeFree` pass asks again at the end of the
-// pipeline, about the code that will run, and does not let a violation pass.
-// (GC lowering gives a function that codegen accepted no GC frame, whatever
-// the optimizer made of it: none of its calls is a safepoint.)
+// refuse a function that it cannot compile that way. That verdict is about IR
+// that still has to be lowered, so it relies on what the lowering passes do
+// with the few `julia.*` intrinsics that are allowed below, and on GC
+// lowering not rooting anything in a function with the attribute (none of its
+// calls is a safepoint, so that it has no GC frame, which is the task's). The
+// `VerifyRuntimeFree` pass therefore asks again at the end of the pipeline,
+// about the code that will run, and does not let a violation pass.
 
 #include "llvm-version.h"
 #include "passes.h"
@@ -169,7 +168,7 @@ static std::string violation(const Instruction &I, const Twine &what, const char
     return msg;
 }
 
-std::string jl_verify_runtime_free(const Function &F, StringRef calleeAttr)
+std::string jl_verify_runtime_free(const Function &F)
 {
     assert(!F.isDeclaration());
     // Most of what needs the runtime needs the task for it, so a use of the
@@ -213,7 +212,7 @@ std::string jl_verify_runtime_free(const Function &F, StringRef calleeAttr)
         }
         if (isPlainLibcall(name))
             continue;
-        if (Callee->hasFnAttribute(calleeAttr))
+        if (Callee->hasFnAttribute("julia.runtime_free"))
             continue;
         StringRef shown = name;
         if (name.starts_with("julia.call") && CI->arg_size() > 0) {

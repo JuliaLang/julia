@@ -14,6 +14,6 @@ outdir = ARGS[1]
     # what the compiler said of the callbacks that it refused
     log = read(joinpath(outdir, "build.log"), String)
     refused(name, why) = occursin("WARNING: cfunction: `$name` cannot be a runtime-free callback: $why", log)
-    @test refused("keeps", "it keeps a value that the garbage collector tracks alive across a call")
+    @test refused("throws", "`divides`, which it calls: it can throw")
     @test refused("callback", "it is not inferred to return a value of the declared return type")
 end

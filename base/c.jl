@@ -67,18 +67,18 @@ holds:
 * Every call in it is resolved statically, without dynamic dispatch, and it has no `try`,
   task-local state or `ccall` (but for one that the compiler turns into plain code, such
   as `memcpy`): it consists of arithmetic, control flow and loads and stores of memory.
-* It does not pass an object that the garbage collector tracks, other than a constant, to
-  a function that is not inlined, or use one after a call of such a function (as
-  `GC.@preserve` around the call does): compiled code keeps such an object alive across
-  the call in a GC frame, which is the current task's.
 
 That goes for the functions that `callable` calls as it does for `callable`. They do not
 have to be inlined: all of that code is compiled for the callback, as one closed set, apart
 from the code that Julia otherwise runs for these functions.
 
-It is then up to that code to only use memory that stays valid without the garbage
-collector's cooperation: what its arguments point to, and constants, such as a `const`
-tuple of numbers.
+Such a callback does not root anything: the garbage collector does not know which objects
+it uses, and `GC.@preserve` has no effect in it. An object that it reads from memory must
+be kept alive by something else for as long as the callback uses it (as the object of
+[`unsafe_pointer_to_objref`](@ref) must), and so must the memory that its arguments point
+to. Constants, such as a `const` tuple of numbers, are always valid. The callback cannot
+store a reference to an object into another object, as the garbage collector has to be
+told of that.
 
 !!! compat "Julia 1.15"
     The `runtime_free` option requires Julia 1.15 or higher.

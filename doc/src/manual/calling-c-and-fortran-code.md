@@ -1099,16 +1099,18 @@ reads and writes of memory only:
     `--check-bounds=yes`, however, nor in a function that is called without being inlined).
   * It has no `try` block, use of the current task, or `ccall` (but for one that the compiler
     turns into plain code, such as `memcpy`).
-  * It does not pass an object that the garbage collector tracks, other than a constant, to a
-    function that is not inlined, or use one after a call of such a function (as `GC.@preserve`
-    around the call does). Compiled code keeps such an object alive across the call in a GC
-    frame, which is the current task's.
   * Every call in it is resolved statically, to code that these rules hold for as well. The
     functions that the callback calls do not have to be inlined into it: they are compiled a
     second time with it, as part of it, apart from the code that Julia otherwise calls for them.
 
-The callback may only use memory that stays valid without the help of the garbage collector:
-what its arguments point to, and constants (a `const` tuple of numbers is part of its code).
+A runtime-free callback does not root anything. The garbage collector does not know which
+objects the callback uses, whether it only reads them, passes them to the functions that it
+calls, or keeps them across a call, and `GC.@preserve` has no effect in it. So an object that the
+callback reads from memory must be kept alive by something else for as long as the callback uses
+it, just like the object that [`unsafe_pointer_to_objref`](@ref) returns, and so must the memory
+that its arguments point to. Constants are always valid (a `const` tuple of numbers is part of
+its code). The callback cannot store a reference to an object into another object, since the
+garbage collector has to be told of such a store.
 
 Unlike an ordinary `@cfunction`, a runtime-free one keeps calling the code that the methods of
 the function and of what it calls had when the `@cfunction` expression was evaluated. If one of
