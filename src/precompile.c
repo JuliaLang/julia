@@ -109,7 +109,7 @@ _Atomic(int) jl_heap_released = 0;
 // allocated there with it.  We switch to this stub task before destroying
 // everything.
 static struct {
-    jl_value_t *type;
+    jl_taggedvalue_t tag; // room for the type tag of `value`
     jl_task_t value;
 } exit_task;
 
@@ -128,12 +128,15 @@ jl_task_t *jl_write_native_output_at_exit(void)
     jl_profile_stop_timer();
     uv_mutex_lock(&live_tasks_lock);
     uv_mutex_unlock(&live_tasks_lock);
-    // Wait for a collection still in progress, and keep new ones from starting.
+    // Our callers have suspended every other thread, so no collection is
+    // running and none of them can start one (see jl_safepoint_start_gc).
+    // Make sure nothing on this thread starts one either.
     jl_gc_enable(0);
     jl_atomic_store_release(&jl_heap_released, 1);
     // Crash reports print this, and it may point into the heap.
     jl_atomic_store_relaxed(&jl_filename, "none");
     jl_task_t *t = &exit_task.value;
+    jl_set_typetagof(t, jl_task_tag, 0);
     jl_atomic_store_relaxed(&t->tid, jl_atomic_load_relaxed(&ct->tid));
     t->ptls = ct->ptls;
     jl_atomic_store_relaxed(&ct->ptls->current_task, t);
