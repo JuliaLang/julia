@@ -1238,6 +1238,11 @@ f20872(::Val, ::Val) = false
 @test_throws ErrorException which(f20872, Tuple{Any,Val{N}} where N)
 @test which(Tuple{typeof(f20872), Val{1}, Val{2}}).sig == Tuple{typeof(f20872), Val, Val}
 
+# issue #64245
+@test_throws ErrorException which(Tuple{})
+@test !Core._hasmethod(Tuple{})
+@test Base.method_instance(Tuple{}) === nothing
+
 # @locals
 using Base: @locals
 let
