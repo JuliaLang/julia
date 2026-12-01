@@ -9,6 +9,7 @@
 ; RUN: not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(VerifyRuntimeFree)' -S %t/task.ll 2>&1 | FileCheck %s --check-prefix=TASK
 ; RUN: not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(VerifyRuntimeFree)' -S %t/pointer.ll 2>&1 | FileCheck %s --check-prefix=POINTER
 ; RUN: not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(VerifyRuntimeFree)' -S %t/other.ll 2>&1 | FileCheck %s --check-prefix=OTHER
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(LateLowerGCFrame,VerifyRuntimeFree)' -S %t/roots.ll | FileCheck %s --check-prefix=ROOTS
 
 ;--- ok.ll
 declare i32 @memcmp(ptr, ptr, i64)
@@ -97,6 +98,46 @@ define i32 @callback(i32 %x) #0 {
 top:
   %y = call i32 @other(i32 %x)
   ret i32 %y
+}
+
+attributes #0 = { "julia.runtime_free" }
+
+;--- roots.ll
+; There are no safepoints in such a function, so GC lowering gives it no GC
+; frame, which is the task's, for a value that is live across a call
+declare ptr @julia.get_pgcstack()
+
+define void @callee(ptr %p) #0 {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  store i64 7, ptr %p
+  ret void
+}
+
+; ROOTS-LABEL: @callback
+; ROOTS-NOT: gc_frame
+; ROOTS: call void @callee
+; ROOTS-NOT: gc_frame
+define i64 @callback(ptr %q, ptr %p) #0 {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %r = load ptr addrspace(10), ptr %q
+  call void @callee(ptr %p)
+  %v = load i64, ptr addrspace(10) %r
+  ret i64 %v
+}
+
+; (as an ordinary function has)
+; ROOTS-LABEL: @ordinary
+; ROOTS: julia.new_gc_frame
+; ROOTS: call void @callee
+define i64 @ordinary(ptr %q, ptr %p) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %r = load ptr addrspace(10), ptr %q
+  call void @callee(ptr %p)
+  %v = load i64, ptr addrspace(10) %r
+  ret i64 %v
 }
 
 attributes #0 = { "julia.runtime_free" }

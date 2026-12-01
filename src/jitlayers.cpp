@@ -380,7 +380,7 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
                 srcs[(jl_code_instance_t*)jl_array_ptr_ref(codeinfos, i)] = (jl_code_info_t*)jl_array_ptr_ref(codeinfos, i + 1);
             std::string why;
             Function *F = emit_runtime_free_cfunction(out, from_abi.rt, from_abi.sigt, codeinst,
-                    [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why, true);
+                    [&srcs](jl_code_instance_t *ci) JL_NOTSAFEPOINT { return srcs.lookup(ci); }, why);
             if (F == nullptr) {
                 *err = jl_cstr_to_string(why.c_str());
             }

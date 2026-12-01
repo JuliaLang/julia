@@ -1317,6 +1317,13 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                         // Readonly functions and functions that cannot change GC state (which is inaccessiblemem) are not safepoints
                         continue;
                 }
+                // The code of a runtime-free callback has no safepoints: all
+                // that it calls is such code, and it has no task to keep a
+                // GC frame in (see llvm-runtime-free.cpp). Codegen refuses
+                // code that would have a root; this is for what the passes
+                // before this one make of the rest.
+                if (F.hasFnAttribute("julia.runtime_free"))
+                    continue;
                 SmallVector<int, 0> CalleeRoots;
                 for (Use &U : CI->args()) {
                     // Find all callee rooted arguments.

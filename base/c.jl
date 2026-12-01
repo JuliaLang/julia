@@ -62,6 +62,10 @@ runtime is thrown (when `@cfunction` is evaluated) unless all of this holds:
 * Every call in it is resolved statically, without dynamic dispatch, and it has no `try`,
   task-local state or `ccall` (but for one that the compiler turns into plain code, such
   as `memcpy`): it consists of arithmetic, control flow and loads and stores of memory.
+* It does not pass an object that the garbage collector tracks, other than a constant, to
+  a function that is not inlined, or use one after a call of such a function (as
+  `GC.@preserve` around the call does): compiled code keeps such an object alive across
+  the call in a GC frame, which is the current task's.
 
 That goes for the functions that `callable` calls as it does for `callable`. They do not
 have to be inlined: all of that code is compiled for the callback, as one closed set, apart

@@ -624,18 +624,9 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             JL_GC_PROMISE_ROOTED(codeinst);
             auto [thunk, isnew] = runtime_free_thunks.insert({codeinst, nullptr});
             if (isnew) {
-                // Whether the code can be that is decided in a module of its
-                // own, as it is with the JIT, so that this one does not get
-                // code that is refused, or what such code has it record.
-                auto mod = jl_create_llvm_module("cfunction", out.get_context(), out.DL, out.TargetTriple, &out.get_module());
-                jl_codegen_output_t trial{*mod};
-                trial.params = out.params;
-                trial.external_linkage = out.external_linkage;
-                trial.temporary_roots = out.temporary_roots;
                 std::string err;
-                if (emit_runtime_free_cfunction(trial, declrt, sigt, codeinst, get_src, err, true))
-                    thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err, false);
-                else if (jl_options.trim != JL_TRIM_NO) // (an image without a compiler cannot say so later)
+                thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err);
+                if (!thunk->second && jl_options.trim != JL_TRIM_NO) // (an image without a compiler cannot say so later)
                     jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
                               name_from_method_instance(mi), err.c_str());
             }

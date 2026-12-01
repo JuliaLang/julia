@@ -1099,6 +1099,10 @@ reads and writes of memory only:
     `--check-bounds=yes`, however, nor in a function that is called without being inlined).
   * It has no `try` block, use of the current task, or `ccall` (but for one that the compiler
     turns into plain code, such as `memcpy`).
+  * It does not pass an object that the garbage collector tracks, other than a constant, to a
+    function that is not inlined, or use one after a call of such a function (as `GC.@preserve`
+    around the call does). Compiled code keeps such an object alive across the call in a GC
+    frame, which is the current task's.
   * Every call in it is resolved statically, to code that these rules hold for as well. The
     functions that the callback calls do not have to be inlined into it: they are compiled a
     second time with it, as part of it, apart from the code that Julia otherwise calls for them.

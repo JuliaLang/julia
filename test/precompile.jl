@@ -3058,6 +3058,11 @@ precompile_test_harness("runtime-free callbacks") do load_path
             callback(x::Cint) = fact(x) + RuntimeFreeCallee.step(x)
             get_callback() = @cfunction(callback, Cint, (Cint,), runtime_free=true)
             precompile(get_callback, ())
+            # code that cannot be one (it would have a GC frame), which the image is not to have
+            @noinline poke(p::Ptr{Int}) = (unsafe_store!(p, 7); nothing)
+            keeps(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); GC.@preserve r poke(p); nothing)
+            get_keeps() = @cfunction(keeps, Cvoid, (Ptr{Any}, Ptr{Int}), runtime_free=true)
+            precompile(get_keeps, ())
         end
         """)
     cachefile, ocachefile = Base.compilecache(Base.PkgId("RuntimeFreeCallback"))
@@ -3090,6 +3095,8 @@ precompile_test_harness("runtime-free callbacks") do load_path
         @test new_callback != callback
         @test ccall(new_callback, Cint, (Cint,), 4) === Cint(30)
         @test ccall(callback, Cint, (Cint,), 4) === Cint(29)
+        # what the image could not have is refused when it is asked for
+        @test_throws "alive across a call" invokelatest(RuntimeFreeCallback.get_keeps)
     end
 end
 

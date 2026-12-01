@@ -2595,6 +2595,19 @@ end
 const callable = Callable(1)
 takes_any(@nospecialize(x)) = Cint(1)
 takes_ref(x::Cint) = x
+# A value that the garbage collector tracks, and a call: a function keeps the value alive
+# across the call in a GC frame, which is the task's.
+@noinline poke(p::Ptr{Int}) = (unsafe_store!(p, 7); nothing)
+keeps(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); GC.@preserve r poke(p); nothing)
+mutable struct Box # (its field is always assigned)
+    r::Base.RefValue{Int}
+end
+const box = Box(Ref(0))
+reloads(p::Ptr{Int}) = (r = getfield(box, :r); poke(p); setfield!(r, :x, unsafe_load(p)); nothing)
+const refref = Ref(Ref(0))
+derefs(p::Ptr{Int}) = (r = refref[]; poke(p); r[] = unsafe_load(p); nothing)
+# (to compare the value after the call does not take that)
+compares(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); poke(p); unsafe_store!(p, r === nothing ? 1 : 2); nothing)
 
 @testset "runtime-free @cfunction that needs the runtime" begin
     # (without inlining, what it finds first is in a function that Base calls for this)
@@ -2611,6 +2624,15 @@ takes_ref(x::Cint) = x
     @test_throws refused("(it can throw|it allocates|not resolved statically)") @cfunction(dispatches, Cint, (Cint,), runtime_free=true)
     @test_throws refused("as a `ccall` does") @cfunction(ccalls, Csize_t, (Ptr{UInt8},), runtime_free=true)
     @test_throws refused("it has a `try` block") @cfunction(catches, Cint, (Cint,), runtime_free=true)
+    # Code that would have a GC frame is refused like the rest. (It is not compiled
+    # first, only to find that it has one: the process does not survive that.)
+    @test_throws refused("alive across a call") @cfunction(keeps, Cvoid, (Ptr{Any}, Ptr{Int}), runtime_free=true)
+    @test_throws refused("alive across a call") @cfunction(reloads, Cvoid, (Ptr{Int},), runtime_free=true)
+    @test_throws refused("") @cfunction(derefs, Cvoid, (Ptr{Int},), runtime_free=true) # (it can throw)
+    let q = Ref{Any}(nothing), r = Ref(0)
+        ccall(@cfunction(compares, Cvoid, (Ptr{Any}, Ptr{Int}), runtime_free=true), Cvoid, (Ptr{Any}, Ptr{Int}), q, r)
+        @test r[] == 1
+    end
     @test_throws refused("declared return type") @cfunction(add, Cdouble, (Cint, Cint), runtime_free=true)
     @test_throws refused("declared return type") @cfunction(add, Cvoid, (Cint, Cint), runtime_free=true)
     @test_throws refused("no unique matching method") @cfunction(add, Cint, (Cint, Cdouble), runtime_free=true)
