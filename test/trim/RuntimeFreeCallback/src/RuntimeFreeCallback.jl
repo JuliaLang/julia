@@ -9,6 +9,7 @@ callback(x::Cint) = factorial_(x) + shared(x)
 callback2(x::Cint) = shared(x) + Cint(1)
 
 # one that C calls where Julia code cannot run: while the GC is running
+# (a pre-GC callback, which only the stock GC has: with another one, it is never called)
 const ngc = Ref(0)
 count_gc(full::Cint) = (setfield!(ngc, :x, getfield(ngc, :x) + 1); nothing)
 
@@ -23,7 +24,7 @@ function @main(args::Vector{String})::Cint
     ccall(:jl_gc_set_cb_pre_gc, Cvoid, (Ptr{Cvoid}, Cint), count, 1)
     GC.gc()
     ccall(:jl_gc_set_cb_pre_gc, Cvoid, (Ptr{Cvoid}, Cint), count, 0)
-    println(Core.stdout, ngc[] > 0)
+    println(Core.stdout, ngc[] > 0) # (whether it was called, see above)
     if !isempty(args) # (which it is: these are refused, as the compiler says when it builds this)
         @cfunction(keeps, Cvoid, (Ptr{Any}, Ptr{Int}), runtime_free=true)
         @cfunction(callback, Cdouble, (Cint,), runtime_free=true)
