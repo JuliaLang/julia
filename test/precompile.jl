@@ -5521,6 +5521,36 @@ precompile_test_harness("pkgimage types with a new parameter are cached before t
     end
 end
 
+precompile_test_harness("pkgimage types with a new parameter are cached after the uniquing loop") do dir
+    # Until the uniquing loop is done, the parameters of `F1` and `F2` may reach
+    # image copies of types, so the lookups of `K1`, `K2` and `K3` in that loop
+    # must not find them in the cache to compare with.
+    write(joinpath(dir, "NewParamUnion.jl"),
+          """
+          module NewParamUnion
+              struct W end
+              struct P{T} end
+              const F1 = Pair{Union{Missing, P{Tuple{Int8,UInt16}}}, W}
+              const F2 = Pair{Union{Missing, Vector{P{Int8}}}, W}
+              const K1 = Pair{Union{Missing, Tuple{Int16,UInt8}}, Tuple{Int8,UInt16}}
+              const K2 = Pair{Union{Nothing, Vector{Tuple{Int8,UInt16}}}, Int}
+              const K3 = Pair{Union{Missing, Vector{Tuple{UInt8,UInt16}}}, Vector{Tuple{Int8,UInt16}}}
+              f(x::Pair{Union{Missing, Vector{Tuple{Int8,UInt16}}}, W}) = 1
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewParamUnion"))
+    @eval using NewParamUnion
+    invokelatest() do
+        M = NewParamUnion
+        same(a, b) = pointer_from_objref(a) == pointer_from_objref(b)
+        @test same(M.F1, Pair{Union{Missing, M.P{Tuple{Int8,UInt16}}}, M.W})
+        @test same(M.F2, Pair{Union{Missing, Vector{M.P{Int8}}}, M.W})
+        @test same(M.K1, Pair{Union{Missing, Tuple{Int16,UInt8}}, Tuple{Int8,UInt16}})
+        @test same(M.K2, Pair{Union{Nothing, Vector{Tuple{Int8,UInt16}}}, Int})
+        @test same(M.K3, Pair{Union{Missing, Vector{Tuple{UInt8,UInt16}}}, Vector{Tuple{Int8,UInt16}}})
+    end
+end
+
 precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     # An existing instantiation whose supertype, unset in the image it came from, was
     # never computed must be reused even though another image brings that supertype
