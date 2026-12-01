@@ -201,25 +201,151 @@ function operator_info(name::Symbol)
     end
 end
 
-# For the runtime's jl_is_operator, which its printing (jl_static_show) uses
-function _c_is_operator(name::Cstring)
-    try
-        return Cint(operator_info(ccall(:jl_symbol, Ref{Symbol}, (Cstring,), name)).isop)
-    catch
-        return Cint(0) # the runtime has no way to handle errors here
+#-------------------------------------------------------------------------------
+# The runtime's jl_is_operator
+#
+# The runtime's printing (jl_static_show) asks whether a name is an operator
+# from where Julia code cannot run: while the GC is running, on a thread that
+# the runtime does not know, in the middle of reporting an error. So it answers
+# from tables in C, `src/operator_tables.inc` in Julia's source, which
+# `write_operator_tables` generates from `_operator_info`'s answers. They are
+# checked in, and Julia's tests check that they are up to date.
+#
+# `_operator_info` takes a name apart into a `.` prefix, a base, and operator
+# suffix characters (unless it is one of the few names that are built from
+# `.`), and its answer depends on the base, and on whether the other two are
+# there. So the tables are which of these four forms is an operator, for every
+# base for which one is, and which characters are suffix characters.
+
+# Every base that the tokenizer could make an operator of: a string of ASCII
+# operator characters (the longest are `>>>=` and `<-->`), or any other
+# operator character, by itself or as an updating operator (`÷=`).
+function _operator_base_candidates(opchars::Vector{Char})
+    # (`#` and `@` start a token that is not an operator)
+    ascii = filter(c -> isascii(c) && c != '#' && c != '@', opchars)
+    '.' in ascii || push!(ascii, '.')
+    cands = [string(c) for c in ascii]
+    longest = cands
+    for _ in 2:4
+        longest = [string(s, c) for s in longest for c in ascii]
+        append!(cands, longest)
     end
+    for c in opchars
+        isascii(c) && continue
+        push!(cands, string(c), string(c, '='))
+    end
+    return cands
 end
 
-"""
-    register_operator_queries()
-
-Make the runtime's `jl_is_operator`, which its printing uses, answer with this
-JuliaSyntax's classification of operators, rather than ask the runtime's own
-frontend. This is for the copy of JuliaSyntax in Julia's Base, which does it
-when it starts.
-"""
-function register_operator_queries()
-    ccall(:jl_set_is_operator_query, Cvoid, (Ptr{Cvoid},),
-          @cfunction(_c_is_operator, Cint, (Cstring,)))
-    nothing
+# The bases with the forms of each that are operators (as the bits of
+# `JL_OP_PLAIN` etc. in the C), sorted by their bytes, and the sorted ranges of
+# the code points of the operator suffix characters
+function _operator_tables()
+    opchars = Char[]
+    suffixes = UnitRange{UInt32}[]
+    for u in UInt32(0):UInt32(0x10ffff)
+        (0xd800 <= u <= 0xdfff) && continue
+        c = Char(u)
+        Tokenize.is_operator_start_char(c) && push!(opchars, c)
+        if Tokenize.isopsuffix(c)
+            # (the C reads them as UTF-8 of more than one byte)
+            @assert !isascii(c)
+            if !isempty(suffixes) && last(suffixes[end]) + 1 == u
+                suffixes[end] = first(suffixes[end]):u
+            else
+                push!(suffixes, u:u)
+            end
+        end
+    end
+    bases = Pair{String,UInt8}[]
+    for base in _operator_base_candidates(opchars)
+        # a name with a `.` prefix has a base that does not start with one
+        # (`..+` has no prefix)
+        prefixed = startswith(base, ".")
+        (prefixed && !startswith(base, "..")) && continue
+        # the tokenizer has to make an operator of it, in every form
+        (_compound_assign(base) || _single_token(base) !== nothing) || continue
+        forms = 0x00
+        _operator_info(base).isop && (forms |= 0x01)
+        !prefixed && _operator_info("." * base).isop && (forms |= 0x02)
+        _operator_info(base * "₁").isop && (forms |= 0x04)
+        !prefixed && _operator_info("." * base * "₁").isop && (forms |= 0x08)
+        forms == 0x00 || push!(bases, base => forms)
+    end
+    sort!(bases, by=first)
+    return (bases = bases, suffixes = suffixes)
 end
+
+# `s` as a C string literal
+function _c_string_literal(s::String)
+    io = IOBuffer()
+    print(io, '"')
+    for b in codeunits(s)
+        if b == UInt8('"') || b == UInt8('\\') || b == UInt8('?') # (`??=` is a trigraph)
+            print(io, '\\', Char(b))
+        elseif 0x20 <= b <= 0x7e
+            print(io, Char(b))
+        else
+            print(io, '\\', string(b, base=8, pad=3))
+        end
+    end
+    print(io, '"')
+    return String(take!(io))
+end
+
+const _OPERATOR_FORM_NAMES = ("JL_OP_PLAIN", "JL_OP_DOTTED", "JL_OP_PLAIN_SUFFIXED", "JL_OP_DOTTED_SUFFIXED")
+
+"""
+    write_operator_tables(io::IO)
+    write_operator_tables(filename::AbstractString)
+
+Write the tables from which the runtime's `jl_is_operator` answers whether a
+name is an operator, as C: `src/operator_tables.inc` in Julia's source, which
+`make -C src operator-tables` regenerates with this.
+"""
+function write_operator_tables(io::IO)
+    tables = _operator_tables()
+    print(io, """
+    // This file is a part of Julia. License is MIT: https://julialang.org/license
+
+    // GENERATED FILE, DO NOT EDIT. `JuliaSyntax.write_operator_tables` writes it
+    // (`make -C src operator-tables`), from JuliaSyntax's classification of names
+    // as operators (`JuliaSyntax.operator_info`). jl_is_operator (ast.c) answers
+    // from it, and Julia's tests check that it is up to date.
+
+    // A name that is an operator is one of the few that are built from `.` (`.`,
+    // `..`, `...`, `.=`, `.'`), or a base, possibly in one of its other forms: with
+    // a `.` prefix, operator suffix characters, or both (`+`, `.+`, `+₁`, `.+₁`).
+    // These are the forms that are operators of every base for which one is,
+    // sorted by the bytes of the base.
+    #define JL_OP_PLAIN 0x1
+    #define JL_OP_DOTTED 0x2
+    #define JL_OP_PLAIN_SUFFIXED 0x4
+    #define JL_OP_DOTTED_SUFFIXED 0x8
+    static const struct {
+        const char *base;
+        uint8_t forms;
+    } jl_operator_bases[] = {
+    """)
+    for (base, forms) in tables.bases
+        flags = join([_OPERATOR_FORM_NAMES[i] for i in 1:4 if forms & (0x01 << (i - 1)) != 0], " | ")
+        print(io, "    {", _c_string_literal(base), ", ", flags, "},")
+        isascii(base) || print(io, " // ", base)
+        println(io)
+    end
+    print(io, """
+    };
+
+    // The code points of the operator suffix characters, as sorted ranges. (They
+    // all take more than one byte in UTF-8.)
+    static const struct {
+        uint32_t lo, hi;
+    } jl_opsuffix_ranges[] = {
+    """)
+    for r in tables.suffixes
+        println(io, "    {0x", string(first(r), base=16, pad=4), ", 0x", string(last(r), base=16, pad=4), "},")
+    end
+    println(io, "};")
+    return nothing
+end
+write_operator_tables(filename::AbstractString) = open(write_operator_tables, filename, "w")

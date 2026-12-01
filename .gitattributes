@@ -1,2 +1,5 @@
 # treat all files as files that should not be modified
 * -text
+
+# generated (see src/Makefile), shown collapsed in diffs on GitHub
+src/operator_tables.inc linguist-generated

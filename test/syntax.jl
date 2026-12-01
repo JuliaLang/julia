@@ -4895,7 +4895,9 @@ end
 # before Base has loaded it, as while bootstrapping, from flisp
 # (jl_frontend_is_operator etc.). The two must agree, except that precedences
 # are JuliaSyntax's `PrecedenceLevel`s, which are flisp's for all levels flisp
-# has but its last: flisp has no `where`, so its `.` is one lower.
+# has but its last: flisp has no `where`, so its `.` is one lower. The runtime's
+# jl_is_operator answers from tables that JuliaSyntax generates
+# (`src/operator_tables.inc`), which must be up to date.
 module OperatorQueries
 const _JS = Base.JuliaSyntax
 flisp_info(s) = (
@@ -4949,11 +4951,23 @@ end
     # in a binary tree that sorted names would degenerate
     cands = sort!(OperatorQueries.candidates(), by=hash)
     @test isempty(filter(s -> OperatorQueries.flisp_info(s) != OperatorQueries.juliasyntax_info(s), cands))
-    # Base and the runtime's jl_is_operator ask JuliaSyntax (n.b. each name
-    # they are asked about becomes a Symbol)
+    # Base asks JuliaSyntax (n.b. each name it is asked about becomes a Symbol)
     ops = filter(s -> OperatorQueries.juliasyntax_info(s)[1], cands)[1:min(end, 5000)]
     sample = [ops; ["x", "if", "foo", "in", "isa", "where"]]
     @test isempty(filter(s -> OperatorQueries.base_info(s) != OperatorQueries.juliasyntax_info(s), sample))
-    @test all(s -> (ccall(:jl_is_operator, Cint, (Cstring,), s) != 0) == OperatorQueries.juliasyntax_info(s)[1], sample)
     @test Base.isoperator(:+) && Base.isunaryoperator(:-) && Base.operator_precedence(:*) == 12
+    # and the runtime's jl_is_operator answers as it does, from the tables that
+    # it generates
+    jl_is_operator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
+    @test isempty(filter(s -> jl_is_operator(s) != OperatorQueries.juliasyntax_info(s)[1], cands))
+    # (a suffix character is one that is valid UTF-8, and needs a base)
+    @test jl_is_operator("+\xe2\x82\x81") # +₁
+    @test !any(jl_is_operator, ["+\xb2", "+\xe2\x82", "+\xe2\x82\x81\x81", "+\xc0\x81", "+\xed\xa0\x80",
+                                 "\xe2\x82\x81", ".\xe2\x82\x81", ""])
+    # Those tables are up to date (if not, regenerate them with
+    # `make -C src operator-tables`)
+    tables = joinpath(@__DIR__, "..", "src", "operator_tables.inc")
+    if isfile(tables) # (in Julia's source)
+        @test read(tables, String) == sprint(Base.JuliaSyntax.write_operator_tables)
+    end
 end

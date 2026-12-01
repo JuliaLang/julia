@@ -905,30 +905,110 @@ JL_DLLEXPORT int jl_frontend_operator_precedence(const char *sym)
 }
 
 // Whether a name is an operator, which printing (jl_static_show) uses to decide
-// how to show code. This comes from the frontend: from the classification of
-// operators of the loaded JuliaSyntax once Base has registered it
-// (`JuliaSyntax.register_operator_queries`), and before that, as while
-// bootstrapping, from flisp (jl_frontend_is_operator above). Base asks
-// JuliaSyntax itself.
-static _Atomic(jl_operator_query_t) registered_is_operator;
+// how to show code, as JuliaSyntax classifies them. Base asks JuliaSyntax
+// itself, but this is asked from where Julia code cannot run (while the GC is
+// running, on a thread that the runtime does not know, while reporting an
+// error), so it answers from tables that JuliaSyntax generates
+// (`JuliaSyntax.write_operator_tables`, `make -C src operator-tables`).
+#include "operator_tables.inc"
 
-JL_DLLEXPORT void jl_set_is_operator_query(jl_operator_query_t is_operator) JL_NOTSAFEPOINT
+// the size in bytes of the last character of `s[0:n)` if it is an operator
+// suffix character (so not if it is not valid UTF-8), or 0
+static size_t opsuffix_size(const unsigned char *s, size_t n) JL_NOTSAFEPOINT
 {
-    jl_atomic_store_release(&registered_is_operator, is_operator);
+    size_t cont = 0; // continuation bytes
+    while (cont < n && (s[n - 1 - cont] & 0xc0) == 0x80)
+        cont++;
+    if (cont == 0 || cont > 3 || cont == n)
+        return 0;
+    unsigned char lead = s[n - 1 - cont];
+    uint32_t u = 0;
+    for (size_t i = n - cont; i < n; i++)
+        u = (u << 6) | (s[i] & 0x3f);
+    // the lead byte says how many bytes follow it; not the bytes of a shorter
+    // encoding, a surrogate, or beyond the last code point
+    if (cont == 1) {
+        if (lead < 0xc2 || lead > 0xdf)
+            return 0;
+        u |= (uint32_t)(lead & 0x1f) << 6;
+    }
+    else if (cont == 2) {
+        if (lead < 0xe0 || lead > 0xef)
+            return 0;
+        u |= (uint32_t)(lead & 0x0f) << 12;
+        if (u < 0x800 || (u >= 0xd800 && u <= 0xdfff))
+            return 0;
+    }
+    else {
+        if (lead < 0xf0 || lead > 0xf4)
+            return 0;
+        u |= (uint32_t)(lead & 0x07) << 18;
+        if (u < 0x10000 || u > 0x10ffff)
+            return 0;
+    }
+    size_t lo = 0, hi = sizeof(jl_opsuffix_ranges) / sizeof(jl_opsuffix_ranges[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (u < jl_opsuffix_ranges[mid].lo)
+            hi = mid;
+        else if (u > jl_opsuffix_ranges[mid].hi)
+            lo = mid + 1;
+        else
+            return cont + 1;
+    }
+    return 0;
 }
 
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_CANSAFEPOINT
+// the forms of the base `s[0:n)` that are operators (JL_OP_PLAIN etc.)
+static uint8_t operator_forms(const char *s, size_t n) JL_NOTSAFEPOINT
 {
-    // The registered query is a Julia function, which can only run on a
-    // thread that is running Julia code (e.g., not during GC, nor on a foreign
-    // thread). Otherwise, flisp answers.
-    jl_operator_query_t f = jl_atomic_load_acquire(&registered_is_operator);
-    if (f != NULL) {
-        jl_task_t *ct = jl_get_current_task();
-        if (ct != NULL && jl_atomic_load_relaxed(&ct->ptls->gc_state) == JL_GC_STATE_UNSAFE)
-            return f(sym);
+    size_t lo = 0, hi = sizeof(jl_operator_bases) / sizeof(jl_operator_bases[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *base = jl_operator_bases[mid].base;
+        size_t len = strlen(base);
+        int c = memcmp(s, base, n < len ? n : len);
+        if (c == 0)
+            c = (n > len) - (n < len);
+        if (c < 0)
+            hi = mid;
+        else if (c > 0)
+            lo = mid + 1;
+        else
+            return jl_operator_bases[mid].forms;
     }
-    return jl_frontend_is_operator(sym);
+    return 0;
+}
+
+JL_DLLEXPORT int jl_is_operator(const char *sym) JL_NOTSAFEPOINT
+{
+    const unsigned char *s = (const unsigned char*)sym;
+    size_t n = strlen(sym);
+    if (n == 0)
+        return 0;
+    int dotted = 0;
+    if (s[0] == '.') {
+        // the names that are built from `.`
+        if (n == 1)
+            return 1;
+        if (n == 2 && (s[1] == '.' || s[1] == '=' || s[1] == '\''))
+            return 1;
+        if (n == 3 && s[1] == '.' && s[2] == '.')
+            return 1;
+        // `..+` is a base, without a prefix
+        dotted = s[1] != '.';
+    }
+    size_t from = dotted ? 1 : 0, to = n, size;
+    int suffixed = 0;
+    while (to > from && (size = opsuffix_size(s + from, to - from)) != 0) {
+        to -= size;
+        suffixed = 1;
+    }
+    if (to == from)
+        return 0;
+    uint8_t form = suffixed ? (dotted ? JL_OP_DOTTED_SUFFIXED : JL_OP_PLAIN_SUFFIXED) :
+                              (dotted ? JL_OP_DOTTED : JL_OP_PLAIN);
+    return (operator_forms(sym + from, to - from) & form) != 0;
 }
 
 int jl_has_meta(jl_array_t *body, jl_sym_t *sym) JL_NOTSAFEPOINT

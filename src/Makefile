@@ -438,6 +438,16 @@ libccalltest: $(build_shlibdir)/libccalltest.$(SHLIB_EXT)
 .PHONY: libccalllazyfoo
 libccalllazyfoo: $(build_shlibdir)/libccalllazyfoo.$(SHLIB_EXT)
 .PHONY: libccalllazybar
+
+# The tables from which jl_is_operator answers whether a name is an operator,
+# which JuliaSyntax generates from its classification of operators (the
+# JuliaSyntax of this source tree, loaded as a package). They are checked in,
+# and the tests check that they are up to date; regenerate them with this after
+# a change to it.
+operator-tables:
+	$(JULIA_EXECUTABLE) --startup-file=no --project=$(JULIAHOME)/JuliaSyntax \
+		-e 'using JuliaSyntax; JuliaSyntax.write_operator_tables(ARGS[1])' $(SRCDIR)/operator_tables.inc
+.PHONY: operator-tables
 libccalllazybar: $(build_shlibdir)/libccalllazybar.$(SHLIB_EXT)
 .PHONY: libllvmcalltest
 libllvmcalltest: $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT)
@@ -519,7 +529,7 @@ $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliase
 $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(BUILDDIR)/jl_static_codegen_fallbacks.inc
 $(BUILDDIR)/codegen-stubs.o $(BUILDDIR)/codegen-stubs.dbg.obj $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(addprefix $(SRCDIR)/,intrinsics.h llvm-julia-passes.inc)
 $(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h)
-$(BUILDDIR)/ast.o $(BUILDDIR)/ast.dbg.obj $(BUILDDIR)/ast.static.o $(BUILDDIR)/ast.static.dbg.obj: $(BUILDDIR)/julia_flisp.boot.inc $(SRCDIR)/flisp/*.h
+$(BUILDDIR)/ast.o $(BUILDDIR)/ast.dbg.obj $(BUILDDIR)/ast.static.o $(BUILDDIR)/ast.static.dbg.obj: $(BUILDDIR)/julia_flisp.boot.inc $(SRCDIR)/flisp/*.h $(SRCDIR)/operator_tables.inc
 $(BUILDDIR)/builtins.o $(BUILDDIR)/builtins.dbg.obj $(BUILDDIR)/builtins.static.o $(BUILDDIR)/builtins.static.dbg.obj: $(addprefix $(SRCDIR)/,iddict.c idset.c builtin_proto.h intrinsics.h)
 $(BUILDDIR)/cgmemmgr.o $(BUILDDIR)/cgmemmgr.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(addprefix $(SRCDIR)/,\

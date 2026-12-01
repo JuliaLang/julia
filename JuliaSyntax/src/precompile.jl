@@ -117,4 +117,3 @@ end
 for name in (:+, :.+, Symbol("+₁"), :+=, :&&, :->, :(::), :in, :x)
     operator_info(name)
 end
-precompile(_c_is_operator, (Cstring,))

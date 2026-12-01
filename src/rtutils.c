@@ -625,13 +625,10 @@ struct recur_list {
 // this is safe if the user doesn't pass libuv objects here
 #ifdef __clang_safetyanalysis__
 #undef jl_printf
-#undef jl_is_operator
 #define jl_printf jl_printf_nosafepoint
 JL_DLLEXPORT int jl_printf(struct uv_stream_s *s, const char *format, ...) JL_NOTSAFEPOINT;
 #define jl_uv_puts jl_uv_puts_nosafepoint
 JL_DLLEXPORT void jl_uv_puts(struct uv_stream_s *stream, const char *str, size_t n) JL_NOTSAFEPOINT;
-#define jl_is_operator jl_is_operator_unsound
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_NOTSAFEPOINT;
 #endif
 
 static size_t jl_static_show_x(JL_STREAM *out, jl_value_t *v, struct recur_list *depth, jl_static_show_config_t ctx) JL_NOTSAFEPOINT;
@@ -1788,9 +1785,7 @@ JL_DLLEXPORT void jl__(void *jl_value) JL_NOTSAFEPOINT
 #ifdef __clang_safetyanalysis__
 #undef jl_printf
 #undef jl_uv_puts
-#undef jl_is_operator
 #define jl_printf ijl_printf
-#define jl_is_operator ijl_is_operator
 #endif
 
 JL_DLLEXPORT void jl_breakpoint(jl_value_t *v)
