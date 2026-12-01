@@ -63,6 +63,9 @@ Language changes
 Compiler/Runtime improvements
 -----------------------------
 
+* Syntax lowering is now done by JuliaLowering, a new implementation written in Julia, instead of the
+  previous flisp-based implementation. Set the environment variable `JULIA_USE_FLISP_LOWERING=1` to use
+  the old implementation ([#63890]).
 * Type inference now refines field types through conditional checks and call signatures.
   For example, after `if !isnothing(x.field)`, inference knows `x.field` is not `nothing` within the branch.
   Similarly, after a call like `func(x.field)` where `func(::Int)` is the only matching method, inference
