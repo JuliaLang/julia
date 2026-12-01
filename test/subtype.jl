@@ -625,6 +625,11 @@ function test_old()
     @test Core.TypeEq != (Type{Type{T}} where T)
     @test !((Type{Type{T}} where T) <: Core.TypeEq)
     @test !(DataType <: (Type{Type{T}} where T))
+    # a free `T` stands for one type, so `Type{Type{T}}` then holds one value
+    let T = TypeVar(:T)
+        @test !(Core.TypeEq <: Type{Type{T}})
+        @test Type{Type{T}} <: Core.TypeEq
+    end
     # a `Type{X}` never lies in a single kind, even when instantiated: its
     # members include `UnionAll` spellings such as `Ref{S} where Int<:S<:Int`
     @test !((Type{Ref{T}} where T<:Real) <: DataType)
@@ -3811,4 +3816,9 @@ struct Q61645{T,S} end
         @test typeintersect(X, Y) === Union{}
         @test typeintersect(Y, X) === Union{}
     end
+end
+
+@testset "intersection requiring T == Tuple{T}" begin
+    @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
+    @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end

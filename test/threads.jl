@@ -286,8 +286,8 @@ end
  Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
     ping = Event(true)
     pong = Event(true)
-    n = 500
-    t = Threads.@spawn for i in 1:(n + 20)
+    n, trials = 500, 3
+    t = Threads.@spawn for i in 1:(20 + trials * n + 1)
         wait(ping)
         notify(pong)
     end
@@ -302,14 +302,18 @@ end
     measure() = @allocated for i in 1:n
         driver()
     end
-    allocated = measure()
+    # `@allocated` counts the whole process and every park yields, so another
+    # task or libuv callback that runs meanwhile is billed to the loop; a
+    # per-park allocation shows up in every trial
+    allocated = [measure() for _ in 1:trials]
+    driver() # let `t` finish outside the measurements
     wait(t)
     # the cached entries were recycled, not replaced
     @test t.cached_wait_entry === w_spawned
     @test current_task().cached_wait_entry === w_driver
     @test Base._slot_owner(w_driver::Base.WaitEntry, 1) === nothing # free between parks
     if Base.JLOptions().code_coverage == 0
-        @test allocated == 0
+        @test minimum(allocated) == 0
     end
  end
 end
@@ -325,8 +329,8 @@ end
  Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(src)) do
     ping = Event(true)
     pong = Event(true)
-    n = 500
-    t = Threads.@spawn for i in 1:(n + 20)
+    n, trials = 500, 3
+    t = Threads.@spawn for i in 1:(20 + trials * n + 1)
         wait(ping)
         notify(pong)
     end
@@ -339,11 +343,15 @@ end
     measure() = @allocated for i in 1:n
         driver()
     end
-    allocated = measure()
+    # `@allocated` counts the whole process and every park yields, so another
+    # task or libuv callback that runs meanwhile is billed to the loop; a
+    # per-park allocation shows up in every trial
+    allocated = [measure() for _ in 1:trials]
+    driver() # let `t` finish outside the measurements
     wait(t)
     @test current_task().cached_cancel_entry === w_driver
     if Base.JLOptions().code_coverage == 0
-        @test allocated == 0
+        @test minimum(allocated) == 0
     end
  end
 end
@@ -676,8 +684,13 @@ close(proc.in)
 @testset "spawn and wait *a lot* of tasks in @profile" begin
     # Not using threads_exec.jl for better isolation, reproducibility, and a
     # tighter timeout.
+    # Fix the thread count instead of inheriting JULIA_NUM_THREADS. Every task switch
+    # on the thread that owns the libuv loop polls it, which on macOS costs a context
+    # switch. With a single thread all the tasks run there, and the largest case
+    # takes minutes and gigabytes on a loaded machine. `--threads=2` also adds an
+    # interactive thread, which owns the loop, so the spawned tasks run elsewhere.
     script = "profile_spawnmany_exec.jl"
-    cmd_base = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no $script`
+    cmd_base = `$(Base.julia_cmd()) --threads=2 --depwarn=error --rr-detach --startup-file=no $script`
     @testset for n in [20000, 200000, 2000000]
         cmd = ignorestatus(addenv(Cmd(cmd_base; dir = @__DIR__), "NTASKS" => n))
         cmd = pipeline(cmd; stdout = stderr, stderr)
@@ -727,6 +740,35 @@ end
     @test @ccall(jl_get_num_stack_mappings()::Cint) >= 1
     # There must be at least two: one for the root test task and one for the async task:
     @test fetch(@async(@ccall(jl_get_num_stack_mappings()::Cint))) >= 2
+end
+
+@testset "idle task stacks are given back" begin
+    script = """
+        nmap() = @ccall jl_get_num_stack_mappings()::Cint
+        function burst(n)
+            ev = Base.Event()
+            ts = [Threads.@spawn wait(ev) for _ in 1:n]
+            while count(istaskstarted, ts) < n
+                yield()
+            end
+            notify(ev)
+            foreach(wait, ts)
+        end
+        start = nmap()
+        burst(200)
+        pooled = nmap() - start
+        for _ in 1:4
+            GC.gc()
+        end
+        print(pooled, " ", nmap() - start)
+        """
+    pooled, idle = parse.(Int, split(readchomp(`$(Base.julia_cmd()) --startup-file=no -t 4 -e $script`)))
+    # each thread keeps a few stacks for reuse, so the burst must be large
+    # enough for those not to matter; stacks larger than the largest pool
+    # (e.g. with sanitizers) are not pooled
+    if pooled >= 100
+        @test idle <= pooled ÷ 3
+    end
 end
 
 @testset "Base.Threads docstrings" begin
@@ -849,7 +891,9 @@ end
 @testset "GC does not wait for another thread's LLVM run" begin
     # One thread compiles a large function while another keeps collecting. Every collection
     # waits for all threads to reach a safepoint, so if LLVM ran GC-unsafe, one collection
-    # would take about as long as the whole compilation.
+    # would wait about as long as the whole compilation. Check that wait rather than the
+    # collection's duration: the compiling thread keeps running during the collection, and on
+    # an oversubscribed runner the GC's own threads can then wait for a CPU for a second or more.
     program = raw"""
         # a long chain of dependent operations: quick to infer, slow for LLVM
         function define_big(n)
@@ -873,16 +917,17 @@ end
             finally
                 done[] = true
             end
-            longest = 0.0
+            longest_wait = 0.0
             collections = 0
             while !done[]
-                longest = max(longest, @elapsed GC.gc(false))
+                GC.gc(false)
+                longest_wait = max(longest_wait, Base.gc_num().time_to_safepoint / 1e9)
                 collections += 1
                 Libc.systemsleep(0.01) # doesn't yield, so `t` runs on another thread
             end
             wait(t)
             compile_thread[] == Threads.threadid() && error("compiled on the collecting thread")
-            println(compile_time[], " ", longest, " ", collections)
+            println(compile_time[], " ", longest_wait, " ", collections)
         end
         main()
     """
@@ -896,11 +941,11 @@ end
     end
     @test success(proc)
     close(t)
-    compile_time, longest, collections = split(String(take!(output)))
-    compile_time, longest = parse.(Float64, (compile_time, longest))
+    compile_time, longest_wait, collections = split(String(take!(output)))
+    compile_time, longest_wait = parse.(Float64, (compile_time, longest_wait))
     @test parse(Int, collections) >= 2
-    # a few seconds of LLVM, and a few ms per collection
-    @test longest < compile_time / 4
+    # a few seconds of LLVM, and at most a few ms to reach a safepoint
+    @test longest_wait < compile_time / 4
 end
 
 @testset "event loop thread wakeup with busy workers" begin

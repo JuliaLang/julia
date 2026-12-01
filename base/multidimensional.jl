@@ -901,6 +901,15 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool,
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 
+function copyto_unaliased!(::IndexLinear, dest::AbstractArray, ::IndexStyle, src::LogicalIndex)
+    isempty(src) && return dest
+    i = first(LinearIndices(dest)) - 1
+    @inbounds for a in src
+        dest[i+=1] = a
+    end
+    return dest
+end
+
 setindex!(A::Array, X::AbstractArray, I::LogicalIndex{Int}) =
     (@_propagate_inbounds_meta; _setindex!(IndexStyle(A), A, X, I))
 
@@ -1136,8 +1145,8 @@ function mightalias(A::SubArray, B::SubArray)
     #   3. One's parent is used in the other's indices
     # Note that it's ok for just the indices to alias each other as those should not be mutated,
     # so we can always do better than the default !_isdisjoint(dataids(A), dataids(B))
-    if isbits(A.parent) || isbits(B.parent)
-        return false # Quick out for immutables
+    if isbits(A.parent) || isbits(B.parent) || isempty(A) || isempty(B)
+        return false # Quick out for immutables and empty arrays
     elseif _parentsmatch(A.parent, B.parent)
         # Each SubArray unaliases its own parent from its own indices upon construction, so if
         # the two parents are the same, then by construction one cannot alias the other's indices
@@ -1191,27 +1200,33 @@ _indicesmightoverlap(A::Tuple{Any, Vararg{Any}}, B::Tuple{Any, Vararg{Any}}) = t
 
 function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
                   src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    isempty(Rdest) && return dest
+    @_propagate_inbounds_meta
     if size(Rdest) != size(Rsrc)
-        throw(ArgumentError("source and destination must have same size (got $(size(Rsrc)) and $(size(Rdest)))"))
+        throw(ArgumentError(LazyString("source and destination must have same size (got ", size(Rsrc), " and ", size(Rdest), ")")))
     end
-    checkbounds(dest, first(Rdest))
-    checkbounds(dest, last(Rdest))
-    checkbounds(src, first(Rsrc))
-    checkbounds(src, last(Rsrc))
+    isempty(Rdest) && return dest
+    @boundscheck checkbounds(dest, first(Rdest))
+    @boundscheck checkbounds(dest, last(Rdest))
+    @boundscheck checkbounds(src, first(Rsrc))
+    @boundscheck checkbounds(src, last(Rsrc))
     src′ = unalias(dest, src)
+    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+end
+
+function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
+                        src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
     CRdest = CartesianIndices(Rdest)
     CRsrc = CartesianIndices(Rsrc)
     ΔI = first(CRdest) - first(CRsrc)
     if @generated
         quote
             @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src′,n->Rsrc.indices[n][i_n])
+                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src,n->Rsrc.indices[n][i_n])
             end
         end
     else
         for I in CRsrc
-            @inbounds dest[Rdest[I + ΔI]] = src′[Rsrc[I]]
+            @inbounds dest[Rdest[I + ΔI]] = src[Rsrc[I]]
         end
     end
     dest
@@ -1438,7 +1453,7 @@ end
 
 ## setindex!
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray, pos_s::Int, numbits::Int)
     bind = pos_d
     cind = pos_s
     lastind = pos_d + numbits - 1
@@ -1459,7 +1474,7 @@ end
     x == 0 || x == 1 || throw(InexactError(:try_bool_conversion, Bool, x))
 @inline unchecked_bool_convert(x::Real) = x == 1
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray{<:Real}, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray{<:Real}, pos_s::Int, numbits::Int)
     @inbounds for i = (1:numbits) .+ (pos_s - 1)
         try_bool_conversion(C[i])
     end
@@ -1920,7 +1935,7 @@ If `dims` is `(2, 1)` instead, the same slices will be taken,
 but the result order will be row-major instead.
 
 # Higher dimensional examples
-```
+```jldoctest
 julia> A = [4 3; 2 1 ;;; 'A' 'B'; 'C' 'D']
 2×2×2 Array{Any, 3}:
 [:, :, 1] =

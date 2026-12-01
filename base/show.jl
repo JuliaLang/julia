@@ -1329,7 +1329,11 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
             headlen = (taillen > max_n ? fulln - taillen : fulln)
             for i = 1:headlen
                 i > 1 && print(io, ", ")
-                show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                if vakind === :unbound && i == n && pn === Any
+                    print(io, "Vararg") # `Tuple{..., Vararg}` is stored as `Vararg{Any}`
+                else
+                    show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                end
             end
             if headlen < fulln
                 headlen > 0 && print(io, ", ")
@@ -2347,12 +2351,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             print(io, "end")
         end
 
-    elseif head === :module && nargs==4 && isa(args[1],VersionNumber) && isa(args[2],Bool)
-        # New 4-argument form: (version, baremodule_flag, name, body)
-        show_block(IOContext(io, beginsym=>false), args[2] ? :module : :baremodule, args[3], args[4], indent, quote_level)
-        print(io, "end")
     elseif head === :module && nargs==3 && isa(args[1],Bool)
-        # Old 3-argument form: (baremodule_flag, name, body)
         show_block(IOContext(io, beginsym=>false), args[1] ? :module : :baremodule, args[2], args[3], indent, quote_level)
         print(io, "end")
 
@@ -2406,7 +2405,9 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         # handle some special syntaxes
         # `a b c`
         if is_core_macro(args[1], :var"@cmd")
-            print(io, "`", args[3], "`")
+            print(io, "`")
+            escape_raw_string(io, args[3], '`')
+            print(io, "`")
         # 11111111111111111111, 0xfffffffffffffffff, 1111...many digits...
         elseif is_core_macro(args[1], :var"@int128_str") ||
                is_core_macro(args[1], :var"@uint128_str") ||

@@ -434,6 +434,8 @@ static void jl_publish_compiled_ci(jl_code_instance_t *ci,
     }
 }
 
+// GC-unsafe only: jl_static_show reads Julia objects and roots some on the GC stack, which must
+// not change while the thread is GC-safe, as a GC may be walking it meanwhile
 static void jl_do_dump_compile(jl_code_instance_t *codeinst, uint64_t time) JL_NOTSAFEPOINT
 {
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
@@ -487,11 +489,11 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         jl_promote_method_roots(out, mi);
         emit_always_inline(out, jl_get_method_ir); // contains safepoints
 
-        // Non-opaque-closure MethodInstances are considered globally rooted
-        // through their methods, but for OC, we need to create a global root
-        // here.
+        // Non-opaque-closure CodeInstances are considered globally rooted through
+        // their methods, but for OC, we need to create a global root here (not when
+        // the code is registered, which runs under the JIT's locks).
         if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
-            jl_as_global_root((jl_value_t*)mi, 1);
+            jl_as_global_root((jl_value_t*)codeinst, 1);
     }
 
     out.temporary_roots = nullptr;
@@ -754,7 +756,7 @@ void JLDebuginfoPlugin::enableGDBRegistration(orc::ExecutorAddr Registrar)
 // bytes, while allocations made inside the uninstrumented libLLVM touch no
 // shadow state. A block libLLVM carves out of a slab our calls created is
 // therefore live but still shadow-poisoned; repair that before reading it.
-static void unpoisonLinkGraphBlocks(const jitlink::Section &Sec) JL_NOTSAFEPOINT
+void unpoisonLinkGraphBlocks(const jitlink::Section &Sec) JL_NOTSAFEPOINT
 {
 #ifdef _COMPILER_ASAN_ENABLED_
     for (const jitlink::Block *B : Sec.blocks())
@@ -1081,11 +1083,6 @@ public:
         }
         uint64_t end_time = jl_hrtime();
 
-        for (auto [CI, _] : Out.linker_info->ci_funcs) {
-            JL_GC_PROMISE_ROOTED(CI);
-            jl_do_dump_compile(CI, end_time - start_time);
-        }
-
         auto G = jitlink::createLinkGraphFromObject(Obj->getMemBufferRef(),
                                                     ES.getSymbolStringPool());
         if (!G) {
@@ -1105,6 +1102,10 @@ public:
 
         jl_task_t *ct = jl_current_task;
         uint8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
+        for (auto [CI, _] : Out.linker_info->ci_funcs) {
+            JL_GC_PROMISE_ROOTED(CI);
+            jl_do_dump_compile(CI, end_time - start_time);
+        }
         JIT.publishCIs(CIs);
         jl_gc_unsafe_leave(ct->ptls, gc_state);
 
@@ -1526,17 +1527,53 @@ namespace {
         T &transform;
     };
 
+    // Build the pipeline once for every module compiled with this target machine.
+    struct EmitterT {
+        std::unique_ptr<TargetMachine> TM;
+        std::unique_ptr<legacy::PassManager> PM;
+        SmallVector<char, 0> ObjBuffer;
+        std::unique_ptr<raw_svector_ostream> ObjStream;
+
+        EmitterT(std::unique_ptr<TargetMachine> TM) JL_NOTSAFEPOINT : TM(std::move(TM)) {}
+        ~EmitterT() JL_NOTSAFEPOINT = default;
+
+        Error emit(Module &M, SmallVector<char, 0> &Out) JL_NOTSAFEPOINT {
+            if (!PM) {
+                ObjStream = std::make_unique<raw_svector_ostream>(ObjBuffer);
+                auto NewPM = std::make_unique<legacy::PassManager>();
+                MCContext *Ctx;
+                if (TM->addPassesToEmitMC(*NewPM, Ctx, *ObjStream))
+                    return make_error<StringError>("Target does not support MC emission",
+                                                   inconvertibleErrorCode());
+                PM = std::move(NewPM);
+            }
+            PM->run(M);
+            Out = std::move(ObjBuffer);
+            ObjBuffer.clear();
+            return Error::success();
+        }
+    };
+
+    struct EmitterCreator {
+        TMCreator CreateTM;
+        EmitterCreator(TargetMachine &TM, int optlevel) JL_NOTSAFEPOINT : CreateTM(TM, optlevel) {}
+        std::unique_ptr<EmitterT> operator()() JL_NOTSAFEPOINT {
+            return std::make_unique<EmitterT>(CreateTM());
+        }
+    };
+
     template<size_t N>
     struct CompilerT : orc::IRCompileLayer::IRCompiler {
 
         CompilerT(orc::IRSymbolMapper::ManglingOptions MO, TargetMachine &TM) JL_NOTSAFEPOINT
             : orc::IRCompileLayer::IRCompiler(MO) {
             for (size_t i = 0; i < N; ++i) {
-                TMs[i] = std::make_unique<JuliaOJIT::ResourcePool<std::unique_ptr<TargetMachine>>>(TMCreator(TM, i));
+                Emitters[i] = std::make_unique<JuliaOJIT::ResourcePool<std::unique_ptr<EmitterT>>>(EmitterCreator(TM, i));
             }
         }
 
         Expected<std::unique_ptr<MemoryBuffer>> operator()(Module &M) override {
+            jl_fpctrl_default_scope fpctrl_scope;
             JL_TIMING(LLVM_JIT, JIT_Compile);
             size_t PoolIdx;
             if (auto opt_level = M.getModuleFlag("julia.optlevel")) {
@@ -1547,20 +1584,13 @@ namespace {
             }
             assert(PoolIdx < N && "Invalid optimization level for compiler!");
 
-            auto TM = **TMs[PoolIdx];
+            auto Emitter = **Emitters[PoolIdx];
             if (M.getDataLayout().isDefault())
-                M.setDataLayout((*TM)->createDataLayout());
+                M.setDataLayout((*Emitter)->TM->createDataLayout());
 
             SmallVector<char, 0> ObjBufferSV;
-            {
-                raw_svector_ostream ObjStream(ObjBufferSV);
-                legacy::PassManager PM;
-                MCContext *Ctx;
-                if ((*TM)->addPassesToEmitMC(PM, Ctx, ObjStream))
-                    return make_error<StringError>("Target does not support MC emission",
-                                                   inconvertibleErrorCode());
-                PM.run(M);
-            }
+            if (Error Err = (*Emitter)->emit(M, ObjBufferSV))
+                return std::move(Err);
 
             // OrcJIT requires that all modules / files have unique names:
             // https://llvm.org/doxygen/namespacellvm_1_1orc.html#a1f5a1bc60c220cdccbab0f26b2a425e1
@@ -1571,7 +1601,7 @@ namespace {
                                                              false);
         }
 
-        std::array<std::unique_ptr<JuliaOJIT::ResourcePool<std::unique_ptr<TargetMachine>>>, N> TMs;
+        std::array<std::unique_ptr<JuliaOJIT::ResourcePool<std::unique_ptr<EmitterT>>>, N> Emitters;
         _Atomic(size_t) bufcounter{0};
     };
 }
@@ -2760,6 +2790,19 @@ TargetIRAnalysis JuliaOJIT::getTargetIRAnalysis() const {
 static void decorate_module(Module &M) {
     auto TT = Triple(M.getTargetTriple());
     if (TT.isOSWindows() && TT.getArch() == Triple::x86_64) {
+        // debuginfo registers unwind info for each function symbol in the object, and a
+        // private function may get no symbol. Without an entry, Windows unwinds it as a
+        // leaf, so an exception raised below it (e.g. a safepoint fault while a PLT thunk
+        // resolves its symbol) is never dispatched and kills the process.
+        for (Function &F : M) {
+            if (!F.isDeclaration() && F.hasPrivateLinkage()) {
+                // setName picks a name unused in the module; the `__unnamed_N` the mangler
+                // gives unnamed globals may already be taken
+                if (!F.hasName())
+                    F.setName("jl_unnamed");
+                F.setLinkage(GlobalValue::InternalLinkage);
+            }
+        }
         // Add special values used by debuginfo to build the UnwindData table registration for Win64
         // This used to be GV, but with https://reviews.llvm.org/D100944 we no longer can emit GV into `.text`
         // and with JITLink it became difficult to change the content afterwards, but we

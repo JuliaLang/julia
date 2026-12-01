@@ -296,7 +296,7 @@ end
 function foo_apply_apply_type_svec()
     A = (Tuple, Float32)
     B = Tuple{Float32, Float32}
-    Core.apply_type(A..., B.types...)
+    Core.apply_type(A..., B.parameters...)
 end
 @test fully_eliminated(foo_apply_apply_type_svec, Tuple{}; retval=NTuple{3, Float32})
 
@@ -1712,13 +1712,15 @@ using .Compiler: is_declared_inline, is_declared_noinline
         @test Compiler.is_no_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
     end
     # @nospecialize
+    nospecialized(m::Method, i::Int) = m.nospecialize & (1 << (i-1)) != 0
+    nospecialized(m::Method) = [nospecialized(m, i) for i in 1:m.nargs-1]
     let f(@nospecialize(A::Any); x::Int=1) = 2x
-        @test only(methods(f)).nospecialize == 1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == 4
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [false, false, true]
     end
     let f(::Any; x::Int=1) = (@nospecialize; 2x)
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [true, true, true]
     end
     # Base.@assume_effects
     let Base.@assume_effects :notaskstate f(::Any; x::Int=1) = 2x
@@ -1731,8 +1733,8 @@ using .Compiler: is_declared_inline, is_declared_noinline
         @test Compiler.is_aggressive_constprop(only(methods(f)))
         @test is_declared_inline(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
         @test Compiler.is_aggressive_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [true, true, true]
         @test Compiler.decode_effects_override(only(methods(f)).purity).notaskstate
         @test Compiler.decode_effects_override(only(methods(Core.kwcall, (Any, typeof(f), Vararg))).purity).notaskstate
     end
@@ -2640,6 +2642,40 @@ let src = code_typed1((Base.RefValue{Any},)) do r
         splat_sum_prod(r[]::Tuple)
     end
     @test count(iscall((src, Core._apply_iterate)), src.code) == 0
+end
+
+# a callee costing more than the largest encoded finite cost, under a raised threshold
+@newinterp HighInlineThreshold
+Compiler.OptimizationParams(::HighInlineThreshold) =
+    Compiler.OptimizationParams(; inline_cost_threshold=Int(Compiler.MAX_INLINE_COST))
+five_dynamic_calls(r) = (r[](1); r[](1); r[](1); r[](1); r[](1); nothing)
+let src = code_typed1((Base.RefValue{Any},); interp=HighInlineThreshold()) do r
+        five_dynamic_calls(r)
+    end
+    @test count(isinvoke(:five_dynamic_calls), src.code) == 0
+end
+
+# a non-concrete tuple return under the largest possible threshold
+@newinterp MaxInlineThreshold
+Compiler.OptimizationParams(::MaxInlineThreshold) =
+    Compiler.OptimizationParams(; inline_cost_threshold=typemax(Int))
+tuple_return_inline(x::Int) = x > 0 ? (x,) : (x, x)
+let src = code_typed1((Int,); interp=MaxInlineThreshold()) do x
+        tuple_return_inline(x)
+    end
+    @test count(isinvoke(:tuple_return_inline), src.code) == 0
+end
+
+# a one-argument `typeassert` call, which always throws
+one_arg_typeassert(x, c) = c ? Core.typeassert(x) : 1
+@test only(code_typed(one_arg_typeassert, (Int, Bool)))[2] === Int
+
+# `llvmcall` takes any number of arguments
+llvmcall_add_one(x::Int32) = Base.llvmcall("%r = add i32 %0, 1\nret i32 %r", Int32, Tuple{Int32}, x)
+let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
+    i = findfirst(iscall((ir, Core.Intrinsics.llvmcall)), ir.stmts.stmt)::Int
+    cost = Compiler.statement_cost(ir.stmts.stmt[i], i, ir, ir.sptypes, Compiler.OptimizationParams())
+    @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
 end
 
 end # module inline_tests

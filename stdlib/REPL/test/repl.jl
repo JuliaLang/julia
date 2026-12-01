@@ -917,6 +917,29 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     p = open(`$exename -q`, "r+")
     write(p, "1\nexit()\n")
     @test read(p, String) == "1\n"
+
+    # Pasted `pkg>` lines run in a fresh session, before Pkg mode has loaded
+    if !Sys.iswindows()
+        with_fake_pty() do pts, ptm
+            nENV = copy(ENV)
+            nENV["TERM"] = "xterm" # a dumb terminal gets the basic REPL, which has no modes
+            p = run(detach(setenv(`$exename -q --history-file=no`, nENV)), pts, pts, pts, wait=false)
+            Base.close_stdio(pts)
+            readuntil(ptm, "julia> ")
+            timer = kill_timer(60, ptm)
+            write(ptm, "\e[200~pkg> activate --temp\njulia> exit()\n\e[201~")
+            output = readuntil(ptm, "Activating new project at", keep=true)
+            @test endswith(output, "Activating new project at")
+            try
+                read(ptm) # let the child finish writing and exit
+            catch ex
+                (ex isa Base.IOError && ex.code == Base.UV_EIO) || rethrow() # linux reports EIO instead of EOF
+            end
+            wait(p)
+            @test isopen(timer)
+            close(timer)
+        end
+    end
 end # let exename
 
 # issue #19864
@@ -1384,6 +1407,11 @@ end
 # PR 35154
 @test occursin("|=", sprint(show, help_result("|=")))
 @test occursin("broadcast", sprint(show, help_result(".=")))
+
+# Punctuation help covers broadcasting, command literals, and concatenation.
+@test occursin("broadcasting", sprint(show, help_result(".")))
+@test occursin("Surround a command with backticks", sprint(show, help_result("`")))
+@test occursin("concatenated", sprint(show, help_result(";")))
 
 # PR 35277
 @test occursin("identical", sprint(show, help_result("===")))
@@ -2208,6 +2236,38 @@ struct BareTerminal <: Terminals.TextTerminal end
     end
 end
 
+# A terminal that only knows absolute moves, so relative moves use the fallbacks
+mutable struct PositionTerminal <: Terminals.TextTerminal
+    x::Int
+    y::Int
+end
+Base.displaysize(::PositionTerminal) = (10, 20)
+Terminals.cmove(t::PositionTerminal, x, y) = (t.x = x; t.y = y; nothing)
+Terminals.getX(t::PositionTerminal) = t.x
+Terminals.getY(t::PositionTerminal) = t.y
+
+@testset "TextTerminal relative moves" begin
+    for (f, args, expected) in (
+            (Terminals.cmove_up, (), (5, 4)),
+            (Terminals.cmove_up, (3,), (5, 2)),
+            (Terminals.cmove_up, (10,), (5, 1)),
+            (Terminals.cmove_down, (), (5, 6)),
+            (Terminals.cmove_down, (10,), (5, 10)),
+            (Terminals.cmove_left, (), (4, 5)),
+            (Terminals.cmove_left, (10,), (1, 5)),
+            (Terminals.cmove_right, (), (6, 5)),
+            (Terminals.cmove_right, (30,), (20, 5)),
+            (Terminals.cmove_line_up, (2,), (1, 3)),
+            (Terminals.cmove_line_up, (10,), (1, 1)),
+            (Terminals.cmove_line_down, (2,), (1, 7)),
+            (Terminals.cmove_line_down, (10,), (1, 10)),
+            (Terminals.cmove_col, (8,), (8, 5)))
+        t = PositionTerminal(5, 5)
+        f(t, args...)
+        @test Terminals.pos(t) == expected
+    end
+end
+
 # escape sequences of the unix terminal
 @testset "UnixTerminal output" begin
     t = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
@@ -2586,7 +2646,7 @@ end
                 readuntil(stdout_read, "julia> ")
 
                 # Check syntax version is 1.13 from proj1
-                write(stdin_write, "(Base.Experimental.@VERSION).syntax\r")
+                write(stdin_write, "VersionNumber(Core.get_edition(Main)...)\r")
                 readuntil(stdout_read, "v\"1.13")
                 found_113 = true
 
@@ -2598,7 +2658,7 @@ end
                 readuntil(stdout_read, "julia> ")
 
                 # Next prompt should use syntax version 1.14 from proj2
-                write(stdin_write, "(Base.Experimental.@VERSION).syntax\r")
+                write(stdin_write, "VersionNumber(Core.get_edition(Main)...)\r")
                 readuntil(stdout_read, "v\"1.14")
                 found_114 = true
 

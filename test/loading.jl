@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")
@@ -2188,10 +2239,11 @@ end
             "JULIA_DEPOT_PATH" => depot,
         ))
 
-        # Ensure that there is still only one `.ji` file (it got replaced
-        # and the file size changed).
-        @test length(filter(endswith(".ji"), readdir(foo_compiled_path))) == 1
-        @test filesize(cache_path) != cache_size
+        # Ensure that the new build took the old one's place: there is still only one `.ji`
+        # file, and its size changed.
+        new_cache_path = joinpath(foo_compiled_path, only(filter(endswith(".ji"), readdir(foo_compiled_path))))
+        @test !isfile(cache_path)
+        @test filesize(new_cache_path) != cache_size
     end
 end
 
@@ -2594,12 +2646,16 @@ end
         open(joinpath(dir, "Child.jl"), "w") do io
             println(io, """
                 module Child
+                f() = 1
+                precompile(f, ())
                 end""")
         end
         open(joinpath(dir, "Parent.jl"), "w") do io
             println(io, """
                 module Parent
                 using Child
+                g() = Child.f()
+                precompile(g, ())
                 end""")
         end
 
@@ -2668,6 +2724,21 @@ end
         @test occursin(r"Loading object cache file .+ for Child", log)
         @test occursin(r"Generating object cache file for Parent", log)
         @test occursin(r"Loading object cache file .+ for Parent", log)
+
+        # a process with pkgimages on can make caches for a configuration without them
+        mkdepottempdir() do depot2
+            code = """
+                flags = `--pkgimages=no`
+                cacheflags = Base.CacheFlags(; use_pkgimages=false)
+                for name in ("Child", "Parent")
+                    _, ocachefile = Base.compilecache(Base.identify_package(name); flags, cacheflags)
+                    ocachefile === nothing || error("unexpected object cache file for ", name)
+                end
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes -e $code`,
+                         "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => depot2)
+            @test success(pipeline(cmd; stdout, stderr))
+        end
     end end
 end
 
@@ -2890,6 +2961,21 @@ end
     end
 end
 
+@testset "extension of a stdlib that is not in the environment" begin
+    # Pkg mode loads Pkg's REPLExt in an environment that has REPL but not Pkg (#65221)
+    depot_path = mkdepottempdir()
+    dir = mktempdir()
+    write(joinpath(dir, "Project.toml"), "[deps]\nREPL = \"3fa0cd96-eef1-5676-8a61-b3b8758bbffb\"\n")
+    script = """
+    using REPL
+    REPL.load_pkg() isa Module || exit(1)
+    """
+    sep = Sys.iswindows() ? ';' : ':'
+    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
+                 "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => dir)
+    @test success(pipeline(cmd; stdout, stderr))
+end
+
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
     # A manifest from before JuliaSyntaxHighlighting changed its UUID (#59365).
     depot_path = mkdepottempdir()
@@ -2991,8 +3077,8 @@ module M58272_to end
     end
 
     # Test that the selected project affects code evaluation in `Main` for both `-e` and scripts
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.13"
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.14"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.13"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.14"
 
     syntax_version_script = joinpath(@__DIR__, "testhelpers", "print_syntax_version.jl")
     @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) $syntax_version_script`, String)) == v"1.13"
@@ -3000,10 +3086,10 @@ module M58272_to end
 
     function include_world_age()
        m = @eval(module IncludeWorldAgeTest end)
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == (Base.Experimental.@VERSION).syntax
-       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == (Base.Experimental.@VERSION).syntax
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == VersionNumber(Core.get_edition(@__MODULE__)...)
+       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == VersionNumber(Core.get_edition(@__MODULE__)...)
        Base.set_syntax_version(m, v"1.13")
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == v"1.13"
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
        @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == v"1.13"
     end
     include_world_age()
@@ -3013,7 +3099,7 @@ module M58272_to end
         Base.set_syntax_version(m, v"1.13")
         include_string(m, "module NoSlot end")
         noslot = invokelatest(getglobal, m, :NoSlot)
-        @test invokelatest(include_string, noslot, "Base.Experimental.@VERSION").syntax == v"1.13"
+        @test invokelatest(include_string, noslot, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
     end
 end
 
@@ -3132,5 +3218,36 @@ end
             @assert Base.maybe_fetch_cache(Base.PkgId("Fake"), $(repr(joinpath(pkgdir, "src", "CacheHookPkg.jl")))) === false
             @assert inner[] === false  # the nested call was refused by the guard
             """))
+    end
+end
+
+@testset "import from a submodule of a package loaded from source (#64555)" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        # One package per statement, so that each statement's `require` defines the
+        # modules (and bindings) that the rest of that same statement imports from.
+        for i in 1:5
+            write(joinpath(dir, "Outer64555_$i.jl"), """
+                module Outer64555_$i
+                module Inside
+                    export x$i
+                    x$i = $i
+                end
+                end
+                """)
+        end
+        code = """
+            using Outer64555_1.Inside: x1
+            import Outer64555_2.Inside: x2
+            import Outer64555_3.Inside.x3
+            using Outer64555_4.Inside
+            import Outer64555_5.Inside
+            print((x1, x2, x3, x4, Inside.x5))
+            """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=no --depwarn=error -e $code`
+        cmd = addenv(cmd, "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => depot)
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr=err)) == "(1, 2, 3, 4, 5)"
+        @test !occursin("WARNING", String(take!(err)))
     end
 end

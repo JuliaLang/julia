@@ -520,7 +520,7 @@ end
             end
             return true
         end
-        return false
+        return a === Union{}
     end
     if isa(a, PartialOpaque)
         if isa(b, PartialOpaque)
@@ -530,7 +530,7 @@ end
         end
         return ⊑(widenlattice(lattice), widenconst(a), b)
     elseif isa(b, PartialOpaque)
-        return false
+        return a === Union{}
     end
     if isa(a, PartialTask)
         if isa(b, PartialTask)
@@ -538,7 +538,7 @@ end
         end
         return ⊑(widenlattice(lattice), Task, b)
     elseif isa(b, PartialTask)
-        return false
+        return a === Union{}
     end
     return ⊑(widenlattice(lattice), a, b)
 end
@@ -556,11 +556,12 @@ end
         if issingletontype(a)
             return a.instance === b.val
         end
-        return false
+        return a === Union{}
     elseif isa(a, PartialTypeVar)
-        return b === TypeVar || a === b
+        isa(b, PartialTypeVar) && return a === b
+        return ⊑(widenlattice(lattice), TypeVar, b)
     elseif isa(b, PartialTypeVar)
-        return false
+        return a === Union{}
     end
     return ⊑(widenlattice(lattice), a, b)
 end
@@ -732,7 +733,7 @@ end
 Widens extended lattice element `x` to native `Type` representation.
 """
 widenconst(::AnyConditional) = Bool
-widenconst(a::AnyMustAlias) = widenconst(widenmustalias(a))
+widenconst(a::AnyMustAlias) = widenconst_split(widenmustalias(a))
 # a closed type value widens to the egality kind, mirroring how `jl_inst_arg_tuple_type`
 # keys runtime dispatch (`Const(v) ⊑ TypeEgal{v} ⊑ Type{v}`); an open one only to its
 # `==`-class `Type{v}`
@@ -759,12 +760,32 @@ function widenconst_split(@nospecialize x)
     isa(x, Const) && return widenconst(x)
     isa(x, PartialStruct) && return widenconst(x)
     isa(x, AnyConditional) && return Bool
+    isa(x, MustAlias) && return widenconst(x)
     return widenconst(x)
 end
 
 ####################
 # state management #
 ####################
+
+# If the referenced `ssadef` lost dominance, renumber to the effective phi node
+# where sound or otherwise drop the wrapper. This effectively checks the slotwrapper
+# validity at the CFG join point, where dominance was lost.
+@nospecializeinfer function renumber_slotwrapper(@nospecialize(typ), from::VarTable, to::VarTable, join_pc::Int)
+    w = ignorelimited(typ)
+    (isa(w, Conditional) || isa(w, MustAlias)) || return typ
+    w.ssadef == 0 && return typ # the initial value of an argument is never redefined
+    ssadef = from[w.slot].ssadef
+    w.ssadef == ssadef == to[w.slot].ssadef && return typ
+    if w.ssadef != ssadef
+        w = widenslotwrapper(w)
+    elseif isa(w, Conditional)
+        w = Conditional(w.slot, join_pc, w.thentype, w.elsetype; w.isdefined)
+    else
+        w = MustAlias(w.slot, join_pc, w.vartyp, w.fldidx, w.fldtyp)
+    end
+    return isa(typ, LimitedAccuracy) ? LimitedAccuracy(w, typ.causes) : w
+end
 
 function smerge(lattice::AbstractLattice, sa::Union{NotFound,VarState}, sb::Union{NotFound,VarState}, join_pc::Int)
     sa === sb && return sa
@@ -773,11 +794,24 @@ function smerge(lattice::AbstractLattice, sa::Union{NotFound,VarState}, sb::Unio
     return VarState(tmerge(lattice, sa.typ, sb.typ), sa.ssadef == sb.ssadef ? sa.ssadef : join_pc, sa.undef | sb.undef)
 end
 
-@nospecializeinfer @inline schanged(lattice::AbstractLattice, @nospecialize(n), @nospecialize(o), join_pc::Int) =
-    (n !== o) && (o === NOT_FOUND || (n !== NOT_FOUND && !(n.undef <= o.undef && (n.ssadef === o.ssadef || o.ssadef === join_pc) && ⊑(lattice, n.typ, o.typ))))
+@nospecializeinfer @inline function schanged(lattice::AbstractLattice, @nospecialize(n), @nospecialize(o), join_pc::Int)
+    n === o && return false
+    o === NOT_FOUND && return true
+    n === NOT_FOUND && return false
+    nv, ov = n::VarState, o::VarState
+    return !(nv.undef <= ov.undef && (nv.ssadef === ov.ssadef || ov.ssadef === join_pc) && ⊑(lattice, nv.typ, ov.typ))
+end
 
 function stupdate!(lattice::AbstractLattice, state::VarTable, changes::VarTable, join_pc::Int)
     changed = false
+    for i = 1:length(state) # before any `ssadef` in `state` is merged
+        oldtype = state[i]
+        oldtyp = renumber_slotwrapper(oldtype.typ, state, changes, join_pc)
+        if oldtyp !== oldtype.typ
+            state[i] = VarState(oldtyp, oldtype.ssadef, oldtype.undef)
+            changed = true
+        end
+    end
     for i = 1:length(state)
         newtype = changes[i]
         oldtype = state[i]
@@ -786,6 +820,10 @@ function stupdate!(lattice::AbstractLattice, state::VarTable, changes::VarTable,
         # that would exist at the beginning of the BasicBlock.
         #
         # This effectively applies the "path-convergence criterion" for SSA construction.
+        #
+        # A slot wrapper follows the definition of its slot through the merge.
+        newtyp = renumber_slotwrapper(newtype.typ, changes, state, join_pc)
+        newtyp === newtype.typ || (newtype = VarState(newtyp, newtype.ssadef, newtype.undef))
         if schanged(lattice, newtype, oldtype, join_pc)
             state[i] = smerge(lattice, oldtype, newtype, join_pc)
             changed = true

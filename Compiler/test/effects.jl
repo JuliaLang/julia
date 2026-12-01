@@ -57,6 +57,21 @@ end
 end
 @test_throws MethodError (x -> (supertype(x); nothing))(Union{S,T} where {S,T})
 
+# `DataType.super` is left unset for an instantiation in a package image, and filled
+# on demand: a raw read that throws may succeed once the slot is filled, so neither
+# the throw nor the `isdefined` answer may be folded
+lazy_super_get(T) = getfield(T, :super)
+lazy_super_isdef(T) = isdefined(T, :super)
+let
+    @test !Compiler.is_consistent(Base.infer_effects(lazy_super_get, (DataType,)))
+    @test !Compiler.is_consistent(Base.infer_effects(lazy_super_isdef, (DataType,)))
+    # the other fields of a type are still foldable
+    @test Compiler.is_foldable(Base.infer_effects(T -> getfield(T, :name), (DataType,)))
+    # an object that may be a type but is not mutation free keeps the usual answer
+    @test Compiler.is_consistent_if_inaccessiblememonly(Compiler.builtin_effects(Compiler.fallback_lattice,
+        Core.isdefined, Any[Any, Symbol], Bool))
+end
+
 # Test that a missing methtable identification gets tainted
 # appropriately
 struct FCallback; f::Union{Nothing, Function}; end
@@ -545,6 +560,9 @@ end |> !Compiler.is_inaccessiblememonly
 end |> !Compiler.is_inaccessiblememonly
 @test Base.infer_effects((Int,)) do v
     constant_mutable_global[] = v
+end |> !Compiler.is_inaccessiblememonly
+@test Base.infer_effects() do
+    Core.current_scope()
 end |> !Compiler.is_inaccessiblememonly
 module ConsistentModule
 const global constant_global::Int = 42
@@ -1110,6 +1128,17 @@ function isdefined_alias_loop(t::Tuple)
     return s
 end
 @test Compiler.is_nothrow(Base.infer_effects(isdefined_alias_loop, (Tuple{String,String},)))
+
+# ... and when two `@isdefined` results of the same slot merge
+function isdefined_merged(b1::Bool, b2::Bool)
+    if b1
+        x = 1
+    end
+    c = b2 ? @isdefined(x) : @isdefined(x)
+    c && return x
+    return 0
+end
+@test Compiler.is_nothrow(Base.infer_effects(isdefined_merged, (Bool, Bool)))
 
 # Effects of Base.hasfield (#50198)
 hf50198(s) = hasfield(typeof((;x=1, y=2)), s)
@@ -1781,6 +1810,7 @@ const const_field_effects = ConstFieldEffects("a", "b", C_NULL)
 @test !Compiler.is_consistent(Base.infer_effects(() -> const_field_effects.b, ()))
 abstract type AbstractConstFieldEffects end
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, 1), (Any,)))
+@test !Compiler.is_immutable_type(Union{Nothing, T} where T)
 @test !Compiler.is_consistent(Base.infer_effects(x -> x.a, (AbstractConstFieldEffects,)))
 # `Memory` and `MemoryRef` data pointers are relocated by staticdata.c
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
@@ -1809,4 +1839,22 @@ relocatable_ptr(m) = m.ptr
 @test !fully_eliminated(() -> getfield(relocatable_refs[1], :ptr_or_offset), ())
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
+end
+
+# comparing effects whose `:consistent` conditions differ
+let c(v) = Compiler.Effects(Compiler.EFFECTS_TOTAL; consistent=v)
+    NR = Compiler.CONSISTENT_IF_NOTRETURNED
+    IM = Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY
+    AF = Compiler.ALWAYS_FALSE
+    @test !Compiler.is_better_effects(c(NR), c(IM))
+    @test !Compiler.is_better_effects(c(IM), c(NR))
+    @test !Compiler.is_better_effects(c(NR | IM), c(IM))
+    @test Compiler.is_better_effects(c(NR), c(NR | IM))
+    @test Compiler.is_better_effects(c(AF), Compiler.Effects(c(AF); nothrow=false))
+end
+
+# `GC.@preserve` markers are effect-free globally, not effect-free if inaccessiblememonly
+let src = code_typed1(x -> GC.@preserve(x, 1), (Vector{Int},); optimize=false)
+    i = findfirst(x -> isexpr(x, :gc_preserve_begin), src.code)::Int
+    @test iszero(src.ssaflags[i] & Compiler.IR_FLAG_EFIIMO)
 end
