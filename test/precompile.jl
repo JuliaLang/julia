@@ -5496,6 +5496,31 @@ precompile_test_harness("pkgimage type cache dedup") do dir
     end
 end
 
+precompile_test_harness("pkgimage types with a new parameter are cached before they are compared") do dir
+    # Caching `X` compares it with the cached arrays of unions, which computes the
+    # supertype of `Matrix{W}` and so instantiates `Y`: it must find the image's.
+    write(joinpath(dir, "NewParamSuper.jl"),
+          """
+          module NewParamSuper
+              struct W end
+              const X = Vector{Union{Nothing, Matrix{W}}}
+              const Y = DenseMatrix{W}
+              const Z = AbstractMatrix{W}
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewParamSuper"))
+    @eval using NewParamSuper
+    invokelatest() do
+        W = NewParamSuper.W
+        # `===` compares types by name and parameters
+        same(a, b) = pointer_from_objref(a) == pointer_from_objref(b)
+        @test same(supertype(Matrix{W}), NewParamSuper.Y)
+        @test same(DenseMatrix{W}, NewParamSuper.Y)
+        @test same(supertype(NewParamSuper.Y), NewParamSuper.Z)
+        @test same(AbstractMatrix{W}, NewParamSuper.Z)
+    end
+end
+
 precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     # An existing instantiation whose supertype, unset in the image it came from, was
     # never computed must be reused even though another image brings that supertype
