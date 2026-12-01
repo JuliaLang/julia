@@ -68,6 +68,24 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_cfu
     @test isempty(errors)
 end
 
+# and a runtime-free one, which the code that is inferred for it (with an owner of its own) covers
+@noinline runtime_free_step(x::Cint) = x + Cint(1)
+runtime_free_callback(x::Cint) = runtime_free_step(x) * Cint(2)
+make_runtime_free_cfunction() = @cfunction(runtime_free_callback, Cint, (Cint,), runtime_free=true)
+let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_runtime_free_cfunction)})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+    errors, parents = get_verify_typeinf_trim(infos)
+    @test isempty(errors)
+    is_runtime_free(item) = item isa Core.CodeInstance && item.owner === :runtime_free
+    @test count(is_runtime_free, infos) == 2
+    # (each CodeInstance is followed by its source)
+    deleteat!(infos, [i for i in eachindex(infos) if is_runtime_free(infos[i]) || (i > 1 && is_runtime_free(infos[i - 1]))])
+    errors, parents = get_verify_typeinf_trim(infos)
+    (is_warning, desc) = only(errors)
+    @test !is_warning
+    @test desc isa CallMissing
+    @test occursin("cfunction", desc.desc)
+end
+
 # use TRIM_UNSAFE to bypass verifier inside typeinf_ext_toplevel
 make_cfunction_bad(@nospecialize(f::Any)) = @cfunction($f, Float64, (Int64,Int64))::Base.CFunction
 let infos = typeinf_ext_toplevel(Any[Core.svec(Base.CFunction, Tuple{typeof(make_cfunction_bad), Any})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]

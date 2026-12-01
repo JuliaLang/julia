@@ -305,7 +305,7 @@ function _uncompiled_methods(interp::NativeInterpreter, @nospecialize(ftyp), cac
     return uncovered
 end
 
-function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList)
+function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, runtime_free_caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList)
     mi = get_ci_mi(codeinst)
     # The dynamic call of a `@threads` loop body is checked where the loop starts instead.
     is_threads_call_def(mi.def) && return
@@ -433,25 +433,16 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
             atype = argtypes_to_type(argtypes)
 
             mi = compileable_specialization_for_call(interp, atype)
-            if mi !== nothing && stmt.args[5] === QuoteNode(:runtime_free)
-                # A runtime-free callback is not an adapter for the code that is otherwise
-                # called: it is compiled from CodeInstances of its own, which have this owner
-                # (see `typeinf_ext_runtime_free`). Those cover it, with the ones that they
-                # `invoke`, which are verified like the rest. (Whether that code needs the
-                # runtime for something else is for codegen to say.)
-                covered = false
-                for ci in inspected
-                    if ci.owner === :runtime_free && ci.def === mi
-                        covered = true
-                        break
-                    end
-                end
-                covered && continue
-            elseif mi !== nothing
+            if mi !== nothing
                 # n.b.: Codegen may choose unpredictably to emit this `@cfunction` as a dynamic invoke or a full
                 # dynamic call, but in either case it guarantees that the required adapter(s) are emitted. All
                 # that we are required to verify here is that the callee CodeInstance is covered.
-                ci = get(caches, mi, nothing)
+                #
+                # A runtime-free callback is not an adapter for that CodeInstance: it is compiled
+                # from one of its own (see `typeinf_ext_runtime_free`), which covers it, with the
+                # ones that it `invoke`s, which are verified like the rest. (Whether that code
+                # needs the runtime for something else is for codegen to say.)
+                ci = get(stmt.args[5] === QuoteNode(:runtime_free) ? runtime_free_caches : caches, mi, nothing)
                 ci isa CodeInstance && continue
             end
 
@@ -504,6 +495,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any})
     interp = NativeInterpreter(this_world)
     inspected = IdSet{CodeInstance}()
     caches = IdDict{MethodInstance,CodeInstance}()
+    runtime_free_caches = IdDict{MethodInstance,CodeInstance}()
     errors = ErrorList()
     parents = ParentMap()
     for i = 1:length(codeinfos)
@@ -512,11 +504,13 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any})
             push!(inspected, item)
             # Trim inference caches its results under the `:trim` symbol as the owner (see
             # `typeinf_ext_toplevel`), so the `CodeInstance`s handed to us here carry that
-            # owner rather than `nothing`.
-            if item.owner === :trim && item.min_world <= this_world <= item.max_world
+            # owner rather than `nothing`. The code of the runtime-free callbacks has an
+            # owner of its own.
+            cache = item.owner === :trim ? caches : item.owner === :runtime_free ? runtime_free_caches : nothing
+            if cache !== nothing && item.min_world <= this_world <= item.max_world
                 mi = get_ci_mi(item)
                 if mi === item.def
-                    caches[mi] = item
+                    cache[mi] = item
                 end
             end
         end
@@ -525,7 +519,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any})
         item = codeinfos[i]
         if item isa CodeInstance
             src = codeinfos[i + 1]::CodeInfo
-            verify_codeinstance!(interp, item, src, inspected, caches, parents, errors)
+            verify_codeinstance!(interp, item, src, inspected, caches, runtime_free_caches, parents, errors)
         elseif item isa SimpleVector
             rt = item[1]::Type
             sig = item[2]::Type
