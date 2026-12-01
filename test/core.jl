@@ -8292,6 +8292,42 @@ struct BoxedMergeUnion{T}
     c::Int8
 end
 @test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
+# a parameter outside its bound turns a field type into `Union{}`, laid out as a pointer slot
+struct BottomTag{X<:Integer} end
+mutable struct UnsetBottomField{A,T}
+    a::A
+    b::BottomTag{T}
+    c::Int
+    UnsetBottomField{A,T}(a) where {A,T} = new{A,T}(a)
+end
+@test fieldtype(UnsetBottomField{Int8,String}, 2) === Union{}
+@test_throws ErrorException sizeof(UnsetBottomField{Int8}.body)
+struct BottomInner{A,T}
+    x::A
+    y::BottomTag{T}
+end
+struct BottomMember{A,T}
+    a::A
+    b::Union{Nothing,BottomInner{Int8,T}}
+    c::Int8
+end
+let T = BottomMember{Int8}
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(BottomMember{Int8,String}(1, nothing, 7))) === Int8(7)
+end
+# so does a parameter that breaks a bound of the supertype
+abstract type BottomSuper{X<:Integer} end
+struct BottomSub{T} <: BottomSuper{T}
+    x::Int8
+end
+mutable struct UnsetBottomSuper{A,T}
+    a::A
+    b::Union{Nothing,BottomSub{T}}
+    c::Int
+    UnsetBottomSuper{A,T}(a) where {A,T} = new{A,T}(a)
+end
+@test fieldtype(UnsetBottomSuper{Int8,String}, 2) === Union{}
+@test_throws ErrorException sizeof(UnsetBottomSuper{Int8}.body)
 
 # Issue #34206/34207
 function mre34206(a, n)
