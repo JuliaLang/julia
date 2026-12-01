@@ -1069,6 +1069,22 @@ static int binding_leaf_boundp(jl_binding_t *b, jl_binding_partition_t *bpart) J
     return 0;
 }
 
+// Whether the value slot of `b` is assigned now and wherever code compiled now runs, so that
+// such code need not check it. Within a process, nothing unassigns a slot. An incremental
+// image, however, refers to a binding of a module from another image by name only (see
+// `caching_tag` in staticdata.c), so the value of such a binding comes from the process that
+// loads the image, where it may be unassigned. Bindings of `Main` are not part of a package
+// image either. Any other binding is written to the image together with its value.
+JL_DLLEXPORT int jl_binding_value_stays_assigned(jl_binding_t *b) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_acquire(&b->value) == NULL)
+        return 0;
+    if (!(jl_options.incremental && jl_generating_output()))
+        return 1;
+    jl_module_t *m = b->globalref->mod;
+    return m != jl_main_module && !jl_object_in_image((jl_value_t*)m);
+}
+
 JL_DLLEXPORT jl_value_t *jl_get_binding_value(jl_binding_t *b)
 {
     return jl_get_binding_value_in_world(b, jl_current_task->world_age);
@@ -2131,6 +2147,8 @@ JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr) JL_CANSAFEPOINT
     }
 
     jl_replace_binding_locked(b, bpart, NULL, PARTITION_KIND_GUARD, new_world);
+    // `b->value` keeps its value: code compiled while it was assigned omits the check for an
+    // unassigned slot (see `jl_binding_value_stays_assigned`) and may still run in older worlds.
     jl_atomic_store_release(&jl_world_counter, new_world);
     JL_UNLOCK(&world_counter_lock);
 }
