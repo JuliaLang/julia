@@ -9192,8 +9192,12 @@ static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *de
                                         function_ref<jl_code_info_t *(jl_code_instance_t *)> get_src,
                                         std::string &err, bool check) JL_CANSAFEPOINT
 {
-    jl_datatype_t *ft = (jl_datatype_t*)jl_tparam0(sigt);
-    jl_value_t *ff = ft->instance;
+    // The function is a constant: the instance of its type, or, if it is a
+    // type (which a constructor is called as), what the `Type` wrapper that
+    // is its type here is for. (That wrapper is not a DataType.)
+    jl_value_t *ft = jl_tparam0(sigt);
+    jl_value_t *ff = jl_is_some_Type(ft) ? jl_some_Type_T(ft) :
+                     jl_is_datatype(ft) ? ((jl_datatype_t*)ft)->instance : nullptr;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
     if (!ff)
         err = "the function is a closure";
@@ -9230,7 +9234,7 @@ static Function *emit_runtime_free_code(jl_codegen_output_t &out, jl_value_t *de
                            argtypes, NULL, false, CallingConv::C, false, &out);
         Function *target = M->getFunction(out.get_call_target(codeinst, true, true));
         jl_returninfo_t targetspec = get_specsig_function(out, M, target, "", sigt, declrt, false);
-        cw = gen_cfun_wrapper(M, out, sig, ff, jl_symbol_name(ft->name->singletonname), declrt, sigt,
+        cw = gen_cfun_wrapper(M, out, sig, ff, jl_cfunction_name(sigt), declrt, sigt,
                               NULL, NULL, NULL, &targetspec);
     }
     JL_GC_POP();

@@ -3058,6 +3058,9 @@ precompile_test_harness("runtime-free callbacks") do load_path
             callback(x::Cint) = fact(x) + RuntimeFreeCallee.step(x)
             get_callback() = @cfunction(callback, Cint, (Cint,), runtime_free=true)
             precompile(get_callback, ())
+            # a function that is a type (a constructor)
+            get_constructor() = @cfunction(Int32, Int32, (Int32,), runtime_free=true)
+            precompile(get_constructor, ())
             # code that cannot be one (it would have a GC frame), which the image is not to have
             @noinline poke(p::Ptr{Int}) = (unsafe_store!(p, 7); nothing)
             keeps(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); GC.@preserve r poke(p); nothing)
@@ -3071,11 +3074,15 @@ precompile_test_harness("runtime-free callbacks") do load_path
         # (a call that is not inlined, so that it is the `@cfunction` expression of the image)
         callback = invokelatest(RuntimeFreeCallback.get_callback)
         @test ccall(callback, Cint, (Cint,), 4) === Cint(29)
+        constructor = invokelatest(RuntimeFreeCallback.get_constructor)
+        @test ccall(constructor, Int32, (Int32,), 4) === Int32(4)
         if ocachefile !== nothing && !Sys.iswindows()
-            # it is the code of the image
-            info = Ref{NTuple{4,Ptr{Cvoid}}}() # a `Dl_info`
-            @test ccall(:dladdr, Cint, (Ptr{Cvoid}, Ptr{NTuple{4,Ptr{Cvoid}}}), callback, info) != 0
-            @test samefile(unsafe_string(Ptr{UInt8}(info[][1])), ocachefile)
+            # they are code of the image
+            for ptr in (callback, constructor)
+                info = Ref{NTuple{4,Ptr{Cvoid}}}() # a `Dl_info`
+                @test ccall(:dladdr, Cint, (Ptr{Cvoid}, Ptr{NTuple{4,Ptr{Cvoid}}}), ptr, info) != 0
+                @test samefile(unsafe_string(Ptr{UInt8}(info[][1])), ocachefile)
+            end
         end
         # The CodeInstances that it is compiled from have an owner of their own
         function runtime_free_code(f)

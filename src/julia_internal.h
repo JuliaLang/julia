@@ -1175,6 +1175,17 @@ jl_datatype_t *jl_nth_argument_datatype(jl_value_t *argtypes JL_PROPAGATES_ROOT,
 jl_typename_t *jl_nth_argument_datatypename(jl_value_t *argtypes JL_PROPAGATES_ROOT, int n) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_argument_datatype(jl_value_t *argt JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_argument_datatypename(jl_value_t *argt JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
+// The name of the function of the signature of a `cfunction`, for a message.
+// The type of that function is not always a DataType: that of a type (which
+// a constructor is called as) is a `Type` wrapper for it.
+STATIC_INLINE const char *jl_cfunction_name(jl_value_t *sigt JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    jl_value_t *ft = jl_tparam0(sigt);
+    jl_value_t *tn = jl_argument_datatypename(ft);
+    if (tn == jl_nothing) // a type that is not a DataType either, such as a Union
+        tn = (jl_value_t*)((jl_datatype_t*)jl_typeof(jl_is_some_Type(ft) ? jl_some_Type_T(ft) : ft))->name;
+    return jl_symbol_name(((jl_typename_t*)tn)->singletonname);
+}
 JL_DLLEXPORT jl_methtable_t *jl_method_table_for(
     jl_value_t *argtypes JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_methcache_t *jl_method_cache_for(

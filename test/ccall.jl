@@ -2457,6 +2457,13 @@ constant() = Cint(7)
 # a `ccall` that the compiler turns into plain code
 copies(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::Csize_t) =
     (ccall(:memcpy, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), dst, src, n); nothing)
+# functions that are types: constructors, and a method of a type that is not a DataType
+struct Wrapped{T}
+    x::T
+end
+struct This end
+struct That end
+(::Type{Union{This,That}})(x::Cint) = x + Cint(1)
 
 @testset "runtime-free @cfunction" begin
     @test ccall(@cfunction(add, Cint, (Cint, Cint), runtime_free=true), Cint, (Cint, Cint), 1, 2) === Cint(3)
@@ -2468,6 +2475,13 @@ copies(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::Csize_t) =
         @test r[] === Cint(5)
     end
     @test ccall(@cfunction(constant, Cint, (), runtime_free=true), Cint, ()) === Cint(7)
+    # a function that is a type
+    @test ccall(@cfunction(Int32, Int32, (Int32,), runtime_free=true), Int32, (Int32,), 5) === Int32(5)
+    @test ccall(@cfunction(Int64, Int64, (Int32,), runtime_free=true), Int64, (Int32,), -5) === Int64(-5)
+    @test ccall(@cfunction(Pair2, Pair2, (Int64, Float64), runtime_free=true), Pair2, (Int64, Float64), 1, 2.0) === Pair2(1, 2.0)
+    @test ccall(@cfunction(Wrapped{Cint}, Wrapped{Cint}, (Cint,), runtime_free=true), Wrapped{Cint}, (Cint,), 3) === Wrapped{Cint}(3)
+    @test ccall(@cfunction(Wrapped, Wrapped{Cint}, (Cint,), runtime_free=true), Wrapped{Cint}, (Cint,), 3) === Wrapped{Cint}(3)
+    @test ccall(@cfunction(Union{This,That}, Cint, (Cint,), runtime_free=true), Cint, (Cint,), 3) === Cint(4)
     if can_inline
         # (the name of a field is only known to `getproperty` where that is inlined)
         @test ccall(@cfunction(swap, Pair2, (Pair2,), runtime_free=true), Pair2, (Pair2,), Pair2(1, 2.0)) === Pair2(2, 1.0)
@@ -2637,6 +2651,11 @@ compares(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); poke(p); unsafe_store!
     @test_throws refused("declared return type") @cfunction(add, Cvoid, (Cint, Cint), runtime_free=true)
     @test_throws refused("no unique matching method") @cfunction(add, Cint, (Cint, Cdouble), runtime_free=true)
     @test_throws refused("closure") @cfunction(callable, Cint, (Cint,), runtime_free=true)
+    # a function that is a type, which these name as well
+    @test_throws "cfunction: `Int32` cannot be a runtime-free callback: it is not inferred to return a value of the declared return type" @cfunction(Int32, Int64, (Int32,), runtime_free=true)
+    @test_throws "cfunction: `Int32` cannot be a runtime-free callback: no unique matching method" @cfunction(Int32, Int32, (Ptr{Cvoid}, Cint), runtime_free=true)
+    @test_throws "cfunction: `Union` cannot be a runtime-free callback: no unique matching method" @cfunction(Union{This,That}, Cint, (Cdouble,), runtime_free=true)
+    @test_throws "cfunction: `UInt8` cannot be a runtime-free callback: " @cfunction(UInt8, UInt8, (Int32,), runtime_free=true) # (it can throw)
     # values that are passed as references
     isbits_only = "cfunction: a runtime-free callback needs a constant function, and argument and return types that are `isbits` types"
     @test_throws isbits_only @cfunction(takes_any, Cint, (Any,), runtime_free=true)

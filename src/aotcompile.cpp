@@ -640,7 +640,7 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             // (an image without a compiler cannot say so later)
             if (!err.empty() && jl_options.trim != JL_TRIM_NO)
                 jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
-                          jl_symbol_name(((jl_datatype_t*)jl_tparam0(sigt))->name->singletonname), err.c_str());
+                          jl_cfunction_name(sigt), err.c_str());
             continue;
         }
         Function *func = nullptr;

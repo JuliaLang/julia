@@ -481,8 +481,7 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
         if (f == NULL) {
             JL_UNLOCK(&cfun_lock);
             jl_errorf("cfunction: `%s` cannot be a runtime-free callback: %s",
-                      jl_symbol_name(((jl_datatype_t*)jl_tparam0(sigt))->name->singletonname),
-                      why ? why : jl_string_data(err));
+                      jl_cfunction_name(sigt), why ? why : jl_string_data(err));
         }
     }
     else if (codeinst == NULL) {
