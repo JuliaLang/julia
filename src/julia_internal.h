@@ -1846,6 +1846,7 @@ _Atomic(jl_value_t*) *jl_table_peek_bp(jl_genericmemory_t *a, jl_value_t *key) J
 
 JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t*) JL_CANSAFEPOINT;
 
+// must match Core.set_edition and Core.get_edition
 #define OLDEST_EDITION (((uint32_t)1 << 16) | ((uint32_t)13))
 #define BOOTSTRAP_EDITION (((uint32_t)1 << 16) | ((uint32_t)14))
 
