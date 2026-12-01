@@ -2679,7 +2679,7 @@ compares(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); poke(p); unsafe_store!
     @test ccall(@cfunction(divides, Cint, (Cint, Cint)), Cint, (Cint, Cint), 7, 2) === Cint(3)
 end
 
-# It is the code of the method in the world in which the `@cfunction` is evaluated
+# It is the code of the method that is the latest when the `@cfunction` is evaluated
 redefined(x::Cint) = x + Cint(1)
 @noinline getredefined() = @cfunction(redefined, Cint, (Cint,), runtime_free=true)
 let before = getredefined()
@@ -2694,6 +2694,32 @@ let before = getredefined()
     @eval redefined(x::Cint) = divides(x, x)
     @test_throws "it can throw" getredefined()
     @test ccall(after, Cint, (Cint,), 1) === Cint(3)
+end
+
+# That is the latest of all, as it is for an ordinary `@cfunction` when it is called, and not
+# the latest in the world of the code that evaluates the `@cfunction`, which may be older
+versioned(x::Cint) = x + Cint(1)
+@noinline getversioned() = @cfunction(versioned, Cint, (Cint,), runtime_free=true)
+callversioned() = versioned(Cint(1))
+callversioned_ordinary() = ccall(@cfunction(versioned, Cint, (Cint,)), Cint, (Cint,), 1)
+firstversioned(x::Cint) = x + Cint(1)
+@noinline getfirstversioned() = @cfunction(firstversioned, Cint, (Cint,), runtime_free=true)
+let old = Base.get_world_counter(), before = getversioned()
+    @eval versioned(x::Cint) = x + Cint(2)
+    @eval firstversioned(x::Cint) = x + Cint(2)
+    # code that runs in the old world calls the old method
+    @test Base.invoke_in_world(old, callversioned) === Cint(2)
+    @test invokelatest(callversioned) === Cint(3)
+    # but its `@cfunction` is for the new one, as that of the latest world is
+    after = Base.invoke_in_world(old, getversioned)
+    @test after != before
+    @test ccall(after, Cint, (Cint,), 1) === Cint(3)
+    @test invokelatest(getversioned) === after
+    @test Base.invoke_in_world(old, getversioned) === after
+    # also if it is first evaluated there
+    @test ccall(Base.invoke_in_world(old, getfirstversioned), Cint, (Cint,), 1) === Cint(3)
+    # (which is what an ordinary one calls there)
+    @test Base.invoke_in_world(old, callversioned_ordinary) === Cint(3)
 end
 
 # and of the methods that this calls, then: the CodeInstance of the callback has those of

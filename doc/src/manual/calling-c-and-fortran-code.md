@@ -1114,6 +1114,12 @@ Unlike an ordinary `@cfunction`, a runtime-free one keeps calling the code that 
 the function and of what it calls had when the `@cfunction` expression was evaluated. If one of
 those methods is redefined, evaluating the expression again returns a pointer to the new code.
 
+The methods that it is compiled from are the latest ones when the expression is evaluated, just
+as an ordinary `@cfunction` calls the methods that are the latest when it is called. So the
+[world age](@ref man-world-age) of the code that evaluates the expression does not matter: a
+task that was started before a method was redefined, and that still calls the old method itself,
+gets a pointer for the new one.
+
 
 ## Closing a Library
 

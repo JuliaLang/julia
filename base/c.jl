@@ -50,8 +50,13 @@ With `runtime_free=true`, the function pointer is instead for code that does not
 Julia runtime at all, so that C may call it at any time, on any thread. That code is
 `callable`'s method and everything that it calls, as compiled when `@cfunction` is
 evaluated: a later definition of a method does not change what an existing pointer calls,
-but only what evaluating `@cfunction` again returns. An error that says what needs the
-runtime is thrown (when `@cfunction` is evaluated) unless all of this holds:
+but only what evaluating `@cfunction` again returns. These are the methods that are the
+latest when `@cfunction` is evaluated, as an ordinary function pointer calls the methods
+that are the latest when it is called. The [world age](@ref man-world-age) of the code
+that evaluates `@cfunction` does not matter: code that still runs in an older world, and
+calls older methods there, gets a pointer for the latest ones all the same. An error that
+says what needs the runtime is thrown (when `@cfunction` is evaluated) unless all of this
+holds:
 
 * The argument types and the return type are `isbits` types, `callable` is not a closure,
   and it is inferred to return a value of exactly `ReturnType`.

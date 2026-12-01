@@ -8504,8 +8504,12 @@ static Value *emit_abi_fptr(jl_codectx_t &ctx, jl_abi_t abi, bool runtime_free) 
     last_world_v->setOrdering(AtomicOrdering::Acquire);
     LoadInst *callee = ctx.builder.CreateAlignedLoad(T_ptr, cfuncdata, ctx.types().alignof_ptr);
     callee->setOrdering(AtomicOrdering::Acquire);
+    // The latest world, also for a runtime-free callback: it is compiled where
+    // an ordinary one is called, and is for the methods that this would call
+    // there. The code that evaluates its expression may run in an older world,
+    // which it keeps.
     LoadInst *world_v = emit_world_counter_load(ctx, AtomicOrdering::Monotonic);
-    if (!runtime_free) // (the expression is evaluated by code that has its own world)
+    if (!runtime_free)
         emit_tls_world_age_store(ctx, world_v);
     Value *age_not_ok = ctx.builder.CreateICmpNE(last_world_v, world_v);
     Value *target = emit_guarded_test(ctx, age_not_ok, callee, [&] () {

@@ -424,6 +424,8 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
         void *f = jl_atomic_load_relaxed(&cfuncdata->fptr);
         jl_code_instance_t *last_ci = cfuncdata->plast_codeinst ? *cfuncdata->plast_codeinst : NULL;
         JL_GC_PROMISE_ROOTED(last_ci); // cached CI is retained by the MI cache or by an image literal root slot
+        // (the latest world for a runtime-free callback as well, whatever the
+        // world of the code that evaluates the expression, which stays that)
         world = jl_atomic_load_acquire(&jl_world_counter);
         if (!runtime_free)
             ct->world_age = world;
