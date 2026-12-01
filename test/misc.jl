@@ -1173,6 +1173,25 @@ let call_test() = begin
     end
     xs = setindex!_test()
     @test xs.xs[1] == 1
+
+    @testset "@invokelatest assignment syntax" begin
+        A = zeros(Int, 2, 2)
+        M = Any[0 0; 0 0]
+        b = atinvokelatest.X(nothing)
+        r = Ref(0)
+        @invokelatest A[1, 2] = 99
+        @test A == [0 99; 0 0]
+        I = (2,)
+        @invokelatest A[2, I...] = 5
+        @test A == [0 99; 0 5]
+        @invokelatest M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invokelatest(Dict((1,) => :ok)[(1,)]) === :ok
+        @invokelatest b.x = (1, 2)
+        @test getfield(b, :x) == (1, 2)
+        @invokelatest r[] = 42
+        @test r[] == 42
+    end
 end
 
 abstract type InvokeX end
@@ -1244,6 +1263,20 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[1] = 42
         @invoke xs[1] = 42
         @test 42 == xs.xs[1]
+    end
+
+    let A = zeros(Int, 2, 2), M = Any[0 0; 0 0], x = InvokeX2(nothing), r = Ref(0)
+        @invoke (A::Matrix{Int})[1::Int, 2::Int] = 77::Int
+        @test A == [0 77; 0 0]
+        @invoke A[2, 1] = 55
+        @test A == [0 77; 55 0]
+        @invoke M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invoke(Dict((1,) => :ok)[(1,)]) === :ok
+        @invoke x.x = (1, 2)
+        @test x.x == (1, 2)
+        @invoke r[] = 42
+        @test r[] == 42
     end
 end
 
