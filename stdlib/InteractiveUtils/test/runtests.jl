@@ -111,6 +111,16 @@ Base.setproperty!(t::T1234321, ::Symbol, ::Symbol) = "foo"
 # Make sure `do` block works with `@code_...` macros
 @test (@code_typed map(1:1) do x; x; end).second == Vector{Int}
 @test (@code_typed open(`cat`; read=true) do _; 1; end).second == Int
+do_kw(g::Function, x::Int; k::Int=0) = :function_first
+do_kw(x::Int, g::Function; k::Int=0) = 0
+let m = @which do_kw(identity, 10; k=1)
+    @test (@which do_kw(10, k=1) do y; y; end) === m
+    @test (@which do_kw(10, k=1;) do y; y; end) === m
+    @test (@which do_kw(10; k=1) do y; y; end) === m
+    @test (@which do_kw(10; (k=1,)...) do y; y; end) === m
+    @test (@which do_kw(10) do y; y; end) === @which do_kw(identity, 10)
+    @test (@code_typed do_kw(10, k=1) do y; y; end).second == Symbol
+end
 
 module ImportIntrinsics15819
 # Make sure changing the lookup path of an intrinsic doesn't break
