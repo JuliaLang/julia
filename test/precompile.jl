@@ -2709,9 +2709,9 @@ precompile_test_harness("directory include_dependency size") do load_path
     end
     @test Base.stale_cachefile(pkgfile, cachefile) !== true
     touch(joinpath(data, "b"))
-    reasons = Dict{Symbol,Int}()
+    reasons = Dict{String,Int}()
     @test Base.stale_cachefile(pkgfile, cachefile; reasons) === true
-    @test reasons == Dict(:content_changed => 1)
+    @test reasons == Dict("file content changed" => 1)
 end
 
 precompile_test_harness("Binding Unique") do load_path
