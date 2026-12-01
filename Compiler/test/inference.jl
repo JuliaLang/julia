@@ -7004,7 +7004,7 @@ end
     irinterp_invoke(x, true)
 end |> only == Core.TypeEgal{Int}
 
-# irinterp should recover the static parameters that inlining left to `Core._compute_sparams`
+# irinterp recovers static parameters from `Core._compute_sparams`
 struct SparamsIrinterp{L,ID,D}
     data::D
 end
@@ -7017,8 +7017,7 @@ end
 sparams_irinterp_ntuple(xs) = ntuple(i -> sparams_irinterp_conv(xs[i]), Val(8))
 let Ls = (Nothing, Float32, Float64, Int),
     xs = ntuple(i -> SparamsIrinterp{Ls[mod1(i, 4)],i}([1f0]), 8)
-    # more element types than union splitting handles, so that the body of the callable
-    # is optimized for their join and the constant index is its only way to a concrete type
+    # Exceeds the union-splitting limit; the constant index recovers the concrete type.
     @test Base.infer_return_type((SparamsIrinterpCallable{typeof(xs)},)) do c
         c(1)
     end == SparamsIrinterp{Nothing,nothing,Vector{Float32}}
@@ -7031,29 +7030,26 @@ let m = only(methods(sparams_irinterp_conv)),
     f = Const(sparams_irinterp_conv)
     env = tf(Const(m), f, SparamsIrinterp{Nothing,1,Vector{Float32}})
     @test env isa Const && env.val === Core.svec(Nothing)
-    # the same environment as the builtin computes
     @test env.val === Core._compute_sparams(m, sparams_irinterp_conv, SparamsIrinterp{Nothing,1}([1f0]))
     @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), Core._compute_sparams,
         Any[Const(m), f, SparamsIrinterp{Nothing,1,Vector{Float32}}], nothing) isa Const
     @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), Core._compute_sparams,
         Any[Const(m), f, Vararg{SparamsIrinterp{Nothing,1,Vector{Float32}}}], nothing) === Core.SimpleVector
-    # not the exact type of the argument
+    # inexact argument types
     @test tf(Const(m), f, SparamsIrinterp{L,1,Vector{Float32}} where L) === Core.SimpleVector
     @test tf(Const(m), f, Any) === Core.SimpleVector
     @test tf(Const(m), f, Vararg{SparamsIrinterp{Nothing,1,Vector{Float32}}}) === Core.SimpleVector
     @test tf(Method, f, SparamsIrinterp{Nothing,1,Vector{Float32}}) === Core.SimpleVector
-    # does not match the method
     @test tf(Const(m), f, Int) === Core.SimpleVector
 end
-# a type-valued argument determines a static parameter only when it is known up to egality
+# Type-valued arguments require egality for static parameter inference.
 sparams_irinterp_type(::Type{T}) where {T} = T
-# several static parameters, one of them a `Vararg` length
 sparams_irinterp_vararg(x::S, ys::Vararg{T,N}) where {S,T,N} = (S, T, N)
-# a static parameter that the arguments leave undefined
+# `T` is unbound for `Nothing`.
 sparams_irinterp_undef(x::Union{Nothing,T}) where {T} = x
 let tf(@nospecialize args...) = Compiler._compute_sparams_tfunc(Compiler.fallback_lattice, args...)
     let m = only(methods(sparams_irinterp_type)), f = Const(sparams_irinterp_type),
-        W = Union{U,V} where {U<:Int,V<:Int} # `W == Int` but `W !== Int`
+        W = Union{U,V} where {U<:Int,V<:Int} # equal but not egal to `Int`
         @test tf(Const(m), f, Const(Int)).val === Core._compute_sparams(m, sparams_irinterp_type, Int) === Core.svec(Int)
         @test tf(Const(m), f, Core.TypeEgal{Int}).val === Core.svec(Int)
         @test tf(Const(m), f, Core.TypeEgal{W}).val === Core._compute_sparams(m, sparams_irinterp_type, W)

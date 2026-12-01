@@ -670,12 +670,7 @@ end
     return Any
 end
 add_tfunc(Core._svec_ref, 2, 2, _svec_ref_tfunc, 1)
-# `Core._compute_sparams(m, f, args...)` is what inlining leaves behind when the static
-# parameters of `m` are not determined by the signature the callee was inferred for. For a
-# given method they are a function of the dispatch tuple of the call (the types of the
-# arguments, and the identity of those that are themselves types), so once that is known
-# exactly (e.g. when irinterp refines the arguments of an already-optimized body), the
-# result is the environment of the same intersection that the builtin computes.
+# Inlining emits `Core._compute_sparams` for unresolved static parameters.
 @nospecs function _compute_sparams_tfunc(𝕃::AbstractLattice, m, args...)
     isa(m, Const) || return SimpleVector
     m = m.val
@@ -684,20 +679,19 @@ add_tfunc(Core._svec_ref, 2, 2, _svec_ref_tfunc, 1)
     isempty(argtypes) && return SimpleVector
     hasvarargtype(argtypes) && return SimpleVector
     tt = argtypes_to_type(argtypes)
-    # only a dispatch tuple is the type of the argument tuple that the builtin will see
+    # Only a dispatch tuple fixes runtime argument types and type-valued argument identities.
     (isa(tt, DataType) && isdispatchtuple(tt)) || return SimpleVector
     (ti, env) = typeintersect_env(tt, m.sig)
     ti === Bottom && return SimpleVector
     for i = 1:length(env)
         sp = env[i]
-        # an entry that is not a definite value (an uncertainty marker, an unbound
-        # typevar or an unresolved `Vararg` length) is left for the builtin to resolve
+        # Non-definite entries require runtime resolution.
         (isa(sp, SimpleVector) || isa(sp, TypeVar) || isvarargtype(sp) ||
          has_free_typevars(sp)) && return SimpleVector
     end
     return Const(env)
 end
-add_tfunc(Core._compute_sparams, 1, INT_INF, _compute_sparams_tfunc, 20) # the cost of an unknown call, as before
+add_tfunc(Core._compute_sparams, 1, INT_INF, _compute_sparams_tfunc, 20) # preserve the previous unknown-call cost
 @nospecs function typevar_tfunc(::AbstractLattice, n, lb_arg, ub_arg)
     ub_certain = lb_certain = true
     if isa(n, Const)
