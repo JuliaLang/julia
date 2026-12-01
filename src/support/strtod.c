@@ -14,16 +14,20 @@ extern "C" {
 #if !defined(_OS_WINDOWS_) && !defined(__OpenBSD__)
 // This code path should be used for systems that support the strtod_l function
 
+#include <pthread.h>
+
 // Cache locale object
-static int c_locale_initialized = 0;
+static pthread_once_t c_locale_once = PTHREAD_ONCE_INIT;
 static locale_t c_locale;
 
-locale_t get_c_locale(void)
+static void init_c_locale(void)
 {
-    if (!c_locale_initialized) {
-        c_locale_initialized = 1;
-        c_locale = newlocale(LC_ALL_MASK, "C", NULL);
-    }
+    c_locale = newlocale(LC_ALL_MASK, "C", NULL);
+}
+
+static locale_t get_c_locale(void)
+{
+    pthread_once(&c_locale_once, init_c_locale);
     return c_locale;
 }
 
