@@ -4383,7 +4383,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         if k == :&&
             @ast ctx ex [:if cond cs[end] false::value]
         else
-            @ast ctx ex [:if cond true::value cs[end]]
+            setmeta!(@ast(ctx, ex, [:if cond true::value cs[end]]), :is_or, true)
         end
     elseif k == :(::)
         @jl_assert numchildren(ex) == 2 (ex, "`::` must be written `value::type` outside function argument lists")
@@ -4497,10 +4497,12 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         ]
     elseif k == :if || k == :elseif
         @jl_assert numchildren(ex) >= 2 ex
-        @ast ctx ex [k
+        ex2 = @ast ctx ex [k
             expand_condition(ctx, ex[1])
             expand_forms_2(ctx, ex[2:end])...
         ]
+        # An expanded `||` may be expanded again, eg as the callee of a splatted call
+        getmeta(ex, :is_or, false) ? setmeta!(ex2, :is_or, true) : ex2
     elseif k == :let
         expand_forms_2(ctx, expand_let(ctx, ex))
     elseif k == :const

@@ -410,7 +410,33 @@ function compile_condition_term(ctx, ex)
     return cond
 end
 
+is_bool_value(ex, b::Bool) = head(ex) === :value && ex.value === b
+
+# The kind and terms of a `&&` or `||` chain, including one which desugaring
+# expanded to a value, eg `a || b` to `[:if a true b]`
+function short_circuit_terms(ex)
+    k = head(ex)
+    if k === :&& || k === :||
+        return k, children(ex)
+    elseif k === :if && numchildren(ex) == 3
+        if getmeta(ex, :is_or, false)
+            return :||, SyntaxList(ex[1], ex[3])
+        elseif is_bool_value(ex[3], false)
+            return :&&, SyntaxList(ex[1], ex[2])
+        elseif is_bool_value(ex[2], true)
+            return :||, SyntaxList(ex[1], ex[3])
+        end
+    end
+    return nothing, nothing
+end
+
 # flisp: emit-cond
+# Emit code which falls through when `ex` is true and jumps to `false_label`
+# when it is false. Return `false` if the fallthrough is unreachable.
+#
+# A chain nested in a chain of the other kind also compiles to jumps rather than
+# to a `Bool` value, which lets inference narrow the types of variables tested
+# in it, eg in `(x === nothing || f(x)) && return`.
 function compile_conditional(ctx, ex, false_label)
     if head(ex) == :block && numchildren(ex) >= 1
         for i in 1:numchildren(ex)-1
@@ -420,34 +446,96 @@ function compile_conditional(ctx, ex, false_label)
     else
         test = ex
     end
-    k = head(test)
-    if k == :||
+    k, terms = short_circuit_terms(test)
+    if k === :||
         true_label = make_label(ctx, test)
-        for (i,e) in enumerate(children(test))
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            if i < numchildren(test)
+        reachable = false
+        for (i,e) in enumerate(terms)
+            if i < length(terms)
                 next_term_label = make_label(ctx, test)
                 # Jump over short circuit
-                emit(ctx, @ast ctx e [:gotoifnot c next_term_label])
-                # Short circuit to true
-                emit(ctx, @ast ctx e [:goto true_label])
+                if compile_conditional(ctx, e, next_term_label)
+                    # Short circuit to true
+                    emit(ctx, @ast ctx e [:goto true_label])
+                    reachable = true
+                end
                 emit(ctx, next_term_label)
             else
-                emit(ctx, @ast ctx e [:gotoifnot c false_label])
+                reachable |= compile_conditional(ctx, e, false_label)
             end
         end
         emit(ctx, true_label)
-    elseif k == :&&
-        for e in children(test)
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            emit(ctx, @ast ctx e [:gotoifnot c false_label])
+        return reachable
+    elseif k === :&&
+        for e in terms
+            compile_conditional(ctx, e, false_label) || return false
         end
+        return true
     else
         c = compile_condition_term(ctx, test)
-        isnothing(c) || emit(ctx, @ast ctx test [:gotoifnot c false_label])
+        isnothing(c) && return false
+        emit(ctx, @ast ctx test [:gotoifnot c false_label])
+        return true
     end
+end
+
+# flisp: expand-or
+# Compile the value of `c || x`, desugared to `[:if c true x]`. When a term of
+# `c` decides the value, the value is that of the term rather than `true`, which
+# lets inference narrow the types of variables tested in it, eg in
+# `!(x isa A || x isa B)`.
+function compile_or_value(ctx, ex, in_tail_pos)
+    if in_tail_pos
+        compile_or_terms(ctx, ex[1], nothing, nothing)
+        compile(ctx, ex[3], true, true)
+        return nothing
+    end
+    val = new_local_binding(ctx, ex, "")
+    end_label = make_label(ctx, ex)
+    compile_or_terms(ctx, ex[1], val, end_label)
+    v = compile(ctx, ex[3], true, false)
+    emit_assignment(ctx, something(v, ex), val, v)
+    emit(ctx, end_label)
+    return val
+end
+
+# Emit code which, when the `||` chain `ex` is true, assigns the value of the
+# term which decides it to `val` and jumps to `end_label`, or returns it when
+# `val` is `nothing`. The code falls through when `ex` is false.
+function compile_or_terms(ctx, ex, val, end_label)
+    if head(ex) == :block && numchildren(ex) >= 1
+        for i in 1:numchildren(ex)-1
+            compile(ctx, ex[i], false, false)
+        end
+        ex = ex[end]
+    end
+    k, terms = short_circuit_terms(ex)
+    # A user-written `c ? true : x` is a single term: as in flisp, its value is
+    # `true` rather than `c`, which may be inferred as eg `Any`
+    if k === :|| && (head(ex) === :|| || getmeta(ex, :is_or, false))
+        for e in terms
+            compile_or_terms(ctx, e, val, end_label)
+        end
+        return
+    end
+    next_term_label = make_label(ctx, ex)
+    if k === :&&
+        if all(e -> compile_conditional(ctx, e, next_term_label), terms[1:end-1])
+            compile_or_terms(ctx, terms[end], val, end_label)
+        end
+    else
+        c = compile_condition_term(ctx, ex)
+        if !isnothing(c)
+            emit(ctx, @ast ctx ex [:gotoifnot c next_term_label])
+            if isnothing(val)
+                emit_return(ctx, ex, c)
+            else
+                emit_assignment(ctx, ex, val, c)
+                emit(ctx, @ast ctx ex [:goto end_label])
+            end
+        end
+    end
+    emit(ctx, next_term_label)
 end
 
 function code_trivially_effect_free(ctx, st)
@@ -868,6 +956,9 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         end
     elseif k == :if || k == :elseif
         @jl_assert numchildren(ex) <= 3 ex
+        if needs_value && getmeta(ex, :is_or, false)
+            return compile_or_value(ctx, ex, in_tail_pos)
+        end
         has_else = numchildren(ex) > 2
         else_label = make_label(ctx, ex)
         compile_conditional(ctx, ex[1], else_label)

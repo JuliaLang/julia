@@ -102,6 +102,76 @@ end
 12  (return core.nothing)
 
 ########################################
+# Nested `||` chain in a `&&` condition compiles directly to branches
+begin
+   local a, b, c, d
+   if (a || b) && c
+       d
+   end
+end
+#---------------------
+1   (newvar slot₁/a)
+2   (newvar slot₂/b)
+3   (newvar slot₃/c)
+4   (newvar slot₄/d)
+5   slot₁/a
+6   (gotoifnot %₅ label₈)
+7   (goto label₁₀)
+8   slot₂/b
+9   (gotoifnot %₈ label₁₄)
+10  slot₃/c
+11  (gotoifnot %₁₀ label₁₄)
+12  slot₄/d
+13  (return %₁₂)
+14  (return core.nothing)
+
+########################################
+# Nested `&&` chain in a `||` value compiles directly to branches
+begin
+   local a, b, c
+   (a && b) || c
+end
+#---------------------
+1   (newvar slot₁/a)
+2   (newvar slot₂/b)
+3   (newvar slot₃/c)
+4   slot₁/a
+5   (gotoifnot %₄ label₉)
+6   slot₂/b
+7   (gotoifnot %₆ label₉)
+8   (return %₆)
+9   slot₃/c
+10  (return %₉)
+
+########################################
+# The value of a `||` chain is that of the term which decides it
+begin
+   local a, b, c, d
+   !(a || (b && c) || d)
+end
+#---------------------
+1   (newvar slot₁/a)
+2   (newvar slot₂/b)
+3   (newvar slot₃/c)
+4   (newvar slot₄/d)
+5   TestMod.!
+6   slot₁/a
+7   (gotoifnot %₆ label₁₀)
+8   (= slot₅/ %₆)
+9   (goto label₁₈)
+10  slot₂/b
+11  (gotoifnot %₁₀ label₁₆)
+12  slot₃/c
+13  (gotoifnot %₁₂ label₁₆)
+14  (= slot₅/ %₁₂)
+15  (goto label₁₈)
+16  slot₄/d
+17  (= slot₅/ %₁₆)
+18  slot₅/
+19  (call %₅ %₁₈)
+20  (return %₁₉)
+
+########################################
 # symbolic goto forward jump
 begin
     a
