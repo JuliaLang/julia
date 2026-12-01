@@ -111,8 +111,12 @@ void GCInvariantVerifier::visitLoadInst(LoadInst &LI) {
     Type *Ty = LI.getType();
     if (Ty->isPtrOrPtrVectorTy()) {
         unsigned AS = Ty->getPointerAddressSpace();
+        // Loading a derived pointer from a constant global (a lookup table of
+        // casts from the untracked address space) is allowed
+        auto *GV = dyn_cast<GlobalVariable>(LI.getPointerOperand()->stripInBoundsOffsets());
+        bool ConstTable = AS == AddressSpace::Derived && GV && GV->isConstant();
         Check(AS != AddressSpace::CalleeRooted &&
-              AS != AddressSpace::Derived,
+              (AS != AddressSpace::Derived || ConstTable),
               "Illegal load of gc relevant value", &LI);
     }
     Ty = LI.getPointerOperand()->getType();

@@ -476,6 +476,18 @@ void LateLowerGCFrame::LiftPhi(State &S, PHINode *Phi) {
     }
 }
 
+// A load of a derived pointer from a constant global can only produce a
+// pointer that was cast from the untracked address space.
+static bool isLoadFromConstTable(Value *V)
+{
+    auto *LI = dyn_cast<LoadInst>(V);
+    if (!LI || !LI->getType()->isPointerTy() ||
+            LI->getType()->getPointerAddressSpace() != AddressSpace::Derived)
+        return false;
+    auto *GV = dyn_cast<GlobalVariable>(LI->getPointerOperand()->stripInBoundsOffsets());
+    return GV && GV->isConstant();
+}
+
 int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
 {
     auto it = S.AllPtrNumbering.find(CurrentV);
@@ -494,6 +506,11 @@ int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
         // Externally rooted somehow hopefully (otherwise there's a bug in the
         // input IR)
         Number = -1;
+    } else if (isLoadFromConstTable(CurrentV)) {
+        // Perm rooted: an element of a constant table (e.g. a switch lookup
+        // table built by SimplifyCFG) holds only addrspacecasts of untracked
+        // pointers
+        Number = -2;
     } else if (isa<SelectInst>(CurrentV) && !isTrackedValue(CurrentV)) {
         LiftSelect(S, cast<SelectInst>(CurrentV));
         Number = S.AllPtrNumbering[CurrentV];
@@ -1365,7 +1382,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     RefinedPtr.push_back(task_local ? -1 : -2);
                     refined_globally = true;
                 }
-                if (!hasLoadedTy(Ty))
+                if (!hasLoadedTy(Ty) && !isLoadFromConstTable(LI))
                     if (MaybeNoteDef(S, BBS, LI, std::move(RefinedPtr)))
                         if (!refined_globally)
                             BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
