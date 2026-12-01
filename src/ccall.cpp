@@ -2415,7 +2415,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
                 auto resultTy = result->getType();
                 size_t rtsz = jl_datatype_size(rt);
-                if (DL.getTypeStoreSize(resultTy) > rtsz) {
+                if (rtsz == 0) {
+                    // a field-less type returns `void`, so there is nothing to copy
+                }
+                else if (DL.getTypeStoreSize(resultTy) > rtsz) {
                     // ARM and AArch64 can use a LLVM type larger than the julia type.
                     // When this happens, cast through memory.
                     auto slot = emit_static_alloca(ctx, resultTy, boxalign);
