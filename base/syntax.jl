@@ -705,15 +705,6 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
     return s, src
 end
 
-# @__doc__ is brittle
-function _is_meta_doc_block(s::Syntax)
-    head(s) === :block && numchildren(s) == 2 && let s1 = s[1]
-        head(s1) === :meta && numchildren(s1) == 1 && let s11 = s1[1]
-            head(s11) === :identifier && s11.value === "doc"
-        end
-    end
-end
-
 function is_eventually_call(e)
     return e isa Expr && (e.head === :call ||
         e.head in (:escape, :where, :(::)) && is_eventually_call(e.args[1]))
@@ -757,8 +748,7 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
         # Macro authors are responsible for handling any linenodes that follow
         # the rules above (but the presence of optional linenodes can't be
         # counted upon).
-        need_lnns = h in (:block, :toplevel) && !suppress_linenodes &&
-            !_is_meta_doc_block(s)
+        need_lnns = h in (:block, :toplevel) && !suppress_linenodes
         for (i, c) in enumerate(children(s))
             need_lnns && push_lno!(out, first_linenode(c))
             let suppress_c = i == 1 && (h == :for || h == :let) || i == 2 && h == :do
