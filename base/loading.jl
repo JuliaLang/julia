@@ -100,7 +100,7 @@ end
 
 function isaccessiblefile(file)
     return try
-        isfile(file)
+        isfile(loading_stat(file))
     catch err
         err isa IOError || rethrow()
         false
@@ -224,7 +224,7 @@ mutable struct CachedTOMLDict
 end
 
 function CachedTOMLDict(p::TOML.Parser, path::String)
-    s = stat(path)
+    s = loading_stat(path)
     content = read(path)
     crc32 = _crc32c(content)
     TOML.reinit!(p, String(content); filepath=path)
@@ -240,7 +240,7 @@ function CachedTOMLDict(p::TOML.Parser, path::String)
 end
 
 function get_updated_dict(p::TOML.Parser, f::CachedTOMLDict)
-    s = stat(f.path)
+    s = loading_stat(f.path)
     # note, this might miss very rapid in-place updates, such that mtime is
     # identical but that is solvable by not doing in-place updates, and not
     # rapidly changing these files
@@ -284,6 +284,7 @@ struct LoadingCache
     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
+    stat::Dict{String, StatStruct}
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
 LoadingCache() = LoadingCache(
@@ -294,7 +295,8 @@ LoadingCache() = LoadingCache(
     Set{String}(),
     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
+    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
+    Dict{String, StatStruct}()
 )
 # a precompile session's cache, seen by its own tasks only; also protected by require_lock
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
@@ -302,6 +304,15 @@ function loading_cache()
     cache = LOADING_CACHE[]
     cache === nothing || return cache
     return SESSION_LOADING_CACHE[]
+end
+
+# `stat` of a source or project file, done once per loading session. Not for cache files,
+# which are written during the session.
+function loading_stat(path::AbstractString)
+    cache = loading_cache()
+    # TODO: remove; A/B switch for measuring
+    (cache === nothing || get(ENV, "JULIA_LOADING_STAT_MEMO", "1") == "0") && return stat(path)
+    return get!(() -> stat(path), cache.stat, String(path))
 end
 
 
@@ -1320,7 +1331,7 @@ function find_installed_tree(pkg::PkgId, hash::SHA1)
     for slug in (version_slug(uuid, hash), version_slug(uuid, hash, 4))
         for depot in DEPOT_PATH
             path = joinpath(depot, "packages", pkg.name, slug)
-            ispath(path) && return path
+            ispath(loading_stat(path)) && return path
         end
     end
     return nothing
@@ -3442,6 +3453,8 @@ function __require_prelocked(pkg::PkgId, env)
                         return compilecache(pkg, spec; loadable_exts)
                     finally
                         lock(require_lock)
+                        cache = loading_cache()
+                        cache === nothing || empty!(cache.stat)
                     end
                 end
             end
@@ -4380,11 +4393,11 @@ function resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing
     startswith(inc, string("@depot", Filesystem.pathsep())) || return :not_relocatable
     # include_dependency() files usually live in the same depot as the source
     # files of their cache, so try that depot first.
-    if hint !== nothing && ispath(restore_depot_path(inc, hint))
+    if hint !== nothing && ispath(loading_stat(restore_depot_path(inc, hint)))
         return hint
     end
     for depot in DEPOT_PATH
-        ispath(restore_depot_path(inc, depot)) && return depot
+        ispath(loading_stat(restore_depot_path(inc, depot))) && return depot
     end
     return :no_depot_found
 end
@@ -4511,7 +4524,7 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     srcdepot = nothing
     if !isempty(relocatable_srcfiles)
         for depot in DEPOT_PATH
-            if all(src -> ispath(restore_depot_path(src, depot)), relocatable_srcfiles)
+            if all(src -> ispath(loading_stat(restore_depot_path(src, depot))), relocatable_srcfiles)
                 srcdepot = depot
                 break
             end
@@ -5016,7 +5029,7 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
         end
         # A single stat provides existence, mtime and size; permission errors
         # propagate like they did from ispath()/mtime()/stat() before.
-        fstat = stat(f)
+        fstat = loading_stat(f)
         if !ispath(fstat)
             _f = fixup_stdlib_path(f)
             if _f != f && isfile(_f) && startswith(_f, Sys.STDLIB)
