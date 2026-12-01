@@ -294,8 +294,8 @@ void PropagateJuliaAddrspacesVisitor::visitMemSetInst(MemSetInst &MI) {
     Value *Replacement = LiftPointer(MI.getModule(), MI.getRawDest());
     if (!Replacement)
         return;
-    Function *TheFn = Intrinsic::getOrInsertDeclaration(MI.getModule(), Intrinsic::memset,
-        {Replacement->getType(), MI.getOperand(1)->getType()});
+    Function *TheFn = Intrinsic::getOrInsertDeclaration(MI.getModule(), MI.getIntrinsicID(),
+        {Replacement->getType(), MI.getLength()->getType()});
     MI.setCalledFunction(TheFn);
     MI.setArgOperand(0, Replacement);
 }
