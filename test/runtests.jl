@@ -103,8 +103,10 @@ end
 
 const max_worker_rss = 2^20 * if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
     parse(Int, ENV["JULIA_TEST_MAXRSS_MB"])
-else
+elseif Sys.WORD_SIZE == 64
     3800
+else # 32-bit
+    1536
 end
 
 # Check all test files exist
