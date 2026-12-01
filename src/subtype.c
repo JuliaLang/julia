@@ -4032,10 +4032,8 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                     return 1;
                 }
                 jl_value_t *a1u = jl_unwrap_unionall(a1);
-                // only `TypeEgal{T}` (a tag-exact singleton) and `Type{Union{}}`
-                // (`== TypeofBottom`) lie in their `typeof`; other `Type{T}`
-                // elements straddle kinds (#33136) and are left to the full
-                // algorithm below (conservatively marked uncertain)
+                // `typeof(T)` is the one concrete supertype of a `TypeEgal{T}` (a
+                // tag-exact singleton) or `Type{Union{}}` (`== TypeofBottom`) element
                 if (jl_is_typeegal(a1u) ||
                     (jl_is_typeeq(a1u) && jl_typeeq_T(a1u) == jl_bottom_type)) {
                     a1 = jl_typeof(jl_some_Type_T(a1u));
@@ -4043,34 +4041,20 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                 for (; i < nparams_expanded_x; i++) {
                     jl_value_t *a = (vx != JL_VARARG_NONE && i >= npx - 1) ? vxt : jl_tparam(x, i);
                     if (i > npy && jl_is_typevar(b) && is_leaf_typevar((jl_tvar_t *)b)) { // i == npy implies a == a1
-                        // diagonal rule: all the later parameters are also constrained to be type-equal to the first
+                        // diagonal rule: a concrete element is the type of the var, so all
+                        // others are subtypes of it; two that are not concrete (`Type{T}`,
+                        // a `Union` of `TypeEgal`s) can share one without being related
                         jl_value_t *a2 = a;
                         jl_value_t *au = jl_unwrap_unionall(a);
                         if (jl_is_typeegal(au) ||
                             (jl_is_typeeq(au) && jl_typeeq_T(au) == jl_bottom_type)) {
-                            // a `TypeEgal{T}` (or `Type{Union{}}`) element lies
-                            // exactly in the concrete typeof(T); see above
                             a2 = jl_typeof(jl_some_Type_T(au));
                         }
                         if (!obviously_egal(a1, a2)) {
-                            if (obvious_subtype(a2, a1, y0, subtype)) {
-                                if (!*subtype)
-                                    return 1;
-                                if (jl_has_free_typevars(a1)) // a1 is actually more constrained that this
-                                    uncertain = 1;
-                            }
-                            else {
-                                uncertain = 1;
-                            }
-                            if (obvious_subtype(a1, a2, y0, subtype)) {
-                                if (!*subtype)
-                                    return 1;
-                                if (jl_has_free_typevars(a2)) // a2 is actually more constrained that this
-                                    uncertain = 1;
-                            }
-                            else {
-                                uncertain = 1;
-                            }
+                            if ((jl_is_concrete_type(a1) && obvious_subtype(a2, a1, y0, subtype) && !*subtype) ||
+                                (jl_is_concrete_type(a2) && obvious_subtype(a1, a2, y0, subtype) && !*subtype))
+                                return 1;
+                            uncertain = 1;
                         }
                     }
                     if (obvious_subtype(a, b, y0, subtype)) {
