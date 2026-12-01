@@ -2464,6 +2464,11 @@ end
 struct This end
 struct That end
 (::Type{Union{This,That}})(x::Cint) = x + Cint(1)
+# The types of the signature may have the static parameters of the method that the
+# `@cfunction` is in (which is compiled for them, where it is not inlined)
+same(p::Ptr{UInt8}) = p
+@noinline get_same(::Type{T}) where {T} = @cfunction(same, Ptr{T}, (Ptr{T},), runtime_free=true)
+@inline get_same_inlined(::Type{T}) where {T} = @cfunction(same, Ptr{T}, (Ptr{T},), runtime_free=true)
 
 @testset "runtime-free @cfunction" begin
     @test ccall(@cfunction(add, Cint, (Cint, Cint), runtime_free=true), Cint, (Cint, Cint), 1, 2) === Cint(3)
@@ -2482,6 +2487,9 @@ struct That end
     @test ccall(@cfunction(Wrapped{Cint}, Wrapped{Cint}, (Cint,), runtime_free=true), Wrapped{Cint}, (Cint,), 3) === Wrapped{Cint}(3)
     @test ccall(@cfunction(Wrapped, Wrapped{Cint}, (Cint,), runtime_free=true), Wrapped{Cint}, (Cint,), 3) === Wrapped{Cint}(3)
     @test ccall(@cfunction(Union{This,That}, Cint, (Cint,), runtime_free=true), Cint, (Cint,), 3) === Cint(4)
+    # static parameters in the signature
+    @test ccall(get_same(UInt8), Ptr{UInt8}, (Ptr{UInt8},), Ptr{UInt8}(64)) === Ptr{UInt8}(64)
+    @test ccall(get_same_inlined(UInt8), Ptr{UInt8}, (Ptr{UInt8},), Ptr{UInt8}(64)) === Ptr{UInt8}(64)
     if can_inline
         # (the name of a field is only known to `getproperty` where that is inlined)
         @test ccall(@cfunction(swap, Pair2, (Pair2,), runtime_free=true), Pair2, (Pair2,), Pair2(1, 2.0)) === Pair2(2, 1.0)
@@ -2650,6 +2658,7 @@ compares(q::Ptr{Any}, p::Ptr{Int}) = (r = unsafe_load(q); poke(p); unsafe_store!
     @test_throws refused("declared return type") @cfunction(add, Cdouble, (Cint, Cint), runtime_free=true)
     @test_throws refused("declared return type") @cfunction(add, Cvoid, (Cint, Cint), runtime_free=true)
     @test_throws refused("no unique matching method") @cfunction(add, Cint, (Cint, Cdouble), runtime_free=true)
+    @test_throws refused("no unique matching method") get_same(Int8) # (with a static parameter)
     @test_throws refused("closure") @cfunction(callable, Cint, (Cint,), runtime_free=true)
     # a function that is a type, which these name as well
     @test_throws "cfunction: `Int32` cannot be a runtime-free callback: it is not inferred to return a value of the declared return type" @cfunction(Int32, Int64, (Int32,), runtime_free=true)

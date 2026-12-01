@@ -8952,6 +8952,11 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         }
         if (argt_inst)
             argt = argt_inst;
+        // And into the return type of a runtime-free callback, which is
+        // checked and compiled with the types as they are here (the wrapper of
+        // an ordinary one has the environment for that).
+        if (runtime_free && rt == declrt && jl_has_typevar_from_unionall(declrt, unionall_env))
+            rt = declrt = jl_instantiate_type_in_env(declrt, unionall_env, jl_svec_data(sparam_vals));
     }
     Type *lrt;
     bool retboxed;
