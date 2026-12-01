@@ -183,12 +183,14 @@ cd(@__DIR__) do
     use_workers = Base.get_bool_env("JULIA_TEST_USE_MULTIPLE_WORKERS", net_on; throw=true)
     # Workers whose RSS exceeds this are replaced. Without workers nothing can replace
     # this process, so there is no limit unless one is requested.
+    # The limit is a `UInt64` so that it does not overflow on 32-bit builds.
+    MiB = UInt64(2)^20
     max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
-        parse(Int, ENV["JULIA_TEST_MAXRSS_MB"]) * 2^20
+        parse(UInt64, ENV["JULIA_TEST_MAXRSS_MB"]) * MiB
     elseif !use_workers
-        typemax(Csize_t)
+        typemax(UInt64)
     else
-        2^20 * if Sys.WORD_SIZE == 64
+        MiB * if Sys.WORD_SIZE == 64
             3800
         else # 32-bit builds
             1536
