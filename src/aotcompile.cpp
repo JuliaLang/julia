@@ -618,20 +618,29 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out,
             // to see that this is still the code to call
             // (jl_get_abi_converter). Otherwise, and if the code cannot be
             // such a callback, leave it to the runtime, which then says why.
+            std::string err;
             codeinst = (jl_value_t*)mi == jl_nothing ? nullptr : runtime_free.lookup(mi);
-            if (codeinst == nullptr || !jl_egal(codeinst->rettype, declrt))
-                continue;
             JL_GC_PROMISE_ROOTED(codeinst);
-            auto [thunk, isnew] = runtime_free_thunks.insert({codeinst, nullptr});
-            if (isnew) {
-                std::string err;
-                thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err);
-                if (!thunk->second && jl_options.trim != JL_TRIM_NO) // (an image without a compiler cannot say so later)
-                    jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
-                              name_from_method_instance(mi), err.c_str());
+            if ((jl_value_t*)mi == jl_nothing) {
+                err = "no unique matching method found for the specified argument types";
             }
-            if (thunk->second)
-                assign_fptr(thunk->second);
+            else if (codeinst == nullptr) {
+                err = "no runtime-free code was inferred for it";
+            }
+            else if (!jl_egal(codeinst->rettype, declrt)) {
+                err = "it is not inferred to return a value of the declared return type";
+            }
+            else {
+                auto [thunk, isnew] = runtime_free_thunks.insert({codeinst, nullptr});
+                if (isnew)
+                    thunk->second = emit_runtime_free_cfunction(out, declrt, sigt, codeinst, get_src, err);
+                if (thunk->second)
+                    assign_fptr(thunk->second);
+            }
+            // (an image without a compiler cannot say so later)
+            if (!err.empty() && jl_options.trim != JL_TRIM_NO)
+                jl_printf(JL_STDERR, "WARNING: cfunction: `%s` cannot be a runtime-free callback: %s\n",
+                          jl_symbol_name(((jl_datatype_t*)jl_tparam0(sigt))->name->singletonname), err.c_str());
             continue;
         }
         Function *func = nullptr;

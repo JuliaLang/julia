@@ -7,4 +7,9 @@ outdir = ARGS[1]
     exe_suffix = splitext(Base.julia_exename())[2]
     exe = joinpath(outdir, "bin", "runtimefreecallback" * exe_suffix)
     @test readchomp(`$exe`) == "36\n13\ntrue"
+    # what the compiler said of the callbacks that it refused
+    log = read(joinpath(outdir, "build.log"), String)
+    refused(name, why) = occursin("WARNING: cfunction: `$name` cannot be a runtime-free callback: $why", log)
+    @test refused("keeps", "it keeps a value that the garbage collector tracks alive across a call")
+    @test refused("callback", "it is not inferred to return a value of the declared return type")
 end
