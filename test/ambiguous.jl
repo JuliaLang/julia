@@ -1346,9 +1346,9 @@ let verify_call = Base.Compiler.ReinferUtils.verify_call,
     # accepts, and that it rejects when the owner does not fully cover the query
     let newmethod_removed_silently = Base.Compiler.ReinferUtils.newmethod_removed_silently,
         ti = typeintersect(sig, mB.sig)
-        @test newmethod_removed_silently(mA, mB, ti, sig, Method[expecteds...], Base.get_world_counter())
+        @test newmethod_removed_silently(mA, mB, ti, sig, Method[expecteds...])
         let sig2 = Tuple{typeof(q), Type{T}} where T, ti2 = typeintersect(sig2, mB.sig)
-            @test !newmethod_removed_silently(mA, mB, ti2, sig2, Method[mS, mA, mB], Base.get_world_counter())
+            @test !newmethod_removed_silently(mA, mB, ti2, sig2, Method[mS, mA, mB])
         end
     end
 end
