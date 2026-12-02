@@ -261,6 +261,9 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 // assume that there is already a field in the Julia object being allocated that we may use
 // to store the size of the memory buffer.
 JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz) JL_CANSAFEPOINT;
+// Like `jl_gc_managed_malloc`, for the data of a `GenericMemory`. The result may point past the
+// start of the allocation: `flags` receives the `GC_MALLOCD_*` flags to track and free it with.
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags) JL_CANSAFEPOINT;
 // Allocates a new weak-reference, assigns its value and increments Julia allocation
 // counters. If thread-local allocators are used, then this function should allocate in the
 // thread-local allocator of the thread referenced by the first jl_ptls_t argument.

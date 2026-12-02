@@ -4585,19 +4585,8 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 
 // allocating blocks for Arrays and Strings
 
-#define GC_LARGE_MALLOC_SZ (1u << 18)
-
-// whether `jl_gc_managed_malloc(sz)` returns a pointer offset into its first page
-int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT
-{
-#ifdef MADV_HUGEPAGE
-    return LLT_ALIGN(sz, JL_CACHE_BYTE_ALIGNMENT) >= GC_LARGE_MALLOC_SZ;
-#else
-    return 0;
-#endif
-}
-
-JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+// with `flags`, a large block may start past its allocation, see `jl_gc_malloc_genericmemory_data`
+static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     maybe_collect(ptls);
@@ -4612,13 +4601,15 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     size_t offs = 0;
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
-        if (allocsz >= GC_LARGE_MALLOC_SZ) {
-            // stagger the start so that equal-size buffers do not share their low address bits
-            // an odd number of cache lines visits every offset in the page
-            size_t n = ptls->gc_tls_common.heap.large_malloc_count++;
-            offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
-            if (allocsz + offs < allocsz)
-                jl_throw(jl_memory_exception);
+        if (allocsz >= 1u<<18u) {
+            if (flags != NULL) {
+                // stagger the start so that equal-size buffers do not share their low address bits
+                // an odd number of cache lines visits every offset in the page
+                size_t n = ptls->gc_tls_common.heap.large_malloc_count++;
+                offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
+                if (allocsz + offs < allocsz)
+                    jl_throw(jl_memory_exception);
+            }
             b = malloc_page_align(allocsz + offs);
             if (b != NULL && jl_hugepage_size > 0) {
                 // decided on the size without the offset, so that it does not depend on the offset
@@ -4650,7 +4641,19 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     errno = last_errno;
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
+    if (flags != NULL)
+        *flags = GC_MALLOCD_ALIGNED | (offs ? GC_MALLOCD_OFFSET : 0);
     return (char*)b + offs;
+}
+
+JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+{
+    return gc_managed_malloc(sz, NULL);
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    return gc_managed_malloc(sz, flags);
 }
 
 // Perm gen allocator

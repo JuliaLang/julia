@@ -1389,11 +1389,6 @@ jl_value_t *jl_gc_permobj(jl_ptls_t ptls, size_t sz, void *ty, unsigned align) J
     return jl_valueof(o);
 }
 
-int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT
-{
-    return 0;
-}
-
 JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
 {
     jl_ptls_t ptls = jl_current_task->ptls;
@@ -1422,6 +1417,12 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
     return b;
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    *flags = GC_MALLOCD_ALIGNED;
+    return jl_gc_managed_malloc(sz);
 }
 
 void jl_gc_notify_image_load(const char* img_data, size_t len)
