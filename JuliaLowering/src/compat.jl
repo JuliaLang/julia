@@ -343,7 +343,8 @@ function apply_32026_hack(st, orig)
 end
 
 # flisp: macro hygiene does not rename keyword argument names
-# (`keywords-introduced-by`), so escaped code in the function can refer to them.
+# (`keywords-introduced-by`) or arguments wrapped in `@nospecialize`, so escaped
+# code in the function can refer to them.
 function unhygienic_kwarg_names(l::SyntaxTree, r::SyntaxTree)
     kws = SyntaxList()
     _collect_hygienic_kwargs!(kws, l)
@@ -361,7 +362,13 @@ function _collect_hygienic_kwargs!(kws, st::SyntaxTree)
                 head(st) === :parameters || _collect_hygienic_kwargs!(kws, c)
                 continue
             end
-            head(st) === :parameters || continue
+            if k === :meta && numchildren(c) == 2
+                # flisp does not look for argument names inside `@nospecialize`
+                c = c[2]; k = head(c)
+                k === :... && (c = c[1]; k = head(c))
+            elseif head(st) !== :parameters
+                continue
+            end
             k === :kw && (c = c[1]; k = head(c))
             k === :(::) && numchildren(c) == 2 && (c = c[1]; k = head(c))
             k === :identifier && is_flisp_compat(c) && !is_base_layer(c.context) &&

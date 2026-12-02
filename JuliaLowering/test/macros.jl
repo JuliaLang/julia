@@ -2142,3 +2142,18 @@ end
     @test jl_eval(kw_mod, "@kwarg_hygiene_long; f_kwarg_hygiene_long(0; a=3)"; edition=JL_OLD_EDITION) == 6
     @test jl_eval(kw_mod, "@kwarg_hygiene_short; f_kwarg_hygiene_short(0; a=3)"; edition=JL_OLD_EDITION) == (3, 3, 0)
 end
+
+@testset "`@nospecialize` argument names are unhygienic in flisp-compatible expansion" begin
+    ns_mod = Module()
+    jl_eval(ns_mod, raw"""
+    macro nospecialize_hygiene()
+        quote
+            function $(esc(:f_nospecialize_hygiene))(@nospecialize(x::Any), @nospecialize(ys...); @nospecialize(k=1))
+                ($(esc(:x)), x, $(esc(:ys)), $(esc(:k)))
+            end
+        end
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(ns_mod, "@nospecialize_hygiene; f_nospecialize_hygiene(1, 2, 3; k=4)";
+                  edition=JL_OLD_EDITION) == (1, 1, (2, 3), 4)
+end
