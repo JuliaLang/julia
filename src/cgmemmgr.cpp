@@ -108,10 +108,49 @@ const int CALL_RANGE = 26;
 #error "Architecture unsupported"
 #endif
 
-#ifndef _OS_WINDOWS_
-std::optional<uintptr_t> map_reserve(uintptr_t hint, size_t size)
+/*
+ * A range of addresses reserved for an RX block followed by an RW block.
+ *
+ * On Windows we cannot reserve addresses and map into them later without
+ * VirtualAlloc2 and MEM_RESERVE_PLACEHOLDER (when we make Windows 10+ the
+ * minimum supported version, we should use these), so we map a single view of a
+ * file mapping object and VirtualProtect the RW and RX parts after.
+ */
+struct Reservation {
+    uintptr_t addr;
+#ifdef _OS_WINDOWS_
+    struct Close {
+        void operator()(HANDLE hdl) const { CloseHandle(hdl); }
+    };
+    std::unique_ptr<void, Close> mapping;
+#endif
+};
+
+std::optional<Reservation> map_reserve(uintptr_t hint, size_t size)
 {
     assert(size % jl_page_size == 0);
+#ifdef _OS_WINDOWS_
+    HANDLE hdl = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+                                   (DWORD)((uint64_t)size >> 32), (DWORD)size, nullptr);
+    if (!hdl)
+        return {};
+    Reservation res;
+    res.mapping.reset(hdl);
+    // We set the maximum permissions for this to the maximum for this file, and
+    // then VirtualProtect, such that the debugger can still access these pages
+    // and set breakpoints if it wants to.
+    DWORD access = FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE;
+    // A view can only be placed at a multiple of the allocation granularity.
+    hint = LLT_ALIGN(hint, (uintptr_t)jl_getallocationgranularity());
+    void *p = MapViewOfFileEx(hdl, access, 0, 0, size, (void *)hint);
+    // Like mmap, use any address if the one asked for is taken.
+    if (!p && hint != 0)
+        p = MapViewOfFileEx(hdl, access, 0, 0, size, nullptr);
+    if (!p)
+        return {};
+    res.addr = (uintptr_t)p;
+    return res;
+#else
 # ifdef MAP_GUARD
     int flags = MAP_GUARD;
 # else
@@ -124,51 +163,40 @@ std::optional<uintptr_t> map_reserve(uintptr_t hint, size_t size)
     if (p == MAP_FAILED)
         return {};
     else
-        return (uintptr_t)p;
-}
+        return Reservation{(uintptr_t)p};
 #endif
+}
 
-uintptr_t map_reserve(size_t size)
+Reservation map_reserve(size_t size)
 {
-#ifdef _OS_WINDOWS_
-    // Noop: we can do better when we bump the minimum OS version to Windows 10,
-    // where we can use VirtualAlloc2 with MEM_RESERVE_PLACEHOLDER.
-    return 0;
-#else
     if (auto p = map_reserve(0, size))
-        return *p;
+        return std::move(*p);
     perror(__func__);
     abort();
-#endif
 }
 
-void map_remove(uintptr_t addr, size_t size)
+void map_release(Reservation res, size_t size)
 {
 #ifdef _OS_WINDOWS_
-    VirtualFree((void *)addr, size, MEM_DECOMMIT);
+    UnmapViewOfFile((void *)res.addr);
 #else
-    munmap((void *)addr, size);
+    munmap((void *)res.addr, size);
 #endif
 }
 
 uintptr_t map_rw(uintptr_t addr, size_t size)
 {
 #ifdef _OS_WINDOWS_
-    // Until Win10+, we'll put the allocation wherever.
-    (void)addr;
-    void *ret = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ret)
-        abort();
-    return (uintptr_t)ret;
-
+    DWORD file_mode;
+    VirtualProtect((void *)addr, size, PAGE_READWRITE, &file_mode);
 #else
     if (mmap((void *)addr, size, PROT_READ | PROT_WRITE,
              MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) {
         perror(__func__);
         abort();
     }
-    return addr;
 #endif
+    return addr;
 }
 
 /*
@@ -176,18 +204,12 @@ uintptr_t map_rw(uintptr_t addr, size_t size)
  * that every byte in the region is within 2^(range-1) of every byte in the
  * target region.
  */
-[[maybe_unused]] uintptr_t map_reserve_around(size_t size, int range_bits, uintptr_t target,
-                                              size_t target_size)
+Reservation map_reserve_around(size_t size, int range_bits, uintptr_t target,
+                               size_t target_size)
 {
     assert(target % jl_page_size == 0);
     assert(target_size % jl_page_size == 0);
 
-#ifdef _OS_WINDOWS_
-    // Noop: we can do better when we bump the minimum OS version to Windows 10,
-    // where we can use VirtualAlloc2 with MEM_RESERVE_PLACEHOLDER and
-    // MemExtendedParameterAddressRequirements.
-    return 0;
-#else
     // The range covers the whole address space, so any address will do.
     if (range_bits >= (int)(8 * sizeof(uintptr_t)))
         return map_reserve(size);
@@ -203,17 +225,16 @@ uintptr_t map_rw(uintptr_t addr, size_t size)
     uint64_t seed = target ^ 0xdeadbeefdeadbeef;
     uintptr_t hint = target + target_size;
     for (int i = 0; i < 10; ++i) {
-        if (auto addr = map_reserve(hint, size)) {
-            if (inrange(*addr))
-                return *addr;
-            map_remove(*addr, size);
+        if (auto res = map_reserve(hint, size)) {
+            if (inrange(res->addr))
+                return std::move(*res);
+            map_release(std::move(*res), size);
         }
         do {
             intptr_t r = cong((size_t)1 << range_bits, &seed) - half_range;
             hint = LLT_ALIGN(target + target_size + r, jl_page_size);
         } while (!inrange(hint));
     }
-#endif
 
     // Failed to get a desirable address; return anything
     return map_reserve(size);
@@ -454,9 +475,12 @@ struct Block {
 
     void unmap_extra()
     {
+#ifndef _OS_WINDOWS_
+        // On Windows the block is part of a view, which can only be unmapped whole.
         size_t used = LLT_ALIGN(total - avail, jl_page_size);
         if (total - used > 0)
-            map_remove((uintptr_t)ptr + used, total - used);
+            munmap(ptr + used, total - used);
+#endif
     }
 
     bool in_block(const Allocation &a)
@@ -475,8 +499,7 @@ struct SplitPtrBlock : public Block {
 class ROBlockMapper {
 public:
     ROBlockMapper() JL_NOTSAFEPOINT = default;
-    // Map a block at the given (runtime) address.
-    virtual SplitPtrBlock map(uintptr_t addr, size_t size) = 0;
+    virtual SplitPtrBlock map(const Reservation &res, size_t size) = 0;
     virtual Allocation alloc(SplitPtrBlock &block, size_t size, size_t align) = 0;
     virtual void finalize(SplitPtrBlock &block, const Allocation &alloc) = 0;
     virtual void cleanup(SplitPtrBlock &block) = 0;
@@ -497,28 +520,20 @@ public:
 #endif
     }
 
-    SplitPtrBlock map(uintptr_t addr, size_t size) override
+    SplitPtrBlock map(const Reservation &res, size_t size) override
     {
         SplitPtrBlock b;
+        uintptr_t addr = res.addr;
         assert(size > 0 && size % jl_page_size == 0);
 #ifdef _OS_WINDOWS_
-        HANDLE hdl = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr,
-                                       PAGE_EXECUTE_READWRITE, 0, size, nullptr);
-        if (!hdl)
-            abort();
-        // We set the maximum permissions for this to the maximum for this file, and then
-        // VirtualProtect, such that the debugger can still access these
-        // pages and set breakpoints if it wants to.
         b.total = b.avail = size;
-        b.ptr = (char *)MapViewOfFile(hdl, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, 0, 0, size);
-        assert(b.ptr && "Cannot map RX view");
+        b.ptr = (char *)addr;
         DWORD file_mode;
         VirtualProtect(b.ptr, size, PAGE_EXECUTE_READ, &file_mode);
 
-        b.wr_ptr = (char *)MapViewOfFile(hdl, FILE_MAP_ALL_ACCESS, 0, 0, size);
+        b.wr_ptr =
+            (char *)MapViewOfFile(res.mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, size);
         assert(b.wr_ptr && "Cannot map RW view");
-
-        CloseHandle(hdl);
 
         return b;
 #else
@@ -573,7 +588,7 @@ fail:
 #ifdef _OS_WINDOWS_
         UnmapViewOfFile(block.wr_ptr);
 #else
-        map_remove((uintptr_t)block.wr_ptr, block.total);
+        munmap(block.wr_ptr, block.total);
 #endif
     }
 
@@ -639,9 +654,10 @@ public:
         return std::unique_ptr<ROBlockMapper>(new SelfMemMapper());
     }
 
-    SplitPtrBlock map(uintptr_t addr, size_t size) override
+    SplitPtrBlock map(const Reservation &res, size_t size) override
     {
         SplitPtrBlock b{};
+        uintptr_t addr = res.addr;
         assert(size > 0 && size % jl_page_size == 0);
         b.ptr = (char *)addr;
         b.avail = b.total = size;
@@ -737,12 +753,12 @@ public:
             // other code).
             size_rx = LLT_ALIGN(LLT_ALIGN(size_rx, align_rx), jl_page_size);
             size_rw = LLT_ALIGN(LLT_ALIGN(size_rw, align_rw), jl_page_size);
-            uintptr_t base = map_reserve(size_rx + size_rw);
+            Reservation res = map_reserve(size_rx + size_rw);
             if (size_rx > 0) {
-                new_rx = rx_mapper->map(base, size_rx);
+                new_rx = rx_mapper->map(res, size_rx);
                 rx = &*new_rx;
             }
-            new_rw = Block::map(base + size_rx, size_rw);
+            new_rw = Block::map(res.addr + size_rx, size_rw);
             rw = &*new_rw;
         }
         else if (!rx_block.can_alloc(size_rx, align_rx) ||
@@ -808,27 +824,21 @@ protected:
 
     void alloc_blocks()
     {
-        uintptr_t block;
-#ifdef _OS_WINDOWS_
-        // Without Win10+, we'll just map the RW and RX sections right after
-        // each other and use the large code model.
-        block = 0;
-#else
+        Reservation block;
         size_t size = 1u << block_size_bits;
         if (code_lo == 0 && code_hi == 0) {
             block = map_reserve(size);
-            code_lo = block;
-            code_hi = block + size;
+            code_lo = block.addr;
+            code_hi = block.addr + size;
         }
         else {
             block = map_reserve_around(size, CALL_RANGE, code_lo, code_hi - code_lo);
-            code_lo = std::min(code_lo, block);
-            code_hi = std::max(code_hi, block + size);
+            code_lo = std::min(code_lo, block.addr);
+            code_hi = std::max(code_hi, block.addr + size);
         }
-#endif
 
         SplitPtrBlock rx = rx_mapper->map(block, rx_block_size);
-        Block rw = Block::map(block + rx.total, rw_block_size);
+        Block rw = Block::map(block.addr + rx.total, rw_block_size);
 
         std::swap(rx_block, rx);
         std::swap(rw_block, rw);
