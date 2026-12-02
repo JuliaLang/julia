@@ -1488,6 +1488,9 @@ endif
 USE_BINARYBUILDER ?= 0
 endif
 
+# TEST ONLY: build LLVM from source to test JuliaLang/llvm-project#72
+USE_BINARYBUILDER_LLVM := 0
+
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
 FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
 ifeq ($(USEGCC)$(FC_VERSION),1)
