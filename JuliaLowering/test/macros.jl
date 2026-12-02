@@ -2123,3 +2123,22 @@ end
         gx_nt((1, 2))
     end"""; edition) == 3
 end
+
+@testset "keyword argument names are unhygienic in flisp-compatible expansion" begin
+    kw_mod = Module()
+    jl_eval(kw_mod, raw"""
+    macro kwarg_hygiene_long()
+        quote
+            function $(esc(:f_kwarg_hygiene_long))(x; a::Int=1, kws...)
+                inner() = $(esc(:a)) + a
+                inner()
+            end
+        end
+    end
+    macro kwarg_hygiene_short()
+        :($(esc(:f_kwarg_hygiene_short))(x; a=1) = ($(esc(:a)), a, x))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(kw_mod, "@kwarg_hygiene_long; f_kwarg_hygiene_long(0; a=3)"; edition=JL_OLD_EDITION) == 6
+    @test jl_eval(kw_mod, "@kwarg_hygiene_short; f_kwarg_hygiene_short(0; a=3)"; edition=JL_OLD_EDITION) == (3, 3, 0)
+end

@@ -342,6 +342,50 @@ function apply_32026_hack(st, orig)
     _apply_32026_hack(st, orig.context)
 end
 
+# flisp: macro hygiene does not rename keyword argument names
+# (`keywords-introduced-by`), so escaped code in the function can refer to them.
+function unhygienic_kwarg_names(l::SyntaxTree, r::SyntaxTree)
+    kws = SyntaxList()
+    _collect_hygienic_kwargs!(kws, l)
+    isempty(kws) && return l, r
+    relayer(st) = _relayer_kwarg_names(kws, st)
+    return relayer(l), relayer(r)
+end
+function _collect_hygienic_kwargs!(kws, st::SyntaxTree)
+    @stm st begin
+        [:where x _...] -> _collect_hygienic_kwargs!(kws, x)
+        [:(::) x _] -> _collect_hygienic_kwargs!(kws, x)
+        (_, when=(head(st) in (:call, :tuple, :parameters))) -> for c in children(st)
+            k = head(c)
+            if k === :parameters
+                head(st) === :parameters || _collect_hygienic_kwargs!(kws, c)
+                continue
+            end
+            head(st) === :parameters || continue
+            k === :kw && (c = c[1]; k = head(c))
+            k === :(::) && numchildren(c) == 2 && (c = c[1]; k = head(c))
+            k === :identifier && is_flisp_compat(c) && !is_base_layer(c.context) &&
+                push!(kws, c)
+        end
+        _ -> nothing
+    end
+    return kws
+end
+function _relayer_kwarg_names(kws, st::SyntaxTree)
+    k = head(st)
+    if k === :identifier
+        for kw in kws
+            if syntax_name(kw) == syntax_name(st) && kw.context === st.context
+                return @mknode(st; context=escape_layer(st.context, true))
+            end
+        end
+        return st
+    elseif is_leaf(st) || k === :quote || k === :inert || k === :syntaxinert
+        return st
+    end
+    return mapchildren(c->_relayer_kwarg_names(kws, c), st)
+end
+
 function collect_body_meta(st)
     argmeta = nothing
     mmetas = nothing
@@ -548,6 +592,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         ([:(=) l r], when=(is_eventually_call(l))) -> let
             f_ctx = with(ctx; toplevel=false)
             # no fix_arglist needed, since this func can't be anonymous
+            l, r = unhygienic_kwarg_names(l, r)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(apply_arglist_meta(_dst_fix_vararg_type(l), arg_meta))
             l = apply_32026_hack(l, st)
@@ -560,6 +605,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         ([:(=) l r], when=is_where_arglist(l)) -> rec(ctx, @ast _ st [:function l r])
         [:function l r] -> let
             f_ctx = with(ctx; toplevel=false)
+            l, r = unhygienic_kwarg_names(l, r)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(
                 apply_arglist_meta(_dst_fix_vararg_type(_dst_fix_arglist(l)), arg_meta))
