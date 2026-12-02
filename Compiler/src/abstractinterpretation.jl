@@ -3756,6 +3756,8 @@ function abstract_eval_isdefined_expr(::AbstractInterpreter, e::Expr, sstate::St
             elseif sp.typ === Bottom
                 rt = Const(false)
             end
+        else
+            return RTEffects(Union{}, ErrorException, EFFECTS_THROWS)
         end
     else
         effects = EFFECTS_UNKNOWN
@@ -3888,14 +3890,10 @@ the_exception_info(@nospecialize t) = RTEffects(t, Union{}, Effects(EFFECTS_TOTA
 
 function abstract_eval_static_parameter(::AbstractInterpreter, e::Expr, sv::AbsIntState)
     n = e.args[1]::Int
-    nothrow = false
-    if 1 <= n <= length(sv.sptypes)
-        sp = sv.sptypes[n]
-        rt = sp.typ
-        nothrow = !sp.undef
-    else
-        rt = Any
-    end
+    1 <= n <= length(sv.sptypes) || return RTEffects(Union{}, ErrorException, EFFECTS_THROWS)
+    sp = sv.sptypes[n]
+    rt = sp.typ
+    nothrow = !sp.undef
     exct = nothrow ? Union{} : UndefVarError
     effects = Effects(EFFECTS_TOTAL; nothrow)
     return RTEffects(rt, exct, effects)

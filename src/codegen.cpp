@@ -6715,8 +6715,21 @@ static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name,
     return mark_julia_type(ctx, v, true, jl_any_type);
 }
 
+// Malformed IR can refer to a static parameter that does not exist.
+// Throw for it like the interpreter does.
+static bool emit_sparam_inbounds(jl_codectx_t &ctx, size_t i)
+{
+    jl_method_t *m = ctx.linfo->def.method;
+    if (jl_is_method(m) && i < (size_t)jl_subtype_env_size(m->sig))
+        return true;
+    emit_error(ctx, "could not determine static parameter value");
+    return false;
+}
+
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i)
 {
+    if (!emit_sparam_inbounds(ctx, i))
+        return jl_cgval_t();
     if (jl_svec_len(ctx.linfo->sparam_vals) > 0) {
         jl_value_t *e = jl_sparam_defined_value(jl_svecref(ctx.linfo->sparam_vals, i));
         if (e != NULL) {
@@ -6780,6 +6793,8 @@ static jl_cgval_t emit_isdefined(jl_codectx_t &ctx, jl_value_t *sym, int allow_i
     else if (jl_is_expr(sym)) {
         assert(((jl_expr_t*)sym)->head == jl_static_parameter_sym && "malformed isdefined expression");
         size_t i = jl_unbox_long(jl_exprarg(sym, 0)) - 1;
+        if (!emit_sparam_inbounds(ctx, i))
+            return jl_cgval_t();
         if (jl_svec_len(ctx.linfo->sparam_vals) > 0) {
             jl_value_t *e = jl_svecref(ctx.linfo->sparam_vals, i);
             if (jl_sparam_defined_value(e) != NULL) {

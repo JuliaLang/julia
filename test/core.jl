@@ -5850,6 +5850,21 @@ missing_tvar(::T...) where {T} = T
 @test missing_tvar(1, 2, 3) === Int
 @test_throws MethodError missing_tvar(1, 2, "3")
 
+# issue #62991: an out-of-range static parameter used to crash codegen
+@eval sparam_oob() = $(Expr(:static_parameter, 1))
+@eval sparam_oob(::T) where {T} = $(Expr(:static_parameter, 2))
+@eval sparam_oob_isdefined() = $(Expr(:isdefined, Expr(:static_parameter, 1)))
+@test_throws ErrorException("could not determine static parameter value") sparam_oob()
+@test_throws ErrorException("could not determine static parameter value") sparam_oob(1)
+@test_throws ErrorException("could not determine static parameter value") sparam_oob_isdefined()
+@eval @inline sparam_oob_inlined(x) = (x + 1; $(Expr(:static_parameter, 1)))
+sparam_oob_caller(x) = sparam_oob_inlined(x)
+@test_throws ErrorException("could not determine static parameter value") sparam_oob_caller(1)
+sparam_oob_catch() = try sparam_oob() catch e; e isa ErrorException end
+sparam_oob_isdefined_catch() = try sparam_oob_isdefined() catch e; e isa ErrorException end
+@test sparam_oob_catch()
+@test sparam_oob_isdefined_catch()
+
 # issue #19059 - test for lowering of `let` with assignment not adding Box in simple cases
 contains_Box(e::GlobalRef) = (e.name === :Box)
 contains_Box(@nospecialize(e)) = false

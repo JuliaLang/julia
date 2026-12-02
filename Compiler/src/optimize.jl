@@ -446,8 +446,14 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
         if head === :static_parameter
             # if we aren't certain enough about the type, it might be an UndefVarError at runtime
             sptypes = isa(src, IRCode) ? src.sptypes : src.ir.sptypes
-            nothrow = !sptypes[args[1]::Int].undef
+            n = args[1]::Int
+            nothrow = 1 <= n <= length(sptypes) && !sptypes[n].undef
             return (true, nothrow, nothrow)
+        elseif head === :isdefined && isexpr(args[1], :static_parameter)
+            # an out-of-range static parameter throws
+            sptypes = isa(src, IRCode) ? src.sptypes : src.ir.sptypes
+            nothrow = 1 <= (args[1]::Expr).args[1]::Int <= length(sptypes)
+            return (false, nothrow, nothrow)
         end
         if head === :call
             f = argextype(args[1], src)

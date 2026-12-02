@@ -1864,6 +1864,11 @@ function insert_spval!(insert_node!::Inserter, spvals_ssa::SSAValue, spidx::Int,
     return (ret, tcheck_not)
 end
 
+# Malformed IR can refer to a static parameter that does not exist.
+# Throw for it like the runtime does.
+insert_sparam_error!(insert_node!::Inserter) = insert_node!(NewInstruction(
+    Expr(:call, GlobalRef(Core, :throw), ErrorException("could not determine static parameter value")), Union{}))
+
 function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @nospecialize(val),
                             ssa_substitute::SSASubstitute)
     if isa(val, Argument)
@@ -1875,6 +1880,7 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
         sparam_vals = ssa_substitute.mi.sparam_vals
         if head === :static_parameter
             spidx = e.args[1]::Int
+            1 <= spidx <= length(sparam_vals) || return insert_sparam_error!(insert_node!)
             val = sparam_vals[spidx]
             val_uncertain = isa(val, SimpleVector) || has_free_typevars(val)
             if !val_uncertain && val !== Vararg
@@ -1898,6 +1904,7 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
             end
         elseif head === :isdefined && isa(e.args[1], Expr) && e.args[1].head === :static_parameter
             spidx = (e.args[1]::Expr).args[1]::Int
+            1 <= spidx <= length(sparam_vals) || return insert_sparam_error!(insert_node!)
             val = sparam_vals[spidx]
             if !isa(val, SimpleVector)
                 return true

@@ -1042,6 +1042,19 @@ unknown_sparam_nothrow2(x::Ref{Ref{T}}) where T = (T; nothing)
 @test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_nothrow1, (Ref,)))
 @test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_nothrow2, (Ref{Ref{T}} where T,)))
 
+# an out-of-range :static_parameter throws ErrorException
+# https://github.com/JuliaLang/julia/issues/62991
+@eval sparam_oob() = $(Expr(:static_parameter, 1))
+@eval sparam_oob_isdefined() = $(Expr(:isdefined, Expr(:static_parameter, 1)))
+@eval @inline sparam_oob_inlined(x) = (x + 1; $(Expr(:static_parameter, 1)))
+@eval @inline sparam_oob_isdefined_inlined(x) = (x + 1; $(Expr(:isdefined, Expr(:static_parameter, 1))))
+sparam_oob_caller(x) = sparam_oob_inlined(x)
+sparam_oob_isdefined_caller(x) = sparam_oob_isdefined_inlined(x)
+@test !Compiler.is_nothrow(Base.infer_effects(sparam_oob_isdefined, ()))
+@test Base.infer_exception_type(sparam_oob, ()) === ErrorException
+@test only(code_typed(sparam_oob_caller, (Int,)))[2] === Union{}
+@test only(code_typed(sparam_oob_isdefined_caller, (Int,)))[2] === Union{}
+
 # purely abstract recursion should not taint :terminates
 # https://github.com/JuliaLang/julia/issues/48983
 abstractly_recursive1() = abstractly_recursive2()
