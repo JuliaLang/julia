@@ -1815,6 +1815,11 @@ end
     @test_throws LoweringError jl_eval(test_mod, :(f_va_type_bad(xs::$va, a) = 1))
 end
 
+@testset "function named `_`" begin
+    @test JL.include_string(test_mod, "f_underscore_local() = (_(a) = a; 3); f_underscore_local()") == 3
+    @test JL.include_string(test_mod, "struct UnderscoreInner; x; _() = nothing; end; length(methods(UnderscoreInner))") == 0
+end
+
 @testset "Assigned-to arguments" begin
     # These examples are all macros, since they have specialized de-optimization
     # behavior that sends un-optimized code straight to codegen. Normal compiled

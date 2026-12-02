@@ -3001,6 +3001,10 @@ function expand_function_arg1(ctx, arg)
         _, _, x = expand_function_arg1(ctx, arg[2])
         return true, expand_forms_2(ctx, arg[1]), x
     end
+    # a function named `_` cannot be referenced
+    if head(arg) === :placeholder
+        arg = newsym(ctx, arg, "#_#")
+    end
     aname = @stm arg begin
         [:(::) [:identifier] t] -> arg[1]
         _ -> newsym(ctx, arg, "#self#")
