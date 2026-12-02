@@ -1184,10 +1184,11 @@ static void record_var_occurrence(jl_varbinding_t *vb, jl_stenv_t *e, jl_param_p
             if (vb->occurs_inv < 2)
                 vb->occurs_inv++;
         }
-        else if (param != PARAM_NONE && vb->occurs_cov < 2) {
+        else if (param != PARAM_NONE) {
             // an invariant position no deeper than the var's binder is
             // covariant for the var (`Ref{Tuple{T,T} where T}`)
-            vb->occurs_cov++;
+            if (vb->occurs_cov < 2)
+                vb->occurs_cov++;
         }
         // Always set `max_offset` to `-1` during the 1st round intersection.
         // Would be recovered in `intersect_varargs`/`subtype_tuple_varargs` if needed.
