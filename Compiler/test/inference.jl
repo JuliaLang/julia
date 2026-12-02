@@ -8821,6 +8821,27 @@ readbox(box::UntypedBoxWithParam) = box.x.value
     readbox(UntypedBoxWithParam{T}(x))
 end == Int
 
+# issue #65408: `PartialStruct` of a `NamedTuple` whose names are not known
+# must not treat a `Symbol` field access as an access to a nonexistent field
+@noinline unknown_names65408() = Base.inferencebarrier((:a, :b))::Tuple{Symbol,Symbol}
+function getfield65408()
+    nt = NamedTuple{unknown_names65408()}((rand(), 1.0))
+    return nt.a
+end
+@test Base.infer_return_type(getfield65408, ()) == Float64
+let 𝕃 = Compiler.fallback_lattice
+    nt = Compiler.PartialStruct(𝕃, NamedTuple{N,Tuple{Float64,Float64}} where N,
+        Union{Nothing,Bool}[false, false], Any[Float64, Const(1.0)])
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:a)) == Float64
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(2)) == Const(1.0)
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(3)) === Union{}
+    nt = Compiler.PartialStruct(𝕃, NamedTuple{(:a,:b),T} where T<:Tuple{Int,Float64},
+        Union{Nothing,Bool}[false, false], Any[Int, Const(1.0)])
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(1)) == Int
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:b)) == Const(1.0)
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:c)) === Union{}
+end
+
 # A constructor call where one argument is `Any`-typed forces the corresponding
 # sparam (M) to be unresolved. Inference must still tighten the *other* sparam
 # (B) from its declared `<:Tuple` to `<:Tuple{Vector}`.
