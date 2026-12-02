@@ -1803,6 +1803,18 @@ end
              1,2,3); edition=JL_NEW_EDITION) == (1,2,3)
 end
 
+@testset "final argument typed `x::(T...)`" begin
+    va = Expr(:..., :Int)
+    @test jl_eval(test_mod, :(f_va_type(a, xs::$va) = (a, xs); f_va_type(1, 2, 3))) == (1, (2, 3))
+    @test jl_eval(test_mod, :(((a, xs::$va) -> xs)(1, 2, 3))) == (2, 3)
+    @test jl_eval(test_mod, :(function f_va_type_anon(::$va); 1; end; f_va_type_anon(1, 2))) == 1
+    @test jl_eval(test_mod, :(f_va_type_meta(@nospecialize(xs::$va)) = xs; f_va_type_meta(1, 2))) == (1, 2)
+    @test jl_eval(test_mod, :(f_va_type_destruct((x, y)::$va) = (x, y); f_va_type_destruct(1, 2))) == (1, 2)
+    jl_eval(test_mod, :(macro m_va_type(xs::$(Expr(:..., :Any))); QuoteNode(xs); end))
+    @test length(JL.include_string(test_mod, "@m_va_type 1 2")) == 2
+    @test_throws LoweringError jl_eval(test_mod, :(f_va_type_bad(xs::$va, a) = 1))
+end
+
 @testset "Assigned-to arguments" begin
     # These examples are all macros, since they have specialized de-optimization
     # behavior that sends un-optimized code straight to codegen. Normal compiled

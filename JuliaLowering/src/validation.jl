@@ -802,6 +802,12 @@ vst1_pparam_va(vcx, st; eq_is_kw) = @stm st begin
     ([:(=) [:... va] val], when=eq_is_kw) ->
         vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(vcx, val)
     [:... va] -> vst1_pparam_typed_tuple(vcx, va)
+    # flisp: `x::(T...)` is `x::T...`
+    [:(::) [:tuple _...] [:... t]] -> vst1_pparam_simple_tuple(vcx, st[1]) &
+        vst1(with(vcx; readable_underscore=true), t)
+    [:(::) id [:... t]] -> vst1_ident(vcx, id; lhs=true) &
+        vst1(with(vcx; readable_underscore=true), t)
+    [:(::) [:... t]] -> vst1(with(vcx; readable_underscore=true), t)
     _ -> unknown()
 end
 

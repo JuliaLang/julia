@@ -225,6 +225,34 @@ function apply_arg_meta(st, meta::Union{Nothing, Symbol, Dict{String, Symbol}})
     end
 end
 
+# flisp: a final positional `x::(T...)` is `x::T...`
+function _dst_fix_vararg_type(st::SyntaxTree)
+    @stm st begin
+        [:where x tvs...] -> let fixed = _dst_fix_vararg_type(x)
+            fixed == x ? st : @ast _ st [:where fixed tvs...]
+        end
+        [:(::) [:call _...] t] -> let fixed = _dst_fix_vararg_type(st[1])
+            fixed == st[1] ? st : @ast _ st [:(::) fixed t]
+        end
+        [:call _ _ _...] -> _dst_fix_last_vararg_type(st)
+        [:tuple _ _...] -> _dst_fix_last_vararg_type(st)
+        _ -> st
+    end
+end
+function _dst_fix_last_vararg_type(st::SyntaxTree)
+    k = head(st)
+    fixed = _dst_fix_vararg_arg(st[end])
+    fixed == st[end] ? st : @ast _ st [k st[1:end-1]... fixed]
+end
+_dst_fix_vararg_arg(arg::SyntaxTree) = @stm arg begin
+    [:(::) x [:... t]] -> @ast _ arg [:... [:(::) x t]]
+    [:(::) [:... t]] -> @ast _ arg [:... [:(::) t]]
+    [:meta s x] -> let fixed = _dst_fix_vararg_arg(x)
+        fixed == x ? arg : @ast _ arg [:meta s fixed]
+    end
+    _ -> arg
+end
+
 function apply_arglist_meta(st, meta::Union{Nothing, Symbol, Dict{String, Symbol}})
     @stm st begin
         [:where x tvs...] -> let fixed = apply_arglist_meta(x, meta)
@@ -521,7 +549,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             f_ctx = with(ctx; toplevel=false)
             # no fix_arglist needed, since this func can't be anonymous
             arg_meta, method_metas = collect_body_meta(r)
-            l = force_readable_sparams(apply_arglist_meta(l, arg_meta))
+            l = force_readable_sparams(apply_arglist_meta(_dst_fix_vararg_type(l), arg_meta))
             l = apply_32026_hack(l, st)
             @ast _ st [:function
                 rec(ctx, l)
@@ -534,7 +562,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             f_ctx = with(ctx; toplevel=false)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(
-                apply_arglist_meta(_dst_fix_arglist(l), arg_meta))
+                apply_arglist_meta(_dst_fix_vararg_type(_dst_fix_arglist(l)), arg_meta))
             l = apply_32026_hack(l, st)
             @ast _ st [:function
                 rec(ctx, l)
@@ -544,7 +572,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             f_ctx = with(ctx; toplevel=false)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(
-                apply_arglist_meta(_dst_fix_arglist(l), arg_meta))
+                apply_arglist_meta(_dst_fix_vararg_type(_dst_fix_arglist(l)), arg_meta))
             @ast _ st [:->
                 rec(ctx, l)
                 _dst_function_body(f_ctx, st, r, method_metas)]
@@ -553,7 +581,8 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             arg_meta, method_metas = collect_body_meta(r)
             r2 = rec(with(ctx; toplevel=false), r)
             isnothing(method_metas) || (r2 = setmeta(r2, :method_metas, method_metas))
-            @ast _ st [:macro rec(ctx, apply_arglist_meta(l, arg_meta)) r2]
+            l = apply_arglist_meta(_dst_fix_vararg_type(l), arg_meta)
+            @ast _ st [:macro rec(ctx, l) r2]
         end
         [:do [:call f args...] lam] -> let
             @ast _ st [:call rec(ctx, f) rec(ctx, lam) dst_sink_parameters(ctx, args)...]
