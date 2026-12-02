@@ -2364,10 +2364,10 @@ function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
             end
             if va === nothing
                 params[i] = param
-            elseif isdefined(va, :N)
-                params[i] = Vararg{param, va.N}
             else
-                params[i] = Vararg{param}
+                params[i] = isdefined(va, :N) ? Vararg{param, va.N} : Vararg{param}
+                # a `PartialStruct`'s trailing `Vararg` field mirrors the type's
+                argtypes[i] = params[i]
             end
         end
     end

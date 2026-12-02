@@ -2517,6 +2517,11 @@ let tuple_tfunc(@nospecialize xs...) =
     @test tuple_tfunc(Vararg{Type{Int}}) === Tuple{Vararg{Type}}
     @test tuple_tfunc(Vararg{Core.TypeEgal{Int}}) === Tuple{Vararg{DataType}}
     @test tuple_tfunc(Int, Vararg{Union{Int,Type{Int}}, 2}) === Tuple{Int, Vararg{Union{Int,Type}, 2}}
+    # and a `PartialStruct` keeps its trailing `Vararg` field in sync with its type
+    let a = tuple_tfunc(Const(1), Vararg{Type{Vector}}), b = tuple_tfunc(Const(1), Vararg{Type})
+        @test a isa Core.PartialStruct && a.fields[end] === Vararg{Type}
+        @test Compiler.is_lattice_equal(Compiler.fallback_lattice, a, b)
+    end
 end
 tuple_splat_isa(v::Vector{Type{Int}}) = tuple(v...) isa Tuple{Vararg{Type{Int}}}
 @test !tuple_splat_isa(Type{Int}[Int, Int])
