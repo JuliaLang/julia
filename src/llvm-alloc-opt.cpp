@@ -1129,6 +1129,8 @@ bool Optimizer::hasRefStoreAfterPreserve()
 {
     if (use_info.preserves.empty() || !use_info.refstore)
         return false;
+    if (use_info.has_unknown_objref)
+        return true;
     auto &DT = getDomTree();
     for (auto &memop: use_info.memops) {
         auto &field = memop.second;

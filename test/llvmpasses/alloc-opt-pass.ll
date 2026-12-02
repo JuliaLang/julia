@@ -390,6 +390,25 @@ define void @legal_int_i64() {
 }
 ; CHECK-LABEL: }{{$}}
 
+; Test that the same holds for a store at an unknown offset
+; CHECK-LABEL: @preserve_unknown_ref_store_after_begin
+; CHECK: call{{.*}}@julia.gc_alloc_obj
+; CHECK: store ptr addrspace(10) %b
+; CHECK: ret void
+define void @preserve_unknown_ref_store_after_begin(ptr addrspace(10) %b, i64 %i) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %f = getelementptr inbounds ptr addrspace(10), ptr addrspace(11) %v_derived, i64 %i
+  store ptr addrspace(10) %b, ptr addrspace(11) %f, align 8, !tbaa !20
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
 ; Test that atomicrmw on a non-escaping ref field is lowered to load+store
 ; CHECK-LABEL: @atomicrmw_ref_split
 ; CHECK-NOT: @julia.gc_alloc_obj
