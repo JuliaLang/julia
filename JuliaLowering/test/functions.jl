@@ -1782,33 +1782,20 @@ end
 end
 
 @testset "assignment to where-wrapped-tuple" begin
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a,b,c::T)     where T<:U where U<:Any) = (a,b,c))(1,2,3)") == (1,2,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1)") == (1,0,0)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2)") == (1,2,0)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2,3)") == (1,2,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T...)      where T<:U where U<:Any) = (a...,))(1,2,3)") == (1,2,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T;)        where T<:U where U<:Any) = a)(1)") == 1
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1)") == (1,2)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1;b=3)") == (1,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))()") == (0,2)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1)") == (1,2)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(;b=3)") == (0,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1;b=3)") == (1,3)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "(a=0;b=2;c=3) where T = nothing")
-    @test_throws LoweringError jl_eval(
+    @test JL.include_string(test_mod, "(((a,b,c::T)     where T<:U where U<:Any) = (a,b,c))(1,2,3)") == (1,2,3)
+    @test JL.include_string(test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1)") == (1,0,0)
+    @test JL.include_string(test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2)") == (1,2,0)
+    @test JL.include_string(test_mod, "(((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2,3)") == (1,2,3)
+    @test JL.include_string(test_mod, "(((a::T...)      where T<:U where U<:Any) = (a...,))(1,2,3)") == (1,2,3)
+    @test JL.include_string(test_mod, "(((a::T;)        where T<:U where U<:Any) = a)(1)") == 1
+    @test JL.include_string(test_mod, "(((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1)") == (1,2)
+    @test JL.include_string(test_mod, "(((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1;b=3)") == (1,3)
+    @test JL.include_string(test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))()") == (0,2)
+    @test JL.include_string(test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1)") == (1,2)
+    @test JL.include_string(test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(;b=3)") == (0,3)
+    @test JL.include_string(test_mod, "(((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1;b=3)") == (1,3)
+    @test_throws LoweringError JL.include_string(test_mod, "(a=0;b=2;c=3) where T = nothing")
+    @test jl_eval(
         test_mod,
         Expr(:call,
              Expr(:(=), Expr(:where, Expr(:where, Expr(:..., :a))),

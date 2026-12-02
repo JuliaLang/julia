@@ -529,6 +529,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         end
         [:function [:identifier]] ->
             @ast _ st [:function apply_32026_hack(st[1], st)]
+        ([:(=) l r], when=is_where_arglist(l)) -> rec(ctx, @ast _ st [:function l r])
         [:function l r] -> let
             f_ctx = with(ctx; toplevel=false)
             arg_meta, method_metas = collect_body_meta(r)

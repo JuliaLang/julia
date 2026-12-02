@@ -966,7 +966,7 @@ vst1_assign(vcx, st; in_const = false) = @stm st begin
     # This case handles a proper function declaration (= (call ...) ...) form.
     # `vst1_assign_lhs_nontuple` also accepts call forms, but that is a lowering
     # bug where the "function body" is evaluated immediately
-    ([:(=) l r], when=is_eventually_call(l)) -> vst1_function(vcx, st)
+    ([:(=) l r], when=is_eventually_call(l) || is_where_arglist(l)) -> vst1_function(vcx, st)
     [:(=) l r] -> vst1_assign_lhs(vcx, l; in_const) & vst1(vcx, r)
     [:(=) _...] -> @fail(st, "malformed assignment")
     _ -> unknown()

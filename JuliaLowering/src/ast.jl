@@ -334,6 +334,11 @@ function is_eventually_call(ex::SyntaxTree)
     return k == :call || ((k == :where || k == :(::)) && is_eventually_call(ex[1]))
 end
 
+# `(a, b) where T = body` is an anonymous function, like `function (a, b) where T ... end`
+function is_where_arglist(ex::SyntaxTree)
+    return head(ex) === :where && (head(ex[1]) in (:tuple, :block, :...) || is_where_arglist(ex[1]))
+end
+
 function find_parameters_ind(exs)
     i = length(exs)
     while i >= 1
