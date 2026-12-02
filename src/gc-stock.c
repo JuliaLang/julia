@@ -4619,13 +4619,14 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
             offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
             if (allocsz + offs < allocsz)
                 jl_throw(jl_memory_exception);
-            allocsz += offs;
-            b = malloc_page_align(allocsz);
+            b = malloc_page_align(allocsz + offs);
             if (b != NULL && jl_hugepage_size > 0) {
+                // decided on the size without the offset, so that it does not depend on the offset
                 size_t leftover = jl_hugepage_size - (allocsz % jl_hugepage_size);
                 if ((leftover <= allocsz / 4) || (leftover == jl_hugepage_size))  // limit fragmentation
-                    madvise(b, allocsz, MADV_HUGEPAGE);
+                    madvise(b, allocsz + offs, MADV_HUGEPAGE);
             }
+            allocsz += offs;
         }
         else {
             b = malloc_cache_align(allocsz);
