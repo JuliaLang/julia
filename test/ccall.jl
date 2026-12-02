@@ -2286,6 +2286,12 @@ union_convert_ptr(w) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{Cvoid},), w)
 @test union_convert_ptr(UnionConvertPtr(2)) == Ptr{Cvoid}(1)
 @test_throws TypeError union_convert_ptr(UnionConvertPtr(3))
 
+# #64383: returning a field-less mutable struct allocates a new instance
+mutable struct EmptyMutableReturn end
+empty_mutable_return() = ccall(:jl_flush_cstdio, EmptyMutableReturn, ())
+@test empty_mutable_return() isa EmptyMutableReturn
+@test empty_mutable_return() !== empty_mutable_return()
+
 @generated function generated_world_counter()
     return :($(Base.get_world_counter()))
 end
