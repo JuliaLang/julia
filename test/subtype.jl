@@ -3666,6 +3666,16 @@ end
     end
 end
 
+# a variable bound inside an invariant parameter is diagonal in a tuple there
+let Y = (Val{Tuple{Vararg{T,N}} where T} where N)
+    @test !(Val{Tuple{Any,Any}} <: Y)
+    @test !(Val{Tuple{Int,Int}} <: Y)
+    @test Val{Tuple{Any}} <: Y
+    @test Val{Tuple{T,T} where T} <: Y
+    @test !(Val{Tuple{Any,Any}} <: (Val{Tuple{T,T,Vararg{T,N}} where T} where N))
+    @test !((Pair{Tuple{Any,Any},S} where S) <: (Pair{Tuple{Vararg{T,N}} where T,S} where {N,S}))
+end
+
 # issue #63037
 @testintersect(
     Matrix{S} where S<:(Union{Missing,U} where U<:Number),
