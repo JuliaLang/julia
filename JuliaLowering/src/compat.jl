@@ -326,8 +326,10 @@ function _note_32026_hack!(st, expansion_sc::SyntaxContext)
     st
 end
 _apply_32026_hack(st, sc::SyntaxContext) = @stm st begin
-    ([:identifier], when=st.mod===nothing && st.context.layer===sc.layer) ->
-        @mknode(st; mod=sc.layer.mod)
+    # a name escaped into an enclosing expansion is a global of that macro's module
+    ([:identifier], when=st.mod===nothing && (st.context.layer===sc.layer ||
+        is_flisp_compat(st) && !is_base_layer(st.context))) ->
+        @mknode(st; mod=syntax_module(st.context))
     [:call x args...] -> head(x) === :(::) ? st :
         @ast _ st [:call _apply_32026_hack(x, sc) args...]
     [:where x args...] -> @ast _ st [:where _apply_32026_hack(x, sc) args...]

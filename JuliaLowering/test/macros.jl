@@ -2157,3 +2157,18 @@ end
     @test jl_eval(ns_mod, "@nospecialize_hygiene; f_nospecialize_hygiene(1, 2, 3; k=4)";
                   edition=JL_OLD_EDITION) == (1, 1, (2, 3), 4)
 end
+
+@testset "function name escaped into an enclosing flisp-compatible expansion" begin
+    nested_mod = Module()
+    jl_eval(nested_mod, raw"""
+    module A
+    import Base: +
+    struct L end
+    macro inner(f); f = esc(f); :($f(x::L) = "inner"); end
+    macro outer(); quote; @inner foo; @inner +; end; end
+    end
+    """; edition=JL_OLD_EDITION)
+    jl_eval(nested_mod, "A.@outer"; edition=JL_OLD_EDITION)
+    @test nested_mod.A.foo(nested_mod.A.L()) == "inner"
+    @test +(nested_mod.A.L()) == "inner"
+end
