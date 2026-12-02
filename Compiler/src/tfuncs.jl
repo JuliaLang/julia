@@ -1240,13 +1240,12 @@ end
         sty = unwrap_unionall(s)::DataType
         if isa(name, Const)
             nv = _getfield_fieldindex(sty, name)
-            if isa(nv, Int)
-                if nv < 1
-                    return Bottom
-                elseif nv ≤ length(s00.fields)
-                    setfield && isconst(sty, nv) && return Bottom
-                    return unwrapva(s00.fields[nv])
-                end
+            # `nv` is 0 both for a name that is not a field and for every name of a
+            # `NamedTuple` whose names are not known, so only the type-level tfunc
+            # below can tell whether such an access throws
+            if isa(nv, Int) && 1 ≤ nv ≤ length(s00.fields)
+                setfield && isconst(sty, nv) && return Bottom
+                return unwrapva(s00.fields[nv])
             end
         end
         s00 = s
