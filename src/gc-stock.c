@@ -4586,9 +4586,6 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 // allocating blocks for Arrays and Strings
 
 #define GC_LARGE_MALLOC_SZ (1u << 18)
-#ifdef MADV_HUGEPAGE
-static _Atomic(size_t) large_malloc_counter;
-#endif
 
 // whether `jl_gc_managed_malloc(sz)` returns a pointer offset into its first page
 int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT
@@ -4616,9 +4613,8 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
         if (allocsz >= GC_LARGE_MALLOC_SZ) {
-            // stagger the start so that equal-size buffers do not share their low address bits
-            size_t pagesz = jl_getpagesize();
-            offs = (jl_atomic_fetch_add_relaxed(&large_malloc_counter, 1) * JL_CACHE_BYTE_ALIGNMENT) & (pagesz - 1);
+            // randomize the start so that equal-size buffers do not share their low address bits
+            offs = cong(jl_getpagesize() / JL_CACHE_BYTE_ALIGNMENT, &ptls->rngseed) * JL_CACHE_BYTE_ALIGNMENT;
             if (allocsz + offs < allocsz)
                 jl_throw(jl_memory_exception);
             allocsz += offs;
