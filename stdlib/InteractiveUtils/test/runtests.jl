@@ -1427,7 +1427,12 @@ const _interactiveutils_some_var_ = 0
         run(pipeline(`$(Base.julia_cmd()) --startup-file=no --trace-compile=$path -e $script`, stderr=devnull))
         read(path, String)
     end
-    recompiled = filter(l -> occursin("# recompile", l) && occursin("Base.Compiler.", l), split(trace, '\n'))
+    # Printing the code (`Base.Compiler.IRShow`) runs in the current world, so what the
+    # definitions invalidated in it is compiled again: only the compiler itself must not be
+    recompiled = filter(split(trace, '\n')) do l
+        occursin("# recompile", l) && occursin("Base.Compiler.", l) &&
+            !occursin(r"^precompile\(Tuple\{(typeof\()?Base\.Compiler\.IRShow\.", l)
+    end
     @test isempty(recompiled)
 end
 

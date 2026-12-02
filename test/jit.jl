@@ -535,7 +535,7 @@ end
 end
 
 # Callees called only where they might not run are compiled when first called (see
-# `stmts_sure_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
+# `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.
 @noinline deferred_neg(x) = throw(ArgumentError(string("negative: ", x)))
 @noinline deferred_double(x) = 2x
@@ -562,6 +562,39 @@ function deferred_close(fd::Cint)
     ret == -1 && deferred_errno()
     return ret
 end
+# only for `likely_to_run_invokes`, which does not run them
+function deferred_loop_branch(c::Bool, n::Int)
+    y = 0
+    while y < n
+        c && (y += deferred_step(y))
+        y += deferred_double(y)
+    end
+    return y
+end
+@noinline deferred_bump(r) = (r[] += 1; nothing)
+function deferred_forever_branch(c::Bool, r::Ref{Int})
+    while true
+        c && deferred_bump(r)
+    end
+end
+deferred_once_branch(c::Bool, r::Ref{Int}) = (c && deferred_bump(r); nothing)
+function deferred_loop_in_branch(c::Bool, n::Int)
+    y = 0
+    if c
+        for i in 1:n
+            y += deferred_step(i)
+        end
+    end
+    return y
+end
+function deferred_loop_break(c::Bool, n::Int)
+    y = 0
+    for i in 1:n
+        c && break
+        y += deferred_step(i)
+    end
+    return y
+end
 
 function is_compiled(f, argtypes)
     @nospecialize
@@ -569,30 +602,42 @@ function is_compiled(f, argtypes)
     return isdefined(mi, :cache) && mi.cache.invoke != C_NULL
 end
 
-# whether each `:invoke` in the optimized code of `f` is sure to run, by callee name
-function sure_to_run_invokes(f, argtypes)
+# whether each `:invoke` in the optimized code of `f` is likely to run, by callee name
+function likely_to_run_invokes(f, argtypes)
     @nospecialize
     src = only(code_typed(f, argtypes))[1]
-    sure = Base.Compiler.stmts_sure_to_run(src.code)
+    likely = Base.Compiler.stmts_likely_to_run(src.code)
     calls = Dict{Symbol,Bool}()
     for (i, stmt) in enumerate(src.code)
         Meta.isexpr(stmt, :invoke) || continue
         target = stmt.args[1]
         mi = target isa CodeInstance ? target.def : target
-        calls[mi.def.name] = sure[i]
+        calls[mi.def.name] = likely[i]
     end
     return calls
 end
 
-@testset "statements sure to run" begin
+@testset "statements likely to run" begin
     # error paths and branches that may not be taken are not; loop bodies are
-    @test sure_to_run_invokes(deferred_caller, (Int,)) ==
+    @test likely_to_run_invokes(deferred_caller, (Int,)) ==
         Dict(:deferred_neg => false, :deferred_double => true, :deferred_step => true)
-    @test sure_to_run_invokes(deferred_branch, (Int,)) ==
+    @test likely_to_run_invokes(deferred_branch, (Int,)) ==
         Dict(:deferred_double => false, :deferred_step => false)
     # code that always throws runs up to the throw
-    @test sure_to_run_invokes(deferred_throws, (Int,)) ==
+    @test likely_to_run_invokes(deferred_throws, (Int,)) ==
         Dict(:deferred_double => true, :deferred_neg => true)
+    # a loop is assumed to complete an iteration, but not to take a branch in its body
+    @test likely_to_run_invokes(deferred_loop_branch, (Bool, Int)) ==
+        Dict(:deferred_step => false, :deferred_double => true)
+    @test likely_to_run_invokes(deferred_forever_branch, (Bool, Base.RefValue{Int})) ==
+        Dict(:deferred_bump => false)
+    @test likely_to_run_invokes(deferred_once_branch, (Bool, Base.RefValue{Int})) ==
+        Dict(:deferred_bump => false)
+    @test likely_to_run_invokes(deferred_loop_in_branch, (Bool, Int)) ==
+        Dict(:deferred_step => false)
+    # nor to leave it early
+    @test likely_to_run_invokes(deferred_loop_break, (Bool, Int)) ==
+        Dict(:deferred_step => true)
 end
 
 @testset "callees that might not run are compiled when first called" begin
