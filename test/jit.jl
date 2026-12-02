@@ -65,6 +65,8 @@ module M3
     bar(x) = foo(x)
 end
 Base.return_types(M3.bar, (Int,))
+# (not in the block below: a `ccall` would have it compiled, and `M3.bar(1)` run by inference)
+const jit_defers_callees = ccall(:jl_jit_defers_callees, Cint, ()) != 0
 let mi = Base.method_instance(M3.foo, (Int,))
     ci = mi.cache
     # Precondition for the scenario: inference cached foo's CodeInstance without
@@ -73,6 +75,9 @@ let mi = Base.method_instance(M3.foo, (Int,))
     @test ci isa CodeInstance
     @test ci.invoke == Ptr{Nothing}(0)
     @test precompile(M3.bar, (Int,))
+    # `foo` is compiled when `bar` first calls it, where the JIT has stubs for that
+    @test (ci.invoke == Ptr{Nothing}(0)) == jit_defers_callees
+    @test M3.bar(1) == 2
     @test ci.invoke != Ptr{Nothing}(0)
     @test ci.specptr != Ptr{Nothing}(0)
 end
@@ -533,5 +538,21 @@ end
         @test ccall(:semget, Cint, (Cint, Cint, Cint), key, 0, 0) == -1
     end
 end
+
+# A callee that is compiled when it is first called gets its arguments intact,
+# including those in wide vector registers
+module LazyVec
+const V{N} = NTuple{N,VecElement{Float64}}
+mk(N, a) = ntuple(i -> VecElement(a + i), N)
+for N in (2, 4, 8)
+    @eval @noinline $(Symbol(:callee, N))(v::V{$N}, w::V{$N}, x::Float64) =
+        v[$N].value * 1000 + w[1].value + x
+    @eval $(Symbol(:caller, N))(a::Float64) =
+        $(Symbol(:callee, N))(mk($N, a), mk($N, a + 100), a)
+end
+end
+@test LazyVec.caller2(1.0) == 3103.0
+@test LazyVec.caller4(1.0) == 5103.0
+@test LazyVec.caller8(1.0) == 9103.0
 
 sleep(5)  # Avoids problems where we don't respond to Distributed.jl fast enough

@@ -605,6 +605,8 @@ struct InvokeOwner end
 global codegen::IdDict{CodeInstance, CodeInfo} = IdDict{CodeInstance, CodeInfo}()
 Compiler.cache_owner(::InvokeInterp) = InvokeOwner()
 Compiler.codegen_cache(::InvokeInterp) = codegen
+@noinline invoke_interp_callee(x::Int) = x * 3 + 1
+invoke_interp_caller(x::Int) = invoke_interp_callee(x) + 1
 let interp = InvokeInterp()
     source_mode = Compiler.SOURCE_MODE_ABI
     f = (+)
@@ -612,6 +614,13 @@ let interp = InvokeInterp()
     mi = @ccall jl_method_lookup(Any[f, args...]::Ptr{Any}, (1+length(args))::Csize_t, Base.tls_world_age()::Csize_t)::Ref{Core.MethodInstance}
     ci = Compiler.typeinf_ext_toplevel(interp, mi, source_mode)
     @test invoke(f, ci, args...) == 2
+
+    # a callee that is not inlined is compiled by `interp` as well
+    f = invoke_interp_caller
+    args = (5,)
+    mi = @ccall jl_method_lookup(Any[f, args...]::Ptr{Any}, (1+length(args))::Csize_t, Base.tls_world_age()::Csize_t)::Ref{Core.MethodInstance}
+    ci = Compiler.typeinf_ext_toplevel(interp, mi, source_mode)
+    @test invoke(f, ci, args...) == 17
 
     f = error
     args = "test"

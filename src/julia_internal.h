@@ -819,12 +819,24 @@ JL_DLLEXPORT int8_t jl_get_type_infer_preserve_ir(void);
 JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v);
 JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects);
 JL_DLLEXPORT jl_code_info_t *jl_gdbcodetyped1(jl_method_instance_t *mi, size_t world) JL_CANSAFEPOINT;
+// Whether the JIT has stubs for calls to code that is compiled when it is
+// first called (see JuliaOJIT::lazyStub)
+#if (defined(_CPU_X86_64_) && !defined(_OS_WINDOWS_)) || defined(_CPU_AARCH64_)
+#define JL_LAZY_STUBS
+#endif
+JL_DLLEXPORT int jl_jit_defers_callees(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_compile_method_internal(jl_method_instance_t *meth JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
         jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *rettype,
         size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_ci_replace_nulldebuginfo(jl_code_instance_t *ci, jl_debuginfo_t *di) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_mi_cache_has_ci(jl_method_instance_t *mi, jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+// Unpublish the task's reset region (see julia_threads.h) around runtime code
+// whose frames must not be abandoned by a delivered reset. Republishing
+// delivers a cancellation that arrived in the meantime, and may not return.
+JL_DLLEXPORT jl_reset_ctx_t *jl_reset_region_unpublish(jl_task_t *ct) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_reset_region_republish(jl_task_t *ct, jl_reset_ctx_t *reset_ctx);
 JL_DLLEXPORT void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_callptr_t *invoke, void **specptr, int waitcompile) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *srcs) JL_CANSAFEPOINT;
 

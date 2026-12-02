@@ -607,6 +607,18 @@ STATIC_INLINE void reset_region_republish(jl_task_t *ct, jl_reset_ctx_t *reset_c
     reset_region_deliver_pending(ct);
 }
 
+// For runtime code entered from compiled code under a call that may span a
+// published reset region (see jl_lazy_resolve)
+JL_DLLEXPORT jl_reset_ctx_t *jl_reset_region_unpublish(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    return reset_region_unpublish(ct);
+}
+
+JL_DLLEXPORT void jl_reset_region_republish(jl_task_t *ct, jl_reset_ctx_t *reset_ctx)
+{
+    reset_region_republish(ct, reset_ctx);
+}
+
 JL_DLLEXPORT jl_value_t *jl_gc_small_alloc_reset_safe(jl_ptls_t ptls, int offset, int osize,
                                                       jl_value_t *type) JL_CANSAFEPOINT
 {

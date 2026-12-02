@@ -2166,15 +2166,22 @@ function foreign_library_type(@nospecialize(spec), ci::CodeInfo, sptypes::Vector
 end
 
 # collect a list of all code that is needed along with CodeInstance to codegen it fully
+# (with `deferred`, the callees of `:invoke` statements are collected there instead, to
+# be compiled when first called, unless they belong to another interpreter, whose code
+# only it can compile)
 function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vector{VarState};
                          invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
                          trim::Bool = false,
-                         external_linkage::Bool = false)
+                         external_linkage::Bool = false,
+                         deferred::Union{Vector{Any},Nothing} = nothing)
     src = ci.code
     for i = 1:length(src)
         stmt = src[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        if isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
+        if isexpr(stmt, :invoke) && deferred !== nothing &&
+                (edge = stmt.args[1]; edge isa CodeInstance && edge.owner === nothing)
+            push!(deferred, edge)
+        elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
             edge = stmt.args[1]
             # If this CodeInstance is already compiled in the image, and we can
             # link to it, we should do that instead of compiling it again.  With
@@ -2290,7 +2297,10 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     codegen === nothing && return ci
     workqueue = CompilationQueue(; interp)
     push!(workqueue, ci)
-    codeinsts, srcs = Any[], Any[]
+    codeinsts, srcs, deferred = Any[], Any[], Any[]
+    eager = IdSet{Any}()
+    # Compile only `ci`: what it calls is compiled the first time it is called.
+    defer = ccall(:jl_jit_defers_callees, Cint, ()) != 0
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
@@ -2311,6 +2321,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
             if newcallee isa CodeInstance
                 callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
+                callee in eager && push!(eager, newcallee)
                 push!(workqueue, newcallee)
             end
             if newcallee !== callee
@@ -2321,7 +2332,17 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         markinspected!(workqueue, callee)
         mi = get_ci_mi(callee)
         sptypes = sptypes_from_meth_instance(mi)
-        collectinvokes!(workqueue, src, sptypes)
+        # `@force_compile` (as in `@time` and `@allocated`) asks for what a function calls to
+        # be compiled before it runs, so that none of the compiling happens in what they
+        # measure: nothing reached from it is deferred
+        lazy = defer && !(callee in eager || has_force_compile(src))
+        queued = length(workqueue.tocompile)
+        collectinvokes!(workqueue, src, sptypes; deferred = lazy ? deferred : nothing)
+        if defer && !lazy
+            for i = queued+1:length(workqueue.tocompile)
+                push!(eager, workqueue.tocompile[i])
+            end
+        end
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
             valid_worlds = WorldRange(get_inference_world(workqueue.interp))
             cached = find_equivalent_cached_ci(
@@ -2343,7 +2364,40 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         push!(srcs, src)
     end
     ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), codeinsts, srcs)
+    for callee in codeinsts
+        ccall(:jl_drop_deferred_source, Cint, (Any,), callee)
+    end
+    keep_deferred_sources!(codegen, deferred)
     return ci
+end
+
+has_force_compile(src::CodeInfo) =
+    any(stmt -> isexpr(stmt, :meta) && :force_compile in stmt.args, src.code)
+
+# A callee left to be compiled when first called keeps its optimized source until then, as
+# do the callees it calls, which were inferred along with it: inference otherwise discards
+# the source of what is not inlined, and compiling them would mean inferring them again.
+# `jl_drop_deferred_source` discards it once they are compiled or invalidated.
+function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred::Vector{Any})
+    while !isempty(deferred)
+        callee = pop!(deferred)
+        callee isa CodeInstance && callee.owner === nothing && !ci_has_invoke(callee) || continue
+        (@atomic :monotonic callee.inferred) === nothing || continue
+        src = get(codegen, callee, nothing)
+        src isa CodeInfo || continue
+        def = get_ci_mi(callee).def
+        def isa Method || continue
+        # Compressing adds roots to the method, which an image keeps even if it drops the
+        # source, so keep source that it drops uncompressed (see maybe_compress_codeinfo)
+        kept = ccall(:jl_generating_output, Cint, ()) != 0 &&
+            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, callee.ipo_purity_bits) != 0 ?
+            src : ccall(:jl_compress_ir, String, (Any, Any), def, src)
+        (@atomicreplace :release :monotonic callee.inferred nothing => kept).success || continue
+        for stmt in src.code
+            isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+            isexpr(stmt, :invoke) && push!(deferred, stmt.args[1])
+        end
+    end
 end
 
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)

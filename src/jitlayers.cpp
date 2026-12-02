@@ -24,6 +24,8 @@
 #include <llvm/ExecutionEngine/Orc/Debugging/VTuneSupportPlugin.h>
 #include <llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderVTune.h>
 #include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
+#include <llvm/ExecutionEngine/JITLink/aarch64.h>
+#include <llvm/ExecutionEngine/JITLink/x86_64.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/FormattedStream.h>
@@ -54,6 +56,7 @@
 using namespace llvm;
 
 #include "jitlayers.h"
+#include "plt.h"
 #include "julia_assert.h"
 #include "processor.h"
 #include "julia-task-dispatcher.h"
@@ -1884,6 +1887,42 @@ llvm::DataLayout jl_create_datalayout(TargetMachine &TM) {
     return jl_data_layout;
 }
 
+namespace {
+// What the trampoline of a lazy stub passes to jl_plt_resolver (see plt.h)
+struct jl_lazy_entry_t {
+    jl_plt_entry_t plt;
+    jl_code_instance_t *ci;
+    jl_invoke_api_t api;
+};
+}
+
+// Called by jl_plt_resolver when a lazy stub is first called (see
+// JuliaOJIT::lazyStub).  Runs on the stack of the compiled code that called
+// the stub, in place of its callee, with the arguments of the call saved by
+// the resolver: they stay rooted by the caller, as they would be during the
+// call.
+static void *jl_lazy_resolve(jl_plt_entry_t *plt) JL_CANSAFEPOINT
+{
+    auto *entry = (jl_lazy_entry_t *)plt;
+    jl_code_instance_t *CI = entry->ci;
+    // The call may span a reset region of the caller (see
+    // llvm-cancellation-lowering.cpp), which the compiler must not be
+    // interrupted in.
+    jl_task_t *ct = jl_current_task;
+    jl_reset_ctx_t *reset_ctx = jl_reset_region_unpublish(ct);
+    int last_errno = errno;
+    int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
+    if (!jl_is_compiled_codeinst(CI))
+        jl_compile_method_internal(jl_get_ci_mi(CI), ct->world_age);
+    void *Target = jl_ExecutionEngine->lazyTarget(CI, entry->api);
+    jl_atomic_store_release((_Atomic(void *) *)plt->slot, Target);
+    if (jl_options.malloc_log)
+        jl_gc_sync_total_bytes(last_alloc);
+    errno = last_errno;
+    jl_reset_region_republish(ct, reset_ctx);
+    return Target;
+}
+
 JuliaOJIT::JuliaOJIT()
   : TM(createTargetMachine()),
     DL(jl_create_datalayout(*TM)),
@@ -2279,6 +2318,8 @@ void JuliaOJIT::unregisterCI(jl_code_instance_t *CI)
 {
     std::unique_lock Lock{LinkerMutex};
     CISymbols.erase(CI);
+    for (auto API : {JL_INVOKE_ARGS, JL_INVOKE_SPARAM, JL_INVOKE_SPECSIG})
+        LazyStubs.erase({CI, API});
 }
 
 #define addAbsoluteToMap(map,name) \
@@ -2606,6 +2647,13 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
 
     CISymbolPtr *Sym = linkCISymbol(CI);
 
+    // The target CI has no code: link to a stub that has it compiled when it
+    // is first called.
+    if (!Sym) {
+        if (auto Stub = lazyStub(CI, API))
+            return Stub;
+    }
+
     // If !Sym: The target CI was not compiled, so generate a tojlinvoke
     // trampoline that will cause it to be compiled.
     // TODO: replace this with a GOT/PLT mechanism that avoids the jl_invoke
@@ -2631,6 +2679,112 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
 
     assert(Sym->invoke_api == API);
     return Sym->specptr;
+}
+
+// The trampoline that the slot of a lazy stub starts at, which passes its entry
+// to jl_plt_resolver: plt_tramp_asm_*_large in src/arch/<arch>/plt_stubs.inc,
+// assembled, with the offsets of the addresses of the entry and the resolver.
+#if defined(_CPU_X86_64_) && !defined(_OS_WINDOWS_)
+static const uint8_t LazyTrampoline[] = {
+    0x6a, 0x00,                   // pushq   $0
+    0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, // movabsq $entry, %r11
+    0x41, 0x53,                   // pushq   %r11
+    0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, // movabsq $jl_plt_resolver, %r11
+    0x41, 0xff, 0xe3,             // jmpq    *%r11
+};
+enum { LazyTrampolineEntry = 4, LazyTrampolineResolver = 16,
+       LazyPointer64 = jitlink::x86_64::Pointer64 };
+#elif defined(_CPU_AARCH64_)
+static const uint8_t LazyTrampoline[] = {
+    0x90, 0x00, 0x00, 0x58, // ldr x16, 1f
+    0xf0, 0x0f, 0x1f, 0xf8, // str x16, [sp, #-16]!
+    0x90, 0x00, 0x00, 0x58, // ldr x16, 2f
+    0x00, 0x02, 0x1f, 0xd6, // br  x16
+    0, 0, 0, 0, 0, 0, 0, 0, // 1: .quad entry
+    0, 0, 0, 0, 0, 0, 0, 0, // 2: .quad jl_plt_resolver
+};
+enum { LazyTrampolineEntry = 16, LazyTrampolineResolver = 24,
+       LazyPointer64 = jitlink::aarch64::Pointer64 };
+#endif
+
+// A stub is a jump through a slot.  The slot starts at a trampoline that has
+// jl_plt_resolver call jl_lazy_resolve, which compiles CI and points the slot
+// at it.
+orc::SymbolStringPtr JuliaOJIT::lazyStub(jl_code_instance_t *CI, jl_invoke_api_t API)
+{
+#ifdef JL_LAZY_STUBS
+    auto &Stub = LazyStubs[{CI, API}];
+    if (Stub)
+        return Stub;
+    Stub = mangle(Names("lazy#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
+    const Triple &TT = TM->getTargetTriple();
+    auto G = std::make_unique<jitlink::LinkGraph>((*Stub).str(), ES.getSymbolStringPool(), TT,
+                                                  SubtargetFeatures(),
+                                                  jitlink::getGenericEdgeKindName);
+    auto &Data = G->createSection("__lazy_data", orc::MemProt::Read | orc::MemProt::Write);
+    auto &Text = G->createSection("__lazy_text", orc::MemProt::Read | orc::MemProt::Exec);
+    auto Content = [&](const void *P, size_t N) JL_NOTSAFEPOINT {
+        return G->allocateContent(ArrayRef<char>((const char *)P, N));
+    };
+
+    uint8_t Code[sizeof(LazyTrampoline)];
+    memcpy(Code, LazyTrampoline, sizeof(Code));
+    void (*Resolver)(void) = &jl_plt_resolver;
+    memcpy(Code + LazyTrampolineResolver, &Resolver, sizeof(Resolver));
+    auto &TrampB = G->createContentBlock(Text, Content(Code, sizeof(Code)), ExecutorAddr(), 16, 0);
+    auto &Tramp = G->addAnonymousSymbol(TrampB, 0, sizeof(Code), true, false);
+    auto &Slot = jitlink::getAnonymousPointerCreator(TT)(*G, Data, &Tramp, 0);
+    jl_lazy_entry_t Entry = {{jl_lazy_resolve, nullptr}, CI, API};
+    auto &EntryB = G->createContentBlock(Data, Content(&Entry, sizeof(Entry)), ExecutorAddr(),
+                                         alignof(jl_lazy_entry_t), 0);
+    EntryB.addEdge(LazyPointer64, offsetof(jl_lazy_entry_t, plt.slot), Slot, 0);
+    TrampB.addEdge(LazyPointer64, LazyTrampolineEntry,
+                   G->addAnonymousSymbol(EntryB, 0, sizeof(Entry), false, false), 0);
+    auto &StubSym = jitlink::getPointerJumpStubCreator(TT)(*G, Text, Slot);
+    StubSym.setName(Stub);
+    StubSym.setScope(jitlink::Scope::Default);
+
+    if (auto Err = ObjectLayer.add(JD.getDefaultResourceTracker(), std::move(G))) {
+        logAllUnhandledErrors(std::move(Err), errs(), "Failed to define lazy stub in JIT: ");
+        abort();
+    }
+    return Stub;
+#else
+    return {};
+#endif
+}
+
+// What a lazy stub for calls to CI with API is bound to, once CI's method has
+// been compiled.
+void *JuliaOJIT::lazyTarget(jl_code_instance_t *CI, jl_invoke_api_t API)
+{
+    uint8_t Flags;
+    jl_callptr_t Invoke;
+    void *SpecPtr;
+    jl_read_codeinst_invoke(CI, &Flags, &Invoke, &SpecPtr, 1);
+    if (SpecPtr && (Flags & JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR) &&
+        jl_callptr_invoke_api(Invoke) == API)
+        return SpecPtr;
+    // CI was not compiled, or not to the ABI its caller expected, as when it
+    // turns out to return a constant: call it through jl_invoke.
+    orc::SymbolStringPtr Sym;
+    {
+        std::unique_lock Lock{LinkerMutex};
+        auto TSym = ES.intern(Names("tojlinvoke#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
+        Sym = mangle(*TSym);
+        if (auto Err = JD.define(std::make_unique<JLTrampolineMaterializationUnit>(
+                *this, ObjectLayer, TSym, CI, API))) {
+            logAllUnhandledErrors(std::move(Err), errs(), "Failed to define trampoline in JIT: ");
+            abort();
+        }
+    }
+    auto Addr = ::safelookup(ES, {{&JD, orc::JITDylibLookupFlags::MatchAllSymbols}},
+                             orc::SymbolLookupSet(Sym));
+    if (!Addr) {
+        errs() << "Internal error: Lookup failed: " << Addr.takeError() << "\n";
+        abort();
+    }
+    return Addr->at(Sym).getAddress().toPtr<void *>();
 }
 
 jl_code_instance_t *JuliaOJIT::findCompatibleCI(jl_code_instance_t *ci)

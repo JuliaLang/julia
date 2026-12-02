@@ -778,6 +778,7 @@ public:
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    void *lazyTarget(jl_code_instance_t *CI, jl_invoke_api_t API) JL_CANSAFEPOINT;
 
     // Methods mainly for the C API
     Error addExternalModule(orc::JITDylib &JD, orc::ThreadSafeModule TSM, bool ShouldOptimize = false) JL_NOTSAFEPOINT;
@@ -885,6 +886,11 @@ protected:
                                         jl_invoke_api_t API,
                                         const DenseMap<jl_code_instance_t *, jl_code_instance_t *> &EquivMap) JL_NOTSAFEPOINT;
 
+    // Return the stub for calls to CI, which has no code, creating it if
+    // needed, or null if there are no stubs for this target.  Must hold
+    // LinkerMutex.
+    orc::SymbolStringPtr lazyStub(jl_code_instance_t *CI, jl_invoke_api_t API) JL_NOTSAFEPOINT;
+
     // If the provided CodeInstance is neither compiled nor has an ORC symbol in
     // CISymbols, look for a compatible CodeInstance in the MethodInstance's
     // cache that does.  Returns the original CodeInstance if none exists.
@@ -916,6 +922,10 @@ private:
     // this map first, with unregisterCI.
     CISymbolMap CISymbols;
     jl_name_counter_t Names;
+    // Stub symbols by callee and the ABI it is called with.  Protected by
+    // LinkerMutex.
+    DenseMap<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, orc::SymbolStringPtr>
+        LazyStubs;
 
     std::unique_ptr<DLSymOptimizer> DLSymOpt;
 
