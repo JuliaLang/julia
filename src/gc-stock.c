@@ -4605,7 +4605,8 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
             if (flags != NULL) {
                 // stagger the start so that equal-size buffers do not share their low address bits
                 // an odd number of cache lines visits every offset in the page
-                size_t n = ptls->gc_tls_common.heap.large_malloc_count++;
+                // the thread id keeps threads that allocate in step apart
+                size_t n = ptls->gc_tls_common.heap.large_malloc_count++ + (size_t)ptls->tid;
                 offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
                 if (allocsz + offs < allocsz)
                     jl_throw(jl_memory_exception);
