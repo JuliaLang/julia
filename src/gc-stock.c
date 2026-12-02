@@ -870,11 +870,14 @@ void jl_gc_reset_alloc_count(void)
     gc_num.deferred_alloc = 0;
 }
 
-static size_t jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT
+static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
 {
     assert(jl_is_genericmemory(m));
     assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
     char *d = (char*)m->ptr;
+    int isaligned = flags & GC_MALLOCD_ALIGNED;
+    if (flags & GC_MALLOCD_OFFSET)
+        d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
     size_t freed_bytes = memory_block_usable_size(d, isaligned);
     assert(freed_bytes != 0);
     if (isaligned)
@@ -893,13 +896,13 @@ static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *n
     void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
     // filter without preserving order
     while (n < l) {
-        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
         if (gc_marked(jl_astaggedvalue(m)->bits.gc)) {
             n++;
         }
         else {
-            int isaligned = (uintptr_t)lst[n] & 1;
-            *freed += jl_gc_free_memory(m, isaligned);
+            int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
+            *freed += jl_gc_free_memory(m, flags);
             (*nfreed)++;
             l--;
             lst[n] = lst[l];
@@ -4582,6 +4585,21 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 
 // allocating blocks for Arrays and Strings
 
+#define GC_LARGE_MALLOC_SZ (1u << 18)
+#ifdef MADV_HUGEPAGE
+static _Atomic(size_t) large_malloc_counter;
+#endif
+
+// whether `jl_gc_managed_malloc(sz)` returns a pointer offset into its first page
+int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT
+{
+#ifdef MADV_HUGEPAGE
+    return LLT_ALIGN(sz, JL_CACHE_BYTE_ALIGNMENT) >= GC_LARGE_MALLOC_SZ;
+#else
+    return 0;
+#endif
+}
+
 JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
 {
     jl_ptls_t ptls = jl_current_task->ptls;
@@ -4594,11 +4612,18 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
 #endif
+    size_t offs = 0;
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
-        if (allocsz >= 1u<<18u) {
+        if (allocsz >= GC_LARGE_MALLOC_SZ) {
+            // stagger the start so that equal-size buffers do not share their low address bits
+            size_t pagesz = jl_getpagesize();
+            offs = (jl_atomic_fetch_add_relaxed(&large_malloc_counter, 1) * JL_CACHE_BYTE_ALIGNMENT) & (pagesz - 1);
+            if (allocsz + offs < allocsz)
+                jl_throw(jl_memory_exception);
+            allocsz += offs;
             b = malloc_page_align(allocsz);
-            if (jl_hugepage_size > 0) {
+            if (b != NULL && jl_hugepage_size > 0) {
                 size_t leftover = jl_hugepage_size - (allocsz % jl_hugepage_size);
                 if ((leftover <= allocsz / 4) || (leftover == jl_hugepage_size))  // limit fragmentation
                     madvise(b, allocsz, MADV_HUGEPAGE);
@@ -4626,7 +4651,7 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     errno = last_errno;
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
-    return b;
+    return (char*)b + offs;
 }
 
 // Perm gen allocator

@@ -44,8 +44,10 @@ JL_DLLEXPORT jl_genericmemory_t *jl_alloc_genericmemory_unchecked(jl_ptls_t ptls
         data = (char*)m + JL_GENERICMEMORY_INLINE_DATA_OFFSET;
     }
     else {
-        int isaligned = 1; // jl_gc_managed_malloc is always aligned
-        jl_gc_track_malloced_genericmemory(ptls, m, isaligned);
+        int flags = GC_MALLOCD_ALIGNED; // jl_gc_managed_malloc is always aligned
+        if (jl_gc_managed_malloc_is_offset(nbytes))
+            flags |= GC_MALLOCD_OFFSET;
+        jl_gc_track_malloced_genericmemory(ptls, m, flags);
         jl_genericmemory_data_owner_field(m) = (jl_value_t*)m;
     }
     m->ptr = data;
@@ -167,7 +169,7 @@ JL_DLLEXPORT jl_genericmemory_t *jl_ptr_to_genericmemory(jl_value_t *mtype, void
     jl_genericmemory_data_owner_field(m) = own_buffer ? (jl_value_t*)m : NULL;
     if (own_buffer) {
         int isaligned = 0;  // TODO: allow passing memalign'd buffers
-        jl_gc_track_malloced_genericmemory(ct->ptls, m, isaligned);
+        jl_gc_track_malloced_genericmemory(ct->ptls, m, isaligned ? GC_MALLOCD_ALIGNED : 0);
         size_t allocated_bytes = memory_block_usable_size(data, isaligned);
         jl_gc_count_allocd(allocated_bytes);
     }

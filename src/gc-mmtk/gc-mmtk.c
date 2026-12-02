@@ -889,12 +889,12 @@ JL_DLLEXPORT void jl_gc_mmtk_sweep_malloced_memory(void) JL_NOTSAFEPOINT
         void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
         // filter without preserving order
         while (n < l) {
-            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
             if (mmtk_is_live_object(m)) {
                 n++;
             }
             else {
-                int isaligned = (uintptr_t)lst[n] & 1;
+                int isaligned = (uintptr_t)lst[n] & GC_MALLOCD_ALIGNED;
                 jl_gc_free_memory(m, isaligned);
                 l--;
                 lst[n] = lst[l];
@@ -1387,6 +1387,11 @@ jl_value_t *jl_gc_permobj(jl_ptls_t ptls, size_t sz, void *ty, unsigned align) J
     mmtk_immortal_post_alloc_fast(&ptls->gc_tls.mmtk_mutator, jl_valueof(o), allocsz);
     o->header = (uintptr_t)ty;
     return jl_valueof(o);
+}
+
+int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT
+{
+    return 0;
 }
 
 JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)

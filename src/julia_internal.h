@@ -733,9 +733,14 @@ jl_svec_t *jl_perm_symsvec(size_t n, ...);
 #endif
 #endif
 
-void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT;
+// flags stored in the low bits of a `mallocarrays` entry
+#define GC_MALLOCD_ALIGNED 1 // allocated with `jl_malloc_aligned`
+#define GC_MALLOCD_OFFSET  2 // data starts past the allocation, within its first page
+#define GC_MALLOCD_FLAGS   (GC_MALLOCD_ALIGNED | GC_MALLOCD_OFFSET)
+void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
 size_t jl_genericmemory_nbytes(jl_genericmemory_t *a) JL_NOTSAFEPOINT;
 size_t memory_block_usable_size(void *mem, int isaligned) JL_NOTSAFEPOINT;
+int jl_gc_managed_malloc_is_offset(size_t sz) JL_NOTSAFEPOINT;
 // Counted allocators behind `jl_malloc` and friends; with `usable` set they count the usable
 // size of the block instead of the requested size.
 void *jl_gc_counted_malloc_(size_t sz, int usable) JL_NOTSAFEPOINT;
