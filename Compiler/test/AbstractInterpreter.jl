@@ -48,7 +48,6 @@ using Base.Experimental: @MethodTable, @overlay, @consistent_overlay
 end
 
 @newinterp MTOverlayInterp
-Compiler.may_discard_trees(::MTOverlayInterp) = false
 @MethodTable OVERLAY_MT
 Compiler.method_table(interp::MTOverlayInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), OVERLAY_MT)
 
@@ -278,7 +277,6 @@ const cuda_kernel_state = Ref{Any}()
 
 # Should not concrete-eval overlayed methods in semi-concrete interpretation
 @newinterp OverlaySinInterp
-Compiler.may_discard_trees(::OverlaySinInterp) = false
 @MethodTable OVERLAY_SIN_MT
 Compiler.method_table(interp::OverlaySinInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), OVERLAY_SIN_MT)
 overlay_sin1(x) = error("Not supposed to be called.")

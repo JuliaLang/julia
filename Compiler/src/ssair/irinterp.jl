@@ -17,13 +17,22 @@ end
 function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, argtypes::Vector{Any}, parent::IRInterpretationState)
     world = get_inference_world(interp)
     effects = decode_effects(ci.ipo_purity_bits)
-    if (ci.owner === nothing && ci.def isa MethodInstance &&
-        is_foldable(effects) && is_all_const_arg(argtypes, #=start=#1) &&
-        (is_nonoverlayed(interp) || is_nonoverlayed(effects)))
+    def = ci.def
+    if (def isa MethodInstance && (method = def.def) isa Method &&
+        is_all_const_arg(argtypes, #=start=#1))
         args = collect_const_args(argtypes, #=start=#1)
         callee = popfirst!(args)
+        result = MethodCallResult(ci.rettype, ci.exctype, effects, ci, false, false)
+        eligible = concrete_eval_eligible(interp, callee, result, ArgInfo(nothing, argtypes), parent) === :concrete_eval
+    else
+        eligible = false
+    end
+    if eligible
+        # Code of another owner must never run; with the interpreter's consent,
+        # the native code of the same method stands in for it.
+        target = ci.owner === nothing ? ci : method
         value = try
-            Core._call_in_world_total(world, invoke, callee, ci, args...)
+            Core._call_in_world_total(world, invoke, callee, target, args...)
         catch
             return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
         end
