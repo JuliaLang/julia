@@ -3356,6 +3356,34 @@ let X = Tuple{Union{Type{Int}, Type{Vector{T}} where T}, Union{Type{Int}, Type{V
     @test typeintersect(X, Y) != Union{}
 end
 
+# elements of a diagonal `Vararg` that are not concrete need not be related
+# to share a concrete supertype
+let Y = (Tuple{Vararg{T}} where T),
+    U = Union{Core.TypeEgal{Int}, Core.TypeEgal{Float64}}
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Matrix}},
+              Tuple{Type{Matrix}, Core.TypeEgal{Vector}, Core.TypeEgal{Array}},
+              Tuple{Type{Matrix}, UnionAll, UnionAll},
+              Tuple{DataType, DataType, U},
+              Tuple{U, DataType, DataType},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, U},
+              Tuple{DataType, U, Union{Core.TypeEgal{Int}, Core.TypeEgal{String}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Int}},
+              Tuple{UnionAll, UnionAll, U},
+              Tuple{U, UnionAll, UnionAll},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}},
+              Tuple{Int, Int, Float64})
+        @test !(X <: Y)
+        @test !(X <: (Tuple{T,T,T} where T))
+    end
+    # a concrete element still decides it
+    @test obvious_subtype_33136(Tuple{Int, Int, Float64}, Y) === false
+    @test obvious_subtype_33136(Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}}, Y) === false
+end
+
 # issue #62174: envout for tuple element matching must preserve TypeVar
 # identities in hoisted bounds.
 struct P62174{X} end
