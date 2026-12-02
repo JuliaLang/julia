@@ -8962,4 +8962,10 @@ memoryref_at_offset(i::Int) = Core.memoryrefoffset(Core.memoryrefnew(memoryref_a
     Any[Core.Const(memoryref_at_const), Int, Core.Const(true)], nothing) === MemoryRef{Int}
 @test memoryref_at_offset(3) == 3
 
+# nested `_apply_iterate` over a `Vararg` of empty containers
+apply_empty_vararg_callee(xs...) = length(xs)
+apply_empty_vararg(t) = Core._apply_iterate(iterate, Core._apply_iterate, (iterate, apply_empty_vararg_callee), t)
+@test Base.infer_return_type(apply_empty_vararg, (Tuple{Vararg{Tuple{}}},)) == Int
+@test apply_empty_vararg(((), ())) == 0
+
 end # module inference
