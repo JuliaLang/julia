@@ -778,6 +778,26 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             end
             @test contains(readchomp(`$cov_exename --code-coverage=@$foo$sep$foobar -e 'print(Base.julia_cmd())'`),
                            "--code-coverage=@$foo$sep$foobar")
+            # code outside the tracked path keeps its effects, and tracked code inlined into it its counters
+            libfile = joinpath(foo, "lib.jl")
+            write(libfile, """
+                pure(x) = x + 1
+                @inline apply(f) = f()
+                """)
+            write(srcfile, """
+                include($(repr(libfile)))
+                Base.infer_effects(pure, (Int,)) == Base.infer_effects(+, (Int, Int)) || exit(1)
+                g() = apply() do
+                    x = 1
+                    nothing
+                end
+                g()
+                """)
+            run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foobar $srcfile`)
+            got = read(outfile, String)
+            @test !contains(got, realpath(libfile))
+            @test contains(got, "DA:4,1\nDA:5,1\n")
+            rm(outfile)
             # any entry inside the system image's sources rules out plain caches
             basefile = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "Base.jl")
             @test !Base.tracked_path_overlaps_sysimage("$foo$sep$foobar")

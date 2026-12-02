@@ -894,26 +894,32 @@ function has_coverage_effect(ir::IRCode)
     return false
 end
 
-function strip_coverage_effects!(src::CodeInfo)
-    for idx in eachindex(src.code)
-        isexpr(src.code[idx], :code_coverage_effect) && (src.code[idx] = nothing)
+# Whether a frame inlined into the statement with debug location `edge`, `edgeline` is instrumented.
+function has_instrumented_frame(edges::SimpleVector, edge::Int, edgeline::Int)
+    while 0 < edge <= length(edges)
+        di = edges[edge]::DebugInfo
+        def = di.def
+        def isa MethodInstance && (def = def.def)
+        def isa Method && should_insert_coverage(def.module, di) && return true
+        edges = di.edges
+        _, edge32, edgeline32 = getdebugidx(di, edgeline)
+        edge, edgeline = Int(edge32), Int(edgeline32)
     end
-    return src
+    return false
 end
 
-function strip_coverage_effects!(ir::IRCode)
-    for idx in 1:length(ir.stmts)
-        isexpr(ir.stmts[idx][:stmt], :code_coverage_effect) &&
-            (ir.stmts[idx][:stmt] = nothing)
-    end
-    return ir
-end
-
+# Drop the coverage effects of an uninstrumented inlinee, except for instrumented code inlined into it.
 function strip_untracked_coverage_effects!(mi::MethodInstance, src::Union{CodeInfo,IRCode},
                                          debuginfo::DebugInfo)
     method = mi.def::Method
     should_insert_coverage(method.module, debuginfo) && return src
-    return strip_coverage_effects!(src)
+    stmts = src isa CodeInfo ? src.code : src.stmts.stmt
+    for idx in 1:length(stmts)
+        isexpr(stmts[idx], :code_coverage_effect) || continue
+        _, edge, edgeline = getdebugidx(debuginfo, idx)
+        has_instrumented_frame(debuginfo.edges, Int(edge), Int(edgeline)) || (stmts[idx] = nothing)
+    end
+    return src
 end
 
 function analyze_method!(
