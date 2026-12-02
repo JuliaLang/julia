@@ -2171,4 +2171,31 @@ end
     jl_eval(nested_mod, "A.@outer"; edition=JL_OLD_EDITION)
     @test nested_mod.A.foo(nested_mod.A.L()) == "inner"
     @test +(nested_mod.A.L()) == "inner"
+    # unless the name is bound in the enclosing expansion
+    jl_eval(nested_mod, raw"""
+    macro inner_local(f); :($(esc(f))() = 1); end
+    macro outer_local(); quote; let; local f; @inner_local f; f(); end; end; end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(nested_mod, "@outer_local"; edition=JL_OLD_EDITION) == 1
+    @test !isdefined(nested_mod, :f)
+end
+
+@testset "names assigned in the body stay hygienic in flisp-compatible expansion" begin
+    assign_mod = Module()
+    jl_eval(assign_mod, raw"""
+    macro kwarg_assigned()
+        :(function $(esc(:f_kwarg_assigned))(; a=1); a = 2; $(esc(:a)); end)
+    end
+    macro nospecialize_assigned()
+        quote
+            function $(esc(:f_nospecialize_assigned))(@nospecialize(x))
+                x = 99
+                ($(esc(:x)), x)
+            end
+        end
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(assign_mod, "@kwarg_assigned; f_kwarg_assigned()"; edition=JL_OLD_EDITION) == 1
+    @test jl_eval(assign_mod, "@nospecialize_assigned; f_nospecialize_assigned(1)";
+                  edition=JL_OLD_EDITION) == (1, 99)
 end

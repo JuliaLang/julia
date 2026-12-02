@@ -340,7 +340,9 @@ function enter_scope!(ctx, ex)
             # Top-level assignments are locals in hygienic expansions.  We may
             # need to adjust this, as flisp makes them name-mangled globals.
             hygienic_toplevel = !is_base_layer(sc) && sc.layer !== ctx.layer
-            if is_toplevel_thunk && !hygienic_toplevel
+            if getmeta(ex, :global_if_unbound, false)::Bool
+                declare_in_scope!(ctx, top_scope(ctx), ex, :global)
+            elseif is_toplevel_thunk && !hygienic_toplevel
                 # top-level assignments in no scope and no expansion
                 declare_in_scope!(ctx, top_scope(ctx), ex, :global)
             elseif scope.is_permeable && !hygienic_toplevel &&

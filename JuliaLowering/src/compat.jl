@@ -326,10 +326,12 @@ function _note_32026_hack!(st, expansion_sc::SyntaxContext)
     st
 end
 _apply_32026_hack(st, sc::SyntaxContext) = @stm st begin
-    # a name escaped into an enclosing expansion is a global of that macro's module
-    ([:identifier], when=st.mod===nothing && (st.context.layer===sc.layer ||
-        is_flisp_compat(st) && !is_base_layer(st.context))) ->
-        @mknode(st; mod=syntax_module(st.context))
+    ([:identifier], when=st.mod===nothing && st.context.layer===sc.layer) ->
+        @mknode(st; mod=sc.layer.mod)
+    # a name escaped into an enclosing expansion is a global of that macro's
+    # module unless it is bound there
+    ([:identifier], when=st.mod===nothing && is_flisp_compat(st) &&
+        !is_base_layer(st.context)) -> setmeta(st, :global_if_unbound, true)
     [:call x args...] -> head(x) === :(::) ? st :
         @ast _ st [:call _apply_32026_hack(x, sc) args...]
     [:where x args...] -> @ast _ st [:where _apply_32026_hack(x, sc) args...]
@@ -351,8 +353,27 @@ function unhygienic_kwarg_names(l::SyntaxTree, r::SyntaxTree)
     kws = SyntaxList()
     _collect_hygienic_kwargs!(kws, l)
     isempty(kws) && return l, r
-    relayer(st) = _relayer_kwarg_names(kws, st)
-    return relayer(l), relayer(r)
+    l = _relayer_kwarg_names(kws, l)
+    # a name the body assigns is a separate hygienic local
+    filter!(kw->!_assigns_name(kw, r), kws)
+    return l, _relayer_kwarg_names(kws, r)
+end
+function _assigns_name(id::SyntaxTree, st::SyntaxTree)
+    is_leaf(st) && return false
+    k = head(st)
+    (k === :quote || k === :inert || k === :syntaxinert) && return false
+    if (k === :local || endswith(string(k), "=")) && numchildren(st) >= 1 &&
+        _is_assigned_in(id, st[1])
+        return true
+    end
+    return any(c->_assigns_name(id, c), children(st))
+end
+function _is_assigned_in(id::SyntaxTree, lhs::SyntaxTree)
+    k = head(lhs)
+    k === :identifier && return syntax_name(lhs) == syntax_name(id) && lhs.context === id.context
+    (k === :tuple || k === :(::) || k === :(=) || k === :parameters || k === :...) &&
+        return any(c->_is_assigned_in(id, c), children(lhs))
+    return false
 end
 function _collect_hygienic_kwargs!(kws, st::SyntaxTree)
     @stm st begin
