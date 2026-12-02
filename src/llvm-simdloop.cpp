@@ -336,3 +336,18 @@ PreservedAnalyses LowerSIMDLoopPass::run(Loop &L, LoopAnalysisManager &AM,
 
     return PreservedAnalyses::all();
 }
+
+PreservedAnalyses LowerSIMDLoopPass::run(Function &F, FunctionAnalysisManager &AM)
+{
+    LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
+    OptimizationRemarkEmitter ORE(&F);
+    ScalarEvolution *SE = AM.getCachedResult<ScalarEvolutionAnalysis>(F);
+    bool Changed = false;
+    for (Loop *L : LI.getLoopsInPreorder())
+        Changed |= processLoop(*L, ORE, SE);
+    if (!Changed)
+        return PreservedAnalyses::all();
+    PreservedAnalyses preserved;
+    preserved.preserveSet<CFGAnalyses>();
+    return preserved;
+}
