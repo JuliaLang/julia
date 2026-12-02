@@ -318,6 +318,26 @@ define ptr addrspace(10) @objref_no_multiloc(ptr addrspace(10) %val) {
 }
 ; CHECK-LABEL: }{{$}}
 
+; Test that a reference stored after gc_preserve_begin stays rooted
+; CHECK-LABEL: @preserve_ref_store_after_begin
+; CHECK: call{{.*}}@julia.gc_alloc_obj
+; CHECK: @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK: store ptr addrspace(10) %b
+; CHECK: ret void
+define void @preserve_ref_store_after_begin(ptr addrspace(10) %a, ptr addrspace(10) %b) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %a, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  store ptr addrspace(10) %b, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
 ; Test that an allocation with ref fields and an escaped address stays on the heap.
 ; pointer_from_objref sets addrescaped; the ref store sets has_ref.
 ; moveToStack with has_ref would create alloca T_prjlvalue[], causing the GC to
@@ -381,8 +401,8 @@ define ptr addrspace(10) @atomicrmw_ref_split(ptr addrspace(10) %val) {
   %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
   %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
   store ptr addrspace(10) null, ptr addrspace(11) %v_derived, align 8, !tbaa !20
-  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
   %old = atomicrmw xchg ptr addrspace(11) %v_derived, ptr addrspace(10) %val seq_cst, align 8, !tbaa !20
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
   call void @llvm.julia.gc_preserve_end(token %tok)
   ret ptr addrspace(10) %old
 }

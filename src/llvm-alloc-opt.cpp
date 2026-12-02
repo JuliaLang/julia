@@ -11,6 +11,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/Statistic.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/OptimizationRemarkEmitter.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/CFG.h>
@@ -147,6 +148,7 @@ private:
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
     bool forwardMemoryData(CallInst *orig_inst, Value *data);
     void splitOnStack(CallInst *orig_inst);
+    bool hasRefStoreAfterPreserve();
     void optimizeTag(CallInst *orig_inst);
 
     Function &F;
@@ -294,6 +296,18 @@ void Optimizer::optimizeAll()
                 orig->print(rso);
                 return OptimizationRemarkMissed(DEBUG_TYPE, "Escaped", orig)
                     << "GC allocation has unusual object reference, unable to move to stack " << ore::NV("GC Allocation", StringRef(str));
+            });
+            if (use_info.hastypeof)
+                optimizeTag(orig);
+            continue;
+        }
+        if (hasRefStoreAfterPreserve()) {
+            REMARK([&]() {
+                std::string str;
+                llvm::raw_string_ostream rso(str);
+                orig->print(rso);
+                return OptimizationRemarkMissed(DEBUG_TYPE, "Escaped", orig)
+                    << "GC allocation has object references stored while it is preserved " << ore::NV("GC Allocation", StringRef(str));
             });
             if (use_info.hastypeof)
                 optimizeTag(orig);
@@ -1107,6 +1121,29 @@ void Optimizer::optimizeTag(CallInst *orig_inst)
     }
     while (last_deleted < removed.size())
         removed[last_deleted++]->replaceUsesOfWith(orig_inst, UndefValue::get(orig_inst->getType()));
+}
+
+// Whether a reference can be stored into the object after a `gc_preserve_begin` on it.
+// The object must then stay on the heap to keep that reference rooted.
+bool Optimizer::hasRefStoreAfterPreserve()
+{
+    if (use_info.preserves.empty() || !use_info.refstore)
+        return false;
+    auto &DT = getDomTree();
+    for (auto &memop: use_info.memops) {
+        auto &field = memop.second;
+        if (!field.hasobjref)
+            continue;
+        for (auto &access: field.accesses) {
+            if (isa<LoadInst>(access.inst))
+                continue;
+            for (auto preserve: use_info.preserves) {
+                if (isPotentiallyReachable(preserve, access.inst, nullptr, &DT))
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 void Optimizer::splitOnStack(CallInst *orig_inst)

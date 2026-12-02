@@ -6915,6 +6915,21 @@ let
     end
 end
 
+# a reference stored into a preserved object after `GC.@preserve` begins stays rooted
+mutable struct PreserveStoreBox
+    x::Any
+end
+@noinline preserve_store_mk(fin) = finalizer(_ -> (fin[] = true), Ref(1))
+function preserve_store_after_begin(fin)
+    box = PreserveStoreBox(nothing)
+    GC.@preserve box begin
+        box.x = preserve_store_mk(fin)
+        @noinline GC.gc()
+        return fin[]
+    end
+end
+@test !preserve_store_after_begin(Ref(false))
+
 # copyto!
 A23567 = Vector{Union{Float64, Nothing}}(undef, 5)
 B23567 = collect(Union{Float64, Nothing}, 1.0:3.0)
