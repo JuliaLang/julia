@@ -638,6 +638,8 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #64767
+@test summarysize(Type{Int8}) == sizeof(Int)
 
 # issue #33675
 let vec = vcat(missing, ones(100000))
