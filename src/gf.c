@@ -1866,6 +1866,17 @@ static int has_concrete_type_slot(jl_method_t *definition, jl_tupletype_t *tt) J
     return 0;
 }
 
+// `jl_lookup_generic_slow` reads this count to pick which cache to search first
+static void count_cache_entry(jl_value_t *tt) JL_NOTSAFEPOINT
+{
+    jl_typename_t *tn = jl_nth_argument_datatypename(tt, 1);
+    if (tn) {
+        int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
+        if (cache_entry_count < 31)
+            jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
+    }
+}
+
 static void cache_insert(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_method_t *definition,
@@ -1915,14 +1926,8 @@ static void cache_insert(
     }
     else {
          jl_typemap_insert(cache, parent, newentry, offs);
-         if (mt) {
-             jl_typename_t *tn = jl_nth_argument_datatypename((jl_value_t*)(tt ? tt : cachett), 1);
-             if (tn) {
-                 int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
-                 if (cache_entry_count < 31)
-                     jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
-             }
-         }
+         if (mt)
+             count_cache_entry((jl_value_t*)(tt ? tt : cachett));
     }
     if (mc) {
         jl_method_cache_inserted();
@@ -1990,6 +1995,8 @@ static jl_method_instance_t *cache_result(
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
         JL_GC_PUSH1(&newentry);
         jl_typemap_insert(cache, parent, newentry, offs);
+        if (mt)
+            count_cache_entry((jl_value_t*)cachett);
         if (mc)
             jl_method_cache_inserted();
         JL_GC_POP();
