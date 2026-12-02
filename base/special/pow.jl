@@ -58,6 +58,8 @@ end
 @constprop :aggressive @inline function ^(x::Float64, n::Integer)
     n64 = clamp(n, Int64)
     n64 == 0 && return one(x)
+    n64 == 1 && return x
+    n64 == 2 && return x * x
     return pow_int(x, n64, n)
 end
 
