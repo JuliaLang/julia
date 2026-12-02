@@ -1556,45 +1556,6 @@ function expand_update_operator(ctx, ex)
 end
 
 #-------------------------------------------------------------------------------
-# Expand logical conditional statements
-
-# Flatten nested && or || nodes and expand their children
-function expand_cond_children(ctx, ex, cond_kind=head(ex), flat_children=SyntaxList())
-    for e in children(ex)
-        if head(e) == cond_kind
-            expand_cond_children(ctx, e, cond_kind, flat_children)
-        else
-            push!(flat_children, expand_forms_2(ctx, e))
-        end
-    end
-    flat_children
-end
-
-# Expand condition in, eg, `if` or `while`
-function expand_condition(ctx, ex)
-    isblock = head(ex) == :block && numchildren(ex) >= 1
-    test = isblock ? ex[end] : ex
-    k = head(test)
-    if k == :&& || k == :||
-        # `||` and `&&` get special lowering so that they compile directly to
-        # jumps rather than first computing a bool and then jumping.
-        cs = expand_cond_children(ctx, test)
-        test = isempty(cs) ? (@ast ctx ex (k === :&&)::value) :
-            length(cs) == 1 ? (@ast ctx ex cs[1]) :
-            @mknode(;source=test, context=test.context, head=k, children=cs)
-    else
-        test = expand_forms_2(ctx, test)
-    end
-    if isblock
-        # Special handling so that the rules for `&&` and `||` can be applied
-        # to the last statement of a block
-        @ast ctx ex [:block mapsyntax(e->expand_forms_2(ctx,e), ex[1:end-1])... test]
-    else
-        test
-    end
-end
-
-#-------------------------------------------------------------------------------
 # Expand let blocks
 
 function expand_let(ctx, ex)
@@ -4367,24 +4328,6 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
     elseif k == :?
         @jl_assert numchildren(ex) == 3 ex
         expand_forms_2(ctx, @ast ctx ex [:if children(ex)...])
-    elseif k == :&& || k == :||
-        cs = expand_cond_children(ctx, ex)
-        isempty(cs) && return @ast ctx ex (k === :&&)::value
-        length(cs) == 1 && return @ast ctx ex cs[1]
-        # Attributing correct provenance for `cs[1:end-1]` is tricky in cases
-        # like `a && (b && c)` because the expression constructed here arises
-        # from the source fragment `a && (b` which doesn't follow the tree
-        # structure. For now we attribute to the parent node.
-        cond = length(cs) == 2 ?
-            cs[1] :
-            @mknode(;source=ex, context=ex.context, head=k, children=cs[1:end-1])
-        # This transformation assumes the type assertion `cond::Bool` will be
-        # added by a later compiler pass (currently done in codegen)
-        if k == :&&
-            @ast ctx ex [:if cond cs[end] false::value]
-        else
-            @ast ctx ex [:if cond true::value cs[end]]
-        end
     elseif k == :(::)
         @jl_assert numchildren(ex) == 2 (ex, "`::` must be written `value::type` outside function argument lists")
         @ast ctx ex [:call
@@ -4495,12 +4438,6 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
             ]
             expand_forms_2(ctx, expand_macro_def(ctx, ex))
         ]
-    elseif k == :if || k == :elseif
-        @jl_assert numchildren(ex) >= 2 ex
-        @ast ctx ex [k
-            expand_condition(ctx, ex[1])
-            expand_forms_2(ctx, ex[2:end])...
-        ]
     elseif k == :let
         expand_forms_2(ctx, expand_let(ctx, ex))
     elseif k == :const
@@ -4592,7 +4529,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         @jl_assert numchildren(ex) == 2 ex
         @ast ctx ex [:symbolicblock loop_exit_label(ex)
             [:_while
-                expand_condition(ctx, ex[1])
+                expand_forms_2(ctx, ex[1])
                 [:symbolicblock loop_cont_label(ex)
                     [:scope_block [:neutral_scope]
                          expand_forms_2(ctx, ex[2])
