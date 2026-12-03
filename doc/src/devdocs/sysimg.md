@@ -454,7 +454,7 @@ directly by Julia, after some initialization work has been done.
 
 The `pointer_free_offset` is an offset into the heap section, beyond which there
 are no more relocations.  The binds and slides sections do not cover the
-pointer-free section.
+pointer-free region.
 
 All objects in the heap image are 16-byte aligned.  The `payload_start`,
 `pointer_free_offset` and `heap_size`, as well as the address where we load the
@@ -643,7 +643,7 @@ auxdata record:
 ##### Binds section
 
 The binds section marks every word of the heap (excluding the pointer-free
-section) that contains a bind relocation.  There are two formats, of which the
+region) that contains a bind relocation.  There are two formats, of which the
 writer picks the most compact:
 
 - If the size of the section contents is

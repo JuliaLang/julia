@@ -78,7 +78,7 @@ static htable_t nullptrs;
 // must be "toplevel" in this queue.
 static arraylist_t serialization_queue;
 // Map from indices in `serialization_order` to position in the output stream,
-// or `BITS_ITEM` | pointer-free area position.
+// or `BITS_ITEM` | position in the pointer-free region.
 static arraylist_t layout_table;
 static arraylist_t object_worklist;  // used to mimic recursion by jl_serialize_reachable
 
@@ -282,12 +282,12 @@ typedef struct {
     arraylist_t symtab;         // the symbols of a system image, sorted by `jl_symbol_order`
     arraylist_t record_objects; // objects we need to write auxdata records for
     size_t auxdata_size;
-    size_t bits_start;          // Heap offset of the pointer-free (or "bits") section
+    size_t bits_start;          // Heap offset of the pointer-free (or "bits") region
     uintptr_t preferred_base;   // the address at which the heap expects to be placed
 
     // We use "item" to mean a bind to an import, a serialization ID (that will
     // become a slide after we have offsets for everything), or an offset into
-    // the pointer-free section marked with BITS_ITEM.
+    // the pointer-free region marked with BITS_ITEM.
     arraylist_t relocs_list;    // (heap offset, item) pairs for each relocation we'll eventually make
     arraylist_t fixup_types;    // a list of locations of types requiring (re)caching
     arraylist_t fixup_objs;     // a list of locations of objects requiring (re)caching
@@ -334,7 +334,7 @@ typedef uintptr_t reloc_t;
 #define BIND_PAYLOAD(x) (((x) & ~BIND_BIT) >> BIND_LOW_BITS)
 
 // This is an implementation detail of the writer.  When a pending relocation
-// refers to an object in the pointer-free section of the image, it's marked
+// refers to an object in the pointer-free region of the heap, it's marked
 // with this bit.  Relocations to these objects become normal slide relocations
 // when the final image is written.
 #define BITS_ITEM ((uintptr_t)1 << (8 * sizeof(void*) - 2))
