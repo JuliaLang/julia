@@ -1160,6 +1160,13 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
             end
         end
     end
+    for refinements in sv.slot_refinements
+        refinements === nothing && continue
+        for i in 1:length(refinements)
+            (slot, newtyp) = refinements[i]
+            refinements[i] = Pair{Int,Any}(slot, widenslotwrapper(ignorelimited(newtyp)))
+        end
+    end
 
     return nothing
 end

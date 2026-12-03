@@ -1191,3 +1191,61 @@ function f62818(c)
 end
 @test only(Base.return_types(f62818, Tuple{Nothing})) === Nothing
 @test f62818(nothing) === nothing
+
+# a slot narrowed by a statement keeps the narrowed type for later uses in the same block
+@noinline narrowed_slot_val(b::Bool) = b ? Some(Int8(3)) : nothing
+@noinline narrowed_slot_callee(x::Some{Int8}) = Base.donotdelete(x)
+function narrowed_slot_typeassert(b::Bool)
+    x = narrowed_slot_val(b)
+    x::Some{Int8}
+    return getfield(x, :value)
+end
+function narrowed_slot_call(b::Bool)
+    x = narrowed_slot_val(b)
+    narrowed_slot_callee(x)
+    return getfield(x, :value)
+end
+function narrowed_slot_assign(b::Bool, c::Bool)
+    x = narrowed_slot_val(b)
+    y = if c
+        x::Some{Int8}
+        x
+    else
+        Some(Int8(0))
+    end
+    return getfield(y, :value)
+end
+function narrowed_dead_alias(x, b::Bool)
+    if b
+        y = x
+    else
+        y = x
+    end
+    x::Int
+    return x
+end
+@testset "slot narrowed within a block" begin
+    for (f, tt) in ((narrowed_slot_typeassert, (Bool,)), (narrowed_slot_call, (Bool,)),
+                    (narrowed_slot_assign, (Bool, Bool)))
+        src = code_typed1(f, tt)
+        ngetfield = 0
+        for stmt in src.code
+            iscall((src, getfield), stmt) || continue
+            ngetfield += 1
+            @test argextype(stmt.args[2], src) === Some{Int8}
+        end
+        @test ngetfield == 1
+    end
+    @test narrowed_slot_typeassert(true) === Int8(3)
+    @test_throws TypeError narrowed_slot_typeassert(false)
+    @test narrowed_slot_call(true) === Int8(3)
+    @test_throws MethodError narrowed_slot_call(false)
+    @test narrowed_slot_assign(true, true) === Int8(3)
+    @test narrowed_slot_assign(false, false) === Int8(0)
+    @test_throws TypeError narrowed_slot_assign(false, true)
+    # a narrowed slot that is dead at the narrowing statement
+    ir = first(only(Base.code_ircode(narrowed_dead_alias, (Union{Int, Nothing}, Bool);
+                                     optimize_until="CC: SLOT2REG")))
+    Compiler.verify_ir(ir)
+    @test count(i -> ir[SSAValue(i)][:stmt] isa PiNode, 1:length(ir.stmts) + length(ir.new_nodes)) == 1
+end

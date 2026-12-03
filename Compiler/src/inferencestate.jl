@@ -310,6 +310,10 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     # TODO: Could keep this sparsely by doing structural liveness analysis ahead of time.
     bb_states::Vector{Union{Nothing,BBEntryState}}
 
+    # `slot_refinements[pc]` lists the slots whose type statement `pc` narrowed, or is
+    # `nothing`. The vector is empty until the first refinement is recorded.
+    slot_refinements::Vector{Union{Nothing,Vector{Pair{Int,Any}}}}
+
     bb_saw_latestworld::Vector{Bool}
     ssavaluetypes::Vector{Any}
     ssaflags::Vector{UInt32}
@@ -384,6 +388,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         bb_vartable1 = VarTable(undef, nslots)
         bb_states = Union{Nothing,BBEntryState}[nothing for _ = 1:length(cfg.blocks)]
         bb_states[1] = BBEntryState(bb_vartable1, zeros(Int, nslots))
+        slot_refinements = Union{Nothing,Vector{Pair{Int,Any}}}[]
         argtypes = result.argtypes
 
         argtypes = va_process_argtypes(typeinf_lattice(interp), argtypes, src.nargs, src.isva, mi)
@@ -430,7 +435,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
-            currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
+            currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, slot_refinements, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
             tasks, pclimitations, limitations, cycle_backedges, callstack, parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,

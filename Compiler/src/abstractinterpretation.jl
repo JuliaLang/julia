@@ -5021,13 +5021,14 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                 stoverwrite1!(currstate, changes)
                 update_alias_table!(slot_aliases, stmt, frame.src.code, currstate, bbstart, currpc)
             end
+            isempty(frame.slot_refinements) || (frame.slot_refinements[currpc] = nothing)
             if refinements isa SlotRefinement
-                apply_refinement!(𝕃ᵢ, refinements.slot, refinements.typ, currstate, changes, slot_aliases)
+                apply_refinement!(𝕃ᵢ, refinements.slot, refinements.typ, currstate, changes, slot_aliases, frame)
             elseif refinements isa Vector{Any}
                 for i = 1:length(refinements)
                     newtyp = refinements[i]
                     newtyp === nothing && continue
-                    apply_refinement!(𝕃ᵢ, SlotNumber(i), newtyp, currstate, changes, slot_aliases)
+                    apply_refinement!(𝕃ᵢ, SlotNumber(i), newtyp, currstate, changes, slot_aliases, frame)
                 end
             end
             if rt === nothing
@@ -5070,7 +5071,7 @@ end
 function apply_refinement!(
         𝕃ᵢ::AbstractLattice, slot::SlotNumber, @nospecialize(newtyp),
         currstate::VarTable, currchanges::Union{Nothing,StateUpdate},
-        slot_aliases::Vector{Int}
+        slot_aliases::Vector{Int}, frame::InferenceState
     )
     if currchanges !== nothing && currchanges.var == slot
         return # type propagation from statement (like assignment) should have the precedence
@@ -5084,15 +5085,36 @@ function apply_refinement!(
     if newtyp ⊏ widenmustalias(ignorelimited(oldtyp))
         refinement = StateRefinement(slotid, narrow_mustalias(𝕃ᵢ, newtyp, oldtyp), vtype.undef)
         strefine1!(currstate, refinement)
+        record_slot_refinement!(frame, refinement, oldtyp)
         for i in 1:length(currstate)
             slot_aliases[i] == slotid || continue
             alias_vtype = currstate[i]
             if newtyp ⊏ widenmustalias(ignorelimited(alias_vtype.typ))
                 alias_newtyp = narrow_mustalias(𝕃ᵢ, newtyp, alias_vtype.typ)
-                strefine1!(currstate, StateRefinement(i, alias_newtyp, alias_vtype.undef))
+                alias_refinement = StateRefinement(i, alias_newtyp, alias_vtype.undef)
+                strefine1!(currstate, alias_refinement)
+                record_slot_refinement!(frame, alias_refinement, alias_vtype.typ)
             end
         end
     end
+end
+
+# Remember that the current statement narrowed a slot, for SSA construction.
+function record_slot_refinement!(frame::InferenceState, refinement::StateRefinement, @nospecialize(oldtyp))
+    # only a narrower Julia type is of use there
+    oldwt = widenconst_split(widenslotwrapper(ignorelimited(oldtyp)))
+    oldwt <: widenconst_split(widenslotwrapper(ignorelimited(refinement.newtyp))) && return nothing
+    slot_refinements = frame.slot_refinements
+    if isempty(slot_refinements)
+        resize!(slot_refinements, length(frame.src.code))
+        fill!(slot_refinements, nothing)
+    end
+    refinements = slot_refinements[frame.currpc]
+    if refinements === nothing
+        refinements = slot_refinements[frame.currpc] = Pair{Int,Any}[]
+    end
+    push!(refinements, Pair{Int,Any}(refinement.slot, refinement.newtyp))
+    nothing
 end
 
 function init_slot_aliases!(slot_aliases::Vector{Int}, frame::InferenceState, bb::Int)

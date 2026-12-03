@@ -226,6 +226,7 @@ mutable struct OptimizationState{Interp<:AbstractInterpreter}
     cfg::CFG
     unreachable::BitSet
     bb_states::Vector{Union{Nothing,BBEntryState}}
+    slot_refinements::Vector{Union{Nothing,Vector{Pair{Int,Any}}}}
     insert_coverage::Bool
 end
 function OptimizationState(sv::InferenceState, interp::AbstractInterpreter,
@@ -233,7 +234,7 @@ function OptimizationState(sv::InferenceState, interp::AbstractInterpreter,
     inlining = InliningState(sv, interp, opt_cache)
     return OptimizationState(sv.linfo, sv.src, nothing, sv.stmt_info, sv.mod,
                              sv.sptypes, sv.slottypes, inlining, sv.cfg,
-                             sv.unreachable, sv.bb_states, sv.insert_coverage)
+                             sv.unreachable, sv.bb_states, sv.slot_refinements, sv.insert_coverage)
 end
 function OptimizationState(mi::MethodInstance, src::CodeInfo, interp::AbstractInterpreter,
                            opt_cache::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}())
@@ -269,7 +270,8 @@ function OptimizationState(mi::MethodInstance, src::CodeInfo, interp::AbstractIn
             for slot = 1:nslots
         ], nbbstate)
         for _ = 1:length(cfg.blocks)]
-    return OptimizationState(mi, src, nothing, stmt_info, mod, sptypes, slottypes, inlining, cfg, unreachable, bb_states, false)
+    return OptimizationState(mi, src, nothing, stmt_info, mod, sptypes, slottypes, inlining, cfg, unreachable, bb_states,
+                             Union{Nothing,Vector{Pair{Int,Any}}}[], false)
 end
 function OptimizationState(mi::MethodInstance, interp::AbstractInterpreter)
     world = get_inference_world(interp)
@@ -1669,6 +1671,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     # Go through and add an unreachable node after every
     # Union{} call. Then reindex labels.
     stmtinfo = sv.stmt_info
+    slot_refinements = sv.slot_refinements
     meta = Expr[]
     idx = 1
     oldidx = 1
@@ -1682,6 +1685,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
             splice!(codelocs, 3idx-2:3idx-3, (codelocs[3idx-2], codelocs[3idx-1], codelocs[3idx-0]))
             insert!(ssavaluetypes, idx, Nothing)
             insert!(stmtinfo, idx, NoCallInfo())
+            isempty(slot_refinements) || insert!(slot_refinements, idx, nothing)
             insert!(ssaflags, idx, IR_FLAG_NULL)
             if ssachangemap === nothing
                 ssachangemap = fill(0, nstmts)
@@ -1737,6 +1741,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                     splice!(codelocs, 3idx-2:3idx-3, (codelocs[3idx-2], codelocs[3idx-1], codelocs[3idx-0]))
                     insert!(ssavaluetypes, idx + 1, Union{})
                     insert!(stmtinfo, idx + 1, NoCallInfo())
+                    isempty(slot_refinements) || insert!(slot_refinements, idx + 1, nothing)
                     insert!(ssaflags, idx + 1, IR_FLAG_NOTHROW)
                     if ssachangemap === nothing
                         ssachangemap = fill(0, nstmts)
