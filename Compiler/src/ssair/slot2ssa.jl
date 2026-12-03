@@ -667,6 +667,8 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
     worklist = Tuple{Int, Int, Vector{Pair{Any, Any}}}[(1, 0, initial_incoming_vals)]
     visited = BitSet()
     new_nodes = ir.new_nodes
+    # slots assigned so far in the block being renamed
+    stored_slots = isempty(sv.slot_refinements) ? nothing : BitSet()
     @zone "CC: SSA_RENAME" while !isempty(worklist)
         (item, pred, incoming_vals) = pop!(worklist)
         if sv.bb_states[item] === nothing
@@ -715,6 +717,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
         end
         # Record Pi nodes if necessary
         has_pinode = fill(false, length(sv.slottypes))
+        stored_slots === nothing || empty!(stored_slots)
         for slot in live_slots[item]
             (ival, idef) = incoming_vals[slot]
             (ival === UNDEF_TOKEN) && continue
@@ -757,6 +760,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             if isa(stmt, NewvarNode)
                 incoming_vals[slot_id(stmt.slot)] = Pair{Any, Any}(UNDEF_TOKEN, false)
                 has_pinode[slot_id(stmt.slot)] = false
+                stored_slots === nothing || delete!(stored_slots, slot_id(stmt.slot))
                 code[idx] = nothing
             else
                 stmt = rename_uses!(ir, ci, idx, stmt, incoming_vals)
@@ -785,6 +789,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                         end
                         incoming_vals[id] = Pair{Any, Any}(thisval, thisdef)
                         has_pinode[id] = false
+                        stored_slots === nothing || push!(stored_slots, id)
                         enter_idx = idx
                         while (handler = gethandler(handler_info, enter_idx)) !== nothing
                             enter_idx = get_enter_idx(handler)
@@ -803,6 +808,31 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                                 end
                             end
                         end
+                    end
+                end
+                # Uses after a statement that narrowed a slot see the narrowed type
+                refinements = idx <= length(sv.slot_refinements) ? sv.slot_refinements[idx] : nothing
+                if refinements !== nothing && stored_slots !== nothing && idx != last(cfg.blocks[item].stmts)
+                    for (slot, newtyp) in refinements
+                        # the incoming value of a slot that is dead here need not dominate `idx`
+                        if !(item == 1 || slot in stored_slots)
+                            live = live_slots[item] # sorted
+                            i = searchsortedfirst(live, slot)
+                            (i <= length(live) && live[i] == slot) || continue
+                        end
+                        # the slot must be read again in this block
+                        uses = defuses[slot].uses # sorted
+                        nextuse = searchsortedfirst(uses, idx + 1)
+                        (nextuse <= length(uses) && uses[nextuse] <= last(cfg.blocks[item].stmts)) || continue
+                        (ival, idef) = incoming_vals[slot]
+                        ival === UNDEF_TOKEN && continue
+                        if has_pinode[slot]
+                            ival = (ir[new_to_regular(ival::NewSSAValue, length(ir.stmts))][:stmt]::PiNode).val
+                        end
+                        ⊑(𝕃ₒ, typ_for_val(ival, ci, ir, idx, sv.slottypes), newtyp) && continue
+                        pi = insert_node!(ir, idx, NewInstruction(PiNode(ival, newtyp), newtyp), true)
+                        incoming_vals[slot] = Pair{Any, Any}(NewSSAValue(pi.id - length(ir.stmts)), idef)
+                        has_pinode[slot] = true
                     end
                 end
             end
