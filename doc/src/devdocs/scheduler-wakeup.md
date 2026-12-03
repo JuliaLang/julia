@@ -156,3 +156,21 @@ cd doc/src/devdocs/scheduler-wakeup
 java -cp tla2tools.jar tlc2.TLC -config IoLoopWake.cfg IoLoopWake.tla
 java -cp tla2tools.jar tlc2.TLC -config IoLoopWakeUnfixed.cfg IoLoopWake.tla
 ```
+
+[`IoLoopRegion.tla`](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/scheduler-wakeup/IoLoopRegion.tla)
+models the handoff inside a threaded region, where any pool thread may run the loop
+if its trylock succeeds, with finalizers run by the unlock and a thread outside
+the thread pools that takes the iolock. Its `Check` constant selects the check a
+thread makes before parking. For the given bounds, TLC finds no `NoLostWakeup`
+violation with `IoLoopRegion.cfg`, and a counterexample with the other two, which
+decide before the unlock has run its finalizers:
+
+| Config | Check before parking |
+|:-------|:---------------------|
+| `IoLoopRegion.cfg` | after the unlock, if `uv_run` was skipped or returned 0 |
+| `IoLoopRegionUnfixed.cfg` | after the unlock, only if `uv_run` returned 0 |
+| `IoLoopRegionFlag.cfg` | none after the unlock: `uv_loop_alive` when skipping `uv_run` for a waiter, and `jl_uv_loop_unwatched` set before the unlock |
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -config IoLoopRegion.cfg IoLoopRegion.tla
+```
