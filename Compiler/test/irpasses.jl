@@ -577,6 +577,30 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# `isa` must not be lifted when its second argument may not be a type, since it throws then
+lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+let src = code_typed1(lift_isa_nontype, (Bool, Bool))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test lift_isa_nontype(true, true)
+@test !lift_isa_nontype(false, true)
+@test_throws TypeError lift_isa_nontype(true, false)
+@test_throws TypeError lift_isa_nontype(false, false)
+# nor must the call be removed when inference already knows its result if it returns
+isa_maybe_nontype(b::Bool) = isa(1, b ? Int : 1)
+let src = code_typed1(isa_maybe_nontype, (Bool,))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test isa_maybe_nontype(true)
+@test_throws TypeError isa_maybe_nontype(false)
+# while `Union{}` is a valid second argument
+struct IsaBottomField
+    t::Type
+end
+isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Union{})).t
+@test isa_bottom_field(true)
+@test !isa_bottom_field(false)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing

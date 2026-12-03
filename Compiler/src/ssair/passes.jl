@@ -590,6 +590,7 @@ function lift_comparison!(::typeof(isa), compact::IncrementalCompact,
     length(args) == 3 || return
     cmp = argextype(args[3], compact)
     val = args[2]
+    isa_nothrow(𝕃ₒ, argextype(val, compact), cmp) || return # the call must stay to throw
     lift_comparison_leaves!(isa_tfunc, compact, val, cmp, idx, 𝕃ₒ)
 end
 
