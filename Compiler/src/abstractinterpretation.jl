@@ -1656,6 +1656,7 @@ function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
                 return nothing
             end
         end
+        slot_redefined_since(sv, arg, init) && return nothing
     else
         # there might still be the following kind of pattern (see #45499):
         # %init = ...
@@ -1667,6 +1668,7 @@ function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
         # any potentially conflicting assignment to the same slot
         arg = nothing
         def = SSAValue(init)
+        assign = 0
         for i = (init+1):(sv.currpc-1)
             e = code[i]
             if isexpr(e, :(=))
@@ -1676,12 +1678,48 @@ function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
                     rhs = e.args[2]
                     if rhs === def
                         arg = lhs
+                        assign = i
                     end
                 end
             end
         end
+        if arg !== nothing
+            # `%init` must not be evaluated again without the slot being assigned from it
+            block_for_inst(sv.cfg, init) == block_for_inst(sv.cfg, assign) || return nothing
+            if block_for_inst(sv.cfg, assign) != block_for_inst(sv.cfg, sv.currpc)
+                # the assignment must still be the one that reaches the use
+                slot_ssadef_before(sv, arg, sv.currpc) == assign || return nothing
+            end
+        end
     end
     return arg
+end
+
+# The reaching definition of `slot` just before statement `pc` (see `VarState`).
+function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
+    bb = block_for_inst(sv.cfg, pc)
+    entry = sv.bb_states[bb]
+    entry === nothing && return typemin(Int)
+    ssadef = entry.vartable[slot_id(slot)].ssadef
+    code = sv.src.code
+    for i = first(sv.cfg.blocks[bb].stmts):(pc-1)
+        e = code[i]
+        if (isexpr(e, :(=)) && e.args[1] === slot) || (isa(e, NewvarNode) && e.slot === slot)
+            ssadef = i
+        end
+    end
+    return ssadef
+end
+
+# Whether `slot` may hold another value at the current statement than just before `pc`.
+# This can answer `true` for an unchanged slot: where paths merge the definition gets a new
+# number, also in a loop that does not assign the slot. Walking the CFG between the two
+# statements for assignments would be exact, and narrows a few more values in Base.
+function slot_redefined_since(sv::InferenceState, slot::SlotNumber, pc::Int)
+    # within a block, the caller has checked the statements in between
+    pc <= sv.currpc && block_for_inst(sv.cfg, pc) == block_for_inst(sv.cfg, sv.currpc) && return false
+    ssadef = slot_ssadef_before(sv, slot, pc)
+    return ssadef == typemin(Int) || ssadef != slot_ssadef_before(sv, slot, sv.currpc)
 end
 
 # No slots in irinterp
