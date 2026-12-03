@@ -938,30 +938,28 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_or_guard %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/#->#(single_assign) slot₄/y(single_assign) slot₅/(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/#->#(single_assign) slot₄/y(single_assign)]
     1   TestMod.===
     2   TestMod.nothing
     3   (call %₁ slot₂/x %₂)
-    4   (gotoifnot %₃ label₇)
-    5   (= slot₅/ true)
-    6   (goto label₁₀)
-    7   TestMod.===
-    8   TestMod.missing
-    9   (= slot₅/ (call %₇ slot₂/x %₈))
-    10  slot₅/
-    11  (gotoifnot %₁₀ label₁₅)
-    12  TestMod.nothing
-    13  (return %₁₂)
-    14  (goto label₁₅)
-    15  slot₂/x
-    16  (= slot₄/y %₁₅)
-    17  TestMod.#f_or_guard##0#f_or_guard##1
-    18  (call core._typeof_captured_variable slot₄/y)
-    19  (call core.apply_type %₁₇ %₁₈)
-    20  (new %₁₉ slot₄/y)
-    21  (= slot₃/#-># %₂₀)
-    22  slot₃/#->#
-    23  (return %₂₂)
+    4   (gotoifnot %₃ label₆)
+    5   (goto label₁₀)
+    6   TestMod.===
+    7   TestMod.missing
+    8   (call %₆ slot₂/x %₇)
+    9   (gotoifnot %₈ label₁₃)
+    10  TestMod.nothing
+    11  (return %₁₀)
+    12  (goto label₁₃)
+    13  slot₂/x
+    14  (= slot₄/y %₁₃)
+    15  TestMod.#f_or_guard##0#f_or_guard##1
+    16  (call core._typeof_captured_variable slot₄/y)
+    17  (call core.apply_type %₁₅ %₁₆)
+    18  (new %₁₇ slot₄/y)
+    19  (= slot₃/#-># %₁₈)
+    20  slot₃/#->#
+    21  (return %₂₀)
 22  latestworld
 23  TestMod.f_or_guard
 24  (return %₂₃)
