@@ -6,7 +6,7 @@ In fact the underlying serialization format is the same, and the system image is
 
 ## High-level overview
 
-A package image is a shared library of native code, paired with the package's `.ji`, which holds its heap image; see [Julia images](@ref).
+A package image is a shared library of native code, paired with the package's `.ji` heap image; see [Julia images](@ref).
 
 The command line option `--pkgimages=no` can be used to turn off object caching for this session. Note that this means that cache files have to likely be regenerated.
 See [`JULIA_MAX_NUM_PRECOMPILE_FILES`](@ref JULIA_MAX_NUM_PRECOMPILE_FILES) for the upper limit of variants Julia caches per default.

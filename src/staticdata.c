@@ -4637,7 +4637,7 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
     return ret;
 }
 
-// Set `jl_nothing` to the one in the heap image.  Returns 0 if no system image
+// Set `jl_nothing` to the one in the heap.  Returns 0 if no system image
 // is loaded.
 int jl_adopt_image_constants(jl_image_buf_t buf) JL_CANSAFEPOINT
 {

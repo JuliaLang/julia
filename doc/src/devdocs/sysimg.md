@@ -7,9 +7,8 @@ images can contain a dump of the heap, and optionally native code.  When started
 without the `-J` or one of the `--output-*` command line arguments, Julia will
 load the built-in system image, found in `lib/julia/sys.{so,dylib,dll}`.
 
-It is also possible to create an **incremental image**, which is an image that
-can be loaded on top of a running Julia process.  This is used to speed up
-loading packages.
+It is also possible to create **incremental images**, which can be loaded on
+top of a running Julia process.  This is used to speed up loading packages.
 
 Pure heap images, without any native code, are `.ji` files.  Images with native
 code always contain a heap image, which is either embedded in the dynamic
@@ -23,13 +22,14 @@ package](https://github.com/JuliaLang/PackageCompiler.jl).
 
 | Term                         | Definition                                                                                                                                                                                      |
 |:-----------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Image                        | Umbrella term for all Julia images: a single `.ji` file, a dynamic library, or a split `.ji` and dynamic library. Includes a heap image and, optionally, native code.                           |
-| Heap image                   | The part of a Julia image containing the serialized heap written by `jl_save_system_image_to_stream`.                                                                                           |
+| Image                        | Umbrella term for all Julia images: a single `.ji` file, a dynamic library, or a split `.ji` and dynamic library.                                                                               |
+| Heap image                   | The `.ji` format, standalone or embedded in a native image's dynamic library.                                                                                                                   |
+| Heap                         | The serialized Julia objects at the start of the payload, written by `jl_save_system_image_to_stream`, and mapped and used directly after loading.                                              |
 | Non-incremental/system image | A standalone image containing a complete heap. Julia must be started with one (outside of bootstrapping): the `-J` option selects it, and a default path is searched.                           |
 | Incremental image            | An image designed to be loaded into a process that already has a Julia heap. It contains relocations that are fixed up to refer to objects in the existing heap, and speeds up package loading. |
-| Native image                 | An image containing native code in addition to the heap image.                                                                                                                                  |
+| Native image                 | An image containing native code in a dynamic library, in addition to its heap image.                                                                                                            |
 | Split image                  | A native image whose heap image is in a sidecar `.ji` file instead of embedded in the dynamic library.                                                                                          |
-| Package image                | Usually any incremental image (e.g. `jl_restore_package_image_from_stream`), but the `--pkgimages` command line flag refers only to incremental *native* images.                                |
+| Package image                | A native incremental image.  Historically it has also referred to any incremental image.                                                                                                        |
 
 ## Coverage instrumentation
 
@@ -214,7 +214,7 @@ padding is written explicitly.  `f64` is a `Float64`.
 ### Heap images
 
 Non-split native images contain a heap image including the full header, so the
-format of Julia images (also called a `.ji`) will be described first.
+format of heap images (also called a `.ji`) will be described first.
 
 | Section            | Notes                               |
 |:-------------------|:------------------------------------|
@@ -284,7 +284,7 @@ The native library of every native image defines a symbol called
 `jl_system_image_checksum`, a `u32` that must match the checksum in this
 header.
 
-Before the payload of a native image is loaded, the runtime calls function
+Before the payload of a native image is loaded, the runtime calls the function
 pointed to by the `jl_image_unpack` symbol in the image.  Typical unpack
 functions are `jl_image_unpack_uncomp`, which does no preprocessing,
 `jl_image_unpack_split`, which maps the `.ji` for a split image, and
@@ -335,8 +335,8 @@ main header.
 |  2-1 | `debug_level`   | Debug info (`-gn`)                                                              |
 |    0 | `use_pkgimages` | Same as `JI_FLAG_SPLIT` (TODO: remove eventually)                               |
 
-The cache flags are used to determine if a native incremental image is
-compatible with the command line options for the running Julia process (see
+The cache flags are used to determine if an incremental image is compatible
+with the command line options for the running Julia process (see
 `jl_match_cache_flags`).
 
 ##### Coverage
@@ -433,8 +433,8 @@ modules can come from a single image.
 
 ##### Clone targets
 
-Unless this is a native image (`JI_FLAG_SPLIT` is set), the `data_size` will be
-zero.  The format of the `data` is not yet described here.
+Unless `JI_FLAG_SPLIT` is set, the `data_size` will be zero.  The format of the
+`data` is not yet described here.
 
 | Field       | Encoding |
 |:------------|:---------|
@@ -456,7 +456,7 @@ The `pointer_free_offset` is an offset into the heap section, beyond which there
 are no more relocations.  The binds and slides sections do not cover the
 pointer-free region.
 
-All objects in the heap image are 16-byte aligned.  The `payload_start`,
+All objects in the heap are 16-byte aligned.  The `payload_start`,
 `pointer_free_offset` and `heap_size`, as well as the address where we load the
 heap, are aligned to `JL_CACHE_BYTE_ALIGNMENT`.  A `preferred_base` other than 0 is
 `payload_start` past a page boundary (an allocation granularity boundary on
@@ -748,10 +748,10 @@ The source text section starts at `payload_start + payload_size`, and contains a
 
 #### Checksums
 
-An incremental image ends with two checksums, appended once its native library
-is linked:
+An incremental image ends with two checksums, appended after its native
+library, if any, is linked:
 
 | Field        | Encoding | Notes                                                       |
 |:-------------|:---------|:------------------------------------------------------------|
-| `native_crc` | u32      | CRC-32C of the native library of a split image, 0 otherwise |
+| `native_crc` | u32      | CRC-32C of the native library, or 0 if there is none        |
 | `file_crc`   | u32      | CRC-32C of the file before this field                       |
