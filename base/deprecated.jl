@@ -614,13 +614,21 @@ to_power_type(x) = oftype(x*x, x)
 # These operators are new in 1.14, but these fallback methods are added for
 # compatibility while packages adjust to defining both operators, to allow
 # Base and other packages to start using these.
-*%(a::T, b::T) where {T} = *(a, b)
-+%(a::T, b::T) where {T} = +(a, b)
--%(a::T, b::T) where {T} = -(a, b)
+for (wop, op) in ((:*%, :*), (:+%, :+), (:-%, :-))
+    @eval $wop(a) = $op(a)
+    # The promoting `Number` and `Integer` methods are more specific than the
+    # `Any` fallback, so numbers of the same type need fallbacks of their own.
+    for S in (:Any, :Number, :Integer)
+        @eval $wop(a::T, b::T) where {T<:$S} = $op(a, b)
+    end
+end
 
-*%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(*%, (a, b)))
-+%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(+%, (a, b)))
--%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(-%, (a, b)))
+# The wrapping operators are not defined for floats.
+for wop in (:*%, :+%, :-%)
+    @eval $wop(a::Union{AbstractFloat,AbstractIrrational}) = throw(MethodError($wop, (a,)))
+    @eval $wop(a::T, b::T) where {T<:Union{AbstractFloat,AbstractIrrational}} =
+        throw(MethodError($wop, (a, b)))
+end
 
 # Revise calls this
 function explicit_manifest_entry_path(args...)
