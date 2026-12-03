@@ -3469,7 +3469,8 @@ julia> -(2, 4.5)
 -(x, y)
 
 """
-    -%(x::Integer, y::Integer...)
+    -%(x::Integer)
+    -%(x::Integer, y::Integer)
 
 Subtraction operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
@@ -3483,7 +3484,7 @@ any opt-in overflow checking.
 julia> 2 -% 3
 -1
 
-julia> -(typemin(Int))
+julia> -%(typemin(Int))
 -9223372036854775808
 ```
 """
@@ -3528,7 +3529,7 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 (*)(x, y...)
 
 """
-    *%(x::Integer, y::Integer, z::Integer...)
+    *%(x::Integer, y::Integer...)
 
 Multiplication operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
@@ -3542,14 +3543,14 @@ any opt-in overflow checking.
 julia> 2 *% 7 *% 8
 112
 
-julia> *(2, 7, 8)
+julia> *%(2, 7, 8)
 112
 
 julia> 0xff *% 0xff
 0x01
 ```
 """
-(*%)(x, y, z...)
+(*%)(x, y...)
 
 """
     /(x, y)
