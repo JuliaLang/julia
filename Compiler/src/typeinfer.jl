@@ -2180,29 +2180,23 @@ function stmts_likely_to_run(code::Vector{Any})
     blocks = compute_basic_blocks(code).blocks
     nblocks = length(blocks)
     likely = fill(false, nblocks)
-    # Only blocks that return count as exits: give each block that ends without returning (by
-    # throwing, or being unreachable) a self-loop, so that it is on no path to an exit. If no
-    # block returns, the code always throws, and blocks that throw count as exits after all.
-    exitblocks = Vector{BasicBlock}(undef, nblocks)
-    returns = false
-    for i = 1:nblocks
-        bb = blocks[i]
-        term = code[last(bb.stmts)]
-        if isa(term, ReturnNode) && !isdefined(term, :val)
-            exitblocks[i] = BasicBlock(bb.stmts, push!(copy(bb.preds), i), Int[i])
-        else
-            returns |= isa(term, ReturnNode)
-            exitblocks[i] = bb
-        end
-    end
-    pdomtree = construct_postdomtree(returns ? exitblocks : blocks)
-    b = 1
-    while b != 0
-        likely[b] = true
-        b = pdomtree.idoms_bb[b]
-    end
-    # The latches of each loop header: the blocks with a back edge to it
     domtree = construct_domtree(blocks)
+    # The blocks that every path from the entry to a return passes through are those that
+    # dominate every block that returns. If no block returns, the code always throws, and the
+    # blocks that throw count instead.
+    exits = Int[]
+    for throws in (false, true)
+        for b = 1:nblocks
+            bb_unreachable(domtree, b) && continue
+            term = code[last(blocks[b].stmts)]
+            if throws ? isempty(blocks[b].succs) : isa(term, ReturnNode) && isdefined(term, :val)
+                push!(exits, b)
+            end
+        end
+        isempty(exits) || break
+    end
+    mark_dominators!(likely, domtree, exits, 1)
+    # The latches of each loop header: the blocks with a back edge to it
     latches = [Int[] for _ = 1:nblocks]
     for latch = 1:nblocks
         bb_unreachable(domtree, latch) && continue
@@ -2212,9 +2206,9 @@ function stmts_likely_to_run(code::Vector{Any})
     end
     # A loop runs if it is entered from a block that is likely to run, even if the branch into
     # it (such as the check that a `for` loop's iterator is not empty) is conditional. That
-    # can make a loop nested in it likely to run too.
+    # can make a loop nested in it likely to run too. Of its body, the blocks that every path
+    # from the header back to it passes through run: those that dominate all of its latches.
     done = fill(false, nblocks)
-    index = fill(0, nblocks)
     changed = true
     while changed
         changed = false
@@ -2230,57 +2224,31 @@ function stmts_likely_to_run(code::Vector{Any})
                 likely[header] || continue
             end
             done[header] = changed = true
-            likely_in_iteration!(likely, blocks, header, latches[header], index)
+            mark_dominators!(likely, domtree, latches[header], header)
         end
     end
     stmts = fill(false, length(code))
-    for i = 1:nblocks
-        if likely[i]
-            for j in blocks[i].stmts
-                stmts[j] = true
-            end
+    for b = 1:nblocks
+        likely[b] || continue
+        for i in blocks[b].stmts
+            stmts[i] = true
         end
     end
     return stmts
 end
 
-# Mark the blocks of the loop with this header that every path from the header to one of its
-# latches passes through: the postdominators of the header in the loop's body, with an exit
-# that the back edges go to instead of the header. Edges that leave the loop are left out.
-function likely_in_iteration!(likely::Vector{Bool}, blocks::Vector{BasicBlock},
-                              header::Int, latches::Vector{Int}, index::Vector{Int})
-    # the body: the header, and the blocks that reach a latch without passing through it
-    body = Int[header]
-    index[header] = 1 # `index[b]` is where block `b` is in `body`, or 0; all 0 on return
-    worklist = copy(latches)
-    while !isempty(worklist)
-        b = pop!(worklist)
-        index[b] == 0 || continue
-        push!(body, b)
-        index[b] = length(body)
-        for pred in blocks[b].preds
-            pred == 0 || push!(worklist, pred)
-        end
+# Mark the blocks that dominate all of `targets`, up to and including `top`, which dominates
+# them all (just `top` if there are no targets)
+function mark_dominators!(likely::Vector{Bool}, domtree::DomTree, targets::Vector{Int}, top::Int)
+    isempty(targets) && return (likely[top] = true; likely)
+    b = targets[1]
+    for i = 2:length(targets)
+        b = nearest_common_dominator(domtree, b, targets[i])
     end
-    exit = length(body) + 1
-    loopblocks = BasicBlock[BasicBlock(blocks[b].stmts, Int[], Int[]) for b in body]
-    push!(loopblocks, BasicBlock(StmtRange(0, -1), Int[], Int[]))
-    for i = 1:length(body)
-        for succ in blocks[body[i]].succs
-            j = succ == header ? exit : index[succ]
-            j == 0 && continue
-            push!(loopblocks[i].succs, j)
-            push!(loopblocks[j].preds, i)
-        end
-    end
-    pdomtree = construct_postdomtree(loopblocks)
-    i = 1
-    while i != 0 && i != exit
-        likely[body[i]] = true
-        i = pdomtree.idoms_bb[i]
-    end
-    for b in body
-        index[b] = 0
+    while true
+        likely[b] = true
+        b == top && break
+        b = domtree.idoms_bb[b]
     end
     return likely
 end
