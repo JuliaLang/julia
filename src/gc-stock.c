@@ -56,8 +56,6 @@ _Atomic(jl_gc_padded_page_stack_t *) gc_allocd_scratch;
 
 // Number of GC threads that may run concurrent sweeping (0 or 1)
 int jl_n_sweepthreads;
-// To indicate whether concurrent sweeping should run
-uv_sem_t gc_sweep_assists_needed;
 
 // Number of threads in the per-thread sweep (stacks, malloc'd buffers, big objects)
 _Atomic(int) gc_n_threads_sweeping_per_thread;
@@ -1764,8 +1762,12 @@ static _Atomic(size_t) gc_free_pages_keep;
 // The concurrent sweep thread therefore holds `gc_free_pages_lock` while it runs
 // `gc_free_pages`, and the thread running a collection holds it for as long as
 // the sweep may push pages. `gc_free_pages_stop` only bounds how long the
-// collection waits for the lock: the pages not reclaimed stay on the stack.
+// collection waits for the lock: the pages not reclaimed stay on the stack, and
+// the collection sets `gc_free_pages_requested` before it releases the lock, so
+// that the concurrent sweep thread looks at them again.
 static uv_mutex_t gc_free_pages_lock;
+static uv_cond_t gc_free_pages_cond;
+static int gc_free_pages_requested; // protected by `gc_free_pages_lock`
 static _Atomic(int) gc_free_pages_stop;
 
 // free all but a warm cache of the pages that were lazily freed (i.e. through
@@ -1928,12 +1930,11 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     jl_atomic_store_relaxed(&gc_free_pages_keep, interval / GC_PAGE_SZ);
 
     jl_atomic_store_relaxed(&gc_free_pages_stop, 0);
-    uv_mutex_unlock(&gc_free_pages_lock);
-
 #ifdef _P64 // only enable concurrent sweeping on 64bit
     // wake thread up to sweep concurrently
     if (jl_n_sweepthreads > 0) {
-        uv_sem_post(&gc_sweep_assists_needed);
+        gc_free_pages_requested = 1;
+        uv_cond_signal(&gc_free_pages_cond);
     }
     else {
         uint64_t t_madvise_start = jl_hrtime();
@@ -1944,6 +1945,7 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 #else
     gc_free_pages();
 #endif
+    uv_mutex_unlock(&gc_free_pages_lock);
     gc_compute_utilization_data_for_size_classes();
     if (GC_TIME_ENABLED)
         gc_time_pool_end(current_sweep_full);
@@ -4456,12 +4458,14 @@ void jl_concurrent_gc_threadfun(void *arg)
     // free the thread argument here
     free(targ);
 
+    uv_mutex_lock(&gc_free_pages_lock);
     while (1) {
         assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_CONCURRENT_COLLECTOR_THREAD);
-        uv_sem_wait(&gc_sweep_assists_needed);
-        uv_mutex_lock(&gc_free_pages_lock);
+        while (!gc_free_pages_requested) {
+            uv_cond_wait(&gc_free_pages_cond, &gc_free_pages_lock);
+        }
+        gc_free_pages_requested = 0;
         gc_free_pages();
-        uv_mutex_unlock(&gc_free_pages_lock);
     }
 }
 
@@ -4478,8 +4482,8 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_pages_lock);
     uv_mutex_init(&gc_threads_lock);
     uv_cond_init(&gc_threads_cond);
-    uv_sem_init(&gc_sweep_assists_needed, 0);
     uv_mutex_init(&gc_free_pages_lock);
+    uv_cond_init(&gc_free_pages_cond);
     uv_mutex_init(&gc_queue_observer_lock);
     void *_addr = (void*)calloc_s(1); // dummy allocation to get the sentinel tag
     uintptr_t addr = (uintptr_t)_addr;
