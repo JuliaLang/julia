@@ -320,7 +320,7 @@ typedef struct {
     jl_array_t *extext_methods;
     jl_array_t *extext_records;
     jl_array_t *method_roots_list;
-} jl_pkgimage_specials_t;
+} jl_incremental_specials_t;
 
 static jl_value_t *jl_bigint_type = NULL;
 static jl_debuginfo_t *jl_nulldebuginfo;
@@ -3358,7 +3358,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                 // verify that all these modules were saved
                 assert(ptrhash_get(&serialization_order, jl_array_ptr_ref(module_init_order, i)) != HT_NOTFOUND);
             }
-            jl_pkgimage_specials_t pkg = {worklist, module_init_order, extext_methods, extext_records, s.method_roots_list};
+            jl_incremental_specials_t pkg = {worklist, module_init_order, extext_methods, extext_records, s.method_roots_list};
             for (i = 0; i < sizeof(pkg) / sizeof(void*); i++)
                 write_reloc(&s, &specials, ((jl_value_t**)&pkg)[i]);
         }
@@ -3561,7 +3561,7 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
 
     jl_ji_header_t h;
     if (worklist) {
-        uint32_t flags = JI_FLAG_PKGIMAGE | (emit_split ? JI_FLAG_SPLIT : 0);
+        uint32_t flags = JI_FLAG_INCREMENTAL | (emit_split ? JI_FLAG_SPLIT : 0);
         // an image without code gets no shared library, so loading it does not open one,
         // and its .ji is left uncompressed so that it can be mapped like any other .ji
         if (_native_data != NULL && emit_split && jl_native_code_is_empty(*_native_data)) {
@@ -3985,7 +3985,7 @@ static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) 
             ok = jl_image_read_ji(&s, image, map);
         }
         ios_close(&s);
-        if (ok && !match && !(h.flags & JI_FLAG_PKGIMAGE))
+        if (ok && !match && !(h.flags & JI_FLAG_INCREMENTAL))
             jl_error("Image checksum mismatch: the heap image (.ji) was not "
                      "compiled for use with this native image.");
         // a .ji that fails verification is left unloaded, for the caller to reject
@@ -4189,7 +4189,7 @@ static char *image_section(const jl_image_buf_t *buf, jl_image_section_t sec) JL
 
 static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_image_t *image,
                                                  jl_array_t *depmods,
-                                /* outputs */    jl_pkgimage_specials_t *pkg,
+                                /* outputs */    jl_incremental_specials_t *pkg,
                                                  jl_array_t **internal_methods JL_REQUIRE_ROOTED_SLOT,
                                                  image_metadata_t **meta_out) JL_CANSAFEPOINT JL_GC_DISABLED
 {
@@ -4293,7 +4293,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_set_gs_ctr((uint32_t)h->gensym_counter);
     }
     else {
-        *pkg = *(jl_pkgimage_specials_t*)specials;
+        *pkg = *(jl_incremental_specials_t*)specials;
         specials += sizeof(*pkg) / sizeof(void*);
         *internal_methods = jl_alloc_vec_any(0);
     }
@@ -4507,11 +4507,11 @@ static jl_value_t *jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t 
                                  buf->is_split ? "split" : "standalone",
                                  flags & JI_FLAG_SPLIT ? "split" : "standalone");
 
-    if (!!depmods != !!(flags & JI_FLAG_PKGIMAGE))
+    if (!!depmods != !!(flags & JI_FLAG_INCREMENTAL))
         return jl_get_exceptionf(jl_errorexception_type,
                                  "Expected %s, but cache file is for %s",
-                                 depmods ? "pkgimage" : "system image",
-                                 flags & JI_FLAG_PKGIMAGE ? "pkgimage" : "system image");
+                                 depmods ? "incremental image" : "system image",
+                                 flags & JI_FLAG_INCREMENTAL ? "incremental image" : "system image");
 
     if (!depmods)
         return NULL;
@@ -4553,7 +4553,7 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         return verify_fail;
 
     jl_value_t *restored;
-    jl_pkgimage_specials_t pkg = {0};
+    jl_incremental_specials_t pkg = {0};
     jl_array_t *internal_methods = NULL;
     jl_svec_t *cachesizes_sv = NULL;
     JL_GC_PUSH7(&pkg.worklist, &pkg.module_init_order, &pkg.extext_methods, &pkg.extext_records, &pkg.method_roots_list, &internal_methods, &cachesizes_sv);

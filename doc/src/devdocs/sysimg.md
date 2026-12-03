@@ -293,12 +293,12 @@ payload.
 
 Flags:
 
-| Bit | Name                | Notes                                                                |
-|----:|:--------------------|:---------------------------------------------------------------------|
-|   0 | `JI_FLAG_PKGIMAGE`  | This is an incremental image.                                        |
-|   1 | `JI_FLAG_SPLIT`     | This `.ji` is a sidecar to a split native image.                     |
-|   2 | `JI_FLAG_NO_NATIVE` | A split package image without code, which has no native image and is |
-|     |                     | loaded from the `.ji` alone.  Its payload is not compressed.         |
+| Bit | Name                  | Notes                                                                |
+|----:|:----------------------|:---------------------------------------------------------------------|
+|   0 | `JI_FLAG_INCREMENTAL` | This is an incremental image.                                        |
+|   1 | `JI_FLAG_SPLIT`       | This `.ji` is a sidecar to a split native image.                     |
+|   2 | `JI_FLAG_NO_NATIVE`   | A split package image without code, which has no native image and is |
+|     |                       | loaded from the `.ji` alone.  Its payload is not compressed.         |
 
 The `compat` field contains these strings, separated by `;`, and padded with
 NUL to 128 bytes:
@@ -310,7 +310,7 @@ NUL to 128 bytes:
 
 #### Incremental header
 
-This header is present only when the `JI_FLAG_PKGIMAGE` flag is set in the
+This header is present only when the `JI_FLAG_INCREMENTAL` flag is set in the
 main header.
 
 | Field              | Encoding | Notes                                                                    |

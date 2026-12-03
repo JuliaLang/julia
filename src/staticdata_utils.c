@@ -648,7 +648,7 @@ static_assert(offsetof(jl_ji_header_t, payload_start) == 160 &&
               "update base/loading.jl if these offsets change");
 
 // This .ji is for an incremental image and not a system image.
-static const uint32_t JI_FLAG_PKGIMAGE = 1 << 0;
+static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
 // This .ji must be loaded from the associated native image (.so/.dylib/.dll).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
 // This split .ji has no code, so no native image was written and it is loaded on its own.
@@ -656,12 +656,12 @@ static const uint32_t JI_FLAG_NO_NATIVE = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {
-    assert(!(flags & JI_FLAG_PKGIMAGE) || jl_git_commit);
+    assert(!(flags & JI_FLAG_INCREMENTAL) || jl_git_commit);
     memset(compat, 0, JI_COMPAT_SIZE);
     int n = snprintf(compat, JI_COMPAT_SIZE, "%s;%s;%s;%s%s%s", JL_BUILD_UNAME, JL_BUILD_ARCH,
                      JULIA_VERSION_STRING, jl_gc_image_abi(),
-                     (flags & JI_FLAG_PKGIMAGE) ? ";" : "",
-                     (flags & JI_FLAG_PKGIMAGE) ? jl_git_commit : "");
+                     (flags & JI_FLAG_INCREMENTAL) ? ";" : "",
+                     (flags & JI_FLAG_INCREMENTAL) ? jl_git_commit : "");
     assert(n >= 0 && n < JI_COMPAT_SIZE);
     (void)n;
 }
@@ -964,8 +964,8 @@ static int jl_verify_header(const jl_ji_header_t *h) JL_NOTSAFEPOINT
         h->format_version != JI_FORMAT_VERSION || h->bom != BOM ||
         h->pointer_size != sizeof(void *))
         return 0; // not this format, so `flags` means nothing
-    if ((h->flags & JI_FLAG_PKGIMAGE) && !jl_git_commit)
-        return 0; // a package image can't match before the system image sets the commit
+    if ((h->flags & JI_FLAG_INCREMENTAL) && !jl_git_commit)
+        return 0; // an incremental image can't match before the system image sets the commit
     char compat[JI_COMPAT_SIZE];
     jl_image_compat(compat, h->flags);
     return memcmp(h->compat, compat, JI_COMPAT_SIZE) == 0;
@@ -976,10 +976,10 @@ static int jl_read_verify_header(ios_t *s, jl_ji_header_t *h) JL_NOTSAFEPOINT
     return ios_readall(s, (char*)h, sizeof(*h)) == sizeof(*h) && jl_verify_header(h);
 }
 
-JL_DLLEXPORT int jl_read_verify_pkgimage_header(ios_t *s, uint32_t *flags, uint32_t *checksum) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_read_verify_incremental_header(ios_t *s, uint32_t *flags, uint32_t *checksum) JL_NOTSAFEPOINT
 {
     jl_ji_header_t h;
-    if (!jl_read_verify_header(s, &h) || !(h.flags & JI_FLAG_PKGIMAGE))
+    if (!jl_read_verify_header(s, &h) || !(h.flags & JI_FLAG_INCREMENTAL))
         return 0;
     *flags = h.flags;
     *checksum = h.checksum;
