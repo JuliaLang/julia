@@ -670,6 +670,28 @@ end
     return Any
 end
 add_tfunc(Core._svec_ref, 2, 2, _svec_ref_tfunc, 1)
+# Inlining emits `Core._compute_sparams` for unresolved static parameters.
+@nospecs function _compute_sparams_tfunc(𝕃::AbstractLattice, m, args...)
+    isa(m, Const) || return SimpleVector
+    m = m.val
+    isa(m, Method) || return Bottom
+    argtypes = Any[args...]
+    isempty(argtypes) && return SimpleVector
+    hasvarargtype(argtypes) && return SimpleVector
+    tt = argtypes_to_type(argtypes)
+    # Only a dispatch tuple fixes runtime argument types and type-valued argument identities.
+    (isa(tt, DataType) && isdispatchtuple(tt)) || return SimpleVector
+    (ti, env) = typeintersect_env(tt, m.sig)
+    ti === Bottom && return SimpleVector
+    for i = 1:length(env)
+        sp = env[i]
+        # Non-definite entries require runtime resolution.
+        (isa(sp, SimpleVector) || isa(sp, TypeVar) || isvarargtype(sp) ||
+         has_free_typevars(sp)) && return SimpleVector
+    end
+    return Const(env)
+end
+add_tfunc(Core._compute_sparams, 1, INT_INF, _compute_sparams_tfunc, 20) # preserve the previous unknown-call cost
 @nospecs function typevar_tfunc(::AbstractLattice, n, lb_arg, ub_arg)
     ub_certain = lb_certain = true
     if isa(n, Const)
