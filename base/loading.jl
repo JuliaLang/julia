@@ -4343,10 +4343,12 @@ mutable struct CacheHeaderIncludes
     const hash::UInt32
     const mtime::Float64
     const modpath::Vector{String}   # seemingly not needed in Base, but used by Revise
+    # Depot lookup stat, consumed by any_includes_stale.
+    stat::Union{Nothing, StatStruct}
 end
 
 function CacheHeaderIncludes(dep_tuple::Tuple{Module, String, UInt64, UInt32, Float64})
-    return CacheHeaderIncludes(PkgId(dep_tuple[1]), dep_tuple[2:end]..., String[])
+    return CacheHeaderIncludes(PkgId(dep_tuple[1]), dep_tuple[2:end]..., String[], nothing)
 end
 
 function replace_depot_path(path::AbstractString, depots::Vector{String}=normalize_depots_for_relocation())
@@ -4376,17 +4378,22 @@ function restore_depot_path(path::AbstractString, depot::AbstractString)
     replace(path, r"^@depot" => depot; count=1)
 end
 
-function resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing)
-    startswith(inc, string("@depot", Filesystem.pathsep())) || return :not_relocatable
+resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing) = resolve_depot_stat(inc, hint)[1]
+
+# Return the depot and file stat for reuse by the caller.
+function resolve_depot_stat(inc::AbstractString, hint::Union{String, Nothing}=nothing)
+    startswith(inc, string("@depot", Filesystem.pathsep())) || return :not_relocatable, nothing
     # include_dependency() files usually live in the same depot as the source
     # files of their cache, so try that depot first.
-    if hint !== nothing && ispath(restore_depot_path(inc, hint))
-        return hint
+    if hint !== nothing
+        st = stat(restore_depot_path(inc, hint))
+        ispath(st) && return hint, st
     end
     for depot in DEPOT_PATH
-        ispath(restore_depot_path(inc, depot)) && return depot
+        st = stat(restore_depot_path(inc, depot))
+        ispath(st) && return depot, st
     end
-    return :no_depot_found
+    return :no_depot_found, nothing
 end
 
 function read_module_list(f::IO, has_buildid_hi::Bool)
@@ -4446,7 +4453,7 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
         if depname[1] == '\0'
             push!(requires, modkey => binunpack(depname))
         else
-            push!(includes, CacheHeaderIncludes(modkey, depname, fsize, hash, mtime, modpath))
+            push!(includes, CacheHeaderIncludes(modkey, depname, fsize, hash, mtime, modpath, nothing))
         end
     end
     n2 = read(f, Int32)
@@ -4509,9 +4516,17 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
         end
     end
     srcdepot = nothing
+    srcstats = Dict{String, StatStruct}() # keyed by @depot path
     if !isempty(relocatable_srcfiles)
         for depot in DEPOT_PATH
-            if all(src -> ispath(restore_depot_path(src, depot)), relocatable_srcfiles)
+            empty!(srcstats)
+            found = all(relocatable_srcfiles) do src
+                st = stat(restore_depot_path(src, depot))
+                ispath(st) || return false
+                srcstats[src] = st
+                return true
+            end
+            if found
                 srcdepot = depot
                 break
             end
@@ -4540,6 +4555,7 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
         @debug("Some include() files from $cachefile are distributed over multiple depots", srcfiles, _group=:relocatable)
     elseif !isnothing(srcdepot)
         for inc in includes_srcfiles
+            inc.stat = get(srcstats, inc.filename, nothing)
             inc.filename = restore_depot_path(inc.filename, srcdepot)
         end
     end
@@ -4547,13 +4563,14 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     # unlike include() files, we allow each relocatable include_dependency() file to resolve
     # to a separate depot, #52161
     for inc in includes_depfiles
-        depot = resolve_depot(inc.filename, srcdepot)
+        depot, st = resolve_depot_stat(inc.filename, srcdepot)
         if depot === :no_depot_found
             @debug("Unable to resolve @depot tag for include_dependency() file $(inc.filename) from cache file $cachefile", _group=:relocatable)
         elseif depot === :not_relocatable
             @debug("include_dependency() file $(inc.filename) from $cachefile is not relocatable", _group=:relocatable)
         else
             inc.filename = restore_depot_path(inc.filename, depot)
+            inc.stat = st
         end
     end
 
@@ -5014,9 +5031,13 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
             record_reason(reasons, :unresolved_depot)
             return true
         end
-        # A single stat provides existence, mtime and size; permission errors
-        # propagate like they did from ispath()/mtime()/stat() before.
-        fstat = stat(f)
+        # Reuse the depot lookup stat once; subsequent checks need a fresh stat.
+        fstat = chi.stat
+        if fstat === nothing
+            fstat = stat(f)
+        else
+            chi.stat = nothing
+        end
         if !ispath(fstat)
             _f = fixup_stdlib_path(f)
             if _f != f && isfile(_f) && startswith(_f, Sys.STDLIB)
