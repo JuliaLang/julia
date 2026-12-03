@@ -1569,7 +1569,9 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
 
         // select the appropriate overloaded intrinsic
         std::string intr_name = "julia.cpu.have_fma.";
-        if (dt == jl_float32_type)
+        if (dt == jl_float16_type)
+            intr_name += "f16";
+        else if (dt == jl_float32_type)
             intr_name += "f32";
         else if (dt == jl_float64_type)
             intr_name += "f64";
