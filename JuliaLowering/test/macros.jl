@@ -1991,11 +1991,11 @@ end
     @test JuliaLowering.eval(test_mod, mac_st) == "badfile"
 
     # generator output is spliced in with Syntax provenance
-    JuliaLowering.include_string(test_mod, raw"""
+    jl_eval(test_mod, raw"""
     @generated function gen_srcfile()
         Expr(:macrocall, Symbol("@srcfile"), LineNumberNode(1, "goodfile"))
     end
-    """)
+    """; edition=JL_OLD_EDITION)
     @test JuliaLowering.include_string(test_mod, "gen_srcfile()") == "goodfile"
 end
 
@@ -2098,7 +2098,7 @@ end
 @testset "@generated with several macros MWE" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
     @test jl_eval(test_mod, """begin
         @generated function gx_nt(x::NTuple{N}) where N
-            quote
+            @legacy_quote_to_syntax quote
                 s = 0
                 @inbounds begin
                     Base.Cartesian.@ntuple(\$N, i -> g_i) = x
@@ -2111,7 +2111,7 @@ end
     end"""; edition) == 3
     @test jl_eval(test_mod, """begin
         @generated function gx_nt(x::NTuple{N}) where N
-            quote
+            @legacy_quote_to_syntax quote
                 s = 0
                 @simd for j in 1:1
                     Base.Cartesian.@ntuple(\$N, i -> g_i) = x

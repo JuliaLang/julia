@@ -182,7 +182,8 @@ end
 split_generated(st::SyntaxTree, gen_part) = @stm st begin
     (_, when=is_leaf(st)||is_quoted(st)) -> st
     [:if [:generated] gen nongen] -> if gen_part
-        @ast(_, st, [:syntaxunquote gen])
+        @ast(_, st, [:syntaxunquote
+            is_flisp_compat(st) ? gen : [:call generated_assert_syntax::value gen]])
     else
         nongen
     end
