@@ -471,12 +471,15 @@ end
         @test *%(a, b, a) === T(75)
         if T <: Number
             @test +%(a) === a
+            @test *%(a) === a
             @test a +% 3 === 3 +% a === T(8)
             @test a -% 3 === T(2)
             @test a *% 3 === T(15)
         end
     end
     @test +%(3) === 3
+    @test *%(3) === 3
+    @test *%((3,)...) === 3
     @test -%(big(3)) == -3
     @test (1//2) *% (1//2) == 1//4
     @testset for x in (1.0, 1.0f0, Float16(1), big(1.0), pi)
@@ -486,5 +489,6 @@ end
         @test_throws MethodError x +% 1
         @test_throws MethodError +%(x)
         @test_throws MethodError -%(x)
+        @test_throws MethodError (*%)(x)
     end
 end

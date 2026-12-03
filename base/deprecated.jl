@@ -614,9 +614,8 @@ to_power_type(x) = oftype(x*x, x)
 # These operators are new in 1.14, but these fallback methods are added for
 # compatibility while packages adjust to defining both operators, to allow
 # Base and other packages to start using these.
-+%(a) = +(a)
--%(a) = -(a)
 for (wop, op) in ((:*%, :*), (:+%, :+), (:-%, :-))
+    @eval $wop(a) = $op(a)
     # The promoting `Number` and `Integer` methods are more specific than the
     # `Any` fallback, so numbers of the same type need fallbacks of their own.
     for S in (:Any, :Number, :Integer)
@@ -625,9 +624,8 @@ for (wop, op) in ((:*%, :*), (:+%, :+), (:-%, :-))
 end
 
 # The wrapping operators are not defined for floats.
-+%(a::Union{AbstractFloat,AbstractIrrational}) = throw(MethodError(+%, (a,)))
--%(a::Union{AbstractFloat,AbstractIrrational}) = throw(MethodError(-%, (a,)))
 for wop in (:*%, :+%, :-%)
+    @eval $wop(a::Union{AbstractFloat,AbstractIrrational}) = throw(MethodError($wop, (a,)))
     @eval $wop(a::T, b::T) where {T<:Union{AbstractFloat,AbstractIrrational}} =
         throw(MethodError($wop, (a, b)))
 end
