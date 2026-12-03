@@ -1325,7 +1325,7 @@ const JULIA_EDITIONS = svec(
     (1, 13),
     (1, 14),
     (1, 15),
-    (1, 25), # TODO: fix JuliaSyntax overflow and make this bigger
+    (65535, 65535)
 )
 const OLDEST_EDITION = (1, 13)
 const FLISP_EDITION = (1, 14)
