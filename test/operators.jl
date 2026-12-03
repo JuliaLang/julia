@@ -487,8 +487,8 @@ end
         @test_throws MethodError x -% x
         @test_throws MethodError x *% x
         @test_throws MethodError x +% 1
-        @test_throws MethodError +%(x)
-        @test_throws MethodError -%(x)
+        @test_throws MethodError (+%)(x)
+        @test_throws MethodError (-%)(x)
         @test_throws MethodError (*%)(x)
     end
 end
