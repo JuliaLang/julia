@@ -4211,9 +4211,13 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
         subtype_ba = 3;
     }
     // finally, do full subtyping for any inconclusive test
+    // with assertions, every obvious answer is still checked, but a test whose answer
+    // is not needed is skipped: a lazy supertype in progress may leave it unanswerable
     jl_stenv_t e;
 #ifdef NDEBUG
     if (subtype_ab != 1)
+#else
+    if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -4231,6 +4235,8 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
     }
 #ifdef NDEBUG
     if (subtype_ba != 1)
+#else
+    if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -7217,9 +7223,13 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
         b = jl_type_unionall(env2->var, b);
         env2 = env2->prev;
     }
+    // with assertions, every obvious answer is still checked, but a test whose answer
+    // is not needed is skipped: a lazy supertype in progress may leave it unanswerable
     jl_stenv_t e;
 #ifdef NDEBUG
     if (subtype_ab != 1)
+#else
+    if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -7238,6 +7248,8 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
     }
 #ifdef NDEBUG
     if (subtype_ba != 1)
+#else
+    if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
