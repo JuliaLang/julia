@@ -2037,32 +2037,6 @@
       (cadr e)
       (caddr e)))))
 
-(define (expand-and e)
-  (let ((e (cdr (flatten-ex '&& e))))
-    (let loop ((tail e))
-      (if (null? tail)
-          '(true)
-          (if (null? (cdr tail))
-              (car tail)
-              `(if ,(car tail)
-                   ,(loop (cdr tail))
-                   (false)))))))
-
-(define (expand-or e)
-  (let ((e (cdr (flatten-ex '|\|\|| e))))
-    (let loop ((tail e))
-      (if (null? tail)
-          '(false)
-          (if (null? (cdr tail))
-              (car tail)
-              (if (symbol-like? (car tail))
-                  `(if ,(car tail) ,(car tail)
-                       ,(loop (cdr tail)))
-                  (let ((g (make-ssavalue)))
-                    `(block (= ,g ,(car tail))
-                            (if ,g ,g
-                                ,(loop (cdr tail)))))))))))
-
 (define (expand-for lhss itrs body)
   (define (outer? x) (and (pair? x) (eq? (car x) 'outer)))
   (let ((copied-vars  ;; variables not declared `outer` are copied in the innermost loop
@@ -2364,26 +2338,9 @@
                 (else
                  (error (string "invalid " syntax-str " \"" (deparse el) "\""))))))))
 
-(define (expand-condition cnd)
-  (let* ((blk? (and (pair? cnd) (eq? (car cnd) 'block)))
-         (stmts (if blk? (cdr (butlast cnd)) '()))
-         (test  (if blk? (last cnd) cnd)))
-    (if (and (pair? test) (memq (car test) '(&& |\|\||)))
-        (let* ((clauses `(,(car test) ,@(map expand-forms (cdr (flatten-ex (car test) test)))))
-               (clauses (if (null? (cdr clauses))
-                            (if (eq? (car clauses) '&&) '(true) '(false))
-                            clauses)))
-          (if blk?
-              `(block ,@(map expand-forms stmts) ,clauses)
-              clauses))
-        (expand-forms cnd))))
-
-(define (expand-if e)
-  (list* (car e) (expand-condition (cadr e)) (map expand-forms (cddr e))))
-
 (define (expand-while e)
   `(symbolicblock loop-exit
-                  (_while ,(expand-condition (cadr e))
+                  (_while ,(expand-forms (cadr e))
                           (symbolicblock loop-cont
                                         (scope-block ,(blockify (expand-forms (caddr e))))))))
 
@@ -2962,8 +2919,6 @@
                 ,(expand-forms (cadr e)) ,(expand-forms (caddr e)))
          (map expand-forms e)))
 
-   'if expand-if
-   'elseif expand-if
    'while expand-while
 
    'break
@@ -3017,9 +2972,6 @@
                        (cdr (cadr e))
                        (list (cadr e)))))
        (expand-forms (expand-for (map cadr ranges) (map caddr ranges) (caddr e)))))
-
-   '&&     (lambda (e) (expand-forms (expand-and e)))
-   '|\|\|| (lambda (e) (expand-forms (expand-or  e)))
 
    '&      (lambda (e) (error (string "invalid syntax " (deparse e))))
 
@@ -4153,6 +4105,13 @@ f(x) = yt(x)
     (define (leave-loop! old-outer-decl)
       (set! decl outer-decl)
       (set! outer-decl old-outer-decl))
+    (define (visit-test e)
+      (cond ((and (pair? e) (eq? (car e) '&&))
+             (eager-any visit (cdr (flatten-ex '&& e))))
+            ((and (pair? e) (eq? (car e) 'block) (pair? (cdr e)))
+             (let ((any (eager-any visit (butlast (cdr e)))))
+               (or (visit-test (last e)) any)))
+            (else (visit e))))
     (define (visit e)
       ;; returns whether e contained a symboliclabel
       (cond ((atom? e) (if (symbol? e) (mark-used e))
@@ -4174,9 +4133,26 @@ f(x) = yt(x)
             ((eq? (car e) 'symboliclabel)
              (kill)
              #t)
+            ((memq (car e) '(&& |\|\||))
+             (let* ((first? #t)
+                    (prevs  '())
+                    (label? (eager-any (lambda (x)
+                                         (if (not first?)
+                                             (begin (set! prevs (cons (table.clone live) prevs))
+                                                    (kill)))
+                                         (set! first? #f)
+                                         (visit x))
+                                       (cdr (flatten-ex (car e) e)))))
+               (for-each (lambda (prev) (kill) (if (not label?) (restore prev)))
+                         prevs)
+               label?))
             ((memq (car e) '(if elseif trycatch tryfinally trycatchelse))
-             (let ((prev (table.clone live)))
-               (if (eager-any (lambda (e) (begin0 (visit e)
+             (let ((prev (table.clone live))
+                   (test? (memq (car e) '(if elseif))))
+               (if (eager-any (lambda (e) (begin0 (if test?
+                                                      (begin (set! test? #f)
+                                                             (visit-test e))
+                                                      (visit e))
                                                   (kill)))
                               (cdr e))
                    ;; if there is a label inside, we could have skipped a prior
@@ -4186,7 +4162,12 @@ f(x) = yt(x)
             ((or (eq? (car e) '_while) (eq? (car e) '_do_while))
              (let ((prev  (table.clone live))
                    (old-decls (enter-loop!)))
-               (let ((result (eager-any visit (cdr e))))
+               (let* ((test?  (eq? (car e) '_while))
+                      (result (eager-any (lambda (e) (if test?
+                                                         (begin (set! test? #f)
+                                                                (visit-test e))
+                                                         (visit e)))
+                                         (cdr e))))
                  (leave-loop! old-decls)
                  (if result
                     #t
@@ -4242,7 +4223,7 @@ f(x) = yt(x)
     (and vi (vinfo:nospecialize vi))))
 
 (define (toplevel-preserving? e)
-  (and (pair? e) (memq (car e) '(if elseif block trycatch tryfinally trycatchelse = const))))
+  (and (pair? e) (memq (car e) '(if elseif && |\|\|| block trycatch tryfinally trycatchelse = const))))
 
 (define (map-cl-convert exprs fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack (globals (table)) (locals (table)))
   (if toplevel
@@ -4911,25 +4892,25 @@ f(x) = yt(x)
              (cnd (if (and (pair? cnd) (eq? (car cnd) 'block))
                        (begin (if (length> cnd 2) (compile (butlast cnd) break-labels #f #f))
                               (last cnd))
-                       cnd))
-             (or? (and (pair? cnd) (eq? (car cnd) '|\|\||)))
-             (tests (if or?
-                        (let ((short-circuit `(goto _)))
-                          (for-each
-                            (lambda (clause)
-                              (let ((jmp (emit `(gotoifnot ,(compile-cond clause break-labels) ,endl))))
-                                (emit short-circuit)
-                                (set-car! (cddr jmp) (make&mark-label))))
-                            (butlast (cdr cnd)))
-                          (let ((last-jmp (emit `(gotoifnot ,(compile-cond (last (cdr cnd)) break-labels) ,endl))))
-                            (set-car! (cdr short-circuit) (make&mark-label))
-                            (list last-jmp)))
-                        (map (lambda (clause)
-                               (emit `(gotoifnot ,(compile-cond clause break-labels) ,endl)))
-                             (if (and (pair? cnd) (eq? (car cnd) '&&))
-                                 (cdr cnd)
-                                 (list cnd))))))
-          tests))
+                       cnd)))
+        (cond ((and (pair? cnd) (eq? (car cnd) '|\|\||) (pair? (cdr cnd)))
+               (let ((short-circuit `(goto _)))
+                 (for-each
+                   (lambda (clause)
+                     (let ((jmps (emit-cond clause break-labels '_)))
+                       (emit short-circuit)
+                       (let ((next (make&mark-label)))
+                         (for-each (lambda (jmp) (set-car! (cddr jmp) next)) jmps))))
+                   (butlast (cdr cnd)))
+                 (let ((last-jmps (emit-cond (last (cdr cnd)) break-labels endl)))
+                   (set-car! (cdr short-circuit) (make&mark-label))
+                   last-jmps)))
+              ((and (pair? cnd) (eq? (car cnd) '&&))
+               (apply append (map (lambda (clause) (emit-cond clause break-labels endl))
+                                  (cdr cnd))))
+              (else
+               (let ((cnd (if (equal? cnd '(|\|\||)) '(false) cnd)))
+                 (list (emit `(gotoifnot ,(compile-cond cnd break-labels) ,endl))))))))
     (define (emit-assignment-or-setglobal lhs rhs (op '=))
       ;; (= (globalref _ _) _)     => setglobal!
       ;; (const (globalref _ _) _) => declare_const
@@ -5095,6 +5076,17 @@ f(x) = yt(x)
              (if value
                  (compile (cadr e) break-labels value tail)
                  #f))
+            ((&& |\|\||)
+             (let ((cs (cdr (flatten-ex (car e) e))))
+               (compile
+                (cond ((null? cs) (if (eq? (car e) '&&) '(true) '(false)))
+                      ((null? (cdr cs)) (car cs))
+                      ((eq? (car e) '&&) `(if ,(car cs) (&& ,@(cdr cs)) (false)))
+                      ((or value tail)
+                       (let ((c (compile-cond (car cs) break-labels)))
+                         `(if ,c ,c (|\|\|| ,@(cdr cs)))))
+                      (else `(if ,(car cs) (true) (|\|\|| ,@(cdr cs)))))
+                break-labels value tail)))
             ((if elseif)
              (let* ((tests (emit-cond (cadr e) break-labels '_))
                     (end-jump `(goto _))
