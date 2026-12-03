@@ -48,6 +48,8 @@ New library functions
   of `x`, excluding the padding that `sizeof` includes. It throws for any other type or value ([#61359]).
 * `filterfirst(f, itr)` returns the first element of `itr` for which `f` returns `true` ([#60913]).
 * `growat!(a::Vector, i, delta)` grows `a` by `delta` uninitialized elements inserted at index `i` ([#63573]).
+* `Base.pointer_from_cancellation_token(tok)` returns the address of a byte that becomes nonzero,
+  and stays so, once `tok` is cancelled, so that foreign libraries can poll for cancellation.
 
 New library features
 --------------------

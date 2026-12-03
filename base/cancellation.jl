@@ -126,6 +126,34 @@ source stays cancelled).
 iscancelled(src::CancellationTokenSource) = (@atomic :monotonic src.state) != 0x00
 iscancelled(tok::CancellationToken) = iscancelled(tok.source)
 
+"""
+    pointer_from_cancellation_token(tok::Union{Nothing, CancellationToken})::Ptr{UInt8}
+
+Return the address of the cancellation flag of `tok`, for foreign code that polls for
+cancellation: a byte that is zero while the token is not cancelled, and nonzero (the
+severity) once it is. The flag is never cleared, so foreign code needs no protocol beyond
+reading it, with an atomic load of relaxed ordering, and abandoning its work once it reads
+nonzero. For `nothing`, return `C_NULL`: a computation that cannot be cancelled.
+
+The flag is valid only as long as the token is: use [`GC.@preserve`](@ref) on `tok` for
+as long as the foreign code may read the address. Foreign code that abandons its work
+leaves its results unspecified, so check for cancellation (e.g. with
+[`@cancel_check`](@ref)) after the call returns and before using them.
+
+# Examples
+```julia
+tok = Base.CANCEL_TOKEN[]
+GC.@preserve tok begin
+    flag = Base.pointer_from_cancellation_token(tok)
+    @ccall lib.compute(out::Ptr{Cdouble}, flag::Ptr{UInt8})::Cvoid
+end
+Base.@cancel_check tok
+```
+"""
+pointer_from_cancellation_token(tok::CancellationToken) =
+    Ptr{UInt8}(pointer_from_objref(tok.source)) + fieldoffset(CancellationTokenSource, :state)
+pointer_from_cancellation_token(::Nothing) = Ptr{UInt8}(C_NULL)
+
 ## Source construction and graph linkage
 
 """
