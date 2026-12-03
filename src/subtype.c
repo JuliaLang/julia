@@ -3301,6 +3301,13 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 // and every supertype is abstract, so a concrete `yd` is not one
                 if (!yd->name->abstract)
                     return 0;
+                // a lazy supertype bears the type-names declared for the wrapper:
+                // a chain that reaches `Any` without `yd->name` needs nothing more
+                jl_datatype_t *nsuper = jl_typename_super(xd->name);
+                while (nsuper != NULL && nsuper != jl_any_type && nsuper->name != yd->name)
+                    nsuper = jl_typename_super(nsuper->name);
+                if (nsuper == jl_any_type)
+                    return 0;
                 assert(xd->parameters && jl_is_typename(xd->name));
                 jl_errorf("circular type parameter constraint in definition of %s", jl_symbol_name(xd->name->name));
             }
