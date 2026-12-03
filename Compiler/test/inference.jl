@@ -8973,4 +8973,9 @@ memoryref_at_offset(i::Int) = Core.memoryrefoffset(Core.memoryrefnew(memoryref_a
     Any[Core.Const(memoryref_at_const), Int, Core.Const(true)], nothing) === MemoryRef{Int}
 @test memoryref_at_offset(3) == 3
 
+# Nested splatting over a `Vararg` of empty containers
+apply_empty_vararg_callee(xs...) = length(xs)
+apply_empty_vararg(t) = apply_empty_vararg_callee((t...)...)
+@test Base.infer_return_type(apply_empty_vararg, (Tuple{Vararg{Tuple{}}},)) == Int
+
 end # module inference
