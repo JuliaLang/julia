@@ -9000,4 +9000,113 @@ memoryref_at_offset(i::Int) = Core.memoryrefoffset(Core.memoryrefnew(memoryref_a
     Any[Core.Const(memoryref_at_const), Int, Core.Const(true)], nothing) === MemoryRef{Int}
 @test memoryref_at_offset(3) == 3
 
+# a slot reassigned on a path that jumps back between the load and the check is not narrowed
+function reassigned_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    x = y
+    @goto check
+end
+function reassigned_in_try_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    try
+        x = y
+        error("fail")
+    catch
+        @goto check
+    end
+end
+@test Base.infer_return_type(reassigned_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+@test Base.infer_return_type(reassigned_in_try_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+function reassigned_after_typeassert_in_loop(x::Int, y::Float64)
+    n = 0
+    Core.typeassert(x, begin
+        @label again
+        Int
+    end)
+    z = x
+    x = y
+    n += 1
+    n < 2 && @goto again
+    return z
+end
+@test Base.infer_return_type(reassigned_after_typeassert_in_loop, (Int, Float64)) == Union{Int, Float64}
+# ... while a check that spans blocks still narrows the slot
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, c ? Int : Int)
+    x
+end == Int
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function reassigned_after_assigning_typeassert(x::Int, y::Float64, n::Int)
+    Core.typeassert(begin
+        x = identity(x)
+    end, begin
+        @label check
+        Int
+    end)
+    n <= 0 && return x
+    x = y
+    n -= 1
+    @goto check
+end
+@test Base.infer_return_type(reassigned_after_assigning_typeassert, (Int, Float64, Int)) == Union{Int, Float64}
+# an assignment in an earlier `try` or in dead code does not stop the narrowing
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    try
+        x = identity(x)
+    catch
+        return 0
+    end
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function assigned_in_dead_code_before_typeassert(x, c::Bool)
+    x = x
+    Core.typeassert(x, begin
+        @label check
+        c ? Int : Int
+    end)
+    return x
+    x = nothing
+    @goto check
+end
+@test Base.infer_return_type(assigned_in_dead_code_before_typeassert, (Union{Int,Nothing}, Bool)) == Int
+# a slot assigned from a value still narrows when the slot the value was loaded from does not
+function reassigned_load_assigned_copy(x)
+    if isa(begin y = x end, begin x = nothing; Int end)
+        return y
+    end
+    return 0
+end
+@test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
+@test reassigned_load_assigned_copy(1.5) === 0
+
 end # module inference
