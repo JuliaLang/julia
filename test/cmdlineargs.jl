@@ -879,11 +879,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !haskey(hits, 56)
         end
 
-        # coverage for a macro defined in another user file
+        # Macro expansions retain coverage in untracked callers, including after inlining.
         let macrofile = realpath(joinpath(helperdir, "coverage_macros.jl")),
             usefile = realpath(joinpath(helperdir, "coverage_macrouse.jl"))
             counts = Dict()
-            for extra in (``, `--compile=min`), mode in (`--code-coverage=user`, `--code-coverage=all`)
+            for extra in (``, `--inline=no`, `--compile=min`),
+                mode in (`--code-coverage=user`, `--code-coverage=all`, `--code-coverage=@$macrofile`)
                 outfile = joinpath(dir, "macro.info")
                 @test success(`$cov_exename $extra --code-coverage=$outfile $mode $usefile`)
                 record = only(filter(contains("SF:" * macrofile),

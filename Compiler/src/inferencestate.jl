@@ -703,6 +703,11 @@ function _should_instrument(info::DebugInfo)
     # information of its own; only recurse into nested `DebugInfo`
     linetable isa DebugInfo && _should_instrument(linetable) && return true
     _should_instrument(info.def) && return true
+    # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
+    for edge in info.edges
+        edge = edge::DebugInfo
+        edge.def isa Symbol && _should_instrument(edge) && return true
+    end
     return false
 end
 
