@@ -526,10 +526,16 @@ public:
         if (!VirtualProtect(b.ptr, size, PAGE_EXECUTE_READ, &file_mode))
             abort();
 
+        wr_hint = LLT_ALIGN(wr_hint, (uintptr_t)jl_getallocationgranularity());
+        HANDLE hdl = res.mapping.get();
         b.wr_ptr =
-            (char *)MapViewOfFile(res.mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, size);
+            (char *)MapViewOfFileEx(hdl, FILE_MAP_ALL_ACCESS, 0, 0, size, (void *)wr_hint);
+        if (!b.wr_ptr && wr_hint != 0)
+            b.wr_ptr = (char *)MapViewOfFile(hdl, FILE_MAP_ALL_ACCESS, 0, 0, size);
         if (!b.wr_ptr)
             abort();
+        if (wr_hint != 0)
+            wr_hint += size;
 
         return b;
 #else
@@ -600,7 +606,6 @@ protected:
     DualBlockMapper(intptr_t anon_hdl) JL_NOTSAFEPOINT : anon_hdl(anon_hdl) {}
 #endif
 
-#ifndef _OS_WINDOWS_
     // It's really important the writable view of our RX blocks is at an
     // unpredictable address.  Attackers can't write to our executable pages if
     // they know only the address of the code, but if we mmap the writable
@@ -619,6 +624,7 @@ protected:
         return 0;
     }
 
+#ifndef _OS_WINDOWS_
     void grow_map(size_t size)
     {
         size = std::max(LLT_ALIGN(size, jl_page_size), get_map_size_inc());
@@ -636,8 +642,8 @@ private:
     intptr_t anon_hdl;
     size_t map_offset = 0;
     size_t map_size = 0;
-    uintptr_t wr_hint = random_wr_hint();
 #endif
+    uintptr_t wr_hint = random_wr_hint();
 };
 
 #ifdef _OS_LINUX_
