@@ -3153,6 +3153,27 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                 invalid = 1;
             }
             size_t nf = jl_nfields(names_tup);
+            size_t first_dup = nf;
+            if (nf > 1) {
+                // find the first repeated name with a hash table, up to the first
+                // name that is not a Symbol (the loop below reports it); nothing
+                // here allocates or throws while `seen` is live
+                jl_datatype_t *names_dt = (jl_datatype_t*)jl_typeof(names_tup);
+                htable_t seen;
+                htable_new(&seen, nf);
+                for (size_t i = 0; i < nf; i++) {
+                    jl_value_t *ni = jl_field_isptr(names_dt, i) ? jl_fieldref_noalloc(names_tup, i) : NULL;
+                    if (ni == NULL || !jl_is_symbol(ni))
+                        break;
+                    void **bp = ptrhash_bp(&seen, ni);
+                    if (*bp != HT_NOTFOUND) {
+                        first_dup = i;
+                        break;
+                    }
+                    *bp = ni;
+                }
+                htable_free(&seen);
+            }
             for (size_t i = 0; i < nf; i++) {
                 jl_value_t *ni = jl_fieldref(names_tup, i);
                 if (!jl_is_symbol(ni)) {
@@ -3160,14 +3181,11 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                         jl_type_error_rt("NamedTuple", "name", (jl_value_t*)jl_symbol_type, ni);
                     invalid = 1; break;
                 }
-                for (size_t j = 0; j < i; j++) {
-                    if (ni == jl_fieldref_noalloc(names_tup, j)) {
-                        if (!nothrow)
-                            jl_errorf("duplicate field name in NamedTuple: \"%s\" is not unique", jl_symbol_name((jl_sym_t*)ni));
-                        invalid = 1; break;
-                    }
+                if (i == first_dup) {
+                    if (!nothrow)
+                        jl_errorf("duplicate field name in NamedTuple: \"%s\" is not unique", jl_symbol_name((jl_sym_t*)ni));
+                    invalid = 1; break;
                 }
-                if (invalid) break;
             }
             if (values_tt == jl_bottom_type && nf > 0) {
                 jl_gc_write(ndt, ndt->types, jl_svec_t, jl_svec_fill(nf, jl_bottom_type));
