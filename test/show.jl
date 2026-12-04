@@ -1866,28 +1866,29 @@ end
 
 # PR #22160
 @test static_shown(:aa) == ":aa"
-@test static_shown(:+) == ":+"
-@test static_shown(://) == "://"
-@test static_shown(://=) == "://="
+# (a name that is not an identifier is shown as `var"..."`, operators too)
+@test static_shown(:+) == ":var\"+\""
+@test static_shown(://) == ":var\"//\""
+@test static_shown(://=) == ":var\"//=\""
 @test static_shown(Symbol("")) == ":var\"\""
 @test static_shown(Symbol("a/b")) == ":var\"a/b\""
 @test static_shown(Symbol("a-b")) == ":var\"a-b\""
 @test static_shown(UnionAll) == "UnionAll"
 @test static_shown(QuoteNode(:x)) == ":(:x)"
-@test static_shown(:!) == ":!"
+@test static_shown(:!) == ":var\"!\""
 @test static_shown("\"") == "\"\\\"\""
 @test static_shown("\$") == "\"\\\$\""
 @test static_shown("\\") == "\"\\\\\""
 @test static_shown("a\x80b") == "\"a\\x80b\""
 @test static_shown("a\x80\$\\b") == "\"a\\x80\\\$\\\\b\""
 @test static_shown(GlobalRef(Main, :var"a#b")) == "Main.var\"a#b\""
-@test static_shown(GlobalRef(Main, :+)) == "Main.:(+)"
-@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, (!)=4, var\"a b\"=5)"
+@test static_shown(GlobalRef(Main, :+)) == "Main.var\"+\""
+@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, var\"!\"=4, var\"a b\"=5)"
 
 # PR #38049
 @test static_shown(sum) == "Base.sum"
-@test static_shown(+) == "Base.:(+)"
-@test static_shown(typeof(+)) == "typeof(Base.:(+))"
+@test static_shown(+) == "Base.var\"+\""
+@test static_shown(typeof(+)) == "typeof(Base.var\"+\")"
 
 struct var"#X#" end
 var"#f#"() = 2
@@ -1950,12 +1951,13 @@ struct var"%X%" end  # Invalid name without '#'
             :var"a\"b",
             :var"a\"",
             :var"\\\"",
-            :+, :var"+-",
+            :+, :var"+-", ://, :!,
             :(=), :(:), :(::),  # Requires quoting
             Symbol("a\nb"),
 
             Val(Float16(1.0)), Val(1f0),      Val(1.0),
             Val(:abc),         Val(:(=)),     Val(:var"a\b"),
+            Val(:+),           (a = 3, ! = 4),
 
             Val(1),       Val(Int8(1)),  Val(Int16(1)),  Val(Int32(1)),  Val(Int64(1)),  Val(Int128(1)),
             Val(UInt(1)), Val(UInt8(1)), Val(UInt16(1)), Val(UInt32(1)), Val(UInt64(1)), Val(UInt128(1)),
