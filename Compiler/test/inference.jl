@@ -5278,6 +5278,40 @@ end
     end
     x
 end == [Int]
+# ... also when the `||` chain is nested in a `&&` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x === nothing || x < 0) && return 0
+    x
+end == Int
+@test Base.infer_return_type((Vector{Union{Int,Nothing}},)) do xs
+    for x in xs
+        (x === nothing || x < 0) && continue
+        return x
+    end
+    return 0
+end == Int
+# ... and when the `&&` chain is nested in a `||` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x !== nothing && x >= 0) || return 0
+    x
+end == Int
+# issue #43224
+@test Base.infer_return_type((Any,)) do nv
+    if !(isa(nv, Symbol) || isa(nv, Int))
+        return 0
+    end
+    return nv
+end == Union{Int,Symbol}
+# issue #43130
+@test Base.infer_return_type((Any,Type)) do uw, ti
+    (uw isa DataType && ti <: uw.name.wrapper) || return nothing
+    uw
+end == Union{Nothing,DataType}
+# issue #63976
+@test Base.infer_return_type((Any,Any)) do a, b
+    (a isa DataType && b isa DataType) || return 0
+    length(a.parameters) + length(b.parameters)
+end == Int
 
 # issue #29100
 let f() = Val(fieldnames(Complex{Int}))
