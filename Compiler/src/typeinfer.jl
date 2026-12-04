@@ -2578,9 +2578,8 @@ function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, s
 end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on a single Method match
-function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8, trim_mode::UInt8)
-    inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO)
-    interp = NativeInterpreter(world; inf_params)
+function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8)
+    interp = NativeInterpreter(world)
     return typeinf_ext_toplevel(interp, mi, source_mode)
 end
 
@@ -2791,9 +2790,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
 
     return Core.svec(codeinfos, cis)
 end
-
-# world in which `--trim` verifies an image written at exit
-const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
 
 function _return_type_opaque_closure(@nospecialize(oc::Core.OpaqueClosure), t::DataType)
     ocargt, ocrt = typeof(oc).parameters

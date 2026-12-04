@@ -2140,8 +2140,8 @@ end
             again = try Compiler.write_image(heap); "written again" catch e; sprint(showerror, e) end
             write(result, serialized, "\n", again, "\n", stripped)
             """
-        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0 --experimental
-                       --trim=unsafe-warn --strip-ir --strip-metadata --output-o $exit_o_file
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0
+                       --strip-ir --strip-metadata --output-o $exit_o_file
                        -e $script $o_file $result`)
         lines = readlines(result)
         @test startswith(lines[1], "the setup for running code while writing a system image")

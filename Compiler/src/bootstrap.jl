@@ -10,7 +10,7 @@ function activate_codegen!()
     ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), write_compiler_output)
     Core.eval(Compiler, quote
         Core.OptimizedGenerics.CompilerPlugins.typeinf(::Nothing, mi::MethodInstance, source_mode::UInt8) =
-            Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode, Compiler.TRIM_NO)
+            Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode)
     end)
 end
 
@@ -45,7 +45,7 @@ function compile_invalidated!(world::UInt)
         return true
     end
     for mi in mis
-        typeinf_ext_toplevel(mi, world, SOURCE_MODE_ABI, TRIM_NO)
+        typeinf_ext_toplevel(mi, world, SOURCE_MODE_ABI)
     end
     return nothing
 end
@@ -115,7 +115,7 @@ function bootstrap!()
                     end
                     mi = specialize_method(m.method, Tuple{params...}, m.sparams)
                     #isa_compileable_sig(mi) || println(stderr, "WARNING: inferring `", mi, "` which isn't expected to be called.")
-                    typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED, TRIM_NO)
+                    typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED)
                 end
             end
         end

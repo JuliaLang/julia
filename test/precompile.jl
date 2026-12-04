@@ -6592,7 +6592,7 @@ precompile_test_harness("@ccallable name conflicts") do load_path
             cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
             if output_o
                 o_file = joinpath(dir, "out.o")
-                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $o_file`
+                cmd = `$cmd --strip-ir --strip-metadata --output-o $o_file`
                 # write a trimmed image, as a build script does
                 script *= """
                     const Compiler = Base.Compiler
