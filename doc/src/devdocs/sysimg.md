@@ -593,7 +593,16 @@ The following import types exist:
   lower index than the `IMPORT_DATATYPE`.
 
 - `IMPORT_SPECPTR` (8) - resolves to the `specptr` of a `CodeInstance` in a
-  dependency image, whose payload is a dependency reference to it.  This is
+  dependency image.
+
+  | Field    | Width | Notes                                        |
+  |:---------|-------|:---------------------------------------------|
+  | `type`   | 4     | `IMPORT_SPECPTR`                             |
+  | `unused` | 1     |                                              |
+  | `depref` | 59    | A dependency reference to the `CodeInstance` |
+
+  The payload is the same as for `IMPORT_IMAGE`, but the import resolves to the
+  `CodeInstance`'s `specptr.fptr` rather than to the object itself.  This is
   null when the dependency's native code is not used.
 
 ##### Auxdata section
