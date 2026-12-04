@@ -74,6 +74,8 @@ end
 
 keys(@nospecialize t::Tuple) = OneTo(length(t))
 
+haskey(t::Tuple, key::Int) = key in keys(t)
+
 """
     prevind(A, i)
 
