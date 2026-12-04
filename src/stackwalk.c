@@ -1002,7 +1002,7 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
 }
 
 #elif defined(JL_USE_FRAMEHOP)
-// stacktrace using framehop (async-signal-safe; no dl_iterate_phdr / malloc / locks)
+// stacktrace using framehop. Only a walk outside a signal handler allocates or takes a lock.
 
 // Convert Julia's bt_context_t into framehop's register snapshot.
 static void jl_unw_fh_context(fh_context *c, bt_context_t *context) JL_NOTSAFEPOINT
@@ -1014,6 +1014,20 @@ static void jl_unw_fh_context(fh_context *c, bt_context_t *context) JL_NOTSAFEPO
     // On Linux/FreeBSD bt_context_t is a ucontext_t (== unw_context_t).
     fh_context_from_ucontext(c, (const void*)context);
 #endif
+}
+
+// framehop's cursor slots for the walks that cannot allocate one: walks in a signal
+// handler, and walks of another thread's context. Most of the latter hold the lock that
+// suspends the thread, so few run at once.
+#define JL_UNW_SIGNAL_SLOTS 8
+#define JL_UNW_SUSPENDED_SLOTS 2
+static int jl_unw_signal_pool = -1;
+static int jl_unw_suspended_pool = -1;
+
+void jl_unw_init_pools(void) JL_NOTSAFEPOINT
+{
+    jl_unw_signal_pool = fh_slot_pool_create(JL_UNW_SIGNAL_SLOTS);
+    jl_unw_suspended_pool = fh_slot_pool_create(JL_UNW_SUSPENDED_SLOTS);
 }
 
 // Thread 0's stack, from pthread. Its root task records a stack which ends at the frame
@@ -1075,28 +1089,32 @@ static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, 
     }
 }
 
+// `pool`: the slot pool for a walk that cannot allocate, or NULL.
 static int jl_unw_init_target(bt_cursor_t *cursor, bt_context_t *context,
-                              jl_ptls_t target_ptls, jl_task_t *target_task) JL_NOTSAFEPOINT
+                              jl_ptls_t target_ptls, jl_task_t *target_task,
+                              const int *pool) JL_NOTSAFEPOINT
 {
     fh_context c;
     jl_unw_fh_context(&c, context);
     // fh_context.r[1] is the captured sp on both supported arches.
     uint64_t bounds[4];
     jl_unw_target_bounds(target_ptls, target_task, (uintptr_t)c.r[1], bounds);
-    return fh_cursor_init_bounds2(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3]) == 0;
+    if (pool == NULL)
+        return fh_cursor_init(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3]) == 0;
+    return fh_cursor_init_no_alloc(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3], *pool) == 0;
 }
 
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
     // framehop initializes the cursor from the exact interrupted register snapshot, so the
     // top frame is handled correctly whether or not it came from a signal handler.
-    (void)from_signal_handler;
     // A walk of the calling thread, bounded by its current task's stack. The root task runs
     // on the thread's own stack, whose bounds framehop already has from fh_thread_register.
     jl_task_t *ct = jl_get_current_task();
     if (ct != NULL && ct == ct->ptls->root_task)
         ct = NULL;
-    return jl_unw_init_target(cursor, context, NULL, ct);
+    return jl_unw_init_target(cursor, context, NULL, ct,
+                              from_signal_handler ? &jl_unw_signal_pool : NULL);
 }
 
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
@@ -1116,7 +1134,7 @@ NOINLINE size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsiz
     if (maxsize == 0)
         return 0;
     bt_cursor_t cursor;
-    if (!jl_unw_init_target(&cursor, context, target_ptls, target_task))
+    if (!jl_unw_init_target(&cursor, context, target_ptls, target_task, &jl_unw_suspended_pool))
         return 0;
     if (target_ptls == NULL && target_task != NULL)
         target_ptls = target_task->ptls;

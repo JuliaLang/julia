@@ -2072,6 +2072,7 @@ typedef unw_context_t bt_context_t;
 #    pragma GCC visibility pop
 extern const size_t jl_guard_size;
 extern uintptr_t jl_unw_thread0_stack_lo;
+void jl_unw_init_pools(void) JL_NOTSAFEPOINT;
 extern uintptr_t jl_unw_thread0_stack_hi;
 typedef fh_cursor bt_cursor_t;
 #  else
