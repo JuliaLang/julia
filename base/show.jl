@@ -1743,6 +1743,9 @@ const expr_parens = Dict(:tuple=>('(',')'), :vcat=>('[',']'),
                          :braces=>('{','}'), :bracescat=>('{','}'))
 
 
+# (This asks the runtime's frontend, for bootstrapping: once Base has loaded
+# JuliaSyntax, Base.jl replaces it with one that asks that, as it does
+# Meta.isoperator etc.)
 """
     operator_precedence(s::Symbol)
 
@@ -1762,8 +1765,7 @@ julia> Base.operator_precedence(:sin), Base.operator_precedence(:+=), Base.opera
 (0, 1, 1)
 ```
 """
-operator_precedence(s::Symbol) = Meta._operators_from_syntax[] ? Int(Meta._syntax_operator_info(s).prec) :
-    Int(ccall(:jl_frontend_operator_precedence, Cint, (Cstring,), s))
+operator_precedence(s::Symbol) = Int(ccall(:jl_frontend_operator_precedence, Cint, (Cstring,), s))
 operator_precedence(x::Any) = 0 # fallback for generic expression nodes
 const prec_assignment = operator_precedence(:(=))
 const prec_pair = operator_precedence(:(=>))
