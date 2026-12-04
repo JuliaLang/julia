@@ -72,6 +72,7 @@ Base.CancellationToken
 Base.CancellationRequest
 Base.cancel!
 Base.iscancelled
+Base.pointer_from_cancellation_token
 Base.cancel_severity
 Base.CANCEL_TOKEN
 Base.@cancel_check
