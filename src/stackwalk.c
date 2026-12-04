@@ -995,9 +995,32 @@ static void jl_unw_fh_context(fh_context *c, bt_context_t *context) JL_NOTSAFEPO
 #endif
 }
 
-// The top of thread 0's stack, from pthread. Thread 0's root task records its stack as
-// ending at the frame that started the runtime, below callers such as `main`.
+// Thread 0's stack, from pthread. Its root task records a stack which ends at the frame
+// that started the runtime, below callers such as `main`, and whose size is the stack
+// limit, which can be unlimited.
+uintptr_t jl_unw_thread0_stack_lo;
 uintptr_t jl_unw_thread0_stack_hi;
+
+// The stack `task` runs on, as [lo, hi), or (0, 0) if it has none.
+static void jl_unw_task_stack(jl_task_t *task, uintptr_t *lo, uintptr_t *hi) JL_NOTSAFEPOINT
+{
+    char *active_start, *active_end, *total_start, *total_end;
+    jl_active_task_stack(task, &active_start, &active_end, &total_start, &total_end);
+    *lo = (uintptr_t)total_start;
+    *hi = (uintptr_t)total_end;
+    if (*hi == 0)
+        return;
+    if (task == jl_atomic_load_relaxed(&jl_all_tls_states)[0]->root_task) {
+        if (jl_unw_thread0_stack_hi != 0) {
+            *lo = jl_unw_thread0_stack_lo;
+            *hi = jl_unw_thread0_stack_hi;
+        }
+    }
+    else if (!task->ctx.copy_stack && task->start != NULL && *hi - *lo > jl_guard_size) {
+        // A stack from jl_malloc_stack starts with guard pages.
+        *lo += jl_guard_size;
+    }
+}
 
 // The ranges framehop may read for a walk from `sp`, as two [lo, hi) pairs. If `sp` is on
 // the stack of `target_task`, or of the task running on `target_ptls`, that stack. If it is
@@ -1011,12 +1034,8 @@ static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, 
         target_task = jl_atomic_load_relaxed(&target_ptls->current_task);
     if (target_task == NULL)
         return;
-    char *active_start, *active_end, *total_start, *total_end;
-    jl_active_task_stack(target_task, &active_start, &active_end, &total_start, &total_end);
-    uintptr_t lo = (uintptr_t)total_start, hi = (uintptr_t)total_end;
-    if (hi != 0 && target_task == jl_atomic_load_relaxed(&jl_all_tls_states)[0]->root_task &&
-        jl_unw_thread0_stack_hi > hi)
-        hi = jl_unw_thread0_stack_hi;
+    uintptr_t lo, hi;
+    jl_unw_task_stack(target_task, &lo, &hi);
     if (lo <= sp && sp < hi) {
         bounds[0] = lo;
         bounds[1] = hi;
