@@ -100,7 +100,7 @@ const rewrite_op =
          :^= => :^)
 
 function make_fastmath(expr::Expr)
-    if expr.head === :quote
+    if expr.head === :quote || is_fastmath_disable_macrocall(expr)
         return expr
     elseif expr.head === :call && expr.args[1] === :^
         ea = expr.args
@@ -132,8 +132,100 @@ function make_fastmath(symb::Symbol)
 end
 make_fastmath(expr) = expr
 
+# Fine-grained fast-math flags
+
+# Flag bits, sync with JL_FASTMATH_* in src/julia_internal.h
+const FLAG_REASSOC  = UInt32(1) << 0
+const FLAG_NNAN     = UInt32(1) << 1
+const FLAG_NINF     = UInt32(1) << 2
+const FLAG_NSZ      = UInt32(1) << 3
+const FLAG_ARCP     = UInt32(1) << 4
+const FLAG_CONTRACT = UInt32(1) << 5
+const FLAG_AFN      = UInt32(1) << 6
+const FLAG_ALL      = (UInt32(1) << 7) - UInt32(1)
+
+const FLAG_NAMES = (:reassoc => FLAG_REASSOC, :nnan => FLAG_NNAN, :ninf => FLAG_NINF,
+                    :nsz => FLAG_NSZ, :arcp => FLAG_ARCP, :contract => FLAG_CONTRACT,
+                    :afn => FLAG_AFN)
+
+function flag_bit(name::Symbol)
+    name === :fast && return FLAG_ALL
+    for (n, b) in FLAG_NAMES
+        n === name && return b
+    end
+    throw(ArgumentError("unknown fast-math flag :$name, expected one of :fast, " *
+                        join((repr(n) for (n, _) in FLAG_NAMES), ", ")))
+end
+
+# The flag bits for the flags argument of `@fastmath`: `:name` or `(:name1, :name2, ...)`
+# Marker for `@fastmath :disable` regions, sync with JL_FASTMATH_DISABLE
+const FLAG_DISABLE = UInt32(1) << 7
+
+function literal_flag_bits(flags)
+    if isa(flags, QuoteNode) && isa(flags.value, Symbol)
+        flags.value === :disable && return FLAG_DISABLE
+        return flag_bit(flags.value)
+    elseif isa(flags, Expr) && flags.head === :tuple &&
+            all(a -> isa(a, QuoteNode) && isa(a.value, Symbol), flags.args)
+        bits = UInt32(0)
+        for a in flags.args
+            # spelled out on its own, so that e.g. generated code cannot ask for it by accident
+            a.value === :disable &&
+                throw(ArgumentError("@fastmath: `:disable` cannot be combined with other flags"))
+            bits |= flag_bit(a.value)
+        end
+        return bits
+    end
+    throw(ArgumentError("@fastmath: the flags must be a literal flag name like `:nsz`, " *
+                        "a tuple of them, or `:disable`, got `$flags`"))
+end
+
+# Whether `ex` is a `@fastmath :disable` macro call, which the rewrite of plain `@fastmath`
+# leaves alone
+function is_fastmath_disable_macrocall(@nospecialize ex)
+    isa(ex, Expr) && ex.head === :macrocall || return false
+    name = ex.args[1]
+    if isa(name, Expr) && name.head === :. && length(name.args) == 2 && isa(name.args[2], QuoteNode)
+        name = name.args[2].value
+    elseif isa(name, GlobalRef)
+        name = name.name
+    end
+    return (name === Symbol("@fastmath") && length(ex.args) == 4 &&
+            ex.args[3] == QuoteNode(:disable))
+end
+
+# Run `body` with the fast-math flags `bits`.
+# The compiler sets the flags on the statements between the `:fastmath` markers.
+function fastmath_region(body, bits::UInt32)
+    val = gensym("fastmath_val")
+    return Expr(:block, Expr(:fastmath, bits), Expr(:local, Expr(:(=), val, body)),
+                Expr(:fastmath), val)
+end
+
+# Mark `ex` and the bodies of the functions (including closures and generators)
+# defined in it as running with the fast-math flags `bits`.
+function add_fastmath_regions(ex, bits::UInt32)
+    ex = add_fastmath_regions_inner(ex, bits)
+    Base.is_function_def(ex) && return ex
+    return fastmath_region(ex, bits)
+end
+function add_fastmath_regions_inner(ex, bits::UInt32)
+    isa(ex, Expr) || return ex
+    ex.head === :quote && return ex
+    if Base.is_function_def(ex) && length(ex.args) == 2
+        body = add_fastmath_regions_inner(ex.args[2], bits)
+        return Expr(ex.head, ex.args[1], fastmath_region(body, bits))
+    elseif ex.head === :generator
+        body = add_fastmath_regions_inner(ex.args[1], bits)
+        return Expr(:generator, fastmath_region(body, bits),
+                    Any[add_fastmath_regions_inner(a, bits) for a in ex.args[2:end]]...)
+    end
+    return Base.exprarray(ex.head, Base.mapany(a -> add_fastmath_regions_inner(a, bits), ex.args))
+end
+
 """
     @fastmath expr
+    @fastmath flags expr
 
 Execute a transformed version of the expression, which calls functions that
 may violate strict IEEE semantics. This allows the fastest possible operation,
@@ -144,14 +236,33 @@ This sets the [LLVM Fast-Math flags](https://llvm.org/docs/LangRef.html#fast-mat
 and corresponds to the `-ffast-math` option in clang. See [the notes on performance
 annotations](@ref man-performance-annotations) for more details.
 
-The transformation is purely syntactic: calls to supported functions and operators
+Without `flags`, the transformation is syntactic: calls to supported functions and operators
 such as `+` or `sin` in `expr` are replaced with calls to their counterparts in
 `Base.FastMath` (e.g. `Base.FastMath.sin_fast`), regardless of what these names
 refer to in the current scope. For arguments without a fast-math implementation,
-these fall back to the `Base` functions (e.g. `Base.sin`).
+these fall back to the `Base` functions (e.g. `Base.sin`). In addition, the methods marked
+with [`@inherit_fastmath`](@ref Base.@inherit_fastmath) that are called in `expr` get all flags.
+
+With a `flags` argument, only the given flags are allowed. `flags` is a literal flag name
+(e.g. `:nsz`) or a tuple of them (e.g. `(:contract, :nsz)`). The names are those of the LLVM
+fast-math flags: `:reassoc`, `:nnan`, `:ninf`, `:nsz`, `:arcp`, `:contract` and `:afn`.
+`:fast` means all of them. Nested regions add their flags to those of the enclosing
+regions. This form does not rewrite the expression. Instead, the compiler
+passes the flags to the methods called in `expr` that are marked with
+[`@inherit_fastmath`](@ref Base.@inherit_fastmath), including when they are not inlined.
+Other methods do not get the flags.
+
+`@fastmath :disable expr` runs `expr` without any fast-math flags, i.e. without those of
+enclosing `@fastmath` regions and without those a method marked with `@inherit_fastmath`
+inherited from its caller. `@fastmath` regions inside `expr` add their flags again, and an
+enclosing plain `@fastmath` does not rewrite `expr`. `:disable` cannot be combined with
+other names.
+
+!!! compat "Julia 1.15"
+    The `flags` argument requires at least Julia 1.15.
 
 # Examples
-```jldoctest
+```jldoctest; filter = r"#\\d+"
 julia> @fastmath 1+2
 3
 
@@ -159,11 +270,74 @@ julia> @fastmath(sin(3))
 0.1411200080598672
 
 julia> @macroexpand @fastmath sin(x) + y
-:(Base.FastMath.add_fast(Base.FastMath.sin_fast(x), y))
+quote
+    $(Expr(:fastmath, 0x0000007f))
+    local var"##fastmath_val#1" = Base.FastMath.add_fast(Base.FastMath.sin_fast(x), y)
+    $(Expr(:fastmath))
+    var"##fastmath_val#1"
+end
+
+julia> @fastmath (:contract, :nsz) muladd(1.0, 2.0, -0.0)
+2.0
 ```
 """
 macro fastmath(expr)
-    make_fastmath(esc(expr))
+    esc(add_fastmath_regions(make_fastmath(expr), FLAG_ALL))
+end
+macro fastmath(flags, expr)
+    esc(add_fastmath_regions(expr, literal_flag_bits(flags)))
+end
+
+"""
+    FastMath.@fastmath_flags()
+
+Return the fast-math flags that the code at this point runs with, as a `UInt32` bit mask.
+These are the flags of an enclosing `@fastmath flags` region, or the flags that a method
+marked with [`@inherit_fastmath`](@ref Base.@inherit_fastmath) inherited from its caller.
+The compiler knows them for each version of a method it compiles, so code that depends on
+them is constant folded. Code that is not compiled sees no flags.
+
+See also [`FastMath.@fastmath_allows`](@ref).
+
+!!! compat "Julia 1.15"
+    This macro requires at least Julia 1.15.
+"""
+macro fastmath_flags()
+    return :(Core._fastmath_flags())
+end
+
+"""
+    FastMath.@fastmath_allows(flags...)
+
+Whether all the given fast-math flags (names as for [`@fastmath`](@ref), e.g. `:nnan`)
+are allowed for the code at this point, see [`FastMath.@fastmath_flags`](@ref).
+This lets a method marked with [`@inherit_fastmath`](@ref Base.@inherit_fastmath) skip work
+that is only needed for the cases the flags exclude, e.g. a check for NaN arguments.
+
+# Examples
+```jldoctest
+julia> Base.@inherit_fastmath function nan_to_zero(x)
+           Base.FastMath.@fastmath_allows(:nnan) && return x
+           return isnan(x) ? zero(x) : x
+       end;
+
+julia> nan_to_zero(NaN)
+0.0
+
+julia> f(x) = @fastmath :nnan nan_to_zero(x); # the version of `nan_to_zero` used here has no check
+```
+
+!!! compat "Julia 1.15"
+    This macro requires at least Julia 1.15.
+"""
+macro fastmath_allows(flags...)
+    bits = UInt32(0)
+    for flag in flags
+        (isa(flag, QuoteNode) && isa(flag.value, Symbol)) ||
+            throw(ArgumentError("@fastmath_allows: expected flag names like `:nnan`, got `$flag`"))
+        bits |= flag_bit(flag.value)
+    end
+    return :(Core.:(===)(Core.Intrinsics.and_int(Core._fastmath_flags(), $bits), $bits))
 end
 
 

@@ -239,6 +239,27 @@ function stack_analysis_result!(inf_result::InferenceResult, @nospecialize(resul
     return inf_result.analysis_results = AnalysisResults(result, inf_result.analysis_results)
 end
 
+"""
+    FastMathUnused()
+
+Analysis result of a CodeInstance compiled for fast-math flags inherited from the caller
+(see `fastmath_interp`) whose optimized code does not depend on the flags. Non-inlined calls
+to it use the code without the flags instead, to avoid compiling the same code twice.
+"""
+struct FastMathUnused end
+
+"""
+    FastMathQueried()
+
+Analysis result recorded while inferring code whose `Core._fastmath_flags()` calls returned
+nonzero flags, so that its code depends on the flags even without floating-point operations
+using them.
+"""
+struct FastMathQueried end
+
+is_fastmath_unused(ci::CodeInstance) =
+    traverse_analysis_results(@nospecialize(r) -> r isa FastMathUnused ? true : nothing, ci) === true
+
 function traverse_analysis_results(callback, (;analysis_results)::Union{InferenceResult,CodeInstance})
     analysis_results isa AnalysisResults || return nothing
     while isdefined(analysis_results, :next)
@@ -363,6 +384,7 @@ struct InferenceParams
     ignore_recursion_hardlimit::Bool
     force_enable_inference::Bool
     cache_owner::Any
+    fastmath_flags::UInt32 # fast-math flags inherited from the caller, see `fastmath_interp`
 
     function InferenceParams(
         max_methods::Int,
@@ -376,6 +398,7 @@ struct InferenceParams
         ignore_recursion_hardlimit::Bool,
         force_enable_inference::Bool,
         @nospecialize(cache_owner),
+        fastmath_flags::UInt32 = UInt32(0),
     )
         return new(
             max_methods,
@@ -389,6 +412,7 @@ struct InferenceParams
             ignore_recursion_hardlimit,
             force_enable_inference,
             cache_owner,
+            fastmath_flags,
         )
     end
 end
@@ -417,6 +441,7 @@ function InferenceParams(
     ignore_recursion_hardlimit::Bool = params.ignore_recursion_hardlimit,
     force_enable_inference::Bool = params.force_enable_inference,
     cache_owner = params.cache_owner,
+    fastmath_flags::UInt32 = params.fastmath_flags,
 )
     return InferenceParams(
         max_methods,
@@ -430,6 +455,7 @@ function InferenceParams(
         ignore_recursion_hardlimit,
         force_enable_inference,
         cache_owner,
+        fastmath_flags,
     )
 end
 
@@ -579,8 +605,52 @@ get_inference_world(interp::NativeInterpreter) = interp.world
 get_inference_cache(interp::NativeInterpreter) = interp.inf_cache
 cache_owner(interp::NativeInterpreter) = interp.inf_params.cache_owner
 
-engine_reserve(interp::AbstractInterpreter, mi::MethodInstance) = engine_reserve(mi, cache_owner(interp))
-engine_reserve(mi::MethodInstance, @nospecialize owner) = ccall(:jl_engine_reserve, Any, (Any, Any), mi, owner)::CodeInstance
+fastmath_flags(interp::NativeInterpreter) = interp.inf_params.fastmath_flags
+
+function fastmath_interp(interp::NativeInterpreter, flags::UInt32)
+    flags == fastmath_flags(interp) && return interp
+    # The local inference cache is not shared since its entries are not keyed by the flags.
+    # The codegen cache is shared so that the code is available to the JIT.
+    return NativeInterpreter(interp.world, interp.method_table, InferenceCache(), interp.codegen,
+                             InferenceParams(interp.inf_params; fastmath_flags=flags),
+                             interp.opt_params)
+end
+
+# Fast-math flags inherited from the caller
+#
+# Code compiled for a caller's fast-math flags (`@fastmath flags expr` regions, see
+# `IR_FLAG_FASTMATH_SHIFT`) is cached in separate CodeInstances, identified by `ci.fpflags`
+# in addition to `ci.def` and `ci.owner`. Only methods marked with `Base.@inherit_fastmath`
+# (`method.fastmath != 0`) get such versions, so that only code that opted in is specialized.
+# Only CodeInstances with `fpflags == 0` are used by dispatch.
+
+const METHOD_FASTMATH_INHERIT = 0x01 # sync with JL_METHOD_FASTMATH_INHERIT
+
+"""
+    fastmath_flags(interp::AbstractInterpreter) -> UInt32
+
+The fast-math flags that the code inferred by `interp` inherits from its caller.
+Interpreters that support this also implement [`fastmath_interp`](@ref).
+"""
+fastmath_flags(interp::AbstractInterpreter) = UInt32(0)
+
+# The flags a CodeInstance was compiled for
+ci_fastmath_flags(ci::CodeInstance) = UInt32(ci.fpflags)
+
+"""
+    fastmath_interp(interp::AbstractInterpreter, flags::UInt32) -> AbstractInterpreter
+
+Return the interpreter to infer code that inherits the fast-math flags `flags` from its
+caller (`flags == 0` for code that does not inherit any), i.e. with
+`fastmath_flags(interp′) == flags` and the same cache owner. Interpreters that do not
+support this keep using `interp`, i.e. drop the flags, which is always valid.
+"""
+fastmath_interp(interp::AbstractInterpreter, flags::UInt32) = interp
+
+engine_reserve(interp::AbstractInterpreter, mi::MethodInstance) =
+    engine_reserve(mi, cache_owner(interp), fastmath_flags(interp))
+engine_reserve(mi::MethodInstance, @nospecialize(owner), fpflags::UInt32=UInt32(0)) =
+    ccall(:jl_engine_reserve_fpflags, Any, (Any, Any, UInt8), mi, owner, fpflags % UInt8)::CodeInstance
 # engine_fulfill(::AbstractInterpreter, ci::CodeInstance, src::CodeInfo) = ccall(:jl_engine_fulfill, Cvoid, (Any, Any), ci, src) # currently the same as engine_reject, so just use that one
 engine_reject(::AbstractInterpreter, ci::CodeInstance) = ccall(:jl_engine_fulfill, Cvoid, (Any, Ptr{Cvoid}), ci, C_NULL)
 
@@ -692,12 +762,13 @@ getindex(cache::OverlayCodeCache, mi::MethodInstance) = getindex(cache.globalcac
 code_cache(interp::AbstractInterpreter, #=extended_range=#::WorldRange) = code_cache(interp)
 
 function code_cache(interp::AbstractInterpreter)
-    return InternalCodeCache(cache_owner(interp), get_inference_world(interp))
+    return InternalCodeCache(cache_owner(interp), get_inference_world(interp);
+                             fpflags=fastmath_flags(interp))
 end
 
 function code_cache(interp::NativeInterpreter, extended_range::WorldRange)
     @assert get_inference_world(interp) in extended_range
-    return InternalCodeCache(cache_owner(interp), extended_range)
+    return InternalCodeCache(cache_owner(interp), extended_range; fpflags=fastmath_flags(interp))
 end
 
 function lookup_local_inference_result(interp::AbstractInterpreter, mi::MethodInstance)

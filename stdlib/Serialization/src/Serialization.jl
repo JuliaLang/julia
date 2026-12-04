@@ -91,7 +91,7 @@ const TAGS = Any[
 const NTAGS = length(TAGS)
 @assert NTAGS == 255
 
-const ser_version = 31 # do not make changes without bumping the version #!
+const ser_version = 32 # do not make changes without bumping the version #!
 
 format_version(::AbstractSerializer) = ser_version
 format_version(s::Serializer) = s.version
@@ -542,6 +542,7 @@ function serialize(s::AbstractSerializer, meth::Method)
     serialize(s, meth.nospecializeinfer)
     serialize(s, meth.constprop)
     serialize(s, meth.purity)
+    serialize(s, meth.fastmath)
     if isdefined(meth, :source)
         serialize(s, Base._uncompressed_ast(meth))
     else
@@ -1240,6 +1241,7 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
     nospecializeinfer = false
     constprop = 0x00
     purity = 0x0000
+    fastmath = 0x00
     template_or_is_opaque = with(current_module => mod) do
         deserialize(s)
     end
@@ -1255,6 +1257,9 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
             purity = deserialize(s)::UInt16
         elseif format_version(s) >= 17
             purity = UInt16(deserialize(s)::UInt8)
+        end
+        if format_version(s) >= 32
+            fastmath = deserialize(s)::UInt8
         end
         with(current_module => mod) do
             deserialize(s)
@@ -1280,6 +1285,7 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
         meth.nospecializeinfer = nospecializeinfer
         meth.constprop = constprop
         meth.purity = purity
+        meth.fastmath = fastmath
         if template !== nothing
             # TODO: compress template
             template = template::CodeInfo

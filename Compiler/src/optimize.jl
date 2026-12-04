@@ -48,6 +48,16 @@ const IR_FLAG_EFIIMO      = one(UInt32) << 18
 const IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM = one(UInt32) << 19
 # This statement is :reset_safe == RESET_SAFE_IF_INACCESSIBLEMEMONLY
 const IR_FLAG_RSIIMO      = one(UInt32) << 20
+# The fast-math flags (`Base.FastMath` flag bits) this statement runs with, set by
+# `@fastmath flags` regions or inherited from the caller (see `fastmath_interp`).
+# Sync with IR_FLAG_FASTMATH_SHIFT in julia_internal.h
+const IR_FLAG_FASTMATH_SHIFT = 21
+const FASTMATH_FLAGS_ALL = UInt32(0x7f)
+const IR_FLAGS_FASTMATH = FASTMATH_FLAGS_ALL << IR_FLAG_FASTMATH_SHIFT
+# The statement is in a `@fastmath :disable` region, so it does not inherit the caller's flags
+# (sync with JL_FASTMATH_DISABLE)
+const FASTMATH_DISABLE = UInt32(0x80)
+const IR_FLAG_FASTMATH_DISABLE = FASTMATH_DISABLE << IR_FLAG_FASTMATH_SHIFT
 
 const NUM_IR_FLAGS = 3 # sync with julia.h
 
@@ -1098,8 +1108,43 @@ end
 function optimize(interp::AbstractInterpreter, opt::OptimizationState{I}, caller::InferenceResult) where {I<:AbstractInterpreter}
     @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt)
     ipo_dataflow_analysis!(interp, opt, ir, caller)
+    # Code compiled for inherited fast-math flags is assumed to depend on them. Only when
+    # the compiler is certain that it does not, callers use the code without the flags.
+    if (fastmath_flags(interp) != 0 &&
+        traverse_analysis_results(@nospecialize(r) -> r isa FastMathQueried ? true : nothing, caller) === nothing &&
+        !uses_fastmath_flags(ir, opt.inlining.edges))
+        stack_analysis_result!(caller, FastMathUnused())
+    end
     finishopt!(interp, opt, ir)
     return nothing
+end
+
+# Whether the optimized code `ir` may depend on its fast-math flags, i.e. it has floating-point
+# intrinsic calls with flags, or any of its callees (`edges`, inlined or not) is code compiled
+# for fast-math flags that is not known not to depend on them (e.g. one that queried them,
+# or one whose inference has not finished yet).
+function uses_fastmath_flags(ir::IRCode, edges::Vector{Any})
+    for edge in edges
+        if edge isa CodeInstance && edge.fpflags != 0 && !is_fastmath_unused(edge)
+            return true
+        end
+    end
+    for i = 1:length(ir.stmts)
+        inst = ir.stmts[i]
+        stmt = inst[:stmt]
+        if isexpr(stmt, :invoke)
+            target = stmt.args[1]
+            if target isa CodeInstance && target.fpflags != 0 && !is_fastmath_unused(target)
+                return true
+            end
+        elseif isexpr(stmt, :call) && !iszero(inst[:flag] & IR_FLAGS_FASTMATH)
+            f = singleton_type(argextype(stmt.args[1], ir))
+            if f isa IntrinsicFunction && contains_is(_FLOAT_INTRINSICS, f)
+                return true
+            end
+        end
+    end
+    return false
 end
 
 const ALL_PASS_NAMES = String[]

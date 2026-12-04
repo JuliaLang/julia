@@ -1047,6 +1047,9 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         if (ci->owner != jl_nothing) {
             n += jl_printf(out, " (foreign)");
         }
+        if (ci->fpflags != 0) {
+            n += jl_printf(out, " (fast-math flags 0x%02x)", (unsigned)ci->fpflags);
+        }
     }
     else if (vt == jl_binding_type && ctx.verbosity < JL_STATIC_SHOW_VERBOSITY_FULL) {
         jl_binding_t *b = (jl_binding_t*)v;

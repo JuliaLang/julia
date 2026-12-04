@@ -297,6 +297,9 @@ Base.widemul
 Base.Math.evalpoly
 Base.Math.@evalpoly
 Base.FastMath.@fastmath
+Base.@inherit_fastmath
+Base.FastMath.@fastmath_flags
+Base.FastMath.@fastmath_allows
 ```
 
 ## Customizable binary operators

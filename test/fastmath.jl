@@ -26,12 +26,19 @@ using InteractiveUtils: code_llvm
 end
 
 @testset "check expansions" begin
-    @test macroexpand(Main, :(@fastmath 1+2)) == :(Base.FastMath.add_fast(1,2))
-    @test macroexpand(Main, :(@fastmath +)) == :(Base.FastMath.add_fast)
-    @test macroexpand(Main, :(@fastmath min(1))) == :(Base.FastMath.min_fast(1))
-    @test macroexpand(Main, :(@fastmath min)) == :(Base.FastMath.min_fast)
-    @test macroexpand(Main, :(@fastmath x.min)) == :(x.min)
-    @test macroexpand(Main, :(@fastmath sincos(x))) == :(Base.FastMath.sincos_fast(x))
+    # `@fastmath` also marks the code as a region with all fast-math flags,
+    # the rewrite itself is unchanged
+    expanded(ex) = macroexpand(Main, :(@fastmath $ex)).args[2].args[1].args[2]
+    for (ex, res) in ((:(1+2), :(Base.FastMath.add_fast(1,2))),
+                      (:+, :(Base.FastMath.add_fast)),
+                      (:(min(1)), :(Base.FastMath.min_fast(1))),
+                      (:min, :(Base.FastMath.min_fast)),
+                      (:(x.min), :(x.min)),
+                      (:(sincos(x)), :(Base.FastMath.sincos_fast(x))))
+        @test Base.FastMath.make_fastmath(ex) == res
+        @test expanded(ex) == res
+    end
+    @test macroexpand(Main, :(@fastmath 1+2)).args[1] == Expr(:fastmath, UInt32(0x7f))
 end
 const one32 = one(Float32)
 const eps32 = eps(Float32)
@@ -393,4 +400,434 @@ end
             @test Core.Compiler.is_removable_if_unused(Base.infer_effects(f, (T,)))
         end
     end
+end
+
+# Fine-grained fast-math flags (`@fastmath flags expr`) as compiler metadata, inherited by
+# methods marked with `Base.@inherit_fastmath`
+
+fmf_llvm(f, types) = sprint(io -> code_llvm(io, f, types; debuginfo=:none, dump_module=false))
+
+# Floating-point operations that inherit the flags of their caller
+@inline Base.@inherit_fastmath fadd(x, y) = Core.Intrinsics.add_float(x, y)
+@inline Base.@inherit_fastmath fmul(x, y) = Core.Intrinsics.mul_float(x, y)
+
+const negz = Ref(-0.0)
+const ca = 1.0 + 2.0^-30
+const cz = Ref(-(1.0 + 2.0^-29))
+fused = fma(ca, ca, cz[])
+unfused = ca * ca + cz[]
+@assert fused != unfused
+
+@testset "method metadata" begin
+    Base.@inherit_fastmath m1(x) = x
+    m4(x) = x
+    @test only(methods(m1)).fastmath == 0x1
+    @test only(methods(m4)).fastmath == 0x0
+    @test only(methods(Base.@inherit_fastmath x -> x)).fastmath == 0x1
+    @test only(methods(Base.@inherit_fastmath (x, y) -> x)).fastmath == 0x1
+    @test only(methods(Base.@inherit_fastmath function (x) x end)).fastmath == 0x1
+    @test only(methods(x -> x)).fastmath == 0x0
+    @test_throws LoadError @eval Base.@inherit_fastmath :apply m2(x) = x
+end
+
+@testset "IR flags (inlined)" begin
+    f(x, y) = @fastmath :nsz fadd(x, y)
+    @test occursin("fadd nsz double", fmf_llvm(f, (Float64, Float64)))
+    g(x, y, z) = @fastmath (:contract, :nsz) fadd(fmul(x, y), z)
+    @test occursin(r"fmul (contract nsz|nsz contract) double", fmf_llvm(g, (Float64, Float64, Float64)))
+    h(x, y) = @fastmath x + y
+    @test occursin("fadd fast double", fmf_llvm(h, (Float64, Float64)))
+    h2(x, y) = @fastmath fadd(x, y)
+    @test occursin("fadd fast double", fmf_llvm(h2, (Float64, Float64)))
+    # operations directly in the region
+    d(x, y) = @fastmath :nsz Core.Intrinsics.add_float(x, y)
+    @test occursin("fadd nsz double", fmf_llvm(d, (Float64, Float64)))
+    # methods that are not marked do not get the flags
+    @inline unmarked(x, y) = fadd(x, y)
+    u(x, y) = @fastmath :nsz unmarked(x, y)
+    @test !occursin("nsz", fmf_llvm(u, (Float64, Float64)))
+    # without flags nothing changes
+    q(x, y) = fadd(x, y)
+    @test occursin("fadd double", fmf_llvm(q, (Float64, Float64)))
+end
+
+@noinline Base.@inherit_fastmath addz(x) = fadd(x, 0.0)
+@noinline addz_plain(x) = fadd(x, 0.0)
+@noinline Base.@inherit_fastmath mad(x, y, z) = fadd(fmul(x, y), z)
+@noinline Base.@inherit_fastmath recz(x, n) = n == 0 ? fadd(x, 0.0) : recz(x, n - 1)
+@noinline Base.@inherit_fastmath calls_addz(x) = addz(x)
+@noinline Base.@inherit_fastmath local_addz(x) = Core.Intrinsics.add_float(x, 0.0)
+@noinline Base.@inherit_fastmath no_addz(x) = @fastmath :disable fadd(x, 0.0)
+@noinline Base.@inherit_fastmath no_calls_addz(x) = @fastmath :disable addz(x)
+
+@testset "non-inlined" begin
+    c1(x) = @fastmath :nsz addz(x)
+    @test signbit(c1(negz[]))
+    @test !signbit(addz(negz[]))           # the native version is separate
+    c1b(x) = @fastmath :contract addz(x)
+    @test !signbit(c1b(negz[]))
+    c2(x) = @fastmath :nsz addz_plain(x)   # not marked
+    @test !signbit(c2(negz[]))
+    c3(x, y, z) = @fastmath :contract mad(x, y, z)
+    @test c3(ca, ca, cz[]) == fused
+    @test mad(ca, ca, cz[]) == unfused
+    # dynamic dispatch drops the flags
+    c4(x) = @fastmath :nsz Base.inferencebarrier(addz)(x)
+    @test !signbit(c4(negz[]))
+    # recursion
+    c5(x) = @fastmath :nsz recz(x, 3)
+    @test signbit(c5(negz[]))
+    @test !signbit(recz(negz[], 3))
+    # the inherited flags apply to the method's own operations and are passed on
+    c7(x) = @fastmath :nsz calls_addz(x)
+    @test signbit(c7(negz[]))
+    c9(x) = @fastmath :nsz local_addz(x)
+    @test signbit(c9(negz[]))
+    @test !signbit(local_addz(negz[]))
+    # but not in `@fastmath :disable` regions
+    c6(x) = @fastmath :nsz no_addz(x)
+    @test !signbit(c6(negz[]))
+    c8(x) = @fastmath :nsz no_calls_addz(x)
+    @test !signbit(c8(negz[]))
+    # plain @fastmath also passes (all) flags to marked methods
+    c10(x) = @fastmath addz(x)
+    @test signbit(c10(negz[]))
+    # function definitions inside the region
+    @fastmath :nsz c11(x) = addz(x)
+    @test signbit(c11(negz[]))
+    c12(xs) = @fastmath :nsz map(x -> addz(x), xs)
+    @test signbit(c12([negz[]])[1])
+    c13(xs) = @fastmath :nsz [addz(x) for x in xs]
+    @test signbit(c13([negz[]])[1])
+end
+
+@testset "values" begin
+    @test (@fastmath :nsz 1.0 + 2.0) === 3.0
+    @test (@fastmath :nsz fadd(1.0, 2.0)) === 3.0
+    let x = 1.0
+        @fastmath :nsz x += 2.0
+        @test x === 3.0
+    end
+    @test (@fastmath :nsz (1.0 + 2.0im) * (3.0 + 4.0im)) === (1.0 + 2.0im) * (3.0 + 4.0im)
+    @test_throws DomainError (@fastmath :nsz sqrt(-1.0))
+    @test_throws ArgumentError macroexpand(Main, :(@fastmath :bogus 1.0 + 2.0))
+    fl = :nsz
+    @test_throws ArgumentError macroexpand(Main, :(@fastmath fl 1.0 + 2.0))
+end
+
+# keyword/default arguments: the metadata must reach the method that does the work
+@noinline Base.@inherit_fastmath kwaddz(x; y=ca, z=cz[]) = fadd(fmul(x, y), z)
+@noinline Base.@inherit_fastmath defaddz(x, y=ca, z=cz[]) = fadd(fmul(x, y), z)
+@testset "keyword and default arguments" begin
+    @test all(m -> m.fastmath == 0x1, methods(defaddz))
+    kwname = only(filter(n -> startswith(string(n), "#kwaddz#"), names(@__MODULE__; all=true)))
+    kwbody = only(methods(getfield(@__MODULE__, kwname)))
+    @test kwbody.fastmath == 0x1
+    k1(x) = @fastmath :contract kwaddz(x)
+    @test k1(ca) == fused
+    @test kwaddz(ca) == unfused
+    d1(x) = @fastmath :contract defaddz(x)
+    @test d1(ca) == fused
+    @test defaddz(ca) == unfused
+end
+
+# redefining a callee after a flagged caller ran must be seen by the caller
+@noinline Base.@inherit_fastmath redef(x) = fadd(x, 0.0)
+@noinline Base.@inherit_fastmath redef_unused(x) = (x, 1)
+r1(x) = @fastmath :nsz redef(x)
+r2(x) = @fastmath :nsz redef_unused(x)
+@testset "redefinition" begin
+    @test signbit(r1(negz[]))
+    @test r2(1.0) === (1.0, 1)
+    @eval @noinline Base.@inherit_fastmath redef(x) = fmul(x, 2.0)
+    @eval @noinline Base.@inherit_fastmath redef_unused(x) = (x, 2)
+    @test r1(1.5) === 3.0
+    @test r2(1.0) === (1.0, 2)
+    @eval @noinline redef(x) = fadd(x, 0.0) # no longer inherits
+    @test !signbit(r1(negz[]))
+end
+
+# Code for inherited fast-math flags is a separate native CodeInstance
+@noinline Base.@inherit_fastmath fpaddz(x) = fadd(x, 0.0)
+@noinline Base.@inherit_fastmath fpmad(x, y, z) = fadd(fmul(x, y), z)
+let # flagged version first, then the native one
+    fl(x) = @fastmath :nsz fpaddz(x)
+    @test signbit(fl(negz[]))
+    @test !signbit(fpaddz(negz[]))
+    @test !signbit(Base.inferencebarrier(fpaddz)(negz[]))
+    @test signbit(fl(negz[]))
+    mi = only(Base.method_instances(fpaddz, (Float64,), Base.get_world_counter()))
+    cis = Core.CodeInstance[]
+    ci = mi.cache
+    while true
+        push!(cis, ci)
+        isdefined(ci, :next) || break
+        ci = ci.next
+    end
+    @test all(ci -> ci.owner === nothing, cis)
+    @test any(ci -> ci.fpflags == 0x08, cis)
+    @test any(ci -> ci.fpflags == 0x00, cis)
+    @test !occursin("nsz", fmf_llvm(fpaddz, (Float64,)))
+end
+let # native version first, then the flagged one
+    @test fpmad(ca, ca, cz[]) == unfused
+    @test Base.inferencebarrier(fpmad)(ca, ca, cz[]) == unfused
+    fl(x, y, z) = @fastmath :contract fpmad(x, y, z)
+    @test fl(ca, ca, cz[]) == fused
+    @test fpmad(ca, ca, cz[]) == unfused
+    @test Base.inferencebarrier(fpmad)(ca, ca, cz[]) == unfused
+    @test !occursin("contract", fmf_llvm(fpmad, (Float64, Float64, Float64)))
+end
+
+# Flagged code for an interpreter with its own cache owner (uses separate reservation tables)
+@noinline Base.@inherit_fastmath fpaddz_owned(x) = fadd(x, 0.0)
+fpaddz_owned_caller(x) = @fastmath :nsz fpaddz_owned(x)
+let interp = Base.Compiler.NativeInterpreter(; # created after the definitions above, for its world
+        inf_params=Base.Compiler.InferenceParams(; cache_owner=:fastmath_test_owner))
+    src, rt = only(Base.code_typed_by_type(Tuple{typeof(fpaddz_owned_caller), Float64}; interp))
+    @test rt === Float64
+    mi = only(Base.method_instances(fpaddz_owned, (Float64,), Base.get_world_counter()))
+    ci = mi.cache
+    owned = Tuple{Any,UInt8}[]
+    while true
+        push!(owned, (ci.owner, ci.fpflags))
+        isdefined(ci, :next) || break
+        ci = ci.next
+    end
+    @test (:fastmath_test_owner, 0x08) in owned
+end
+
+# Querying the fast-math flags of the current code
+@noinline Base.@inherit_fastmath fmq_flags() = Base.FastMath.@fastmath_flags()
+@noinline Base.@inherit_fastmath fmq_nan_to_zero(x) =
+    Base.FastMath.@fastmath_allows(:nnan) ? x : (isnan(x) ? zero(x) : x)
+fmq_flags_nsz() = @fastmath :nsz fmq_flags()
+fmq_flags_both() = @fastmath (:nsz, :contract) fmq_flags()
+fmq_nnan(x) = @fastmath :nnan fmq_nan_to_zero(x)
+fmq_nsz(x) = @fastmath :nsz fmq_nan_to_zero(x)
+@testset "flag queries" begin
+    @test fmq_flags() === UInt32(0)
+    @test fmq_flags_nsz() === UInt32(0x08)
+    @test fmq_flags_both() === UInt32(0x28)
+    @test Base.inferencebarrier(fmq_flags)() === UInt32(0)
+    @test (@fastmath :nsz Base.FastMath.@fastmath_flags()) isa UInt32
+    @test fmq_nan_to_zero(NaN) === 0.0
+    @test fmq_nsz(NaN) === 0.0
+    # the non-inlined version for nnan has no NaN check (returning its argument unchanged)
+    @test isnan(fmq_nnan(NaN))
+    @test fmq_nan_to_zero(NaN) === 0.0
+    @test_throws ArgumentError macroexpand(Main, :(Base.FastMath.@fastmath_allows(:bogus)))
+end
+
+# A flagged version is only replaced by the plain one when it certainly does not depend on the flags
+@inline Base.@inherit_fastmath fmq_inl() = Base.FastMath.@fastmath_flags()
+@noinline Base.@inherit_fastmath fmq_outer(x) = fmq_inl() == 0x08 ? x : -x
+fmq_outer_nsz(x) = @fastmath :nsz fmq_outer(x)
+@noinline plain_query() = Base.FastMath.@fastmath_flags()
+@noinline plain_query_local() = @fastmath :nnan Base.FastMath.@fastmath_flags()
+plain_query_nsz() = @fastmath :nsz plain_query()
+plain_query_local_nsz() = @fastmath :nsz plain_query_local()
+@testset "flag queries through callees" begin
+    @test fmq_outer_nsz(1.0) === 1.0 # the query is in an inlined callee
+    @test fmq_outer(1.0) === -1.0
+    # methods that don't opt in never see their caller's flags, only their own regions
+    @test plain_query_nsz() === UInt32(0)
+    @test plain_query_local_nsz() === UInt32(0x02)
+end
+
+# `@fastmath :disable` regions and nesting
+nfm1(x) = @fastmath :nsz @fastmath :disable fadd(x, 0.0)
+nfm2(x) = @fastmath :disable @fastmath :nsz fadd(x, 0.0)
+nfm3(x) = @fastmath :nsz @fastmath () fadd(x, 0.0)
+nfm4(x, y, z) = @fastmath :nsz @fastmath :contract (fadd(fmul(x, y), z), fadd(x, 0.0))
+nfm5(x) = @fastmath @fastmath :disable x + 0.0
+nfm6(x) = @fastmath :disable fadd(x, 0.0)
+nfm7() = @fastmath :nsz @fastmath :disable Base.FastMath.@fastmath_flags()
+@testset "disabling fast-math regions" begin
+    @test !signbit(nfm1(negz[]))
+    @test signbit(nfm2(negz[]))            # regions inside add their flags again
+    @test signbit(nfm3(negz[]))            # an empty list adds nothing
+    r = nfm4(ca, ca, cz[])                 # nested regions combine their flags
+    @test r[1] == fused && signbit(nfm4(negz[], 1.0, 0.0)[2])
+    @test !signbit(nfm5(negz[]))           # plain `@fastmath` does not rewrite inside it
+    @test !occursin("fast", fmf_llvm(nfm5, (Float64,)))
+    @test !signbit(nfm6(negz[]))
+    @test nfm7() === UInt32(0)
+    @test_throws ArgumentError macroexpand(Main, :(@fastmath (:disable, :nsz) x + y))
+    @test_throws ArgumentError macroexpand(Main, :(@fastmath (:disable,) x + y))
+    @test_throws ArgumentError macroexpand(Main, :(Base.FastMath.@fastmath_allows(:disable)))
+end
+
+# Control flow into, out of and within regions. The flags belong to the statements in the region,
+# however control gets to them. `cf_code(reg)` defines the test functions with `@fastmath reg`
+# regions. Each records whether the operation at some point had `nsz` (`signbit` of `-0.0 + 0.0`).
+# For `:disable` the functions inherit `nsz` from their caller, so the results are inverted.
+function cf_code(reg)
+    quote
+        @inline Base.@inherit_fastmath fadd(x, y) = Core.Intrinsics.add_float(x, y)
+        @inline Base.@inherit_fastmath nsz(x) = signbit(fadd(x, 0.0))
+        Base.@inherit_fastmath function cf_return(x, c)
+            @fastmath $reg begin
+                c && return nsz(x)
+            end
+            return nsz(x)
+        end
+        Base.@inherit_fastmath cf_tail(x) = @fastmath $reg return nsz(x)
+        Base.@inherit_fastmath function cf_for(x)
+            r = Bool[]
+            for i in 1:4
+                @fastmath $reg begin
+                    i == 2 && continue
+                    push!(r, nsz(x))
+                    i == 3 && break
+                end
+                push!(r, nsz(x))
+            end
+            push!(r, nsz(x))
+            return r
+        end
+        Base.@inherit_fastmath function cf_while(x)
+            r = Bool[]
+            i = 0
+            @fastmath $reg while true
+                i += 1
+                i == 2 && continue
+                push!(r, nsz(x))
+                for j in 1:3 # nested loop
+                    j == 2 && break
+                    push!(r, nsz(x))
+                end
+                i == 3 && break
+            end
+            push!(r, nsz(x))
+            return r
+        end
+        Base.@inherit_fastmath function cf_goto(x, c)
+            r = Bool[]
+            c && @goto inside
+            @fastmath $reg begin
+                push!(r, nsz(x))
+                @label inside
+                push!(r, nsz(x))
+                c || @goto outside
+                push!(r, nsz(x))
+            end
+            @label outside
+            push!(r, nsz(x))
+            return r
+        end
+        Base.@inherit_fastmath function cf_try(x, c)
+            r = Bool[]
+            try
+                @fastmath $reg begin
+                    push!(r, nsz(x))
+                    c && error()
+                    push!(r, nsz(x))
+                end
+            catch
+                push!(r, nsz(x))
+            finally
+                push!(r, nsz(x))
+            end
+            @fastmath $reg try
+                c && error()
+                push!(r, nsz(x))
+            catch
+                push!(r, nsz(x))
+            end
+            push!(r, nsz(x))
+            return r
+        end
+        Base.@inherit_fastmath function cf_finally(x, r)
+            try
+                @fastmath $reg return nsz(x)
+            finally
+                push!(r, nsz(x))
+            end
+        end
+        Base.@inherit_fastmath function cf_closure(x)
+            # `return` in a closure defined in the region returns from the closure
+            f = @fastmath $reg () -> (x > 1 && return nsz(x); nsz(x))
+            return (f(), nsz(x))
+        end
+        Base.@inherit_fastmath cf_value(x, c) = (c ? (@fastmath $reg nsz(x)) : nsz(x), nsz(x))
+        Base.@inherit_fastmath function cf_lambda(x)
+            # anonymous functions that inherit the flags of their call, with and without
+            # captured variables
+            f = Base.@inherit_fastmath y -> nsz(y)
+            g = Base.@inherit_fastmath () -> nsz(x)
+            h = Base.@inherit_fastmath (y::Float64) -> begin
+                z = y
+                return nsz(z)
+            end
+            return ((@fastmath $reg f(x)), f(x), (@fastmath $reg g()), g(),
+                    (@fastmath $reg h(x)), h(x))
+        end
+    end
+end
+# Calls `f` with `nsz` (not with splatting, which isn't specialized on the number of arguments)
+struct CFFlagged{F}
+    f::F
+end
+(c::CFFlagged)(x) = @fastmath :nsz c.f(x)
+(c::CFFlagged)(x, y) = @fastmath :nsz c.f(x, y)
+@testset "control flow and regions ($lowering, $reg)" for
+        (lowering, lowerer) in (("JuliaLowering", Base.JuliaLowering.core_lowering_hook),
+                                ("flisp", Base.fl_lower)),
+        reg in (:nsz, :disable)
+    m = Module()
+    old = Core._lower
+    try
+        Core._setlowerer!(lowerer)
+        Core.eval(m, cf_code(QuoteNode(reg)))
+    finally
+        Core._setlowerer!(old)
+    end
+    # the test functions with `nsz` from the caller for `:disable`, and the results to expect
+    # inside (`I`) and outside (`O`) of the region
+    f(name) = (fn = Base.invokelatest(getglobal, m, name); reg === :disable ? CFFlagged(fn) : fn)
+    I, O = reg === :nsz ? (true, false) : (false, true)
+    run(name, args...) = Base.invokelatest(f(name), args...)
+    @test run(:cf_return, -0.0, true) === I
+    @test run(:cf_return, -0.0, false) === O
+    @test run(:cf_tail, -0.0) === I
+    @test run(:cf_for, -0.0) == [I, O, I, O]
+    @test run(:cf_while, -0.0) == [I, I, I, I, O]
+    @test run(:cf_goto, -0.0, true) == [I, I, O]
+    @test run(:cf_goto, -0.0, false) == [I, I, O]
+    @test run(:cf_try, -0.0, true) == [I, O, O, I, O]
+    @test run(:cf_try, -0.0, false) == [I, I, O, I, O]
+    r = Bool[]
+    @test run(:cf_finally, -0.0, r) === I
+    @test r == [O]
+    @test run(:cf_closure, -0.0) == (I, O)
+    @test run(:cf_value, -0.0, true) == (I, O)
+    @test run(:cf_value, -0.0, false) == (O, O)
+    @test run(:cf_lambda, -0.0) == (I, O, I, O, I, O)
+end
+
+# Plain `@fastmath` blocks keep working as ordinary blocks
+function cf_plain_goto(c)
+    c && @goto inside
+    @fastmath begin
+        y = 1
+        @label inside
+        z = 2
+    end
+    return z
+end
+function cf_plain_vars(x)
+    @fastmath begin
+        a = x + 1
+    end
+    @fastmath :nsz for i in 1:2
+        b = i
+    end
+    @fastmath :nsz c = a + 1
+    return (a, c)
+end
+@testset "plain blocks" begin
+    @test cf_plain_goto(true) == 2
+    @test cf_plain_goto(false) == 2
+    @test cf_plain_vars(1.0) == (2.0, 3.0)
 end

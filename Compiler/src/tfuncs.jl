@@ -3072,6 +3072,7 @@ const _EFFECTS_KNOWN_BUILTINS = Any[
     # Core._compute_sparams,
     # Core._equiv_typedef,
     Core._expr,
+    Core._fastmath_flags,
     # Core._primitivetype,
     # Core._setsuper!,
     # Core._structtype,
@@ -3207,6 +3208,11 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         return Effects(EFFECTS_TOTAL;
             consistent = (isa(setting, Const) && setting.val === :conditional) ? ALWAYS_TRUE : ALWAYS_FALSE,
             nothrow = compilerbarrier_nothrow(setting, nothing))
+    elseif f === Core._fastmath_flags
+        length(argtypes) == 0 || return EFFECTS_THROWS
+        # Like floating-point operations with fast-math flags, code that depends on
+        # the flags may give different results in different contexts.
+        return Effects(EFFECTS_TOTAL; consistent = rt === Const(UInt32(0)) ? ALWAYS_TRUE : ALWAYS_FALSE)
     elseif f === Core.current_scope
         nothrow = true
         if length(argtypes) != 0
@@ -3319,6 +3325,23 @@ function current_scope_tfunc(::AbstractInterpreter, sv::InferenceState)
 end
 current_scope_tfunc(::AbstractInterpreter, ::Union{IRInterpretationState,Nothing}) = Any
 
+# `Core._fastmath_flags()`: the fast-math flags of the current statement. These are fixed
+# for the CodeInstance being inferred (see `fastmath_interp`), so the result is a constant.
+function fastmath_flags_tfunc(sv::InferenceState)
+    flags = (sv.ssaflags[sv.currpc] >> IR_FLAG_FASTMATH_SHIFT) & FASTMATH_FLAGS_ALL
+    if flags != 0
+        # Record that the code depends on the flags (see `uses_fastmath_flags`)
+        if traverse_analysis_results(@nospecialize(r) -> r isa FastMathQueried ? true : nothing,
+                                     sv.result) === nothing
+            stack_analysis_result!(sv.result, FastMathQueried())
+        end
+    end
+    return Const(flags)
+end
+fastmath_flags_tfunc(sv::IRInterpretationState) =
+    Const((sv.ir.stmts[sv.curridx][:flag] >> IR_FLAG_FASTMATH_SHIFT) & FASTMATH_FLAGS_ALL)
+fastmath_flags_tfunc(::Nothing) = UInt32
+
 hasvarargtype(argtypes::Vector{Any}) = !isempty(argtypes) && isvarargtype(argtypes[end])
 
 """
@@ -3378,6 +3401,9 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
                 end
             end
             return current_scope_tfunc(interp, sv)
+        elseif f === Core._fastmath_flags
+            length(argtypes) == 0 || return Bottom
+            return fastmath_flags_tfunc(sv)
         elseif f === Core.apply_type
             return apply_type_tfunc(𝕃ᵢ, argtypes; max_union_splitting=InferenceParams(interp).max_union_splitting)
         end

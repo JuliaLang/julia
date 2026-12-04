@@ -483,7 +483,8 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
             continue;
         if (api != JL_INVOKE_SPECSIG && api != JL_INVOKE_ARGS)
             continue;
-        if (ci->owner != jl_nothing || jl_atomic_load_relaxed(&ci->invoke) != NULL)
+        // code for inherited fast-math flags must not fall back to native dispatch (see below)
+        if (!jl_is_plain_native_ci(ci) || jl_atomic_load_relaxed(&ci->invoke) != NULL)
             continue;
         jl_method_instance_t *mi = jl_get_ci_mi(ci);
         if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
@@ -2841,7 +2842,7 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
     CISymbolPtr Trampoline;
     if (!Sym || Sym->invoke_api != API) {
         jl_method_instance_t *MI = jl_get_ci_mi(CI);
-        bool Deferred = !Sym && CI->owner == jl_nothing &&
+        bool Deferred = !Sym && jl_is_plain_native_ci(CI) &&
             !(jl_is_method(MI->def.value) && MI->def.method->is_for_opaque_closure);
         auto TSym = ES.intern(Names("tojlinvoke#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
         Trampoline.specptr = mangle(*TSym);
