@@ -788,7 +788,8 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 #ifdef JL_USE_FRAMEHOP
     // Bring up framehop before signal handlers are installed so early crashes get
     // native backtraces. Idempotent; thread 0 registers in jl_init_threadtls below.
-    fh_init(0);
+    fh_init(8);
+    jl_unw_init_pools();
 #endif
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON)
         jl_install_default_signal_handlers();
