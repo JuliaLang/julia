@@ -2,7 +2,7 @@
 module Trimmability
 
 using Sockets
-using Dates: Date, DateTime, @dateformat_str
+using Dates: Date, DateTime, @dateformat_str, format
 
 include("linalg.jl")
 
@@ -202,7 +202,8 @@ end
 function _test_dates()
     day = Date("2026-03-08")
     time = DateTime("2026-03-08 16:00:00.5", dateformat"yyyy-mm-dd HH:MM:SS.s")
-    println(Core.stdout, "dates: ", day, " ", time)
+    fmt = format(time, Base.inferencebarrier("yyyy-mm-dd HH:MM:SS.s"))
+    println(Core.stdout, "dates: ", day, " ", time, " ", fmt)
 end
 
 @noinline function sum_eachindex5(a, b, c, d, e)
