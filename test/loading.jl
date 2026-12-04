@@ -2581,7 +2581,7 @@ end
         @test success(covcmd(`--code-coverage=@$(joinpath(depot, "elsewhere"))`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
         # a precompilation driver without coverage judges the caches for the requested
-        # path, as `Pkg.test(coverage=true)` does; the manifest's syntax versions match
+        # path, as `Pkg.test(coverage=true)` does; the manifest's editions match
         # those of the load path above, so the caches are shared
         envdir = joinpath(depot, "env")
         mkpath(envdir)
@@ -2595,14 +2595,14 @@ end
             [[deps.CovDep]]
             deps = ["Printf"]
             path = $(repr(depdir))
-            syntax.julia_version = "$(join(Base.OLDEST_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "7d5e6c1a-3f0b-4e8e-9d6c-1a2b3c4d5e6f"
             version = "0.1.0"
 
             [[deps.CovTop]]
             deps = ["CovDep"]
             path = $(repr(topdir))
-            syntax.julia_version = "$(join(Base.OLDEST_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "0b9d4d0e-6a43-4c86-9d2b-3c8e1f7a5b42"
             version = "0.1.0"
 
@@ -3043,19 +3043,37 @@ module M58272_to end
     try
         # Test implicit environments (packages loaded from directories)
         push!(LOAD_PATH, joinpath(@__DIR__, "project", "SyntaxVersioning", "implicit"))
-        # Explicit syntax.julia_version = "1.13"
+        # Explicit julia.edition = "1.13"
         @test invokelatest(getglobal, (@eval (using Versioned1; Versioned1)), :ver) == v"1.13"
-        # Explicit syntax.julia_version = "1.14"
+        # Explicit julia.edition = "1.14"
         @test invokelatest(getglobal, (@eval (using Versioned2; Versioned2)), :ver) == v"1.14"
         # Inherited from compat.julia = "1.13-2"
         @test invokelatest(getglobal, (@eval (using Versioned3; Versioned3)), :ver) == v"1.13"
-        # No syntax.julia_version or compat.julia, falls back to OLDEST_EDITION
+        # No julia.edition or compat.julia, falls back to OLDEST_EDITION
         @test invokelatest(getglobal, (@eval (using Versioned4; Versioned4)), :ver) == VersionNumber(Base.OLDEST_EDITION...)
         # Inherited from compat.julia = "1.14-2"
         @test invokelatest(getglobal, (@eval (using Versioned5; Versioned5)), :ver) == v"1.14"
+        # syntax.julia_version = "1.14", the old name of julia.edition
+        @test invokelatest(getglobal, (@eval (using Versioned6; Versioned6)), :ver) == v"1.14"
+        # julia.edition = "1.14" takes precedence over syntax.julia_version = "1.13"
+        @test invokelatest(getglobal, (@eval (using Versioned7; Versioned7)), :ver) == v"1.14"
     finally
         copy!(LOAD_PATH, old_load_path)
     end
+    # julia.edition must specify a normalized edition
+    edition_of(keys, v) = Base.project_get_edition(foldr((k, x) -> Dict{String, Any}(k => x), keys; init = v))
+    @test edition_of(("julia", "edition"), "1.14") == Base.parse_edition("1.14") == (1, 14)
+    @test Base.edition_string((1, 14)) == "1.14"
+    @test_throws ArgumentError Base.edition_string((1, 0))
+    @test_throws ArgumentError Base.edition_string((Base.LATEST_EDITION[1], Base.LATEST_EDITION[2] + 1))
+    # no project selects an edition newer than this Julia's
+    next = string(Base.LATEST_EDITION[1], '.', Base.LATEST_EDITION[2] + 1)
+    for v in ("1.14.0", "1.14-DEV", "1.0", "1.99", next, "abc")
+        @test_throws ArgumentError edition_of(("julia", "edition"), v)
+    end
+    @test edition_of(("syntax", "julia_version"), "1.0") == Base.OLDEST_EDITION
+    @test edition_of(("syntax", "julia_version"), next) == Base.LATEST_EDITION
+    @test edition_of(("compat", "julia"), next) == Base.LATEST_EDITION
 
     # Test explicit environments (packages loaded from Manifest.toml)
     old_load_path = copy(LOAD_PATH)
@@ -3065,9 +3083,9 @@ module M58272_to end
         Base.ACTIVE_PROJECT[] = joinpath(explicit_env, "Project.toml")
         empty!(LOAD_PATH)
         push!(LOAD_PATH, "@")
-        # syntax.julia_version from Manifest = "1.13"
+        # julia.edition from Manifest = "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep1; VersionedDep1)), :ver) == v"1.13"
-        # syntax.julia_version from Manifest = "1.14"
+        # julia.edition from Manifest = "1.14"
         @test invokelatest(getglobal, (@eval (using VersionedDep2; VersionedDep2)), :ver) == v"1.14"
         # syntax.julia_version from Manifest = "1.0" should be clamped to "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep3; VersionedDep3)), :ver) == v"1.13"
