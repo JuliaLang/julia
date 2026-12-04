@@ -3060,6 +3060,17 @@ module M58272_to end
     finally
         copy!(LOAD_PATH, old_load_path)
     end
+    # language.julia.edition must specify a normalized edition
+    edition_of(keys, v) = Base.project_get_edition(foldr((k, x) -> Dict{String, Any}(k => x), keys; init = v))
+    @test edition_of(("language", "julia", "edition"), "1.14") == (1, 14)
+    # no project selects an edition newer than this Julia's
+    next = string(Base.LATEST_EDITION[1], '.', Base.LATEST_EDITION[2] + 1)
+    for v in ("1.14.0", "1.14-DEV", "1.0", "1.99", next)
+        @test_throws ErrorException edition_of(("language", "julia", "edition"), v)
+    end
+    @test edition_of(("syntax", "julia_version"), "1.0") == Base.OLDEST_EDITION
+    @test edition_of(("syntax", "julia_version"), next) == Base.LATEST_EDITION
+    @test edition_of(("compat", "julia"), next) == Base.LATEST_EDITION
 
     # Test explicit environments (packages loaded from Manifest.toml)
     old_load_path = copy(LOAD_PATH)
