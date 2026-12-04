@@ -58,11 +58,19 @@ Language changes
   of structs follow the new size: `unsafe_store!` through a `Ptr{Int24}` now writes 4 bytes.
   Such types now report `Base.datatype_haspadding`; the trailing padding is not part of the
   value and does not affect `===` or `objectid` ([#61361]).
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
 
 Compiler/Runtime improvements
 -----------------------------
 
+* Syntax lowering is now done by JuliaLowering, a new implementation written in Julia, instead of the
+  previous flisp-based implementation. Set the environment variable `JULIA_USE_FLISP_LOWERING=1` to use
+  the old implementation ([#63890]).
 * Type inference now refines field types through conditional checks and call signatures.
   For example, after `if !isnothing(x.field)`, inference knows `x.field` is not `nothing` within the branch.
   Similarly, after a call like `func(x.field)` where `func(::Int)` is the only matching method, inference
@@ -167,6 +175,8 @@ Build system changes
   Build with `make checkbounds-pkgimages` to create a companion archive, or set
   `JULIA_CHECK_BOUNDS_PKGIMAGES=1` to bundle them ([#60054]).
 
+* `make install` now makes standard library files read-only, like the sources of `Base`
+  and the files of installed packages.
 * `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.

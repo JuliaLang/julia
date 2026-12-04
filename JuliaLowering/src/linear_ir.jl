@@ -419,6 +419,14 @@ function compile_condition_term(ctx, ex)
     return cond
 end
 
+# note (&& 1 (&&)) becomes (&& 1), like in flisp.  Is that what we want?
+function flatten_ex(ex, terms=SyntaxList())
+    for e in children(ex)
+        head(e) === head(ex) ? flatten_ex(e, terms) : push!(terms, e)
+    end
+    @mknode(ex; children=terms)
+end
+
 # flisp: emit-cond
 function compile_conditional(ctx, ex, false_label)
     if head(ex) == :block && numchildren(ex) >= 1
@@ -433,25 +441,22 @@ function compile_conditional(ctx, ex, false_label)
     if k == :||
         true_label = make_label(ctx, test)
         for (i,e) in enumerate(children(test))
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
             if i < numchildren(test)
                 next_term_label = make_label(ctx, test)
                 # Jump over short circuit
-                emit(ctx, @ast ctx e [:gotoifnot c next_term_label])
+                compile_conditional(ctx, e, next_term_label)
                 # Short circuit to true
                 emit(ctx, @ast ctx e [:goto true_label])
                 emit(ctx, next_term_label)
             else
-                emit(ctx, @ast ctx e [:gotoifnot c false_label])
+                compile_conditional(ctx, e, false_label)
             end
         end
+        isempty(children(test)) && emit(ctx, @ast ctx test [:goto false_label])
         emit(ctx, true_label)
     elseif k == :&&
         for e in children(test)
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            emit(ctx, @ast ctx e [:gotoifnot c false_label])
+            compile_conditional(ctx, e, false_label)
         end
     else
         c = compile_condition_term(ctx, test)
@@ -875,6 +880,22 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         else
             nothing
         end
+    elseif k === :&& || k === :||
+        v = @stm flatten_ex(ex) begin
+            [:&&] -> @ast ctx ex true::value
+            [:||] -> @ast ctx ex false::value
+            [:&& x] -> x
+            [:|| x] -> x
+            [:&& xs... x] -> @ast ctx ex [:if [:&& xs...] x false::value]
+            [:|| x1 xs...] -> if needs_value
+                c = compile_condition_term(ctx, x1)
+                rest = @mknode(ex; head=k, children=xs)
+                isnothing(c) ? rest : @ast ctx ex [:if c c rest]
+            else
+                @ast ctx ex [:if x1 true::value [:|| xs...]]
+            end
+        end
+        compile(ctx, v, needs_value, in_tail_pos)
     elseif k == :if || k == :elseif
         @jl_assert numchildren(ex) <= 3 ex
         has_else = numchildren(ex) > 2

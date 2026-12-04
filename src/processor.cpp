@@ -726,8 +726,14 @@ jl_value_t *jl_cpu_has_fma(int bits)
         if (tp::has_feature(feats, "fma") || tp::has_feature(feats, "fma4"))
             return jl_true;
     }
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "avx512fp16"))
+        return jl_true;
 #elif defined(_CPU_AARCH64_)
     if (bits == 32 || bits == 64)
+        return jl_true;
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "fullfp16"))
         return jl_true;
 #elif defined(_CPU_RISCV64_)
     if (!jit_targets.empty()) {

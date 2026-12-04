@@ -2754,6 +2754,31 @@ precompile_test_harness("Issue #52063") do load_path
     end
 end
 
+# a directory dependency whose size changes while its listing does not (ext4 never shrinks a directory)
+precompile_test_harness("directory include_dependency size") do load_path
+    data = joinpath(load_path, "DirDepData")
+    mkpath(data)
+    touch(joinpath(data, "a"))
+    pkgfile = joinpath(load_path, "DirDep.jl")
+    write(pkgfile, """
+        module DirDep
+        include_dependency(joinpath(@__DIR__, "DirDepData"))
+        end
+        """)
+    cachefile, _ = Base.compilecache(Base.PkgId("DirDep"))
+    for i in 1:300
+        touch(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    for i in 1:300
+        rm(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    @test Base.stale_cachefile(pkgfile, cachefile) !== true
+    touch(joinpath(data, "b"))
+    reasons = Dict{Symbol,Int}()
+    @test Base.stale_cachefile(pkgfile, cachefile; reasons) === true
+    @test reasons == Dict(:content_changed => 1)
+end
+
 precompile_test_harness("Binding Unique") do load_path
     write(joinpath(load_path, "UniqueBinding1.jl"),
         """
@@ -2957,6 +2982,53 @@ precompile_test_harness("Invalidation through a cached recursion cycle") do load
     invokelatest() do
         @test Base.infer_return_type(cycle_loose, (CycleUp.Thing, Any)) == Union{Int, String}
         @test cycle_loose(CycleUp.Thing(CycleB2()), Base.inferencebarrier(false)) == "three"
+    end
+end
+
+# Caches written without native code keep the same inferred code as those with it (#63752)
+precompile_test_harness("inferred code without pkgimages") do load_path
+    write(joinpath(load_path, "InferredCache63752.jl"),
+        """
+        module InferredCache63752
+        struct T; x::Int; end
+        Base.:+(a::T, b::T) = T(a.x + b.x)
+        @noinline own(x) = sum(abs2, [x, x + 1])
+        # runtime-dispatched call into Base
+        findT(x, list) = findfirst(==(Base.inferencebarrier(x)), Base.inferencebarrier(list))
+        findT(T(2), [T(1), T(2)])
+        # explicit directives for an external method and an own method
+        precompile(sum, (Vector{T},))
+        precompile(own, (Int,))
+        end
+        """)
+    testcode = """
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(load_path)))
+        using InferredCache63752
+        const T = InferredCache63752.T
+        function usable(ci)
+            ci.max_world == typemax(UInt) || return false
+            ci.invoke != C_NULL && return true
+            inferred = @atomic :monotonic ci.inferred
+            return inferred isa String || inferred isa Core.CodeInfo
+        end
+        function cached(f, A)
+            for m in methods(f), mi in Base.specializations(m)
+                A in mi.specTypes.parameters || continue
+                isdefined(mi, :cache) || continue
+                ci = mi.cache
+                while true
+                    usable(ci) && return true
+                    isdefined(ci, :next) || break
+                    ci = ci.next
+                end
+            end
+            return false
+        end
+        (cached(findfirst, Vector{T}), cached(sum, Vector{T}), cached(InferredCache63752.own, Int))
+    """
+    for pkgimages in ("yes", "no")
+        @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=$pkgimages -E $(testcode)`) == "(true, true, true)"
     end
 end
 
@@ -6289,6 +6361,91 @@ Sys.iswindows() && @testset "precompile jobserver skips a stale pool" begin
         print(ccall(:jl_precompile_jobserver_acquire, Cint, ()))
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "1"
+end
+
+precompile_test_harness("@ccallable name conflicts") do load_path
+    # unrelated packages using the same name
+    for (name, val) in (("CCallableConflictA", 1), ("CCallableConflictD", 4))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        Base.@ccallable ccallable_conflict()::Cint = Cint($val)
+        end
+        """)
+    end
+    # unrelated packages which define the same method, with the same name
+    write(joinpath(load_path, "CCallableConflictE.jl"),
+    """
+    module CCallableConflictE
+    function shared end
+    end
+    """)
+    for (name, val) in (("CCallableConflictF", 6), ("CCallableConflictG", 7))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        using CCallableConflictE
+        Base.@ccallable "ccallable_shared" CCallableConflictE.shared()::Cint = Cint($val)
+        end
+        """)
+    end
+
+    function run_script(script; output_o::Bool)
+        mktempdir() do dir
+            cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
+            if output_o
+                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $(joinpath(dir, "out.o"))`
+            end
+            cmd = addenv(`$cmd -e $script`,
+                         "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
+                         "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'))
+            io = IOBuffer()
+            ok = success(pipeline(cmd; stdout=io, stderr=io))
+            return ok, String(take!(io))
+        end
+    end
+    # Packages which do not know about each other can be loaded together, since each
+    # package image exports its own symbols
+    script = "using CCallableConflictA, CCallableConflictD\n"
+    ok, output = run_script(script; output_o=false)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # but they cannot both be put in the same image
+    ok, output = run_script(script * "Base.Compiler.add_ccallable_entrypoints!()\n"; output_o=true)
+    @test !ok
+    @test occursin("@ccallable: the C symbol \"ccallable_conflict\" is defined by both", output)
+    @test occursin("`CCallableConflictA.ccallable_conflict`", output)
+    @test occursin("`CCallableConflictD.ccallable_conflict`", output)
+    # unless only one of them is selected for it
+    ok, output = run_script(script * "Base.Experimental.entrypoint(CCallableConflictA.ccallable_conflict, ())\n"; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which a package replaces when it is loaded is not a conflict
+    script = """
+        using CCallableConflictF, CCallableConflictG
+        Base.Compiler.add_ccallable_entrypoints!()
+        """
+    ok, output = run_script(script; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which was replaced does not conflict with its replacement
+    ok, output = run_script("""
+        Base.@ccallable ccallable_replaced()::Cint = Cint(1)
+        Base.@ccallable ccallable_replaced()::Cint = Cint(2)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # ... including if it was registered as an entrypoint before being replaced
+    ok, output = run_script("""
+        Base.@ccallable "ccallable_stale" f()::Cint = Cint(1)
+        Base.Experimental.entrypoint(f, ())
+        f() = Cint(2)
+        Base.@ccallable "ccallable_stale" g()::Cint = Cint(3)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
 end
 
 finish_precompile_test!()

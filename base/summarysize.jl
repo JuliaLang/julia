@@ -113,6 +113,8 @@ end
     if isa(obj, UnionAll) || isa(obj, Union)
         # black-list of items that don't have a Core.sizeof
         sz = 2 * sizeof(Int)
+    elseif isa(obj, TypeEq)
+        sz = sizeof(Int)
     else
         sz = Core.sizeof(obj)
     end

@@ -199,6 +199,24 @@ JL_DLLEXPORT int32_t jl_lstat(const char *path, char *statbuf)
     return ret;
 }
 
+#ifdef _OS_WINDOWS_
+// Compare `name` with the case-preserved basename of `path`.
+// Return 1 for a match, 0 for a mismatch or missing entry, and -1 for other lookup errors.
+JL_DLLEXPORT int jl_win_filename_matches(const wchar_t *path, const wchar_t *name) JL_NOTSAFEPOINT
+{
+    WIN32_FIND_DATAW entry;
+    // GetLongPathNameW only resolves case for components that could be 8.3 short names.
+    HANDLE handle = FindFirstFileExW(path, FindExInfoBasic, &entry, FindExSearchNameMatch, NULL, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    FindClose(handle);
+    // Wildcards in the query cannot match the literal filename in this comparison.
+    return wcscmp(entry.cFileName, name) == 0;
+}
+#endif
+
 JL_DLLEXPORT int32_t jl_fstat(uv_os_fd_t fd, char *statbuf)
 {
     uv_fs_t req;

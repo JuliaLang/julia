@@ -1177,10 +1177,10 @@ end
     return getfield_tfunc(𝕃, s00, name)
 end
 @nospecs function getfield_tfunc(𝕃::AbstractLattice, s00, name, order, boundscheck)
+    # the `Vararg` may be empty, and then `order` is the boundscheck flag
+    isvarargtype(boundscheck) && return getfield_tfunc(𝕃, s00, name, order)
     hasintersect(widenconst(order), Symbol) || return Bottom
-    if !isvarargtype(boundscheck)
-        hasintersect(widenconst(boundscheck), Bool) || return Bottom
-    end
+    hasintersect(widenconst(boundscheck), Bool) || return Bottom
     return getfield_tfunc(𝕃, s00, name)
 end
 @nospecs function getfield_tfunc(𝕃::AbstractLattice, s00, name)
@@ -1240,13 +1240,12 @@ end
         sty = unwrap_unionall(s)::DataType
         if isa(name, Const)
             nv = _getfield_fieldindex(sty, name)
-            if isa(nv, Int)
-                if nv < 1
-                    return Bottom
-                elseif nv ≤ length(s00.fields)
-                    setfield && isconst(sty, nv) && return Bottom
-                    return unwrapva(s00.fields[nv])
-                end
+            # `nv` is 0 both for a name that is not a field and for every name of a
+            # `NamedTuple` whose names are not known, so only the type-level tfunc
+            # below can tell whether such an access throws
+            if isa(nv, Int) && 1 ≤ nv ≤ length(s00.fields)
+                setfield && isconst(sty, nv) && return Bottom
+                return unwrapva(s00.fields[nv])
             end
         end
         s00 = s
@@ -2328,32 +2327,41 @@ function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         if isa(x, Const)
             params[i] = typeof(x.val)
         else
-            x = isvarargtype(x) ? x : widenconst_split(x)
+            va = isvarargtype(x) ? x : nothing
+            x = va === nothing ? widenconst_split(x) : unwrapva(va)
             # since there don't exist any values whose runtime type are `Tuple{Type{...}}`,
             # here we should turn such `Type{...}`-parameters to valid parameters, e.g.
             # (::Type{Int},) -> Tuple{DataType} (or PartialStruct for more accuracy)
             # (::Union{Type{Int32},Type{Int64}}) -> Tuple{Type}
+            # and the same for the element type of a trailing `Vararg`
             if isTypeEgal(x)
-                anyinfo = true
-                params[i] = typeof(type_parameter(x))
+                anyinfo |= va === nothing
+                param = typeof(type_parameter(x))
             elseif isTypeEq(x)
-                anyinfo = true
+                anyinfo |= va === nothing
                 xparam = type_parameter(x)
                 # an `==`-only type value has no pinned `typeof` (#61323), except
                 # `Type{Union{}}` whose only value is `Union{}`
                 if xparam === Bottom
-                    params[i] = typeof(xparam)
+                    param = typeof(xparam)
                 else
-                    params[i] = Type
+                    param = Type
                 end
             elseif iskindtype(x)
-                params[i] = x
-            elseif !isvarargtype(x) && hasintersect(x, Type)
-                params[i] = Union{x, Type}
+                param = x
+            elseif hasintersect(x, Type)
+                param = Union{x, Type}
             elseif x === Union{}
                 return Bottom # argtypes is malformed, but try not to crash
             else
-                params[i] = x
+                param = x
+            end
+            if va === nothing
+                params[i] = param
+            else
+                params[i] = isdefined(va, :N) ? Vararg{param, va.N} : Vararg{param}
+                # a `PartialStruct`'s trailing `Vararg` field mirrors the type's
+                argtypes[i] = params[i]
             end
         end
     end

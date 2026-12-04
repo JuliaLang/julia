@@ -625,6 +625,11 @@ function test_old()
     @test Core.TypeEq != (Type{Type{T}} where T)
     @test !((Type{Type{T}} where T) <: Core.TypeEq)
     @test !(DataType <: (Type{Type{T}} where T))
+    # a free `T` stands for one type, so `Type{Type{T}}` then holds one value
+    let T = TypeVar(:T)
+        @test !(Core.TypeEq <: Type{Type{T}})
+        @test Type{Type{T}} <: Core.TypeEq
+    end
     # a `Type{X}` never lies in a single kind, even when instantiated: its
     # members include `UnionAll` spellings such as `Ref{S} where Int<:S<:Int`
     @test !((Type{Ref{T}} where T<:Real) <: DataType)
@@ -3351,6 +3356,34 @@ let X = Tuple{Union{Type{Int}, Type{Vector{T}} where T}, Union{Type{Int}, Type{V
     @test typeintersect(X, Y) != Union{}
 end
 
+# elements of a diagonal `Vararg` that are not concrete need not be related
+# to share a concrete supertype
+let Y = (Tuple{Vararg{T}} where T),
+    U = Union{Core.TypeEgal{Int}, Core.TypeEgal{Float64}}
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Matrix}},
+              Tuple{Type{Matrix}, Core.TypeEgal{Vector}, Core.TypeEgal{Array}},
+              Tuple{Type{Matrix}, UnionAll, UnionAll},
+              Tuple{DataType, DataType, U},
+              Tuple{U, DataType, DataType},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, U},
+              Tuple{DataType, U, Union{Core.TypeEgal{Int}, Core.TypeEgal{String}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Int}},
+              Tuple{UnionAll, UnionAll, U},
+              Tuple{U, UnionAll, UnionAll},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}},
+              Tuple{Int, Int, Float64})
+        @test !(X <: Y)
+        @test !(X <: (Tuple{T,T,T} where T))
+    end
+    # a concrete element still decides it
+    @test obvious_subtype_33136(Tuple{Int, Int, Float64}, Y) === false
+    @test obvious_subtype_33136(Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}}, Y) === false
+end
+
 # issue #62174: envout for tuple element matching must preserve TypeVar
 # identities in hoisted bounds.
 struct P62174{X} end
@@ -3659,6 +3692,16 @@ end
             @test env[1] !== nothing
         end
     end
+end
+
+# a variable bound inside an invariant parameter is diagonal in a tuple there
+let Y = (Val{Tuple{Vararg{T,N}} where T} where N)
+    @test !(Val{Tuple{Any,Any}} <: Y)
+    @test !(Val{Tuple{Int,Int}} <: Y)
+    @test Val{Tuple{Any}} <: Y
+    @test Val{Tuple{T,T} where T} <: Y
+    @test !(Val{Tuple{Any,Any}} <: (Val{Tuple{T,T,Vararg{T,N}} where T} where N))
+    @test !((Pair{Tuple{Any,Any},S} where S) <: (Pair{Tuple{Vararg{T,N}} where T,S} where {N,S}))
 end
 
 # issue #63037

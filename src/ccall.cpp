@@ -717,7 +717,12 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
         void *symaddr;
         std::string iname("i");
         iname += out.f_name;
-        if (jl_dlsym(jl_libjulia_internal_handle, iname.c_str(), &symaddr, 0, 0)) {
+        // Only the runtime's exported jl_ functions have an i-prefixed name (see
+        // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+        // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+        // its message reading the environment, which another thread may be changing.
+        if (strncmp(out.f_name, "jl_", 3) == 0 &&
+            jl_dlsym(jl_libjulia_internal_handle, iname.c_str(), &symaddr, 0, 0)) {
             out.f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
             out.f_name = jl_symbol_name(jl_symbol(iname.c_str()));
         }
@@ -2315,7 +2320,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
                 auto resultTy = result->getType();
                 size_t rtsz = jl_datatype_size(rt);
-                if (DL.getTypeStoreSize(resultTy) > rtsz) {
+                if (rtsz == 0) {
+                    // a field-less type returns `void`, so there is nothing to copy
+                }
+                else if (DL.getTypeStoreSize(resultTy) > rtsz) {
                     // ARM and AArch64 can use a LLVM type larger than the julia type.
                     // When this happens, cast through memory.
                     auto slot = emit_static_alloca(ctx, resultTy, boxalign);

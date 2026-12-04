@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")
@@ -2898,6 +2949,21 @@ end
     for _ in 1:2
         @test success(pipeline(cmd; stdout, stderr))
     end
+end
+
+@testset "extension of a stdlib that is not in the environment" begin
+    # Pkg mode loads Pkg's REPLExt in an environment that has REPL but not Pkg (#65221)
+    depot_path = mkdepottempdir()
+    dir = mktempdir()
+    write(joinpath(dir, "Project.toml"), "[deps]\nREPL = \"3fa0cd96-eef1-5676-8a61-b3b8758bbffb\"\n")
+    script = """
+    using REPL
+    REPL.load_pkg() isa Module || exit(1)
+    """
+    sep = Sys.iswindows() ? ';' : ':'
+    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
+                 "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => dir)
+    @test success(pipeline(cmd; stdout, stderr))
 end
 
 @testset "dependency loaded with require_stdlib is checked against the environment" begin

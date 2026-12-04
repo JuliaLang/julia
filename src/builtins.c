@@ -649,6 +649,8 @@ JL_CALLABLE(jl_f_sizeof)
             jl_errorf("Type %s does not have a definite size.", jl_symbol_name(dx->name->name));
         return jl_box_long(jl_datatype_size(x));
     }
+    if (jl_is_typeeq(x))
+        jl_error("Abstract type Type does not have a definite size.");
     if (x == jl_bottom_type)
         jl_error("The empty type does not have a definite size since it does not have instances.");
     if (jl_is_string(x))

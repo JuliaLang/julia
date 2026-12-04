@@ -2080,14 +2080,16 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     # We can't represent a repeating sequence of the same types,
                     # so tmerge everything together to get one type that represents
                     # everything.
-                    argt = cti[end]
-                    if isvarargtype(argt)
-                        argt = unwrapva(argt)
+                    if !isempty(cti)
+                        argt = cti[end]
+                        if isvarargtype(argt)
+                            argt = unwrapva(argt)
+                        end
+                        for k in 1:(length(cti)-1)
+                            argt = tmerge(argt, cti[k])
+                        end
+                        cti = Any[Vararg{argt}]
                     end
-                    for k in 1:(length(cti)-1)
-                        argt = tmerge(argt, cti[k])
-                    end
-                    cti = Any[Vararg{argt}]
                 end
                 state.all_effects = merge_effects(state.all_effects, ai_effects)
                 if info !== nothing

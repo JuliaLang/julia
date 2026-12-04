@@ -744,6 +744,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
         jl_atomic_store_relaxed(&codeinst->invoke, jl_fptr_const_return);
     }
     codeinst->time_infer_total = 0;
+    codeinst->time_infer_cache_saved = 0;
     codeinst->time_infer_self = 0;
     jl_atomic_store_relaxed(&codeinst->time_compile, 0);
     jl_atomic_store_relaxed(&codeinst->flags, 0);
@@ -1093,7 +1094,7 @@ cleanup:
 }
 
 jl_value_t *jl_typeinf_func JL_GLOBALLY_ROOTED = NULL;
-jl_value_t *jl_compile_and_emit_func JL_GLOBALLY_ROOTED = NULL;
+jl_value_t *jl_collect_and_infer_func JL_GLOBALLY_ROOTED = NULL;
 JL_DLLEXPORT size_t jl_typeinf_world = 1;
 
 // Force Compiler (and staticdata serialization) not to throw away Julia IR,
@@ -1108,21 +1109,6 @@ JL_DLLEXPORT int8_t jl_get_type_infer_preserve_ir(void)
 JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v)
 {
     jl_atomic_store_relaxed(&jl_type_infer_preserve_ir, v);
-}
-
-// Set by precompile workers around `Base.include` so non-inlineable inferred
-// IR is retained on `CodeInstance.inferred` through the irgen phase instead of
-// being discarded. The image leaves them out (see jl_queue_for_serialization).
-static _Atomic(int8_t) jl_precompile_keep_ir = 0;
-
-JL_DLLEXPORT int8_t jl_get_precompile_keep_ir(void)
-{
-    return jl_atomic_load_relaxed(&jl_precompile_keep_ir);
-}
-
-JL_DLLEXPORT void jl_set_precompile_keep_ir(int8_t v)
-{
-    jl_atomic_store_relaxed(&jl_precompile_keep_ir, v);
 }
 
 static int invalidate_all_entries(jl_typemap_entry_t *entry, void *env)
@@ -1161,9 +1147,57 @@ JL_DLLEXPORT void jl_set_typeinf_func(jl_value_t *f) JL_CANSAFEPOINT
     jl_typeinf_world = jl_get_tls_world_age();
 }
 
-JL_DLLEXPORT void jl_set_compile_and_emit_func(jl_value_t *f)
+JL_DLLEXPORT void jl_set_collect_and_infer_func(jl_value_t *f)
 {
-    jl_compile_and_emit_func = (jl_value_t*)f;
+    jl_collect_and_infer_func = (jl_value_t*)f;
+}
+
+// Select and infer the code to store in an output image.
+// Returns svec(codeinfos, ci_order): the interleaved CodeInstance/CodeInfo list
+// to compile, and the ordered CodeInstances for the image's method caches.
+jl_value_t *jl_collect_and_infer_code(int trim, int external_linkage, size_t world,
+                                      jl_array_t *mod_array, jl_array_t *worklist, int all,
+                                      jl_array_t *module_init_order, jl_array_t *ext_foreign_cis)
+{
+    JL_TIMING(INFERENCE, INFERENCE);
+    jl_task_t *ct = jl_current_task;
+    if (!jl_collect_and_infer_func)
+        jl_error("inference not available for generating compiled output");
+    jl_value_t **fargs;
+    JL_GC_PUSHARGS(fargs, 9);
+#ifdef _P64
+    jl_value_t *jl_array_ulong_type = jl_array_uint64_type;
+#else
+    jl_value_t *jl_array_ulong_type = jl_array_uint32_type;
+#endif
+    jl_array_t *worlds = jl_alloc_array_1d(jl_array_ulong_type, 2);
+    fargs[0] = jl_collect_and_infer_func;
+    fargs[1] = (jl_value_t*)worlds;
+    jl_array_data(worlds, size_t)[0] = jl_typeinf_world;
+    int compiler_world = 1;
+    if (trim || jl_array_data(worlds, size_t)[0] == 0 || jl_array_data(worlds, size_t)[0] == world || external_linkage)
+        compiler_world = 0;
+    jl_array_data(worlds, size_t)[compiler_world] = world; // might overwrite previous
+    worlds->dimsize[0] = 1 + compiler_world;
+    fargs[2] = jl_box_uint8(trim);
+    fargs[3] = jl_box_bool(external_linkage);
+    fargs[4] = worklist ? (jl_value_t*)worklist : jl_nothing;
+    fargs[5] = mod_array ? (jl_value_t*)mod_array : jl_nothing;
+    fargs[6] = jl_box_bool(all);
+    fargs[7] = (jl_value_t*)module_init_order;
+    fargs[8] = ext_foreign_cis ? (jl_value_t*)ext_foreign_cis : jl_nothing;
+    uint64_t start = jl_typeinf_timing_begin();
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_typeinf_world;
+    jl_value_t *result = jl_apply(fargs, 9);
+    fargs[0] = result;
+    ct->world_age = last_age;
+    jl_typeinf_timing_end(start, 0);
+    assert(jl_is_svec(result) && jl_svec_len(result) == 2);
+    JL_TYPECHK(jl_collect_and_infer_code, array_any, jl_svecref(result, 0));
+    JL_TYPECHK(jl_collect_and_infer_code, array_any, jl_svecref(result, 1));
+    JL_GC_POP();
+    return result;
 }
 
 static int very_general_type(jl_value_t *t) JL_CANSAFEPOINT
@@ -1873,6 +1907,17 @@ static jl_value_t *compute_simplett(jl_tupletype_t *cachett) JL_CANSAFEPOINT
     return simplett;
 }
 
+// `jl_lookup_generic_slow` reads this count to pick which cache to search first
+static void count_cache_entry(jl_value_t *tt) JL_NOTSAFEPOINT
+{
+    jl_typename_t *tn = jl_nth_argument_datatypename(tt, 1);
+    if (tn) {
+        int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
+        if (cache_entry_count < 31)
+            jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
+    }
+}
+
 static void cache_insert(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_method_t *definition,
@@ -1924,14 +1969,8 @@ static void cache_insert(
     }
     else {
          jl_typemap_insert(cache, parent, newentry, offs);
-         if (mt) {
-             jl_typename_t *tn = jl_nth_argument_datatypename((jl_value_t*)(tt ? tt : cachett), 1);
-             if (tn) {
-                 int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
-                 if (cache_entry_count < 31)
-                     jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
-             }
-         }
+         if (mt)
+             count_cache_entry((jl_value_t*)(tt ? tt : cachett));
     }
     if (mc) {
         jl_method_cache_inserted();
@@ -2000,6 +2039,8 @@ static jl_method_instance_t *cache_result(
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, simplett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
         JL_GC_PUSH1(&newentry);
         jl_typemap_insert(cache, parent, newentry, offs);
+        if (mt)
+            count_cache_entry((jl_value_t*)cachett);
         if (mc)
             jl_method_cache_inserted();
         JL_GC_POP();
@@ -3469,6 +3510,8 @@ static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arra
 {
     if (m2 == NULL)
         return 0;
+    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+        return 0; // not strictly morespecific than anything
     int idx = find_method_in_matches(t, m2);
     if (idx < 0)
         return 0;
@@ -4264,6 +4307,8 @@ JL_DLLEXPORT jl_value_t *jl_method_lookup_by_tt(jl_tupletype_t *tt, size_t world
         assert(jl_is_mtable(_mt));
         mt = (jl_methtable_t*) _mt;
     }
+    if (tt == jl_emptytuple_type)
+        return jl_nothing;
     jl_methcache_t *mc = mt->cache;
     jl_method_instance_t *mi = jl_mt_assoc_by_type(mt, mc, tt, world);
     if (!mi)
@@ -5631,7 +5676,7 @@ static jl_method_match_t *_gf_invoke_lookup(jl_value_t *types JL_PROPAGATES_ROOT
     jl_value_t *unw = jl_unwrap_unionall((jl_value_t*)types);
     if (!jl_is_tuple_type(unw))
         return NULL;
-    if (jl_tparam0(unw) == jl_bottom_type)
+    if (unw == (jl_value_t*)jl_emptytuple_type || jl_tparam0(unw) == jl_bottom_type)
         return NULL;
     jl_methcache_t *mc = ((jl_methtable_t*)mt)->cache;
     jl_value_t *matches = ml_matches((jl_methtable_t*)mt, mc, (jl_tupletype_t*)types, 1, 0, 0, world, cache_result_recursion, min_valid, max_valid, NULL);
@@ -5982,6 +6027,8 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 
                     if (m2 == NULL)
                         continue;
+                    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+                        continue; // not strictly morespecific than anything
 
                     int childidx = find_method_in_matches(t, m2);
                     if (childidx < 0 || (size_t)childidx == current->idx)

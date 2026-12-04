@@ -209,13 +209,13 @@ end
 
 function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     @jl_assert head(st) === :macrocall st
-    numchildren(st) >= 2 || throw(LoweringError(
-        st, "`macrocall` requires a macro name and source location"))
+    numchildren(st) >= 1 ||
+        throw(LoweringError(st, "`macrocall` requires a macro name"))
     sc_in = st.context
     macname = st[1]
     mctx = MacroContext(st)
     macfunc = eval_macro_name(ctx, mctx, macname)
-    raw_args = st[3:end]
+    raw_args = st[2:end]
 
     # `ctx.world === typemax(UInt)` is our sentinel for "latest world"
     macro_world = ctx.world === typemax(UInt) ? Base.get_world_counter() : ctx.world
@@ -229,13 +229,8 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
         catch exc
             rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
         end
-        st_out = if expanded isa SyntaxTree
-            expanded
-        else
-            (expanded isa Expr || expanded isa Symbol) && throw(LoweringError(
-                st, "implicit expr->syntaxtree: may later be allowed, but is probably a mistake today"))
-            expr_to_est(expanded, st)
-        end
+        st_out = expanded isa SyntaxTree ? expanded :
+            throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
     else
         macro_lnn = first_linenode(st)
         macro_args = Any[macro_lnn, base_layer(ctx.syntax_context).mod]
@@ -358,9 +353,8 @@ function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
         mac_ex = @ast ctx st [
             :macrocall
             st[1][1] # mac name
-            st[1][2] # loc
             st[2]    # do-lambda
-            children(st[1])[3:end]...
+            children(st[1])[2:end]...
         ]
         expand_macro(ctx, mac_ex)
     elseif k === :inert || k === :syntaxinert || k === :toplevel || k === :module
