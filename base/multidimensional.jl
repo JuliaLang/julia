@@ -901,11 +901,19 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool,
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 
-function copyto_unaliased!(::IndexLinear, dest::AbstractArray, ::IndexStyle, src::LogicalIndex)
-    isempty(src) && return dest
-    i = first(LinearIndices(dest)) - 1
-    @inbounds for a in src
-        dest[i+=1] = a
+function copyto_src!(dest::AbstractArray, Rdest, src::LogicalIndex, Rsrc::AbstractUnitRange{Int})
+    skip, n = first(Rsrc) - 1, length(Rsrc)
+    F = _cursor(dest, Rdest)
+    y = _prechecked_iterate(F)
+    for x in src
+        if skip > 0
+            skip -= 1
+            continue
+        end
+        (I, st) = y::NTuple{2,Any}
+        @inbounds dest[I] = x
+        (n -= 1) == 0 && break
+        y = _prechecked_iterate(F, st)
     end
     return dest
 end
@@ -1026,6 +1034,8 @@ end
 function _generate_unsafe_getindex!_body(N::Int)
     quote
         @inline
+        R = _boxregion(src, I)
+        R === nothing || _getindex_hooks!(dest, src, R) === nothing || return dest
         D = eachindex(dest)
         Dy = _prechecked_iterate(D)
         @inbounds @nloops $N j d->I[d] begin
@@ -1053,6 +1063,33 @@ end
 
 @noinline throw_checksize_error(A, sz) = throw(DimensionMismatch("output array is the wrong size; expected $sz, got $(size(A))"))
 
+_boxregion(A::AbstractArray, I::Tuple) = nothing
+_boxregion(A::AbstractArray{<:Any,N}, I::NTuple{N,Union{Int,OrdinalRange{Int,Int}}}) where {N} =
+    CartesianIndices(map(_boxrange, I))
+_boxregion(A::AbstractArray, I::Tuple{AbstractUnitRange{Int}}) = UnitRange{Int}(I[1])
+_boxregion(A::AbstractVector, I::Tuple{AbstractUnitRange{Int}}) = UnitRange{Int}(I[1])
+_boxrange(i::Int) = i:i
+_boxrange(r::OrdinalRange{Int,Int}) = r
+
+function _getindex_hooks!(dest::AbstractArray, src::AbstractArray, R)
+    @inline
+    isempty(R) && return nothing
+    Rdest = _prefix(dest, length(dest))
+    copyto_dest!(dest, Rdest, src, R) === nothing || return dest
+    return copyto_src!(dest, Rdest, src, R)
+end
+
+_setindex_box!(A::AbstractArray, R, x, I::Tuple) = nothing
+function _setindex_box!(A::AbstractArray, R::Union{UnitRange{Int},CartesianIndices}, x::AbstractArray, I::Tuple)
+    setindex_shape_check(x, index_sizes(I...))
+    isempty(R) || _setindex_regions!(A, R, _unreshape(x))
+    return A
+end
+
+_setindex_regions!(A::AbstractArray, R, x::AbstractArray) = _copyregions!(A, R, x, _prefix(x, length(x)))
+_setindex_regions!(A::AbstractArray, R::CartesianIndices{N}, x::AbstractArray{<:Any,N}) where {N} =
+    size(R) == size(x) ? _copyregions!(A, R, x, CartesianIndices(x)) : _copyregions!(A, R, x, _prefix(x, length(x)))
+
 ## setindex! ##
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
     @inline
@@ -1063,6 +1100,7 @@ end
 
 function _generate_unsafe_setindex!_body(N::Int)
     quote
+        _setindex_box!(A, _boxregion(A, I), x, I) === nothing || return A
         x′ = unalias(A, x)
         @nexprs $N d->(I_d = unalias(A, I[d]))
         setindex_shape_check(x′, @ncall $N index_sizes I)
@@ -1209,28 +1247,55 @@ function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
     @boundscheck checkbounds(dest, last(Rdest))
     @boundscheck checkbounds(src, first(Rsrc))
     @boundscheck checkbounds(src, last(Rsrc))
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+    return _copyregions!(dest, Rdest, src, Rsrc)
 end
 
-function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
-                        src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    CRdest = CartesianIndices(Rdest)
-    CRsrc = CartesianIndices(Rsrc)
-    ΔI = first(CRdest) - first(CRsrc)
+function _contiguous_start(A::AbstractArray{<:Any,N}, R::CartesianIndices{N}) where {N}
+    _iscontiguousbox(axes(A), R.indices) || return nothing
+    return @inbounds LinearIndices(A)[first(R)]
+end
+_contiguous_start(A::AbstractArray, R::CartesianIndices) = nothing
+
+_iscontiguousbox(::Tuple{}, ::Tuple{}) = true
+_iscontiguousbox(axs::Tuple, inds::Tuple) =
+    inds[1] == axs[1] ? _iscontiguousbox(tail(axs), tail(inds)) :
+        (step(inds[1]) == 1 || length(inds[1]) == 1) && all(r -> length(r) == 1, tail(inds))
+
+function _copyto_loops!(dest::AbstractArray, Rdest::CartesianIndices{N},
+                        src::AbstractArray, Rsrc::CartesianIndices{N}) where {N}
+    size(Rdest) == size(Rsrc) || return _copyto_zip!(dest, Rdest, src, Rsrc)
+    ΔI = first(CartesianIndices(Rdest)) - first(CartesianIndices(Rsrc))
     if @generated
         quote
-            @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src,n->Rsrc.indices[n][i_n])
+            @nloops $N i (n->axes(Rsrc, n)) begin
+                @inbounds @nref($N, dest, n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N, src, n->Rsrc.indices[n][i_n])
             end
         end
     else
-        for I in CRsrc
+        for I in CartesianIndices(Rsrc)
             @inbounds dest[Rdest[I + ΔI]] = src[Rsrc[I]]
         end
     end
     dest
 end
+_copyto_loops!(dest::AbstractArray, Rdest, src::AbstractArray, Rsrc) =
+    _copyto_zip!(dest, _cursor(dest, Rdest), src, _cursor(src, Rsrc))
+_copyto_ranges!(::IndexStyle, dest::AbstractArray, Rdest, ::IndexStyle, src::AbstractArray, Rsrc) =
+    _copyto_zip!(dest, _cursor(dest, Rdest), src, _cursor(src, Rsrc))
+
+function _copyto_zip!(dest::AbstractArray, F, src::AbstractArray, G)
+    for (I, J) in zip(F, G)
+        @inbounds dest[I] = src[J]
+    end
+    return dest
+end
+
+_cursor(A::AbstractArray, R::CartesianIndices) = R
+_cursor(A::AbstractArray, R::AbstractUnitRange{Int}) = _cursor(_rangestyle(A), A, R)
+_cursor(::IndexLinear, A::AbstractArray, R::AbstractUnitRange{Int}) = R
+_cursor(::IndexLinear, A::AbstractArray, R::OneTo{Int}) = R
+_cursor(::IndexStyle, A::AbstractArray, R::OneTo{Int}) = CartesianIndices(A)
+_cursor(::IndexStyle, A::AbstractArray, R::AbstractUnitRange{Int}) = R
 
 """
     copyto!(dest, Rdest::CartesianIndices, src, Rsrc::CartesianIndices) -> dest
