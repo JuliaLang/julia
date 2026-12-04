@@ -2112,6 +2112,47 @@ end
     end
 end
 
+# A build script writes its image itself
+@testset "write the image from a script" begin
+    mktempdir() do dir
+        exit_o_file = joinpath(dir, "exit.o.a")
+        o_file = joinpath(dir, "img.o.a")
+        result = joinpath(dir, "result.txt")
+        script = """
+            module ImageScript
+            answer() = Cint(42)
+            end
+            Base.Experimental.entrypoint(ImageScript.answer, ())
+            o_file, result = ARGS
+            const Compiler = Base.Compiler
+            Compiler.wait_for_other_tasks()
+            code = Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                   compile_all = false)
+            Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
+            native = Compiler.create_native(code)
+            serialized = try Compiler.serialize_heap(code, native); "serialized" catch e; sprint(showerror, e) end
+            # native code that reuses method roots, as for an untrimmed image
+            unstripped = Compiler.NativeCode(native.ptr, true)
+            stripped = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            Base.__uninit_build()
+            heap = Compiler.serialize_heap(code, native; strip_ir = true, strip_metadata = true)
+            Compiler.write_image(heap, native; o = o_file)
+            again = try Compiler.write_image(heap); "written again" catch e; sprint(showerror, e) end
+            write(result, serialized, "\n", again, "\n", stripped)
+            """
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0
+                       --strip-ir --strip-metadata --output-o $exit_o_file
+                       -e $script $o_file $result`)
+        lines = readlines(result)
+        @test startswith(lines[1], "the setup for running code while writing a system image")
+        @test lines[2] == "the heap was written already"
+        @test endswith(lines[3], "needs its native code generated with `strip_ir = true`")
+        @test filesize(o_file) > 0
+        # nothing more is written at exit
+        @test !isfile(exit_o_file)
+    end
+end
+
 # Build and use a system image, exercising both split (--output-o together with
 # --output-ji, heap goes into the .ji) and non-split (--output-o only, heap goes
 # into the .so) layouts, with --compress-sysimage on and off in each.

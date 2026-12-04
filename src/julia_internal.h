@@ -497,7 +497,7 @@ extern jl_array_t *_jl_debug_method_invalidation JL_GLOBALLY_ROOTED;
 extern JL_DLLEXPORT size_t jl_page_size;
 extern JL_DLLEXPORT size_t jl_hugepage_size;
 extern JL_DLLEXPORT jl_value_t *jl_typeinf_func JL_GLOBALLY_ROOTED;
-extern JL_DLLEXPORT jl_value_t *jl_collect_and_infer_func JL_GLOBALLY_ROOTED;
+extern JL_DLLEXPORT jl_value_t *jl_write_compiler_output_func JL_GLOBALLY_ROOTED;
 extern JL_DLLEXPORT size_t jl_typeinf_world;
 extern JL_DLLEXPORT jl_value_t *jl_libdl_dlopen_func JL_GLOBALLY_ROOTED;
 extern _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
@@ -819,7 +819,7 @@ int jl_engine_hasreserved(jl_method_instance_t *m, jl_value_t *owner) JL_NOTSAFE
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src) JL_CANSAFEPOINT;
 
-JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode, uint8_t trim_mode) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode) JL_CANSAFEPOINT;
 JL_DLLEXPORT int8_t jl_get_type_infer_preserve_ir(void);
 JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v);
 JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects);
@@ -1085,6 +1085,7 @@ int jl_foreach_reachable_mtable(int (*visit)(jl_methtable_t *mt, void *env) JL_C
 void jl_init_main_module(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_is_submodule(jl_module_t *child, jl_module_t *parent) JL_NOTSAFEPOINT;
 jl_array_t *jl_get_loaded_modules(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_precompile_suppressed(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_datatype_isinlinealloc(jl_datatype_t *ty, int pointerfree) JL_CANSAFEPOINT;
 int jl_type_equality_is_identity(jl_value_t *t1, jl_value_t *t2) JL_NOTSAFEPOINT;
 
@@ -2785,10 +2786,19 @@ JL_DLLIMPORT jl_value_t *jl_dump_function_ir(jl_llvmf_dump_t *dump, char strip_i
 JL_DLLIMPORT jl_value_t *jl_dump_function_asm(jl_llvmf_dump_t *dump, char emit_mc, const char* asm_variant, const char *debuginfo, char binary, char raw) JL_CANSAFEPOINT;
 
 typedef jl_value_t *(*jl_codeinstance_lookup_t)(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t min_world, size_t max_world);
-jl_value_t *jl_collect_and_infer_code(int trim, int external_linkage, size_t world,
-                                      jl_array_t *mod_array, jl_array_t *worklist, int all,
-                                      jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage) JL_CANSAFEPOINT;
+// how `jl_create_system_image` serializes an image
+typedef struct {
+    int8_t trim;            // as `--trim`
+    int8_t strip_ir;        // as `--strip-ir`
+    int8_t strip_metadata;  // as `--strip-metadata`
+    int8_t emit_split;      // the native code is written to a separate file
+    int8_t no_native;       // a split package image has no native code, so none is written
+    int8_t compress;        // compress the serialized data
+    const char *cpu_target; // the targets of the native code, for a split package image
+} jl_image_options_t;
+ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t **mod_array JL_REQUIRE_ROOTED_SLOT, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT, int64_t *srctextpos, int64_t *checksumpos) JL_CANSAFEPOINT;
+uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t *worklist, const jl_image_options_t *opts, ios_t *f, int64_t checksumpos, jl_array_t *mod_array, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots) JL_CANSAFEPOINT;
 JL_DLLIMPORT void *jl_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_dump_native(void *native_code,
         const char *bc_fname, const char *unopt_bc_fname, const char *obj_fname, const char *asm_fname,
