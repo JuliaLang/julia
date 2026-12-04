@@ -3316,6 +3316,19 @@ end
             push!(empty!(DEPOT_PATH), depot)
             Base.set_active_project(project_path)
 
+            # a request builds the extensions it triggers only in packages already precompiled
+            parent = Base.PkgId(Base.UUID(parent_uuid), "ParentPkg")
+            exta = Base.PkgId(Base.uuid5(parent.uuid, "ExtA"), "ExtA")
+            extab = Base.PkgId(Base.uuid5(parent.uuid, "ExtAB"), "ExtAB")
+            Base.Precompilation.precompilepkgs(["TrigA"]; io=IOBuffer(), fancyprint=false)
+            @test !Base.isprecompiled(parent)
+            @test !Base.isprecompiled(exta)
+            Base.Precompilation.precompilepkgs(["ParentPkg"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(exta)
+            @test !Base.isprecompiled(extab)
+            Base.Precompilation.precompilepkgs(["TrigB"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(extab)
+
             # First precompilation: compile everything
             Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
 

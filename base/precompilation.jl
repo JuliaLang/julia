@@ -588,7 +588,8 @@ progress tracking, and various compilation configurations.
 `pkgs::Union{Vector{String}, Vector{PkgId}}`: Packages to precompile. When
 empty (default), precompiles all project dependencies. When specified,
 precompiles only the given packages and their dependencies (unless
-`manifest=true`).
+`manifest=true`), along with the extensions they trigger in other packages
+when those packages and the extensions' other triggers are already precompiled.
 
 !!! note
     Errors will only throw when precompiling the top-level dependencies, given that
@@ -978,9 +979,26 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
                 end
             end
         end
+        triggered = Base.PkgId[]
         for ext in keys(ext_to_parent)
             if issubset(collect_all_deps(direct_deps, ext), keep) # if all extension deps are kept
                 push!(keep, ext)
+            elseif !_from_loading && any(in(keep), direct_deps[ext])
+                push!(triggered, ext)
+            end
+        end
+        # build an extension that a requested package triggers in another package only if that
+        # package and the other triggers are precompiled, as then the package is likely in use
+        if !isempty(triggered)
+            outside = unique!(Base.PkgId[dep for ext in triggered for dep in direct_deps[ext] if !(dep in keep)])
+            precompiled = Dict(dep => Base.isprecompiled(dep; ignore_loaded=true) for dep in outside)
+            # an extension with fewer triggers goes first, as one with more can depend on it
+            sort!(triggered, by = ext -> length(direct_deps[ext]))
+            for ext in triggered
+                if all(dep -> dep in keep || precompiled[dep], direct_deps[ext])
+                    push!(keep, ext)
+                    collect_all_deps(direct_deps, ext, keep)
+                end
             end
         end
         filter!(d->in(first(d), keep), direct_deps)
