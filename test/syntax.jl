@@ -4949,11 +4949,9 @@ end
     # in a binary tree that sorted names would degenerate
     cands = sort!(OperatorQueries.candidates(), by=hash)
     @test isempty(filter(s -> OperatorQueries.flisp_info(s) != OperatorQueries.juliasyntax_info(s), cands))
-    # Base and the runtime's jl_is_operator ask JuliaSyntax (n.b. each name
-    # they are asked about becomes a Symbol)
+    # Base asks JuliaSyntax (n.b. each name it is asked about becomes a Symbol)
     ops = filter(s -> OperatorQueries.juliasyntax_info(s)[1], cands)[1:min(end, 5000)]
     sample = [ops; ["x", "if", "foo", "in", "isa", "where"]]
     @test isempty(filter(s -> OperatorQueries.base_info(s) != OperatorQueries.juliasyntax_info(s), sample))
-    @test all(s -> (ccall(:jl_is_operator, Cint, (Cstring,), s) != 0) == OperatorQueries.juliasyntax_info(s)[1], sample)
     @test Base.isoperator(:+) && Base.isunaryoperator(:-) && Base.operator_precedence(:*) == 12
 end

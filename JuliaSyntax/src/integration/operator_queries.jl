@@ -1,10 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # The classification of names as operators that Julia's printing uses to decide
-# how to show code (Base.isoperator, Base.operator_precedence etc., and the
-# runtime's jl_is_operator), derived from this parser's tokenizer. It follows
-# the flisp parser, which classifies them while bootstrapping, except that
-# precedences are this parser's `PrecedenceLevel`s.
+# how to show code (Base.isoperator, Base.operator_precedence etc.), derived
+# from this parser's tokenizer. It follows the flisp parser, which classifies
+# them while bootstrapping, except that precedences are this parser's
+# `PrecedenceLevel`s.
 
 """
     OperatorInfo
@@ -199,27 +199,4 @@ function operator_info(name::Symbol)
     @lock _operator_info_lock get!(_operator_info_cache, name) do
         _operator_info(String(name))
     end
-end
-
-# For the runtime's jl_is_operator, which its printing (jl_static_show) uses
-function _c_is_operator(name::Cstring)
-    try
-        return Cint(operator_info(ccall(:jl_symbol, Ref{Symbol}, (Cstring,), name)).isop)
-    catch
-        return Cint(0) # the runtime has no way to handle errors here
-    end
-end
-
-"""
-    register_operator_queries()
-
-Make the runtime's `jl_is_operator`, which its printing uses, answer with this
-JuliaSyntax's classification of operators, rather than ask the runtime's own
-frontend. This is for the copy of JuliaSyntax in Julia's Base, which does it
-when it starts.
-"""
-function register_operator_queries()
-    ccall(:jl_set_is_operator_query, Cvoid, (Ptr{Cvoid},),
-          @cfunction(_c_is_operator, Cint, (Cstring,)))
-    nothing
 end

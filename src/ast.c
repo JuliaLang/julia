@@ -904,33 +904,6 @@ JL_DLLEXPORT int jl_frontend_operator_precedence(const char *sym)
     return res;
 }
 
-// Whether a name is an operator, which printing (jl_static_show) uses to decide
-// how to show code. This comes from the frontend: from the classification of
-// operators of the loaded JuliaSyntax once Base has registered it
-// (`JuliaSyntax.register_operator_queries`), and before that, as while
-// bootstrapping, from flisp (jl_frontend_is_operator above). Base asks
-// JuliaSyntax itself.
-static _Atomic(jl_operator_query_t) registered_is_operator;
-
-JL_DLLEXPORT void jl_set_is_operator_query(jl_operator_query_t is_operator) JL_NOTSAFEPOINT
-{
-    jl_atomic_store_release(&registered_is_operator, is_operator);
-}
-
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_CANSAFEPOINT
-{
-    // The registered query is a Julia function, which can only run on a
-    // thread that is running Julia code (e.g., not during GC, nor on a foreign
-    // thread). Otherwise, flisp answers.
-    jl_operator_query_t f = jl_atomic_load_acquire(&registered_is_operator);
-    if (f != NULL) {
-        jl_task_t *ct = jl_get_current_task();
-        if (ct != NULL && jl_atomic_load_relaxed(&ct->ptls->gc_state) == JL_GC_STATE_UNSAFE)
-            return f(sym);
-    }
-    return jl_frontend_is_operator(sym);
-}
-
 int jl_has_meta(jl_array_t *body, jl_sym_t *sym) JL_NOTSAFEPOINT
 {
     size_t i, l = jl_array_nrows(body);
