@@ -2935,6 +2935,22 @@ g26339(T) = T === Int ? 1 : ""
 @test Base.return_types(f26339, (Type,)) == Any[Union{Int, String}]
 @test Base.return_types(g26339, (Type,)) == Any[Union{Int, String}]
 
+# JuliaLang/julia#65484: a closed nominal `Type{T}` field has a single type
+# object, allowing a call through the field to use a static dispatch edge.
+struct TypeField65484Id
+    input::String
+end
+@noinline Base.parse(::Type{T}, input::AbstractString) where {T<:TypeField65484Id} = T(input)
+struct TypeField65484Parser{T}
+    identifier::Type{T}
+end
+@noinline function (p::TypeField65484Parser{T})(input::String) where T
+    return parse(p.identifier, input)
+end
+let ci = only(code_typed(TypeField65484Parser(TypeField65484Id), Tuple{String}))
+    @test any(stmt -> stmt isa Expr && stmt.head === :invoke, ci.first.code)
+end
+
 @noinline call_type_int61323(f, x) = f(Base.inferencebarrier(x)::Type{Int})
 
 # JuliaLang/julia#61323: a `Type{X}`-typed (`==`-only) value must not be treated as
