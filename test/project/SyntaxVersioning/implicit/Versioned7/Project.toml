@@ -1,0 +1,4 @@
+name = "Versioned7"
+uuid = "1eab9f9c-b63b-40e8-ae06-aa0506215db1"
+language.julia.edition = "1.14"
+syntax.julia_version = "1.13"
