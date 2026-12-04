@@ -63,7 +63,8 @@ Julia will dump an image at exit whenever one of the `--output-*` options is
 set.  `--output-ji` will produce a pure heap image when used alone, while the
 `--output-o` option, or one of the `--output-bc`, `--output-unopt-bc` and
 `--output-asm` debugging options trigger the generation of a native image.  If
-both `--output-ji` and `--output-o` are used, a split image is created.
+both `--output-ji` and `--output-o` are used, a split image may be created (no
+native code will be produced if none is required).
 
 When dumping an image, no default system image is loaded.  One can be specified
 with `-J`, but if that option is not provided, Julia begins the bootstrapping
@@ -293,12 +294,10 @@ payload.
 
 Flags:
 
-| Bit | Name                  | Notes                                                                |
-|----:|:----------------------|:---------------------------------------------------------------------|
-|   0 | `JI_FLAG_INCREMENTAL` | This is an incremental image.                                        |
-|   1 | `JI_FLAG_SPLIT`       | This `.ji` is a sidecar to a split native image.                     |
-|   2 | `JI_FLAG_NO_NATIVE`   | A split package image without code, which has no native image and is |
-|     |                       | loaded from the `.ji` alone.  Its payload is not compressed.         |
+| Bit | Name                  | Notes                                        |
+|----:|:----------------------|:---------------------------------------------|
+|   0 | `JI_FLAG_INCREMENTAL` | This is an incremental image.                |
+|   1 | `JI_FLAG_SPLIT`       | This `.ji` has a corresponding native image. |
 
 The `compat` field contains these strings, separated by `;`, and padded with
 NUL to 128 bytes:
@@ -333,7 +332,7 @@ main header.
 |    5 | `inline`        | Inlining enabled (`--inline=no/yes`)                                            |
 |  4-3 | `check_bounds`  | Bounds-checking: 0 = auto, 1 = always, 2 = never (`--check-bounds=auto/yes/no`) |
 |  2-1 | `debug_level`   | Debug info (`-gn`)                                                              |
-|    0 | `use_pkgimages` | Same as `JI_FLAG_SPLIT` (TODO: remove eventually)                               |
+|    0 | `use_pkgimages` | Written with `--pkgimages=yes`, with or without code (TODO: remove eventually)  |
 
 The cache flags are used to determine if an incremental image is compatible
 with the command line options for the running Julia process (see

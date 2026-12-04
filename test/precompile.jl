@@ -695,7 +695,8 @@ precompile_test_harness(false) do dir
     @test isfile(joinpath(cachedir, "FooBar.ji"))
     # FooBar has no native code, so it gets no package image file
     @test !isfile(Base.ocachefile_from_cachefile(cachefile))
-    Tsc = Bool(Base.JLOptions().use_pkgimages) ? Tuple{<:Vector, String, UInt128} : Tuple{<:Vector, Nothing, UInt128}
+    # ... and, like FooBar1, is restored from the .ji alone
+    Tsc = Tuple{<:Vector, Nothing, UInt128}
     @test Base.stale_cachefile(FooBar_file, joinpath(cachedir, "FooBar.ji")) isa Tsc
     @test !isdefined(Main, :FooBar)
     @test !isdefined(Main, :FooBar1)
@@ -2265,7 +2266,7 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
             """)
 
         ji_2, ofile_2 = Base.compilecache(Base.PkgId(name))
-        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : ji_2)
+        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : nothing)
     end
 end
 

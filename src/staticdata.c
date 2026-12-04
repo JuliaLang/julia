@@ -3561,13 +3561,15 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
 
     jl_ji_header_t h;
     if (worklist) {
-        uint32_t flags = JI_FLAG_INCREMENTAL | (emit_split ? JI_FLAG_SPLIT : 0);
-        // an image without code gets no shared library, so loading it does not open one,
-        // and its .ji is left uncompressed so that it can be mapped like any other .ji
-        if (_native_data != NULL && emit_split && jl_native_code_is_empty(*_native_data)) {
-            flags |= JI_FLAG_NO_NATIVE;
+        // An image without code gets no shared library, so its .ji is standalone rather than
+        // split, has no clone targets, and is left uncompressed so that it can be mapped like
+        // any other .ji.  It is still written with the cache flags of a split image
+        // (`emit_split` below), so that it is found by the same sessions as an image with code.
+        uint32_t flags = JI_FLAG_INCREMENTAL;
+        if (_native_data != NULL && emit_split && jl_native_code_is_empty(*_native_data))
             compress = 0;
-        }
+        else if (emit_split)
+            flags |= JI_FLAG_SPLIT;
         h = ji_header_init(flags);
         ios_write(f, (const char *)&h, sizeof(h));
         jl_write_header_for_incremental(f, worklist, mod_array, udeps, emit_split);
@@ -3617,7 +3619,8 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
         extext_records = jl_alloc_vec_any(0);
         jl_collect_extext_methods(extext_methods, extext_records, mod_array);
 
-        if (emit_split) {
+        // only native code depends on the CPU target
+        if (h.flags & JI_FLAG_SPLIT) {
             jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
             write_uint32(f, targets.data_size);
             ios_write(f, (const char *)targets.data, targets.data_size);
@@ -4676,32 +4679,12 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_END();
 }
 
-// `fname` is the native image, or the .ji itself for a package image without code
+// `fname` is the native image of a split incremental image
 JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
 {
-    void *pkgimg_handle = NULL;
-    jl_image_buf_t buf = {.kind = JL_IMAGE_KIND_JI, .is_split = 1};
-    size_t len = strlen(fname);
-    if (len > 3 && strcmp(fname + len - 3, ".ji") == 0) {
-        ios_t f;
-        if (ios_file(&f, fname, 1, 0, 0, 0)) {
-            // without a native image, only an image that was written without code can be restored
-            jl_ji_header_t h;
-            if (jl_read_verify_header(&f, &h) && (h.flags & JI_FLAG_NO_NATIVE)) {
-                ios_seek(&f, 0);
-                jl_image_read_ji(&f, &buf, 1);
-            }
-            ios_close(&f);
-        }
-    }
-    else {
-        pkgimg_handle = jl_dlopen_e(fname, JL_RTLD_LAZY);
-        buf = get_image_buf(pkgimg_handle, /* is_pkgimage */ 1);
-    }
+    void *pkgimg_handle = jl_dlopen_e(fname, JL_RTLD_LAZY);
+    jl_image_buf_t buf = get_image_buf(pkgimg_handle, /* is_pkgimage */ 1);
     if (buf.header == NULL) {
-        if (!pkgimg_handle)
-            return jl_get_exceptionf(jl_errorexception_type,
-                "Cache file \"%s\" is missing, or has native code it needs to be loaded with.", fname);
         // unload it, so that a recompiled image at the same path is not served this handle
         jl_dlclose(pkgimg_handle);
         return jl_get_exceptionf(jl_errorexception_type,

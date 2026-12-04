@@ -651,8 +651,6 @@ static_assert(offsetof(jl_ji_header_t, payload_start) == 160 &&
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
 // This .ji must be loaded from the associated native image (.so/.dylib/.dll).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
-// This split .ji has no code, so no native image was written and it is loaded on its own.
-static const uint32_t JI_FLAG_NO_NATIVE = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {
