@@ -289,18 +289,22 @@ fdio(fd::Integer, own::Bool=false) = fdio(string("<fd ",fd,">"), fd, own)
 """
     open(filename::AbstractString; lock = true, keywords...)::IOStream
 
-Open a file in a mode specified by five boolean keyword arguments:
+Open a file in a mode specified by six boolean keyword arguments:
 
-| Keyword    | Description             | Default                                 |
-|:-----------|:-----------------------|:----------------------------------------|
-| `read`     | open for reading       | `!write`                                |
-| `write`    | open for writing       | `truncate \\| append`                   |
-| `create`   | create if non-existent | `!read & write \\| truncate \\| append` |
-| `truncate` | truncate to zero size  | `!read & write`                         |
-| `append`   | seek to end            | `false`                                 |
+| Keyword     | Description                     | Default                                 |
+|:------------|:--------------------------------|:----------------------------------------|
+| `read`      | open for reading                | `!write`                                |
+| `write`     | open for writing                | `truncate \\| append`                   |
+| `create`    | create if non-existent          | `!read & write \\| truncate \\| append` |
+| `truncate`  | truncate to zero size           | `!read & write`                         |
+| `append`    | seek to end                     | `false`                                 |
+| `exclusive` | fail if the file already exists | `false`                                 |
 
 The default when no keywords are passed is to open files for reading only.
 Returns a stream for accessing the opened file.
+
+The `exclusive` keyword only has an effect together with `create`: opening an
+existing file with `create = true, exclusive = true` throws a `SystemError`.
 
 The stream is closed automatically when it is garbage collected, but since it is not known
 when that happens, call [`close`](@ref) explicitly (or use the `open(f::Function, filename)` form,
@@ -312,13 +316,17 @@ safe multi-threaded access.
 
 !!! compat "Julia 1.5"
     The `lock` argument is available as of Julia 1.5.
+
+!!! compat "Julia 1.15"
+    The `exclusive` keyword argument is available as of Julia 1.15.
 """
 function open(fname::String; lock = true,
-    read     :: Union{Bool,Nothing} = nothing,
-    write    :: Union{Bool,Nothing} = nothing,
-    create   :: Union{Bool,Nothing} = nothing,
-    truncate :: Union{Bool,Nothing} = nothing,
-    append   :: Union{Bool,Nothing} = nothing,
+    read      :: Union{Bool,Nothing} = nothing,
+    write     :: Union{Bool,Nothing} = nothing,
+    create    :: Union{Bool,Nothing} = nothing,
+    truncate  :: Union{Bool,Nothing} = nothing,
+    append    :: Union{Bool,Nothing} = nothing,
+    exclusive :: Union{Bool,Nothing} = nothing,
 )
     flags = open_flags(
         read = read,
@@ -326,14 +334,15 @@ function open(fname::String; lock = true,
         create = create,
         truncate = truncate,
         append = append,
+        exclusive = exclusive,
     )
     s = IOStream(string("<file ",fname,">"))
     if !lock
         s._dolock = false
     end
     if ccall(:ios_file, Ptr{Cvoid},
-             (Ptr{UInt8}, Cstring, Cint, Cint, Cint, Cint),
-             s.ios, fname, flags.read, flags.write, flags.create, flags.truncate) == C_NULL
+             (Ptr{UInt8}, Cstring, Cint, Cint, Cint, Cint, Cint),
+             s.ios, fname, flags.read, flags.write, flags.create, flags.truncate, flags.exclusive) == C_NULL
         systemerror("opening file $(repr(fname))")
     end
     if flags.append
@@ -348,7 +357,7 @@ open(fname::AbstractString; kwargs...) = open(convert(String, fname)::String; kw
 """
     open(filename::AbstractString, [mode::AbstractString]; lock = true)::IOStream
 
-Alternate syntax for open, where a string-based mode specifier is used instead of the five
+Alternate syntax for open, where a string-based mode specifier is used instead of the six
 booleans. The values of `mode` correspond to those from `fopen(3)` or Perl `open`, and are
 equivalent to setting the following boolean groups:
 

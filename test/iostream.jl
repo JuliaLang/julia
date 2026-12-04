@@ -137,7 +137,19 @@ end
     end
 end
 
-@test Base.open_flags(read=false, write=true, append=false) == (read=false, write=true, create=true, truncate=true, append=false)
+@test Base.open_flags(read=false, write=true, append=false) == (read=false, write=true, create=true, truncate=true, append=false, exclusive=false)
+
+@testset "exclusive flag" begin
+    mktemp() do path, io
+        @test_throws SystemError open(path, create=true, exclusive=true)
+    end
+    mktempdir() do dir
+        path = joinpath(dir, "newfile")
+        io = open(path, create=true, exclusive=true)
+        @test isfile(path)
+        close(io)
+    end
+end
 
 @testset "issue #30978" begin
     mktemp() do path, io

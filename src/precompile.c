@@ -63,7 +63,7 @@ static void write_srctext(ios_t *f, jl_array_t *udeps, int64_t srctextpos) JL_CA
                 const char *abspathstr = jl_string_data(abspath);
                 if (!abspathstr[0])
                     continue;
-                ios_t *srctp = ios_file(&srctext, abspathstr, 1, 0, 0, 0);
+                ios_t *srctp = ios_file(&srctext, abspathstr, 1, 0, 0, 0, 0);
                 if (!srctp) {
                     jl_printf(JL_STDERR, "WARNING: could not cache source text for \"%s\".\n",
                               abspathstr);
@@ -146,7 +146,7 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
     ios_t f;
 
     if (outputji) {
-        if (ios_file(&f, outputji, 1, 1, 1, 1) == NULL)
+        if (ios_file(&f, outputji, 1, 1, 1, 1, 0) == NULL)
             jl_errorf("cannot open system image file \"%s\" for writing", outputji);
         // It would be a waste to allocate a huge buffer only to write it all
         // immediately to the file.
