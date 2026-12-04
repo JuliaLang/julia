@@ -1547,6 +1547,19 @@ end
 
 Experimental.register_error_hint(methods_on_iterable, MethodError)
 
+function transpose_adjoint_hint_handler(io, ex, arg_types, kwargs)
+    @nospecialize
+    f = ex.f
+    if (f === transpose || f === adjoint) && length(arg_types) == 1 && !(arg_types[1] <: AbstractArray)
+        fname = f === transpose ? "transpose" : "adjoint"
+        print(io, "\n$fname is a linear-algebra operation that applies recursively to elements.")
+        print(io, "\nTo permute dimensions of an array, use permutedims.")
+    end
+    nothing
+end
+
+Experimental.register_error_hint(transpose_adjoint_hint_handler, MethodError)
+
 # Display a hint in case the user tries to access non-member fields of container type datastructures
 function fielderror_dict_hint_handler(io, exc)
     @nospecialize
