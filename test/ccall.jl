@@ -209,6 +209,18 @@ let a = Struct1TypeofBottom(1.5f0, Union{}, 2.5)
     @test (x.x, x.y) === (1.75f0, 2.0)
 end
 
+# zero-size fields leave `struct15` a homogeneous floating-point aggregate
+struct Struct15ZeroSize
+    z::Type{Union{}}
+    x::Float64
+    n::Nothing
+    y::Float64
+end
+let a = Struct15ZeroSize(Union{}, 1.5, nothing, 2.5)
+    x = ccall((:test_15, libccalltest), Struct15ZeroSize, (Struct15ZeroSize, Float64), a, 0.25)
+    @test (x.x, x.y) === (1.75, 2.0)
+end
+
 let a, b, x
     a = Struct1(352.39422f23, 19.287577)
     b = Float32(123.456)

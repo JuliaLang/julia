@@ -62,9 +62,9 @@ unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const JL_CANSA
 
     // handle homogeneous vector aggregates
     jl_datatype_t *fld0 = (jl_datatype_t*)jl_field_type(ty, 0);
-    if (!jl_is_datatype(fld0) || ty->name == jl_vecelement_typename)
+    if (ty->name == jl_vecelement_typename)
         return 9;
-    if (fld0->name == jl_vecelement_typename) {
+    if (jl_is_datatype(fld0) && fld0->name == jl_vecelement_typename) {
         if (!jl_is_primitivetype(jl_tparam0(fld0)) || jl_datatype_size(ty) > 16)
             return 9;
         if (l != 1 && l != 2 && l != 4 && l != 8 && l != 16)
@@ -85,6 +85,10 @@ unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const JL_CANSA
     // recurse through other struct types
     int n = 0;
     for (i = 0; i < l; i++) {
+        // a zero-size field adds no member, and its declared type may be
+        // `Type{Union{}}`, which is not a DataType
+        if (jl_field_size(ty, i) == 0)
+            continue;
         jl_datatype_t *fld = (jl_datatype_t*)jl_field_type(ty, i);
         if (!jl_is_datatype(fld) || ((jl_datatype_t*)fld)->layout == NULL || jl_is_layout_opaque(((jl_datatype_t*)fld)->layout))
             return 9;
