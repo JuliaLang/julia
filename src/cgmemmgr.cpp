@@ -139,13 +139,8 @@ std::optional<Reservation> map_reserve(uintptr_t hint, size_t size)
     // We set the maximum permissions for this to the maximum for this file, and
     // then VirtualProtect, such that the debugger can still access these pages
     // and set breakpoints if it wants to.
-    DWORD access = FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE;
-    // A view can only be placed at a multiple of the allocation granularity.
-    hint = LLT_ALIGN(hint, (uintptr_t)jl_getallocationgranularity());
-    void *p = MapViewOfFileEx(hdl, access, 0, 0, size, (void *)hint);
-    // Like mmap, use any address if the one asked for is taken.
-    if (!p && hint != 0)
-        p = MapViewOfFileEx(hdl, access, 0, 0, size, nullptr);
+    (void)hint;
+    void *p = MapViewOfFile(hdl, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, 0, 0, size);
     if (!p)
         return {};
     res.addr = (uintptr_t)p;
@@ -175,20 +170,12 @@ Reservation map_reserve(size_t size)
     abort();
 }
 
-void map_release(Reservation res, size_t size)
-{
-#ifdef _OS_WINDOWS_
-    UnmapViewOfFile((void *)res.addr);
-#else
-    munmap((void *)res.addr, size);
-#endif
-}
-
 uintptr_t map_rw(uintptr_t addr, size_t size)
 {
 #ifdef _OS_WINDOWS_
     DWORD file_mode;
-    VirtualProtect((void *)addr, size, PAGE_READWRITE, &file_mode);
+    if (!VirtualProtect((void *)addr, size, PAGE_READWRITE, &file_mode))
+        abort();
 #else
     if (mmap((void *)addr, size, PROT_READ | PROT_WRITE,
              MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) {
@@ -203,6 +190,9 @@ uintptr_t map_rw(uintptr_t addr, size_t size)
  * Search and reserve a free region in the address space of the given size, such
  * that every byte in the region is within 2^(range-1) of every byte in the
  * target region.
+ *
+ * On Windows, we can't provide a hint (we either get the exact address or
+ * fail), so we'll just take whatever the OS gives us.
  */
 Reservation map_reserve_around(size_t size, int range_bits, uintptr_t target,
                                size_t target_size)
@@ -210,6 +200,9 @@ Reservation map_reserve_around(size_t size, int range_bits, uintptr_t target,
     assert(target % jl_page_size == 0);
     assert(target_size % jl_page_size == 0);
 
+#ifdef _OS_WINDOWS_
+    // Just use whatever address the OS gives us.
+#else
     // The range covers the whole address space, so any address will do.
     if (range_bits >= (int)(8 * sizeof(uintptr_t)))
         return map_reserve(size);
@@ -227,14 +220,15 @@ Reservation map_reserve_around(size_t size, int range_bits, uintptr_t target,
     for (int i = 0; i < 10; ++i) {
         if (auto res = map_reserve(hint, size)) {
             if (inrange(res->addr))
-                return std::move(*res);
-            map_release(std::move(*res), size);
+                return *res;
+            munmap((void *)res->addr, size);
         }
         do {
             intptr_t r = cong((size_t)1 << range_bits, &seed) - half_range;
             hint = LLT_ALIGN(target + target_size + r, jl_page_size);
         } while (!inrange(hint));
     }
+#endif
 
     // Failed to get a desirable address; return anything
     return map_reserve(size);
@@ -529,11 +523,13 @@ public:
         b.total = b.avail = size;
         b.ptr = (char *)addr;
         DWORD file_mode;
-        VirtualProtect(b.ptr, size, PAGE_EXECUTE_READ, &file_mode);
+        if (!VirtualProtect(b.ptr, size, PAGE_EXECUTE_READ, &file_mode))
+            abort();
 
         b.wr_ptr =
             (char *)MapViewOfFile(res.mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, size);
-        assert(b.wr_ptr && "Cannot map RW view");
+        if (!b.wr_ptr)
+            abort();
 
         return b;
 #else
