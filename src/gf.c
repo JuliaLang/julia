@@ -3527,6 +3527,67 @@ static int sig_may_merge_in_union(jl_value_t *sig) JL_NOTSAFEPOINT
     return 1;
 }
 
+// For a tuple type `ti` with a `Union` in some of its elements, whether each
+// of the tuples made by picking one member per `Union` is contained in one of
+// the signatures of the `n` methods in `ms`. Returns -1 when `ti` does not
+// split into a few tuples without a `Union`.
+static int union_parts_covered(jl_value_t *ti, jl_method_t **ms, size_t n) JL_CANSAFEPOINT
+{
+    if (!jl_is_tuple_type(ti))
+        return -1;
+    size_t i, np = jl_nparams(ti);
+    if (np > 64)
+        return -1;
+    size_t nparts = 1;
+    for (i = 0; i < np; i++) {
+        jl_value_t *pi = jl_tparam(ti, i);
+        if (jl_is_uniontype(pi))
+            nparts *= jl_count_union_components(pi);
+        if (nparts > 16)
+            return -1;
+    }
+    if (nparts == 1)
+        return -1;
+    int result = 1;
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, np + 1);
+    jl_value_t **part = &params[np];
+    for (size_t k = 0; k < nparts && result == 1; k++) {
+        size_t rem = k;
+        for (i = 0; i < np; i++) {
+            jl_value_t *pi = jl_tparam(ti, i);
+            if (jl_is_uniontype(pi)) {
+                size_t c = jl_count_union_components(pi);
+                pi = jl_nth_union_component(pi, rem % c);
+                rem /= c;
+            }
+            params[i] = pi;
+        }
+        // a tuple of concrete types gets a layout, which can be too large
+        JL_TRY {
+            *part = jl_apply_tuple_type_v(params, np);
+        }
+        JL_CATCH {
+            if (!jl_typeis(jl_current_exception(jl_current_task), jl_errorexception_type))
+                jl_rethrow();
+            *part = NULL;
+        }
+        if (*part == NULL || type_has_union(*part)) {
+            result = -1;
+            break;
+        }
+        result = 0;
+        for (i = 0; i < n; i++) {
+            if (jl_subtype(*part, ms[i]->sig)) {
+                result = 1;
+                break;
+            }
+        }
+    }
+    JL_GC_POP();
+    return result;
+}
+
 // Whether `ti` is contained in the union of the signatures of the `n` methods
 // in `ms` (trivially false for an empty list). `none_alone` says the caller
 // already found that no single signature contains `ti`.
@@ -3550,6 +3611,13 @@ static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n, int 
                 return 1;
         }
         return 0;
+    }
+    if (!may_merge && n >= 16) {
+        // The same holds for each of the tuples a `Union` in an element of
+        // `ti` splits it into. (A union of few signatures is cheap to build.)
+        int parts = union_parts_covered(ti, ms, n);
+        if (parts != -1)
+            return parts;
     }
     arraylist_t sigs;
     arraylist_new(&sigs, n);

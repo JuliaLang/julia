@@ -1689,4 +1689,27 @@ let ms = Base._methods_by_ftype(Tuple{typeof(CoverUnionGap.f),CoverUnionGap.U,Un
 end
 @test CoverUnionGap.f(1, "s") == 1
 
+# the same with many more specific methods: `f` is covered at each member of
+# the `Union`, `g` is not covered at `Missing`
+module CoverUnionMany
+abstract type Node end
+for i in 1:20
+    S = Symbol(:S, i)
+    @eval struct $S <: Node end
+    @eval f(::$S) = $i
+    @eval g(::$S) = $i
+end
+f(::Node) = -1
+f(::Missing) = -2
+f(::Union{Node,Missing}) = 0
+g(::Union{Node,Missing}) = 0
+end
+let fallback = which(CoverUnionMany.f, Tuple{Union{CoverUnionMany.Node,Missing}}),
+    ms = Base._methods_by_ftype(Tuple{typeof(CoverUnionMany.f),Any}, -1, Base.get_world_counter())
+    @test length(ms) == 22
+    @test all(m -> m.method !== fallback, ms)
+end
+@test length(Base._methods_by_ftype(Tuple{typeof(CoverUnionMany.g),Any}, -1, Base.get_world_counter())) == 21
+@test CoverUnionMany.g(missing) == 0
+
 nothing
