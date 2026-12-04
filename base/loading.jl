@@ -980,11 +980,16 @@ function project_file_name_uuid(project_file::String, name::String)::PkgId
 end
 
 function project_get_edition(d::Dict)
-    # Syntax Evolution. First check syntax.julia_version entry
-    ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
-    if ds !== nothing
-        return normalized_edition(VersionNumber(ds["julia_version"]::String))
+    # First check the language.julia.edition entry, then syntax.julia_version,
+    # which is the old name of the same entry
+    dl = get(d, "language", nothing)::Union{Nothing, Dict{String, Any}}
+    dj = dl === nothing ? nothing : get(dl, "julia", nothing)::Union{Nothing, Dict{String, Any}}
+    v = dj === nothing ? nothing : get(dj, "edition", nothing)::Union{Nothing, String}
+    if v === nothing
+        ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
+        v = ds === nothing ? nothing : get(ds, "julia_version", nothing)::Union{Nothing, String}
     end
+    v === nothing || return normalized_edition(VersionNumber(v))
     # If not found, try minimum(compat["julia"])
     cs = get(d, "compat", nothing)::Union{Nothing, Dict{String, Any}}
     if cs !== nothing

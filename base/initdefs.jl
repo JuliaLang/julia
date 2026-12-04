@@ -331,7 +331,7 @@ function init_named_env!(path)
         mkpath(dirname(path))
         io = open(path, "w")
         try
-            print(io, "syntax.julia_version = \"",VERSION,"\"")
+            print(io, "language.julia.edition = \"",VERSION,"\"")
         finally
             close(io)
         end

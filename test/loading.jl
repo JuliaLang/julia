@@ -3043,16 +3043,20 @@ module M58272_to end
     try
         # Test implicit environments (packages loaded from directories)
         push!(LOAD_PATH, joinpath(@__DIR__, "project", "SyntaxVersioning", "implicit"))
-        # Explicit syntax.julia_version = "1.13"
+        # Explicit language.julia.edition = "1.13"
         @test invokelatest(getglobal, (@eval (using Versioned1; Versioned1)), :ver) == v"1.13"
-        # Explicit syntax.julia_version = "1.14"
+        # Explicit language.julia.edition = "1.14"
         @test invokelatest(getglobal, (@eval (using Versioned2; Versioned2)), :ver) == v"1.14"
         # Inherited from compat.julia = "1.13-2"
         @test invokelatest(getglobal, (@eval (using Versioned3; Versioned3)), :ver) == v"1.13"
-        # No syntax.julia_version or compat.julia, falls back to OLDEST_EDITION
+        # No language.julia.edition or compat.julia, falls back to OLDEST_EDITION
         @test invokelatest(getglobal, (@eval (using Versioned4; Versioned4)), :ver) == VersionNumber(Base.OLDEST_EDITION...)
         # Inherited from compat.julia = "1.14-2"
         @test invokelatest(getglobal, (@eval (using Versioned5; Versioned5)), :ver) == v"1.14"
+        # syntax.julia_version = "1.14", the old name of language.julia.edition
+        @test invokelatest(getglobal, (@eval (using Versioned6; Versioned6)), :ver) == v"1.14"
+        # language.julia.edition = "1.14" takes precedence over syntax.julia_version = "1.13"
+        @test invokelatest(getglobal, (@eval (using Versioned7; Versioned7)), :ver) == v"1.14"
     finally
         copy!(LOAD_PATH, old_load_path)
     end
