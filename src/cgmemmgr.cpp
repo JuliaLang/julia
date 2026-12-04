@@ -752,6 +752,7 @@ public:
     std::pair<Allocation, Allocation> alloc(size_t size_rx, size_t align_rx, size_t size_rw,
                                             size_t align_rw)
     {
+        assert(align_rx <= jl_page_size && align_rw <= jl_page_size);
         SplitPtrBlock *rx = &rx_block;
         Block *rw = &rw_block;
         std::optional<SplitPtrBlock> new_rx;
