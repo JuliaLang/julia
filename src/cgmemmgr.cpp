@@ -114,7 +114,7 @@ const int CALL_RANGE = 26;
  * On Windows we cannot reserve addresses and map into them later without
  * VirtualAlloc2 and MEM_RESERVE_PLACEHOLDER (when we make Windows 10+ the
  * minimum supported version, we should use these), so we map a single view of a
- * file mapping object and VirtualProtect the RW and RX parts after.
+ * file mapping object.
  */
 struct Reservation {
     uintptr_t addr;
@@ -130,15 +130,15 @@ std::optional<Reservation> map_reserve(uintptr_t hint, size_t size)
 {
     assert(size % jl_page_size == 0);
 #ifdef _OS_WINDOWS_
-    HANDLE hdl = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+    HANDLE hdl = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr,
+                                   PAGE_EXECUTE_READWRITE | SEC_RESERVE,
                                    (DWORD)((uint64_t)size >> 32), (DWORD)size, nullptr);
     if (!hdl)
         return {};
     Reservation res;
     res.mapping.reset(hdl);
-    // We set the maximum permissions for this to the maximum for this file, and
-    // then VirtualProtect, such that the debugger can still access these pages
-    // and set breakpoints if it wants to.
+    // The view needs to have the maximum access so debuggers can write
+    // breakpoints.
     (void)hint;
     void *p = MapViewOfFile(hdl, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, 0, 0, size);
     if (!p)
@@ -172,11 +172,7 @@ Reservation map_reserve(size_t size)
 
 uintptr_t map_rw(uintptr_t addr, size_t size)
 {
-#ifdef _OS_WINDOWS_
-    DWORD file_mode;
-    if (!VirtualProtect((void *)addr, size, PAGE_READWRITE, &file_mode))
-        abort();
-#else
+#ifndef _OS_WINDOWS_
     if (mmap((void *)addr, size, PROT_READ | PROT_WRITE,
              MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) {
         perror(__func__);
@@ -440,6 +436,9 @@ struct Block {
     char *ptr{nullptr};
     size_t total{0};
     size_t avail{0};
+#ifdef _OS_WINDOWS_
+    DWORD prot{PAGE_READWRITE};
+#endif
 
     Block() JL_NOTSAFEPOINT = default;
 
@@ -454,6 +453,17 @@ struct Block {
             return {};
         size_t aligned_avail = avail & (-align);
         char *p = ptr + total - aligned_avail;
+#ifdef _OS_WINDOWS_
+        // If this allocation is the first to use some pages in the section, we
+        // need to commit them.  When committing a page in the RX region, we
+        // must commit through the RX view, because if we commit through one
+        // view, the other view will get the protection from its
+        // AllocationProtect.  If we commit through the RX view (with RXW
+        // AllocationProtect for debuggers), the RW view is still RW.
+        char *committed = ptr + LLT_ALIGN(total - avail, jl_page_size);
+        if (p + size > committed && !VirtualAlloc(p, size, MEM_COMMIT, prot))
+            abort();
+#endif
         avail = aligned_avail - size;
         return {p, p, size};
     }
@@ -522,9 +532,7 @@ public:
 #ifdef _OS_WINDOWS_
         b.total = b.avail = size;
         b.ptr = (char *)addr;
-        DWORD file_mode;
-        if (!VirtualProtect(b.ptr, size, PAGE_EXECUTE_READ, &file_mode))
-            abort();
+        b.prot = PAGE_EXECUTE_READ;
 
         wr_hint = LLT_ALIGN(wr_hint, (uintptr_t)jl_getallocationgranularity());
         HANDLE hdl = res.mapping.get();
