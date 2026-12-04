@@ -1662,4 +1662,31 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# two methods can cover a third between them without any `Union` in the
+# query: here a tuple of length one and the tuples of length two or more
+module CoverVarargLengths
+f() = 1
+f(x::typeof(f), xs::typeof(f)...) = 2
+f(xs::Function...) = 3
+end
+let F = typeof(CoverVarargLengths.f),
+    ms = Base._methods_by_ftype(Tuple{F,Vararg{Union{Int,F}}}, -1, Base.get_world_counter())
+    @test length(ms) == 2
+    @test all(m -> m.method !== which(CoverVarargLengths.f, Tuple{Function}), ms)
+end
+
+# a method stays in the matches when the more specific ones do not cover it
+# between them, here at `(Int, String)`
+module CoverUnionGap
+const U = Union{Int,String}
+f(x, y::U) = 1
+f(x, y::Int) = 2
+f(x::String, y::U) = 3
+f(x::U, y::Int) = 4
+end
+let ms = Base._methods_by_ftype(Tuple{typeof(CoverUnionGap.f),CoverUnionGap.U,Union{Int,String,Float64}}, -1, Base.get_world_counter())
+    @test any(m -> m.method === which(CoverUnionGap.f, Tuple{Int,String}), ms)
+end
+@test CoverUnionGap.f(1, "s") == 1
+
 nothing
