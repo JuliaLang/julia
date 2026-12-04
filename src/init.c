@@ -542,6 +542,112 @@ int jl_isabspath(const char *in) JL_NOTSAFEPOINT
     return 0; // relative path
 }
 
+#ifdef _OS_WINDOWS_
+#define ispathsep(c) ((c) == '/' || (c) == '\\')
+
+// The end of a drive made of two names with one separator between them, the first
+// of which starts at `start`, or 0 if `path` does not continue like that.
+static size_t path_drive_names(const char *path, size_t len, size_t start) JL_NOTSAFEPOINT
+{
+    size_t i = start;
+    while (i < len && !ispathsep(path[i]))
+        i++;
+    if (i == start || i + 1 >= len || ispathsep(path[i + 1]))
+        return 0;
+    i++;
+    while (i < len && !ispathsep(path[i]))
+        i++;
+    return i;
+}
+#else
+#define ispathsep(c) ((c) == '/')
+#endif
+
+// The length of the drive that `path` starts with, as `Base.splitdrive` finds it.
+static size_t path_drive_len(const char *path, size_t len) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    if (len >= 2 && !ispathsep(path[0]) && (unsigned char)path[0] < 0x80 && path[1] == ':')
+        return 2; // `C:`
+    if (len >= 2 && ispathsep(path[0]) && ispathsep(path[1])) {
+        size_t drive = 0;
+        if (len >= 4 && path[2] == '?' && ispathsep(path[3])) {
+            if (len >= 8 && path[4] == 'U' && path[5] == 'N' && path[6] == 'C' && ispathsep(path[7]))
+                drive = path_drive_names(path, len, 8); // `\\?\UNC\server\share`
+            if (drive == 0 && len >= 6 && !ispathsep(path[4]) && path[5] == ':')
+                drive = 6; // `\\?\C:`
+        }
+        if (drive == 0)
+            drive = path_drive_names(path, len, 2); // `\\server\share`
+        return drive;
+    }
+#endif
+    return 0;
+}
+
+// Make a path absolute and normalize it as `Base.abspath` does: by joining it to the
+// current directory and removing `.`, `..` and repeated separators from the string.
+// Symlinks are not resolved, as they are not in the paths of source files either.
+// The result is allocated with `malloc`.
+char *jl_abspath(const char *in, size_t len) JL_NOTSAFEPOINT
+{
+    char *path = (char*)malloc_s(JL_PATH_MAX + len + 3);
+    size_t n = 0;
+    size_t drive = path_drive_len(in, len);
+    if (!(len > 0 && (ispathsep(in[0]) || (drive < len && ispathsep(in[drive]))))) {
+        // relative to the current directory, or to the root of another drive
+        size_t cwdlen = JL_PATH_MAX;
+        if (uv_cwd(path, &cwdlen))
+            jl_error("fatal error: unexpected error while retrieving current working directory");
+        n = cwdlen;
+#ifdef _OS_WINDOWS_
+        if (drive > 0 && (path_drive_len(path, n) != drive || _strnicmp(path, in, drive) != 0)) {
+            memcpy(path, in, drive);
+            n = drive;
+        }
+#endif
+        path[n++] = PATHSEPSTRING[0];
+        in += drive;
+        len -= drive;
+    }
+    memcpy(path + n, in, len);
+    n += len;
+    // the drive is kept as it is, and what follows it rewritten in place
+    drive = path_drive_len(path, n);
+    size_t root = drive + 1;
+    size_t i = drive, o = root;
+    int isdir = 1;
+    while (i < n) {
+        while (i < n && ispathsep(path[i]))
+            i++;
+        size_t start = i;
+        while (i < n && !ispathsep(path[i]))
+            i++;
+        size_t partlen = i - start;
+        isdir = 1; // whether the path ends in a separator, `.` or `..`
+        if (partlen == 0 || (partlen == 1 && path[start] == '.'))
+            continue;
+        if (partlen == 2 && path[start] == '.' && path[start + 1] == '.') {
+            // drop the last part, if there is any left above the root
+            while (o > root && !ispathsep(path[o - 1]))
+                o--;
+            if (o > root)
+                o--;
+            continue;
+        }
+        isdir = 0;
+        if (o > root)
+            path[o++] = PATHSEPSTRING[0];
+        memmove(path + o, path + start, partlen);
+        o += partlen;
+    }
+    path[drive] = PATHSEPSTRING[0];
+    if (isdir && o > root)
+        path[o++] = PATHSEPSTRING[0];
+    path[o] = '\0';
+    return path;
+}
+
 JL_DLLEXPORT int jl_is_file_tracked(jl_sym_t *path)
 {
     return jl_path_is_tracked(jl_symbol_name(path));

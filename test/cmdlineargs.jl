@@ -739,7 +739,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         # Ask for coverage in a different directory
         tdir = mktempdir() # a dir that contains no code
         @test readchomp(`$cov_exename -E "(Base.JLOptions().code_coverage, unsafe_string(Base.JLOptions().tracked_path))" -L $inputfile
-            --code-coverage=$covfile --code-coverage=@$tdir`) == "(3, $(repr(realpath(tdir))))"
+            --code-coverage=$covfile --code-coverage=@$tdir`) == "(3, $(repr(tdir)))"
         @test isfile(covfile)
         got = read(covfile, String)
         @test isempty(got)
@@ -773,8 +773,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !contains(read(outfile, String), realpath(srcfile))
             rm(outfile)
             cd(foo) do
-                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --code-coverage=@.$sep../Foobar`) == "$foo$sep$foobar"
-                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --code-coverage=@.$sep../Foobar`) == "$(joinpath(foo, ""))$sep$foobar"
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --track-allocation=@.$sep../Foobar`) == "$(joinpath(foo, ""))$sep$foobar"
             end
             @test contains(readchomp(`$cov_exename --code-coverage=@$foo$sep$foobar -e 'print(Base.julia_cmd())'`),
                            "--code-coverage=@$foo$sep$foobar")
@@ -815,6 +815,90 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                            "--code-coverage=-$excluded")
             @test readchomp(`$cov_exename_hit --code-coverage=-$excluded -e 'print(Base.JLOptions().code_coverage)'`) == "2"
             @test !success(pipeline(`$cov_exename_hit --code-coverage=- -e 0`, stderr=devnull))
+        end
+
+        # tracked and excluded paths are made absolute and normalized as `abspath` does
+        mktempdir() do parent
+            parent = realpath(parent)
+            sub = mkdir(joinpath(parent, "Sub"))
+            sep = Sys.iswindows() ? ';' : ':'
+            print_tracked = "print(unsafe_string(Base.JLOptions().tracked_path))"
+            print_excluded = "print(unsafe_string(Base.JLOptions().coverage_exclude))"
+            cd(parent) do
+                for spelling in ("Sub", "./Sub", ".//Sub", "Sub/../Sub", "Sub/.", "Sub//", "Sub/..", "..", ".",
+                                 "Sub/../../$(basename(parent))/Sub", "$parent//Sub", "$sub/./../Sub", "$parent/../../../../../../../..")
+                    @test readchomp(`$cov_exename --code-coverage=@$spelling -e $print_tracked`) == abspath(spelling) context=spelling
+                    @test readchomp(`$cov_exename --track-allocation=@$spelling -e $print_tracked`) == abspath(spelling) context=spelling
+                    @test readchomp(`$cov_exename --code-coverage=-$spelling -e $print_excluded`) == abspath(spelling) context=spelling
+                end
+                # each entry of a list separately, and empty entries are skipped
+                @test readchomp(`$cov_exename --code-coverage=@./Sub$sep$sep../$(basename(parent))$sep -e $print_tracked`) == "$sub$sep$parent"
+                @test readchomp(`$cov_exename --code-coverage=@$sep -e $print_tracked`) == ""
+            end
+            # a normalized list is kept as it is, so that `Base.julia_cmd()` can forward it
+            list = "$sub$sep$parent$sep$sub"
+            @test readchomp(`$cov_exename --code-coverage=@$list -e $print_tracked`) == list
+            @test readchomp(`$cov_exename --code-coverage=-$list -e $print_excluded`) == list
+        end
+
+        # Paths are compared as strings, as source paths never have their symlinks
+        # resolved: a file is tracked when it was loaded through the tracked spelling.
+        if !Sys.iswindows()
+            mktempdir() do parent
+                parent = realpath(parent)
+                real = mkdir(joinpath(parent, "Real"))
+                link = joinpath(parent, "Link")
+                link2 = joinpath(parent, "Link2")
+                symlink(real, link)
+                symlink(real, link2)
+                write(joinpath(real, "linked.jl"), "f(x) = x + 1\nf(1)\n")
+                outfile = joinpath(dir, "linked.info")
+                covered(tracked, srcfile) = try
+                    run(`$cov_exename --code-coverage=$outfile --code-coverage=@$tracked $srcfile`)
+                    contains(read(outfile, String), "SF:$srcfile")
+                finally
+                    rm(outfile; force=true)
+                end
+                for tracked in (link, real, link2), loaded in (link, real, link2)
+                    @test covered(tracked, joinpath(loaded, "linked.jl")) == (tracked == loaded) context=(tracked, loaded)
+                end
+                print_tracked = "print(unsafe_string(Base.JLOptions().tracked_path))"
+                @test readchomp(`$cov_exename --code-coverage=@$link -e $print_tracked`) == link
+                @test readchomp(`$cov_exename --track-allocation=@$link -e $print_tracked`) == link
+                # every spelling that names the symlink tracks the files loaded through it
+                srcfile = joinpath(link, "linked.jl")
+                cd(parent) do
+                    for spelling in ("Link", "./Link", "$parent//Link", "Link/../Link", "Link/")
+                        @test covered(spelling, srcfile) context=spelling
+                    end
+                end
+                # the current directory is a resolved path, so a relative path from inside
+                # the symlink names its target
+                cd(link) do
+                    @test readchomp(`$cov_exename --code-coverage=@../Link -e $print_tracked`) == link
+                    @test covered("../Link", srcfile)
+                    @test readchomp(`$cov_exename --code-coverage=@. -e $print_tracked`) == joinpath(real, "")
+                    @test !covered(".", srcfile)
+                    @test covered(".", joinpath(real, "linked.jl"))
+                end
+                # excluded paths are compared the same way
+                run(`$cov_exename --code-coverage=$outfile --code-coverage=-$real $srcfile`)
+                @test contains(read(outfile, String), "SF:$srcfile")
+                rm(outfile)
+                cd(parent) do
+                    run(`$cov_exename --code-coverage=$outfile --code-coverage=-./Link $srcfile`)
+                end
+                @test !contains(read(outfile, String), "SF:$srcfile")
+                rm(outfile)
+                # a child process is given the same tracked path, and tracks the same files
+                child = "run(`\$(Base.julia_cmd()) --startup-file=no \$(ARGS[1])`)"
+                pidfile = joinpath(parent, "child-%p.info")
+                run(`$cov_exename --code-coverage=$pidfile --code-coverage=@$link -e $child $srcfile`)
+                reports = filter(endswith(".info"), readdir(parent, join=true))
+                @test any(f -> contains(read(f, String), "SF:$srcfile"), reports)
+                run(`$cov_exename --code-coverage=@$link -e $child $srcfile`)
+                @test any(f -> startswith(f, "linked.jl.") && endswith(f, ".cov"), readdir(real))
+            end
         end
 
         # Source and report filenames must support Unicode on Windows as well.
@@ -961,7 +1045,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         # Path coverage reuses Base's native code and can report compatible
         # sysimage counters through Base's relative source filenames.
         mktempdir() do tdir
-            basepath = realpath(joinpath(Sys.BINDIR, "..", "share", "julia", "base"))
+            basepath = abspath(Sys.BINDIR, "..", "share", "julia", "base")
             probe = """
                 mi = Base.method_instance(sin, (Float64,))
                 ci = mi.cache
@@ -983,6 +1067,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                     @test isempty(info)
                 end
                 rm(outfile)
+                # which is a symlink in an in-tree build, whose target is another path
+                if realpath(basepath) != basepath
+                    run(`$cov_exename_hit --code-coverage-mode=$mode --code-coverage=$outfile --code-coverage=@$(realpath(basepath)) -e $probe`)
+                    @test isempty(read(outfile, String))
+                    rm(outfile)
+                end
             end
         end
 
