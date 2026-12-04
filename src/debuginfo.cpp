@@ -1321,7 +1321,8 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
     });
 #ifdef JL_USE_FRAMEHOP
   // Also register the JIT .eh_frame with framehop (the backtrace unwinder). The code
-  // range is derived from the FDEs; bytes are copied, so Addr may be freed later.
+  // range is derived from the FDEs. framehop reads the bytes in place, so Addr must
+  // stay valid until deregister_eh_frames.
   fh_register_jit_auto(Addr, Size);
 #endif
 }
@@ -1653,9 +1654,9 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
 
 #ifdef JL_USE_FRAMEHOP
     // Also register with framehop (the backtrace unwinder). [start_ip, end_ip) is the code
-    // range already computed above; the .eh_frame bytes are copied internally, so Julia may
-    // free its buffer after deregistration. framehop's readers take no locks, so this needs
-    // neither the profile lock nor blocked signals.
+    // range already computed above. framehop reads the .eh_frame bytes in place, so Addr
+    // must stay valid until deregister_eh_frames. framehop's readers take no locks, so this
+    // needs neither the profile lock nor blocked signals.
     fh_register_jit(Addr, Size, (uint64_t)start_ip, (uint64_t)end_ip);
 #endif
 }
