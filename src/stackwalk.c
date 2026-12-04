@@ -347,6 +347,27 @@ NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip
     return bt_size;
 }
 
+#ifdef JL_USE_FRAMEHOP
+// Like `rec_backtrace`, for a caller that may have interrupted any code, such as the task
+// dump of a fatal signal: framehop does not rescan the loaded libraries or allocate.
+static NOINLINE size_t rec_backtrace_async_safe(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
+{
+    bt_context_t context;
+    memset(&context, 0, sizeof(context));
+    if (maxsize == 0 || jl_unw_get(&context) < 0)
+        return 0;
+    bt_cursor_t cursor;
+    if (!jl_unw_init(&cursor, &context, 1))
+        return 0;
+    jl_gcframe_t *pgcstack = jl_pgcstack;
+    size_t bt_size = 0;
+    jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip + 1, &pgcstack, 0,
+                 jl_unw_current_ptls());
+    jl_unw_fini(&cursor);
+    return bt_size;
+}
+#endif
+
 JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
     if (maxsize < 1) {
@@ -1998,7 +2019,11 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_b
         if (ct) {
             tid = ct->ptls->tid;
             if (t == ct) {
+#ifdef JL_USE_FRAMEHOP
+                result.bt_size = rec_backtrace_async_safe(bt_data, max_bt_size, 0);
+#else
                 result.bt_size = rec_backtrace(bt_data, max_bt_size, 0);
+#endif
                 result.tid = tid;
                 return result;
             }
