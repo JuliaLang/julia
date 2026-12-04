@@ -1764,6 +1764,8 @@ typedef unw_context_t bt_context_t;
 #    pragma GCC visibility push(default)
 #    include "framehopunwind.h"
 #    pragma GCC visibility pop
+extern const size_t jl_guard_size;
+extern uintptr_t jl_unw_thread0_stack_lo;
 extern uintptr_t jl_unw_thread0_stack_hi;
 typedef fh_cursor bt_cursor_t;
 #  else

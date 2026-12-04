@@ -184,20 +184,29 @@ if Sys.islinux()
             end
             Profile.init(n=10^6, delay=0.001)
             @profile begin
-                t = Threads.@spawn outer_marker()
-                wait(Threads.@spawn begin
+                collector = Threads.@spawn begin
                     while !started[]
                         GC.safepoint()
                     end
                     foreach(_ -> GC.gc(true), 1:10)
                     stop[] = true
-                end)
-                wait(t)
+                end
+                if ARGS[1] == "root"
+                    outer_marker()
+                else
+                    wait(Threads.@spawn outer_marker())
+                end
+                wait(collector)
             end
             insig, complete = count_samples(Profile.retrieve()...)
             print(complete > 0 ? "done" : "no sample of \$insig reached outer_marker")
             """
-        @test read(`$(Base.julia_cmd()) --startup-file=no -t2 -e $script`, String) == "done"
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t2 -e $script`
+        @test read(`$cmd spawned`, String) == "done"
+        # the root task of the first thread runs on the stack of the process, whose size
+        # the stack limit does not give when it is unlimited
+        unlimited = "ulimit -s unlimited 2>/dev/null; exec \"\$@\""
+        @test read(`sh -c $unlimited sh $cmd root`, String) == "done"
     end
 end
 
