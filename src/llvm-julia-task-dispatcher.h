@@ -459,7 +459,8 @@ void JuliaTaskDispatcher::work_until(future_base &F) {
     {
       std::unique_lock<std::mutex> Lock(DispatchMutex);
       WaitingFutures.push_back(&F);
-      WorkFinishedCV.wait(Lock, [&F]() { return F.ready(); });
+      while (!F.ready())
+        jl_exit_unsafe_region::wait(Lock, WorkFinishedCV);
     }
   }
   InCooperativeContext = WasCooperative;

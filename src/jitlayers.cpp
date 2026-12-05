@@ -321,8 +321,12 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
         assert(sharedmodules.empty());
     }
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
-    jl_ExecutionEngine->addModule(std::move(result_m));
-    uintptr_t Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    uintptr_t Addr;
+    {
+        jl_exit_unsafe_region ExitUnsafe;
+        jl_ExecutionEngine->addModule(std::move(result_m));
+        Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    }
     jl_gc_safe_leave(ct->ptls, gc_state);
     assert(Addr);
     return (void*)Addr;
@@ -648,6 +652,7 @@ static void complete_emit(jl_code_instance_t *edge) JL_NOTSAFEPOINT_LEAVE JL_NOT
 static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
 {
     jl_unique_gcsafe_lock lock(engine_lock);
+    jl_exit_unsafe_region ExitUnsafe(lock.native);
     if (!invokenames.count(codeinst))
         return;
     threads_in_compiler_phase++;
@@ -662,7 +667,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
                 jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
             }
             jl_ExecutionEngine->addModule(std::move(TSM));
-            lock.native.lock();
+            jl_exit_unsafe_region::lock(lock.native);
         }
         else if (!compileready.empty()) {
             // move a function from compileready to linkready then compile it
@@ -696,7 +701,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
             jl_atomic_store_relaxed(&codeinst->time_compile,
                 julia_double_to_half(julia_half_to_float(jl_atomic_load_relaxed(&codeinst->time_compile))
                     + (end_time - start_time) * 1e-9));
-            lock.native.lock();
+            jl_exit_unsafe_region::lock(lock.native);
         }
         else {
             break;
@@ -790,7 +795,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
         engine_wait.notify_all();
     }
     else while (threads_in_compiler_phase) {
-        lock.wait(engine_wait);
+        jl_exit_unsafe_region::wait(lock.native, engine_wait);
     }
 }
 
@@ -831,6 +836,7 @@ void jl_emit_codeinst_to_jit_impl(
         auto release = std::move(params.tsctx_lock);
     }
     jl_unique_gcsafe_lock lock(engine_lock);
+    jl_exit_unsafe_region ExitUnsafe(lock.native);
     if (invokenames.count(codeinst) || jl_is_compiled_codeinst(codeinst))
         return; // destroy everything
     const std::string &specf = decls.specFunctionObject;

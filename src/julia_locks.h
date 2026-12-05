@@ -111,6 +111,11 @@ JL_DLLEXPORT void jl_unlock_value(jl_mutex_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_lock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_unlock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
 
+// GC-safe regions that use state exit() destroys (see safepoint.c)
+JL_DLLEXPORT int8_t jl_exit_unsafe_enter(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_exit_unsafe_leave(jl_ptls_t ptls, int8_t old) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void JL_NORETURN jl_exit_unsafe_park(void) JL_NOTSAFEPOINT;
+
 #ifdef __cplusplus
 }
 
@@ -139,6 +144,60 @@ public:
     }
     void wait(std::condition_variable& cond) JL_NOTSAFEPOINT {
         cond.wait(native);
+    }
+};
+
+// A GC-safe region that uses LLVM or codegen state, which exit() destroys: exit waits for other
+// threads to leave such regions or to park in them, and a thread that enters one later parks for
+// good. Construct it while GC-safe.
+class jl_exit_unsafe_region {
+    jl_ptls_t ptls;
+    int8_t old;
+public:
+    jl_exit_unsafe_region() JL_NOTSAFEPOINT : ptls(jl_current_task->ptls)
+    {
+        old = jl_exit_unsafe_enter(ptls);
+        if (old < 0)
+            jl_exit_unsafe_park();
+    }
+    // `lock` is released if this thread parks
+    explicit jl_exit_unsafe_region(std::unique_lock<std::mutex> &lock) JL_NOTSAFEPOINT : ptls(jl_current_task->ptls)
+    {
+        old = jl_exit_unsafe_enter(ptls);
+        if (old < 0) {
+            lock.unlock();
+            jl_exit_unsafe_park();
+        }
+    }
+    jl_exit_unsafe_region(const jl_exit_unsafe_region &) = delete;
+    jl_exit_unsafe_region &operator=(const jl_exit_unsafe_region &) = delete;
+    ~jl_exit_unsafe_region() JL_NOTSAFEPOINT
+    {
+        jl_exit_unsafe_leave(ptls, old);
+    }
+    // Wait for another thread, which exit may park meanwhile, as if outside a region.
+    static void wait(std::unique_lock<std::mutex> &lock, std::condition_variable &cond) JL_NOTSAFEPOINT
+    {
+        jl_ptls_t ptls = jl_current_task->ptls;
+        int8_t old = jl_atomic_load_relaxed(&ptls->exit_unsafe);
+        jl_exit_unsafe_leave(ptls, 0);
+        cond.wait(lock);
+        if (old && jl_exit_unsafe_enter(ptls) < 0) {
+            lock.unlock();
+            jl_exit_unsafe_park();
+        }
+    }
+    // Acquire `lock`, which a thread that exit parks may hold, as if outside a region.
+    static void lock(std::unique_lock<std::mutex> &lock) JL_NOTSAFEPOINT
+    {
+        jl_ptls_t ptls = jl_current_task->ptls;
+        int8_t old = jl_atomic_load_relaxed(&ptls->exit_unsafe);
+        jl_exit_unsafe_leave(ptls, 0);
+        lock.lock();
+        if (old && jl_exit_unsafe_enter(ptls) < 0) {
+            lock.unlock();
+            jl_exit_unsafe_park();
+        }
     }
 };
 #endif
