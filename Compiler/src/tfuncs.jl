@@ -1402,7 +1402,16 @@ end
             return R
         end
     end
-    return rewrap_unionall(R, s00)
+    R = rewrap_unionall(R, s00)
+    if isTypeEq(R)
+        T = type_parameter(R)
+        # A closed nominal type with no parameters has a unique runtime type
+        # object, so a Type{T} field can be represented as egal here.
+        if T isa DataType && isconcretetype(T) && isempty(T.parameters)
+            return Core.TypeEgal{T}
+        end
+    end
+    return R
 end
 
 @nospecs function setfield!_tfunc(𝕃::AbstractLattice, o, f, v, order)
