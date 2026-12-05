@@ -134,6 +134,7 @@ void jl_wake_signal_watchers(void)
 }
 
 jl_mutex_t jl_uv_mutex;
+static jl_mutex_t queued_statements_lock;
 int jl_uv_loop_unwatched = 0;
 
 void jl_init_uv(void)
@@ -141,6 +142,7 @@ void jl_init_uv(void)
     uv_async_init(jl_io_loop, &signal_async, jl_signal_async_cb);
     uv_unref((uv_handle_t*)&signal_async);
     JL_MUTEX_INIT(&jl_uv_mutex, "jl_uv_mutex"); // a file-scope initializer can be used instead
+    JL_MUTEX_INIT(&queued_statements_lock, "queued_statements_lock");
 }
 
 _Atomic(int) jl_uv_n_waiters = 0;
@@ -738,6 +740,96 @@ static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
         jl_safe_printf("jl_uv_writecb() ERROR: %s %s\n",
                        uv_strerror(status), uv_err_name(status));
     }
+}
+
+_Atomic(uv_stream_t*) jl_precompile_statement_stream = NULL; // set under the iolock
+
+/**
+ * @brief Send a `precompile` statement for each later compile to a libuv stream, or stop if
+ * `stream` is NULL. This is independent of `--trace-compile`.
+ */
+JL_DLLEXPORT void jl_set_precompile_statement_stream(uv_stream_t *stream) JL_CANSAFEPOINT
+{
+    // under the iolock, so that nothing is written to the stream once this returns
+    jl_iolock_begin();
+    jl_atomic_store_relaxed(&jl_precompile_statement_stream, stream);
+    jl_iolock_end();
+}
+
+static void precompile_statement_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
+{
+    free(req); // the reader may have gone, which only means it stopped wanting statements
+}
+
+/**
+ * @brief Queue `str` on the stream of precompile statements, if there is one, without waiting
+ * for it to be read.
+ */
+JL_DLLEXPORT void jl_write_precompile_statement_stream(const char *str, size_t n) JL_CANSAFEPOINT
+{
+    jl_iolock_begin();
+    uv_stream_t *stream = jl_atomic_load_relaxed(&jl_precompile_statement_stream);
+    if (stream != NULL) {
+        uv_write_t *req = (uv_write_t*)malloc_s(sizeof(uv_write_t) + n);
+        char *data = (char*)(req + 1);
+        memcpy(data, str, n);
+        uv_buf_t buf[1];
+        buf[0].base = data;
+        buf[0].len = n;
+        JL_SIGATOMIC_BEGIN();
+        if (uv_write(req, stream, buf, 1, precompile_statement_writecb) < 0)
+            free(req);
+        JL_SIGATOMIC_END();
+    }
+    jl_iolock_end();
+}
+
+// statements of code compiled since the last flush
+static ios_t queued_statements;
+static int queued_statements_init = 0; // guarded by queued_statements_lock
+static size_t flushed_statements_size = 0; // guarded by queued_statements_lock
+
+// Called for each code instance the JIT compiles. Writing to the stream may wait for the iolock,
+// which cannot happen here, so the statement waits for the next flush.
+JL_DLLEXPORT void jl_queue_precompile_statement(jl_value_t *sig) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_relaxed(&jl_precompile_statement_stream) == NULL || jl_has_free_typevars(sig))
+        return;
+    ios_t buf;
+    ios_mem(&buf, 0);
+    ios_puts("precompile(", &buf);
+    jl_static_show((JL_STREAM*)&buf, sig);
+    ios_puts(")\n", &buf);
+    JL_LOCK_NOGC(&queued_statements_lock);
+    if (!queued_statements_init) {
+        ios_mem(&queued_statements, 0);
+        queued_statements_init = 1;
+    }
+    ios_write(&queued_statements, buf.buf, buf.size);
+    JL_UNLOCK_NOGC(&queued_statements_lock);
+    ios_close(&buf);
+}
+
+/**
+ * @brief Send the precompile statements queued since the last call to the stream set by
+ * `jl_set_precompile_statement_stream`. Returns the size of all the statements sent so far.
+ */
+JL_DLLEXPORT size_t jl_flush_precompile_statements(void) JL_CANSAFEPOINT
+{
+    char *data = NULL;
+    size_t n = 0;
+    JL_LOCK_NOGC(&queued_statements_lock);
+    if (queued_statements_init && queued_statements.size > 0) {
+        data = ios_take_buffer(&queued_statements, &n); // n counts a terminating NUL
+        flushed_statements_size += n - 1;
+    }
+    size_t flushed = flushed_statements_size;
+    JL_UNLOCK_NOGC(&queued_statements_lock);
+    if (data != NULL) {
+        jl_write_precompile_statement_stream(data, n - 1);
+        free(data);
+    }
+    return flushed;
 }
 
 JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n)
