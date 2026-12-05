@@ -2027,6 +2027,35 @@ precompile_test_harness("Recursive types") do load_path
     end
 end
 
+@testset "a compile hint stands for a call" begin
+    # A `Type{A}` argument slot of a hint means the argument `A`, which a call keys by
+    # egality. Every way of giving the hint names that one specialization.
+    hint_type(::Type{T}) where {T} = T
+    m = only(methods(hint_type))
+    callsig = Tuple{typeof(hint_type), Core.TypeEgal{Int}}
+    @test precompile(hint_type, (Type{Int},), m)
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+    @test precompile(hint_type, (Type{Int},))
+    @test Base.isprecompilable(hint_type, (Type{Int},))
+    @test precompile(callsig)
+    @test hint_type(Int) === Int
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+
+    @test Base.hint_call_signature(Tuple{typeof(hint_type), Type{Int}, Vararg{Type{Int}}}) ===
+        Tuple{typeof(hint_type), Core.TypeEgal{Int}, Vararg{Type{Int}}}
+    @test Base.hint_call_signature(callsig) === callsig
+
+    # A hint may be any type, and only a `Tuple` type has argument slots (#62692)
+    hint_minus(a::T, b::T) where {T<:Integer} = a - b
+    @test precompile(Tuple{typeof(hint_minus), T, T} where T<:Union{Int64, UInt64}) isa Bool
+    @test precompile(Tuple{typeof(identity), T} where T) isa Bool
+    @test precompile(Union{Tuple{typeof(sin), Float64}, Tuple{typeof(cos), Float64}}) isa Bool
+    @test Base.hint_call_signature(Pair{Type{Some}, Type{Int}}) === Pair{Type{Some}, Type{Int}}
+    @test !precompile(Pair{Type{Some}, Type{Int}})
+    @test !Base.isprecompilable(Pair{Type{Some}, Type{Int}})
+    @test precompile(Tuple{typeof(hint_minus), Int64, Int64})
+end
+
 @testset "issue 46778" begin
     f46778(::Any, ::Type{Int}) = 1
     f46778(::Any, ::DataType) = 2
