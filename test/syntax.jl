@@ -4952,10 +4952,13 @@ end
     # JuliaSyntax answers from a table, made from the tokenizer's answers
     _JS = OperatorQueries._JS
     @test isempty(filter(s -> _JS.operator_info(s) != _JS._operator_info(s), cands))
+    @test all(c -> _JS._is_valid_opsuffix(c) == _JS.Tokenize.isopsuffix(c),
+              (Char(u) for u in 0x00:0x10ffff if !(0xd800 <= u <= 0xdfff)))
     # (a suffix character is one that is valid UTF-8)
     @test _JS.operator_info("+\xe2\x82\x81").isop # +₁
     @test all(s -> _JS.operator_info(s) == _JS.NOT_AN_OP,
-              ["", "+\xb2", "+\xe2\x82", "+\xe2\x82\x81\x81", "+\xc0\x81", "+\xed\xa0\x80", "\xe2\x82\x81", ".\xe2\x82\x81"])
+              ["", "+\xb2", "+\xe2\x82", "+\xe2\x82\x81\x81", "+\xe2\x82\x81\x81\x81", "+\xf0\x82\x81",
+               "+\xc0\x81", "+\xed\xa0\x80", "\xe2\x82\x81", ".\xe2\x82\x81"])
     # Base asks JuliaSyntax (n.b. each name it is asked about becomes a Symbol)
     ops = filter(s -> OperatorQueries.juliasyntax_info(s)[1], cands)[1:min(end, 5000)]
     sample = [ops; ["x", "if", "foo", "in", "isa", "where"]]

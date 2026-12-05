@@ -193,7 +193,8 @@ end
 # the base in a table of `_operator_info`'s answers for it in these four forms,
 # which has every base for which they are not all `NOT_AN_OP`. The table is
 # made when this file is loaded, which takes the tokenizer a fraction of a
-# second.
+# second, as code: a tree of comparisons of the base, as a number, with those
+# of the table, with the answers in its leaves.
 
 # Every base that the tokenizer could make an operator of: a string of ASCII
 # operator characters (the longest are `>>>=` and `<-->`), any other operator
@@ -232,10 +233,10 @@ function _operator_key(p::Ptr{UInt8}, n::Int)
 end
 _operator_key(s::String) = GC.@preserve s _operator_key(pointer(s), sizeof(s))
 
-# For each base, `_operator_info`'s answers for it plain, with a `.` prefix,
-# with suffix characters, and with both
+# For each base, as a number, `_operator_info`'s answers for it plain, with a
+# `.` prefix, with suffix characters, and with both, sorted by the base
 function _operator_table()
-    table = Dict{UInt64,NTuple{4,OperatorInfo}}()
+    table = Pair{UInt64,NTuple{4,OperatorInfo}}[]
     for base in _operator_base_candidates()
         # a name that starts with a single `.` has that as a prefix, and one
         # that starts with `..` has none (`..+`)
@@ -247,23 +248,68 @@ function _operator_table()
                  prefixable ? _operator_info("." * base * "₁") : NOT_AN_OP)
         all(==(NOT_AN_OP), infos) && continue
         @assert sizeof(base) <= _OPERATOR_KEY_MAXLEN
-        table[_operator_key(base)] = infos
+        push!(table, _operator_key(base) => infos)
     end
-    return table
+    return sort!(table, by=first)
 end
-const _OPERATOR_TABLE = _operator_table()
-# the names that start with a single `.` that is not a prefix
-const _DOT_OPERATORS = Dict(_operator_key(s) => _operator_info(s) for s in (".", ".=", ".'"))
+
+# An expression that is `leaf(i)` for the index `i` of the last of the sorted
+# `keys` that is `<= x`, or 0 if there is none, which it finds by comparisons
+function _search_expr(x::Symbol, keys::Vector, leaf, lo::Int=0, hi::Int=length(keys))
+    lo == hi && return leaf(lo)
+    mid = (lo + hi + 1) >>> 1
+    return :($x < $(keys[mid]) ? $(_search_expr(x, keys, leaf, lo, mid - 1)) :
+                                 $(_search_expr(x, keys, leaf, mid, hi)))
+end
+
+# The operator suffix characters, as the sorted ranges `lo => hi`
+function _opsuffix_ranges()
+    ranges = Pair{Char,Char}[]
+    for u in UInt32(0):UInt32(0x10ffff)
+        (0xd800 <= u <= 0xdfff) && continue
+        c = Char(u)
+        Tokenize.isopsuffix(c) || continue
+        if !isempty(ranges) && UInt32(last(ranges[end])) + 1 == u
+            ranges[end] = first(ranges[end]) => c
+        else
+            push!(ranges, c => c)
+        end
+    end
+    return ranges
+end
+
+let table = _operator_table(),
+    dots = sort!([_operator_key(s) => _operator_info(s) for s in (".", ".=", ".'")], by=first),
+    suffixes = _opsuffix_ranges()
+    # `_operator_info`'s answer for the base `key` in the form `form` (1:4,
+    # as in `_operator_table`)
+    @eval function _base_operator_info(key::UInt64, form::Int)
+        $(_search_expr(:key, first.(table),
+            i -> i == 0 ? NOT_AN_OP : :(key == $(table[i][1]) ? $(table[i][2])[form] : NOT_AN_OP)))
+    end
+    # that for the names that start with a single `.` that is not a prefix
+    @eval function _dot_operator_info(key::UInt64)
+        $(_search_expr(:key, first.(dots),
+            i -> i == 0 ? nothing : :(key == $(dots[i][1]) ? $(dots[i][2]) : nothing)))
+    end
+    # `Tokenize.isopsuffix(c)` for a valid `c` (n.b. a `Char` compares as its
+    # UTF-8 bytes, which is as its code point if it is valid)
+    @eval function _is_valid_opsuffix(c::Char)
+        $(_search_expr(:c, first.(suffixes), i -> i == 0 ? false : :(c <= $(last(suffixes[i])))))
+    end
+end
 
 # The size in bytes of the last character of the `n` bytes at `p`, if it is an
 # operator suffix character (valid UTF-8, of more than one byte), or 0
 function _opsuffix_size(p::Ptr{UInt8}, n::Int)
+    unsafe_load(p, n) < 0x80 && return 0 # (ASCII)
     u = UInt32(0) # a Char is its UTF-8 bytes, from the most significant one
     for i in 0:min(n, 4) - 1
         b = unsafe_load(p, n - i)
         u = (u >> 8) | (UInt32(b) << 24)
-        if b & 0xc0 != 0x80 # the first byte of the character
-            return Tokenize.isopsuffix(reinterpret(Char, u)) ? i + 1 : 0
+        if b & 0xc0 != 0x80 # the first byte of the character, which says how many it has
+            c = reinterpret(Char, u)
+            return leading_ones(b) == i + 1 && isvalid(c) && _is_valid_opsuffix(c) ? i + 1 : 0
         end
     end
     return 0
@@ -275,7 +321,7 @@ function _lookup_operator_info(p::Ptr{UInt8}, n::Int)
     dotted = unsafe_load(p) == UInt8('.')
     if dotted
         if n <= 2
-            info = get(_DOT_OPERATORS, _operator_key(p, n), nothing)
+            info = _dot_operator_info(_operator_key(p, n))
             info === nothing || return info
         end
         dotted = n == 1 || unsafe_load(p, 2) != UInt8('.')
@@ -290,9 +336,7 @@ function _lookup_operator_info(p::Ptr{UInt8}, n::Int)
         suffixed = true
     end
     0 < len <= _OPERATOR_KEY_MAXLEN || return NOT_AN_OP
-    infos = get(_OPERATOR_TABLE, _operator_key(base, len), nothing)
-    infos === nothing && return NOT_AN_OP
-    return infos[1 + Int(dotted) + 2 * Int(suffixed)]
+    return _base_operator_info(_operator_key(base, len), 1 + Int(dotted) + 2 * Int(suffixed))
 end
 
 # (`operator_info` is not propagated into with constants: Base's printing asks
