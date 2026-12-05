@@ -453,7 +453,12 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
     if (options.enable_loop_optimizations) {
         {
             LoopPassManager LPM;
-            LPM.addPass(LowerSIMDLoopPass());
+            // Loop passes require LoopSimplify and LCSSA form, which is costly to
+            // establish for loops with many exits (#65432), so avoid them below -O2
+            if (getSpeedupLevel(O) >= 2)
+                LPM.addPass(LowerSIMDLoopPass());
+            else
+                FPM.addPass(LowerSIMDLoopPass());
             if (getSpeedupLevel(O) >= 2) {
                 LPM.addPass(LoopInstSimplifyPass());
                 LPM.addPass(LoopSimplifyCFGPass());
@@ -470,7 +475,8 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
             }
             invokeLateLoopOptimizationCallbacks(LPM, PB, O);
             //We don't know if the loop callbacks support MSSA
-            FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */true));
+            if (!LPM.isEmpty())
+                FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */true));
         }
         if (getSpeedupLevel(O) >= 2) {
             // Fully unroll small constant-trip loops before IRCE splits them into
@@ -486,8 +492,8 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
         }
         {
             LoopPassManager LPM;
-            LPM.addPass(BeforeLoopSimplificationMarkerPass());
             if (getSpeedupLevel(O) >= 2) {
+                LPM.addPass(BeforeLoopSimplificationMarkerPass());
                 LPM.addPass(LoopIdiomRecognizePass());
                 LPM.addPass(IndVarSimplifyPass());
                 LPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial*/true, true));
@@ -497,7 +503,8 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
                 LPM.addPass(LoopFullUnrollPass());
             }
             invokeLoopOptimizerEndCallbacks(LPM, PB, O);
-            LPM.addPass(AfterLoopSimplificationMarkerPass());
+            if (getSpeedupLevel(O) >= 2)
+                LPM.addPass(AfterLoopSimplificationMarkerPass());
             FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
             FPM.addPass(InstCombinePass());
             // Must come before IndVarSimplify, whose LFTR can turn the latch into an
@@ -505,7 +512,8 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
             if (getSpeedupLevel(O) >= 2)
                 FPM.addPass(IRCEWithCleanupPass());
             //We don't know if the loop end callbacks support MSSA
-            FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */false));
+            if (!LPM.isEmpty())
+                FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */false));
         }
     }
     FPM.addPass(AfterLoopOptimizationMarkerPass());

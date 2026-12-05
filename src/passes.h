@@ -96,6 +96,8 @@ struct JuliaLICMPass : OptionalPassInfoMixin<JuliaLICMPass> {
 struct LowerSIMDLoopPass : OptionalPassInfoMixin<LowerSIMDLoopPass> {
     PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM,
                           LoopStandardAnalysisResults &AR, LPMUpdater &U) JL_NOTSAFEPOINT;
+    // Runs on all loops of the function without requiring LoopSimplify or LCSSA form
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };
 
 #define MODULE_MARKER_PASS(NAME) \
