@@ -4025,7 +4025,7 @@ f(x) = yt(x)
          thunk with-static-parameters toplevel-only
          global globalref global-if-global assign-const-if-global isglobal thismodule thisfunction
          const atomic null true false ssavalue toplevel module lambda
-         error gc_preserve_begin gc_preserve_end export public inline noinline purity)))
+         error gc_preserve_begin gc_preserve_end export public inline noinline purity fastmath)))
 
 (define (local-in? s lam (tab #f))
   (or (and tab (has? tab s))
@@ -5429,7 +5429,7 @@ f(x) = yt(x)
                (cons (car e) args)))
 
             ;; metadata expressions
-            ((lineinfo line meta inbounds loopinfo gc_preserve_end aliasscope popaliasscope inline noinline purity)
+            ((lineinfo line meta inbounds loopinfo gc_preserve_end aliasscope popaliasscope inline noinline purity fastmath)
              (let ((have-ret? (and (pair? code) (pair? (car code)) (eq? (caar code) 'return))))
                (cond ((eq? (car e) 'line)
                       (set! current-loc e)

@@ -273,6 +273,8 @@ void jl_init_common_symbols(void)
     jl_aggressive_constprop_sym = jl_symbol("aggressive_constprop");
     jl_no_constprop_sym = jl_symbol("no_constprop");
     jl_purity_sym = jl_symbol("purity");
+    jl_fastmath_sym = jl_symbol("fastmath");
+    jl_inherit_fastmath_sym = jl_symbol("inherit_fastmath");
     jl_isdefined_sym = jl_symbol("isdefined");
     jl_nospecialize_sym = jl_symbol("nospecialize");
     jl_specialize_sym = jl_symbol("specialize");

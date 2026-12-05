@@ -817,6 +817,7 @@ void jl_init_engine(void) JL_NOTSAFEPOINT;
 void jl_engine_sweep(jl_ptls_t *gc_all_tls_states) JL_NOTSAFEPOINT;
 int jl_engine_hasreserved(jl_method_instance_t *m, jl_value_t *owner) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve_fpflags(jl_method_instance_t *m, jl_value_t *owner, uint8_t fpflags) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode, uint8_t trim_mode) JL_CANSAFEPOINT;
@@ -837,6 +838,13 @@ jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, 
 jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit(jl_method_instance_t *mi, jl_value_t *owner) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit_fpflags(jl_method_instance_t *mi, jl_value_t *owner, uint8_t fpflags) JL_CANSAFEPOINT;
+// Whether `ci` is code of the native pipeline without inherited fast-math flags,
+// i.e. code that may be used for dispatch
+STATIC_INLINE int jl_is_plain_native_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    return ci->owner == jl_nothing && ci->fpflags == 0;
+}
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
         jl_method_instance_t *mi, jl_value_t *owner,
         jl_value_t *rettype, jl_value_t *exctype,
@@ -1862,6 +1870,7 @@ JL_DLLEXPORT jl_methcache_t *jl_new_method_cache(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_specialization1(jl_tupletype_t *types JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
 jl_method_instance_t *jl_get_specialized(jl_method_t *m, jl_value_t *types, jl_svec_t *sp) JL_CANSAFEPOINT JL_PROPAGATES_ROOT;
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred(jl_value_t *owner, jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t min_world, size_t max_world) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_rettype_inferred_fpflags(jl_value_t *owner, uint8_t fpflags, jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t min_world, size_t max_world) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred_native(jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_method_compiled(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_methtable_lookup(jl_value_t *type, size_t world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
@@ -2598,6 +2607,8 @@ JL_DLLEXPORT int jl_isabspath(const char *in) JL_NOTSAFEPOINT;
     XX(propagate_inbounds_sym) \
     XX(public_sym) \
     XX(purity_sym) \
+    XX(fastmath_sym) \
+    XX(inherit_fastmath_sym) \
     XX(quote_sym) \
     XX(release_sym) \
     XX(return_sym) \
@@ -2766,6 +2777,25 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 #define IR_FLAG_INBOUNDS 0x01
 // This statement is proven :reset_safe (sync with Compiler/src/optimize.jl)
 #define IR_FLAG_RESET_SAFE (1 << 14)
+
+// Individual floating-point fast-math flags, as encoded by Julia code
+// (sync with base/fastmath.jl). The bit order happens to match LLVM's
+// FastMathFlags but codegen maps them explicitly.
+// These are permissions: dropping any of them is always semantically valid.
+#define JL_FASTMATH_REASSOC  (1u << 0)
+#define JL_FASTMATH_NNAN     (1u << 1)
+#define JL_FASTMATH_NINF     (1u << 2)
+#define JL_FASTMATH_NSZ      (1u << 3)
+#define JL_FASTMATH_ARCP     (1u << 4)
+#define JL_FASTMATH_CONTRACT (1u << 5)
+#define JL_FASTMATH_AFN      (1u << 6)
+#define JL_FASTMATH_ALL      ((1u << 7) - 1)
+// In a `@fastmath` region marker (`@fastmath :disable`) and in statement flags:
+// the code runs without the flags of enclosing regions and of the caller
+#define JL_FASTMATH_DISABLE  (1u << 7)
+// Statement flags (ssaflags) hold the fast-math flags a statement runs with at this shift
+// (sync with Compiler/src/optimize.jl)
+#define IR_FLAG_FASTMATH_SHIFT 21
 
 JL_DLLIMPORT void jl_generate_fptr_for_unspecialized(jl_code_instance_t *unspec) JL_CANSAFEPOINT;
 JL_DLLIMPORT int jl_compile_codeinst(jl_code_instance_t *unspec) JL_CANSAFEPOINT;

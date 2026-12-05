@@ -783,12 +783,27 @@ function compileable_specialization(code::Union{MethodInstance,CodeInstance}, ef
     end
     # prefer using a CodeInstance gotten from the cache, since that is where the invoke target should get compiled to normally
     # TODO: can this code be gotten directly from inference sometimes?
-    cached = get(code_cache(state), mi_invoke, nothing)
-    if cached isa CodeInstance
-        code = cached
+    if code isa CodeInstance && code.fpflags != 0 && is_fastmath_unused(code)
+        # The code does not depend on the fast-math flags, call the version without them
+        cached = get(InternalCodeCache(code.owner, get_inference_world(state.interp)), mi_invoke, nothing)
+        code = cached isa CodeInstance ? cached : mi_invoke
+    elseif code isa CodeInstance && ci_fastmath_flags(code) != fastmath_flags(state.interp)
+        # The callee was inferred for other fast-math flags than the caller (see `fastmath_interp`),
+        # e.g. flagged code called from native code or native code called from flagged code:
+        # don't replace it with the code for the caller's flags.
+        if mi !== mi_invoke
+            cached = get(InternalCodeCache(code.owner, get_inference_world(state.interp);
+                                           fpflags=ci_fastmath_flags(code)), mi_invoke, nothing)
+            cached isa CodeInstance && (code = cached)
+        end
     else
-        #println("missing code for ", mi_invoke, " for ", mi)
-        code = mi_invoke
+        cached = get(code_cache(state), mi_invoke, nothing)
+        if cached isa CodeInstance
+            code = cached
+        else
+            #println("missing code for ", mi_invoke, " for ", mi)
+            code = mi_invoke
+        end
     end
     add_inlining_edge!(et, code) # to the code and edges
     return InvokeCase(code, effects, info)

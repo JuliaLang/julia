@@ -1011,20 +1011,25 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         if numchildren(ex) >= 1
             # Certain blessed forms are allowed to share a meta expression;
             # others (nkw, optlevel) treat ex[1] as head and ex[2:end] as args
-            if head(ex[1]) === :purity ||
+            if head(ex[1]) === :purity || head(ex[1]) === :inherit_fastmath ||
                 head(ex[1]) === :symbol && syntax_name(ex[1]) in (
                     "inline", "noinline", "propagate_inbounds",
                     "nospecializeinfer", "aggressive_constprop", "no_constprop")
+                # `inherit_fastmath` stays in the code for `jl_method_set_source`
+                kept = SyntaxList()
                 for c in children(ex)
                     if head(c) === :purity
                         old = get(ctx.meta, :purity, UInt16(0))::UInt16
                         ctx.meta[:purity] = (old | purity_expr_to_flags(c))::UInt16
                     elseif head(c) === :symbol
                         ctx.meta[Symbol(syntax_name(c))] = true
+                    elseif head(c) === :inherit_fastmath
+                        push!(kept, c)
                     else
                         @jl_assert false c
                     end
                 end
+                isempty(kept) || emit(ctx, @ast(ctx, ex, [:meta kept...]))
             else
                 emit(ctx, ex)
             end
@@ -1038,7 +1043,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             end
         end
     elseif k == :inbounds || k == :inbounds_pop ||
-        k == :inline || k == :noinline || k == :purity ||
+        k == :inline || k == :noinline || k == :purity || k == :fastmath ||
         k == :aliasscope || k == :popaliasscope
         emit(ctx, ex) # if absorbed in flags, converted to nothing later
         if needs_value

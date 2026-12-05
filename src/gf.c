@@ -430,7 +430,7 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
-        if (codeinst->owner != jl_nothing)
+        if (!jl_is_plain_native_ci(codeinst))
             continue;
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
             if (emit_codeinst_and_edges(codeinst) && jl_atomic_load_relaxed(&codeinst->invoke) != NULL)
@@ -641,7 +641,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
             jl_atomic_load_relaxed(&codeinst->max_world) >= max_world &&
-            jl_egal(codeinst->owner, owner) &&
+            jl_egal(codeinst->owner, owner) && codeinst->fpflags == 0 &&
             jl_egal(codeinst->rettype, rettype)) {
             if (di == NULL)
                 return codeinst;
@@ -696,6 +696,7 @@ JL_DLLEXPORT int jl_is_ci_equiv(jl_code_instance_t *ci JL_PROPAGATES_ROOT, jl_co
     if ((!jl_atomic_load_relaxed(&codeinst->inferred)) == (!jl_atomic_load_relaxed(&ci->inferred)) &&
         jl_egal(codeinst->def, def) &&
         jl_egal(codeinst->owner, owner) &&
+        codeinst->fpflags == ci->fpflags &&
         jl_egal(codeinst->rettype, rettype)) {
         if (!target_world || jl_atomic_load_relaxed(&codeinst->invoke) != NULL) {
             size_t min_world = jl_atomic_load_relaxed(&ci->min_world);
@@ -742,6 +743,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
             jl_code_instance_type);
     codeinst->def = (jl_value_t*)mi;
     codeinst->owner = owner;
+    codeinst->fpflags = 0;
     jl_atomic_store_relaxed(&codeinst->edges, edges);
     jl_atomic_store_relaxed(&codeinst->min_world, min_world);
     jl_atomic_store_relaxed(&codeinst->max_world, max_world);
@@ -810,7 +812,13 @@ JL_DLLEXPORT void jl_fill_codeinst(
 
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit(jl_method_instance_t *mi, jl_value_t *owner)
 {
+    return jl_new_codeinst_uninit_fpflags(mi, owner, 0);
+}
+
+JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit_fpflags(jl_method_instance_t *mi, jl_value_t *owner, uint8_t fpflags)
+{
     jl_code_instance_t *codeinst = jl_new_codeinst(mi, owner, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL);
+    codeinst->fpflags = fpflags & JL_FASTMATH_ALL; // set before the CodeInstance is published
     jl_atomic_store_relaxed(&codeinst->min_world, 1); // sentinel: temporarily invalid so jl_fill_codeinst can assert correct initial state
     return codeinst;
 }
@@ -4347,12 +4355,13 @@ JL_DLLEXPORT jl_method_instance_t *jl_get_unspecialized(jl_method_t *def JL_PROP
     return unspec;
 }
 
-STATIC_INLINE jl_value_t *_jl_rettype_inferred(jl_value_t *owner, jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
+STATIC_INLINE jl_value_t *_jl_rettype_inferred(jl_value_t *owner, uint8_t fpflags, jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
             max_world <= jl_atomic_load_relaxed(&codeinst->max_world) &&
+            codeinst->fpflags == fpflags &&
             jl_egal(codeinst->owner, owner)) {
 
             jl_value_t *code = jl_atomic_load_relaxed(&codeinst->inferred);
@@ -4366,12 +4375,17 @@ STATIC_INLINE jl_value_t *_jl_rettype_inferred(jl_value_t *owner, jl_method_inst
 
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred(jl_value_t *owner, jl_method_instance_t *mi, size_t min_world, size_t max_world)
 {
-    return (jl_value_t*)_jl_rettype_inferred(owner, mi, min_world, max_world);
+    return (jl_value_t*)_jl_rettype_inferred(owner, 0, mi, min_world, max_world);
+}
+
+JL_DLLEXPORT jl_value_t *jl_rettype_inferred_fpflags(jl_value_t *owner, uint8_t fpflags, jl_method_instance_t *mi, size_t min_world, size_t max_world)
+{
+    return (jl_value_t*)_jl_rettype_inferred(owner, fpflags, mi, min_world, max_world);
 }
 
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred_native(jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
 {
-    return (jl_value_t*)_jl_rettype_inferred(jl_nothing, mi, min_world, max_world);
+    return (jl_value_t*)_jl_rettype_inferred(jl_nothing, 0, mi, min_world, max_world);
 }
 
 JL_DLLEXPORT jl_value_t *(*const jl_rettype_inferred_addr)(jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT = jl_rettype_inferred_native;
@@ -4380,7 +4394,7 @@ STATIC_INLINE jl_callptr_t jl_method_compiled_callptr(jl_method_instance_t *mi, 
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
-        if (codeinst->owner != jl_nothing)
+        if (!jl_is_plain_native_ci(codeinst))
             continue;
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
             jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
@@ -4857,7 +4871,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
             // Something went wrong. Bail to the fallback path.
             codeinst = NULL;
         }
-        else if (did_compile && codeinst->owner == jl_nothing) {
+        else if (did_compile && jl_is_plain_native_ci(codeinst)) {
             record_precompile_statement(mi, compile_time, is_recompile);
         }
         JL_GC_POP();

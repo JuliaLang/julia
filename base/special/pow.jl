@@ -4,55 +4,63 @@ end
 
 # @constprop aggressive to help the compiler see the switch between the integer and float
 # variants for callers with constant `y`
-@constprop :aggressive function ^(x::Float64, y::Float64)
-    xu = reinterpret(UInt64, x)
-    xu == reinterpret(UInt64, 1.0) && return 1.0
-    # Exponents greater than this will always overflow or underflow.
-    # Note that NaN can pass through this, but that will end up fine.
-    if !(abs(y)<0x1.8p62)
-        isnan(y) && return y
-        y = sign(y)*0x1.8p62
+@constprop :aggressive Base.@inherit_fastmath function ^(x::Float64, y::Float64)
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        xu = reinterpret(UInt64, x)
+        xu == reinterpret(UInt64, 1.0) && return 1.0
+        # Exponents greater than this will always overflow or underflow.
+        # Note that NaN can pass through this, but that will end up fine.
+        if !(abs(y)<0x1.8p62)
+            isnan(y) && return y
+            y = sign(y)*0x1.8p62
+        end
+        yint = unsafe_trunc(Int64, y) # This is actually safe since julia freezes the result
+        yisint = y == yint
+        if yisint
+            yint == 0 && return 1.0
+            use_power_by_squaring(yint) && return @noinline pow_body(x, yint)
+        end
+        2*xu==0 && return abs(y)*Inf*(!(y>0)) # if x === +0.0 or -0.0 (Inf * false === 0.0)
+        s = 1
+        if x < 0
+            !yisint && throw_exp_domainerror(x) # y isn't an integer
+            s = ifelse(isodd(yint), -1, 1)
+        end
+        !Base._isfinite(x, flags) && return copysign(x,s)*(y>0 || isnan(x))           # x is inf or NaN
+        return copysign(pow_body(abs(x), y), s)
     end
-    yint = unsafe_trunc(Int64, y) # This is actually safe since julia freezes the result
-    yisint = y == yint
-    if yisint
-        yint == 0 && return 1.0
-        use_power_by_squaring(yint) && return @noinline pow_body(x, yint)
-    end
-    2*xu==0 && return abs(y)*Inf*(!(y>0)) # if x === +0.0 or -0.0 (Inf * false === 0.0)
-    s = 1
-    if x < 0
-        !yisint && throw_exp_domainerror(x) # y isn't an integer
-        s = ifelse(isodd(yint), -1, 1)
-    end
-    !isfinite(x) && return copysign(x,s)*(y>0 || isnan(x))           # x is inf or NaN
-    return copysign(pow_body(abs(x), y), s)
 end
 
 # @constprop aggressive to help the compiler see the switch between the integer and float
 # variants for callers with constant `y`
-@constprop :aggressive function ^(x::T, y::T) where T <: Union{Float16, Float32}
-    x == 1 && return one(T)
-    # Exponents greater than this will always overflow or underflow.
-    # Note that NaN can pass through this, but that will end up fine.
-    max_exp = T == Float16 ? T(3<<14) : T(0x1.Ap30)
-    if !(abs(y)<max_exp)
-        isnan(y) && return y
-        y = sign(y)*max_exp
+@constprop :aggressive Base.@inherit_fastmath function ^(x::T, y::T) where T <: Union{Float16, Float32}
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        x == 1 && return one(T)
+        # Exponents greater than this will always overflow or underflow.
+        # Note that NaN can pass through this, but that will end up fine.
+        max_exp = T == Float16 ? T(3<<14) : T(0x1.Ap30)
+        if !(abs(y)<max_exp)
+            isnan(y) && return y
+            y = sign(y)*max_exp
+        end
+        yint = unsafe_trunc(Int32, y) # This is actually safe since julia freezes the result
+        yisint = y == yint
+        if yisint
+            yint == 0 && return one(T)
+            use_power_by_squaring(yint) && return pow_body(x, yint)
+        end
+        s = 1
+        if x < 0
+            !yisint && throw_exp_domainerror(x) # y isn't an integer
+            s = ifelse(isodd(yint), -1, 1)
+        end
+        !Base._isfinite(x, flags) && return copysign(x,s)*(y>0 || isnan(x)) # x is inf or NaN
+        return copysign(pow_body(abs(x), y), s)
     end
-    yint = unsafe_trunc(Int32, y) # This is actually safe since julia freezes the result
-    yisint = y == yint
-    if yisint
-        yint == 0 && return one(T)
-        use_power_by_squaring(yint) && return pow_body(x, yint)
-    end
-    s = 1
-    if x < 0
-        !yisint && throw_exp_domainerror(x) # y isn't an integer
-        s = ifelse(isodd(yint), -1, 1)
-    end
-    !isfinite(x) && return copysign(x,s)*(y>0 || isnan(x)) # x is inf or NaN
-    return copysign(pow_body(abs(x), y), s)
 end
 
 @constprop :aggressive @inline function ^(x::Float64, n::Integer)

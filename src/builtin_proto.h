@@ -15,6 +15,7 @@ extern "C" {
     XX(_compute_sparams,"_compute_sparams") \
     XX(_equiv_typedef,"_equiv_typedef") \
     XX(_expr,"_expr") \
+    XX(_fastmath_flags,"_fastmath_flags") \
     XX(_import, "_import") \
     XX(_new_cancel_source,"_new_cancel_source") \
     XX(_primitivetype,"_primitivetype") \

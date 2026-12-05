@@ -8,6 +8,7 @@
 typedef struct {
     jl_method_instance_t *mi;
     jl_value_t *owner;
+    uint8_t fpflags;
 } infer_key_t;
 
 typedef struct {
@@ -19,37 +20,54 @@ typedef struct {
 static htable_t native_reservations;
 // map from (foreign) owner to reservation map (which is a map from MI to threadid)
 static htable_t foreign_reservations;
+// reservation maps for code with inherited fast-math flags (`fpflags != 0`), indexed by the flags:
+// for native code, and as a map from (foreign) owner to such an array
+static htable_t *native_fastmath_reservations[JL_FASTMATH_ALL + 1];
+static htable_t foreign_fastmath_reservations;
 
 static uv_mutex_t engine_lock; // n.b. this lock is only ever held briefly
 static uv_cond_t engine_wait; // but it may be waiting a while in this state
 // vector of which threads are blocked and which lease they need
 static arraylist_t awaiting; // (this could be merged into ptls also)
 
-static htable_t *reservation_map_for_owner(jl_value_t *owner) JL_NOTSAFEPOINT
+static htable_t *reservation_map_for_owner(jl_value_t *owner, uint8_t fpflags) JL_NOTSAFEPOINT
 {
-    if (owner == jl_nothing)
-        return &native_reservations;
-    htable_t **reservations = (htable_t **)ptrhash_bp(&foreign_reservations, owner);
-    if (*reservations == HT_NOTFOUND)
-        *reservations = htable_new((htable_t*)malloc_s(sizeof(htable_t)), 1);
-    return *reservations;
+    if (fpflags == 0) {
+        if (owner == jl_nothing)
+            return &native_reservations;
+        htable_t **reservations = (htable_t **)ptrhash_bp(&foreign_reservations, owner);
+        if (*reservations == HT_NOTFOUND)
+            *reservations = htable_new((htable_t*)malloc_s(sizeof(htable_t)), 1);
+        return *reservations;
+    }
+    htable_t **maps = native_fastmath_reservations;
+    if (owner != jl_nothing) {
+        htable_t ***pmaps = (htable_t ***)ptrhash_bp(&foreign_fastmath_reservations, owner);
+        if (*pmaps == HT_NOTFOUND)
+            *pmaps = (htable_t **)calloc_s(sizeof(htable_t*) * (JL_FASTMATH_ALL + 1));
+        maps = *pmaps;
+    }
+    assert(fpflags <= JL_FASTMATH_ALL);
+    if (maps[fpflags] == NULL)
+        maps[fpflags] = htable_new((htable_t*)malloc_s(sizeof(htable_t)), 1);
+    return maps[fpflags];
 }
 
-static reservation_info_t *get_reservation(jl_method_instance_t *mi, jl_value_t *owner) JL_NOTSAFEPOINT
+static reservation_info_t *get_reservation(jl_method_instance_t *mi, jl_value_t *owner, uint8_t fpflags) JL_NOTSAFEPOINT
 {
-    htable_t *reservations = reservation_map_for_owner(owner);
+    htable_t *reservations = reservation_map_for_owner(owner, fpflags);
     return (reservation_info_t *)ptrhash_get(reservations, mi);
 }
 
-static void remove_reservation(jl_method_instance_t *mi, jl_value_t *owner) JL_NOTSAFEPOINT
+static void remove_reservation(jl_method_instance_t *mi, jl_value_t *owner, uint8_t fpflags) JL_NOTSAFEPOINT
 {
-    htable_t *reservations = reservation_map_for_owner(owner);
+    htable_t *reservations = reservation_map_for_owner(owner, fpflags);
     ptrhash_remove(reservations, mi);
 }
 
 static reservation_info_t *try_insert_reservation(infer_key_t key, reservation_info_t to_insert, int *inserted) JL_NOTSAFEPOINT
 {
-    htable_t *reservations = reservation_map_for_owner(key.owner);
+    htable_t *reservations = reservation_map_for_owner(key.owner, key.fpflags);
     reservation_info_t **record = (reservation_info_t **)ptrhash_bp(reservations, key.mi);
     reservation_info_t *info = *record;
     if (info == HT_NOTFOUND) {
@@ -65,9 +83,14 @@ static reservation_info_t *try_insert_reservation(infer_key_t key, reservation_i
 
 jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *mi, jl_value_t *owner)
 {
+    return jl_engine_reserve_fpflags(mi, owner, 0);
+}
+
+jl_code_instance_t *jl_engine_reserve_fpflags(jl_method_instance_t *mi, jl_value_t *owner, uint8_t fpflags)
+{
     jl_task_t *ct = jl_current_task;
     ct->ptls->engine_nqueued++; // disables finalizers until inference is finished on this method graph
-    jl_code_instance_t *ci = jl_new_codeinst_uninit(mi, owner); // allocate a placeholder
+    jl_code_instance_t *ci = jl_new_codeinst_uninit_fpflags(mi, owner, fpflags); // allocate a placeholder
     JL_GC_PUSH1(&ci);
     int16_t tid = jl_atomic_load_relaxed(&ct->tid);
     int cond = 0;
@@ -84,7 +107,7 @@ jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *mi, jl_value_t *owne
         while (1) {
             int inserted = 0;
             reservation_info_t *info = try_insert_reservation(
-                (infer_key_t){ mi, owner }, (reservation_info_t){ tid, ci }, &inserted
+                (infer_key_t){ mi, owner, fpflags }, (reservation_info_t){ tid, ci }, &inserted
             );
             if (inserted)
                 break;
@@ -102,7 +125,7 @@ jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *mi, jl_value_t *owne
                 infer_key_t *key2 = (infer_key_t *)awaiting.items[wait_tid];
                 if (key2 == NULL)
                     break; // no cycle, since it is running
-                reservation_info_t *info2 = get_reservation(key2->mi, key2->owner);
+                reservation_info_t *info2 = get_reservation(key2->mi, key2->owner, key2->fpflags);
                 if (info2 == HT_NOTFOUND)
                     break; // no cycle, since it is about to resume
                 assert(wait_tid != info2->tid);
@@ -113,6 +136,7 @@ jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *mi, jl_value_t *owne
             infer_key_t *key = (infer_key_t *)malloc_s(sizeof(infer_key_t));
             key->mi = mi;
             key->owner = owner;
+            key->fpflags = fpflags;
             awaiting.items[tid] = key;
             uv_cond_wait(&engine_wait, &engine_lock);
             awaiting.items[tid] = NULL;
@@ -132,7 +156,7 @@ int jl_engine_hasreserved(jl_method_instance_t *mi, jl_value_t *owner)
 {
     jl_task_t *ct = jl_current_task;
     uv_mutex_lock(&engine_lock);
-    reservation_info_t *info = get_reservation(mi, owner);
+    reservation_info_t *info = get_reservation(mi, owner, 0);
     int found = info != HT_NOTFOUND && info->tid == jl_atomic_load_relaxed(&ct->tid);
     uv_mutex_unlock(&engine_lock);
     return found;
@@ -175,6 +199,20 @@ void jl_engine_sweep(jl_ptls_t *gc_all_tls_states)
         if (sweep_reservations(reservations, gc_all_tls_states))
             any = 1;
     }
+    for (size_t f = 0; f <= JL_FASTMATH_ALL; f++) {
+        if (native_fastmath_reservations[f] &&
+            sweep_reservations(native_fastmath_reservations[f], gc_all_tls_states))
+            any = 1;
+    }
+    for (size_t i = 0; i < foreign_fastmath_reservations.size; i += 2) {
+        if (foreign_fastmath_reservations.table[i+1] == HT_NOTFOUND)
+            continue;
+        htable_t **maps = (htable_t **)foreign_fastmath_reservations.table[i+1];
+        for (size_t f = 0; f <= JL_FASTMATH_ALL; f++) {
+            if (maps[f] && sweep_reservations(maps[f], gc_all_tls_states))
+                any = 1;
+        }
+    }
     if (any)
         uv_cond_broadcast(&engine_wait);
     uv_mutex_unlock(&engine_lock);
@@ -185,14 +223,14 @@ void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src)
     jl_task_t *ct = jl_current_task;
     uv_mutex_lock(&engine_lock);
     jl_method_instance_t *mi = jl_get_ci_mi(ci);
-    reservation_info_t *info = get_reservation(mi, ci->owner);
+    reservation_info_t *info = get_reservation(mi, ci->owner, ci->fpflags);
     if (info == HT_NOTFOUND || info->ci != ci) {
         uv_mutex_unlock(&engine_lock);
         return;
     }
     assert(jl_atomic_load_relaxed(&ct->tid) == info->tid);
     ct->ptls->engine_nqueued--; // re-enables finalizers, but doesn't immediately try to run them
-    remove_reservation(mi, ci->owner);
+    remove_reservation(mi, ci->owner, ci->fpflags);
     free(info);
     uv_cond_broadcast(&engine_wait);
     uv_mutex_unlock(&engine_lock);
@@ -204,5 +242,6 @@ void jl_init_engine(void)
     uv_cond_init(&engine_wait);
     htable_new(&native_reservations, 0);
     htable_new(&foreign_reservations, 0);
+    htable_new(&foreign_fastmath_reservations, 0);
     arraylist_new(&awaiting, 0);
 }

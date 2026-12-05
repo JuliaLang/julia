@@ -232,7 +232,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
         if !iszero(caller.cache_mode & CACHE_MODE_GLOBAL)
             code_cache(interp)[mi] = ci
         elseif !iszero(caller.cache_mode & CACHE_MODE_ROOT)
-            InternalCodeCache(ci.owner, caller.valid_worlds)[mi] = ci
+            InternalCodeCache(ci.owner, caller.valid_worlds; fpflags=ci_fastmath_flags(ci))[mi] = ci
         end
         # A globally committed exact CI becomes visible before its reservation is
         # released and any waiters wake. A publication loser is still filled as a
@@ -1185,7 +1185,8 @@ function add_cycle_backedge!(caller::InferenceState, frame::InferenceState)
 end
 
 function is_same_frame(interp::I, mi::MethodInstance, frame::InferenceState) where {I<:AbstractInterpreter}
-    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp::I)
+    return (mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp::I) &&
+            fastmath_flags(interp) == fastmath_flags(frame.interp::I))
 end
 
 function poison_callstack!(infstate::InferenceState, topmost::InferenceState)
@@ -1339,6 +1340,7 @@ function lookup_limited_result(
     limited === nothing && return nothing
     get_inference_world(interp) in proof_worlds(limited.proof) || return nothing
     cache_owner(caller.interp) === cache_owner(interp) || return nothing
+    fastmath_flags(caller.interp) == fastmath_flags(interp) || return nothing
     # The caller collects the limitation causes of the result, and only frames that finish
     # after the caller can resolve them.
     result = limited.result
@@ -1562,8 +1564,8 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
         if ci_from_engine !== nothing
             result.ci = ci_from_engine
         elseif !iszero(cache_mode & CACHE_MODE_GLOBAL)
-            result.ci = ccall(:jl_new_codeinst_uninit, Any, (Any, Any),
-                mi, cache_owner(interp))::CodeInstance
+            result.ci = ccall(:jl_new_codeinst_uninit_fpflags, Any, (Any, Any, UInt8),
+                mi, cache_owner(interp), fastmath_flags(interp) % UInt8)::CodeInstance
         end
         frame = InferenceState(result, cache_mode, interp) # always use the cache for edge targets
         if frame === nothing
@@ -1893,6 +1895,7 @@ function find_cached_ci(interp::AbstractInterpreter, cache::InternalCodeCache,
     while code !== nothing
         if (ci_worlds_cover(code, valid_worlds) &&
                 code.owner === cache.owner &&
+                ci_fastmath_flags(code) == cache.fpflags &&
                 isdefined(code, :inferred, :acquire) &&
                 ci_meets_requirement(interp, code, source_mode))
             return code
@@ -1908,6 +1911,7 @@ function ci_is_equivalent_winner(candidate::CodeInstance, ci::CodeInstance,
         ci_worlds_cover(candidate, valid_worlds) &&
         candidate.def === ci.def &&
         candidate.owner === ci.owner &&
+        candidate.fpflags === ci.fpflags &&
         isdefined(candidate, :inferred, :acquire) &&
         isdefined(candidate, :rettype) &&
         candidate.rettype === ci.rettype)
@@ -2475,6 +2479,8 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         callee = pop!(workqueue)
         ci_has_invoke(callee) && continue
         isinspected(workqueue, callee) && continue
+        # The interpreter for the cache of `callee`, which may be compiled for fast-math flags
+        callee_interp = fastmath_interp(workqueue.interp, ci_fastmath_flags(callee))
         if !has_valid_abi_sparams(get_ci_mi(callee))
             markinspected!(workqueue, callee)
             continue
@@ -2487,7 +2493,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         end
         src = ci_get_source(interp, callee)
         if !isa(src, CodeInfo)
-            newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
+            newcallee = typeinf_ext(callee_interp, callee.def, source_mode) # always SOURCE_MODE_ABI
             if newcallee isa CodeInstance
                 callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
                 callee in eager && push!(eager, newcallee)
@@ -2516,10 +2522,10 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
             valid_worlds = WorldRange(get_inference_world(workqueue.interp))
             cached = find_equivalent_cached_ci(
-                workqueue.interp, callee, valid_worlds)
+                callee_interp, callee, valid_worlds)
             if cached === nothing
                 # make sure callee is cached, as required by jl_add_codeinsts_to_jit
-                code_cache(workqueue.interp)[mi] = callee
+                code_cache(callee_interp)[mi] = callee
             else
                 # use an existing CI from the cache, if there is available one that is compatible
                 callee === ci && (ci = cached)
@@ -2528,7 +2534,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             # `callee` is about to be emitted while absent from the native
             # `mi.cache` chain; the executable cache it lives in must root it
             # for the lifetime of the process (see `jit_cache_root!`).
-            jit_cache_root!(code_cache(workqueue.interp), callee)
+            jit_cache_root!(code_cache(callee_interp), callee)
         end
         push!(codeinsts, callee)
         push!(srcs, src)
@@ -2623,6 +2629,8 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             callee = item
             isinspected(workqueue, callee) && continue
             mi = get_ci_mi(callee)
+            # The interpreter for the cache of `callee`, which may be compiled for fast-math flags
+            callee_interp = fastmath_interp(interp, ci_fastmath_flags(callee))
             if !has_valid_abi_sparams(mi)
                 markinspected!(workqueue, callee)
                 continue
@@ -2633,7 +2641,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             else
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
-                    newcallee = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
+                    newcallee = typeinf_ext(callee_interp, mi, SOURCE_MODE_GET_SOURCE)
                     if newcallee isa CodeInstance
                         @assert use_const_api(newcallee) || haskey(interp.codegen, newcallee)
                         push!(workqueue, newcallee)
@@ -2652,9 +2660,9 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 # try to reuse an existing CodeInstance from before to avoid making duplicates in the cache
                 if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
                     cached = find_equivalent_cached_ci(
-                        interp, callee, WorldRange(world))
+                        callee_interp, callee, WorldRange(world))
                     if cached === nothing
-                        code_cache(interp)[mi] = callee
+                        code_cache(callee_interp)[mi] = callee
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
                         callee = cached

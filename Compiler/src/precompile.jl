@@ -356,8 +356,9 @@ function enqueue_specialization!(all::Bool, worklist, mi::MethodInstance)
     codeinst = isdefined(mi, :cache) ? mi.cache : nothing
     while codeinst !== nothing
         do_compile = false
-        if codeinst.owner !== nothing
-            # This code instance is from a foreign interpreter, so we skip it
+        if codeinst.owner !== nothing || codeinst.fpflags != 0
+            # This code instance is from a foreign interpreter or compiled for inherited
+            # fast-math flags (only reached through its callers), so we skip it
         elseif use_const_api(codeinst) # Check if invoke is jl_fptr_const_return
             do_compile = true
         elseif codeinst.invoke != C_NULL
@@ -426,7 +427,7 @@ function collect_and_infer_code(worlds::Vector{UInt},
                     if ci isa MethodInstance
                         push!(specialization_worklist, ci)
                     elseif ci isa CodeInstance
-                        if ci.owner !== nothing
+                        if ci.owner !== nothing || ci.fpflags != 0
                             # enqueue_specialization will skip over CIs from foreign interpreters
                             # and currently will visit at most one (do_compile) CI per method instance
                             if ci.max_world === typemax(UInt)
