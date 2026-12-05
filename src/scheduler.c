@@ -510,6 +510,11 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
         }
 
         jl_cpu_pause();
+#ifdef _OS_WINDOWS_
+        // A newly woken worker may be queued on this processor.
+        // Yield so it can run while we have no work.
+        SwitchToThread();
+#endif
         jl_ptls_t ptls = ct->ptls;
         if (sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
             // acquire sleep-check lock
