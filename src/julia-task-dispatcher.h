@@ -379,7 +379,9 @@ void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) JL_NO_SAFEPOINT_ANAL
       // GC-safe, as in process_tasks: LLVM can take seconds on a large module, and every
       // other thread would wait for it to collect garbage
       jl_gcsafe_region GCSafe;
+      jl_exit_unsafe_region ExitUnsafe;
       T->run(); // n.b. JL_CANCALLBACK
+      T.reset(); // the task can own an LLVM module
       jl_unique_gcsafe_lock Lock{DispatchMutex, std::move(GCSafe)};
       process_tasks(Lock);
     }
@@ -402,6 +404,7 @@ void JuliaTaskDispatcher::work_until(future_base &F) {
   InCooperativeContext = true;
   dispatcher_sigdefer_guard defer;
   jl_unique_gcsafe_lock Lock{DispatchMutex};
+  jl_exit_unsafe_region ExitUnsafe{Lock.native};
   while (!F.ready()) {
     process_tasks(Lock);
 
@@ -412,7 +415,7 @@ void JuliaTaskDispatcher::work_until(future_base &F) {
     // If we get here, our queue is empty but the future isn't ready
     // We need to wait for other threads to finish work that should complete our
     // future
-    Lock.wait(WorkFinishedCV);
+    jl_exit_unsafe_region::wait(Lock.native, WorkFinishedCV);
   }
   InCooperativeContext = WasCooperative;
 }
