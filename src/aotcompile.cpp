@@ -2139,7 +2139,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 }
 
 constexpr size_t jl_image_max_shard_weight = 250000;
-constexpr size_t jl_image_min_shard_weight = 10000;
+constexpr size_t jl_image_min_shard_weight = 2500;
 
 static unsigned get_env_threads(const char *name)
 {
