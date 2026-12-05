@@ -894,18 +894,17 @@ function has_coverage_effect(ir::IRCode)
     return false
 end
 
-# Whether a frame inlined into the statement with debug location `edge`, `edgeline` is instrumented.
-function has_instrumented_frame(edges::SimpleVector, edge::Int, edgeline::Int)
-    while 0 < edge <= length(edges)
-        di = edges[edge]::DebugInfo
-        def = di.def
-        def isa MethodInstance && (def = def.def)
-        def isa Method && should_insert_coverage(def.module, di) && return true
-        edges = di.edges
-        _, edge32, edgeline32 = getdebugidx(di, edgeline)
-        edge, edgeline = Int(edge32), Int(edgeline32)
-    end
-    return false
+# Whether a frame inlined at statement `pc` of `di`, in this or an earlier optimization step, is instrumented.
+function has_instrumented_frame(di::DebugInfo, pc::Int)
+    prev, prevpc = prev_debuginfo(di, pc)
+    prev !== nothing && prevpc > 0 && has_instrumented_frame(prev, prevpc) && return true
+    _, edge, edgepc = getdebugidx(di, pc)
+    0 < edge <= length(di.edges) || return false
+    edgedi = di.edges[Int(edge)]::DebugInfo
+    def = edgedi.def
+    def isa MethodInstance && (def = def.def)
+    def isa Method && should_insert_coverage(def.module, edgedi) && return true
+    return has_instrumented_frame(edgedi, Int(edgepc))
 end
 
 # Drop the coverage effects of an uninstrumented inlinee, except for instrumented code inlined into it.
@@ -916,8 +915,7 @@ function strip_untracked_coverage_effects!(mi::MethodInstance, src::Union{CodeIn
     stmts = src isa CodeInfo ? src.code : src.stmts.stmt
     for idx in 1:length(stmts)
         isexpr(stmts[idx], :code_coverage_effect) || continue
-        _, edge, edgeline = getdebugidx(debuginfo, idx)
-        has_instrumented_frame(debuginfo.edges, Int(edge), Int(edgeline)) || (stmts[idx] = nothing)
+        has_instrumented_frame(debuginfo, idx) || (stmts[idx] = nothing)
     end
     return src
 end

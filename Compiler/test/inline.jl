@@ -11,15 +11,17 @@ include("irutils.jl")
 include("newinterp.jl")
 
 # Inlined IR drops coverage effects when the process does not instrument the
-# inlinee.
+# inlinee. Code from file `:none` in this user module is instrumented by the
+# `user` and `all` scopes, never by `@path`.
+coverage_instrumented = Base.JLOptions().code_coverage in (1, 2)
 coverage_strip_callee() = nothing
 let mi = Base.method_instance(coverage_strip_callee, ()),
     src = make_codeinfo(Any[Expr(:code_coverage_effect), ReturnNode(nothing)];
                         ssavaluetypes=Any[Nothing, Nothing],
                         slottypes=Any[typeof(coverage_strip_callee)], slotnames=[:self])
     ir, _, _ = Compiler.retrieve_ir_for_inlining(mi, src, true)
-    instrumented = Compiler.should_insert_coverage(@__MODULE__, src.debuginfo)
-    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == instrumented
+    @test Compiler.should_insert_coverage(@__MODULE__, src.debuginfo) == coverage_instrumented
+    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == coverage_instrumented
     @test isexpr(src.code[1], :code_coverage_effect)
 end
 
@@ -27,20 +29,21 @@ end
 # markers; count mode always inserts it. The rule only applies when the process
 # instruments the callee.
 coverage_entry_callee() = nothing
-let mi = Base.method_instance(coverage_entry_callee, ())
-    for has_marker in (false, true)
-        code = has_marker ? Any[Expr(:code_coverage_effect), ReturnNode(nothing)] :
-                            Any[ReturnNode(nothing)]
-        src = make_codeinfo(code; ssavaluetypes=Any[Nothing for _ in code],
-                            slottypes=Any[typeof(coverage_entry_callee)], slotnames=[:self])
-        Compiler.should_insert_coverage(@__MODULE__, src.debuginfo) || continue
-        callee_ir, spec_info, di = Compiler.retrieve_ir_for_inlining(mi, src, true)
-        @test any(stmt -> isexpr(stmt, :code_coverage_effect), callee_ir.stmts.stmt) == has_marker
-        ir = make_ircode(Any[ReturnNode(nothing)])
-        Compiler.ir_prepare_inlining!(Compiler.InsertBefore(ir, SSAValue(1)), ir, callee_ir,
-                                      spec_info, di, mi, (Int32(1), Int32(0), Int32(0)), Any[])
-        inserted = any(stmt -> isexpr(stmt, :code_coverage_effect), ir.new_nodes.stmts.stmt)
-        @test inserted == (!has_marker || Base.JLOptions().code_coverage_mode != 0)
+if coverage_instrumented
+    let mi = Base.method_instance(coverage_entry_callee, ())
+        for has_marker in (false, true)
+            code = has_marker ? Any[Expr(:code_coverage_effect), ReturnNode(nothing)] :
+                                Any[ReturnNode(nothing)]
+            src = make_codeinfo(code; ssavaluetypes=Any[Nothing for _ in code],
+                                slottypes=Any[typeof(coverage_entry_callee)], slotnames=[:self])
+            callee_ir, spec_info, di = Compiler.retrieve_ir_for_inlining(mi, src, true)
+            @test any(stmt -> isexpr(stmt, :code_coverage_effect), callee_ir.stmts.stmt) == has_marker
+            ir = make_ircode(Any[ReturnNode(nothing)])
+            Compiler.ir_prepare_inlining!(Compiler.InsertBefore(ir, SSAValue(1)), ir, callee_ir,
+                                          spec_info, di, mi, (Int32(1), Int32(0), Int32(0)), Any[])
+            inserted = any(stmt -> isexpr(stmt, :code_coverage_effect), ir.new_nodes.stmts.stmt)
+            @test inserted == (!has_marker || Base.JLOptions().code_coverage_mode != 0)
+        end
     end
 end
 
