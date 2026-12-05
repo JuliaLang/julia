@@ -4427,7 +4427,11 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
     static JL_STREAM* s_precompile = NULL;
     jl_method_t *def = mi->def.method;
     uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
-    if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
+    int trace = force_trace_compile != 0 || jl_options.trace_compile != NULL;
+    // the statements of everything this compile emitted, not just of its root
+    if (jl_atomic_load_relaxed(&jl_precompile_statement_stream) != NULL)
+        jl_flush_precompile_statements();
+    if (!trace)
         return;
     if (!jl_is_method(def) || jl_is_builtinfunc(def))
         return;

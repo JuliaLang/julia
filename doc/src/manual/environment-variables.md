@@ -210,6 +210,49 @@ start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file kee
 after entries are removed; `Base.Experimental.prune_objcache` removes the entries not used
 recently and writes a smaller copy of the file, for example to save between CI jobs.
 
+### [`JULIA_SCRIPT_CACHE`](@id JULIA_SCRIPT_CACHE)
+
+When Julia runs a script (`julia script.jl`), it saves the code that the run compiled, so that
+later runs of the same script start faster. Setting `JULIA_SCRIPT_CACHE` to `0` disables this.
+
+On the first run, a second Julia process starts alongside the script. It loads the packages the
+script loads and compiles the code the script compiles, as the script runs, so it uses extra CPU
+time and memory during that run. When the run exits, it waits for that process to save what it
+compiled as a package image. Later runs load the image once the script has loaded the packages
+of the active project that the first run loaded. A run that starts while the first run is still
+running runs without it.
+
+- Only a run that exits successfully and compiled something is saved. A run that compiles
+  nothing new for [`JULIA_SCRIPT_CACHE_IDLE`](@ref JULIA_SCRIPT_CACHE_IDLE) seconds, such as a
+  server, saves its image at that point instead, and keeps it even if it later fails.
+- Code that involves the script's own functions or types (anything defined in `Main`) is not
+  saved.
+- When several runs of the script start at the same time, for example the processes of an
+  MPI job, only one of them builds the image.
+
+The image holds what the run that saved it compiled. Later runs that take other paths through
+the script, for example because of different `ARGS`, compile the rest as usual. A new image is
+built when the contents of the script change, or when the manifests of the environments, the
+Julia build or the code generation options change. A script that is moved or copied keeps
+using the same image. An image that fails to load, for example because a package
+was updated, is removed, and the next run builds a new one. If building an image fails, it is
+not tried again until one of these changes.
+
+The image is stored with other package images, as `compiled/v<major>.<minor>/ScriptCache_<hash>`
+in the first depot of [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), along with its source, a
+lock file, and, after a failed build, the build's log as `ScriptCache_<hash>.failed`. Up to 32
+images are kept, and the least recently used are removed first.
+
+The cache is not used for a script read from standard input, with `--compiled-modules=no`,
+`--compiled-modules=existing`, `--compiled-modules=strict` or `--pkgimages=no`, or in processes
+that generate an image.
+
+### [`JULIA_SCRIPT_CACHE_IDLE`](@id JULIA_SCRIPT_CACHE_IDLE)
+
+The number of seconds the first run of a script may go without compiling anything new before
+its [`JULIA_SCRIPT_CACHE`](@ref JULIA_SCRIPT_CACHE) image is saved, without waiting for the run
+to exit. The default is `60`. Set it to `0` to save only when the run exits.
+
 ### [`JULIA_VERBOSE_LINKING`](@id JULIA_VERBOSE_LINKING)
 
 If set to true, linker commands will be displayed during precompilation.
