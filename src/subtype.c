@@ -3681,7 +3681,22 @@ static int concrete_min(jl_value_t *t)
     if (jl_is_some_Type(t))
         return 0; // Type{T}/TypeEgal{T} may have the concrete supertype `typeof(T)`, so don't try to handle them here
     if (jl_is_datatype(t)) {
-        return jl_is_concrete_type(t) ? 1 : 2;
+        if (jl_is_concrete_type(t))
+            return 1;
+        if (jl_is_tuple_type(t)) {
+            // covariant, so an element with a concrete supertype may give the tuple one
+            int count = 1;
+            size_t i, np = jl_nparams(t);
+            for (i = 0; i < np; i++) {
+                int n = concrete_min(jl_tparam(t, i));
+                if (n > 1)
+                    return n;
+                if (n == 0)
+                    count = 0;
+            }
+            return count;
+        }
+        return 2;
     }
     if (jl_is_vararg(t))
         return 0;

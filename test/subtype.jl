@@ -3397,6 +3397,21 @@ let X = Tuple{Vector{M62174{D,F,V,A}} where {D,F,V<:P62174{D},A<:P62174{F}}},
     @test p[4].ub.parameters[1] === p[2]
 end
 
+# a tuple of `TypeEgal`s is not concrete, but has a concrete supertype
+let Y = (Tuple{Vararg{T}} where T)
+    for X in (Tuple{Tuple{Core.TypeEgal{Int}}, Tuple{DataType}},
+              Tuple{Tuple{Int, Tuple{Core.TypeEgal{Int}}}, Tuple{Int, Tuple{DataType}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Tuple{Integer}, Tuple{Int}},
+              Tuple{Tuple{Integer, Core.TypeEgal{Int}}, Tuple{Int, DataType}})
+        @test !(X <: Y)
+        @test obvious_subtype_33136(X, Y) === false
+    end
+end
+
 # Static-parameter values must not contain method variables left unresolved by dependent bounds.
 struct DependentSparams57427{N, Tup}
     DependentSparams57427{N, Tup}() where {N, Tuple{Vararg{Nothing, N}} <: Tup <: Tuple{Vararg{Nothing, N}}} = new{N, Tup}()
