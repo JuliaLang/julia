@@ -15,6 +15,11 @@
 // returning from the callee function will invalidate the context
 #ifdef _OS_WINDOWS_
 #include <winternl.h>
+// Serializes dbghelp calls. Where both are needed, take the profile (debuginfo)
+// read lock first: the i686 unwinder callbacks take it, and a fresh read request
+// made while holding jl_in_stackwalk can wait behind a queued JIT writer (a
+// queued SRW writer can block fresh readers), which waits for a reader that is
+// waiting for jl_in_stackwalk. Nested read locks only bump a thread-local count.
 uv_mutex_t jl_in_stackwalk;
 uv_mutex_t jl_dll_notify_lock;
 #define jl_unw_get(context) (RtlCaptureContext(context), 0)
@@ -693,9 +698,12 @@ static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *Context, int from_sign
     cursor->stackframe.StackFrameSize = sizeof(cursor->stackframe);
     cursor->stackframe.InlineFrameContext = INLINE_FRAME_CONTEXT_IGNORE;
     cursor->context = *Context;
+    int havelock = jl_lock_profile();
     uv_mutex_lock(&jl_in_stackwalk);
     result = jl_stackwalk_x86(cursor, 0);
     uv_mutex_unlock(&jl_in_stackwalk);
+    if (havelock)
+        jl_unlock_profile();
 #else
     *cursor = *Context;
     result = 1;
