@@ -1337,7 +1337,7 @@ end
     @test MPFR.get_emin_min() <= MPFR.get_emin_max()
     @test MPFR.get_emax_min() <= MPFR.get_emax_max()
     # a mantissa without a decimal point
-    @test MPFR._prettify_bigfloat("3e+00") == "3.0"
-    @test MPFR._prettify_bigfloat("-3e+10") == "-3.0e10"
-    @test MPFR._string(big(3.0), 0) == "3.0"
+    @test MPFR._prettify_bigfloat("3e+00", 5) == "3.0"
+    @test MPFR._prettify_bigfloat("-3e+10", 5) == "-3.0e10"
+    @test MPFR._string(big(3.0), 0) == "3.0e0" # 0 precision means no confidence, keeping e makes sense
 end
