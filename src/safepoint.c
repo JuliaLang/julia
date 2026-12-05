@@ -47,6 +47,31 @@ uv_mutex_t safepoint_lock;
 uv_cond_t safepoint_cond_begin;
 uv_cond_t safepoint_cond_end;
 
+// A GC-safe thread keeps running after `jl_safepoint_suspend_all_threads`, so at exit it could
+// use LLVM or codegen state while `exit()` runs the C++ static destructors that free it. Such
+// threads mark these regions (`ptls->exit_unsafe`), and `jl_exit_wait_threads` waits for every
+// other thread to leave them or to park at a safepoint inside them. A thread that enters a
+// region after that parks for good.
+static _Atomic(int) exit_started = 0;
+static _Atomic(jl_ptls_t) exit_thread = NULL; // exempt, e.g. for C `atexit` handlers
+static uv_mutex_t exit_park_lock;
+static uv_cond_t exit_park_cond; // never signaled
+
+static int exit_unsafe_allowed(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    // orders the store to exit_unsafe before the load (pairs with jl_exit_wait_threads)
+    atomic_thread_fence(memory_order_seq_cst);
+    return !jl_atomic_load_relaxed(&exit_started) || jl_atomic_load_relaxed(&exit_thread) == ptls;
+}
+
+static void JL_NORETURN exit_park(void) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&exit_park_lock);
+    while (1)
+        uv_cond_wait(&exit_park_cond, &exit_park_lock);
+}
+
+
 static void jl_safepoint_enable(int idx) JL_NOTSAFEPOINT
 {
     // safepoint_lock should be held
@@ -94,6 +119,8 @@ void jl_safepoint_init(void)
     uv_mutex_init(&safepoint_lock);
     uv_cond_init(&safepoint_cond_begin);
     uv_cond_init(&safepoint_cond_end);
+    uv_mutex_init(&exit_park_lock);
+    uv_cond_init(&exit_park_cond);
     // jl_page_size isn't available yet.
     size_t pgsz = jl_getpagesize();
 #ifdef _OS_WINDOWS_
@@ -383,6 +410,11 @@ int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT
         return 0;
     }
     uv_mutex_lock(&safepoint_lock);
+    if (jl_atomic_load_relaxed(&exit_started)) {
+        // jl_exit_wait_threads relies on threads suspended at exit staying suspended
+        uv_mutex_unlock(&safepoint_lock);
+        return 0;
+    }
     uv_mutex_lock(&ptls2->sleep_lock);
     int16_t suspend_count = jl_atomic_load_relaxed(&ptls2->suspend_count);
     if (suspend_count == 1) { // last to unsuspend
@@ -460,6 +492,75 @@ int jl_safepoint_consume_sigint(void)
     }
     uv_mutex_unlock(&safepoint_lock);
     return has_signal;
+}
+
+// Enter a region that uses state exit() destroys, while GC-safe. Returns the previous state, for
+// jl_exit_unsafe_leave, or -1 if exit has started: then release any locks and call
+// jl_exit_unsafe_park.
+JL_DLLEXPORT int8_t jl_exit_unsafe_enter(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    int8_t old = jl_atomic_load_relaxed(&ptls->exit_unsafe);
+    jl_atomic_store_relaxed(&ptls->exit_unsafe, 1);
+    if (old || exit_unsafe_allowed(ptls))
+        return old;
+    jl_atomic_store_relaxed(&ptls->exit_unsafe, 0);
+    return -1;
+}
+
+JL_DLLEXPORT void jl_exit_unsafe_leave(jl_ptls_t ptls, int8_t old) JL_NOTSAFEPOINT
+{
+    assert(old == 0 || old == 1);
+    jl_atomic_store_release(&ptls->exit_unsafe, old);
+}
+
+// Holds no lock and stays GC-safe, so the other threads (and an embedder that keeps running
+// after `jl_atexit_hook`) are unaffected.
+JL_DLLEXPORT void JL_NORETURN jl_exit_unsafe_park(void) JL_NOTSAFEPOINT
+{
+    exit_park();
+}
+
+int jl_exit_wait_started(void) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&exit_started);
+}
+
+// Called at exit, after suspending the other threads. Returns 0 if a thread was still in an
+// exit-unsafe region after `timeout_ns`, e.g. compiling a large module, or blocked on a lock
+// that a parked thread holds.
+int jl_exit_wait_threads(jl_ptls_t self, uint64_t timeout_ns) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_relaxed(&exit_thread, self);
+    jl_atomic_store_relaxed(&exit_started, 1);
+    atomic_thread_fence(memory_order_seq_cst); // pairs with exit_unsafe_allowed
+    uint64_t start = jl_hrtime();
+    while (1) {
+        // Under safepoint_lock, so that no collection frees a replaced jl_all_tls_states and
+        // jl_safepoint_resume_thread has either finished or seen exit_started. Not blocking, to
+        // keep the bound: a collection may wait for a thread that never reaches a safepoint.
+        int busy = 1;
+        if (uv_mutex_trylock(&safepoint_lock) == 0) {
+            if (!jl_atomic_load_acquire(&jl_gc_running)) {
+                busy = 0;
+                int n = jl_atomic_load_acquire(&jl_n_threads);
+                jl_ptls_t *allstates = jl_atomic_load_relaxed(&jl_all_tls_states);
+                for (int i = 0; i < n && !busy; i++) {
+                    jl_ptls_t ptls2 = allstates[i];
+                    if (ptls2 == NULL || ptls2 == self || !jl_atomic_load_acquire(&ptls2->exit_unsafe))
+                        continue;
+                    // parked at a safepoint in the region, for good: no resume after exit_started
+                    busy = !(jl_atomic_load_relaxed(&ptls2->suspend_count) &&
+                             jl_atomic_load_acquire(&ptls2->gc_state) == JL_GC_STATE_WAITING);
+                }
+            }
+            uv_mutex_unlock(&safepoint_lock);
+        }
+        if (!busy)
+            return 1;
+        if (jl_hrtime() - start >= timeout_ns)
+            return 0;
+        uv_sleep(1);
+    }
 }
 
 #ifdef __cplusplus

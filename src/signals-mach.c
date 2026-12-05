@@ -590,7 +590,7 @@ static void jl_try_deliver_sigint(void)
 static void jl_exit_thread0_cb(int signo)
 {
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    jl_atexit_hook_(128, 0);
     jl_raise(signo);
 }
 

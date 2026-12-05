@@ -234,6 +234,8 @@ extern _Atomic(unsigned) _threadedregion;
 extern _Atomic(uint16_t) io_loop_tid;
 
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage);
+int jl_atexit_hook_(int exitcode, int wait_threads) JL_NOTSAFEPOINT_ENTER;
+void JL_NORETURN jl_exit_skipping_destructors(int exitcode) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_enter_threaded_region(void);
 JL_DLLEXPORT void jl_exit_threaded_region(void);
 int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
@@ -1334,6 +1336,8 @@ JL_DLLEXPORT void jl_pgcstack_getkey(jl_get_pgcstack_func **f, jl_pgcstack_key_t
 extern pthread_mutex_t in_signal_lock;
 #endif
 
+int jl_exit_wait_threads(jl_ptls_t self, uint64_t timeout_ns) JL_NOTSAFEPOINT;
+int jl_exit_wait_started(void) JL_NOTSAFEPOINT;
 void jl_set_gc_and_wait(jl_task_t *ct); // n.b. not used on _OS_DARWIN_
 
 // Query if a Julia object is if a permalloc region (due to part of a sys- pkg-image)
