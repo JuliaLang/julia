@@ -223,6 +223,19 @@ add_tfunc(div_float_fast, 2, 2, math_tfunc, 10)
 add_tfunc(min_float_fast, 2, 2, math_tfunc, 1)
 add_tfunc(max_float_fast, 2, 2, math_tfunc, 1)
 
+# arithmetic with explicit fast-math flags (passed as a trailing UInt32)
+add_tfunc(neg_float_fmf, 2, 2, math_tfunc, 1)
+add_tfunc(add_float_fmf, 3, 3, math_tfunc, 2)
+add_tfunc(sub_float_fmf, 3, 3, math_tfunc, 2)
+add_tfunc(mul_float_fmf, 3, 3, math_tfunc, 8)
+add_tfunc(div_float_fmf, 3, 3, math_tfunc, 10)
+add_tfunc(min_float_fmf, 3, 3, math_tfunc, 1)
+add_tfunc(max_float_fmf, 3, 3, math_tfunc, 1)
+@nospecs math_fmf_tfunc(𝕃::AbstractLattice, x, y, z, flags) = math_tfunc(𝕃, x, y, z)
+add_tfunc(fma_float_fmf, 4, 4, math_fmf_tfunc, 8)
+add_tfunc(muladd_float_fmf, 4, 4, math_fmf_tfunc, 8)
+add_tfunc(sqrt_llvm_fmf, 2, 2, math_tfunc, 20)
+
 # bitwise operators
 # -----------------
 
@@ -310,6 +323,11 @@ add_tfunc(eq_float_fast, 2, 2, cmp_tfunc, 1)
 add_tfunc(ne_float_fast, 2, 2, cmp_tfunc, 1)
 add_tfunc(lt_float_fast, 2, 2, cmp_tfunc, 1)
 add_tfunc(le_float_fast, 2, 2, cmp_tfunc, 1)
+@nospecs cmp_fmf_tfunc(𝕃::AbstractLattice, a, b, flags) = cmp_tfunc(𝕃, a, b)
+add_tfunc(eq_float_fmf, 3, 3, cmp_fmf_tfunc, 2)
+add_tfunc(ne_float_fmf, 3, 3, cmp_fmf_tfunc, 2)
+add_tfunc(lt_float_fmf, 3, 3, cmp_fmf_tfunc, 2)
+add_tfunc(le_float_fmf, 3, 3, cmp_fmf_tfunc, 2)
 
 # checked arithmetic
 # ------------------
@@ -2888,6 +2906,20 @@ const _INCONSISTENT_INTRINSICS = Any[
     Intrinsics.neg_float_fast,
     Intrinsics.sqrt_llvm_fast,
     Intrinsics.sub_float_fast,
+    Intrinsics.neg_float_fmf,
+    Intrinsics.add_float_fmf,
+    Intrinsics.sub_float_fmf,
+    Intrinsics.mul_float_fmf,
+    Intrinsics.div_float_fmf,
+    Intrinsics.min_float_fmf,
+    Intrinsics.max_float_fmf,
+    Intrinsics.fma_float_fmf,
+    Intrinsics.muladd_float_fmf,
+    Intrinsics.eq_float_fmf,
+    Intrinsics.ne_float_fmf,
+    Intrinsics.lt_float_fmf,
+    Intrinsics.le_float_fmf,
+    Intrinsics.sqrt_llvm_fmf,
     # TODO needs to revive #31193 to mark this as inconsistent to be accurate
     # while preserving the currently optimizations for many math operations
     # Intrinsics.muladd_float,    # this is not interprocedurally consistent
@@ -2929,6 +2961,32 @@ const _FLOAT_INTRINSICS = Any[
     Intrinsics.sqrt_llvm,
     Intrinsics.sqrt_llvm_fast
 ]
+
+# Intrinsics that take explicit fast-math flags as their last argument, and
+# the intrinsics that do the same operation without them.
+const _FMF_INTRINSICS = Any[
+    Intrinsics.neg_float_fmf => Intrinsics.neg_float,
+    Intrinsics.add_float_fmf => Intrinsics.add_float,
+    Intrinsics.sub_float_fmf => Intrinsics.sub_float,
+    Intrinsics.mul_float_fmf => Intrinsics.mul_float,
+    Intrinsics.div_float_fmf => Intrinsics.div_float,
+    Intrinsics.min_float_fmf => Intrinsics.min_float,
+    Intrinsics.max_float_fmf => Intrinsics.max_float,
+    Intrinsics.fma_float_fmf => Intrinsics.fma_float,
+    Intrinsics.muladd_float_fmf => Intrinsics.muladd_float,
+    Intrinsics.eq_float_fmf => Intrinsics.eq_float,
+    Intrinsics.ne_float_fmf => Intrinsics.ne_float,
+    Intrinsics.lt_float_fmf => Intrinsics.lt_float,
+    Intrinsics.le_float_fmf => Intrinsics.le_float,
+    Intrinsics.sqrt_llvm_fmf => Intrinsics.sqrt_llvm,
+]
+
+function fmf_base_intrinsic(f::IntrinsicFunction)
+    for (fmf, base) in _FMF_INTRINSICS
+        fmf === f && return base
+    end
+    return nothing
+end
 
 # Types compatible with fpext/fptrunc
 const CORE_FLOAT_TYPES = Union{Core.BFloat16, Float16, Float32, Float64}
@@ -3594,6 +3652,14 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         # `TypeError`, and unsupported element types or sizes, or an invalid syncscope,
         # `ErrorException`.
         return Union{ConcurrencyViolationError, TypeError, ErrorException}
+    end
+
+    basef = fmf_base_intrinsic(f)
+    if basef !== nothing
+        # The fast-math flags (last argument) must be a UInt32,
+        # the rest is checked like the base operation.
+        widenconst(argtypes[end]) === UInt32 || return TypeError
+        return intrinsic_exct(𝕃, basef, argtypes[1:end-1])
     end
 
     # The remaining intrinsics are math/bits/comparison intrinsics.

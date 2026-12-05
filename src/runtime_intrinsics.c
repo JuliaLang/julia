@@ -1826,6 +1826,79 @@ un_fintrinsic(rint_float,rint_llvm)
 un_fintrinsic(sqrt_float,sqrt_llvm)
 un_fintrinsic(sqrt_float,sqrt_llvm_fast)
 
+// floating point operations with explicit fast-math flags.
+// Dropping fast-math flags is always valid, so these just do the IEEE operation.
+JL_DLLEXPORT jl_value_t *jl_neg_float_fmf(jl_value_t *a, jl_value_t *flags)
+{
+    JL_TYPECHK(neg_float_fmf, uint32, flags);
+    return jl_neg_float(a);
+}
+JL_DLLEXPORT jl_value_t *jl_add_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(add_float_fmf, uint32, flags);
+    return jl_add_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_sub_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(sub_float_fmf, uint32, flags);
+    return jl_sub_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_mul_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(mul_float_fmf, uint32, flags);
+    return jl_mul_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_div_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(div_float_fmf, uint32, flags);
+    return jl_div_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_min_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(min_float_fmf, uint32, flags);
+    return jl_min_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_max_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(max_float_fmf, uint32, flags);
+    return jl_max_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_fma_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *c, jl_value_t *flags)
+{
+    JL_TYPECHK(fma_float_fmf, uint32, flags);
+    return jl_fma_float(a, b, c);
+}
+JL_DLLEXPORT jl_value_t *jl_muladd_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *c, jl_value_t *flags)
+{
+    JL_TYPECHK(muladd_float_fmf, uint32, flags);
+    return jl_muladd_float(a, b, c);
+}
+JL_DLLEXPORT jl_value_t *jl_eq_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(eq_float_fmf, uint32, flags);
+    return jl_eq_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_ne_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(ne_float_fmf, uint32, flags);
+    return jl_ne_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_lt_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(lt_float_fmf, uint32, flags);
+    return jl_lt_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_le_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags)
+{
+    JL_TYPECHK(le_float_fmf, uint32, flags);
+    return jl_le_float(a, b);
+}
+JL_DLLEXPORT jl_value_t *jl_sqrt_llvm_fmf(jl_value_t *a, jl_value_t *flags)
+{
+    JL_TYPECHK(sqrt_llvm_fmf, uint32, flags);
+    return jl_sqrt_llvm(a);
+}
+
 JL_DLLEXPORT jl_value_t *jl_have_fma(jl_value_t *typ)
 {
     JL_TYPECHK(have_fma, datatype, typ); // TODO what about bfloat16?

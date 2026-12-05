@@ -2246,6 +2246,22 @@ JL_DLLEXPORT jl_value_t *jl_min_float(jl_value_t *a, jl_value_t *b) JL_CANSAFEPO
 JL_DLLEXPORT jl_value_t *jl_max_float(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_fma_float(jl_value_t *a, jl_value_t *b, jl_value_t *c) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_muladd_float(jl_value_t *a, jl_value_t *b, jl_value_t *c) JL_CANSAFEPOINT;
+// The *_fmf variants take the fast-math flags as an extra UInt32 argument; the
+// runtime versions check its type but otherwise ignore it.
+JL_DLLEXPORT jl_value_t *jl_neg_float_fmf(jl_value_t *a, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_add_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_sub_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_mul_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_div_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_min_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_max_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_fma_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *c, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_muladd_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *c, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_eq_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_ne_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_lt_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_le_float_fmf(jl_value_t *a, jl_value_t *b, jl_value_t *flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_sqrt_llvm_fmf(jl_value_t *a, jl_value_t *flags) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT jl_value_t *jl_eq_int(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_ne_int(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
@@ -2770,6 +2786,19 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 #define IR_FLAG_INBOUNDS 0x01
 // This statement is proven :reset_safe (sync with Compiler/src/optimize.jl)
 #define IR_FLAG_RESET_SAFE (1 << 14)
+
+// Individual floating-point fast-math flags, as encoded by Julia code
+// (sync with base/fastmath.jl). The bit order happens to match LLVM's
+// FastMathFlags but codegen maps them explicitly.
+// These are permissions: dropping any of them is always semantically valid.
+#define JL_FASTMATH_REASSOC  (1u << 0)
+#define JL_FASTMATH_NNAN     (1u << 1)
+#define JL_FASTMATH_NINF     (1u << 2)
+#define JL_FASTMATH_NSZ      (1u << 3)
+#define JL_FASTMATH_ARCP     (1u << 4)
+#define JL_FASTMATH_CONTRACT (1u << 5)
+#define JL_FASTMATH_AFN      (1u << 6)
+#define JL_FASTMATH_ALL      ((1u << 7) - 1)
 
 JL_DLLIMPORT void jl_generate_fptr_for_unspecialized(jl_code_instance_t *unspec) JL_CANSAFEPOINT;
 JL_DLLIMPORT int jl_compile_codeinst(jl_code_instance_t *unspec) JL_CANSAFEPOINT;

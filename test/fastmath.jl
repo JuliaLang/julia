@@ -394,3 +394,162 @@ end
         end
     end
 end
+
+# Fine-grained fast-math flags (`@fastmath flags expr`) with the flags passed as a
+# leading `FastMath.Flags` argument of the `*_fast` functions
+using Base.FastMath: Flags, WithFlags
+
+fmf_llvm(f, types) = sprint(io -> code_llvm(io, f, types; debuginfo=:none, dump_module=false))
+
+# nsz probe: `x + 0.0` folds to `x` only with nsz, so -0.0 stays -0.0
+const negz = Ref(-0.0)
+# contract probe: fused x*y+z differs from the rounded one
+const ca = 1.0 + 2.0^-30
+const cz = Ref(-(1.0 + 2.0^-29))
+fused = fma(ca, ca, cz[])
+unfused = ca * ca + cz[]
+@assert fused != unfused
+
+@testset "flags objects" begin
+    @test Flags(:nsz, :contract) === Flags{UInt32(0x28)}()
+    @test Flags(:fast) === Base.FastMath.AllFlags()
+    @test :nsz in Flags(:nsz) && !(:nnan in Flags(:nsz))
+    @test Flags(:nsz) | Flags(:contract) === Flags(:nsz, :contract)
+    @test_throws ArgumentError Flags(:bogus)
+    @test repr(Flags(:nsz, :contract)) == "Base.FastMath.Flags(:nsz, :contract)"
+end
+
+@testset "expansion" begin
+    # legacy form is unchanged
+    @test macroexpand(Main, :(@fastmath 1+2)) == :(Base.FastMath.add_fast(1,2))
+    ex = macroexpand(Main, :(@fastmath :nsz a+b))
+    @test ex.args[1] == :(Base.FastMath.add_fast) && ex.args[2] === Flags(:nsz)
+    ex = macroexpand(Main, :(@fastmath (:nsz, :contract) muladd(a, b, c)))
+    @test ex.args[1] == :(Base.FastMath.muladd_fast) && ex.args[2] === Flags(:nsz, :contract)
+    @test_throws Exception macroexpand(Main, :(@fastmath :bogus a+b))
+end
+
+@testset "IR flags" begin
+    f(x, y) = @fastmath :nsz x + y
+    @test occursin("fadd nsz double", fmf_llvm(f, (Float64, Float64)))
+    g(x, y, z) = @fastmath (:contract, :nsz) x * y + z
+    s = fmf_llvm(g, (Float64, Float64, Float64))
+    @test occursin(r"fmul (contract nsz|nsz contract) double", s)
+    h(x, y) = @fastmath x + y
+    @test occursin("fadd fast double", fmf_llvm(h, (Float64, Float64)))
+    # complex muladd (the motivating case)
+    m(x, y, z) = @fastmath (:contract, :nsz) muladd(x, y, z)
+    s = fmf_llvm(m, (ComplexF64, ComplexF64, ComplexF64))
+    @test occursin(r"fmul (contract nsz|nsz contract)", s)
+    @test !occursin("fast", s) && !occursin("nnan", s)
+    # comparison and sqrt
+    c(x, y) = @fastmath :nnan x < y
+    @test occursin("fcmp nnan olt", fmf_llvm(c, (Float64, Float64)))
+    sq(x) = @fastmath (:nnan, :afn) sqrt(x)
+    @test occursin(r"call nnan afn double @llvm.sqrt.f64", fmf_llvm(sq, (Float64,)))
+end
+
+@testset "behaviour" begin
+    f(x) = @fastmath :nsz x + 0.0
+    @test signbit(f(negz[]))
+    f0(x) = @fastmath :contract x + 0.0
+    @test !signbit(f0(negz[]))
+    g(x, y, z) = @fastmath :contract x * y + z
+    @test g(ca, ca, cz[]) == fused
+    g0(x, y, z) = @fastmath :nsz x * y + z
+    @test g0(ca, ca, cz[]) == unfused
+end
+
+# flags passed to code that is not inlined
+@noinline addz(fl, x) = @fastmath fl x + 0.0
+@noinline mad(fl, x, y, z) = @fastmath fl x * y + z
+recz(fl, x, n) = n == 0 ? (@fastmath fl x + 0.0) : recz(fl, x, n - 1)
+
+@testset "non-inlined" begin
+    @test signbit(addz(Flags(:nsz), negz[]))
+    @test !signbit(addz(Flags(:contract), negz[]))
+    @test !signbit(addz(Flags(), negz[]))
+    @test mad(Flags(:contract), ca, ca, cz[]) == fused
+    @test mad(Flags(:nsz), ca, ca, cz[]) == unfused
+    # dynamic dispatch: flags are in the type, so they are kept
+    @test signbit(Base.inferencebarrier(addz)(Flags(:nsz), negz[]))
+    @test signbit(addz(Base.inferencebarrier(Flags(:nsz)), negz[]))
+    # recursion
+    @test signbit(recz(Flags(:nsz), negz[], 3))
+    @test !signbit(recz(Flags(), negz[], 3))
+    # runtime value for the flags
+    rt1(fl, x) = @fastmath fl x + 0.0
+    @test signbit(rt1(Flags(:nsz), negz[]))
+    rt2(x) = @fastmath Flags(:nsz) x + 0.0
+    @test signbit(rt2(negz[]))
+    # value position: plain function unless all flags are requested
+    @test macroexpand(Main, :(@fastmath :nsz reduce(+, x))).args[2] === :+
+    @test macroexpand(Main, :(@fastmath :fast reduce(+, x))).args[2] == :(Base.FastMath.add_fast)
+    # passing flags to a non-inlined callee from a literal-flags region is explicit:
+    callee(fl, x) = addz(fl, x)
+    @test signbit(callee(Flags(:nsz), negz[]))
+end
+
+@testset "fallbacks" begin
+    # mixed types promote and keep the flags
+    f(x) = @fastmath :nsz x + 1
+    @test occursin("fadd nsz", fmf_llvm(f, (Float64,)))
+    # non-float types use the IEEE operation unless all flags are requested
+    @test (@fastmath :nsz big(1.0) + big(2.0)) == 3
+    @test (@fastmath :nsz 1 + 2) === 3
+    @test (@fastmath :nsz 2^3) === 8
+    @test (@fastmath :nsz 2.0^3) === 8.0
+    @test (@fastmath (:nsz, :afn) 2.0^10) === 1024.0
+    @test (@fastmath :nsz max(1.0, 2.0, 3.0)) === 3.0
+    @test (@fastmath :nsz maximum([1.0, 3.0, 2.0])) === 3.0
+    @test (@fastmath :nsz sum(x -> x * 2, [1.0, 2.0])) === 6.0
+    @test (@fastmath :nsz reduce(+, [1.0, 2.0])) === 3.0
+    @test (@fastmath :nsz sin.([0.0])) == [0.0]
+    @test (@fastmath :nsz sqrt(4.0)) === 2.0
+    @test_throws DomainError (@fastmath :nsz sqrt(-1.0))
+    # domain errors are thrown with any flags, as without `@fastmath`
+    @test_throws DomainError (@fastmath :nnan sqrt(-1.0))
+    @test_throws DomainError (@fastmath :fast sqrt(-1.0))
+    @test_throws DomainError (@fastmath :nnan log(-1.0))
+    @test_throws DomainError (@fastmath :fast log(-1.0))
+    @test_throws DomainError (@fastmath :nnan (-2.0)^0.5)
+    @test isnan(@fastmath sqrt(-1.0)) # plain `@fastmath` is unchanged
+    @test (@fastmath :nsz isnan(NaN)) === true
+    @test (@fastmath :nnan isnan(1.0)) === false
+    @test (@fastmath :nsz cmp(1.0, 2.0)) === -1
+    @test (@fastmath :nsz (1.0 + 2.0im) * (3.0 + 4.0im)) === (1.0 + 2.0im) * (3.0 + 4.0im)
+    @test (@fastmath :nsz (1.0 + 2.0im) / (3.0 + 4.0im)) === (1.0 + 2.0im) / (3.0 + 4.0im)
+    @test (@fastmath :afn (1.0 + 2.0im) / (3.0 + 4.0im)) ≈ (1.0 + 2.0im) / (3.0 + 4.0im)
+    @test (@fastmath :nsz exp(1.0)) === exp(1.0)
+    @test (@fastmath :nsz hypot(3.0, 4.0)) === 5.0
+    let x = 1.0
+        @fastmath :nsz x += 2.0
+        @test x === 3.0
+    end
+end
+
+# third-party types that extend the legacy 2-argument *_fast functions
+struct MyNum
+    x::Float64
+end
+Base.:+(a::MyNum, b::MyNum) = MyNum(a.x + b.x + 1000)  # "IEEE" version
+Base.FastMath.add_fast(a::MyNum, b::MyNum) = MyNum(a.x + b.x)  # "fast" version
+
+@testset "third-party compat" begin
+    a, b = MyNum(1), MyNum(2)
+    @test (@fastmath a + b) == MyNum(3)
+    @test (@fastmath :fast a + b) == MyNum(3)
+    @test (@fastmath :nsz a + b) == MyNum(1003)
+end
+
+@testset "ambiguities" begin
+    @test isempty(Test.detect_ambiguities(Base.FastMath))
+end
+
+@testset "reductions with dims" begin
+    A = [1.0 3.0; 2.0 0.5]
+    @test (@fastmath :nsz maximum(A, dims=1)) == [2.0 3.0]
+    @test (@fastmath :nsz minimum(A, dims=2)) == reshape([1.0, 0.5], 2, 1)
+    @test (@fastmath :nsz maximum(abs, A, dims=1)) == [2.0 3.0]
+    @test (@fastmath :nsz maximum!(zeros(1, 2), A)) == [2.0 3.0]
+end
