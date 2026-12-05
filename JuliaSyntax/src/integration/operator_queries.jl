@@ -183,23 +183,136 @@ function _operator_info(s::String)
     return info
 end
 
-# (Not propagated into with constants: callers such as Base's printing pass
-# constant names, as in `operator_precedence(:(=))`, and inference would then
-# go through the tokenizer for each of them, every time it infers them anew.)
+#-------------------------------------------------------------------------------
+# `operator_info` is a table lookup
+#
+# `_operator_info` takes a name apart into a `.` prefix, a base, and operator
+# suffix characters (unless it is one of the few names that are built from
+# `.`), and its answer depends only on the base, and on whether the other two
+# are there. So `operator_info` takes a name apart the same way, and looks up
+# the base in a table of `_operator_info`'s answers for it in these four forms,
+# which has every base for which they are not all `NOT_AN_OP`. The table is
+# made when this file is loaded, which takes the tokenizer a fraction of a
+# second.
+
+# Every base that the tokenizer could make an operator of: a string of ASCII
+# operator characters (the longest are `>>>=` and `<-->`), any other operator
+# character, by itself or as an updating operator (`÷=`), and the spellings of
+# all kinds (`in`, `isa`).
+function _operator_base_candidates()
+    opchars = Char[]
+    for u in UInt32(0):UInt32(0x10ffff)
+        (0xd800 <= u <= 0xdfff) && continue
+        Tokenize.is_operator_start_char(Char(u)) && push!(opchars, Char(u))
+    end
+    # (`#` and `@` start a token that is not an operator)
+    ascii = filter(c -> isascii(c) && c != '#' && c != '@', opchars)
+    '.' in ascii || push!(ascii, '.')
+    cands = [string(c) for c in ascii]
+    longest = cands
+    for _ in 2:4
+        longest = [string(s, c) for s in longest for c in ascii]
+        append!(cands, longest)
+    end
+    for c in opchars
+        isascii(c) || push!(cands, string(c), string(c, '='))
+    end
+    append!(cands, values(_kind_int_to_str))
+    return unique!(cands)
+end
+
+# A base as a number: its length, and its bytes
+const _OPERATOR_KEY_MAXLEN = 7
+function _operator_key(p::Ptr{UInt8}, n::Int)
+    key = UInt64(n) << 56
+    for i in 1:n
+        key |= UInt64(unsafe_load(p, i)) << (8 * (n - i))
+    end
+    return key
+end
+_operator_key(s::String) = GC.@preserve s _operator_key(pointer(s), sizeof(s))
+
+# For each base, `_operator_info`'s answers for it plain, with a `.` prefix,
+# with suffix characters, and with both
+function _operator_table()
+    table = Dict{UInt64,NTuple{4,OperatorInfo}}()
+    for base in _operator_base_candidates()
+        # a name that starts with a single `.` has that as a prefix, and one
+        # that starts with `..` has none (`..+`)
+        (startswith(base, ".") && !startswith(base, "..")) && continue
+        prefixable = !startswith(base, "..")
+        infos = (_operator_info(base),
+                 prefixable ? _operator_info("." * base) : NOT_AN_OP,
+                 _operator_info(base * "₁"),
+                 prefixable ? _operator_info("." * base * "₁") : NOT_AN_OP)
+        all(==(NOT_AN_OP), infos) && continue
+        @assert sizeof(base) <= _OPERATOR_KEY_MAXLEN
+        table[_operator_key(base)] = infos
+    end
+    return table
+end
+const _OPERATOR_TABLE = _operator_table()
+# the names that start with a single `.` that is not a prefix
+const _DOT_OPERATORS = Dict(_operator_key(s) => _operator_info(s) for s in (".", ".=", ".'"))
+
+# The size in bytes of the last character of the `n` bytes at `p`, if it is an
+# operator suffix character (valid UTF-8, of more than one byte), or 0
+function _opsuffix_size(p::Ptr{UInt8}, n::Int)
+    u = UInt32(0) # a Char is its UTF-8 bytes, from the most significant one
+    for i in 0:min(n, 4) - 1
+        b = unsafe_load(p, n - i)
+        u = (u >> 8) | (UInt32(b) << 24)
+        if b & 0xc0 != 0x80 # the first byte of the character
+            return Tokenize.isopsuffix(reinterpret(Char, u)) ? i + 1 : 0
+        end
+    end
+    return 0
+end
+
+# `_operator_info` of the `n` bytes at `p`
+function _lookup_operator_info(p::Ptr{UInt8}, n::Int)
+    n == 0 && return NOT_AN_OP
+    dotted = unsafe_load(p) == UInt8('.')
+    if dotted
+        if n <= 2
+            info = get(_DOT_OPERATORS, _operator_key(p, n), nothing)
+            info === nothing || return info
+        end
+        dotted = n == 1 || unsafe_load(p, 2) != UInt8('.')
+    end
+    base = p + Int(dotted)
+    len = n - Int(dotted)
+    suffixed = false
+    while len > 0
+        size = _opsuffix_size(base, len)
+        size == 0 && break
+        len -= size
+        suffixed = true
+    end
+    0 < len <= _OPERATOR_KEY_MAXLEN || return NOT_AN_OP
+    infos = get(_OPERATOR_TABLE, _operator_key(base, len), nothing)
+    infos === nothing && return NOT_AN_OP
+    return infos[1 + Int(dotted) + 2 * Int(suffixed)]
+end
+
+# (`operator_info` is not propagated into with constants: Base's printing asks
+# about constant names, as in `operator_precedence(:(=))`, and inference would
+# gain nothing from them.)
 """
     operator_info(name)
 
 How `name` (an operator name, like `:+`, `:.+` or `:+₁`) classifies as an
 operator, as an [`OperatorInfo`](@ref).
 """
-Base.@constprop :none operator_info(name::AbstractString) = _operator_info(String(name))
-
-# Names are classified once: printing asks about the same few over and over.
-const _operator_info_cache = Dict{Symbol,OperatorInfo}()
-const _operator_info_lock = ReentrantLock()
+function operator_info end
 
 Base.@constprop :none function operator_info(name::Symbol)
-    @lock _operator_info_lock get!(_operator_info_cache, name) do
-        _operator_info(String(name))
-    end
+    # (a Symbol is never freed)
+    p = Base.unsafe_convert(Ptr{UInt8}, name)
+    return _lookup_operator_info(p, Int(ccall(:strlen, Csize_t, (Ptr{UInt8},), p)))
+end
+
+Base.@constprop :none function operator_info(name::AbstractString)
+    s = String(name)
+    return GC.@preserve s _lookup_operator_info(pointer(s), sizeof(s))
 end
