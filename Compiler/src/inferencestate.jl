@@ -689,9 +689,11 @@ function should_instrument(mod::Module, debuginfo::DebugInfo, only_if_affects_op
     instrumentation_enabled(mod, only_if_affects_optimizer) && return true
     # an instrumented image covers every path (see instrumentation_enabled)
     generating_output() && return false
-    JLOptions().malloc_log == 3 || return false
-    # Path-specific allocation tracking: instrument methods with a matching source file.
-    return _should_instrument(debuginfo)
+    # Path-specific tracking: instrument methods with a matching source file.
+    if JLOptions().code_coverage == 3
+        is_user_module(mod) && _should_instrument(debuginfo) && return true
+    end
+    return JLOptions().malloc_log == 3 && _should_instrument(debuginfo)
 end
 
 _should_instrument(loc::Symbol) = is_file_tracked(loc)
@@ -705,6 +707,11 @@ function _should_instrument(info::DebugInfo)
     # information of its own; only recurse into nested `DebugInfo`
     linetable isa DebugInfo && _should_instrument(linetable) && return true
     _should_instrument(info.def) && return true
+    # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
+    for edge in info.edges
+        edge = edge::DebugInfo
+        edge.def isa Symbol && _should_instrument(edge) && return true
+    end
     return false
 end
 
