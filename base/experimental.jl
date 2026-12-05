@@ -573,7 +573,7 @@ end
 function entrypoint(@nospecialize(argt::Type))
     # Only add to entrypoint list if we're generating output and in trim mode
     if ccall(:jl_generating_output, Cint, ()) != 0
-        Base.Compiler.add_entrypoint(Base.hint_call_signature(argt))
+        Base.Compiler.add_entrypoint(argt)
     end
     nothing
 end
