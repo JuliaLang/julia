@@ -1885,6 +1885,10 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_for_uninferred(jl_method_instan
 JL_DLLEXPORT extern jl_value_t *(*const jl_rettype_inferred_addr)(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t min_world, size_t max_world) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_force_trace_compile_timing_enable(void) JL_NOTSAFEPOINT;
+extern _Atomic(struct uv_stream_s*) jl_precompile_statement_stream;
+JL_DLLEXPORT void jl_write_precompile_statement_stream(const char *str, size_t n) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_queue_precompile_statement(jl_value_t *sig) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_flush_precompile_statements(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_force_trace_compile_timing_disable(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_force_trace_dispatch_enable(void);

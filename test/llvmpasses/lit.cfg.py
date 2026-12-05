@@ -17,6 +17,8 @@ config.environment['HOME'] = "/tmp"
 # Always compile instead of reusing native code from the object cache in the
 # depot under HOME, which is shared with earlier runs and other builds.
 config.environment['JULIA_OBJCACHE'] = "0"
+# The tests check what their own scripts compile, not what the script cache compiles.
+config.environment['JULIA_SCRIPT_CACHE'] = "0"
 
 if platform.machine() == "x86_64":
     config.available_features.add('x86_64')

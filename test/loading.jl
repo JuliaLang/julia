@@ -3251,3 +3251,111 @@ end
         @test !occursin("WARNING", String(take!(err)))
     end
 end
+
+@testset "JULIA_SCRIPT_CACHE" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), """
+            [deps]
+            Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+            """)
+        script = joinpath(dir, "script.jl")
+        write(script, """
+            push!(Base.package_callbacks, p -> startswith(p.name, "ScriptCache_") && println("callback"))
+            using Printf: @sprintf
+            f(x) = x + 1
+            println(@sprintf("%5.1f", Float16(2.5)), " ", reduce(+, (Int8(1), Int16(2), f(Int32(3)))))
+            print(any(p -> startswith(p.name, "ScriptCache_"), keys(Base.loaded_modules)))
+            """)
+        sep = Sys.iswindows() ? ';' : ':'
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $script`,
+                     "JULIA_DEPOT_PATH" => depot * sep, "JULIA_SCRIPT_CACHE" => "1")
+        compiled = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)")
+        # waits for the builds that runs left in the background
+        function images()
+            for f in readdir(compiled)
+                lock = joinpath(compiled, f)
+                endswith(f, ".lock") && while Base.ScriptCache.building_now(lock)
+                    sleep(0.1)
+                end
+            end
+            filter(f -> startswith(f, "ScriptCache_") && endswith(f, ".ji"), readdir(compiled))
+        end
+        # no cache without compiled modules
+        nocompiled = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=no --project=$dir $script`,
+                            "JULIA_DEPOT_PATH" => depot * sep)
+        @test readchomp(nocompiled) == "  2.5 7\nfalse"
+        @test !isdir(compiled)
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr = err)) == "  2.5 7\nfalse"
+        @test isempty(take!(err))
+        @test length(images()) == 1
+        image = only(images())
+        stem = chopsuffix(image, ".ji")
+        @test isfile(Base.ocachefile_from_cachefile(joinpath(compiled, image)))
+        # its source stays with it, so that it is not taken for the image of a removed package
+        @test isfile(joinpath(compiled, stem * ".jl"))
+        @test !isfile(joinpath(compiled, stem * ".log"))
+        @test Base.ScriptCache.image_packages(String(stem), joinpath(compiled, image)) ==
+              [Base.PkgId(Base.UUID("de0858da-6303-5e67-8744-51eddeeeb8d7"), "Printf")]
+        # later runs load the image, which is on by default, and give the same output
+        @test readchomp(cmd) == "  2.5 7\ntrue"
+        @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => nothing)) == "  2.5 7\ntrue"
+        @test readchomp(addenv(cmd, "JULIA_SCRIPT_CACHE" => "0")) == "  2.5 7\nfalse"
+        # a moved or copied script keeps its cache
+        copied = joinpath(mktempdir(), "copied.jl")
+        cp(script, copied)
+        @test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $copied`,
+                               "JULIA_DEPOT_PATH" => depot * sep, "JULIA_SCRIPT_CACHE" => "1")) == "  2.5 7\ntrue"
+        # an image that fails to load is built again by the next run
+        write(Base.ocachefile_from_cachefile(joinpath(compiled, image)), "not an image")
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test isempty(images())
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test length(images()) == 1
+        @test readchomp(cmd) == "  2.5 7\ntrue"
+        # a run that fails saves nothing, and leaves no sign of a failed build
+        write(script, read(script, String) * "\nexit(1)\n")
+        @test !success(cmd)
+        @test length(images()) == 1
+        @test !any(f -> endswith(f, ".log") || endswith(f, ".failed") || startswith(f, "jl_"), readdir(compiled))
+        # an edited script starts a new cache
+        write(script, replace(read(script, String), "exit(1)" => "# edited"))
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test length(images()) == 2
+        # a run that compiles nothing new for a while saves its image then, even if it later fails
+        write(script, read(script, String) * """
+            t = time()
+            while time() - t < 120 && length(filter(endswith(".ji"), readdir($(repr(compiled))))) < 3
+                sleep(0.1)
+            end
+            exit(1)
+            """)
+        @test !success(addenv(cmd, "JULIA_SCRIPT_CACHE_IDLE" => "1"))
+        @test length(images()) == 3
+    end
+    # a run waits for an image that another process is still saving, up to a limit
+    mktempdir() do root
+        file = joinpath(root, "ScriptCache_a.ji")
+        holder = `$(Base.julia_cmd()) --startup-file=no -e "
+            f = Base.ScriptCache.lock_claim(ARGS[1]); println(); readline(); write(ARGS[2], \"\")"
+            $(Base.ScriptCache.stem(file) * ".lock") $file`
+        p = open(holder, "r+")
+        readline(p) # the lock is held
+        @test !Base.ScriptCache.saved(file, 0.2)
+        println(p)
+        @test Base.ScriptCache.saved(file, 60.0)
+        wait(p)
+    end
+    # pruning keeps the most recently used caches, with all their files
+    mktempdir() do root
+        for f in ("ScriptCache_a.ji", "ScriptCache_a.dylib", "ScriptCache_b.failed", "Other.ji")
+            touch(joinpath(root, f))
+        end
+        sleep(1.1) # coarse file times on some file systems
+        touch(joinpath(root, "ScriptCache_c.ji"))
+        touch(joinpath(root, "ScriptCache_c.dylib"))
+        Base.ScriptCache.prune(root, 1)
+        @test sort(readdir(root)) == ["Other.ji", "ScriptCache_c.dylib", "ScriptCache_c.ji"]
+    end
+end
