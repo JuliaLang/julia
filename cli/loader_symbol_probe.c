@@ -111,6 +111,8 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
 #define JL_ELF_MACHINE EM_PPC64
 #elif defined(_CPU_PPC_)
 #define JL_ELF_MACHINE EM_PPC
+#else
+#error "no ELF machine type is known for this architecture"
 #endif
 
 int jl_loader_locate_symbol(const char *library, const char *symbol)
@@ -139,19 +141,15 @@ int jl_loader_locate_symbol(const char *library, const char *symbol)
         if (library_sz < sizeof(Elf32_Ehdr))
             goto bail;
         Elf32_Ehdr *ehdr = (Elf32_Ehdr *)hdr;
-#ifdef JL_ELF_MACHINE
         if (ehdr->e_machine != JL_ELF_MACHINE)
             goto bail;
-#endif
         found = Elf32_locate_symbol(ehdr, symbol);
     } else if (hdr[EI_CLASS] == ELFCLASS64) {
         if (library_sz < sizeof(Elf64_Ehdr))
             goto bail;
         Elf64_Ehdr *ehdr = (Elf64_Ehdr *)hdr;
-#ifdef JL_ELF_MACHINE
         if (ehdr->e_machine != JL_ELF_MACHINE)
             goto bail;
-#endif
         found = Elf64_locate_symbol(ehdr, symbol);
     }
 

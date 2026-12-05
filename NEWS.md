@@ -29,6 +29,8 @@ Command-line option changes
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* The experimental `--trim` option has been removed. Existing trim support is still available
+  via the new `Compiler.collect_and_infer_code` and `Compiler.write_image` APIs and via JuliaC.jl
 
 Multi-threading changes
 -----------------------

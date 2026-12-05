@@ -97,7 +97,6 @@
     XX(jl_precompile_jobserver_acquire) \
     XX(jl_precompile_jobserver_release) \
     XX(jl_crc32c_sw) \
-    XX(jl_create_system_image) \
     XX(jl_cstr_to_string) \
     XX(jl_current_exception) \
     XX(jl_debug_method_invalidation) \
@@ -244,6 +243,8 @@
     XX(jl_has_typevar_from_unionall) \
     XX(jl_hrtime) \
     XX(jl_idtable_rehash) \
+    XX(jl_image_init_order) \
+    XX(jl_image_worklist) \
     XX(jl_init) \
     XX(jl_init_) \
     XX(jl_init_options) \
@@ -403,6 +404,7 @@
     XX(jl_safepoint_suspend_thread) \
     XX(jl_safepoint_resume_thread) \
     XX(jl_SC_CLK_TCK) \
+    XX(jl_serialize_heap) \
     XX(jl_setaffinity) \
     XX(jl_set_ARGS) \
     XX(jl_set_const) \
@@ -518,9 +520,11 @@
     XX(jl_ver_string) \
     XX(jl_vexceptionf) \
     XX(jl_vprintf) \
+    XX(jl_wait_for_other_tasks) \
     XX(jl_wakeup_thread) \
     XX(jl_wakeup_threadpool) \
     XX(jl_write_compiler_output) \
+    XX(jl_write_image) \
     XX(jl_membarrier) \
 
 #define JL_RUNTIME_EXPORTED_FUNCS_WIN(XX) \
