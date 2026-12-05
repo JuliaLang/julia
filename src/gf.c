@@ -3490,15 +3490,138 @@ static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arra
     return 1;
 }
 
+// Stops the walk of a type at the first `Union`, or once `*budget` types
+// were visited.
+static int has_union_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *budget) JL_NOTSAFEPOINT
+{
+    return jl_is_uniontype(t) || (*(int*)budget)-- <= 0;
+}
+
+JL_TYPE_WALKER(has_union_walk, has_union_visit)
+
+// Whether a `Union` occurs anywhere in `t`, including in the bounds of its
+// type variables. Also answers yes for a type too large to check cheaply.
+static int type_has_union(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    int budget = 256;
+    return has_union_walk(t, 0, NULL, &budget);
+}
+
+// Whether `sig` has the form `Tuple{T, ..., T, Vararg{T}}`, which
+// `jl_type_union` can merge with shorter tuples of `T` into one wider tuple.
+static int sig_may_merge_in_union(jl_value_t *sig) JL_NOTSAFEPOINT
+{
+    if (!jl_is_tuple_type(sig))
+        return 0;
+    size_t np = jl_nparams(sig);
+    if (np <= 1)
+        return 0;
+    jl_value_t *va = jl_tparam(sig, np - 1);
+    if (jl_vararg_kind(va) != JL_VARARG_UNBOUND)
+        return 0;
+    jl_value_t *T = jl_unwrap_vararg(va);
+    for (size_t i = 0; i < np - 1; i++) {
+        if (!jl_egal(jl_tparam(sig, i), T))
+            return 0;
+    }
+    return 1;
+}
+
+// For a tuple type `ti` with a `Union` in some of its elements, whether each
+// of the tuples made by picking one member per `Union` is contained in one of
+// the signatures of the `n` methods in `ms`. Returns -1 when `ti` does not
+// split into a few tuples without a `Union`.
+static int union_parts_covered(jl_value_t *ti, jl_method_t **ms, size_t n) JL_CANSAFEPOINT
+{
+    if (!jl_is_tuple_type(ti))
+        return -1;
+    size_t i, np = jl_nparams(ti);
+    if (np > 64)
+        return -1;
+    size_t nparts = 1;
+    for (i = 0; i < np; i++) {
+        jl_value_t *pi = jl_tparam(ti, i);
+        if (jl_is_uniontype(pi))
+            nparts *= jl_count_union_components(pi);
+        if (nparts > 16)
+            return -1;
+    }
+    if (nparts == 1)
+        return -1;
+    int result = 1;
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, np + 1);
+    jl_value_t **part = &params[np];
+    for (size_t k = 0; k < nparts && result == 1; k++) {
+        size_t rem = k;
+        for (i = 0; i < np; i++) {
+            jl_value_t *pi = jl_tparam(ti, i);
+            if (jl_is_uniontype(pi)) {
+                size_t c = jl_count_union_components(pi);
+                pi = jl_nth_union_component(pi, rem % c);
+                rem /= c;
+            }
+            params[i] = pi;
+        }
+        // a tuple of concrete types gets a layout, which can be too large
+        JL_TRY {
+            *part = jl_apply_tuple_type_v(params, np);
+        }
+        JL_CATCH {
+            if (!jl_typeis(jl_current_exception(jl_current_task), jl_errorexception_type))
+                jl_rethrow();
+            *part = NULL;
+        }
+        if (*part == NULL || type_has_union(*part)) {
+            result = -1;
+            break;
+        }
+        result = 0;
+        for (i = 0; i < n; i++) {
+            if (jl_subtype(*part, ms[i]->sig)) {
+                result = 1;
+                break;
+            }
+        }
+    }
+    JL_GC_POP();
+    return result;
+}
+
 // Whether `ti` is contained in the union of the signatures of the `n` methods
-// in `ms` (trivially false for an empty list).
-static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n) JL_CANSAFEPOINT
+// in `ms` (trivially false for an empty list). `none_alone` says the caller
+// already found that no single signature contains `ti`.
+static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n, int none_alone) JL_CANSAFEPOINT
 {
     if (n == 0)
         return 0;
+    if (n == 1)
+        return !none_alone && jl_subtype(ti, ms[0]->sig);
+    size_t i;
+    int may_merge = 0;
+    for (i = 0; i < n && !may_merge; i++)
+        may_merge = sig_may_merge_in_union(ms[i]->sig);
+    if (!may_merge && !type_has_union(ti)) {
+        // Subtyping only splits a `Union`, so a type without one is in the
+        // union only if it is in one of the signatures.
+        if (none_alone)
+            return 0;
+        for (i = 0; i < n; i++) {
+            if (jl_subtype(ti, ms[i]->sig))
+                return 1;
+        }
+        return 0;
+    }
+    if (!may_merge && n >= 16) {
+        // The same holds for each of the tuples a `Union` in an element of
+        // `ti` splits it into. (A union of few signatures is cheap to build.)
+        int parts = union_parts_covered(ti, ms, n);
+        if (parts != -1)
+            return parts;
+    }
     arraylist_t sigs;
     arraylist_new(&sigs, n);
-    for (size_t i = 0; i < n; i++)
+    for (i = 0; i < n; i++)
         arraylist_push(&sigs, (void*)ms[i]->sig);
     jl_value_t *u = NULL;
     JL_GC_PUSH1(&u);
@@ -3555,7 +3678,7 @@ static int check_blocker_transfer(jl_value_t *ti, jl_value_t *ti_S, jl_method_t 
             if (method_in_interferences(covers[j], S))
                 arraylist_push(&blockers, (void*)covers[j]);
         }
-        result = union_of_sigs_covers(region, (jl_method_t**)blockers.items, blockers.len);
+        result = union_of_sigs_covers(region, (jl_method_t**)blockers.items, blockers.len, 0);
         arraylist_free(&blockers);
     }
     JL_GC_POP();
@@ -3697,8 +3820,11 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     // `check_dominance_transfer` again: a cover may be tangled in a specificity
     // cycle that leads back to `m`, or may fail to block what `m` was blocking
     // (test `AmbigUnionCycle`).
+    // (At COVER_AMBIGUOUS a single cover already contains ti, and so does the
+    // union; at COVER_NONE the scan found that none does alone.)
     if (status != COVER_CERTIFIED && covers.len > 1 &&
-        union_of_sigs_covers(ti, (jl_method_t**)covers.items, covers.len)) {
+        (status == COVER_AMBIGUOUS ||
+         union_of_sigs_covers(ti, (jl_method_t**)covers.items, covers.len, 1))) {
         status = (prove_transfer &&
                   !check_dominance_transfer(m, ti, (jl_method_t**)covers.items, covers.len, t)) ?
                  COVER_AMBIGUOUS : COVER_CERTIFIED;
