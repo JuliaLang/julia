@@ -1754,15 +1754,18 @@ struct JuliaOJIT::DLSymOptimizer {
     void *lookup(const char *libname, const char *fname) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER {
         StringRef lib(libname);
         StringRef f(fname);
-        std::lock_guard<std::mutex> lock(symbols_mutex);
+        std::unique_lock<std::mutex> lock(symbols_mutex);
         auto uit = user_symbols.find(lib);
         if (uit == user_symbols.end()) {
+            // not across a safepoint: a thread suspended there (at exit) would keep the lock
+            lock.unlock();
             jl_task_t *ct = jl_current_task;
             int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
             void *handle = jl_get_library_(libname, 0);
             jl_gc_unsafe_leave(ct->ptls, gc_state);
             if (!handle)
                 return nullptr;
+            lock.lock();
             uit = user_symbols.insert(std::make_pair(lib, std::make_pair(handle, StringMap<void*>()))).first;
         }
         auto &symmap = uit->second.second;
