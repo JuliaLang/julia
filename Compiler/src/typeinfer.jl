@@ -194,13 +194,10 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         time_self_ns = caller.time_self_ns + (time_now - time_before)
         time_before = time_now
         time_total = (time_now - caller.time_start - caller.time_paused) * 1e-9
-        ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
-            ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
+        fill_codeinst!(ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
             const_flags, min_world, max_world,
-            ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges)
-        if unique_backedges
-            @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
-        end
+            ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges,
+            unique_backedges)
     elseif caller.cache_mode === CACHE_MODE_LOCAL
         result.src = transform_result_for_local_cache(interp, result)
     end
@@ -280,37 +277,54 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
     nothing
 end
 
-function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo)
-    user_edges = src.edges
-    edges = user_edges isa SimpleVector ? user_edges : user_edges === nothing ? Core.svec() : Core.svec(user_edges...)
-    di = src.debuginfo
-    rettype = Any
-    exctype = Any
-    const_flags = 0x0
-    ipo_effects = zero(UInt32)
-    min_world = src.min_world
-    max_world = src.max_world
-    if max_world >= get_world_counter()
-        max_world = typemax(UInt)
-    end
-    unique_backedges = false
-    if max_world == typemax(UInt)
-        # if we can record all of the backedges in the global reverse-cache,
-        # we can now widen our applicability in the global cache too
-        unique_backedges = store_backedges(ci, edges)
-    end
+# Fill `ci`, the placeholder of a reservation, with a finished result whose backedges have
+# been stored (`unique_backedges` is what `store_backedges` returned, or `false`).
+function fill_codeinst!(ci::CodeInstance, @nospecialize(rettype), @nospecialize(exctype), @nospecialize(rettype_const),
+                        @nospecialize(inferred), const_flags::UInt8, min_world::UInt, max_world::UInt, ipo_effects::UInt32,
+                        @nospecialize(analysis_results), time_total::Float64, time_caches::Float64, time_self::Float64,
+                        debuginfo::DebugInfo, edges::SimpleVector, unique_backedges::Bool)
     ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
-        ci, rettype, exctype, nothing, nothing, const_flags, min_world, max_world, ipo_effects, nothing, 0.0, 0.0, 0.0, di, edges)
+        ci, rettype, exctype, rettype_const, inferred,
+        const_flags, min_world, max_world,
+        ipo_effects, analysis_results, time_total, time_caches, time_self, debuginfo, edges)
     if unique_backedges
         @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
     end
+    return nothing
+end
+
+# Publish `src`, code that did not come out of an `InferenceState`, as the result `ci`
+# that this thread reserved for `mi`: fill it, put it in the cache and the codegen cache of
+# `interp`, and release the reservation. The result is valid in the worlds of `src` up to
+# `validation_world`, the world counter as read before `src` and `edges` were made, and
+# in later worlds too once its backedges are stored and no method was defined meanwhile.
+function publish_codeinst!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo,
+                           @nospecialize(rettype), @nospecialize(exctype), @nospecialize(inferred), ipo_effects::UInt32,
+                           @nospecialize(analysis_results), edges::SimpleVector, validation_world::UInt)
+    min_world = src.min_world
+    # as for an inferred result: valid up to the current world only, until the backedges
+    # are recorded and `jl_promote_ci_to_current` has checked no method was defined meanwhile
+    max_world = min(src.max_world, validation_world)
+    unique_backedges = false
+    if max_world == validation_world
+        unique_backedges = store_backedges(ci, edges)
+    end
+    fill_codeinst!(ci, rettype, exctype, nothing, inferred, 0x0, min_world, max_world, ipo_effects,
+        analysis_results, 0.0, 0.0, 0.0, src.debuginfo, edges, unique_backedges)
     code_cache(interp)[mi] = ci
+    ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
     codegen = codegen_cache(interp)
     if codegen !== nothing
         codegen[ci] = src
     end
     engine_reject(interp, ci)
     return nothing
+end
+
+function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo)
+    user_edges = src.edges
+    edges = user_edges isa SimpleVector ? user_edges : user_edges === nothing ? Core.svec() : Core.svec(user_edges...)
+    return publish_codeinst!(interp, mi, ci, src, Any, Any, nothing, zero(UInt32), nothing, edges, get_world_counter())
 end
 
 function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, time_before::UInt64) where {I<:AbstractInterpreter}
@@ -1985,6 +1999,12 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
         end
     end
     def = mi.def
+    # as in `jl_type_infer`, do not recur on a MethodInstance this thread is already
+    # inferring (a generator that runs inference can request its own body again)
+    if engine_hasreserved(interp, mi)
+        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+        return nothing
+    end
     ci = engine_reserve(interp, mi)
     # check cache again if it is still new after reserving in the engine
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
@@ -2487,6 +2507,11 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         end
         src = ci_get_source(interp, callee)
         if !isa(src, CodeInfo)
+            if is_foreign_owned(interp, callee)
+                # no code is emitted for it, so the edge needs no root here either
+                markinspected!(workqueue, callee)
+                continue
+            end
             newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
             if newcallee isa CodeInstance
                 callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
@@ -2514,21 +2539,26 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             end
         end
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-            valid_worlds = WorldRange(get_inference_world(workqueue.interp))
-            cached = find_equivalent_cached_ci(
-                workqueue.interp, callee, valid_worlds)
-            if cached === nothing
-                # make sure callee is cached, as required by jl_add_codeinsts_to_jit
-                code_cache(workqueue.interp)[mi] = callee
+            if is_foreign_owned(workqueue.interp, callee)
+                # its owner's cache is not reachable from here, so root it generically
+                jit_cache_root!(nothing, callee)
             else
-                # use an existing CI from the cache, if there is available one that is compatible
-                callee === ci && (ci = cached)
-                callee = cached
+                valid_worlds = WorldRange(get_inference_world(workqueue.interp))
+                cached = find_equivalent_cached_ci(
+                    workqueue.interp, callee, valid_worlds)
+                if cached === nothing
+                    # make sure callee is cached, as required by jl_add_codeinsts_to_jit
+                    code_cache(workqueue.interp)[mi] = callee
+                else
+                    # use an existing CI from the cache, if there is available one that is compatible
+                    callee === ci && (ci = cached)
+                    callee = cached
+                end
+                # `callee` is about to be emitted while absent from the native
+                # `mi.cache` chain; the executable cache it lives in must root it
+                # for the lifetime of the process (see `jit_cache_root!`).
+                jit_cache_root!(code_cache(workqueue.interp), callee)
             end
-            # `callee` is about to be emitted while absent from the native
-            # `mi.cache` chain; the executable cache it lives in must root it
-            # for the lifetime of the process (see `jit_cache_root!`).
-            jit_cache_root!(code_cache(workqueue.interp), callee)
         end
         push!(codeinsts, callee)
         push!(srcs, src)
@@ -2630,6 +2660,14 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             # now make sure everything has source code, if desired
             if use_const_api(callee)
                 src = codeinfo_for_const(interp, mi, WorldRange(callee.min_world, callee.max_world), callee.edges, callee.rettype_const)
+            elseif is_foreign_owned(interp, callee)
+                # emit it from its own source, or leave its `:invoke` edges to the
+                # runtime (under `--trim`, the verifier reports them as unresolved)
+                src = ci_get_source(interp, callee)
+                if !isa(src, CodeInfo)
+                    markinspected!(workqueue, callee)
+                    continue
+                end
             else
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
@@ -2650,7 +2688,8 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 collectinvokes!(workqueue, src, sptypes; invokelatest_queue,
                                 trim, external_linkage)
                 # try to reuse an existing CodeInstance from before to avoid making duplicates in the cache
-                if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
+                if !is_foreign_owned(interp, callee) &&
+                        iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
                     cached = find_equivalent_cached_ci(
                         interp, callee, WorldRange(world))
                     if cached === nothing

@@ -815,3 +815,729 @@ using REPL.REPLCompletions: completions
     Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
     true
 end
+
+
+# `invoke(f, ci, args...)` with a `CodeInstance` from another `cache_owner` must keep
+# invoking exactly that `CodeInstance`, even once the native cache holds code for the
+# same `MethodInstance` (which the inlining pass otherwise prefers as invoke target).
+@newinterp OwnerSwapInterp
+@MethodTable OWNER_SWAP_MT
+Compiler.method_table(interp::OwnerSwapInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), OWNER_SWAP_MT)
+global owner_swap_codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::OwnerSwapInterp) = owner_swap_codegen
+owner_swap_leaf(x::Int) = x + 1
+@overlay OWNER_SWAP_MT owner_swap_leaf(x::Int) = x - 1
+owner_swap_target(x::Int) = owner_swap_leaf(x) * 10
+const owner_swap_ci = let interp = OwnerSwapInterp()
+    @test owner_swap_target(2) == 30 # populate the native cache first
+    mi = Base.method_instance(owner_swap_target, (Int,))
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+end
+@test owner_swap_ci.owner === OwnerSwapInterp
+@test invoke(owner_swap_target, owner_swap_ci, 2) == 10
+owner_swap_wrapper(x::Int) = invoke(owner_swap_target, owner_swap_ci, x)
+@test Base.return_types(owner_swap_wrapper, (Int,)) == Any[Int]
+let src = code_typed1(owner_swap_wrapper, (Int,))
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] === owner_swap_ci
+    end == 1
+end
+@test owner_swap_wrapper(2) == 10
+# Whether the runtime can run a foreign-owned `CodeInstance` depends on its owner having
+# given it code, not on the arguments: unlike a native one the call is neither nothrow
+# nor consistent, so it is never folded (which would evaluate it through native dispatch)
+@test Base.infer_exception_type(owner_swap_wrapper, (Int,)) === ErrorException
+@test !Compiler.is_nothrow(Base.infer_effects(owner_swap_wrapper, (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(owner_swap_wrapper, (Int,)))
+owner_swap_offset(x::Int, y::Int) = invoke(owner_swap_target, owner_swap_ci, x) + y
+owner_swap_const(y::Int) = owner_swap_offset(2, y)
+let src = code_typed1(owner_swap_const, (Int,))
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] === owner_swap_ci
+    end == 1
+end
+@test owner_swap_const(0) == 10
+
+# inference's reservations of two cache owners that are not egal are separate, whatever
+# their hashes: two modules of one name have the same `objectid`
+@newinterp KeyedOwnerInterp
+Compiler.cache_owner(interp::KeyedOwnerInterp) = interp.meta
+keyed_owner_target(x::Int) = x + 1
+let a = Module(:SameName), b = Module(:SameName), mi = Base.method_instance(keyed_owner_target, (Int,))
+    @test a !== b && objectid(a) == objectid(b)
+    x, y = KeyedOwnerInterp(a), KeyedOwnerInterp(b)
+    ci = Compiler.engine_reserve(x, mi)
+    try
+        @test Compiler.engine_hasreserved(x, mi)
+        @test !Compiler.engine_hasreserved(y, mi)
+        @test Compiler.typeinf_ext(y, mi, Compiler.SOURCE_MODE_NOT_REQUIRED) isa CodeInstance
+    finally
+        Compiler.engine_reject(x, ci)
+    end
+    @test !Compiler.engine_hasreserved(x, mi)
+end
+
+# A CodeInstance owned by another interpreter that is `invoke`d from natively compiled
+# code must be emitted from its own source, not replaced by a native inference of its
+# MethodInstance (the two bodies differ here through an overlay method table), even when
+# its owner keeps it in an ephemeral cache that is not on the `mi.cache` chain.
+@MethodTable FOREIGN_INVOKE_MT
+foreign_invoke_leaf(x::Int) = x + 1
+@overlay FOREIGN_INVOKE_MT foreign_invoke_leaf(x::Int) = x - 1
+foreign_invoke_target(x::Int) = foreign_invoke_leaf(x) * 10
+@newinterp ForeignInvokeEphInterp true
+Compiler.method_table(interp::ForeignInvokeEphInterp) =
+    Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), FOREIGN_INVOKE_MT)
+const foreign_invoke_eph_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::ForeignInvokeEphInterp) = foreign_invoke_eph_codegen
+const foreign_invoke_eph_ci = let interp = ForeignInvokeEphInterp()
+    mi = Base.method_instance(foreign_invoke_target, (Int,))
+    # inferred but not compiled: the native JIT has to emit it when compiling the caller
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+end
+foreign_invoke_eph_caller(x::Int) = invoke(foreign_invoke_target, foreign_invoke_eph_ci, x)
+@test iszero(@ccall jl_mi_cache_has_ci(Compiler.get_ci_mi(foreign_invoke_eph_ci)::Any,
+                                       foreign_invoke_eph_ci::Any)::Cint)
+@test foreign_invoke_eph_caller(2) == 10
+@test foreign_invoke_eph_ci.invoke != C_NULL
+@test foreign_invoke_target(2) == 30
+
+# When the foreign CodeInstance has no retrievable source, the caller must not run the
+# native body in its place either: the call fails as `invoke(f, ci, args...)` does.
+@newinterp ForeignInvokeOwnedInterp
+Compiler.method_table(interp::ForeignInvokeOwnedInterp) =
+    Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), FOREIGN_INVOKE_MT)
+const foreign_invoke_owned_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::ForeignInvokeOwnedInterp) = foreign_invoke_owned_codegen
+const foreign_invoke_owned_ci = let interp = ForeignInvokeOwnedInterp()
+    mi = Base.method_instance(foreign_invoke_target, (Int,))
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+end
+@test !iszero(@ccall jl_mi_cache_has_ci(Compiler.get_ci_mi(foreign_invoke_owned_ci)::Any,
+                                        foreign_invoke_owned_ci::Any)::Cint)
+@atomic foreign_invoke_owned_ci.inferred = nothing
+empty!(foreign_invoke_owned_codegen)
+foreign_invoke_owned_caller(x::Int) = invoke(foreign_invoke_target, foreign_invoke_owned_ci, x)
+@test_throws "Failed to invoke or compile external codeinst" foreign_invoke_owned_caller(2)
+@test_throws "Failed to invoke or compile external codeinst" invoke(foreign_invoke_target, foreign_invoke_owned_ci, 2)
+@test foreign_invoke_target(2) == 30
+
+# A foreign target whose MethodInstance needs its static parameters at run time takes
+# the `needsparams` path of `emit_invoke`, which used to dispatch on the MethodInstance
+# (running the native body). Such a CodeInstance has no valid ABI for the drain loops
+# (`has_valid_abi_sparams`), so it cannot be given code and the call must fail instead.
+foreign_invoke_sp_target(x::Vector{T}) where {T} = foreign_invoke_leaf(length(x)) * 10
+const foreign_invoke_sp_ci = let interp = ForeignInvokeEphInterp()
+    mi = Compiler.specialize_method(Base._which(Tuple{typeof(foreign_invoke_sp_target),Vector}))
+    @test !Compiler.has_valid_abi_sparams(mi)
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+end
+foreign_invoke_sp_caller(x::Vector) = invoke(foreign_invoke_sp_target, foreign_invoke_sp_ci, x)
+let src = only(Base.code_typed(foreign_invoke_sp_caller, (Vector{Int},)))[1]
+    # the edge is the foreign CodeInstance itself
+    @test any(s -> Meta.isexpr(s, :invoke) && s.args[1] === foreign_invoke_sp_ci, src.code)
+end
+@test foreign_invoke_sp_ci.invoke == C_NULL
+@test_throws "Failed to invoke or compile external codeinst" foreign_invoke_sp_caller([1, 2])
+@test foreign_invoke_sp_target([1, 2]) == 30
+
+# A body that `invoke`s a foreign CodeInstance of its own MethodInstance must call that
+# instance, not take the self-recursion shortcut to its own (native) code.
+foreign_invoke_self(x::Int) = x <= 0 ? foreign_invoke_leaf(x) * 10 : invoke(foreign_invoke_self, foreign_invoke_self_ci, x - 1)
+const foreign_invoke_self_ci = let interp = ForeignInvokeEphInterp()
+    mi = Base.method_instance(foreign_invoke_self, (Int,))
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+end
+@test invoke(foreign_invoke_self, foreign_invoke_self_ci, 0) == -10
+@test foreign_invoke_self(0) == 10
+@test foreign_invoke_self(1) == -10
+
+# `Core.GeneratedFunctionTransform` infers the call with the interpreter returned by its
+# factory and invokes the resulting `CodeInstance`; the inner `CodeInstance` is an edge of
+# the generated body, so redefinitions regenerate it.
+@eval function gft_overdub(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+gft_target(x::Int) = owner_swap_leaf(x) * 10
+@test gft_target(2) == 30
+@test gft_overdub(gft_target, 2) == 10
+gft_caller(x::Int) = gft_overdub(gft_target, x) + 1
+@test Base.return_types(gft_caller, (Int,)) == Any[Int]
+let src = code_typed1(gft_caller, (Int,))
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && stmt.args[1].owner === OwnerSwapInterp
+    end == 1
+end
+@test gft_caller(2) == 11
+gft_target(x::Int) = owner_swap_leaf(x) * 100
+@test gft_overdub(gft_target, 2) == 100
+@test gft_caller(2) == 101
+@test_throws "no unique method" gft_overdub(gft_target, "not an Int")
+# the lookup in the overlay table is an edge too: an overlay method added later, which the
+# lookup would now find, regenerates the body
+gft_overlaid(x::Integer) = 1
+gft_overlaid_caller(x::Int) = gft_overdub(gft_overlaid, x)
+@test gft_overlaid_caller(2) == 1
+@overlay OWNER_SWAP_MT gft_overlaid(x::Int) = 2
+@test gft_overlaid_caller(2) == 2
+# varargs are splatted back out: zero, one and several trailing arguments
+const gft_va_zero = Ref(0)  # keeps the zero-argument call from being constant folded
+gft_va() = owner_swap_leaf(gft_va_zero[])
+gft_va(x::Int) = owner_swap_leaf(x)
+gft_va(x::Int, y::Int, z::Int) = owner_swap_leaf(x) + y * z
+@test gft_overdub(gft_va) == -1
+@test gft_overdub(gft_va, 5) == 4
+@test gft_overdub(gft_va, 5, 2, 3) == 10
+gft_va_caller(x::Int) = gft_overdub(gft_va) + gft_overdub(gft_va, x) + gft_overdub(gft_va, x, x, x)
+@test gft_va_caller(2) == -1 + 1 + 5
+let src = code_typed1(gft_va_caller, (Int,))
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && stmt.args[1].owner === OwnerSwapInterp
+    end == 3
+    @test !any(src.code) do @nospecialize stmt
+        isexpr(stmt, :call) && stmt.args[1] === GlobalRef(Core, :_apply_iterate)
+    end
+end
+# a fixed-arity generated method works the same way
+@eval function gft_overdub_fixed(f, x)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test gft_overdub_fixed(gft_target, 2) == 100
+# an anonymous argument has no slot name to reuse; the others keep theirs
+@eval function gft_overdub_anon(f, ::Int)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test gft_overdub_anon(gft_target, 2) == 100
+@test only(code_lowered(gft_overdub_anon, (typeof(gft_target), Int))).slotnames == [Symbol("#self#"), :f, Symbol("#unused2")]
+@test only(code_lowered(gft_overdub, (typeof(gft_target), Int))).slotnames == [Symbol("#self#"), :f, :args]
+@eval function gft_overdub_clash(f, var"#unused3", ::Int)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test_throws "is reserved" gft_overdub_clash(gft_va, 2, 3)
+# static parameters and a `Type` callee
+@eval function gft_overdub_sp(f, x::T) where {T<:Integer}
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test gft_overdub_sp(gft_target, 2) == 100
+@test gft_overdub_sp(Float64, 2) === 2.0
+# when the varargs are the only argument, the callee is the first of them
+@eval function gft_va_only(args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test gft_va_only(gft_target, 2) == 100
+@test gft_va_only(gft_va) == -1
+@test gft_va_only(gft_va, 5, 2, 3) == 10
+gft_va_only_caller(x::Int) = gft_va_only(gft_target, x) + gft_va_only(gft_va) + gft_va_only(gft_va, x, x, x)
+@test gft_va_only_caller(2) == 100 - 1 + 5
+let src = code_typed1(gft_va_only_caller, (Int,))
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && stmt.args[1].owner === OwnerSwapInterp
+    end == 3
+    @test !any(src.code) do @nospecialize stmt
+        isexpr(stmt, :call) && stmt.args[1] === GlobalRef(Core, :_apply_iterate)
+    end
+end
+# there must be a callee
+@test_throws "must be called with the function to call" gft_va_only()
+# `gen` must return an interpreter for the requesting world with its own cache
+@newinterp GFTNoCodegenInterp
+@newinterp GFTNativeOwnerInterp
+Compiler.cache_owner(::GFTNativeOwnerInterp) = nothing
+Compiler.method_table(interp::GFTNativeOwnerInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), OWNER_SWAP_MT)
+Compiler.codegen_cache(::GFTNativeOwnerInterp) = owner_swap_codegen
+for (name, gen) in ((:gft_bad_type, (world::UInt) -> world),
+                    (:gft_bad_codegen, (world::UInt) -> GFTNoCodegenInterp(; world)),
+                    (:gft_bad_owner, (world::UInt) -> GFTNativeOwnerInterp(; world)),
+                    (:gft_bad_world, (world::UInt) -> OwnerSwapInterp(; world = world - 1)))
+    @eval function $name(f, args...)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
+    end
+end
+@test_throws "Expected AbstractInterpreter" gft_bad_type(gft_target, 2)
+@test_throws "must define a `Compiler.codegen_cache`" gft_bad_codegen(gft_target, 2)
+@test_throws "returned an interpreter for world" gft_bad_world(gft_target, 2)
+# an interpreter sharing the native owner would publish its overlay results to native calls
+gft_owner_target(x::Int) = owner_swap_leaf(x) * 10
+@test_throws "must define a `Compiler.cache_owner`" gft_bad_owner(gft_owner_target, 2)
+@test gft_owner_target(2) == 30
+# keyword arguments are refused: the method holding the body receives them first
+@eval function gft_overdub_kw(f, args...; k = 1)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
+end
+@test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2)
+@test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2; k = 3)
+# recursion through the generated method: the transformed body of one callee reaches the
+# generated method for another, whose transformed body reaches the first. Inference does
+# not recur on a `MethodInstance` the thread is already inferring, so the request that
+# would close the cycle gets no body; that call site is compiled without knowledge of its
+# result, and at run time it finds the finished body.
+const gft_gen_count = Ref(0)
+@eval function gft_overdub_counting(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(
+        (world::UInt) -> (gft_gen_count[] += 1; OwnerSwapInterp(; world)))))
+end
+# passing the generated function as its own callee is ordinary nested generation:
+# `gft_overdub_counting(gft_overdub_counting, f, x)` transforms the call `gft_overdub_counting(f, x)`, a
+# different specialization, which is generated in turn
+@test gft_overdub_counting(gft_overdub_counting, gft_target, 2) == 100
+@test gft_gen_count[] == 2
+@test gft_overdub_counting(gft_overdub_counting, gft_target, 2) == 100
+@test gft_gen_count[] == 2
+gft_gen_count[] = 0
+gft_ping(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_pong, n - 1) + 1
+gft_pong(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_ping, n - 1) + 1
+@test gft_overdub_counting(gft_ping, 4) == 4
+@test gft_gen_count[] == 3       # `ping`, `pong`, and the refused request for `ping` again
+gft_self(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_self, n - 1) + 1
+gft_gen_count[] = 0
+@test gft_overdub_counting(gft_self, 3) == 3
+@test gft_gen_count[] == 2       # generated once, and the refused request
+# a callee calling itself directly is an ordinary inference cycle, not a generator cycle
+gft_fact(n::Int) = n <= 1 ? 1 : n * gft_fact(n - 1)
+gft_gen_count[] = 0
+@test gft_overdub_counting(gft_fact, 5) == 120
+@test gft_gen_count[] == 1
+# the bound holds for an owner that is a fresh, egal object on every request
+struct GFTOwnerKey; version::Int; end
+@newinterp GFTEgalOwnerInterp
+Compiler.cache_owner(::GFTEgalOwnerInterp) = GFTOwnerKey(1)
+const gft_egal_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::GFTEgalOwnerInterp) = gft_egal_codegen
+@eval function gft_overdub_egal(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(
+        (world::UInt) -> (gft_gen_count[] += 1; gft_gen_count[] > 20 && error("unbounded"); GFTEgalOwnerInterp(; world)))))
+end
+gft_egal_ping(n::Int) = n <= 0 ? 0 : gft_overdub_egal(gft_egal_pong, n - 1) + 1
+gft_egal_pong(n::Int) = n <= 0 ? 0 : gft_overdub_egal(gft_egal_ping, n - 1) + 1
+gft_gen_count[] = 0
+@test gft_overdub_egal(gft_egal_ping, 4) == 4
+@test gft_gen_count[] == 3
+
+# The factory may switch tasks. Inference reserves the generated method for the thread
+# that runs the factory, not for its task, so a call of the same method that another task
+# on that thread makes meanwhile does not wait for it, and every call returns the
+# transformed result.
+@newinterp GFTYieldInterp
+const gft_yield_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::GFTYieldInterp) = gft_yield_codegen
+const gft_yield_started = Channel{Nothing}(1)
+const gft_yield_gate = Channel{Nothing}(1)
+const gft_yield_first = Ref(true)
+function gft_yield_factory(world::UInt)
+    if gft_yield_first[]
+        gft_yield_first[] = false
+        put!(gft_yield_started, nothing)
+        take!(gft_yield_gate) # switches to the test's task
+    end
+    return GFTYieldInterp(; world)
+end
+@eval function gft_yield_overdub(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gft_yield_factory)))
+end
+gft_yield_t1(x::Int) = 7x + 1
+gft_yield_t2(x::Int) = 5x + 2
+gft_yield_caller1(x) = gft_yield_overdub(gft_yield_t1, x)
+gft_yield_caller2(x) = gft_yield_overdub(gft_yield_t2, x)
+let task = @async gft_yield_caller1(2)
+    take!(gft_yield_started) # `task` is inside the factory, on this thread
+    @test gft_yield_overdub(gft_yield_t1, 2) == 15
+    @test gft_yield_caller1(2) == 15
+    @test gft_yield_caller2(2) == 12
+    put!(gft_yield_gate, nothing)
+    @test fetch(task) == 15
+end
+@test gft_yield_caller1(2) == 15
+
+# `gen` and the interpreter's methods are not dependencies of a generated body: redefining
+# them leaves bodies generated before as they are, and redefining the generated method
+# regenerates them.
+@newinterp GFTFactoryNativeInterp
+@newinterp GFTFactoryOverlayInterp
+const gft_factory_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::Union{GFTFactoryNativeInterp,GFTFactoryOverlayInterp}) = gft_factory_codegen
+@MethodTable GFT_FACTORY_MT
+Compiler.method_table(interp::GFTFactoryOverlayInterp) =
+    Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), GFT_FACTORY_MT)
+gft_factory_leaf(x::Int) = x + 1
+@overlay GFT_FACTORY_MT gft_factory_leaf(x::Int) = x + 10
+gft_factory_target(x::Int) = gft_factory_leaf(x) * 2
+gft_factory(world::UInt) = GFTFactoryNativeInterp(; world)
+gft_factory_define() = @eval function gft_factory_overdub(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gft_factory)))
+end
+gft_factory_define()
+gft_factory_caller(x::Int) = gft_factory_overdub(gft_factory_target, x)
+@test gft_factory_caller(2) == 6
+gft_factory(world::UInt) = GFTFactoryOverlayInterp(; world)
+@test gft_factory_caller(2) == 6
+gft_factory_define()
+@test gft_factory_caller(2) == 24
+
+# A method defined while the generator runs, after it looked the call up and inferred it,
+# misses the caller's code in its invalidation pass, since the caller has not recorded its
+# backedges yet. The body handed to the caller's inference is therefore valid at most up to
+# the world the generator started in, and the call regenerates in the next world.
+@newinterp GFTRaceInterp
+const gft_race_codegen = IdDict{CodeInstance,CodeInfo}()
+const gft_race_armed = Ref(false)
+function gft_race_promoted() # the transformed callee is final, valid for every world
+    mi = Base.method_instance(gft_race_target, (Int,))
+    isdefined(mi, :cache) || return false
+    ci = mi.cache
+    while !(ci.owner === GFTRaceInterp && ci.max_world == typemax(UInt))
+        isdefined(ci, :next) || return false
+        ci = ci.next
+    end
+    return true
+end
+function Compiler.codegen_cache(::GFTRaceInterp)
+    if gft_race_armed[] && gft_race_promoted()
+        gft_race_armed[] = false
+        Core.eval(@__MODULE__, :(gft_race_target(x::Int) = x * 7))
+    end
+    return gft_race_codegen
+end
+@eval function gft_race_overdub(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTRaceInterp(; world))))
+end
+gft_race_target(x::Int) = x * 3
+gft_race_armed[] = true
+@test gft_race_overdub(gft_race_target, 2) == 6 # in the world it was called in
+@test !gft_race_armed[]
+@test gft_race_target(2) == 14
+@test gft_race_overdub(gft_race_target, 2) == 14
+
+# An interpreter that needs other code than a compilation of the call adds a method to
+# `generate_transformed_body` for its own type. That method publishes a CodeInstance of
+# the interpreter's own on the specialization of the generated method itself, with its
+# dependencies as edges, and returns a body that invokes it. Callers infer the return type
+# of that CodeInstance and `:invoke` exactly it, and redefining a dependency regenerates
+# the body. Other calls fall through to the default.
+@newinterp GFTExtInterp
+const gft_ext_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::GFTExtInterp) = gft_ext_codegen
+const gft_ext_calls = Ref(0)
+const gft_ext_derivations = Ref(0)
+const gft_ext_published = Ref{CodeInstance}()
+# Optimized code of the call `sig`, as a stand-in for code a tool derives, with what it
+# depends on: its native CodeInstance, the edges of the code, and the lookup that found it.
+function gft_ext_derive(world::UInt, @nospecialize(sig::Type))
+    native = Compiler.NativeInterpreter(world)
+    match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
+    mi = Compiler.specialize_method(match::Core.MethodMatch)
+    dep = Compiler.typeinf_ext(native, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
+    src = Compiler.typeinf_code(native, mi, true)::CodeInfo
+    return src, Core.svec(dep, sig, Core.methodtable, src.edges...), valid_worlds
+end
+# Code written for the arguments of `mi`, inferred and optimized with `interp`, which
+# records the calls it resolved as edges.
+function gft_ext_infer(interp::GFTExtInterp, mi::MethodInstance, src::CodeInfo)
+    result = Compiler.InferenceResult(mi, Compiler.typeinf_lattice(interp))
+    frame = Compiler.InferenceState(result, src, #=cache_mode=#:no, interp)
+    Compiler.typeinf(interp, frame)
+    @assert Compiler.is_inferred(frame)
+    opt = Compiler.OptimizationState(frame, interp)
+    Compiler.optimize(interp, opt, result)
+    return Compiler.ir_to_codeinf!(opt, frame, Compiler.materialize_inference_edges(opt.inlining.edges))
+end
+gft_ext_stub(world::UInt, method::Method, argnames, body) =
+    Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())(world, method, body)::CodeInfo
+function gft_ext_body(world::UInt, method::Method, argnames, ci::CodeInstance, valid_worlds::Compiler.WorldRange)
+    src = gft_ext_stub(world, method, argnames, Expr(:call, GlobalRef(Core, :invoke), argnames[1], ci, argnames[2:end]...))
+    src.edges = Core.svec(ci)
+    src.min_world = max(ci.min_world, first(valid_worlds))
+    src.max_world = min(ci.max_world, last(valid_worlds))
+    return src
+end
+gft_ext_leaf(x::Float64) = 2x
+
+# the rule takes the arguments of its code, and there is no function to call first
+struct GFTExtRule end
+@eval function (rule::GFTExtRule)(x::Float64)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
+end
+struct GFTExtRuleImpl end
+(::GFTExtRuleImpl)(x::Float64) = (gft_ext_leaf(x), x)
+
+# the code derived for a recursive function calls the generated method for that function
+@eval function gft_ext_rec(f, x::Float64)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
+end
+gft_ext_rec_target(x::Float64) = x <= 0.0 ? 0.0 : gft_ext_rec_target(x - 1.0) + 1.0
+
+# every other call is left to the default
+@eval function gft_ext_overdub(f, args...)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
+end
+
+function Compiler.generate_transformed_body(interp::GFTExtInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    gft_ext_calls[] += 1
+    if genargs === (GFTExtRule, Float64)
+        impl, deps, valid_worlds = gft_ext_derive(world, Tuple{GFTExtRuleImpl,Float64})
+        mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
+        ci = publish_generated_code!(interp, mi) do
+            gft_ext_derivations[] += 1
+            impl.slottypes[1] = GFTExtRule
+            impl, deps
+        end
+        gft_ext_published[] = ci
+        return gft_ext_body(world, method, (:rule, :x), ci, valid_worlds)
+    elseif genargs === (typeof(gft_ext_rec), typeof(gft_ext_rec_target), Float64)
+        argnames = (Symbol("#self#"), :f, :x)
+        mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
+        ci = publish_generated_code!(interp, mi) do
+            gft_ext_derivations[] += 1
+            code = gft_ext_infer(interp, mi, gft_ext_stub(world, method, argnames, quote
+                x <= 0.0 && return (0.0, 0.0)
+                r = $gft_ext_rec(f, x - 1.0)
+                return (r[1] + 1.0, r[2])
+            end))
+            code, code.edges::Core.SimpleVector
+        end
+        gft_ext_published[] = ci
+        return gft_ext_body(world, method, argnames, ci, Compiler.WorldRange(world, typemax(UInt)))
+    end
+    return @invoke Compiler.generate_transformed_body(interp::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
+end
+gft_ext_owned(mi::MethodInstance) = let n = 0, ci = mi.cache
+    while true
+        n += ci.owner === GFTExtInterp
+        isdefined(ci, :next) || break
+        ci = ci.next
+    end
+    n
+end
+
+gft_ext_rule_caller(x::Float64) = GFTExtRule()(x)[1] + 0.5
+@test GFTExtRule()(3.0) === (6.0, 3.0)
+@test gft_ext_derivations[] == 1
+let ci = gft_ext_published[]
+    @test ci.owner === GFTExtInterp
+    @test ci.def === Base.method_instance(GFTExtRule(), (Float64,))
+    @test ci.max_world == typemax(UInt)
+    @test Base.return_types(GFTExtRule(), (Float64,)) == Any[Tuple{Float64,Float64}]
+    @test Base.return_types(gft_ext_rule_caller, (Float64,)) == Any[Float64]
+    @test count(code_typed1(gft_ext_rule_caller, (Float64,)).code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] === ci
+    end == 1
+end
+@test gft_ext_rule_caller(3.0) === 6.5
+@test gft_ext_derivations[] == 1
+gft_ext_leaf(x::Float64) = 3x
+@test gft_ext_rule_caller(3.0) === 9.5
+@test gft_ext_derivations[] == 2
+(::GFTExtRuleImpl)(x::Float64) = (gft_ext_leaf(x), -x)
+@test GFTExtRule()(3.0) === (9.0, -3.0)
+@test gft_ext_derivations[] == 3
+
+# The request for the body that its own derivation makes is refused, so the code is
+# derived once; the call that made the request is dispatched at run time.
+gft_ext_calls[] = gft_ext_derivations[] = 0
+@test gft_ext_rec(gft_ext_rec_target, 3.0) === (3.0, 0.0)
+@test gft_ext_calls[] == gft_ext_derivations[] == 1
+@test gft_ext_owned(Base.method_instance(gft_ext_rec, (typeof(gft_ext_rec_target), Float64))) == 1
+@test gft_ext_rec(gft_ext_rec_target, 5.0) === (5.0, 0.0)
+@test gft_ext_derivations[] == 1
+
+gft_ext_target(x::Float64) = gft_ext_leaf(x) - 1.0
+gft_ext_calls[] = 0
+@test gft_ext_overdub(gft_ext_target, 3.0) === 8.0
+@test gft_ext_calls[] == 1
+gft_ext_leaf(x::Float64) = 5x
+@test gft_ext_overdub(gft_ext_target, 3.0) === 14.0
+@test gft_ext_calls[] == 2
+
+# What the generator requires of the interpreter and of the method is checked before
+# `generate_transformed_body` is called, so a method added to it cannot skip the checks.
+# What it returns is checked as well: the body may refer to no CodeInstance that is not
+# among its edges, since nothing else would regenerate it once that code is invalid, and
+# may not be valid where one of them is not. It need not invoke anything.
+@newinterp GFTExtBadInterp
+@newinterp GFTExtBadOwnerInterp
+const gft_ext_bad_calls = Ref(0)
+Compiler.codegen_cache(interp::Union{GFTExtBadInterp,GFTExtBadOwnerInterp}) = interp.meta === :nocodegen ? nothing : gft_ext_codegen
+Compiler.cache_owner(::GFTExtBadOwnerInterp) = nothing
+function Compiler.generate_transformed_body(interp::Union{GFTExtBadInterp,GFTExtBadOwnerInterp}, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    gft_ext_bad_calls[] += 1
+    interp.meta === :notcode && return :(f(x))
+    if interp.meta === :plain
+        src = gft_ext_stub(world, method, (Symbol("#self#"), :f, :x), :(f(x)))
+        src.edges = Core.svec(Tuple{genargs[2:end]...}, Core.methodtable)
+        src.min_world = world
+        return src
+    end
+    src = @invoke Compiler.generate_transformed_body(GFTExtInterp(; world)::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
+    if interp.meta === :worlds
+        src.max_world = typemax(UInt)
+        src.edges = Core.svec(src.edges..., gft_ext_stale)
+    elseif interp.meta === :unlisted
+        src.edges = Core.svec(gft_ext_listed)
+        src.min_world = max(src.min_world, gft_ext_listed.min_world)
+    end
+    return src
+end
+for (name, gen) in ((:gft_ext_bad_codegen, (world::UInt) -> GFTExtBadInterp(:nocodegen; world)),
+                    (:gft_ext_bad_owner, (world::UInt) -> GFTExtBadOwnerInterp(; world)),
+                    (:gft_ext_bad_world, (world::UInt) -> GFTExtBadInterp(; world = world - 1)),
+                    (:gft_ext_bad_result, (world::UInt) -> GFTExtBadInterp(:notcode; world)),
+                    (:gft_ext_bad_edge, (world::UInt) -> GFTExtBadInterp(:unlisted; world)),
+                    (:gft_ext_bad_range, (world::UInt) -> GFTExtBadInterp(:worlds; world)),
+                    (:gft_ext_plain, (world::UInt) -> GFTExtBadInterp(:plain; world)))
+    @eval function $name(f, x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
+    end
+end
+@eval function gft_ext_bad_kw(f, x; k = 1)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtBadInterp(; world))))
+end
+@test_throws "must define a `Compiler.codegen_cache`" gft_ext_bad_codegen(gft_ext_target, 3.0)
+@test_throws "must define a `Compiler.cache_owner`" gft_ext_bad_owner(gft_ext_target, 3.0)
+@test_throws "returned an interpreter for world" gft_ext_bad_world(gft_ext_target, 3.0)
+@test_throws "keyword arguments are not supported" gft_ext_bad_kw(gft_ext_target, 3.0)
+@test gft_ext_bad_calls[] == 0
+@test_throws "must return a `CodeInfo`" gft_ext_bad_result(gft_ext_target, 3.0)
+gft_ext_stale_leaf(x::Float64) = x
+@noinline gft_ext_stale_target(x::Float64) = gft_ext_stale_leaf(x)
+@noinline gft_ext_listed_target(x::Float64) = x
+gft_ext_stale, gft_ext_listed = let world = Base.get_world_counter()
+    map((gft_ext_stale_target, gft_ext_listed_target)) do f
+        Compiler.typeinf_ext_toplevel(GFTExtBadInterp(; world), Base.method_instance(f, (Float64,); world), Compiler.SOURCE_MODE_ABI)::CodeInstance
+    end
+end
+# the body invokes one CodeInstance and has another as its edge
+@test_throws "refers to a `CodeInstance` that is not in its `edges`" gft_ext_bad_edge(gft_ext_target, 3.0)
+# the body is valid in worlds in which code it depends on is not
+gft_ext_stale_leaf(x::Float64) = -x
+@test gft_ext_stale.max_world < Base.get_world_counter()
+@test_throws "an edge of it, is not" gft_ext_bad_range(gft_ext_target, 3.0)
+@test gft_ext_bad_calls[] > 0
+# a body that is an ordinary call, with the lookup as its edge
+@test gft_ext_plain(gft_ext_target, 3.0) === 14.0
+gft_ext_target(x::Float64) = gft_ext_leaf(x) - 2.0
+@test gft_ext_plain(gft_ext_target, 3.0) === 13.0
+
+# A method of `generate_transformed_body` may instead return typed IR for the
+# specialization, with the edges only it knows. The compiler types the statements left to
+# it, optimizes the IR, and publishes it as the interpreter's code of the specialization
+# with the return type and effects it finds, the edges it recorded and the declared ones;
+# the body invokes that code. Code published before that is still valid is used without
+# deriving it again.
+@newinterp GFTIRInterp
+const gft_ir_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::GFTIRInterp) = gft_ir_codegen
+const gft_ir_derivations = Ref(0)
+struct GFTIRRule end
+@eval function (rule::GFTIRRule)(x::Float64, y::Float64)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTIRInterp(; world))))
+end
+gft_ir_leaf(x::Float64) = 2x
+@noinline gft_ir_callee(x::Float64) = x + 1.0
+gft_ir_source(x::Float64, y::Float64) = gft_ir_leaf(x) + y
+gft_ir_extra(x::Float64) = (x, gft_ir_callee(x))
+function Compiler.generate_transformed_body(interp::GFTIRInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    gft_ir_derivations[] += 1
+    interp.meta === :notir && return (1, Core.svec())
+    native = Compiler.NativeInterpreter(world)
+    sig = Tuple{typeof(gft_ir_source),Float64,Float64}
+    match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
+    mi = Compiler.specialize_method(match::Core.MethodMatch)
+    dep = Compiler.typeinf_ext(native, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
+    ir = Compiler.typeinf_ircode(native, mi, nothing)[1]::Compiler.IRCode
+    # the code of the source, for the arguments of the rule, with one more call applied
+    # to what it returns: the type of that call is left to the compiler
+    ir.argtypes[1] = GFTIRRule
+    interp.meta === :arity && pop!(ir.argtypes)
+    idx = findfirst(stmt -> stmt isa Core.ReturnNode, ir.stmts.stmt)::Int
+    call = Compiler.insert_node!(ir, Core.SSAValue(idx), Compiler.NewInstruction(
+        Expr(:call, gft_ir_extra, ir[Core.SSAValue(idx)][:stmt].val), Any, Compiler.NoCallInfo(), nothing, Compiler.IR_FLAG_REFINED))
+    ir[Core.SSAValue(idx)][:stmt] = Core.ReturnNode(call)
+    edges = interp.meta === :vector   ? CodeInstance[dep] :
+            interp.meta === :trailing ? Core.svec(dep, sig) :
+            interp.meta === :notedge  ? Core.svec(:dep, dep) :
+            Core.svec(dep, sig, Core.methodtable)
+    return Compiler.IRCode(ir, valid_worlds), edges
+end
+gft_ir_code(world::UInt = Base.get_world_counter()) = Compiler.find_typeinf_cached_ci(GFTIRInterp(; world),
+    Base.method_instance(GFTIRRule(), (Float64, Float64); world), Compiler.WorldRange(world), Compiler.SOURCE_MODE_ABI)
+gft_ir_caller(x::Float64) = GFTIRRule()(x, 1.0)[2] + 0.5
+@test GFTIRRule()(3.0, 1.0) === (7.0, 8.0)
+@test gft_ir_derivations[] == 1
+let ci = gft_ir_code()::CodeInstance
+    @test ci.owner === GFTIRInterp
+    @test ci.max_world == typemax(UInt)
+    @test ci.rettype === Tuple{Float64,Float64}
+    effects = Compiler.decode_effects(ci.ipo_purity_bits)
+    @test Compiler.is_effect_free(effects) && Compiler.is_nothrow(effects) && Compiler.is_consistent(effects)
+    @test ci.exctype === Union{}
+    # the call the tool added is inlined, and the call left in it is resolved to the code
+    # the interpreter has for it
+    src = gft_ir_codegen[ci]
+    @test all(src.code) do @nospecialize stmt
+        !isexpr(stmt, :call) || Compiler.singleton_type(Compiler.argextype(stmt.args[1], src, Compiler.VarState[])) isa Union{Core.Builtin,Core.IntrinsicFunction}
+    end
+    @test count(src.code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && stmt.args[1].owner === GFTIRInterp &&
+            Compiler.get_ci_mi(stmt.args[1]).def === only(methods(gft_ir_callee))
+    end == 1
+    @test Base.return_types(GFTIRRule(), (Float64, Float64)) == Any[Tuple{Float64,Float64}]
+    @test Base.return_types(gft_ir_caller, (Float64,)) == Any[Float64]
+    @test Compiler.is_effect_free(Base.infer_effects(gft_ir_caller, (Float64,)))
+    @test count(code_typed1(gft_ir_caller, (Float64,)).code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] === ci
+    end == 1
+    # a body that is generated again finds the code and invokes it
+    world = Base.get_world_counter()
+    method = only(methods(GFTIRRule()))
+    body = Compiler.generated_function_transform_body(GFTIRInterp(; world), world, method, (GFTIRRule, Float64, Float64))
+    @test body.edges == Core.svec(ci)
+    @test gft_ir_derivations[] == 1
+end
+@test gft_ir_caller(3.0) === 8.5
+@test gft_ir_derivations[] == 1
+# a declared edge: the code the IR was taken from
+gft_ir_leaf(x::Float64) = 3x
+@test gft_ir_caller(3.0) === 11.5
+@test gft_ir_derivations[] == 2
+# edges recorded while typing: the method the added call resolves to, and one it calls
+gft_ir_extra(x::Float64) = (x, gft_ir_callee(x) + 1.0)
+@test gft_ir_caller(3.0) === 12.5
+@test gft_ir_derivations[] == 3
+@noinline gft_ir_callee(x::Float64) = x + 10.0
+@test GFTIRRule()(3.0, 1.0) === (10.0, 21.0)
+@test gft_ir_derivations[] == 4
+# the IR must be that of the specialization, and its edges in the format of
+# `CodeInstance.edges`
+for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; world)),
+                    (:gft_ir_bad_result, (world::UInt) -> GFTIRInterp(:notir; world)),
+                    (:gft_ir_bad_vector, (world::UInt) -> GFTIRInterp(:vector; world)),
+                    (:gft_ir_bad_trailing, (world::UInt) -> GFTIRInterp(:trailing; world)),
+                    (:gft_ir_bad_notedge, (world::UInt) -> GFTIRInterp(:notedge; world)))
+    @eval function $name(x::Float64, y::Float64)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
+    end
+end
+@test_throws "takes 2 arguments" gft_ir_bad_arity(3.0, 1.0)
+@test_throws "must return a `CodeInfo`" gft_ir_bad_result(3.0, 1.0)
+@test_throws "must be a `SimpleVector` or a `Vector{Any}`" gft_ir_bad_vector(3.0, 1.0)
+@test_throws "is a signature without a `MethodTable` or callee after it" gft_ir_bad_trailing(3.0, 1.0)
+@test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)
