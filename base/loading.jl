@@ -2474,18 +2474,17 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
     try
         flags = Ref{UInt32}()
         isvalid_cache_header(io, flags) === nothing && return ArgumentError("Incompatible header in cache file $path.")
-        _, _, depmodnames, _, _, clone_targets, _ = _parse_cache_header(io, path)
+        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
 
-        pkgimage = !isempty(clone_targets)
-        if flags[] & JI_FLAG_NO_NATIVE != 0
-            ocachepath = path # an image without code is restored from its .ji alone
-        elseif pkgimage
+        if flags[] & JI_FLAG_SPLIT != 0
             ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
             isfile(ocachepath) || return ArgumentError("Ocachepath $ocachepath is not a file.")
             ocachepath == ocachefile_from_cachefile(path) || return ArgumentError("$ocachepath is not the expected ocachefile")
             # TODO: Check for valid clone_targets?
         else
-            @assert ocachepath === nothing
+            # a .ji without a native image (including one without code written with
+            # `--pkgimages=yes`) is restored from the .ji alone
+            ocachepath = nothing
             isvalid_file_crc(io) || return ArgumentError("Invalid checksum in cache file $path.")
         end
     finally
@@ -4119,8 +4118,8 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
             slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
 
-            # an image with no native code gets no object to link
-            has_native = cache_objects && header_flags[] & JI_FLAG_NO_NATIVE == 0
+            # an image with no native code is not split, and gets no object to link
+            has_native = header_flags[] & JI_FLAG_SPLIT != 0
             if has_native
                 # Run linker over tmppath_o
                 Compiler.@zone "PRECOMPILE_LINK" Linking.link_image(tmppath_o, tmppath_so)
@@ -4171,11 +4170,10 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                     rm(joinpath(ocachefile * ".dSYM", "Contents", "Resources", "Relocations"); force=true, recursive=true)
                 end
             end
-            if cache_objects && !has_native
+            if !has_native
                 # A loaded image keeps its .ji mapped, which Windows will not replace,
                 # so fall back to a new name as for a loaded native image.
                 cachefile = rename_unique_ocachefile(tmppath, cachefile)
-                ocachefile = cachefile # an image without code is restored from its .ji alone
             else
                 # this is atomic according to POSIX (not Win32):
                 # but force=true means it will fall back to non atomic
@@ -4231,19 +4229,14 @@ function object_build_id(obj)
     return module_build_id(mod::Module)
 end
 
-const JI_FLAG_PKGIMAGE::UInt32 = 1 << 0
+const JI_FLAG_INCREMENTAL::UInt32 = 1 << 0
 const JI_FLAG_SPLIT::UInt32 = 1 << 1
-const JI_FLAG_NO_NATIVE::UInt32 = 1 << 2
+const JI_PAYLOAD_START_OFFSET = 160
 
 function isvalid_cache_header(f::IOStream, flags::Ref{UInt32}=Ref{UInt32}())
     checksum = Ref{UInt32}()
-    err = ccall(:jl_read_verify_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}, Ptr{Int64}, Ptr{Int64}), f.ios, flags, checksum, Ref{Int64}(), Ref{Int64}())
-
-    if err == 0 && (flags[] & JI_FLAG_PKGIMAGE == 0)
-        @debug "Cache header was for a system image"
-        return nothing # We somehow read the header for a system image
-    end
-    return err == 0 ? checksum[] : nothing
+    ok = ccall(:jl_read_verify_incremental_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}), f.ios, flags, checksum)
+    return ok != 0 ? checksum[] : nothing
 end
 isvalid_file_crc(f::IOStream) = (_crc32c(seekstart(f), filesize(f) - 4) == read(f, UInt32))
 
@@ -4275,7 +4268,7 @@ function checksums_invalid(io::IOStream, cachefile::String, ocachefile::Union{No
         record_reason(reasons, :checksum_invalid)
         return true
     end
-    if ocachefile !== nothing && ocachefile != cachefile && !isvalid_pkgimage_crc(io, ocachefile)
+    if ocachefile !== nothing && !isvalid_pkgimage_crc(io, ocachefile)
         @debug "Rejecting cache file $cachefile because $ocachefile has an invalid checksum"
         record_reason(reasons, :ocache_checksum_invalid)
         return true
@@ -4323,8 +4316,8 @@ function checksums_valid_now(cachefile::String)
             flags = Ref{UInt32}(0)
             isvalid_cache_header(io, flags)
             opath = ocachefile_from_cachefile(cachefile)
-            # a sibling .so of an image without code is left over from another build
-            ocachefile = flags[] & JI_FLAG_NO_NATIVE != 0 ? cachefile : isfile(opath) ? opath : nothing
+            # a sibling .so of a .ji that is not split is left over from another build
+            ocachefile = flags[] & JI_FLAG_SPLIT != 0 && isfile(opath) ? opath : nothing
             key = checksum_key(io, ocachefile)
             invalid = checksums_invalid(io, cachefile, ocachefile, nothing)
             invalid && @lock require_lock delete!(checksums_valid, key)
@@ -4407,7 +4400,7 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     flags = CacheFlags(read(f, UInt8), read(f, UInt8))
     syntax_version = read(f, UInt8)
     modules = read_module_list(f, false)
-    totbytes = Int64(read(f, UInt64)) # total bytes for file dependencies + preferences
+    totbytes = Int64(read(f, UInt64)) - 8 # total bytes for file dependencies + preferences
     # read the list of requirements
     # and split the list into include and requires statements
     includes = CacheHeaderIncludes[]
@@ -4453,13 +4446,14 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     totbytes -= 4
     prefs_blob = String(read(f, n2))
     totbytes -= n2
-    srctextpos = read(f, Int64)
-    totbytes -= 8
     @assert totbytes == 0 "header of cache file appears to be corrupt (totbytes == $(totbytes))"
     # read the list of modules that are required to be present during loading
     required_modules = read_module_list(f, true)
-    l = read(f, Int32)
+    l = read(f, UInt32)
     clone_targets = read(f, l)
+    pos = position(f)
+    srctextpos = read(seek(f, JI_PAYLOAD_START_OFFSET), Int64) + read(f, Int64)
+    seek(f, pos)
 
     srcfiles = srctext_files(f, srctextpos, includes)
 
@@ -4601,7 +4595,6 @@ end
 
 function read_dependency_src(io::IO, cachefile::AbstractString, filename::AbstractString)
     _, (includes, _, _), _, srctextpos, _, _, _ = parse_cache_header(io, cachefile)
-    srctextpos == 0 && error("no source-text stored in cache file")
     seek(io, srctextpos)
     return _read_dependency_src(io, filename, includes)
 end
@@ -4641,7 +4634,6 @@ end
 
 function srctext_files(f::IO, srctextpos::Int64, includes::Vector{CacheHeaderIncludes})
     files = Set{String}()
-    srctextpos == 0 && return files
     seek(f, srctextpos)
     while !eof(f)
         filenamelen = read(f, Int32)
@@ -5188,11 +5180,9 @@ end
             record_reason(reasons, :syntax_version)
             return true
         end
-        pkgimage = !isempty(clone_targets)
-        if pkgimage
+        if header_flags[] & JI_FLAG_SPLIT != 0
             ocachefile = ocachefile_from_cachefile(cachefile)
             if JLOptions().use_pkgimages == 0
-                # presence of clone_targets means native code cache
                 @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
                 record_reason(reasons, :pkgimages_disabled)
                 return true
@@ -5206,9 +5196,7 @@ end
                 record_reason(reasons, :cpu_target)
                 return true
             end
-            if header_flags[] & JI_FLAG_NO_NATIVE != 0
-                ocachefile = cachefile # an image without code is restored from its .ji alone
-            elseif !isfile(ocachefile)
+            if !isfile(ocachefile)
                 @debug "Rejecting cache file $cachefile for $modkey since pkgimage $ocachefile was not found"
                 record_reason(reasons, :ocachefile_missing)
                 return true

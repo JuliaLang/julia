@@ -695,7 +695,8 @@ precompile_test_harness(false) do dir
     @test isfile(joinpath(cachedir, "FooBar.ji"))
     # FooBar has no native code, so it gets no package image file
     @test !isfile(Base.ocachefile_from_cachefile(cachefile))
-    Tsc = Bool(Base.JLOptions().use_pkgimages) ? Tuple{<:Vector, String, UInt128} : Tuple{<:Vector, Nothing, UInt128}
+    # ... and, like FooBar1, is restored from the .ji alone
+    Tsc = Tuple{<:Vector, Nothing, UInt128}
     @test Base.stale_cachefile(FooBar_file, joinpath(cachedir, "FooBar.ji")) isa Tsc
     @test !isdefined(Main, :FooBar)
     @test !isdefined(Main, :FooBar1)
@@ -2265,7 +2266,7 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
             """)
 
         ji_2, ofile_2 = Base.compilecache(Base.PkgId(name))
-        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : ji_2)
+        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : nothing)
     end
 end
 
@@ -5549,6 +5550,35 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
         @eval $(Symbol(:unset_super_f, i))(::UnsetSuperDep.V{X}, ::X) where {X} = $i
     end
     @test npartial() == n
+end
+
+precompile_test_harness("pkgimage value parameters of new types") do dir
+    # A lookup hashes a value parameter through its type's field types, so a type that
+    # is new to the process must have them while the imports are resolved.
+    write(joinpath(dir, "NewValueTypesDep.jl"),
+          """
+          module NewValueTypesDep
+              struct P{T}; a::Int8; b::T; end
+          end
+          """)
+    write(joinpath(dir, "NewValueTypesUser.jl"),
+          """
+          module NewValueTypesUser
+              using NewValueTypesDep: P
+              const V = Any[Val{P{Int}(1, 2)}, Val{(:a, P{Float64}(1, 2.0))},
+                            Val{P{P{Int}}(1, P{Int}(3, 4))}]
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewValueTypesDep"))
+    Base.compilecache(Base.PkgId("NewValueTypesUser"))
+    @eval using NewValueTypesDep
+    @eval using NewValueTypesUser
+    invokelatest() do
+        P, V = NewValueTypesDep.P, NewValueTypesUser.V
+        @test V[1] === Val{P{Int}(1, 2)}
+        @test V[2] === Val{(:a, P{Float64}(1, 2.0))}
+        @test V[3] === Val{P{P{Int}}(1, P{Int}(3, 4))}
+    end
 end
 
 # Interactive precompile output has to keep its colors: a TTY's implied `:color` must survive
