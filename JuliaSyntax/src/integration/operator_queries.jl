@@ -183,19 +183,22 @@ function _operator_info(s::String)
     return info
 end
 
+# (Not propagated into with constants: callers such as Base's printing pass
+# constant names, as in `operator_precedence(:(=))`, and inference would then
+# go through the tokenizer for each of them, every time it infers them anew.)
 """
     operator_info(name)
 
 How `name` (an operator name, like `:+`, `:.+` or `:+₁`) classifies as an
 operator, as an [`OperatorInfo`](@ref).
 """
-operator_info(name::AbstractString) = _operator_info(String(name))
+Base.@constprop :none operator_info(name::AbstractString) = _operator_info(String(name))
 
 # Names are classified once: printing asks about the same few over and over.
 const _operator_info_cache = Dict{Symbol,OperatorInfo}()
 const _operator_info_lock = ReentrantLock()
 
-function operator_info(name::Symbol)
+Base.@constprop :none function operator_info(name::Symbol)
     @lock _operator_info_lock get!(_operator_info_cache, name) do
         _operator_info(String(name))
     end
