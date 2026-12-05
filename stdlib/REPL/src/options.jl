@@ -33,6 +33,7 @@ mutable struct Options
     semantic_prompts::Bool # emit semantic prompt markers for terminal integration
     # default IOContext settings at the REPL
     iocontext::Dict{Symbol,Any}
+    show_project_in_prompt::Bool # show active project/environment in prompt
 end
 
 Options(;
@@ -55,7 +56,8 @@ Options(;
         auto_insert_closing_bracket = false,
         style_input = true,
         semantic_prompts = true,
-        iocontext = Dict{Symbol,Any}()) =
+        iocontext = Dict{Symbol,Any}(),
+        show_project_in_prompt = false) =
             Options(hascolor, extra_keymap, tabwidth,
                     kill_ring_max, region_animation_duration,
                     beep_duration, beep_blink, beep_maxduration,
@@ -64,7 +66,7 @@ Options(;
                     auto_indent, auto_indent_tmp_off, auto_indent_bracketed_paste,
                     auto_indent_time_threshold, auto_refresh_time_delay,
                     hint_tab_completes, auto_insert_closing_bracket, style_input, semantic_prompts,
-                    iocontext)
+                    iocontext, show_project_in_prompt)
 
 # for use by REPLs not having an options field
 const GlobalOptions = Options()
