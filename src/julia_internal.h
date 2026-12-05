@@ -220,6 +220,8 @@ extern _Atomic(unsigned) _threadedregion;
 extern _Atomic(uint16_t) io_loop_tid;
 
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage) JL_CANSAFEPOINT_ENTER;
+int jl_atexit_hook_(int exitcode, int wait_threads) JL_CANSAFEPOINT_LEAVE;
+void JL_NORETURN jl_exit_skipping_destructors(int exitcode) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_enter_threaded_region(void);
 JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
@@ -1823,6 +1825,8 @@ JL_DLLEXPORT void jl_pgcstack_getkey(jl_get_pgcstack_func_t *f, jl_pgcstack_key_
 extern pthread_mutex_t in_signal_lock;
 #endif
 
+int jl_exit_wait_threads(jl_ptls_t self, uint64_t timeout_ns) JL_NOTSAFEPOINT;
+int jl_exit_wait_started(void) JL_NOTSAFEPOINT;
 void jl_set_gc_and_wait(jl_task_t *ct) JL_CANSAFEPOINT;
 void jl_gc_safe_enter_from_nonmutator(jl_ptls_t ptls) JL_CANSAFEPOINT_LEAVE;
 
