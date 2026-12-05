@@ -42,6 +42,12 @@ struct ReinterpretArray{T,N,S,A<:AbstractArray{S},IsReshaped} <: AbstractArray{T
     Construct a view of the array with the same binary data as the given
     array, but with `T` as element type.
 
+    If `T` differs from `eltype(A)`, both `T` and `eltype(A)` must satisfy
+    `isbitstype`. Their element sizes and the shape of `A` must also be
+    compatible, and the padding checks below may reject the conversion or make
+    the result read-only or write-only. If `T === eltype(A)`, the same-type
+    method returns `A` unchanged and does not impose these restrictions.
+
     This function also works on "lazy" array whose elements are not computed until they are explicitly retrieved.
     For instance, `reinterpret` on the range `1:6` works similarly as on the dense vector `collect(1:6)`:
 
