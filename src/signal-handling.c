@@ -107,6 +107,30 @@ JL_DLLEXPORT int jl_profile_is_running(void)
 // separately manage the re-entrant count behavior for safety across platforms
 // Note that we cannot safely upgrade read->write
 uv_rwlock_t debuginfo_asyncsafe;
+#ifdef _OS_WINDOWS_
+// SRW locks are not fair: a writer woken by the last reader still has to acquire
+// the lock, and a thread that keeps unwinding (e.g. throwing in a loop) can take it
+// again first, starving writers such as the JIT. So new (non-nested) readers give
+// pending writers a head start, yielding (or spinning, if nothing else is runnable)
+// for about 20 ms. The bound matters because a thread that suspended a pending
+// writer (the profiler, for one) would otherwise wait for it forever.
+static _Atomic(int) debuginfo_writers_pending = 0;
+static LONGLONG debuginfo_head_start_ticks; // 20 ms of QueryPerformanceCounter
+
+static void jl_wait_for_pending_writers(void) JL_NOTSAFEPOINT
+{
+    LARGE_INTEGER start, now;
+    start.QuadPart = 0;
+    while (jl_atomic_load_relaxed(&debuginfo_writers_pending) != 0) {
+        QueryPerformanceCounter(&now);
+        if (start.QuadPart == 0)
+            start = now;
+        else if (now.QuadPart - start.QuadPart >= debuginfo_head_start_ticks)
+            break;
+        SwitchToThread();
+    }
+}
+#endif
 #ifndef _OS_WINDOWS_
 pthread_key_t debuginfo_asyncsafe_held;
 #else
@@ -121,6 +145,9 @@ void jl_init_profile_lock(void)
     pthread_key_create(&debuginfo_asyncsafe_held, NULL);
 #else
     debuginfo_asyncsafe_held = TlsAlloc();
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    debuginfo_head_start_ticks = freq.QuadPart / 50;
 #endif
 }
 
@@ -153,6 +180,7 @@ int jl_lock_profile_rd(void)
         pthread_setspecific(debuginfo_asyncsafe_held, (void*)held);
 #else
         TlsSetValue(debuginfo_asyncsafe_held, (void*)held);
+        jl_wait_for_pending_writers();
 #endif
         uv_rwlock_rdlock(&debuginfo_asyncsafe);
         held = 0;
@@ -190,8 +218,12 @@ int jl_lock_profile_wr(void)
     pthread_setspecific(debuginfo_asyncsafe_held, (void*)held);
 #else
     TlsSetValue(debuginfo_asyncsafe_held, (void*)held);
+    jl_atomic_fetch_add(&debuginfo_writers_pending, 1);
 #endif
     uv_rwlock_wrlock(&debuginfo_asyncsafe);
+#ifdef _OS_WINDOWS_
+    jl_atomic_fetch_add(&debuginfo_writers_pending, -1);
+#endif
     return 1;
 }
 
