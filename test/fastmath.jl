@@ -831,3 +831,129 @@ end
     @test cf_plain_goto(false) == 2
     @test cf_plain_vars(1.0) == (2.0, 3.0)
 end
+
+# The floating-point methods of Base that inherit the fast-math flags
+@noinline Base.@inherit_fastmath base_addz(x) = x + 0.0
+@noinline Base.@inherit_fastmath base_mad(x, y, z) = x * y + z
+@testset "Base methods" begin
+    @test which(+, (Float64, Float64)).fastmath == 0x1
+    @test which(+, (Int, Int)).fastmath == 0x0
+    f(x, y) = @fastmath :nsz x + y
+    @test occursin("fadd nsz double", fmf_llvm(f, (Float64, Float64)))
+    g(x, y, z) = @fastmath (:contract, :nsz) x * y + z
+    @test occursin(r"fmul (contract nsz|nsz contract) double", fmf_llvm(g, (Float64, Float64, Float64)))
+    m(x, y, z) = @fastmath (:contract, :nsz) muladd(x, y, z)
+    s = fmf_llvm(m, (ComplexF64, ComplexF64, ComplexF64))
+    @test occursin(r"fmul (contract nsz|nsz contract)", s)
+    @test !occursin("fast", s) && !occursin("nnan", s)
+    # mixed types go through the promotion methods
+    p(x) = @fastmath :nsz x + 1
+    @test occursin("fadd nsz double", fmf_llvm(p, (Float64,)))
+    c1(x) = @fastmath :nsz base_addz(x)
+    @test signbit(c1(negz[]))
+    @test !signbit(base_addz(negz[]))
+    c2(x, y, z) = @fastmath :contract base_mad(x, y, z)
+    @test c2(ca, ca, cz[]) == fused
+    @test base_mad(ca, ca, cz[]) == unfused
+    @test (@fastmath :nsz (1.0 + 2.0im) * (3.0 + 4.0im)) === (1.0 + 2.0im) * (3.0 + 4.0im)
+end
+
+# `isnan`, `isinf` and `isfinite` use the flags to assume that there are no NaNs or infinities
+Base.@inherit_fastmath fm_preds(x) = (isnan(x), isinf(x), isfinite(x))
+@inline unmarked_isnan(x) = isnan(x)
+fm_plain_isnan(x) = @fastmath isnan(x)
+fm_nnan_isnan(x) = @fastmath :nnan isnan(x)
+fm_nnan_unmarked_isnan(x) = @fastmath :nnan unmarked_isnan(x)
+@testset "floating-point predicates" begin
+    nnan(x) = @fastmath :nnan fm_preds(x)
+    ninf(x) = @fastmath :ninf fm_preds(x)
+    both(x) = @fastmath (:nnan, :ninf) fm_preds(x)
+    for T in (Float16, Float32, Float64)
+        for x in (T(1.5), T(-0.0), T(Inf), T(-Inf), T(NaN))
+            @test fm_preds(x) === (isnan(x), isinf(x), isfinite(x))
+            @test both(x) === (false, false, true)
+            isnan(x) || @test nnan(x) === fm_preds(x)
+            isinf(x) || @test ninf(x) === fm_preds(x)
+        end
+        # The answers for the excluded values are not specified, but a NaN is never infinite
+        @test !nnan(T(NaN))[1] && !ninf(T(Inf))[2] && !nnan(T(NaN))[2]
+        for z in (complex(T(1.5), T(2)), complex(T(NaN), T(1)), complex(T(1), T(Inf)))
+            @test fm_preds(z) === (isnan(z), isinf(z), isfinite(z))
+            @test both(z) === (false, false, true)
+        end
+    end
+    # plain `@fastmath` (`isnan_fast`) agrees
+    @test !fm_plain_isnan(NaN)
+    @test !fm_nnan_isnan(NaN)
+    @test fm_nnan_unmarked_isnan(NaN)  # methods that don't opt in check as usual
+    @test !occursin("fcmp", fmf_llvm(both, (Float64,)))
+    # without flags nothing changes
+    for pred in (isnan, isinf, isfinite)
+        @test Base.Compiler.is_foldable_nothrow(Base.infer_effects(pred, (Float64,)))
+    end
+end
+
+# The math functions use the flags that exclude NaNs and infinities to skip their checks for
+# these, but they still throw for arguments outside of their domain
+Base.@inherit_fastmath fm_checks() = Base.@_fastmath_checks()
+fm_checks_all() = @fastmath :fast fm_checks()
+fm_checks_nsz() = @fastmath :nsz fm_checks()
+# The number of statements of the version of `f` for `flags`
+fm_ntyped(f, tt, flags) = length(only(Base.code_typed(f, tt; interp=Base.Compiler.NativeInterpreter(;
+    inf_params=Base.Compiler.InferenceParams(; fastmath_flags=UInt32(flags))))).first.code)
+@testset "math functions" begin
+    @test fm_checks_all() === Val(0x00000006)
+    @test fm_checks_nsz() === Val(0x00000000)
+    for (f, bad, good) in ((sqrt, -2.0, (0.0, 0.25, 2.0, 1e300)),
+                           (log, -2.0, (1e-300, 0.25, 1.0, 2.0, 1e300)),
+                           (log2, -2.0, (1e-300, 0.25, 1.0, 3.0, 1e300)),
+                           (log10, -2.0, (1e-300, 0.25, 1.0, 3.0, 1e300)),
+                           (log1p, -2.0, (-0.5, 1e-20, 0.25, 1.0, 1e300)),
+                           (acosh, 0.5, (1.0, 1.5, 3.0, 1e10, 1e300)),
+                           (atanh, 2.0, (-1.0, -0.7, 0.1, 0.6, 1.0)))
+        nnan(x) = @fastmath :nnan f(x)
+        ninf(x) = @fastmath :ninf f(x)
+        fast(x) = @fastmath :fast f(x)
+        for T in (Float16, Float32, Float64)
+            @test_throws DomainError nnan(T(bad))
+            @test_throws DomainError fast(T(bad))
+            for x in good
+                x = T(x)
+                isfinite(f(x)) || continue
+                @test nnan(x) === f(x)
+                @test fast(x) === f(x)      # the flags don't change the computation
+            end
+            @test isnan(ninf(T(NaN)))         # only `nnan` skips the NaN checks
+        end
+        if isinteger(bad) # the conversion methods pass the flags on
+            @test_throws DomainError nnan(Int(bad))
+        end
+    end
+    for T in (Float16, Float32, Float64)
+        pw(x, y) = @fastmath :nnan x^y
+        fpw(x, y) = @fastmath :fast x^y
+        @test_throws DomainError pw(T(-2), T(0.5))
+        @test_throws DomainError fpw(T(-2), T(0.5))
+        for (x, y) in ((2.0, 0.5), (-2.0, 3.0), (1.5, 2.5), (3.0, -2.5))
+            x, y = T(x), T(y)
+            @test pw(x, y) === x^y
+            @test fpw(x, y) === x^y
+        end
+    end
+    # The versions for the flags drop the checks
+    for T in (Float32, Float64)
+        for flags in (0x06, 0x04, 0x7f)
+            @test fm_ntyped(log, (T,), flags) < fm_ntyped(log, (T,), 0)
+            @test fm_ntyped(log1p, (T,), flags) < fm_ntyped(log1p, (T,), 0)
+        end
+        @test fm_ntyped(acosh, (T,), 0x02) < fm_ntyped(acosh, (T,), 0)
+        @test fm_ntyped(^, (T, T), 0x06) < fm_ntyped(^, (T, T), 0)
+    end
+    # plain `@fastmath` rewrites `log` to `log_fast`, whose fallback doesn't pass the flags on,
+    # but calls that it does not rewrite (e.g. qualified names) get all flags
+    plain_log(x) = @fastmath log(x)
+    @test_throws DomainError plain_log(-1.0)
+    plain_qualified_log(x) = @fastmath Base.log(x)
+    @test_throws DomainError plain_qualified_log(-1.0)
+    @test plain_qualified_log(2.0) === log(2.0)
+end

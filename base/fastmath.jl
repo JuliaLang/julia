@@ -249,8 +249,11 @@ fast-math flags: `:reassoc`, `:nnan`, `:ninf`, `:nsz`, `:arcp`, `:contract` and 
 `:fast` means all of them. Nested regions add their flags to those of the enclosing
 regions. This form does not rewrite the expression. Instead, the compiler
 passes the flags to the methods called in `expr` that are marked with
-[`@inherit_fastmath`](@ref Base.@inherit_fastmath), including when they are not inlined.
-Other methods do not get the flags.
+[`@inherit_fastmath`](@ref Base.@inherit_fastmath), such as the floating-point
+arithmetic of `Base`, including when they are not inlined. Other methods do not get the flags.
+The flags can also make checks unnecessary: e.g. `isnan` returns `false` when `:nnan` is
+allowed, and functions like `log` skip their checks for NaN or infinite arguments. Arguments
+outside of the domain of a function still throw a `DomainError`.
 
 `@fastmath :disable expr` runs `expr` without any fast-math flags, i.e. without those of
 enclosing `@fastmath` regions and without those a method marked with `@inherit_fastmath`

@@ -626,7 +626,7 @@ Stacktrace:
 """
 log1p(x)
 
-@inline function sqrt(x::IEEEFloat)
+@inline Base.@inherit_fastmath function sqrt(x::IEEEFloat)
     x < zero(x) && throw_complex_domainerror(:sqrt, x)
     sqrt_llvm(x)
 end
@@ -835,8 +835,8 @@ min(x::T, y::T) where {T<:AbstractFloat} = isnan(x) || ~isnan(y) && _isless(x, y
 max(x::T, y::T) where {T<:AbstractFloat} = isnan(x) || ~isnan(y) && _isless(y, x) ? x : y
 minmax(x::T, y::T) where {T<:AbstractFloat} = min(x, y), max(x, y)
 
-min(x::T, y::T) where {T<:IEEEFloat} = min_float(x, y)
-max(x::T, y::T) where {T<:IEEEFloat} = max_float(x, y)
+Base.@inherit_fastmath min(x::T, y::T) where {T<:IEEEFloat} = min_float(x, y)
+Base.@inherit_fastmath max(x::T, y::T) where {T<:IEEEFloat} = max_float(x, y)
 
 """
     ldexp(x, n)
@@ -1312,11 +1312,21 @@ include("special/pow.jl")
 
 # Float16 definitions
 
+# The functions marked with `@inherit_fastmath`, for which the conversion methods pass the
+# flags on. Except for `sqrt`, these only use the flags to skip their checks for NaNs and
+# infinities: they get them with `@_fastmath_checks` and then compute the result without flags
+# (`@_fastmath_disable`), so that it is not changed by flags such as `reassoc`.
+const FASTMATH_FUNCS = (:sqrt, :acosh, :atanh, :log, :log2, :log10, :log1p)
+
 # Float16 sin, cos, sincos, and tan have dedicated methods in special/trig.jl
 for func in (:asin,:acos,:atan,:cosh,:tanh,:asinh,:acosh,
              :atanh,:log,:log2,:log10,:log1p)
+    def = :($func(a::Float16) = Float16($func(Float32(a))))
+    if func in FASTMATH_FUNCS
+        def = :(Base.@inherit_fastmath $def)
+    end
     @eval begin
-        $func(a::Float16) = Float16($func(Float32(a)))
+        $def
         $func(a::ComplexF16) = ComplexF16($func(ComplexF32(a)))
     end
 end
@@ -1332,11 +1342,15 @@ for f in (:sin, :cos, :tan, :asin, :atan, :acos,
           :sinh, :cosh, :tanh, :asinh, :acosh, :atanh,
           :exp, :exp2, :exp10, :expm1, :log, :log2, :log10, :log1p,
           :exponent, :sqrt, :cbrt, :sinpi, :cospi, :sincospi, :tanpi)
-    @eval function ($f)(x::Real)
+    def = :(function ($f)(x::Real)
         xf = float(x)
         xf isa typeof(x) && throw(MethodError($f, (x,)))
         return ($f)(xf)
+    end)
+    if f in FASTMATH_FUNCS
+        def = :(Base.@inherit_fastmath $def)
     end
+    @eval $def
     @eval $(f)(::Missing) = $(f === :sincospi ? :(missing, missing) : (:missing))
 end
 

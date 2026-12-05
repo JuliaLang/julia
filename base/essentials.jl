@@ -223,6 +223,22 @@ macro inherit_fastmath(ex)
     return esc(ex)
 end
 
+# The fast-math flags of the current code that exclude NaNs (`nnan`) and infinities (`ninf`),
+# as a `Val`. Methods of Base that opt in with `@inherit_fastmath` only to skip their checks for
+# NaNs and infinities get these first and then run without flags (`@_fastmath_disable`), testing
+# them with `_isnan(x, flags)` etc. (see float.jl). Sync the bits with `Base.FastMath.FLAG_*`.
+macro _fastmath_checks()
+    return :(Val(Core.Intrinsics.and_int(Core._fastmath_flags(), 0x00000006)))
+end
+
+# `@fastmath :disable ex` for code loaded before `Base.FastMath`.
+# Sync with `Base.FastMath.fastmath_region` and `JL_FASTMATH_DISABLE`.
+macro _fastmath_disable(ex)
+    val = gensym("fastmath_val")
+    return esc(Expr(:block, Expr(:fastmath, 0x00000080), Expr(:local, Expr(:(=), val, ex)),
+                    Expr(:fastmath), val))
+end
+
 # can be used in place of `@assume_effects :total` (supposed to be used for bootstrapping)
 macro _total_meta()
     return _is_internal(__module__) && Expr(:meta, Expr(:purity,

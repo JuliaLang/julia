@@ -482,14 +482,14 @@ widen(::Type{Float16}) = Float32
 widen(::Type{Float32}) = Float64
 
 ## floating point arithmetic ##
--(x::IEEEFloat) = neg_float(x)
+@inherit_fastmath -(x::IEEEFloat) = neg_float(x)
 
-+(x::T, y::T) where {T<:IEEEFloat} = add_float(x, y)
--(x::T, y::T) where {T<:IEEEFloat} = sub_float(x, y)
-*(x::T, y::T) where {T<:IEEEFloat} = mul_float(x, y)
-/(x::T, y::T) where {T<:IEEEFloat} = div_float(x, y)
+@inherit_fastmath +(x::T, y::T) where {T<:IEEEFloat} = add_float(x, y)
+@inherit_fastmath -(x::T, y::T) where {T<:IEEEFloat} = sub_float(x, y)
+@inherit_fastmath *(x::T, y::T) where {T<:IEEEFloat} = mul_float(x, y)
+@inherit_fastmath /(x::T, y::T) where {T<:IEEEFloat} = div_float(x, y)
 
-muladd(x::T, y::T, z::T) where {T<:IEEEFloat} = muladd_float(x, y, z)
+@inherit_fastmath muladd(x::T, y::T, z::T) where {T<:IEEEFloat} = muladd_float(x, y, z)
 
 # TODO: faster floating point div?
 # TODO: faster floating point fld?
@@ -612,9 +612,9 @@ function mod(x::T, y::T) where T<:AbstractFloat
 end
 
 ## floating point comparisons ##
-==(x::T, y::T) where {T<:IEEEFloat} = eq_float(x, y)
-<( x::T, y::T) where {T<:IEEEFloat} = lt_float(x, y)
-<=(x::T, y::T) where {T<:IEEEFloat} = le_float(x, y)
+@inherit_fastmath ==(x::T, y::T) where {T<:IEEEFloat} = eq_float(x, y)
+@inherit_fastmath <( x::T, y::T) where {T<:IEEEFloat} = lt_float(x, y)
+@inherit_fastmath <=(x::T, y::T) where {T<:IEEEFloat} = le_float(x, y)
 
 isequal(x::T, y::T) where {T<:IEEEFloat} = fpiseq(x, y)
 
@@ -715,6 +715,18 @@ See also: [`Inf`](@ref), [`iszero`](@ref), [`isfinite`](@ref), [`isnan`](@ref).
 """
 isinf(x::Real) = !isnan(x) & !isfinite(x)
 isinf(x::IEEEFloat) = abs(x) === oftype(x, Inf)
+
+# `isnan`, `isinf` and `isfinite` for code without fast-math flags, given the flags that exclude
+# NaNs and infinities as `Val` by a caller that has them (see `@_fastmath_checks`)
+_nonan(::Val{F}) where {F} = (F & 0x00000002) !== 0x00000000
+_noinf(::Val{F}) where {F} = (F & 0x00000004) !== 0x00000000
+_isnan(x::IEEEFloat, flags::Val) = !_nonan(flags) && x != x
+_isinf(x::IEEEFloat, flags::Val) = !_noinf(flags) && abs(x) === oftype(x, Inf)
+_isfinite(x::IEEEFloat, flags::Val) = (_nonan(flags) && _noinf(flags)) || !isnan(x - x)
+# With fast-math flags, NaNs and infinities can be assumed not to happen
+@inherit_fastmath isnan(x::IEEEFloat) = _isnan(x, @_fastmath_checks())
+@inherit_fastmath isinf(x::IEEEFloat) = _isinf(x, @_fastmath_checks())
+@inherit_fastmath isfinite(x::IEEEFloat) = _isfinite(x, @_fastmath_checks())
 
 """
     Base.decompose(x::Real) -> (num::Integer, pow::Integer, den::Integer)
