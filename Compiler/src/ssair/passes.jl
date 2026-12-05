@@ -590,6 +590,7 @@ function lift_comparison!(::typeof(isa), compact::IncrementalCompact,
     length(args) == 3 || return
     cmp = argextype(args[3], compact)
     val = args[2]
+    isa_nothrow(𝕃ₒ, argextype(val, compact), cmp) || return # the call must stay to throw
     lift_comparison_leaves!(isa_tfunc, compact, val, cmp, idx, 𝕃ₒ)
 end
 
@@ -1551,10 +1552,23 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
 
         should_delete_node = false
         line = compact[SSAValue(idx)][:line]
-        if lifted_val !== nothing && !⊑(𝕃ₒ, compact[SSAValue(idx)][:type], result_t)
-            compact[idx] = lifted_val.val
-            compact[SSAValue(idx)][:type] = result_t
+        stmt_t = compact[SSAValue(idx)][:type]
+        if lifted_val !== nothing && !⊑(𝕃ₒ, stmt_t, result_t)
+            new_stmt, new_t = lifted_val.val, result_t
+            result_wt = widenconst_split(result_t)
+            if !(result_wt <: widenconst_split(stmt_t))
+                # Neither type contains the other: keep what both say.
+                meet_t = typeintersect(result_wt, widenconst_split(stmt_t))
+                if meet_t !== Union{}
+                    new_stmt, new_t = PiNode(lifted_val.val, meet_t), meet_t
+                end
+            end
+            compact[idx] = new_stmt
+            compact[SSAValue(idx)][:type] = new_t
             add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
+        elseif lifted_val !== nothing && !(widenconst_split(result_t) <: widenconst_split(stmt_t))
+            # Inference narrowed this read further than the type of the lifted value.
+            compact[idx] = PiNode(lifted_val.val, stmt_t)
         elseif lifted_val === nothing || isa(lifted_val.val, AnySSAValue)
             # Save some work in a later compaction, by inserting this into the renamer now,
             # but only do this if we didn't set the REFINED flag, to save work for irinterp
@@ -2000,6 +2014,21 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                         result_t = tmerge(𝕃ₒ, result_t, argextype(v, ir))
                     end
                     ir[phinodes[b]][:type] = result_t
+                end
+                for use in du.uses
+                    use.kind === :getfield || continue
+                    inst = ir[SSAValue(use.idx)]
+                    val = inst[:stmt]
+                    val_t = argextype_widened(val, ir)
+                    stmt_t = widenconst_split(inst[:type])
+                    if !(val_t <: stmt_t)
+                        # Inference narrowed this read further than the type of its value.
+                        if !(stmt_t <: val_t)
+                            meet_t = typeintersect(val_t, stmt_t)
+                            meet_t === Union{} || (inst[:type] = meet_t)
+                        end
+                        inst[:stmt] = PiNode(val, inst[:type])
+                    end
                 end
             end
             all_eliminated || continue

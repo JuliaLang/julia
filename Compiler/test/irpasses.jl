@@ -2337,3 +2337,104 @@ end
     @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
     @test inserted_phi_collatz(6, Val(true)) == 8
 end
+
+# JuliaLang/julia#65450: SROA must keep the type inference narrowed a field read to
+struct NarrowedRead65450
+    x::Union{Some{Int8}, Nothing}
+end
+@inline function narrowed_read_wrap65450(x::Float32)
+    return x > 0 ? NarrowedRead65450(Some(Int8(1))) :
+           x < 0 ? NarrowedRead65450(Some(Int8(-1))) : NarrowedRead65450(nothing)
+end
+function narrowed_read65450(x::Float32)
+    found = narrowed_read_wrap65450(x)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+mutable struct NarrowedMutableRead65450
+    const x::Union{Some{Int8}, Nothing}
+    NarrowedMutableRead65450(b::Bool) = new(b ? Some(Int8(1)) : nothing)
+end
+function narrowed_mutable_read65450(b::Bool)
+    found = NarrowedMutableRead65450(b)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+mutable struct NarrowedAnyRead65450
+    const x::Any
+    NarrowedAnyRead65450(b::Bool) = new(b ? 1.0 : "a")
+end
+function narrowed_any_read65450(b::Bool)
+    found = NarrowedAnyRead65450(b)
+    found.x isa Real || return 0
+    return found.x isa Int ? 1 : 2
+end
+struct NarrowedOverlapRead65450
+    x::Any
+end
+@noinline narrowed_overlap_val65450(v::Float32) = v > 0 ? Some(Int8(1)) : nothing
+function narrowed_overlap_read65450(v::Float32)
+    found = NarrowedOverlapRead65450(narrowed_overlap_val65450(v))
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+mutable struct NarrowedMutableOverlapRead65450
+    const x::Any
+    NarrowedMutableOverlapRead65450(v::Float32) = new(narrowed_overlap_val65450(v))
+end
+function narrowed_mutable_overlap_read65450(v::Float32)
+    found = NarrowedMutableOverlapRead65450(v)
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+narrowed_isa_nontype65450(b::Bool) = isa(1, b ? Int : 1)
+narrowed_isa_nontype_lift65450(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+struct NarrowedIsaBottom65450
+    t::Type
+end
+narrowed_isa_bottom65450(b::Bool) = 1 isa (b ? NarrowedIsaBottom65450(Int) : NarrowedIsaBottom65450(Union{})).t
+@testset "#65450: field read narrowed by inference" begin
+    let src = code_typed1(narrowed_mutable_overlap_read65450, (Float32,))
+        @test !any(isnew, src.code)
+        for stmt in src.code
+            iscall((src, getfield), stmt) || continue
+            @test argextype(stmt.args[2], src) === Some{Int8}
+        end
+    end
+    @test narrowed_mutable_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_mutable_overlap_read65450(-1f0) === Int8(0)
+    @test any(iscall((code_typed1(narrowed_isa_nontype65450, (Bool,)), isa)),
+              code_typed1(narrowed_isa_nontype65450, (Bool,)).code)
+    @test any(iscall((code_typed1(narrowed_isa_nontype_lift65450, (Bool, Bool)), isa)),
+              code_typed1(narrowed_isa_nontype_lift65450, (Bool, Bool)).code)
+    @test narrowed_isa_bottom65450(true)
+    @test !narrowed_isa_bottom65450(false)
+    @test_throws TypeError narrowed_isa_nontype65450(false)
+    @test narrowed_isa_nontype65450(true)
+    @test_throws TypeError narrowed_isa_nontype_lift65450(true, false)
+    @test narrowed_isa_nontype_lift65450(true, true)
+    let src = code_typed1(narrowed_overlap_read65450, (Float32,))
+        for stmt in src.code
+            iscall((src, getfield), stmt) || continue
+            @test argextype(stmt.args[2], src) === Some{Int8}
+        end
+    end
+    @test narrowed_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_overlap_read65450(-1f0) === Int8(0)
+    let src = code_typed1(narrowed_any_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test !any(stmt -> isa(stmt, ReturnNode) && isdefined(stmt, :val) && stmt.val === 1, src.code)
+    end
+    @test narrowed_any_read65450(true) == 2
+    @test narrowed_any_read65450(false) == 0
+    @test is_load_forwarded(code_typed1(narrowed_read65450, (Float32,)))
+    @test narrowed_read65450.(Float32[2, -1, 0]) == Int8[1, -1, 0]
+    src = code_typed1(narrowed_mutable_read65450, (Bool,))
+    @test !any(isnew, src.code)
+    for stmt in src.code
+        iscall((src, getfield), stmt) || continue
+        @test argextype(stmt.args[2], src) === Some{Int8}
+    end
+    @test narrowed_mutable_read65450(true) === Int8(1)
+    @test narrowed_mutable_read65450(false) === Int8(0)
+end
