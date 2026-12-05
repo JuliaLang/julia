@@ -122,6 +122,11 @@ Standard library changes
 
 #### Test
 
+* The interface for custom testsets is now public: `AbstractTestSet`, `record`, `finish`,
+  `get_testset`, `get_testset_depth`, `results`, `print_verbose`, `get_test_counts`,
+  `TestCounts`, `format_duration`, and `print_test_results`, together with the result types
+  `Result`, `Pass`, `Fail`, `Error`, and `Broken`. These names are not exported.
+
 #### TOML
 
 #### UUIDs
