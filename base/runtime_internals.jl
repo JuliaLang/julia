@@ -1586,7 +1586,14 @@ function hint_call_signature(@nospecialize(sig::Type))
         else
             continue
         end
-        newparams === nothing && (newparams = Any[params...])
+        if newparams === nothing
+            # copied without a splat: this is reachable from `Base.__init__`, through
+            # `atexit`, so that `--trim` has to resolve every call in it
+            newparams = Vector{Any}(undef, length(params))
+            for j = 1:length(params)
+                newparams[j] = params[j]
+            end
+        end
         newparams[i] = q
     end
     return newparams === nothing ? sig : Tuple{newparams...}
