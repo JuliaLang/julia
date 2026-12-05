@@ -1559,6 +1559,39 @@ function signature_type(@nospecialize(f), @nospecialize(argtypes))
     return rewrap_unionall(Tuple{ft, u.parameters...}, argtypes)
 end
 
+"""
+    Base.hint_call_signature(sig::Type)
+
+The signature of the call that the compile hint `sig` stands for.
+
+A hint such as `precompile(f, (Type{A},))` is written with types, and means the call that
+passes arguments of those types. A call is keyed on a type-valued argument `A` by egality,
+so a `Type{A}` argument slot with no free type variables becomes the slot of the argument
+`A` itself, `Core.TypeEgal{A}` (#61323). The slot of the argument `Union{}` is spelled
+`Type{Union{}}`, which has no other instance. Only a `Tuple` type has argument slots: any
+other type is returned as it is.
+"""
+function hint_call_signature(@nospecialize(sig::Type))
+    (isa(sig, DataType) && sig.name === Tuple.name) || return sig
+    params = sig.parameters
+    newparams = nothing
+    for i = 1:length(params)
+        p = params[i]
+        if p === Core.TypeofBottom
+            # the rules for a compilation signature widen `Type{Union{}}` as they do any
+            # other type, but keep this kind, even in a `@nospecialize` slot
+            q = Type{Union{}}
+        elseif isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
+            q = Core.TypeEgal{type_parameter(p)}
+        else
+            continue
+        end
+        newparams === nothing && (newparams = Any[params...])
+        newparams[i] = q
+    end
+    return newparams === nothing ? sig : Tuple{newparams...}
+end
+
 function get_methodtable(m::Method)
     mt = ccall(:jl_method_get_table, Any, (Any,), m)
     if mt === nothing
