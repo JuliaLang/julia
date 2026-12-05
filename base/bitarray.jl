@@ -709,6 +709,7 @@ end
     _unsafe_setindex!(B, X, I)
 end
 function _unsafe_setindex!(B::BitArray, X::AbstractArray, I::BitArray)
+    X = unalias(B, X)
     Bc = B.chunks
     Ic = I.chunks
     length(Bc) == length(Ic) || throw_boundserror(B, I)
