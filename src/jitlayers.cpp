@@ -331,28 +331,30 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
 
   // lock for places where only single threaded behavior is implemented, so we need GC support
 static jl_mutex_t jitlock;
+  // The state below is leaked: at exit, threads can be left parked or blocked on it while
+  // exit() runs static destructors.
   // locks and barriers for this state
-static std::mutex engine_lock;
-static std::condition_variable engine_wait;
+static std::mutex &engine_lock = *new std::mutex;
+static std::condition_variable &engine_wait = *new std::condition_variable;
 static int threads_in_compiler_phase;
   // the TSM for each codeinst
-static SmallVector<orc::ThreadSafeModule,0> sharedmodules;
-static DenseMap<jl_code_instance_t*, orc::ThreadSafeModule> emittedmodules;
+static SmallVector<orc::ThreadSafeModule,0> &sharedmodules = *new SmallVector<orc::ThreadSafeModule,0>;
+static DenseMap<jl_code_instance_t*, orc::ThreadSafeModule> &emittedmodules = *new DenseMap<jl_code_instance_t*, orc::ThreadSafeModule>;
   // the invoke and specsig function names in the JIT
-static DenseMap<jl_code_instance_t*, jl_llvm_functions_t> invokenames;
+static DenseMap<jl_code_instance_t*, jl_llvm_functions_t> &invokenames = *new DenseMap<jl_code_instance_t*, jl_llvm_functions_t>;
   // everything that any thread wants to compile right now
-static DenseSet<jl_code_instance_t*> compileready;
+static DenseSet<jl_code_instance_t*> &compileready = *new DenseSet<jl_code_instance_t*>;
   // everything that any thread has compiled recently
-static DenseSet<jl_code_instance_t*> linkready;
+static DenseSet<jl_code_instance_t*> &linkready = *new DenseSet<jl_code_instance_t*>;
   // a map from a codeinst to the outgoing edges needed before linking it
-static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> complete_graph;
+static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> &complete_graph = *new DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>>;
   // the state for each codeinst and the number of unresolved edges (we don't
   // really need this once JITLink is available everywhere, since every module
   // is automatically complete, and we can emit any required fixups later as a
   // separate module)
-static DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>> incompletemodules;
+static DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>> &incompletemodules = *new DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>>;
   // the set of incoming unresolved edges resolved by a codeinstance
-static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> incomplete_rgraph;
+static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> &incomplete_rgraph = *new DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>>;
 
 // Lock hierarchy here:
 //   jitlock is outermost, can contain others and allows GC
