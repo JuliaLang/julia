@@ -177,23 +177,34 @@ static void * lookup_symbol(const void * lib_handle, const char * symbol_name) {
 
 #if defined(_OS_WINDOWS_)
 static char *win32_formatmessage(DWORD code) {
-    DWORD res;
-    LPWSTR errmsg;
-    res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                         FORMAT_MESSAGE_FROM_SYSTEM |
-                         FORMAT_MESSAGE_IGNORE_INSERTS |
-                         FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                         NULL, code,
-                         MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                         (LPWSTR)&errmsg, 0, NULL);
-    if (!res && (GetLastError() == ERROR_MUI_FILE_NOT_FOUND ||
-                 GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND)) {
-      res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                           FORMAT_MESSAGE_FROM_SYSTEM |
-                           FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                           NULL, code,
-                           0, (LPWSTR)&errmsg, 0, NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS |
+                        FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    LPWSTR errmsg = NULL;
+    // Prefer the English message, but fall back to the default language
+    // search order if that is not available (see src/dlload.c).
+    DWORD res = FormatMessageW(flags, NULL, code,
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               (LPWSTR)&errmsg, 0, NULL);
+    if (!res)
+        res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
+    if (!res) {
+        // No message is available: report the numeric code instead
+        // (formatted by hand, since there is no snprintf in the loader).
+        static const char prefix[] = "Windows error code ";
+        char digits[11]; // up to 10 digits for a DWORD, plus NUL
+        char *p = digits + sizeof(digits);
+        *--p = '\0';
+        do {
+            *--p = '0' + code % 10;
+            code /= 10;
+        } while (code);
+        size_t ndigits = digits + sizeof(digits) - p; // including NUL
+        char *msg = (char*)malloc(sizeof(prefix) - 1 + ndigits);
+        memcpy(msg, prefix, sizeof(prefix) - 1);
+        memcpy(msg + sizeof(prefix) - 1, p, ndigits);
+        return msg;
     }
     char *utf8msg = wchar_to_utf8(errmsg);
     LocalFree(errmsg);
