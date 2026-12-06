@@ -945,6 +945,14 @@ sizeof64767() = sizeof(Type{Int8})
 @test_throws ErrorException sizeof(Tuple{Any,Any})
 @test_throws ErrorException sizeof(String)
 @test_throws ErrorException sizeof(Memory{false,Int})
+# issue #65404: non-concrete GenericMemory types have no layout
+@test_throws(ErrorException("Type GenericMemory does not have a definite size."),
+             sizeof(Memory))
+@test_throws ErrorException sizeof(GenericMemory)
+@test_throws ErrorException sizeof(AtomicMemory)
+@test_throws ErrorException sizeof(Memory{<:Integer})
+sizeof_memory_if(x::Bool) = x ? sizeof(Memory) : 0
+@test sizeof_memory_if(false) == 0
 @test_throws ErrorException sizeof(Symbol)
 @test_throws ErrorException sizeof(Core.SimpleVector)
 @test_throws ErrorException sizeof(Union{})

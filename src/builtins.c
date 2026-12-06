@@ -647,7 +647,8 @@ JL_CALLABLE(jl_f_sizeof)
             else
                 jl_errorf("Argument is an incomplete %s type and does not have a definite size.", jl_symbol_name(dx->name->name));
         }
-        if (jl_is_layout_opaque(dx->layout) || // includes all GenericMemory{kind,T}
+        if (jl_is_genericmemory_type(dx) ||    // non-concrete ones have no layout
+            jl_is_layout_opaque(dx->layout) ||
             dx == jl_cancel_source_type ||     // variable-sized (layout covers only the fixed fields)
             dx == jl_wait_entry_type)          // variable-sized likewise
             jl_errorf("Type %s does not have a definite size.", jl_symbol_name(dx->name->name));
