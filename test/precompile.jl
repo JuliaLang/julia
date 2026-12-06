@@ -5551,6 +5551,69 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @test npartial() == n
 end
 
+precompile_test_harness("pkgimage type lookup that instantiates a supertype") do dir
+    # Looking up `Y` compares it with `X`, which an assertions build does by
+    # renaming a `UnionAll` parameter. That instantiates `Lvl{Info{1},(2,),T}`,
+    # and with it the supertype `Sup{Info{1}}`, new to the process.
+    write(joinpath(dir, "LookupSuperDep.jl"),
+          """
+          module LookupSuperDep
+              abstract type Sup{L} end
+              struct Lvl{L,S,T} <: Sup{L} end
+              struct Info{N} end
+          end
+          """)
+    write(joinpath(dir, "LookupSuperUser.jl"),
+          """
+          module LookupSuperUser
+              using LookupSuperDep: Lvl, Info
+              const X = Pair{Lvl{Info{1}, (1,)}, Int}
+              const Y = Pair{Lvl{Info{1}, (2,)}, Float64}
+          end
+          """)
+    Base.compilecache(Base.PkgId("LookupSuperDep"))
+    Base.compilecache(Base.PkgId("LookupSuperUser"))
+    @eval using LookupSuperDep
+    @eval using LookupSuperUser
+    invokelatest() do
+        Lvl, Info, Sup = LookupSuperDep.Lvl, LookupSuperDep.Info, LookupSuperDep.Sup
+        @test LookupSuperUser.X === Pair{Lvl{Info{1}, (1,)}, Int}
+        @test LookupSuperUser.Y === Pair{Lvl{Info{1}, (2,)}, Float64}
+        @test supertype(Lvl{Info{1}, (2,), Int}) === Sup{Info{1}}
+    end
+end
+
+precompile_test_harness("pkgimage lazy supertype asked for by its own declaration") do dir
+    # `S{Int}` loads with its supertype unset. Instantiating its declaration looks
+    # up `W{Union{S{Int}, Nothing}}`, and comparing that with `W{Union{Z, Nothing}}`
+    # asks `S{Int} <: Z`, which needs the supertype being computed.
+    write(joinpath(dir, "SelfSuperDep.jl"),
+          """
+          module SelfSuperDep
+              abstract type Z end
+              abstract type A{X} end
+              struct W{X} end
+          end
+          """)
+    write(joinpath(dir, "SelfSuperUser.jl"),
+          """
+          module SelfSuperUser
+              using SelfSuperDep: A, W
+              struct S{T} <: A{W{Union{S{T}, Nothing}}} end
+              const X = S{Int}
+          end
+          """)
+    Base.compilecache(Base.PkgId("SelfSuperDep"))
+    Base.compilecache(Base.PkgId("SelfSuperUser"))
+    @eval using SelfSuperDep
+    @eval SelfSuperDep.W{Union{SelfSuperDep.Z, Nothing}}
+    @eval using SelfSuperUser
+    invokelatest() do
+        X = Base.inferencebarrier(SelfSuperUser.X)
+        @test supertype(X) === SelfSuperDep.A{SelfSuperDep.W{Union{X, Nothing}}}
+    end
+end
+
 # Interactive precompile output has to keep its colors: a TTY's implied `:color` must survive
 # the driver's conversion of a raw stream to `IOContext{IO}` (#62970 dropped it). Run a real
 # precompile in a child whose stderr is a pty and look for the color escapes in its output.
