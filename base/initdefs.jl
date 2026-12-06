@@ -634,7 +634,9 @@ function __uninit_build()
 end
 
 ## postoutput: register post output hooks ##
-## like atexit but runs after any requested output.
+## like atexit but runs after the requested image has been serialized.
+## Native code is compiled and written after these hooks have run, once the
+## Julia heap has been released and no more Julia code can run.
 ## any hooks saved in the sysimage are cleared in Base._start
 const postoutput_hooks = Callable[]
 
