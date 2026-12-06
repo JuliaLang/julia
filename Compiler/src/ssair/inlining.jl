@@ -894,26 +894,30 @@ function has_coverage_effect(ir::IRCode)
     return false
 end
 
-function strip_coverage_effects!(src::CodeInfo)
-    for idx in eachindex(src.code)
-        isexpr(src.code[idx], :code_coverage_effect) && (src.code[idx] = nothing)
-    end
-    return src
+# Whether a frame inlined at statement `pc` of `di`, in this or an earlier optimization step, is instrumented.
+function has_instrumented_frame(di::DebugInfo, pc::Int)
+    prev, prevpc = prev_debuginfo(di, pc)
+    prev !== nothing && prevpc > 0 && has_instrumented_frame(prev, prevpc) && return true
+    _, edge, edgepc = getdebugidx(di, pc)
+    0 < edge <= length(di.edges) || return false
+    edgedi = di.edges[Int(edge)]::DebugInfo
+    def = edgedi.def
+    def isa MethodInstance && (def = def.def)
+    def isa Method && should_insert_coverage(def.module, edgedi) && return true
+    return has_instrumented_frame(edgedi, Int(edgepc))
 end
 
-function strip_coverage_effects!(ir::IRCode)
-    for idx in 1:length(ir.stmts)
-        isexpr(ir.stmts[idx][:stmt], :code_coverage_effect) &&
-            (ir.stmts[idx][:stmt] = nothing)
-    end
-    return ir
-end
-
+# Drop the coverage effects of an uninstrumented inlinee, except for instrumented code inlined into it.
 function strip_untracked_coverage_effects!(mi::MethodInstance, src::Union{CodeInfo,IRCode},
                                          debuginfo::DebugInfo)
     method = mi.def::Method
     should_insert_coverage(method.module, debuginfo) && return src
-    return strip_coverage_effects!(src)
+    stmts = src isa CodeInfo ? src.code : src.stmts.stmt
+    for idx in 1:length(stmts)
+        isexpr(stmts[idx], :code_coverage_effect) || continue
+        has_instrumented_frame(debuginfo, idx) || (stmts[idx] = nothing)
+    end
+    return src
 end
 
 function analyze_method!(
