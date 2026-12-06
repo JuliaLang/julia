@@ -979,18 +979,29 @@ function project_file_name_uuid(project_file::String, name::String)::PkgId
     return PkgId(uuid, name)
 end
 
+supported_edition(v::VersionNumber) = min(normalized_edition(v), LATEST_EDITION)
+
 function project_get_edition(d::Dict)
-    # Syntax Evolution. First check syntax.julia_version entry
-    ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
-    if ds !== nothing
-        return normalized_edition(VersionNumber(ds["julia_version"]::String))
+    # First check the language.julia.edition entry, then syntax.julia_version,
+    # which is the old name of the same entry (with no normalization check)
+    dl = get(d, "language", nothing)::Union{Nothing, Dict{String, Any}}
+    dj = dl === nothing ? nothing : get(dl, "julia", nothing)::Union{Nothing, Dict{String, Any}}
+    v = dj === nothing ? nothing : get(dj, "edition", nothing)::Union{Nothing, String}
+    if v === nothing
+        ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
+        v = ds === nothing ? nothing : get(ds, "julia_version", nothing)::Union{Nothing, String}
+    else
+        ed = supported_edition(VersionNumber(v))
+        ed_str = string(ed[1], '.', ed[2])
+        v == ed_str || error("`language.julia.edition = \"", v, "\"` doesn't correspond to a known edition.  Closest supported edition: ", ed_str)
     end
+    v === nothing || return supported_edition(VersionNumber(v))
     # If not found, try minimum(compat["julia"])
     cs = get(d, "compat", nothing)::Union{Nothing, Dict{String, Any}}
     if cs !== nothing
         jv = get(cs, "julia", nothing)::Union{Nothing, String}
         if jv !== nothing
-            return normalized_edition(VersionNumber(minimum(semver_spec(jv)).t...))
+            return supported_edition(VersionNumber(minimum(semver_spec(jv)).t...))
         end
     end
     nothing
@@ -1285,7 +1296,7 @@ function explicit_manifest_entry_load_spec(manifest_file::String, pkg::PkgId, en
     edition = OLDEST_EDITION
     syntax_table = get(entry, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
     if syntax_table !== nothing
-        edition = normalized_edition(
+        edition = supported_edition(
             VersionNumber(syntax_table["julia_version"]::String))
     end
 

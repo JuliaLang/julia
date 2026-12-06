@@ -43,12 +43,12 @@ Projects may specify an edition for the entire project's code.
 The edition of a package is determined by the loading mechanism in the following
 order of precedence:
 
-1. If a `syntax.julia_version` field is present in the project file, it is used
+1. If a `language.julia.edition` field is present in the project file, it is used
    directly:
    ```toml
    name = "MyPackage"
    uuid = "..."
-   syntax.julia_version = "1.14" # edition 1.14
+   language.julia.edition = "1.14"
    ```
 
 2. Otherwise, if a `[compat]` section specifies a Julia version constraint, the
