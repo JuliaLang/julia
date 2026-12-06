@@ -582,8 +582,10 @@ end
 # Walk expression tree `def` and call `λ` when any `@__doc__` markers are found. Returns
 # `true` to signify that at least one `@__doc__` has been found, and `false` otherwise.
 function finddoc(λ, mod::Module, def::Expr; expand_toplevel::Bool=false)
-    if isexpr(def, :block, 2) && isexpr(def.args[1], :meta, 1) && (def.args[1]::Expr).args[1] === :doc
+    args = isexpr(def, :block) ? filter(x -> !isa(x, LineNumberNode), def.args) : def.args
+    if isexpr(def, :block) && length(args) == 2 && isexpr(args[1], :meta, 1) && (args[1]::Expr).args[1] === :doc
         # Found the macroexpansion of an `@__doc__` expression.
+        def.args = args
         λ(def)
         true
     else
