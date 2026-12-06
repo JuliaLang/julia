@@ -4965,3 +4965,14 @@ end
     @test isempty(filter(s -> OperatorQueries.base_info(s) != OperatorQueries.juliasyntax_info(s), sample))
     @test Base.isoperator(:+) && Base.isunaryoperator(:-) && Base.operator_precedence(:*) == 12
 end
+
+@testset "macroexpand keeps the linenodes of the Exprs that it is given and macros return" begin
+    # none where a macro built a block without them
+    ex = @macroexpand Base.Cartesian.@nexprs 2 i -> y[i] = i
+    @test !any(a -> a isa LineNumberNode, ex.args)
+    # and those that there are, where they are
+    ex = macroexpand(@__MODULE__, Expr(:block, :(x = 1), LineNumberNode(5, :f), :(y = 2)))
+    @test ex.args == Any[:(x = 1), LineNumberNode(5, :f), :(y = 2)]
+    ex = @macroexpand(@inline f19122()::Bool = true)
+    @test ex.args[2].args[1] == Expr(:meta, :inline)
+end
