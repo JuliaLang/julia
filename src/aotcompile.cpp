@@ -2140,6 +2140,8 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 
 constexpr size_t jl_image_max_shard_weight = 250000;
 constexpr size_t jl_image_min_shard_weight = 10000;
+// when no other precompile workers share the threads, small images can use more of them
+constexpr size_t jl_image_min_shard_weight_alone = 2500;
 
 static unsigned get_env_threads(const char *name)
 {
@@ -2184,9 +2186,9 @@ static unsigned compute_image_thread_count() {
     return threads;
 }
 
-static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned workers)
+static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned workers, size_t min_weight)
 {
-    size_t max_shards = std::max<size_t>(info.weight / jl_image_min_shard_weight, 1);
+    size_t max_shards = std::max<size_t>(info.weight / min_weight, 1);
     size_t shards = std::max<size_t>(divideCeil(info.weight, jl_image_max_shard_weight),
                                      std::min<size_t>(workers, max_shards));
     if (shards > workers)
@@ -2366,7 +2368,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 << "    weight: " << module_info.weight << "\n"
             );
             workers = compute_image_thread_count();
-            shards = compute_image_shard_count(module_info, workers);
+            shards = compute_image_shard_count(module_info, workers,
+                jobserver.active() ? jl_image_min_shard_weight : jl_image_min_shard_weight_alone);
             workers = std::min(workers, shards);
             if (jobserver.active() && workers > 1) {
                 // `shards` is the partition count and `workers` the concurrency

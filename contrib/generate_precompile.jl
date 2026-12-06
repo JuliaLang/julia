@@ -44,6 +44,22 @@ precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:short,), Tuple{Bool}}, typeof
 precompile(Tuple{typeof(Base.unsafe_write), Base.TTY, Ptr{UInt8}, UInt})
 precompile(Tuple{typeof(Base.unsafe_write), Base.GenericIOBuffer{Memory{UInt8}}, Ptr{UInt8}, UInt})
 
+# script cache, so that loading an image needs no compilation
+precompile(Tuple{typeof(Base.ScriptCache.start), String})
+precompile(Tuple{typeof(Base.ScriptCache.on_package_loaded), Base.PkgId})
+precompile(Tuple{typeof(Base.ScriptCache.try_load)})
+precompile(Tuple{typeof(Base.ScriptCache.finish), Int32})
+precompile(Tuple{typeof(Base.ScriptCache.replay), Module})
+precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:report_timing, :preresolved, :extra_input), Tuple{Bool, Vector{Base.PreresolvedPkg}, Base.PipeEndpoint}}, typeof(Base.create_expr_cache), Base.PkgId, Base.PkgLoadSpec, String, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable, Nothing})
+precompile(Tuple{typeof(Base.open), Base.CmdRedirect, String, Base.IOStream})
+precompile(Tuple{typeof(Base.open), Base.CmdRedirect, String, Base.PipeEndpoint})
+precompile(Tuple{typeof(Base.open), Base.CmdRedirect, String, Base.DevNull})
+precompile(Tuple{typeof(Base.indexed_iterate), Tuple{Base.PipeEndpoint, Bool}, Int64})
+precompile(Tuple{typeof(Base.indexed_iterate), Tuple{Base.PipeEndpoint, Bool}, Int64, Int64})
+precompile(Tuple{typeof(Base.spawn_opts_inherit), Base.DevNull, Base.IOStream, Base.IOStream})
+precompile(Tuple{typeof(Base.spawn_opts_inherit), Base.DevNull, Base.DevNull, Base.DevNull})
+precompile(Tuple{typeof(Base.arg_gen), Symbol})
+
 # loading.jl - without these each precompile worker would precompile these because they're hit before pkgimages are loaded
 precompile(Base.__require, (Module, Symbol))
 precompile(Base.__require, (Base.PkgId,))

@@ -24,6 +24,10 @@ Compiler/Runtime improvements
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
   keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* Running a script with `julia script.jl` now saves the code the first run compiles into a
+  package image, built by a second process while the script runs, and later runs of the same
+  script load that image instead of compiling the code again. Setting `JULIA_SCRIPT_CACHE` to
+  `0` disables this ([#65489]).
 
 Command-line option changes
 ---------------------------

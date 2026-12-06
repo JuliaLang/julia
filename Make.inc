@@ -155,6 +155,8 @@ julia_escape=$(call c_escape,$1)
 # force a sane / stable configuration
 export LC_ALL=C
 export LANG=C
+# scripts run by the build must not leave script caches in the user's depot
+export JULIA_SCRIPT_CACHE=0
 
 # Respect `FORCE_COLOR` environment variable: <https://force-color.org/>.
 ifndef FORCE_COLOR
