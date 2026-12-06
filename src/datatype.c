@@ -2201,18 +2201,18 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
             int success = memcmp(px, (char*)r, fsz) == 0;
             if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
                 success = jl_egal__bits((jl_value_t*)px, r, (jl_datatype_t*)rty);
+            // `op` may have moved the union to another arm; then retry without writing
+            if (success && isunion)
+                success = (rty == normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)));
             if (success) {
                 if (isunion) {
-                    success = (rty == normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)));
-                    if (success) {
-                        unsigned nth = 0;
-                        if (!jl_find_union_component(ty, yty, &nth))
-                            assert(0 && "invalid field assignment to isbits union");
-                        *psel = nth;
-                        if (jl_is_datatype_singleton((jl_datatype_t*)yty)) {
-                            unlock(p, parent, needlock, isatomic);
-                            break;
-                        }
+                    unsigned nth = 0;
+                    if (!jl_find_union_component(ty, yty, &nth))
+                        assert(0 && "invalid field assignment to isbits union");
+                    *psel = nth;
+                    if (jl_is_datatype_singleton((jl_datatype_t*)yty)) {
+                        unlock(p, parent, needlock, isatomic);
+                        break;
                     }
                     fsz = jl_datatype_size((jl_datatype_t*)yty); // need to shrink-wrap the final copy
                 }
