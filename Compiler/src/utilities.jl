@@ -378,6 +378,13 @@ end
 
 inlining_enabled() = (JLOptions().can_inline == 1)
 
+function is_user_module(m::Module)
+    m = moduleroot(m)
+    m === Core && return false
+    isdefined(Main, :Base) && m === Main.Base && return false
+    return true
+end
+
 function instrumentation_enabled(m::Module, only_if_affects_optimizer::Bool)
     if generating_output()
         # an image is instrumented for every scope or not at all
@@ -386,21 +393,15 @@ function instrumentation_enabled(m::Module, only_if_affects_optimizer::Bool)
         return only_if_affects_optimizer && ccall(:jl_image_coverage_config, UInt8, ()) != 0
     end
     cov = JLOptions().code_coverage
-    if cov == 1 || cov == 3 # user instrumentation; @path filters reports
-        m = moduleroot(m)
-        m === Core && return false
-        isdefined(Main, :Base) && m === Main.Base && return false
-        return true
+    if cov == 1 # user
+        return is_user_module(m)
     elseif cov == 2 # all
         return true
     end
     if !only_if_affects_optimizer
         log = JLOptions().malloc_log
         if log == 1 # user
-            m = moduleroot(m)
-            m === Core && return false
-            isdefined(Main, :Base) && m === Main.Base && return false
-            return true
+            return is_user_module(m)
         elseif log == 2 # all
             return true
         end

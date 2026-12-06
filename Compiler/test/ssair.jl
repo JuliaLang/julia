@@ -1132,7 +1132,7 @@ let sbt = String(UInt8[
     di = Core.DebugInfo(:foo, sbt, Core.svec(), str)
     @test !Compiler.changed_lineinfo(di, 1, 1)
     @test Compiler.changed_lineinfo(di, 2, 1)
-    @test !Compiler._should_instrument(di)
+    @test !Compiler._should_instrument(di, true)
 end
 
 @test_throws ErrorException Base.code_ircode(+, (Float64, Float64); optimize_until = "nonexisting pass name")

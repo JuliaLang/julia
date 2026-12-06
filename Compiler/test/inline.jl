@@ -11,15 +11,17 @@ include("irutils.jl")
 include("newinterp.jl")
 
 # Inlined IR drops coverage effects when the process does not instrument the
-# inlinee. Every coverage scope instruments this user module.
+# inlinee. Code from file `:none` in this user module is instrumented by the
+# `user` and `all` scopes, never by `@path`.
+coverage_instrumented = Base.JLOptions().code_coverage in (1, 2)
 coverage_strip_callee() = nothing
 let mi = Base.method_instance(coverage_strip_callee, ()),
     src = make_codeinfo(Any[Expr(:code_coverage_effect), ReturnNode(nothing)];
                         ssavaluetypes=Any[Nothing, Nothing],
                         slottypes=Any[typeof(coverage_strip_callee)], slotnames=[:self])
     ir, _, _ = Compiler.retrieve_ir_for_inlining(mi, src, true)
-    instrumented = Base.JLOptions().code_coverage != 0
-    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == instrumented
+    @test Compiler.should_insert_coverage(@__MODULE__, src.debuginfo) == coverage_instrumented
+    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == coverage_instrumented
     @test isexpr(src.code[1], :code_coverage_effect)
 end
 
@@ -27,7 +29,7 @@ end
 # markers; count mode always inserts it. The rule only applies when the process
 # instruments the callee.
 coverage_entry_callee() = nothing
-if Base.JLOptions().code_coverage != 0
+if coverage_instrumented
     let mi = Base.method_instance(coverage_entry_callee, ())
         for has_marker in (false, true)
             code = has_marker ? Any[Expr(:code_coverage_effect), ReturnNode(nothing)] :
