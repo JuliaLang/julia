@@ -570,7 +570,7 @@ static jl_datatype_t *tname_super(jl_datatype_t *super JL_PROPAGATES_ROOT) JL_NO
 // `TypeEgal{X}` for some `X` named `bname` (tparam 1), over just the type-names: `a` may be
 // any type, including a kind, union, typevar or wrapper, and a `Type{...}` parameter that is
 // a typevar, union or nested wrapper is treated covariantly, which is conservative
-static int tname_intersection(jl_value_t *a, jl_typename_t *bname, int8_t tparam) JL_NOTSAFEPOINT
+int tname_intersection(jl_value_t *a, jl_typename_t *bname, int8_t tparam) JL_NOTSAFEPOINT
 {
     if (a == (jl_value_t*)jl_any_type)
         return 1;
