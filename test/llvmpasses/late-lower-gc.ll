@@ -542,11 +542,14 @@ attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
 
-; The physical allocator sizes include the hidden header, but their returned
-; pointers start after it, so they must not carry allocsize.
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[PHYSICAL_ALLOC_ATTRS:[0-9]+]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[PHYSICAL_ALLOC_ATTRS]]
-; FINAL: attributes #[[PHYSICAL_ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
+; The allocators return pointers that start after the hidden header, which
+; generated code reads through them, so they must not carry allocsize. The
+; physical allocator sizes also include that header.
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: attributes #[[ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
 
 ; CHECK: attributes [[ATTRS_STRIPPED]] = { nounwind willreturn "julia.safepoint" }
 
