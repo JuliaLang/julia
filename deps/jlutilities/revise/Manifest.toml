@@ -3,7 +3,7 @@
 environment_id = "dd8a69ad-5fb8-4982-8386-9647fd58ac86"  # generated
 julia_version = "1.15.0-DEV"
 manifest_format = "2.2"
-project_hash = "9435be3755dd4fabbe395e2d73d4a96ad781c2ef"
+project_hash = "73f5051809c7819e480055172a6050dbe92c915d"
 
 [[deps.Artifacts]]
 uuid = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
@@ -127,9 +127,9 @@ version = "1.11.0"
     julia_version = "1.14.0"
 
 [[deps.LoweredCodeUtils]]
-deps = ["CodeTracking", "Compiler", "JuliaInterpreter"]
-git-tree-sha1 = "b3383cd2b17d8ad4ab7becf07cea43ad692c58bf"
-repo-rev = "6f5c109b054a9f5c04aa042e6fe958fd4cd4f6b7"
+deps = ["CodeTracking", "Compiler", "JuliaInterpreter", "PrecompileTools"]
+git-tree-sha1 = "2e9d8ba9012b2112ecb0a73d6c90a54fff202622"
+repo-rev = "7f2751a4e4588cac4ceda2335c3214f15fd39add"
 repo-url = "https://github.com/JuliaDebug/LoweredCodeUtils.jl.git"
 uuid = "6f1432cf-f94c-5a45-995e-cdbf5db27b0b"
 version = "3.10.2"
@@ -155,7 +155,7 @@ version = "1.3.0"
 [[deps.OpenSSL_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "458c3c95-2e84-50aa-8efc-19380b2a3a95"
-version = "3.5.9+0"
+version = "3.5.10+0"
 
     [deps.OpenSSL_jll.syntax]
     julia_version = "1.6.0"
@@ -176,6 +176,16 @@ version = "10.49.1+0"
 
     [deps.PCRE2_jll.syntax]
     julia_version = "1.6.0"
+
+[[deps.PrecompileTools]]
+deps = ["Preferences"]
+git-tree-sha1 = "1e697ad6f68af89cd3651bbe9b4a7b5d800adf5a"
+registries = "General"
+uuid = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+version = "1.4.0"
+
+    [deps.PrecompileTools.syntax]
+    julia_version = "1.12.0"
 
 [[deps.Preferences]]
 deps = ["TOML"]
@@ -282,7 +292,7 @@ version = "1.11.0"
 [[deps.Zlib_jll]]
 deps = ["Libdl"]
 uuid = "83775a58-1f1d-513f-b197-d71354ab007a"
-version = "1.3.2+0"
+version = "1.4.2"
 
     [deps.Zlib_jll.syntax]
     julia_version = "1.6.0"
