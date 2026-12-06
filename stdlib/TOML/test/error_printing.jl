@@ -47,7 +47,7 @@ for nl in ("\n", "\r\n")
           [a]
             ^""")
 
-    write(tmp, "a = tru$(nl)")
+    write(tmp, "\ufeffa = tru$(nl)")
     p = tryparsefile(tmp)
     @test (p.line, p.column) == (1, 7)
 
