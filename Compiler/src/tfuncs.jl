@@ -93,6 +93,9 @@ end
 add_tfunc(throw, 1, 1, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 add_tfunc(Core.throw_methoderror, 1, INT_INF, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 
+# whether a value of type `t` may be the type `Union{}`
+may_be_bottom_type(@nospecialize t) = hasintersect(unwraptv(t), Core.TypeofBottom)
+
 # the inverse of typeof_tfunc
 # returns (type, isexact, isconcrete, istype)
 # if isexact is false, the actual runtime type may (will) be a subtype of t
@@ -157,8 +160,9 @@ function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(tro
         # most users already handle the Union case, so here we assume that
         # `isexact` only cares about the answers where there's actually a Type
         # (and assuming other cases causing runtime errors)
-        ta === Union{} && return tb, isexact_b, isconcrete, istype
-        tb === Union{} && return ta, isexact_a, isconcrete, istype
+        # `Union{}` is a Type too, which adds no instances but makes the answer inexact
+        ta === Union{} && return tb, isexact_b && !may_be_bottom_type(t.a), isconcrete, istype
+        tb === Union{} && return ta, isexact_a && !may_be_bottom_type(t.b), isconcrete, istype
         return Union{ta, tb}, false, isconcrete, istype # at runtime, will be exactly one of these
     end
     return Any, false, false, false
@@ -1015,7 +1019,7 @@ end
             end
         elseif isexact_a || (b !== Bottom && !hasintersect(a′, b))
             # `a` may still be `Union{}`, which is a subtype of every `b`
-            hasintersect(widenconst(a), Core.TypeofBottom) || return Const(false)
+            may_be_bottom_type(widenconst(a)) || return Const(false)
         end
     end
     return Bool
