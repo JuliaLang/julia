@@ -56,7 +56,7 @@ using Base: @_foldable_meta, @_gc_preserve_begin, @_gc_preserve_end, @nospeciali
     datatype_fieldcount, datatype_fieldtypes, datatype_hashiddenfields, datatype_layoutsize, datatype_nfields,
     datatype_pointerfree, decode_effects_override, diff_names, fieldindex, visit,
     generating_output, get_nospecializeinfer_sig, get_world_counter, has_free_typevars, has_typevar,
-    hasgenerator, hasintersect, indexed_iterate, isType, isTypeEq, isTypeEgal,
+    hasgenerator, hasintersect, hint_call_signature, indexed_iterate, isType, isTypeEq, isTypeEgal,
     is_file_tracked, is_function_def,
     is_meta_expr, is_meta_expr_head, is_nospecialized, is_nospecializeinfer, is_defined_const_binding,
     is_some_const_binding, is_some_guard, is_some_global, is_some_imported, is_some_explicit_imported, is_some_binding_imported, is_valid_intrinsic_elptr,
