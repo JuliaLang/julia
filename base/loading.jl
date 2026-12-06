@@ -1463,11 +1463,12 @@ function sorted_cachefile_candidates_in_depot(pkg::PkgId, depot::String)
     return sort_cachefile_candidates!(cachefile_candidates_in_depot(pkg, depot)...)
 end
 
-# Search the depot containing Sys.STDLIB first for bundled stdlibs.
+# Search the depot containing Sys.STDLIB first for bundled stdlibs. Of the depots
+# containing it, the innermost comes first: juliaup installs Julia inside the user depot.
 function cache_search_depots(sourcepath::String, DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
     stdlib_dir = joinpath(Sys.STDLIB, "") # trailing separator for path-boundary matching
     startswith(sourcepath, stdlib_dir) || return DEPOT_PATH
-    return sort(DEPOT_PATH, by = depot -> !startswith(stdlib_dir, joinpath(depot, "")))
+    return sort(DEPOT_PATH, by = depot -> startswith(stdlib_dir, joinpath(depot, "")) ? -ncodeunits(depot) : 0)
 end
 
 # Search one depot at a time and stop enumerating once a candidate is accepted.
