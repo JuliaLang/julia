@@ -56,8 +56,6 @@ _Atomic(jl_gc_padded_page_stack_t *) gc_allocd_scratch;
 
 // Number of GC threads that may run concurrent sweeping (0 or 1)
 int jl_n_sweepthreads;
-// To indicate whether concurrent sweeping should run
-uv_sem_t gc_sweep_assists_needed;
 
 // Number of threads in the per-thread sweep (stacks, malloc'd buffers, big objects)
 _Atomic(int) gc_n_threads_sweeping_per_thread;
@@ -1754,6 +1752,21 @@ static void gc_sweep_pool_parallel(jl_ptls_t ptls) JL_NOTSAFEPOINT
 // following call to gc_free_pages (which may run on the concurrent sweep thread)
 static _Atomic(size_t) gc_free_pages_keep;
 
+// The concurrent sweep thread is not stopped by a collection, so without further
+// synchronization one of its pops from `global_page_pool_lazily_freed` could
+// still be in flight when a later sweep pushes the same page back onto that
+// stack, which the lock-free page stack does not tolerate (ABA).
+// The concurrent sweep thread therefore holds `gc_free_pages_lock` while it runs
+// `gc_free_pages`, and the thread running a collection holds it for as long as
+// the sweep may push pages. `gc_free_pages_stop` only bounds how long the
+// collection waits for the lock: the pages not reclaimed stay on the stack, and
+// the collection sets `gc_free_pages_requested` before it releases the lock, so
+// that the concurrent sweep thread looks at them again.
+static uv_mutex_t gc_free_pages_lock;
+static uv_cond_t gc_free_pages_cond;
+static int gc_free_pages_requested; // protected by `gc_free_pages_lock`
+static _Atomic(int) gc_free_pages_stop;
+
 // free all but a warm cache of the pages that were lazily freed (i.e. through
 // `madvise` on Linux)
 static void gc_free_pages(void) JL_NOTSAFEPOINT
@@ -1763,6 +1776,9 @@ static void gc_free_pages(void) JL_NOTSAFEPOINT
     size_t n_to_free = n_present > keep ? n_present - keep : 0;
     size_t n_freed = 0;
     while (n_freed < n_to_free) {
+        if (jl_atomic_load_relaxed(&gc_free_pages_stop)) {
+            break;
+        }
         jl_gc_pagemeta_t *pg = pop_lf_back(&global_page_pool_lazily_freed);
         if (pg == NULL) {
             break;
@@ -1786,6 +1802,11 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     // doesn't change over the course of this function
     size_t n_threads = gc_n_threads;
     int epoch = jl_atomic_load_relaxed(&gc_partial_pages_epoch);
+
+    // keep the concurrent sweep thread out of `global_page_pool_lazily_freed`
+    // while this sweep pushes pages onto it (see `gc_free_pages_lock`)
+    jl_atomic_store_relaxed(&gc_free_pages_stop, 1);
+    uv_mutex_lock(&gc_free_pages_lock);
 
     // partially free pages that no thread adopted since the last sweep are on no thread's
     // list; return them to the thread that last owned them so that they are swept like any
@@ -1905,10 +1926,12 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         interval = target - old_heap_size;
     jl_atomic_store_relaxed(&gc_free_pages_keep, interval / GC_PAGE_SZ);
 
+    jl_atomic_store_relaxed(&gc_free_pages_stop, 0);
 #ifdef _P64 // only enable concurrent sweeping on 64bit
     // wake thread up to sweep concurrently
     if (jl_n_sweepthreads > 0) {
-        uv_sem_post(&gc_sweep_assists_needed);
+        gc_free_pages_requested = 1;
+        uv_cond_signal(&gc_free_pages_cond);
     }
     else {
         uint64_t t_madvise_start = jl_hrtime();
@@ -1919,6 +1942,7 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 #else
     gc_free_pages();
 #endif
+    uv_mutex_unlock(&gc_free_pages_lock);
     gc_compute_utilization_data_for_size_classes();
     if (GC_TIME_ENABLED)
         gc_time_pool_end(current_sweep_full);
@@ -4414,9 +4438,13 @@ void jl_concurrent_gc_threadfun(void *arg)
     // free the thread argument here
     free(targ);
 
+    uv_mutex_lock(&gc_free_pages_lock);
     while (1) {
         assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_CONCURRENT_COLLECTOR_THREAD);
-        uv_sem_wait(&gc_sweep_assists_needed);
+        while (!gc_free_pages_requested) {
+            uv_cond_wait(&gc_free_pages_cond, &gc_free_pages_lock);
+        }
+        gc_free_pages_requested = 0;
         gc_free_pages();
     }
 }
@@ -4433,7 +4461,8 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_pages_lock);
     uv_mutex_init(&gc_threads_lock);
     uv_cond_init(&gc_threads_cond);
-    uv_sem_init(&gc_sweep_assists_needed, 0);
+    uv_mutex_init(&gc_free_pages_lock);
+    uv_cond_init(&gc_free_pages_cond);
     uv_mutex_init(&gc_queue_observer_lock);
     void *_addr = (void*)calloc_s(1); // dummy allocation to get the sentinel tag
     uintptr_t addr = (uintptr_t)_addr;
