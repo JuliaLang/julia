@@ -208,7 +208,7 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
     crtend = String[]
     @static if Sys.iswindows()
         # From `x86_64-w64-mingw32-gcc -shared -Wl,--verbose`.
-        append!(LIBS,     String["-lopenlibm"])
+        append!(LIBS,     String["-lopenlibm", "-latomic"])
         # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
         # libmingw32.a/libmingwex.a; keep the selected CRT last.
         append!(LIBS,     String["-lmingw32", "-lgcc_s", "-lgcc", "-lmoldname", "-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os", "-lkernel32"])
