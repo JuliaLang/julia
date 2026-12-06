@@ -537,6 +537,7 @@ function compute_ssaflags(st::SyntaxTree)
     inline_flags = Vector{Bool}()
     inbounds_depth = 0
     purity_flags = Vector{UInt32}()
+    fastmath_flags = Vector{UInt32}() # `@fastmath flags` regions (see method.c)
 
     # Note this should probably go in validation or be a user-facing
     # loweringerror, but method.c only checks this in asserts builds, so we may
@@ -561,6 +562,8 @@ function compute_ssaflags(st::SyntaxTree)
             [:purity _ _...] -> push!(
                 purity_flags,
                 UInt32(purity_expr_to_flags(stmt)) << Core.Compiler.NUM_IR_FLAGS)
+            [:fastmath] -> checked_pop!(fastmath_flags)
+            [:fastmath [:value]] -> push!(fastmath_flags, stmt[1].value::UInt32)
             _ -> is_flag_stmt = false
         end
         flag = UInt32(0)
@@ -576,11 +579,21 @@ function compute_ssaflags(st::SyntaxTree)
                 flag |= pf
             end
         end
+        # the flags of the regions inside the innermost disabling region (or all regions)
+        fmbits = UInt32(0)
+        for k in length(fastmath_flags):-1:1
+            bits = fastmath_flags[k] &
+                (Core.Compiler.FASTMATH_FLAGS_ALL | Core.Compiler.FASTMATH_DISABLE)
+            fmbits |= bits
+            iszero(bits & Core.Compiler.FASTMATH_DISABLE) || break
+        end
+        flag |= fmbits << Core.Compiler.IR_FLAG_FASTMATH_SHIFT
         out[i] = is_flag_stmt ? UInt32(0) : flag
     end
     @jl_assert length(out) == length(stmts) st
     @jl_assert length(inline_flags) == 0 st
     @jl_assert length(purity_flags) == 0 st
+    @jl_assert length(fastmath_flags) == 0 st
     out
 end
 
@@ -769,7 +782,7 @@ function _to_lowered_expr(ex::SyntaxTree)
             end
         end
         return ret
-    elseif k in (:inline, :noinline, :inbounds, :inbounds_pop, :purity)
+    elseif k in (:inline, :noinline, :inbounds, :inbounds_pop, :purity, :fastmath)
         # only used in compute_ssaflags (see method.c)
         nothing
     else
@@ -795,6 +808,7 @@ function _to_lowered_expr(ex::SyntaxTree)
             k == :popaliasscope ||
             k == :new_opaque_closure ||
             k == :the_exception ||
+            k == :inherit_fastmath || # inside `meta`, see `jl_method_set_source`
             throw(LoweringError(ex, "unknown syntax form $k"))
         ret = Expr(k)
         for e in children(ex)

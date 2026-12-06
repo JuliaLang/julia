@@ -248,148 +248,168 @@ end
     Float32(logb(Float32, base)*(u64 + q))
 end
 
-@noinline log2(x::Float32)  = _log(x, Val(2),  :log2)
-@noinline log(x::Float32)   = _log(x, Val(:ℯ), :log)
-@noinline log10(x::Float32) = _log(x, Val(10), :log10)
-@noinline log2(x::Float64)  = _log(x, Val(2),  :log2)
-@noinline log(x::Float64)   = _log(x, Val(:ℯ), :log)
-@noinline log10(x::Float64) = _log(x, Val(10), :log10)
+@noinline Base.@inherit_fastmath log2(x::Float32)  = _log(x, Val(2),  :log2)
+@noinline Base.@inherit_fastmath log(x::Float32)   = _log(x, Val(:ℯ), :log)
+@noinline Base.@inherit_fastmath log10(x::Float32) = _log(x, Val(10), :log10)
+@noinline Base.@inherit_fastmath log2(x::Float64)  = _log(x, Val(2),  :log2)
+@noinline Base.@inherit_fastmath log(x::Float64)   = _log(x, Val(:ℯ), :log)
+@noinline Base.@inherit_fastmath log10(x::Float64) = _log(x, Val(10), :log10)
 
-@inline function _log(x::Float64, base, func::Symbol)
-    if x > 0.0
-        x == Inf && return x
+@inline Base.@inherit_fastmath function _log(x::Float64, base, func::Symbol)
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    # (the NaN check stays: skipping it would throw a `DomainError` for NaN instead)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        if x > 0.0
+            !Base._noinf(flags) && x == Inf && return x
 
-        # Step 2
-        if 0.9394130628134757 < x < 1.0644944589178595
-            f = x-1.0
-            return log_proc2(f, base)
-        end
+            # Step 2
+            if 0.9394130628134757 < x < 1.0644944589178595
+                f = x-1.0
+                return log_proc2(f, base)
+            end
 
-        # Step 3
-        xu = reinterpret(UInt64,x)
-        # `% Int` rather than `Int(...)` to preserve `:nothrow` (the shifted value fits in 11 bits)
-        m = ((xu >> 52) % Int) & 0x07ff
-        if m == 0 # x is subnormal
-            x *= 1.8014398509481984e16 # 0x1p54, normalise significand
+            # Step 3
             xu = reinterpret(UInt64,x)
-            m = ((xu >> 52) % Int) & 0x07ff - 54
+            # `% Int` rather than `Int(...)` to preserve `:nothrow` (the shifted value fits in 11 bits)
+            m = ((xu >> 52) % Int) & 0x07ff
+            if m == 0 # x is subnormal
+                x *= 1.8014398509481984e16 # 0x1p54, normalise significand
+                xu = reinterpret(UInt64,x)
+                m = ((xu >> 52) % Int) & 0x07ff - 54
+            end
+            m -= 1023
+            y = reinterpret(Float64,(xu & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
+
+            mf = Float64(m)
+            F = (y + 3.5184372088832e13) - 3.5184372088832e13 # 0x1p-7*round(0x1p7*y)
+            f = y-F
+
+            return log_proc1(y,mf,F,f,base)
+        elseif x == 0.0
+            return -Inf
+        elseif isnan(x)
+            return NaN
+        else
+            throw_complex_domainerror(func, x)
         end
-        m -= 1023
-        y = reinterpret(Float64,(xu & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
-
-        mf = Float64(m)
-        F = (y + 3.5184372088832e13) - 3.5184372088832e13 # 0x1p-7*round(0x1p7*y)
-        f = y-F
-
-        return log_proc1(y,mf,F,f,base)
-    elseif x == 0.0
-        return -Inf
-    elseif isnan(x)
-        return NaN
-    else
-        throw_complex_domainerror(func, x)
     end
 end
 
-@inline function _log(x::Float32, base, func::Symbol)
-    if x > 0f0
-        x == Inf32 && return x
+@inline Base.@inherit_fastmath function _log(x::Float32, base, func::Symbol)
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    # (the NaN check stays: skipping it would throw a `DomainError` for NaN instead)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        if x > 0f0
+            !Base._noinf(flags) && x == Inf32 && return x
 
-        # Step 2
-        if 0.939413f0 < x < 1.0644945f0
-            f = x-1f0
-            return log_proc2(f, base)
-        end
+            # Step 2
+            if 0.939413f0 < x < 1.0644945f0
+                f = x-1f0
+                return log_proc2(f, base)
+            end
 
-        # Step 3
-        xu = reinterpret(UInt32,x)
-        m = Int(xu >> 23) & 0x00ff
-        if m == 0 # x is subnormal
-            x *= 3.3554432f7 # 0x1p25, normalise significand
+            # Step 3
             xu = reinterpret(UInt32,x)
-            m = Int(xu >> 23) & 0x00ff - 25
+            m = Int(xu >> 23) & 0x00ff
+            if m == 0 # x is subnormal
+                x *= 3.3554432f7 # 0x1p25, normalise significand
+                xu = reinterpret(UInt32,x)
+                m = Int(xu >> 23) & 0x00ff - 25
+            end
+            m -= 127
+            y = reinterpret(Float32,(xu & 0x007f_ffff) | 0x3f80_0000)
+
+            mf = Float32(m)
+            F = (y + 65536.0f0) - 65536.0f0 # 0x1p-7*round(0x1p7*y)
+            f = y-F
+
+            return log_proc1(y,mf,F,f,base)
+        elseif x == 0f0
+            return -Inf32
+        elseif isnan(x)
+            return NaN32
+        else
+            throw_complex_domainerror(func, x)
         end
-        m -= 127
-        y = reinterpret(Float32,(xu & 0x007f_ffff) | 0x3f80_0000)
-
-        mf = Float32(m)
-        F = (y + 65536.0f0) - 65536.0f0 # 0x1p-7*round(0x1p7*y)
-        f = y-F
-
-        return log_proc1(y,mf,F,f,base)
-    elseif x == 0f0
-        return -Inf32
-    elseif isnan(x)
-        return NaN32
-    else
-        throw_complex_domainerror(func, x)
     end
 end
 
 
-function log1p(x::Float64)
-    if x > -1.0
-        x == Inf && return x
-        if -1.1102230246251565e-16 < x < 1.1102230246251565e-16
-            return x # Inexact
+Base.@inherit_fastmath function log1p(x::Float64)
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    # (the NaN check stays: skipping it would throw a `DomainError` for NaN instead)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        if x > -1.0
+            !Base._noinf(flags) && x == Inf && return x
+            if -1.1102230246251565e-16 < x < 1.1102230246251565e-16
+                return x # Inexact
 
-        # Step 2
-        elseif -0.06058693718652422 < x < 0.06449445891785943
-            return log_proc2(x)
+            # Step 2
+            elseif -0.06058693718652422 < x < 0.06449445891785943
+                return log_proc2(x)
+            end
+
+            # Step 3
+            z = 1.0 + x
+            zu = reinterpret(UInt64,z)
+            s = reinterpret(Float64,0x7fe0_0000_0000_0000 - (zu & 0xfff0_0000_0000_0000)) # 2^-m
+            # `% Int` rather than `Int(...)` to preserve `:nothrow` (the shifted value fits in 11 bits)
+            m = ((zu >> 52) % Int) & 0x07ff - 1023 # z cannot be subnormal
+            c = m > 0 ? 1.0-(z-x) : x-(z-1.0) # 1+x = z+c exactly
+            y = reinterpret(Float64,(zu & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
+
+            mf = Float64(m)
+            F = (y + 3.5184372088832e13) - 3.5184372088832e13 # 0x1p-7*round(0x1p7*y)
+            f = (y - F) + c*s #2^m(F+f) = 1+x = z+c
+
+            log_proc1(y,mf,F,f)
+        elseif x == -1.0
+            -Inf
+        elseif isnan(x)
+            NaN
+        else
+            throw_complex_domainerror_neg1(:log1p, x)
         end
-
-        # Step 3
-        z = 1.0 + x
-        zu = reinterpret(UInt64,z)
-        s = reinterpret(Float64,0x7fe0_0000_0000_0000 - (zu & 0xfff0_0000_0000_0000)) # 2^-m
-        # `% Int` rather than `Int(...)` to preserve `:nothrow` (the shifted value fits in 11 bits)
-        m = ((zu >> 52) % Int) & 0x07ff - 1023 # z cannot be subnormal
-        c = m > 0 ? 1.0-(z-x) : x-(z-1.0) # 1+x = z+c exactly
-        y = reinterpret(Float64,(zu & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
-
-        mf = Float64(m)
-        F = (y + 3.5184372088832e13) - 3.5184372088832e13 # 0x1p-7*round(0x1p7*y)
-        f = (y - F) + c*s #2^m(F+f) = 1+x = z+c
-
-        log_proc1(y,mf,F,f)
-    elseif x == -1.0
-        -Inf
-    elseif isnan(x)
-        NaN
-    else
-        throw_complex_domainerror_neg1(:log1p, x)
     end
 end
 
-function log1p(x::Float32)
-    if x > -1f0
-        x == Inf32 && return x
-        if -5.9604645f-8 < x < 5.9604645f-8
-            return x # Inexact
-        # Step 2
-        elseif -0.06058694f0 < x < 0.06449446f0
-            return log_proc2(x)
+Base.@inherit_fastmath function log1p(x::Float32)
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    # (the NaN check stays: skipping it would throw a `DomainError` for NaN instead)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        if x > -1f0
+            !Base._noinf(flags) && x == Inf32 && return x
+            if -5.9604645f-8 < x < 5.9604645f-8
+                return x # Inexact
+            # Step 2
+            elseif -0.06058694f0 < x < 0.06449446f0
+                return log_proc2(x)
+            end
+
+            # Step 3
+            z = 1f0 + x
+            zu = reinterpret(UInt32,z)
+            s = reinterpret(Float32,0x7f000000 - (zu & 0xff80_0000)) # 2^-m
+            m = Int(zu >> 23) & 0x00ff - 127 # z cannot be subnormal
+            c = m > 0 ? 1f0-(z-x) : x-(z-1f0) # 1+x = z+c
+            y = reinterpret(Float32,(zu & 0x007f_ffff) | 0x3f80_0000)
+
+            mf = Float32(m)
+            F = (y + 65536.0f0) - 65536.0f0 # 0x1p-7*round(0x1p7*y)
+            f = (y - F) + s*c #2^m(F+f) = 1+x = z+c
+
+            log_proc1(y,mf,F,f)
+        elseif x == -1f0
+            -Inf32
+        elseif isnan(x)
+            NaN32
+        else
+            throw_complex_domainerror_neg1(:log1p, x)
         end
-
-        # Step 3
-        z = 1f0 + x
-        zu = reinterpret(UInt32,z)
-        s = reinterpret(Float32,0x7f000000 - (zu & 0xff80_0000)) # 2^-m
-        m = Int(zu >> 23) & 0x00ff - 127 # z cannot be subnormal
-        c = m > 0 ? 1f0-(z-x) : x-(z-1f0) # 1+x = z+c
-        y = reinterpret(Float32,(zu & 0x007f_ffff) | 0x3f80_0000)
-
-        mf = Float32(m)
-        F = (y + 65536.0f0) - 65536.0f0 # 0x1p-7*round(0x1p7*y)
-        f = (y - F) + s*c #2^m(F+f) = 1+x = z+c
-
-        log_proc1(y,mf,F,f)
-    elseif x == -1f0
-        -Inf32
-    elseif isnan(x)
-        NaN32
-    else
-        throw_complex_domainerror_neg1(:log1p, x)
     end
 end
 

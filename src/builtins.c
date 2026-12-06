@@ -745,6 +745,15 @@ JL_CALLABLE(jl_f_ifelse)
     return (args[0] == jl_false ? args[2] : args[1]);
 }
 
+// The fast-math flags (JL_FASTMATH_* bits) the calling statement runs with. These are only
+// known to the compiler (see `IR_FLAG_FASTMATH_SHIFT`), so outside compiled code there are
+// none, which is always valid.
+JL_CALLABLE(jl_f__fastmath_flags)
+{
+    JL_NARGS(_fastmath_flags, 0, 0);
+    return jl_box_uint32(0);
+}
+
 JL_CALLABLE(jl_f_current_scope)
 {
     JL_NARGS(current_scope, 0, 0);

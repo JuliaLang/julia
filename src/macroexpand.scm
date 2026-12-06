@@ -440,7 +440,7 @@
                             (if (null? parent-scope) wrapped
                               (loop (cdr parent-scope) (cadar parent-scope) (caddar parent-scope) wrapped))))))
                         (cdr e))))
-           ((using import export meta line inbounds boundscheck loopinfo inline noinline purity) (map unescape e))
+           ((using import export meta line inbounds boundscheck loopinfo inline noinline purity fastmath) (map unescape e))
            ((macrocall) e) ; invalid syntax anyways, so just act like it's quoted.
            ((symboliclabel) e)
            ((symbolicgoto) e)

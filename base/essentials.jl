@@ -192,6 +192,53 @@ function _is_internal(__module__)
       _nameof(ccall(:jl_base_relative_to, Any, (Any,), __module__)::Module) === :Compiler
 end
 
+"""
+    @inherit_fastmath function f(args...) ... end
+    @inherit_fastmath f(args...) = ...
+    @inherit_fastmath (args...) -> ...
+
+Let a method (or an anonymous function) run with the fast-math flags of its caller, i.e. the flags of the
+`@fastmath flags expr` region of the call, or the flags the caller itself inherited.
+Its floating-point operations use the flags, and the flags are passed on to the methods it
+calls, which use them only if they are also marked with `@inherit_fastmath`. Calls to
+methods that are not marked do not get any flags. Parts of the method that must not use
+the flags can be wrapped in [`@fastmath :disable`](@ref Base.FastMath.@fastmath).
+
+The compiler compiles and caches a separate version of the method for each set of flags
+it is called with, so this works whether or not the call is inlined. Calls that are not
+resolved at compile time (dynamic dispatch) drop the flags.
+
+!!! compat "Julia 1.15"
+    This macro requires at least Julia 1.15.
+"""
+macro inherit_fastmath(ex)
+    # This is defined early in bootstrap, so avoid iteration and `pushmeta!`
+    if isa(ex, Expr) && (ex.head === :function || ex.head === :(=) || ex.head === :->) &&
+            length(ex.args) === 2
+        meta = Expr(:meta, Expr(:inherit_fastmath))
+        ex = Expr(ex.head, ex.args[1], Expr(:block, meta, ex.args[2]))
+    else
+        error("@inherit_fastmath must be applied to a method definition or an anonymous function")
+    end
+    return esc(ex)
+end
+
+# The fast-math flags of the current code that exclude NaNs (`nnan`) and infinities (`ninf`),
+# as a `Val`. Methods of Base that opt in with `@inherit_fastmath` only to skip their checks for
+# NaNs and infinities get these first and then run without flags (`@_fastmath_disable`), testing
+# them with `_isnan(x, flags)` etc. (see float.jl). Sync the bits with `Base.FastMath.FLAG_*`.
+macro _fastmath_checks()
+    return :(Val(Core.Intrinsics.and_int(Core._fastmath_flags(), 0x00000006)))
+end
+
+# `@fastmath :disable ex` for code loaded before `Base.FastMath`.
+# Sync with `Base.FastMath.fastmath_region` and `JL_FASTMATH_DISABLE`.
+macro _fastmath_disable(ex)
+    val = gensym("fastmath_val")
+    return esc(Expr(:block, Expr(:fastmath, 0x00000080), Expr(:local, Expr(:(=), val, ex)),
+                    Expr(:fastmath), val))
+end
+
 # can be used in place of `@assume_effects :total` (supposed to be used for bootstrapping)
 macro _total_meta()
     return _is_internal(__module__) && Expr(:meta, Expr(:purity,

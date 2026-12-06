@@ -314,6 +314,9 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
     [:purity] -> pass()
     [:purity _ _...] -> numchildren(st) == fieldcount(Base.EffectsOverride) ?
         pass() : @fail(st, "wrong number of args to `purity` expression")
+    # `@fastmath flags` region markers
+    [:fastmath] -> pass()
+    ([:fastmath [:value]], when=(st[1].value isa UInt32)) -> pass()
     [:locals] -> pass()
     [:islocal _] -> pass()
     [:isglobal _] -> pass()
@@ -1148,6 +1151,8 @@ vst1_non_arg_meta(vcx, st) = @stm st begin
 end
 vst1_non_arg_meta_arg(vcx, st) = @stm st begin
     [:purity _...] -> vst1(vcx, st)
+    # `Base.@inherit_fastmath`, recorded by `jl_method_set_source`
+    [:inherit_fastmath] -> pass()
     # [:optlevel [:value]] -> pass()
     # [:compile [:value]] -> pass()
     # [:infer [:value]] -> pass()
@@ -1305,6 +1310,8 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:gc_preserve_end xs...] -> minlen(st, xs, 1) & allv(vst2_ident, vcx, xs)
 
     [:meta xs...] -> allv(vst2, vcx, xs) # TODO
+    # `Base.@inherit_fastmath` (inside `meta`), recorded by `jl_method_set_source`
+    [:inherit_fastmath] -> pass()
     [:loopinfo xs...] -> allv(vst2, vcx, xs) # TODO
     [:boundscheck] -> pass()
     [:inbounds_pop] -> pass()
@@ -1314,6 +1321,9 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:purity] -> pass()
     [:purity _ _...] -> numchildren(st) == fieldcount(Base.EffectsOverride) ?
         pass() : @fail(st, "wrong number of args to `purity` expression")
+    # `@fastmath flags` region markers
+    [:fastmath] -> pass()
+    ([:fastmath [:value]], when=(st[1].value isa UInt32)) -> pass()
     [:aliasscope] -> pass()
     [:popaliasscope] -> pass()
     [:the_exception] -> pass()

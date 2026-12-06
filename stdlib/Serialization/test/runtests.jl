@@ -1029,3 +1029,19 @@ end
     @test s.counter == 0
     @test isempty(s.backref_table)
 end
+
+@testset "fast-math opt-in of methods" begin
+    # `Base.@inherit_fastmath` is recorded in `Method.fastmath`. A new process creates the
+    # method from the stream, so check there that it still opts in (`Main` exists there).
+    f = Core.eval(Main, :(Base.@inherit_fastmath function (x) x end))
+    @test only(methods(f)).fastmath == 0x1
+    path = tempname()
+    open(io -> serialize(io, f), path, "w")
+    code = """
+        using Serialization
+        g = open(deserialize, $(repr(path)))
+        print(only(methods(g)).fastmath)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "1"
+    rm(path)
+end

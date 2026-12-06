@@ -220,67 +220,75 @@ end
 
 # acosh methods
 @noinline acosh_domain_error(x) = throw(DomainError(x, "acosh(x) is only defined for x ≥ 1."))
-function acosh(x::T) where T <: Union{Float32, Float64}
-    # Method
-    # mathematically acosh(x) if defined to be log(x + sqrt(x*x-1))
-    # 1. Find the branch and the expression to calculate and return it
-    #     a) x = 1
-    #         return log1p(t+sqrt(2.0*t+t*t)) where t=x-1.
-    #     b) 1 < x < 2
-    #         return log1p(t+sqrt(2.0*t+t*t)) where t=x-1.
-    #     c) 2 <= x <
-    #         return log(2x-1/(sqrt(x*x-1)+x))
-    #     d) x >= 2^28
-    #         return log(x)+ln2
-    # Special cases:
-    #     if x < 1 throw DomainError
+Base.@inherit_fastmath function acosh(x::T) where T <: Union{Float32, Float64}
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        # Method
+        # mathematically acosh(x) if defined to be log(x + sqrt(x*x-1))
+        # 1. Find the branch and the expression to calculate and return it
+        #     a) x = 1
+        #         return log1p(t+sqrt(2.0*t+t*t)) where t=x-1.
+        #     b) 1 < x < 2
+        #         return log1p(t+sqrt(2.0*t+t*t)) where t=x-1.
+        #     c) 2 <= x <
+        #         return log(2x-1/(sqrt(x*x-1)+x))
+        #     d) x >= 2^28
+        #         return log(x)+ln2
+        # Special cases:
+        #     if x < 1 throw DomainError
 
-    isnan(x) && return x
+        Base._isnan(x, flags) && return x
 
-    if x < T(1)
-        return acosh_domain_error(x)
-    elseif x == T(1)
-        # in a)
-        return T(0)
-    elseif x < T(2)
-        # in b)
-        t = x - T(1)
-        return log1p(t + sqrt(T(2)*t + t*t))
-    elseif x < T(2)^28
-        # in c)
-        t = x*x
-        return log(T(2)*x - T(1)/(x+sqrt(t - T(1))))
-    else
-        # in d)
-        return log(x) + AH_LN2(T)
+        if x < T(1)
+            return acosh_domain_error(x)
+        elseif x == T(1)
+            # in a)
+            return T(0)
+        elseif x < T(2)
+            # in b)
+            t = x - T(1)
+            return log1p(t + sqrt(T(2)*t + t*t))
+        elseif x < T(2)^28
+            # in c)
+            t = x*x
+            return log(T(2)*x - T(1)/(x+sqrt(t - T(1))))
+        else
+            # in d)
+            return log(x) + AH_LN2(T)
+        end
     end
 end
 
 # atanh methods
 @noinline atanh_domain_error(x) = throw(DomainError(x, "atanh(x) is only defined for |x| ≤ 1."))
-function atanh(x::T) where T <: Union{Float32, Float64}
-    # Method
-    # 1. Reduce x to positive by atanh(-x) = -atanh(x)
-    # 2. Find the branch and the expression to calculate and return it
-    #     a) 0 <= x < 0.5
-    #         return 0.5*log1p(2x/(1-x))
-    #     b) 0.5 <= x <= 1
-    #         return 0.5*log((x+1)/(1-x))
-    # Special cases:
-    #    if |x| > 1 throw DomainError
-    isnan(x) && return x
+Base.@inherit_fastmath function atanh(x::T) where T <: Union{Float32, Float64}
+    # The flags only skip the checks for NaNs and infinities (see `FASTMATH_FUNCS`)
+    flags = Base.@_fastmath_checks()
+    Base.@_fastmath_disable begin
+        # Method
+        # 1. Reduce x to positive by atanh(-x) = -atanh(x)
+        # 2. Find the branch and the expression to calculate and return it
+        #     a) 0 <= x < 0.5
+        #         return 0.5*log1p(2x/(1-x))
+        #     b) 0.5 <= x <= 1
+        #         return 0.5*log((x+1)/(1-x))
+        # Special cases:
+        #    if |x| > 1 throw DomainError
+        Base._isnan(x, flags) && return x
 
-    absx = abs(x)
+        absx = abs(x)
 
-    if absx > 1
-        atanh_domain_error(x)
+        if absx > 1
+            atanh_domain_error(x)
+        end
+        if absx < T(0.5)
+            # in a)
+            t = log1p(T(2)*absx/(T(1)-absx))
+        else
+            # in b)
+            t = log((T(1)+absx)/(T(1)-absx))
+        end
+        return T(0.5)*copysign(t, x)
     end
-    if absx < T(0.5)
-        # in a)
-        t = log1p(T(2)*absx/(T(1)-absx))
-    else
-        # in b)
-        t = log((T(1)+absx)/(T(1)-absx))
-    end
-    return T(0.5)*copysign(t, x)
 end

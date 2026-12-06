@@ -391,6 +391,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_code_info_t {
         // 1 << 1 = callsite inline region
         // 1 << 2 = callsite noinline region
         // 1 << 3-14 = purity
+        // 1 << 21-27 = fast-math flags (JL_FASTMATH_* << IR_FLAG_FASTMATH_SHIFT)
         // 1 << 16+ = reserved for inference
     // miscellaneous data:
     jl_array_t *slotnames; // names of local variables
@@ -494,12 +495,20 @@ typedef struct JL_GC_TRACKED_TYPE _jl_method_t {
     // forcing the conclusion to always true.
     _jl_purity_overrides_t purity;
 
+    // Whether this method inherits the fast-math flags of its caller
+    // (`Base.@inherit_fastmath`, JL_METHOD_FASTMATH_INHERIT)
+    uint8_t fastmath;
+
 // hidden fields:
     jl_mutex_t writelock;
     // the interpreter's caches for the code of this method it last ran (see interpreter.c),
     // kept alive by jl_interp_call_sites; zeroed when serialized
     _Atomic(jl_genericmemory_t*) interp_sites;
 } jl_method_t;
+
+// The method's code runs with the fast-math flags of its caller, which are also passed on
+// to the methods it calls that inherit them too
+#define JL_METHOD_FASTMATH_INHERIT 0x1
 
 // This type is a placeholder to cache data for a specType signature specialization of a Method
 // and can be used as a unique dictionary key representation of a call to a particular Method
@@ -611,6 +620,10 @@ struct JL_GC_TRACKED_TYPE _jl_code_instance_t {
                             // & 0b010 == invokeptr matches specptr
                             // & 0b100 == From image
                             // & 0b1000 == native_cache_valid
+    // Fast-math flags (JL_FASTMATH_* bits) inherited from the caller that this code was
+    // inferred and compiled for. Part of the cache key together with `def` and `owner`;
+    // 0 for code without inherited flags. Only code with 0 may be used by dispatch.
+    uint8_t fpflags;
     _Atomic(jl_callptr_t) invoke; // jlcall entry point usually, but if this codeinst belongs to an OC Method, then this is an jl_fptr_args_t fptr1 instead, unless it is not, because it is a special token object instead
     union _jl_generic_specptr_t {
         _Atomic(void*) fptr;

@@ -37,12 +37,16 @@ ranges. This struct abstracts over access to this cache.
 struct InternalCodeCache
     owner::Any # `jl_egal` is used for comparison
     worlds::WorldRange
-    InternalCodeCache(@nospecialize(owner), wr::WorldRange) = new(owner, wr)
-    InternalCodeCache(@nospecialize(owner), args...) = new(owner, WorldRange(args...))
+    fpflags::UInt32 # the inherited fast-math flags of the code, see `fastmath_interp`
+    InternalCodeCache(@nospecialize(owner), wr::WorldRange; fpflags::UInt32=UInt32(0)) =
+        new(owner, wr, fpflags)
+    InternalCodeCache(@nospecialize(owner), args...; fpflags::UInt32=UInt32(0)) =
+        new(owner, WorldRange(args...), fpflags)
 end
 
 function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstance)
     @assert ci.owner === cache.owner
+    @assert ci_fastmath_flags(ci) == cache.fpflags
     m = mi.def
     if isa(m, Method)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
@@ -52,11 +56,12 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
 end
 
 function haskey(wvc::InternalCodeCache, mi::MethodInstance)
-    return ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds)) !== nothing
+    return get(wvc, mi, nothing) !== nothing
 end
 
 function get(wvc::InternalCodeCache, mi::MethodInstance, default)
-    r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    r = ccall(:jl_rettype_inferred_fpflags, Any, (Any, UInt8, Any, UInt, UInt),
+              wvc.owner, wvc.fpflags % UInt8, mi, first(wvc.worlds), last(wvc.worlds))
     if r === nothing
         return default
     end
