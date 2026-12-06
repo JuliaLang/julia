@@ -298,6 +298,8 @@ typedef struct _jl_tls_states_t {
     // currently-held locks, to be released when an exception is thrown
     small_arraylist_t locks;
     size_t engine_nqueued;
+    // set in a GC-safe region that uses state exit() destroys (see jl_exit_unsafe_enter)
+    _Atomic(int8_t) exit_unsafe;
 
     JULIA_DEBUG_SLEEPWAKE(
         uint64_t uv_run_enter;
