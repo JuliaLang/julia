@@ -232,15 +232,15 @@ running runs without it.
 
 The image holds what the run that saved it compiled. Later runs that take other paths through
 the script, for example because of different `ARGS`, compile the rest as usual. A new image is
-built when the contents of the script change, or when the manifests of the environments, the
-Julia build or the code generation options change. A script that is moved or copied keeps
+built when the contents of the script or of a file it `include`s change, or when the manifests
+of the environments, the Julia build or the code generation options change. A script that is moved or copied keeps
 using the same image. An image that fails to load, for example because a package
 was updated, is removed, and the next run builds a new one. If building an image fails, it is
 not tried again until one of these changes.
 
 The image is stored with other package images, as `compiled/v<major>.<minor>/ScriptCache_<hash>`
 in the first depot of [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), along with its source, a
-lock file, and, after a failed build, the build's log as `ScriptCache_<hash>.failed`. Up to 32
+lock file, the list of files the script included, and, after a failed build, the build's log as `ScriptCache_<hash>.failed`. Up to 32
 images are kept, and the least recently used are removed first.
 
 The cache is not used for a script read from standard input, with `--compiled-modules=no`,

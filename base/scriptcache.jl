@@ -32,6 +32,8 @@ end
 
 const pending = Ref{Union{Nothing,Entry}}(nothing)
 const building = Ref{Union{Nothing,Build}}(nothing)
+const included = Tuple{String,UInt32}[] # guarded by included_lock
+const included_lock = ReentrantLock()
 
 # Any change to the script's contents, the environments, Julia or the code generation options
 # starts a new cache. A script that is moved or copied keeps its cache.
@@ -67,6 +69,13 @@ function start(script::String)
     try
         name = cache_name(script)
         file = cachefile(name)
+        # like a package, the cache is rebuilt when a file the script included has changed
+        if !current(stem(file) * ".includes")
+            # the build replaces the library, which Windows may not let us remove
+            for f in (file, stem(file) * ".failed", stem(file) * ".includes")
+                rm(f; force = true)
+            end
+        end
         if !isfile(file)
             isfile(stem(file) * ".failed") && return # a failed build is not tried again
             begin_build(name) && return
@@ -192,6 +201,7 @@ function begin_build(name::String)
     end
     building[] = Build(stem(file), task, signals, input, claim)
     push!(package_callbacks, on_package_loaded)
+    push!(Base.include_callbacks, on_include)
     ccall(:jl_set_precompile_statement_stream, Cvoid, (Ptr{Cvoid},), input.handle)
     atexit(finish)
     return true
@@ -235,12 +245,41 @@ function finish(code::Integer)
         else # a failed run is not a failed build
             rm(log; force = true)
         end
+        commit && write_includes(b.stem * ".includes")
     catch err
         @debug "script cache: saving failed" exception = err
     finally
         Base.release_cachefile_lock(b.claim)
     end
     nothing
+end
+
+function on_include(mod::Module, path::String)
+    # a package's files are tracked by its own image
+    Base.moduleroot(mod) === Main || return
+    # the script itself is in the cache's key, and may move
+    path == abspath(Base.PROGRAM_FILE) && return
+    try
+        crc = open(Base._crc32c, path)
+        @lock included_lock push!(included, (path, crc))
+    catch
+    end
+    nothing
+end
+
+function write_includes(file::String)
+    lines = @lock included_lock [string(crc, " ", path) for (path, crc) in included]
+    write(file, join(lines, '\n'))
+end
+
+# Whether the files listed in `file` are unchanged. One that cannot be read has changed.
+function current(file::String)
+    isfile(file) || return true
+    for line in eachline(file)
+        crc, path = split(line, ' '; limit = 2)
+        isfile(path) && open(Base._crc32c, path) == parse(UInt32, crc) || return false
+    end
+    return true
 end
 
 cloexec(fd::Integer) = @static Sys.iswindows() ? nothing : @ccall fcntl(fd::Cint, 2::Cint; 1::Cint)::Cint # F_SETFD, FD_CLOEXEC

@@ -3260,10 +3260,12 @@ end
             Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
             """)
         script = joinpath(dir, "script.jl")
+        included = joinpath(dir, "included.jl")
+        write(included, "f(x) = x + 1\n")
         write(script, """
             push!(Base.package_callbacks, p -> startswith(p.name, "ScriptCache_") && println("callback"))
             using Printf: @sprintf
-            f(x) = x + 1
+            include($(repr(included)))
             println(@sprintf("%5.1f", Float16(2.5)), " ", reduce(+, (Int8(1), Int16(2), f(Int32(3)))))
             print(any(p -> startswith(p.name, "ScriptCache_"), keys(Base.loaded_modules)))
             """)
@@ -3298,6 +3300,11 @@ end
         cp(script, copied)
         @test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $copied`,
                                "JULIA_DEPOT_PATH" => depot * sep, "JULIA_SCRIPT_CACHE" => "1")) == "  2.5 7\ntrue"
+        # a change to an included file builds the image again
+        write(included, "f(x) = x + one(x)\n")
+        @test readchomp(cmd) == "  2.5 7\nfalse"
+        @test only(images()) == image
+        @test readchomp(cmd) == "  2.5 7\ntrue"
         # an image that fails to load is built again by the next run
         write(Base.ocachefile_from_cachefile(joinpath(compiled, image)), "not an image")
         @test readchomp(cmd) == "  2.5 7\nfalse"
