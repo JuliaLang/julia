@@ -411,16 +411,16 @@ end
 ################
 
 @inline function next_char(l::Parser)::Char
+    if l.current_char == '\n'
+        l.line += 1
+        l.column = 0
+    end
     state = iterate(l.str, l.pos)
     l.prevpos = l.pos
     l.column += 1
     state === nothing && return EOF_CHAR
     c, pos = state
     l.pos = pos
-    if c == '\n'
-        l.line += 1
-        l.column = 0
-    end
     return c
 end
 
