@@ -6633,6 +6633,122 @@ end
 @test Base.uniontypes(Union{Val{:b}, Val{:a}}) == Any[Val{:a}, Val{:b}]
 @test Base.uniontypes(Union{Val{:a}, Val{1}}) == Any[Val{1}, Val{:a}]
 @test Union{Pair{Val{1}, Val{2}}, Pair{Val{2}, Val{1}}} === Union{Pair{Val{2}, Val{1}}, Pair{Val{1}, Val{2}}}
+# Singleton and isbits components are ordered by all their parameters, of any kind (see
+# `datatype_key_cmp` in jltypes.c)
+primitive type UnionOrder4{A,B,C,D} 8 end
+struct UnionOrderW{T} end
+primitive type UnionOrder24 24 end
+module UnionOrderA; module Inner; struct T end; end; end
+module UnionOrderB; module Inner; struct T end; end; end
+# isbits, although its field is a union
+struct UnionOrderSel{T}; x::Union{Int8,UInt8}; end
+for (a, b) in Any[
+        # beyond the third parameter
+        (UnionOrder4{1,1,1,1}, UnionOrder4{1,1,1,2}),
+        # parameters that are unionalls, `Type`s or tuples with a `Vararg`
+        (UnionOrderW{Vector{<:Integer}}, UnionOrderW{Vector{<:AbstractFloat}}),
+        (UnionOrderW{Type{Int8}}, UnionOrderW{Type{Int16}}),
+        (UnionOrderW{Type{Int}}, UnionOrderW{Core.TypeEgal{Int}}),
+        (UnionOrderW{Tuple{Int,Vararg{Int8}}}, UnionOrderW{Tuple{Int,Vararg{Int16}}}),
+        # parameters that the type cache cannot hash, which are compared as before
+        (UnionOrderW{Tuple{Int8,Union{Float32,Float64}}}, UnionOrderW{Tuple{Int16,Union{Float32,Float64}}}),
+        # parameters of two kinds
+        (UnionOrderW{Vector{Int}}, UnionOrderW{Vector}),
+        (UnionOrderW{Int}, UnionOrderW{Type{Int}}),
+        (UnionOrderW{Int}, UnionOrderW{1}),
+        # values that are not bits, have padding, or are modules
+        (@NamedTuple{a::Int}, @NamedTuple{b::Int}),
+        (UnionOrderW{(:a, 1)}, UnionOrderW{(:b, 1)}),
+        (UnionOrderW{(0x01, 2)}, UnionOrderW{(0x02, 2)}),
+        (UnionOrderW{reinterpret(UnionOrder24, (0x01, 0x00, 0x00))},
+         UnionOrderW{reinterpret(UnionOrder24, (0x02, 0x00, 0x00))}),
+        (UnionOrderW{Base}, UnionOrderW{Core}),
+        (UnionOrderW{Type{1}}, UnionOrderW{Type{2}}),
+        (UnionOrderW{UnionOrderSel{1}(Int8(1))}, UnionOrderW{UnionOrderSel{1}(UInt8(1))}),
+        # the same name in two modules of the same name
+        (UnionOrderA.Inner.T, UnionOrderB.Inner.T),
+        (UnionOrderW{UnionOrderA.Inner}, UnionOrderW{UnionOrderB.Inner}),
+    ]
+    @test Union{a, b} === Union{b, a}
+end
+@test Base.uniontypes(Union{UnionOrderB.Inner.T, UnionOrderA.Inner.T}) == Any[UnionOrderA.Inner.T, UnionOrderB.Inner.T]
+# These pairs keep the order they are written in, as before. A package image can merge a
+# type with one whose parameters are only `==` to its own, so the order sees a type variable
+# as its upper bound, and leaves components with a parameter that the type cache cannot
+# hash, e.g. a union, to the comparison before.
+for (a, b) in Any[(UnionOrderW{Union{Int8,Int16}}, UnionOrderW{Union{Int8,Int32}}),
+                  (UnionOrderW{Int8}, UnionOrderW{Union{Int8,Int16}}),
+                  (UnionOrderW{Union{}}, UnionOrderW{Union{Int8,Int16}}),
+                  (UnionOrderW{Vector{Integer}}, UnionOrderW{Vector{<:Integer}})]
+    @test Union{a, b}.a === a
+    @test Union{b, a}.a === b
+end
+# `UnionOrderMarkA(1)` and `UnionOrderMarkB(1)` have different types that compare equal
+struct UnionOrderMark{T}; n::UInt8; end
+struct UnionOrderBox{V,N} end
+const UnionOrderMarkA = UnionOrderMark{Core.TypeEgal{Vector{T} where T<:Integer}}
+const UnionOrderMarkB = UnionOrderMark{Core.TypeEgal{Vector{S} where S<:Integer}}
+# the same union, whichever order three components are written in
+for ts in ((UnionOrderW{Int8}, UnionOrderW{Vector}, UnionOrderW{Int16}),
+           (UnionOrderBox{UnionOrderMarkA(1),3}, UnionOrderBox{UnionOrderMarkA(2),1},
+            UnionOrderBox{UnionOrderMarkB(1),2}))
+    for (i, j, k) in ((1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+        @test Union{ts[i], ts[j], ts[k]} === Union{ts...}
+    end
+end
+# On these components the order is a strict weak order: `lt[i, j]` says that `ts[i]` comes
+# first in both `Union{ts[i], ts[j]}` and `Union{ts[j], ts[i]}`, `eq[i, j]` that each keeps
+# its order. Components with a parameter that the type cache cannot hash, e.g. a union, are
+# left out: the order cannot tell them apart and compares them as before, which is not
+# transitive.
+let ts = Any[UnionOrderW{p} for p in Any[
+        Int8, Int16, Union{}, Vector, Vector{Int},
+        Vector{Integer}, Vector{<:Integer}, Vector{<:AbstractFloat}, Vector{T} where T>:Int8,
+        Tuple{Ref{T},Ref{T},Ref{S}} where {T,S}, Type{Int}, Type, Core.AnyType, Core.TypeEgal{Int},
+        Tuple{Int,Vararg{Int8}}, NTuple{N,Int8} where N, 1, 2, :a, (:a, 1), (0x01, 2),
+        Base, Core, UnionOrderA.Inner, UnionOrderB.Inner, Type{1}, Type{2},
+        UnionOrderSel{1}(Int8(1)), UnionOrderSel{1}(UInt8(1)),
+        UnionOrderMarkA(1), UnionOrderMarkA(2), UnionOrderMarkB(1)]]
+    n = length(ts)
+    kept = [Base.uniontypes(Union{ts[i], ts[j]})[1] === ts[i] for i in 1:n, j in 1:n]
+    lt = [kept[i, j] && !kept[j, i] for i in 1:n, j in 1:n]
+    eq = [kept[i, j] && kept[j, i] for i in 1:n, j in 1:n]
+    @test all(kept[i, j] || kept[j, i] for i in 1:n, j in 1:n)
+    @test all(!(lt[i, j] && lt[j, k]) || lt[i, k] for i in 1:n, j in 1:n, k in 1:n)
+    @test all(!(eq[i, j] && eq[j, k]) || eq[i, k] for i in 1:n, j in 1:n, k in 1:n)
+    # a union of components no two of which are `eq` is the same however it is written
+    free = [i for i in 1:n if !any(eq[i, j] for j in 1:n if j != i)]
+    @test Union{ts[reverse(free)]...} === Union{ts[free]...}
+    @test all(Union{ts[i], ts[j], ts[k]} === Union{ts[j], ts[k], ts[i]} === Union{ts[k], ts[j], ts[i]}
+              for i in free, j in free, k in free if i < j < k)
+end
+# The type cache cannot hash a parameter of `A`, `B` or `C`, so all four components keep
+# the order they had before, which here does not depend on how the union is written.
+# Ordering only `D` by the keys would: the comparison before puts `C` before `A`, `A`
+# before `B`, and ties `B` and `C`.
+let R = Union{Float32,Float64}, A = UnionOrderW{Tuple{Float32,Int8,R}}, B = UnionOrderW{Tuple{Int8,Int16,R}},
+    C = UnionOrderW{Tuple{Vector,Int16,R}}, D = UnionOrderW{Tuple{Type{Int},Int16,Float32}}
+    @test Union{B, D, A, C} === Union{B, D, C, A}
+end
+# Other components are compared only by kind, name and first three parameters, as before.
+# A method takes its static parameters from the first component of its signature that
+# matches the argument, so comparing more would change them.
+let T = TypeVar(:T), S = TypeVar(:S)
+    for (a, b) in Any[(T, S), (Ref{T}, Ref{S}), (Ref{T}, Ref{Int}), (Ref{T}, Ref{Vector{T}}),
+                      (Ref{T}, Ref{Union{T,Missing}}), (Ref{Union{T,Missing}}, Ref{Missing}),
+                      (Tuple{T,Int}, Tuple{Int,S}),
+                      (Tuple{Any,Any,Any,Real,Ref{T}}, Tuple{Any,Any,Any,Integer,Ref{Vector{T}}}),
+                      (Tuple{Union{Int8,Int16},Ref{T}}, Tuple{Union{Int8,Int32},Ref{T}})]
+        @test Union{a, b}.a === a
+        @test Union{b, a}.a === b
+    end
+end
+unionorder_tvar(::Union{Tuple{Any,Any,Any,Real,Ref{T}}, Tuple{Any,Any,Any,Integer,Ref{Vector{T}}}}) where {T} = T
+@test unionorder_tvar((1, 2, 3, 4, Ref([5]))) === Vector{Int}
+# the same for a union without free variables that is spliced into a signature
+const UnionOrderSpliced = Union{Tuple{Union{Int8,Symbol},Any}, Tuple{AbstractFloat,Any}}
+unionorder_spliced(::Union{Tuple{Real,T},UnionOrderSpliced}) where {T} = T
+@test unionorder_spliced((1.0, "x")) === String
 
 # issue 18933
 module GlobalDef18933
