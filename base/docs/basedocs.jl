@@ -4293,6 +4293,114 @@ The current differences are:
 Core.finalizer
 
 """
+    Core.GeneratedFunctionTransform(gen)
+
+A generator for a [`@generated`](@ref) method whose body is compiled by a custom
+`Compiler.AbstractInterpreter`, instead of being an expression returned by user code.
+
+The generated method takes the function to call as its first argument, followed by its
+arguments:
+
+```julia
+Base.Experimental.@MethodTable MT
+Base.Experimental.@overlay MT Base.sin(x::Float64) = 42.0
+
+struct MyInterp <: Compiler.AbstractInterpreter ... end  # with `MT` as its method table
+@eval function overdub(f, args...)
+    \$(Expr(:meta, :generated_only))
+    \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> MyInterp(; world))))
+end
+overdub(sin, 1.0) # 42.0
+```
+
+When a specialization `overdub(f, args...)` is needed in a world `world`:
+
+1. `interp = gen(world)` must return an interpreter that infers in `world`, defines
+   `Compiler.codegen_cache`, so that the code it produces can be invoked, and has a
+   `Compiler.cache_owner` of its own, so that its code is not taken for native code.
+2. By default, `f(args...)` is looked up in the method table of `interp`, then inferred
+   and optimized with `interp`, giving a `CodeInstance` `ci` owned by
+   `Compiler.cache_owner(interp)`.
+3. The body of the specialization is `invoke(f, ci, args...)`.
+
+The body is produced by `Compiler.generate_transformed_body(interp, world, method, genargs)`.
+An interpreter that needs code the default cannot produce, for example code derived from
+`f` that takes other arguments or returns more than `f` does, adds a method to that
+function for its own type. Such a method returns typed IR (`Compiler.IRCode`) of the
+specialization of the generated method itself, together with the edges only it knows. The
+compiler types the statements left to it, optimizes the IR, and publishes it as a
+`CodeInstance` owned by `Compiler.cache_owner(interp)` on that specialization, with the
+return type and effects it finds, as it publishes inferred code; the body `invoke`s it
+with the method's own arguments, so the generated method need not take the function to
+call first. A method may also build and publish the `CodeInstance` itself and return the
+body. The code is stored on the generated method's own specialization and nowhere else
+because inference takes all code stored for one `MethodInstance` and owner to be the same
+function. Callers trust the types and flags of the IR, and the return type, exception
+type and effects of a `CodeInstance` built by hand. See the documentation of that function
+for what such a method must ensure.
+
+The body is cached like any generated body and regenerated when `ci` is invalidated, for
+example when `f` or a method it calls is redefined. Callers see the return type and
+effects of `ci`, except that the call is never `nothrow` or `:consistent`.
+
+Unlike other generators, which run in the world their method was defined in, this one
+runs in `world`, so `gen`, the interpreter's methods and the lookup see every method
+defined by then.
+
+`gen` and the methods of the interpreter are part of the compiler, not of the program it
+compiles. A generated body depends on `ci` and on nothing else, so:
+- `gen(world)` and what the interpreter does with a call must depend on `world` and that
+  call only. What the result depends on in `world`, such as the methods a call resolves
+  to, must be recorded as edges of `ci`, as inference records them.
+- Redefining `gen` or a method of the interpreter does not invalidate bodies generated
+  before, as redefining a method of the native compiler does not invalidate native code.
+  Callers compiled before keep the old transformation and specializations generated later
+  get the new one, whether or not `cache_owner` changed with it. To apply a changed
+  transformation everywhere, redefine the generated method: that invalidates all of its
+  specializations.
+- While the body of a specialization is generated, the thread holds a reservation of
+  that specialization, and a request for the same body on that thread throws instead of
+  generating it again. A reservation belongs to a thread, not to a task: if a method of
+  the interpreter switches tasks, for example by waiting for a lock, another task that
+  runs on that thread meanwhile and needs the same body gets that error. A tool must not
+  let two of its tasks transform on one thread at once. `gen` runs before the reservation
+  is taken and may switch tasks.
+
+Generating a body may lead back to a request for the same body. With the default, the
+transformed body of a callee may call the generated method for a callee whose transformed
+body leads back to the first, as with mutually recursive functions; with a method added
+to `Compiler.generate_transformed_body`, the code derived for a recursive function may
+call the generated method for that function. The call that would close such a cycle is
+not transformed at compile time. It is inferred as returning `Any` and dispatched at run
+time, where it uses the completed body.
+
+Each specialization is generated independently, in the world of the request that finds
+no valid body for it. A tool that derives several functions from one, such as a forward
+and a reverse pass, must carry whatever they have to agree on in the types of the values
+passed between them, so that a value made by code derived earlier never meets code
+derived again in a later world.
+
+# Limitations
+
+- As for every generator, the arguments' types must be concrete; a caller that does not
+  know them infers `Any`.
+- Methods with keyword arguments are not supported.
+- A body generated with an overlay method table is regenerated when a method is added to
+  that table that its lookup would find. Loading a package image does not check this, so
+  a body the image carries is kept if such a method was added before the image is loaded.
+- A package image can only carry `ci` with its code. Inference keeps the code of a
+  compileable signature while generating output; if the interpreter has discarded it
+  nonetheless, the body is regenerated at run time.
+
+!!! compat "Julia 1.15"
+    This type was added in Julia 1.15.
+
+!!! warning
+    This interface is experimental and subject to change or removal without notice.
+"""
+Core.GeneratedFunctionTransform
+
+"""
     Core._task(f, size) -> Task
     Core._task(f, size, invoked) -> Task
 

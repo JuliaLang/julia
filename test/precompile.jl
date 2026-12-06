@@ -2204,6 +2204,299 @@ precompile_test_harness("custom MethodTable dispatch status") do load_path
     end
 end
 
+precompile_test_harness("foreign CodeInstance invoke edge") do load_path
+    # Native code in a package image that `:invoke`s a CodeInstance owned by another
+    # interpreter must carry that CodeInstance's own body, not a native re-inference of
+    # its MethodInstance (the two differ here through an overlay method table). Covers an
+    # owner that publishes on the `mi.cache` chain and one with an ephemeral cache.
+    newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
+    for (pkg, ephemeral, source_mode) in (("ForeignInvokeOwned", false, "SOURCE_MODE_ABI"),
+                                          ("ForeignInvokeEph", true, "SOURCE_MODE_NOT_REQUIRED"))
+        Interp = Symbol(pkg, "Interp")
+        write(joinpath(load_path, "$pkg.jl"),
+            """
+            module $pkg
+            import Base.Compiler: Compiler
+            include($(repr(newinterp_path)))
+            @newinterp $Interp $ephemeral
+            Base.Experimental.@MethodTable MT
+            Compiler.method_table(interp::$Interp) =
+                Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), MT)
+            const CODEGEN = IdDict{Core.CodeInstance,Core.CodeInfo}()
+            Compiler.codegen_cache(::$Interp) = CODEGEN
+            leaf(x::Int) = x + 1
+            Base.Experimental.@overlay MT leaf(x::Int) = x - 1
+            target(x::Int) = leaf(x) * 10
+            const fci = Compiler.typeinf_ext_toplevel($Interp(),
+                Base.method_instance(target, (Int,)), Compiler.$source_mode)
+            caller(x::Int) = invoke(target, fci, x) + 1
+            precompile(caller, (Int,))
+            end
+            """)
+        Base.compilecache(Base.PkgId(pkg))
+        @eval using $(Symbol(pkg))
+        M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
+        invokelatest() do
+            ci = M.fci
+            @test ci.owner === getglobal(M, Interp)
+            mi = Base.get_ci_mi(ci)
+            @test iszero(@ccall jl_mi_cache_has_ci(mi::Any, ci::Any)::Cint) == ephemeral
+            # the foreign-owned CodeInstance got native code in the image
+            @test ci.invoke != C_NULL
+            @test M.caller(2) == 11
+            @test M.target(2) == 30
+        end
+    end
+end
+
+precompile_test_harness("foreign CodeInstance invoke edge, no source") do load_path
+    # Explicitly discard a foreign target's inferred IR and codegen cache, so the
+    # image driver has no source for it regardless of inference's retention policy.
+    # It must skip it, not re-infer it natively: after loading the image the call either runs the
+    # foreign body (if the owner kept the IR) or fails as `invoke(f, ci, x)` does, but
+    # never yields the native result. `outer` reaches the edge through a branch that
+    # is never taken at run time.
+    newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
+    for (pkg, source_mode, keep_ir) in (("ForeignInvokeBigABI", "SOURCE_MODE_ABI", false),
+                                        ("ForeignInvokeBigNR", "SOURCE_MODE_NOT_REQUIRED", false),
+                                        ("ForeignInvokeBigKeep", "SOURCE_MODE_NOT_REQUIRED", true))
+        Interp = Symbol(pkg, "Interp")
+        write(joinpath(load_path, "$pkg.jl"),
+            """
+            module $pkg
+            import Base.Compiler: Compiler
+            include($(repr(newinterp_path)))
+            @newinterp $Interp
+            Base.Experimental.@MethodTable MT
+            Compiler.method_table(interp::$Interp) =
+                Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), MT)
+            const CODEGEN = IdDict{Core.CodeInstance,Core.CodeInfo}()
+            Compiler.codegen_cache(::$Interp) = CODEGEN
+            Compiler.may_discard_trees(::$Interp) = $(!keep_ir)
+            leaf(x::Int) = x + 1
+            Base.Experimental.@overlay MT leaf(x::Int) = x - 1
+            @noinline helper(x) = sum(sin(x + i) for i in 1:10)
+            function target(x::Int)
+                s = 0.0
+                for i in 1:100; s += helper(x * i)^2 + cos(s); end
+                io = IOBuffer(); print(io, s > 3 ? string(s) : repr(s))
+                return leaf(x) * 10
+            end
+            const fci = Compiler.typeinf_ext_toplevel($Interp(),
+                Base.method_instance(target, (Int,)), Compiler.$source_mode)
+            if !$keep_ir
+                @atomic fci.inferred = nothing
+                empty!(CODEGEN)
+            end
+            caller(x::Int) = invoke(target, fci, x) + 1
+            outer(flag::Bool, x::Int) = flag ? caller(x) : 0
+            precompile(caller, (Int,))
+            precompile(outer, (Bool, Int))
+            end
+            """)
+        Base.compilecache(Base.PkgId(pkg))
+        @eval using $(Symbol(pkg))
+        M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
+        invokelatest() do
+            ci = M.fci
+            @test ci.owner === getglobal(M, Interp)
+            @test (ci.inferred !== nothing) == keep_ir
+            @test M.outer(false, 2) == 0
+            GC.gc(true)
+            if keep_ir
+                @test ci.invoke != C_NULL
+                @test M.caller(2) == 11
+                @test M.outer(true, 2) == 11
+            else
+                @test ci.invoke == C_NULL
+                @test_throws "Failed to invoke or compile external codeinst" M.caller(2)
+                @test_throws "Failed to invoke or compile external codeinst" M.outer(true, 2)
+            end
+            @test M.target(2) == 30
+        end
+    end
+end
+
+precompile_test_harness("GeneratedFunctionTransform invoke edge") do load_path
+    # A precompiled caller of a method generated by `Core.GeneratedFunctionTransform`
+    # keeps `:invoke`ing the foreign-owned CodeInstance the generator produced: after
+    # loading the image it returns the transformed result without regenerating the body,
+    # and invalidating the inner CodeInstance still regenerates it. An image can only
+    # carry that CodeInstance with its code. Inference keeps the code of a compileable
+    # signature while generating output, also for an interpreter that may discard it, so
+    # the last case drops it explicitly: its caller dispatches to the generated method
+    # at run time and regenerates the body then.
+    newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
+    for (pkg, may_discard, keep_ir) in (("GFTInvokeEdge", false, true),
+                                        ("GFTInvokeEdgeMayDiscard", true, true),
+                                        ("GFTInvokeEdgeDiscard", true, false))
+        Interp = Symbol(pkg, "Interp")
+        write(joinpath(load_path, "$pkg.jl"),
+            """
+            module $pkg
+            import Base.Compiler: Compiler
+            include($(repr(newinterp_path)))
+            @newinterp $Interp
+            Base.Experimental.@MethodTable MT
+            Compiler.method_table(interp::$Interp) =
+                Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), MT)
+            const CODEGEN = IdDict{Core.CodeInstance,Core.CodeInfo}()
+            Compiler.codegen_cache(::$Interp) = CODEGEN
+            Compiler.may_discard_trees(::$Interp) = $may_discard
+            if !$keep_ir
+                Compiler.transform_result_for_cache(::$Interp, ::Compiler.InferenceResult,
+                    ::Core.SimpleVector) = nothing
+            end
+            const GEN_CALLS = Ref(0)
+            mkinterp(world::UInt) = (GEN_CALLS[] += 1; $Interp(; world))
+            leaf(x::Int) = x + 1
+            Base.Experimental.@overlay MT leaf(x::Int) = x - 1
+            @noinline target(x::Int) = leaf(x) * 10
+            @eval function overdub(f, args...)
+                \$(Expr(:meta, :generated_only))
+                \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform(mkinterp)))
+            end
+            caller(x::Int) = overdub(target, x) + 1
+            precompile(caller, (Int,))
+            end
+            """)
+        Base.compilecache(Base.PkgId(pkg))
+        @eval using $(Symbol(pkg))
+        M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
+        invokelatest() do
+            @test M.GEN_CALLS[] == 1 # generated once while precompiling
+            mi = only(Base.specializations(only(methods(M.target))))
+            ci = check_presence(mi, getglobal(M, Interp))
+            if keep_ir
+                # the foreign-owned CodeInstance got native code in the image, and the
+                # precompiled caller `:invoke`s exactly that instance
+                @test ci !== nothing
+                @test ci.invoke != C_NULL
+                callerci = check_presence(only(Base.specializations(only(methods(M.caller)))), nothing)
+                @test callerci !== nothing
+                src = callerci.inferred
+                src isa String && (src = Base._uncompressed_ir(callerci, src))
+                @test src isa Core.CodeInfo && any(src.code) do @nospecialize stmt
+                    Meta.isexpr(stmt, :invoke) && stmt.args[1] === ci
+                end
+                @test M.caller(2) == 11
+                @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated
+            else
+                # the generator refused while precompiling, so the caller dispatches to the
+                # generated method at run time, which regenerates the body
+                @test M.caller(2) == 11
+                @test M.GEN_CALLS[] == 2
+            end
+            @test M.target(2) == 30
+            # invalidation of the inner CodeInstance still regenerates the body after load
+            gen_calls = M.GEN_CALLS[]
+            Core.eval(M, :(target(x::Int) = leaf(x) * 100))
+            invokelatest() do
+                @test M.caller(2) == 101
+                @test M.GEN_CALLS[] == gen_calls + 1
+            end
+        end
+    end
+end
+
+precompile_test_harness("GeneratedFunctionTransform extension") do load_path
+    # An interpreter with its own method of `Compiler.generate_transformed_body` either
+    # returns typed IR with its edges, which the compiler publishes as a CodeInstance on
+    # the specialization of the generated method, or publishes a CodeInstance it built
+    # itself there and returns the body. Either way a package image carries that
+    # CodeInstance with its native code, the precompiled caller keeps `:invoke`ing it
+    # without regenerating the body, a new caller after load uses it without deriving the
+    # code again, and invalidating one of its edges regenerates the body.
+    newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
+    returns_ir = """
+        impl = Compiler.specialize_method(match::Core.MethodMatch)
+        dep = Compiler.typeinf_ext(interp, impl, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
+        ir = Compiler.typeinf_ircode(interp, impl, nothing)[1]::Compiler.IRCode
+        DERIVED[] += 1
+        ir.argtypes[1] = Rule
+        valid_worlds = Compiler.intersect(valid_worlds, Compiler.WorldRange(dep.min_world, dep.max_world))
+        return Compiler.IRCode(ir, valid_worlds), Core.svec(dep)
+        """
+    returns_body = """
+        mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
+        ci = publish_generated_code!(interp, mi) do
+            DERIVED[] += 1
+            native = Compiler.NativeInterpreter(world)
+            impl = Compiler.specialize_method(match::Core.MethodMatch)
+            dep = Compiler.typeinf_ext(native, impl, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
+            src = Compiler.typeinf_code(native, impl, true)::CodeInfo
+            src.slottypes[1] = Rule
+            src, Core.svec(dep, sig, Core.methodtable, src.edges...)
+        end
+        stub = Core.GeneratedFunctionStub(identity, Core.svec(:rule, :x), Core.svec())
+        body = stub(world, method, Expr(:call, GlobalRef(Core, :invoke), :rule, ci, :x))::CodeInfo
+        body.edges = Core.svec(ci)
+        body.min_world = max(ci.min_world, first(valid_worlds))
+        body.max_world = min(ci.max_world, last(valid_worlds))
+        return body
+        """
+    for (pkg, derive) in (("GFTExtensionIR", returns_ir), ("GFTExtensionBody", returns_body))
+        write(joinpath(load_path, "$pkg.jl"),
+            """
+            module $pkg
+            import Base.Compiler: Compiler
+            using Core: CodeInstance, CodeInfo
+            include($(repr(newinterp_path)))
+            @newinterp GFTExtensionInterp
+            const CODEGEN = IdDict{CodeInstance,CodeInfo}()
+            Compiler.codegen_cache(::GFTExtensionInterp) = CODEGEN
+            const GEN_CALLS = Ref(0)
+            const DERIVED = Ref(0)
+            leaf(x::Float64) = 2x
+            struct Rule end
+            struct RuleImpl end # stands for the code a tool derives
+            (::RuleImpl)(x::Float64) = (leaf(x) + 1.0, 100.0 * x)
+            function Compiler.generate_transformed_body(interp::GFTExtensionInterp, world::UInt, method::Method,
+                                                        @nospecialize(genargs::Tuple))
+                GEN_CALLS[] += 1
+                sig = Tuple{RuleImpl,Float64}
+                match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
+                $derive
+            end
+            @eval function (rule::Rule)(x::Float64)
+                \$(Expr(:meta, :generated_only))
+                \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtensionInterp(; world))))
+            end
+            caller(x::Float64) = Rule()(x)[1] + 0.5
+            precompile(caller, (Float64,))
+            end
+            """)
+        Base.compilecache(Base.PkgId(pkg))
+        @eval using $(Symbol(pkg))
+        M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
+        invokelatest() do
+            @test M.GEN_CALLS[] == 1 # generated once while precompiling
+            mi = only(Base.specializations(only(methods(M.Rule()))))
+            ci = check_presence(mi, M.GFTExtensionInterp)
+            @test ci !== nothing
+            @test ci.invoke != C_NULL
+            callerci = check_presence(only(Base.specializations(only(methods(M.caller)))), nothing)
+            @test callerci !== nothing
+            src = callerci.inferred
+            src isa String && (src = Base._uncompressed_ir(callerci, src))
+            @test src isa Core.CodeInfo && any(src.code) do @nospecialize stmt
+                Meta.isexpr(stmt, :invoke) && stmt.args[1] === ci
+            end
+            @test invokelatest(M.caller, 3.0) === 7.5
+            @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated
+            # a new caller needs a body again; it uses the code the image carries
+            caller2 = Core.eval(M, :(caller2(x::Float64) = Rule()(x)[2]))
+            @test invokelatest(caller2, 3.0) === 300.0
+            @test M.DERIVED[] == 1
+            gen_calls = M.GEN_CALLS[]
+            Core.eval(M, :(leaf(x::Float64) = 3x))
+            @test invokelatest(M.caller, 3.0) === 10.5
+            @test M.GEN_CALLS[] == gen_calls + 1
+            @test M.DERIVED[] == 2
+        end
+    end
+end
+
 precompile_test_harness("DynamicExpressions") do load_path
     # https://github.com/JuliaLang/julia/pull/47184#issuecomment-1364716312
     write(joinpath(load_path, "Float16MWE.jl"),
