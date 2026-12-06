@@ -1228,7 +1228,10 @@ static const auto jl_alloc_obj_func = new JuliaFunction<TypeFnContextAndSizeT>{
     },
     [](LLVMContext &C) {
         auto FnAttrs = AttrBuilder(C);
-        FnAttrs.addAllocSizeAttr(1, std::nullopt); // returns %1 bytes
+        // Returns %1 bytes.
+        // N.B.: `allocsize` is only valid pre-lowering. We hide accesses that
+        // violate its invariants behind intrinsics like julia.typeof.
+        FnAttrs.addAllocSizeAttr(1, std::nullopt);
         FnAttrs.addAllocKindAttr(AllocFnKind::Alloc);
         FnAttrs.addMemoryAttr(MemoryEffects::argMemOnly(ModRefInfo::Ref) | MemoryEffects::inaccessibleMemOnly());
         FnAttrs.addAttribute(Attribute::WillReturn);
