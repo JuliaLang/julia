@@ -437,6 +437,34 @@ let i = MyInt26779(1)
     @test_throws MethodError i >>> 1
 end
 
+# a third-party signed integer type, which does not define `widen`
+struct NoWidenInt <: Signed
+    v::Int
+end
+Base.promote_rule(::Type{NoWidenInt}, ::Type{<:Union{Bool,Base.BitInteger}}) = NoWidenInt
+NoWidenInt(x::NoWidenInt) = x
+Base.convert(::Type{NoWidenInt}, x::Union{Bool,Base.BitInteger}) = NoWidenInt(Int(x))
+for op in (:+, :-, :*, :div, :rem, :mod)
+    @eval Base.$op(a::NoWidenInt, b::NoWidenInt) = NoWidenInt($op(a.v, b.v))
+end
+for r in (RoundToZero, RoundDown, RoundUp)
+    @eval Base.div(a::NoWidenInt, b::NoWidenInt, r::$(typeof(r))) =
+        NoWidenInt(div(a.v, b.v, r))
+end
+Base.:-(a::NoWidenInt) = NoWidenInt(-a.v)
+Base.:<(a::NoWidenInt, b::NoWidenInt) = a.v < b.v
+Base.:<=(a::NoWidenInt, b::NoWidenInt) = a.v <= b.v
+Base.zero(::Type{NoWidenInt}) = NoWidenInt(0)
+Base.one(::Type{NoWidenInt}) = NoWidenInt(1)
+Base.signbit(a::NoWidenInt) = signbit(a.v)
+Base.isodd(a::NoWidenInt) = isodd(a.v)
+
+# a third-party `Real` type with its own `rem(x, y, RoundUp)`
+struct RemUpReal <: Real
+    v::Float64
+end
+Base.rem(x::RemUpReal, y::Real, ::RoundingMode{:Up}) = RemUpReal(rem(x.v, y, RoundUp))
+
 @testset "rounding division" begin
     for x = -100:100
         for y = 1:100
@@ -486,30 +514,66 @@ end
         end
     end
 
-    # Exact rounded remainders must not silently wrap for mixed signedness (#34325).
-    for X in (Int8, UInt8), Y in (Int8, UInt8)
-        rounded_type = typeof(mod(one(X), -signed(one(Y))))
-        mod_type = typeof(mod(one(X), one(Y)))
-        for x in typemin(X):typemax(X), y in typemin(Y):typemax(Y)
-            if y == 0 || (X === Int8 && Y === Int8 && x == typemin(X) && y == -1)
-                continue
-            end
-            for r in (RoundDown, RoundUp, RoundFromZero,
-                      RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp)
-                d = div(Int16(x), Int16(y), r)
-                exact = Int16(x) - Int16(y) * d
-                R = r === RoundDown ||
-                    (r === RoundFromZero && signbit(x) != signbit(y)) ? mod_type : rounded_type
-                if typemin(R) <= exact <= typemax(R)
-                    expected = R(exact)
-                    @test rem(x, y, r) === expected
-                    @test divrem(x, y, r) === (div(x, y, r), expected)
-                else
-                    @test_throws InexactError rem(x, y, r)
-                    @test_throws InexactError divrem(x, y, r)
-                end
-            end
+    # Integer remainders are exact, of a type fixed by the argument types and the rounding
+    # mode, or throw an `InexactError`; they never wrap (#34325). The reference quotient is
+    # computed independently, in `Int32`.
+    function ref_quotient(x::Int32, y::Int32, r)
+        r === RoundToZero && return div(x, y)
+        f = fld(x, y)
+        rr = x - y * f
+        (r === RoundDown || iszero(rr)) && return f
+        r === RoundUp && return f + Int32(1)
+        r === RoundFromZero && return (x > 0) == (y > 0) ? f + Int32(1) : f
+        c = cmp(2 * abs(rr), abs(y))
+        c == 0 || return c < 0 ? f : f + Int32(1)
+        r === RoundNearest && return iseven(f) ? f : f + Int32(1)
+        r === RoundNearestTiesAway && return f >= 0 ? f + Int32(1) : f
+        return f + Int32(1) # RoundNearestTiesUp
+    end
+    function rem_mismatches(xs, ys)
+        bad = []
+        for r in (RoundToZero, RoundDown, RoundUp, RoundFromZero,
+                  RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp)
+            rem_mismatches!(bad, xs, ys, r)
         end
+        bad
+    end
+    throws_inexact(f, args...) = try f(args...); false catch e; e isa InexactError end
+    function rem_mismatches!(bad, xs, ys, r)
+        for x in xs, y in ys
+            # the quotient of `typemin ÷ -1` overflows, so `divrem` throws a `DivideError`
+            iszero(y) && continue
+            y == -1 && x == typemin(promote_type(typeof(x), typeof(y))) && continue
+            quotient = ref_quotient(Int32(x), Int32(y), r)
+            exact = Int32(x) - Int32(y) * quotient
+            R = r === RoundToZero ? typeof(rem(x, y)) :
+                r === RoundDown || y isa Bool ? typeof(mod(x, y)) : typeof(mod(x, -signed(y)))
+            ok = if typemin(R) <= exact <= typemax(R)
+                rr = rem(x, y, r)
+                dr = divrem(x, y, r)
+                # the quotient of an unsigned `x` by a negative `y` may not be representable,
+                # and `div(x, y, RoundToZero)`, which promotes the arguments, may throw
+                skip_div = r === RoundToZero && x isa Unsigned && y isa Signed
+                rr === R(exact) && dr[2] === rr &&
+                    (!(typemin(dr[1]) <= quotient <= typemax(dr[1])) ||
+                     (dr[1] == quotient && (skip_div || div(x, y, r) == quotient)))
+            else
+                throws_inexact(rem, x, y, r) && throws_inexact(divrem, x, y, r)
+            end
+            ok || push!(bad, (x, y, r))
+        end
+    end
+    allvalues(::Type{Bool}) = (false, true)
+    allvalues(::Type{T}) where {T} = typemin(T):typemax(T)
+    for X in (Bool, Int8, UInt8), Y in (Bool, Int8, UInt8)
+        @test isempty(rem_mismatches(allvalues(X), allvalues(Y)))
+    end
+    # mixed widths: all 8-bit values against 16-bit values near zero and the extremes
+    for X in (Int16, UInt16), Y in (Bool, Int8, UInt8)
+        xs = X[typemin(X):typemin(X)+X(64); X(max(-64, typemin(X))):X(64);
+               typemax(X)-X(64):typemax(X)]
+        @test isempty(rem_mismatches(xs, allvalues(Y)))
+        @test isempty(rem_mismatches(allvalues(Y), xs))
     end
 
     for T in Base.BitSigned_types
@@ -524,10 +588,58 @@ end
         @test rem(U(7), U(2), RoundNearest) === T(-1)
         @test_throws InexactError rem(U(1), typemax(U), RoundUp)
         @test_throws InexactError divrem(U(1), typemax(U), RoundFromZero)
+        @test divrem(T(-128), U(3), RoundToZero) === (T(-42), T(-2))
+        @test div(T(-1), U(1), RoundToZero) === T(-1)
+        # the type of the remainder does not depend on the signs of the arguments
+        @test @inferred(divrem(T(5), U(3), RoundFromZero)) === (T(2), T(-1))
+        @test @inferred(divrem(T(-5), U(3), RoundFromZero)) === (T(-2), T(1))
+        @test @inferred(rem(T(-5), U(3), RoundFromZero)) === T(1)
+        @test_throws InexactError rem(T(-1), typemax(U), RoundFromZero)
+        # the quotient of `typemin ÷ -1` overflows, but the remainder is zero
+        for r in (RoundToZero, RoundDown, RoundUp, RoundFromZero)
+            @test rem(tm, T(-1), r) === T(0)
+            @test rem(tm, Int8(-1), r) === T(0)
+        end
     end
-    @test rem(3.0, UInt8(2), RoundUp) === -1.0
+    @test rem(Int8(7), true, RoundNearest) === Int8(0)
+    @test divrem(Int8(7), true, RoundUp) === (Int8(7), Int8(0))
     @test rem(true, UInt8(2), RoundUp) === Int8(-1)
     @test divrem(true, UInt8(2), RoundUp) === (UInt8(1), Int8(-1))
+    @test divrem(big(7), 0x02, RoundUp) == (4, -1)
+    @test fldmod(big(-7), 0x02) == (-4, 1)
+    @test rem(big(-7), big(2), RoundFromZero) == 1
+    @test rem(big(-7), big(2), RoundNearest) == 1
+    # no widening to `BigInt` for 128-bit integers
+    let f(x, y) = (rem(x, y, RoundNearest), rem(x, y, RoundUp), fldmod(x, y))
+        for (x, y) in ((Int128(-7), Int128(2)), (UInt128(7), UInt128(2)),
+                       (Int128(-7), Int64(2)), (Int128(-7), UInt128(2)))
+            f(x, y)
+            @test (@allocated f(x, y)) == 0
+        end
+    end
+
+    # third-party types
+    n = NoWidenInt
+    for (x, y) in ((7, 2), (-7, 2), (7, -2), (-7, -2), (5, 3), (6, 4))
+        for r in (RoundToZero, RoundDown, RoundUp, RoundFromZero,
+                  RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp)
+            @test divrem(n(x), n(y), r) === (n(div(x, y, r)), n(rem(x, y, r)))
+            @test rem(n(x), n(y), r) === n(rem(x, y, r))
+            @test rem(n(x), y, r) === n(rem(x, y, r))
+        end
+    end
+    @test rem(RemUpReal(7.0), 0x02, RoundUp) === RemUpReal(-1.0)
+    @test rem(RemUpReal(7.0), typemin(Int), RoundUp) === RemUpReal(7.0)
+
+    # non-integer dividends
+    @test rem(3.0, UInt8(2), RoundUp) === -1.0
+    @test rem(4.0, UInt8(2), RoundUp) === -0.0
+    @test rem(3.0, typemin(Int), RoundUp) === 3.0
+    @test rem(pi, 0x02, RoundUp) ≈ pi - 4
+    @test rem(pi, typemin(Int), RoundUp) === Float64(pi)
+    @test rem(7//2, typemin(Int), RoundUp) === 7//2
+    @test rem(7//2, UInt64(2), RoundUp) === -1//2
+    @test rem(Rational{UInt8}(4), 0x02, RoundUp) == 0
 end
 
 @testset "bitreverse" begin
