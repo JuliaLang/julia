@@ -2689,6 +2689,31 @@ precompile_test_harness("Issue #52063") do load_path
     end
 end
 
+# a directory dependency whose size changes while its listing does not (ext4 never shrinks a directory)
+precompile_test_harness("directory include_dependency size") do load_path
+    data = joinpath(load_path, "DirDepData")
+    mkpath(data)
+    touch(joinpath(data, "a"))
+    pkgfile = joinpath(load_path, "DirDep.jl")
+    write(pkgfile, """
+        module DirDep
+        include_dependency(joinpath(@__DIR__, "DirDepData"))
+        end
+        """)
+    cachefile, _ = Base.compilecache(Base.PkgId("DirDep"))
+    for i in 1:300
+        touch(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    for i in 1:300
+        rm(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    @test Base.stale_cachefile(pkgfile, cachefile) !== true
+    touch(joinpath(data, "b"))
+    reasons = Dict{String,Int}()
+    @test Base.stale_cachefile(pkgfile, cachefile; reasons) === true
+    @test reasons == Dict("file content changed" => 1)
+end
+
 precompile_test_harness("Binding Unique") do load_path
     write(joinpath(load_path, "UniqueBinding1.jl"),
         """
@@ -2818,6 +2843,44 @@ precompile_test_harness("Constprop CodeInstance invalidation") do load_path
     @eval DefineTheMethod.the_method_val(::Val{1}) = Int(0)
     invokelatest() do
         @test Int(0) == CallTheMethod.call_the_method()
+    end
+end
+
+precompile_test_harness("Invalidation through a cached recursion cycle") do load_path
+    write(joinpath(load_path, "CycleUp.jl"),
+        """
+        module CycleUp
+            struct Thing
+                payload::Any
+            end
+            describe(x) = 1
+            inner(t::Thing) = describe(t.payload)
+            function f(t::Thing; flag = false)
+                t.payload isa Thing && return f(t.payload; flag = flag)
+                return inner(t)
+            end
+        end
+        """)
+    write(joinpath(load_path, "CycleMid.jl"),
+        """
+        module CycleMid
+            using CycleUp
+            go(t::CycleUp.Thing, @nospecialize(flag)) = CycleUp.f(t; flag = flag)
+            ccall(:jl_tag_newly_inferred_enable, Cvoid, ())
+            go(CycleUp.Thing(CycleUp.Thing(1)), Base.inferencebarrier(false))
+            ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
+        end
+        """)
+    Base.compilecache(Base.PkgId("CycleMid"))
+    @eval using CycleUp, CycleMid
+    @eval begin
+        struct CycleB2 end
+        CycleUp.describe(::CycleB2) = "three"
+        cycle_loose(t, @nospecialize(flag)) = CycleUp.f(t; flag = flag)
+    end
+    invokelatest() do
+        @test Base.infer_return_type(cycle_loose, (CycleUp.Thing, Any)) == Union{Int, String}
+        @test cycle_loose(CycleUp.Thing(CycleB2()), Base.inferencebarrier(false)) == "three"
     end
 end
 
@@ -3252,6 +3315,19 @@ end
         try
             push!(empty!(DEPOT_PATH), depot)
             Base.set_active_project(project_path)
+
+            # a request builds the extensions it triggers only in packages already precompiled
+            parent = Base.PkgId(Base.UUID(parent_uuid), "ParentPkg")
+            exta = Base.PkgId(Base.uuid5(parent.uuid, "ExtA"), "ExtA")
+            extab = Base.PkgId(Base.uuid5(parent.uuid, "ExtAB"), "ExtAB")
+            Base.Precompilation.precompilepkgs(["TrigA"]; io=IOBuffer(), fancyprint=false)
+            @test !Base.isprecompiled(parent)
+            @test !Base.isprecompiled(exta)
+            Base.Precompilation.precompilepkgs(["ParentPkg"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(exta)
+            @test !Base.isprecompiled(extab)
+            Base.Precompilation.precompilepkgs(["TrigB"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(extab)
 
             # First precompilation: compile everything
             Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
@@ -4057,6 +4133,181 @@ precompile_test_harness("cache files are only touched in the primary depot") do 
     finally
         popfirst!(DEPOT_PATH)
     end
+end
+
+# A failure relaying a worker's output must not strand the worker on a full pipe.
+# Runs in a subprocess so a regression can be timed out and killed.
+@testset "precompilepkgs with a failing output stream (single=$single)" for single in (false, true)
+    mkdepottempdir() do depot
+        pkg_path = joinpath(depot, "dev", "NoisyPkg")
+        mkpath(joinpath(pkg_path, "src"))
+        write(joinpath(pkg_path, "Project.toml"), """
+            name = "NoisyPkg"
+            uuid = "c4000000-0000-0000-0000-000000000001"
+            version = "0.1.0"
+            """)
+        project_path = joinpath(depot, "project")
+        mkpath(project_path)
+        write(joinpath(project_path, "Project.toml"), """
+            [deps]
+            NoisyPkg = "c4000000-0000-0000-0000-000000000001"
+            """)
+        write(joinpath(project_path, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.NoisyPkg]]
+            path = "../dev/NoisyPkg"
+            uuid = "c4000000-0000-0000-0000-000000000001"
+            version = "0.1.0"
+            """)
+        write(joinpath(pkg_path, "src", "NoisyPkg.jl"), """
+            module NoisyPkg
+            # far more than a pipe buffer holds, in one write: 20000 separate writes take
+            # minutes on a loaded Windows machine
+            let io = IOBuffer()
+                println(io, "NOISY-FIRST")
+                for i in 1:20000
+                    println(io, "noisy line ", i, " ", "x"^50)
+                end
+                println(io, "NOISY-LAST")
+                write(stdout, take!(io))
+            end
+            end
+            """)
+        script = """
+            # if this hangs, dump the tasks before the parent kills it; stdout is a buffered
+            # file, so the flushes below keep the log showing how far it got
+            Timer(_ -> ccall(:jl_print_task_backtraces, Cvoid, (Cint,), 0), 270)
+            # fails the first write of the package's output, then works
+            mutable struct FailOnceIO <: IO
+                buf::IOBuffer
+                failed::Bool
+            end
+            function Base.unsafe_write(io::FailOnceIO, p::Ptr{UInt8}, n::UInt)
+                if !io.failed && occursin("NOISY-FIRST", unsafe_string(p, n))
+                    io.failed = true
+                    throw(Base.IOError("write: broken pipe (EPIPE)", Base.UV_EPIPE))
+                end
+                return unsafe_write(io.buf, p, n)
+            end
+            Base.write(io::FailOnceIO, x::UInt8) = write(io.buf, x)
+            io = FailOnceIO(IOBuffer(), false)
+            println("precompiling"); flush(stdout)
+            Base.Precompilation.precompilepkgs($(single ? "[\"NoisyPkg\"]" : "String[]"); io, fancyprint=false)
+            println("precompiled"); flush(stdout)
+            output = String(take!(io.buf))
+            r = findlast("had output during precompilation:", output)
+            report = r === nothing ? "" : output[last(r)+1:end]
+            println("failed=", io.failed, " cached=", Base.isprecompiled(Base.identify_package("NoisyPkg")),
+                    " reported=", occursin("NOISY-FIRST", report) && occursin("NOISY-LAST", report))
+            flush(stdout)
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`,
+                     "JULIA_DEPOT_PATH" => depot)
+        log = joinpath(depot, "log.txt")
+        p = open(log, "w") do logio
+            run(pipeline(cmd; stdout=logio, stderr=logio); wait=false)
+        end
+        finished = try
+            timedwait(() -> process_exited(p), 300) === :ok
+        finally
+            process_exited(p) || kill(p, Base.SIGKILL)
+            wait(p)
+        end
+        output = read(log, String)
+        passed = occursin("failed=true cached=true reported=true", output)
+        @test finished
+        @test success(p)
+        @test passed
+        finished && success(p) && passed || println(output)
+    end
+end
+
+precompile_test_harness("@ccallable name conflicts") do load_path
+    # unrelated packages using the same name
+    for (name, val) in (("CCallableConflictA", 1), ("CCallableConflictD", 4))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        Base.@ccallable ccallable_conflict()::Cint = Cint($val)
+        end
+        """)
+    end
+    # unrelated packages which define the same method, with the same name
+    write(joinpath(load_path, "CCallableConflictE.jl"),
+    """
+    module CCallableConflictE
+    function shared end
+    end
+    """)
+    for (name, val) in (("CCallableConflictF", 6), ("CCallableConflictG", 7))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        using CCallableConflictE
+        Base.@ccallable "ccallable_shared" CCallableConflictE.shared()::Cint = Cint($val)
+        end
+        """)
+    end
+
+    function run_script(script; output_o::Bool)
+        mktempdir() do dir
+            cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
+            if output_o
+                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $(joinpath(dir, "out.o"))`
+                # `Base.__init__` does not run when generating an image
+                script = "Base.init_depot_path(); Base.init_load_path()\n" * script
+            end
+            cmd = addenv(`$cmd -e $script`,
+                         "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
+                         "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'))
+            io = IOBuffer()
+            ok = success(pipeline(cmd; stdout=io, stderr=io))
+            return ok, String(take!(io))
+        end
+    end
+    # Packages which do not know about each other can be loaded together, since each
+    # package image exports its own symbols
+    script = "using CCallableConflictA, CCallableConflictD\n"
+    ok, output = run_script(script; output_o=false)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # but they cannot both be put in the same image
+    ok, output = run_script(script * "Base.Compiler.add_ccallable_entrypoints!()\n"; output_o=true)
+    @test !ok
+    @test occursin("@ccallable: the C symbol \"ccallable_conflict\" is defined by both", output)
+    @test occursin("`CCallableConflictA.ccallable_conflict`", output)
+    @test occursin("`CCallableConflictD.ccallable_conflict`", output)
+    # unless only one of them is selected for it
+    ok, output = run_script(script * "Base.Experimental.entrypoint(CCallableConflictA.ccallable_conflict, ())\n"; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which a package replaces when it is loaded is not a conflict
+    script = """
+        using CCallableConflictF, CCallableConflictG
+        Base.Compiler.add_ccallable_entrypoints!()
+        """
+    ok, output = run_script(script; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which was replaced does not conflict with its replacement
+    ok, output = run_script("""
+        Base.@ccallable ccallable_replaced()::Cint = Cint(1)
+        Base.@ccallable ccallable_replaced()::Cint = Cint(2)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # ... including if it was registered as an entrypoint before being replaced
+    ok, output = run_script("""
+        Base.@ccallable "ccallable_stale" f()::Cint = Cint(1)
+        Base.Experimental.entrypoint(f, ())
+        f() = Cint(2)
+        Base.@ccallable "ccallable_stale" g()::Cint = Cint(3)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
 end
 
 finish_precompile_test!()

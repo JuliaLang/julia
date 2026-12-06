@@ -770,6 +770,10 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi, size_t
         // so it doesn't get confused for inference results.
         jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
         assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+        // A caller that checked the cache itself may get here because another thread
+        // filled it since, and still expects `*cache` set.
+        if (cache)
+            *cache = uninferred_ci;
         return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
     }
 

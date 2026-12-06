@@ -410,6 +410,15 @@ let mi = only(methods(doit54916)).specializations
         ci = ci.next
     end
     @test found
+    # `jl_code_for_staged` returns the cached CodeInstance through its `cache` argument
+    # also when it finds one, not only when it runs the generator: the interpreter relies
+    # on this when another thread fills the cache after the interpreter last looked.
+    world = Base.get_world_counter()
+    cache_ci = Ref{Core.CodeInstance}()
+    src = GC.@preserve cache_ci ccall(:jl_code_for_staged, Ref{Core.CodeInfo},
+        (Any, UInt, Ptr{Core.CodeInstance}), mi, world, pointer_from_objref(cache_ci))
+    @test src isa Core.CodeInfo
+    @test isassigned(cache_ci) && cache_ci[] === ci
 end
 
 # Test that writing a bad cassette-style pass gives the expected error (#49715)
