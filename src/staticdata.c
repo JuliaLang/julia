@@ -275,10 +275,11 @@ static void pkgimage_range_init(void) JL_NOTSAFEPOINT
 }
 #endif
 
+#ifndef _OS_WINDOWS_
 // Where to map a package image of `size` bytes, or NULL to let the kernel choose.
 static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
 {
-#if defined(_P64) && !defined(_OS_WINDOWS_)
+#ifdef _P64
     uv_once(&pkgimage_range_once, pkgimage_range_init);
     size = LLT_ALIGN(size, PKGIMAGE_RANGE_ALIGN);
     if (size > jl_pkgimage_range_size)
@@ -291,6 +292,7 @@ static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
     return NULL;
 #endif
 }
+#endif
 
 // Query if a Julia object is in a permalloc region (due to part of a sys- pkg-image)
 static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT
