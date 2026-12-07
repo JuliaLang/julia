@@ -822,12 +822,13 @@ test-revise-%: .FORCE
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/test revise-$* JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 # download target for some hardcoded windows dependencies
+INNO_SETUP_VER := 6.7.4
 .PHONY: win-extras
 win-extras:
 	@$(MAKE) -C $(BUILDROOT)/deps install-p7zip
 	mkdir -p $(JULIAHOME)/dist-extras
 	cd $(JULIAHOME)/dist-extras && \
-	$(JLDOWNLOAD) https://www.jrsoftware.org/download.php/is.exe && \
+	$(JLDOWNLOAD) is.exe https://github.com/jrsoftware/issrc/releases/download/is-$(subst .,_,$(INNO_SETUP_VER))/innosetup-$(INNO_SETUP_VER).exe && \
 	chmod a+x is.exe && \
 	MSYS2_ARG_CONV_EXCL='*' $(call spawn, $(JULIAHOME)/dist-extras/is.exe /DIR="$(call cygpath_w,$(JULIAHOME)/dist-extras/inno)" /PORTABLE=1 /CURRENTUSER /VERYSILENT)
 
