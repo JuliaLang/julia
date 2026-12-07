@@ -191,22 +191,15 @@ static char *win32_formatmessage(DWORD code) {
         res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
     if (!res) {
         // No message is available: report the numeric code instead
-        // (formatted by hand, since there is no snprintf in the loader).
-        static const char prefix[] = "Windows error code ";
-        char digits[11]; // up to 10 digits for a DWORD, plus NUL
-        char *p = digits + sizeof(digits);
-        *--p = '\0';
-        do {
-            *--p = '0' + code % 10;
-            code /= 10;
-        } while (code);
-        size_t ndigits = digits + sizeof(digits) - p; // including NUL
-        char *msg = (char*)malloc(sizeof(prefix) - 1 + ndigits);
-        memcpy(msg, prefix, sizeof(prefix) - 1);
-        memcpy(msg + sizeof(prefix) - 1, p, ndigits);
-        return msg;
+        // (there is no snprintf in the loader, so let FormatMessage format it).
+        DWORD_PTR args[] = { code };
+        res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                             FORMAT_MESSAGE_FROM_STRING |
+                             FORMAT_MESSAGE_ARGUMENT_ARRAY,
+                             L"Windows error code %1!lu!", 0, 0,
+                             (LPWSTR)&errmsg, 0, (va_list*)args);
     }
-    char *utf8msg = wchar_to_utf8(errmsg);
+    char *utf8msg = wchar_to_utf8(res ? errmsg : L"unknown error");
     LocalFree(errmsg);
     return utf8msg;
 }
