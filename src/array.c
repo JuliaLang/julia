@@ -204,13 +204,9 @@ JL_DLLEXPORT void jl_array_grow_end(jl_array_t *a, size_t inc)
     size_t oldmaxsize = a->ref.mem->length;
     size_t reqmaxsize = oldoffset + newnrows;
     if (__unlikely(reqmaxsize > oldmaxsize)) {
-        size_t newmaxsize;
-        if (oldmaxsize < 4) // typical sequence: 0, // 4, // 6, 9, 13, 19, 28, 42, // 50, 60, 72, ...
-            newmaxsize = 4;
-        else if (oldmaxsize < 48)
-            newmaxsize = oldmaxsize*3/2; // grow by 50%
-        else
-            newmaxsize = oldmaxsize*6/5; // grow by 20%
+        // keep in sync with `overallocation` in base/array.jl
+        int exp2 = oldmaxsize == 0 ? 0 : 64 - __builtin_clzll(oldmaxsize);
+        size_t newmaxsize = oldmaxsize + ((size_t)3 << (exp2 * 7 / 8)) + oldmaxsize / 8;
         if (newmaxsize < reqmaxsize)
             newmaxsize = reqmaxsize;
         // TODO: round this up to newmaxsize < GC_MAX_SZCLASS ? jl_gc_sizeclasses[jl_gc_szclass(newmaxsize)] : LLT_ALIGN(newmaxsize, 4096), after accounting for the object header (24 bytes)
