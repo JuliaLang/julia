@@ -124,6 +124,15 @@ finds the loop idle, it also sets `jl_uv_loop_unwatched` under the iolock, and t
 scheduler clears it before it runs `uv_run`. A thread that leaves work in the loop
 while the flag is set clears it and wakes `io_loop_tid` from `jl_iolock_end`.
 
+Inside a threaded region any pool thread may run the loop if its trylock succeeds.
+When a pool thread skips `uv_run` for an iolock waiter, its unlock can run a
+finalizer that also takes the iolock. A second pool thread preparing to sleep
+can skip `uv_run` if it sees the finalizer waiting, or fail its trylock if the
+finalizer holds the lock. Without a check after the unlock, both threads could
+park with work pending. A thread that skipped `uv_run` therefore makes the same
+check as one that found the loop idle. It retries if the iolock is busy or the
+loop has work.
+
 [`IoLoopWake.tla`](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/scheduler-wakeup/IoLoopWake.tla)
 models this handoff outside threaded regions, including iolock contention and
 finalizers that take the iolock before the loop runs and after its unlock. It
