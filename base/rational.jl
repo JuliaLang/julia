@@ -285,7 +285,8 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
             ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
             ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
             ia = min(ia_p, ia_q)
-            return ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
+            # any finite value is closer than the infinite convergent `p // 0`
+            return iszero(q) || ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
         end
 
         # naive approach of using
@@ -314,7 +315,8 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
         ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
         ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
         ia = min(ia_p, ia_q)
-        return ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
+        # any finite value is closer than the infinite convergent `p // 0`
+        return iszero(q) || ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
     end
 end
 rationalize(::Type{T}, x::AbstractFloat; tol::Real = eps(x)) where {T<:Integer} = rationalize(T, x, tol)
@@ -334,9 +336,10 @@ end
 rationalize(x::Integer; kvs...) = Rational(x)
 function rationalize(::Type{T}, x::Integer; kvs...) where {T<:Integer}
     T<:Unsigned && x < 0 && __throw_negate_unsigned()
-    if Base.hastypemax(T) # BigInt doesn't
-        x < typemin(T) && return unsafe_rational(-one(T), zero(T))
-        x > typemax(T) && return unsafe_rational(one(T), zero(T))
+    if hastypemax(T) # BigInt doesn't
+        # return the closest representable value: no `Rational{T}` is closer to `x`
+        x < typemin(T) && return unsafe_rational(typemin(T), one(T))
+        x > typemax(T) && return unsafe_rational(typemax(T), one(T))
     end
     return Rational{T}(x)
 end
