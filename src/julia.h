@@ -2797,6 +2797,10 @@ extern int had_exception;
 // that they do not happen. A `break` is the only way to reach the increment of the
 // middle loop with both i_try and i_catch still set, and the cleanup attribute catches
 // leaving the JL_TRY block by `return` or `goto` (cleanups do not run on longjmp).
+// Nothing but jl_enter_handler may be called between the loop conditions and the
+// setjmp: with another call there (computing excstack_state, say), GCC can no longer
+// tell that the JL_TRY or JL_CATCH block always runs when jl_get_pgcstack is
+// `const` (as on Windows), and a variable assigned in both looks uninitialized after.
 struct jl_trystate {
     int i_try;    // cleared when the JL_TRY block finishes
     int i_catch;  // cleared when the JL_CATCH block finishes
@@ -2821,10 +2825,10 @@ STATIC_INLINE void jl_try_scope_exit(struct jl_trystate *s) JL_NOTSAFEPOINT
 }
 
 #define JL_TRY                                                                                \
-    for (struct jl_trystate __jltry JL_TRY_SCOPE_CHECK = {1, 1, 0, 0, jl_current_task};       \
+    for (struct jl_trystate __jltry JL_TRY_SCOPE_CHECK =                                      \
+             {1, 1, 0, jl_excstack_state(jl_current_task), jl_current_task};                  \
          __jltry.i_try && __jltry.i_catch; )                                                  \
-    for (__jltry.excstack_state = jl_excstack_state(__jltry.eh_ct),                           \
-         jl_enter_handler(__jltry.eh_ct, &__jltry.eh);                                        \
+    for (jl_enter_handler(__jltry.eh_ct, &__jltry.eh);                                        \
          __jltry.i_try && __jltry.i_catch;                                                    \
          JL_TRY_ASSERT(!(__jltry.i_try && __jltry.i_catch),                                   \
                        "`break` out of a JL_TRY or JL_CATCH block"))                          \
