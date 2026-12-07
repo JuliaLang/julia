@@ -299,9 +299,14 @@ end
 
 
 @inline function rmdynamic(spec::Spec{T}, args, argp) where {T}
-    zero, width, precision = spec.zero, spec.width, spec.precision
+    leftalign, zero, width, precision = spec.leftalign, spec.zero, spec.width, spec.precision
     if spec.dynamic_width
-        width = args[argp]::Integer
+        width = Int(args[argp]::Integer)
+        # as in C, a negative width means the `-` flag followed by a positive width
+        if width < 0
+            leftalign, zero = true, false
+            width = Base.checked_neg(width)
+        end
         argp += 1
     end
     if spec.dynamic_precision
@@ -313,7 +318,7 @@ end
         end
         argp += 1
     end
-    (Spec{T}(spec.leftalign, spec.plus, spec.space, zero, spec.hash, width, precision, false, false), argp)
+    (Spec{T}(leftalign, spec.plus, spec.space, zero, spec.hash, width, precision, false, false), argp)
 end
 
 Base.@constprop :aggressive function fmt(buf, pos, args, argp, spec::Spec{T}) where {T}

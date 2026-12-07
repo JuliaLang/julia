@@ -872,6 +872,30 @@ end
     @test Printf.@sprintf("%05.0d", 3)           == "    3"
     @test Printf.@sprintf("%05.*d", 0, 3)        == "    3"
 
+    # a negative dynamic width means left alignment, which overrides the `0` flag
+    @test Printf.@sprintf("[%*d]", -5, 1)        == "[1    ]"
+    @test Printf.@sprintf("[%0*d]", -5, 1)       == "[1    ]"
+    @test Printf.@sprintf("[%*d]", -5, -42)      == "[-42  ]"
+    @test Printf.@sprintf("[%+0*d]", -6, 42)     == "[+42   ]"
+    @test Printf.@sprintf("[%-*d]", -5, 1)       == "[1    ]"
+    @test Printf.@sprintf("[%*d]", Int8(-5), 1)  == "[1    ]"
+    @test Printf.@sprintf("[%*s]", -4, "ab")     == "[ab  ]"
+    @test Printf.@sprintf("[%*c]", -3, 'a')      == "[a  ]"
+    @test Printf.@sprintf("[%*.*f]", -8, 2, 1.0)    == "[1.00    ]"
+    @test Printf.@sprintf("[%0*.*f]", -8, 2, -1.5)  == "[-1.50   ]"
+    @test Printf.@sprintf("[%*.*e]", -12, 2, 1.5)   == "[1.50e+00    ]"
+    @test Printf.@sprintf("[%*x]", -6, 255)      == "[ff    ]"
+    @test Printf.@sprintf("[%0*x]", -6, 255)     == "[ff    ]"
+    @test Printf.@sprintf("[%#0*x]", -7, 255)    == "[0xff   ]"
+    @test Printf.@sprintf("[%*.*d]", -6, 3, 7)   == "[007   ]"
+    @test Printf.@sprintf("[%*.*d]", -6, -1, 7)  == "[7     ]"
+    @test Printf.@sprintf("[%*d%*d]", -3, 1, 3, 2) == "[1    2]"
+    @test Printf.@sprintf("[%*d]", -1, 12)       == "[12]"
+    @test Printf.@sprintf("[%*d]", 0, 5)         == "[5]"
+    @test Printf.@sprintf("[%0*d]", 5, 1)        == "[00001]"
+    @test_throws OverflowError Printf.@sprintf("%*d", typemin(Int), 1)
+    @test_throws OverflowError Printf.@printf(devnull, "%*s", typemin(Int), "a")
+
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 4, 13, 4, 14)  == "  12  13  14"
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 5, 13, 6, 14)  == "  12   13    14"
 
