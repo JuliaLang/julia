@@ -71,23 +71,23 @@ const char *jl_crtdll_name = CRTDLL_BASENAME ".dll";
 #ifdef _OS_WINDOWS_
 void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 {
-    DWORD res;
-    LPWSTR errmsg;
-    res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                         FORMAT_MESSAGE_FROM_SYSTEM |
-                         FORMAT_MESSAGE_IGNORE_INSERTS |
-                         FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                         NULL, code,
-                         MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                         (LPWSTR)&errmsg, 0, NULL);
-    if (!res && (GetLastError() == ERROR_MUI_FILE_NOT_FOUND ||
-                 GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND)) {
-      res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                           FORMAT_MESSAGE_FROM_SYSTEM |
-                           FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                           NULL, code,
-                           0, (LPWSTR)&errmsg, 0, NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS |
+                        FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    LPWSTR errmsg = NULL;
+    // Prefer the English message, but if that is not available (e.g. on a
+    // non-English system without the English language pack, where this fails
+    // with ERROR_RESOURCE_LANG_NOT_FOUND, ERROR_MUI_FILE_NOT_FOUND, ...),
+    // fall back to the default language search order.
+    DWORD res = FormatMessageW(flags, NULL, code,
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               (LPWSTR)&errmsg, 0, NULL);
+    if (!res)
+        res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
+    if (!res) {
+        snprintf(reason, len, "Windows error code %lu", (unsigned long)code);
+        return;
     }
     char *buf = reason;
     size_t buflen = len - 1;
