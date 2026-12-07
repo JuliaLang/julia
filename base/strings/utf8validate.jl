@@ -4,7 +4,7 @@
 # UTF-8 In Less Than One Instruction Per Byte" (2021). The loops follow the
 # validators of the simdutf library.
 
-@static if Sys.ARCH === :x86_64
+@static if Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64
 
 const _UTF8Block{N} = NTuple{N,VecElement{UInt8}}
 
@@ -39,9 +39,14 @@ let
                      fill(TOO_SHORT, 4)]
 
     ir_vec(xs) = "<" * join(("i8 $(Int(x))" for x in xs), ", ") * ">"
-    for (N, feature, pshufb) in ((64, :avx512bw, "llvm.x86.avx512.pshuf.b.512"),
-                                 (32, :avx2, "llvm.x86.avx2.pshuf.b"),
-                                 (16, :ssse3, "llvm.x86.ssse3.pshuf.b.128"))
+    # Vector length, CPU feature and table lookup of each version. Every
+    # AArch64 CPU has the lookup.
+    versions = Sys.ARCH === :x86_64 ?
+        ((64, :avx512bw, "llvm.x86.avx512.pshuf.b.512"),
+         (32, :avx2, "llvm.x86.avx2.pshuf.b"),
+         (16, :ssse3, "llvm.x86.ssse3.pshuf.b.128")) :
+        ((16, nothing, "llvm.aarch64.neon.tbl1.v16i8"),)
+    for (N, feature, pshufb) in versions
         V = "<$N x i8>"
         T = _UTF8Block{N}
         splat(x) = ir_vec(fill(x, N))
@@ -97,7 +102,7 @@ let
             @inline function _utf8_check(v::$T, prev::$T)
                 # The feature check folds separately for each CPU target. A target
                 # without this feature compiles only the assertion failure.
-                @assert @cpu_supports x86_64 $feature
+                $(feature === nothing ? nothing : :(@assert @cpu_supports x86_64 $feature))
                 return llvmcall(($check_ir, "entry"), $T, Tuple{$T,$T}, v, prev)
             end
             @inline _utf8_incomplete(v::$T) = llvmcall(($incomplete_ir, "entry"), $T, Tuple{$T}, v)
@@ -126,7 +131,7 @@ let
     }
     attributes #0 = { alwaysinline }
     """
-    @eval @inline _utf8_maskload(p::Ptr{UInt8}, mask::UInt64) =
+    Sys.ARCH === :x86_64 && @eval @inline _utf8_maskload(p::Ptr{UInt8}, mask::UInt64) =
         llvmcall(($maskload_ir, "entry"), _UTF8Block{64}, Tuple{Ptr{UInt8},UInt64}, p, mask)
 end
 
@@ -195,6 +200,8 @@ end
     return !_utf8_any_nonzero(_utf8_or(err, incomplete))
 end
 
+@static if Sys.ARCH === :x86_64
+
 # 64-byte vectors
 @inline function _isvalid_utf8_blocks(p::Ptr{UInt8}, n::Int, ::Type{T}) where {T<:_UTF8Block{64}}
     zerovec = ntuple(_ -> VecElement(0x00), Val(64))
@@ -230,7 +237,7 @@ end
     return !_utf8_any_nonzero(_utf8_or(err, incomplete))
 end
 
-# Each returns `nothing` on a CPU target without the feature. The check is made
+# Each version returns `nothing` on a CPU target without the feature. The check is made
 # here because the caller can be compiled for a different target than this code.
 # 64-byte vectors are used on targets with AVX-512 BW and VBMI2. No VBMI2
 # instruction is needed. The feature leaves out the first AVX-512 CPUs, which
@@ -248,6 +255,21 @@ end
     return _isvalid_utf8_blocks(p, n, _UTF8Block{16})
 end
 
+@inline function _isvalid_utf8_widest(p::Ptr{UInt8}, n::Int)
+    valid = _isvalid_utf8_avx512(p, n)
+    valid === nothing || return valid
+    valid = _isvalid_utf8_avx2(p, n)
+    valid === nothing || return valid
+    return _isvalid_utf8_ssse3(p, n)
+end
+
+else # Sys.ARCH === :aarch64
+
+_isvalid_utf8_neon(p::Ptr{UInt8}, n::Int) = _isvalid_utf8_blocks(p, n, _UTF8Block{16})
+@inline _isvalid_utf8_widest(p::Ptr{UInt8}, n::Int) = _isvalid_utf8_neon(p, n)
+
+end
+
 # Storage whose bytes can be loaded through a pointer
 const _UTF8Storage = Union{Vector{UInt8}, Memory{UInt8}, CodeUnits{UInt8,String},
                            CodeUnits{UInt8,SubString{String}}}
@@ -258,12 +280,8 @@ function _isvalid_utf8_simd(bytes::Union{_UTF8Storage, FastContiguousSubArray{UI
     n < 64 && return nothing
     GC.@preserve bytes begin
         p = pointer(bytes) + (first - firstindex(bytes))
-        valid = _isvalid_utf8_avx512(p, n)
-        valid === nothing || return valid
-        valid = _isvalid_utf8_avx2(p, n)
-        valid === nothing || return valid
-        return _isvalid_utf8_ssse3(p, n)
+        return _isvalid_utf8_widest(p, n)
     end
 end
 
-end # Sys.ARCH === :x86_64
+end # Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64
