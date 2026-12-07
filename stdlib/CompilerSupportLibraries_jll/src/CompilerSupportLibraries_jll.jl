@@ -76,8 +76,8 @@ const libgfortran = LazyLibrary(
     else
         error("CompilerSupportLibraries_jll: Library 'libgfortran' is not available for $(Sys.KERNEL)")
     end;
-    # On aarch64 macOS, this library and libstdc++ do not link against libgcc_s
-    dependencies = @static if Sys.isapple() && Sys.ARCH === :aarch64
+    # On macOS, this library and libstdc++ do not link against libgcc_s
+    dependencies = @static if Sys.isapple()
         LazyLibrary[libquadmath]
     elseif @isdefined(libquadmath)
         LazyLibrary[libgcc_s, libquadmath]
@@ -97,7 +97,7 @@ const libstdcxx = LazyLibrary(
     else
         error("CompilerSupportLibraries_jll: Library 'libstdcxx' is not available for $(Sys.KERNEL)")
     end;
-    dependencies = @static if Sys.isapple() && Sys.ARCH === :aarch64
+    dependencies = @static if Sys.isapple()
         LazyLibrary[]
     else
         LazyLibrary[libgcc_s]
