@@ -319,6 +319,8 @@ include("binaryplatforms.jl")
 
 using .BinaryPlatforms.CPUID: @cpu_supports
 
+include("strings/utf8validate.jl")
+
 # misc useful functions & macros
 include("timing.jl")
 include("client.jl")

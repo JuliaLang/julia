@@ -1628,3 +1628,83 @@ end
     @test !Base.mightalias(dest, codeunits(ss))
     @test copyto!(zeros(UInt8, 5), codeunits(ss)) == Vector{UInt8}(codeunits(ss))
 end
+
+@testset "isvalid(String, ...) on long inputs matches the UTF-8 DFA" begin
+    dfa_valid(b) = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT, b) == Base._UTF8_DFA_ACCEPT
+    # `skip` leading bytes are left out, to move the start of the input
+    function agrees(b::Vector{UInt8}, skip::Int=0)
+        v = view(b, skip+1:length(b))
+        valid = dfa_valid(v)
+        ok = isvalid(String, v) == valid
+        ok &= isvalid(String, b[skip+1:end]) == valid
+        ok &= isvalid(String(b[skip+1:end])) == valid
+        # each version returns `nothing` on a CPU that cannot run it
+        @static if Sys.ARCH === :x86_64
+            GC.@preserve b begin
+                p = pointer(b) + skip
+                ok &= Base._isvalid_utf8_avx512(p, length(v)) in (valid, nothing)
+                ok &= Base._isvalid_utf8_avx2(p, length(v)) in (valid, nothing)
+                ok &= Base._isvalid_utf8_ssse3(p, length(v)) in (valid, nothing)
+            end
+        end
+        return ok
+    end
+    seqs = ["a", "\x80", "\xbf", "\xc0\x80", "\xc1\xbf", "\xc2\x80", "\xc2", "\xdf\xbf",
+            "\xe0\x9f\xbf", "\xe0\xa0\x80", "\xe0\xa0", "\xed\x9f\xbf", "\xed\xa0\x80",
+            "\xee\x80\x80", "\xef\xbf\xbf", "\xf0\x8f\xbf\xbf", "\xf0\x90\x80\x80",
+            "\xf0\x90\x80", "\xf0\x90", "\xf0", "\xf4\x8f\xbf\xbf", "\xf4\x90\x80\x80",
+            "\xf5\x80\x80\x80", "\xff", "\xc2\x80\x80", "\xe1\x80\x80\x80",
+            "\xf1\x80\x80\x80\x80"]
+    # every sequence at every offset, inside the input and at its end
+    for filler in ("a", "é", "€", "😀"), seq in seqs, len in (64, 100, 129)
+        base = Vector{UInt8}(codeunits(filler^len))[1:len - mod(len, ncodeunits(filler))]
+        ok = true
+        for off in 0:length(base) - ncodeunits(seq)
+            b = copy(base)
+            copyto!(b, off + 1, codeunits(seq), 1, ncodeunits(seq))
+            ok &= agrees(b)
+            ok &= agrees(b[1:off + ncodeunits(seq)])
+        end
+        @test ok
+    end
+    # long inputs that start at every offset from a 64-byte boundary
+    for filler in ("a", "é", "😀"), seq in ("\xf0\x90\x80", "\xc2", "\x80", "😀")
+        base = Vector{UInt8}(codeunits(filler^2200))
+        ok = true
+        for skip in 0:63, off in (0, 60, 61, 62, 63, 64, 1100, length(base) - 200, length(base) - 68)
+            b = copy(base)
+            copyto!(b, skip + off + 1, codeunits(seq), 1, ncodeunits(seq))
+            ok &= agrees(b, skip)
+            ok &= agrees(resize!(b, skip + off + ncodeunits(seq)), skip)
+        end
+        @test ok
+    end
+    # valid and invalid suffixes after a long ASCII prefix
+    for len in (2000, 5000), tail in ("é", "\xff", "\xe0\x80\x80", "\xf0\x90\x80")
+        @test agrees(Vector{UInt8}(codeunits("a"^len * tail * "é"^40)))
+        @test agrees(Vector{UInt8}(codeunits("a"^len * "é"^40 * tail)))
+    end
+    # inputs that take the scalar path
+    atomic = AtomicMemory{UInt8}(undef, 80)
+    for (i, x) in enumerate(codeunits("é"^40))
+        @atomic atomic[i] = x
+    end
+    for b in (Base.Experimental.Const(Vector{UInt8}(codeunits("é"^40))),
+              codeunits(SubstitutionString("é"^40)), atomic)
+        @test isvalid(String, b)
+    end
+    # an early error in a long input
+    @test !isvalid(String, [0xff; Vector{UInt8}(codeunits("é"^5000))])
+    @test !isvalid(String, [Vector{UInt8}(codeunits("é"^2000)); 0xff; Vector{UInt8}(codeunits("é"^5000))])
+    rng = Xoshiro(0x75746638)
+    bytes = UInt8[0x00, 0x61, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf,
+                  0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff]
+    @test all(agrees(rand(rng, bytes, rand(rng, 64:300))) for _ in 1:20000)
+    chars = collect("aé€😀\0\x7f\u80\u7ff\u800퟿￿\U10000\U10ffff")
+    @test all(1:20000) do _
+        b = Vector{UInt8}(codeunits(String(rand(rng, chars, rand(rng, 64:300)))))
+        ok = agrees(b)
+        b[rand(rng, 1:length(b))] = rand(rng, bytes)
+        ok & agrees(b)
+    end
+end
