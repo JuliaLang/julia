@@ -21,7 +21,7 @@ Language changes
   of a value only congruent to it. The result type is that of `mod(x, y)` for `RoundDown` (and
   so `fldmod`), and that of `mod(x, -signed(y))` for `RoundUp`, `RoundFromZero` and the
   nearest rounding modes, which is signed even for an unsigned `y`. For example,
-  `rem(0x07, 0x02, RoundUp) === Int8(-1)` and `fldmod(-7, 0x03) === (-3, 0x0000000000000002)`
+  `rem(0x07, 0x02, RoundUp) === Int8(-1)` and `fldmod(Int8(-7), 0x03) === (Int8(-3), 0x02)`
   ([#34325]).
 
 Compiler/Runtime improvements

@@ -131,33 +131,52 @@ rem(x, y, r::RoundingMode)
 
 # Result types of integer remainders: that of `mod(x, y)` for `RoundDown`, and that of
 # `mod(x, -signed(y))` for the modes that may round the quotient up, so that a negative
-# remainder is representable for an unsigned `y`. The remainder for a `Bool` divisor is zero,
-# and has the type of `mod(x, y)`.
-const _BitIntegerOrBool = Union{BitInteger, Bool}
-_mod_result_type(x::Integer, y::Integer) = promote_type(typeof(x), typeof(y))
-_mod_result_type(x::_BitIntegerOrBool, y::_BitIntegerOrBool) =
-    typeof(mod(oneunit(x), oneunit(y)))
-_rounded_rem_type(x::Integer, y::Integer) = promote_type(typeof(x), typeof(y))
-_rounded_rem_type(x::_BitIntegerOrBool, y::_BitIntegerOrBool) =
-    typeof(mod(oneunit(x), -oneunit(signed(y))))
-_rounded_rem_type(x::_BitIntegerOrBool, y::Bool) = _mod_result_type(x, y)
+# remainder is representable for an unsigned `y`. The remainder for a `Bool` divisor is
+# zero, and has the type of `mod(x, y)`. The type does not depend on the sign of the
+# divisor, which is positive here so that `mod` does not throw where `-signed(y)` does not
+# convert to the type of `x`. For signed arguments, avoid evaluating `mod`, which allocates
+# for `BigInt`.
+_mod_result_type(x::Integer, y::Integer) = typeof(mod(oneunit(x), oneunit(y)))
+_mod_result_type(x::Signed, y::Signed) = promote_type(typeof(x), typeof(y))
+_rounded_rem_type(x::Integer, y::Integer) = typeof(mod(oneunit(x), signed(oneunit(y))))
+_rounded_rem_type(x::Signed, y::Signed) = promote_type(typeof(x), typeof(y))
+_rounded_rem_type(x::Integer, y::Bool) = _mod_result_type(x, y)
 
 # TODO: Make these primitive and have the two-argument version call these
 rem(x, y, ::RoundingMode{:ToZero}) = rem(x, y)
 rem(x, y, ::RoundingMode{:Down}) = mod(x, y)
 rem(x, y, ::RoundingMode{:Up}) = _rem_up(x, y)
 _rem_up(x, y) = mod(x, -y)
-function _rem_up(x, y::Integer)
-    if y isa BitUnsigned || (y isa BitSigned && y == typemin(y))
-        # `-y` wraps: negate `y` in a wider type
-        R = promote_type(typeof(x), signed(typeof(y)))
-        return convert(R, R <: AbstractFloat ? mod(x, -R(y)) : mod(x, -signed(widen(y))))
-    end
+# `-y` wraps for an unsigned `y` and for `y == typemin(y)`
+@inline function _rem_up(x, y::Integer)
+    y isa Unsigned && return _rem_up_wide(x, y)
+    ny = -y
+    y isa Signed && signbit(y) & signbit(ny) && return _rem_up_wide(x, y)
+    return mod(x, ny)
+end
+# Negate `y` in a wider type, or after promotion to a floating-point type. Only use it if
+# the remainder must be moved, since it may not convert to the type of `x` (e.g. to an
+# unsigned `Rational`) even when the result does.
+function _rem_up_wide(x, y)
+    R = promote_type(typeof(x), typeof(signed(oneunit(y))))
+    R <: AbstractFloat && return convert(R, mod(x, -R(y)))
+    w = signed(widen(y))
+    r = rem(x, w)
+    return convert(R, iszero(r) || signbit(r) != signbit(w) ? r : mod(x, -w))
+end
+# negating `y` after promotion to a floating-point type is exact
+function _rem_up(x::AbstractFloat, y::Integer)
+    x, y = promote(x, y)
     return mod(x, -y)
 end
-# From the truncated remainder, as `divrem` does, but with no quotient to overflow
-# for `y == -1`
 function _rem_up(x::Integer, y::Integer)
+    # `mod(x, -y)` is exact unless `-y` wraps, and has the documented type unless `y` is a
+    # `Bool`
+    if y isa Signed
+        ny = -y
+        signbit(y) & signbit(ny) || return mod(x, ny)
+    end
+    # otherwise adjust the truncated remainder, as `divrem` does
     r = rem(x, y)
     R = _rounded_rem_type(x, y)
     signbit(x) == signbit(y) && !iszero(r) ? _rem_step(R, r, y, true) : convert(R, r)
@@ -330,16 +349,32 @@ function divrem(a, b, r::RoundingMode)
         (div(a, b, r), rem(a, b, r))
     end
 end
-# Avoids calling rem for Integers-Integers. Rationals are still slower, and
-# a - d * b is not precise for AbstractFloats and AbstractIrrationals.
-divrem(a::Integer, b::Integer, ::typeof(RoundToZero)) = _divrem_to_zero(a, b)
+# avoids calling rem for Integers-Integers (all modes),
+# a - d * b not precise for Floats - AbstractFloat, AbstractIrrational.
+# Rationals are still slower
+function divrem(a::Integer, b::Integer, rnd::Union{typeof(RoundUp),
+                                                  typeof(RoundDown),
+                                                  typeof(RoundToZero)})
+    rnd === RoundToZero && return _divrem_to_zero(a, b)
+    q, r = divrem(a, b)
+    if rnd === RoundDown
+        R = _mod_result_type(a, b)
+        signbit(a) != signbit(b) && !iszero(r) ? _divrem_dec(R, q, r, b) :
+                                                 _divrem_keep(R, q, r)
+    else
+        R = _rounded_rem_type(a, b)
+        signbit(a) == signbit(b) && !iszero(r) ? _divrem_inc(R, q, r, b) :
+                                                 _divrem_keep(R, q, r)
+    end
+end
 function _divrem_to_zero(a, b)
     # For compat. Remove in 2.0.
     d = div(a, b)
     (d, a - d * b)
 end
 # `a - d * b` would wrap in the promoted unsigned type, or not be a `Bool`
-_divrem_to_zero(a::BitSigned, b::Unsigned) = divrem(a, b)
+_divrem_to_zero(a::Signed, b::Unsigned) = (div(a, b), rem(a, b))
+_divrem_to_zero(a::BitSigned, b::BitUnsigned) = divrem(a, b)
 _divrem_to_zero(a::Bool, b::Bool) = (div(a, b), rem(a, b))
 
 # Adjust the remainder `r != 0` of truncated division when the quotient `q` is moved by
@@ -350,48 +385,40 @@ _divrem_to_zero(a::Bool, b::Bool) = (div(a, b), rem(a, b))
 @inline _divrem_inc(::Type{R}, q, r, y) where {R} = (q + true, _rem_step(R, r, y, true))
 @inline _divrem_dec(::Type{R}, q, r, y) where {R} = (q - true, _rem_step(R, r, y, false))
 
-# Cannot overflow for signed integers of the same type, nor for arbitrary-precision ones.
 @inline function _rem_step(::Type{R}, r, y, inc::Bool) where {R}
-    r, y = promote(r, y)
-    return convert(R, inc ? r - y : r + y)
-end
-@inline _rem_step(::Type{R}, r::T, y::T, inc::Bool) where {R,T<:BitSigned} =
-    convert(R, inc ? r - y : r + y)
-# Fixed-width integers of mixed signedness: compute the magnitude in unsigned arithmetic.
-@inline function _rem_step(::Type{R}, r::BitInteger, y::BitInteger, ::Bool) where {R}
-    U = unsigned(promote_type(typeof(r), typeof(y)))
-    m = unsigned(abs(y)) % U - unsigned(abs(r)) % U
+    P = promote_type(typeof(r), typeof(y))
+    # `r` and `y`, and so the result, are representable in a signed `P`
+    P <: Signed && return convert(R, inc ? r - y : r + y)
+    # compute the magnitude in the unsigned type `P`
+    m = convert(P, unsigned(abs(y))) - convert(P, unsigned(abs(r)))
     signbit(r) && return convert(R, m)
-    s = signed(zero(U) - m) # `-m`, unless that is less than `typemin(signed(U))`
-    s < zero(s) || _throw_rem_inexact(R, m)
-    return convert(R, s)
+    # `-m` as `-(m - 1) - 1`, which does not overflow if `-m` is representable
+    m1 = m - one(m)
+    R <: Signed && m1 <= typemax(R) || _throw_rem_inexact(R, m)
+    return -(m1 % R) - one(R)
 end
-@noinline _throw_rem_inexact(R, m) = throw(InexactError(:convert, R, -signed(widen(m))))
+@noinline _throw_rem_inexact(R, m) = throw(InexactError(:convert, R, _negated(m)))
+_negated(m::BitUnsigned64) = -signed(widen(m))
+_negated(m) = Text(LazyString("-", m)) # not `-widen(m)`, which may be a `BigInt`
 
-function divrem(a::Integer, b::Integer, ::typeof(RoundDown))
-    q, r = divrem(a, b)
-    R = _mod_result_type(a, b)
-    signbit(a) != signbit(b) && !iszero(r) ? _divrem_dec(R, q, r, b) :
-                                             _divrem_keep(R, q, r)
-end
-function divrem(a::Integer, b::Integer, ::typeof(RoundUp))
-    q, r = divrem(a, b)
-    R = _rounded_rem_type(a, b)
-    signbit(a) == signbit(b) && !iszero(r) ? _divrem_inc(R, q, r, b) :
-                                             _divrem_keep(R, q, r)
-end
 # For fixed-width integers the floored/ceiled quotient times `b` lies in
 # `(a - b, a + b]` and so wraps on valid inputs (e.g. `fld(typemin(Int), 3)*3`);
-# the remainder is correct only through wrap-cancellation (it always fits in `T`).
-# The truncated quotient satisfies `|d*b| <= |a|`, so RoundToZero cannot overflow
-# and stays on checkable operators in the generic method above.
-function divrem(a::T, b::T, ::typeof(RoundDown)) where T<:BitSigned
-    d = fld(a, b)
-    (d, a -% d *% b)
-end
-function divrem(a::T, b::T, r::typeof(RoundUp)) where T<:BitSigned
-    d = div(a, b, r)
-    (d, a -% d *% b)
+# the remainder is correct only through wrap-cancellation.  The truncated
+# quotient satisfies `|d*b| <= |a|`, so the RoundToZero branch cannot overflow
+# and stays on checkable operators.
+function divrem(a::T, b::T, r::Union{typeof(RoundUp),
+                                     typeof(RoundDown),
+                                     typeof(RoundToZero)}) where T<:BitSigned
+    if r === RoundToZero
+        d = div(a, b)
+        (d, a - d * b)
+    elseif r === RoundDown
+        d = fld(a, b)
+        (d, a -% d *% b)
+    elseif r === RoundUp
+        d = div(a, b, r)
+        (d, a -% d *% b)
+    end
 end
 function divrem(x::Integer, y::Integer, rnd::typeof(RoundNearest))
     (q, r) = divrem(x, y)
@@ -474,7 +501,7 @@ See also [`fld`](@ref), [`mod`](@ref), [`divrem`](@ref), [`cldmod1`](@ref).
 fldmod(x, y) = divrem(x, y, RoundDown)
 
 # `div(promote(x, y)...)` would throw for a negative `x`
-div(x::BitSigned, y::Unsigned, ::typeof(RoundToZero)) = div(x, y)
+div(x::BitSigned, y::BitUnsigned, ::typeof(RoundToZero)) = div(x, y)
 
 # We define generic rounding methods for other rounding modes in terms of
 # RoundToZero.

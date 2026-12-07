@@ -543,7 +543,9 @@ Base.rem(x::RemUpReal, y::Real, ::RoundingMode{:Up}) = RemUpReal(rem(x.v, y, Rou
         for x in xs, y in ys
             # the quotient of `typemin ÷ -1` overflows, so `divrem` throws a `DivideError`
             iszero(y) && continue
-            y == -1 && x == typemin(promote_type(typeof(x), typeof(y))) && continue
+            if y == -1 && x isa Signed
+                x == typemin(promote_type(typeof(x), typeof(y))) && continue
+            end
             quotient = ref_quotient(Int32(x), Int32(y), r)
             exact = Int32(x) - Int32(y) * quotient
             R = r === RoundToZero ? typeof(rem(x, y)) :
@@ -638,8 +640,12 @@ Base.rem(x::RemUpReal, y::Real, ::RoundingMode{:Up}) = RemUpReal(rem(x.v, y, Rou
     @test rem(pi, 0x02, RoundUp) ≈ pi - 4
     @test rem(pi, typemin(Int), RoundUp) === Float64(pi)
     @test rem(7//2, typemin(Int), RoundUp) === 7//2
-    @test rem(7//2, UInt64(2), RoundUp) === -1//2
+    @test rem(7//2, UInt(2), RoundUp) === -1//2
+    @test rem(-7//2, UInt(2), RoundUp) === -3//2
     @test rem(Rational{UInt8}(4), 0x02, RoundUp) == 0
+    @test rem(Rational{UInt16}(4), 0x02, RoundUp) == 0
+    @test rem(Rational{UInt}(0), 0x01, RoundUp) == 0
+    @test_throws InexactError rem(Rational{UInt16}(5), 0x02, RoundUp)
 end
 
 @testset "bitreverse" begin
