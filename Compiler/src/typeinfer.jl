@@ -2247,104 +2247,107 @@ function foreign_library_type(@nospecialize(spec), ci::CodeInfo, sptypes::Vector
 end
 
 """
-    stmts_sure_to_run(code::Vector{Any}) -> Vector{Bool}
+    stmts_likely_to_run(code::Vector{Any}) -> Vector{Bool}
 
-Whether each statement of `code` runs whenever the code does, unless something throws first.
-A block's statements do if every path from the entry to a return passes through it, or if it
-is in the body of a loop whose header does: loop bodies are assumed to run at least once.
-Blocks that throw, and branches that may not be taken, are not sure to run.
+Whether each statement of `code` is likely to run whenever the code does, unless something
+throws first. A block is likely to run if every path from the entry to a return passes through
+it. Loops are assumed to complete at least one iteration: a loop entered from a block that is
+likely to run is likely to run, and so is each block of its body that every path from its
+header back to the header passes through. Blocks that throw, and branches that may not be
+taken, in a loop or not, are not likely to run. Leaving a loop early, by a `break` or `return`
+that may not be taken, is ignored: the rest of the iteration is still likely to run.
 """
-function stmts_sure_to_run(code::Vector{Any})
+function stmts_likely_to_run(code::Vector{Any})
     blocks = compute_basic_blocks(code).blocks
     nblocks = length(blocks)
-    sure = fill(false, nblocks)
-    # Only blocks that return count as exits: give each block that ends without returning (by
-    # throwing, or being unreachable) a self-loop, so that it is on no path to an exit. If no
-    # block returns, the code always throws, and blocks that throw count as exits after all.
-    exitblocks = Vector{BasicBlock}(undef, nblocks)
-    returns = false
-    for i = 1:nblocks
-        bb = blocks[i]
-        term = code[last(bb.stmts)]
-        if isa(term, ReturnNode) && !isdefined(term, :val)
-            exitblocks[i] = BasicBlock(bb.stmts, push!(copy(bb.preds), i), Int[i])
-        else
-            returns |= isa(term, ReturnNode)
-            exitblocks[i] = bb
+    likely = fill(false, nblocks)
+    domtree = construct_domtree(blocks)
+    # The blocks that every path from the entry to a return passes through are those that
+    # dominate every block that returns. If no block returns, the code always throws, and the
+    # blocks that throw count instead.
+    exits = Int[]
+    for throws in (false, true)
+        for b = 1:nblocks
+            bb_unreachable(domtree, b) && continue
+            term = code[last(blocks[b].stmts)]
+            if throws ? isempty(blocks[b].succs) : isa(term, ReturnNode) && isdefined(term, :val)
+                push!(exits, b)
+            end
+        end
+        isempty(exits) || break
+    end
+    mark_dominators!(likely, domtree, exits, 1)
+    # The latches of each loop header: the blocks with a back edge to it
+    latches = [Int[] for _ = 1:nblocks]
+    for latch = 1:nblocks
+        bb_unreachable(domtree, latch) && continue
+        for header in blocks[latch].succs
+            dominates(domtree, header, latch) && push!(latches[header], latch)
         end
     end
-    pdomtree = construct_postdomtree(returns ? exitblocks : blocks)
-    b = 1
-    while b != 0
-        sure[b] = true
-        b = pdomtree.idoms_bb[b]
-    end
-    # A loop runs at least once if it is entered from a block that is sure to run, even if
-    # the branch into it (such as the check that a `for` loop's iterator is not empty) is
-    # conditional; then so does its body, the blocks that reach a back edge to its header
-    # without passing through the header. That can make a loop nested in it sure to run.
-    domtree = construct_domtree(blocks)
-    worklist = Int[]
-    visited = BitSet()
+    # A loop runs if it is entered from a block that is likely to run, even if the branch into
+    # it (such as the check that a `for` loop's iterator is not empty) is conditional. That
+    # can make a loop nested in it likely to run too. Of its body, the blocks that every path
+    # from the header back to it passes through run: those that dominate all of its latches.
+    done = fill(false, nblocks)
     changed = true
     while changed
         changed = false
-        for latch = 1:nblocks
-            bb_unreachable(domtree, latch) && continue
-            for header in blocks[latch].succs
-                dominates(domtree, header, latch) || continue
-                if !sure[header]
-                    for pred in blocks[header].preds
-                        if pred != 0 && sure[pred] && !dominates(domtree, header, pred)
-                            sure[header] = true
-                            changed = true
-                            break
-                        end
-                    end
-                    sure[header] || continue
-                end
-                empty!(visited)
-                push!(worklist, latch)
-                while !isempty(worklist)
-                    b = pop!(worklist)
-                    (b == header || b in visited) && continue
-                    push!(visited, b)
-                    if !sure[b]
-                        sure[b] = true
-                        changed = true
-                    end
-                    for pred in blocks[b].preds
-                        pred == 0 || push!(worklist, pred)
+        for header = 1:nblocks
+            (done[header] || isempty(latches[header])) && continue
+            if !likely[header]
+                for pred in blocks[header].preds
+                    if pred != 0 && likely[pred] && !dominates(domtree, header, pred)
+                        likely[header] = true
+                        break
                     end
                 end
+                likely[header] || continue
             end
+            done[header] = changed = true
+            mark_dominators!(likely, domtree, latches[header], header)
         end
     end
     stmts = fill(false, length(code))
-    for i = 1:nblocks
-        if sure[i]
-            for j in blocks[i].stmts
-                stmts[j] = true
-            end
+    for b = 1:nblocks
+        likely[b] || continue
+        for i in blocks[b].stmts
+            stmts[i] = true
         end
     end
     return stmts
 end
 
+# Mark the blocks that dominate all of `targets`, up to and including `top`, which dominates
+# them all (just `top` if there are no targets)
+function mark_dominators!(likely::Vector{Bool}, domtree::DomTree, targets::Vector{Int}, top::Int)
+    isempty(targets) && return (likely[top] = true; likely)
+    b = targets[1]
+    for i = 2:length(targets)
+        b = nearest_common_dominator(domtree, b, targets[i])
+    end
+    while true
+        likely[b] = true
+        b == top && break
+        b = domtree.idoms_bb[b]
+    end
+    return likely
+end
+
 # collect a list of all code that is needed along with CodeInstance to codegen it fully
-# (with `sure_to_run`, only the callees of `:invoke` statements that are sure to run, so
+# (with `likely_to_run`, only the callees of `:invoke` statements that are likely to run, so
 # that the others are compiled when first called)
 function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vector{VarState};
                          invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
                          trim::Bool = false,
                          external_linkage::Bool = false,
-                         sure_to_run::Union{Vector{Bool},Nothing} = nothing,
+                         likely_to_run::Union{Vector{Bool},Nothing} = nothing,
                          deferred::Vector{Any} = Any[])
     src = ci.code
     for i = 1:length(src)
         stmt = src[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        if isexpr(stmt, :invoke) && sure_to_run !== nothing && !sure_to_run[i]
+        if isexpr(stmt, :invoke) && likely_to_run !== nothing && !likely_to_run[i]
             # leave it to be compiled when first called, through a trampoline
             push!(deferred, stmt.args[1])
         elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
@@ -2465,7 +2468,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     push!(workqueue, ci)
     codeinsts, srcs, deferred = Any[], Any[], Any[]
     eager = IdSet{Any}()
-    # Compile along with `ci` only the code sure to run when it does; a callee called only
+    # Compile along with `ci` only the code likely to run when it does; a callee called only
     # where it might not run is compiled the first time it is called. Also when generating
     # a package image: what goes into it is decided by what was inferred, not by what the
     # JIT compiled while its workload ran. Not when building a system image.
@@ -2507,7 +2510,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         lazy = defer && !(callee in eager || has_force_compile(src))
         queued = length(workqueue.tocompile)
         collectinvokes!(workqueue, src, sptypes;
-                        sure_to_run = lazy ? stmts_sure_to_run(src.code) : nothing, deferred)
+                        likely_to_run = lazy ? stmts_likely_to_run(src.code) : nothing, deferred)
         if defer && !lazy
             for i = queued+1:length(workqueue.tocompile)
                 push!(eager, workqueue.tocompile[i])
