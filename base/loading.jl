@@ -5180,13 +5180,14 @@ end
             record_reason(reasons, :syntax_version)
             return true
         end
-        if header_flags[] & JI_FLAG_SPLIT != 0
-            ocachefile = ocachefile_from_cachefile(cachefile)
-            if JLOptions().use_pkgimages == 0
-                @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
-                record_reason(reasons, :pkgimages_disabled)
-                return true
-            end
+        if header_flags[] & JI_FLAG_SPLIT != 0 && JLOptions().use_pkgimages == 0
+            @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
+            record_reason(reasons, :pkgimages_disabled)
+            return true
+        end
+        # a cache written with `--pkgimages=yes` records its CPU target even if it has no
+        # code, since its heap may depend on it
+        if !isempty(clone_targets)
             rejection_reasons = check_clone_targets(clone_targets)
             if !isnothing(rejection_reasons)
                 @debug("Rejecting cache file $cachefile for $modkey:",
@@ -5196,6 +5197,9 @@ end
                 record_reason(reasons, :cpu_target)
                 return true
             end
+        end
+        if header_flags[] & JI_FLAG_SPLIT != 0
+            ocachefile = ocachefile_from_cachefile(cachefile)
             if !isfile(ocachefile)
                 @debug "Rejecting cache file $cachefile for $modkey since pkgimage $ocachefile was not found"
                 record_reason(reasons, :ocachefile_missing)

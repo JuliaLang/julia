@@ -2187,9 +2187,9 @@ end
             flags = Ref{UInt32}()
             @test Base.isvalid_cache_header(io, flags) !== nothing
             @test (flags[] & Base.JI_FLAG_SPLIT != 0) == (native && code)
-            # only native code depends on the CPU target
+            # the CPU target is recorded with --pkgimages=yes, even without code
             clone_targets = Base._parse_cache_header(io, ji_file)[6]
-            @test isempty(clone_targets) == !(native && code)
+            @test isempty(clone_targets) == !native
             seek(io, read(seek(io, Base.JI_PAYLOAD_START_OFFSET), Int64))
             zstd_magic = UInt8[0x28, 0xb5, 0x2f, 0xfd]
             @test (read(io, 4) == zstd_magic) == (native && code && compress)

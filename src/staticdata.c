@@ -3562,9 +3562,9 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     jl_ji_header_t h;
     if (worklist) {
         // An image without code gets no shared library, so its .ji is standalone rather than
-        // split, has no clone targets, and is left uncompressed so that it can be mapped like
-        // any other .ji.  It is still written with the cache flags of a split image
-        // (`emit_split` below), so that it is found by the same sessions as an image with code.
+        // split, and is left uncompressed so that it can be mapped like any other .ji.  It is
+        // still written with the cache flags and clone targets of a split image (`emit_split`
+        // below), so that it is found by the same sessions as an image with code.
         uint32_t flags = JI_FLAG_INCREMENTAL;
         if (_native_data != NULL && emit_split && jl_native_code_is_empty(*_native_data))
             compress = 0;
@@ -3619,8 +3619,12 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
         extext_records = jl_alloc_vec_any(0);
         jl_collect_extext_methods(extext_methods, extext_records, mod_array);
 
-        // only native code depends on the CPU target
-        if (h.flags & JI_FLAG_SPLIT) {
+        // Record the CPU target for any image written with `--pkgimages=yes`, even one
+        // without code: its heap can still depend on the target (a package can store
+        // `JLOptions().cpu_target` in a constant), and the loader rejects it for a
+        // different one.  An image written with `--pkgimages=no` is independent of
+        // codegen options, the CPU target included.
+        if (emit_split) {
             jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
             write_uint32(f, targets.data_size);
             ios_write(f, (const char *)targets.data, targets.data_size);
