@@ -598,8 +598,14 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
                meta in ("nospecialize", "specialize"))) ->
              # Should be handled in the function case
              newleaf(st, :nothing)
-        ([:meta s gen], when=est_syntax_name(s, "") === "generated") ->
-            @ast _ st [:meta @mknode(s; head=:symbol) rec(ctx, gen)]
+        ([:meta s gen flags...], when=est_syntax_name(s, "") === "generated") ->
+            @ast _ st [:meta
+                @mknode(s; head=:symbol)
+                rec(ctx, gen)
+                mapsyntax(
+                    f->(head(f) === :identifier ? @mknode(f; head=:symbol) : f),
+                    flags)...
+            ]
         [:meta syms...] ->
             @ast _ st [:meta mapsyntax(
                 s->(head(s) === :identifier ? @mknode(s; head=:symbol) : s),

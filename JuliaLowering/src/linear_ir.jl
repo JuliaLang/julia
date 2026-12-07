@@ -1008,26 +1008,27 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         emit(ctx, ex)
         nothing
     elseif k == :meta
-        if numchildren(ex) >= 1
-            # Certain blessed forms are allowed to share a meta expression;
-            # others (nkw, optlevel) treat ex[1] as head and ex[2:end] as args
-            if head(ex[1]) === :purity ||
-                head(ex[1]) === :symbol && syntax_name(ex[1]) in (
+        # Method flags and purity overrides may share a meta expression with
+        # each other and with any other form: `pushmeta!` adds them to the first
+        # meta of a function body, whatever that is. Absorb them wherever they
+        # are and emit the rest, as `jl_code_info_set_ir` does. In the other
+        # forms (generated, nkw, optlevel) ex[1] is the head and ex[2:end] are
+        # the arguments.
+        rest = SyntaxList()
+        for c in children(ex)
+            if head(c) === :purity
+                old = get(ctx.meta, :purity, UInt16(0))::UInt16
+                ctx.meta[:purity] = (old | purity_expr_to_flags(c))::UInt16
+            elseif head(c) === :symbol && syntax_name(c) in (
                     "inline", "noinline", "propagate_inbounds",
                     "nospecializeinfer", "aggressive_constprop", "no_constprop")
-                for c in children(ex)
-                    if head(c) === :purity
-                        old = get(ctx.meta, :purity, UInt16(0))::UInt16
-                        ctx.meta[:purity] = (old | purity_expr_to_flags(c))::UInt16
-                    elseif head(c) === :symbol
-                        ctx.meta[Symbol(syntax_name(c))] = true
-                    else
-                        @jl_assert false c
-                    end
-                end
+                ctx.meta[Symbol(syntax_name(c))] = true
             else
-                emit(ctx, ex)
+                push!(rest, c)
             end
+        end
+        if !isempty(rest)
+            emit(ctx, length(rest) == numchildren(ex) ? ex : @mknode(ex; children=rest))
         end
         if needs_value
             val = @ast ctx ex (::nothing)
