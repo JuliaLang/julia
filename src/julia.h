@@ -803,7 +803,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_vararg_t {
 
 typedef struct JL_GC_TRACKED_TYPE _jl_weakref_t {
     JL_DATA_TYPE
-    jl_value_t *value;
+    _Atomic(jl_value_t*) value;
 } jl_weakref_t;
 
 // N.B: Needs to be synced with runtime_internals.jl

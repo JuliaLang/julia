@@ -379,7 +379,7 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
 {
     jl_weakref_t *wr = (jl_weakref_t*)jl_gc_alloc(ptls, sizeof(void*),
                                                   jl_weakref_type);
-    wr->value = value;  // NOTE: wb not needed here
+    jl_atomic_store_relaxed(&wr->value, value);  // NOTE: wb not needed here
     small_arraylist_push(&ptls->gc_tls_common.heap.weak_refs, wr);
     return wr;
 }
@@ -396,9 +396,9 @@ static arraylist_t remset_weak_refs;
 
 STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember) JL_NOTSAFEPOINT
 {
-    uint8_t bits = jl_astaggedvalue(wr->value)->bits.gc;
+    uint8_t bits = jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc;
     if (!gc_marked(bits)) {
-        wr->value = (jl_value_t*)jl_nothing;
+        jl_atomic_store_relaxed(&wr->value, (jl_value_t*)jl_nothing);
     }
     else if (remember && bits != GC_OLD_MARKED) {
         arraylist_push(&ptls->gc_tls.heap.remset, wr);
@@ -519,7 +519,7 @@ static void sweep_weak_processing(void) JL_NOTSAFEPOINT
 STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
 {
     return jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED &&
-           jl_astaggedvalue(wr->value)->bits.gc == GC_OLD_MARKED;
+           jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc == GC_OLD_MARKED;
 }
 
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
