@@ -347,11 +347,17 @@ static void annotate_module_clones(Module &M) {
                     auto call = dyn_cast<CallBase>(&I);
                     if (!call)
                         continue;
-                    auto callee = func_idx.find(call->getCalledFunction());
+                    Function *called = call->getCalledFunction();
+                    // Atomic-modify lowering may inline the operator passed as the second argument.
+                    bool modify = called && called->getName().starts_with("julia.atomicmodify.") &&
+                                  call->arg_size() > 1;
+                    if (modify)
+                        called = dyn_cast<Function>(call->getArgOperand(1));
+                    auto callee = func_idx.find(called);
                     if (callee == func_idx.end())
                         continue;
-                    bool inlined = call->hasFnAttr(Attribute::AlwaysInline) &&
-                                   !call->getAttributes().hasFnAttr(Attribute::NoInline);
+                    bool inlined = modify || (call->hasFnAttr(Attribute::AlwaysInline) &&
+                                              !call->getAttributes().hasFnAttr(Attribute::NoInline));
                     // A surviving call to a call-only helper stays direct.
                     // Give the caller and helper each other's clone flags.
                     bool direct = !inlined && isCallOnlyHelper(*callee->first);
@@ -451,7 +457,9 @@ static void annotate_module_clones(Module &M) {
                         }
                     }
                     if (slot) {
-                        F.addFnAttr("julia.mv.reloc", "");
+                        // an alias to a function with no clone can stay as it is
+                        if (!clones[i].isZero())
+                            F.addFnAttr("julia.mv.reloc", "");
                     } else {
                         F.addFnAttr("julia.mv.fvar", "");
                     }
@@ -887,6 +895,7 @@ void CloneCtx::rewrite_alias(GlobalAlias *alias, Function *F)
     trampoline->setDSOLocal(alias->isDSOLocal());
     trampoline->setDLLStorageClass(alias->getDLLStorageClass());
 
+    alias->replaceAllUsesWith(trampoline);
     alias->eraseFromParent();
 }
 
@@ -1009,7 +1018,7 @@ static void replaceUsesWithLoad(Function &F, Type *T_size, I2GV should_replace, 
         for (auto uses = ConstantUses<Instruction>(&F, *F.getParent()); !uses.done(); uses.next()) {
             auto info = uses.get_info();
             auto use_i = info.val;
-            GlobalVariable *slot = should_replace(*use_i);
+            GlobalVariable *slot = should_replace(*use_i, *info.use);
             if (!slot)
                 continue;
             InsertPosition insert_before = use_i->getIterator();
@@ -1018,10 +1027,21 @@ static void replaceUsesWithLoad(Function &F, Type *T_size, I2GV should_replace, 
             Instruction *ptr = new LoadInst(F.getType(), slot, "", false, insert_before);
             ptr->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_const);
             ptr->setMetadata(llvm::LLVMContext::MD_invariant_load, MDNode::get(ptr->getContext(), {}));
-            use_i->setOperand(info.use->getOperandNo(),
-                                rewrite_inst_use(uses.get_stack(), T_size, ptr,
-                                                insert_before));
+            Value *replacement = rewrite_inst_use(uses.get_stack(), T_size, ptr, insert_before);
             changed = true;
+            if (auto phi = dyn_cast<PHINode>(use_i)) {
+                // every entry of a phi for one predecessor has to be the same value
+                // (a switch can branch to the block more than once)
+                Value *orig = info.use->get();
+                BasicBlock *pred = phi->getIncomingBlock(*info.use);
+                for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
+                    if (phi->getIncomingBlock(i) == pred && phi->getIncomingValue(i) == orig)
+                        phi->setIncomingValue(i, replacement);
+                }
+                // Restart the use walk because the PHI update may have replaced several uses.
+                break;
+            }
+            use_i->setOperand(info.use->getOperandNo(), replacement);
         }
     } while (changed);
 }
@@ -1036,7 +1056,7 @@ void CloneCtx::fix_inst_uses()
                 continue;
             auto F = grp.base_func(orig_f);
             auto grpidx = std::to_string(grp.idx);
-            replaceUsesWithLoad(*F, T_size, [&](Instruction &I) -> GlobalVariable * {
+            replaceUsesWithLoad(*F, T_size, [&](Instruction &I, Use &U) -> GlobalVariable * {
                 uint32_t id;
                 GlobalVariable *slot;
                 auto use_f = I.getFunction();
@@ -1045,6 +1065,13 @@ void CloneCtx::fix_inst_uses()
                 // the clauses of a landing pad are constants
                 if (isa<LandingPadInst>(I))
                     return nullptr;
+                // Keep the second argument of `julia.atomicmodify` as a direct function
+                // reference. Atomic-modify lowering uses it to build the operator call.
+                if (auto call = dyn_cast<CallInst>(&I)) {
+                    auto callee = call->getCalledFunction();
+                    if (callee && callee->getName().starts_with("julia.atomicmodify.") && U.getOperandNo() == 1)
+                        return nullptr;
+                }
                 std::tie(id, slot) = get_reloc_slot(orig_f);
                 return slot;
             }, tbaa_const);
