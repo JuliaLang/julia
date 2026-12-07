@@ -687,7 +687,7 @@ function _to_lowered_expr(ex::SyntaxTree)
     elseif k == :core
         GlobalRef(Core, Symbol(syntax_name(ex)))
     elseif k == :top
-        GlobalRef(Base, Symbol(syntax_name(ex)))
+        GlobalRef(Base._topmod(syntax_module(ex)), Symbol(syntax_name(ex)))
     elseif k == :globalref
         GlobalRef(ex.mod::Module, Symbol(syntax_name(ex)))
     elseif k == :identifier

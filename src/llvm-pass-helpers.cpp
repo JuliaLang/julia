@@ -153,6 +153,8 @@ namespace jl_intrinsics {
 
     // Annotates a function with attributes suitable for GC allocation
     // functions. Specifically, the return value is marked noalias and nonnull.
+    // N.B.: `allocsize` is illegal here because the returned pointer has an offset
+    // past the type tag.
     static Function *addGCAllocAttributes(Function *target)
     {
         auto FnAttrs = AttrBuilder(target->getContext());
@@ -194,7 +196,6 @@ namespace jl_intrinsics {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_BYTES_NAME);
-            intrinsic->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(intrinsic);
         });
 
@@ -298,9 +299,9 @@ namespace jl_well_known {
 
     using jl_intrinsics::addGCAllocAttributes;
 
-    // The small and big allocators take a size including the hidden GC header but
-    // return a pointer after it. They cannot use `allocsize`, which would describe
-    // the returned pointer as the base of an allocation of the full object size.
+    // None of the allocators can use `allocsize` (see `addGCAllocAttributes`). The
+    // small and big allocators also take a size that includes the hidden GC header,
+    // which is not the size of what follows the pointer that they return.
 
     const WellKnownFunctionDescription GCBigAlloc(
         GC_BIG_ALLOC_NAME,
@@ -362,7 +363,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_TYPED_NAME);
-            allocTypedFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(allocTypedFunc);
         });
 
@@ -458,7 +458,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_TYPED_RESET_SAFE_NAME);
-            allocTypedFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addResetSafeGCAllocAttributes(allocTypedFunc);
         });
 }

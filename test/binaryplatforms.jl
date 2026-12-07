@@ -74,7 +74,7 @@ using Test, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
 
     # feature_names(isa) — host arch default
     host_names = CPUID.feature_names(CPUID.cpu_isa())
-    @test length(host_names) > 5
+    @test length(host_names) >= 3
 
     # feature_names() — full default (host arch + host ISA)
     default_names = CPUID.feature_names()

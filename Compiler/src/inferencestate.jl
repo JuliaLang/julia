@@ -321,6 +321,8 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     pclimitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on currpc ssavalue
     limitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on return
     cycle_backedges::Vector{Tuple{InferenceState{I}, Int}} # call-graph backedges connecting from callee to caller
+    # limited results of callees, reusable for later calls made by this frame
+    limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
@@ -404,6 +406,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
         cycle_backedges = Tuple{InferenceState{I},Int}[]
+        limited_results = nothing
         callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
         tasks = WorkThunk[]
 
@@ -431,7 +434,8 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
             currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
-            tasks, pclimitations, limitations, cycle_backedges, callstack, parentid, frameid, cycleid,
+            tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
+            parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,
             restrict_abstract_call_sites, cache_mode, insert_coverage,
@@ -685,9 +689,12 @@ function should_instrument(mod::Module, debuginfo::DebugInfo, only_if_affects_op
     instrumentation_enabled(mod, only_if_affects_optimizer) && return true
     # an instrumented image covers every path (see instrumentation_enabled)
     generating_output() && return false
-    JLOptions().malloc_log == 3 || return false
-    # Path-specific allocation tracking: instrument methods with a matching source file.
-    return _should_instrument(debuginfo)
+    # Path-specific tracking: instrument methods with a matching source file.
+    if JLOptions().code_coverage == 3
+        is_user_module(mod) && _should_instrument(debuginfo, true) && return true
+    end
+    # allocations are only tracked in the outer method's file, so macro expansions do not count
+    return JLOptions().malloc_log == 3 && _should_instrument(debuginfo, false)
 end
 
 _should_instrument(loc::Symbol) = is_file_tracked(loc)
@@ -695,12 +702,18 @@ _should_instrument(loc::Method) = _should_instrument(loc.file)
 _should_instrument(loc::MethodInstance) = _should_instrument(loc.def)
 _should_instrument(::Module) = false
 _should_instrument(::Nothing) = false
-function _should_instrument(info::DebugInfo)
+function _should_instrument(info::DebugInfo, macros::Bool)
     linetable = info.linetable
     # a byte-precise linetable is a compressed `String` that carries no file
     # information of its own; only recurse into nested `DebugInfo`
-    linetable isa DebugInfo && _should_instrument(linetable) && return true
+    linetable isa DebugInfo && _should_instrument(linetable, macros) && return true
     _should_instrument(info.def) && return true
+    macros || return false
+    # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
+    for edge in info.edges
+        edge = edge::DebugInfo
+        edge.def isa Symbol && _should_instrument(edge, macros) && return true
+    end
     return false
 end
 

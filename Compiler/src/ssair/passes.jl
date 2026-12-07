@@ -590,6 +590,7 @@ function lift_comparison!(::typeof(isa), compact::IncrementalCompact,
     length(args) == 3 || return
     cmp = argextype(args[3], compact)
     val = args[2]
+    isa_nothrow(𝕃ₒ, argextype(val, compact), cmp) || return # the call must stay to throw
     lift_comparison_leaves!(isa_tfunc, compact, val, cmp, idx, 𝕃ₒ)
 end
 
@@ -1286,6 +1287,20 @@ function update_scope_mapping!(scope_mapping, bb, val)
     scope_mapping[bb] = val
 end
 
+# Inference may have narrowed a field read further than the type `val_t` of the value `val`
+# that SROA forwards to it, e.g. after an `isa` check on the field. Return the `PiNode` that
+# keeps that type to replace the read with, and the type of the `PiNode`, or `nothing` if
+# `val` itself can replace the read.
+function narrow_forwarded_value(@nospecialize(val), @nospecialize(val_t), @nospecialize(read_t))
+    val_wt, read_wt = widenconst_split(val_t), widenconst_split(read_t)
+    val_wt <: read_wt && return nothing
+    read_wt <: val_wt && return Pair{PiNode,Any}(PiNode(val, read_t), read_t)
+    # Neither type contains the other: keep what both say.
+    meet_t = typeintersect(val_wt, read_wt)
+    meet_t === Union{} && return nothing # the read is unreachable
+    return Pair{PiNode,Any}(PiNode(val, meet_t), meet_t)
+end
+
 """
     sroa_pass!(ir::IRCode) -> newir::IRCode
 
@@ -1551,7 +1566,17 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
 
         should_delete_node = false
         line = compact[SSAValue(idx)][:line]
-        if lifted_val !== nothing && !⊑(𝕃ₒ, compact[SSAValue(idx)][:type], result_t)
+        stmt_t = compact[SSAValue(idx)][:type]
+        narrowed = lifted_val === nothing ? nothing :
+            narrow_forwarded_value(lifted_val.val, result_t, stmt_t)
+        if narrowed !== nothing
+            new_stmt, new_t = narrowed
+            compact[idx] = new_stmt
+            if new_t !== stmt_t # typed with the meet of both types
+                compact[SSAValue(idx)][:type] = new_t
+                add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
+            end
+        elseif lifted_val !== nothing && !⊑(𝕃ₒ, stmt_t, result_t)
             compact[idx] = lifted_val.val
             compact[SSAValue(idx)][:type] = result_t
             add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
@@ -2000,6 +2025,16 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                         result_t = tmerge(𝕃ₒ, result_t, argextype(v, ir))
                     end
                     ir[phinodes[b]][:type] = result_t
+                end
+                # keep the types inference narrowed the reads to, which we can check
+                # only now that the types of the inserted phis are known
+                for use in du.uses
+                    use.kind === :getfield || continue
+                    inst = ir[SSAValue(use.idx)]
+                    val = inst[:stmt]
+                    narrowed = narrow_forwarded_value(val, argextype(val, ir), inst[:type])
+                    narrowed === nothing && continue
+                    inst[:stmt], inst[:type] = narrowed
                 end
             end
             all_eliminated || continue

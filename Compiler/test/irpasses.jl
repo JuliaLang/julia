@@ -577,6 +577,30 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# `isa` must not be lifted when its second argument may not be a type, since it throws then
+lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+let src = code_typed1(lift_isa_nontype, (Bool, Bool))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test lift_isa_nontype(true, true)
+@test !lift_isa_nontype(false, true)
+@test_throws TypeError lift_isa_nontype(true, false)
+@test_throws TypeError lift_isa_nontype(false, false)
+# nor must the call be removed when inference already knows its result if it returns
+isa_maybe_nontype(b::Bool) = isa(1, b ? Int : 1)
+let src = code_typed1(isa_maybe_nontype, (Bool,))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test isa_maybe_nontype(true)
+@test_throws TypeError isa_maybe_nontype(false)
+# while `Union{}` is a valid second argument
+struct IsaBottomField
+    t::Type
+end
+isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Union{})).t
+@test isa_bottom_field(true)
+@test !isa_bottom_field(false)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
@@ -2336,4 +2360,99 @@ end
     @test inserted_phi_goto(15) == 16
     @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
     @test inserted_phi_collatz(6, Val(true)) == 8
+end
+
+# JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
+# the type inference narrowed the read to, even if the stored value has a wider type
+getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt
+    !iscall((src, getfield), stmt) || argextype(stmt.args[2], src) === Some{Int8}
+end
+
+struct NarrowedRead65450
+    x::Union{Some{Int8}, Nothing}
+end
+@inline function narrowed_read_wrap65450(x::Float32)
+    return x > 0 ? NarrowedRead65450(Some(Int8(1))) :
+           x < 0 ? NarrowedRead65450(Some(Int8(-1))) : NarrowedRead65450(nothing)
+end
+function narrowed_read65450(x::Float32)
+    found = narrowed_read_wrap65450(x)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+# the stored value and the narrowed read have overlapping types, neither containing the other
+@noinline narrowed_overlap_val65450(v::Float32) = v > 0 ? Some(Int8(1)) : nothing
+struct NarrowedOverlapRead65450
+    x::Any
+end
+function narrowed_overlap_read65450(v::Float32)
+    found = NarrowedOverlapRead65450(narrowed_overlap_val65450(v))
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableRead65450
+    const x::Union{Some{Int8}, Nothing}
+    NarrowedMutableRead65450(b::Bool) = new(b ? Some(Int8(1)) : nothing)
+end
+function narrowed_mutable_read65450(b::Bool)
+    found = NarrowedMutableRead65450(b)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableOverlapRead65450
+    const x::Any
+    NarrowedMutableOverlapRead65450(v::Float32) = new(narrowed_overlap_val65450(v))
+end
+function narrowed_mutable_overlap_read65450(v::Float32)
+    found = NarrowedMutableOverlapRead65450(v)
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedAnyRead65450
+    const x::Any
+    NarrowedAnyRead65450(b::Bool) = new(b ? 1.0 : "a")
+end
+function narrowed_any_read65450(b::Bool)
+    found = NarrowedAnyRead65450(b)
+    found.x isa Real || return 0
+    return found.x isa Int ? 1 : 2
+end
+
+@testset "#65450: SROA keeps the type inference narrowed a field read to" begin
+    # immutable structs
+    @test is_load_forwarded(code_typed1(narrowed_read65450, (Float32,)))
+    @test narrowed_read65450.(Float32[2, -1, 0]) == Int8[1, -1, 0]
+
+    @test getfield_objects_narrowed65450(code_typed1(narrowed_overlap_read65450, (Float32,)))
+    @test narrowed_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_overlap_read65450(-1f0) === Int8(0)
+
+    # mutable structs
+    let src = code_typed1(narrowed_mutable_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_read65450(true) === Int8(1)
+    @test narrowed_mutable_read65450(false) === Int8(0)
+
+    let src = code_typed1(narrowed_mutable_overlap_read65450, (Float32,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_mutable_overlap_read65450(-1f0) === Int8(0)
+
+    # the narrowed type must not be taken for more than inference proved
+    let src = code_typed1(narrowed_any_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test !any(src.code) do @nospecialize stmt
+            isa(stmt, ReturnNode) && isdefined(stmt, :val) && stmt.val === 1
+        end
+    end
+    @test narrowed_any_read65450(true) == 2
+    @test narrowed_any_read65450(false) == 0
 end

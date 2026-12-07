@@ -54,7 +54,7 @@ function check_whitespace()
             end
             newcontent = replace(newcontent,
                 r"\s*$" => '\n',                # Remove trailing whitespace and normalize line ending at eof
-                r"\s*?[\r\n]" => '\n',          # Remove trailing whitespace and normalize line endings on each line
+                r"[^\S\r\n]*(?:\r\n?|\n)" => '\n', # Remove trailing whitespace and normalize line endings on each line
                 r"\xa0" => ' '                  # Replace non-breaking spaces
             )
             if content != newcontent

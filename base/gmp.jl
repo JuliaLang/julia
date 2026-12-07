@@ -557,6 +557,7 @@ end
 
 # unary ops
 (-)(x::BigInt) = MPZ.neg(x)
+(-%)(x::BigInt) = MPZ.neg(x)
 (~)(x::BigInt) = MPZ.com(x)
 
 <<(x::BigInt, c::UInt) = c == 0 ? x : MPZ.mul_2exp(x, c)

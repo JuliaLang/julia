@@ -1258,11 +1258,11 @@ function return_cached_result(interp::AbstractInterpreter, method::Method, codei
         edgecycle, edgelimited, edgerecursed, local_result))
 end
 
-function return_cached_result(interp::AbstractInterpreter, method::Method,
-                              local_result::LocalInferenceResult,
-                              codeinst::Union{Nothing,CodeInstance},
-                              caller::AbsIntState, edgecycle::Bool, edgelimited::Bool,
-                              edgerecursed::Bool)
+function return_cached_result(
+        interp::AbstractInterpreter, method::Method, local_result::LocalInferenceResult,
+        codeinst::Union{Nothing,CodeInstance}, caller::AbsIntState,
+        edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool
+    )
     inf_result = local_result.result
     rt = inf_result.result
     exct = inf_result.exc_result
@@ -1276,6 +1276,81 @@ function return_cached_result(interp::AbstractInterpreter, method::Method,
     end
     return Future(MethodCallResult(interp, caller, method, rt, exct, effects,
         codeinst, edgecycle, edgelimited, edgerecursed, local_result))
+end
+
+function return_cached_result(
+        interp::AbstractInterpreter, method::Method, limited::LimitedInferenceResult,
+        codeinst::Union{Nothing,CodeInstance}, caller::AbsIntState,
+        edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool
+    )
+    inf_result = limited.result
+    world = get_inference_world(interp)
+    update_valid_age!(caller, world, inf_result.valid_worlds)
+    # Like a newly inferred limited result, this provides neither a CI target nor a
+    # reusable local result, so retain the dependencies of its facts explicitly.
+    add_inference_proof!(caller.edges, limited.proof)
+    update_valid_age!(caller, world, proof_worlds(limited.proof))
+    if codeinst !== nothing
+        update_valid_age!(caller, world, proof_worlds(codeinst))
+    end
+    effects = inf_result.ipo_effects
+    exct = refine_exception_type(inf_result.exc_result, effects)
+    return Future(MethodCallResult(interp, caller, method, inf_result.result, exct, effects,
+        codeinst, edgecycle, edgelimited, edgerecursed;
+        force_edgecycle=false, needs_mi_edge=codeinst === nothing))
+end
+
+function record_limited_result!(caller::InferenceState, result::InferenceResult,
+                                proof::LocalInferenceProof)
+    limited_results = caller.limited_results
+    if limited_results === nothing
+        caller.limited_results = limited_results =
+            IdDict{MethodInstance,LimitedInferenceResult}()
+    end
+    limited_results[result.linfo] = LimitedInferenceResult(result, proof)
+    return nothing
+end
+
+function is_on_callstack(sv::AbsIntState, callstack::Vector)
+    frameid = sv.frameid
+    return 1 <= frameid <= length(callstack) && callstack[frameid] === sv
+end
+
+"""
+    lookup_limited_result(
+            interp::AbstractInterpreter, caller::AbsIntState, mi::MethodInstance
+        ) -> Union{Nothing,LimitedInferenceResult}
+
+Find a limited result of `mi` that `caller` kept for an earlier call of its own.
+
+A limited result is not cached since its accuracy depends on the inference context. When
+`caller` makes the same call again (e.g. at another call site or in a later iteration over a
+cycle), the call is made under the same callers as the first one, so inferring it again
+would usually hit the same limitation, repeating the inference of the whole limited subtree
+for every such call.
+"""
+function lookup_limited_result(
+        interp::AbstractInterpreter, caller::AbsIntState, mi::MethodInstance
+    )
+    caller isa InferenceState || return nothing
+    limited_results = caller.limited_results
+    limited_results === nothing && return nothing
+    limited = get(limited_results, mi, nothing)
+    limited === nothing && return nothing
+    get_inference_world(interp) in proof_worlds(limited.proof) || return nothing
+    cache_owner(caller.interp) === cache_owner(interp) || return nothing
+    # The caller collects the limitation causes of the result, and only frames that finish
+    # after the caller can resolve them.
+    result = limited.result
+    callstack = caller.callstack
+    for typ in (result.result, result.exc_result)
+        if typ isa LimitedAccuracy
+            for cause in typ.causes
+                is_on_callstack(cause, callstack) || return nothing
+            end
+        end
+    end
+    return limited
 end
 
 function lookup_cached_edge(interp::AbstractInterpreter, method::Method,
@@ -1383,6 +1458,7 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
                     Core.svec(internal_result_edges(frame)...))
                 add_inference_proof!(caller.edges, proof)
                 update_valid_age!(caller, get_inference_world(interp), proof_worlds(proof))
+                caller isa InferenceState && record_limited_result!(caller, result, proof)
             end
             effects = result.ipo_effects # effects are adjusted already within `finish` for ipo_effects
             if !iszero(frame.cache_mode & CACHE_MODE_GLOBAL) && isdefined(result, :ci)
@@ -1458,6 +1534,11 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
         frame = resolve_call_cycle!(interp, mi, caller)
     end
     if frame === false
+        limited = lookup_limited_result(interp, caller, mi)
+        if limited !== nothing
+            return return_cached_result(interp, method, limited, edge_ci, caller,
+                edgecycle, edgelimited, edgerecursed)
+        end
         # completely new, but check again after reserving in the engine
         if cache_mode == CACHE_MODE_GLOBAL
             reserve_start = _time_ns() # subtract engine_reserve (thread-synchronization) time from callers to avoid double-counting
@@ -2165,16 +2246,108 @@ function foreign_library_type(@nospecialize(spec), ci::CodeInfo, sptypes::Vector
     return library_type
 end
 
+"""
+    stmts_sure_to_run(code::Vector{Any}) -> Vector{Bool}
+
+Whether each statement of `code` runs whenever the code does, unless something throws first.
+A block's statements do if every path from the entry to a return passes through it, or if it
+is in the body of a loop whose header does: loop bodies are assumed to run at least once.
+Blocks that throw, and branches that may not be taken, are not sure to run.
+"""
+function stmts_sure_to_run(code::Vector{Any})
+    blocks = compute_basic_blocks(code).blocks
+    nblocks = length(blocks)
+    sure = fill(false, nblocks)
+    # Only blocks that return count as exits: give each block that ends without returning (by
+    # throwing, or being unreachable) a self-loop, so that it is on no path to an exit. If no
+    # block returns, the code always throws, and blocks that throw count as exits after all.
+    exitblocks = Vector{BasicBlock}(undef, nblocks)
+    returns = false
+    for i = 1:nblocks
+        bb = blocks[i]
+        term = code[last(bb.stmts)]
+        if isa(term, ReturnNode) && !isdefined(term, :val)
+            exitblocks[i] = BasicBlock(bb.stmts, push!(copy(bb.preds), i), Int[i])
+        else
+            returns |= isa(term, ReturnNode)
+            exitblocks[i] = bb
+        end
+    end
+    pdomtree = construct_postdomtree(returns ? exitblocks : blocks)
+    b = 1
+    while b != 0
+        sure[b] = true
+        b = pdomtree.idoms_bb[b]
+    end
+    # A loop runs at least once if it is entered from a block that is sure to run, even if
+    # the branch into it (such as the check that a `for` loop's iterator is not empty) is
+    # conditional; then so does its body, the blocks that reach a back edge to its header
+    # without passing through the header. That can make a loop nested in it sure to run.
+    domtree = construct_domtree(blocks)
+    worklist = Int[]
+    visited = BitSet()
+    changed = true
+    while changed
+        changed = false
+        for latch = 1:nblocks
+            bb_unreachable(domtree, latch) && continue
+            for header in blocks[latch].succs
+                dominates(domtree, header, latch) || continue
+                if !sure[header]
+                    for pred in blocks[header].preds
+                        if pred != 0 && sure[pred] && !dominates(domtree, header, pred)
+                            sure[header] = true
+                            changed = true
+                            break
+                        end
+                    end
+                    sure[header] || continue
+                end
+                empty!(visited)
+                push!(worklist, latch)
+                while !isempty(worklist)
+                    b = pop!(worklist)
+                    (b == header || b in visited) && continue
+                    push!(visited, b)
+                    if !sure[b]
+                        sure[b] = true
+                        changed = true
+                    end
+                    for pred in blocks[b].preds
+                        pred == 0 || push!(worklist, pred)
+                    end
+                end
+            end
+        end
+    end
+    stmts = fill(false, length(code))
+    for i = 1:nblocks
+        if sure[i]
+            for j in blocks[i].stmts
+                stmts[j] = true
+            end
+        end
+    end
+    return stmts
+end
+
 # collect a list of all code that is needed along with CodeInstance to codegen it fully
+# (with `sure_to_run`, only the callees of `:invoke` statements that are sure to run, so
+# that the others are compiled when first called)
 function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vector{VarState};
                          invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
                          trim::Bool = false,
-                         external_linkage::Bool = false)
+                         external_linkage::Bool = false,
+                         sure_to_run::Union{Vector{Bool},Nothing} = nothing,
+                         deferred::Vector{Any} = Any[])
     src = ci.code
     for i = 1:length(src)
         stmt = src[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        if isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
+        if isexpr(stmt, :invoke) && sure_to_run !== nothing && !sure_to_run[i]
+            # leave it to be compiled when first called, through a trampoline
+            push!(deferred, stmt.args[1])
+        elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
             edge = stmt.args[1]
             # If this CodeInstance is already compiled in the image, and we can
             # link to it, we should do that instead of compiling it again.  With
@@ -2290,7 +2463,13 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     codegen === nothing && return ci
     workqueue = CompilationQueue(; interp)
     push!(workqueue, ci)
-    codeinsts, srcs = Any[], Any[]
+    codeinsts, srcs, deferred = Any[], Any[], Any[]
+    eager = IdSet{Any}()
+    # Compile along with `ci` only the code sure to run when it does; a callee called only
+    # where it might not run is compiled the first time it is called. Also when generating
+    # a package image: what goes into it is decided by what was inferred, not by what the
+    # JIT compiled while its workload ran. Not when building a system image.
+    defer = iszero(ccall(:jl_generating_output, Cint, ())) || JLOptions().incremental != 0
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
@@ -2311,6 +2490,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
             if newcallee isa CodeInstance
                 callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
+                callee in eager && push!(eager, newcallee)
                 push!(workqueue, newcallee)
             end
             if newcallee !== callee
@@ -2321,7 +2501,18 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         markinspected!(workqueue, callee)
         mi = get_ci_mi(callee)
         sptypes = sptypes_from_meth_instance(mi)
-        collectinvokes!(workqueue, src, sptypes)
+        # `@force_compile` (as in `@time` and `@allocated`) asks for what a function calls to
+        # be compiled before it runs, so that none of the compiling happens in what they
+        # measure: nothing reached from it is deferred
+        lazy = defer && !(callee in eager || has_force_compile(src))
+        queued = length(workqueue.tocompile)
+        collectinvokes!(workqueue, src, sptypes;
+                        sure_to_run = lazy ? stmts_sure_to_run(src.code) : nothing, deferred)
+        if defer && !lazy
+            for i = queued+1:length(workqueue.tocompile)
+                push!(eager, workqueue.tocompile[i])
+            end
+        end
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
             valid_worlds = WorldRange(get_inference_world(workqueue.interp))
             cached = find_equivalent_cached_ci(
@@ -2343,7 +2534,40 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         push!(srcs, src)
     end
     ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), codeinsts, srcs)
+    for callee in codeinsts
+        ccall(:jl_drop_deferred_source, Cint, (Any,), callee)
+    end
+    keep_deferred_sources!(codegen, deferred)
     return ci
+end
+
+has_force_compile(src::CodeInfo) =
+    any(stmt -> isexpr(stmt, :meta) && :force_compile in stmt.args, src.code)
+
+# A callee left to be compiled when first called keeps its optimized source until then, as
+# do the callees it calls, which were inferred along with it: inference otherwise discards
+# the source of what is not inlined, and compiling them would mean inferring them again.
+# `jl_drop_deferred_source` discards it once they are compiled or invalidated.
+function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred::Vector{Any})
+    while !isempty(deferred)
+        callee = pop!(deferred)
+        callee isa CodeInstance && callee.owner === nothing && !ci_has_invoke(callee) || continue
+        (@atomic :monotonic callee.inferred) === nothing || continue
+        src = get(codegen, callee, nothing)
+        src isa CodeInfo || continue
+        def = get_ci_mi(callee).def
+        def isa Method || continue
+        # Compressing adds roots to the method, which an image keeps even if it drops the
+        # source, so keep source that it drops uncompressed (see maybe_compress_codeinfo)
+        kept = ccall(:jl_generating_output, Cint, ()) != 0 &&
+            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, callee.ipo_purity_bits) != 0 ?
+            src : ccall(:jl_compress_ir, String, (Any, Any), def, src)
+        (@atomicreplace :release :monotonic callee.inferred nothing => kept).success || continue
+        for stmt in src.code
+            isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+            isexpr(stmt, :invoke) && push!(deferred, stmt.args[1])
+        end
+    end
 end
 
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
@@ -2364,6 +2588,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
     trim::Bool = false,
     external_linkage::Bool,
+    emitted::IdSet{CodeInstance} = IdSet{CodeInstance}(),
 )
     interp = workqueue.interp
     world = get_inference_world(interp)
@@ -2433,10 +2658,16 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
                         callee = cached
+                        # and keep the source under that name too, so a later request for it
+                        # (from another caller or another world) does not infer it again
+                        get!(interp.codegen, callee, src)
                     end
                 end
-                push!(codeinfos, callee)
-                push!(codeinfos, src)
+                if !(callee in emitted)
+                    push!(emitted, callee)
+                    push!(codeinfos, callee)
+                    push!(codeinfos, src)
+                end
             end
         else @assert false "unexpected item in queue" end
     end
@@ -2455,29 +2686,45 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     cache_owner = trim_mode == TRIM_NO ? nothing : :trim
     inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO, cache_owner)
 
+    # Most CodeInstances are valid in every world compiled here, so share their source
+    # between the interpreters and emit each of them only once.
+    codegen = IdDict{CodeInstance,CodeInfo}()
+    emitted = IdSet{CodeInstance}()
+
     # Create an "invokelatest" queue to enable eager compilation of speculative
     # invokelatest calls such as from `Core.finalizer` and `ccallable`
     invokelatest_queue = CompilationQueue(;
-        interp = NativeInterpreter(get_world_counter(); inf_params)
+        interp = NativeInterpreter(get_world_counter(); inf_params, codegen)
     )
 
     codeinfos = []
     workqueue = CompilationQueue(; interp = nothing)
     for this_world in reverse!(sort!(worlds))
         workqueue = CompilationQueue(workqueue;
-            interp = NativeInterpreter(this_world; inf_params)
+            interp = NativeInterpreter(this_world; inf_params, codegen)
         )
 
         append!(workqueue, methods)
         compile!(codeinfos, workqueue; invokelatest_queue, external_linkage,
-                 trim = trim_mode != TRIM_NO)
+                 trim = trim_mode != TRIM_NO, emitted)
     end
 
     if invokelatest_queue !== nothing
         # This queue is intentionally aliased, to handle e.g. a `finalizer` calling `Core.finalizer`
         # (it will enqueue into itself and immediately drain)
         compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
-                 trim = trim_mode != TRIM_NO)
+                 trim = trim_mode != TRIM_NO, emitted)
+    end
+
+    # `methods` is processed once per world, and may list the same entrypoint more than
+    # once, but a ccallable must only be emitted once, since it defines a symbol in the output
+    let seen = IdSet{Any}()
+        filter!(codeinfos) do item
+            item isa SimpleVector || return true
+            item in seen && return false
+            push!(seen, item)
+            return true
+        end
     end
 
     if trim_mode != TRIM_NO && trim_mode != TRIM_UNSAFE

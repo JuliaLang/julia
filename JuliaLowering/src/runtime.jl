@@ -60,62 +60,8 @@ end
         _interpolate_syntax, st, vals)::SyntaxTree
 end
 
-#--------------------------------------------------
-# Functions called by closure conversion
-function eval_closure_type(mod::Module, closure_type_name::Symbol,
-                           capt_sp, field_names, field_is_box,
-                           field_is_nospec=nothing)
-    type_params = Core.TypeVar[]
-    field_types = []
-    for name in capt_sp
-        push!(type_params, Core.TypeVar(name))
-    end
-    for (i, (name, isbox)) in enumerate(zip(field_names, field_is_box))
-        if isbox
-            push!(field_types, Core.Box)
-        elseif !isnothing(field_is_nospec) && field_is_nospec[i]
-            push!(field_types, Any)
-        else
-            T = Core.TypeVar(Symbol(name, "_type"))
-            push!(type_params, T)
-            push!(field_types, T)
-        end
-    end
-    type = Core._structtype(mod, closure_type_name,
-                            Core.svec(type_params...),
-                            Core.svec(field_names...),
-                            Core.svec(),
-                            false,
-                            length(field_names))
-    Core._setsuper!(type, Core.Function)
-    Core.declare_const(mod, closure_type_name, type)
-    Core._typebody!(type, Core.svec(field_types...))
-    type
-end
-
-# Interpolate captured local variables into the CodeInfo for a global method
-function replace_captured_locals(ci_in::Core.CodeInfo, locals::Core.SimpleVector)
-    ci = copy(ci_in)
-    for (i, ex) in enumerate(ci.code)
-        ci.code[i] = _replace_captured_locals(ex, locals)
-    end
-    ci
-end
-function _replace_captured_locals(@nospecialize(e), locals)
-    if e isa Expr
-        if e.head === :captured_local
-            v = locals[e.args[1]::Int]
-            isa_lowering_ast_node(v) ? QuoteNode(v) : v
-        else
-            # could possibly limit to foreigncall
-            Expr(e.head, Any[_replace_captured_locals(a, locals) for a in e.args]...)
-        end
-    elseif e isa QuoteNode
-        QuoteNode(_replace_captured_locals(e.value, locals))
-    else
-        e
-    end
-end
+generated_assert_syntax(@nospecialize(x)) = x isa Syntax ? x :
+    throw(ErrorException("""expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
 
 #--------------------------------------------------
 # Functions which create modules or mutate their bindings
@@ -258,15 +204,12 @@ end
 function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Method,
                                sc::SyntaxContext, __module__::Module,
                                world::UInt, @nospecialize(ex0))
-    if ex0 isa Expr
-        ex0 = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
-    end
-    # TODO: the above is possible with interpolated `return`, matching flisp,
-    # but we want to throw an error like below
+    # As with macros, a generator must return `Syntax` when >=JL_NEW_EDITION.
+    # This is usually caught earlier, but explicit `return` reaches this.
     if !(ex0 isa SyntaxTree)
-        ex0 isa Expr && throw(LoweringError(
-            ex0, "implicit expr->syntaxtree: may later be allowed, but is probably a mistake today"))
-        ex0 = expr_to_est(ex0, g.srcref, sc)
+        est = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
+        is_flisp_compat(sc) || throw(LoweringError(est, """expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
+        ex0 = est
     end
 
     @jl_assert base_layer(sc).mod == __module__ ex0

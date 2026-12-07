@@ -1228,7 +1228,10 @@ static const auto jl_alloc_obj_func = new JuliaFunction<TypeFnContextAndSizeT>{
     },
     [](LLVMContext &C) {
         auto FnAttrs = AttrBuilder(C);
-        FnAttrs.addAllocSizeAttr(1, std::nullopt); // returns %1 bytes
+        // Returns %1 bytes.
+        // N.B.: `allocsize` is only valid pre-lowering. We hide accesses that
+        // violate its invariants behind intrinsics like julia.typeof.
+        FnAttrs.addAllocSizeAttr(1, std::nullopt);
         FnAttrs.addAllocKindAttr(AllocFnKind::Alloc);
         FnAttrs.addMemoryAttr(MemoryEffects::argMemOnly(ModRefInfo::Ref) | MemoryEffects::inaccessibleMemOnly());
         FnAttrs.addAttribute(Attribute::WillReturn);
@@ -9087,6 +9090,12 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
     jl_value_t *ff = ft->instance;
     assert(ff);
     const char *name = !jl_is_string(nameval) ? jl_symbol_name(ft->name->singletonname) : jl_string_data(nameval);
+    // The caller is expected to reject duplicate names with a better message. LLVM would
+    // rename the second definition (to `name.1`) instead of failing, exporting whichever
+    // one happened to come first.
+    if (out.get_module().getNamedValue(name))
+        jl_errorf("@ccallable: cannot export `%s` as \"%s\": the output already defines a symbol with that name",
+                  jl_symbol_name(ft->name->singletonname), name);
     jl_value_t *crt = declrt;
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);

@@ -17,6 +17,10 @@ debug_method_invalidation(onoff::Bool) =
 # The linkage blob owning `v`, or typemax(UInt) if it is in no image.
 external_blob_index(@nospecialize(v)) = ccall(:jl_external_blob_index, Csize_t, (Any,), v)
 
+# Check whether `image` and its dependencies have no replaced bindings, allowing
+# fast validation. For an unknown image, check all images.
+image_deps_unreplaced(image::UInt) = ccall(:jl_linkage_blob_deps_replaced, Cint, (Csize_t,), image) == 0
+
 struct VerifyMethodInitialState
     codeinst::CodeInstance
     mi::MethodInstance
@@ -119,8 +123,18 @@ end
 function insert_backedges(internal_methods::Vector{Any})
     # determine which CodeInstance objects are still valid in our image
     # to enable any applicable new codes
-    backedges_only = unsafe_load(cglobal(:jl_first_image_replacement_world, UInt)) == typemax(UInt)
-    scan_new_methods!(internal_methods, get_world_counter(), backedges_only)
+    isempty(internal_methods) && return nothing
+    image = external_blob_index(internal_methods[1])
+    # Read the world before checking for replacements. Replacements are recorded
+    # before their world is published, so the check covers all replacements in `world`.
+    world = get_world_counter()
+    backedges_only = image_deps_unreplaced(image)
+    if backedges_only && !generating_output()
+        defer_image_scans!(internal_methods, image, world)
+    else
+        # Install backedges before serializing an image.
+        scan_new_methods!(internal_methods, world, backedges_only)
+    end
     scan_new_code!(internal_methods, VerifyMethodWorkspace())
     nothing
 end
@@ -262,8 +276,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
             # Check for invalidation of GlobalRef edges
             if (initial.def.did_scan_source & 0x1) == 0x0
-                backedges_only = unsafe_load(cglobal(:jl_first_image_replacement_world, UInt)) == typemax(UInt)
-                scan_new_method!(initial.def, validation_world, backedges_only)
+                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image))
             end
             if (initial.def.did_scan_source & 0x4) != 0x0
                 maxworld = 0
@@ -550,21 +563,16 @@ function method_in_expecteds(m::Method, expected::Vector{Method})
 end
 
 # Iterate a method's `interferences` set. The set is an idset used append-only,
-# in method-definition order. Iteration therefore stops at the first
-# unassigned slot and, given a world cutoff, at the first entry defined in a
-# future world (which hides all later ones too).
+# so iteration stops at the first unassigned slot.
 struct EachInterference
     interferences::Memory{Any}
-    cutoff::UInt # typemax(UInt) means no world cutoff
 end
-eachinterference(m::Method, cutoff::UInt=typemax(UInt)) = EachInterference(m.interferences, cutoff)
+eachinterference(m::Method) = EachInterference(m.interferences)
 function Base.iterate(ei::EachInterference, k::Int=1)
     interferences = ei.interferences
     k > length(interferences) && return nothing
     isassigned(interferences, k) || return nothing # no more entries
-    interference_method = interferences[k]::Method
-    ei.cutoff < interference_method.primary_world && return nothing # this and later entries are for a future world
-    return interference_method, k + 1
+    return interferences[k]::Method, k + 1
 end
 
 # Check if method2 is in method1's interferences set
@@ -638,7 +646,7 @@ const VERIFY_INTERF_CAP = 8
 #    which is either rejected by the conditions below or by `morespecific_cannot_cycle`,
 #    are provably not on any cycle.
 function newmethod_removed_silently(meth::Method, interference_method::Method, @nospecialize(ti), @nospecialize(sig),
-                                    expected::Vector{Method}, world::UInt)
+                                    expected::Vector{Method})
     # the caller's scan supplies `interference_method ∈ meth`'s set, so this single probe
     # decides `method_morespecific_recorded(interference_method, meth)`: found means the
     # two are mutually ambiguous, absent means the new method strictly beats `meth`
@@ -649,7 +657,7 @@ function newmethod_removed_silently(meth::Method, interference_method::Method, @
     # bail, so it runs before the morespecific list scan (each probe of which is a linear set
     # scan of its own).
     has_empty_set_cover(interference_method, ti, expected) || return false
-    return morespecific_cannot_cycle(interference_method, world)
+    return morespecific_cannot_cycle(interference_method)
 end
 
 # The mutually ambiguous case of `newmethod_removed_silently`, where `meth` (the owner of
@@ -728,8 +736,8 @@ end
 # invisible members and they survive into the result): detecting that re-entry edge
 # directly would mean intersecting `interference_method`'s own set against sig -- the full
 # lookup's price.
-function morespecific_cannot_cycle(interference_method::Method, world::UInt)
-    for msp in eachinterference(interference_method, world)
+function morespecific_cannot_cycle(interference_method::Method)
+    for msp in eachinterference(interference_method)
         # the iteration supplies `msp ∈ interference_method`'s set, which is the first
         # half of `method_morespecific_recorded(msp, interference_method)`, so this only
         # needs to now check the second half
@@ -843,19 +851,12 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                 if interference_minworld < meth.primary_world
                     interference_minworld = meth.primary_world
                 end
-                # manual `eachinterference(meth, world)`: the deleted-entry check
-                # below runs before the world cutoff, so a deleted future-world
-                # entry conservatively fails the fast path instead of being hidden
-                interferences = meth.interferences
-                for k = 1:length(interferences)
-                    isassigned(interferences, k) || break # no more entries
-                    interference_method = interferences[k]::Method
+                for interference_method in eachinterference(meth)
                     if !method_is_latest_which(interference_method)
                         # detected a deleted interference_method, so need the full lookup to compute minworld
                         interference_fast_path_success = false
                         break
                     end
-                    world < interference_method.primary_world && break # this and later entries are for a future world
                     if !method_in_expecteds(interference_method, expected)
                         # if interference_method was visible in `image` already, it must have already been considered
                         # and isn't unexpected now, which is a quick test to verify
@@ -874,7 +875,7 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                             # when the edge was recorded, so a `possibly_ambiguous` edge
                             # whose recorded ambiguity involves an unexpected method always
                             # falls through to the full lookup.
-                            if !newmethod_removed_silently(meth, interference_method, ti, sig, expected, world)
+                            if !newmethod_removed_silently(meth, interference_method, ti, sig, expected)
                                 interference_fast_path_success = false
                                 break
                             end

@@ -272,6 +272,7 @@ Base.@kwdef mutable struct PrecompileSession
     project_deps::Vector{PkgId}
     serial_deps::Vector{PkgId}
     circular_deps::Vector{PkgId}
+    unforced::Set{PkgId} = Set{PkgId}() # added only for an extension that a request triggers
 
     # Progress counters and flags
     n_done::Int                            = 0
@@ -1199,7 +1200,8 @@ end
 
 # Filter the dependency graph to only include requested packages and their transitive deps.
 # Returns true if the graph became empty (caller should return early).
-function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgids)
+function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgids, triggered_exts::Bool,
+                           unforced::Set{PkgId}=Set{PkgId}())
     isempty(pkg_names) && return false
     keep = Set{PkgId}()
     for dep_pkgid in keys(direct_deps)
@@ -1214,9 +1216,29 @@ function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgi
             collect_all_deps(direct_deps, requested_pkgid, keep)
         end
     end
+    triggered = PkgId[]
     for ext in keys(ext_to_parent)
         if issubset(collect_all_deps(direct_deps, ext), keep)
             push!(keep, ext)
+        elseif triggered_exts && any(in(keep), direct_deps[ext])
+            push!(triggered, ext)
+        end
+    end
+    # build an extension that a requested package triggers in another package only if that
+    # package and the other triggers are precompiled, as then the package is likely in use
+    if !isempty(triggered)
+        outside = unique!(PkgId[dep for ext in triggered for dep in direct_deps[ext] if !(dep in keep)])
+        precompiled = Dict(zip(outside, Base.isprecompiled(outside; ignore_loaded=true)))
+        # an extension with fewer triggers goes first, as one with more can depend on it
+        sort!(triggered, by = ext -> length(direct_deps[ext]))
+        for ext in triggered
+            if all(dep -> dep in keep || precompiled[dep], direct_deps[ext])
+                push!(keep, ext)
+                # these are precompiled already, so `force` leaves them alone
+                added = setdiff!(collect_all_deps(direct_deps, ext), keep)
+                union!(keep, added)
+                union!(unforced, added)
+            end
         end
     end
     filter!(d->in(first(d), keep), direct_deps)
@@ -1280,7 +1302,8 @@ progress tracking, and various compilation configurations.
 `pkgs::Union{Vector{String}, Vector{PkgId}}`: Packages to precompile. When
 empty (default), precompiles all project dependencies. When specified,
 precompiles only the given packages and their dependencies (unless
-`manifest=true`).
+`manifest=true`), along with the extensions they trigger in other packages
+when those packages and the extensions' other triggers are already precompiled.
 
 !!! note
     Errors will only throw when precompiling the top-level dependencies, given that
@@ -2817,7 +2840,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     end
                 end
                 circular = pkg in circular_deps
-                forced = s.force && !circular && (s.force_stdlibs || !is_stdlib_source(sourcespec))
+                forced = s.force && !circular && !(@lock s.print_lock pkg in s.unforced) && (s.force_stdlibs || !is_stdlib_source(sourcespec))
                 freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
                     stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
                 is_stale = forced || freshpath === nothing
@@ -3072,7 +3095,9 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 end
                 new_pkg_names = String[pkg isa PkgId ? pkg.name : pkg for pkg in request.pkgs]
                 new_dd = new_graph.direct_deps
-                filter_dep_graph!(new_dd, new_pkg_names, new_graph.ext_to_parent, req_pkgids)
+                new_unforced = Set{PkgId}()
+                filter_dep_graph!(new_dd, new_pkg_names, new_graph.ext_to_parent, req_pkgids, !request._from_loading, new_unforced)
+                @lock s.print_lock union!(s.unforced, new_unforced)
                 skip_pkgs = Set{PkgId}()
                 @lock BG begin
                     for pkgid in keys(new_dd)
@@ -3473,7 +3498,8 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
 
     circular_deps = detect_circular_deps!(graph.direct_deps, graph.serial_deps, was_processed, io, graph.ext_to_parent)
 
-    if filter_dep_graph!(graph.direct_deps, pkg_names, graph.ext_to_parent, requested_pkgids)
+    unforced = Set{PkgId}()
+    if filter_dep_graph!(graph.direct_deps, pkg_names, graph.ext_to_parent, requested_pkgids, !_from_loading, unforced)
         @lock BG BG.result = ""
         return
     end
@@ -3533,7 +3559,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         ext_to_parent=graph.ext_to_parent, parent_to_exts=graph.parent_to_exts,
         triggers=graph.triggers, loadable=graph.loadable, extensions=graph.extensions,
         env_path=env.path, project_deps=graph.project_deps,
-        serial_deps=graph.serial_deps, circular_deps,
+        serial_deps=graph.serial_deps, circular_deps, unforced,
         n_total=length(graph.direct_deps) * nconfigs,
         printloop_should_exit=!fancyprint, target,
         jobs, was_processed,

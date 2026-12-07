@@ -927,6 +927,12 @@ end
 @test sizeof(Symbol("")) == 0
 @test_throws(ErrorException("Abstract type Real does not have a definite size."),
              sizeof(Real))
+# issue #64767
+@test_throws(ErrorException("Abstract type Type does not have a definite size."),
+             sizeof(Type{Int8}))
+@test_throws ErrorException sizeof(Type{Union{}})
+sizeof64767() = sizeof(Type{Int8})
+@test_throws ErrorException sizeof64767()
 @test sizeof(Union{ComplexF32,ComplexF64}) == 16
 @test sizeof(Union{Int8,UInt8}) == 1
 @test sizeof(MemoryRef{Int}) == 2 * sizeof(Int)
@@ -1231,6 +1237,11 @@ f20872(::Val, ::Val) = false
 @test which(f20872, Tuple{Val,Val{N}} where N).sig == Tuple{typeof(f20872), Val, Val}
 @test_throws ErrorException which(f20872, Tuple{Any,Val{N}} where N)
 @test which(Tuple{typeof(f20872), Val{1}, Val{2}}).sig == Tuple{typeof(f20872), Val, Val}
+
+# issue #64245
+@test_throws ErrorException which(Tuple{})
+@test !Core._hasmethod(Tuple{})
+@test Base.method_instance(Tuple{}) === nothing
 
 # @locals
 using Base: @locals

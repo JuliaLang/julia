@@ -72,7 +72,10 @@ end
 
 is_op_suffix_char(c::AbstractChar) = isvalid(c) && ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0
 
-_isoperator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
+# How names classify as operators (for printing). These ask the runtime's
+# frontend, for bootstrapping: once Base has loaded JuliaSyntax, Base.jl
+# replaces them with ones that ask it (`JuliaSyntax.operator_info`).
+_isoperator(s) = ccall(:jl_frontend_is_operator, Cint, (Cstring,), s) != 0
 
 """
     isoperator(s::Symbol)
@@ -98,9 +101,9 @@ julia> Meta.isunaryoperator(:-), Meta.isunaryoperator(:√), Meta.isunaryoperato
 (true, true, false)
 ```
 """
-isunaryoperator(s::Symbol) = ccall(:jl_is_unary_operator, Cint, (Cstring,), s) != 0
-is_unary_and_binary_operator(s::Symbol) = ccall(:jl_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
-is_syntactic_operator(s::Symbol) = ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s) != 0
+isunaryoperator(s::Symbol) = ccall(:jl_frontend_is_unary_operator, Cint, (Cstring,), s) != 0
+is_unary_and_binary_operator(s::Symbol) = ccall(:jl_frontend_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
+is_syntactic_operator(s::Symbol) = ccall(:jl_frontend_is_syntactic_operator, Cint, (Cstring,), s) != 0
 
 """
     isbinaryoperator(s::Symbol)

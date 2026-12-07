@@ -101,13 +101,6 @@ if isempty(tests)
     exit()
 end
 
-const max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
-    parse(Int, ENV["JULIA_TEST_MAXRSS_MB"]) * 2^20
-else
-    typemax(Csize_t)
-end
-limited_worker_rss = max_worker_rss != typemax(Csize_t)
-
 # Check all test files exist
 isfiles = isfile.(test_path.(tests) .* ".jl")
 if !all(isfiles)
@@ -142,10 +135,6 @@ end
 # replaced once they finish. Without workers they run after all other tests instead, in
 # this order (see below)
 const recycle_worker_tests = ["Pkg", "precompile", "threads", "SparseArrays", "SuiteSparse"]
-
-# In a constrained memory environment, run the "distributed" test after all other tests
-# since it starts a lot of workers and can easily exceed the maximum memory
-limited_worker_rss && move_to_node1("Distributed")
 
 # Start the longest tests first, so that they don't end up running alone at the end while
 # the other workers sit idle. Roughly in decreasing order of their duration on CI (Linux,
@@ -192,6 +181,21 @@ cd(@__DIR__) do
     # not use them and run all tests in this process, e.g. to run a test under a debugger.
     # Otherwise, we use worker processes if and only if `net_on` is true.
     use_workers = Base.get_bool_env("JULIA_TEST_USE_MULTIPLE_WORKERS", net_on; throw=true)
+    # Workers whose RSS exceeds this are replaced. Without workers nothing can replace
+    # this process, so there is no limit unless one is requested.
+    # The limit is a `UInt64` so that it does not overflow on 32-bit builds.
+    MiB = UInt64(2)^20
+    max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
+        parse(UInt64, ENV["JULIA_TEST_MAXRSS_MB"]) * MiB
+    elseif !use_workers
+        typemax(UInt64)
+    else
+        MiB * if Sys.WORD_SIZE == 64
+            3800
+        else # 32-bit builds
+            1536
+        end
+    end
     # Number of workers that run tests. A serial run still uses one worker, so that this
     # process only coordinates and the worker can be replaced (see `max_worker_rss` and
     # `recycle_worker_tests`). If workers are not allowed, or if all tests only run on
