@@ -72,8 +72,8 @@ function expand_exprquote(ctx, st)
     if head(st) === :$
         numchildren(st) != 1 && throw(LoweringError(
             st, raw"More than one value in bare `$` expression"))
-        head(st[1]) === :... && throw(LoweringError(
-            st, raw"unexpected `...` in bare `$` expression"))
+        # `:($(xs...))` is the values of `xs`, spliced into the call that it is
+        # an argument of, as with flisp (from `Expr`s, where it is not in parens)
         return st[1]
     end
     eqset = Set{ExprQuote}() # theoretically ExprQuote can show up in input
@@ -220,6 +220,15 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     # `ctx.world === typemax(UInt)` is our sentinel for "latest world"
     macro_world = ctx.world === typemax(UInt) ? Base.get_world_counter() : ctx.world
     has_new_macro = hasmethod(macfunc, Tuple{typeof(mctx), typeof.(raw_args)...}; world=macro_world)
+    if has_new_macro
+        # A new-style macro takes a `MacroContext` (as one defined with `macro`
+        # does): a method that takes anything first is that of a callable object
+        # bound as an old-style macro, which takes `__source__` there
+        m = Base._which(Base.signature_type(macfunc, Tuple{typeof(mctx), typeof.(raw_args)...});
+                        world=macro_world).method
+        sig = Base.unwrap_unionall(m.sig)::DataType
+        has_new_macro = length(sig.parameters) < 2 || sig.parameters[2] !== Any
+    end
 
     if has_new_macro
         macro_args = Any[mctx, raw_args...]
@@ -307,7 +316,8 @@ function apply_expansion_layer(ctx, st::SyntaxTree, sc_in::SyntaxContext, done,
     out = if is_leaf(st)
         st.context !== sc ? @mknode(st; context=sc) : st
     elseif k === :escape && absorb_esc
-        if numchildren(st) !== 1
+        # (flisp ignores any but the first argument, which old macros rely on)
+        if numchildren(st) < 1 || (numchildren(st) > 1 && !is_flisp_compat(sc))
             throw(LoweringError(st, "`escape` requires one argument"))
         elseif is_base_layer(sc)
             throw(LoweringError(st, "`escape` node in outer context"))
