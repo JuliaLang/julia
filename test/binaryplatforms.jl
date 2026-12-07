@@ -681,6 +681,66 @@ end
     @test !platforms_match(parse(Platform, "wasm32-unknown-wasip2"), p)
     @test !platforms_match(Platform("wasm64", "wasi"), p)
 
+    # No `call_abi`: WebAssembly's ABI is in the arch
+    @test call_abi(p) === nothing
+    @test_throws ArgumentError Platform("wasm32", "wasi"; call_abi = "gc", validate_strict = true)
+    @test_throws ArgumentError Platform("wasm32", "wasi"; call_abi = "eabihf", validate_strict = true)
+
+    # Standalone: no host runtime, LLVM's `unknown` OS
+    s = Platform("wasm32", "standalone")
+    @test triplet(s) == "wasm32-unknown-unknown"
+    @test parse(Platform, "wasm32-unknown-unknown") == s
+    @test triplet(parse(Platform, "wasm64-unknown-unknown")) == "wasm64-unknown-unknown"
+    @test platform_name(s) == "Standalone"
+    @test call_abi(s) === nothing
+    @test os_version(s) === nothing
+    @test Platform("wasm32", "standalone"; validate_strict = true) isa Platform
+    @test !platforms_match(s, p)
+    @test !platforms_match(s, Platform("wasm32", "wasi"))
+    @test !platforms_match(s, e)
+    @test_throws ArgumentError Platform("wasm32", "standalone"; os_version = v"1", validate_strict = true)
+    @test_throws ArgumentError Platform("x86_64", "standalone"; validate_strict = true)
+    # The generic `-unknown` OS fallback stays unparsable
+    @test_throws ArgumentError parse(Platform, "wasm32-unknown")
+    @test_throws ArgumentError parse(Platform, "x86_64-unknown")
+
+    # WasmGC: arches of their own, spelled as Rust spells wasm variants
+    g = Platform("wasm32gc", "standalone")
+    @test triplet(g) == "wasm32gc-unknown-unknown"
+    @test parse(Platform, "wasm32gc-unknown-unknown") == g
+    @test parse(Platform, "wasm32gc-unknown-unknown"; validate_strict = true) == g
+    @test triplet(parse(Platform, "wasm64gc-unknown-unknown")) == "wasm64gc-unknown-unknown"
+    @test arch(g) == "wasm32gc"
+    @test call_abi(g) === nothing
+    @test wordsize(g) == 32
+    @test wordsize(Platform("wasm64gc", "standalone")) == 64
+    @test platform_name(g) == "Standalone"
+    @test sprint(show, MIME("text/plain"), g) isa String
+    @test Platform("wasm32gc", "standalone"; validate_strict = true) isa Platform
+    # WasmGC never matches linear memory, nor the other word size
+    @test !platforms_match(g, s)
+    @test !platforms_match(s, g)
+    @test !platforms_match(g, Platform("wasm64gc", "standalone"))
+    # WasmGC on WASI, with or without a preview
+    gw = Platform("wasm32gc", "wasi"; os_version = v"1")
+    @test triplet(gw) == "wasm32gc-unknown-wasip1"
+    @test parse(Platform, "wasm32gc-unknown-wasip1") == gw
+    @test triplet(Platform("wasm32gc", "wasi")) == "wasm32gc-unknown-wasi"
+    @test parse(Platform, "wasm32gc-unknown-wasi") == Platform("wasm32gc", "wasi")
+    @test Platform("wasm32gc", "wasi"; validate_strict = true) isa Platform
+    @test platforms_match(Platform("wasm32gc", "wasi"), gw)
+    @test !platforms_match(gw, p)
+    @test !platforms_match(gw, Platform("wasm32", "wasi"))
+    @test !platforms_match(gw, g)
+    # Emscripten is C on linear memory, with no WasmGC ABI
+    @test_throws ArgumentError Platform("wasm32gc", "emscripten"; validate_strict = true)
+    @test_throws ArgumentError parse(Platform, "wasm64gc-unknown-emscripten"; validate_strict = true)
+    @test_throws ArgumentError Platform("wasm32gc", "standalone"; os_version = v"1", validate_strict = true)
+    @test_throws ArgumentError Platform("wasm32gc", "linux"; validate_strict = true)
+    # WasmGC is not a `-gc` suffix
+    @test_throws ArgumentError parse(Platform, "wasm32-unknown-unknown-gc")
+    @test_throws ArgumentError parse(Platform, "wasm32-unknown-wasip1-gc")
+
     # Extra tags round-trip as for any platform
     q = Platform("wasm64", "wasi"; os_version = v"1", wasm_abi = "lp64")
     @test parse(Platform, triplet(q)) == q

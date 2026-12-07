@@ -222,11 +222,11 @@ end
 function validate_tags(tags::Dict)
     throw_invalid_key(k) = throw(ArgumentError("Key \"$(k)\" cannot have value \"$(tags[k])\""))
     # Validate `arch`
-    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64", "wasm32", "wasm64")
+    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64", "wasm32", "wasm64", "wasm32gc", "wasm64gc")
         throw_invalid_key("arch")
     end
     # Validate `os`
-    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows", "wasi", "emscripten")
+    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows", "wasi", "emscripten", "standalone")
         throw_invalid_key("os")
     end
     # Validate `os`/`arch` combination
@@ -238,8 +238,16 @@ function validate_tags(tags::Dict)
         throw_os_mismatch()
     end
     # WebAssembly runs only on the WebAssembly OSes, and they only on it
-    if (tags["os"] ∈ ("wasi", "emscripten")) != (tags["arch"] ∈ ("wasm32", "wasm64"))
+    if (tags["os"] ∈ ("wasi", "emscripten", "standalone")) != (tags["arch"] ∈ ("wasm32", "wasm64", "wasm32gc", "wasm64gc"))
         throw_os_mismatch()
+    end
+    # WasmGC (the `gc` arches) has no Emscripten ABI; Emscripten is C on linear memory
+    if tags["os"] == "emscripten" && tags["arch"] ∈ ("wasm32gc", "wasm64gc")
+        throw_os_mismatch()
+    end
+    # Standalone WebAssembly has no host runtime, so nothing to version
+    if tags["os"] == "standalone" && haskey(tags, "os_version")
+        throw_invalid_key("os_version")
     end
 
     # Validate `os`/`libc` combination
@@ -472,6 +480,7 @@ const platform_names = Dict(
     "openbsd" => "OpenBSD",
     "wasi" => "WASI",
     "emscripten" => "Emscripten",
+    "standalone" => "Standalone",
     nothing => "Unknown",
 )
 
@@ -549,7 +558,7 @@ julia> wordsize(Platform("x86_64", "macos"))
 64
 ```
 """
-wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l", "wasm32")) ? 32 : 64
+wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l", "wasm32", "wasm32gc")) ? 32 : 64
 
 """
     triplet(p::AbstractPlatform)
@@ -639,6 +648,9 @@ function os_str(p::AbstractPlatform)
         end
     elseif os(p) == "emscripten"
         return "-unknown-emscripten"
+    elseif os(p) == "standalone"
+        # No host runtime: LLVM's and Rust's `wasm32-unknown-unknown`
+        return "-unknown-unknown"
     else
         return "-unknown"
     end
@@ -682,6 +694,9 @@ const arch_mapping = Dict(
     "riscv64" => "(rv64|riscv64)",
     "wasm32" => "wasm32",
     "wasm64" => "wasm64",
+    # WasmGC, spelled in the arch as Rust does for its wasm variants (`wasm32v1`)
+    "wasm32gc" => "wasm32gc",
+    "wasm64gc" => "wasm64gc",
 )
 # Keep this in sync with `CPUID.ISAs_by_family`
 # These are the CPUID side of the microarchitectures targeted by GCC flags in BinaryBuilder.jl
@@ -721,6 +736,7 @@ const os_mapping = Dict(
     "linux" => "-(.*-)?linux",
     "wasi" => "-(.*-)?wasi(p\\d+)?",
     "emscripten" => "-(.*-)?emscripten",
+    "standalone" => "-unknown-unknown",
 )
 const libc_mapping = Dict(
     "libc_nothing" => "",
