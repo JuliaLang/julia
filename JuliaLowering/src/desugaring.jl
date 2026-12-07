@@ -275,7 +275,7 @@ function sink_assignment(ctx, srcref, lhs, rhs)
     if head(rhs) == :block && numchildren(rhs) > 0
         @ast ctx srcref [:block
             rhs[1:end-1]...
-            [:(=) lhs rhs[end]]
+            sink_assignment(ctx, rhs[end], lhs, rhs[end])
         ]
     else
         @ast ctx srcref [:(=) lhs rhs]
