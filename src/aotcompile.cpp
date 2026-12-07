@@ -645,6 +645,14 @@ static bool canPartition(const Function &F)
            !F.hasFnAttribute(Attribute::InlineHint);
 }
 
+// Each shard can keep its own copy of a call-only helper unless the image
+// needs a shared address for a relocation slot or a function-table entry.
+static bool isHelper(const Function &F)
+{
+    return isCallOnlyHelper(F) &&
+           !F.hasFnAttribute("julia.mv.reloc") && !F.hasFnAttribute("julia.mv.fvar");
+}
+
 // this builds the object file portion of the sysimage files for fast startup
 // `external_linkage` create linkages between pkgimages.
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -1288,12 +1296,16 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
             }
         } else {
             // Local global values are not partitioned
+            if (GV.hasLocalLinkage())
+                continue;
             if (!GVNames.count(GV.getName())) {
                 bad = true;
                 dbgs() << "Global " << GV << " not in any partition\n";
             }
             for (ConstantUses<GlobalValue> uses(const_cast<GlobalValue*>(&GV), const_cast<Module&>(M)); !uses.done(); uses.next()) {
                 auto val = uses.get_info().val;
+                if (val->hasLocalLinkage())
+                    continue;
                 if (!GVNames.count(val->getName())) {
                     bad = true;
                     dbgs() << "Global " << val->getName() << " used by " << GV.getName() << ", which is not in any partition\n";
@@ -1385,6 +1397,10 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
         // assigned round-robin once the code partitions are settled.
         if (isCoverageCounter(G))
             continue;
+        if (auto F = dyn_cast<Function>(&G)) {
+            if (isHelper(*F) && !fvars.count(F))
+                continue;
+        }
         // Currently ccallable global aliases have extern linkage, we only want to make the
         // internally linked functions/global variables extern+hidden
         if (G.hasLocalLinkage()) {
@@ -1405,10 +1421,9 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
             auto val = uses.get_info().val;
             auto idx = partitioner.node_map.find(val);
             if (idx == partitioner.node_map.end()) {
-                // only coverage counters are deliberately left out of the
-                // partitioning above; anything else is a global that
-                // partitionModule failed to account for
-                assert(isCoverageCounter(*val) && "unpartitioned global that is not a coverage counter");
+                // Coverage counters get a partition later. Call-only helpers stay
+                // local to each shard.
+                assert((isCoverageCounter(*val) || val->hasLocalLinkage()) && "unpartitioned global that is not a coverage counter");
                 continue;
             }
             partitioner.merge(i, idx->second);
