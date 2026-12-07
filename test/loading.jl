@@ -3315,3 +3315,163 @@ end
         @test !occursin("WARNING", String(take!(err)))
     end
 end
+
+@testset "--cache" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), """
+            [deps]
+            Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+            """)
+        script = joinpath(dir, "script.jl")
+        included = joinpath(dir, "included.jl")
+        write(included, "f(x) = x + 1\n")
+        write(script, """
+            push!(Base.package_callbacks, p -> p.name == "ScriptCache" && println("callback"))
+            using Printf: @sprintf
+            include($(repr(included)))
+            println(@sprintf("%5.1f", Float16(2.5)), " ", reduce(+, (Int8(1), Int16(2), f(Int32(3)))))
+            print(any(p -> p.name == "ScriptCache", keys(Base.loaded_modules)))
+            """)
+        sep = Sys.iswindows() ? ';' : ':'
+        julia(args...) = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $args`,
+                                "JULIA_DEPOT_PATH" => depot * sep)
+        cmd = julia("--cache", script)
+        out = "  2.5 7\n"
+        compiled = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "ScriptCache")
+        # the name a script's files start with, from the environment the runs use
+        entry(s) = readchomp(julia("-e", "print(Base.cache_file_entry(Base.ScriptCache.image_id($(repr(s))))[2])"))
+        files() = isdir(compiled) ? readdir(compiled) : String[]
+        images(s) = (e = entry(s); filter(f -> startswith(f, e * "_") && endswith(f, ".ji"), files()))
+        # off unless asked for, and when package images can't be written
+        @test readchomp(julia(script)) == out * "false"
+        @test readchomp(julia("--cache", "--compiled-modules=no", script)) == out * "false"
+        @test readchomp(julia("--cache", "--pkgimages=existing", script)) == out * "false"
+        @test isempty(files())
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr = err)) == out * "false"
+        @test isempty(take!(err))
+        image = only(images(script))
+        @test isfile(Base.ocachefile_from_cachefile(joinpath(compiled, image)))
+        # its source stays with it, so that it is not taken for the image of a removed package
+        @test isfile(joinpath(compiled, entry(script) * ".jl"))
+        _, (includes, _, requires) = Base.parse_cache_header(joinpath(compiled, image))
+        @test Base.PkgId(Base.UUID("de0858da-6303-5e67-8744-51eddeeeb8d7"), "Printf") in last.(requires)
+        @test script in [inc.filename for inc in includes]
+        @test included in [inc.filename for inc in includes]
+        # later runs load the image and give the same output
+        @test readchomp(cmd) == out * "true"
+        @test readchomp(julia("--cache=no", script)) == out * "false"
+        # including code for types with values in them, such as the format of `@sprintf`
+        compiles = IOBuffer()
+        run(pipeline(julia("--cache", "--trace-compile=stderr", script); stdout = devnull, stderr = compiles))
+        @test !occursin("Printf.format", String(take!(compiles)))
+        # a copy of the script, which could include other files, has its own image
+        copied = joinpath(dir, "copied.jl")
+        cp(script, copied)
+        @test entry(copied) != entry(script)
+        @test readchomp(julia("--cache", copied)) == out * "false"
+        @test length(images(copied)) == 1
+        # a change to an included file still loads the image, and builds a newer one
+        write(included, "f(x) = x + one(x)\n")
+        @test readchomp(cmd) == out * "true"
+        newer = only(setdiff(images(script), [image]))
+        @test readchomp(cmd) == out * "true"
+        @test images(script) == sort([image, newer])
+        # the next build removes the older images that no run has loaded
+        write(included, "f(x) = x + 1\n")
+        @test readchomp(cmd) == out * "true"
+        @test !(image in images(script))
+        @test length(images(script)) == 2
+        @test readchomp(cmd) == out * "true"
+        # a newer image keeps what the older one held, though the run that built it didn't compile it
+        grow = joinpath(dir, "grow.jl")
+        first_version = "print(sum(abs2, Float16[1.5, 2]))"
+        write(grow, first_version)
+        @test readchomp(julia("--cache", grow)) == "6.25"
+        write(grow, "print(sum(abs2, Int8[1, 2]))")
+        @test readchomp(julia("--cache", grow)) == "5"
+        write(grow, first_version)
+        traced(flag) = (err = IOBuffer(); read(pipeline(julia(flag, "--trace-compile=stderr", grow); stderr = err)); String(take!(err)))
+        @test occursin("Float16", traced("--cache=no"))
+        @test !occursin("Float16", traced("--cache"))
+        # a damaged image is built again by the next run, rather than crashing the run
+        damaged = images(script)
+        for f in damaged
+            bytes = read(joinpath(compiled, f))
+            bytes[1:16] .= 0xff
+            write(joinpath(compiled, f), bytes)
+        end
+        @test readchomp(cmd) == out * "false"
+        @test readchomp(cmd) == out * "true"
+        @test isdisjoint(images(script), damaged)
+        # the build evaluates no code from the run's data
+        marker = joinpath(dir, "injected")
+        inject = joinpath(dir, "inject.jl")
+        write(inject, """
+            g(::Val{:a}) = "a"
+            g(::Val) = "other"
+            print(g(Val(Symbol($(repr("x\nprecompile(run(`touch " * marker * "`))\n"))))))
+            """)
+        @test readchomp(julia("--cache", inject)) == "other"
+        @test !ispath(marker)
+        # a script that is not a regular file is read by the run alone. On Linux, /dev/stdin of a
+        # file resolves to that file, so it can use the file's cache. FreeBSD may have no /dev/stdin.
+        if Sys.islinux() || Sys.isapple()
+            @test startswith(readchomp(pipeline(julia("--cache", "/dev/stdin"); stdin = script)), out)
+        end
+        # an included file that is removed after the run keeps the image, instead of a build every run
+        temp = joinpath(dir, "temp.jl")
+        write(temp, "d = mktempdir(); write(joinpath(d, \"t.jl\"), \"k() = 3\"); include(joinpath(d, \"t.jl\")); using Printf; print(@sprintf(\"%d\", k()))")
+        @test readchomp(julia("--cache", temp)) == "3"
+        before = images(temp)
+        @test length(before) == 1
+        @test readchomp(julia("--cache", temp)) == "3"
+        @test readchomp(julia("--cache", temp)) == "3"
+        @test images(temp) == before
+        # an exit from a task on the only default thread doesn't wait for the build it would run
+        spawned = joinpath(dir, "spawned.jl")
+        write(spawned, "using Printf; print(@sprintf(\"%d\", 4)); wait(Threads.@spawn exit(0))")
+        p = run(pipeline(julia("-t1,1", "--cache", spawned); stdout = devnull); wait = false)
+        @test timedwait(() -> process_exited(p), 120) === :ok
+        process_exited(p) || kill(p, Base.SIGKILL)
+        @test success(p)
+        @test length(images(spawned)) == 1
+        # a build killed from outside, here by the script, is tried again by the next run
+        if !Sys.iswindows()
+            once = joinpath(dir, "killed_once")
+            kills = joinpath(dir, "kills.jl")
+            write(kills, """
+                using Printf; print(@sprintf("%d", 5))
+                isfile($(repr(once))) || (touch($(repr(once))); run(ignorestatus(`pkill -TERM -P \$(getpid())`)))
+                """)
+            @test readchomp(julia("--cache", kills)) == "5"
+            @test isempty(images(kills))
+            @test readchomp(julia("--cache", kills)) == "5"
+            @test length(images(kills)) == 1
+        end
+        # a run that fails saves nothing
+        before = images(script)
+        write(script, read(script, String) * "\nexit(1)\n")
+        @test !success(cmd)
+        @test images(script) == before
+        # on Windows a loaded library that is removed is renamed to jl_<random>_<name> instead
+        @test !any(f -> startswith(f, "jl_") && !endswith(f, ".dll"), files())
+        # an edited script still loads the image, and builds a newer one
+        write(script, replace(read(script, String), "exit(1)" => "# edited"))
+        @test readchomp(cmd) == out * "true"
+        @test readchomp(cmd) == out * "true"
+        @test length(setdiff(images(script), before)) == 1
+        # a script that loads a package extension
+        withext = joinpath(dir, "withext.jl")
+        write(withext, """
+            using HasExtensions, ExtDep
+            print(HasExtensions.ext_loaded, any(p -> p.name == "ScriptCache", keys(Base.loaded_modules)))
+            """)
+        extenv = joinpath(@__DIR__, "project", "Extensions", "EnvWithHasExtensions")
+        extrun() = readchomp(pipeline(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$extenv --cache $withext`,
+                                             "JULIA_DEPOT_PATH" => depot * sep); stderr = devnull))
+        @test extrun() == "truefalse"
+        @test extrun() == "truetrue"
+    end
+end

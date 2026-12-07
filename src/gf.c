@@ -4418,13 +4418,35 @@ JL_DLLEXPORT void jl_force_trace_compile_timing_disable(void)
     jl_atomic_fetch_add(&jl_force_trace_compile_timing_enabled, -1);
 }
 
+// Writes the `precompile` statement of a signature to a new memory stream. Returns 0, and
+// closes the stream, if no statement can express the signature.
+int jl_format_precompile_statement(ios_t *s, jl_value_t *sig) JL_NOTSAFEPOINT
+{
+    if (jl_has_free_typevars(sig))
+        return 0;
+    ios_mem(s, 0);
+    ios_puts("precompile(", s);
+    jl_static_show((JL_STREAM*)s, sig);
+    ios_puts(")", s);
+    // a name can hold a line break, which would split the statement in two
+    if (memchr(s->buf, '\n', s->size) || memchr(s->buf, '\r', s->size)) {
+        ios_close(s);
+        return 0;
+    }
+    return 1;
+}
+
 static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
 {
     static ios_t f_precompile;
     static JL_STREAM* s_precompile = NULL;
     jl_method_t *def = mi->def.method;
     uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
-    if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
+    int trace = force_trace_compile != 0 || jl_options.trace_compile != NULL;
+    // the statements of everything this compile emitted, not just of its root
+    if (jl_atomic_load_relaxed(&jl_precompile_statement_stream) != NULL)
+        jl_flush_precompile_statements();
+    if (!trace)
         return;
     if (!jl_is_method(def) || jl_is_builtinfunc(def))
         return;
@@ -4443,14 +4465,14 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
             s_precompile = (JL_STREAM*) &f_precompile;
         }
     }
-    if (!jl_has_free_typevars(mi->specTypes)) {
+    ios_t statement;
+    if (jl_format_precompile_statement(&statement, mi->specTypes)) {
         if (is_recompile && s_precompile == JL_STDERR && jl_options.color != JL_OPTIONS_COLOR_OFF)
             jl_printf(s_precompile, "\e[33m");
         if (force_trace_compile || jl_options.trace_compile_timing)
             jl_printf(s_precompile, "#= %6.1f ms =# ", compilation_time / 1e6);
-        jl_printf(s_precompile, "precompile(");
-        jl_static_show(s_precompile, mi->specTypes);
-        jl_printf(s_precompile, ")");
+        jl_uv_puts(s_precompile, statement.buf, statement.size);
+        ios_close(&statement);
         if (is_recompile) {
             jl_printf(s_precompile, " # recompile");
             if (s_precompile == JL_STDERR && jl_options.color != JL_OPTIONS_COLOR_OFF) {
