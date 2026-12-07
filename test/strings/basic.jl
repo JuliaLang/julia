@@ -1646,6 +1646,8 @@ end
                 ok &= Base._isvalid_utf8_avx2(p, length(v)) in (valid, nothing)
                 ok &= Base._isvalid_utf8_ssse3(p, length(v)) in (valid, nothing)
             end
+        elseif Sys.ARCH === :aarch64
+            ok &= GC.@preserve b Base._isvalid_utf8_neon(pointer(b) + skip, length(v)) == valid
         end
         return ok
     end
