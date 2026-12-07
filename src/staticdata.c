@@ -1777,6 +1777,67 @@ static void record_external_fns(jl_serializer_state *s, arraylist_t *external_fn
 #endif
 }
 
+static void write_fptr_record(ios_t *f, int32_t id, reloc_t value) JL_NOTSAFEPOINT
+{
+    ios_ensureroom(f, id * sizeof(void*));
+    ios_seek(f, (id - 1) * sizeof(void*));
+    write_reloc_t(f, value);
+#ifdef _P64
+    if (sizeof(reloc_t) < 8)
+        write_padding(f, 8 - sizeof(reloc_t));
+#endif
+}
+
+static int compare_ext_native(const void *a, const void *b) JL_NOTSAFEPOINT
+{
+    const int32_t *x = (const int32_t*)a, *y = (const int32_t*)b;
+    return (x[1] > y[1]) - (x[1] < y[1]);
+}
+
+// Find the CodeInstances from earlier images that this image has native code for.
+// The image keeps no copy of them, so the code is attached to them when it is loaded.
+static void collect_external_native(jl_array_t *cis, arraylist_t *ids) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    if (!native_functions)
+        return;
+    size_t n;
+    jl_get_llvm_cis(native_functions, &n, NULL);
+    if (n == 0)
+        return;
+    jl_code_instance_t **all = (jl_code_instance_t**)malloc_s(n * sizeof(void*));
+    jl_get_llvm_cis(native_functions, &n, all);
+    // three numbers per entry: the invoke and specptr function ids, then the position in the list
+    int32_t *entries = (int32_t*)malloc_s(n * 3 * sizeof(int32_t));
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        jl_code_instance_t *ci = all[i];
+        if (!jl_object_in_image((jl_value_t*)ci) || !jl_is_method(jl_get_ci_mi(ci)->def.method))
+            continue;
+        // without its own source, the code came from a new inference whose edges the image
+        // does not keep, so nothing would check them when the image is loaded
+        jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
+        if (!(src && (jl_is_string(src) || jl_is_code_info(src))))
+            continue;
+        int32_t invokeptr_id = 0, specfptr_id = 0;
+        jl_get_function_id(native_functions, ci, &invokeptr_id, &specfptr_id);
+        if (specfptr_id <= 0)
+            continue;
+        entries[3 * m] = invokeptr_id;
+        entries[3 * m + 1] = specfptr_id;
+        entries[3 * m + 2] = (int32_t)i;
+        m++;
+    }
+    // sort by function index, so the image does not depend on pointer order
+    qsort(entries, m, 3 * sizeof(int32_t), compare_ext_native);
+    for (size_t j = 0; j < m; j++) {
+        jl_array_ptr_1d_push(cis, (jl_value_t*)all[entries[3 * j + 2]]);
+        arraylist_push(ids, (void*)(intptr_t)entries[3 * j]);
+        arraylist_push(ids, (void*)(intptr_t)entries[3 * j + 1]);
+    }
+    free(entries);
+    free(all);
+}
+
 jl_value_t *jl_find_ptr = NULL;
 // The main function for serializing all the items queued in `serialization_order`
 // (They are also stored in `serialization_queue` which is order-preserving, unlike the hash table used
@@ -2245,23 +2306,11 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                                     fptr_type = (jl_invoke_api_t)-invokeptr_id;
                                     assert(fptr_type != JL_INVOKE_SPECSIG);
                                 } else {
-                                    ios_ensureroom(s->fptr_record, invokeptr_id * sizeof(void*));
-                                    ios_seek(s->fptr_record, (invokeptr_id - 1) * sizeof(void*));
-                                    write_reloc_t(s->fptr_record, (reloc_t)~reloc_offset);
-#ifdef _P64
-                                    if (sizeof(reloc_t) < 8)
-                                        write_padding(s->fptr_record, 8 - sizeof(reloc_t));
-#endif
+                                    write_fptr_record(s->fptr_record, invokeptr_id, (reloc_t)~reloc_offset);
                                 }
                                 if (specfptr_id) {
                                     assert(specfptr_id > invokeptr_id && specfptr_id > 0);
-                                    ios_ensureroom(s->fptr_record, specfptr_id * sizeof(void*));
-                                    ios_seek(s->fptr_record, (specfptr_id - 1) * sizeof(void*));
-                                    write_reloc_t(s->fptr_record, reloc_offset);
-#ifdef _P64
-                                    if (sizeof(reloc_t) < 8)
-                                        write_padding(s->fptr_record, 8 - sizeof(reloc_t));
-#endif
+                                    write_fptr_record(s->fptr_record, specfptr_id, reloc_offset);
                                 }
                             }
                         }
@@ -2757,7 +2806,39 @@ static jl_value_t *jl_delayed_reloc(jl_serializer_state *s, uintptr_t offset) JL
 }
 
 
-static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
+// The code for function i, preferring the clone for this CPU.
+// The scan resumes from clone_idx, so lookups in increasing order take linear time overall.
+static void *image_fptr(const jl_image_fptrs_t *fvars, uint32_t i, uint32_t *clone_idx) JL_NOTSAFEPOINT
+{
+    if (*clone_idx > 0 && (fvars->clone_idxs[*clone_idx - 1] & jl_sysimg_val_mask) >= i)
+        *clone_idx = 0;
+    for (; *clone_idx < fvars->nclones; (*clone_idx)++) {
+        uint32_t idx = fvars->clone_idxs[*clone_idx] & jl_sysimg_val_mask;
+        if (idx < i)
+            continue;
+        if (idx == i)
+            return fvars->clone_ptrs[*clone_idx];
+        break;
+    }
+    return fvars->ptrs[i];
+}
+
+// Give a CodeInstance from an earlier image the native code this image has for it, in the
+// same way the JIT publishes its code. No lock is needed: whoever sets the specptr first wins.
+static void attach_image_code(jl_code_instance_t *ci, int32_t invoke_id, void *invoke, void *spec) JL_NOTSAFEPOINT
+{
+    void *prev = NULL;
+    if (!jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, spec))
+        return;
+    if (invoke_id > 0)
+        jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
+    else
+        invoke = (void*)jl_invoke_api_callptr((jl_invoke_api_t)-invoke_id);
+    jl_atomic_store_release(&ci->invoke, (jl_callptr_t)invoke);
+    jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR | JL_CI_FLAGS_FROM_IMAGE);
+}
+
+static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image, jl_array_t *ext_cis, int32_t *ext_ids)
 {
     jl_image_fptrs_t fvars = image->fptrs;
     // make these NULL now so we skip trying to restore GlobalVariable pointers later
@@ -2773,6 +2854,7 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
     // These will become MethodInstance references, but they start out as a list of
     // offsets into `s` for CodeInstances
     jl_code_instance_t **linfos = (jl_code_instance_t**)&s->fptr_record->buf[0];
+    size_t n_ext = ext_cis && ext_ids ? jl_array_nrows(ext_cis) : 0;
     uint32_t clone_idx = 0;
     for (i = 0; i < img_fvars_max; i++) {
         reloc_t offset = *(reloc_t*)&linfos[i];
@@ -2788,15 +2870,7 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
             assert(jl_is_method(jl_get_ci_mi(codeinst)->def.method) && jl_atomic_load_relaxed(&codeinst->invoke) != jl_fptr_const_return);
             assert(specfunc ? jl_atomic_load_relaxed(&codeinst->invoke) != NULL : jl_atomic_load_relaxed(&codeinst->invoke) == NULL);
             linfos[i] = codeinst;
-            void *fptr = fvars.ptrs[i];
-            for (; clone_idx < fvars.nclones; clone_idx++) {
-                uint32_t idx = fvars.clone_idxs[clone_idx] & jl_sysimg_val_mask;
-                if (idx < i)
-                    continue;
-                if (idx == i)
-                    fptr = fvars.clone_ptrs[clone_idx];
-                break;
-            }
+            void *fptr = image_fptr(&fvars, i, &clone_idx);
             if (specfunc) {
                 uint8_t flags = jl_atomic_load_relaxed(&codeinst->flags);
                 flags |= JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR | JL_CI_FLAGS_FROM_IMAGE;
@@ -2810,6 +2884,20 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
                 jl_atomic_store_relaxed(&codeinst->invoke, (jl_callptr_t)fptr);
             }
         }
+    }
+    clone_idx = 0;
+    for (i = 0; i < n_ext; i++) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(ext_cis, i);
+        int32_t invoke_id = ext_ids[2 * i], spec_id = ext_ids[2 * i + 1];
+        assert(spec_id > 0 && invoke_id != 0);
+        void *invoke = NULL;
+        if (invoke_id > 0) {
+            invoke = image_fptr(&fvars, invoke_id - 1, &clone_idx);
+            linfos[invoke_id - 1] = ci;
+        }
+        linfos[spec_id - 1] = ci;
+        assert(spec_id <= img_fvars_max && invoke_id <= img_fvars_max);
+        attach_image_code(ci, invoke_id, invoke, image_fptr(&fvars, spec_id - 1, &clone_idx));
     }
     // Tell LLVM about the native code
     jl_register_fptrs(image->base, &fvars, linfos, img_fvars_max);
@@ -3494,6 +3582,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     arraylist_new(&gvars, 0);
     arraylist_t external_fns;
     arraylist_new(&external_fns, 0);
+    jl_array_t *ext_native_cis = NULL;
+    arraylist_t ext_native_ids;
+    arraylist_new(&ext_native_ids, 0);
     // prepare hash table with any fields the user wanted us to rewrite during serialization
     if (precompile_field_replace) {
         jl_array_t *vals = (jl_array_t*)jl_svecref(precompile_field_replace, 0);
@@ -3618,6 +3709,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
         if (STORE_TYPE_SUPERS)
             s.type_supers = jl_alloc_vec_any(0);
         s.worklist_key = jl_worklist_key(worklist);
+        ext_native_cis = jl_alloc_vec_any(0);
+        collect_external_native(ext_native_cis, &ext_native_ids);
     }
     else {
         get_tags(_tags);
@@ -3667,6 +3760,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
             // Queue the new specializations
             jl_queue_for_serialization(&s, new_ext);
         }
+        if (ext_native_cis)
+            jl_queue_for_serialization(&s, ext_native_cis);
         jl_serialize_reachable(&s);
         // step 1.2: ensure all gvars are part of the sysimage too
         record_gvars(&s, &gvars);
@@ -3760,6 +3855,13 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     { // step 2: build all the sysimg sections
         write_padding(&sysimg, sizeof(uintptr_t));
         jl_write_values(&s);
+        // the table needs a slot for code attached to CodeInstances of earlier images too
+        int32_t ext_max = 0;
+        for (size_t i = 0; i < ext_native_ids.len; i++)
+            if ((int32_t)(intptr_t)ext_native_ids.items[i] > ext_max)
+                ext_max = (int32_t)(intptr_t)ext_native_ids.items[i];
+        if (ext_max * sizeof(void*) > fptr_record.size)
+            write_fptr_record(&fptr_record, ext_max, 0);
         external_fns_begin = write_gvars(&s, &gvars, &external_fns);
     }
 
@@ -3856,6 +3958,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
             jl_write_value(&s, new_ext);
             jl_write_value(&s, s.method_roots_list);
             jl_write_value(&s, s.type_supers);
+            jl_write_value(&s, ext_native_cis);
         }
         write_uint32(f, jl_array_len(s.link_ids_gctags));
         ios_write(f, (char*)jl_array_data(s.link_ids_gctags, uint32_t), jl_array_len(s.link_ids_gctags) * sizeof(uint32_t));
@@ -3866,6 +3969,11 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
         write_uint32(f, jl_array_len(s.link_ids_external_fnvars));
         ios_write(f, (char*)jl_array_data(s.link_ids_external_fnvars, uint32_t), jl_array_len(s.link_ids_external_fnvars) * sizeof(uint32_t));
         write_uint32(f, external_fns_begin);
+        if (s.incremental) {
+            write_uint32(f, ext_native_ids.len);
+            for (size_t i = 0; i < ext_native_ids.len; i++)
+                write_int32(f, (int32_t)(intptr_t)ext_native_ids.items[i]);
+        }
     }
 
     assert(object_worklist.len == 0);
@@ -3882,6 +3990,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     arraylist_free(&s.gctags_list);
     arraylist_free(&gvars);
     arraylist_free(&external_fns);
+    arraylist_free(&ext_native_ids);
     htable_free(&s.method_roots_index);
     htable_free(&field_replace);
     htable_free(&bits_replace);
@@ -4708,8 +4817,10 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     ios_seek(f, LLT_ALIGN(ios_pos(f), 8));
     assert(!ios_eof(f));
     s.s = f;
-    uintptr_t offset_restored = 0, offset_init_order = 0, offset_extext_methods = 0, offset_extext_records = 0, offset_new_ext = 0, offset_method_roots_list = 0, offset_type_supers = 0;
+    uintptr_t offset_restored = 0, offset_init_order = 0, offset_extext_methods = 0, offset_extext_records = 0, offset_new_ext = 0, offset_method_roots_list = 0, offset_type_supers = 0, offset_ext_native = 0;
     jl_array_t *type_supers = NULL; // in the image
+    jl_array_t *ext_native_cis = NULL;
+    int32_t *ext_native_ids = NULL;
     if (!s.incremental) {
         size_t i;
         for (i = 0; tags[i] != NULL; i++) {
@@ -4749,6 +4860,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
         offset_new_ext = jl_read_offset(&s);
         offset_method_roots_list = jl_read_offset(&s);
         offset_type_supers = jl_read_offset(&s);
+        offset_ext_native = jl_read_offset(&s);
     }
     s.buildid_depmods_idxs = depmod_to_imageidx(depmods);
     size_t nlinks_gctags = read_uint32(f);
@@ -4773,6 +4885,11 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     }
     uint32_t external_fns_begin = read_uint32(f);
     if (s.incremental) {
+        size_t n_ext_native_ids = read_uint32(f);
+        if (n_ext_native_ids > 0) {
+            ext_native_ids = (int32_t*)malloc_s(n_ext_native_ids * sizeof(int32_t));
+            ios_read(f, (char*)ext_native_ids, n_ext_native_ids * sizeof(int32_t));
+        }
         assert(restored && init_order && extext_methods && extext_records && internal_methods && method_roots_list);
         *restored = (jl_array_t*)jl_delayed_reloc(&s, offset_restored);
         *init_order = (jl_array_t*)jl_delayed_reloc(&s, offset_init_order);
@@ -4781,6 +4898,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
         (void)(jl_array_t*)jl_delayed_reloc(&s, offset_new_ext);
         *method_roots_list = (jl_array_t*)jl_delayed_reloc(&s, offset_method_roots_list);
         type_supers = (jl_array_t*)jl_delayed_reloc(&s, offset_type_supers);
+        ext_native_cis = (jl_array_t*)jl_delayed_reloc(&s, offset_ext_native);
         *internal_methods = jl_alloc_vec_any(0);
     }
     s.s = NULL;
@@ -5147,7 +5265,8 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     }
 
     s.s = &sysimg;
-    jl_update_all_fptrs(&s, image); // fptr relocs and registration
+    jl_update_all_fptrs(&s, image, ext_native_cis, ext_native_ids); // fptr relocs and registration
+    free(ext_native_ids);
     s.s = NULL;
 
     ios_close(&fptr_record);

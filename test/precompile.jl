@@ -2710,6 +2710,38 @@ precompile_test_harness("Pre-compile Core methods") do load_path
     end
 end
 
+precompile_test_harness("native code for a CodeInstance of an earlier image") do load_path
+    # https://github.com/JuliaLang/julia/issues/58465
+    write(joinpath(load_path, "InlinedOnly58465.jl"),
+          """
+          module InlinedOnly58465
+          g(x) = x * 2 + 1
+          f(x) = g(x) + 1
+          precompile(f, (Int,))
+          end
+          """)
+    write(joinpath(load_path, "Compiles58465.jl"),
+          """
+          module Compiles58465
+          using InlinedOnly58465
+          precompile(InlinedOnly58465.g, (Int,))
+          end
+          """)
+    Base.compilecache(Base.PkgId("InlinedOnly58465"))
+    Base.compilecache(Base.PkgId("Compiles58465"))
+    @eval using InlinedOnly58465
+    invokelatest() do
+        @test Base.method_instance(InlinedOnly58465.g, (Int,)).cache.invoke == C_NULL
+    end
+    @eval using Compiles58465
+    invokelatest() do
+        ci = Base.method_instance(InlinedOnly58465.g, (Int,)).cache
+        @test ci.invoke != C_NULL
+        @test !isdefined(ci, :next)
+        @test InlinedOnly58465.g(1) == 3
+    end
+end
+
 # Test precompilation of generated functions that return opaque closures
 # (with constprop marker set to false).
 precompile_test_harness("Generated Opaque") do load_path
