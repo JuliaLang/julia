@@ -751,8 +751,61 @@ resolution produced for `Expr`s.
 """
 # n.b. relative to the base layer: the root of `s` may itself be from a macro
 # expansion, whose result needs the `hygienic-scope` wrapper too
-syntax_to_hygienic_expr(s::Syntax) =
-    _syntax_to_expr(s, false, base_layer(s.context::SyntaxContext), nothing, true)
+syntax_to_hygienic_expr(s::Syntax, base::ScopeLayer=base_layer(s.context::SyntaxContext)) =
+    _syntax_to_expr(s, false, base, nothing, true, _hoisted_layers(s))
+
+# The layers of the macro expansions whose parts are not in one subtree (as of
+# JuliaLowering's `@inline f(x)`, which puts a variable of its own into the
+# caller's code), each for the smallest subtree with all of them, so that they
+# are in one `hygienic-scope`, which is one expansion (with the caller's parts of
+# that subtree `escape`d), as with flisp
+function _hoisted_layers(s::Syntax)
+    counts = IdDict{Syntax,Dict{ScopeLayer,Int}}()
+    total = _count_layers!(counts, s)
+    hoisted = IdDict{Syntax,ScopeLayer}()
+    _hoist_layers!(hoisted, counts, total, s, (s.context::SyntaxContext).layer)
+    return hoisted
+end
+
+# (not in quoted code, which has no hygiene)
+_is_quoting(s::Syntax) = head(s) === :quote || head(s) === :syntaxinert || head(s) === :inert
+
+function _count_layers!(counts, s::Syntax)
+    d = Dict{ScopeLayer,Int}()
+    l = (s.context::SyntaxContext).layer
+    l === nothing || (d[l] = 1)
+    if !is_leaf(s) && !_is_quoting(s)
+        for c in children(s), (k, v) in _count_layers!(counts, c)
+            d[k] = get(d, k, 0) + v
+        end
+    end
+    counts[s] = d
+    return d
+end
+
+function _hoist_layers!(hoisted, counts, total, s::Syntax, layer)
+    (is_leaf(s) || _is_quoting(s)) && return
+    own = (s.context::SyntaxContext).layer
+    # within such a subtree, the caller's parts that have parts of the expansion
+    # are in its layer too, and those that do not are `escape`d
+    if layer !== nothing && own !== nothing && own !== layer && get(counts[s], layer, 0) > 0 &&
+       something(_escape_depth(layer, own), 0) > 0
+        hoisted[s] = layer
+    end
+    for (l, n) in counts[s]
+        # `s` is the smallest subtree with all of the parts of a layer within the
+        # one that it is in, and not one of them
+        (n >= 2 && n == total[l] && l !== own && layer !== nothing && !haskey(hoisted, s)) || continue
+        d = _escape_depth(l, own === nothing ? layer : own)
+        (d !== nothing && d > 0) || continue
+        any(c -> get(counts[c], l, 0) == n, children(s)) && continue
+        hoisted[s] = l
+    end
+    inner = get(hoisted, s, own)
+    for c in children(s)
+        _hoist_layers!(hoisted, counts, total, c, inner)
+    end
+end
 
 """
     syntax_to_legacy_expr(s::Syntax)
@@ -762,8 +815,8 @@ as macro expansion with legacy scope resolution did for `Expr`s: the variables
 that an expansion binds are renamed apart, and its other names refer to
 globals of the macro's module.
 """
-syntax_to_legacy_expr(s::Syntax) =
-    _resolve_macroscope(_syntax_to_expr(s, false, nothing, base_layer(s.context::SyntaxContext), true))
+syntax_to_legacy_expr(s::Syntax, base::ScopeLayer=base_layer(s.context::SyntaxContext)) =
+    _resolve_macroscope(_syntax_to_expr(s, false, nothing, base, true))
 
 # Legacy scope resolution for `syntax_to_legacy_expr`. Its input is an `Expr`
 # in which the identifiers from macro expansions are marked with their scope
@@ -773,10 +826,18 @@ syntax_to_legacy_expr(s::Syntax) =
 function _resolve_macroscope(@nospecialize(ex))
     vars = Set{Tuple{ScopeLayer,Symbol}}()
     globals = Set{Tuple{ScopeLayer,Symbol}}()
-    _expansion_locals!(vars, globals, ex)
+    plain = Set{Tuple{ScopeLayer,Symbol}}()
+    _expansion_locals!(vars, globals, plain, ex)
     renames = Dict{Tuple{ScopeLayer,Symbol},Symbol}()
     for v in setdiff!(vars, globals)
         renames[v] = gensym(v[2])
+    end
+    # Some names are neither renamed nor globals of the macro's module, as with
+    # flisp: those of the types that an expansion defines (and `new` in their
+    # definitions), which are defined where the expansion is evaluated, and the
+    # keyword arguments of the methods that it defines, which callers name
+    for v in plain
+        renames[v] = v[2]
     end
     return _resolve_macroscope(ex, renames)
 end
@@ -804,7 +865,11 @@ function _resolve_macroscope(@nospecialize(ex), renames::Dict{Tuple{ScopeLayer,S
         return _resolve_quote(ex, 0, renames)
     elseif h === Symbol("hygienic-scope") || h === :escape
         return ex # from the arguments of `toplevel`, kept for their expansion
-    elseif h in (:inert, :meta, :line, :symboliclabel, :symbolicgoto, :module, :import,
+    elseif h === :module && length(args) == 3
+        # the body of a module that an expansion defines refers to the globals of
+        # the macro's module, as with flisp (and its name is plain)
+        return Expr(:module, args[1], _unmark_all(args[2]), rec(args[3]))
+    elseif h in (:inert, :syntaxinert, :meta, :line, :symboliclabel, :symbolicgoto, :module, :import,
                  :using, :export, :public, :inbounds, :boundscheck, :loopinfo,
                  :foreigncall, :cfunction)
         return _unmark_all(ex)
@@ -886,15 +951,20 @@ function _resolve_field(@nospecialize(a), renames)
 end
 
 # The marked variables that the forms in `ex` bind (`vars`), or declare global
-function _expansion_locals!(vars, globals, @nospecialize(ex))
+function _expansion_locals!(vars, globals, plain, @nospecialize(ex))
     ex isa Expr || return
     h = ex.head
     args = ex.args
-    (h === :quote || h === :inert || h === :meta || h === :module || h === :macro_identifier ||
-     h === Symbol("hygienic-scope") || h === :escape) && return
+    (h === :quote || h === :inert || h === :syntaxinert || h === :meta ||
+     h === :macro_identifier || h === Symbol("hygienic-scope") || h === :escape) && return
+    if h === :module
+        length(args) == 3 && _module_locals!(vars, globals, plain, args[3])
+        return
+    end
     if h === :global
         for a in args
             _lhs_vars!(globals, a)
+            _global_decl_values!(vars, globals, plain, a)
         end
         return
     elseif h === :local
@@ -904,7 +974,7 @@ function _expansion_locals!(vars, globals, @nospecialize(ex))
     elseif (h === :(=) || h === :function) && length(args) >= 1
         lhs = args[1]
         if _is_function_signature(lhs) || h === :function
-            _signature_vars!(vars, lhs)
+            _signature_vars!(vars, plain, lhs)
         else
             _lhs_vars!(vars, lhs)
         end
@@ -925,15 +995,46 @@ function _expansion_locals!(vars, globals, @nospecialize(ex))
             _typevar_name!(vars, a)
         end
     elseif h === :struct && length(args) == 3
-        _typedef_name!(vars, args[2])
-        _expansion_locals!(vars, globals, args[3])
+        layer = _typedef_name!(vars, plain, args[2])
+        layer === nothing || push!(plain, (layer, :new))
+        _expansion_locals!(vars, globals, plain, args[3])
         return
     elseif (h === :abstract || h === :primitive) && length(args) >= 1
-        _typedef_name!(vars, args[1])
+        _typedef_name!(vars, plain, args[1])
         return
     end
     for a in args
-        _expansion_locals!(vars, globals, a)
+        _expansion_locals!(vars, globals, plain, a)
+    end
+end
+
+# In the body of a module that an expansion defines, the assignments at its top
+# level are to globals of that module: only the variables of the local scopes in
+# it are renamed (and the names of types and keyword arguments are `plain`)
+function _module_locals!(vars, globals, plain, @nospecialize(ex))
+    ex isa Expr || return
+    h = ex.head
+    if h === :block || h === :toplevel || h === :const
+        foreach(a -> _module_locals!(vars, globals, plain, a), ex.args)
+    elseif h === :(=) && length(ex.args) == 2 && !_is_function_signature(ex.args[1])
+        _expansion_locals!(vars, globals, plain, ex.args[2])
+    else
+        _expansion_locals!(vars, globals, plain, ex)
+    end
+end
+
+# the values and types in `global` declarations (`global x::T = value`), which
+# may bind variables of their own (an expansion assigned to a global)
+function _global_decl_values!(vars, globals, plain, @nospecialize(a))
+    if isexpr(a, :(=), 2)
+        _global_decl_values!(vars, globals, plain, a.args[1])
+        _expansion_locals!(vars, globals, plain, a.args[2])
+    elseif isexpr(a, :(::), 2)
+        _expansion_locals!(vars, globals, plain, a.args[2])
+    elseif isexpr(a, :const, 1)
+        _global_decl_values!(vars, globals, plain, a.args[1])
+    elseif isexpr(a, :tuple)
+        foreach(x -> _global_decl_values!(vars, globals, plain, x), a.args)
     end
 end
 
@@ -945,24 +1046,40 @@ _is_function_signature(@nospecialize(ex)) =
     isexpr(ex, :where) && !isempty(ex.args) && _is_function_signature(ex.args[1]) ||
     isexpr(ex, :(::), 2) && _is_function_signature(ex.args[1])
 
-function _signature_vars!(vars, @nospecialize(sig))
+# The variables of a method definition, as with flisp: its positional arguments
+# (and `self` in the definition of a callable) and static parameters, but not
+# the name of the function (a global), nor its keyword arguments (`plain`)
+function _signature_vars!(vars, plain, @nospecialize(sig))
     if isexpr(sig, :where) && !isempty(sig.args)
         for a in sig.args[2:end]
             _typevar_name!(vars, a)
         end
-        _signature_vars!(vars, sig.args[1])
+        _signature_vars!(vars, plain, sig.args[1])
     elseif isexpr(sig, :(::), 2) && isexpr(sig.args[1], :call)
-        _signature_vars!(vars, sig.args[1])
+        _signature_vars!(vars, plain, sig.args[1])
     elseif isexpr(sig, :call) && !isempty(sig.args)
         f = sig.args[1]
-        _push_var!(vars, f)
-        isexpr(f, :curly) && !isempty(f.args) && _push_var!(vars, f.args[1])
+        if isexpr(f, :curly)
+            for a in f.args[2:end]
+                _typevar_name!(vars, a)
+            end
+        end
         isexpr(f, :(::), 2) && _push_var!(vars, f.args[1])
-        _args_vars!(vars, sig.args[2:end])
+        for a in sig.args[2:end]
+            isexpr(a, :parameters) ? _keyword_names!(plain, a.args) : _args_vars!(vars, Any[a])
+        end
     elseif isexpr(sig, :tuple)
         _args_vars!(vars, sig.args)
-    else
-        _push_var!(vars, sig) # `function f end`
+    end
+end
+
+function _keyword_names!(plain, args)
+    for a in args
+        if _is_marked(a)
+            push!(plain, (a.args[2]::ScopeLayer, a.args[1]::Symbol))
+        elseif isexpr(a, :(::), 2) || isexpr(a, :kw, 2) || isexpr(a, :(=), 2) || isexpr(a, :..., 1)
+            _keyword_names!(plain, Any[a.args[1]])
+        end
     end
 end
 
@@ -1015,37 +1132,71 @@ function _typevar_name!(vars, @nospecialize(tv))
     end
 end
 
-function _typedef_name!(vars, @nospecialize(spec))
+# The name of the type is one of `plain`, and its parameters are `vars`.
+# Returns the scope layer of the name, if it is from an expansion.
+function _typedef_name!(vars, plain, @nospecialize(spec))
     if _is_marked(spec)
-        _push_var!(vars, spec)
+        layer = spec.args[2]::ScopeLayer
+        push!(plain, (layer, spec.args[1]::Symbol))
+        return layer
     elseif isexpr(spec, :curly) && !isempty(spec.args)
-        _typedef_name!(vars, spec.args[1])
+        layer = _typedef_name!(vars, plain, spec.args[1])
         for a in spec.args[2:end]
             _typevar_name!(vars, a)
         end
+        return layer
     elseif isexpr(spec, :<:, 2)
-        _typedef_name!(vars, spec.args[1])
+        return _typedef_name!(vars, plain, spec.args[1])
     end
+    return nothing
 end
 
 # `parent_layer` is the scope layer of the parent of `s`, or `nothing` when not
 # keeping hygiene. With `legacy_base`, the base layer, identifiers from macro
 # expansions are marked with their layer instead (see _resolve_macroscope).
-# `exact_lnns`: the linenodes of blocks are those that `expr_to_syntax` recorded
-# (for macro expansion, whose `Syntax` comes from `Expr`s), rather than ones for
-# the provenance of each child
+# `for_macroexpand`: for macro expansion, whose `Syntax` comes from `Expr`s: the
+# linenodes of blocks are those that `expr_to_syntax` recorded, rather than ones
+# for the provenance of each child, and `(core name)` is `Core.name`, as flisp has
+# it. With `legacy_base`, the parts in a layer out of it (which `escape`s in
+# macro expansion's input go to) are `escape`s, and are not resolved.
 function _syntax_to_expr(s::Syntax, suppress_linenodes::Bool, parent_layer::Union{Nothing,ScopeLayer},
-                         legacy_base::Union{Nothing,ScopeLayer}, exact_lnns::Bool)
-    ex = _syntax_to_expr_(s, suppress_linenodes, parent_layer, legacy_base, exact_lnns)
+                         legacy_base::Union{Nothing,ScopeLayer}, for_macroexpand::Bool,
+                         hoisted::Union{Nothing,IdDict{Syntax,ScopeLayer}}=nothing)
+    if legacy_base !== nothing
+        layer = (s.context::SyntaxContext).layer
+        n = layer === nothing ? nothing : _escape_depth(legacy_base, layer)
+        if n !== nothing && n > 0
+            ex = _syntax_to_expr(s, suppress_linenodes, nothing, layer, for_macroexpand, hoisted)
+            for _ in 1:n
+                ex = Expr(:escape, ex)
+            end
+            return ex
+        end
+    end
+    ex = _syntax_to_expr_(s, suppress_linenodes, parent_layer, legacy_base, for_macroexpand, hoisted)
     parent_layer === nothing && return ex
     is_leaf(s) && head(s) !== :identifier && return ex # nothing to resolve
-    return _rescope_expr(ex, s, parent_layer)
+    return _rescope_expr(ex, s, parent_layer, _layer_of(s, hoisted))
 end
+
+_layer_of(s::Syntax, hoisted) =
+    hoisted === nothing ? (s.context::SyntaxContext).layer : get(hoisted, s, (s.context::SyntaxContext).layer)
 
 _layer_index(layers::Vector{ScopeLayer}, l::ScopeLayer) = findfirst(x -> x === l, layers)
 
-function _rescope_expr(@nospecialize(ex), s::Syntax, parent::ScopeLayer)
-    layer = (s.context::SyntaxContext).layer
+# How many `escape`s out of `base` it takes to get to `layer`, if any do
+function _escape_depth(base::ScopeLayer, layer::ScopeLayer)
+    n = 0
+    l = base
+    while l !== nothing
+        l === layer && return n
+        l = l.escaped
+        n += 1
+    end
+    return nothing
+end
+
+function _rescope_expr(@nospecialize(ex), s::Syntax, parent::ScopeLayer, layer=(s.context::SyntaxContext).layer)
     (layer === nothing || layer === parent) && return ex
     # escape out of the layers of `parent` back to their common ancestor with
     # `layer`, then enter the layers from there to `layer`
@@ -1072,7 +1223,8 @@ function _rescope_expr(@nospecialize(ex), s::Syntax, parent::ScopeLayer)
 end
 
 function _syntax_to_expr_(s::Syntax, suppress_linenodes::Bool, parent_layer::Union{Nothing,ScopeLayer},
-                          legacy_base::Union{Nothing,ScopeLayer}, exact_lnns::Bool)
+                          legacy_base::Union{Nothing,ScopeLayer}, for_macroexpand::Bool,
+                          hoisted::Union{Nothing,IdDict{Syntax,ScopeLayer}}=nothing)
     push_lno!(ex::Expr, lno::LineNumberNode, first::Bool=false) =
         if lno.file !== :var"" || lno.line != 0
             first ? pushfirst!(ex.args, lno) : push!(ex.args, lno)
@@ -1080,8 +1232,8 @@ function _syntax_to_expr_(s::Syntax, suppress_linenodes::Bool, parent_layer::Uni
     h = head(s)
     # the parent layer of children, if keeping hygiene (not inside quoted code,
     # which is data)
-    child_layer = parent_layer === nothing || h === :quote ? nothing :
-        (s.context::SyntaxContext).layer
+    child_layer = parent_layer === nothing || h === :quote || h === :syntaxinert ? nothing :
+        _layer_of(s, hoisted)
     if h === :identifier
         # @assert scope layer is base
         n = Symbol(s.value::String)
@@ -1100,7 +1252,7 @@ function _syntax_to_expr_(s::Syntax, suppress_linenodes::Bool, parent_layer::Uni
         # Expr(s.value).
         isa_lowering_ast_node(v) ? QuoteNode(v) : v
     elseif h === :inert
-        QuoteNode(_syntax_to_expr(s[1], false, nothing, nothing, exact_lnns))
+        QuoteNode(_syntax_to_expr(s[1], false, nothing, nothing, for_macroexpand, hoisted))
     else
         # TODO: should handle post-lowering forms as well
         @assert !is_leaf(s) (s, "syntax_to_expr should only be used pre-desugaring")
@@ -1116,12 +1268,12 @@ function _syntax_to_expr_(s::Syntax, suppress_linenodes::Bool, parent_layer::Uni
         # counted upon).
         need_lnns = h in (:block, :toplevel) && !suppress_linenodes &&
             !_is_meta_doc_block(s)
-        lnns = exact_lnns ? _getmeta(s, :linenodes) : nothing
+        lnns = for_macroexpand ? _getmeta(s, :linenodes) : nothing
         if lnns !== nothing && length(lnns::Vector{Vector{LineNumberNode}}) != numchildren(s) + 1
             lnns = nothing # (not the children that they were recorded for)
         end
         for (i, c) in enumerate(children(s))
-            if exact_lnns
+            if for_macroexpand
                 lnns === nothing || append!(out.args, lnns[i])
             else
                 need_lnns && push_lno!(out, first_linenode(c))
@@ -1131,15 +1283,19 @@ function _syntax_to_expr_(s::Syntax, suppress_linenodes::Bool, parent_layer::Uni
                 # are expanded as they are evaluated), so they may contain `escape`s:
                 # keep their hygiene as forms, which macro expansion understands.
                 push!(out.args, h === :toplevel && legacy_base !== nothing ?
-                      _syntax_to_expr(c, suppress_c, legacy_base, nothing, exact_lnns) :
-                      _syntax_to_expr(c, suppress_c, child_layer, legacy_base, exact_lnns))
+                      _syntax_to_expr(c, suppress_c, legacy_base, nothing, for_macroexpand,
+                                      something(hoisted, _hoisted_layers(c))) :
+                      _syntax_to_expr(c, suppress_c, child_layer,
+                                      h === :syntaxinert ? nothing : legacy_base, for_macroexpand, hoisted))
             end
         end
         lnns === nothing || append!(out.args, lnns[end])
         # Add extra linenodes to some blocks for better provenance
         if h === :macrocall && length(out.args) > 0
             insert!(out.args, 2, first_linenode(s))
-        elseif exact_lnns
+        elseif h === :core && for_macroexpand && length(out.args) == 1 && out.args[1] isa Symbol
+            return GlobalRef(Core, out.args[1])
+        elseif for_macroexpand
             # (only those that were there)
         elseif !suppress_linenodes && h === :block && length(out.args) == 0
             push_lno!(out, first_linenode(s))

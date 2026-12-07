@@ -227,14 +227,22 @@ function _lowering_macroexpand(m::Module, @nospecialize(x), recursive::Bool, leg
                                 _lowering_macroexpand(m, a, recursive, legacyscope) : a
                                 for a in x.args]...)
     end
+    # `escape`s in the arguments of macro calls may also be out of `x`, into the
+    # code that it is part of: `x` is in a scope layer within one for that code,
+    # for them to go to, and which are `escape`s again in the result
+    sc = SyntaxContext(ScopeLayer(m, ScopeLayer(m, nothing)), nothing, FLISP_EDITION, false)
     st = try
-        invokelatest(JuliaLowering.macroexpand, m, expr_to_syntax(x); recursive)
+        invokelatest(JuliaLowering.macroexpand, m, expr_to_syntax(x, LineNumberNode(0, :var""), sc); recursive)
     catch err
         # errors from the macros themselves are thrown as they are
         err isa JuliaLowering.MacroExpansionError && err.err !== nothing && throw(err.err)
         rethrow()
     end
-    return legacyscope ? syntax_to_legacy_expr(st) : syntax_to_hygienic_expr(st)
+    base = st.context.layer::ScopeLayer # (that of `x`, or of an expansion within it)
+    while base.escaped !== nothing && (base.escaped::ScopeLayer).escaped !== nothing
+        base = base.escaped::ScopeLayer
+    end
+    return legacyscope ? syntax_to_legacy_expr(st, base) : syntax_to_hygienic_expr(st, base)
 end
 
 _has_outer_escape(@nospecialize(x)) = x isa Expr &&

@@ -4976,3 +4976,68 @@ end
     ex = @macroexpand(@inline f19122()::Bool = true)
     @test ex.args[2].args[1] == Expr(:meta, :inline)
 end
+
+# Macro expansion by JuliaLowering, where it differed from flisp's (issues that
+# PkgEval found)
+module MacroexpandCompat
+macro defstruct(name) quote Base.@__doc__ struct $name; a::Int; end end end
+macro localinglobal() quote global gv = (local t = 1; t) end end
+macro deffun(f) :(function $f() 7 end) end
+macro kwfun(f) :($(esc(f))(; kw=1) = kw) end
+macro id(x) esc(x) end
+macro evalin(ex) quote @eval g() = $ex end end
+macro mkmod(name) # (an `escape` with more than one argument, as SuperEnum makes)
+    Expr(:toplevel, Expr(:module, true, Expr(:escape, name, :extra),
+                         Expr(:block, Expr(:const, Expr(:(=), esc(:a), 1)))))
+end
+abstract type BaseType end
+macro modwithtype(name) # (as BitFlags makes)
+    blk = quote
+        baremodule $(esc(name))
+            primitive type T <: BaseType 8 end
+            $(esc(:f))(x) = (y = x; y)
+        end
+        Base.@__doc__ $(esc(name))
+    end
+    blk.head = :toplevel
+    blk
+end
+struct CallableMacro end
+(::CallableMacro)(__source__, __module__, args...) = QuoteNode(args)
+const var"@cm" = CallableMacro()
+module User end
+end
+@testset "macroexpand by JuliaLowering, as with flisp" begin
+    M = MacroexpandCompat
+    # the names of types that an expansion defines are not renamed (JET)
+    Core.eval(M, :(@doc "doc" @defstruct S1))
+    @test isdefined(M, :S1)
+    # nor those of functions (UnsafeAssume), or their keyword arguments (DeviceLayout)
+    Core.eval(M, :(@doc "doc" @deffun ff1))
+    @test invokelatest(M.ff1) == 7
+    Core.eval(M, :(@doc "doc" @kwfun kf1))
+    @test invokelatest(M.kf1; kw=3) == 3
+    # the variables of an expansion in the value of a `global` (Mads)
+    Core.eval(M, macroexpand(M, :(@localinglobal)))
+    @test M.gv == 1
+    # `escape`s in macro arguments, out of the expression (BioChemicalTreatment)
+    @test macroexpand(M, :(@id f($(Expr(:escape, :x))))) == :(f($(Expr(:escape, :x))))
+    # `:($(xs...))` (MathematicalSystems)
+    @test macroexpand(M, :(Expr(:call, :g, :($(xs...))))) == :(Expr(:call, :g, xs...))
+    # quoted code in an expansion has no hygiene (Memoization)
+    Core.eval(M.User, :(const SOMENAME = 42))
+    Core.eval(M.User, macroexpand(M.User, :($M.@evalin SOMENAME)))
+    @test invokelatest(M.User.g) == 42
+    @test macroexpand(M, :(:(a + $b))).args[1] === GlobalRef(Core, :_expr)
+    # an `escape` with more than one argument (SuperEnum)
+    Core.eval(M, macroexpand(M, :(@mkmod Vehicle)))
+    @test invokelatest(getfield, M.Vehicle, :a) == 1
+    # the body of a module that an expansion defines refers to the macro's module (BitFlags)
+    Core.eval(M.User, :(@doc "doc" $M.@modwithtype WithType))
+    @test supertype(M.User.WithType.T) === M.BaseType
+    @test invokelatest(M.User.WithType.f, 3) == 3
+    # a callable object as an old macro (ContextualMacros)
+    @test macroexpand(M, :(@cm 1 2)) == QuoteNode((1, 2))
+    # the parts of an expansion are in one `hygienic-scope` (StateSpaceAnalysis)
+    @test Core.eval(M, macroexpand(M, :(@inline identity(1)); legacyscope=false)) == 1
+end
