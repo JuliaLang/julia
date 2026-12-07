@@ -2788,26 +2788,54 @@ extern int had_exception;
 
 #else
 
+// Leaving a JL_TRY block early with `break`, `return` or `goto` skips restoring the
+// handler state (ct->eh, the GC stack, ...), so it is a bug in the C code that does it.
+// Leaving a JL_CATCH block early with `return` or `goto` is allowed: the handler has
+// already been popped, and only restoring the exception stack is skipped. A `break`
+// out of a JL_CATCH block is a bug too, since it would re-run the JL_TRY block.
+// These are checked with assertions; with assertions off, the compiler may assume
+// that they do not happen. A `break` is the only way to reach the increment of the
+// middle loop with both i_try and i_catch still set, and the cleanup attribute catches
+// leaving the JL_TRY block by `return` or `goto` (cleanups do not run on longjmp).
 struct jl_trystate {
-    int i_try;
-    int i_catch;
+    int i_try;    // cleared when the JL_TRY block finishes
+    int i_catch;  // cleared when the JL_CATCH block finishes
+    int in_catch; // set when the JL_CATCH block starts
     size_t excstack_state;
     jl_task_t *eh_ct;
     jl_handler_t eh;
 };
 
+#if defined(__GNUC__)
+#define JL_TRY_ASSERT(cond, msg) (assert((cond) && msg), (cond) ? (void)0 : __builtin_unreachable())
+#define JL_TRY_SCOPE_CHECK __attribute__((cleanup(jl_try_scope_exit)))
+#else
+#define JL_TRY_ASSERT(cond, msg) assert((cond) && msg)
+#define JL_TRY_SCOPE_CHECK
+#endif
+
+STATIC_INLINE void jl_try_scope_exit(struct jl_trystate *s) JL_NOTSAFEPOINT
+{
+    JL_TRY_ASSERT(!(s->i_try && s->i_catch) || s->in_catch,
+                  "`return` or `goto` out of a JL_TRY block");
+}
+
 #define JL_TRY                                                                                \
-    for (struct jl_trystate __jltry = {1, 1, 0, jl_current_task}; __jltry.i_try && __jltry.i_catch; ) \
+    for (struct jl_trystate __jltry JL_TRY_SCOPE_CHECK = {1, 1, 0, 0, jl_current_task};       \
+         __jltry.i_try && __jltry.i_catch; )                                                  \
     for (__jltry.excstack_state = jl_excstack_state(__jltry.eh_ct),                           \
-         jl_enter_handler(__jltry.eh_ct, &__jltry.eh); __jltry.i_try && __jltry.i_catch; )    \
+         jl_enter_handler(__jltry.eh_ct, &__jltry.eh);                                        \
+         __jltry.i_try && __jltry.i_catch;                                                    \
+         JL_TRY_ASSERT(!(__jltry.i_try && __jltry.i_catch),                                   \
+                       "`break` out of a JL_TRY or JL_CATCH block"))                          \
     if (!jl_setjmp(__jltry.eh.eh_ctx, 0))                                                     \
-        for (__jltry.eh_ct->eh = &__jltry.eh; __jltry.i_try; __jltry.i_try=0,\
+        for (__jltry.eh_ct->eh = &__jltry.eh; __jltry.i_try; __jltry.i_try = 0,               \
              /* TRY BLOCK; */ jl_eh_restore_state_noexcept(__jltry.eh_ct, &__jltry.eh))
 
-#define JL_CATCH                                                                     \
-    else                                                                             \
-        for (jl_eh_restore_state(__jltry.eh_ct, &__jltry.eh);     \
-             __jltry.i_catch; __jltry.i_catch=0, /* CATCH BLOCK; */                  \
+#define JL_CATCH                                                                              \
+    else                                                                                      \
+        for (__jltry.in_catch = 1, jl_eh_restore_state(__jltry.eh_ct, &__jltry.eh);           \
+             __jltry.i_catch; __jltry.i_catch = 0, /* CATCH BLOCK; */                         \
              jl_restore_excstack(__jltry.eh_ct, __jltry.excstack_state))
 
 #endif
