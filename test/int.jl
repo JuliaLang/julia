@@ -611,12 +611,13 @@ Base.rem(x::RemUpReal, y::Real, ::RoundingMode{:Up}) = RemUpReal(rem(x.v, y, Rou
     @test fldmod(big(-7), 0x02) == (-4, 1)
     @test rem(big(-7), big(2), RoundFromZero) == 1
     @test rem(big(-7), big(2), RoundNearest) == 1
-    # no widening to `BigInt` for 128-bit integers
-    let f(x, y) = (rem(x, y, RoundNearest), rem(x, y, RoundUp), fldmod(x, y))
+    # no widening to `BigInt` for 128-bit integers (division allocates on 32-bit systems)
+    if Sys.WORD_SIZE == 64
+        rems128(x, y) = (rem(x, y, RoundNearest), rem(x, y, RoundUp), fldmod(x, y))
         for (x, y) in ((Int128(-7), Int128(2)), (UInt128(7), UInt128(2)),
                        (Int128(-7), Int64(2)), (Int128(-7), UInt128(2)))
-            f(x, y)
-            @test (@allocated f(x, y)) == 0
+            rems128(x, y)
+            @test (@allocated rems128(x, y)) == 0
         end
     end
 
