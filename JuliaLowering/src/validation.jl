@@ -1139,9 +1139,7 @@ vst1_non_arg_meta(vcx, st) = @stm st begin
             end
             ok
         elseif m === "generated"
-            # `pushmeta!` may have added flags and purity overrides after the generator
-            minlen(st, xs, 1) & vst1(vcx, xs[1]) &
-                allv(vst1_non_arg_meta_arg, vcx, xs[2:end])
+            minlen(st, xs, 1) & maxlen(st, xs, 1) & vst1(vcx, xs[1])
         else
             allv(vst1_non_arg_meta_arg, vcx, xs)
         end

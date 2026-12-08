@@ -1136,12 +1136,25 @@ function unwrap_macrocalls(ex::Expr)
     return inner
 end
 
+# Add `tag` to the function definition `ex` as a meta expression of its own.
+# The body may already have a meta expression, but its first argument can be a
+# head that takes the other arguments (`nospecialize`, `generated`), or the
+# number of arguments can matter (`generated_only`), so do not add to it.
+# The new expression goes after the meta expressions that are already there, so
+# that the tag of an inner macro still comes after the tag of an outer one.
 function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
     inner = unwrap_macrocalls(ex)
     idx, exargs = findmeta(inner)
     if idx != 0
-        metastmt = exargs[idx]::Expr
-        push!(metastmt.args, tag)
+        for i in idx+1:length(exargs)
+            a = exargs[i]
+            if isexpr(a, :meta)
+                idx = i
+            elseif !isa(a, LineNumberNode)
+                break
+            end
+        end
+        insert!(exargs, idx + 1, Expr(:meta, tag))
     else
         body = inner.args[2]::Expr
         pushfirst!(body.args, Expr(:meta, tag))

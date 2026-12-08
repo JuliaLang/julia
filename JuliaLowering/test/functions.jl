@@ -2422,27 +2422,6 @@ end
         $(Expr(:meta, :generated_only))
     end
     """, edition=JL_OLD_EDITION) isa Function
-
-    # `pushmeta!` (`@inline`, `@assume_effects`) adds flags and purity overrides
-    # to the first meta of the body, whichever form that is
-    flags = fill(false, fieldcount(Base.EffectsOverride))
-    flags[3] = true # nothrow
-    purity = Expr(:purity, flags...)
-    nothrow = Base.encode_effects_override(Base.EffectsOverride(nothrow=true))
-    gen = Expr(:meta, :generated, Base.identity)
-    for (name, metas, expected) in (
-            (:meta_generated_only_purity, (Expr(:meta, :generated_only, purity), gen), nothrow),
-            (:meta_generated_only_inline, (Expr(:meta, :generated_only, :inline), gen), 0x0000),
-            (:meta_inline_generated_only, (Expr(:meta, :inline, :generated_only), gen), 0x0000),
-            (:meta_generated_purity,
-             (Expr(:meta, :generated, Base.identity, purity, :inline),
-              Expr(:meta, :generated_only)), nothrow))
-        f = jl_eval(test_mod, :(function $name(); $(metas...); end); edition=JL_OLD_EDITION)
-        m = only(methods(f))
-        @test isdefined(m, :generator)
-        @test !isdefined(m, :source) # `generated_only` was seen
-        @test m.purity === expected
-    end
 end
 
 @testset "Broadcast" begin
