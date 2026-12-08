@@ -121,6 +121,12 @@ static void macho_register_unwinder(void) JL_NOTSAFEPOINT
         add(macho_find_unwind_sections);
 }
 
+#ifdef JL_USE_FRAMEHOP
+// framehop learns of other images from dyld's add-image callbacks
+int fh_register_macho_image(const void *header, uint64_t slide) JL_NOTSAFEPOINT;
+void fh_deregister_macho_image(const void *header, uint64_t slide) JL_NOTSAFEPOINT;
+#endif
+
 JL_DLLEXPORT int jl_macho_image_for_addr(uintptr_t addr, uint64_t *base, const char **path,
                                          void **saddr, const char **sname) JL_NOTSAFEPOINT
 {
@@ -160,6 +166,9 @@ void jl_macho_unmap_image(uint64_t base) JL_NOTSAFEPOINT
     macho_image_t *img = macho_find((uintptr_t)base);
     if (img == NULL)
         return;
+#ifdef JL_USE_FRAMEHOP
+    fh_deregister_macho_image((void*)(uintptr_t)base, base);
+#endif
     jl_atomic_store_release(&img->base, 0);
     munmap((void*)(uintptr_t)base, img->size);
 }
@@ -489,6 +498,14 @@ int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err,
     img->strtab = strtab;
     img->strsize = symtab->strsize;
     jl_atomic_store_relaxed(&img->base, (uintptr_t)base);
+#ifdef JL_USE_FRAMEHOP
+    // the image is linked at address 0, so its slide is its base
+    if (fh_register_macho_image(base, (uint64_t)(uintptr_t)base) != 0) {
+        free((void*)img->path);
+        free(img);
+        FAIL("framehop does not accept it");
+    }
+#endif
     pthread_mutex_lock(&macho_lock);
     macho_add(img);
     if (!unwinder_registered) {
