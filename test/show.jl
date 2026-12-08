@@ -3108,6 +3108,15 @@ end
     end
 end
 
+@testset "issue #52772: drop uninformative `::Any` on unused SSA values" begin
+    @noinline f_52772() = (println(); true)
+    caller_52772(x) = (f_52772(); return x + 1)
+    src = code_typed(caller_52772, (Int,))[1][1]
+    output = sprint(io -> show(io, src))
+    @test !occursin("::Any", output)
+    @test occursin("f_52772", output)
+end
+
 @testset "IRCode: fix coloring of invalid SSA values" begin
     # get some ir
     function foo(i)
