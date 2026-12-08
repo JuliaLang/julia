@@ -407,7 +407,8 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     datatype_hashiddenfields(typ) && return (false, false, false) # `new` throws
     fcount = datatype_fieldcount(typ)
     fcount === nothing && return (false, false, false)
-    fcount >= length(args) - 1 || return (false, false, false)
+    # the runtime requires a value for every field that is always initialized
+    datatype_min_ninitialized(typ) ≤ length(args) - 1 ≤ fcount || return (false, false, false)
     for fidx in 1:(length(args) - 1)
         farg = args[fidx + 1]
         eT = argextype(farg, src)

@@ -4309,6 +4309,33 @@ end
 @test_throws TypeError("new", DataType, Complex) eval(Expr(:splatnew, Complex, ()))
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:splatnew, Complex.body, ()))
 
+# compiled code throws like the interpreter when given fewer arguments than the fields
+# that are always initialized or more arguments than fields, whether or not the result is
+# used, and also when `:new` is not inferred to throw
+struct C
+    a::Int
+    b::Any
+end
+mutable struct D
+    a::Any
+    b::Any
+end
+@eval f4() = $(Expr(:new, C, 1))
+@eval f5() = ($(Expr(:new, C, 1)); nothing)
+@eval f6() = $(Expr(:new, C, 1, 2, 3))
+@test_throws ErrorException("invalid struct allocation") f4()
+@test_throws ErrorException("invalid struct allocation") f5()
+@test_throws ErrorException("invalid struct allocation") f6()
+let ir = first(only(Base.code_ircode(a -> D(a, a), (Int,))))
+    ir.argtypes[1] = Tuple{}
+    args = ir.stmts.stmt[findfirst(stmt -> Meta.isexpr(stmt, :new), ir.stmts.stmt)].args
+    @test Core.OpaqueClosure(ir)(1) isa D
+    pop!(args)
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+    push!(args, args[2], args[2])
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+end
+
 end
 
 # types whose instances hold data that their Julia-visible fields do not describe

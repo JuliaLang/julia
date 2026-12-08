@@ -3499,6 +3499,14 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         ismutable = ismutabletype(ut)
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
+        # whether the type passes `check_new_struct_type`: `:new` throws on a `UnionAll` or
+        # `Union` rep that is only `==` to `rt` (#61323)
+        typenothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
+        # the runtime requires a value for every field that is always initialized, and no more
+        # values than fields (see `jl_new_structv`)
+        if nargs < datatype_min_ninitialized(ut) || (fcount !== nothing && nargs > fcount)
+            return RTEffects(Bottom, typenothrow ? ErrorException : exct, EFFECTS_THROWS)
+        end
         has_any_uninitialized = fcount === nothing || (fcount > nargs &&
             any_field_pointerfree(ut, (nargs+1):fcount))
         if has_any_uninitialized
@@ -3516,9 +3524,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         # have well-defined field count, and field-level extended lattice elements carry
         # information beyond the declared type.
         if fcount !== nothing
-            # `:new` throws on a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
-            nothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
-            @assert nargs ≤ fcount "malformed :new expression" # syntactically enforced by the front-end
+            nothrow = typenothrow
             ats = Vector{Any}(undef, nargs)
             local anyrefine = false
             local allconst = isconcretedispatch(rt)
