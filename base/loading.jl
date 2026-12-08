@@ -2472,11 +2472,11 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
         return e
     end
     try
-        flags = Ref{UInt32}()
-        isvalid_cache_header(io, flags) === nothing && return ArgumentError("Incompatible header in cache file $path.")
+        h = read_cache_header(io)
+        h === nothing && return ArgumentError("Incompatible header in cache file $path.")
         _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
 
-        if flags[] & JI_FLAG_SPLIT != 0
+        if h.flags & JI_FLAG_SPLIT != 0
             ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
             isfile(ocachepath) || return ArgumentError("Ocachepath $ocachepath is not a file.")
             ocachepath == ocachefile_from_cachefile(path) || return ArgumentError("$ocachepath is not the expected ocachefile")
@@ -4231,12 +4231,54 @@ end
 
 const JI_FLAG_INCREMENTAL::UInt32 = 1 << 0
 const JI_FLAG_SPLIT::UInt32 = 1 << 1
-const JI_PAYLOAD_START_OFFSET = 160
+
+struct JIImageSection
+    offset::UInt64
+    size::UInt64
+end
+
+# NOTE: This struct must be kept in sync with jl_ji_header_t in src/staticdata_utils.c
+struct JIHeader
+    magic::NTuple{8, UInt8}
+    format_version::UInt16
+    bom::UInt16
+    pointer_size::UInt8
+    reserved::NTuple{3, UInt8}
+    flags::UInt32
+    checksum::UInt32
+    compat::NTuple{128, UInt8}
+    preferred_base::UInt64
+    payload_start::UInt64
+    payload_size::UInt64
+    heap_size::UInt64
+    pointer_free_offset::UInt64
+    gvar_objects::UInt64
+    world::UInt64
+    typeinf_world::UInt64
+    gensym_counter::UInt64
+    imports::JIImageSection
+    auxdata::JIImageSection
+    strtab::JIImageSection
+    binds::JIImageSection
+    slides::JIImageSection
+    specials::JIImageSection
+    gvars::JIImageSection
+    fixup_types::JIImageSection
+    fixup_objs::JIImageSection
+    fptrs::JIImageSection
+end
+
+function read_cache_header(f::IOStream)
+    h = Ref{JIHeader}()
+    ok = ccall(:jl_read_verify_incremental_header, Cint, (Ptr{Cvoid}, Ref{JIHeader}), f.ios, h)
+    return ok != 0 ? h[] : nothing
+end
 
 function isvalid_cache_header(f::IOStream, flags::Ref{UInt32}=Ref{UInt32}())
-    checksum = Ref{UInt32}()
-    ok = ccall(:jl_read_verify_incremental_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}), f.ios, flags, checksum)
-    return ok != 0 ? checksum[] : nothing
+    h = read_cache_header(f)
+    h === nothing && return nothing
+    flags[] = h.flags
+    return h.checksum
 end
 isvalid_file_crc(f::IOStream) = (_crc32c(seekstart(f), filesize(f) - 4) == read(f, UInt32))
 
@@ -4313,11 +4355,11 @@ end
 function checksums_valid_now(cachefile::String)
     try
         open(cachefile, "r") do io
-            flags = Ref{UInt32}(0)
-            isvalid_cache_header(io, flags)
+            h = read_cache_header(io)
+            h === nothing && return false
             opath = ocachefile_from_cachefile(cachefile)
             # a sibling .so of a .ji that is not split is left over from another build
-            ocachefile = flags[] & JI_FLAG_SPLIT != 0 && isfile(opath) ? opath : nothing
+            ocachefile = h.flags & JI_FLAG_SPLIT != 0 && isfile(opath) ? opath : nothing
             key = checksum_key(io, ocachefile)
             invalid = checksums_invalid(io, cachefile, ocachefile, nothing)
             invalid && @lock require_lock delete!(checksums_valid, key)
@@ -4451,8 +4493,10 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     required_modules = read_module_list(f, true)
     l = read(f, UInt32)
     clone_targets = read(f, l)
+    # the source text follows the payload
     pos = position(f)
-    srctextpos = read(seek(f, JI_PAYLOAD_START_OFFSET), Int64) + read(f, Int64)
+    h = read!(seekstart(f), Ref{JIHeader}())[]
+    srctextpos = Int64(h.payload_start + h.payload_size)
     seek(f, pos)
 
     srcfiles = srctext_files(f, srctextpos, includes)
@@ -5132,13 +5176,13 @@ end
         return true
     end
     try
-        header_flags = Ref{UInt32}()
-        checksum = isvalid_cache_header(io, header_flags)
-        if checksum === nothing
+        header = read_cache_header(io)
+        if header === nothing
             @debug "Rejecting cache file $cachefile due to it containing an incompatible cache header"
             record_reason(reasons, :incompatible_header)
             return true # incompatible cache file
         end
+        checksum = header.checksum
         # Check the flags, which come first, before parsing the rest of the header.
         # A depot often holds caches of the same package for different flags (e.g.
         # the bundled stdlibs, with and without `--check-bounds=yes`), and which one
@@ -5180,7 +5224,7 @@ end
             record_reason(reasons, :syntax_version)
             return true
         end
-        if header_flags[] & JI_FLAG_SPLIT != 0 && JLOptions().use_pkgimages == 0
+        if header.flags & JI_FLAG_SPLIT != 0 && JLOptions().use_pkgimages == 0
             @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
             record_reason(reasons, :pkgimages_disabled)
             return true
@@ -5198,7 +5242,7 @@ end
                 return true
             end
         end
-        if header_flags[] & JI_FLAG_SPLIT != 0
+        if header.flags & JI_FLAG_SPLIT != 0
             ocachefile = ocachefile_from_cachefile(cachefile)
             if !isfile(ocachefile)
                 @debug "Rejecting cache file $cachefile for $modkey since pkgimage $ocachefile was not found"

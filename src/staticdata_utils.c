@@ -624,6 +624,7 @@ typedef struct {
 
 #define JI_COMPAT_SIZE 128
 
+// NOTE: This struct must be kept in sync with JIHeader in base/loading.jl
 typedef struct _jl_ji_header_t {
     char magic[8];
     uint16_t format_version;
@@ -642,10 +643,6 @@ typedef struct _jl_ji_header_t {
     uint64_t world, typeinf_world, gensym_counter;
     jl_image_section_t imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types, fixup_objs, fptrs;
 } jl_ji_header_t;
-static_assert(sizeof(jl_ji_header_t) == 384, "the header shouldn't have padding");
-static_assert(offsetof(jl_ji_header_t, payload_start) == 160 &&
-              offsetof(jl_ji_header_t, payload_size) == 168,
-              "update base/loading.jl if these offsets change");
 
 // This .ji is for an incremental image and not a system image.
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
@@ -974,13 +971,12 @@ static int jl_read_verify_header(ios_t *s, jl_ji_header_t *h) JL_NOTSAFEPOINT
     return ios_readall(s, (char*)h, sizeof(*h)) == sizeof(*h) && jl_verify_header(h);
 }
 
-JL_DLLEXPORT int jl_read_verify_incremental_header(ios_t *s, uint32_t *flags, uint32_t *checksum) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_read_verify_incremental_header(ios_t *s, jl_ji_header_t *header) JL_NOTSAFEPOINT
 {
     jl_ji_header_t h;
     if (!jl_read_verify_header(s, &h) || !(h.flags & JI_FLAG_INCREMENTAL))
         return 0;
-    *flags = h.flags;
-    *checksum = h.checksum;
+    *header = h;
     return 1;
 }
 
