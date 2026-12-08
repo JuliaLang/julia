@@ -3894,3 +3894,26 @@ end
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
+
+# a forall var pinned by its bounds (`R where b<:R<:b`) is `==` to `b`, so the
+# diagonal rule must accept it wherever it accepts `b` substituted for it
+struct PinnedVarBox{T}
+    x::T
+end
+@testset "diagonal rule with pinned forall vars" begin
+    @test (Tuple{PinnedVarBox{R},PinnedVarBox{R}} where Signed<:R<:Signed) <: (Tuple{T,T} where T)
+    @test (Tuple{PinnedVarBox{R},PinnedVarBox{R}} where Signed<:R<:Signed) <: (Tuple{Vararg{T}} where T)
+    @test (Tuple{Tuple{R},Tuple{R}} where Int<:R<:Int) <: (Tuple{T,T} where T)
+    @test ((Tuple{S,S,Ref{S}} where S<:PinnedVarBox{R}) where Signed<:R<:Signed) <: (Tuple{T,T,Any} where T)
+    @test (Tuple{PinnedVarBox{R},PinnedVarBox{R}} where Union{Int,Nothing}<:R<:Union{Int,Nothing}) <: (Tuple{T,T} where T)
+    @test ((Tuple{PinnedVarBox{S},PinnedVarBox{S}} where Ref{R}<:S<:Ref{R}) where Int<:R<:Int) <: (Tuple{T,T} where T)
+    @test (Tuple{Union{PinnedVarBox{R},PinnedVarBox{Int}},Union{PinnedVarBox{R},PinnedVarBox{Int}}} where Int<:R<:Int) <: (Tuple{Vararg{T}} where T)
+end
+
+# `TypeofBottom == Type{Union{}}`, so it matches `Type{T}` with `T == Union{}`
+@testset "TypeofBottom against Type{T} for a typevar T" begin
+    @test Core.TypeofBottom isa (Type{Type{T}} where T)
+    @test Ref{Core.TypeofBottom} <: (Ref{Type{T}} where T)
+    @test typeintersect(Ref{Type{T}} where T, Ref{Core.TypeofBottom}) == Ref{Core.TypeofBottom}
+    @test Ref{Core.TypeofBottom} <: (Ref{Type{Union{S,T}}} where {S,T})
+end

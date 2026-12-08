@@ -1492,6 +1492,43 @@ static int is_leaf_typevar(jl_tvar_t *v) JL_NOTSAFEPOINT
     return is_leaf_bound(v->lb);
 }
 
+// Do the bounds `lb<:R<:ub` pin `R`, i.e. is every value of `R` `==` to `lb`?
+// This holds for `lb === ub`, or (like `typeeq_unpin_tvar`) closed `lb == ub`.
+// Nothing other than `Union{}` is `==` to `Union{}`, so `lb === Union{}` pins
+// only with `ub === Union{}` (`concrete_min` relies on this).
+static int tvar_bounds_pinned(jl_value_t *lb, jl_value_t *ub) JL_CANSAFEPOINT
+{
+    if (lb == ub)
+        return 1;
+    if (lb == jl_bottom_type)
+        return 0;
+    if (jl_has_free_typevars(lb) || jl_has_free_typevars(ub))
+        return jl_egal(lb, ub);
+    return jl_types_equal(lb, ub);
+}
+
+// `is_leaf_bound` for a bound that may refer to pinned forall vars of `e`
+// (`R where b<:R<:b`): every value of such a var is `==` to `b`, so the bound
+// is concrete for every value if it is with `b` substituted, e.g.
+// `Box{R} where Signed<:R<:Signed` (`== Box{Signed}`). `b` may itself refer
+// to outer pinned vars, which are substituted after it.
+static int is_leaf_bound_in_env(jl_value_t *v, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (is_leaf_bound(v))
+        return 1;
+    if (!jl_has_free_typevars(v))
+        return 0;
+    JL_GC_PUSH1(&v);
+    for (jl_varbinding_t *btemp = e->vars; btemp != NULL && v != NULL; btemp = btemp->prev) {
+        if (btemp->var != NULL && !btemp->existential && jl_has_typevar(v, btemp->var) &&
+            tvar_bounds_pinned(btemp->lb, btemp->ub))
+            v = jl_substitute_var_nothrow(v, btemp->var, btemp->lb, 1);
+    }
+    int leaf = v != NULL && !jl_has_free_typevars(v) && is_leaf_bound(v);
+    JL_GC_POP();
+    return leaf;
+}
+
 typedef struct _typeeq_varctx_t {
     jl_tvar_t *var;
     int pinned; // lb === ub: occurrences behave like that closed bound
@@ -2015,7 +2052,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     jl_value_t *widened_lb = widen_lb ? widen_Type_if_concrete(vb.lb, e, NULL, e->intersection) : vb.lb;
     if (ans && (vb.concrete || (diagonal && is_leaf_typevar(u->var)))) {
         jl_value_t *concrete_lb = diagonal ? widened_lb : vb.lb;
-        if (vb.concrete && !diagonal && !is_leaf_bound(vb.ub)) {
+        if (vb.concrete && !diagonal && !is_leaf_bound_in_env(vb.ub, e)) {
             // a non-diagonal var can only be a subtype of a diagonal var if its
             // upper bound is concrete.
             ans = 0;
@@ -2026,7 +2063,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
             if (vlb)
                 vlb->concrete = 1;
         }
-        else if (!is_leaf_bound(concrete_lb)) {
+        else if (!is_leaf_bound_in_env(concrete_lb, e)) {
             ans = 0;
         }
     }
@@ -3260,7 +3297,17 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
             // `Type{Int} <: DataType` does not hold: spellings like
             // `Union{Int,S} where Int<:S<:Int` are `==` to `Int` but are not
             // `DataType`s.
-            return typeeq_mask_le(typeeq_kind_mask(tp0), y);
+            if (y != (jl_value_t*)jl_typeofbottom_type || !jl_has_free_typevars(tp0))
+                return typeeq_mask_le(typeeq_kind_mask(tp0), y);
+        }
+        if (y == (jl_value_t*)jl_typeofbottom_type) {
+            // the sole member of `TypeofBottom` is `Union{}`, so (conversely to the
+            // `TypeofBottom <: Type{T}` rule above) this holds iff `T == Union{}`,
+            // which the bounds of `T`'s vars in the environment may require
+            e->invdepth++;
+            int ans = forall_exists_equal(jl_typeeq_T(x), jl_bottom_type, e);
+            e->invdepth--;
+            return ans;
         }
         // `TypeEq(T)` for a free typevar `T` is the kind of all types matching
         // `T`'s bounds; every such instance is itself a type, i.e. a `Kind`. So
@@ -3670,6 +3717,27 @@ JL_DLLEXPORT int jl_subtype_env_size(jl_value_t *t)
     return sz;
 }
 
+// does `t` have a free typevar whose bounds may pin it? Not if its lower bound
+// is `Union{}` and its upper bound is not (see `tvar_bounds_pinned`)
+static int may_pinned_free_typevar_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(t)) {
+        jl_tvar_t *v = (jl_tvar_t*)t;
+        if (v->lb == jl_bottom_type && v->ub != jl_bottom_type)
+            return 0;
+        for (; binders != NULL; binders = binders->prev) {
+            if (binders->var == v)
+                return 0;
+        }
+        return 1;
+    }
+    if (jl_is_known_closed(t))
+        return -1;
+    return 0;
+}
+
+JL_TYPE_WALKER(has_may_pinned_free_typevar, may_pinned_free_typevar_visit)
+
 // compute the minimum bound on the number of concrete types that are subtypes of `t`
 // returns 0, 1, or many (2+)
 static int concrete_min(jl_value_t *t)
@@ -3696,6 +3764,11 @@ static int concrete_min(jl_value_t *t)
             }
             return count;
         }
+        // the diagonal rule rejects `Ref{T}` for free vars that cannot be pinned, but
+        // `Ref{T} where Int<:T<:Int` is one concrete type (see `is_leaf_bound_in_env`)
+        if (!((jl_datatype_t*)t)->name->abstract && ((jl_datatype_t*)t)->hasfreetypevars &&
+            has_may_pinned_free_typevar(t, 0, NULL, NULL))
+            return 1;
         return 2;
     }
     if (jl_is_vararg(t))
@@ -3706,7 +3779,11 @@ static int concrete_min(jl_value_t *t)
         int count = concrete_min(((jl_uniontype_t*)t)->a);
         if (count > 1)
             return count;
-        return count + concrete_min(((jl_uniontype_t*)t)->b);
+        int countb = concrete_min(((jl_uniontype_t*)t)->b);
+        // components with free vars may be the same type (`Union{Ref{T},Ref{Int}}`)
+        if (jl_has_free_typevars(t))
+            return count > countb ? count : countb;
+        return count + countb;
     }
     assert(!jl_is_kind(t));
     return 1; // a non-Type is also considered concrete
