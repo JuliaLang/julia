@@ -1221,15 +1221,25 @@ end
 
 function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo), state::InliningState)
     if isa(info, OpaqueClosureCreateInfo)
-        lbt = argextype(stmt.args[2], ir)
-        lb, exact = instanceof_tfunc(lbt)
-        exact || return
-        ubt = argextype(stmt.args[3], ir)
-        ub, exact = instanceof_tfunc(ubt)
-        exact || return
+        # The bounds are the type objects that parameterize the closure type, so use the
+        # represented types. The lower bound operand is kept, so it is enough for it to be
+        # exact if it is a type at all, since construction throws otherwise. But codegen
+        # skips the free type variable check of a constant lower bound when the narrowed
+        # upper bound matches the inferred return type, so don't narrow in that case.
+        lb_types = instanceof_tfunc(argextype(stmt.args[2], ir)).types
+        (lb_types !== nothing && lb_types.exact) || return
+        lb = lb_types.upper
+        has_free_typevars(lb) && return
+        # The upper bound operand is replaced below, which must not remove the error thrown
+        # when it is not a type or has free type variables.
+        ub = known_exact_type(instanceof_tfunc(argextype(stmt.args[3], ir)))
+        (ub === nothing || has_free_typevars(ub)) && return
         # Narrow opaque closure type
         𝕃ₒ = optimizer_lattice(state.interp)
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))
+        # `tmeet` gives `Union{}` for a result without instances, which is not above a lower
+        # bound that has no instances either, like `Type{1}`
+        lb <: newT || return
         if newT != ub
             # N.B.: Narrowing the ub requires a backedge on the mi whose type
             # information we're using, since a change in that function may
@@ -1782,7 +1792,12 @@ function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
         end
     elseif (f === Core.task_result_type && length(argtypes) == 2 &&
             ⊑(optimizer_lattice(state.interp), argtypes[2], Task))
-        return SomeCase(quoted(instanceof_tfunc(type)[1]))
+        # The result is a type object that only needs to be an upper bound of the result type
+        # of the task (the runtime always returns `Any`), so quote the represented upper bound
+        # of the inferred type objects, not the bound on their instances.
+        types = instanceof_tfunc(type).types
+        types === nothing && return nothing # unreachable
+        return SomeCase(quoted(types.upper))
     end
     return nothing
 end

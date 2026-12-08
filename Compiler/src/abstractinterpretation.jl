@@ -2198,10 +2198,17 @@ end
     return isa_condition(xt, ty, max_union_splitting)
 end
 @inline function isa_condition(@nospecialize(xt), @nospecialize(ty), max_union_splitting::Int)
-    tty_ub, isexact_tty = instanceof_tfunc(ty, true)
+    info = instanceof_tfunc(ty)
+    types = info.types
     tty = widenconst(xt)
-    if isexact_tty && !isa(tty_ub, TypeVar)
-        tty_lb = tty_ub # TODO: this would be wrong if !isexact_tty, but instanceof_tfunc doesn't preserve this info
+    # `isa` throws if `ty` is not a type, so it cannot be `true` without a candidate
+    types === nothing && return ConditionalTypes(Bottom, tty)
+    tty_ub = instance_upper_bound(info)
+    if types.exact && !isa(tty_ub, TypeVar)
+        # `==` candidates have the same instances, so `tty_ub` is a lower bound on them too.
+        # Without `exact` the only lower bound is `Union{}`, so the false branch must not
+        # subtract anything (and the true branch is not refined either, for now).
+        tty_lb = tty_ub
         if !has_free_typevars(tty_lb) && !has_free_typevars(tty_ub)
             thentype = typeintersect(tty, tty_ub)
             if iskindtype(tty_ub) && thentype !== Bottom
@@ -2541,6 +2548,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     ft === Bottom && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
     types = argtype_by_index(argtypes, 3)
     our_world = get_inference_world(interp)
+    types_may_be_invalid = false # whether `types` may be a value that `invoke` rejects with a `TypeError`
     if types isa Const && types.val isa Union{Method, CodeInstance}
         method_or_ci = types.val
         if isa(method_or_ci, CodeInstance)
@@ -2582,11 +2590,25 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         end
     else
         hasintersect(widenconst(types), Union{Method, CodeInstance}) && return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
-        types, isexact, _, _ = instanceof_tfunc(argtype_by_index(argtypes, 3), false)
-        isexact || return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+        typeinfo = instanceof_tfunc(argtype_by_index(argtypes, 3))
+        candidates = typeinfo.types
+        # never a type object (or unreachable)
+        candidates === nothing && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
+        candidates.exact || return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+        # The signature is only exact conditional on `types` being a type at all, and the value has
+        # the form of `candidates.upper` checked below only if it is known to be that object or a
+        # `DataType`: e.g. a value of type `Type{Tuple{Int}}` may be a `Union` or `UnionAll` rep
+        # that is only `==` to `Tuple{Int}` (#61323). Otherwise `invoke` may throw a `TypeError`,
+        # which the `fully_covers` of the match accounts for below.
+        typesarg = types
+        types_may_be_invalid = typeinfo.may_be_nontype || !(isa(typesarg, Const) || widenconst(typesarg) <: DataType)
+        # the raw signature type (`Union{}` and `Type{1}` are not tuple types and throw below)
+        types = candidates.upper
         unwrapped = unwrap_unionall(types)
-        types === Bottom && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
         if !(unwrapped isa DataType && unwrapped.name === Tuple.name)
+            # a value `==` to a `Union` or a `UnionAll` with a `Union` body may still be a tuple type
+            (types === Bottom || !(types <: Tuple) || isa(typesarg, Const) || isconstType(widenconst(typesarg))) ||
+                return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
             return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
         end
         argtype = argtypes_to_type(argtype_tail(argtypes, 4))
@@ -2607,8 +2629,8 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     env = tienv[2]::SimpleVector
     mresult = abstract_call_method(interp, method, ti, env, false, si, sv)::Future
     # `invoke` checks the arguments against the requested signature (`lookupsig`),
-    # which may be narrower than `method.sig`.
-    match = MethodMatch(ti, env, method, argtype <: lookupsig)
+    # which may be narrower than `method.sig`, and it throws if `types` is not a type.
+    match = MethodMatch(ti, env, method, !types_may_be_invalid && argtype <: lookupsig)
     ft′_box = Core.Box(ft′)
     lookupsig_box = Core.Box(lookupsig)
     invokecall = InvokeCall(types)
@@ -3490,10 +3512,17 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                            sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
     argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
-    rt, _... = instanceof_tfunc(argtype, true)
+    info = instanceof_tfunc(argtype)
+    rt = instance_upper_bound(info)
+    # whether the value is a concrete `DataType` `==` to `rt`. `:new` throws on any other value,
+    # which `rt` does not account for: e.g. a value that is not a type, a type without instances
+    # (`Box{Union{}}`), or a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
+    isexact = isconcretedispatch(rt) && widenconst(argtype) <: DataType && known_exact_type(info) !== nothing
     ut = unwrap_unionall(rt)
-    # only the runtime may allocate such a type (see `check_new_struct_type`)
-    isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
+    # only the runtime may allocate such a type (see `check_new_struct_type`), but `:new` may
+    # throw a `TypeError` instead if the value is not known to be that `DataType`
+    isa(ut, DataType) && datatype_hashiddenfields(ut) &&
+        return RTEffects(Bottom, isexact ? ErrorException : Union{ErrorException,TypeError}, EFFECTS_THROWS)
     exct = Union{ErrorException,TypeError}
     if isa(ut, DataType) && !isabstracttype(ut)
         ismutable = ismutabletype(ut)
@@ -3516,8 +3545,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         # have well-defined field count, and field-level extended lattice elements carry
         # information beyond the declared type.
         if fcount !== nothing
-            # `:new` throws on a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
-            nothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
+            nothrow = isexact
             @assert nargs ≤ fcount "malformed :new expression" # syntactically enforced by the front-end
             ats = Vector{Any}(undef, nargs)
             local anyrefine = false
@@ -3594,12 +3622,19 @@ function abstract_eval_splatnew(interp::AbstractInterpreter, e::Expr, sstate::St
                                 sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
     argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
-    rt, isexact = instanceof_tfunc(argtype, true)
+    info = instanceof_tfunc(argtype)
+    rt = instance_upper_bound(info)
     ut = unwrap_unionall(rt)
-    # only the runtime may allocate such a type (see `check_new_struct_type`)
-    isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
-    # `:splatnew` throws on a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
-    isexact = isexact && widenconst(argtype) <: DataType
+    # only the runtime may allocate such a type (see `check_new_struct_type`), but `:splatnew`
+    # throws a `TypeError` instead if its argument is not a tuple, and may do so if the value is
+    # not known to be that `DataType`
+    isa(ut, DataType) && datatype_hashiddenfields(ut) &&
+        return RTEffects(Bottom, Union{ErrorException,TypeError}, EFFECTS_THROWS)
+    # whether the value is a `DataType` `==` to `info.types.upper`, and thus to `rt` if that is
+    # concrete. `:splatnew` throws on any other value, which `rt` does not account for: e.g. a value
+    # that is not a type, a type without instances (`Box{Union{}}`), or a `UnionAll` or `Union` rep
+    # that is only `==` to `rt` (#61323)
+    isexact = widenconst(argtype) <: DataType && known_exact_type(info) !== nothing
     nothrow = false
     if length(e.args) == 2 && isconcretedispatch(rt) && !ismutabletype(rt)
         at = abstract_eval_value(interp, e.args[2], sstate, sv)

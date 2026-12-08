@@ -2412,9 +2412,11 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             atype = argtypes_to_type(argtypes)
         elseif isexpr(stmt, :new)
             # When creating a struct of Function type, check to see if we should
-            # proactively compile the lambda
-            t, _, _, _ = instanceof_tfunc(argextype(stmt.args[1], ci, sptypes))
-            t <: Function || continue
+            # proactively compile the lambda. The new object is an instance of the type
+            # operand, so use the bound on its instances, which excludes type objects
+            # that cannot be instantiated.
+            t = instance_upper_bound(instanceof_tfunc(argextype(stmt.args[1], ci, sptypes)))
+            (t !== Bottom && t <: Function) || continue
             atype = Tuple{t, Vararg}
         else
             # TODO: handle other StmtInfo like OpaqueClosure?

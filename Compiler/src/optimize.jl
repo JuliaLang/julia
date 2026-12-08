@@ -391,7 +391,10 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     atyp = argextype(Targ, src)
     # `Expr(:new)` of unknown type could raise arbitrary TypeError.
     is_new_type_datatype(atyp, Targ, src) || return (false, false, false)
-    typ, isexact = instanceof_tfunc(atyp, true)
+    info = instanceof_tfunc(atyp)
+    # every possible value must be `==` to a single type: e.g. a value that may be `A` or
+    # `Box{Union{}}` (which `new` rejects) is not exact, although its instance bound is just `A`
+    isexact = known_exact_type(info) !== nothing
     if !isexact
         atyp = unwrap_unionall(widenconst(atyp))
         if isType(atyp) && isTypeDataType(type_parameter(atyp))
@@ -401,6 +404,7 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
         end
         isabstracttype(typ) && return (false, false, false)
     else
+        typ = instance_upper_bound(info)
         isconcretedispatch(typ) || return (false, false, false)
     end
     typ = typ::DataType
@@ -485,9 +489,13 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
         elseif head === :new_opaque_closure
             length(args) < 4 && return (false, false, false)
             typ = argextype(args[1], src)
-            typ, isexact = instanceof_tfunc(typ, true)
-            isexact || return (false, false, false)
-            ⊑(𝕃ₒ, typ, Tuple) || return (false, false, false)
+            # the runtime throws unless the value is a tuple `DataType` without free type variables:
+            # this is about the type object itself, not its instances, and a `Type{T}`-typed value
+            # is not enough, since it may be a `UnionAll` rep that is only `==` to `T` (#61323)
+            widenconst(typ) <: DataType || return (false, false, false)
+            typ = known_exact_type(instanceof_tfunc(typ))
+            typ === nothing && return (false, false, false)
+            (⊑(𝕃ₒ, typ, Tuple) && !has_free_typevars(typ)) || return (false, false, false)
             rt_lb = argextype(args[2], src)
             rt_ub = argextype(args[3], src)
             source = argextype(args[5], src)

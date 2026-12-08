@@ -1013,6 +1013,23 @@ let S = (NewTypeEqRep{T} where Int<:T<:Int)
     @test !Compiler.is_nothrow(Base.infer_effects(apply_union_typeeq_rep, (Type{NewTypeEqRep{Int}}, Int); optimize=true))
 end
 
+# `:new` and `:splatnew` of a value that may be a type object without instances are not
+# `:nothrow`, although its instance bound is a single concrete type (#65561)
+struct Box65561{T}
+    x::T
+end
+@eval new_empty_arm65561(c::Bool) = $(Expr(:new, :(c ? Some{Int} : Box65561{Union{}}), 1))
+@eval splatnew_empty_arm65561(c::Bool) = $(Expr(:splatnew, :(c ? Some{Int} : Box65561{Union{}}), :((1,))))
+for f in Any[new_empty_arm65561, splatnew_empty_arm65561]
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (Bool,); optimize=false))
+end
+# with hidden fields, `:new` of a value that may not be a type, and `:splatnew` of a non-tuple,
+# throw a `TypeError` rather than the hidden-fields `ErrorException` (#65561)
+@eval new_hidden_or_nontype65561(c::Bool) = try; $(Expr(:new, :(c ? String : 1))); catch e; e isa TypeError; end
+@eval splatnew_hidden_nontuple65561(x) = $(Expr(:splatnew, String, :x))
+@test new_hidden_or_nontype65561(Base.inferencebarrier(false))
+@test TypeError <: Base.infer_exception_type(splatnew_hidden_nontuple65561, (Any,))
+
 @test Compiler.is_foldable_nothrow(Base.infer_effects(typejoin, ()))
 
 # nothrow-ness of subtyping operations
@@ -1534,15 +1551,24 @@ end |> Compiler.is_nothrow
 end == Compiler.EFFECTS_UNKNOWN
 
 # fpext
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float16])
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float64}, Float16])
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float64}, Float32])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float32}, Float16])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float64}, Float16])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.Const(Float64), Float32])
+# a value of type `Type{Float32}` may be a representation that is `==` to `Float32` but not a
+# `DataType`, e.g. `Union{U,V} where {U<:Float32,V<:Float32}`, on which `fpext` throws
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float16])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float16}, Float16])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float16}, Float32])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float32])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float64])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Int32}, Float16])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Int16])
+
+# intrinsics need unconditional facts about the raw type operand, also under a `UnionAll` (#65561)
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Union{Type{Ptr{T}}, Int} where T, Ptr{Int}])
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Union{Type{Ptr{T}}, Type{Union{}}} where T, Ptr{Int}])
+@test Compiler.intrinsic_exct(Compiler.SimpleInferenceLattice.instance, Core.Intrinsics.sext_int,
+                              Any[Core.Const(Box65561{Union{}}), Int8]) === ErrorException
 
 # Float intrinsics require float arguments
 @test Base.infer_effects((Int16,)) do x

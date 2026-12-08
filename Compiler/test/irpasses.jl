@@ -1104,6 +1104,26 @@ end
 @test typeassert_maybe_bottom(Base.inferencebarrier(true)) === nothing
 @test_throws TypeError typeassert_maybe_bottom(Base.inferencebarrier(false))
 
+# `typeassert`, `:new` and `:new_opaque_closure` must not be eliminated when their type operand
+# may have no instances, or may not be a type at all, even if their normal result is known (#65561)
+struct Box65561{T}
+    x::T
+end
+typeassert_empty65561(c::Bool) = (typeassert(1, c ? Int : Box65561{Union{}}); nothing)
+typeassert_type1_65561(c::Bool) = (typeassert(1, c ? Int : Type{1}); nothing)
+typeassert_nontype65561(c::Bool) = (typeassert(1, c ? Int : 1); nothing)
+@eval new_empty_arm_unused65561(c::Bool) = ($(Expr(:new, :(c ? Some{Int} : Box65561{Union{}}), 1)); nothing)
+for f in (typeassert_empty65561, typeassert_type1_65561, typeassert_nontype65561, new_empty_arm_unused65561)
+    @test_throws TypeError f(Base.inferencebarrier(false))
+end
+oc_argt_expr65561(argt) = Expr(:opaque_closure, argt, :Any, :Any, true, :((x...)->1))
+@eval oc_argt_nontype65561(c::Bool) = ($(oc_argt_expr65561(:(c ? Tuple{} : 1))); nothing)
+@eval oc_argt_type1_65561() = ($(oc_argt_expr65561(Type{1})); nothing)
+@eval oc_argt_unionall65561() = ($(oc_argt_expr65561(Tuple{Vararg{Int,N}} where N)); nothing)
+@test_throws ErrorException oc_argt_nontype65561(Base.inferencebarrier(false))
+@test_throws ErrorException oc_argt_type1_65561()
+@test_throws ErrorException oc_argt_unionall65561()
+
 let # Test for https://github.com/JuliaLang/julia/issues/43402
     # Ensure that structs required not used outside of the ccall,
     # still get listed in the ccall_preserves

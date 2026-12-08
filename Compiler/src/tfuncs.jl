@@ -93,55 +93,199 @@ end
 add_tfunc(throw, 1, 1, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 add_tfunc(Core.throw_methoderror, 1, INT_INF, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 
-# whether a value of type `t` may be the type `Union{}`
-may_be_bottom_type(@nospecialize t) = hasintersect(unwraptv(t), Core.TypeofBottom)
+"""
+    TypeCandidates
 
-# the inverse of typeof_tfunc
-# returns (type, isexact, isconcrete, istype)
-# if isexact is false, the actual runtime type may (will) be a subtype of t
-# if isconcrete is true, the actual runtime type is definitely concrete (unreachable if not valid as a typeof)
-# if istype is true, the actual runtime value will definitely be a type (e.g. this is false for Union{Type{Int}, Int})
-function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(troot = t))
+A conservative summary of the runtime type objects that an abstract value may evaluate to,
+i.e. of the possible runtime values `T` with `T isa Type`. It is only ever produced as part of
+a [`TypeValueInfo`](@ref), and says nothing about values that are not types.
+
+- `upper`: every possible runtime type object `T` satisfies `T <: upper`. This is the raw
+  represented type, not a bound on its instances: it is `Union{}` for the type object
+  `Union{}` and `Type{1}` for the type object `Type{1}`, although neither has instances.
+  It is not narrowed by the declared bounds of a type either, since e.g. the type object
+  `Complex{T} where String<:T<:String` is a possible value of type
+  `Type{Complex{T}} where T<:AbstractString`, but it is not `<: Complex`.
+- `inst`: an upper bound on the instances of every possible runtime type object, which is a
+  lattice element (valid as a type tag) or `Union{}`. Use [`instance_upper_bound`](@ref) to
+  get it.
+- `exact`: every possible runtime type object `T` satisfies `T == upper`. This is type
+  equality, not egality (`===`), and is conditional on the value being a type at all.
+- `all_concrete`: every possible runtime type object is a concrete type. This too is
+  conditional on the value being a type. It is never set for a value of type `Type{T}`,
+  which may be a representation that is `==` to `T` but not concrete, e.g.
+  `Union{U,V} where {U<:Int,V<:Int}` for `Type{Int}`.
+- `may_be_bottom`: whether the runtime type object may be `Union{}` itself. This says nothing
+  about whether the instances of `upper` are empty.
+
+A flag that is `false` is always a conservative answer except for `may_be_bottom`, for which
+`true` is: `exact = false` does not claim that there are several candidates, and
+`may_be_bottom = true` does not claim that the candidate `Union{}` is actually possible.
+
+While analyzing the body of a `UnionAll`, `upper` and `inst` may refer to its type variables.
+In a final result they have free type variables only if the type objects themselves may have
+them (e.g. for `Const(Vector{T})` with a free `T`, or a `Type{Vector{T}}` made by `apply_type`
+with a `PartialTypeVar`), so a caller that substitutes, quotes or compares them as closed types
+must check `has_free_typevars`.
+"""
+struct TypeCandidates
+    upper::Any
+    inst::Any
+    exact::Bool
+    all_concrete::Bool
+    may_be_bottom::Bool
+    TypeCandidates(@nospecialize(upper), @nospecialize(inst), exact::Bool, all_concrete::Bool, may_be_bottom::Bool) =
+        new(upper, inst, exact, all_concrete, may_be_bottom)
+end
+
+"""
+    TypeValueInfo
+
+The result of [`instanceof_tfunc`](@ref): what an abstract value tells about the runtime type
+objects it may evaluate to.
+
+- `types::Union{Nothing,TypeCandidates}`: `nothing` if the value cannot be a type object at
+  runtime, otherwise a [`TypeCandidates`](@ref) summary of the type objects it may be.
+  Note that `nothing` does not mean that the represented types have no instances: the type
+  objects `Union{}` and `Type{1}` are reported as candidates, whose instances are empty.
+- `may_be_nontype::Bool`: whether the value may be something other than a type object at
+  runtime. `false` guarantees that it is not.
+
+For an unreachable value, `types` is `nothing` and `may_be_nontype` is `false`.
+
+Properties of `types` that are conditional on the value being a type (`exact` and
+`all_concrete`) are enough to compute the normal result of an operation that throws when
+given a value that is not a type, but not to prove that it does not throw: that requires
+`may_be_nontype` to be `false` as well.
+"""
+struct TypeValueInfo
+    types::Union{Nothing,TypeCandidates}
+    may_be_nontype::Bool
+end
+
+# an upper bound on the instances of the type object `T`, as a lattice element
+instance_bound_of(@nospecialize T) = valid_as_lattice(T, true) ? T : Bottom
+
+# the candidates of a value that is the type object `T` itself
+egal_type_candidates(@nospecialize T) =
+    TypeCandidates(T, instance_bound_of(T), true, isconcretetype(T), T === Bottom)
+
+"""
+    instanceof_tfunc(t)::TypeValueInfo
+
+Analyze the runtime type objects that a value of abstract type `t` may be: the inverse of
+`typeof_tfunc`. See [`TypeValueInfo`](@ref) and [`instance_upper_bound`](@ref).
+"""
+function instanceof_tfunc(@nospecialize t)
     if isa(t, Const)
-        if isa(t.val, Type) && valid_as_lattice(t.val, astag)
-            return t.val, true, isconcretetype(t.val), true
-        end
-        return Bottom, true, false, false # runtime throws on non-Type
+        T = t.val
+        isa(T, Type) || return TypeValueInfo(nothing, true)
+        return TypeValueInfo(egal_type_candidates(T), false)
     end
     t = widenconst(t)
-    troot = widenconst(troot)
+    types = _instanceof_tfunc(t, t)
+    if types !== nothing && types.may_be_bottom && !hasintersect(t, Core.TypeofBottom)
+        types = TypeCandidates(types.upper, types.inst, types.exact, types.all_concrete, false)
+    end
+    return TypeValueInfo(types, !(t <: Type))
+end
+
+"""
+    instance_upper_bound(info::TypeValueInfo)
+
+Return an upper bound on the instances of the runtime type objects described by `info`, as an
+inference lattice element. It is `Union{}` if there are no candidate type objects, and also if
+the candidates have no instances. This is the type of the value of e.g. `x::T` when it does not
+throw, but it says nothing about whether `T` is a type.
+"""
+instance_upper_bound(info::TypeValueInfo) = (types = info.types; types === nothing ? Bottom : types.inst)
+
+"""
+    known_exact_type(info::TypeValueInfo)
+
+Return `T` if every possible runtime value described by `info` is a type object `== T`, and
+`nothing` otherwise: if the value may not be a type, may be one of several types, or is
+unreachable. Unlike `info.types.exact`, this is not conditional on the value being a type, so
+it may be used to prove that an operation that requires a type does not throw. It is still type
+equality: unless it is known otherwise (e.g. from `Const` or `Core.TypeEgal`), the value may be
+a representation `== T` that is not `=== T`, so this does not allow replacing it with the
+constant `T`. `T` is the represented type and not a bound on its instances (see
+[`instance_upper_bound`](@ref)), and it may have free type variables if the value does.
+"""
+function known_exact_type(info::TypeValueInfo)
+    types = info.types
+    (types === nothing || info.may_be_nontype || !types.exact) && return nothing
+    return types.upper
+end
+
+"""
+    known_concrete_types(info::TypeValueInfo)
+
+Return the upper bound `info.types.upper` if every possible runtime value described by `info`
+is a concrete type object, and `nothing` otherwise: if the value may not be a type, may be a
+type that is not concrete (such as `Union{}`, or a non-concrete representation that is `==`
+to a concrete type), or is unreachable. Unlike `info.types.all_concrete`, this is not
+conditional on the value being a type. The result bounds the type objects, not their
+instances, so it keeps uninhabited (but concrete) candidates such as `Some{Union{}}`.
+"""
+function known_concrete_types(info::TypeValueInfo)
+    types = info.types
+    (types === nothing || info.may_be_nontype || !types.all_concrete) && return nothing
+    return types.upper
+end
+
+# `t` is a widened type, which may refer to the type variables of `troot`.
+# Returns `nothing` if a value of type `t` cannot be a type object.
+function _instanceof_tfunc(@nospecialize(t), @nospecialize(troot))
     if t === Bottom
-        return Bottom, true, true, false # runtime unreachable
-    elseif t === typeof(Bottom) || !hasintersect(t, Type)
-        return Bottom, true, false, false # literal Bottom or non-Type
+        return nothing # runtime unreachable
+    elseif t === typeof(Bottom)
+        return TypeCandidates(Bottom, Bottom, true, false, true)
+    elseif isa(t, Union)
+        # split before the `hasintersect` check below, which would treat a `TypeVar` arm as a
+        # rigid type rather than as any type within its bounds
+        a = _instanceof_tfunc(unwraptv(t.a), troot)
+        b = _instanceof_tfunc(unwraptv(t.b), troot)
+        a === nothing && return b # nothing is an identity only for the type candidates
+        b === nothing && return a
+        # at runtime, the value is exactly one of the candidates of `a` or of `b`
+        exact = a.exact && b.exact && a.upper == b.upper
+        return TypeCandidates(Union{a.upper, b.upper}, Union{a.inst, b.inst}, exact,
+            a.all_concrete && b.all_concrete, a.may_be_bottom || b.may_be_bottom)
+    elseif !hasintersect(t, Type)
+        return nothing # not a type
     elseif isTypeEgal(t)
-        # the value is exactly (`===`) the closed type `tp`
-        tp = type_parameter(t)
-        valid_as_lattice(tp, astag) || return Bottom, true, false, false # runtime unreachable / throws on non-Type
-        return tp, true, isconcretetype(tp), true
+        # the value is exactly (`===`) the closed type `T`
+        T = type_parameter(t)
+        isa(T, Type) || return nothing
+        return egal_type_candidates(T)
     elseif isTypeEq(t)
-        tp = type_parameter(t)
-        valid_as_lattice(tp, astag) || return Bottom, true, false, false # runtime unreachable / throws on non-Type
+        T = type_parameter(t)
+        # a value that is `==` to something that is not a type is not possible
+        isa(T, Type) || isa(T, TypeVar) || return nothing
+        isvalid = valid_as_lattice(T, true)
+        # (before widening, which may replace a type variable by its upper bound)
+        exact = !has_free_typevars(T)
+        may_be_bottom = !exact || T == Bottom
         if troot isa UnionAll
             # Free `TypeVar`s inside `Type` has violated the "diagonal" rule.
             # Widen them before `UnionAll` rewraping to relax concrete constraint.
-            tp = widen_diagonal(tp, troot)
+            T = widen_diagonal(T, troot)
         end
-        return tp, !has_free_typevars(tp), isconcretetype(tp), true
+        # the value may be any representation `== T`, which need not be concrete
+        return TypeCandidates(T, isvalid ? T : Bottom, exact, false, may_be_bottom)
     elseif isa(t, UnionAll)
         t′ = unwrap_unionall(t)
-        t′′, isexact, isconcrete, istype = instanceof_tfunc(t′, astag, rewrap_unionall(t, troot))
-        tr = rewrap_unionall(t′′, t)
-        if t′′ isa DataType && t′′.name !== Tuple.name && !has_free_typevars(tr)
-            # a real instance must be within the declared bounds of the type,
-            # so we can intersect with the original wrapper.
-            tr = typeintersect(tr, t′′.name.wrapper)
-            isconcrete = !isabstracttype(t′′)
-            if tr === Union{}
-                # runtime unreachable (our inference Type{T} where S is
-                # uninhabited with any runtime T that exists)
-                isexact = true
-            end
+        types = _instanceof_tfunc(t′, rewrap_unionall(t, troot))
+        types === nothing && return nothing
+        t′′ = types.upper
+        upper = rewrap_unionall(t′′, t)
+        inst = rewrap_unionall(types.inst, t)
+        if t′′ isa DataType && t′′.name !== Tuple.name && !has_free_typevars(upper)
+            # a real instance must be of a valid type, which is within the declared bounds of
+            # the type, so we can intersect with the original wrapper. The type object itself
+            # need not be (see `TypeCandidates`), so `upper` must not be narrowed.
+            inst = instance_bound_of(typeintersect(inst, t′′.name.wrapper))
         end
         # If this is a NamedTuple type with known names but an unknown tuple type
         # parameter, use the length of the names to constrain the tuple type.
@@ -149,23 +293,11 @@ function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(tro
             names = t′′.parameters[1]::Tuple
             n = length(names)
             nt_bound = NamedTuple{names, T} where T<:NTuple{n, Any}
-            tr = typeintersect(tr, nt_bound)
+            inst = instance_bound_of(typeintersect(inst, nt_bound))
         end
-        return tr, isexact, isconcrete, istype
-    elseif isa(t, Union)
-        ta, isexact_a, isconcrete_a, istype_a = instanceof_tfunc(unwraptv(t.a), astag, troot)
-        tb, isexact_b, isconcrete_b, istype_b = instanceof_tfunc(unwraptv(t.b), astag, troot)
-        isconcrete = isconcrete_a && isconcrete_b
-        istype = istype_a && istype_b
-        # most users already handle the Union case, so here we assume that
-        # `isexact` only cares about the answers where there's actually a Type
-        # (and assuming other cases causing runtime errors)
-        # `Union{}` is a Type too, which adds no instances but makes the answer inexact
-        ta === Union{} && return tb, isexact_b && !may_be_bottom_type(t.a), isconcrete, istype
-        tb === Union{} && return ta, isexact_a && !may_be_bottom_type(t.b), isconcrete, istype
-        return Union{ta, tb}, false, isconcrete, istype # at runtime, will be exactly one of these
+        return TypeCandidates(upper, inst, types.exact, types.all_concrete, types.may_be_bottom)
     end
-    return Any, false, false, false
+    return TypeCandidates(Any, Any, false, false, true)
 end
 
 # IntrinsicFunction
@@ -175,9 +307,9 @@ end
 # ----------
 
 @nospecs bitcast_tfunc(𝕃::AbstractLattice, t, x) = bitcast_tfunc(widenlattice(𝕃), t, x)
-@nospecs bitcast_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
+@nospecs bitcast_tfunc(::JLTypeLattice, t, x) = instance_upper_bound(instanceof_tfunc(t))
 @nospecs conversion_tfunc(𝕃::AbstractLattice, t, x) = conversion_tfunc(widenlattice(𝕃), t, x)
-@nospecs conversion_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
+@nospecs conversion_tfunc(::JLTypeLattice, t, x) = instance_upper_bound(instanceof_tfunc(t))
 
 add_tfunc(bitcast, 2, 2, bitcast_tfunc, 0)
 add_tfunc(sext_int, 2, 2, conversion_tfunc, 0)
@@ -332,7 +464,7 @@ add_tfunc(checked_umul_int, 2, 2, chk_tfunc, 5)
 # -----------
 
 @nospecs function llvmcall_tfunc(𝕃::AbstractLattice, fptr, rt, at, a...)
-    return instanceof_tfunc(rt)[1]
+    return instance_upper_bound(instanceof_tfunc(rt))
 end
 add_tfunc(Core.Intrinsics.llvmcall, 3, INT_INF, llvmcall_tfunc, 10)
 
@@ -505,29 +637,32 @@ function sizeof_nothrow(@nospecialize(x))
         return sizeof_nothrow(rewrap_unionall(xu.a, x)) &&
                sizeof_nothrow(rewrap_unionall(xu.b, x))
     end
-    t, exact, isconcrete = instanceof_tfunc(x, false)
-    if t === Bottom
-        # x must be an instance (not a Type) or is the Bottom type object
-        x = widenconst(x)
-        return !hasintersect(x, Type)
+    types = instanceof_tfunc(x).types
+    if types === nothing
+        # x must be an instance (not a Type), on which `sizeof` does not throw, or is unreachable
+        return true
     end
+    types.may_be_bottom && return false # `sizeof(Union{})` throws
     xw = widenconst(x)
-    isType(xw) && !isconstType(xw) && return false
+    # a `Type{T}` value, also under a `UnionAll`, may be a `Union` or `UnionAll` rep that is
+    # `==` to `T` but has no definite size (#61323)
+    isType(unwrap_unionall(xw)) && !isconstType(xw) && return false
+    t = types.upper
     x = unwrap_unionall(t)
     # instances are variable-sized, so the type itself has no definite size
     x === Core.CancellationTokenSource && return false
     x === Core.WaitEntryN && return false
-    if isconcrete
+    if types.all_concrete
         if isa(x, DataType) && x.layout != C_NULL
             # there's just a few concrete types with an opaque layout
             (datatype_nfields(x) == 0 && !datatype_pointerfree(x)) && return false
         end
         return true # these must always have a size of these
     end
-    exact || return false # Could always be the type Bottom at runtime, for example, which throws
+    types.exact || return false # Could always be an abstract type at runtime, for example, which throws
     t === DataType && return true # DataType itself has a size
-    if isa(x, Union)
-        isinline = uniontype_layout(x)[1]
+    if isa(t, Union)
+        isinline = uniontype_layout(t)[1]
         return isinline # even any subset of this union would have a size
     end
     isa(x, DataType) || return false
@@ -549,12 +684,15 @@ function bitsizeof_nothrow(@nospecialize(x))
         return bitsizeof_nothrow(rewrap_unionall(xu.a, x)) &&
                bitsizeof_nothrow(rewrap_unionall(xu.b, x))
     end
-    t, exact = instanceof_tfunc(x, false)
+    info = instanceof_tfunc(x)
+    types = info.types
     xw = widenconst(x)
-    # x must be an instance (not a Type) or is the Bottom type object
-    t === Bottom && return isprimitivetype(xw)
+    # x must be an instance (not a Type), or is unreachable
+    types === nothing && return isprimitivetype(xw)
     isType(xw) && !isconstType(xw) && return false
-    return exact && isa(t, DataType) && isprimitivetype(t)
+    # x must be a primitive type (it may not also be an instance, whose type is not known)
+    T = known_exact_type(info)
+    return isa(T, DataType) && isprimitivetype(T)
 end
 
 function _const_sizeof(@nospecialize(x))
@@ -583,16 +721,26 @@ end
     end
     # Core.sizeof operates on either a type or a value.
     # First check which case we're in.
-    t, exact = instanceof_tfunc(x, false)
-    if t !== Bottom
-        # The value corresponding to `x` at runtime could be a type.
+    info = instanceof_tfunc(x)
+    types = info.types
+    if types !== nothing
+        # The value corresponding to `x` at runtime could be a type, but if it could
+        # also be another value, that value could have any size.
+        info.may_be_nontype && return Int
         # Normalize the query to ask about that type.
-        x = unwrap_unionall(t)
-        if exact && isa(x, Union)
-            isinline = uniontype_layout(x)[1]
-            return isinline ? Const(Int(Core.sizeof(x))) : Bottom
+        t = types.upper
+        t === Bottom && return Bottom # `sizeof(Union{})` throws
+        if types.exact && isa(t, Union)
+            # any other value `==` to a closed `Union` is a `UnionAll` rep, which throws, but a
+            # `Union` body of a `UnionAll` may be `==` to e.g. a `DataType`
+            isinline = uniontype_layout(t)[1]
+            return isinline ? Const(Int(Core.sizeof(t))) : Bottom
         end
+        x = unwrap_unionall(t)
         isa(x, DataType) || return Int
+        # a proper subtype of a kind may be a type object of another kind, e.g.
+        # `Core.TypeEgal{Int} <: DataType`, whose size differs
+        types.exact || !(x <: Type) || return Int
         (isconcretetype(x) || isprimitivetype(x)) && return _const_sizeof(x)
     else
         x = widenconst(x)
@@ -607,13 +755,21 @@ end
         bitsizeof_nothrow(x) || return Int
         return Const(Core.bitsizeof(x.val))
     end
-    t, exact = instanceof_tfunc(x, false)
-    if t === Bottom
+    xu = unwrap_unionall(x)
+    if isa(xu, Union)
+        # each alternative may be a type or another value, whose bit sizes may differ
+        return tmerge(bitsizeof_tfunc(𝕃, rewrap_unionall(xu.a, x)),
+                      bitsizeof_tfunc(𝕃, rewrap_unionall(xu.b, x)))
+    end
+    info = instanceof_tfunc(x)
+    types = info.types
+    if types === nothing
         x = widenconst(x)
     else
-        # the argument is the type `t` itself, or a value that throws
-        exact || return Int
-        x = t
+        # the argument is the type `x` itself, or a type that throws,
+        # unless it may also be another value, whose bit size is unknown
+        x = known_exact_type(info)
+        x === nothing && return Int
     end
     isa(x, DataType) && isprimitivetype(x) && return Const(Core.bitsizeof(x))
     return Int
@@ -952,7 +1108,9 @@ end
 add_tfunc(has_free_typevars, 1, 1, has_free_typevars_tfunc, 1)
 
 @nospecs function typeassert_tfunc(𝕃::AbstractLattice, v, t)
-    t = instanceof_tfunc(t, true)[1]
+    # the normal result is an instance of the type object `t`; whether `t` may not be a type
+    # matters only for `typeassert_nothrow`
+    t = instance_upper_bound(instanceof_tfunc(t))
     t === Any && return v
     return tmeet(𝕃, v, t)
 end
@@ -960,26 +1118,28 @@ add_tfunc(typeassert, 2, 2, typeassert_tfunc, 4)
 
 @nospecs function typeassert_nothrow(𝕃::AbstractLattice, v, t)
     ⊑ = partialorder(𝕃)
-    # ty, exact = instanceof_tfunc(t, true)
-    # return exact && v ⊑ ty
-    if (isType(t) && !has_free_typevars(t) && v ⊑ type_parameter(t)) ||
-        (isa(t, Const) && isa(t.val, Type) && v ⊑ t.val)
-        return true
-    end
-    return false
+    # `t` must be a type object, and `v` must be within the instances of every possible one,
+    # which are all the same when they are `==`
+    info = instanceof_tfunc(t)
+    known_exact_type(info) === nothing && return false
+    return v ⊑ instance_upper_bound(info)
 end
 
 @nospecs function isa_tfunc(𝕃::AbstractLattice, v, tt)
-    t, isexact = instanceof_tfunc(tt, true)
+    info = instanceof_tfunc(tt)
+    types = info.types
+    # `isa` throws if `tt` is not a type, so without a candidate there is no normal result
+    types === nothing && return Union{}
+    t = instance_upper_bound(info)
     if t === Bottom
-        # check if t could be equivalent to typeof(Bottom), since that's valid in `isa`, but the set of `v` is empty
-        # if `t` cannot have instances, it's also invalid on the RHS of isa
-        hasintersect(widenconst(tt), Type) || return Union{}
+        # no candidate has instances, e.g. the type `Union{}` or an uninhabited struct type
         return Const(false)
     end
     if !has_free_typevars(t)
         if ⊑(𝕃, v, t)
-            if isexact && isnotbrokensubtype(v, t)
+            # `==` candidates have the same instances; the non-type alternatives of `tt`
+            # need not be considered here, since `isa` throws for them
+            if types.exact && isnotbrokensubtype(v, t)
                 return Const(true)
             end
         else
@@ -1010,16 +1170,24 @@ add_tfunc(isa, 2, 2, isa_tfunc, 1)
 end
 
 @nospecs function subtype_tfunc(𝕃::AbstractLattice, a, b)
-    a′, isexact_a = instanceof_tfunc(a, false)
-    b, isexact_b = instanceof_tfunc(b, false)
-    if !has_free_typevars(a′) && !has_free_typevars(b)
-        if a′ <: b
+    # `<:` throws unless both arguments are types, so only their type candidates matter, and
+    # these are compared as the types they represent rather than by their instances (`Type{1}`
+    # has no instances, but `Type{1} <: Int` is `false`). Any result is correct when an argument
+    # cannot be a type at all; such an argument is analyzed as if it were `Union{}` (but is not
+    # used for the disjointness check below, which keeps the existing results for these inputs).
+    atypes = instanceof_tfunc(a).types
+    btypes = instanceof_tfunc(b).types
+    a′, isexact_a, maybe_bottom_a = atypes === nothing ? (Bottom, true, true) :
+        (atypes.upper, atypes.exact, atypes.may_be_bottom)
+    b′, isexact_b = btypes === nothing ? (Bottom, true) : (btypes.upper, btypes.exact)
+    if !has_free_typevars(a′) && !has_free_typevars(b′)
+        if a′ <: b′
             if isexact_b || a′ === Bottom
                 return Const(true)
             end
-        elseif isexact_a || (b !== Bottom && !hasintersect(a′, b))
+        elseif isexact_a || (btypes !== nothing && !hasintersect(a′, b′))
             # `a` may still be `Union{}`, which is a subtype of every `b`
-            may_be_bottom_type(widenconst(a)) || return Const(false)
+            maybe_bottom_a || return Const(false)
         end
     end
     return Bool
@@ -1028,6 +1196,8 @@ add_tfunc(<:, 2, 2, subtype_tfunc, 10)
 
 @nospecs function subtype_nothrow(𝕃::AbstractLattice, lty, rty)
     ⊑ = partialorder(𝕃)
+    # `<:` only throws for an argument that is not a type: every type object is fine,
+    # including those without instances such as `Union{}` and `Type{1}`
     return lty ⊑ Type && rty ⊑ Type
 end
 
@@ -1476,7 +1646,7 @@ end
     T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
     T === Bottom && return Bottom
     PT = Const(Pair)
-    return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T]), true)[1]
+    return instance_upper_bound(instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T])))
 end
 @nospecs function replacefield!_tfunc(𝕃::AbstractLattice, o, f, x, v, success_order=Symbol, failure_order=Symbol)
     # `replacefield!` type-checks the replacement `v` before the comparison, so a
@@ -1489,7 +1659,7 @@ end
     T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
     T === Bottom && return Bottom
     PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
-    return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]
+    return instance_upper_bound(instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T])))
 end
 @nospecs function setfieldonce!_tfunc(𝕃::AbstractLattice, o, f, v, success_order=Symbol, failure_order=Symbol)
     setfield!_tfunc(𝕃, o, f, v) === Bottom && return Bottom
@@ -1635,10 +1805,41 @@ end
                fieldtype_nothrow(𝕃, rewrap_unionall(su.b, s0), name)
     end
 
-    s, exact = instanceof_tfunc(s0, false)
-    s === Bottom && return false # always
+    info = instanceof_tfunc(s0)
+    types = info.types
+    # `fieldtype` throws unless its argument is a type object other than `Union{}`
+    (types === nothing || info.may_be_nontype || types.may_be_bottom) && return false
     egal = isa(s0, Const) || fieldtype_egal_lattice(s0)
-    return _fieldtype_nothrow(s, exact, egal, name)
+    return _fieldtype_nothrow(types.upper, types.exact, egal, name)
+end
+
+# whether `fieldtype` of the member `m` of a union type can fail only by contributing `Union{}`
+# (when it lacks the field), rather than by throwing a `TypeError` (see `get_fieldtype`)
+function _fieldtype_fails_softly(@nospecialize m)
+    isTypeEq(m) && return true
+    u = unwrap_unionall(m)
+    isa(u, Union) && return _fieldtype_fails_softly(u.a) && _fieldtype_fails_softly(u.b)
+    return isa(u, DataType) || isTypeEgal(u)
+end
+
+# whether the type of the field `name` of the member `m` of a union type, for which
+# `_fieldtype_nothrow` holds, may be `Union{}`
+function _fieldtype_may_be_bottom(@nospecialize(m), name::Const)
+    isTypeEq(m) && return true
+    u = unwrap_unionall(m)
+    if isa(u, Union)
+        return _fieldtype_may_be_bottom(rewrap_unionall(u.a, m), name) &&
+               _fieldtype_may_be_bottom(rewrap_unionall(u.b, m), name)
+    end
+    isTypeEgal(u) && return _fieldtype_may_be_bottom(typeof(type_parameter(u)), name)
+    isa(u, DataType) || return true
+    fld = name.val
+    isa(fld, Symbol) && (fld = fieldindex(u, fld, false))
+    isa(fld, Int) || return true
+    ftypes = datatype_fieldtypes(u)
+    (1 <= fld && (fld <= length(ftypes) || isvatuple(u))) || return true
+    ft = rewrap_unionall(unwrapva(ftypes[min(fld, length(ftypes))]), m)
+    return has_free_typevars(ft) || ft == Bottom
 end
 
 function _fieldtype_nothrow(@nospecialize(s), exact::Bool, egal::Bool, name::Const)
@@ -1646,7 +1847,14 @@ function _fieldtype_nothrow(@nospecialize(s), exact::Bool, egal::Bool, name::Con
     if isa(u, Union)
         a = _fieldtype_nothrow(u.a, exact, egal, name)
         b = _fieldtype_nothrow(u.b, exact, egal, name)
-        return exact ? (a || b) : (a && b)
+        exact || return a && b
+        # `fieldtype` of a union type is the union of the field types of its members, where a
+        # member that lacks the field contributes `Union{}`, but it throws if that union is
+        # `Union{}`: a member whose field type may be `Union{}` (e.g. of an uninhabited struct
+        # type) does not prevent that. A member that is not a `DataType` throws in any case.
+        return (a && b) ||
+            (a && !_fieldtype_may_be_bottom(u.a, name) && _fieldtype_fails_softly(u.b)) ||
+            (b && !_fieldtype_may_be_bottom(u.b, name) && _fieldtype_fails_softly(u.a))
     end
     egal || return false
     u isa DataType || return false
@@ -1702,14 +1910,18 @@ end
                       fieldtype_tfunc(𝕃, rewrap_unionall(su.b, s0), name))
     end
 
-    s, exact = instanceof_tfunc(s0, false)
+    types = instanceof_tfunc(s0).types
+    # `fieldtype` throws unless its argument is a type object other than `Union{}`,
+    # so neither a value that is not a type nor `Union{}` contributes to the result
+    types === nothing && return Bottom
+    s = types.upper
     s === Bottom && return Bottom
     # `exact` from a `Type{X}` element still admits `==`-equal but non-egal reps
     # of `X`, whose `fieldtype` results are only `==`-equal to the stored type;
     # the `Const` folds below additionally require an egality-certain argument
     # value (#61323)
     egal = isa(s0, Const) || isa(widenconst(s0), Core.TypeEgal)
-    return _fieldtype_tfunc(𝕃, s, name, exact, egal)
+    return _fieldtype_tfunc(𝕃, s, name, types.exact, egal)
 end
 
 # `egal` must be true only if `s` is the type of a runtime value (a canonical
@@ -1722,28 +1934,52 @@ end
     if isa(u, Union)
         ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, egal)
         tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, egal)
-        ta0 ⊑ tb0 && return tb0
-        tb0 ⊑ ta0 && return ta0
-        ta, exacta, _, istypea = instanceof_tfunc(ta0, false)
-        tb, exactb, _, istypeb = instanceof_tfunc(tb0, false)
-        if exact && exacta && exactb
-            return Const(Union{ta, tb})
+        # At runtime, `fieldtype` of a union is the `Union` of the field types of its
+        # members (a member whose lookup fails contributes `Union{}`), which throws if one
+        # of them is not a type; if `s` is not exact, it may also be the field type of a
+        # single member. With an unknown `name`, the members may contribute different
+        # fields, whose `Union` need not be within the wider of `ta0` and `tb0`; and if
+        # `s` is a `UnionAll`, the `Union` is rewrapped in all of its type variables at
+        # once, so it need not be egal to an egality-pinned field type of either member.
+        if ta0 === Bottom || tb0 === Bottom || (isa(name, Const) && !(egal && isa(s, UnionAll)))
+            ta0 ⊑ tb0 && return tb0
+            tb0 ⊑ ta0 && return ta0
         end
-        if istypea && istypeb
-            return Type{<:Union{ta, tb}}
+        a, b = instanceof_tfunc(ta0), instanceof_tfunc(tb0)
+        ta, tb = a.types, b.types
+        if exact
+            # a member without a type-valued field contributes `Union{}` or throws
+            ta === nothing && return tb0
+            tb === nothing && return ta0
+            if ta.exact && tb.exact && isa(name, Const)
+                U = Union{ta.upper, tb.upper}
+                # `Const` only if both field types are pinned by egality (see `fieldtype_tfunc`)
+                # and `s` has no type variables to rewrap their `Union` in (see above)
+                if egal && !isa(s, UnionAll) && is_const_argtype(ta0) && is_const_argtype(tb0)
+                    return Const(U)
+                end
+                return Type{U}
+            end
+        elseif ta === nothing || tb === nothing || a.may_be_nontype || b.may_be_nontype
+            # the field value of a single member need not be a type
+            return Any
         end
-        return Any
+        return Type{<:Union{ta.upper, tb.upper}}
     end
     # the sole instance of `TypeEgal{T}` is `T`, a value whose type is a canonical tag
     isTypeEgal(u) && return _fieldtype_tfunc(𝕃, typeof(type_parameter(u)), name, true, true)
-    isType(u) && return Bottom # type objects have no fields
+    if isType(u)
+        # a `Type{X}` type object has no fields, but a proper subtype of it may be a type
+        # object that has the fields of a kind, e.g. `DataType <: Type`, or `Core.TypeEgal{X}`,
+        # whose fields are those of `typeof(X)`
+        exact && return Bottom
+        return _fieldtype_tfunc(𝕃, Union{DataType, UnionAll, Union, Core.TypeofBottom, TypeEq, Core.TypeEgal},
+            name, false, false)
+    end
     u isa DataType || return Any
     if isabstracttype(u)
         # Abstract types have no fields
         exact && return Bottom
-        # Type{...} without free typevars has no subtypes, so it is actually
-        # exact, even if `exact` is false.
-        isType(u) && !has_free_typevars(type_parameter(u)) && return Bottom
         return Any
     end
     if u.name === _NAMEDTUPLE_NAME && !isconcretetype(u)
@@ -1847,6 +2083,16 @@ valid_tparam_type(T::TypeEq) = true
 valid_tparam_type(T::Core.TypeEgal) = true
 valid_tparam_type(U::Union) = valid_tparam_type(U.a) && valid_tparam_type(U.b)
 valid_tparam_type(U::UnionAll) = valid_tparam_type(unwrap_unionall(U))
+valid_tparam_type(T::TypeVar) = valid_tparam_type(T.ub)
+
+# whether every value of type `t` is known to be a type object `isa Type{T}` for some `T` other
+# than the literal `Union{}`, i.e. `t` is a `Type{T}` or `Core.TypeEgal{T}`, or a `Union` or
+# `UnionAll` of them
+function is_type_keyed(@nospecialize t)
+    t = unwrap_unionall(t)
+    isa(t, Union) && return is_type_keyed(t.a) && is_type_keyed(t.b)
+    return isType(t) && !(isTypeEq(t) && type_parameter(t) === Union{})
+end
 
 function typeeq_apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any})
     length(argtypes) == 2 || return false
@@ -1952,8 +2198,11 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
                 return false
             end
         else
-            T, exact, _, istype = instanceof_tfunc(ai, false)
-            if T === Bottom
+            typeinfo = instanceof_tfunc(ai)
+            candidates = typeinfo.types
+            if candidates === nothing
+                # `ai` is never a type object (or unreachable): a value that is not a type is a
+                # valid parameter (e.g. `Val{1}`) only of an unconstrained type variable
                 if !(u.var.lb === Union{} && u.var.ub === Any)
                     return false
                 end
@@ -1961,10 +2210,16 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
                     return false
                 end
             else
-                istype || return false
+                # `ai` must be a type object within the bounds of the type variable. Give up if it is
+                # not known to be a `Type{T}` (e.g. it is a kind like `UnionAll`, or may be `Union{}`
+                # itself), or if it may also be another value.
+                typeinfo.may_be_nontype && return false
+                is_type_keyed(widenconst(ai)) || return false
                 if isa(u.var.ub, TypeVar)
                     return false
                 end
+                # compare the represented types (`Type{1}` has no instances, but is a valid parameter)
+                T = candidates.upper
                 Tub = T
                 while isa(Tub, TypeVar)
                     Tub = Tub.ub
@@ -1972,7 +2227,7 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
                 if !(Tub <: u.var.ub)
                     return false
                 end
-                if exact ? !(u.var.lb <: T) : !(u.var.lb === Bottom)
+                if candidates.exact ? !(u.var.lb <: T) : !(u.var.lb === Bottom)
                     return false
                 end
             end
@@ -2189,9 +2444,13 @@ end
                     ai = unw = ub = Any
                 end
             elseif !isT
-                # if we didn't have isType to compute ub directly, try to use instanceof_tfunc to refine this guess
-                ai_w = widenconst(ai)
-                ub = ai_w isa Type && ai_w <: Type ? instanceof_tfunc(ai, false)[1] : Any
+                # if we didn't have isType to compute ub directly, try to use instanceof_tfunc to refine this guess.
+                # The parameter is the type object itself, so use the raw upper bound of the type candidates
+                # (e.g. `Type{1}` has no instances, but it is not `<: Union{}`), and only if `ai` cannot be a
+                # value other than a type, which may be a valid parameter too (e.g. a trailing `Vararg`).
+                typeinfo = instanceof_tfunc(ai)
+                candidates = typeinfo.types
+                ub = (candidates === nothing || typeinfo.may_be_nontype) ? Any : candidates.upper
             end
             if istuple
                 # in the last parameter of a Tuple type, if the upper bound is Any
@@ -2382,7 +2641,7 @@ end
 
 @nospecs function memorynew_tfunc(𝕃::AbstractLattice, memtype, memlen)
     hasintersect(widenconst(memlen), Int) || return Bottom
-    memt = tmeet(𝕃, instanceof_tfunc(memtype, true)[1], GenericMemory)
+    memt = tmeet(𝕃, instance_upper_bound(instanceof_tfunc(memtype)), GenericMemory)
     memt == Union{} && return memt
     # PartialStruct so that loads of Const `length` get inferred
     return PartialStruct(𝕃, memt, Union{Nothing,Bool}[false,false], Any[memlen, Ptr{Nothing}])
@@ -2410,7 +2669,7 @@ end
     T = _memoryref_elemtype(mem)
     T === Bottom && return Bottom
     PT = Const(Pair)
-    return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T]), true)[1]
+    return instance_upper_bound(instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T])))
 end
 @nospecs function memoryrefreplace!_tfunc(𝕃::AbstractLattice, mem, x, v, success_order, failure_order, boundscheck)
     memoryrefset!_tfunc(𝕃, mem, v, success_order, boundscheck) === Bottom && return Bottom
@@ -2418,7 +2677,7 @@ end
     T = _memoryref_elemtype(mem)
     T === Bottom && return Bottom
     PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
-    return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]
+    return instance_upper_bound(instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T])))
 end
 @nospecs function memoryrefsetonce!_tfunc(𝕃::AbstractLattice, mem, v, success_order, failure_order, boundscheck)
     memoryrefset!_tfunc(𝕃, mem, v, success_order, boundscheck) === Bottom && return Bottom
@@ -2439,9 +2698,17 @@ add_tfunc(Core.memoryrefsetonce!, 5, 5, memoryrefsetonce!_tfunc, 20)
     hasintersect(widenconst(mem), MemoryRef) || return Bottom
     hasintersect(widenconst(offset), Int) || return Bottom
     hasintersect(widenconst(boundscheck), Bool) || return Bottom
-    T, exact = instanceof_tfunc(typ, true)
+    info = instanceof_tfunc(typ)
+    types = info.types
+    types === nothing && return Bottom # `typ` is never a type object
+    T = instance_upper_bound(info)
+    # The load throws unless `typ` is an isbits `DataType`, so the normal result may ignore the
+    # alternatives that are not types. It always throws if `typ` is egal to a type that is not
+    # isbits, or if all instances are within a concrete `T` that is not isbits, since an isbits
+    # type (which is concrete and has instances) with instances within `T` can only be `T`.
     egal = typ isa Const || isTypeEgal(widenconst(typ))
-    exact && (egal || isconcretetype(T)) && !isbitstype(T) && return Bottom
+    egal && types.exact && !isbitstype(types.upper) && return Bottom
+    isconcretetype(T) && !isbitstype(T) && return Bottom
     return T
 end
 @nospecs function unsafe_memoryrefstore!_tfunc(𝕃::AbstractLattice, mem, item, offset, boundscheck)
@@ -2540,15 +2807,19 @@ end
 end
 
 @nospecs function opaque_closure_tfunc(𝕃::AbstractLattice, arg, lb, ub, source, env::Vector{Any}, mi::MethodInstance)
-    argt, argt_exact = instanceof_tfunc(arg)
-    lbt, lb_exact = instanceof_tfunc(lb)
-    if !lb_exact
-        lbt = Union{}
-    end
+    # The closure type is parameterized by the argument and return type objects themselves,
+    # so use the represented types, not bounds on their instances. Construction throws
+    # unless all three are types, so facts that are conditional on that are enough here.
+    arg_types = instanceof_tfunc(arg).types
+    lb_types = instanceof_tfunc(lb).types
+    ub_types = instanceof_tfunc(ub).types
+    (arg_types === nothing || lb_types === nothing || ub_types === nothing) && return Bottom
+    argt = arg_types.upper
+    # an inexact `upper` only bounds the lower bound from above, which says nothing about `T`
+    lbt = lb_types.exact ? lb_types.upper : Union{}
+    ubt = ub_types.upper
 
-    ubt, _ub_exact = instanceof_tfunc(ub)
-
-    t = (argt_exact ? Core.OpaqueClosure{argt, T} : Core.OpaqueClosure{<:argt, T}) where T
+    t = (arg_types.exact ? Core.OpaqueClosure{argt, T} : Core.OpaqueClosure{<:argt, T}) where T
     t = lbt == ubt ? t{ubt} : (t{T} where lbt <: T <: ubt)
 
     (isa(source, Const) && isa(source.val, Method)) || return t
@@ -2647,8 +2918,8 @@ function unsafe_memoryref_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, 
     if isget
         typ = argtypes[2]
         typ isa Const || isconstType(typ) || return false
-        T, exact, _, istype = instanceof_tfunc(typ, true)
-        exact && istype || return false
+        T = known_exact_type(instanceof_tfunc(typ))
+        T === nothing && return false
     else
         T = widenconst(argtypes[2])
     end
@@ -3255,8 +3526,11 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         if f === unsafe_memoryrefload || f === unsafe_memoryrefstore!
             noub = ALWAYS_FALSE
             if length(argtypes) == 4 && memoryop_noub(f, argtypes)
-                T = f === unsafe_memoryrefload ? instanceof_tfunc(argtypes[2], true)[1] :
-                    instanceof_tfunc(_memoryref_elemtype(argtypes[1]), true)[1]
+                # The requested type of a load, or the element type of a store: only its
+                # instances matter, since a type without instances is never isbits, so an
+                # access with it throws.
+                ty = f === unsafe_memoryrefload ? argtypes[2] : _memoryref_elemtype(argtypes[1])
+                T = instance_upper_bound(instanceof_tfunc(ty))
                 isprimitivetype(T) && T !== Bool && (noub = ALWAYS_TRUE)
             end
         elseif f === memoryrefnew || f === memoryrefget || f === const_memoryrefget || f === memoryrefset! || f === memoryrefunset! || f === memoryref_isassigned
@@ -3517,9 +3791,9 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
     end
 
     if f === Intrinsics.bitcast
-        ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
+        ty = known_concrete_types(instanceof_tfunc(argtypes[1]))
         xty = widenconst(argtypes[2])
-        if !isconcrete
+        if ty === nothing
             return Union{ErrorException, TypeError}
         end
         if !(isprimitivetype(ty) && isprimitivetype(xty) && primitive_bitsizeof(ty) === primitive_bitsizeof(xty))
@@ -3531,10 +3805,10 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
     if f in (Intrinsics.sext_int, Intrinsics.zext_int, Intrinsics.trunc_int,
              Intrinsics.fptoui, Intrinsics.fptosi, Intrinsics.uitofp,
              Intrinsics.sitofp, Intrinsics.fptrunc, Intrinsics.fpext)
-        # If !isconcrete, `ty` may be Union{} at runtime even if we have
-        # isprimitivetype(ty).
-        ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !isconcrete
+        # Unless every possible value is known to be a concrete type, the value may be e.g.
+        # `Union{}` or not a type at all at runtime even if we have isprimitivetype(ty).
+        ty = known_concrete_types(instanceof_tfunc(argtypes[1]))
+        if ty === nothing
             return Union{ErrorException, TypeError}
         end
         xty = widenconst(argtypes[2])
@@ -3569,8 +3843,8 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
     end
 
     if f === Intrinsics.have_fma
-        ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !(isconcrete && isprimitivetype(ty))
+        ty = known_concrete_types(instanceof_tfunc(argtypes[1]))
+        if !(ty !== nothing && isprimitivetype(ty))
             return TypeError
         end
         return Union{}
@@ -3824,10 +4098,25 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
     else
         return CallMeta(Any, Any, Effects(), NoCallInfo())
     end
-    (types, isexact, _, _) = instanceof_tfunc(argtype_by_index(argtypes, typeidx), false)
-    isexact || return CallMeta(Bool, Any, Effects(), NoCallInfo())
+    typeargt = argtype_by_index(argtypes, typeidx)
+    typeinfo = instanceof_tfunc(typeargt)
+    candidates = typeinfo.types
+    # never a type object (or unreachable)
+    candidates === nothing && return CallMeta(Bool, Any, EFFECTS_THROWS, NoCallInfo())
+    # The raw signature type (e.g. `Tuple{F, Box{Union{}}}` has no instances, but may have methods).
+    # It must be exact unconditionally: a value that is not a type makes `Core._hasmethod(f, t)`
+    # throw, but `Core._hasmethod(tt)` return `false`. The same holds for a value that does not have
+    # the form of `types` checked below, which is known only if it is that object or a `DataType`:
+    # e.g. a value of type `Type{Tuple{Int}}` may be a `Union` or `UnionAll` rep that is only `==`
+    # to `Tuple{Int}` (#61323).
+    types = known_exact_type(typeinfo)
+    types === nothing && return CallMeta(Bool, Any, Effects(), NoCallInfo())
+    (isa(typeargt, Const) || widenconst(typeargt) <: DataType) || return CallMeta(Bool, Any, Effects(), NoCallInfo())
     unwrapped = unwrap_unionall(types)
-    if types === Bottom || !(unwrapped isa DataType) || unwrapped.name !== Tuple.name
+    if !(unwrapped isa DataType && unwrapped.name === Tuple.name)
+        # `Core._hasmethod(tt)` returns `false`, and `Core._hasmethod(f, t)` throws, except for
+        # another `DataType` `t`, with whose parameters it looks up a method
+        ft !== nothing && unwrapped isa DataType && return CallMeta(Bool, Any, Effects(), NoCallInfo())
         return CallMeta(Bool, Any, EFFECTS_THROWS, NoCallInfo())
     end
     if ft !== nothing
