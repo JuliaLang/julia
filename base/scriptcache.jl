@@ -16,7 +16,9 @@ const MAX_WAIT = 600.0
 function enabled()
     opts = Base.JLOptions()
     # allocation counts would differ in code that comes from the image
-    return opts.script_cache == 1 && !isempty(Base.DEPOT_PATH) && !Base.generating_output() &&
+    on = opts.script_cache == 1 || opts.script_cache == -1 &&
+        !(lowercase(get(ENV, "JULIA_SCRIPT_CACHE", "")) in ("0", "false", "no", "off"))
+    return on && !isempty(Base.DEPOT_PATH) && !Base.generating_output() &&
         opts.use_compiled_modules == 1 && opts.use_pkgimages == 1 && opts.malloc_log == 0
 end
 

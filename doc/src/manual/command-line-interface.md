@@ -161,8 +161,9 @@ If [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) is set, the startup file should b
 
 ## [Caching what a script compiles](@id script-cache)
 
-With `--cache`, running a script (`julia --cache script.jl`) saves the package, standard library
-and Base code that the run compiled, so that later runs of the same script start faster:
+By default, running a script saves the package, standard library and Base code that the run
+compiled, so that later runs of the same script start faster. `--cache=no` or
+`JULIA_SCRIPT_CACHE=0` turns this off, and `--cache` turns it on whatever the environment says:
 
 ```
 #!/usr/bin/env -S julia --cache
@@ -225,7 +226,7 @@ The following is a complete list of command-line switches available when launchi
 |`--sysimage-native-code={yes*\|no}`    |Use native code from system image if available|
 |`--compiled-modules={yes*\|no\|existing\|strict}` |Enable or disable incremental precompilation of modules. The `existing` option allows use of existing compiled modules that were previously precompiled, but disallows creation of new precompile files. The `strict` option is similar, but will error if no precompile file is found. |
 |`--pkgimages={yes*\|no\|existing}`     |Enable or disable usage of native code caching in the form of pkgimages. The `existing` option allows use of existing pkgimages but disallows creation of new ones|
-|`--cache[={yes\|no*}]`                |Save the package and Base code a script compiles on its first run, and load it on later runs of the same script. See [Caching what a script compiles](@ref script-cache)|
+|`--cache[={yes*\|no}]`                |Save the package and Base code a script compiles on its first run, and load it on later runs of the same script. See [Caching what a script compiles](@ref script-cache)|
 |`-e`, `--eval <expr>`                  |Evaluate `<expr>`|
 |`-E`, `--print <expr>`                 |Evaluate `<expr>` and display the result|
 |`-m`, `--module <Package> [args]`      |Run entry point of `Package` (`@main` function) with `args`|
