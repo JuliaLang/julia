@@ -5551,6 +5551,80 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @test npartial() == n
 end
 
+# A package image stores the selector of an isbits union as an index into its components,
+# so two packages that write the same union in different orders must agree on that order.
+# The components of the second and third pair are compared as before, and the third pair
+# checks the order of a whole union, not only of two of its components. The second pair is
+# loaded the other way round.
+precompile_test_harness("union component order") do dir
+    R = "Union{Float32,Float64}"
+    pairs = ((("UnionOrderLeft", "UnionOrderRight"), ([1, 2], [2, 1]),
+              ["@NamedTuple{a::Int8}" => "((1,))", "@NamedTuple{b::Int8}" => "((2,))"]),
+             (("UnionOrderLeft2", "UnionOrderRight2"), ([1, 2], [2, 1]),
+              ["Val{Tuple{Int8,$R}}" => "()", "Val{Tuple{Int16,$R}}" => "()"]),
+             (("UnionOrderLeft3", "UnionOrderRight3"), ([2, 4, 1, 3], [2, 4, 3, 1]),
+              ["Val{Tuple{Float32,Int8,$R}}" => "()", "Val{Tuple{Int8,Int16,$R}}" => "()",
+               "Val{Tuple{Vector,Int16,$R}}" => "()", "Val{Tuple{Type{Int},Int16,Float32}}" => "()"]))
+    for (names, orders, cs) in pairs, (name, order) in zip(names, orders)
+        write(joinpath(dir, "$name.jl"),
+              """
+              module $name
+                  const T = ($(join(first.(cs), ", ")),)
+                  const V = ($(join(("T[$i]$(c[2])" for (i, c) in enumerate(cs)), ", ")),)
+                  const U = Union{$(join(("T[$i]" for i in order), ", "))}
+                  const M = U[V...]
+                  const R = Ref{U}(V[1])
+              end
+              """)
+        @test Base.compilecache(Base.PkgId(name)) isa Tuple
+    end
+    for (i, (names, _, _)) in enumerate(pairs)
+        for name in (i == 2 ? reverse(names) : names)
+            @eval using $(Symbol(name))
+        end
+        invokelatest() do
+            ms = [Base.root_module(Base.PkgId(name)) for name in names]
+            @test ms[1].U === ms[2].U
+            for m in ms
+                @test all(m.M[j] === m.V[j] for j in eachindex(m.V))
+                @test m.R[] === m.V[1]
+            end
+        end
+    end
+end
+
+# The type cache merges two types whose parameters are only `==`, such as the `X` of the two
+# packages of each pair, so both images must order `Union{X, Y}` alike whichever spelling
+# they see. The second pair is loaded the other way round.
+precompile_test_harness("union component order of merged types") do dir
+    pairs = (("UnionOrderSpell1" => "Union{Tuple{Int8},Tuple{Int16}}", "UnionOrderSpell2" => "Tuple{Union{Int8,Int16}}"),
+             ("UnionOrderSpell3" => "Tuple{Union{Int32,Int64}}", "UnionOrderSpell4" => "Union{Tuple{Int32},Tuple{Int64}}"))
+    for pair in pairs, (name, param) in pair
+        write(joinpath(dir, "$name.jl"),
+              """
+              module $name
+                  const X = Val{$param}
+                  const Y = Val{Vector}
+                  const M = Union{X, Y}[X(), Y()]
+              end
+              """)
+        @test Base.compilecache(Base.PkgId(name)) isa Tuple
+    end
+    for pair in pairs
+        for (name, _) in pair
+            @eval using $(Symbol(name))
+        end
+        invokelatest() do
+            ms = [Base.root_module(Base.PkgId(name)) for (name, _) in pair]
+            @test ms[1].X === ms[2].X
+            for m in ms
+                @test m.M[1] === m.X()
+                @test m.M[2] === m.Y()
+            end
+        end
+    end
+end
+
 # Interactive precompile output has to keep its colors: a TTY's implied `:color` must survive
 # the driver's conversion of a raw stream to `IOContext{IO}` (#62970 dropped it). Run a real
 # precompile in a child whose stderr is a pty and look for the color escapes in its output.
