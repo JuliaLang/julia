@@ -3700,7 +3700,9 @@ function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, 
             mi = frame_instance(sv)
             rt = opaque_closure_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], argtypes[3],
                 argtypes[5], argtypes[6:end], mi)
-            if ea[4] !== true && isa(rt, PartialOpaque)
+            if rt === Bottom
+                effects = EFFECTS_THROWS
+            elseif ea[4] !== true && isa(rt, PartialOpaque)
                 rt = widenconst(rt)
                 # Propagation of PartialOpaque disabled
             end

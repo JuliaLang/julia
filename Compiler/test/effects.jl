@@ -1858,3 +1858,33 @@ let src = code_typed1(x -> GC.@preserve(x, 1), (Vector{Int},); optimize=false)
     i = findfirst(x -> isexpr(x, :gc_preserve_begin), src.code)::Int
     @test iszero(src.ssaflags[i] & Compiler.IR_FLAG_EFIIMO)
 end
+
+# `new_opaque_closure` throws on an argument tuple whose arity does not fit the method, on an
+# argument type that is not a tuple `DataType` (a `Type{Tuple{Int}}`-typed value may be a
+# `UnionAll` rep, unlike the result of `Core.apply_type(Tuple, ...)`), and on free type variables
+# in the argument type or the bounds, so it must not be removed
+oc_arity_mismatch() = (Base.Experimental.@opaque Tuple{Int,Int}->_ (x)->x; nothing)
+@eval oc_arity_va() = ($(Expr(:opaque_closure, Tuple{Vararg{Int}}, Union{}, Any, false, :((x)->1))); nothing)
+@test Base.infer_return_type(oc_arity_mismatch, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_mismatch, ()))
+@test Base.infer_return_type(oc_arity_va, ()) === Union{}
+let T = TypeVar(:T)
+    @eval oc_freetv_lb() = ($(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1))); nothing)
+    @eval oc_freetv_ub() = ($(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1))); nothing)
+    @eval oc_freetv_argt() = ($(Expr(:opaque_closure, Tuple{T}, Union{}, Any, false, :((x)->1))); nothing)
+end
+@eval oc_unionall_argt() = ($(Expr(:opaque_closure, Tuple{Vector{T}} where T, Union{}, Any, true, :((x)->1))); nothing)
+oc_abstract_ub(@nospecialize(T::Type)) = (Base.Experimental.@opaque Tuple{Int}->T (x)->x; nothing)
+@test !fully_eliminated(oc_freetv_lb, ())
+@test !fully_eliminated(oc_freetv_ub, ())
+@test !fully_eliminated(oc_freetv_argt, ())
+@test !fully_eliminated(oc_unionall_argt, ())
+@test !fully_eliminated(oc_abstract_ub, (Type,))
+struct OCArgtHolder; t::Type{Tuple{Int}}; end
+struct OCTypeHolder; t::Type{Int}; end
+@eval oc_typeeq_argt(h::OCArgtHolder) = ($(Expr(:opaque_closure, :(h.t), Union{}, Any, true, :((x)->1))); nothing)
+oc_typeeq_apply_type(h::OCTypeHolder) = (Base.Experimental.@opaque Tuple{h.t}->Int (x)->x; nothing)
+@test !fully_eliminated(oc_typeeq_argt, (OCArgtHolder,))
+@test !any(x -> isexpr(x, :new_opaque_closure), code_typed1(oc_typeeq_apply_type, (OCTypeHolder,)).code)
+oc_valid_dead() = (Base.Experimental.@opaque Tuple{Int}->Int (x)->x; nothing)
+@test fully_eliminated(oc_valid_dead, ())

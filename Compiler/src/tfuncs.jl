@@ -2535,6 +2535,18 @@ end
     return Type
 end
 
+# Mirrors `jl_is_valid_oc_argtype`: whether the arity of the tuple type `argt` is compatible
+# with the opaque closure method `source` (`new_opaque_closure` throws otherwise).
+function is_valid_oc_argtype(argt::DataType, source::Method)
+    nparams = length(argt.parameters)
+    isva = isvatuple(argt)
+    if !source.isva
+        isva && return false
+        nparams + 1 > source.nargs && return false
+    end
+    return nparams + 1 - isva >= source.nargs - source.isva
+end
+
 @nospecs function opaque_closure_tfunc(𝕃::AbstractLattice, arg, lb, ub, source, env::Vector{Any}, mi::MethodInstance)
     argt, argt_exact = instanceof_tfunc(arg)
     lbt, lb_exact = instanceof_tfunc(lb)
@@ -2548,6 +2560,10 @@ end
     t = lbt == ubt ? t{ubt} : (t{T} where lbt <: T <: ubt)
 
     (isa(source, Const) && isa(source.val, Method)) || return t
+    if argt_exact && isa(argt, DataType) && argt.name === Tuple.name &&
+       !is_valid_oc_argtype(argt, source.val)
+        return Bottom
+    end
 
     return PartialOpaque(t, tuple_tfunc(𝕃, env), mi, source.val)
 end
