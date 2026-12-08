@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using ..Compiler.Base
-using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
+using ..Compiler: _findsup, store_backedges, ForwardToBackedgeIterator, backedge_seen_before, add_backedge!,
+    STORE_BACKEDGES_SCAN_LIMIT, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
     morespecific, RefValue, get_require_world, Vector, IdDict, IdSet,
     binding_access_range, is_leaf_partition, WorldWithRange, WorldRange, min_world, max_world
@@ -72,12 +73,14 @@ struct VerifyMethodWorkspace
     has_ambig::RefValue{Int32}
     lookups::IdDict{Any,VerifyMethodLookup}
     backedge_scratch::IdSet{Any}
+    # whether the image holds the `MethodInstance` backedges of its code
+    image_backedges::Bool
 
-    function VerifyMethodWorkspace()
+    function VerifyMethodWorkspace(image_backedges::Bool=false)
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
+            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}(), image_backedges)
     end
 end
 
@@ -120,7 +123,8 @@ end
 
 # Restore backedges to external targets
 # `internal_methods` = [caller1, ...], the list of worklist-owned code instances internally
-function insert_backedges(internal_methods::Vector{Any})
+# `image_backedges` = [callers1, ...], the `MethodInstance` backedges of that code, a list for each callee
+function insert_backedges(internal_methods::Vector{Any}, image_backedges::Union{Nothing,Vector{Any}}=nothing)
     # determine which CodeInstance objects are still valid in our image
     # to enable any applicable new codes
     isempty(internal_methods) && return nothing
@@ -135,11 +139,48 @@ function insert_backedges(internal_methods::Vector{Any})
         # Install backedges before serializing an image.
         scan_new_methods!(internal_methods, world, backedges_only)
     end
-    scan_new_code!(internal_methods, VerifyMethodWorkspace())
+    scan_new_code!(internal_methods, image_backedges, VerifyMethodWorkspace(image_backedges !== nothing))
     nothing
 end
 
-function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWorkspace)
+# The backedges of `caller` that an image does not hold: those to bindings and for missing methods.
+function store_other_backedges(caller::CodeInstance, edges::Core.SimpleVector)
+    isa(get_ci_mi(caller).def, Method) || return
+    backedges = ForwardToBackedgeIterator(edges)
+    scan = length(edges) <= STORE_BACKEDGES_SCAN_LIMIT
+    next = iterate(backedges)
+    prev_i = 1
+    while next !== nothing
+        (invokesig, item), i = next
+        if !(item isa MethodInstance) && !(scan && backedge_seen_before(edges, prev_i, invokesig, item))
+            add_backedge!(caller, invokesig, item)
+        end
+        prev_i = i
+        next = iterate(backedges, i)
+    end
+    nothing
+end
+
+function scan_new_code!(internal_methods::Vector{Any}, image_backedges::Union{Nothing,Vector{Any}}, workspace::VerifyMethodWorkspace)
+    if image_backedges === nothing
+        scan_new_code!(internal_methods, workspace, nothing)
+        return
+    end
+    # The image's caller lists are linked once all of its code is validated, and before any
+    # of it is promoted: a method defined in between then leaves the code valid up to its
+    # validation world only.
+    worlds = Vector{UInt}(undef, length(internal_methods))
+    scan_new_code!(internal_methods, workspace, worlds)
+    @ccall jl_link_image_backedges(image_backedges::Any)::Cvoid
+    for i = 1:length(internal_methods)
+        codeinst = internal_methods[i]
+        codeinst isa CodeInstance || continue
+        @ccall jl_promote_ci_to_current(codeinst::Any, worlds[i]::UInt)::Cvoid
+    end
+    nothing
+end
+
+function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWorkspace, worlds::Union{Nothing,Vector{UInt}})
     lookup_world = get_world_counter()
     for i = 1:length(internal_methods)
         codeinst = internal_methods[i]
@@ -156,7 +197,11 @@ function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWo
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
         # validity.
-        @ccall jl_promote_ci_to_current(codeinst::Any, validation_world::UInt)::Cvoid
+        if worlds === nothing
+            @ccall jl_promote_ci_to_current(codeinst::Any, validation_world::UInt)::Cvoid
+        else
+            worlds[i] = validation_world
+        end
     end
 end
 
@@ -453,7 +498,11 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                     end
                     @atomic :monotonic child.max_world = result.result_maxworld
                     if result.result_maxworld == validation_world && validation_world == get_world_counter() && isdefined(child, :edges)
-                        store_backedges(child, child.edges, workspace.backedge_scratch)
+                        if workspace.image_backedges
+                            store_other_backedges(child, child.edges)
+                        else
+                            store_backedges(child, child.edges, workspace.backedge_scratch)
+                        end
                     end
                     @assert workspace.visiting[child] == length(workspace.stack) + 1 "internal error maintaining workspace"
                     delete!(workspace.visiting, child)
@@ -973,7 +1022,7 @@ function verify_invokesig(@nospecialize(invokesig), expected::Method, world::UIn
 end
 
 # Wrapper to call insert_backedges in typeinf_world for external calls
-function insert_backedges_typeinf(internal_methods::Vector{Any})
-    args = Any[insert_backedges, internal_methods]
+function insert_backedges_typeinf(internal_methods::Vector{Any}, image_backedges::Union{Nothing,Vector{Any}}=nothing)
+    args = Any[insert_backedges, internal_methods, image_backedges]
     return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
 end

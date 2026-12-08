@@ -1158,9 +1158,63 @@ void push_edge(jl_array_t *list, jl_value_t *invokesig, jl_code_instance_t *call
     return;
 }
 
+// The edges of the arrays chained from `backedges`, as one new array.
+jl_array_t *jl_flatten_backedges(jl_array_t *backedges)
+{
+    size_t n = 0;
+    for (jl_array_t *a = backedges; a != NULL; ) {
+        n += jl_array_nrows(a);
+        a = jl_backedges_chained(a) ? (jl_array_t*)jl_array_ptr_ref(a, 0) : NULL;
+    }
+    jl_array_t *flat = NULL;
+    JL_GC_PUSH2(&flat, &backedges);
+    flat = jl_alloc_vec_any(n);
+    size_t ins = 0;
+    while (backedges != NULL) {
+        size_t i = 0, l = jl_array_nrows(backedges);
+        jl_array_t *next = NULL;
+        if (jl_backedges_chained(backedges)) {
+            next = (jl_array_t*)jl_array_ptr_ref(backedges, 0);
+            i = 1;
+        }
+        while (i < l) {
+            jl_value_t *invokesig;
+            jl_code_instance_t *caller;
+            i = get_next_edge(backedges, i, &invokesig, &caller);
+            if (caller)
+                ins = set_next_edge(flat, ins, invokesig, caller);
+        }
+        backedges = next;
+    }
+    jl_array_del_end(flat, n - ins);
+    JL_GC_POP();
+    return flat;
+}
+
+// Cut the links of a chained backedge list that is being dropped: a list in an image
+// would otherwise keep the arrays after it alive.
+void jl_unchain_backedges(jl_array_t *backedges)
+{
+    while (backedges != NULL && jl_backedges_chained(backedges)) {
+        jl_array_t *next = (jl_array_t*)jl_array_ptr_ref(backedges, 0);
+        jl_array_ptr_set(backedges, 0, NULL);
+        backedges = next;
+    }
+}
+
+// Replace the chained backedge list of `mi` with a single array.
+jl_array_t *jl_mi_flatten_backedges(jl_method_instance_t *mi)
+{
+    jl_array_t *chain = mi->backedges;
+    jl_array_t *flat = jl_flatten_backedges(chain);
+    jl_gc_write(mi, mi->backedges, jl_array_t, flat);
+    jl_unchain_backedges(chain);
+    return flat;
+}
+
 void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t old_flags) {
-    uint8_t flags_now = 0;
-    jl_array_t *backedges = jl_mi_get_backedges_mutate(mi, &flags_now);
+    uint8_t flags_now = jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_BACKEDGES_ALL;
+    jl_array_t *backedges = mi->backedges; // flattened by the walk that ends here
     if (backedges && !old_flags) {
         if (flags_now & MI_FLAG_BACKEDGES_DIRTY) {
             size_t n = jl_array_nrows(backedges);

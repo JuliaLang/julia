@@ -4,6 +4,9 @@ using Test, Distributed, Random, Logging, Libdl, Sockets
 using REPL # testing the doc lookup function should be outside of the scope of this file, but is currently tested here
 
 include("precompile_utils.jl")
+
+# the backedges of `mi` as one array (loading an image chains its caller lists)
+flat_backedges(mi::Core.MethodInstance) = ccall(:jl_mi_backedges, Any, (Any,), mi)::Vector{Any}
 include("tempdepot.jl")
 
 # This file runs alongside the other tests, so keep its parallel precompilation to a few
@@ -980,9 +983,9 @@ precompile_test_harness("code caching") do dir
         function backedge_callers(mi::Core.MethodInstance)
             callers = Any[]
             i = 1
-            while i <= length(mi.backedges)
-                mi.backedges[i] isa Type && (i += 1)
-                caller = mi.backedges[i]
+            while i <= length(flat_backedges(mi))
+                flat_backedges(mi)[i] isa Type && (i += 1)
+                caller = flat_backedges(mi)[i]
                 @assert caller isa Union{Core.MethodInstance,Core.CodeInstance}
                 push!(callers, caller)
                 i += 1
@@ -1423,23 +1426,23 @@ precompile_test_harness("invoke") do dir
         for func in (M.f, M.g, M.internal, M.fnc, M.gnc, M.internalnc)
             m = get_method_for_type(func, Real)
             mi = m.specializations::Core.MethodInstance
-            @test length(mi.backedges) == 2 || length(mi.backedges) == 4 # internalnc might have a constprop edge
-            @test mi.backedges[1] === Tuple{typeof(func), Real}
-            @test isa(mi.backedges[2], Core.CodeInstance)
-            if length(mi.backedges) == 4
-                @test mi.backedges[3] === Tuple{typeof(func), Real}
-                @test isa(mi.backedges[4], Core.CodeInstance)
-                @test mi.backedges[2] !== mi.backedges[4]
-                @test mi.backedges[2].def === mi.backedges[4].def
+            @test length(flat_backedges(mi)) == 2 || length(flat_backedges(mi)) == 4 # internalnc might have a constprop edge
+            @test flat_backedges(mi)[1] === Tuple{typeof(func), Real}
+            @test isa(flat_backedges(mi)[2], Core.CodeInstance)
+            if length(flat_backedges(mi)) == 4
+                @test flat_backedges(mi)[3] === Tuple{typeof(func), Real}
+                @test isa(flat_backedges(mi)[4], Core.CodeInstance)
+                @test flat_backedges(mi)[2] !== flat_backedges(mi)[4]
+                @test flat_backedges(mi)[2].def === flat_backedges(mi)[4].def
             end
             @test mi.cache.max_world == typemax(mi.cache.max_world)
         end
         for func in (M.q, M.qnc)
             m = get_method_for_type(func, Integer)
             mi = m.specializations::Core.MethodInstance
-            @test length(mi.backedges) == 2
-            @test mi.backedges[1] === Tuple{typeof(func), Integer}
-            @test isa(mi.backedges[2], Core.CodeInstance)
+            @test length(flat_backedges(mi)) == 2
+            @test flat_backedges(mi)[1] === Tuple{typeof(func), Integer}
+            @test isa(flat_backedges(mi)[2], Core.CodeInstance)
             @test mi.cache.max_world == typemax(mi.cache.max_world)
         end
 
@@ -1468,12 +1471,12 @@ precompile_test_harness("invoke") do dir
         # Make sure that f57115(::Any) has a 'call' backedge to 'g57115'
         has_f_call_backedge = false
         i = 1
-        while i ≤ length(f_mi.backedges)
-            if f_mi.backedges[i] isa DataType
+        while i ≤ length(flat_backedges(f_mi))
+            if flat_backedges(f_mi)[i] isa DataType
                 # invoke edge - skip
                 i += 2
             else
-                caller = f_mi.backedges[i]::Core.CodeInstance
+                caller = flat_backedges(f_mi)[i]::Core.CodeInstance
                 if caller.def === mi
                     has_f_call_backedge = true
                     break
@@ -2646,6 +2649,45 @@ if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarc
         end
         targets = Base.parse_image_targets(Base.parse_cache_header(cachefiles[idx])[6])
         @test length(targets) > 1
+    end
+end
+
+precompile_test_harness("Backedges of several images on one callee") do load_path
+    # Each image links its caller list to the callee, and invalidating the callee reaches them all
+    write(joinpath(load_path, "ChainCallee.jl"),
+          """
+          module ChainCallee
+          @noinline callee(x::Int) = x + 1
+          end
+          """)
+    for name in ("ChainCallerA", "ChainCallerB")
+        write(joinpath(load_path, "$name.jl"),
+              """
+              module $name
+              using ChainCallee
+              caller(x) = ChainCallee.callee(x) + 1
+              precompile(caller, (Int,))
+              end
+              """)
+    end
+    Base.compilecache(Base.PkgId("ChainCallee"))
+    Base.compilecache(Base.PkgId("ChainCallerA"))
+    Base.compilecache(Base.PkgId("ChainCallerB"))
+    @eval using ChainCallee, ChainCallerA, ChainCallerB
+    invokelatest() do
+        mi = Base.method_instance(ChainCallee.callee, (Int,))
+        cis = [Base.method_instance(M.caller, (Int,)).cache for M in (ChainCallerA, ChainCallerB)]
+        @test all(ci -> ci.max_world == typemax(UInt), cis)
+        @test mi.backedges[1] isa Vector{Any} # chained: one list per image
+        heapcaller(x) = ChainCallee.callee(x) + 2
+        @test heapcaller(1) == 4 # a backedge added to the chained list
+        callers = filter(x -> x isa Core.CodeInstance, flat_backedges(mi))
+        @test all(in(callers), cis)
+        @test Base.method_instance(heapcaller, (Int,)).cache in callers
+        @eval ChainCallee callee(x::Int) = x + 10
+        @test all(ci -> ci.max_world != typemax(UInt), cis)
+        @test invokelatest(ChainCallerA.caller, 1) == 12
+        @test invokelatest(ChainCallerB.caller, 1) == 12
     end
 end
 

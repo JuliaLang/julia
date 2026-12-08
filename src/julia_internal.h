@@ -900,17 +900,37 @@ static const uint8_t MI_FLAG_BACKEDGES_INUSE = 0b0100;
 static const uint8_t MI_FLAG_BACKEDGES_DIRTY = 0b1000;
 static const uint8_t MI_FLAG_BACKEDGES_ALL = 0b1100;
 
-STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) {
+// A backedge list whose first element is an array continues in that array: loading a
+// package image links the caller lists it holds in front of what each callee had.
+STATIC_INLINE int jl_backedges_chained(jl_array_t *backedges) JL_NOTSAFEPOINT
+{
+    if (jl_array_nrows(backedges) == 0)
+        return 0;
+    jl_value_t *first = jl_array_ptr_ref(backedges, 0);
+    return first != NULL && jl_is_array(first);
+}
+jl_array_t *jl_flatten_backedges(jl_array_t *backedges) JL_CANSAFEPOINT;
+void jl_unchain_backedges(jl_array_t *backedges) JL_NOTSAFEPOINT;
+jl_array_t *jl_mi_flatten_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_link_image_backedges(jl_array_t *lists) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_array_t *jl_mi_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
+
+STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) JL_CANSAFEPOINT {
     *flags = jl_atomic_load_relaxed(&mi->flags) & (MI_FLAG_BACKEDGES_ALL);
     jl_array_t *ret = mi->backedges;
-    if (ret)
+    if (ret) {
+        if (jl_backedges_chained(ret))
+            ret = jl_mi_flatten_backedges(mi);
         jl_atomic_fetch_or_relaxed(&mi->flags, MI_FLAG_BACKEDGES_INUSE);
+    }
     return ret;
 }
 
-STATIC_INLINE jl_array_t *jl_mi_get_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) {
+STATIC_INLINE jl_array_t *jl_mi_get_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT {
     assert(!(jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_BACKEDGES_ALL));
     jl_array_t *ret = mi->backedges;
+    if (ret && jl_backedges_chained(ret))
+        ret = jl_mi_flatten_backedges(mi);
     return ret;
 }
 
