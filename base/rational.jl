@@ -285,8 +285,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
             ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
             ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
             ia = min(ia_p, ia_q)
-            # any finite value is closer than the infinite convergent `p // 0`
-            return iszero(q) || ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
+            return ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
         end
 
         # naive approach of using
@@ -315,8 +314,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
         ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
         ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
         ia = min(ia_p, ia_q)
-        # any finite value is closer than the infinite convergent `p // 0`
-        return iszero(q) || ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
+        return ia > a/2 ? (ia*p + pp) // (ia*q + qq) : p // q
     end
 end
 rationalize(::Type{T}, x::AbstractFloat; tol::Real = eps(x)) where {T<:Integer} = rationalize(T, x, tol)
@@ -337,9 +335,16 @@ rationalize(x::Integer; kvs...) = Rational(x)
 function rationalize(::Type{T}, x::Integer; kvs...) where {T<:Integer}
     T<:Unsigned && x < 0 && __throw_negate_unsigned()
     if hastypemax(T) # BigInt doesn't
-        # return the closest representable value: no `Rational{T}` is closer to `x`
-        x < typemin(T) && return unsafe_rational(typemin(T), one(T))
-        x > typemax(T) && return unsafe_rational(typemax(T), one(T))
+        # Like the floating-point method, round out-of-range values to the nearest finite
+        # value, and only to ±1//0 once they are twice as far from zero as that value.
+        # Neither subtraction can overflow, as `x` already lies beyond the range of `T`.
+        if x > typemax(T)
+            return x - typemax(T) < typemax(T) ? unsafe_rational(typemax(T), one(T)) :
+                                                 unsafe_rational(one(T), zero(T))
+        elseif x < typemin(T)
+            return x - typemin(T) > typemin(T) ? unsafe_rational(typemin(T), one(T)) :
+                                                 unsafe_rational(-one(T), zero(T))
+        end
     end
     return Rational{T}(x)
 end

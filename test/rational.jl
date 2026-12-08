@@ -40,8 +40,8 @@ using Base.MathConstants
     @test @inferred(rationalize(Int, 3.0, 0)) === 3//1
     @test @inferred(rationalize(Int, 3; tol=0.0)) === 3//1
     @test @inferred(rationalize(Int8, 1000//333)) === Rational{Int8}(3//1)
-    @test @inferred(rationalize(Int8, 1000//3)) === Rational{Int8}(127//1)
-    @test @inferred(rationalize(Int8, 1000)) === Rational{Int8}(127//1)
+    @test @inferred(rationalize(Int8, 1000//3)) === Rational{Int8}(1//0)
+    @test @inferred(rationalize(Int8, 1000)) === Rational{Int8}(1//0)
     @test_throws OverflowError rationalize(UInt, -2.0)
     @test_throws OverflowError rationalize(UInt, -2)
     @test_throws ArgumentError rationalize(Int, big(3.0), -1.)
@@ -634,17 +634,21 @@ end
 
     @test rationalize(Int8, 200f0) == 127//1
     @test rationalize(Int8, -200f0) == -127//1
-    # out-of-range values are approximated by the closest finite value, never by infinity
-    @test rationalize(Int8, 1000f0) === Rational{Int8}(127//1)
-    @test rationalize(Int8, -1000.0) === Rational{Int8}(-127//1)
-    @test rationalize(Int8, 1000.0, 0) === Rational{Int8}(127//1)
-    @test rationalize(UInt8, 1e6) === Rational{UInt8}(255//1)
-    # issue #64269
+    # out-of-range integers round like floats: to the nearest finite value,
+    # and to ±1//0 only at twice that value (issue #64269)
     @test rationalize(Int8, 128; tol=1) === Rational{Int8}(127//1)
+    @test rationalize(Int8, 253) === rationalize(Int8, 253.0) === Rational{Int8}(127//1)
+    @test rationalize(Int8, 254) === rationalize(Int8, 254.0) === Rational{Int8}(1//0)
     @test rationalize(Int8, -129; tol=1) === Rational{Int8}(-128//1)
-    @test rationalize(Int8, typemax(Int)) === Rational{Int8}(127//1)
+    @test rationalize(Int8, -255) === Rational{Int8}(-128//1)
+    @test rationalize(Int8, -256) === Rational{Int8}(-1//0)
     @test rationalize(UInt8, 256) === Rational{UInt8}(255//1)
-    @test rationalize(Int16, big(10)^100) === Rational{Int16}(32767//1)
+    @test rationalize(UInt8, 510) === Rational{UInt8}(1//0)
+    @test rationalize(Int8, typemax(Int)) === Rational{Int8}(1//0)
+    @test rationalize(Int16, big(40000)) === Rational{Int16}(32767//1)
+    @test rationalize(Int16, big(10)^100) === Rational{Int16}(1//0)
+    @test rationalize(Int64, typemax(UInt64)) === Rational{Int64}(1//0)
+    @test rationalize(Int64, typemin(Int128)) === Rational{Int64}(-1//0)
 
     @test [rationalize(1pi,tol=0.1^n) for n=1:10] == [
                  16//5
