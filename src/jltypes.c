@@ -1725,11 +1725,11 @@ JL_EXTENSION struct _jl_typestack_t {
     struct _jl_typestack_t *prev;
 };
 
-// The instantiation stack of the critical region of `inst_datatype_inner`
-// (under `typecache_lock`) on the task holding the lock, NULL outside one. A
-// lazy supertype computation nested in that region continues from it, so that
-// a type the region is still building is found on the stack by name and
-// parameters instead of being instantiated a second time
+// The instantiation stack of the critical region of `inst_datatype_inner`, or
+// of a lazy supertype computation (both under `typecache_lock`), on the task
+// holding the lock, NULL outside one. An instantiation nested in that region
+// continues from it, so that a type the region is still building is found on
+// the stack by name and parameters instead of being instantiated a second time
 static jl_typestack_t *typecache_stack = NULL;
 
 #ifndef NDEBUG
@@ -3071,6 +3071,8 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         if (lkup != NULL)
             return lkup;
     }
+    if (stack == NULL)
+        stack = typecache_stack_held();
     jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams);
     if (stack_lkup)
         return stack_lkup;
@@ -3315,9 +3317,10 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
     JL_LOCK(&typecache_lock); // Might GC
     jl_deferred_typecache_t local;
     region_init(&local);
-    // lend the stack and the region to the lazy supertype computations nested
-    // in this region (`typecache_stack_held`); every exit takes them back, so
-    // no dead frame is ever reachable from the globals
+    // lend the stack and the region to what is nested in this region: lazy
+    // supertypes and field types, and every instantiation that starts without a
+    // stack (`typecache_stack_held`); every exit takes them back, so no dead
+    // frame is ever reachable from the globals
     jl_typestack_t *saved = typecache_stack;
     // a nested region continues the stack it replaces (every instantiation
     // hands over its stack), so lazy supertypes still see the outer types
@@ -3995,8 +3998,10 @@ static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable,
         env[i].val = jl_svecref(st->parameters, i);
         env[i].prev = i == 0 ? NULL : &env[i - 1];
     }
-    // a lazy query continues the stack of the instantiation it is nested in, as
-    // `jl_datatype_compute_super` does
+    // a lazy query continues the stack of the instantiation it is nested in.
+    // Unlike `jl_datatype_compute_super`, it does not lend `st`: the types left
+    // lazy are those of a type with free typevars, or of a copy the loader lends
+    // itself (`jl_lookup_or_defer_type_`)
     jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held() };
     return inst_ftypes(wt->types, &env[n - 1], &top, cacheable, failed);
 }
@@ -4065,21 +4070,43 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
     jl_value_t *held = region_pending_write(typecache_region_held(), ndt, 0);
     if (held != NULL)
         return (jl_datatype_t*)held;
+    JL_LOCK(&typecache_lock); // Might GC
+    super = jl_atomic_load_acquire(superp);
+    if (super != NULL) { // another task published it while we waited
+        JL_UNLOCK(&typecache_lock);
+        return super;
+    }
     // nested in an instantiation of the current task (through the subtyping
     // of a cache lookup), continue its stack: a type that instantiation is
     // still building is found there instead of being created a second time
-    jl_typestack_t *stack = typecache_stack_held();
+    jl_typestack_t *stack = typecache_stack;
     // computing it again would reach the same demand (`struct S{T} <: A{B{S{T}}}`
     // with `B{X<:A}`): as for a definition, subtyping reports the circularity
-    for (jl_typestack_t *st = stack; st != NULL; st = st->prev)
-        if (st->tt == ndt)
+    for (jl_typestack_t *st = stack; st != NULL; st = st->prev) {
+        if (st->tt == ndt) {
+            JL_UNLOCK(&typecache_lock);
             return NULL;
+        }
+    }
+    // `ndt` is lent with the stack, or the check above never sees it: a cache
+    // lookup made for this declaration asks subtyping for this very supertype,
+    // and the computation begins again, without end
     jl_typestack_t stop = { ndt, stack };
-    jl_value_t *s = inst_declared_super(primarydt, ndt, &stop, 1, 0);
+    typecache_stack = &stop;
+    jl_value_t *s = NULL;
+    JL_GC_PUSH1(&s);
+    JL_TRY {
+        s = inst_declared_super(primarydt, ndt, &stop, 1, 0);
+    }
+    JL_CATCH {
+        typecache_stack = stack;
+        jl_rethrow();
+    }
+    typecache_stack = stack;
     // one that mentions a type the instantiation may still fail to make waits
     // for it in the region
-    JL_GC_PUSH1(&s);
-    int waits = region_hold_write(typecache_region_held(), ndt, s);
+    int waits = region_hold_write(typecache_region, ndt, s);
+    JL_UNLOCK(&typecache_lock);
     JL_GC_POP();
     if (waits)
         return (jl_datatype_t*)s;
@@ -4096,6 +4123,8 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
 void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
 {
     assert(jl_is_datatype(t));
+    // `t` is the bottom frame (`definition_in_progress`): no instantiation is lent
+    assert(typecache_stack_held() == NULL);
     jl_typestack_t top;
     top.tt = t;
     top.prev = NULL;

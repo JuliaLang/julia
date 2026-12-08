@@ -3301,6 +3301,13 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 // and every supertype is abstract, so a concrete `yd` is not one
                 if (!yd->name->abstract)
                     return 0;
+                // a lazy supertype bears the type-names declared for the wrapper:
+                // a chain that reaches `Any` without `yd->name` needs nothing more
+                jl_datatype_t *nsuper = jl_typename_super(xd->name);
+                while (nsuper != NULL && nsuper != jl_any_type && nsuper->name != yd->name)
+                    nsuper = jl_typename_super(nsuper->name);
+                if (nsuper == jl_any_type)
+                    return 0;
                 assert(xd->parameters && jl_is_typename(xd->name));
                 jl_errorf("circular type parameter constraint in definition of %s", jl_symbol_name(xd->name->name));
             }
@@ -4226,9 +4233,13 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
         subtype_ba = 3;
     }
     // finally, do full subtyping for any inconclusive test
+    // with assertions, every obvious answer is still checked, but a test whose answer
+    // is not needed is skipped: a lazy supertype in progress may leave it unanswerable
     jl_stenv_t e;
 #ifdef NDEBUG
     if (subtype_ab != 1)
+#else
+    if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -4246,6 +4257,8 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
     }
 #ifdef NDEBUG
     if (subtype_ba != 1)
+#else
+    if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -7238,9 +7251,13 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
         b = jl_type_unionall(env2->var, b);
         env2 = env2->prev;
     }
+    // with assertions, every obvious answer is still checked, but a test whose answer
+    // is not needed is skipped: a lazy supertype in progress may leave it unanswerable
     jl_stenv_t e;
 #ifdef NDEBUG
     if (subtype_ab != 1)
+#else
+    if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
@@ -7259,6 +7276,8 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
     }
 #ifdef NDEBUG
     if (subtype_ba != 1)
+#else
+    if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
         init_stenv(&e, NULL, 0);
