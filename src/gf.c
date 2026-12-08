@@ -2760,11 +2760,19 @@ JL_DLLEXPORT void jl_method_instance_add_backedge(jl_method_instance_t *callee, 
     assert(invokesig == NULL || jl_is_type(invokesig));
     JL_LOCK(&callee->def.method->writelock);
     if (jl_atomic_load_relaxed(&allow_new_worlds)) {
-        jl_array_t *backedges = jl_mi_get_backedges(callee);
+        assert(!(jl_atomic_load_relaxed(&callee->flags) & MI_FLAG_BACKEDGES_ALL));
+        jl_array_t *backedges = callee->backedges; // may be chained
         // TODO: use jl_cache_type_(invokesig) like cache_insert does to save memory
         if (!backedges) {
             // lazy-init the backedges array
             backedges = jl_alloc_vec_any(0);
+            jl_gc_write(callee, callee->backedges, jl_array_t, backedges);
+        }
+        else if (jl_object_in_image((jl_value_t*)backedges)) {
+            // a list in an image cannot grow (it may share its memory): chain it to a new one
+            jl_array_t *head = jl_alloc_vec_any(1);
+            jl_array_ptr_set(head, 0, backedges);
+            backedges = head;
             jl_gc_write(callee, callee->backedges, jl_array_t, backedges);
         }
         push_edge(backedges, invokesig, caller);
@@ -2772,6 +2780,63 @@ JL_DLLEXPORT void jl_method_instance_add_backedge(jl_method_instance_t *callee, 
     JL_UNLOCK(&callee->def.method->writelock);
 }
 
+// The backedges of `mi` as one array of the heap, or NULL: the list is chained after an image load.
+JL_DLLEXPORT jl_array_t *jl_mi_backedges(jl_method_instance_t *mi)
+{
+    if (!jl_is_method(mi->def.method))
+        return mi->backedges;
+    JL_LOCK(&mi->def.method->writelock);
+    jl_array_t *backedges = mi->backedges;
+    // a list in an image is copied too: it shares its memory, so it must not be grown
+    if (backedges && (jl_backedges_chained(backedges) || jl_object_in_image((jl_value_t*)backedges)) &&
+            !(jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_BACKEDGES_ALL))
+        backedges = jl_mi_flatten_backedges(mi);
+    JL_UNLOCK(&mi->def.method->writelock);
+    return backedges;
+}
+
+// Link the caller lists of a package image in front of the backedges of their callees.
+// A list arrives with its callee in the first slot, which then holds the link. The lists
+// of images only link to lists of images, so that none of them ever refers to the heap:
+// an array of the heap stays at the head of the chain.
+void jl_link_image_backedges(jl_array_t *lists)
+{
+    if (!jl_atomic_load_relaxed(&allow_new_worlds))
+        return;
+    jl_array_t *callers = NULL;
+    jl_method_instance_t *callee = NULL;
+    JL_GC_PUSH2(&callers, &callee);
+    for (size_t i = 0, n = jl_array_nrows(lists); i < n; i++) {
+        callers = (jl_array_t*)jl_array_ptr_ref(lists, i);
+        callee = (jl_method_instance_t*)jl_array_ptr_ref(callers, 0);
+        assert(jl_is_method_instance(callee) && jl_is_method(callee->def.method));
+        JL_LOCK(&callee->def.method->writelock);
+        if (jl_atomic_load_relaxed(&allow_new_worlds)) {
+            jl_array_t *backedges = callee->backedges;
+            if (backedges == NULL || jl_object_in_image((jl_value_t*)backedges)) {
+                jl_array_ptr_set(callers, 0, backedges);
+                jl_gc_write(callee, callee->backedges, jl_array_t, callers);
+            }
+            else if (jl_backedges_chained(backedges)) {
+                // goes between the array of the heap and the lists it is chained to
+                jl_array_ptr_set(callers, 0, jl_array_ptr_ref(backedges, 0));
+                jl_array_ptr_set(backedges, 0, callers);
+            }
+            else {
+                // give the array of the heap a link
+                size_t l = jl_array_nrows(backedges);
+                jl_array_t *head = jl_alloc_vec_any(l + 1);
+                jl_array_ptr_set(head, 0, callers);
+                for (size_t j = 0; j < l; j++)
+                    jl_array_ptr_set(head, j + 1, jl_array_ptr_ref(backedges, j));
+                jl_gc_write(callee, callee->backedges, jl_array_t, head);
+                jl_array_ptr_set(callers, 0, NULL);
+            }
+        }
+        JL_UNLOCK(&callee->def.method->writelock);
+    }
+    JL_GC_POP();
+}
 
 static int jl_foreach_top_typename_for(void (*f)(jl_typename_t*, int, void*) JL_CANSAFEPOINT, jl_value_t *argtypes JL_PROPAGATES_ROOT, int all_subtypes, void *env) JL_CANSAFEPOINT;
 
@@ -2843,7 +2908,7 @@ JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance
 // `store_backedges` for an edges list known to give no backedge twice, which code of package
 // images is (`CI_FLAGS_UNIQUE_BACKEDGES`). It walks the list as `ForwardToBackedgeIterator` does
 // and adds each backedge as `add_backedge!` does, in one call for the whole list.
-JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges)
+static void code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges, int methods) JL_CANSAFEPOINT
 {
     assert(jl_is_code_instance(caller));
     jl_method_t *def = (jl_method_t*)jl_get_ci_mi(caller)->def.value;
@@ -2863,11 +2928,13 @@ JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_
             i += 1;
         }
         else if (jl_is_code_instance(item)) {
-            jl_method_instance_add_backedge(jl_get_ci_mi((jl_code_instance_t*)item), jl_nothing, caller);
+            if (methods)
+                jl_method_instance_add_backedge(jl_get_ci_mi((jl_code_instance_t*)item), jl_nothing, caller);
             i += 1;
         }
         else if (jl_is_method_instance(item)) {
-            jl_method_instance_add_backedge((jl_method_instance_t*)item, jl_nothing, caller);
+            if (methods)
+                jl_method_instance_add_backedge((jl_method_instance_t*)item, jl_nothing, caller);
             i += 1;
         }
         else {
@@ -2883,9 +2950,21 @@ JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_
             if (jl_is_code_instance(callee))
                 callee = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)callee);
             assert(jl_is_method_instance(callee));
-            jl_method_instance_add_backedge((jl_method_instance_t*)callee, item, caller);
+            if (methods)
+                jl_method_instance_add_backedge((jl_method_instance_t*)callee, item, caller);
         }
     }
+}
+
+JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges)
+{
+    code_instance_add_backedges(caller, edges, 1);
+}
+
+// The same without the backedges of method instances, which a package image holds already.
+JL_DLLEXPORT void jl_code_instance_add_nonmethod_backedges(jl_code_instance_t *caller, jl_svec_t *edges)
+{
+    code_instance_add_backedges(caller, edges, 0);
 }
 
 // ---- method-table contributors ----

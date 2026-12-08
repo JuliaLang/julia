@@ -921,17 +921,36 @@ static const uint8_t MI_FLAG_BACKEDGES_ALL = 0b1100;
 // set only while the instance is compiled without inference (see `jl_compile_initializer_noinfer`)
 static const uint8_t MI_FLAG_NOINFER = 0b10000;
 
-STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) {
+// A backedge list whose first element is an array continues in that array: loading a
+// package image links the caller lists it holds in front of what each callee had.
+STATIC_INLINE int jl_backedges_chained(jl_array_t *backedges) JL_NOTSAFEPOINT
+{
+    if (jl_array_nrows(backedges) == 0)
+        return 0;
+    jl_value_t *first = jl_array_ptr_ref(backedges, 0);
+    return first != NULL && jl_is_array(first);
+}
+jl_array_t *jl_flatten_backedges(jl_array_t *backedges) JL_CANSAFEPOINT;
+jl_array_t *jl_mi_flatten_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
+void jl_link_image_backedges(jl_array_t *lists) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_array_t *jl_mi_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
+
+STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) JL_CANSAFEPOINT {
     *flags = jl_atomic_load_relaxed(&mi->flags) & (MI_FLAG_BACKEDGES_ALL);
     jl_array_t *ret = mi->backedges;
-    if (ret)
+    if (ret) {
+        if (jl_backedges_chained(ret))
+            ret = jl_mi_flatten_backedges(mi);
         jl_atomic_fetch_or_relaxed(&mi->flags, MI_FLAG_BACKEDGES_INUSE);
+    }
     return ret;
 }
 
-STATIC_INLINE jl_array_t *jl_mi_get_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) {
+STATIC_INLINE jl_array_t *jl_mi_get_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT {
     assert(!(jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_BACKEDGES_ALL));
     jl_array_t *ret = mi->backedges;
+    if (ret && jl_backedges_chained(ret))
+        ret = jl_mi_flatten_backedges(mi);
     return ret;
 }
 
@@ -1973,6 +1992,7 @@ JL_DLLEXPORT jl_method_instance_t *jl_specializations_get_linfo(
 void jl_specializations_insert_new(jl_method_instance_t *mi_ins) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_method_instance_add_backedge(jl_method_instance_t *callee, jl_value_t *invokesig, jl_code_instance_t *caller) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_code_instance_add_nonmethod_backedges(jl_code_instance_t *caller, jl_svec_t *edges) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance_t *caller) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
                                      jl_code_instance_t *ci JL_ROOTED_BY_ARG(0) JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;

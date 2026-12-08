@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using ..Compiler.Base
-using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
+using ..Compiler: _findsup, ForwardToBackedgeIterator, backedge_seen_before, add_backedge!,
+    CI_FLAGS_UNIQUE_BACKEDGES, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
     morespecific, RefValue, get_require_world, Vector, IdDict, IdSet,
     binding_access_range, is_leaf_partition, WorldWithRange, WorldRange, min_world, max_world
@@ -94,7 +95,6 @@ struct VerifyMethodWorkspace
     changed::RefValue{Cint}
     lookups::IdDict{Any,VerifyMethodLookup}
     calls::IdDict{Any,Vector{VerifyCallMemo}}
-    backedge_scratch::IdSet{Any}
 
     stale::StaleBindings
 
@@ -102,7 +102,7 @@ struct VerifyMethodWorkspace
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0), RefValue{Cint}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdDict{Any,Vector{VerifyCallMemo}}(), IdSet{Any}(), StaleBindings())
+            IdDict{Any,VerifyMethodLookup}(), IdDict{Any,Vector{VerifyCallMemo}}(), StaleBindings())
     end
 end
 
@@ -165,6 +165,28 @@ function insert_backedges(internal_methods::Vector{Any})
         defer_image_scans!(internal_methods, image, world, workspace.stale)
     end
     scan_new_code!(internal_methods, workspace)
+    nothing
+end
+
+# The backedges of `caller` that its image holds no caller list for: those to bindings and method tables.
+function store_nonmethod_backedges(caller::CodeInstance, edges::Core.SimpleVector)
+    isa(get_ci_mi(caller).def, Method) || return
+    if (@atomic :monotonic caller.flags) & CI_FLAGS_UNIQUE_BACKEDGES != 0
+        # the loop below without the duplicate checks, in one call for the whole list
+        ccall(:jl_code_instance_add_nonmethod_backedges, Cvoid, (Any, Any), caller, edges)
+        return
+    end
+    backedges = ForwardToBackedgeIterator(edges)
+    next = iterate(backedges)
+    prev_i = 1
+    while next !== nothing
+        (invokesig, item), i = next
+        if !(item isa MethodInstance) && !backedge_seen_before(edges, prev_i, invokesig, item)
+            add_backedge!(caller, invokesig, item)
+        end
+        prev_i = i
+        next = iterate(backedges, i)
+    end
     nothing
 end
 
@@ -413,7 +435,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                     end
                     @atomic :monotonic child.max_world = result.result_maxworld
                     if result.result_maxworld == validation_world && validation_world == get_world_counter() && isdefined(child, :edges)
-                        store_backedges(child, child.edges, workspace.backedge_scratch)
+                        store_nonmethod_backedges(child, child.edges)
                     end
                     @assert workspace.visiting[child] == length(workspace.stack) + 1 "internal error maintaining workspace"
                     delete!(workspace.visiting, child)
@@ -632,7 +654,7 @@ function verify_leaf_method(codeinst::CodeInstance, validation_world::UInt, work
     end
     @atomic :monotonic codeinst.max_world = maxworld
     if maxworld == validation_world && validation_world == get_world_counter() && isdefined(codeinst, :edges)
-        store_backedges(codeinst, codeinst.edges, workspace.backedge_scratch)
+        store_nonmethod_backedges(codeinst, codeinst.edges)
     end
     return true
 end
