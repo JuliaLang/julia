@@ -2823,20 +2823,6 @@ static void *image_fptr(const jl_image_fptrs_t *fvars, uint32_t i, uint32_t *clo
     return fvars->ptrs[i];
 }
 
-// Give a CodeInstance from an earlier image the native code this image has for it, in the
-// same way the JIT publishes its code. No lock is needed: whoever sets the specptr first wins.
-static void attach_image_code(jl_code_instance_t *ci, int32_t invoke_id, void *invoke, void *spec) JL_NOTSAFEPOINT
-{
-    void *prev = NULL;
-    if (!jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, spec))
-        return;
-    if (invoke_id > 0)
-        jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
-    else
-        invoke = (void*)jl_invoke_api_callptr((jl_invoke_api_t)-invoke_id);
-    jl_atomic_store_release(&ci->invoke, (jl_callptr_t)invoke);
-    jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR | JL_CI_FLAGS_FROM_IMAGE);
-}
 
 static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image, jl_array_t *ext_cis, int32_t *ext_ids)
 {
@@ -2890,14 +2876,19 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image, jl_ar
         jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(ext_cis, i);
         int32_t invoke_id = ext_ids[2 * i], spec_id = ext_ids[2 * i + 1];
         assert(spec_id > 0 && invoke_id != 0);
-        void *invoke = NULL;
+        jl_callptr_t invoke;
+        uint8_t flags = JL_CI_FLAGS_FROM_IMAGE;
         if (invoke_id > 0) {
-            invoke = image_fptr(&fvars, invoke_id - 1, &clone_idx);
+            invoke = (jl_callptr_t)image_fptr(&fvars, invoke_id - 1, &clone_idx);
             linfos[invoke_id - 1] = ci;
+            flags |= JL_CI_FLAGS_SPECPTR_SPECIALIZED;
+        }
+        else {
+            invoke = jl_invoke_api_callptr((jl_invoke_api_t)-invoke_id);
         }
         linfos[spec_id - 1] = ci;
         assert(spec_id <= img_fvars_max && invoke_id <= img_fvars_max);
-        attach_image_code(ci, invoke_id, invoke, image_fptr(&fvars, spec_id - 1, &clone_idx));
+        jl_write_codeinst_invoke(ci, invoke, image_fptr(&fvars, spec_id - 1, &clone_idx), flags);
     }
     // Tell LLVM about the native code
     jl_register_fptrs(image->base, &fvars, linfos, img_fvars_max);

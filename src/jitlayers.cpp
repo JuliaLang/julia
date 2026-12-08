@@ -423,29 +423,10 @@ static jl_mutex_t jitlock;
 static void jl_publish_compiled_ci(jl_code_instance_t *ci,
                                    const jl_codeinst_funcs_t<void *> &addrs) JL_NOTSAFEPOINT
 {
-    void *spec = addrs.specptr;
-    jl_callptr_t invoke = addrs.invoke_api == JL_INVOKE_SPECSIG ?
-                              (jl_callptr_t)addrs.invoke :
-                              jl_invoke_api_callptr(addrs.invoke_api);
-
-    void *prev = nullptr;
-    if (jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, spec)) {
-        // only set specsig and invoke if we were the first to set specptr
-        // Clear compilation state bits, then set SPECPTR_SPECIALIZED if needed
-        if (addrs.invoke_api == JL_INVOKE_SPECSIG)
-            jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
-        // we might overwrite invokeptr here; that's ok, anybody who relied on the identity
-        // of invokeptr either assumes that specptr was null, doesn't care about specptr, or
-        // will wait until flags has 0b10 set before reloading invoke
-        jl_atomic_store_release(&ci->invoke, invoke);
-        // Set INVOKE_MATCHES_SPECPTR to signal completion
-        jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
-    }
-    else {
-        // someone else beat us, don't commit any results
-        while (!(jl_atomic_load_acquire(&ci->flags) & JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR))
-            jl_cpu_pause();
-    }
+    if (addrs.invoke_api == JL_INVOKE_SPECSIG)
+        jl_write_codeinst_invoke(ci, (jl_callptr_t)addrs.invoke, addrs.specptr, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
+    else
+        jl_write_codeinst_invoke(ci, jl_invoke_api_callptr(addrs.invoke_api), addrs.specptr, 0);
 }
 
 // GC-unsafe only: jl_static_show reads Julia objects and roots some on the GC stack, which must
