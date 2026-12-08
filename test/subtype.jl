@@ -3875,3 +3875,13 @@ end
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
+
+# issue #65566: each variable of a `Union` member used to be intersected twice, nested
+struct Cache65566{P, M} end
+struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
+let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
+            a1, b1, c1, d1, e1, f1, g1, h1, i1, j1, C1 <: Cache65566{Problem65566{a1, b1, c1, d1, e1, f1, g1, h1, i1, j1}, Int},
+            a2, b2, c2, d2, e2, f2, g2, h2, i2, j2, C2 <: Cache65566{Problem65566{a2, b2, c2, d2, e2, f2, g2, h2, i2, j2}, Int}},
+    B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
+    @test @elapsed(typeintersect(A, B)) < 10
+end
