@@ -1591,6 +1591,8 @@ USE_BINARYBUILDER_$(1) ?= 1
 endif
 endif
 endef
+# the LibFramehopUnwind JLL does not have `fh_register_macho_image` yet
+USE_BINARYBUILDER_FRAMEHOPUNWIND ?= 0
 $(foreach proj,$(BB_PROJECTS),$(eval $(call SET_BB_DEFAULT,$(proj))))
 
 FRAMEHOPUNWIND_BB_TRIPLETS := aarch64-apple-darwin aarch64-linux-gnu \

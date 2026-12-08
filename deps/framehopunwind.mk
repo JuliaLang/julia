@@ -5,8 +5,8 @@
 
 ifneq ($(USE_BINARYBUILDER_FRAMEHOPUNWIND),1)
 
-FRAMEHOPUNWIND_GIT_URL := https://github.com/gbaraldi/framehopunwind.git
-FRAMEHOPUNWIND_TAR_URL = https://api.github.com/repos/gbaraldi/framehopunwind/tarball/$1
+FRAMEHOPUNWIND_GIT_URL := https://github.com/KristofferC/framehopunwind.git
+FRAMEHOPUNWIND_TAR_URL = https://api.github.com/repos/KristofferC/framehopunwind/tarball/$1
 $(eval $(call git-external,framehopunwind,FRAMEHOPUNWIND,,,$(BUILDDIR)))
 
 FRAMEHOPUNWIND_BUILDDIR := $(BUILDDIR)/$(FRAMEHOPUNWIND_SRC_DIR)
