@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using ..Compiler.Base
-using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
+using ..Compiler: _findsup, ForwardToBackedgeIterator, backedge_seen_before, add_backedge!,
+    CI_FLAGS_UNIQUE_BACKEDGES, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
     morespecific, RefValue, get_require_world, Vector, IdDict, IdSet,
     binding_access_range, is_leaf_partition, WorldWithRange, WorldRange, min_world, max_world
@@ -71,13 +72,12 @@ struct VerifyMethodWorkspace
     maxworld::RefValue{UInt}
     has_ambig::RefValue{Int32}
     lookups::IdDict{Any,VerifyMethodLookup}
-    backedge_scratch::IdSet{Any}
 
     function VerifyMethodWorkspace()
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
+            IdDict{Any,VerifyMethodLookup}())
     end
 end
 
@@ -136,6 +136,24 @@ function insert_backedges(internal_methods::Vector{Any})
         scan_new_methods!(internal_methods, world, backedges_only)
     end
     scan_new_code!(internal_methods, VerifyMethodWorkspace())
+    nothing
+end
+
+# The backedges of `caller` that its image holds no caller list for: those to bindings and method tables.
+function store_nonmethod_backedges(caller::CodeInstance, edges::Core.SimpleVector)
+    isa(get_ci_mi(caller).def, Method) || return
+    unique = (@atomic :monotonic caller.flags) & CI_FLAGS_UNIQUE_BACKEDGES != 0
+    backedges = ForwardToBackedgeIterator(edges)
+    next = iterate(backedges)
+    prev_i = 1
+    while next !== nothing
+        (invokesig, item), i = next
+        if !(item isa MethodInstance) && (unique || !backedge_seen_before(edges, prev_i, invokesig, item))
+            add_backedge!(caller, invokesig, item)
+        end
+        prev_i = i
+        next = iterate(backedges, i)
+    end
     nothing
 end
 
@@ -453,7 +471,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                     end
                     @atomic :monotonic child.max_world = result.result_maxworld
                     if result.result_maxworld == validation_world && validation_world == get_world_counter() && isdefined(child, :edges)
-                        store_backedges(child, child.edges, workspace.backedge_scratch)
+                        store_nonmethod_backedges(child, child.edges)
                     end
                     @assert workspace.visiting[child] == length(workspace.stack) + 1 "internal error maintaining workspace"
                     delete!(workspace.visiting, child)
