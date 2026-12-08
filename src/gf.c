@@ -3767,15 +3767,19 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
             continue;
         if (!*has_ambiguity) {
             jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(t, idx);
-            region = jl_type_intersection(ti, (jl_value_t*)matc2->spec_types);
             // A match's region can lose a constraint its signature imposes
-            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so keep
-            // re-intersecting with the signatures to try to eliminate the
+            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so intersect
+            // both regions with both signatures to try to eliminate the
             // intersection before setting the (potentially costly) ambiguity flag.
+            // Start with `m2->sig`: intersecting the two regions first can give a
+            // `Union` of variables whose bounds mention many outer variables, and
+            // intersecting that with a signature with dependent bounds is very
+            // slow (#65566).
+            region = jl_type_intersection(ti, (jl_value_t*)m2->sig);
+            if (region != jl_bottom_type)
+                region = jl_type_intersection(region, (jl_value_t*)matc2->spec_types);
             if (region != jl_bottom_type)
                 region = jl_type_intersection(region, (jl_value_t*)m->sig);
-            if (region != jl_bottom_type)
-                region = jl_type_intersection(region, (jl_value_t*)m2->sig);
             if (region == jl_bottom_type) {
                 // The pair is recorded as overlapping, but not anywhere inside
                 // this query, so nothing here can dispatch ambiguously between
