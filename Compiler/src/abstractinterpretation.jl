@@ -1623,9 +1623,11 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
 end
 
 # Call `f(slot, def)` for each slot whose value `arg` may hold, where `def` is the definition
-# of `slot` that the value came from, or `nothing` if `arg` is the slot itself. Stops at the
-# first result of `f` other than `nothing`, and returns it.
-function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where {F}
+# of `slot` that the value came from, `typemin(Int)` if that is not known, or `nothing` if
+# `arg` is the slot itself. `vtypes` is the slot state at the current statement, if known.
+# Stops at the first result of `f` other than `nothing`, and returns it.
+function foreach_slot_source(f::F, @nospecialize(arg), vtypes::Union{VarTable,Nothing},
+                             sv::InferenceState) where {F}
     isa(arg, Argument) && (arg = SlotNumber(arg.n))
     isa(arg, SlotNumber) && return f(arg, nothing)
     isa(arg, SSAValue) || return nothing
@@ -1637,7 +1639,7 @@ function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where
     src = code[init]
     isa(src, Argument) && (src = SlotNumber(src.n))
     if isa(src, SlotNumber) # %init = x
-        r = f(src, slot_ssadef_before(sv, src, init))
+        r = f(src, slot_ssadef_at_load(sv, src, init, vtypes))
         r === nothing || return r
     end
     def = SSAValue(init)
@@ -1667,16 +1669,29 @@ end
 
 # Whether `arg` holds the current value of slot `slot`.
 holds_slot_value(@nospecialize(arg), slot::Int, vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
-    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+    foreach_slot_source(arg, vtypes, sv) do s::SlotNumber, def::Union{Int,Nothing}
         slot_id(s) == slot && slot_has_def(s, def, vtypes, sv) ? true : nothing
     end === true
 holds_slot_value(@nospecialize(arg), ::Int, ::Union{VarTable,Nothing}, ::IRInterpretationState) = false
 
 # A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
 ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
-    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+    foreach_slot_source(arg, vtypes, sv) do s::SlotNumber, def::Union{Int,Nothing}
         slot_has_def(s, def, vtypes, sv) ? s : nothing
     end
+
+# The reaching definition of `slot` at its load at statement `pc`, or `typemin(Int)` if that
+# is not known. For a load in the current block, `vtypes` gives it without scanning the block:
+# it is the current definition, unless the slot was assigned since the load.
+function slot_ssadef_at_load(sv::InferenceState, slot::SlotNumber, pc::Int,
+                             vtypes::Union{VarTable,Nothing})
+    currpc = sv.currpc
+    if vtypes !== nothing && pc ≥ first(sv.cfg.blocks[block_for_inst(sv.cfg, currpc)].stmts)
+        ssadef = vtypes[slot_id(slot)].ssadef
+        return pc < ssadef < currpc ? typemin(Int) : ssadef
+    end
+    return slot_ssadef_before(sv, slot, pc)
+end
 
 # The reaching definition of `slot` just before statement `pc` (see `VarState`).
 function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
