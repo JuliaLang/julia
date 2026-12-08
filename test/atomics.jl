@@ -1193,6 +1193,25 @@ test_memory_undef(Union{Nothing,Integer})
 test_memory_undef(UndefComplex{Any})
 test_memory_undef(UndefComplex{UndefComplex{Any}})
 
+# If the modify callback moves an inline union to another arm, the runtime
+# modify must retry without writing, so the retry sees the callback's store.
+mutable struct ModifyUnionArm
+    y::Union{Nothing,Int8}
+end
+for T in (Nothing, Type{Union{}})
+    m = Memory{Union{T,Int8}}(undef, 1)
+    m[1] = T === Nothing ? nothing : Union{}
+    calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (m[1] = Int8(7)); new)
+    @test Base.inferencebarrier(memoryrefmodify!)(memoryref(m), op, Int8(42), :not_atomic, false) === Pair{eltype(m),eltype(m)}(Int8(7), Int8(42))
+    @test calls == 2
+end
+let x = ModifyUnionArm(nothing), calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (x.y = Int8(7)); new)
+    @test Base.inferencebarrier(modifyfield!)(x, :y, op, Int8(42), :not_atomic) === Pair{Union{Nothing,Int8},Union{Nothing,Int8}}(Int8(7), Int8(42))
+    @test calls == 2
+end
+
 # memoryrefunset! — every scenario below is exercised twice: once with `Ref(r)`
 # (the memref's type stays concrete, so emit_f_opmemory in src/codegen.cpp lowers
 # the call inline), and once with `Ref{Any}(r)` (the memref's static type is Any,
