@@ -5386,21 +5386,26 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
 }
 
 #ifdef _OS_DARWIN_
-// Map the native code of a split package image without dyld.
-// Returns 0 if the image has to be loaded with `dlopen` instead.
-static int jl_macho_image_buf(const char *fname, jl_image_buf_t *buf) JL_CANSAFEPOINT
+// Map the native code of a split package image without dyld, unless
+// `JULIA_PKGIMAGE_DLOPEN` asks for `dlopen`. Returns NULL if the image is loaded with
+// `dlopen` instead, and otherwise the error that loading it would give.
+static jl_value_t *jl_macho_image_buf(const char *fname, jl_image_buf_t *buf) JL_CANSAFEPOINT
 {
     static int use_dlopen = -1;
     if (use_dlopen == -1) {
         const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
         use_dlopen = env && env[0] && strcmp(env, "0") != 0;
     }
+    if (use_dlopen)
+        return NULL;
     jl_macho_image_info_t info;
-    if (use_dlopen || !jl_macho_map_image(fname, &info))
-        return 0;
+    char err[256];
+    if (!jl_macho_map_image(fname, &info, err, sizeof(err)))
+        return jl_get_exceptionf(jl_errorexception_type, "Cannot map package image \"%s\": %s", fname, err);
     if (info.unpack != (void*)&jl_image_unpack_split) {
         jl_macho_unmap_image(info.base);
-        return 0;
+        return jl_get_exceptionf(jl_errorexception_type,
+            "Cannot map package image \"%s\": its heap is not in the .ji file", fname);
     }
     buf->kind = JL_IMAGE_KIND_SO;
     buf->pointers = info.pointers;
@@ -5411,7 +5416,7 @@ static int jl_macho_image_buf(const char *fname, jl_image_buf_t *buf) JL_CANSAFE
     buf->size = jl_image_get_split_ji_for_path(fname, info.checksum, (char **)&buf->data, 1);
     if (buf->data == NULL)
         jl_macho_unmap_image(info.base);
-    return 1;
+    return jl_nothing;
 }
 #endif
 
@@ -5420,12 +5425,17 @@ JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, j
 {
     void *pkgimg_handle = NULL;
     jl_image_buf_t buf = {.kind = JL_IMAGE_KIND_JI, .is_split = 1};
+#ifdef _OS_DARWIN_
+    jl_value_t *macho_err;
+#endif
     size_t len = strlen(fname);
     if (len > 3 && strcmp(fname + len - 3, ".ji") == 0) {
         buf.size = jl_image_read_split_ji(fname, NULL, (char **)&buf.data, 1, &buf.heap_checksum);
     }
 #ifdef _OS_DARWIN_
-    else if (jl_macho_image_buf(fname, &buf)) {
+    else if ((macho_err = jl_macho_image_buf(fname, &buf)) != NULL) {
+        if (macho_err != jl_nothing)
+            return macho_err;
     }
 #endif
     else {

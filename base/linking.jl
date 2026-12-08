@@ -102,7 +102,9 @@ function ld(; strict_definitions::Bool = false)
     elseif Sys.isapple()
         flavor = "darwin"
         arch = Sys.ARCH == :aarch64 ? :arm64 : Sys.ARCH
-        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION)`
+        # chained fixups, which lld only picks by itself for macOS 13 and later, are what
+        # the runtime's own loader of package images binds and rebases
+        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION) -fixup_chains`
         if !strict_definitions
             default_args = `$default_args -undefined dynamic_lookup`
         end

@@ -21,7 +21,7 @@ Compiler/Runtime improvements
 -----------------------------
 
 * On macOS, package images are now mapped directly instead of using the system dynamic
-  loader when supported, reducing package loading time. To make their native code visible
+  loader, reducing package loading time. To make their native code visible
   to external tools such as LLDB and Instruments, and to macOS crash reports, set
   `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia. This restores loading through `dlopen`
   at the cost of slower package loading. Julia's own backtraces and profiler continue to

@@ -594,7 +594,7 @@ slower package loading. For example:
 JULIA_PKGIMAGE_DLOPEN=1 julia
 ```
 
-By default, Julia maps supported package images directly for faster loading. Julia's own
+By default, Julia maps package images directly for faster loading. Julia's own
 backtraces and profiler support these images without setting this variable.
 Any nonempty value other than `0` enables `dlopen`; an unset or empty variable, or `0`,
 keeps the default behavior. This variable has no effect on other operating systems.
