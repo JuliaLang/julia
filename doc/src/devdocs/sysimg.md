@@ -3,7 +3,7 @@
 In the tradition of Lisp-like programming languages, Julia can dump the state of
 the running process to an **image**, which can be loaded in a fresh process to
 avoid re-evaluating all of the code in the compiler and standard library.  Julia
-images can contain a dump of the heap, and optionally native code.  When started
+images contain a dump of the heap, and optionally native code.  When started
 without the `-J` or one of the `--output-*` command line arguments, Julia will
 load the built-in system image, found in `lib/julia/sys.{so,dylib,dll}`.
 
@@ -91,7 +91,7 @@ hits for its own precompile workload.
 
 ## [Native images for multiple targets](@id sysimg-multi-versioning)
 
-The system image can be compiled simultaneously for multiple CPU
+Native images can be compiled simultaneously for multiple CPU
 microarchitectures under the same instruction set architecture (ISA). Multiple
 versions of the same function may be created with minimal dispatch points
 inserted into shared functions in order to take advantage of different ISA
@@ -99,7 +99,7 @@ extensions or other microarchitecture features.  The version that offers the
 best performance will be selected automatically at runtime based on available
 CPU features.
 
-A multi-microarchitecture system image can be enabled by passing multiple
+A multi-microarchitecture native image can be enabled by passing multiple
 targets during system image compilation. This can be done either with the
 [`JULIA_CPU_TARGET`](@ref JULIA_CPU_TARGET) make option or with the `-C` command
 line option when running the compilation command manually.  Multiple targets are
@@ -157,7 +157,7 @@ julialang.org:
 generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)
 ```
 
-This creates a system image with four separate targets; one for a generic
+This creates a native image with four separate targets; one for a generic
 `x86_64` processor, one with a `sandybridge` ISA (explicitly excluding
 `xsaveopt`) that explicitly clones all functions, and two targeting the
 `haswell` and `x86-64-v4` ISAs, based off of the `sandybridge` version, both
