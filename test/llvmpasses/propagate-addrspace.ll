@@ -78,3 +78,18 @@ define void @poison_leaf(i64 %v) {
     %rmw = atomicrmw add ptr addrspace(11) poison, i64 %v seq_cst
     ret void
 }
+
+; The lifted memset is declared with the overload of its length operand (#63925).
+define void @memset_lift() {
+; CHECK-LABEL: @memset_lift
+; CHECK: call void @llvm.memset.p0.i64(ptr %a, i8 0, i64 16, i1 false)
+; CHECK: call void @llvm.memset.inline.p0.i64(ptr %a, i8 0, i64 16, i1 false)
+    %a = alloca [16 x i8], align 8
+    %p = addrspacecast ptr %a to ptr addrspace(11)
+    call void @llvm.memset.p11.i64(ptr addrspace(11) %p, i8 0, i64 16, i1 false)
+    call void @llvm.memset.inline.p11.i64(ptr addrspace(11) %p, i8 0, i64 16, i1 false)
+    ret void
+}
+
+declare void @llvm.memset.p11.i64(ptr addrspace(11), i8, i64, i1)
+declare void @llvm.memset.inline.p11.i64(ptr addrspace(11), i8, i64, i1)

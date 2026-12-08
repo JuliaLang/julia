@@ -498,8 +498,17 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
             }
             invokeLoopOptimizerEndCallbacks(LPM, PB, O);
             LPM.addPass(AfterLoopSimplificationMarkerPass());
-            FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
-            FPM.addPass(InstCombinePass());
+            if (getSpeedupLevel(O) >= 1) {
+                FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
+                FPM.addPass(InstCombinePass());
+            } else {
+                // InstCombine's known bits from dominating conditions are quadratic in the number
+                // of branches on the same value, e.g. bounds checks around the same indices
+                // (https://github.com/llvm/llvm-project/issues/247597).
+                // InstSimplify still folds constant conditions for SimplifyCFG to remove dead code.
+                FPM.addPass(InstSimplifyPass());
+                FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
+            }
             // Must come before IndVarSimplify, whose LFTR can turn the latch into an
             // equality test IRCE does not handle.
             if (getSpeedupLevel(O) >= 2)

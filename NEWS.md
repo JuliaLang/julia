@@ -24,6 +24,10 @@ Compiler/Runtime improvements
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
   keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* `@code_typed` (and IR printing in general) no longer prints the `::Any` annotation on SSA
+  values whose call result is unused. Inference deliberately widens the return type of unused
+  calls to `Any` to avoid committing a backedge, so the annotation carried no real information
+  ([#52772]).
 
 Command-line option changes
 ---------------------------
@@ -58,6 +62,13 @@ Build system changes
 * `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.
+
+* Julia no longer builds or ships openlibm, and links against the system libm instead. The
+  `USE_SYSTEM_LIBM` and `USE_SYSTEM_OPENLIBM` build options are gone, and `OpenLibm_jll` is no longer
+  a standard library. Packages that need it can depend on it as a regular package. Math functions
+  that used to resolve to openlibm across the process, including those called with `ccall` or by
+  binary dependencies, now come from the system libm, so their results can differ slightly.
+  `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
 
 New library functions
 ---------------------

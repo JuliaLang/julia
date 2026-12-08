@@ -20,6 +20,7 @@
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 #include "valgrind.h"
@@ -129,6 +130,52 @@ static htable_t new_methtables;
 
 uintptr_t jl_sysimage_start = 0;
 uintptr_t jl_sysimage_size = 0;
+
+uintptr_t jl_pkgimage_range_start = 0;
+uintptr_t jl_pkgimage_range_size = 0;
+
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+#define PKGIMAGE_RANGE_RESERVE ((uintptr_t)1 << 36)
+#define PKGIMAGE_RANGE_ALIGN ((uintptr_t)1 << 21) // huge page size
+static uv_once_t pkgimage_range_once = UV_ONCE_INIT;
+static _Atomic(uintptr_t) pkgimage_range_used;
+
+static void pkgimage_range_init(void) JL_NOTSAFEPOINT
+{
+    // the reservation counts toward an address space limit
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur != RLIM_INFINITY)
+        return;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void *p = mmap(NULL, PKGIMAGE_RANGE_RESERVE, PROT_NONE, flags, -1, 0);
+    if (p == MAP_FAILED)
+        return;
+    jl_pkgimage_range_start = LLT_ALIGN((uintptr_t)p, PKGIMAGE_RANGE_ALIGN);
+    jl_pkgimage_range_size = PKGIMAGE_RANGE_RESERVE - PKGIMAGE_RANGE_ALIGN;
+}
+#endif
+
+#ifndef _OS_WINDOWS_
+// Where to map a package image of `size` bytes, or NULL to let the kernel choose.
+static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
+{
+#ifdef _P64
+    uv_once(&pkgimage_range_once, pkgimage_range_init);
+    size = LLT_ALIGN(size, PKGIMAGE_RANGE_ALIGN);
+    if (size > jl_pkgimage_range_size)
+        return NULL;
+    uintptr_t offset = jl_atomic_fetch_add_relaxed(&pkgimage_range_used, size);
+    if (offset > jl_pkgimage_range_size - size)
+        return NULL;
+    return (char*)(jl_pkgimage_range_start + offset);
+#else
+    return NULL;
+#endif
+}
+#endif
 
 static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT
 {

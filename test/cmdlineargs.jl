@@ -462,6 +462,16 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # Strictly test for failed error, not a segfault, since we had a false positive with just `success()` before.
     @test errors_not_signals(`$exename -C invalidtarget`)
     @test errors_not_signals(`$exename --cpu-target=invalidtarget`)
+    # Target 2 cannot use another partial target as its base.
+    let v = readchomperrors(`$exename --cpu-target='generic;generic,base(0);generic,base(1)' --output-o=$(tempname())`)
+        @test !v[1]
+        @test contains(v[3], "Invalid base for cpu target 2")
+    end
+    # Even a `clone_all` target must name an earlier base. Target 5 does not exist.
+    let v = readchomperrors(`$exename --cpu-target='generic;generic,clone_all,base(5)' --output-o=$(tempname())`)
+        @test !v[1]
+        @test contains(v[3], "Invalid base for cpu target 1")
+    end
 
     # -t, --threads
     code = "print(Threads.threadpoolsize())"

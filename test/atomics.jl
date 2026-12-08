@@ -1614,3 +1614,26 @@ if Base.JLOptions().depwarn == 2
     @test (@atomic a[]) == 5
     @test (@atomic a[] += 1) == 6   # atomic read-modify-write replacement for `a[] += 1`
 end
+
+# an atomic modify op that is a closure or a callable struct with fields
+# (https://github.com/JuliaLang/julia/issues/63924)
+struct AddScaled63924
+    w::Int
+end
+(f::AddScaled63924)(x, y) = x + y * f.w
+@testset "atomic modify with a non-singleton op" begin
+    r = ARefxy(1, 2)
+    function modify_closure(r, v, w)
+        op(x, y) = x + y * w
+        @atomic r.x op v
+    end
+    @test modify_closure(r, 2, 3) === (1 => 7)
+    @test (@atomic r.x) === 7
+    @test modifyfield!(r, :x, AddScaled63924(4), 2, :sequentially_consistent) === (7 => 15)
+    @test (@atomic r.x) === 15
+    p = Ptr{Int}(Libc.malloc(sizeof(Int)))
+    unsafe_store!(p, 1)
+    @test Base.unsafe_modify!(p, AddScaled63924(5), 2, :sequentially_consistent) === (1 => 11)
+    @test unsafe_load(p) === 11
+    Libc.free(p)
+end

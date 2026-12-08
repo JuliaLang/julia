@@ -1842,6 +1842,11 @@ JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t* v) JL_NOTSAFEPOINT;
 // the range is empty until the sysimage is loaded.
 extern uintptr_t jl_sysimage_start;
 extern uintptr_t jl_sysimage_size;
+// Package images whose heap is read from a .ji are mapped in
+// [jl_pkgimage_range_start, jl_pkgimage_range_start + jl_pkgimage_range_size),
+// which holds nothing else. The size is 0 where no range could be reserved.
+extern uintptr_t jl_pkgimage_range_start;
+extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
