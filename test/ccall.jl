@@ -198,6 +198,50 @@ end
 test_struct1(Struct1)
 test_struct1(Struct1I)
 
+# the zero-size `Type{Union{}}` field leaves the C layout of `struct1`
+struct Struct1TypeofBottom
+    x::Float32
+    z::Type{Union{}}
+    y::Float64
+end
+let a = Struct1TypeofBottom(1.5f0, Union{}, 2.5)
+    x = ccall((:test_1, libccalltest), Struct1TypeofBottom, (Struct1TypeofBottom, Float32), a, 0.25f0)
+    @test (x.x, x.y) === (1.75f0, 2.0)
+end
+
+# zero-size fields leave `struct15` a homogeneous floating-point aggregate
+struct Struct15ZeroSize
+    z::Type{Union{}}
+    x::Float64
+    n::Nothing
+    y::Float64
+end
+let a = Struct15ZeroSize(Union{}, 1.5, nothing, 2.5)
+    x = ccall((:test_15, libccalltest), Struct15ZeroSize, (Struct15ZeroSize, Float64), a, 0.25)
+    @test (x.x, x.y) === (1.75, 2.0)
+end
+
+# a struct of `VecElement`s that is not a tuple is no LLVM vector, so `struct19`
+# holds twelve floats, too many for a homogeneous aggregate
+struct FourVecElements
+    a::VecElement{Float32}
+    b::VecElement{Float32}
+    c::VecElement{Float32}
+    d::VecElement{Float32}
+end
+struct Struct19ZeroSize
+    z::Type{Union{}}
+    x::FourVecElements
+    y::FourVecElements
+    w::FourVecElements
+end
+let fourvec(v...) = FourVecElements(map(VecElement, Float32.(v))...),
+    a = Struct19ZeroSize(Union{}, fourvec(1, 2, 3, 4), fourvec(5, 6, 7, 8), fourvec(9, 10, 11, 12)),
+    floats(s) = Float32[getfield(getfield(s, f), i).value for f in (:x, :y, :w) for i in 1:4]
+    x = ccall((:test_19, libccalltest), Struct19ZeroSize, (Struct19ZeroSize, Float32), a, 0.25f0)
+    @test floats(x) == floats(a) .+ 0.25f0 .* [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+end
+
 let a, b, x
     a = Struct1(352.39422f23, 19.287577)
     b = Float32(123.456)
