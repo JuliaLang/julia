@@ -1464,6 +1464,7 @@ enum jl_type_walk_pos {
     JL_WALK_TYPEEGAL  = 1 << 3, // under a `TypeEgal{}` parameter
     JL_WALK_UNIONALL  = 1 << 4, // under the bounds or body of a UnionAll met during the walk
     JL_WALK_UB        = 1 << 5, // under the upper bound of a UnionAll met during the walk
+    JL_WALK_LB        = 1 << 6, // under the lower bound of a UnionAll met during the walk
 };
 typedef int (*jl_type_visit_t)(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
 
@@ -1504,7 +1505,7 @@ FORCE_INLINE int jl_type_walk_node(jl_value_t *t, int pos, jl_typeenv_t *binders
             jl_unionall_t *ua = (jl_unionall_t*)t;
             pos |= JL_WALK_UNIONALL;
             if (ua->var->lb != jl_bottom_type) {
-                r = walk(ua->var->lb, pos, binders, ctx);
+                r = walk(ua->var->lb, pos | JL_WALK_LB, binders, ctx);
                 if (r)
                     return r;
             }
@@ -2652,6 +2653,7 @@ jl_sym_t *_jl_symbol(const char *str, size_t len) JL_NOTSAFEPOINT;
 // means by destroying some old state before we start destroying that state in atexit hooks.
 void post_boot_hooks(void) JL_CANSAFEPOINT;
 int obviously_disjoint(jl_value_t *a, jl_value_t *b, int specificity) JL_CANSAFEPOINT;
+int tname_intersection(jl_value_t *a, jl_typename_t *bname, int8_t tparam) JL_NOTSAFEPOINT;
 JL_CALLABLE(jl_f_opaque_closure_call) JL_CANSAFEPOINT;
 uint_t bindingkey_hash(size_t idx, jl_value_t *data);
 uint_t speccache_hash(size_t idx, jl_value_t *data);
