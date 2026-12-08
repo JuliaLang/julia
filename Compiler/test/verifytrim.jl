@@ -41,6 +41,18 @@ let infos = typeinf_ext_toplevel(
     @test isempty(errors)
 end
 
+# `precompile` is reachable from `Base.__init__`, through `atexit`, so that every call
+# in the rewriting of its hint has to be resolved
+let infos = typeinf_ext_toplevel(
+    Any[Base.method_instance(Base.hint_call_signature, (Type,))],
+    [Base.get_world_counter()],
+    TRIM_UNSAFE,
+    false,
+)[1]
+    errors, _ = get_verify_typeinf_trim(infos)
+    @test isempty(errors)
+end
+
 finalizer(@nospecialize(f), @nospecialize(o)) = Core.finalizer(f, o)
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer), typeof(identity), Any})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
