@@ -2101,6 +2101,32 @@ precompile_test_harness("Module immediate serialization") do load_path
     end
 end
 
+# Issue #65562: a replaced submodule is still in the worklist, so it is saved, but the
+# pre-save walk over the module tree does not visit it, so its bindings may never have
+# been resolved. (`OldSub` only lets the test reach it.)
+precompile_test_harness("Replaced submodule") do load_path
+    write(joinpath(load_path, "ReplacedSubmodule.jl"),
+        """
+        module ReplacedSubmodule
+            module Sub
+                g() = sin
+            end
+            const OldSub = Sub
+            module Sub
+                h() = cos
+            end
+        end
+        """)
+    Base.compilecache(Base.PkgId("ReplacedSubmodule"))
+    (@eval (using ReplacedSubmodule))
+    invokelatest() do
+        @test ReplacedSubmodule.OldSub !== ReplacedSubmodule.Sub
+        @test ReplacedSubmodule.OldSub.g() === sin
+        @test ReplacedSubmodule.Sub.h() === cos
+        @test !isdefined(ReplacedSubmodule.Sub, :g)
+    end
+end
+
 precompile_test_harness("PkgCacheInspector") do load_path
     # Test functionality needed by PkgCacheInspector.jl
     write(joinpath(load_path, "PCI.jl"),

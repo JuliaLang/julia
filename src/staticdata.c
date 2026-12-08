@@ -5048,6 +5048,12 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
                     if ((jl_value_t*)b == jl_nothing)
                         continue;
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
+                    // A binding that was never resolved has no partitions and so
+                    // nothing to validate. This happens in saved modules that the
+                    // pre-save walk over the module tree did not visit (e.g. a
+                    // module replaced by a newer definition under the same name).
+                    if (!bpart)
+                        continue;
                     if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
                         unchanged_implicit = all_usings_unchanged_implicit(mod);
                     }
