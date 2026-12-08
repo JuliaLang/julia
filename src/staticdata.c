@@ -3901,28 +3901,35 @@ static uintptr_t jl_image_heap_offset(const jl_ji_header_t *h) JL_NOTSAFEPOINT
 }
 
 #ifndef _OS_WINDOWS_
-// mmap exactly at `addr`, without replacing an existing mapping; returns NULL on failure
-static char *jl_image_mmap_at(uintptr_t addr, size_t size, int flags, int fd, size_t offset) JL_NOTSAFEPOINT
+// Returns NULL if we failed to mmap at `addr`. If we are trying to mmap on top
+// of an existing reservation, set `reserved=1`.
+static char *jl_image_mmap_at(uintptr_t addr, size_t size, int fd, size_t offset, int reserved) JL_NOTSAFEPOINT
 {
 #if defined(MAP_FIXED_NOREPLACE)
-    flags |= MAP_FIXED_NOREPLACE;
+    int noreplace = MAP_FIXED_NOREPLACE;
 #elif defined(MAP_EXCL)
-    flags |= MAP_FIXED | MAP_EXCL; // FreeBSD
+    int noreplace = MAP_FIXED | MAP_EXCL; // FreeBSD
+#else
+    int noreplace = 0;
 #endif
+    int flags = MAP_PRIVATE | (reserved ? MAP_FIXED : noreplace);
     char *data = (char *)mmap((void *)addr, size, PROT_READ | PROT_WRITE, flags, fd, offset);
-    if (data == MAP_FAILED)
-        return NULL;
-    if ((uintptr_t)data != addr) {
-        // treated as a hint, which the kernel did not honor
-        munmap(data, size);
-        return NULL;
+    if (data != MAP_FAILED && (uintptr_t)data == addr)
+        return data;
+    if (reserved) {
+        jl_safe_printf("ERROR: failed to map package image in the package image address range: %s\n",
+                       strerror(errno));
+        abort();
     }
-    return data;
+    if (data != MAP_FAILED)
+        munmap(data, size);
+    return NULL;
 }
 #endif
 
-// Read and verify the .ji header.  If map is set, mmap the heap section, at the
-// preferred base address if possible.  Returns 1 on success.
+// Read and verify the .ji header.  If map is set, mmap the heap section: at the
+// preferred base address if possible, else in the package image range if this
+// is a package image.  Returns 1 on success.
 static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFEPOINT
 {
     jl_ji_header_t h;
@@ -3948,7 +3955,12 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
         }
 #else
         if (jl_image_should_map(&h))
-            p = jl_image_mmap_at(addr, size, MAP_PRIVATE, s->fd, file_off);
+            p = jl_image_mmap_at(addr, size, s->fd, file_off, 0);
+        if (!p && (h.flags & JI_FLAG_INCREMENTAL)) {
+            char *range_addr = pkgimage_range_alloc(size);
+            if (range_addr)
+                p = jl_image_mmap_at((uintptr_t)range_addr, size, s->fd, file_off, 1);
+        }
         if (!p) {
             p = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, s->fd, file_off);
             if (p == MAP_FAILED)
