@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-compile_hint(@nospecialize(argt::Type)) = ccall(:jl_compile_hint, Int32, (Any,), argt) != 0
+compile_hint(@nospecialize(argt::Type)) = ccall(:jl_compile_hint, Int32, (Any,), hint_call_signature(argt)) != 0
 
 # Utility functions for type manipulation
 function count_union_components(t::Union)
@@ -263,7 +263,7 @@ function infer_all_method_defs!(all::Bool, allmeths, world::UInt, worklist)
             # Method has a single compilable specialization, e.g. its definition
             # signature is concrete. in this case we can just hint it.
             ccall(:jl_compile_method_sig, Cvoid, (Any, Any, Any, Csize_t),
-                  m, m.sig, Core.svec(), world)
+                  m, hint_call_signature(m.sig), Core.svec(), world)
         else
             # Try to create leaf signatures using union expansion from the signature declaration and compile those
             compile_all_union(m.sig)
