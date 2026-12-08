@@ -183,6 +183,10 @@ typedef struct {
 } struct18;
 
 typedef struct {
+    struct { float v[4]; } x, y, z;
+} struct19;
+
+typedef struct {
     jint x;
     jint y;
     char z;
@@ -497,6 +501,16 @@ DLLEXPORT struct18 test_18(struct18 a, int8_t b) {
     a.a += b*1;
     a.b -= b*2;
     a.c += b*3;
+    return a;
+}
+
+DLLEXPORT struct19 test_19(struct19 a, float b) {
+    //Twelve floats: too many for a homogeneous aggregate
+    for (int i = 0; i < 4; i++) {
+        a.x.v[i] += b*1;
+        a.y.v[i] += b*2;
+        a.z.v[i] += b*3;
+    }
     return a;
 }
 
