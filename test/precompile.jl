@@ -2710,6 +2710,30 @@ precompile_test_harness("Pre-compile Core methods") do load_path
     end
 end
 
+precompile_test_harness("cfunction adapter for a CodeInstance of an earlier image") do load_path
+    # https://github.com/JuliaLang/julia/issues/58758
+    write(joinpath(load_path, "CFunction58758.jl"),
+          """
+          module CFunction58758
+          adapter() = @cfunction(hash, Any, (Int, UInt))
+          precompile(adapter, ())
+          end
+          """)
+    Base.compilecache(Base.PkgId("CFunction58758"))
+    @eval using CFunction58758
+    invokelatest() do
+        callit(p) = ccall(p, Any, (Int, UInt), 1, UInt(0))
+        callit(@cfunction(hash, Any, (Int, UInt)))
+        # the image's own cfunction, not a copy inlined here
+        p = Base.inferencebarrier(CFunction58758.adapter)()
+        bytes = Base.jit_total_bytes()
+        r = callit(p)
+        grown = Base.jit_total_bytes() - bytes
+        @test r === hash(1, UInt(0))
+        @test grown == 0
+    end
+end
+
 # Test precompilation of generated functions that return opaque closures
 # (with constprop marker set to false).
 precompile_test_harness("Generated Opaque") do load_path

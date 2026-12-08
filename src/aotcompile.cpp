@@ -546,6 +546,19 @@ static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, 
     return F;
 }
 
+// specialized code for mi that an earlier image has, if any
+static jl_code_instance_t *image_specsig_ci(jl_method_instance_t *mi) JL_NOTSAFEPOINT
+{
+    for (jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache); ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+        uint8_t flags = jl_atomic_load_relaxed(&ci->flags);
+        if (ci->owner == jl_nothing && ci->def == (jl_value_t*)mi &&
+            jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0 &&
+            (flags & JL_CI_FLAGS_FROM_IMAGE) && (flags & JL_CI_FLAGS_SPECPTR_SPECIALIZED))
+            return ci;
+    }
+    return nullptr;
+}
+
 static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
     DenseMap<jl_method_instance_t*, jl_code_instance_t*> compiled_mi;
@@ -584,10 +597,21 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
         Function *func = nullptr;
         if ((jl_value_t*)mi != jl_nothing) {
             auto it = compiled_mi.find(mi);
-            if (it != compiled_mi.end()) {
+            if (it != compiled_mi.end())
                 codeinst = it->second;
+            else if (out.external_linkage)
+                codeinst = image_specsig_ci(mi);
+            if (codeinst) {
                 JL_GC_PROMISE_ROOTED(codeinst);
-                const auto &decls = out.ci_funcs.find(codeinst)->second;
+                jl_llvm_functions_t decls;
+                if (it != compiled_mi.end()) {
+                    decls = out.ci_funcs.find(codeinst)->second;
+                }
+                else {
+                    // linked like any other call into an earlier image
+                    StringRef name = out.get_call_target(codeinst, true, false);
+                    decls = {JL_INVOKE_SPECSIG, nullptr, out.get_module().getFunction(name)};
+                }
                 jl_value_t *astrt = codeinst->rettype;
                 if (astrt != (jl_value_t*)jl_bottom_type &&
                     jl_type_intersection(astrt, declrt) == jl_bottom_type) {
@@ -942,10 +966,10 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     emit_always_inline(out,
                        [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
     emit_llvmcall_modules(out);
+    // before linking, since a cfunction thunk may call into another image
+    generate_cfunc_thunks(out);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
     aot_link_output(out);
-    // including generating cfunction thunks
-    generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots);
     out.temporary_roots = nullptr;
     out.temporary_roots_set.clear();
