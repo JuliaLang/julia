@@ -1039,8 +1039,10 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         }
     }
     if (s->incremental && jl_is_binding_partition(v)) {
-        // Partitions that have ended cannot be reached after loading (they are written
-        // with an empty world range), so leave them out of the chain.
+        // Partitions that have ended are written with an empty world range, so no lookup
+        // after loading selects them: leave them out of the chain. This only takes them out
+        // of the lookup chain. They, and the values they held (e.g. a replaced module or
+        // type), are still saved if anything else refers to them.
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
         jl_value_t *next = (jl_value_t*)jl_atomic_load_relaxed(&bpart->next);
         while (next && jl_is_binding_partition(next) &&
