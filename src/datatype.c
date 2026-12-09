@@ -1750,8 +1750,7 @@ JL_DLLEXPORT jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, 
 {
     jl_task_t *ct = jl_current_task;
     check_new_struct_type(type);
-    size_t nf = jl_datatype_nfields(type);
-    if (nf - type->name->n_uninitialized > na || na > nf)
+    if (!jl_is_generic_new_nargs(type, na))
         jl_error("invalid struct allocation");
     for (size_t i = 0; i < na; i++) {
         jl_value_t *ft = jl_field_type_concrete(type, i);

@@ -1103,6 +1103,15 @@ STATIC_INLINE int jl_is_generic_new_type(jl_value_t *type) JL_NOTSAFEPOINT
     return dt->isconcretetype && dt->layout != NULL && !dt->name->hiddenfields;
 }
 
+// whether `new` accepts `na` field values for `dt` (which must satisfy
+// `jl_is_generic_new_type`): at least the fields that every inner constructor
+// initializes, and at most all of them
+STATIC_INLINE int jl_is_generic_new_nargs(jl_datatype_t *dt, size_t na) JL_NOTSAFEPOINT
+{
+    size_t nf = jl_datatype_nfields(dt);
+    return nf - dt->name->n_uninitialized <= na && na <= nf;
+}
+
 jl_value_t *jl_check_binding_assign_value(jl_binding_t *b JL_PROPAGATES_ROOT, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs, const char *msg) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_declare_global(jl_module_t *m, jl_value_t *arg, jl_value_t *set_type, int strong) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(1) JL_MAYBE_UNROOTED, enum jl_partition_kind, size_t new_world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;

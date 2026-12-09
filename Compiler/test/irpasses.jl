@@ -1186,6 +1186,19 @@ let ir = make_ircode(Any[ReturnNode(nothing)])
     ir = Compiler.compact!(ir)
     @test count(isnew, ir.stmts.stmt) == 1
 end
+# but it may still remove a dead `:new` that initializes only the fields that every inner
+# constructor initializes
+mutable struct NewMinArgsDCE
+    x::Int
+    y::Any
+    NewMinArgsDCE(x) = new(x)
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewMinArgsDCE, 1), NewMinArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 0
+end
 
 # allow branch folding to look at type information
 let ci = code_typed1(optimize=false) do
