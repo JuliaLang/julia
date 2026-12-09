@@ -149,6 +149,20 @@ end
         @test isfile(path)
         close(io)
     end
+    @test_throws ArgumentError open("nonexistent", exclusive=true)
+    for mode in ("x", "wx", "w+x")
+        mktemp() do path, io
+            @test_throws SystemError open(path, mode)
+        end
+        mktempdir() do dir
+            path = joinpath(dir, "newfile")
+            io = open(path, mode)
+            @test isfile(path)
+            @test iswritable(io)
+            @test isreadable(io) == (mode == "w+x")
+            close(io)
+        end
+    end
 end
 
 @testset "issue #30978" begin

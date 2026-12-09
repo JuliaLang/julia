@@ -423,6 +423,10 @@ function open_flags(;
     append    === nothing && (append    = false)
     exclusive === nothing && (exclusive = false)
 
+    if exclusive && !create
+        throw(ArgumentError("exclusive = true requires create = true"))
+    end
+
     return (
         read = read,
         write = write,

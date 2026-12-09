@@ -303,8 +303,9 @@ Open a file in a mode specified by six boolean keyword arguments:
 The default when no keywords are passed is to open files for reading only.
 Returns a stream for accessing the opened file.
 
-The `exclusive` keyword only has an effect together with `create`: opening an
-existing file with `create = true, exclusive = true` throws a `SystemError`.
+`exclusive = true` requires `create = true`: opening an existing file with
+`create = true, exclusive = true` throws a `SystemError`, and passing
+`exclusive = true` without `create` throws an `ArgumentError`.
 
 The stream is closed automatically when it is garbage collected, but since it is not known
 when that happens, call [`close`](@ref) explicitly (or use the `open(f::Function, filename)` form,
@@ -369,6 +370,9 @@ equivalent to setting the following boolean groups:
 | `r+` | read, write                   | `read = true, write = true`         |
 | `w+` | read, write, create, truncate | `truncate = true, read = true`      |
 | `a+` | read, write, create, append   | `append = true, read = true`        |
+| `x`  | write, create, exclusive      | `write = true, exclusive = true`    |
+| `wx` | write, create, exclusive      | `write = true, exclusive = true`    |
+| `w+x`| read, write, create, exclusive| `read = true, write = true, exclusive = true` |
 
 The `lock` keyword argument controls whether operations will be locked for
 safe multi-threaded access.
@@ -412,6 +416,9 @@ function open(fname::AbstractString, mode::AbstractString; lock = true)
     mode == "w+" ? open(fname, lock = lock, truncate = true, read = true) :
     mode == "a"  ? open(fname, lock = lock, append = true)                :
     mode == "a+" ? open(fname, lock = lock, append = true, read = true)   :
+    mode == "x"  ? open(fname, lock = lock, write = true, exclusive = true) :
+    mode == "wx" ? open(fname, lock = lock, write = true, exclusive = true) :
+    mode == "w+x" ? open(fname, lock = lock, read = true, write = true, exclusive = true) :
     throw(ArgumentError("invalid open mode: $mode"))
 end
 
