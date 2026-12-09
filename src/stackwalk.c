@@ -1030,13 +1030,16 @@ void jl_unw_init_pools(void) JL_NOTSAFEPOINT
     jl_unw_suspended_pool = fh_slot_pool_create(JL_UNW_SUSPENDED_SLOTS);
 }
 
-// Thread 0's stack, from pthread. Its root task records a stack which ends at the frame
-// that started the runtime, below callers such as `main`, and whose size is the stack
-// limit, which can be unlimited.
+// Thread 0's stack, from pthread, or (0, 0). Its root task records a stack which ends at
+// the frame that started the runtime, below callers such as `main`. For the main thread
+// of the process, the start that pthread gives comes from the stack limit, and the stack
+// need not be mapped down to it.
 uintptr_t jl_unw_thread0_stack_lo;
 uintptr_t jl_unw_thread0_stack_hi;
 
-// The stack `task` runs on, as [lo, hi), or (0, 0) if it has none.
+// The stack `task` runs on, as [lo, hi), or (0, 0) if it has none. A walk reads no lower
+// than the red zone of its stack pointer, so `lo` only tells whether a stack pointer is on
+// the stack, and limits the reads of a stack that a walk enters from a signal stack.
 static void jl_unw_task_stack(jl_task_t *task, uintptr_t *lo, uintptr_t *hi) JL_NOTSAFEPOINT
 {
     char *active_start, *active_end, *total_start, *total_end;
@@ -1058,9 +1061,9 @@ static void jl_unw_task_stack(jl_task_t *task, uintptr_t *lo, uintptr_t *hi) JL_
 }
 
 // The ranges framehop may read for a walk from `sp`, as two [lo, hi) pairs. If `sp` is on
-// the stack of `target_task`, or of the task running on `target_ptls`, that stack. If it is
-// on that thread's signal stack, the signal stack, then the task's stack for the code the
-// signal interrupted. framehop picks a range itself when the first pair is (0, 0).
+// the signal stack of the thread, the signal stack, then the stack of `target_task`, or of
+// the task running on `target_ptls`, for the code the signal interrupted. If it is on that
+// task's stack, that stack. framehop picks a range itself when the first pair is (0, 0).
 static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, uintptr_t sp,
                                  uint64_t bounds[4]) JL_NOTSAFEPOINT
 {
@@ -1071,21 +1074,16 @@ static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, 
         return;
     uintptr_t lo, hi;
     jl_unw_task_stack(target_task, &lo, &hi);
-    if (lo <= sp && sp < hi) {
-        bounds[0] = lo;
-        bounds[1] = hi;
-        return;
-    }
     jl_ptls_t ptls = target_ptls != NULL ? target_ptls : target_task->ptls;
-    if (ptls == NULL || ptls->signal_stack == NULL)
-        return;
-    uintptr_t sig_lo = (uintptr_t)ptls->signal_stack;
-    uintptr_t sig_hi = sig_lo + ptls->signal_stack_size;
-    if (sig_lo <= sp && sp < sig_hi) {
-        bounds[0] = sig_lo;
-        bounds[1] = sig_hi;
+    if (jl_unw_on_signal_stack(ptls, sp)) {
+        bounds[0] = (uintptr_t)ptls->signal_stack;
+        bounds[1] = bounds[0] + ptls->signal_stack_size;
         bounds[2] = lo;
         bounds[3] = hi;
+    }
+    else if (lo <= sp && sp < hi) {
+        bounds[0] = lo;
+        bounds[1] = hi;
     }
 }
 

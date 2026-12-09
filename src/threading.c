@@ -498,9 +498,10 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     fh_thread_register();
     if (tid == 0) {
         void *stack_lo, *stack_hi;
-        jl_init_stack_limits(0, &stack_lo, &stack_hi);
-        jl_unw_thread0_stack_lo = (uintptr_t)stack_lo;
-        jl_unw_thread0_stack_hi = (uintptr_t)stack_hi;
+        if (jl_init_stack_limits(0, &stack_lo, &stack_hi)) {
+            jl_unw_thread0_stack_lo = (uintptr_t)stack_lo;
+            jl_unw_thread0_stack_hi = (uintptr_t)stack_hi;
+        }
     }
 #endif
 

@@ -50,7 +50,9 @@ jl_array_t *jl_module_init_order;
 JL_DLLEXPORT size_t jl_page_size;
 JL_DLLEXPORT size_t jl_hugepage_size;
 
-void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
+// Returns 1 if the limits are the ones the system records for the thread, and 0 if they
+// are a guess from the stack limit.
+int jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
 {
 #ifdef _OS_WINDOWS_
     (void)ismaster;
@@ -62,6 +64,7 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     *stack_hi = (void**)__readfsdword(0x04); // Stack Base / Bottom of stack (high address)
     *stack_lo = (void**)__readfsdword(0x08); // Stack Limit / Ceiling of stack (low address)
 #  endif // _P64
+    return 1;
 #else // !_OS_WINDOWS_
     // Only use pthread_*_np functions to get stack address for non-master
     // threads since it seems to return bogus values for master thread on Linux
@@ -69,19 +72,25 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     if (!ismaster) {
 #  if defined(_OS_LINUX_) || defined(_OS_FREEBSD_)
         pthread_attr_t attr;
-#if defined(_OS_FREEBSD_)
-        pthread_attr_init(&attr);
-        pthread_attr_get_np(pthread_self(), &attr);
-#else
-        pthread_getattr_np(pthread_self(), &attr);
-#endif
         void *stackaddr;
         size_t stacksize;
-        pthread_attr_getstack(&attr, &stackaddr, &stacksize);
-        pthread_attr_destroy(&attr);
-        *stack_lo = stackaddr;
-        *stack_hi = (char*)stackaddr + stacksize;
-        return;
+#if defined(_OS_FREEBSD_)
+        int err = pthread_attr_init(&attr);
+        if (err == 0) {
+            err = pthread_attr_get_np(pthread_self(), &attr);
+#else
+        int err = pthread_getattr_np(pthread_self(), &attr);
+        if (err == 0) {
+#endif
+            if (err == 0)
+                err = pthread_attr_getstack(&attr, &stackaddr, &stacksize);
+            pthread_attr_destroy(&attr);
+        }
+        if (err == 0) {
+            *stack_lo = stackaddr;
+            *stack_hi = (char*)stackaddr + stacksize;
+            return 1;
+        }
 #  elif defined(_OS_DARWIN_)
         extern void *pthread_get_stackaddr_np(pthread_t thread);
         extern size_t pthread_get_stacksize_np(pthread_t thread);
@@ -90,7 +99,7 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
         size_t stacksize = pthread_get_stacksize_np(thread);
         *stack_lo = (char*)stackaddr - stacksize;
         *stack_hi = stackaddr;
-        return;
+        return 1;
 #  else
 #      warning "Getting precise stack size for thread is not supported."
 #  endif
@@ -100,6 +109,7 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     size_t stacksize = rl.rlim_cur;
     *stack_hi = __builtin_frame_address(0);
     *stack_lo = (void*)((char*)*stack_hi - stacksize);
+    return 0;
 #endif
 }
 

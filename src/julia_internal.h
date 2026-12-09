@@ -1754,7 +1754,7 @@ static inline uint64_t jl_fpctrl_enter_default(void) JL_NOTSAFEPOINT
 }
 
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
-void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
+int jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT;
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
