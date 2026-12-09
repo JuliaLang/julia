@@ -3185,6 +3185,80 @@ precompile_test_harness("BindingReplaceDisallow") do load_path
     end
 end
 
+# Like method overwriting, redefining a constant is not permitted during precompilation
+# (#65562), but explicitly deleting its binding first is
+precompile_test_harness("ConstRedefineDisallow") do load_path
+    write(joinpath(load_path, "ConstRedefineDisallow.jl"),
+        """
+        module ConstRedefineDisallow
+            macro caught(ex)
+                quote
+                    try
+                        Core.eval(@__MODULE__, \$(QuoteNode(ex)))
+                    catch e
+                        e isa Core.PrecompilableError || rethrow()
+                        e
+                    end
+                end
+            end
+            const x = 1
+            const x_redefined = @caught const x = 2
+            module Sub
+                f() = sin
+            end
+            const Sub_redefined = @caught module Sub end
+            const Sub_replaced = @caught const Sub = 1
+            # Definitions that do not change the value are fine
+            const x = 1
+            Core.declare_const(@__MODULE__, :y)
+            const y = 3
+            export Sub
+            # Deleting the binding explicitly allows defining the name again
+            module Del
+                const x = 1
+            end
+            const OldDel = Del
+            Base.delete_binding(@__MODULE__, :Del)
+            module Del
+                const x = 2
+            end
+        end
+        """)
+    err = IOBuffer()
+    Base.compilecache(Base.PkgId("ConstRedefineDisallow"), err)
+    errs = String(take!(err))
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.x` is not permitted", errs) == 1
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.Sub` is not permitted", errs) == 2
+    @eval using ConstRedefineDisallow
+    invokelatest() do
+        M = ConstRedefineDisallow
+        @test M.x_redefined isa Core.PrecompilableError
+        @test M.Sub_redefined isa Core.PrecompilableError
+        @test M.Sub_replaced isa Core.PrecompilableError
+        @test M.x == 1
+        @test M.y == 3
+        @test M.Sub isa Module && parentmodule(M.Sub) === M
+        @test M.Sub.f() === sin
+        @test Base.isexported(M, :Sub)
+        @test M.OldDel.x == 1
+        @test M.Del.x == 2
+    end
+
+    # Uncaught, the package is not precompiled, as with `__precompile__(false)`
+    write(joinpath(load_path, "ConstRedefineUncaught.jl"),
+        """
+        module ConstRedefineUncaught
+            module Sub
+                g() = sin
+            end
+            module Sub
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("ConstRedefineUncaught"), err) isa Base.PrecompilableError
+    @test occursin("ERROR: Redefinition of constant `ConstRedefineUncaught.Sub` is not permitted", String(take!(err)))
+end
+
 precompile_test_harness("MainImportDisallow") do load_path
     write(joinpath(load_path, "MainImportDisallow.jl"),
         """
