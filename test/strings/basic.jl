@@ -1397,21 +1397,8 @@ end
     end
 end
 
-@testset "Ensure UTF-8 DFA can never leave invalid state" begin
-    for b = typemin(UInt8):typemax(UInt8)
-        @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_INVALID,[b],1,1) == Base._UTF8_DFA_INVALID
-    end
-end
-@testset "Ensure  UTF-8 DFA stays in ASCII State for all ASCII" begin
-    for b = 0x00:0x7F
-        @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b],1,1) == Base._UTF8_DFA_ASCII
-    end
-end
-
-@testset "Validate UTF-8 DFA" begin
-    # Unicode 15
-    # Table 3-7. Well-Formed UTF-8 Byte Sequences
-
+@testset "UTF-8 validation" begin
+    # Unicode 15, Table 3-7. Well-Formed UTF-8 Byte Sequences
     table_rows = [  [0x00:0x7F],
                     [0xC2:0xDF,0x80:0xBF],
                     [0xE0:0xE0,0xA0:0xBF,0x80:0xBF],
@@ -1421,130 +1408,159 @@ end
                     [0xF0:0xF0,0x90:0xBF,0x80:0xBF,0x80:0xBF],
                     [0xF1:0xF3,0x80:0xBF,0x80:0xBF,0x80:0xBF],
                     [0xF4:0xF4,0x80:0x8F,0x80:0xBF,0x80:0xBF]]
-    invalid_first_bytes = union(0xC0:0xC1,0xF5:0xFF,0x80:0xBF)
 
-    valid_first_bytes = union(collect(first(r) for r in table_rows)...)
-
-
-
-    # Prove that the first byte sets in the table & invalid cover all bytes
-    @test length(union(valid_first_bytes,invalid_first_bytes)) == 256
-    @test length(intersect(valid_first_bytes,invalid_first_bytes)) == 0
-
-    #Check the ASCII range
-    for b = 0x00:0x7F
-        #Test from both UTF-8 state and ascii state
-        @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b],1,1) == Base._UTF8_DFA_ACCEPT
-        @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b],1,1) == Base._UTF8_DFA_ASCII
+    # Reference implementation, straight from the table
+    function table_isvalid(v::AbstractVector{UInt8})
+        i = firstindex(v)
+        while i <= lastindex(v)
+            # `j` is not reassigned, so the closures below need not box it
+            j = i
+            row = findfirst(r -> v[j] in first(r), table_rows)
+            row === nothing && return false
+            r = table_rows[row]
+            j + length(r) - 1 <= lastindex(v) || return false
+            all(k -> v[j + k - 1] in r[k], eachindex(r)) || return false
+            i = j + length(r)
+        end
+        return true
     end
 
-    #Check the remaining first bytes
-    for b = 0x80:0xFF
-        if b ∈ invalid_first_bytes
-            @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b],1,1) == Base._UTF8_DFA_INVALID
-            @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b],1,1) == Base._UTF8_DFA_INVALID
-        else
-            @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b],1,1) != Base._UTF8_DFA_INVALID
-            @test Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b],1,1) != Base._UTF8_DFA_INVALID
-        end
+    # Check `isvalid` on several kinds of byte vectors with the same content
+    function check(v::Vector{UInt8}, expected::Bool)
+        s = String(copy(v))
+        ss = SubString("ab" * s, 3)
+        padded = [0x00; v; 0xff]
+        padded_str = String(copy(padded))
+        kind = expected ? (all(<(0x80), v) ? 1 : 2) : 0
+        all(==(expected), (
+            isvalid(String, v),
+            isvalid(String, codeunits(s)),
+            isvalid(String, codeunits(ss)),
+            isvalid(String, view(padded, 2:length(padded)-1)),
+            isvalid(String, view(codeunits(padded_str), 2:length(padded)-1)),
+            # not a dense vector, so takes the generic path
+            isvalid(String, view(padded, collect(2:length(padded)-1))),
+            isvalid(s),
+            isvalid(ss),
+            isvalid(StringView(v)),
+            isvalid(SubString(StringView([0x61; v]), 2)),
+        )) && Base.byte_string_classify(v) == kind && Base.byte_string_classify(s) == kind
     end
 
-    # Check two byte Sequences
-    for table_row in [table_rows[2]]
-        b1 = first(table_row[1])
-        state1 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-        state2 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
-        @test state1 == state2
-        #Prove that all the first bytes in a row give same state
-        for b1 in table_row[1]
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
-        end
-        b1 = first(table_row[1])
-        #Prove that all valid second bytes return correct state
-        for b2 = table_row[2]
-            @test Base._UTF8_DFA_ACCEPT == Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        end
-        for b2 = setdiff(0x00:0xFF,table_row[2])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        end
-    end
+    # Bytes at the boundaries of the byte ranges in the table
+    boundary_bytes = sort!(unique!(UInt8[
+        0x00, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf,
+        0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff]))
 
-    # Check three byte Sequences
-    for table_row in table_rows[3:6]
-        b1 = first(table_row[1])
-        state1 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-        state2 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
-        @test state1 == state2
-        #Prove that all the first bytes in a row give same state
-        for b1 in table_row[1]
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
-        end
-
-        b1 = first(table_row[1])
-        b2 = first(table_row[2])
-        #Prove that all valid second bytes return same state
-        state2 = Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        for b2 = table_row[2]
-            @test state2 == Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        end
-        for b2 = setdiff(0x00:0xFF,table_row[2])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        end
-
-        b2 = first(table_row[2])
-        #Prove that all valid third bytes return correct state
-        for b3 = table_row[3]
-            @test Base._UTF8_DFA_ACCEPT == Base._isvalid_utf8_dfa(state2,[b3],1,1)
-        end
-        for b3 = setdiff(0x00:0xFF,table_row[3])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state2,[b3],1,1)
+    @testset "All 1 and 2 byte sequences" begin
+        @test check(UInt8[], true)
+        @test all(b -> check([b], table_isvalid([b])), 0x00:0xff)
+        v = zeros(UInt8, 2)
+        @test all(Iterators.product(0x00:0xff, 0x00:0xff)) do (a, b)
+            v[1], v[2] = a, b
+            isvalid(String, v) == table_isvalid(v)
         end
     end
 
-    # Check Four byte Sequences
-    for table_row in table_rows[7:9]
-        b1 = first(table_row[1])
-        state1 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-        state2 = Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
-        @test state1 == state2
-        #Prove that all the first bytes in a row give same state
-        for b1 in table_row[1]
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ACCEPT,[b1],1,1)
-            @test state1 == Base._isvalid_utf8_dfa(Base._UTF8_DFA_ASCII,[b1],1,1)
+    @testset "3 and 4 byte sequences of boundary bytes" begin
+        v = zeros(UInt8, 3)
+        @test all(Iterators.product(0x00:0xff, boundary_bytes, boundary_bytes)) do (a, b, c)
+            v[1], v[2], v[3] = a, b, c
+            isvalid(String, v) == table_isvalid(v)
         end
+        # Other first bytes are 1 to 3 byte sequences followed by more bytes,
+        # which are already covered above
+        leads = filter(in(0xef:0xf5), boundary_bytes)
+        v = zeros(UInt8, 4)
+        @test all(Iterators.product(leads, boundary_bytes, boundary_bytes, boundary_bytes)) do t
+            v .= t
+            isvalid(String, v) == table_isvalid(v)
+        end
+    end
 
-        b1 = first(table_row[1])
-        b2 = first(table_row[2])
-        #Prove that all valid second bytes return same state
-        state2 = Base._isvalid_utf8_dfa(state1,[b2],1,1)
-        for b2 = table_row[2]
-            @test state2 == Base._isvalid_utf8_dfa(state1,[b2],1,1)
+    # Short sequences, valid and invalid, embedded in ASCII at all positions in
+    # vectors of various lengths. This exercises the ASCII fast paths, and the
+    # chunked DFA at different offsets.
+    @testset "Sequences embedded in ASCII" begin
+        seqs = Vector{UInt8}[]
+        for a in boundary_bytes
+            push!(seqs, [a])
+            # Pairs starting with a non-lead byte are just two 1 byte sequences
+            if a >= 0xc0
+                for b in boundary_bytes
+                    push!(seqs, [a, b])
+                end
+            end
         end
-        for b2 = setdiff(0x00:0xFF,table_row[2])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state1,[b2],1,1)
+        for c in ['é', '€', '퟿', '', '￿', '𝔸', '\U10ffff']
+            cu = codeunits(string(c))
+            for n in 1:length(cu)
+                push!(seqs, cu[1:n])
+            end
         end
+        # surrogate, overlong and too large codepoints
+        append!(seqs, [[0xed, 0xa0, 0x80], [0xe0, 0x80, 0x80], [0xf0, 0x80, 0x80, 0x80],
+                       [0xf4, 0x90, 0x80, 0x80], [0xc0, 0x80]])
+        unique!(seqs)
+        # Lengths around the thresholds of the 4 and 8 byte loads, and the
+        # 64 byte DFA chunks and 128 byte ASCII chunks
+        for len in [0:17; 62:66; 126:130; 255:257]
+            v = fill(UInt8('a'), len)
+            @test all(seqs) do seq
+                expected = table_isvalid(seq)
+                length(seq) > len && return true
+                all(0:len - length(seq)) do pos
+                    r = pos + 1:pos + length(seq)
+                    v[r] = seq
+                    result = isvalid(String, v) == expected
+                    v[r] .= UInt8('a')
+                    result
+                end
+            end
+        end
+        @test check([fill(UInt8('a'), 300); 0x80], false)
+        @test check([0x80; fill(UInt8('a'), 300)], false)
+        @test check([fill(UInt8('a'), 150); 0xc3; 0xa9; fill(UInt8('a'), 150)], true)
+    end
 
+    # Non-ASCII text with each byte replaced by boundary bytes, and truncated
+    # at every position.
+    @testset "Corrupted and truncated non-ASCII text" begin
+        for text in [
+                "æøå"^25,
+                "Ж€𝔸a"^15,
+                "a"^70 * "é"^20 * "b"^40 * "😀"^5 * "c"^9,
+                "日本語のテキスト。"^6,
+            ]
+            orig = collect(codeunits(text))
+            @test check(orig, true)
+            v = copy(orig)
+            @test all(eachindex(orig)) do i
+                result = all(boundary_bytes) do b
+                    v[i] = b
+                    isvalid(String, v) == table_isvalid(v)
+                end
+                v[i] = orig[i]
+                result
+            end
+            @test all(0:length(orig)) do n
+                v = orig[1:n]
+                isvalid(String, v) == table_isvalid(v)
+            end
+            @test check([orig; 0xc3], false)
+        end
+    end
 
-        b2 = first(table_row[2])
-        b3 = first(table_row[3])
-        state3 = Base._isvalid_utf8_dfa(state2,[b3],1,1)
-        #Prove that all valid third bytes return same state
-        for b3 = table_row[3]
-            @test state3 == Base._isvalid_utf8_dfa(state2,[b3],1,1)
-        end
-        for b3 = setdiff(0x00:0xFF,table_row[3])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state2,[b3],1,1)
-        end
-
-        b3 = first(table_row[3])
-        #Prove that all valid fourth bytes return correct state
-        for b4 = table_row[4]
-            @test Base._UTF8_DFA_ACCEPT == Base._isvalid_utf8_dfa(state3,[b4],1,1)
-        end
-        for b4 = setdiff(0x00:0xFF,table_row[4])
-            @test Base._UTF8_DFA_INVALID == Base._isvalid_utf8_dfa(state3,[b4],1,1)
+    @testset "Random bytes" begin
+        rng = Random.MersenneTwister(42)
+        chars = ['a', 'é', '€', '𝔸', ' ']
+        @test all(1:2000) do _
+            s = String(rand(rng, chars, rand(rng, 0:150)))
+            v = collect(codeunits(s))
+            if !isempty(v) && rand(rng, Bool)
+                v[rand(rng, eachindex(v))] = rand(rng, UInt8)
+            end
+            isvalid(String, v) == table_isvalid(v)
         end
     end
 end

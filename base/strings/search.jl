@@ -31,6 +31,18 @@ const DenseUInt8 = Union{
 
 const DenseUInt8OrInt8 = Union{DenseUInt8, DenseInt8}
 
+# Specialized methods for `unsafe_load_u64`/`unsafe_load_u32`, used by `isvalid`
+# (see strings/string.jl), for vectors that can be accessed via a pointer:
+# Loading individual bytes from e.g. CodeUnits goes through a `GC.@preserve`
+# per byte load, which suppresses LLVM's optimization to combine these loads into one load.
+@inline function unsafe_load_u64(v::DenseUInt8, offset)
+    GC.@preserve v ltoh(unsafe_load(Ptr{UInt64}(pointer(v) + offset)))
+end
+
+@inline function unsafe_load_u32(v::DenseUInt8, offset)
+    GC.@preserve v ltoh(unsafe_load(Ptr{UInt32}(pointer(v) + offset)))
+end
+
 function last_utf8_byte(c::Char)
     u = reinterpret(UInt32, c)
     shift = ((4 - ncodeunits(c)) * 8) & 31
