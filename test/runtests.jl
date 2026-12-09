@@ -704,7 +704,8 @@ cd(@__DIR__) do
             println("$skipped test", skipped > 1 ? "s were" : " was", " skipped due to failure.")
         println("The global RNG seed was 0x$(string(seed, base = 16)).")
         shuffle === nothing || println("The tests were shuffled with `--shuffle=0x$(string(shuffle, base = 16))`; ",
-                                       "run with `JULIA_CPU_THREADS=1` to run them in exactly this order.")
+                                       "run with `JULIA_CPU_THREADS=1` to run them in exactly this order",
+                                       ", and set a high `JULIA_TEST_MAXRSS_MB` to prevent worker recycling.")
         println()
         Test.print_test_errors(o_ts)
         throw(Test.FallbackTestSetException("Test run finished with errors"))
