@@ -1039,10 +1039,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         }
     }
     if (s->incremental && jl_is_binding_partition(v)) {
-        // Partitions that have ended are written with an empty world range, so no lookup
-        // after loading selects them: leave them out of the chain. This only takes them out
-        // of the lookup chain. They, and the values they held (e.g. a replaced module or
-        // type), are still saved if anything else refers to them.
+        // Drop binding partitions that have been replaced. Their world ages
+        // are only meaningful in the current session. The worlds they refer to
+        // will not exist after loading this image, so drop them from the chain.
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
         jl_value_t *next = (jl_value_t*)jl_atomic_load_relaxed(&bpart->next);
         while (next && jl_is_binding_partition(next) &&
@@ -5050,10 +5049,6 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
                     if ((jl_value_t*)b == jl_nothing)
                         continue;
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
-                    // A binding that was never resolved has no partitions and so
-                    // nothing to validate. This happens in saved modules that the
-                    // pre-save walk over the module tree did not visit (e.g. a
-                    // module replaced by a newer definition under the same name).
                     if (!bpart)
                         continue;
                     if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
