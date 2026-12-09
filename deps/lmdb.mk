@@ -15,8 +15,13 @@ LMDB_BUILD_OPTS += XCFLAGS="$(CFLAGS) $(fPIC)"
 # nothing overrides CFLAGS; so restore the default LMDB CFLAGS here
 # (this is important for libjulia_jll)
 LMDB_BUILD_OPTS += CFLAGS='$$(THREADS) $$(OPT) $$(W) $$(XCFLAGS)'
-# Select LMDB's robust lock backend, including SysV semaphores on Apple/BSD.
-LMDB_BUILD_OPTS += CPPFLAGS="-DMDB_USE_ROBUST=1"
+# Select LMDB's robust lock backend: flock() locks on Apple (patched in, see
+# 0008), robust pthread mutexes on Linux/FreeBSD, SysV semaphores on other BSDs.
+LMDB_CPPFLAGS := -DMDB_USE_ROBUST=1
+ifeq ($(OS),Darwin)
+LMDB_CPPFLAGS += -DMDB_USE_FLOCK
+endif
+LMDB_BUILD_OPTS += CPPFLAGS="$(LMDB_CPPFLAGS)"
 
 $(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
 	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
@@ -48,7 +53,12 @@ $(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DI
 		patch -p1 -f < $(SRCDIR)/patches/0007-Reject-pages-newer-than-the-transaction.patch
 	echo 1 > $@
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied
+$(BUILDDIR)/$(LMDB_SRC_DIR)/flock.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied
+	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
+		patch -p1 -f < $(SRCDIR)/patches/0008-Add-a-flock-lock-backend.patch
+	echo 1 > $@
+
+$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(BUILDDIR)/$(LMDB_SRC_DIR)/flock.patch-applied
 	echo 1 > $@
 
 $(BUILDDIR)/$(LMDB_SRC_DIR)/build-configured: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched

@@ -261,12 +261,18 @@ void ObjCache::initDB()
             DisabledNotice = "the cache directory is on a network filesystem";
         else if (Err == MDB_PIDNS_MISMATCH)
             DisabledNotice = "it is in use by a process in a different pid namespace";
-        // on Apple this is usually the SysV semaphore limit, not a full disk
+        // The data file was written by another LMDB version, or the lock region
+        // was set up by an LMDB build with another version, lock layout or lock
+        // backend (Apple builds used SysV semaphores before flock() locks). A
+        // lock region mismatch lasts only while the other build has it open.
+        else if (Err == MDB_VERSION_MISMATCH)
+            DisabledNotice = "it was created by, or is in use by, an incompatible build of LMDB";
+        // with SysV semaphores this is usually the semaphore limit, not a full disk
         else if (Err == ENOSPC)
             DisabledNotice = "no space is left for its lock file or semaphores";
         // EPERM/EACCES: sandboxes (e.g. sandbox-exec on macOS CI) may deny
-        // access to the SysV semaphores LMDB uses on Apple platforms; the
-        // cache cannot work in such environments, so disable it quietly.
+        // access to the lock files or semaphores LMDB uses; the cache
+        // cannot work in such environments, so disable it quietly.
         else if (Err != ENOENT && Err != EPERM && Err != EACCES)
             checkMDB(Err);
         mdb_env_close(Env);
@@ -766,7 +772,8 @@ void ObjCache::shutdown()
     }
 
 #ifdef MDB_HAVE_ENV_RELEASE_LOCKS
-    // we never close the environment, so SysV semaphores (Apple) would outlive the process
+    // we never close the environment, so SysV semaphores (BSDs other than FreeBSD)
+    // would outlive the process
     if (!Started) {
         std::unique_lock<std::mutex> InitLock{Mutex};
         std::unique_lock<std::shared_mutex> Lock{TxnLock};
