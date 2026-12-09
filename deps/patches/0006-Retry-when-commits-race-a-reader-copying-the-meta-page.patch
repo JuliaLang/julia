@@ -16,10 +16,10 @@ only after the meta page, which weakly ordered CPUs could reorder.
  1 file changed, 29 insertions(+), 16 deletions(-)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index 50e1822..f601d76 100644
+index 96c429a..06ef8e2 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
-@@ -3322,6 +3322,7 @@ mdb_txn_renew0(MDB_txn *txn)
+@@ -3319,6 +3319,7 @@ mdb_txn_renew0(MDB_txn *txn)
  		} else {
  			MDB_reader *r = (env->me_flags & MDB_NOTLS) ? txn->mt_u.reader :
  				pthread_getspecific(env->me_txkey);
@@ -27,7 +27,7 @@ index 50e1822..f601d76 100644
  			if (r) {
  				if (r->mr_pid != env->me_pid || r->mr_txnid != (txnid_t)-1)
  					return MDB_BAD_RSLOT;
-@@ -3369,17 +3370,29 @@ mdb_txn_renew0(MDB_txn *txn)
+@@ -3366,17 +3367,29 @@ mdb_txn_renew0(MDB_txn *txn)
  					return rc;
  				}
  			}
@@ -67,7 +67,7 @@ index 50e1822..f601d76 100644
  		}
  
  	} else {
-@@ -3427,6 +3440,7 @@ mdb_txn_renew0(MDB_txn *txn)
+@@ -3424,6 +3437,7 @@ mdb_txn_renew0(MDB_txn *txn)
  
  	/* Moved to here to avoid a data race in read TXNs */
  	txn->mt_next_pgno = meta->mm_last_pg+1;
@@ -75,7 +75,7 @@ index 50e1822..f601d76 100644
  #if MDB_RPAGE_CACHE
  	if (MDB_REMAPPING(env->me_flags))
  		txn->mt_last_pgno = txn->mt_next_pgno - 1;
-@@ -5011,14 +5025,13 @@ fail:
+@@ -5008,14 +5022,13 @@ fail:
  	/* MIPS has cache coherency issues, this is a no-op everywhere else */
  	CACHEFLUSH(env->me_map + off, len, DCACHE);
  done:

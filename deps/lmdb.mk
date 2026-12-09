@@ -15,8 +15,8 @@ LMDB_BUILD_OPTS += XCFLAGS="$(CFLAGS) $(fPIC)"
 # nothing overrides CFLAGS; so restore the default LMDB CFLAGS here
 # (this is important for libjulia_jll)
 LMDB_BUILD_OPTS += CFLAGS='$$(THREADS) $$(OPT) $$(W) $$(XCFLAGS)'
-# Select LMDB's robust lock backend: robust pthread mutexes on Linux/FreeBSD,
-# flock() locks (patched in, see 0008) on Apple and the other BSDs.
+# Select LMDB's robust lock backend: robust pthread mutexes on Linux, flock()
+# locks (patched in, see 0008) on Apple and the BSDs.
 LMDB_BUILD_OPTS += CPPFLAGS="-DMDB_USE_ROBUST=1"
 
 $(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
@@ -29,12 +29,7 @@ $(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/rem
 		patch -p1 -f < $(SRCDIR)/patches/0003-Refuse-to-open-environments-across-pid-namespaces.patch
 	echo 1 > $@
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/freebsd-pshared.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0005-Register-process-shared-mutexes-with-libthr.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/freebsd-pshared.patch-applied
+$(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied
 	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
 		patch -p1 -f < $(SRCDIR)/patches/0006-Retry-when-commits-race-a-reader-copying-the-meta-page.patch
 	echo 1 > $@

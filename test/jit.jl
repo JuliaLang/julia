@@ -527,9 +527,8 @@ end
             @test_skip false # the cache is disabled here
             return
         end
-        # the files LMDB's flock() lock backend locks, which Apple and the BSDs other
-        # than FreeBSD use
-        if Sys.isbsd() && !Sys.isfreebsd()
+        # the files LMDB's flock() lock backend locks, which Apple and the BSDs use
+        if Sys.isbsd()
             @test isfile(joinpath(dir, "lock.mdb-rlock"))
             @test isfile(joinpath(dir, "lock.mdb-wlock"))
         end

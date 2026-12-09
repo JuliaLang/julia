@@ -255,9 +255,9 @@ void ObjCache::initDB()
             DisabledNotice = "it is in use by a process in a different pid namespace";
         // The data file was written by another LMDB version, or the lock region
         // was set up by an LMDB build with another version, lock layout or lock
-        // backend (Apple and BSD builds used SysV semaphores before flock()
-        // locks). A lock region mismatch lasts only while the other build has
-        // it open.
+        // backend (Apple and BSD builds used SysV semaphores or pthread mutexes
+        // before flock() locks). A lock region mismatch lasts only while the
+        // other build has it open.
         else if (Err == MDB_VERSION_MISMATCH)
             DisabledNotice = "it was created by, or is in use by, an incompatible build of LMDB";
         else if (Err == ENOSPC)
