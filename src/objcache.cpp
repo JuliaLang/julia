@@ -238,22 +238,14 @@ void ObjCache::initDB()
 
     DBPath = std::move(*CachePath);
     llvm::sys::fs::create_directories(DBPath);
-    for (int Attempt = 0;; Attempt++) {
-        if (checkMDB(mdb_env_create(&Env))) {
-            Env = nullptr;
-            goto done;
-        }
-        checkMDB(mdb_env_set_maxreaders(Env, 510));
-        checkMDB(mdb_env_set_maxdbs(Env, 128));
-        checkMDB(mdb_env_set_mapsize(Env, OBJCACHE_CAPACITY * 2));
-        OpenErr = mdb_env_open(Env, DBPath.c_str(), MDB_NOSYNC | MDB_NOTLS, 0640);
-        // the last other user may have removed the semaphores as it exited; a retry makes new ones
-        if (Attempt == 0 && (OpenErr == EINVAL || OpenErr == EIDRM)) {
-            mdb_env_close(Env);
-            continue;
-        }
-        break;
+    if (checkMDB(mdb_env_create(&Env))) {
+        Env = nullptr;
+        goto done;
     }
+    checkMDB(mdb_env_set_maxreaders(Env, 510));
+    checkMDB(mdb_env_set_maxdbs(Env, 128));
+    checkMDB(mdb_env_set_mapsize(Env, OBJCACHE_CAPACITY * 2));
+    OpenErr = mdb_env_open(Env, DBPath.c_str(), MDB_NOSYNC | MDB_NOTLS, 0640);
     if (int Err = OpenErr) {
         // These are expected conditions, not errors: record them so the
         // REPL banner can explain why the cache is disabled.
@@ -263,16 +255,16 @@ void ObjCache::initDB()
             DisabledNotice = "it is in use by a process in a different pid namespace";
         // The data file was written by another LMDB version, or the lock region
         // was set up by an LMDB build with another version, lock layout or lock
-        // backend (Apple builds used SysV semaphores before flock() locks). A
-        // lock region mismatch lasts only while the other build has it open.
+        // backend (Apple and BSD builds used SysV semaphores before flock()
+        // locks). A lock region mismatch lasts only while the other build has
+        // it open.
         else if (Err == MDB_VERSION_MISMATCH)
             DisabledNotice = "it was created by, or is in use by, an incompatible build of LMDB";
-        // with SysV semaphores this is usually the semaphore limit, not a full disk
         else if (Err == ENOSPC)
-            DisabledNotice = "no space is left for its lock file or semaphores";
+            DisabledNotice = "no space is left for its lock files";
         // EPERM/EACCES: sandboxes (e.g. sandbox-exec on macOS CI) may deny
-        // access to the lock files or semaphores LMDB uses; the cache
-        // cannot work in such environments, so disable it quietly.
+        // access to the lock files LMDB uses; the cache cannot work in
+        // such environments, so disable it quietly.
         else if (Err != ENOENT && Err != EPERM && Err != EACCES)
             checkMDB(Err);
         mdb_env_close(Env);
@@ -367,9 +359,6 @@ bool ObjCache::enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) J
 
 MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
 {
-    std::shared_lock<std::shared_mutex> Lock{TxnLock};
-    if (LocksReleased)
-        return {};
     return MDBTxn{Env, Flags};
 }
 
@@ -649,11 +638,6 @@ int64_t ObjCache::prune(int64_t Cutoff)
     // written, so the two ranges are scanned separately.
     for (int64_t Hit : {(int64_t)0, (int64_t)1 << 62}) {
         while (true) {
-            std::shared_lock<std::shared_mutex> TxnGuard{TxnLock};
-            if (LocksReleased) {
-                Removed = -1;
-                goto done;
-            }
             MDBTxn Txn{Env};
             MDB_cursor *MetaCur;
             if (!Txn.Txn || checkMDB(mdb_cursor_open(Txn.Txn, ObjMetaDbi, &MetaCur))) {
@@ -721,9 +705,6 @@ std::string ObjCache::compact(const char *Dir)
     std::string Path = (llvm::Twine(Dir) + "/data.mdb").str();
     if (llvm::sys::fs::exists(Path))
         return Path + " already exists";
-    std::shared_lock<std::shared_mutex> TxnGuard{TxnLock};
-    if (LocksReleased)
-        return "the native code cache is shutting down";
     if (int Err = mdb_env_copy2(Env, Dir, MDB_CP_COMPACT)) {
         if (isFatalMDB(Err))
             checkMDB(Err);
@@ -770,18 +751,6 @@ void ObjCache::shutdown()
             Started = false;
         }
     }
-
-#ifdef MDB_HAVE_ENV_RELEASE_LOCKS
-    // we never close the environment, so SysV semaphores (BSDs other than FreeBSD)
-    // would outlive the process
-    if (!Started) {
-        std::unique_lock<std::mutex> InitLock{Mutex};
-        std::unique_lock<std::shared_mutex> Lock{TxnLock};
-        LocksReleased = true;
-        if (Env)
-            checkMDB(mdb_env_release_locks(Env));
-    }
-#endif
 
     if (LogFile) {
         std::unique_lock<std::mutex> Lock{LogMutex};

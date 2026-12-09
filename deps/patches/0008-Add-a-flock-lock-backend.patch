@@ -1,41 +1,50 @@
-From 60f8b0df2e5043063d33f92130daaa593484289d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Cody Tapscott <topolarity@tapscott.me>
 Date: Wed, 9 Dec 2026 11:34:22 -0500
-Subject: [PATCH] Add a flock lock backend
+Subject: [PATCH] Add a flock lock backend and use it instead of SysV
+ semaphores
 
-On Apple platforms, the robust lock backend uses System V semaphores.
+On Apple platforms with MDB_USE_ROBUST, and on BSDs without robust
+process-shared mutexes, the lock backend was System V semaphores.
 They outlive the processes that use them unless the last user removes
 them, ftok() can give two environments the same key, and sandboxes may
 deny them (the macOS Seatbelt profile of some agent sandboxes allows
 semget() but denies semctl()).
 
-Add a backend, selected with MDB_USE_FLOCK, that makes each of the
-reader and writer locks out of flock() on a file of its own next to the
-lock file, which excludes other processes, and a process-local mutex,
-which excludes the other threads of the process, since they share the
-file's open file description. The kernel releases the flock() of a
-process that dies. As with SysV semaphores, a flag in the lock region
-stays set while the lock is held, so the next owner after a dead one
-gets MDB_OWNERDEAD and runs the existing recovery in mdb_mutex_failed().
+Add a backend, MDB_USE_FLOCK, that makes each of the reader and writer
+locks out of flock() on a file of its own next to the lock file, which
+excludes other processes, and a process-local mutex, which excludes the
+other threads of the process, since they share the file's open file
+description. The kernel releases the flock() of a process that dies.
+As with SysV semaphores, a flag in the lock region stays set while the
+lock is held, so the next owner after a dead one gets MDB_OWNERDEAD and
+runs the existing recovery in mdb_mutex_failed().
+
+Select it wherever SysV semaphores were the default. They remain
+available with -DMDB_USE_SYSV_SEM. Apple builds without MDB_USE_ROBUST
+still use POSIX semaphores.
 
 flock() locks belong to the open file description, so closing another
 descriptor for the same file does not release them, unlike fcntl()
 locks. The lock files are opened with O_CLOEXEC; a child forked
-without exec while a lock is held keeps it until it exits.
+without exec while a lock is held keeps it until it exits, and a child
+forked without exec must not use the environment, as it shares the
+parent's locks.
 
 The backend has its own MDB_LOCK_TYPE, so it and the other backends
 refuse to share an active lock region (MDB_VERSION_MISMATCH).
 
 Assisted-by: Claude Code (Opus 5.5)
+Assisted-by: Claude Code (Fable 5.2)
 ---
- libraries/liblmdb/mdb.c | 117 +++++++++++++++++++++++++++++++++++++---
- 1 file changed, 111 insertions(+), 6 deletions(-)
+ libraries/liblmdb/mdb.c | 120 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 113 insertions(+), 7 deletions(-)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index 542c365..ad1a3c4 100644
+index 15f4ea4..c88f940 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
-@@ -181,10 +181,10 @@ typedef SSIZE_T	ssize_t;
+@@ -181,11 +181,12 @@ typedef SSIZE_T	ssize_t;
  #  define MDB_FDATASYNC		fsync
  # endif
  #elif defined(__APPLE__) || defined (BSD) || defined(__FreeBSD_kernel__)
@@ -44,11 +53,14 @@ index 542c365..ad1a3c4 100644
  # define MDB_USE_POSIX_SEM	1
  # endif
 -# if !(defined(MDB_USE_POSIX_MUTEX) || defined(MDB_USE_POSIX_SEM))
-+# if !(defined(MDB_USE_POSIX_MUTEX) || defined(MDB_USE_POSIX_SEM) || defined(MDB_USE_FLOCK))
- # define MDB_USE_SYSV_SEM	1
+-# define MDB_USE_SYSV_SEM	1
++# if !(defined(MDB_USE_POSIX_MUTEX) || defined(MDB_USE_POSIX_SEM) || \
++	defined(MDB_USE_SYSV_SEM) || defined(MDB_USE_FLOCK))
++# define MDB_USE_FLOCK	1
  # endif
  # if defined(__APPLE__)
-@@ -223,13 +223,15 @@ union semun {
+ # define MDB_FDATASYNC(fd)		fcntl(fd, F_FULLFSYNC)
+@@ -223,13 +224,15 @@ union semun {
  	unsigned short *array;
  };
  #endif /* _SEM_SEMUN_UNDEFINED */
@@ -65,7 +77,7 @@ index 542c365..ad1a3c4 100644
  # error "Ambiguous shared-lock implementation"
  #endif
  
-@@ -337,7 +339,7 @@ union semun {
+@@ -337,7 +340,7 @@ union semun {
  #define	MDB_NO_ROOT		(MDB_LAST_ERRCODE + 10)
  #ifdef _WIN32
  #define MDB_OWNERDEAD	((int) WAIT_ABANDONED)
@@ -74,7 +86,7 @@ index 542c365..ad1a3c4 100644
  #define MDB_OWNERDEAD	(MDB_LAST_ERRCODE + 11)
  #elif defined(MDB_USE_POSIX_MUTEX) && defined(EOWNERDEAD)
  #define MDB_OWNERDEAD	EOWNERDEAD	/**< #LOCK_MUTEX0() result if dead owner */
-@@ -477,6 +479,51 @@ mdb_sem_wait(mdb_mutexref_t sem)
+@@ -477,6 +480,51 @@ mdb_sem_wait(mdb_mutexref_t sem)
  
  #define mdb_mutex_consistent(mutex)	0
  
@@ -126,7 +138,7 @@ index 542c365..ad1a3c4 100644
  #else	/* MDB_USE_POSIX_MUTEX: */
  	/** Shared mutex/semaphore as the original is stored.
  	 *
-@@ -526,7 +573,7 @@ typedef pthread_mutex_t *mdb_mutexref_t;
+@@ -526,7 +574,7 @@ typedef pthread_mutex_t *mdb_mutexref_t;
  #define	Yu	MDB_PRIy(u)	/**< printf format for #mdb_size_t */
  #define	Yd	MDB_PRIy(d)	/**< printf format for 'signed #mdb_size_t' */
  
@@ -135,7 +147,7 @@ index 542c365..ad1a3c4 100644
  #define MNAME_LEN	(sizeof(int))
  #else
  #define MNAME_LEN	(sizeof(pthread_mutex_t))
-@@ -933,6 +980,8 @@ typedef struct MDB_txbody {
+@@ -933,6 +981,8 @@ typedef struct MDB_txbody {
  #elif defined(MDB_USE_SYSV_SEM)
  	int 	mtb_semid;
  	int		mtb_rlocked;
@@ -144,7 +156,7 @@ index 542c365..ad1a3c4 100644
  #else
  		/** Mutex protecting access to this table.
  		 *	This is the reader table lock used with LOCK_MUTEX().
-@@ -954,13 +1003,15 @@ typedef struct MDB_txninfo {
+@@ -954,13 +1004,15 @@ typedef struct MDB_txninfo {
  #define mti_mutexid	mt1.mtb.mtb_mutexid
  #ifdef MDB_USE_SYSV_SEM
  #define	mti_semid	mt1.mtb.mtb_semid
@@ -161,7 +173,7 @@ index 542c365..ad1a3c4 100644
  		int mt2_wlocked;
  #define mti_wlocked	mt2.mt2_wlocked
  #else
-@@ -988,6 +1039,8 @@ typedef struct MDB_txninfo {
+@@ -988,6 +1040,8 @@ typedef struct MDB_txninfo {
  # define MDB_LOCK_TYPE	(4 + ALIGNOF2(mdb_hash_t)/8 % 2)
  #elif defined MDB_USE_SYSV_SEM
  # define MDB_LOCK_TYPE	(8)
@@ -170,7 +182,7 @@ index 542c365..ad1a3c4 100644
  #elif defined MDB_USE_POSIX_MUTEX
  /* We do not know the inside of a POSIX mutex and how to check if mutexes
   * used by two executables are compatible. Just check alignment and size.
-@@ -5069,6 +5122,18 @@ mdb_env_create(MDB_env **env)
+@@ -5069,6 +5123,18 @@ mdb_env_create(MDB_env **env)
  #elif defined MDB_USE_SYSV_SEM
  	e->me_rmutex->semid = -1;
  	e->me_wmutex->semid = -1;
@@ -189,7 +201,7 @@ index 542c365..ad1a3c4 100644
  #endif
  	e->me_pid = getpid();
  	GET_PAGESIZE(e->me_os_psize);
-@@ -5989,6 +6054,23 @@ mdb_env_pidns(void)
+@@ -5989,6 +6055,23 @@ mdb_env_pidns(void)
   * @param[in,out] excl In -1, out lock type: -1 none, 0 shared, 1 exclusive
   * @return 0 on success, non-zero on failure.
   */
@@ -213,7 +225,7 @@ index 542c365..ad1a3c4 100644
  static int ESECT
  mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
  {
-@@ -6143,6 +6225,9 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
+@@ -6143,6 +6226,9 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
  		env->me_txns->mti_semid = semid;
  		env->me_txns->mti_rlocked = 0;
  		env->me_txns->mti_wlocked = 0;
@@ -223,7 +235,7 @@ index 542c365..ad1a3c4 100644
  #else	/* MDB_USE_POSIX_MUTEX: */
  		pthread_mutexattr_t mattr;
  
-@@ -6242,6 +6327,12 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
+@@ -6242,6 +6328,12 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
  	env->me_wmutex->semnum = 1;
  	env->me_rmutex->locked = &env->me_txns->mti_rlocked;
  	env->me_wmutex->locked = &env->me_txns->mti_wlocked;
@@ -236,7 +248,7 @@ index 542c365..ad1a3c4 100644
  #endif
  
  	return MDB_SUCCESS;
-@@ -6719,6 +6810,16 @@ mdb_env_close_active(MDB_env *env, int excl)
+@@ -6719,6 +6811,16 @@ mdb_env_close_active(MDB_env *env, int excl)
  #endif
  		(void) close(env->me_lfd);
  	}
@@ -253,7 +265,7 @@ index 542c365..ad1a3c4 100644
  #if MDB_RPAGE_CACHE
  	if (MDB_REMAPPING(env->me_flags))
  	{
-@@ -6796,6 +6897,10 @@ mdb_env_close(MDB_env *env)
+@@ -6753,6 +6855,10 @@ mdb_env_close(MDB_env *env)
  	mdb_env_close_active(env, 0);
  #if MDB_RPAGE_CACHE
  	free(env->me_enckey.mv_data);
@@ -264,6 +276,3 @@ index 542c365..ad1a3c4 100644
  #endif
  	free(env);
  }
--- 
-2.43.0
-

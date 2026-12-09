@@ -22,7 +22,7 @@ header, or a page whose own write was lost, which keeps its old txnid.
  1 file changed, 13 insertions(+)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index c43f63f..542c365 100644
+index f601d76..15f4ea4 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -1606,6 +1606,7 @@ struct MDB_cursor {
@@ -33,7 +33,7 @@ index c43f63f..542c365 100644
  #define C_UNTRACK	0x40		/**< Un-track cursor when closing */
  #define C_WRITEMAP	MDB_TXN_WRITEMAP /**< Copy of txn flag */
  /** Read-only cursor into the txn's original snapshot in the map.
-@@ -7630,6 +7631,17 @@ mapped:
+@@ -7587,6 +7588,17 @@ mapped:
  		p = (MDB_page *)(env->me_map + env->me_psize * pgno);
  	}
  
@@ -51,7 +51,7 @@ index c43f63f..542c365 100644
  done:
  	*ret = p;
  	return MDB_SUCCESS;
-@@ -12070,6 +12082,7 @@ mdb_env_incr_dumpfd(MDB_env *env, HANDLE fd, size_t txnid)
+@@ -12027,6 +12039,7 @@ mdb_env_incr_dumpfd(MDB_env *env, HANDLE fd, size_t txnid)
  
  	/* dummy cursor for mdb_page_get() */
  	mdb_cursor_init(&mc, txn, MAIN_DBI, NULL);

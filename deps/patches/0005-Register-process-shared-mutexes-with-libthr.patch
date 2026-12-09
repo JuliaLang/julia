@@ -1,4 +1,4 @@
-From 8c20d70db55cf5af5518b8349413becccf596843 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Besard <tim.besard@gmail.com>
 Date: Thu, 19 Nov 2026 17:32:24 +0100
 Subject: [PATCH] Register process-shared mutexes with libthr when joining a
@@ -22,7 +22,7 @@ pthread_mutex_init().
  1 file changed, 14 insertions(+)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index 234809d..eb43f00 100644
+index 96c429a..50e1822 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -206,6 +206,9 @@ typedef SSIZE_T	ssize_t;
@@ -53,6 +53,3 @@ index 234809d..eb43f00 100644
  #endif
  	}
  #ifdef MDB_USE_SYSV_SEM
--- 
-2.56.0
-
