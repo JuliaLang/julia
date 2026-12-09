@@ -580,6 +580,39 @@ end
     @test JuliaLowering.include_string(test_mod, raw"""
     let x = 1; @esc_in_unquote(); end
     """) == 1
+
+    # Each `$` keeps the scope of the code it holds, which may differ from the
+    # scope of the quote body and of the other `$`s (macro module, caller,
+    # another module, and a mix within one `$`)
+    jl_eval(test_mod, raw"""
+    v = "global"
+    module HS; v = "HS"; end
+    macro unquote_scopes()
+        Expr(:quote, Expr(:tuple,
+            Expr(:$, :v),
+            Expr(:$, Expr(:escape, :v)),
+            Expr(:$, Expr(Symbol("hygienic-scope"), :v, HS)),
+            Expr(:$, Expr(:tuple, :v, Expr(:escape, :v)))))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(test_mod, raw"""
+    let v = "local"; @unquote_scopes(); end
+    """; edition=JL_OLD_EDITION) ==
+        Expr(:tuple, "global", "local", "HS", ("global", "local"))
+
+    # Under a second `quote`, `$(esc(v))` is still data; only `$$(esc(v))` is
+    # unquoted and has its escape resolved
+    jl_eval(test_mod, raw"""
+    macro unquote_depth()
+        Expr(:quote, Expr(:quote, Expr(:tuple,
+            Expr(:$, Expr(:escape, :v)),
+            Expr(:$, Expr(:$, Expr(:escape, :v))))))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(test_mod, raw"""
+    let v = "local"; @unquote_depth(); end
+    """; edition=JL_OLD_EDITION) ==
+        Expr(:quote, Expr(:tuple, Expr(:$, Expr(:escape, :v)), Expr(:$, "local")))
 end
 
 JuliaLowering.include_string(test_mod, raw"""
@@ -911,17 +944,28 @@ end
 ))
 @test JuliaLowering.include_string(test_mod, """
 let x = "x in outer scope"
-    @call_oldstyle_macro x
+    @oldstyle x x
 end
-""") == ("x in call_oldstyle_macro",
-         "x in call_oldstyle_macro",
+""") == ("x in outer scope",
+         "x in outer scope",
          "x in @oldstyle",
          "x in @newstyle3")
-# #  would be ideal, but we can't get hygiene through oldstyle
+
+# It's unsound to change `x`'s context in any way that would make it refer to
+# anything other than "x in outer scope", since `@call_oldstyle_macro` may be
+# upgraded to a new macro without our knowledge.  See macros_ir.jl for the error.
+@test_throws JuliaLowering.LoweringError JuliaLowering.include_string(test_mod, """
+let x = "x in outer scope"
+    @call_oldstyle_macro x
+end
+""")
+
+# The correct answer if Expr held hygiene:
 # ("x in outer scope",
 #  "x in call_oldstyle_macro",
 #  "x in @oldstyle",
 #  "x in @newstyle3")
+
 
 # Old style unhygienic escaping with esc()
 fl_eval(test_mod, :(
