@@ -1750,6 +1750,22 @@ function oc_capture_oc(z)
 end
 @test fully_eliminated(oc_capture_oc, (Int,))
 
+# narrowing the return type of an opaque closure must not replace an upper bound operand that may
+# be invalid, must not skip the free type variable check of a lower bound, and must not go below
+# a lower bound without instances (#65561)
+@eval oc_nontype_ub65561(c::Bool) = $(Expr(:opaque_closure, :(Tuple{}), Union{}, :(c ? Integer : 1), true, :(() -> 1)))
+let T = TypeVar(:T)
+    @eval oc_free_ub65561() = $(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(() -> Int[])))
+    @eval oc_free_lb65561() = $(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true,
+        :(() -> Base.inferencebarrier(Int[])::Vector)))
+end
+@eval oc_type1_lb65561() = $(Expr(:opaque_closure, Tuple{}, Type{1}, Any, true, :(() -> error())))
+new_oc_ub65561(src) = src.code[findfirst(@nospecialize(x) -> isexpr(x, :new_opaque_closure), src.code)::Int].args[3]
+@test !isa(new_oc_ub65561(code_typed1(oc_nontype_ub65561, (Bool,))), Type)
+@test Base.has_free_typevars(new_oc_ub65561(code_typed1(oc_free_ub65561, ())))
+@test new_oc_ub65561(code_typed1(oc_free_lb65561, ())) === Any
+@test Type{1} <: new_oc_ub65561(code_typed1(oc_type1_lb65561, ()))
+
 # inlining with unmatched type parameters
 @eval struct OldVal{T}
     (OV::Type{OldVal{T}})() where T = $(Expr(:new, :OV))

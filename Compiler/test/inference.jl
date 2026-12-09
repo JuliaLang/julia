@@ -1535,6 +1535,24 @@ let fieldtype_tfunc(@nospecialize args...) =
     @test fieldtype_tfunc(Type{Tuple{1:2, 3:4}}, Int) == UnitRange{Int}
 end
 
+# `fieldtype` of union types whose field types are type objects without instances or reps that
+# are only `==`, or whose members have different fields or none (#65561, #61323)
+struct Box65561{T}
+    x::T
+end
+let fieldtype_tfunc(@nospecialize args...) = Compiler.fieldtype_tfunc(Compiler.fallback_lattice, args...),
+    fieldtype_nothrow(@nospecialize(s0), @nospecialize(name)) =
+        Compiler.fieldtype_nothrow(Compiler.SimpleInferenceLattice.instance, s0, name)
+    @test fieldtype_tfunc(Const(Union{Box65561{Int}, Box65561{Type{1}}}), Const(:x)) === Const(Union{Int, Type{1}})
+    rep = (Union{Base.RefValue{T}, Base.RefValue{Float64}} where Int<:T<:Int)
+    @test fieldtype_tfunc(Const(rep), Const(:x)) == Type{Union{Int, Float64}}
+    @test fieldtype_tfunc(Const(Union{Box65561{T}, Base.RefValue{S}} where {T<:Real, S<:Real}), Const(:x)) == Type{Real}
+    @test Const(Union{Int, Float64}) ⊑ fieldtype_tfunc(Const(Union{Pair{Int,Float64}, Pair{Float64,Int}}), Int)
+    @test fieldtype_tfunc(Type{<:Type{Int}}, Const(1)) !== Union{} # e.g. `DataType`
+    @test !fieldtype_nothrow(Const(Union{Int, Box65561{Union{}}}), Const(1)) # `BoundsError`
+    @test !fieldtype_nothrow(Const(Union{Box65561{Int}, Type{<:Integer}}), Const(1)) # `TypeError`
+end
+
 # #62001: const-propagating a value-parameter tuple type through `fieldtypes`
 # (which reads each field via `fieldtype`) must yield valid IR rather than fold
 # the non-throwing value reads to `Union{}`
@@ -2183,6 +2201,8 @@ let isa_tfunc(@nospecialize xs...) =
     @test isa_tfunc(Union{Int64, Float64}, Type{Real}) === Const(true)
     @test isa_tfunc(Union{Int64, Float64}, Type{Integer}) === Bool
     @test isa_tfunc(Union{Int64, Float64}, Type{AbstractArray}) === Const(false)
+    @test isa_tfunc(Int, Union{Type{Int}, typeof(Union{})}) === Bool # Int isa Union{}
+    @test isa_tfunc(Int, Union{Type{Int}, Int}) === Const(true) # or throws
 end
 
 let subtype_tfunc(@nospecialize xs...) =
@@ -2236,6 +2256,86 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{AbstractArray}) === Const(false)
     @test subtype_tfunc(Type{<:Integer}, Type{String}) === Bool # Union{} <: String
     @test subtype_tfunc(Union{Type{Int}, typeof(Union{})}, Type{String}) === Bool # Union{} <: String
+    @test subtype_tfunc(Type{Int}, Union{Type{Int}, typeof(Union{})}) === Bool # Int <: Union{}
+end
+
+# a type that is either `Int` or `Union{}` is not exactly `Int`
+isa_maybe_bottom(c::Bool) = isa(1, c ? Int : Union{})
+subtype_maybe_bottom(c::Bool) = Int <: (c ? Int : Union{})
+@test Base.infer_return_type(isa_maybe_bottom, (Bool,)) === Bool
+@test Base.infer_return_type(subtype_maybe_bottom, (Bool,)) === Bool
+@test isa_maybe_bottom(Base.inferencebarrier(true))
+@test !isa_maybe_bottom(Base.inferencebarrier(false))
+@test subtype_maybe_bottom(Base.inferencebarrier(true))
+@test !subtype_maybe_bottom(Base.inferencebarrier(false))
+function isa_maybe_bottom_else(c::Bool, x::Union{Int,String})
+    T = c ? Int : Union{}
+    x isa T && return "T"
+    return x # may still be an `Int`
+end
+@test Base.infer_return_type(isa_maybe_bottom_else, (Bool, Union{Int,String})) === Union{Int,String}
+@test isa_maybe_bottom_else(Base.inferencebarrier(false), Base.inferencebarrier(1)) === 1
+
+# type objects without instances (`Type{1}`, an uninhabited struct type) are still possible
+# operands of `isa`, `<:` and `typeassert`, and type variables need not be exact (#65561)
+let 𝕃 = Compiler.fallback_lattice
+    RTYPE1 = Union{Core.TypeEgal{Int}, Core.TypeEgal{Type{1}}}
+    @test Compiler.isa_tfunc(𝕃, Int, Union{Core.TypeEgal{Int}, Core.TypeEgal{Box65561{Union{}}}}) === Bool
+    @test Compiler.isa_tfunc(𝕃, Int, RTYPE1) === Bool
+    @test Compiler.subtype_tfunc(𝕃, Core.TypeEgal{Int}, RTYPE1) === Bool
+    @test Compiler.subtype_tfunc(𝕃, Const(Type{1}), Const(Int)) === Const(false)
+    @test Compiler.subtype_tfunc(𝕃, DataType, Const(Union{})) === Const(false)
+    @test !Compiler.typeassert_nothrow(𝕃, Int, Type{1})
+    @test Compiler.isa_tfunc(𝕃, Tuple{Int}, Type{Tuple{Vararg{T}}} where T) === Bool
+    @test Compiler.isa_tfunc(𝕃, Int, Union{Nothing, S} where S<:DataType) === Bool
+end
+isa_empty65561(c::Bool) = 1 isa (c ? Int : Box65561{Union{}})
+isa_type1_65561(c::Bool) = 1 isa (c ? Int : Type{1})
+subtype_type1_65561(c::Bool) = Int <: (c ? Int : Type{1})
+for f in (isa_empty65561, isa_type1_65561, subtype_type1_65561)
+    @test f(Base.inferencebarrier(true)) === true
+    @test f(Base.inferencebarrier(false)) === false
+end
+function isa_empty_else65561(c::Bool, x::Union{Int,String})
+    x isa (c ? Int : Box65561{Union{}}) && return "T"
+    return x
+end
+@test Base.infer_return_type(isa_empty_else65561, (Bool, Union{Int,String})) === Union{Int,String}
+@test isa_empty_else65561(Base.inferencebarrier(false), Base.inferencebarrier(1)) === 1
+
+# `instanceof_tfunc` tells the possible runtime type objects of a value apart from the bound on
+# their instances, and from the possibility that the value is not a type at all (#65561)
+let instanceof_tfunc = Compiler.instanceof_tfunc, instance_upper_bound = Compiler.instance_upper_bound
+    # (types.upper, types.exact, types.may_be_bottom, may_be_nontype, instance_upper_bound)
+    function summarize(@nospecialize t)
+        info = instanceof_tfunc(t)
+        types = info.types
+        types === nothing && return (nothing, info.may_be_nontype)
+        return (types.upper, types.exact, types.may_be_bottom, info.may_be_nontype, instance_upper_bound(info))
+    end
+    EMPTY = Box65561{Union{}}
+    for (t, expected) in Any[
+            (Union{}, (nothing, false)),
+            (Const(1), (nothing, true)),
+            (Core.TypeofBottom, (Union{}, true, true, false, Union{})),
+            (Const(EMPTY), (EMPTY, true, false, false, Union{})),
+            (Const(Type{1}), (Type{1}, true, false, false, Union{})),
+            (Union{Core.TypeEgal{Int}, Int}, (Int, true, false, true, Int)),
+            (Union{Core.TypeEgal{Int}, Core.TypeofBottom}, (Int, false, true, false, Int)),
+            (Union{Core.TypeEgal{Int}, Core.TypeEgal{EMPTY}}, (Union{Int, EMPTY}, false, false, false, Int)),
+            (Type{<:Integer}, (Integer, false, true, false, Integer))]
+        @test summarize(t) === expected
+    end
+    @test !instanceof_tfunc(Type{Int}).types.all_concrete
+    @test instanceof_tfunc(Core.TypeEgal{Int}).types.all_concrete
+    let info = instanceof_tfunc(Type{Complex{T}} where T<:AbstractString)
+        @test (Complex{T} where String<:T<:String) <: info.types.upper
+        @test instance_upper_bound(info) === Union{}
+    end
+    @test Compiler.known_exact_type(instanceof_tfunc(Type{Int})) === Int
+    @test Compiler.known_exact_type(instanceof_tfunc(Union{Core.TypeEgal{Int}, Int})) === nothing
+    @test Compiler.known_concrete_types(instanceof_tfunc(Type{Int})) === nothing
+    @test Compiler.known_concrete_types(instanceof_tfunc(Union{Core.TypeEgal{Int}, Core.TypeEgal{EMPTY}})) == Union{Int, EMPTY}
 end
 
 let egal_tfunc
@@ -2393,6 +2493,18 @@ let nfields_tfunc(@nospecialize xs...) =
     @test nfields_tfunc(Union{NamedTuple{(:a,:b)},NamedTuple{(:c,:d)}}) === Const(2)
 end
 
+# `Core.sizeof` and `Core.bitsizeof` of `Union{}`, of a value that may be a type or another value,
+# and of `Type{T}` values that may be a non-egal rep of `T` (#65561, #61323)
+let 𝕃 = Compiler.fallback_lattice
+    @test Compiler.sizeof_tfunc(𝕃, Core.TypeofBottom) === Union{}
+    @test Compiler.sizeof_tfunc(𝕃, Type{<:DataType}) === Int # e.g. `Core.TypeEgal{Int}`
+    @test Compiler.bitsizeof_tfunc(𝕃, Union{Core.TypeEgal{Int8}, Int32}) === Int
+    @test !Compiler.sizeof_nothrow(Type{Ptr{T}} where T)
+end
+const IntRep65561 = Union{U, V} where {U<:Int, V<:Int}
+sizeof_rep65561(T) = sizeof(T::Type{IntRep65561})
+@test Base.infer_return_type(sizeof_rep65561, (Any,)) === Int
+
 let typeof_tfunc(@nospecialize xs...) =
         Compiler.typeof_tfunc(Compiler.fallback_lattice, xs...)
     @test typeof_tfunc(Tuple{Vararg{Int}}) == Type{Tuple{Vararg{Int,N}}} where N
@@ -2503,6 +2615,9 @@ end
     @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.unsafe_memoryrefload,
                                    Any[MemoryRef{UInt8}, Type{Int32}, Int, Const(false)], Int32)
 end
+
+# a byte load throws for any type object whose instances are within a non-isbits concrete type (#65561)
+@test Compiler.unsafe_memoryrefload_tfunc(Compiler.fallback_lattice, MemoryRef{UInt8}, Type{<:String}, Int, Bool) === Union{}
 
 let tuple_tfunc(@nospecialize xs...) =
         Compiler.tuple_tfunc(Compiler.fallback_lattice, Any[xs...])
@@ -4086,6 +4201,25 @@ let apply_type_tfunc = Compiler.apply_type_tfunc
     @test apply_type_tfunc(𝕃, Const(Pair), Base.rewrap_unionall(Type{Pair.body.body},Pair), Type{Pair{Pair{Pair{Pair{A,B},C},D},E}} where {A,B,C,D,E}) == Type{Pair{Pair{A, B}, Pair{C, D}}} where {A, B, C, D}
     @test apply_type_tfunc(𝕃, Const(Val), Type{Union{Int,Pair{Pair{Pair{Pair{A,B},C},D},E}}} where {A,B,C,D,E}) == Type{Val{_A}} where _A
 end
+
+# `apply_type` classifies parameters by their type candidates, not by their instances (#65561)
+struct ApplyTypeType65561{T<:Type} end
+let 𝕃 = Compiler.fallback_lattice
+    rt = Compiler.apply_type_tfunc(𝕃, Any[Const(Tuple), Union{Type{Int}, Type{Type{1}}}]; max_union_splitting=1)
+    @test Tuple{Type{1}} isa rt
+    argtypes = Any[Const(ApplyTypeType65561), Union{Type{Type{1}}, Type{Type{Int}}}]
+    @test Compiler.apply_type_nothrow(𝕃, argtypes, Compiler.apply_type_tfunc(𝕃, argtypes))
+    argtypes = Any[Const(Val), Union{Int, S} where S<:Integer]
+    @test Compiler.apply_type_nothrow(𝕃, argtypes, Compiler.apply_type_tfunc(𝕃, argtypes)) isa Bool
+    argtypes = Any[Const(NTuple{2}), Union{Type{Int}, Type{Union{}}}] # `Union{}` is no tuple element
+    @test !Compiler.apply_type_nothrow(𝕃, argtypes, Compiler.apply_type_tfunc(𝕃, argtypes))
+end
+kwcallee65561(; a) = a
+kwcall65561(x) = kwcallee65561(; a=x)
+genericmemory65561(x) = (GenericMemory{:not_atomic, eltype(x), Core.CPU}; nothing)
+@test fully_eliminated(kwcall65561, (Any,))
+@test fully_eliminated(genericmemory65561, (Vector{<:Real},))
+
 @test only(Base.return_types(keys, (Dict{String},))) == Base.KeySet{String, T} where T<:(Dict{String})
 @test only(Base.return_types((r)->similar(Array{typeof(r[])}, 1), (Base.RefValue{Array{Int}},))) == Vector{Array{Int, N}} where N
 @test only(Base.return_types((r)->similar(Array{typeof(r[])}, 1), (Base.RefValue{Array{<:Real}},))) == Vector{Array{T, N}} where {T<:Real, N}
@@ -5203,11 +5337,18 @@ f_apply_cglobal(args...) = Core.Intrinsics.cglobal(args...)
 @test only(Base.return_types(f_apply_cglobal, Tuple{Any, Type{Int}, Type{Int}, Vararg{Type{Int}}})) == Union{}
 
 # issue #37532
-@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int}}, Int])
-@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{T}} where T, Ptr])
+@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Core.TypeEgal{Ptr{Int}}, Int])
+@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Const(Ptr{Int}), Int])
 @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr}, Ptr])
+# a value of type `Type{Ptr{Int}}` may be a representation that is `==` to `Ptr{Int}` but not
+# a `DataType`, e.g. `Union{U,V} where {U<:Ptr{Int},V<:Ptr{Int}}`, on which `bitcast` throws
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int}}, Int])
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{T}} where T, Ptr])
 f37532(T, x) = (Core.bitcast(Ptr{T}, x); x)
 @test Base.return_types(f37532, Tuple{Any, Int}) == Any[Int]
+
+# normal return types use the instance projection of the type operand (#65561)
+@test Compiler.llvmcall_tfunc(Compiler.fallback_lattice, Ptr{Cvoid}, Const(Box65561{Union{}}), Const(Tuple{})) === Union{}
 
 # issue #37638
 @test only(Base.return_types(() -> (nothing, Any[]...)[2])) isa Type
@@ -7040,6 +7181,16 @@ fhasmethod(::Integer, ::Int32) = 3
 @test only(Base.return_types(()) do; Val(hasmethod(sin, Tuple{Int, Vararg{Int}})); end) == Val{false}
 @test only(Base.return_types(()) do; Val(hasmethod(sin, Tuple{Int, Int, Vararg{Int}})); end) === Val{false}
 
+# `Core._hasmethod(tt)` is `false` for a non-tuple `tt`, while `Core._hasmethod(f, t)` throws unless
+# `t` is a `DataType`, and a `Type{T}` value may be a rep of another form (#65561, #61323)
+hasmethod_nontype65561(c::Bool) = Core._hasmethod(c ? Tuple{typeof(sin), Float64} : 1)
+hasmethod2_type1_65561(c::Bool) = Core._hasmethod(sin, c ? Tuple{Float64} : Type{1})
+hasmethod_rep65561(T::Type{Tuple{typeof(sin), Float64}}) = Core._hasmethod(T)
+@test hasmethod_nontype65561(Base.inferencebarrier(false)) === false
+@test_throws TypeError hasmethod2_type1_65561(Base.inferencebarrier(false))
+@test !Compiler.is_consistent(Base.infer_effects(() -> Core._hasmethod(sin, Int)))
+@test !fully_eliminated(hasmethod_rep65561, (Type{Tuple{typeof(sin), Float64}},))
+
 # interprocedural call inference from irinterp
 @noinline Base.@assume_effects :total issue48679_unknown_any(x) = Base.inferencebarrier(x)
 
@@ -7972,6 +8123,16 @@ end >: MethodError
     f = issue55627_make_oc()
     return f(1), f('1')
 end >: TypeError
+
+# `opaque_closure_tfunc` keeps the raw argument and return type bounds, does not treat a bound that
+# may be another type object as exact, and gives `Union{}` if construction always throws (#65561)
+let 𝕃 = Compiler.fallback_lattice, mi = Base.method_instance(sin, (Float64,))
+    oc_tfunc(arg, lb, ub) = Compiler.opaque_closure_tfunc(𝕃, arg, lb, ub, Const(nothing), Any[], mi)
+    @test oc_tfunc(Const(Tuple{Int}), Const(Type{1}), Const(Type{1})) == Core.OpaqueClosure{Tuple{Int}, Type{1}}
+    @test Core.OpaqueClosure{Tuple{Int}, Type{1}} <:
+        oc_tfunc(Const(Tuple{Int}), Union{Core.TypeEgal{Int}, Core.TypeEgal{Type{1}}}, Const(Any))
+    @test oc_tfunc(Const(Tuple{Int}), Const(1), Const(Any)) === Union{}
+end
 
 # `exct` modeling for opaque closure
 oc_exct_1() = Base.Experimental.@opaque (x) -> x < 0 ? throw(x) : x
@@ -9010,6 +9171,17 @@ invoke_covered(x::Int) = invoke(invoke_narrower_target, Tuple{Integer}, x)
     @test Compiler.is_nothrow(Base.infer_effects(invoke_covered, (Int,)))
     @test fully_eliminated(invoke_covered, (Int,); retval=1)
 end
+
+# `invoke` may throw a `TypeError` if its signature is exact only if it is a type, or may be a rep
+# of a tuple type that is not a tuple `DataType` (#65561, #61323)
+const SigRep65561 = Union{Tuple{U}, Tuple{V}} where {U<:Float64, V<:Float64}
+invoke_nontype65561(c::Bool) = (invoke(sin, c ? Tuple{Float64} : 1, 1.0); nothing)
+invoke_rep65561(T::Type{Tuple{Float64}}) = invoke(sin, T, 1.0)
+invoke_unionbody65561(t) = invoke(sin, t::Type{SigRep65561}, 1.0)
+@test TypeError <: Base.infer_exception_type(invoke_nontype65561, (Bool,))
+@test_throws TypeError invoke_nontype65561(Base.inferencebarrier(false))
+@test !Compiler.is_nothrow(Base.infer_effects(invoke_rep65561, (Type{Tuple{Float64}},)))
+@test Base.infer_return_type(invoke_unionbody65561, (Any,)) !== Union{} # may be `Tuple{Float64}`
 
 # JuliaLang/julia#63351: merging vararg-tuple `PartialStruct`s must keep the trailing `Vararg`
 issue63351(c, xs) = c ? (1, :a, xs...) : (2, :a, xs...)
