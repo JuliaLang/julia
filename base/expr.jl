@@ -1132,12 +1132,20 @@ function unwrap_macrocalls(ex::Expr)
     return inner
 end
 
+# Preserves push order, although this likely isn't necessary
 function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
     inner = unwrap_macrocalls(ex)
     idx, exargs = findmeta(inner)
     if idx != 0
-        metastmt = exargs[idx]::Expr
-        push!(metastmt.args, tag)
+        for i in idx+1:length(exargs)
+            a = exargs[i]
+            if isexpr(a, :meta)
+                idx = i
+            elseif !isa(a, LineNumberNode)
+                break
+            end
+        end
+        insert!(exargs, idx + 1, Expr(:meta, tag))
     else
         body = inner.args[2]::Expr
         pushfirst!(body.args, Expr(:meta, tag))
