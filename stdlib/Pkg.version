@@ -1,4 +1,4 @@
-PKG_BRANCH = master
-PKG_SHA1 = d11c9def01aaf808575162ff6eda0a128c3b7122
+PKG_BRANCH = ec/language-julia-edition
+PKG_SHA1 = 03bb84395b51f50d313a0aff48883b437acc593c
 PKG_GIT_URL := https://github.com/JuliaLang/Pkg.jl.git
 PKG_TAR_URL = https://api.github.com/repos/JuliaLang/Pkg.jl/tarball/$1
