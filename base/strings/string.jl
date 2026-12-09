@@ -513,7 +513,8 @@ byte_string_classify(s::AbstractString) = byte_string_classify(codeunits(s))
 isvalid(::Type{String}, bytes::AbstractVector{UInt8}) = first(@inline n_valid_utf8_bytes(bytes)) == length(bytes)
 isvalid(::Type{String}, s::AbstractString) = @inline isvalid(String, codeunits(s))
 
-@inline isvalid(s::AbstractString) = @inline isvalid(String, codeunits(s))
+# Type assert for inference when `s` is abstract, to reduce invalidations
+@inline isvalid(s::AbstractString) = (@inline isvalid(String, codeunits(s)))::Bool
 
 is_valid_continuation(c) = c & 0xc0 == 0x80
 
