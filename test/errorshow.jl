@@ -18,6 +18,7 @@ _register_if_missing(Base.string_concatenation_hint_handler, MethodError)
 _register_if_missing(Base.string_replace_hint_handler, MethodError)
 _register_if_missing(Base.methods_on_iterable, MethodError)
 _register_if_missing(Base.nonsetable_type_hint_handler, MethodError)
+_register_if_missing(Base.transpose_adjoint_hint_handler, MethodError)
 _register_if_missing(Base.fielderror_listfields_hint_handler, FieldError)
 _register_if_missing(Base.fielderror_dict_hint_handler, FieldError)
 _register_if_missing(Base.apply_type_unionall_hint_handler, TypeError)
@@ -505,6 +506,22 @@ let err_str
     err_str = @except_str rand(5) - 1//3 MethodError
     @test occursin("MethodError: no method matching -(::Vector{Float64}, ::Rational{$Int})", err_str)
     @test occursin("For element-wise subtraction, use broadcasting with dot syntax: array .- scalar", err_str)
+end
+
+struct NoTransposeType39938 x::Int end
+struct NoAdjointType39938 x::Int end
+
+let err_str
+    v = [NoTransposeType39938(1)]
+    err_str = @except_str transpose(v)[1,1] MethodError
+    @test occursin("MethodError: no method matching transpose(", err_str)
+    @test occursin("transpose is a linear-algebra operation that applies recursively to elements.", err_str)
+    @test occursin("To permute dimensions of an array, use permutedims.", err_str)
+    v2 = [NoAdjointType39938(1)]
+    err_str = @except_str adjoint(v2)[1,1] MethodError
+    @test occursin("MethodError: no method matching adjoint(", err_str)
+    @test occursin("adjoint is a linear-algebra operation that applies recursively to elements.", err_str)
+    @test occursin("To permute dimensions of an array, use permutedims.", err_str)
 end
 
 import Core: String
