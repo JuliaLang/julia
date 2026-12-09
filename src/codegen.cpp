@@ -7734,11 +7734,13 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
         }
         jl_value_t *ty = argv[0].typ;
         // requires an egality-pinned type value: the constructed instance must
-        // have exactly the runtime type object, not an `==`-equal rep (#61323)
-        // (any other type takes the runtime call, which throws)
-        if (is_uniquerep_Type(ty) && jl_is_generic_new_type(jl_some_Type_T(ty))) {
-            jl_value_t *tp0 = jl_some_Type_T(ty);
-            assert(nargs <= jl_datatype_nfields(tp0) + 1);
+        // have exactly the runtime type object, not an `==`-equal rep (#61323),
+        // and a value for every field that is always initialized but no more
+        // values than fields (otherwise the runtime call throws)
+        jl_value_t *tp0 = is_uniquerep_Type(ty) ? jl_some_Type_T(ty) : NULL;
+        if (tp0 && jl_is_generic_new_type(tp0) &&
+            nargs - 1 >= jl_datatype_nfields(tp0) - (unsigned)((jl_datatype_t*)tp0)->name->n_uninitialized &&
+            nargs - 1 <= jl_datatype_nfields(tp0)) {
             jl_cgval_t res = emit_new_struct(ctx, tp0, nargs - 1, ArrayRef<jl_cgval_t>(argv).drop_front(), is_promotable);
             if (is_promotable && res.promotion_point && res.promotion_ssa==-1)
                 res.promotion_ssa = ssaidx_0based;

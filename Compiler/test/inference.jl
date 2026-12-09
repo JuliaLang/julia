@@ -7603,11 +7603,25 @@ end |> only === Float64
 @test Base.infer_exception_type(c::Any -> c ? 1 : 2) == TypeError
 
 # exception type inference for `:new`
-struct NewExctInference
+@eval struct NewExctInference
     a::Int
-    @eval NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
+    NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
 end
 @test Base.infer_exception_type(NewExctInference, (Float64,)) == TypeError
+
+# `:new` throws `ErrorException` when it is given fewer arguments than the fields that are
+# always initialized or more arguments than fields, before it checks their types
+struct NewArgCount
+    x::Int
+    y::Int
+end
+@eval new_too_few_args() = $(Expr(:new, NewArgCount, 1))
+@eval new_too_few_args_badarg() = $(Expr(:new, NewArgCount, 1.0))
+@eval new_too_many_args() = $(Expr(:new, NewArgCount, 1, 2, 3))
+@test Base.infer_return_type(new_too_few_args, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(new_too_few_args, ()))
+@test Base.infer_exception_type(new_too_few_args_badarg, ()) == ErrorException
+@test Base.infer_return_type(new_too_many_args, ()) === Union{}
 
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})
