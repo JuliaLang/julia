@@ -1250,10 +1250,14 @@ function handle_task_call!(ir::IRCode, idx::Int, stmt::Expr, info::TaskCallInfo,
     case === nothing && return nothing
     # The runtime (`jl_f_invoke`) only accepts Method/CodeInstance/Type targets, so
     # decline if compileable_specialization only found an uncached MethodInstance.
-    case.invoke isa CodeInstance || return nothing
+    invoke = case.invoke
+    invoke isa CodeInstance || return nothing
+    # The runtime can start a task through a CodeInstance of another owner only once that
+    # owner has added it to the JIT (see `codegen_cache`), and has no fallback otherwise.
+    invoke.owner === nothing || codegen_cache(state.interp) !== nothing || return nothing
     # Append the CodeInstance as a third argument to the _task call
     # Core._task(func, size) becomes Core._task(func, size, ci)
-    push!(stmt.args, case.invoke)
+    push!(stmt.args, invoke)
     ir[SSAValue(idx)][:stmt] = stmt
     return nothing
 end

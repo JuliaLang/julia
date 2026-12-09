@@ -627,6 +627,37 @@ let interp = InvokeInterp()
     @test contains(result, "[1] error(::Char, ::Char, ::Char, ::Char)")
 end
 
+# A task starts through the CodeInstance that inlining adds to `Core._task`, which the
+# runtime can only run for another owner if that owner adds it to the JIT
+@newinterp TaskNoCodegenInterp
+@noinline task_square!(x) = x[1] = x[1] * x[1]
+make_raw_task(x) = Core._task(() -> task_square!(x), 0)
+make_task(x) = Task(() -> task_square!(x))
+function task_call_args(interp)
+    ir, _ = only(Base.code_ircode(make_raw_task, (Vector{Float64},); interp))
+    stmts = filter(ir.stmts.stmt) do stmt
+        isexpr(stmt, :call) && Compiler.singleton_type(Compiler.argextype(stmt.args[1], ir)) === Core._task
+    end
+    return only(stmts).args
+end
+let args = task_call_args(TaskNoCodegenInterp())
+    @test Compiler.cache_owner(TaskNoCodegenInterp()) !== nothing
+    @test length(args) == 3
+end
+let interp = InvokeInterp()
+    args = task_call_args(interp)
+    @test length(args) == 4
+    @test (args[4]::CodeInstance).owner === InvokeOwner()
+
+    x = [3.0]
+    mi = Base.method_instance(make_task, (Vector{Float64},))
+    ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+    t = invoke(make_task, ci, x)::Task
+    @test (getfield(t, :invoked)::CodeInstance).owner === InvokeOwner()
+    @test fetch(schedule(t)) == 9.0
+    @test x == [9.0]
+end
+
 # A root inferred with constant arguments is published under an owner of its own, apart
 # from the generic CodeInstance of its MethodInstance and from recursive calls to it.
 @newinterp SeededRootInterp
