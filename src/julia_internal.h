@@ -1860,6 +1860,8 @@ JL_DLLEXPORT const char *jl_gc_image_abi(void) JL_NOTSAFEPOINT;
 // the first argument to jl_idtable_rehash is used to return a value
 // make sure it is rooted if it is used after the function returns
 JL_DLLEXPORT jl_genericmemory_t *jl_idtable_rehash(jl_genericmemory_t *a, size_t newsz) JL_CANSAFEPOINT;
+// `jl_eqtable_put` into a table holding `count` entries and at most `ndel` tombstones
+JL_DLLEXPORT jl_genericmemory_t *jl_eqtable_put_counted(jl_genericmemory_t *h, jl_value_t *key, jl_value_t *val JL_ROOTED_BY_ARG(0), int *inserted, size_t count, size_t ndel) JL_CANSAFEPOINT;
 _Atomic(jl_value_t*) *jl_table_peek_bp(jl_genericmemory_t *a, jl_value_t *key) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t*) JL_CANSAFEPOINT;
@@ -2352,29 +2354,57 @@ typedef uint_t (*smallintset_hash)(size_t val, jl_value_t *data);
 typedef int (*smallintset_eq)(size_t val, const void *key, jl_value_t *data, uint_t hv);
 ssize_t jl_smallintset_lookup(jl_genericmemory_t *cache, smallintset_eq eq, const void *key, jl_value_t *data, uint_t hv, int pop);
 
-// An insert that probes further than this checks the load and doubles a table that is more
-// than half full. 2 * log2(sz), capped below the max probe (16) of small tables.
-STATIC_INLINE size_t jl_table_long_probe(size_t sz) JL_NOTSAFEPOINT
-{
-    size_t p = 2 * (size_t)__builtin_ctzll(sz);
-    return sz <= 1024 && p > 8 ? 8 : p;
-}
-// the load is estimated from at most 1024 evenly spaced slots
-#define jl_table_sample_stride(sz) ((sz) > 1024 ? (sz) / 1024 : 1)
-
 // probe sequence, shared by lookup and insert
-#define smallintset_max_probe(size) ((size) <= 1024 ? 16 : (size) >> 6)
 #define smallintset_h2index(hv, sz) (size_t)((hv) & ((sz)-1))
+
+// An insert that takes an empty slot (reusing a tombstone needs no check) after `iter` probes,
+// in a table of `sz` slots that will hold `live` entries and at most `tombs` tombstones: 0 to
+// double the table, -1 to rehash it at the same size, else 1. A table doubles at half live, and
+// sheds its tombstones once they are a quarter of it, doubling as well if a quarter is live: every
+// rehash leaves at most a quarter live, so the next is at least a quarter of the slots away.
+#define JL_TABLE_PROBE 8 // about the length of a typemap list (`MAX_METHLIST_COUNT`)
+STATIC_INLINE int jl_table_resize(size_t sz, size_t iter, size_t live, size_t tombs) JL_NOTSAFEPOINT
+{
+    if (iter <= JL_TABLE_PROBE && (live + tombs) * 4 < sz * 3)
+        return 1;
+    if (live * 2 >= sz)
+        return 0;
+    if (tombs * 4 >= sz)
+        return live * 4 >= sz ? 0 : -1;
+    return 1;
+}
+
+// `jl_table_resize` for a table that counts neither, where `slot(tab, j)` is 1 if slot `j` is
+// live, 2 if a tombstone, else 0. After a long probe, a table of more than 256 slots is judged
+// from 64 slots that `cong` draws (seeded by the key's hash), and 192 more before a resize, so
+// that its guesses, one per long probe, do not grow it early.
+typedef int (*jl_table_slot_t)(void *tab, size_t j) JL_NOTSAFEPOINT;
+STATIC_INLINE int jl_table_resize_sampled(void *tab, size_t sz, uint_t hv, size_t iter, jl_table_slot_t slot JL_NOTSAFEPOINT) JL_NOTSAFEPOINT
+{
+    if (iter <= JL_TABLE_PROBE)
+        return 1;
+    size_t m = 0, live = 0, tombs = 0;
+    uint64_t seed = int64hash(hv);
+    for (size_t n = sz <= 256 ? sz : 64; m < n; ) {
+        int s = slot(tab, sz <= 256 ? m : cong(sz, &seed));
+        live += s == 1;
+        tombs += s == 2;
+        if (++m == 64 && sz > 256 && jl_table_resize(m, iter, live, tombs) != 1)
+            n = 256;
+    }
+    return jl_table_resize(m, iter, live + (m == sz), tombs);
+}
 
 FORCE_INLINE ssize_t smallintset_probe_(jl_genericmemory_t *cache, smallintset_eq eq JL_NOTSAFEPOINT, const void *key, jl_value_t *data, uint_t hv, int pop, size_t w) JL_NOTSAFEPOINT
 {
     size_t sz = cache->length;
-    size_t maxprobe = smallintset_max_probe(sz);
     size_t tombstone = w == 1 ? UINT8_MAX : w == 2 ? UINT16_MAX : UINT32_MAX;
     size_t index = smallintset_h2index(hv, sz);
     size_t orig = index;
     void *ix = cache->ptr;
-    for (size_t iter = 0; iter <= maxprobe; iter++) {
+    // a pop leaves a tombstone, and slots are emptied only by a rehash or (with no readers)
+    // an in-place reset, so every key is found before the first empty slot
+    while (1) {
         size_t val1 = w == 1 ? jl_atomic_load_acquire(&((_Atomic(uint8_t)*)ix)[index]) :
                       w == 2 ? jl_atomic_load_acquire(&((_Atomic(uint16_t)*)ix)[index]) :
                                jl_atomic_load_acquire(&((_Atomic(uint32_t)*)ix)[index]);
@@ -2416,6 +2446,9 @@ FORCE_INLINE ssize_t smallintset_lookup_(jl_genericmemory_t *cache, smallintset_
 }
 
 void jl_smallintset_insert(_Atomic(jl_genericmemory_t*) *pcache, jl_value_t *parent, smallintset_hash hash, size_t val, jl_value_t *data) JL_CANSAFEPOINT;
+// `jl_smallintset_insert` into an index of `live` entries (after this one) and at most `tombs`
+// tombstones, for an index that pops; otherwise `val` is appended, and `val + 1` is the count
+void jl_smallintset_insert_counted(_Atomic(jl_genericmemory_t*) *pcache, jl_value_t *parent, smallintset_hash hash, size_t val, jl_value_t *data, size_t live, size_t tombs) JL_CANSAFEPOINT;
 size_t jl_ordereddict_reserve(_Atomic(jl_genericmemory_t*) *pcache, jl_value_t *parent, size_t stride) JL_CANSAFEPOINT;
 jl_genericmemory_t* smallintset_rehash(jl_genericmemory_t* a, smallintset_hash hash, jl_value_t *data, size_t newsz, size_t np) JL_CANSAFEPOINT;
 void smallintset_empty(const jl_genericmemory_t *a) JL_NOTSAFEPOINT;
@@ -2426,6 +2459,7 @@ JL_DLLEXPORT jl_value_t *jl_idset_get(jl_genericmemory_t *keys JL_PROPAGATES_ROO
 size_t jl_idset_max(jl_genericmemory_t *keys) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_genericmemory_t *jl_idset_put_key(jl_genericmemory_t *keys, jl_value_t *key, size_t *max, ssize_t *newidx) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_genericmemory_t *jl_idset_put_idx(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, ssize_t idx) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_genericmemory_t *jl_idset_put_idx_counted(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, ssize_t idx, size_t live, size_t tombs) JL_CANSAFEPOINT;
 JL_DLLEXPORT ssize_t jl_idset_pop(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, jl_value_t *key) JL_NOTSAFEPOINT;
 
 // -- typemap.c -- //
