@@ -19,6 +19,20 @@ LMDB_BUILD_OPTS += CFLAGS='$$(THREADS) $$(OPT) $$(W) $$(XCFLAGS)'
 # locks (patched in, see 0008) on Apple and the BSDs.
 LMDB_BUILD_OPTS += CPPFLAGS="-DMDB_USE_ROBUST=1"
 
+# The patches are applied to the extracted source, where a patch can be applied only
+# once and cannot be taken out again. Extract the source again when a patch changes,
+# and when this file does, which is what changes when a patch is added or removed.
+# (A Git checkout of LMDB is left alone: it is not extracted, and may have local edits.)
+LMDB_PATCHES := \
+	0002-Refuse-to-open-environments-on-network-filesystems.patch \
+	0003-Refuse-to-open-environments-across-pid-namespaces.patch \
+	0006-Retry-when-commits-race-a-reader-copying-the-meta-page.patch \
+	0007-Reject-pages-newer-than-the-transaction.patch \
+	0008-Add-a-flock-lock-backend.patch
+ifeq (,$(filter lmdb 1,$(DEPS_GIT)))
+$(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted: $(SRCDIR)/lmdb.mk $(addprefix $(SRCDIR)/patches/,$(LMDB_PATCHES))
+endif
+
 $(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
 	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
 		patch -p1 -f < $(SRCDIR)/patches/0002-Refuse-to-open-environments-on-network-filesystems.patch
