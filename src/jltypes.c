@@ -2833,8 +2833,13 @@ static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEP
 
 typedef struct {
     jl_tvar_t *var;
+    jl_value_t *ub;
+    jl_value_t *va; // a `Vararg` to count as `nva` plain elements
+    ssize_t nva;
     int cov_count;
 } may_substitute_ub_ctx_t;
+
+static int may_not_substitute_ub_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
 
 // stops at an occurrence of `var` that forbids the substitution
 static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
@@ -2842,13 +2847,22 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
     may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
     if (v == (jl_value_t*)ctx->var) {
         // treat as invariant inside vararg, for the sake of this algorithm
-        if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
+        if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->ub)))
             return 1;
         ctx->cov_count++;
-        return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->var->ub));
+        return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->ub));
     }
     if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
         return -1; // shadowed
+    if (v == ctx->va) {
+        // past two copies the count no longer changes
+        for (ssize_t i = 0; i < ctx->nva && i < 2; i++) {
+            int r = may_not_substitute_ub_walk(jl_unwrap_vararg(v), pos | JL_WALK_PARAM, binders, ctx);
+            if (r)
+                return r;
+        }
+        return -1;
+    }
     return 0;
 }
 
@@ -2859,10 +2873,17 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 //    unless the upper bound is concrete (diagonal rule)
 JL_TYPE_WALKER(may_not_substitute_ub_walk, may_substitute_ub_visit)
 
+// `may_substitute_ub` for the bound `ub` of `var`, with the `Vararg` `va` in `v` (if any)
+// taken as `nva` copies of its element type, as construction expands it
+int jl_may_substitute_ub(jl_value_t *v, jl_tvar_t *var, jl_value_t *ub, jl_value_t *va, ssize_t nva) JL_NOTSAFEPOINT
+{
+    may_substitute_ub_ctx_t ctx = { var, ub, va, nva, 0 };
+    return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
+}
+
 static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
-    may_substitute_ub_ctx_t ctx = { var, 0 };
-    return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
+    return jl_may_substitute_ub(v, var, var->ub, NULL, 0);
 }
 
 static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_CANSAFEPOINT

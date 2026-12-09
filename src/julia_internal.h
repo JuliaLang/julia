@@ -1000,6 +1000,7 @@ JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEP
 int jl_type_param_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_union_order_forced(jl_value_t *u) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_param_may_have_spellings(jl_value_t *t) JL_NOTSAFEPOINT;
+int jl_may_substitute_ub(jl_value_t *v, jl_tvar_t *var, jl_value_t *ub, jl_value_t *va, ssize_t nva) JL_NOTSAFEPOINT;
 // specificity comparison assuming !(a <: b) and !(b <: a)
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n) JL_CANSAFEPOINT;

@@ -3547,7 +3547,15 @@ static jl_value_t *identity_resolve(jl_value_t *t, jl_stenv_t *e, int intype) JL
     return t;
 }
 
-static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_stenv_t *e, int intype) JL_NOTSAFEPOINT;
+// where each side of `identity_match` lies, as construction treats it: a parameter
+// (`IDM_PARAM`), the body a parameter's `UnionAll`s wrap (`IDM_WRAPPED`, where a
+// fixed-length `Vararg` is expanded), a member of a `Union` there (`IDM_NORM`), all
+// three normalized by `normalize_unionalls`; or somewhere left as written (0).
+// The side of `a` is in bits 0-1, that of `b` in bits 2-3.
+enum { IDM_NORM = 1, IDM_PARAM = 2, IDM_WRAPPED = 3 };
+#define IDM_PARAMS (IDM_PARAM | (IDM_PARAM << 2))
+
+static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_stenv_t *e, int intype, int where) JL_NOTSAFEPOINT;
 
 // `identity_resolve`, and a var of an enclosing `UnionAll` that `identity_fixed_bound` fixed
 static jl_value_t *identity_value(jl_value_t *t, jl_typeenv_t *env, jl_stenv_t *e, int intype) JL_NOTSAFEPOINT
@@ -3560,15 +3568,31 @@ static jl_value_t *identity_value(jl_value_t *t, jl_typeenv_t *env, jl_stenv_t *
     return t;
 }
 
-// the bound construction substitutes for the var of `u` once the bindings found fix its
-// bounds to one closed object with no other spelling (see `normalize_unionalls`)
-static jl_value_t *identity_fixed_bound(jl_value_t *u, jl_typeenv_t *env, jl_stenv_t *e, int intype) JL_NOTSAFEPOINT
+static ssize_t identity_vararg_length(jl_value_t *va, jl_typeenv_t *env, jl_stenv_t *e) JL_NOTSAFEPOINT;
+
+// the bound construction substitutes for the var of `u` (see `normalize_unionalls`): the
+// bounds, once the bindings found fix them to one closed object with no other spelling; or
+// else, where `u` is normalized (`side`), the upper bound, if `may_substitute_ub` allows
+// it once the trailing `Vararg` of a tuple wrapped by a parameter's `UnionAll`s is
+// expanded to its fixed length, as `expand_vararg_param` does
+static jl_value_t *identity_fixed_bound(jl_value_t *u, jl_typeenv_t *env, jl_stenv_t *e, int intype, int side) JL_NOTSAFEPOINT
 {
-    jl_tvar_t *v = ((jl_unionall_t*)u)->var;
-    jl_value_t *lb = identity_value(v->lb, env, e, intype);
-    if (lb != identity_value(v->ub, env, e, intype) || jl_has_free_typevars(lb) || may_have_param_spellings(lb))
+    jl_unionall_t *ua = (jl_unionall_t*)u;
+    jl_value_t *lb = identity_value(ua->var->lb, env, e, intype);
+    jl_value_t *ub = identity_value(ua->var->ub, env, e, intype);
+    if (lb == ub && !jl_has_free_typevars(lb) && !may_have_param_spellings(lb))
+        return lb;
+    if (side == 0)
         return NULL;
-    return lb;
+    jl_value_t *body = jl_unwrap_unionall(ua->body), *va = NULL;
+    ssize_t nva = 0;
+    if (side != IDM_NORM && jl_is_tuple_type(body) && jl_nparams(body) > 0) {
+        va = jl_tparam(body, jl_nparams(body) - 1);
+        nva = jl_is_vararg(va) ? identity_vararg_length(va, env, e) : -1;
+        if (nva < 0)
+            va = NULL;
+    }
+    return jl_may_substitute_ub(ua->body, ua->var, ub, va, nva) ? ub : NULL;
 }
 
 // the components of `t` with each that is a var resolved: spliced in when its value is a
@@ -3595,35 +3619,82 @@ static size_t identity_union_components(jl_value_t *t, jl_value_t **out, jl_type
     return n;
 }
 
-// whether `a` and `b`, parts of a parameter compared by identity, are the same object
-// for the bindings found. Since `where S` asks for any value of `S` that makes them so,
-// a `Union` that an existential var is replaced into has no order of its own: it is
-// compared as a set of members. A closed `Union` keeps its order. `intype` is set
-// directly inside a `Type{}` parameter.
-// the length of tuple `t` with a trailing `Vararg` of fixed `N` counted as `N` elements,
-// as construction expands it once `N` is known; -1 for any other trailing `Vararg`
-static ssize_t identity_tuple_length(jl_datatype_t *t, jl_typeenv_t *env, jl_stenv_t *e) JL_NOTSAFEPOINT
+typedef struct {
+    jl_typeenv_t *env;
+    jl_stenv_t *e;
+} identity_open_ctx_t;
+
+// stops at a var the bindings found leave without a closed value
+static int identity_open_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    identity_open_ctx_t *ctx = (identity_open_ctx_t*)ctx_;
+    if (!jl_is_typevar(v))
+        return jl_is_known_closed(v) ? -1 : 0;
+    for (jl_typeenv_t *pe = binders; pe != NULL; pe = pe->prev) {
+        if (pe->var == (jl_tvar_t*)v)
+            return 0;
+    }
+    v = identity_value(v, ctx->env, ctx->e, 0);
+    return jl_is_typevar(v) || jl_has_free_typevars(v);
+}
+
+JL_TYPE_WALKER(identity_open_walk, identity_open_visit)
+
+// the number of elements tuple `t` has once built for the bindings found: a trailing
+// `Vararg` whose `N` they fix is expanded (`*expanded`) where construction expands it,
+// which is in the body a parameter's `UnionAll`s wrap or when its element type is closed
+static size_t identity_tuple_length(jl_datatype_t *t, int side, jl_typeenv_t *env, jl_stenv_t *e, int *expanded) JL_NOTSAFEPOINT
 {
     size_t np = jl_nparams(t);
     jl_value_t *last = np ? jl_tparam(t, np - 1) : NULL;
+    *expanded = 0;
     if (last == NULL || !jl_is_vararg(last))
         return np;
-    jl_value_t *N = ((jl_vararg_t*)last)->N;
+    ssize_t n = identity_vararg_length(last, env, e);
+    if (n < 0)
+        return np;
+    if (side != IDM_WRAPPED) {
+        identity_open_ctx_t ctx = { env, e };
+        if (identity_open_walk(jl_unwrap_vararg(last), 0, NULL, &ctx))
+            return np;
+    }
+    *expanded = 1;
+    return np - 1 + n;
+}
+
+// the fixed length of `Vararg` `va` for the bindings found, or -1
+static ssize_t identity_vararg_length(jl_value_t *va, jl_typeenv_t *env, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_value_t *N = ((jl_vararg_t*)va)->N;
     N = N ? identity_value(N, env, e, 0) : NULL;
     if (N == NULL || !jl_is_long(N) || jl_unbox_long(N) < 0)
         return -1;
-    return np - 1 + jl_unbox_long(N);
+    return jl_unbox_long(N);
 }
 
-static jl_value_t *identity_tuple_elem(jl_datatype_t *t, size_t i) JL_NOTSAFEPOINT
+static jl_value_t *identity_tuple_elem(jl_datatype_t *t, size_t i, int expanded) JL_NOTSAFEPOINT
 {
     size_t np = jl_nparams(t);
+    if (!expanded)
+        return jl_tparam(t, i);
     jl_value_t *p = jl_tparam(t, i < np - 1 ? i : np - 1);
     return jl_is_vararg(p) ? jl_unwrap_vararg(p) : p;
 }
 
-static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_stenv_t *e, int intype) JL_NOTSAFEPOINT
+// a side under a `UnionAll` it lies in
+static int identity_wrapped(int side) JL_NOTSAFEPOINT
 {
+    return side == IDM_PARAM ? IDM_WRAPPED : side;
+}
+
+// whether `a` and `b`, parts of a parameter compared by identity, are the same object
+// for the bindings found. Since `where S` asks for any value of `S` that makes them so,
+// a `Union` that an existential var is replaced into has no order of its own: it is
+// compared as a set of members. A closed `Union` keeps its order. `intype` is set
+// directly inside a `Type{}` parameter; `where` says where each side lies (`IDM_PARAM`).
+static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_stenv_t *e, int intype, int where) JL_NOTSAFEPOINT
+{
+    int sa = where & 3, sb = where >> 2;
     // a `Union` an existential var goes into (not a var whose value is a `Union`)
     int hole = (jl_is_uniontype(a) && has_existential_typevar(a, e)) ||
         (jl_is_uniontype(b) && has_existential_typevar(b, e));
@@ -3632,13 +3703,13 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
     if (a == b)
         return 1;
     jl_value_t *fixed;
-    if (jl_is_unionall(a) && (fixed = identity_fixed_bound(a, env, e, intype))) {
+    if (jl_is_unionall(a) && (fixed = identity_fixed_bound(a, env, e, intype, sa))) {
         jl_typeenv_t ne = { ((jl_unionall_t*)a)->var, fixed, env };
-        return identity_match(((jl_unionall_t*)a)->body, b, &ne, e, intype);
+        return identity_match(((jl_unionall_t*)a)->body, b, &ne, e, intype, identity_wrapped(sa) | (sb << 2));
     }
-    if (jl_is_unionall(b) && (fixed = identity_fixed_bound(b, env, e, intype))) {
+    if (jl_is_unionall(b) && (fixed = identity_fixed_bound(b, env, e, intype, sb))) {
         jl_typeenv_t ne = { ((jl_unionall_t*)b)->var, fixed, env };
-        return identity_match(a, ((jl_unionall_t*)b)->body, &ne, e, intype);
+        return identity_match(a, ((jl_unionall_t*)b)->body, &ne, e, intype, sa | (identity_wrapped(sb) << 2));
     }
     if (jl_is_typevar(a) || jl_is_typevar(b)) {
         for (jl_typeenv_t *pe = env; pe != NULL; pe = pe->prev) {
@@ -3656,9 +3727,15 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
         memset(ca, 0, (na + nb) * sizeof(jl_value_t*));
         if (jl_is_uniontype(a)) identity_union_components(a, ca, env, e, intype); else ca[0] = a;
         if (jl_is_uniontype(b)) identity_union_components(b, cb, env, e, intype); else cb[0] = b;
+        // members are normalized, but not expanded
+        if (jl_is_uniontype(a) && sa)
+            sa = IDM_NORM;
+        if (jl_is_uniontype(b) && sb)
+            sb = IDM_NORM;
+        where = sa | (sb << 2);
         if (!hole) {
             for (size_t i = 0; i < na; i++) {
-                if (!identity_match(ca[i], cb[i], env, e, intype))
+                if (!identity_match(ca[i], cb[i], env, e, intype, where))
                     return 0;
             }
             return 1;
@@ -3669,7 +3746,7 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
             for (size_t i = 0; i < nx; i++) {
                 size_t j;
                 for (j = 0; j < ny; j++) {
-                    if (k ? identity_match(y[j], x[i], env, e, intype) : identity_match(x[i], y[j], env, e, intype))
+                    if (k ? identity_match(y[j], x[i], env, e, intype, where) : identity_match(x[i], y[j], env, e, intype, where))
                         break;
                 }
                 if (j == ny)
@@ -3687,42 +3764,43 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
         if (da->name != db->name)
             return 0;
         if (da->name == jl_tuple_typename) {
-            ssize_t la = identity_tuple_length(da, env, e), lb = identity_tuple_length(db, env, e);
-            if (la >= 0 && lb >= 0 && (la != (ssize_t)np || lb != (ssize_t)jl_nparams(db))) {
-                if (la != lb)
+            // Expansion can leave the parameter count as it was: `Tuple{Vararg{T,1}}`
+            // has one parameter, and that parameter is no element.
+            int xa, xb;
+            size_t la = identity_tuple_length(da, sa, env, e, &xa), lb = identity_tuple_length(db, sb, env, e, &xb);
+            if (la != lb)
+                return 0;
+            for (size_t i = 0; i < la; i++) {
+                if (!identity_match(identity_tuple_elem(da, i, xa), identity_tuple_elem(db, i, xb), env, e, 0, IDM_PARAMS))
                     return 0;
-                for (size_t i = 0; i < (size_t)la; i++) {
-                    if (!identity_match(identity_tuple_elem(da, i), identity_tuple_elem(db, i), env, e, 0))
-                        return 0;
-                }
-                return 1;
             }
+            return 1;
         }
         if (jl_nparams(db) != np)
             return 0;
         for (size_t i = 0; i < np; i++) {
-            if (!identity_match(jl_tparam(da, i), jl_tparam(db, i), env, e, 0))
+            if (!identity_match(jl_tparam(da, i), jl_tparam(db, i), env, e, 0, IDM_PARAMS))
                 return 0;
         }
         return 1;
     }
     if (tag == jl_unionall_tag << 4) {
         jl_unionall_t *ua = (jl_unionall_t*)a, *ub = (jl_unionall_t*)b;
-        if (!identity_match(ua->var->lb, ub->var->lb, env, e, intype) || !identity_match(ua->var->ub, ub->var->ub, env, e, intype))
+        if (!identity_match(ua->var->lb, ub->var->lb, env, e, intype, 0) || !identity_match(ua->var->ub, ub->var->ub, env, e, intype, 0))
             return 0;
         jl_typeenv_t ne = { ua->var, (jl_value_t*)ub->var, env };
-        return identity_match(ua->body, ub->body, &ne, e, intype);
+        return identity_match(ua->body, ub->body, &ne, e, intype, identity_wrapped(sa) | (identity_wrapped(sb) << 2));
     }
     if (tag == jl_typeeq_tag << 4)
-        return identity_match(jl_typeeq_T(a), jl_typeeq_T(b), env, e, 1);
+        return identity_match(jl_typeeq_T(a), jl_typeeq_T(b), env, e, 1, 0);
     if (tag == jl_typeegal_tag << 4)
         return jl_types_struct_equiv(a, b);
     if (tag == jl_vararg_tag << 4) {
         jl_vararg_t *va = (jl_vararg_t*)a, *vb = (jl_vararg_t*)b;
         if (!va->T != !vb->T || !va->N != !vb->N)
             return 0;
-        return (!va->T || identity_match(va->T, vb->T, env, e, intype)) &&
-            (!va->N || identity_match(va->N, vb->N, env, e, intype));
+        return (!va->T || identity_match(va->T, vb->T, env, e, intype, 0)) &&
+            (!va->N || identity_match(va->N, vb->N, env, e, intype, 0));
     }
     return jl_egal(a, b);
 }
@@ -3753,7 +3831,7 @@ static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL
         defer_identity_check(xi, yi, e);
         return 1;
     }
-    if (!identity_match(xi, yi, NULL, e, 0))
+    if (!identity_match(xi, yi, NULL, e, 0, IDM_PARAMS))
         return 0;
     for (jl_varbinding_t *vb = e->vars; vb != NULL; vb = vb->prev) {
         if (vb->existential && (jl_has_typevar(xi, vb->var) || jl_has_typevar(yi, vb->var)))
@@ -6678,8 +6756,10 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     // The outer variable cannot depend on the inner variable.
                     // If the inner variable's declared bounds fix a closed type,
                     // match that type against the outer variable directly.
-                    jl_value_t *lb = xx->var->lb, *ub = xx->var->ub;
-                    if (!jl_has_free_typevars(lb) && !jl_has_free_typevars(ub) && jl_types_equal(lb, ub))
+                    // Bounds that are only `==` pin nothing: the var still ranges over
+                    // every spelling between them.
+                    jl_value_t *lb = xx->var->lb;
+                    if (lb == xx->var->ub && !jl_has_free_typevars(lb) && !may_have_param_spellings(lb))
                         return intersect_var((jl_tvar_t*)y, lb, e, !R, param);
                     return subtype_in_env(yy->ub, yy->lb, e) ? y : jl_bottom_type;
                 }

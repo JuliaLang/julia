@@ -1167,10 +1167,18 @@ function test_intersection()
     sig = Tuple{Type{T},Type{Vector{T}}} where T
     W = Union{A,B} where {A<:Int,B<:Int}
     @test W == Int && W !== Int
-    for V in (Vector{X} where Int<:X<:Int, Vector{X} where Int<:X<:W)
+    let V = Vector{X} where Int<:X<:Int
         for arg in (Type{V}, Core.TypeEgal{V})
             @testintersect(Tuple{Any,arg}, sig, Tuple{Type{Int},arg})
             @testintersect(Tuple{Any,arg}, Tuple{Type{T},Type{Vector{T}}} where T<:AbstractFloat, Bottom)
+        end
+    end
+    # bounds that are only `==` pin nothing: `X` ranges over `Int` and `W`, and no
+    # `Vector{T}` is both `Vector{Int}` and `Vector{W}`
+    let V = Vector{X} where Int<:X<:W
+        @test Vector{W} <: V && V != Vector{Int}
+        for arg in (Type{V}, Core.TypeEgal{V})
+            @testintersect(Tuple{Any,arg}, sig, Bottom)
         end
     end
     @testintersect(Tuple{Any,Core.TypeEgal{Vector{X} where Int<:X<:Real}}, sig, Bottom)
@@ -3735,6 +3743,11 @@ let Y = (Val{Tuple{Vararg{T,N}} where T} where N)
     @test !(Val{Tuple{Any,Any}} <: Y)
     @test !(Val{Tuple{Int,Int}} <: Y)
     @test Val{Tuple{Any}} <: Y
+    @test Val{Tuple{}} <: Y
+    @test Val{Tuple{Int,Int}} <: (Val{Tuple{Vararg{T,N}} where T<:Int} where N)
+    # inside `Type{}` construction keeps the `Vararg`
+    @test Val{Type{Tuple{Vararg{T,1}} where T}} <: (Val{Type{Tuple{Vararg{T,N}} where T}} where N)
+    @test !(Val{Type{Tuple{T} where T}} <: (Val{Type{Tuple{Vararg{T,N}} where T}} where N))
     @test Val{Tuple{T,T} where T} <: Y
     @test !(Val{Tuple{Any,Any}} <: (Val{Tuple{T,T,Vararg{T,N}} where T} where N))
     @test !((Pair{Tuple{Any,Any},S} where S) <: (Pair{Tuple{Vararg{T,N}} where T,S} where {N,S}))
