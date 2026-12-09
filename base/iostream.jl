@@ -372,7 +372,7 @@ equivalent to setting the following boolean groups:
 | `a+` | read, write, create, append   | `append = true, read = true`        |
 | `x`  | write, create, exclusive      | `write = true, exclusive = true`    |
 | `wx` | write, create, exclusive      | `write = true, exclusive = true`    |
-| `w+x`| read, write, create, exclusive| `read = true, write = true, exclusive = true` |
+| `w+x`| read, write, create, exclusive| `read = true, write = true, create = true, exclusive = true` |
 
 The `lock` keyword argument controls whether operations will be locked for
 safe multi-threaded access.
@@ -418,7 +418,7 @@ function open(fname::AbstractString, mode::AbstractString; lock = true)
     mode == "a+" ? open(fname, lock = lock, append = true, read = true)   :
     mode == "x"  ? open(fname, lock = lock, write = true, exclusive = true) :
     mode == "wx" ? open(fname, lock = lock, write = true, exclusive = true) :
-    mode == "w+x" ? open(fname, lock = lock, read = true, write = true, exclusive = true) :
+    mode == "w+x" ? open(fname, lock = lock, read = true, write = true, create = true, exclusive = true) :
     throw(ArgumentError("invalid open mode: $mode"))
 end
 
