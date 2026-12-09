@@ -1276,7 +1276,7 @@ end
 
 function find_constrained_arg(cnd::Conditional, fargs::Vector{Any}, sv::InferenceState)
     for i in 1:length(fargs)
-        holds_slot_value(fargs[i], cnd.slot, nothing, sv) && return i
+        holds_slot_value(fargs[i], cnd.slot, cnd.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1571,7 +1571,7 @@ end
 
 function find_mustalias_target_arg(ma::MustAlias, fargs::Vector{Any}, sv::InferenceState)
     for i in 1:length(fargs)
-        holds_slot_value(fargs[i], ma.slot, nothing, sv) && return i
+        holds_slot_value(fargs[i], ma.slot, ma.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1665,12 +1665,12 @@ function slot_has_def(slot::SlotNumber, def::Union{Int,Nothing}, vtypes::Union{V
     return vtypes[slot_id(slot)].ssadef == def
 end
 
-# Whether `arg` holds the current value of slot `slot`.
-holds_slot_value(@nospecialize(arg), slot::Int, vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
+# Whether `arg` holds the value of slot `slot` from its current definition `ssadef`.
+holds_slot_value(@nospecialize(arg), slot::Int, ssadef::Int, sv::InferenceState) =
     foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
-        slot_id(s) == slot && slot_has_def(s, def, vtypes, sv) ? true : nothing
+        slot_id(s) == slot && (def === nothing || def == ssadef) ? true : nothing
     end === true
-holds_slot_value(@nospecialize(arg), ::Int, ::Union{VarTable,Nothing}, ::IRInterpretationState) = false
+holds_slot_value(@nospecialize(arg), ::Int, ::Int, ::IRInterpretationState) = false
 
 # A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
 ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
@@ -2262,10 +2262,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return newcnd.val::Bool ? tx : ty
             else
                 # try to simulate this as a real conditional (`cnd ? x : y`), so that the penalty for using `ifelse` instead isn't too high
-                if holds_slot_value(fargs[3], cnd.slot, vtypes, sv)
+                if holds_slot_value(fargs[3], cnd.slot, cnd.ssadef, sv)
                     tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
                 end
-                if holds_slot_value(fargs[4], cnd.slot, vtypes, sv)
+                if holds_slot_value(fargs[4], cnd.slot, cnd.ssadef, sv)
                     ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
                 end
                 return tx ⊔ ty
