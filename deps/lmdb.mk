@@ -33,32 +33,16 @@ ifeq (,$(filter lmdb 1,$(DEPS_GIT)))
 $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted: $(SRCDIR)/lmdb.mk $(addprefix $(SRCDIR)/patches/,$(LMDB_PATCHES))
 endif
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0002-Refuse-to-open-environments-on-network-filesystems.patch
-	echo 1 > $@
+LMDB_PATCH_PREV := $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
+define LMDB_PATCH
+$$(BUILDDIR)/$$(LMDB_SRC_DIR)/$1-applied: $$(LMDB_PATCH_PREV)
+	cd $$(BUILDDIR)/$$(LMDB_SRC_DIR) && patch -p1 -f < $$(SRCDIR)/patches/$1
+	echo 1 > $$@
+LMDB_PATCH_PREV := $$(BUILDDIR)/$$(LMDB_SRC_DIR)/$1-applied
+endef
+$(foreach p,$(LMDB_PATCHES),$(eval $(call LMDB_PATCH,$p)))
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0003-Refuse-to-open-environments-across-pid-namespaces.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0006-Retry-when-commits-race-a-reader-copying-the-meta-page.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0007-Reject-pages-newer-than-the-transaction.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/flock.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0008-Add-a-flock-lock-backend.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(BUILDDIR)/$(LMDB_SRC_DIR)/flock.patch-applied
+$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(LMDB_PATCH_PREV)
 	echo 1 > $@
 
 $(BUILDDIR)/$(LMDB_SRC_DIR)/build-configured: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched
