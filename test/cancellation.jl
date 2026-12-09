@@ -165,6 +165,23 @@ end
     @test inherited === tok
 end
 
+@testset "pointer_from_cancellation_token" begin
+    @test Base.pointer_from_cancellation_token(nothing) == C_NULL
+    root = CancellationTokenSource()
+    child = CancellationTokenSource(CancellationToken(root))
+    rtok, ctok = CancellationToken(root), CancellationToken(child)
+    GC.@preserve rtok ctok begin
+        rflag = Base.pointer_from_cancellation_token(rtok)
+        cflag = Base.pointer_from_cancellation_token(ctok)
+        @test unsafe_load(rflag) == unsafe_load(cflag) == 0x00
+        # cancelling an ancestor sets the flag of the descendant
+        cancel!(root)
+        @test unsafe_load(cflag) == CANCEL_REQUEST_SAFE.request
+        cancel!(root, CANCEL_REQUEST_ABANDON_ALL)
+        @test unsafe_load(rflag) == unsafe_load(cflag) == CANCEL_REQUEST_ABANDON_ALL.request
+    end
+end
+
 @testset "cancel! repairs partially-cancelled subgraphs" begin
     # Simulate a cancel! whose descendant walk never ran (e.g. the cancelling
     # task torn down mid-walk): the state is raised, but no child is.
