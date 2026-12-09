@@ -1276,7 +1276,7 @@ end
 
 function find_constrained_arg(cnd::Conditional, fargs::Vector{Any}, sv::InferenceState)
     for i in 1:length(fargs)
-        holds_slot_value(fargs[i], cnd.slot, nothing, sv) && return i
+        holds_slot_value(fargs[i], cnd.slot, cnd.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1571,7 +1571,7 @@ end
 
 function find_mustalias_target_arg(ma::MustAlias, fargs::Vector{Any}, sv::InferenceState)
     for i in 1:length(fargs)
-        holds_slot_value(fargs[i], ma.slot, nothing, sv) && return i
+        holds_slot_value(fargs[i], ma.slot, ma.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1624,10 +1624,8 @@ end
 
 # Call `f(slot, def)` for each slot whose value `arg` may hold, where `def` is the definition
 # of `slot` that the value came from, `typemin(Int)` if that is not known, or `nothing` if
-# `arg` is the slot itself. `vtypes` is the slot state at the current statement, if known.
-# Stops at the first result of `f` other than `nothing`, and returns it.
-function foreach_slot_source(f::F, @nospecialize(arg), vtypes::Union{VarTable,Nothing},
-                             sv::InferenceState) where {F}
+# `arg` is the slot itself. Stops at the first result of `f` other than `nothing`, and returns it.
+function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where {F}
     isa(arg, Argument) && (arg = SlotNumber(arg.n))
     isa(arg, SlotNumber) && return f(arg, nothing)
     isa(arg, SSAValue) || return nothing
@@ -1639,7 +1637,7 @@ function foreach_slot_source(f::F, @nospecialize(arg), vtypes::Union{VarTable,No
     src = code[init]
     isa(src, Argument) && (src = SlotNumber(src.n))
     if isa(src, SlotNumber) # %init = x
-        r = f(src, slot_ssadef_at_load(sv, src, init, vtypes))
+        r = f(src, slot_ssadef_before(sv, src, init))
         r === nothing || return r
     end
     def = SSAValue(init)
@@ -1667,46 +1665,30 @@ function slot_has_def(slot::SlotNumber, def::Union{Int,Nothing}, vtypes::Union{V
     return vtypes[slot_id(slot)].ssadef == def
 end
 
-# Whether `arg` holds the current value of slot `slot`.
-holds_slot_value(@nospecialize(arg), slot::Int, vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
-    foreach_slot_source(arg, vtypes, sv) do s::SlotNumber, def::Union{Int,Nothing}
-        slot_id(s) == slot && slot_has_def(s, def, vtypes, sv) ? true : nothing
+# Whether `arg` holds the value of slot `slot` from its current definition `ssadef`.
+holds_slot_value(@nospecialize(arg), slot::Int, ssadef::Int, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_id(s) == slot && (def === nothing || def == ssadef) ? true : nothing
     end === true
-holds_slot_value(@nospecialize(arg), ::Int, ::Union{VarTable,Nothing}, ::IRInterpretationState) = false
+holds_slot_value(@nospecialize(arg), ::Int, ::Int, ::IRInterpretationState) = false
 
 # A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
 ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
-    foreach_slot_source(arg, vtypes, sv) do s::SlotNumber, def::Union{Int,Nothing}
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
         slot_has_def(s, def, vtypes, sv) ? s : nothing
     end
-
-# The reaching definition of `slot` at its load at statement `pc`, or `typemin(Int)` if that
-# is not known. For a load in the current block, `vtypes` gives it without scanning the block:
-# it is the current definition, unless the slot was assigned since the load.
-function slot_ssadef_at_load(sv::InferenceState, slot::SlotNumber, pc::Int,
-                             vtypes::Union{VarTable,Nothing})
-    currpc = sv.currpc
-    if vtypes !== nothing && pc ≥ first(sv.cfg.blocks[block_for_inst(sv.cfg, currpc)].stmts)
-        ssadef = vtypes[slot_id(slot)].ssadef
-        return pc < ssadef < currpc ? typemin(Int) : ssadef
-    end
-    return slot_ssadef_before(sv, slot, pc)
-end
 
 # The reaching definition of `slot` just before statement `pc` (see `VarState`).
 function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
     bb = block_for_inst(sv.cfg, pc)
     entry = sv.bb_states[bb]
     entry === nothing && return typemin(Int)
-    ssadef = entry.vartable[slot_id(slot)].ssadef
-    code = sv.src.code
-    for i = first(sv.cfg.blocks[bb].stmts):(pc-1)
-        e = code[i]
-        if (isexpr(e, :(=)) && e.args[1] === slot) || (isa(e, NewvarNode) && e.slot === slot)
-            ssadef = i
-        end
+    defs = sv.slot_defs[slot_id(slot)]
+    i = searchsortedlast(defs.data, pc - 1, defs.start, defs.stop, Forward)
+    if i ≥ defs.start && defs.data[i] ≥ first(sv.cfg.blocks[bb].stmts)
+        return defs.data[i]
     end
-    return ssadef
+    return entry.vartable[slot_id(slot)].ssadef
 end
 
 # No slots in irinterp
@@ -2280,10 +2262,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return newcnd.val::Bool ? tx : ty
             else
                 # try to simulate this as a real conditional (`cnd ? x : y`), so that the penalty for using `ifelse` instead isn't too high
-                if holds_slot_value(fargs[3], cnd.slot, vtypes, sv)
+                if holds_slot_value(fargs[3], cnd.slot, cnd.ssadef, sv)
                     tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
                 end
-                if holds_slot_value(fargs[4], cnd.slot, vtypes, sv)
+                if holds_slot_value(fargs[4], cnd.slot, cnd.ssadef, sv)
                     ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
                 end
                 return tx ⊔ ty
