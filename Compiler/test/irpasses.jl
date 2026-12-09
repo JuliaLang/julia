@@ -1096,6 +1096,14 @@ let # `typeassert` elimination after SROA
     @test count(iscall((src, typeassert)), src.code) == 0
 end
 
+# `typeassert` must not be eliminated when the type may be `Union{}`
+typeassert_maybe_bottom(c::Bool) = (typeassert(1, c ? Int : Union{}); nothing)
+let src = code_typed1(typeassert_maybe_bottom, (Bool,))
+    @test count(iscall((src, typeassert)), src.code) == 1
+end
+@test typeassert_maybe_bottom(Base.inferencebarrier(true)) === nothing
+@test_throws TypeError typeassert_maybe_bottom(Base.inferencebarrier(false))
+
 let # Test for https://github.com/JuliaLang/julia/issues/43402
     # Ensure that structs required not used outside of the ccall,
     # still get listed in the ccall_preserves
