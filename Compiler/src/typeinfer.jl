@@ -2334,6 +2334,11 @@ function mark_dominators!(likely::Vector{Bool}, domtree::DomTree, targets::Vecto
     return likely
 end
 
+# Whether `edge` is a CodeInstance of another owner. The JIT can only compile native code when
+# it is first called (see `emit_deferred_trampolines`): the runtime has no way to ask another
+# owner for code, so calling such a CodeInstance fails unless it was compiled with its caller.
+is_foreign_codeinst(@nospecialize edge) = edge isa CodeInstance && edge.owner !== nothing
+
 # collect a list of all code that is needed along with CodeInstance to codegen it fully
 # (with `likely_to_run`, only the callees of `:invoke` statements that are likely to run, so
 # that the others are compiled when first called)
@@ -2347,7 +2352,8 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
     for i = 1:length(src)
         stmt = src[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        if isexpr(stmt, :invoke) && likely_to_run !== nothing && !likely_to_run[i]
+        if isexpr(stmt, :invoke) && likely_to_run !== nothing && !likely_to_run[i] &&
+                !is_foreign_codeinst(stmt.args[1])
             # leave it to be compiled when first called, through a trampoline
             push!(deferred, stmt.args[1])
         elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)

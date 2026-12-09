@@ -815,3 +815,14 @@ using REPL.REPLCompletions: completions
     Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
     true
 end
+
+# A callee of another owner is compiled along with its caller even if it might not run,
+# as the JIT can only compile native code when it is first called
+@noinline deferred_foreign_callee(x) = x + 1.0
+deferred_foreign_caller(x, c) = c ? deferred_foreign_callee(x) : x
+let interp = InvokeInterp()
+    mi = Base.method_instance(deferred_foreign_caller, (Float64, Bool))
+    ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+    @test invoke(deferred_foreign_caller, ci, 1.0, false) == 1.0
+    @test invoke(deferred_foreign_caller, ci, 1.0, true) == 2.0
+end
