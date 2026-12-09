@@ -272,3 +272,96 @@ let roots = trim_on_load_roots()
     @test occursin("ParametricTrimOnLoad", desc.desc)
     @test !occursin("(::TrimOnLoad)", desc.desc)
 end
+
+# the foreign symbol references of the code of an image
+const record_bundled_lib = Base.Libc.Libdl.LazyLibrary(
+    Base.Libc.Libdl.BundledLazyLibraryPath("libtrimrecord.so"))
+record_bundled() = ccall((:trim_record_f, record_bundled_lib), Cint, ()) +
+                   ccall((:trim_record_f, record_bundled_lib), Cint, ())
+record_named() = ccall((:trim_record_g, :libtrimrecord), Cint, ())
+record_unnamed() = ccall(:trim_record_n, Cint, ())
+record_cglobal() = cglobal((:trim_record_v, record_bundled_lib))
+global record_libname::String = "libtrimrecord"
+record_typed_name() = ccall((:trim_record_h, record_libname), Cint, ())
+global record_lazy_lib::Base.Libc.Libdl.LazyLibrary = record_bundled_lib
+record_typed_lib() = ccall((:trim_record_t, record_lazy_lib), Cint, ())
+module RecordLibs
+global imported_lib::String = "libtrimrecord"
+end
+using .RecordLibs: imported_lib
+record_imported_lib() = ccall((:trim_record_u, imported_lib), Cint, ())
+record_runtime() = ccall(:jl_get_current_task, Any, ())
+record_public() = cglobal(:jl_n_threads)
+record_executable() = cglobal(:jl_get_pgcstack_static)
+record_default() = ccall((trim_symname,), Cint, ())
+record_llvmcall(x::Int64) = ccall("llvm.ctpop.i64", llvmcall, Int64, (Int64,), x)
+record_extern() = ccall("extern trim_record_e", llvmcall, Cint, ())
+record_pointer(p::Ptr{Cvoid}) = ccall(p, Cint, ())
+@inline record_inlined() = ccall((:trim_record_i, :libtrimrecord), Cint, ())
+record_inlined_twice() = record_inlined() + record_inlined()
+record_inlined_once() = record_inlined()
+
+let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled)}),
+                                     Core.svec(Cint, Tuple{typeof(record_named)}),
+                                     Core.svec(Cint, Tuple{typeof(record_unnamed)}),
+                                     Core.svec(Ptr{Cvoid}, Tuple{typeof(record_cglobal)}),
+                                     Core.svec(Cint, Tuple{typeof(record_typed_name)}),
+                                     Core.svec(Cint, Tuple{typeof(record_typed_lib)}),
+                                     Core.svec(Cint, Tuple{typeof(record_imported_lib)}),
+                                     Core.svec(Int32, Tuple{typeof(trim_ccall_loose_name)}),
+                                     Core.svec(Any, Tuple{typeof(record_runtime)}),
+                                     Core.svec(Ptr{Cvoid}, Tuple{typeof(record_public)}),
+                                     Core.svec(Ptr{Cvoid}, Tuple{typeof(record_executable)}),
+                                     Core.svec(Cint, Tuple{typeof(record_default)}),
+                                     Core.svec(Int64, Tuple{typeof(record_llvmcall), Int64}),
+                                     Core.svec(Cint, Tuple{typeof(record_extern)}),
+                                     Core.svec(Cint, Tuple{typeof(record_pointer), Ptr{Cvoid}}),
+                                     Core.svec(Cint, Tuple{typeof(record_inlined_twice)}),
+                                     Core.svec(Cint, Tuple{typeof(record_inlined_once)})],
+                                 [Base.get_world_counter()], true, false)[1]
+    code = Compiler.ImageCode(infos, Any[], Any[], false)
+    calls = Compiler.foreign_calls(code)
+    ids = collect(keys(calls))
+    ids_in(f) = filter(id -> id.owner.sig <: Tuple{typeof(f), Vararg}, ids)
+    ids_of(symbol) = [id for (id, sym) in calls if sym.symbol === symbol]
+    info_of(id) = calls[id]
+    sym_of(symbol) = info_of(only(ids_of(symbol)))
+    # each `ccall` of a method has its own ID
+    f = ids_of(:trim_record_f)
+    @test length(f) == 2 && f[1].owner === f[2].owner && f[1].k != f[2].k
+    for (id, sym) in calls
+        stmts = [x for src in infos if src isa Core.CodeInfo for x in src.code if Compiler.foreign_call_id(x) === id]
+        @test !isempty(stmts)
+        @test all(x -> Meta.isexpr(x, sym.kind === :cglobal ? :foreignglobal : :foreigncall), stmts)
+    end
+    # the statements with the ID of an inlined `ccall` are one `ccall`
+    @test only(ids_in(record_inlined)) === Compiler.ForeignCallID(only(methods(record_inlined)), 1)
+    @test isempty(ids_in(record_inlined_twice)) && isempty(ids_in(record_inlined_once))
+    @test sym_of(:trim_record_v).kind === :cglobal
+    @test sym_of(:trim_record_v).library === Core.Const(record_bundled_lib)
+    # a library name is a `String`
+    @test sym_of(:trim_record_g).library === Core.Const("libtrimrecord")
+    # Keep the known parts of a reference even when it cannot be fully resolved.
+    info(f) = info_of(only(ids_in(f)))
+    # a library read from a global is that global, defined where it is imported from
+    @test info(record_typed_name) ===
+          Compiler.ForeignCallInfo(:ccall, false, :trim_record_h, GlobalRef(@__MODULE__, :record_libname))
+    @test info(record_typed_lib).library === GlobalRef(@__MODULE__, :record_lazy_lib)
+    @test info(record_imported_lib).library === GlobalRef(RecordLibs, :imported_lib)
+    @test info(trim_ccall_loose_name) === Compiler.ForeignCallInfo(:ccall, false, nothing, Core.Const(static_trim_libname))
+    # Unqualified references use Julia's lookup, even when the name is unknown.
+    RuntimeLibrary = Compiler.JuliaRuntimeLibrary
+    @test sym_of(:trim_record_n).library === RuntimeLibrary(:default)
+    @test info(record_default) === Compiler.ForeignCallInfo(:ccall, false, nothing, RuntimeLibrary(:default))
+    @test info(record_runtime).symbol === :jl_get_current_task
+    @test info(record_runtime).library === RuntimeLibrary(:libjulia_internal)
+    @test info(record_public).library === RuntimeLibrary(:libjulia)
+    if !Sys.iswindows() && !Sys.isapple() # JULIA_DEFINE_FAST_TLS
+        @test info(record_executable).library === RuntimeLibrary(:executable)
+    end
+    # an llvmcall is listed with the name LLVM links, and no library
+    @test info(record_llvmcall) === Compiler.ForeignCallInfo(:llvmcall, false, Symbol("llvm.ctpop.i64"), nothing)
+    @test info(record_extern) === Compiler.ForeignCallInfo(:llvmcall, false, :trim_record_e, nothing)
+    # a call through a pointer is listed, with no symbol or library
+    @test info(record_pointer) === Compiler.ForeignCallInfo(:ccall, true, nothing, nothing)
+end
