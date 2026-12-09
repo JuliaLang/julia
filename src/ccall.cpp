@@ -45,6 +45,7 @@ extern "C" JL_DLLEXPORT jl_value_t *ijl_genericmemory_owner(jl_genericmemory_t *
 STATISTIC(EmittedCCalls, "Number of ccalls emitted");
 STATISTIC(DeferredCCallLookups, "Number of ccalls looked up at runtime");
 STATISTIC(LiteralCCalls, "Number of ccalls directly emitted through a pointer");
+STATISTIC(NativeCCalls, "Number of ccalls linked natively");
 STATISTIC(RetBoxedCCalls, "Number of ccalls that were retboxed");
 STATISTIC(SRetCCalls, "Number of ccalls that were marked sret");
 
@@ -657,6 +658,28 @@ static Value *julia_to_native(
     return slot;
 }
 
+// How the foreign symbol reference being emitted is linked natively, or NULL to look it up at
+// runtime (see jl_codegen_output_t::foreign_link_policy)
+// TODO: bind the references in a link step instead, as for call_targets (see aot_link_output)
+static const jl_codegen_output_t::foreign_link_policy_t *native_link(jl_codectx_t &ctx) JL_NOTSAFEPOINT
+{
+    auto &links = ctx.emission_context.foreign_link_policy;
+    if (links.empty() || ctx.codeinst == nullptr || ctx.current_stmt_idx < 0)
+        return nullptr;
+    auto it = links.find({ctx.codeinst, (size_t)ctx.current_stmt_idx});
+    return it == links.end() ? nullptr : &it->second;
+}
+
+// A symbol of a DLL is imported through its import address table entry (`__imp_<name>`):
+// a data symbol has no other way, and a function no longer needs the import library's thunk
+static void set_native_link_storage(jl_codectx_t &ctx, GlobalValue *GV,
+                                    const jl_codegen_output_t::foreign_link_policy_t &link) JL_NOTSAFEPOINT
+{
+    if (link.mode == jl_codegen_output_t::foreign_link_policy_t::Dynamic &&
+        ctx.emission_context.TargetTriple.isOSWindows() && GV->isDeclaration())
+        GV->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
+}
+
 static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl_value_t *arg) JL_CANSAFEPOINT
 {
     // Initialize all fields to safe defaults
@@ -729,6 +752,11 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
             voidpointer_update(ctx, arg1, "ccall: first argument not a pointer or valid constant expression"));
     }
 
+    // the symbol of a reference linked natively, which may be redirected (whether or not its own
+    // name is constant)
+    if (auto *link = native_link(ctx))
+        out.f_name = link->symbol;
+
     // Handle Julia internal symbol lookup for static function names
     if (out.f_name != nullptr && out.f_lib_expr == nullptr)
         out.f_lib = jl_dlfind_foreignsymbol(&out.f_name);
@@ -748,7 +776,21 @@ static jl_cgval_t emit_cglobal(jl_codectx_t &ctx, jl_value_t **args, size_t narg
         native_sym_arg_t sym = {};
         JL_GC_PUSH2(&sym.gcroot[0], &sym.gcroot[1]);
         interpret_foreignsymbol(ctx, sym, arg);
-        Value *res = runtime_sym_lookup(ctx, sym, ctx.f);
+        Value *res;
+        if (auto *link = native_link(ctx)) {
+            // the symbol itself, for the system linker to resolve
+            assert(sym.f_name != nullptr); // set from `link` by interpret_foreignsymbol
+            GlobalValue *GV = jl_Module->getNamedValue(sym.f_name);
+            if (GV == nullptr)
+                GV = new GlobalVariable(*jl_Module, getInt8Ty(ctx.builder.getContext()),
+                                        /*isConstant=*/false, GlobalVariable::ExternalLinkage,
+                                        nullptr, sym.f_name);
+            set_native_link_storage(ctx, GV, *link);
+            res = GV;
+        }
+        else {
+            res = runtime_sym_lookup(ctx, sym, ctx.f);
+        }
         JL_GC_POP();
         return mark_julia_type(ctx, res, false, (jl_value_t*)jl_voidpointer_type);
     } else {
@@ -2199,6 +2241,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // keep this close to the function call, so that the compiler can
     // optimize the global pointer load in the common case
     Value *llvmf;
+    bool native = false;
     if (llvmcall) {
         ++EmittedLLVMCalls;
         if (symarg.f_name == NULL) {
@@ -2269,6 +2312,16 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         if (symarg.f_name == nullptr)
             emit_error(ctx, "ccall: Had name expression, but symbol lookup was disabled");
         llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
+    }
+    else if (auto *link = native_link(ctx)) {
+        // a direct call, for the system linker to resolve
+        ++NativeCCalls;
+        llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
+        if (auto *F = dyn_cast<Function>(llvmf); F && F->isDeclaration()) {
+            F->setCallingConv(cc);
+            set_native_link_storage(ctx, F, *link);
+        }
+        native = true;
     }
     else {
         ++DeferredCCallLookups;
@@ -2343,6 +2396,9 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             argvals,
             bundles);
     ((CallInst*)ret)->setAttributes(attributes);
+    // opaque to LLVM, as a call through a lookup is
+    if (native)
+        ret->addFnAttr(Attribute::NoBuiltin);
 
     if (cancel_guard) {
         // Unpublish the handler slot. (The cancellation LLVM pass does not

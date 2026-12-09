@@ -614,6 +614,31 @@ function resolve_foreign_symbol(code::ImageCode, ref::ForeignSymbolRef)
     return (; kind = foreign_ref_kind(x)::Symbol, symbol, library)
 end
 
+# the id of a native link mode, as `jl_codegen_output_t::foreign_link_policy_t::mode_t`
+link_mode_id(mode::Symbol) = mode === :dynamic ? 0 : 1
+
+"""
+    Compiler.LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+
+How a [`Compiler.ForeignSymbolRef`](@ref) is linked: `mode` is `:lazy` (looked up when first used),
+`:dynamic` (from a shared library) or `:static` (from a static library), both for the system
+linker to resolve. `symbol` links a reference linked natively to another symbol of the same
+library; `nothing` keeps its own.
+"""
+struct LinkPolicy
+    mode::Symbol
+    symbol::Union{Symbol,Nothing}
+    function LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+        if !(mode === :lazy || mode === :dynamic || mode === :static)
+            throw(ArgumentError("link mode must be `:lazy`, `:dynamic` or `:static`, not $(Base.repr(mode))"))
+        end
+        if mode === :lazy && symbol !== nothing
+            throw(ArgumentError("a `:lazy` link cannot redirect the symbol, to `$symbol`"))
+        end
+        return new(mode, symbol)
+    end
+end
+
 """
     Compiler.NativeCode
 
@@ -640,16 +665,55 @@ function free_native(native::NativeCode)
     return nothing
 end
 
+# The links of `link_policy` for codegen, after checking them: svec(ci, stmt, symbol, mode) for
+# each reference linked natively
+function foreign_link_table(code::ImageCode, link_policy::Vector{Pair{ForeignSymbolRef,LinkPolicy}})
+    table = Any[]
+    seen = IdSet{ForeignSymbolRef}()
+    native_modes = IdDict{Symbol,Symbol}() # the mode of each symbol linked natively
+    for (ref, policy) in link_policy
+        if ref in seen
+            throw(ArgumentError("`link_policy` has the same reference twice: $(Base.repr(ref))"))
+        end
+        push!(seen, ref)
+        src = foreign_ref_src(code, ref) # checks that `ref` is a reference of `code`
+        # looked up at runtime, as by default
+        policy.mode === :lazy && continue
+        # linked natively: the linker needs a symbol, with one mode
+        symbol = policy.symbol
+        if symbol === nothing
+            symbol = foreignsymbol_const_symbol((src.code[ref.stmt]::Expr).args[1], src)
+        end
+        if symbol === nothing
+            throw(ArgumentError("`link_policy` links a reference whose symbol is only known at runtime natively, without redirecting it: $(Base.repr(ref))"))
+        end
+        mode = get!(native_modes, symbol, policy.mode)
+        if mode !== policy.mode
+            throw(ArgumentError("`link_policy` links `$symbol` both `:$mode` and `:$(policy.mode)`"))
+        end
+        push!(table, Core.svec(ref.ci, ref.stmt, symbol, link_mode_id(policy.mode)))
+    end
+    return table
+end
+
 """
-    Compiler.create_native(code::ImageCode; use_method_roots = true) -> NativeCode
+    Compiler.create_native(code::ImageCode; use_method_roots = true,
+                           link_policy = Pair{ForeignSymbolRef,LinkPolicy}[]) -> NativeCode
 
 Generate the native code for `code`. With `use_method_roots=false`, the code will not embed
 references to any existing objects in the method roots tables. This allows the tables to be
 safely dropped / stripped downstream (by `strip_ir`).
+
+`link_policy` gives the [`Compiler.LinkPolicy`](@ref) of some of the references of
+[`Compiler.foreign_symbol_refs(code)`](@ref Compiler.foreign_symbol_refs); the others are
+`:lazy`. A reference linked natively needs a symbol: its own, if constant, or the one it is
+redirected to. A symbol linked natively must have one mode, `:dynamic` or `:static`.
 """
-function create_native(code::ImageCode; use_method_roots::Bool = true)
-    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint), code.codeinfos, code.package_image,
-                use_method_roots)
+function create_native(code::ImageCode; use_method_roots::Bool = true,
+                       link_policy::Vector{Pair{ForeignSymbolRef,LinkPolicy}} =
+                           Pair{ForeignSymbolRef,LinkPolicy}[])
+    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
+                use_method_roots, foreign_link_table(code, link_policy))
     return NativeCode(ptr, use_method_roots)
 end
 

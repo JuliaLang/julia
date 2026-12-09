@@ -457,6 +457,13 @@ public:
     const jl_cgparams_t *params = &jl_default_cgparams;
     bool external_linkage = false;
     bool imaging_mode = true;
+    // how foreign symbol references are linked natively, by CodeInstance and (0-based)
+    // statement; the others are looked up at runtime (see Compiler.LinkPolicy)
+    struct foreign_link_policy_t {
+        enum mode_t : uint8_t { Dynamic = 0, Static = 1 } mode;
+        const char *symbol;
+    };
+    DenseMap<std::pair<jl_code_instance_t *, size_t>, foreign_link_policy_t> foreign_link_policy;
     bool safepoint_on_entry = true;
     bool use_swiftcc = true;
 
