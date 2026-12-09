@@ -41,6 +41,8 @@
 #define CFI_NORETURN asm volatile ("\t.cfi_undefined lr");
 #elif defined(_CPU_RISCV64_)
 #define CFI_NORETURN asm volatile ("\t.cfi_undefined ra");
+#elif defined(_CPU_LOONGARCH64_)
+#define CFI_NORETURN asm volatile ("\t.cfi_undefined 1");
 #else
 #error "CFI_NORETURN: the return address register of this CPU is not known"
 #endif

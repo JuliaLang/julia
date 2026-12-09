@@ -18,6 +18,7 @@
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
                            defined(__arm__) || (defined(__riscv) && __riscv_xlen == 64) || \
+                           (defined(__loongarch__) && __loongarch_grlen == 64) || \
                            (defined(__powerpc64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 #define HAVE_ARCHSTEP 1
 
@@ -53,6 +54,10 @@
 #define UC_PC(uc) ((uc)->uc_mcontext.__gregs[REG_PC])
 #define UC_SP(uc) ((uc)->uc_mcontext.__gregs[REG_SP])
 #define UC_FP(uc) ((uc)->uc_mcontext.__gregs[REG_S0])
+#elif defined(__loongarch__)
+#define UC_PC(uc) ((uc)->uc_mcontext.__pc)
+#define UC_SP(uc) ((uc)->uc_mcontext.__gregs[3])
+#define UC_FP(uc) ((uc)->uc_mcontext.__gregs[22])
 #elif defined(__powerpc64__)
 #define UC_PC(uc) ((uc)->uc_mcontext.gp_regs[32])
 #define UC_SP(uc) ((uc)->uc_mcontext.gp_regs[1])
@@ -266,6 +271,8 @@ static const uint32_t step_trap = 0xe7f000f0;    // udf #0 (ARM)
 static const uint16_t step_trap_thumb = 0xde00;  // udf #0 (Thumb)
 #elif defined(__riscv)
 static const uint16_t step_trap = 0x9002;        // c.ebreak
+#elif defined(__loongarch__)
+static const uint32_t step_trap = 0x002a0000;    // break 0
 #elif defined(__powerpc64__)
 static const uint32_t step_trap = 0x7fe00008;    // trap
 #endif
@@ -513,7 +520,7 @@ static void step_fp_unwind_(ucontext_t *uc, backtrace_t *bt)
     bt->n = 0;
     while (fp != 0 && bt->n < (int)(sizeof(bt->ips) / sizeof(bt->ips[0]))) {
         uintptr_t next, ra, rec;
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch__)
         rec = fp - 2 * sizeof(void*);
 #elif defined(__arm__)
         rec = fp - sizeof(void*);
@@ -524,7 +531,7 @@ static void step_fp_unwind_(ucontext_t *uc, backtrace_t *bt)
         // stack (past main, into C library code that keeps no frame records)
         if (!step_fp_ok(rec))
             break;
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch__)
         next = ((uintptr_t*)rec)[0];
         ra = ((uintptr_t*)rec)[1];
 #elif defined(__arm__)

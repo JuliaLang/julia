@@ -547,6 +547,8 @@ function sys_arch_category()
         :arm
     elseif Sys.ARCH === :riscv64
         :riscv
+    elseif Sys.ARCH === :loongarch64
+        :loongarch
     else
         :unsupported
     end
@@ -561,10 +563,11 @@ const arm_keywords = r"^(?:lsl|lsr|asr|ror|rrx|!|/[zm])$"
 # rounding modes and fence orderings
 const riscv_keywords = r"^(?:rne|rtz|rdn|rup|rmm|dyn|[iorw]{1,4})$"
 
-function print_native_tokens(io::IO, tokens::AbstractString, arch::Union{Val{:x86}, Val{:arm}, Val{:riscv}})
+function print_native_tokens(io::IO, tokens::AbstractString, arch::Union{Val{:x86}, Val{:arm}, Val{:riscv}, Val{:loongarch}})
     x86 = arch isa Val{:x86}
     arm = arch isa Val{:arm}
     riscv = arch isa Val{:riscv}
+    loongarch = arch isa Val{:loongarch}
     m = match(r"^((?:[^\s:]+:|\"[^\"]+\":)?)(\s*)(.*)", tokens)
     if m !== nothing
         label, spaces, tokens = required_captures(m)
@@ -576,7 +579,8 @@ function print_native_tokens(io::IO, tokens::AbstractString, arch::Union{Val{:x8
         instruction, spaces, tokens = required_captures(m)
         printstyled_ll(io, instruction, :instruction, spaces)
         haslabel = riscv ? occursin(r"^(?:b(?:eqz?|nez?|(?:lt|ge|gt|le)[uz]?)|j|jal|call|tail|c\.(?:beqz|bnez|j))$", instruction) :
-                           occursin(r"^(?:bl?|bl?\.\w{2,5}|[ct]bn?z)?$", instruction)
+                   loongarch ? occursin(r"^(?:bl?|b(?:eq|ne|lt|ge|ltu|geu|eqz|nez|ceqz|cnez))$", instruction) :
+                               occursin(r"^(?:bl?|bl?\.\w{2,5}|[ct]bn?z)?$", instruction)
     end
 
     isfuncname = false
@@ -611,13 +615,15 @@ function print_native_tokens(io::IO, tokens::AbstractString, arch::Union{Val{:x8
             isfuncname = token == "offset"
         elseif arm && (occursin(arm_keywords, token) || occursin(arm_cond, token))
             printstyled_ll(io, token, :keyword)
-        elseif riscv && (occursin(riscv_keywords, token) || occursin(r"^%\w+$", token))
-            # relocation specifiers such as `%pcrel_hi`, `%pcrel_lo` or `%got_pcrel_hi`
+        elseif (riscv && occursin(riscv_keywords, token)) || ((riscv || loongarch) && occursin(r"^%\w+$", token))
+            # relocation specifiers such as `%pcrel_hi`, `%pc_hi20`, `%got_pc_hi20`
             printstyled_ll(io, token, :keyword)
-        elseif riscv && occursin(r"^\.L.+$", token)
+        elseif (riscv || loongarch) && occursin(r"^\.L.+$", token)
             printstyled_ll(io, token, :label)
         elseif occursin(r"^L.+$", token)
             printstyled_ll(io, token, :label)
+        elseif loongarch && occursin(r"^\$(?:zero|ra|tp|sp|fp|[atfs][0-9]+|fa[0-7]|ft[0-9]+|fs[0-7]|r[0-9]+|[vx]r[0-9]+|fcc[0-7])$", token)
+            printstyled_ll(io, token, :variable)
         elseif occursin(r"^\$.+$", token)
             printstyled_ll(io, token, :funcname)
         elseif occursin(r"^%?(?:[a-z][\w.]+|\"[^\"]+\")$", token)

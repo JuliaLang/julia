@@ -1070,7 +1070,7 @@ static void jl_dump_asm_internal(
             switch (S) {
             case MCDisassembler::Fail:
                 if (insSize == 0) // skip illegible bytes
-#if defined(_CPU_PPC_) || defined(_CPU_PPC64_) || defined(_CPU_ARM_) || defined(_CPU_AARCH64_)
+#if defined(_CPU_PPC_) || defined(_CPU_PPC64_) || defined(_CPU_ARM_) || defined(_CPU_AARCH64_) || defined(_CPU_LOONGARCH64_)
                     insSize = 4; // instructions are always 4 bytes
 #elif defined(_CPU_RISCV64_)
                     insSize = 2; // instructions can be 2 bytes when compressed

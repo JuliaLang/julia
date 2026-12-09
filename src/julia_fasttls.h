@@ -58,6 +58,8 @@ JL_DLLEXPORT jl_gcframe_t ***jl_pgcstack_addr_static(void)                      
 #define JL_TLS_LOAD_ASM "movl %%gs:(%1), %0"
 #elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(_CPU_AARCH64_)
 #define JL_TLS_LOAD_ASM "mrs %0, tpidr_el0\n\tldr %0, [%0, %1]"
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(_CPU_LOONGARCH64_)
+#define JL_TLS_LOAD_ASM "ldx.d %0, $tp, %1"
 #elif defined(_OS_DARWIN_) && defined(_CPU_X86_64_)
 #define JL_TLS_LOAD_ASM "movq %%gs:(%1), %0"
 #elif defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)

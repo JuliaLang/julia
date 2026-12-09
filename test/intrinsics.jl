@@ -178,8 +178,8 @@ end
         narrow_ir = sprint(io -> code_llvm(io, ccall_narrow,
             Tuple{Ptr{Cvoid}, TestInt17, TestUInt24, TestUInt28}; debuginfo=:none, optimize=false))
         narrow_call = only(filter(contains("call void %\"p::Ptr\""), split(narrow_ir, '\n')))
-        @test count("signext", narrow_call) == (Sys.ARCH === :riscv64 ? 3 : 1)
-        @test count("zeroext", narrow_call) == (Sys.ARCH === :riscv64 ? 0 : 2)
+        @test count("signext", narrow_call) == (Sys.ARCH in (:riscv64, :loongarch64) ? 3 : 1)
+        @test count("zeroext", narrow_call) == (Sys.ARCH in (:riscv64, :loongarch64) ? 0 : 2)
         bitcast_ir = sprint(io -> code_llvm(io, bitcast17, Tuple{Any};
             debuginfo=:none, optimize=false))
         @test occursin(r"\bload i24\b", bitcast_ir)
@@ -1178,6 +1178,10 @@ primitive type UIntN256 <: Unsigned 256 end
     # Code for any target must use the runtime's hard-float calling convention (lp64d)
     @static if Sys.ARCH === :riscv64
         for cpu in ("generic", "generic-rv64")
+            @test :d in CPUID._cpu_model_features(cpu)
+        end
+    elseif Sys.ARCH === :loongarch64
+        for cpu in ("generic", "generic-la64", "loongarch64")
             @test :d in CPUID._cpu_model_features(cpu)
         end
     end

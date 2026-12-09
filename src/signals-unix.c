@@ -99,6 +99,9 @@ static inline uintptr_t jl_get_rsp_from_ctx(const void *_ctx)
 #elif defined(_OS_LINUX_) && defined(_CPU_ARM_)
     const ucontext_t *ctx = (const ucontext_t*)_ctx;
     return ctx->uc_mcontext.arm_sp;
+#elif defined(_OS_LINUX_) && (defined(_CPU_LOONGARCH64_))
+    const ucontext_t *ctx = (const ucontext_t*)_ctx;
+    return ctx->uc_mcontext.__gregs[LARCH_REG_SP];
 #elif defined(_OS_LINUX_) && (defined(_CPU_RISCV64_))
     const ucontext_t *ctx = (const ucontext_t*)_ctx;
     return ctx->uc_mcontext.__gregs[REG_SP];
@@ -230,6 +233,11 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
     ctx->uc_mcontext.arm_sp = rsp;
     ctx->uc_mcontext.arm_lr = 0; // Clear link register
     ctx->uc_mcontext.arm_pc = target;
+#elif defined(_OS_LINUX_) && (defined(_CPU_LOONGARCH64_))
+    ucontext_t *ctx = (ucontext_t*)_ctx;
+    ctx->uc_mcontext.__gregs[LARCH_REG_SP] = rsp;
+    ctx->uc_mcontext.__gregs[LARCH_REG_RA] = 0;
+    ctx->uc_mcontext.__pc = (uintptr_t)fptr;
 #elif defined(_OS_LINUX_) && (defined(_CPU_RISCV64_))
     ucontext_t *ctx = (ucontext_t*)_ctx;
     ctx->uc_mcontext.__gregs[REG_SP] = rsp;
@@ -386,6 +394,9 @@ static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <link.h>
+#if defined(_OS_LINUX_) && defined(_CPU_LOONGARCH64_)
+#include <asm/sigcontext.h>
+#endif
 
 typedef struct {
     int16_t tid;
@@ -500,6 +511,12 @@ int is_write_fault(void *context, void *addr) {
     default:
         return 0;
     }
+}
+#elif defined(_OS_LINUX_) && defined(_CPU_LOONGARCH64_)
+int is_write_fault(void *context, void *addr) {
+    (void)addr;
+    ucontext_t *ctx = (ucontext_t*)context;
+    return (ctx->uc_mcontext.__flags & SC_ADDRERR_WR) != 0;
 }
 #else
 #pragma message("Implement this query for consistent PROT_NONE handling")

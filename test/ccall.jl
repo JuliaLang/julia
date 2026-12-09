@@ -1370,7 +1370,7 @@ end
     ccall((:test_reg_32_va, libccalltest), Int64, (Cint, UInt32...), Cint(0), x)
 end
 @noinline cfun_ret_u32(x::Int64) = 0xdeadbeef % UInt32
-if Sys.ARCH === :riscv64
+if Sys.ARCH in (:riscv64, :loongarch64)
     @test reg_probe32(0x80000000) === Int64(-2147483648)
     @test reg_probe32(0xdeadbeef) === Int64(reinterpret(Int32, 0xdeadbeef))
     @test reg_probe32(0x7fffffff) === Int64(2147483647)
@@ -1419,7 +1419,7 @@ struct ABIProbe
     s2::Float64
     buf::NTuple{32,UInt8}
 end
-if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH === :aarch64
+if Sys.ARCH in (:riscv64, :loongarch64) || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH === :aarch64
     abi_probe_ptr() = cglobal((:abi_probe, libccalltest), ABIProbe)
     abi_probe() = unsafe_load(abi_probe_ptr())
     abi_buf_ptr(::Type{T}) where {T} = Ptr{T}(abi_probe_ptr() + fieldoffset(ABIProbe, 5))

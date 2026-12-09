@@ -242,6 +242,8 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
 #include <cpufeatures/target_tables_x86_64.h>
 #elif defined(_CPU_AARCH64_)
 #include <cpufeatures/target_tables_aarch64.h>
+#elif defined(__loongarch__) && __loongarch_grlen == 64
+#include <cpufeatures/target_tables_loongarch64.h>
 #elif defined(__riscv) && __riscv_xlen == 64
 #include <cpufeatures/target_tables_riscv64.h>
 #else
@@ -417,6 +419,21 @@ static void enable_float_abi_features(std::string &features) JL_NOTSAFEPOINT
     const char *abi_features = "+zicsr,+f,+d";
 #elif defined(__riscv_float_abi_single)
     const char *abi_features = "+zicsr,+f";
+#else
+    const char *abi_features = "";
+#endif
+    if (*abi_features && !features.empty())
+        features += ',';
+    features += abi_features;
+}
+#elif defined(_CPU_LOONGARCH64_)
+// Ensure the target enables the FP extensions required by the runtime's float ABI.
+static void enable_float_abi_features(std::string &features) JL_NOTSAFEPOINT
+{
+#if defined(__loongarch_double_float) || defined(__loongarch_hard_float)
+    const char *abi_features = "+f,+d";
+#elif defined(__loongarch_single_float)
+    const char *abi_features = "+f";
 #else
     const char *abi_features = "";
 #endif
@@ -743,6 +760,14 @@ jl_value_t *jl_cpu_has_fma(int bits)
         if (bits == 32 && tp::has_feature(feats, "f"))
             return jl_true;
         if (bits == 16 && tp::has_feature(feats, "zfh"))
+            return jl_true;
+    }
+#elif defined(_CPU_LOONGARCH64_)
+    if (!jit_targets.empty()) {
+        const auto &feats = jit_targets.front().en_features;
+        if (bits == 64 && tp::has_feature(feats, "d"))
+            return jl_true;
+        if (bits == 32 && tp::has_feature(feats, "f"))
             return jl_true;
     }
 #endif

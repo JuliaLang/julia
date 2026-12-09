@@ -11,6 +11,10 @@
 #include "threading.h"
 #include "julia_assert.h"
 
+#if defined(_OS_LINUX_) && defined(_CPU_LOONGARCH64_) && !defined(__loongarch_soft_float)
+#include <asm/sigcontext.h>
+#endif
+
 // define `jl_unw_get` as a macro, since (like setjmp)
 // returning from the callee function will invalidate the context
 #ifdef _OS_WINDOWS_
@@ -1143,7 +1147,8 @@ void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEP
 // The probe follows the approach used by LLVM's aarch64 TSAN runtime:
 // https://github.com/llvm/llvm-project/commit/daa3ebce283a753f280c549cdb103fbb2972f08e
 #if defined(__GLIBC__) && (defined(_CPU_AARCH64_) || defined(_CPU_ARM_) || \
-                           defined(_CPU_X86_64_) || defined(_CPU_X86_))
+                           defined(_CPU_X86_64_) || defined(_CPU_X86_) || \
+                           defined(_CPU_LOONGARCH64_))
 // Index of the mangled SP within glibc's jmp_buf.
 #if defined(_CPU_AARCH64_)
 #define LONG_JMP_SP_ENV_SLOT 13
@@ -1151,6 +1156,8 @@ void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEP
 #define LONG_JMP_SP_ENV_SLOT 0
 #elif defined(_CPU_X86_64_)
 #define LONG_JMP_SP_ENV_SLOT 6
+#elif defined(_CPU_LOONGARCH64_)
+#define LONG_JMP_SP_ENV_SLOT 1
 #else
 #define LONG_JMP_SP_ENV_SLOT 4
 #endif
@@ -1190,6 +1197,8 @@ static NOINLINE uintptr_t probe_mangled_sp(uintptr_t *sp) JL_NOTSAFEPOINT
     _setjmp(env);
 #if defined(_CPU_AARCH64_) || defined(_CPU_ARM_)
     asm volatile ("mov %0, sp" : "=r" (*sp));
+#elif defined(_CPU_LOONGARCH64_)
+    asm volatile ("move  %0, $sp" : "=r" (*sp));
 #else
     asm volatile ("movq %%rsp, %0" : "=r" (*sp));
 #endif
@@ -1361,7 +1370,7 @@ _os_ptr_munge(uintptr_t ptr) JL_NOTSAFEPOINT
 
 // Reject values that cannot be user-space longjmp targets. A wrong mangling
 // scheme otherwise turns both values into effectively random addresses.
-#if defined(_CPU_X86_64_) || defined(_CPU_RISCV64_)
+#if defined(_CPU_X86_64_) || defined(_CPU_RISCV64_) || defined(_CPU_LOONGARCH64_)
 #define JL_VA_USER_BITS 47
 #elif defined(_CPU_AARCH64_)
 // AArch64 uses its full unsigned VA range, including bit 47 on 48-bit kernels,
@@ -1555,6 +1564,62 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->pc = mc->regs[30];
     mc->regs[0] = val;
     return valid_longjmp_target(mc->sp, mc->pc);
+    #elif defined(_CPU_LOONGARCH64_)
+    // Based on glibc sysdeps/loongarch/setjmp.S and bits/setjmp.h:
+    //   __pc (offset 0): ra ($r1), mangled via PTR_MANGLE
+    //   __sp (offset 1): sp ($r3), mangled via PTR_MANGLE
+    //   __x  (offset 2): reserved
+    //   __fp (offset 3): fp/s9 ($r22)
+    //   __regs[0..8] (offsets 4..12): s0-s8 ($r23-$r31)
+    //   __fpregs[0..7] (offsets 13..20): fs0-fs7 ($f24-$f31, if not soft-float)
+    struct __jmp_buf_internal_tag *jbp = (*_ctx);
+    mc->__pc = jl_ptr_demangle(jbp->__pc);
+    mc->__gregs[1] = mc->__pc;                        // ra ($r1)
+    mc->__gregs[3] = jl_ptr_demangle(jbp->__sp);      // sp ($r3)
+    mc->__gregs[22] = jbp->__fp;                      // fp / s9 ($r22)
+    mc->__gregs[23] = jbp->__regs[0];                 // s0 ($r23)
+    mc->__gregs[24] = jbp->__regs[1];                 // s1 ($r24)
+    mc->__gregs[25] = jbp->__regs[2];                 // s2 ($r25)
+    mc->__gregs[26] = jbp->__regs[3];                 // s3 ($r26)
+    mc->__gregs[27] = jbp->__regs[4];                 // s4 ($r27)
+    mc->__gregs[28] = jbp->__regs[5];                 // s5 ($r28)
+    mc->__gregs[29] = jbp->__regs[6];                 // s6 ($r29)
+    mc->__gregs[30] = jbp->__regs[7];                 // s7 ($r30)
+    mc->__gregs[31] = jbp->__regs[8];                 // s8 ($r31)
+#ifndef __loongarch_soft_float
+    // Restore callee-saved FP registers fs0-fs7 ($f24-$f31) when a kernel
+    // signal frame has populated __extcontext. Synthetic ucontext_t values
+    // (e.g. memset in rec_backtrace_task) have SC_USED_FP cleared and zero
+    // bytes allocated for the flexible __extcontext[] member.
+    if (mc->__flags & SC_USED_FP) {
+        struct sctx_info *info = (struct sctx_info *)mc->__extcontext;
+        while (info->magic != 0) {
+            if (info->magic == FPU_CTX_MAGIC) {
+                struct fpu_context *fpu = (struct fpu_context *)(info + 1);
+                for (int i = 0; i < 8; i++)
+                    memcpy(&fpu->regs[24 + i], &jbp->__fpregs[i], sizeof(jbp->__fpregs[i]));
+                break;
+            }
+            else if (info->magic == LSX_CTX_MAGIC) {
+                struct lsx_context *lsx = (struct lsx_context *)(info + 1);
+                for (int i = 0; i < 8; i++)
+                    memcpy(&lsx->regs[2 * (24 + i)], &jbp->__fpregs[i], sizeof(jbp->__fpregs[i]));
+                break;
+            }
+            else if (info->magic == LASX_CTX_MAGIC) {
+                struct lasx_context *lasx = (struct lasx_context *)(info + 1);
+                for (int i = 0; i < 8; i++)
+                    memcpy(&lasx->regs[4 * (24 + i)], &jbp->__fpregs[i], sizeof(jbp->__fpregs[i]));
+                break;
+            }
+            if (info->size < sizeof(*info))
+                break;
+            info = (struct sctx_info *)((char *)info + info->size);
+        }
+    }
+#endif
+    mc->__gregs[4] = val;                             // a0 ($r4)
+    return valid_longjmp_target(mc->__gregs[3], mc->__pc);
     #elif defined(_CPU_RISCV64_)
     // https://github.com/bminor/glibc/blob/master/sysdeps/riscv/bits/setjmp.h
     // https://github.com/llvm/llvm-project/blob/7714e0317520207572168388f22012dd9e152e9e/libunwind/src/Registers.hpp -> Registers_riscv

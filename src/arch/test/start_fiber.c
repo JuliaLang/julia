@@ -71,6 +71,19 @@ __asm__(".text\n.p2align 2\n.globl " ASM_SYM(start_fiber_poisoned) "\n" ASM_SYM(
         "  mv s6, t0\n  mv s7, t0\n  mv s8, t0\n  mv s9, t0\n  mv s10, t0\n  mv s11, t0\n"
         "  mv ra, t0\n"
         "  tail " ASM_SYM(jl_start_fiber_on_stack) "\n");
+#elif defined(__loongarch__) && __loongarch_grlen == 64
+// tp ($r2) and $r21 are reserved
+__asm__(".text\n.p2align 2\n.globl " ASM_SYM(start_fiber_poisoned) "\n" ASM_SYM(start_fiber_poisoned) ":\n"
+        "  li.w $t0, 0x5a5a\n"
+        "  move $t1, $t0\n  move $t2, $t0\n  move $t3, $t0\n  move $t4, $t0\n"
+        "  move $t5, $t0\n  move $t6, $t0\n  move $t7, $t0\n  move $t8, $t0\n"
+        "  move $a2, $t0\n  move $a3, $t0\n  move $a4, $t0\n  move $a5, $t0\n"
+        "  move $a6, $t0\n  move $a7, $t0\n"
+        "  move $fp, $t0\n"
+        "  move $s0, $t0\n  move $s1, $t0\n  move $s2, $t0\n  move $s3, $t0\n"
+        "  move $s4, $t0\n  move $s5, $t0\n  move $s6, $t0\n  move $s7, $t0\n  move $s8, $t0\n"
+        "  move $ra, $t0\n"
+        "  b " ASM_SYM(jl_start_fiber_on_stack) "\n");
 #elif defined(__powerpc64__)
 // r2 (TOC) and r13 (thread pointer) are reserved
 __asm__(".text\n.p2align 2\n.globl " ASM_SYM(start_fiber_poisoned) "\n" ASM_SYM(start_fiber_poisoned) ":\n"
@@ -102,7 +115,7 @@ static __attribute__((noinline)) int frame_chain_ends_on_stack(void)
     for (int i = 0; i < 16; i++) {
         if (fp == NULL)
             return 1;
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch__)
         // RISC-V's frame pointer is the CFA, with the link two words below it.
         uintptr_t link = (uintptr_t)fp - 2 * sizeof(void*);
 #elif defined(__arm__) && defined(__GNUC__) && !defined(__clang__) && !defined(__thumb__)
@@ -165,7 +178,7 @@ static void run_fiber(void (*start)(char*, void (*)(void)), const char *how)
 // the task's first function, none. (GCC does not save the return address in a
 // function that does not return, which leaves start_fiber's frame record for a
 // frame-pointer walk incomplete on ARM, RISC-V and PowerPC.)
-#if defined(__arm__) || defined(__riscv) || defined(__powerpc64__)
+#if defined(__arm__) || defined(__riscv) || defined(__powerpc64__) || defined(__loongarch__)
 #define START_FIBER_FP_CHAIN 0
 #else
 #define START_FIBER_FP_CHAIN 1

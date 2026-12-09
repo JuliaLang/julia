@@ -209,6 +209,8 @@ struct TargetSpec {
                        tp::has_feature(diff, "zve64d");
         has_new_float16 = tp::has_feature(diff, "zfh");
         has_new_bfloat16 = tp::has_feature(diff, "zvfbfmin");
+#elif defined(_CPU_LOONGARCH64_)
+        has_new_simd = tp::has_feature(diff, "lsx") || tp::has_feature(diff, "lasx");
 #endif
     }
 

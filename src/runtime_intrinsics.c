@@ -257,7 +257,8 @@ JL_DLLEXPORT float julia_half_to_float(uint16_t param) {
 #if ((defined(__GNUC__) && __GNUC__ > 11) || \
      (defined(__clang__) && __clang_major__ > 14)) && \
     !defined(_CPU_PPC64_) && !defined(_CPU_PPC_) && \
-    !defined(_OS_WINDOWS_) && !defined(_CPU_RISCV64_)
+    !defined(_OS_WINDOWS_) && !defined(_CPU_RISCV64_) && \
+    !defined(_CPU_LOONGARCH64_)
     #define FLOAT16_ARG_TYPE _Float16
     #define FLOAT16_RET_TYPE _Float16
     #define FLOAT16_ARG_TO_UINT16(x) (*(uint16_t*)&(x))
@@ -402,7 +403,8 @@ float julia_bfloat_to_float(uint16_t param) JL_NOTSAFEPOINT {
      (defined(__clang__) && __clang_major__ > 16)) && \
     !defined(_CPU_PPC64_) && !defined(_CPU_PPC_) && \
     !(defined(__clang__) && (defined(_CPU_X86_64_) || defined(_CPU_X86_))) && \
-    !defined(_OS_WINDOWS_) && !defined(_CPU_RISCV64_)
+    !defined(_OS_WINDOWS_) && !defined(_CPU_RISCV64_) && \
+    !defined(_CPU_LOONGARCH64_)
     #define BFLOAT16_TYPE __bf16
     #define BFLOAT16_TO_UINT16(x) (*(uint16_t*)&(x))
     #define BFLOAT16_FROM_UINT16(x) (*(__bf16*)&(x))

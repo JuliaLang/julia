@@ -38,6 +38,8 @@ else ifeq ($(ARCH),powerpc64le)
 OPENSSL_TARGET := linux-ppc64le
 else ifeq ($(ARCH),riscv64)
 OPENSSL_TARGET := linux64-riscv64
+else ifeq ($(ARCH),loongarch64)
+OPENSSL_TARGET := linux64-loongarch64
 endif
 else
 OPENSSL_TARGET := unknown

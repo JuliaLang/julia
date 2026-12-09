@@ -18,6 +18,7 @@ using Test, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
     @test length(CPUID._cross_lookup_cpu("x86_64", "haswell").features) > 10
     @test length(CPUID._cross_lookup_cpu("aarch64", "cortex-a78").features) > 10
     @test length(CPUID._cross_lookup_cpu("riscv64", "sifive-u74").features) > 0
+    @test length(CPUID._cross_lookup_cpu("loongarch64", "la664").features) > 0
     @test isempty(CPUID._cross_lookup_cpu("x86_64", "nonexistent").features)
     @test isempty(CPUID._cross_lookup_cpu("badarch", "haswell").features)
 

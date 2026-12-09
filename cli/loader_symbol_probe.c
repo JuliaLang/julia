@@ -107,6 +107,11 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
 #define JL_ELF_MACHINE EM_ARM
 #elif defined(_CPU_RISCV64_)
 #define JL_ELF_MACHINE EM_RISCV
+#elif defined(_CPU_LOONGARCH64_)
+#ifndef EM_LOONGARCH
+#define EM_LOONGARCH 258
+#endif
+#define JL_ELF_MACHINE EM_LOONGARCH
 #elif defined(_CPU_PPC64_)
 #define JL_ELF_MACHINE EM_PPC64
 #elif defined(_CPU_PPC_)

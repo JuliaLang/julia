@@ -1143,6 +1143,9 @@ MCPU=native
 else ifneq (,$(findstring riscv64,$(ARCH)))
 # RISC-V doesn't have a native option
 $(error Building for RISC-V requires a specific MARCH to be set))
+else ifneq (,$(findstring loongarch64,$(ARCH)))
+MARCH=loongarch64
+MTUNE=loongarch64
 else
 MARCH=native
 MTUNE=native
@@ -1210,6 +1213,9 @@ endif
 ifneq (,$(findstring arm,$(ARCH)))
 DIST_ARCH:=arm
 endif
+ifneq (,$(findstring loongarch64,$(ARCH)))
+DIST_ARCH:=loongarch64
+endif
 ifneq (,$(findstring riscv64,$(ARCH)))
 DIST_ARCH:=riscv64
 endif
@@ -1233,6 +1239,11 @@ endif
 
 # If we are running on riscv64, set certain options automatically
 ifneq (,$(findstring riscv64,$(ARCH)))
+OPENBLAS_DYNAMIC_ARCH:=1
+BINARY:=64
+endif
+
+ifneq (,$(findstring loongarch64,$(ARCH)))
 OPENBLAS_DYNAMIC_ARCH:=1
 BINARY:=64
 endif
@@ -1389,7 +1400,7 @@ endif
 # and such already assume this, but `patchelf` seems to be behind the times.  We
 # explicitly tell it to use this large page size so that when we rewrite rpaths and
 # such, we don't accidentally create incorrectly-aligned sections in our ELF files.
-ifneq (,$(filter $(ARCH),aarch64 powerpc64le))
+ifneq (,$(filter $(ARCH),aarch64 powerpc64le loongarch64))
 PATCHELF += --page-size 65536
 endif
 

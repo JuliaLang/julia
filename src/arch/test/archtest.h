@@ -159,7 +159,7 @@ static __attribute__((noinline)) void get_fp_backtrace(backtrace_t *bt)
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     while (fp != 0 && bt->n < (int)(sizeof(bt->ips) / sizeof(bt->ips[0]))) {
         uintptr_t *f = (uintptr_t*)fp, next, ra;
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch__)
         // the frame pointer is the frame's CFA, with the record just below it
         next = f[-2];
         ra = f[-1];

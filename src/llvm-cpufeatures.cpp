@@ -83,6 +83,13 @@ static bool have_fma(StringRef typ, const MCSubtargetInfo &STI, const Triple &TT
             return STI.checkFeatures("+zfh");
         return false;
     }
+    if (TT.isLoongArch()) {
+        if (typ == "f32")
+            return STI.checkFeatures("+f");
+        if (typ == "f64")
+            return STI.checkFeatures("+d");
+        return false;
+    }
     return false;
 }
 

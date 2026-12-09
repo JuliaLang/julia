@@ -28,6 +28,7 @@
  *          _CPU_AARCH64_
  *          _CPU_ARM_
  *          _CPU_RISCV64_
+ *          _CPU_LOONGARCH64_
  *          _CPU_WASM_
  */
 
@@ -107,6 +108,8 @@
 #define _CPU_AARCH64_
 #elif defined(__arm__) || defined(_M_ARM)
 #define _CPU_ARM_
+#elif defined(__loongarch__) && __loongarch_grlen == 64
+#define _CPU_LOONGARCH64_
 #elif defined(__riscv) && __riscv_xlen == 64
 #define _CPU_RISCV64_
 #elif defined(__PPC64__)

@@ -1477,6 +1477,19 @@ namespace {
         options.MCOptions.ABIName = "lp64";
 #endif
 #endif
+
+#if defined(_CPU_LOONGARCH64_)
+    // LoongArch: detect float ABI via compiler-defined macros
+#if defined(__loongarch_soft_float)
+    options.MCOptions.ABIName = "lp64s";
+#elif defined(__loongarch_single_float)
+    options.MCOptions.ABIName = "lp64f";
+#elif defined(__loongarch_double_float) || defined(__loongarch_hard_float)
+    options.MCOptions.ABIName = "lp64d";
+#else
+    options.MCOptions.ABIName = "lp64d";
+#endif
+#endif
         auto [TheCPU, FeaturesStr] = jl_get_llvm_target(jl_options.cpu_target, jl_generating_output());
         std::string errorstr;
         const Target *TheTarget = TargetRegistry::lookupTarget("", TheTriple, errorstr);
@@ -1495,6 +1508,10 @@ namespace {
 #endif
         if (TheTriple.isAArch64())
             codemodel = CodeModel::Small;
+        else if (TheTriple.isLoongArch())
+            // On LoongArch64, JITLink supports Medium code model relocations
+            // (R_LARCH_CALL36 / GOT_PC), whereas Large relocations are not yet supported.
+            codemodel = CodeModel::Medium;
         // Generate simpler code for JIT
         Reloc::Model relocmodel = Reloc::Static;
         if (TheTriple.isRISCV()) {

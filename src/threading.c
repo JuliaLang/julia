@@ -24,7 +24,7 @@
 #  if defined(_CPU_X86_64_) || defined(_CPU_X86_)
 #    define JL_ELF_TLS_VARIANT 2
 #    define JL_ELF_TLS_INIT_SIZE 0
-#  elif defined(_CPU_RISCV64_)
+#  elif defined(_CPU_RISCV64_) || defined(_CPU_LOONGARCH64_)
 // The thread pointer points just past the TCB, at the first static TLS block.
 #    define JL_ELF_TLS_VARIANT 1
 #    define JL_ELF_TLS_INIT_SIZE 0
@@ -800,6 +800,8 @@ static void jl_check_tls(void) JL_NOTSAFEPOINT
     asm("mrs %0, tpidr_el0" : "=r"(tp));
 #elif defined(__ARM_ARCH) && __ARM_ARCH >= 7
     asm("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));
+#elif defined(_CPU_LOONGARCH64_)
+    asm("move %0, $tp" : "=r"(tp));
 #elif defined(_CPU_RISCV64_)
     asm("mv %0, tp" : "=r"(tp));
 #else

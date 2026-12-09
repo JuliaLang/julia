@@ -98,7 +98,7 @@ const int CALL_RANGE = 32;
 const int CALL_RANGE = 28;
 #elif defined(_CPU_ARM_)
 const int CALL_RANGE = 26;
-#elif defined(_CPU_RISCV64_)
+#elif defined(_CPU_RISCV64_) || defined(_CPU_LOONGARCH64_)
 const int CALL_RANGE = 32;
 #elif defined(_CPU_PPC64_)
 const int CALL_RANGE = 26;

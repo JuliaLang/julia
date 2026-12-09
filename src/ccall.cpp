@@ -417,6 +417,7 @@ static bool is_vector_type(jl_datatype_t *dt) JL_CANSAFEPOINT
 
 #include "abi_arm.cpp"
 #include "abi_aarch64.cpp"
+#include "abi_loongarch64.cpp"
 #include "abi_riscv.cpp"
 #include "abi_ppc64le.cpp"
 #include "abi_win32.cpp"
@@ -442,6 +443,8 @@ static bool is_vector_type(jl_datatype_t *dt) JL_CANSAFEPOINT
   typedef ABI_ARMLayout DefaultAbiState;
 #elif defined _CPU_AARCH64_
   typedef ABI_AArch64Layout DefaultAbiState;
+#elif defined _CPU_LOONGARCH64_
+  typedef ABI_LoongArchLayout DefaultAbiState;
 #elif defined _CPU_RISCV64_
   typedef ABI_RiscvLayout DefaultAbiState;
 #elif defined _CPU_PPC64_
@@ -1325,7 +1328,7 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
                 // small integer arguments. Small means narrower than 32 bits,
                 // as for `_BitInt(N)` in C, although `sizeof` rounds up to 4.
                 jl_datatype_t *bt = (jl_datatype_t*)tti;
-                if (jl_datatype_size(bt) == 4 && ctx->TargetTriple.isRISCV64()) {
+                if (jl_datatype_size(bt) == 4 && (ctx->TargetTriple.isRISCV64() || ctx->TargetTriple.isLoongArch64())) {
                     // RISC-V sign-extends all 32-bit arguments to XLEN, and clang
                     // counts any type stored in 4 bytes as 32-bit here.
                     ab.addAttribute(Attribute::SExt);
@@ -1375,7 +1378,7 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
                     pat = getDoubleTy(lrt->getContext());
                 ab.removeAttribute(Attribute::SExt);
                 ab.removeAttribute(Attribute::ZExt);
-                if (ctx->TargetTriple.isRISCV64() && pat->isIntegerTy() &&
+                if ((ctx->TargetTriple.isRISCV64() || ctx->TargetTriple.isLoongArch64()) && pat->isIntegerTy() &&
                         pat->getPrimitiveSizeInBits() <= 32) {
                     // RISC-V applies the same XLEN extension to variadic integers.
                     ab.addAttribute(Attribute::SExt);
@@ -1395,7 +1398,7 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
     // If return value is boxed it must be non-null.
     if (retboxed)
         RetAttrs = RetAttrs.addAttribute(LLVMCtx, Attribute::NonNull);
-    else if (ctx->TargetTriple.isRISCV64() && rt != jl_bottom_type &&
+    else if ((ctx->TargetTriple.isRISCV64() || ctx->TargetTriple.isLoongArch64()) && rt != jl_bottom_type &&
              jl_is_primitivetype(rt) && lrt->isIntegerTy()) {
         // RISC-V returns integers as if passed as the first named argument.
         size_t sz = jl_datatype_size(rt);
