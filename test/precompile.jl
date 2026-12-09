@@ -2101,6 +2101,34 @@ precompile_test_harness("Module immediate serialization") do load_path
     end
 end
 
+# Issue #65562: a submodule that is no longer bound under its name (here, its binding was
+# deleted and the name defined again) is still in the worklist, so it is saved, but the
+# pre-save walk over the module tree does not visit it, so its bindings may never have been
+# resolved. (`OldSub` only lets the test reach it.)
+precompile_test_harness("Deleted submodule") do load_path
+    write(joinpath(load_path, "DeletedSubmodule.jl"),
+        """
+        module DeletedSubmodule
+            module Sub
+                g() = sin
+            end
+            const OldSub = Sub
+            Base.delete_binding(@__MODULE__, :Sub)
+            module Sub
+                h() = cos
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("DeletedSubmodule")) isa Tuple
+    (@eval (using DeletedSubmodule))
+    invokelatest() do
+        @test DeletedSubmodule.OldSub !== DeletedSubmodule.Sub
+        @test DeletedSubmodule.OldSub.g() === sin
+        @test DeletedSubmodule.Sub.h() === cos
+        @test !isdefined(DeletedSubmodule.Sub, :g)
+    end
+end
+
 precompile_test_harness("PkgCacheInspector") do load_path
     # Test functionality needed by PkgCacheInspector.jl
     write(joinpath(load_path, "PCI.jl"),

@@ -1056,8 +1056,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         }
     }
     if (s->incremental && jl_is_binding_partition(v)) {
-        // Partitions that have ended cannot be reached after loading (they are written
-        // with an empty world range), so leave them out of the chain.
+        // Drop binding partitions that have been replaced. Their world ages
+        // are only meaningful in the current session. The worlds they refer to
+        // will not exist after loading this image, so drop them from the chain.
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
         jl_value_t *next = (jl_value_t*)jl_atomic_load_relaxed(&bpart->next);
         while (next && jl_is_binding_partition(next) &&
@@ -5042,6 +5043,8 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
                     if ((jl_value_t*)b == jl_nothing)
                         continue;
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
+                    if (!bpart)
+                        continue;
                     if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
                         unchanged_implicit = all_usings_unchanged_implicit(mod);
                     }
