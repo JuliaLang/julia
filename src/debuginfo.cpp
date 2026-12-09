@@ -894,7 +894,10 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
 
 // GOAL: Read debuginfo from file
     jl_object_file_entry_t entry{nullptr, nullptr, 0, nullptr};
-    auto success = getJITDebugRegistry().get_objfile_map()->emplace(fbase, entry);
+    // Keep the map locked until the entry is filled in. A lookup on another thread would
+    // otherwise find the empty entry while this one reads the file.
+    auto objfilemap = getJITDebugRegistry().get_objfile_map();
+    auto success = objfilemap->emplace(fbase, entry);
     if (!success.second)
         // Return cached value
         return success.first->second;
@@ -1013,7 +1016,7 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
 
         entry = {debugobj, context, slide, new std::map<uintptr_t, StringRef, std::greater<size_t>>()};
         // update cache
-        (*getJITDebugRegistry().get_objfile_map())[fbase] = entry;
+        success.first->second = entry;
     }
     else {
         // TODO: report the error instead of silently consuming it?
