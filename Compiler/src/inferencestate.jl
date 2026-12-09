@@ -294,6 +294,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     ip::BitSet#=TODO BoundedMinPrioritySet=# # current active instruction pointers
     handler_info::Union{Nothing,HandlerInfo{TryCatchFrame}}
     ssavalue_uses::SSAUses # ssavalue sparsity and restart info
+    slot_defs::SSAUses # the statements that assign each slot (see `find_slot_defs`)
     # Per-basic-block entry state. `nothing` if the BB has not been analyzed yet.
     # Populated lazily during the main inference loop by `update_bbstate!`, which merges
     # the current exit state into each successor. Both the variable-type table and the
@@ -381,6 +382,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         stmt_info = CallInfo[ NoCallInfo() for _ = 1:nstmts ]
 
         nslots = length(src.slotflags)
+        slot_defs = find_slot_defs(code, nslots)
         slottypes = Vector{Any}(undef, nslots)
         bb_saw_latestworld = Bool[false for _ = 1:length(cfg.blocks)]
         bb_vartable1 = VarTable(undef, nslots)
@@ -433,7 +435,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
-            currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
+            currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
             tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
             parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
