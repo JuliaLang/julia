@@ -7622,6 +7622,23 @@ end
 @test !Compiler.is_nothrow(Base.infer_effects(new_too_few_args, ()))
 @test Base.infer_exception_type(new_too_few_args_badarg, ()) == ErrorException
 @test Base.infer_return_type(new_too_many_args, ()) === Union{}
+@test Base.infer_exception_type(new_too_many_args, ()) == ErrorException
+mutable struct NewArgCountPartial
+    x::Int
+    y::Any
+    NewArgCountPartial(x) = new(x)
+end
+@eval new_min_args() = $(Expr(:new, NewArgCountPartial, 1))
+@eval new_below_min_args() = $(Expr(:new, NewArgCountPartial))
+@test Base.infer_return_type(new_min_args, ()) === NewArgCountPartial
+@test Compiler.is_nothrow(Base.infer_effects(new_min_args, ()))
+@test Base.infer_return_type(new_below_min_args, ()) === Union{}
+@test Base.infer_exception_type(new_below_min_args, ()) == ErrorException
+# with an inexact type, `:new` may also throw a `TypeError` for the type itself
+@eval new_too_few_args_inexact(T) = $(Expr(:new, :T, 1))
+@test Base.infer_return_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) === Union{}
+@test Base.infer_exception_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) ==
+    Union{ErrorException,TypeError}
 
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})

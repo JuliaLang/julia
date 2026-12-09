@@ -4329,7 +4329,7 @@ end
 
 # compiled code throws like the interpreter when given fewer arguments than the fields
 # that are always initialized or more arguments than fields, whether or not the result is
-# used, and also when `:new` is not inferred to throw
+# used
 struct C
     a::Int
     b::Any
@@ -4338,12 +4338,22 @@ mutable struct D
     a::Any
     b::Any
 end
+mutable struct E
+    a::Int
+    b::Any
+    E(a) = new(a)
+end
 @eval f4() = $(Expr(:new, C, 1))
 @eval f5() = ($(Expr(:new, C, 1)); nothing)
 @eval f6() = $(Expr(:new, C, 1, 2, 3))
+@eval f7() = $(Expr(:new, E, 1))
+@eval f8() = $(Expr(:new, E))
 @test_throws ErrorException("invalid struct allocation") f4()
 @test_throws ErrorException("invalid struct allocation") f5()
 @test_throws ErrorException("invalid struct allocation") f6()
+@test f7().a == 1 && !isdefined(f7(), :b)
+@test_throws ErrorException("invalid struct allocation") f8()
+# also when `:new` is not inferred to throw
 let ir = first(only(Base.code_ircode(a -> D(a, a), (Int,))))
     ir.argtypes[1] = Tuple{}
     args = ir.stmts.stmt[findfirst(stmt -> Meta.isexpr(stmt, :new), ir.stmts.stmt)].args
