@@ -64,6 +64,10 @@ Language changes
   no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
   `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
+* Redefining a constant (including a module or a type) with a different value during incremental
+  precompilation is an error, as is overwriting a method; the package is then not precompiled. Such
+  a redefinition is usually caused by `include`ing a file twice. Explicitly deleting the binding
+  with `Base.delete_binding` before defining it again remains permitted ([#65562]).
 
 Compiler/Runtime improvements
 -----------------------------

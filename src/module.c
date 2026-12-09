@@ -653,6 +653,20 @@ jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint32_t editio
 }
 
 
+// Policy check (like method overwriting during precompilation, see gf.c): refuse to
+// redefine a constant, e.g. by a second `const`, `struct` or `module` definition of the
+// same name with a different value, which is most likely a duplicate `include`. This does
+// not apply to explicit binding changes such as `Base.delete_binding`.
+static void check_precompile_const_redefinition(jl_binding_t *b) JL_CANSAFEPOINT
+{
+    if (!(jl_options.incremental && jl_generating_output()))
+        return;
+    jl_printf(JL_STDERR, "ERROR: Redefinition of constant `%s.%s` is not permitted during Module precompilation "
+              "(check for duplicate calls to `include`). Use `__precompile__(false)` to opt-out of precompilation.\n",
+              jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
+    jl_throw(jl_precompilable_error);
+}
+
 // Precondition: world_counter_lock is held
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
     jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val,
@@ -677,6 +691,12 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
             if (val == old || (val && old && jl_egal(val, old))) {
                 new_bpart = bpart;
                 break;
+            }
+            // Giving a value to `const x` (declared without one) is not a redefinition
+            if (kind != PARTITION_KIND_UNDEF_CONST) {
+                // Report the semantic restriction (on closed modules) before the policy one
+                check_safe_newbinding(b->globalref->mod, b->globalref->name);
+                check_precompile_const_redefinition(b);
             }
         } else if (jl_bkind_is_some_explicit_import(kind)) {
             jl_errorf("cannot declare %s.%s constant; it was already declared as an import",
