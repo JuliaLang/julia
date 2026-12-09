@@ -589,6 +589,29 @@ JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
     // will throw the appropriate error.
 }
 
+// The library of a foreign symbol given by its name only (see jl_dlfind), setting `*f_name` to
+// the name to look it up by: an exported runtime function by its internal (i-prefixed) name
+JL_DLLEXPORT const char *jl_dlfind_foreignsymbol(const char **f_name)
+{
+    const char *name = *f_name;
+    // Only the runtime's exported jl_ functions have an i-prefixed name (see
+    // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+    // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+    // its message reading the environment, which another thread may be changing.
+    if (strncmp(name, "jl_", 3) == 0) {
+        size_t len = strlen(name);
+        char *iname = (char*)alloca(len + 2);
+        iname[0] = 'i';
+        memcpy(iname + 1, name, len + 1);
+        void *dummy;
+        if (jl_dlsym(jl_libjulia_internal_handle, iname, &dummy, 0, 0)) {
+            *f_name = jl_symbol_name(jl_symbol(iname));
+            return JL_LIBJULIA_INTERNAL_DL_LIBNAME;
+        }
+    }
+    return jl_dlfind(name);
+}
+
 #ifdef __cplusplus
 }
 #endif

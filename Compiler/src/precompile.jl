@@ -460,6 +460,17 @@ struct ImageCode
     ci_order::Vector{Any}        # CIs to store in the method caches, in order
     ext_foreign_cis::Vector{Any} # CIs of foreign interpreters to add to a package image
     package_image::Bool # whether this code links other images' code
+    srcs::IdDict{CodeInstance,CodeInfo} # the CodeInfo of each CodeInstance of `codeinfos`
+    function ImageCode(codeinfos::Vector{Any}, ci_order::Vector{Any}, ext_foreign_cis::Vector{Any},
+                       package_image::Bool)
+        # `codeinfos` has a CodeInstance followed by its CodeInfo, or an svec for a ccallable
+        srcs = IdDict{CodeInstance,CodeInfo}()
+        for i = 1:length(codeinfos)
+            ci = codeinfos[i]
+            ci isa CodeInstance && (srcs[ci] = codeinfos[i + 1]::CodeInfo)
+        end
+        return new(codeinfos, ci_order, ext_foreign_cis, package_image, srcs)
+    end
 end
 
 # empty code (used e.g. for images with no native code)
@@ -493,6 +504,114 @@ function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::B
     finally
         ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start, 0)
     end
+end
+
+"""
+    Compiler.ForeignSymbolRef
+
+A `ccall` or `cglobal` of the native code of an image: statement `stmt` of the code of `ci`.
+"""
+struct ForeignSymbolRef
+    ci::CodeInstance
+    stmt::Int
+end
+
+# Whether `name`, given with no library, is in Julia's own libraries (as for codegen)
+function in_julia_runtime(name::Symbol)
+    f_name = Ref(unsafe_convert(Ptr{UInt8}, name))
+    lib = ccall(:jl_dlfind_foreignsymbol, Ptr{UInt8}, (Ref{Ptr{UInt8}},), f_name)
+    # JL_EXE_LIBNAME, JL_LIBJULIA_DL_LIBNAME and JL_LIBJULIA_INTERNAL_DL_LIBNAME
+    return UInt(1) <= UInt(lib) <= UInt(3)
+end
+
+# The symbol of a foreignsymbol spec, or `nothing` unless it is a constant
+function foreignsymbol_const_symbol(@nospecialize(spec), src::CodeInfo)
+    types = foreignsymbol_type(spec, src)
+    types === nothing && return nothing # a function pointer
+    symbol_type = types[1]
+    symbol_type isa Const && symbol_type.val isa Union{Symbol,String} || return nothing
+    return Symbol(symbol_type.val)
+end
+
+# The constant symbol and library of a foreignsymbol spec, or `nothing` unless both are
+# constants and the symbol is not Julia's own
+function foreignsymbol_const(@nospecialize(spec), src::CodeInfo)
+    symbol = foreignsymbol_const_symbol(spec, src)
+    symbol === nothing && return nothing
+    library_type = (foreignsymbol_type(spec, src)::Tuple)[2]
+    if library_type === nothing
+        in_julia_runtime(symbol) && return nothing
+        return symbol, nothing
+    end
+    library_type isa Const || return nothing
+    library = library_type.val
+    library isa Symbol && (library = String(library))
+    return symbol, library
+end
+
+# Whether a foreigncall is an `llvmcall`, which names an LLVM intrinsic or function
+function is_llvmcall(x::Expr)
+    cconv = x.args[5]
+    cconv isa QuoteNode || return false
+    cc = cconv.value
+    cc isa Tuple && (cc = first(cc)) # (cconv, effects, gc_safe[, cancel_guard])
+    return cc === :llvmcall
+end
+
+# The kind of foreign symbol reference of a statement, or `nothing`
+function foreign_ref_kind(@nospecialize(x))
+    isexpr(x, :foreigncall) && isexpr(x.args[1], :tuple) && !is_llvmcall(x) && return :ccall
+    isexpr(x, :foreignglobal) && isexpr(x.args[1], :tuple) && return :cglobal
+    return nothing
+end
+
+"""
+    Compiler.foreign_symbol_refs(code::ImageCode) -> Vector{Compiler.ForeignSymbolRef}
+
+The `ccall`s and `cglobal`s of a symbol (not of a function pointer) that the native code of
+`code` contains. See [`Compiler.resolve_foreign_symbol`](@ref) for the symbol of each.
+"""
+function foreign_symbol_refs(code::ImageCode)
+    refs = ForeignSymbolRef[]
+    codeinfos = code.codeinfos
+    for i = 1:length(codeinfos)
+        ci = codeinfos[i]
+        ci isa CodeInstance || continue
+        code.package_image && ci_from_image(ci) && continue # not compiled into this image
+        src = codeinfos[i + 1]::CodeInfo
+        for (stmt, x) in enumerate(src.code)
+            foreign_ref_kind(x) === nothing || push!(refs, ForeignSymbolRef(ci, stmt))
+        end
+    end
+    return refs
+end
+
+function foreign_ref_src(code::ImageCode, ref::ForeignSymbolRef)
+    src = get(code.srcs, ref.ci, nothing)
+    if src !== nothing && !(code.package_image && ci_from_image(ref.ci))
+        1 <= ref.stmt <= length(src.code) && foreign_ref_kind(src.code[ref.stmt]) !== nothing &&
+            return src
+    end
+    throw(ArgumentError("not a foreign symbol reference of the code: $(Base.repr(ref))"))
+end
+
+"""
+    Compiler.resolve_foreign_symbol(code::ImageCode, ref::Compiler.ForeignSymbolRef)
+        -> Union{Nothing, @NamedTuple{kind::Symbol, symbol::Symbol, library::Any}}
+
+The foreign symbol that `ref` uses: `kind` is `:ccall` or `:cglobal`, `symbol` is the
+symbol's name, and `library` is its library as the code gives it (a library object such as a
+`Libdl.LazyLibrary`, a name as a `String`, or `nothing` for none). `nothing` if the name or
+library is only known at runtime, or the symbol is one of Julia's own: those are always looked
+up at runtime.
+"""
+function resolve_foreign_symbol(code::ImageCode, ref::ForeignSymbolRef)
+    src = foreign_ref_src(code, ref)
+    x = src.code[ref.stmt]::Expr
+    target = foreignsymbol_const(x.args[1], src)
+    target === nothing && return nothing
+    symbol, library = target
+    return (; kind = foreign_ref_kind(x)::Symbol, symbol, library)
 end
 
 """

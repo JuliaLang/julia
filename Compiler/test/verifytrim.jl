@@ -272,3 +272,54 @@ let roots = trim_on_load_roots()
     @test occursin("ParametricTrimOnLoad", desc.desc)
     @test !occursin("(::TrimOnLoad)", desc.desc)
 end
+
+# the foreign symbol references of the code of an image
+const record_bundled_lib = Base.Libc.Libdl.LazyLibrary(
+    Base.Libc.Libdl.BundledLazyLibraryPath("libtrimrecord.so"))
+record_bundled() = ccall((:trim_record_f, record_bundled_lib), Cint, ()) +
+                   ccall((:trim_record_f, record_bundled_lib), Cint, ())
+record_named() = ccall((:trim_record_g, :libtrimrecord), Cint, ())
+record_unnamed() = ccall(:trim_record_n, Cint, ())
+record_cglobal() = cglobal((:trim_record_v, record_bundled_lib))
+global record_libname::String = "libtrimrecord"
+record_typed_name() = ccall((:trim_record_h, record_libname), Cint, ())
+record_runtime() = ccall(:jl_get_current_task, Any, ())
+record_llvmcall(x::Int64) = ccall("llvm.ctpop.i64", llvmcall, Int64, (Int64,), x)
+
+let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled)}),
+                                     Core.svec(Cint, Tuple{typeof(record_named)}),
+                                     Core.svec(Cint, Tuple{typeof(record_unnamed)}),
+                                     Core.svec(Ptr{Cvoid}, Tuple{typeof(record_cglobal)}),
+                                     Core.svec(Cint, Tuple{typeof(record_typed_name)}),
+                                     Core.svec(Any, Tuple{typeof(record_runtime)}),
+                                     Core.svec(Int64, Tuple{typeof(record_llvmcall), Int64})],
+                                 [Base.get_world_counter()], true, false)[1]
+    code = Compiler.ImageCode(infos, Any[], Any[], false)
+    refs = Compiler.foreign_symbol_refs(code)
+    refs_in(f) = filter(ref -> ref.ci.def.def.sig <: Tuple{typeof(f), Vararg}, refs)
+    syms = [Compiler.resolve_foreign_symbol(code, ref) for ref in refs]
+    refs_of(symbol) = [ref for (ref, sym) in zip(refs, syms) if sym !== nothing && sym.symbol === symbol]
+    sym_of(symbol) = Compiler.resolve_foreign_symbol(code, only(refs_of(symbol)))
+    # each reference is its own statement
+    f = refs_of(:trim_record_f)
+    @test length(f) == 2 && f[1].ci === f[2].ci && f[1].stmt != f[2].stmt
+    for (ref, sym) in zip(refs, syms)
+        i = findfirst(x -> x === ref.ci, infos)
+        stmt = (infos[i + 1]::Core.CodeInfo).code[ref.stmt]
+        @test Meta.isexpr(stmt, (:foreigncall, :foreignglobal))
+        sym === nothing || @test Meta.isexpr(stmt, sym.kind === :ccall ? :foreigncall : :foreignglobal)
+    end
+    @test sym_of(:trim_record_v).kind === :cglobal
+    @test sym_of(:trim_record_v).library === record_bundled_lib
+    # a library name is a `String`
+    @test sym_of(:trim_record_g).library == "libtrimrecord"
+    @test sym_of(:trim_record_n).library === nothing
+    # a library known only at runtime, and Julia's own symbols, are listed but not resolved
+    for f in (record_typed_name, record_runtime)
+        @test Compiler.resolve_foreign_symbol(code, only(refs_in(f))) === nothing
+    end
+    # an llvmcall is not a reference
+    @test isempty(refs_in(record_llvmcall))
+    # a statement that is not a reference
+    @test_throws ArgumentError Compiler.resolve_foreign_symbol(code, Compiler.ForeignSymbolRef(f[1].ci, 10^6))
+end
