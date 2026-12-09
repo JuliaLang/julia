@@ -1864,9 +1864,10 @@ types of AST object inside, and even may sometimes evaluate and interpolate any
 quoted(@nospecialize(x)) = isa_ast_node(x) ? QuoteNode(x) : x
 
 # Implementation of generated functions
-function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool, loc::LineNumberNode)
+function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
+                                    loc::LineNumberNode, world::UInt)
     ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
-               defmod, ex, typemax(Csize_t), 0, loc)[1]
+               defmod, ex, world, 0, loc)[1]
     if !isa(ci, CodeInfo)
         if isa(ci, Expr) && ci.head === :error
             msg = ci.args[1]
@@ -1908,5 +1909,6 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
         Expr(:toplevel_pure, lam),
         source.module,
         source.isva,
-        loc)
+        loc,
+        world)
 end
