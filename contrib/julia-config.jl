@@ -10,11 +10,6 @@ const options = [
     "--allflags"
 ];
 
-function shell_escape(str)
-    str = replace(str, "'" => "'\\''")
-    return "'$str'"
-end
-
 function libDir()
     return if Base.isdebugbuild()
         dirname(abspath(Libdl.dlpath("libjulia-debug")))
@@ -30,7 +25,7 @@ function includeDir()
 end
 
 function ldflags()
-    fl = "-L$(shell_escape(libDir()))"
+    fl = "-L$(Base.shell_escape_posixly(libDir()))"
     if Sys.iswindows()
         fl = fl * " -Wl,--stack,8388608"
     elseif !Sys.isapple()
@@ -45,7 +40,7 @@ function ldrpath()
     else
         "julia"
     end
-    return "-Wl,-rpath,$(shell_escape(private_libDir())) -Wl,-rpath,$(shell_escape(libDir())) -l$libname"
+    return "-Wl,-rpath,$(Base.shell_escape_posixly(private_libDir())) -Wl,-rpath,$(Base.shell_escape_posixly(libDir())) -l$libname"
 end
 
 function ldlibs(; rpath::Bool=true)
@@ -56,9 +51,9 @@ function ldlibs(; rpath::Bool=true)
     end
     if Sys.isunix()
         if rpath
-            return "-L$(shell_escape(private_libDir())) $(ldrpath())"
+            return "-L$(Base.shell_escape_posixly(private_libDir())) $(ldrpath())"
         else
-            return "-L$(shell_escape(private_libDir()))"
+            return "-L$(Base.shell_escape_posixly(private_libDir()))"
         end
     else
         return "-l$libname -lopenlibm"
@@ -68,7 +63,7 @@ end
 function cflags()
     flags = IOBuffer()
     print(flags, "-std=gnu11")
-    include = shell_escape(includeDir())
+    include = Base.shell_escape_posixly(includeDir())
     print(flags, " -I", include)
     if Sys.isunix()
         print(flags, " -fPIC")
