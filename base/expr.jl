@@ -1866,6 +1866,9 @@ quoted(@nospecialize(x)) = isa_ast_node(x) ? QuoteNode(x) : x
 # Implementation of generated functions
 function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
                                     loc::LineNumberNode, world::UInt)
+    # TODO: This is the wrong world to pass to lowering (we actually want the
+    # TLS/@generated age) but historically we've exposed "when" the generator
+    # runs by allowing it to use macros defined in later worlds.  See #65558.
     ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
                defmod, ex, world, 0, loc)[1]
     if !isa(ci, CodeInfo)

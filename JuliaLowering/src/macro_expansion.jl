@@ -238,11 +238,7 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     mctx = MacroContext(st)
     f = eval_macro_name(ctx, mctx, st[1])
     raw_args = st[2:end]
-    # `ctx.world === typemax(UInt)` is a sentinel for "latest world"
-    world = ctx.world === typemax(UInt) ? Base.get_world_counter() : ctx.world
-    getmethod(argt) = let ms = methods_in_world(f, argt, world, st)
-        isempty(ms) ? nothing : (ms[1]::Core.MethodMatch).method
-    end
+    getmethod(argt) = macro_method(f, argt, ctx.world, st)
     new_m, old_m, any_new_m = nothing, nothing, false
     method = new_m = getmethod(Tuple{typeof(mctx), typeof.(raw_args)...})
     if new_m === nothing

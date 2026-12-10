@@ -2166,4 +2166,12 @@ end
         end
         gx_nt((1, 2))
     end"""; edition) == 3
+    @test jl_eval(test_mod, """begin
+        @generated function gx_inline_nt(x::NTuple{N}) where N
+            @legacy_quote_to_syntax quote
+                @inline Base.Cartesian.@ntuple(\$N, i -> x[i] + 1)
+            end
+        end
+        gx_inline_nt((1, 2))
+    end"""; edition) == (2, 3)
 end
