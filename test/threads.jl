@@ -433,6 +433,44 @@ end
     close(t)
 end
 
+@testset "exit while other threads run LLVM" begin
+    # exit() runs the C++ static destructors of LLVM, which must not happen under a thread
+    # that is still compiling (#65497)
+    program = raw"""
+        compiled = Threads.Atomic{Int}(0)
+        for _ in 1:3
+            Threads.@spawn while true
+                f = @eval x -> x * $(rand(Int)) + 1
+                Base.invokelatest(f, 1)
+                Threads.atomic_add!(compiled, 1)
+            end
+        end
+        while compiled[] < 30
+            sleep(0.001)
+        end
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=4 -e $program`
+    timeouts = 0
+    for _ in 1:20
+        errors = IOBuffer()
+        proc = run(pipeline(cmd; stdout, stderr=errors); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        exited = success(proc)
+        close(t)
+        @test exited
+        # a thread that crashes during exit() does not always change the exit status
+        lines = split(String(take!(errors)), '\n'; keepempty=false)
+        timeouts += any(startswith("WARNING: timed out waiting"), lines)
+        filter!(!startswith("WARNING: timed out waiting"), lines)
+        @test lines == []
+        exited && isempty(lines) || break
+    end
+    # exit may give up on a slow machine, but not as a rule
+    @test timeouts < 10
+end
+
 @testset "event loop thread wakeup with busy workers" begin
     # A timer or `@threadcall` started on a pool whose threads never sleep must still
     # get serviced by the event loop thread (#63882).

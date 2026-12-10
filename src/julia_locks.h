@@ -111,6 +111,9 @@ JL_DLLEXPORT void jl_unlock_value(jl_mutex_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_lock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_unlock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
 
+JL_DLLEXPORT int8_t jl_llvm_region_enter(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_llvm_region_leave(jl_ptls_t ptls, int8_t old) JL_NOTSAFEPOINT;
+
 #ifdef __cplusplus
 }
 
@@ -140,6 +143,17 @@ public:
     void wait(std::condition_variable& cond) JL_NOTSAFEPOINT {
         cond.wait(native);
     }
+};
+
+// C++ shim around jl_llvm_region_enter and jl_llvm_region_leave
+class jl_llvm_region {
+    jl_ptls_t ptls;
+    int8_t old;
+public:
+    jl_llvm_region() JL_NOTSAFEPOINT : ptls(jl_current_task->ptls), old(jl_llvm_region_enter(ptls)) {}
+    jl_llvm_region(const jl_llvm_region &) = delete;
+    jl_llvm_region &operator=(const jl_llvm_region &) = delete;
+    ~jl_llvm_region() JL_NOTSAFEPOINT { jl_llvm_region_leave(ptls, old); }
 };
 #endif
 
