@@ -424,6 +424,28 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     return (false, true, true)
 end
 
+# `new_opaque_closure` throws unless the value of `argt` is a tuple `DataType`, but a
+# `Type{T}`-typed value may be a `UnionAll` rep that is `==` to `T` (#61323). So we require the
+# type of `argt` to be a subtype of `DataType`, or `argt` to be the result of
+# `Core.apply_type(Tuple, ...)`, which always returns a tuple `DataType` (or throws).
+function is_oc_argt_datatype(@nospecialize(atyp), @nospecialize(argt),
+                             src::Union{IRCode,IncrementalCompact})
+    widenconst(atyp) <: DataType && return true
+    isa(argt, SSAValue) || return false
+    stmt = src[argt][:stmt]
+    is_known_call(stmt, Core.apply_type, src) || return false
+    length(stmt.args) ≥ 2 || return false
+    tc = argextype(stmt.args[2], src)
+    return isa(tc, Const) && tc.val === Tuple
+end
+
+# whether a value of type `t` is known to be a type without free type variables
+function is_closed_type_value(@nospecialize t)
+    isa(t, Const) && return isa(t.val, Type) && !has_free_typevars(t.val)
+    t = widenconst(t)
+    return isType(t) && !has_free_typevars(type_parameter(t))
+end
+
 # Returns a tuple of `(:consistent, :removable, :nothrow)` flags for a given statement.
 function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospecialize(rt), src::Union{IRCode,IncrementalCompact})
     # TODO: We're duplicating analysis from inference here.
@@ -484,17 +506,23 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
         elseif head === :foreignglobal
             return (false, false, false)
         elseif head === :new_opaque_closure
-            length(args) < 4 && return (false, false, false)
-            typ = argextype(args[1], src)
-            typ, isexact = instanceof_tfunc(typ, true)
+            length(args) < 5 && return (false, false, false)
+            # match the checks `new_opaque_closure` performs at runtime
+            atyp = argextype(args[1], src)
+            is_oc_argt_datatype(atyp, args[1], src) || return (false, false, false)
+            typ, isexact = instanceof_tfunc(atyp)
             isexact || return (false, false, false)
-            ⊑(𝕃ₒ, typ, Tuple) || return (false, false, false)
+            (isa(typ, DataType) && typ.name === Tuple.name && !has_free_typevars(typ)) ||
+                return (false, false, false)
+            source = argextype(args[5], src)
+            isa(source, Const) || return (false, false, false)
+            source = source.val
+            (isa(source, Method) && isdefined(source, :source)) || return (false, false, false)
+            is_valid_oc_argtype(typ, source) || return (false, false, false)
             rt_lb = argextype(args[2], src)
             rt_ub = argextype(args[3], src)
-            source = argextype(args[5], src)
-            if !(⊑(𝕃ₒ, rt_lb, Type) && ⊑(𝕃ₒ, rt_ub, Type) && ⊑(𝕃ₒ, source, Method))
+            (is_closed_type_value(rt_lb) && is_closed_type_value(rt_ub)) ||
                 return (false, false, false)
-            end
             return (false, true, true)
         elseif head === :inbounds
             return (true, true, true)
