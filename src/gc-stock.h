@@ -272,7 +272,8 @@ extern gc_heapstatus_t gc_heap_stats;
  * - Level 0: pagetable0_t
  *   - Lowest level of the page table.
  *   - Each entry in `meta` represents the state of a single GC page
- *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.).
+ *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.), and each entry in `pg`
+ *     points to the metadata of a mapped page.
  *   - Size is determined by REGION0_PG_COUNT, which varies by page size and
  *     architecture.
  *
@@ -330,6 +331,7 @@ extern gc_heapstatus_t gc_heap_stats;
 
 typedef struct {
     uint8_t meta[REGION0_PG_COUNT];
+    jl_gc_pagemeta_t *pg[REGION0_PG_COUNT];
 } pagetable0_t;
 
 typedef struct {
@@ -372,9 +374,10 @@ STATIC_INLINE void gc_alloc_map_set(char *_data, uint8_t v) JL_NOTSAFEPOINT
     r0->meta[i] = v;
 }
 
-STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+// Record a newly mapped page, creating the tables for it if needed.
+STATIC_INLINE void gc_alloc_map_add_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
-    uintptr_t data = ((uintptr_t)_data);
+    uintptr_t data = (uintptr_t)pg->data;
     unsigned i;
     i = REGION_INDEX(data);
     pagetable1_t *r1 = alloc_map.meta1[i];
@@ -388,6 +391,7 @@ STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
         r0 = (pagetable0_t*)calloc_s(sizeof(pagetable0_t));
         r1->meta0[i] = r0;
     }
+    r0->pg[REGION0_INDEX(data)] = pg;
 }
 
 /*
@@ -442,12 +446,20 @@ STATIC_INLINE jl_gc_pagemeta_t *page_metadata_unsafe(void *_data) JL_NOTSAFEPOIN
     return *(jl_gc_pagemeta_t**)(gc_page_data(_data));
 }
 
+// Unlike the copy in the page, the pointer in `alloc_map` is usually cached while marking.
 STATIC_INLINE jl_gc_pagemeta_t *page_metadata(void *_data) JL_NOTSAFEPOINT
 {
-    if (!gc_alloc_map_is_set((char*)_data)) {
+    uintptr_t data = ((uintptr_t)_data);
+    pagetable1_t *r1 = alloc_map.meta1[REGION_INDEX(data)];
+    if (r1 == NULL)
         return NULL;
-    }
-    return page_metadata_unsafe(_data);
+    pagetable0_t *r0 = r1->meta0[REGION1_INDEX(data)];
+    if (r0 == NULL)
+        return NULL;
+    unsigned i = REGION0_INDEX(data);
+    if (r0->meta[i] != GC_PAGE_ALLOCATED)
+        return NULL;
+    return r0->pg[i];
 }
 
 STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
