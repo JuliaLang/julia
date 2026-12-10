@@ -396,6 +396,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # Strictly test for failed error, not a segfault, since we had a false positive with just `success()` before.
     @test errors_not_signals(`$exename -C invalidtarget`)
     @test errors_not_signals(`$exename --cpu-target=invalidtarget`)
+    if Sys.ARCH === :x86_64
+        # the feature levels are masked by the host like any other CPU name
+        for level in ("x86-64-v2", "x86-64-v3", "x86-64-v4")
+            @test success(`$exename -C $level -e 0`)
+        end
+    end
 
     # -t, --threads
     code = "print(Threads.threadpoolsize())"
