@@ -20,7 +20,7 @@ using Base: ScopeLayer, SyntaxContext, SourceCode, SourceRef, Syntax, MacroConte
     trim_provenance, prov_end,
     syntax_module, edition, adopt_scope, assert_syntax, @mknode, macro_prov,
     isa_lowering_ast_node, filename, source_line, first_linenode,
-    syntax_to_expr, expr_to_syntax, SyntaxDowngradeError
+    syntax_to_expr, expr_to_syntax
 
 using .JuliaSyntax: children, first_byte, highlight, is_leaf,
     last_byte, numchildren, source_location

@@ -207,19 +207,17 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
     end
 end
 
-# hack, must be kept in sync with syntax_to_expr.  Required to check for
-# MethodError before syntax downgrade error
-_typeof_syntax_expr(st::Syntax) = @stm st begin
-    [:identifier] -> st.mod === nothing ? Symbol : GlobalRef
-    [:value] -> isa_lowering_ast_node(st.value) ? QuoteNode : Core.Typeof(st.value)
-    [:inert _] -> QuoteNode
-    _ -> Expr
+function find_mixed_context(st, sc)
+    st.context === sc || return st
+    for c in children(st)
+        x = find_mixed_context(c, sc)
+        x === nothing || return x
+    end
 end
-
-@noinline function macro_downgrade_error(st, err, marg_i)
-    sts = Syntax[st[1], err.syntax]
+@noinline function macro_downgrade_error(st, bad_in_st, marg_i)
+    sts = Syntax[st[1], bad_in_st]
     msgs = String["this macrocall expects `Expr`", "this `Syntax` contains hygiene information"]
-    if st[marg_i] !== err.syntax
+    if st[marg_i] !== bad_in_st
         insert!(sts, 2, st[marg_i])
         insert!(msgs, 2, "this macrocall argument couldn't be downgraded")
     end
@@ -238,27 +236,28 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     mctx = MacroContext(st)
     f = eval_macro_name(ctx, mctx, st[1])
     raw_args = st[2:end]
-    getmethod(argt) = macro_method(f, argt, ctx.world, st)
     new_m, old_m, any_new_m = nothing, nothing, false
-    method = new_m = getmethod(Tuple{typeof(mctx), typeof.(raw_args)...})
+    new_args = Any[mctx, raw_args...]
+    method = new_m = macro_method(f, Tuple{typeof.(new_args)...}, ctx.world, st)
     if new_m === nothing
-        method = old_m = getmethod(
-            Tuple{LineNumberNode, Module, _typeof_syntax_expr.(raw_args)...})
+        old_args = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
+        for a in raw_args
+            push!(old_args, syntax_to_expr(a, nothing))
+        end
+        method = old_m = macro_method(
+            f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
         if old_m === nothing
-            any_new_m = getmethod(Tuple{typeof(mctx), Vararg{Syntax}}) !== nothing
+            any_new_m = nothing !== macro_method(
+                f, Tuple{typeof(mctx), Vararg{Syntax}}, ctx.world, st)
         end
     end
     if new_m !== nothing || (old_m === nothing && any_new_m)
-        margs = Any[mctx, raw_args...]
+        margs = new_args
     else
-        margs = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
-        try
-            for a in raw_args
-                push!(margs, syntax_to_expr(a, st.context))
-            end
-        catch err
-            err isa SyntaxDowngradeError ?
-                rethrow(macro_downgrade_error(st, err, length(margs))) : rethrow()
+        margs = old_args
+        for i in eachindex(raw_args)
+            bad = find_mixed_context(raw_args[i], st.context)
+            bad isa Syntax && throw(macro_downgrade_error(st, bad, i+1))
         end
     end
     expanded = try
@@ -270,7 +269,7 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
         expanded isa Syntax ? expanded : throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
 
     sc2 = SyntaxContext(
-        ScopeLayer(method.module, st.context.layer), st,
+        ScopeLayer((method::Method).module, st.context.layer), st,
         (new_m !== nothing ? JL_NEW_EDITION : JL_OLD_EDITION), false)
     st_out2 = apply_expansion_layer(ctx, st_out, sc2, true, 0, 0)
     st_out3 = !ctx.recursive ? st_out2 : expand_forms_1(ctx, st_out2)
