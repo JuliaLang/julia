@@ -921,19 +921,28 @@ static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key) JL_CANSAFE
     return failed;
 }
 
-static jl_value_t *read_verify_mod_list(ios_t *s, jl_array_t *depmods) JL_CANSAFEPOINT
+static void JL_NORETURN jl_image_fatal(const char *fmt, ...) JL_NOTSAFEPOINT
 {
-    if (!jl_main_module->build_id.lo) {
-        return jl_get_exceptionf(jl_errorexception_type,
-                "Main module uuid state is invalid for module deserialization.");
-    }
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    jl_safe_printf("ERROR: %s\n", msg);
+    abort();
+}
+
+static void verify_mod_list(ios_t *s, jl_array_t *depmods, const char *pkgname) JL_CANSAFEPOINT
+{
+    if (!jl_main_module->build_id.lo)
+        jl_image_fatal("Main module uuid state is invalid for module deserialization.");
     size_t i, l = jl_array_nrows(depmods);
     for (i = 0; ; i++) {
         size_t len = read_int32(s);
         if (len == 0 && i == l)
-            return NULL; // success
+            return;
         if (len == 0 || i == l)
-            return jl_get_exceptionf(jl_errorexception_type, "Wrong number of entries in module list.");
+            jl_image_fatal("Wrong number of entries in the module list of the cache file for %s.", pkgname);
         char *name = (char*)alloca(len + 1);
         ios_readall(s, name, len);
         name[len] = '\0';
@@ -946,10 +955,8 @@ static jl_value_t *read_verify_mod_list(ios_t *s, jl_array_t *depmods) JL_CANSAF
         jl_sym_t *sym = _jl_symbol(name, len);
         jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(depmods, i);
         if (!m || !jl_is_module(m) || m->uuid.hi != uuid.hi || m->uuid.lo != uuid.lo || m->name != sym ||
-                m->build_id.hi != build_id.hi || m->build_id.lo != build_id.lo) {
-            return jl_get_exceptionf(jl_errorexception_type,
-                "Invalid input in module list: expected %s.", name);
-        }
+                m->build_id.hi != build_id.hi || m->build_id.lo != build_id.lo)
+            jl_image_fatal("Invalid input in the module list of the cache file for %s: expected %s.", pkgname, name);
     }
 }
 

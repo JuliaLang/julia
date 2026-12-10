@@ -3968,21 +3968,19 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
         }
 #endif
         if (!p)
-            return 0;
+            jl_image_fatal("Failed to map the heap of an image file.");
         image->heap = p + heap_offset;
     }
     // read the file, leaving out the heap if it is mapped
     size_t size = payload_end - (map ? image->heap_size : 0);
-    char *buf = (char *)malloc(size);
+    char *buf = (char *)malloc_s(size);
     ios_seek(s, 0);
     ios_bufmode(s, bm_none);
     int ok = ios_readall(s, buf, h.payload_start) == (size_t)h.payload_start;
     ios_seek(s, map ? loader_off : h.payload_start);
     ok = ok && ios_readall(s, buf + h.payload_start, size - h.payload_start) == size - h.payload_start;
-    if (!ok) {
-        free(buf);
-        return 0;
-    }
+    if (!ok)
+        jl_image_fatal("Failed to read an image file: it is truncated or unreadable.");
     image->data = buf;
     image->header = (const jl_ji_header_t*)buf;
     if (map)
@@ -4038,9 +4036,9 @@ static void jl_image_decompress_into(ZSTD_DCtx *dctx, ZSTD_inBuffer *in, char *d
     while (out.pos < size) {
         size_t res = ZSTD_decompressStream(dctx, &out, in);
         if (ZSTD_isError(res))
-            jl_errorf("Failed to decompress heap image: %s", ZSTD_getErrorName(res));
+            jl_image_fatal("Failed to decompress heap image: %s", ZSTD_getErrorName(res));
         if (res == 0 && out.pos < size)
-            jl_error("Decompressed heap image has unexpected size.");
+            jl_image_fatal("Decompressed heap image has unexpected size.");
     }
 }
 
@@ -4051,10 +4049,10 @@ static void jl_image_decompress(jl_image_buf_t *image, const char *data) JL_CANS
     size_t comp_len = h->payload_size;
     unsigned long long payload_size = ZSTD_getFrameContentSize(comp_data, comp_len);
     if (payload_size == ZSTD_CONTENTSIZE_UNKNOWN || payload_size == ZSTD_CONTENTSIZE_ERROR)
-        jl_error("Compressed heap image is corrupt.");
+        jl_image_fatal("Compressed heap image is corrupt.");
     image->heap_size = h->heap_size;
     char *pages = jl_image_alloc_pages(image->heap_size);
-    char *buf = (char *)malloc(h->payload_start + (payload_size - image->heap_size));
+    char *buf = (char *)malloc_s(h->payload_start + (payload_size - image->heap_size));
     memcpy(buf, data, h->payload_start);
     ZSTD_DCtx *dctx = ZSTD_createDCtx();
     ZSTD_inBuffer in = { comp_data, comp_len, 0 };
@@ -4118,24 +4116,17 @@ static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) 
 #endif
 
     ios_t s;
-    if (ios_file(&s, ji_path, 1, 0, 0, 0)) {
-        jl_ji_header_t h;
-        int ok = jl_read_verify_header(&s, &h);
-        int match = ok && h.checksum == image->heap_checksum;
-        if (match) {
-            ios_seek(&s, 0);
-            ok = jl_image_read_ji(&s, image, map);
-        }
-        ios_close(&s);
-        if (ok && !match && !(h.flags & JI_FLAG_INCREMENTAL))
-            jl_error("Image checksum mismatch: the heap image (.ji) was not "
-                     "compiled for use with this native image.");
-        // a .ji that fails verification is left unloaded, for the caller to reject
-        if (ok || !match)
-            return;
+    if (!ios_file(&s, ji_path, 1, 0, 0, 0))
+        return;
+    jl_ji_header_t h;
+    if (!jl_read_verify_header(&s, &h))
+        jl_image_fatal("The header of %s is not valid for this version of Julia.", ji_path);
+    if (h.checksum == image->heap_checksum) {
+        ios_seek(&s, 0);
+        if (!jl_image_read_ji(&s, image, map))
+            jl_image_fatal("%s changed while it was being loaded.", ji_path);
     }
-    jl_printf(JL_STDERR, "unable to load .ji associated with native image: %s\n", ji_path);
-    abort();
+    ios_close(&s);
 }
 
 JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
@@ -4204,6 +4195,10 @@ static jl_image_buf_t get_image_buf(void *handle, int is_pkgimage) JL_NOTSAFEPOI
 #endif
     image.base = jl_image_base(image.pointers);
 
+    if (!is_pkgimage && !image.header)
+        jl_error(image.is_split ?
+                 "The heap image (.ji) of the system image is missing or was not compiled for use with it." :
+                 "The header of the system image is not valid for this version of Julia.");
     return image;
 }
 
@@ -4639,33 +4634,31 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
 
 }
 
-static jl_value_t *jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmods) JL_CANSAFEPOINT
+static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmods, const char *pkgname) JL_CANSAFEPOINT
 {
-    if (!buf->header)
-        return jl_get_exceptionf(jl_errorexception_type,
-                                 "Precompile file header verification checks failed.");
+    const char *what = pkgname ? pkgname : "the system image";
+    assert(buf->header && "callers reject images whose header failed verification");
     uint32_t flags = buf->header->flags;
 
     if (buf->is_split != !!(flags & JI_FLAG_SPLIT))
-        return jl_get_exceptionf(jl_errorexception_type, "Expected %s image, but got %s",
-                                 buf->is_split ? "split" : "standalone",
-                                 flags & JI_FLAG_SPLIT ? "split" : "standalone");
+        jl_image_fatal("Expected a %s image for %s, but got a %s one.",
+                       buf->is_split ? "split" : "standalone", what,
+                       flags & JI_FLAG_SPLIT ? "split" : "standalone");
 
     if (!!depmods != !!(flags & JI_FLAG_INCREMENTAL))
-        return jl_get_exceptionf(jl_errorexception_type,
-                                 "Expected %s, but cache file is for %s",
-                                 depmods ? "incremental image" : "system image",
-                                 flags & JI_FLAG_INCREMENTAL ? "incremental image" : "system image");
+        jl_image_fatal("Expected %s for %s, but the image file is for %s.",
+                       depmods ? "an incremental image" : "a system image", what,
+                       flags & JI_FLAG_INCREMENTAL ? "an incremental image" : "a system image");
 
     if (!depmods)
-        return NULL;
+        return;
 
     ios_t f;
     ios_static_buffer(&f, (char*)buf->header, buf->header->payload_start);
     ios_seek(&f, sizeof(jl_ji_header_t));
 
     if (!jl_match_cache_flags_current(read_uint8(&f)))
-        return jl_get_exceptionf(jl_errorexception_type, "Pkgimage flags mismatch");
+        jl_image_fatal("The cache file for %s was compiled with different flags.", what);
     int coverage_ok = jl_match_cache_coverage(jl_image_coverage_config(), read_uint8(&f));
 
     (void)read_uint8(&f); // syntax_version
@@ -4680,11 +4673,11 @@ static jl_value_t *jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t 
         first = 0;
     }
     if (!coverage_ok)
-        return jl_get_exceptionf(jl_errorexception_type, "Pkgimage coverage instrumentation mismatch");
+        jl_image_fatal("The cache file for %s has mismatched coverage instrumentation.", what);
 
     size_t deplen = read_uint64(&f);
     ios_skip(&f, deplen - sizeof(uint64_t));
-    return read_verify_mod_list(&f, depmods);
+    verify_mod_list(&f, depmods, what);
 }
 
 // TODO?: refactor to make it easier to create the "package inspector"
@@ -4692,9 +4685,7 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
 {
     JL_TIMING(LOAD_IMAGE, LOAD_Pkgimg);
     jl_timing_printf(JL_TIMING_DEFAULT_BLOCK, pkgname);
-    jl_value_t *verify_fail = jl_validate_cache_file(buf, depmods);
-    if (verify_fail)
-        return verify_fail;
+    jl_validate_cache_file(buf, depmods, pkgname);
 
     jl_value_t *restored;
     jl_incremental_specials_t pkg = {0};
@@ -4770,10 +4761,9 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
             "Cache file \"%s\" not found.\n", fname);
     }
     jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
-    int ok = jl_image_read_ji(&f, &buf, 1);
+    if (!jl_image_read_ji(&f, &buf, 1))
+        jl_image_fatal("The header of cache file \"%s\" is not valid for this version of Julia.", fname);
     ios_close(&f);
-    if (!ok)
-        return jl_get_exceptionf(jl_errorexception_type, "Error reading package image file \"%s\".", fname);
     jl_gc_notify_image_load(buf.heap, buf.heap_size);
     jl_image_t pkgimage = {};
     jl_value_t *ret = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
@@ -4805,9 +4795,7 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_BEGIN();
     {
         JL_TIMING(LOAD_IMAGE, LOAD_Sysimg);
-        jl_value_t *exc = jl_validate_cache_file(&buf, NULL);
-        if (exc)
-            jl_throw(exc);
+        jl_validate_cache_file(&buf, NULL, NULL);
         jl_restore_system_image_from_stream_(&buf, image, NULL, NULL, NULL, NULL);
         jl_init_git_commit();
     }
