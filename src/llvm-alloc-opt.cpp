@@ -147,6 +147,7 @@ private:
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
     bool forwardMemoryData(CallInst *orig_inst, Value *data);
     void splitOnStack(CallInst *orig_inst);
+    bool storesRefInPreserve();
     void optimizeTag(CallInst *orig_inst);
 
     Function &F;
@@ -271,6 +272,18 @@ void Optimizer::optimizeAll()
             removeAlloc(orig);
             continue;
         }
+        if (storesRefInPreserve()) {
+            REMARK([&]() {
+                std::string str;
+                llvm::raw_string_ostream rso(str);
+                orig->print(rso);
+                return OptimizationRemarkMissed(DEBUG_TYPE, "Escaped", orig)
+                    << "GC allocation has a reference stored into it while preserved " << ore::NV("GC Allocation", StringRef(str));
+            });
+            if (use_info.hastypeof)
+                optimizeTag(orig);
+            continue;
+        }
         bool has_unboxed = use_info.has_unknown_unboxed;
         bool has_ref = use_info.has_unknown_objref;
         bool has_refaggr = use_info.has_unknown_objrefaggr;
@@ -337,6 +350,29 @@ void Optimizer::optimizeAll()
         // The object has no fields with mix reference access
         moveToStack(orig, sz, has_ref, use_info.allockind);
     }
+}
+
+// Splitting the object turns a preserve of it into a preserve of the values its fields have at
+// the `gc_preserve_begin`, which misses a reference that is stored into it later on.
+bool Optimizer::storesRefInPreserve()
+{
+    if (use_info.preserves.empty() || !use_info.refstore)
+        return false;
+    auto &DT = getDomTree();
+    for (auto &memop: use_info.memops) {
+        auto &field = memop.second;
+        if (!field.hasobjref)
+            continue;
+        for (auto &access: field.accesses) {
+            if (!access.inst->mayWriteToMemory())
+                continue;
+            for (auto preserve: use_info.preserves) {
+                if (!DT.dominates(access.inst, preserve))
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool Optimizer::finalize()

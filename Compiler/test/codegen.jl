@@ -1770,3 +1770,20 @@ srem_index(i::UInt16, n::Int) = rem(i % Int, n)
         @test_throws DivideError srem_dynamic(x, zero(T))
     end
 end
+
+# An object stored into a preserved object while it is preserved stays alive
+mutable struct PreserveHolder
+    x::Any
+end
+function preserve_late_store(x, finalized)
+    holder = PreserveHolder(nothing)
+    was_finalized = GC.@preserve holder begin
+        obj = Ref{Any}(x)
+        finalizer(_ -> finalized[] = true, obj)
+        holder.x = obj
+        GC.gc()
+        finalized[]
+    end
+    return was_finalized
+end
+@test !preserve_late_store(1, Ref(false))

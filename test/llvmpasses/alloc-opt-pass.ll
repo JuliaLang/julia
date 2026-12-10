@@ -73,6 +73,43 @@ L3:                                               ; preds = %L2, %L1, %0
 }
 ; CHECK-LABEL: }{{$}}
 
+; A reference stored into the object while it is preserved has to stay alive until the end of
+; the preserve, so the object can't be split.
+; CHECK-LABEL: @preserve_late_store
+; CHECK: %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK: store ptr addrspace(10) %b,
+define void @preserve_late_store(ptr addrspace(10) %a, ptr addrspace(10) %b) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %a, ptr addrspace(11) %v_derived, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  store ptr addrspace(10) %b, ptr addrspace(11) %v_derived, align 8
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; Only references stored before the preserve: split, and preserve the field.
+; CHECK-LABEL: @preserve_early_store
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %a)
+define void @preserve_early_store(ptr addrspace(10) %a) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %a, ptr addrspace(11) %v_derived, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
 declare void @external_function()
 
 declare ptr addrspace(10) @external_function2()
@@ -381,9 +418,7 @@ define ptr addrspace(10) @atomicrmw_ref_split(ptr addrspace(10) %val) {
   %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
   %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
   store ptr addrspace(10) null, ptr addrspace(11) %v_derived, align 8, !tbaa !20
-  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
   %old = atomicrmw xchg ptr addrspace(11) %v_derived, ptr addrspace(10) %val seq_cst, align 8, !tbaa !20
-  call void @llvm.julia.gc_preserve_end(token %tok)
   ret ptr addrspace(10) %old
 }
 ; CHECK-LABEL: }{{$}}
