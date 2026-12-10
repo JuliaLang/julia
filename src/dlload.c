@@ -312,6 +312,10 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
+#ifdef _OS_DARWIN_
+    if (jl_macho_is_handle(handle))
+        return jl_macho_dlclose(handle);
+#endif
     return dlclose(handle);
 #endif
 }
@@ -497,6 +501,12 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #if defined(_OS_WINDOWS_)
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
+    if (jl_macho_is_handle(handle)) {
+        *value = jl_macho_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     /* When !search_deps and the handle isn't special, force RTLD_FIRST. */
     if (!search_deps && handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)

@@ -2176,19 +2176,14 @@ JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
 #ifdef _OS_DARWIN_
-// macho-image.c: package image dylibs mapped without dyld
-typedef struct {
-    uint64_t base;
-    const void *pointers; // jl_image_pointers
-    const uint32_t *checksum; // jl_system_image_checksum
-    void *unpack; // value of jl_image_unpack
-    const void *coverage; // jl_image_coverage, or NULL
-} jl_macho_image_info_t;
-int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err, size_t errlen) JL_NOTSAFEPOINT;
-void jl_macho_unmap_image(uint64_t base) JL_NOTSAFEPOINT;
-// `dladdr` for the images mapped by jl_macho_map_image
-JL_DLLEXPORT int jl_macho_image_for_addr(uintptr_t addr, uint64_t *base, const char **path,
-                                         void **saddr, const char **sname) JL_NOTSAFEPOINT;
+#include <dlfcn.h>
+// macho-image.c: `dlopen` and friends for package image dylibs, without dyld. The rest of the
+// runtime's functions taking a library handle accept the handles of jl_macho_dlopen too.
+void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT;
+void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
+int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
+int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info, int find_symbol) JL_NOTSAFEPOINT;
 #endif
 
 JL_DLLEXPORT extern void *jl_libjulia_handle;

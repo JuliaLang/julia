@@ -39,7 +39,7 @@ typedef struct {
     uintptr_t unwind_info, eh_frame;
     size_t unwind_info_size, eh_frame_size;
     const struct nlist_64 *syms;
-    uint32_t nsyms;
+    uint32_t nsyms, iextdefsym, nextdefsym;
     const char *strtab;
     uint32_t strsize;
 } macho_image_t;
@@ -121,47 +121,73 @@ static void macho_register_unwinder(void) JL_NOTSAFEPOINT
         add(macho_find_unwind_sections);
 }
 
-JL_DLLEXPORT int jl_macho_image_for_addr(uintptr_t addr, uint64_t *base, const char **path,
-                                         void **saddr, const char **sname) JL_NOTSAFEPOINT
+// The image that `handle`, the address of its Mach-O header, was returned for by jl_macho_dlopen
+static macho_image_t *macho_from_handle(void *handle) JL_NOTSAFEPOINT
 {
+    macho_image_t *img = macho_find((uintptr_t)handle);
+    return img && jl_atomic_load_relaxed(&img->base) == (uintptr_t)handle ? img : NULL;
+}
+
+int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
+{
+    return macho_from_handle(handle) != NULL;
+}
+
+JL_DLLEXPORT int jl_macho_dladdr(const void *paddr, Dl_info *info, int find_symbol) JL_NOTSAFEPOINT
+{
+    uintptr_t addr = (uintptr_t)paddr;
     macho_image_t *img = macho_find(addr);
     if (img == NULL)
         return 0;
-    uintptr_t ibase = jl_atomic_load_relaxed(&img->base);
-    if (base)
-        *base = ibase;
-    if (path)
-        *path = img->path;
-    if (saddr || sname) {
-        uintptr_t best = 0;
-        const char *name = NULL;
-        for (uint32_t i = 0; i < img->nsyms; i++) {
-            const struct nlist_64 *nl = &img->syms[i];
-            if ((nl->n_type & N_STAB) || (nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize)
-                continue;
-            uintptr_t a = ibase + nl->n_value;
-            if (a <= addr && a >= best) {
-                best = a;
-                name = img->strtab + nl->n_un.n_strx;
-            }
+    uintptr_t base = jl_atomic_load_relaxed(&img->base);
+    info->dli_fbase = (void*)base;
+    info->dli_fname = img->path;
+    info->dli_saddr = NULL;
+    info->dli_sname = NULL;
+    if (!find_symbol)
+        return 1;
+    uintptr_t best = 0;
+    const char *name = NULL;
+    for (uint32_t i = 0; i < img->nsyms; i++) {
+        const struct nlist_64 *nl = &img->syms[i];
+        if ((nl->n_type & N_STAB) || (nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize)
+            continue;
+        uintptr_t a = base + nl->n_value;
+        if (a <= addr && a >= best) {
+            best = a;
+            name = img->strtab + nl->n_un.n_strx;
         }
-        if (name && name[0] == '_')
-            name++;
-        if (saddr)
-            *saddr = (void*)best;
-        if (sname)
-            *sname = name;
     }
+    if (name && name[0] == '_')
+        name++;
+    info->dli_saddr = (void*)best;
+    info->dli_sname = name;
     return 1;
 }
 
-void jl_macho_unmap_image(uint64_t base) JL_NOTSAFEPOINT
+void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find((uintptr_t)base);
+    macho_image_t *img = macho_from_handle(handle);
     if (img == NULL)
-        return;
+        return NULL;
+    for (uint32_t i = 0; i < img->nextdefsym; i++) {
+        const struct nlist_64 *nl = &img->syms[img->iextdefsym + i];
+        if ((nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize || nl->n_value >= img->size)
+            continue;
+        const char *name = img->strtab + nl->n_un.n_strx;
+        if (name[0] == '_' && strcmp(name + 1, symbol) == 0)
+            return (char*)handle + nl->n_value;
+    }
+    return NULL;
+}
+
+int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
+{
+    macho_image_t *img = macho_from_handle(handle);
+    if (img == NULL)
+        return -1;
     jl_atomic_store_release(&img->base, 0);
-    munmap((void*)(uintptr_t)base, img->size);
+    return munmap(handle, img->size);
 }
 
 // Whether `name` is `lib` or its debug build, as in "libjulia-debug.1.15.dylib"
@@ -289,7 +315,7 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
 
 // Package images are linked (see `link_image_cmd`) to always be loadable here: on failure
 // `err` says which property of the file this loader does not handle.
-int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err, size_t errlen) JL_NOTSAFEPOINT
+void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT
 {
     static int unwinder_registered = 0;
     char *cmds = NULL, *base = (char*)MAP_FAILED;
@@ -313,7 +339,7 @@ int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err,
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd == -1) {
         snprintf(err, errlen, "open: %s", strerror(errno));
-        return 0;
+        return NULL;
     }
     if (pread(fd, &mh, sizeof(mh), 0) != sizeof(mh) || mh.magic != MH_MAGIC_64 ||
         mh.cputype != JL_MACHO_CPUTYPE || mh.filetype != MH_DYLIB || mh.sizeofcmds > (1 << 20))
@@ -454,28 +480,10 @@ int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err,
             mprotect(base + segs[i]->vmaddr, segs[i]->vmsize, PROT_READ);
     }
 
-    memset(info, 0, sizeof(*info));
-    info->base = (uint64_t)(uintptr_t)base;
     syms = (const struct nlist_64*)(le + symtab->symoff);
     strtab = le + symtab->stroff;
     if (strtab[symtab->strsize - 1] != 0)
         FAIL("malformed string table");
-    for (uint32_t i = dysymtab->iextdefsym; i < dysymtab->iextdefsym + dysymtab->nextdefsym; i++) {
-        if (syms[i].n_un.n_strx >= symtab->strsize || syms[i].n_value >= linkedit->vmaddr)
-            continue;
-        const char *name = strtab + syms[i].n_un.n_strx;
-        void *addr = base + syms[i].n_value;
-        if (strcmp(name, "_jl_image_pointers") == 0)
-            info->pointers = addr;
-        else if (strcmp(name, "_jl_system_image_checksum") == 0)
-            info->checksum = (const uint32_t*)addr;
-        else if (strcmp(name, "_jl_image_unpack") == 0)
-            info->unpack = *(void**)addr;
-        else if (strcmp(name, "_jl_image_coverage") == 0)
-            info->coverage = addr;
-    }
-    if (info->pointers == NULL || info->checksum == NULL || info->unpack == NULL)
-        FAIL("is not a package image");
 
     img = (macho_image_t*)malloc_s(sizeof(macho_image_t));
     img->size = size;
@@ -486,6 +494,8 @@ int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err,
     img->eh_frame_size = eh_frame_size;
     img->syms = syms;
     img->nsyms = symtab->nsyms;
+    img->iextdefsym = dysymtab->iextdefsym;
+    img->nextdefsym = dysymtab->nextdefsym;
     img->strtab = strtab;
     img->strsize = symtab->strsize;
     jl_atomic_store_relaxed(&img->base, (uintptr_t)base);
@@ -500,7 +510,7 @@ int jl_macho_map_image(const char *path, jl_macho_image_info_t *info, char *err,
     free(cmds);
     free(segs);
     free(libs);
-    return 1;
+    return base;
 
 fail:
     if (why)
@@ -511,7 +521,7 @@ fail:
     free(cmds);
     free(segs);
     free(libs);
-    return 0;
+    return NULL;
 #undef FAIL
 #undef FAIL_ERRNO
 #undef IN_LINKEDIT
