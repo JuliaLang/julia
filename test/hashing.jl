@@ -56,6 +56,7 @@ let collides = 0
     @test collides <= 516
 end
 @test hash(0.0) != hash(-0.0)
+@test hash(NaN16, zero(UInt)) == hash(NaN32, zero(UInt))
 
 # issue #8619
 @test hash(nextfloat(2.0^63)) == hash(UInt64(nextfloat(2.0^63)))
