@@ -216,11 +216,17 @@ end
     y = year(dt)
     n = d.width
 
-    # the last n digits of y
+    # the last n digits of y (with the sign kept separately)
     # will be 0 padded if y has less than n digits
     str = string(y, base = 10, pad = n)
     l = lastindex(str)
-    if l == n
+    if y < 0
+        first = nextind(str, firstindex(str)) # skip the minus sign
+        if l - first + 1 > n
+            first = l - (n - 1)
+        end
+        print(io, '-', SubString(str, first, l))
+    elseif l == n
         # fast path
         print(io, str)
     else
