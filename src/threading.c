@@ -496,13 +496,6 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     // Pre-fault framehop's TLS and record this thread's pthread-stack bounds, which
     // framehop uses when this thread walks its own stack.
     fh_thread_register();
-    if (tid == 0) {
-        void *stack_lo, *stack_hi;
-        if (jl_init_stack_limits(0, &stack_lo, &stack_hi)) {
-            jl_unw_thread0_stack_lo = (uintptr_t)stack_lo;
-            jl_unw_thread0_stack_hi = (uintptr_t)stack_hi;
-        }
-    }
 #endif
 
     return ptls;
@@ -543,7 +536,7 @@ JL_DLLEXPORT jl_gcframe_t **jl_adopt_thread(void)
     // initialize this thread (assign tid, create heap, set up root task)
     jl_ptls_t ptls = jl_init_threadtls(-1);
     void *stack_lo, *stack_hi;
-    jl_init_stack_limits(0, &stack_lo, &stack_hi);
+    jl_init_stack_limits(&stack_lo, &stack_hi);
 
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi); // assumes the GC is disabled

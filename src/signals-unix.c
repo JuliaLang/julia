@@ -119,10 +119,10 @@ static inline uintptr_t jl_get_rsp_from_ctx(const void *_ctx)
 
 static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
 {
+    char *lo, *hi;
+    jl_signal_stack(ptls, &lo, &hi);
     // One guard page for signal_stack.
-    return ptls->signal_stack == NULL ||
-           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
-            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
+    return lo == NULL || ((char*)ptr >= lo - jl_page_size && (char*)ptr <= hi);
 }
 
 // Modify signal context `_ctx` so that `fptr` will execute when the signal returns
@@ -285,6 +285,7 @@ static int is_addr_on_stack(jl_task_t *ct, void *addr) JL_NOTSAFEPOINT
         return ((char*)addr > (char*)ptls->stackbase - ptls->stacksize &&
                 (char*)addr < (char*)ptls->stackbase);
     }
+    // empty for a root task whose lower bound is unknown
     return ((char*)addr > (char*)ct->ctx.stkbuf &&
             (char*)addr < (char*)ct->ctx.stkbuf + ct->ctx.bufsz);
 }
@@ -1075,6 +1076,13 @@ void jl_install_thread_signal_handler(jl_ptls_t ptls)
         ptls->signal_stack = signal_stack;
         ptls->signal_stack_size = ssize;
     }
+}
+
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT
+{
+    *lo = (char*)ptls->signal_stack;
+    // A signal stack from malloc records a size of 0.
+    *hi = *lo == NULL ? NULL : *lo + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size);
 }
 
 const static int sigwait_sigs[] = {

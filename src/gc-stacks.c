@@ -20,7 +20,11 @@
 # endif
 #endif
 
+#ifdef _OS_OPENBSD_
+const size_t jl_guard_size = 0;
+#else
 const size_t jl_guard_size = (4096 * 8);
+#endif
 static _Atomic(uint32_t) num_stack_mappings = 0;
 
 #ifdef _OS_WINDOWS_

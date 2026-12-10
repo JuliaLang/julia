@@ -71,16 +71,6 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 }
 
 
-// Whether `sp` is on the signal stack of `ptls`.
-static int jl_unw_on_signal_stack(jl_ptls_t ptls, uintptr_t sp) JL_NOTSAFEPOINT
-{
-#ifndef _OS_WINDOWS_
-    if (ptls != NULL && ptls->signal_stack != NULL)
-        return sp - (uintptr_t)ptls->signal_stack < ptls->signal_stack_size;
-#endif
-    return 0;
-}
-
 static jl_ptls_t jl_unw_current_ptls(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = jl_get_current_task();
@@ -116,6 +106,9 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
     volatile int need_more_space = 0;
     int left_signal_stack = 0;
     int interrupted_frame = 0;
+    char *sig_lo = NULL, *sig_hi = NULL;
+    if (ptls != NULL)
+        jl_signal_stack(ptls, &sig_lo, &sig_hi);
     uintptr_t return_ip = 0;
     uintptr_t thesp = 0;
 #if defined(_OS_WINDOWS_)
@@ -148,8 +141,8 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
             have_more_frames = jl_unw_step(cursor, from_signal_handler, &return_ip, &thesp);
             int same_sp_ok = n < 2 || interrupted_frame;
             interrupted_frame = 0;
-            if (!left_signal_stack && jl_unw_on_signal_stack(ptls, oldsp) &&
-                !jl_unw_on_signal_stack(ptls, thesp)) {
+            if (!left_signal_stack && (uintptr_t)sig_lo <= oldsp && oldsp < (uintptr_t)sig_hi &&
+                !((uintptr_t)sig_lo <= thesp && thesp < (uintptr_t)sig_hi)) {
                 // The stack that the signal interrupted may be below the signal stack.
                 // The caller of the interrupted frame may have the same sp, as for n==1.
                 left_signal_stack = 1;
@@ -1030,63 +1023,6 @@ void jl_unw_init_pools(void) JL_NOTSAFEPOINT
     jl_unw_suspended_pool = fh_slot_pool_create(JL_UNW_SUSPENDED_SLOTS);
 }
 
-// Thread 0's stack, from pthread, or (0, 0). Its root task records a stack which ends at
-// the frame that started the runtime, below callers such as `main`. For the main thread
-// of the process, the start that pthread gives comes from the stack limit, and the stack
-// need not be mapped down to it.
-uintptr_t jl_unw_thread0_stack_lo;
-uintptr_t jl_unw_thread0_stack_hi;
-
-// The stack `task` runs on, as [lo, hi), or (0, 0) if it has none. A walk reads no lower
-// than the red zone of its stack pointer, so `lo` only tells whether a stack pointer is on
-// the stack, and limits the reads of a stack that a walk enters from a signal stack.
-static void jl_unw_task_stack(jl_task_t *task, uintptr_t *lo, uintptr_t *hi) JL_NOTSAFEPOINT
-{
-    char *active_start, *active_end, *total_start, *total_end;
-    jl_active_task_stack(task, &active_start, &active_end, &total_start, &total_end);
-    *lo = (uintptr_t)total_start;
-    *hi = (uintptr_t)total_end;
-    if (*hi == 0)
-        return;
-    if (task == jl_atomic_load_relaxed(&jl_all_tls_states)[0]->root_task) {
-        if (jl_unw_thread0_stack_hi != 0) {
-            *lo = jl_unw_thread0_stack_lo;
-            *hi = jl_unw_thread0_stack_hi;
-        }
-    }
-    else if (!task->ctx.copy_stack && task->start != NULL && *hi - *lo > jl_guard_size) {
-        // A stack from jl_malloc_stack starts with guard pages.
-        *lo += jl_guard_size;
-    }
-}
-
-// The ranges framehop may read for a walk from `sp`, as two [lo, hi) pairs. If `sp` is on
-// the signal stack of the thread, the signal stack, then the stack of `target_task`, or of
-// the task running on `target_ptls`, for the code the signal interrupted. If it is on that
-// task's stack, that stack. framehop picks a range itself when the first pair is (0, 0).
-static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, uintptr_t sp,
-                                 uint64_t bounds[4]) JL_NOTSAFEPOINT
-{
-    memset(bounds, 0, 4 * sizeof(uint64_t));
-    if (target_task == NULL && target_ptls != NULL)
-        target_task = jl_atomic_load_relaxed(&target_ptls->current_task);
-    if (target_task == NULL)
-        return;
-    uintptr_t lo, hi;
-    jl_unw_task_stack(target_task, &lo, &hi);
-    jl_ptls_t ptls = target_ptls != NULL ? target_ptls : target_task->ptls;
-    if (jl_unw_on_signal_stack(ptls, sp)) {
-        bounds[0] = (uintptr_t)ptls->signal_stack;
-        bounds[1] = bounds[0] + ptls->signal_stack_size;
-        bounds[2] = lo;
-        bounds[3] = hi;
-    }
-    else if (lo <= sp && sp < hi) {
-        bounds[0] = lo;
-        bounds[1] = hi;
-    }
-}
-
 // `pool`: the slot pool for a walk that cannot allocate, or NULL.
 static int jl_unw_init_target(bt_cursor_t *cursor, bt_context_t *context,
                               jl_ptls_t target_ptls, jl_task_t *target_task,
@@ -1095,22 +1031,49 @@ static int jl_unw_init_target(bt_cursor_t *cursor, bt_context_t *context,
     fh_context c;
     jl_unw_fh_context(&c, context);
     // fh_context.r[1] is the captured sp on both supported arches.
-    uint64_t bounds[4];
-    jl_unw_target_bounds(target_ptls, target_task, (uintptr_t)c.r[1], bounds);
+    uintptr_t sp = (uintptr_t)c.r[1];
+    // framehop reads the stack only in [lo, hi), the stack of `sp`, and [next_lo, next_hi), the
+    // stack that the walk continues on, or in a range it picks itself if the first is empty.
+    char *lo = NULL, *hi = NULL, *next_lo = NULL, *next_hi = NULL;
+    if (target_task == NULL && target_ptls != NULL)
+        target_task = jl_atomic_load_relaxed(&target_ptls->current_task);
+    if (target_task != NULL) {
+        jl_ptls_t ptls = target_ptls != NULL ? target_ptls : target_task->ptls;
+        char *active_start, *active_end, *sig_lo = NULL, *sig_hi = NULL;
+        // `lo` is 0 if unknown. Below a frame, framehop reads only the red zone, so `lo`
+        // need only be at or below each stack pointer of the walk.
+        jl_active_task_stack(target_task, &active_start, &active_end, &lo, &hi);
+        // The full allocation identifies the stack even when SP is in the guard.
+        // Framehop can then recover a caller using the readable range above the guard.
+        int in_task_stack = (uintptr_t)lo <= sp && sp < (uintptr_t)hi;
+        size_t guard_size = LLT_ALIGN(jl_guard_size, jl_page_size);
+        if (lo != NULL && !target_task->ctx.copy_stack && target_task->start != NULL)
+            lo += guard_size;
+        if (ptls != NULL)
+            jl_signal_stack(ptls, &sig_lo, &sig_hi);
+        if ((uintptr_t)sig_lo <= sp && sp < (uintptr_t)sig_hi) {
+            // the walk continues on the stack that the signal interrupted
+            next_lo = lo;
+            next_hi = hi;
+            // A malloc fallback has no protected prefix.
+            lo = sig_lo + (ptls->signal_stack_size ? guard_size : 0);
+            hi = sig_hi;
+        }
+        else if (!in_task_stack) {
+            lo = hi = NULL;
+        }
+    }
     if (pool == NULL)
-        return fh_cursor_init(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3]) == 0;
-    return fh_cursor_init_no_alloc(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3], *pool) == 0;
+        return fh_cursor_init(cursor, &c, (uintptr_t)lo, (uintptr_t)hi, (uintptr_t)next_lo, (uintptr_t)next_hi) == 0;
+    return fh_cursor_init_no_alloc(cursor, &c, (uintptr_t)lo, (uintptr_t)hi, (uintptr_t)next_lo, (uintptr_t)next_hi, *pool) == 0;
 }
 
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
     // framehop initializes the cursor from the exact interrupted register snapshot, so the
     // top frame is handled correctly whether or not it came from a signal handler.
-    // A walk of the calling thread, bounded by its current task's stack. The root task runs
-    // on the thread's own stack, whose bounds framehop already has from fh_thread_register.
+    // Bound the walk of the calling thread by the stack of its current task.
     jl_task_t *ct = jl_get_current_task();
-    if (ct != NULL && ct == ct->ptls->root_task)
-        ct = NULL;
     return jl_unw_init_target(cursor, context, NULL, ct,
                               from_signal_handler ? &jl_unw_signal_pool : NULL);
 }

@@ -950,6 +950,7 @@ void restore_signals(void) JL_NOTSAFEPOINT;
 void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 #endif
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
@@ -1754,7 +1755,7 @@ static inline uint64_t jl_fpctrl_enter_default(void) JL_NOTSAFEPOINT
 }
 
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
-int jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT;
+void jl_init_stack_limits(void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT;
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
@@ -2071,9 +2072,7 @@ typedef unw_context_t bt_context_t;
 #    include "framehopunwind.h"
 #    pragma GCC visibility pop
 extern const size_t jl_guard_size;
-extern uintptr_t jl_unw_thread0_stack_lo;
 void jl_unw_init_pools(void) JL_NOTSAFEPOINT;
-extern uintptr_t jl_unw_thread0_stack_hi;
 typedef fh_cursor bt_cursor_t;
 #  else
 typedef unw_cursor_t bt_cursor_t;

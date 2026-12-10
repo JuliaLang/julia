@@ -1059,6 +1059,13 @@ void jl_install_thread_signal_handler(jl_ptls_t ptls)
     }
 }
 
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT
+{
+    // `ptls` records no signal stack on Windows.
+    (void)ptls;
+    *lo = *hi = NULL;
+}
+
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT {
     FlushProcessWriteBuffers();
 }
