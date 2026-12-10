@@ -91,6 +91,9 @@ typedef struct _jl_gc_chunk_t {
 #define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
                                             // without creating a chunk
 
+#ifndef GC_PTR_STEAL_BATCH_SIZE
+#define GC_PTR_STEAL_BATCH_SIZE 32          // maximum number of pointers a thread steals at once
+#endif
 #define GC_PTR_QUEUE_INIT_SIZE (1 << 18)    // initial size of queue of `jl_value_t *`
 #define GC_CHUNK_QUEUE_INIT_SIZE (1 << 14)  // initial size of chunk-queue
 

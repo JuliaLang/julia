@@ -2092,8 +2092,21 @@ STATIC_INLINE jl_value_t *gc_ptr_queue_pop(jl_gc_markqueue_t *mq) JL_NOTSAFEPOIN
     if (gc_mark_is_serial())
         ws_queue_pop_nosteal(&mq->ptr_queue, &v, sizeof(jl_value_t*));
     else
-        ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+        v = (jl_value_t*)ws_queue_pop_ptr(&mq->ptr_queue, GC_PTR_STEAL_BATCH_SIZE);
     return v;
+}
+
+// Steal pointers from `mq2`: return one and queue the others in `mq`
+STATIC_INLINE jl_value_t *gc_ptr_queue_steal_batch_from(jl_gc_markqueue_t *mq, jl_gc_markqueue_t *mq2) JL_NOTSAFEPOINT
+{
+    void *objs[GC_PTR_STEAL_BATCH_SIZE];
+    objs[0] = NULL;
+    int n = ws_queue_steal_ptrs_from(&mq2->ptr_queue, objs, GC_PTR_STEAL_BATCH_SIZE);
+    if (n == 0)
+        return NULL;
+    for (int i = n - 1; i > 0; i--)
+        gc_ptr_queue_push(mq, (jl_value_t*)objs[i]);
+    return (jl_value_t*)objs[0];
 }
 
 // Steal from `mq2`
@@ -3165,7 +3178,7 @@ static void gc_mark_and_steal(jl_ptls_t ptls) JL_NOTSAFEPOINT
             jl_ptls_t ptls2 = gc_all_tls_states[v];
             gc_check_ptls_of_parallel_collector_thread(ptls2);
             jl_gc_markqueue_t *mq2 = &ptls2->gc_tls.mark_queue;
-            new_obj = gc_ptr_queue_steal_from(mq2);
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq2);
             if (new_obj != NULL)
                 goto mark;
         }
@@ -3174,12 +3187,13 @@ static void gc_mark_and_steal(jl_ptls_t ptls) JL_NOTSAFEPOINT
             jl_ptls_t ptls2 = gc_all_tls_states[i];
             gc_check_ptls_of_parallel_collector_thread(ptls2);
             jl_gc_markqueue_t *mq2 = &ptls2->gc_tls.mark_queue;
-            new_obj = gc_ptr_queue_steal_from(mq2);
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq2);
             if (new_obj != NULL)
                 goto mark;
         }
         // Try to steal pointer from initiator thread
-        new_obj = gc_ptr_queue_steal_from(mq_initiator);
+        if (mq_initiator != mq)
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq_initiator);
         if (new_obj != NULL)
             goto mark;
     }
