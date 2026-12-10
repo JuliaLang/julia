@@ -1634,14 +1634,19 @@ static jl_typemap_entry_t *jl_typemap_entry_copy(jl_typemap_entry_t *ml) JL_CANS
     return newrec;
 }
 
-// Moving an entry into the level changes its `next`, so a walk of the list without the lock
-// meanwhile could stop early. A method table's definitions are copied instead, which leaves
-// the old list intact for such walks (ml_matches does them); this relies on nothing changing
-// a published definition except under world_counter_lock, which every insertion into a live
-// method table (so every conversion of its lists) also holds. Cache entries are still
-// moved in place, since other structures (call sites, the call cache) hold them by identity:
-// a lookup that misses one retries under the lock, and other lock-free walks of caches can
-// still be cut short as before.
+// Typemaps are walked without a lock, while another thread inserts. Two rules make that safe,
+// and they ask opposite things of a conversion, which changes the `next` of an entry it moves:
+//
+//  - A walk of the `defs` of a method table must meet every method active in its world. So a
+//    published entry there is never moved (its `next` changes only to link in a new entry), and
+//    its bounds change only in jl_method_table_disable. That and every insertion into a live
+//    table hold world_counter_lock. Here the entries are copied, and the old list is left to
+//    the walks still on it, which must root their entry, as the table no longer does.
+//
+//  - A lookup in a dispatch cache may miss an entry, as it then looks again under the lock or
+//    in `defs`. A walk to invalidate may not, so it holds the lock of the cache. The call cache
+//    and the call sites of the interpreter hold these entries by identity: copy one, and the
+//    original would never be invalidated. Here the entries are moved.
 static jl_value_t *jl_method_convert_list_to_cache(
         jl_typemap_t *map, jl_typemap_entry_t *ml, int8_t tparam, int8_t offs, int8_t doublesplit) JL_CANSAFEPOINT
 {

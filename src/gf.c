@@ -1982,8 +1982,9 @@ static jl_method_instance_t *cache_result(
     if (!tt_known_absent) {
         jl_typemap_entry_t *entry = mt_find_cache_entry(cache, mc ? &mc->leafcache : NULL, tt, world, offs);
         if (entry) {
+            jl_method_instance_t *mi = typemap_entry_linfo(entry); // `entry` may not outlive the lock
             if (mc) JL_UNLOCK(&mc->writelock);
-            return typemap_entry_linfo(entry);
+            return mi;
         }
     }
 
@@ -3251,40 +3252,8 @@ static int typemap_search(jl_typemap_entry_t *entry, void *closure)
     return 1;
 }
 
-struct typemap_search_env {
-    struct typemap_intersection_env match;
-    jl_method_t *method;
-    jl_typemap_entry_t *found;
-};
-
-static int typemap_search_intersecting(jl_typemap_entry_t *entry, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
-{
-    struct typemap_search_env *closure = container_of(closure0, struct typemap_search_env, match);
-    if (entry->func.method == closure->method) {
-        closure->found = entry;
-        return 0;
-    }
-    return 1;
-}
-
 static jl_typemap_entry_t *do_typemap_search(jl_methtable_t *mt JL_PROPAGATES_ROOT, jl_method_t *method) JL_CANSAFEPOINT
 {
-    // look only where entries intersecting the signature are (any world), then everywhere
-    jl_value_t *type = method->sig;
-    jl_value_t *ttypes = jl_unwrap_unionall(type);
-    size_t l = jl_nparams(ttypes);
-    jl_value_t *va = l > 0 ? jl_tparam(ttypes, l - 1) : NULL;
-    va = va && jl_is_vararg(va) ? jl_unwrap_vararg(va) : NULL;
-    struct typemap_search_env env = {{typemap_search_intersecting, type, va, /* .search_bottom = */ 0,
-            /* .min_valid = */ 0, /* .max_valid = */ ~(size_t)0,
-            /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
-            /* .emptiness_only = */ 1, /* .entry_filter = */ NULL},
-        method, NULL};
-    JL_GC_PUSH2(&env.match.env, &env.match.ti);
-    jl_typemap_intersection_visitor(jl_atomic_load_relaxed(&mt->defs), 0, &env.match);
-    JL_GC_POP();
-    if (env.found)
-        return env.found;
     jl_value_t *closure = (jl_value_t*)(method);
     if (jl_typemap_visitor(jl_atomic_load_relaxed(&mt->defs), typemap_search, &closure))
         jl_error("method not in method table");
@@ -3294,6 +3263,9 @@ static jl_typemap_entry_t *do_typemap_search(jl_methtable_t *mt JL_PROPAGATES_RO
 static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEPOINT
 {
     // drop this method from mc->cache
+    // Insertions relink the lists of mc->cache in place, under this lock alone. Walk them without
+    // it, and the walk may end early, leaving a deleted method to be called still.
+    JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), disable_mt_cache, env0);
     jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
     size_t i, l = leafcache->length;
@@ -3306,6 +3278,7 @@ static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEP
             }
         }
     }
+    JL_UNLOCK(&mc->writelock);
 }
 
 static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_world) JL_CANSAFEPOINT;
@@ -3430,15 +3403,6 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
     JL_UNLOCK(&world_counter_lock);
     if (!enabled)
         jl_errorf("Method of %s already disabled", jl_symbol_name(method->name));
-}
-
-// The method table entry for `method`, which jl_method_table_activate puts in the table
-jl_typemap_entry_t *jl_method_table_new_entry(jl_method_t *method)
-{
-    assert(jl_is_method(method));
-    assert(jl_atomic_load_relaxed(&method->primary_world) == ~(size_t)0); // min-world
-    assert((jl_atomic_load_relaxed(&method->dispatch_status) & METHOD_SIG_LATEST_WHICH) == 0);
-    return jl_typemap_alloc((jl_tupletype_t*)method->sig, jl_emptysvec, (jl_value_t*)method, ~(size_t)0, 1);
 }
 
 static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
@@ -4001,41 +3965,38 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     return env.invalidated;
 }
 
-void jl_method_table_activate(jl_typemap_entry_t *newentry)
+void jl_method_table_activate(jl_method_t *method)
 {
-    jl_method_table_activate_with_record(newentry, NULL, (size_t)-1, NULL);
+    jl_method_table_activate_with_record(method, NULL, (size_t)-1, NULL);
 }
 
-// Activate `newentry`, a method of the image at linkage blob `image` (or -1),
-// replaying `record` (the ext_backinterferences of its method, or NULL) for the
-// dependencies of that image. With `deferred`, the dispatch cache invalidations are
+// Add `method`, of the image at linkage blob `image` (or -1), to its table and activate
+// it, replaying `record` (its ext_backinterferences, or NULL) for the dependencies of
+// that image. With `deferred`, the dispatch cache invalidations are
 // not applied but recorded in it as (MethodInstance, signature) pairs, to be applied
 // later in one pass for all the methods activated in this world.
-void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT
+void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
-    jl_method_t *method = newentry->func.method;
     jl_methtable_t *mt = jl_method_get_table(method);
     assert(jl_is_mtable(mt));
     assert(jl_is_method(method));
     jl_timing_show_method(method, JL_TIMING_DEFAULT_BLOCK);
-    jl_value_t *type = (jl_value_t*)newentry->sig;
+    jl_value_t *type = method->sig;
+    jl_typemap_entry_t *newentry = NULL;
     jl_value_t *oldvalue = NULL;
     jl_array_t *oldmi = NULL;
     size_t world = jl_atomic_load_relaxed(&method->primary_world);
     assert(world == jl_atomic_load_relaxed(&jl_world_counter) + 1); // min-world
     assert((jl_atomic_load_relaxed(&method->dispatch_status) & METHOD_SIG_LATEST_WHICH) == 0);
-    assert(jl_atomic_load_relaxed(&newentry->min_world) == ~(size_t)0);
-    assert(jl_atomic_load_relaxed(&newentry->max_world) == 1);
-    jl_atomic_store_relaxed(&newentry->min_world, world);
-    jl_atomic_store_relaxed(&method->primary_world, world);
     size_t max_world = world - 1;
     jl_value_t *loctag = NULL;  // debug info for invalidation
     jl_value_t *isect = NULL;
     jl_value_t *isect2 = NULL;
     jl_genericmemory_t *interferences = NULL;
     jl_array_t *newrecord = NULL; // the record being made, when recording
-    JL_GC_PUSH7(&oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord);
+    JL_GC_PUSH8(&newentry, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord);
+    newentry = jl_typemap_alloc((jl_tupletype_t*)type, jl_emptysvec, (jl_value_t*)method, world, ~(size_t)0);
     // only a method of no image can be saved with its record (as an extext method of
     // the image being generated); an image's method is replayed or scanned, not recorded
     int recording = recording_ext_backinterferences() && mt == jl_method_table && !jl_object_in_image((jl_value_t*)method);
@@ -4220,7 +4181,6 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         loctag = jl_cstr_to_string("jl_method_table_insert");
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
     }
-    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
     // published only now, complete: a list conversion copies definitions, so changes made
     // through `newentry` after this would be lost (see jl_method_convert_list_to_cache).
     // Live method tables' `defs` change only under world_counter_lock (insertions, and so
@@ -4240,17 +4200,15 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
 JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method)
 {
     assert(mt == jl_method_get_table(method)); (void)mt; // activation inserts it there
-    jl_typemap_entry_t *newentry = jl_method_table_new_entry(method);
-    JL_GC_PUSH1(&newentry);
+    assert(jl_atomic_load_relaxed(&method->primary_world) == ~(size_t)0); // min-world
     JL_LOCK(&world_counter_lock);
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
         jl_error("Method changes have been disabled via a call to disable_new_worlds.");
     size_t world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
     jl_atomic_store_relaxed(&method->primary_world, world);
-    jl_method_table_activate(newentry);
+    jl_method_table_activate(method);
     jl_atomic_store_release(&jl_world_counter, world);
     JL_UNLOCK(&world_counter_lock);
-    JL_GC_POP();
 }
 
 static void JL_NORETURN jl_method_error_bare(jl_value_t *f, jl_value_t *args, size_t world) JL_CANSAFEPOINT
@@ -4553,7 +4511,8 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
     JL_UNLOCK(&dispatch_statement_out_lock);
 }
 
-static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
+// returns whether it was recorded, and so may have reached a safepoint
+static int record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
         uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
@@ -4562,8 +4521,10 @@ static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mf
             miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
             jl_atomic_store_relaxed(&mfunc->flags, miflags);
             record_dispatch_statement(mfunc);
+            return 1;
         }
     }
+    return 0;
 }
 
 // If waitcompile is 0, this will return NULL if compiling is on-going in the JIT. This is
@@ -5527,15 +5488,13 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
         jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
         jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
     }
-    if (entry && for_call) {
-        // mfunc was found in slow path, so log --trace-dispatch
-        jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
-        record_dispatch_statement_on_first_dispatch(mfunc);
-    }
 
     jl_method_instance_t *mfunc;
     if (entry) {
         mfunc = typemap_entry_linfo(entry);
+        // mfunc was found in slow path, so log --trace-dispatch
+        if (for_call && record_dispatch_statement_on_first_dispatch(mfunc))
+            entry = NULL; // not rooted
         if (entry_out)
             *entry_out = entry;
     }
@@ -6516,7 +6475,10 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
             if (entry) {
                 // leafcache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds
+                // (`entry` is not rooted, and the leafcache may be emptied at any safepoint below)
                 jl_method_instance_t *mi = typemap_entry_linfo(entry);
+                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
+                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 jl_method_t *meth = mi->def.method;
                 if (!jl_is_unionall(meth->sig)) {
                     env.match.env = jl_emptysvec;
@@ -6534,8 +6496,6 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                     env.match.env, meth, 1);
                 env.t = (jl_value_t*)jl_alloc_vec_any(1);
                 jl_array_ptr_set(env.t, 0, env.matc);
-                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 if (*min_valid < min_world)
                     *min_valid = min_world;
                 if (*max_valid > max_world)
