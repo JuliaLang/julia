@@ -638,7 +638,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
         for block in phiblocks
             # a catch block can also be a loop header; its φᶜ then merges every incoming value
             if haskey(new_phic_nodes, block) &&
-               any((; slot)::NewPhiCNode2->slot_id(slot)==idx, new_phic_nodes[block])
+               any(phic::NewPhiCNode2 -> slot_id(phic.slot) == idx, new_phic_nodes[block])
                 continue
             end
             push!(phi_slots[block], idx)
@@ -711,8 +711,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             incoming_vals[slot] = Pair{Any, Any}(ssaval, undef_ssaval)
         end
         # an ordinary edge into a catch block (a loop back edge) feeds its φᶜ nodes through ϒ nodes
-        if haskey(new_phic_nodes, item) && pred != 0 &&
-           !any((; enter_block, leave_block)::TryCatchRegion->enter_block==pred && leave_block==item, catch_entry_blocks)
+        if haskey(new_phic_nodes, item) && pred != 0 && TryCatchRegion(pred, item) ∉ catch_entry_blocks
             last_stmt = last(cfg.blocks[pred].stmts)
             attach_after = !isterminator(code[last_stmt])
             for (; slot, insert) in new_phic_nodes[item]
