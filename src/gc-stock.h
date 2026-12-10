@@ -77,6 +77,13 @@ typedef enum {
     GC_finlist_chunk,   // for chunk of finalizer list
 } gc_chunk_id_t;
 
+// Shared by the chunks of an old array, which are scanned in parallel: the last
+// chunk to finish puts the array in the remset if any of them saw a young reference
+typedef struct {
+    _Atomic(int32_t) nchunks; // chunks that are not fully scanned yet
+    _Atomic(int32_t) young;   // whether a reference to a young object was seen
+} jl_gc_chunk_shared_t;
+
 typedef struct _jl_gc_chunk_t {
     gc_chunk_id_t cid;          // chunk type identifier
     struct _jl_value_t *parent; // array parent
@@ -86,6 +93,7 @@ typedef struct _jl_gc_chunk_t {
     void *elem_end;             // used to scan pointers within objects when marking `ary8` or `ary16`
     uint32_t step;              // step-size used when marking objarray
     uintptr_t nptr;             // (`nptr` & 0x1) if array has young element and (`nptr` & 0x2) if array owner is old
+    jl_gc_chunk_shared_t *shared; // set for the chunks of an old array that are scanned in parallel
 } jl_gc_chunk_t;
 
 #define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
