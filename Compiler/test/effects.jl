@@ -1868,6 +1868,7 @@ oc_arity_mismatch() = (Base.Experimental.@opaque Tuple{Int,Int}->_ (x)->x; nothi
 @test Base.infer_return_type(oc_arity_mismatch, ()) === Union{}
 @test !Compiler.is_nothrow(Base.infer_effects(oc_arity_mismatch, ()))
 @test Base.infer_return_type(oc_arity_va, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_va, ()))
 let T = TypeVar(:T)
     @eval oc_freetv_lb() = ($(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1))); nothing)
     @eval oc_freetv_ub() = ($(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1))); nothing)
@@ -1888,3 +1889,22 @@ oc_typeeq_apply_type(h::OCTypeHolder) = (Base.Experimental.@opaque Tuple{h.t}->I
 @test !any(x -> isexpr(x, :new_opaque_closure), code_typed1(oc_typeeq_apply_type, (OCTypeHolder,)).code)
 oc_valid_dead() = (Base.Experimental.@opaque Tuple{Int}->Int (x)->x; nothing)
 @test fully_eliminated(oc_valid_dead, ())
+oc_valid_va_dead() = (Base.Experimental.@opaque Tuple{Int,Vararg{Int}}->Int (x, ys...)->x; nothing)
+oc_valid_va_fixed_dead() = (Base.Experimental.@opaque Tuple{Int,Int}->Int (ys...)->1; nothing)
+@test fully_eliminated(oc_valid_va_dead, ())
+@test fully_eliminated(oc_valid_va_fixed_dead, ())
+
+# free type variables in an exactly known argument type or bound make `new_opaque_closure`
+# throw, so it is inferred as `Union{}` rather than inferring the closure with them
+let T = TypeVar(:T)
+    @eval oc_freetv_argt_used() = $(Expr(:opaque_closure, Tuple{T}, Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_apply_type_used() = $(Expr(:opaque_closure, :(Core.apply_type(Tuple, $T)), Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_va_used() = $(Expr(:opaque_closure, Tuple{Vararg{T}}, Union{}, Any, true, :((xs...)->1)))
+    @eval oc_freetv_lb_used() = $(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1)))
+    @eval oc_freetv_ub_used() = $(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1)))
+end
+for f in (oc_freetv_argt_used, oc_freetv_apply_type_used, oc_freetv_va_used,
+          oc_freetv_lb_used, oc_freetv_ub_used)
+    @test Base.infer_return_type(f, ()) === Union{}
+    @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+end
