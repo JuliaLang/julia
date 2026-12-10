@@ -57,6 +57,9 @@ let collides = 0
 end
 @test hash(0.0) != hash(-0.0)
 
+# hash of Float16 NaN
+@test hash(NaN16, zero(UInt)) == hash(NaN32, zero(UInt))
+
 # issue #8619
 @test hash(nextfloat(2.0^63)) == hash(UInt64(nextfloat(2.0^63)))
 @test hash(prevfloat(2.0^64)) == hash(UInt64(prevfloat(2.0^64)))
