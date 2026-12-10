@@ -4938,12 +4938,22 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     // keeps other threads from making a type that is still unpublished
     { JL_TRY {
         jl_typecache_region_end(&region, 1);
+        // these have a parameter new to the process, so none is cached yet.
+        // Cache them all before any is compared: a comparison may compute the
+        // lazy supertype of one, which instantiates another
         for (size_t i = 0; i < s.fixup_types.len; i++) {
             uintptr_t item = (uintptr_t)s.fixup_types.items[i];
             jl_value_t *obj = (jl_value_t*)(image_base + item);
             assert(jl_is_datatype(obj));
-            jl_cache_type_((jl_datatype_t*)obj);
+            jl_cache_new_type_((jl_datatype_t*)obj);
         }
+#ifndef NDEBUG
+        for (size_t i = 0; i < s.fixup_types.len; i++) {
+            uintptr_t item = (uintptr_t)s.fixup_types.items[i];
+            jl_datatype_t *obj = (jl_datatype_t*)(image_base + item);
+            assert(jl_lookup_cache_type_(obj) == obj); // type cache keys must be unique
+        }
+#endif
         // publish the stored supertypes now that every type they reach is cached,
         // keeping any computed on demand meanwhile (`jl_datatype_compute_super`)
         if (type_supers) {
