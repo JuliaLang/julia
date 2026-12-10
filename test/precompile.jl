@@ -6840,6 +6840,14 @@ precompile_test_harness("@ccallable name conflicts") do load_path
     @test !occursin("@ccallable", output)
 end
 
+# The sysimage target selected for this CPU as a `-C` argument, with `changes` appended.
+# `clone_all` and `base(N)` say how to build an image; `-C` rejects `clone_all`.
+function matched_sysimage_target_with(changes::AbstractString)
+    options = filter!(option -> option != "clone_all" && !startswith(option, "base("),
+                      map(strip, split(Sys.matched_sysimage_target(), ',')))
+    return join(options, ',') * changes
+end
+
 "Run a package-image subprocess and report its output and command on failure."
 function check_image_process(label::AbstractString, command::Cmd;
                              target::AbstractString, check_target::Bool=false)
@@ -6941,7 +6949,7 @@ function _libm_test_pkgimage(dir)
         end
         """)
     depot = joinpath(dir, "depot")
-    target = Sys.matched_sysimage_target() * ",-fma,-fma4"
+    target = matched_sysimage_target_with(",-fma,-fma4")
     separator = Sys.iswindows() ? ';' : ':'
     env = ("JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
            "JULIA_DEPOT_PATH" => depot,
@@ -7022,7 +7030,7 @@ end
                     end
                 end
                 """)
-            target = Sys.matched_sysimage_target() * ",-sse4.1,-avx"
+            target = matched_sysimage_target_with(",-sse4.1,-avx")
             probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
             if !check_image_process("rint target compatibility", probe; target, check_target=true)
                 return
