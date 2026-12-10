@@ -318,3 +318,62 @@ emit(fill_fresh_similar, Array{Float32, 3})
 
 emit(sum_if_egal, Vector{Int64}, Any, Any)
 emit(small_column_copy, Matrix{Float64}, Matrix{Float64})
+
+# COM: An immutable array wrapping a `Memory` next to its dimensions (as e.g.
+# COM: FixedSizeArrays.jl does) is passed as separate bits and roots. The loads of
+# COM: its GC pointers must be emitted in the entry block and marked dereferenceable,
+# COM: or loops which use the array only conditionally, or whose bounds checks LLVM
+# COM: must prove redundant, are not vectorized.
+
+struct SplitRootsArray{T, N} <: AbstractArray{T, N}
+    mem::Memory{T}
+    dims::NTuple{N, Int}
+end
+Base.size(a::SplitRootsArray) = a.dims
+Base.IndexStyle(::Type{<:SplitRootsArray}) = IndexLinear()
+Base.@propagate_inbounds function Base.getindex(a::SplitRootsArray, i::Int)
+    @boundscheck checkbounds(a, i)
+    @inbounds a.mem[i]
+end
+Base.@propagate_inbounds function Base.setindex!(a::SplitRootsArray, x, i::Int)
+    @boundscheck checkbounds(a, i)
+    @inbounds a.mem[i] = x
+    return a
+end
+
+# UNOPT-LABEL: @julia_split_roots_conditional
+# UNOPT: top:
+# UNOPT-NOT: {{^[^ ]+:}}
+# UNOPT: load ptr addrspace(10), ptr %.roots.a, {{.*}}!nonnull {{.*}}!dereferenceable
+# ALL-LABEL: @julia_split_roots_conditional
+# ALL: vector.body
+function split_roots_conditional(a, b, c)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a)); checkbounds(c, 1:length(a))
+    @inbounds for i in 1:length(a)
+        if b[i] > 0
+            a[i] += b[i] * c[i]
+        end
+    end
+end
+
+# ALL-LABEL: @julia_split_roots_offset
+# ALL: vector.body
+function split_roots_offset(a, b, k)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a)-k)
+    for i in 1:length(a)-k
+        a[i] = a[i+k] + b[i]
+    end
+end
+
+# ALL-LABEL: @julia_split_roots_linear
+# ALL: vector.body
+function split_roots_linear(a, b)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a))
+    for i in 1:length(a)
+        a[i] = b[i] + 1
+    end
+end
+
+emit(split_roots_conditional, SplitRootsArray{Float64, 1}, SplitRootsArray{Float64, 1}, SplitRootsArray{Float64, 1})
+emit(split_roots_offset, SplitRootsArray{Float64, 1}, SplitRootsArray{Float64, 1}, Int)
+emit(split_roots_linear, SplitRootsArray{Float64, 2}, SplitRootsArray{Float64, 2})
