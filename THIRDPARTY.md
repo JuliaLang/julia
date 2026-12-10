@@ -22,6 +22,7 @@ own licenses:
 - [LIBUNWIND](https://github.com/libunwind/libunwind/blob/master/LICENSE) [MIT]
 - [LIBUV](https://github.com/JuliaLang/libuv/blob/julia-uv2-1.39.0/LICENSE) [MIT]
 - [LLVM](https://releases.llvm.org/12.0.1/LICENSE.TXT) [APACHE 2.0 with LLVM Exception]
+- [MIMALLOC](https://github.com/microsoft/mimalloc/blob/main/LICENSE) [MIT] (on Linux and Windows)
 - [UTF8PROC](https://github.com/JuliaStrings/utf8proc) [MIT]
 
 and optionally:

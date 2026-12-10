@@ -230,9 +230,12 @@ static int64_t old_live_after_full_sweep = 0;
 static int prev_sweep_full_auto = 0; // the last collection did a full sweep chosen by the heuristics
 static int prev_collection_forced = 0; // the last collection was a `JL_GC_FULL` request
 static int64_t last_live_bytes = 0; // live_bytes at last collection
-#ifdef __GLIBC__
-// maxrss at last malloc_trim
+#if defined(__GLIBC__) || defined(MIMALLOC_ENABLED)
+// maxrss when freed memory was last forced back to the OS
 static int64_t last_trim_maxrss = 0;
+#endif
+#ifdef MIMALLOC_ENABLED
+static uint64_t last_mi_collect_time = 0;
 #endif
 
 static void gc_sync_cache(jl_ptls_t ptls, jl_gc_mark_cache_t *gc_cache) JL_NOTSAFEPOINT
@@ -4042,15 +4045,29 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
     }
 
-#ifdef __GLIBC__
+#if defined(__GLIBC__) || defined(MIMALLOC_ENABLED)
     if (sweep_full) {
         // issue #30653
         // empirically, the malloc runaway seemed to occur within a growth gap
         // of about 20-25%
         if (jl_maxrss() > (last_trim_maxrss/4)*5) {
-            malloc_trim(0);
+#ifdef MIMALLOC_ENABLED
+            mi_collect(true);
+            last_mi_collect_time = gc_end_time;
+#endif
+#ifdef __GLIBC__
+            malloc_trim(0); // for the counted allocators (`jl_malloc` etc.)
+#endif
             last_trim_maxrss = jl_maxrss();
         }
+    }
+#endif
+#ifdef MIMALLOC_ENABLED
+    // mimalloc otherwise only checks for freed memory whose purge delay has expired every so
+    // many slow-path allocations, so a burst of frees could stay resident.
+    if (gc_end_time - last_mi_collect_time > 1000000000) {
+        mi_collect(false);
+        last_mi_collect_time = gc_end_time;
     }
 #endif
 
@@ -4366,6 +4383,7 @@ void jl_parallel_gc_threadfun(void *arg)
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     JL_GC_PROMISE_ROOTED(ct);
+    jl_gc_init_thread_malloc();
     (void)jl_atomic_fetch_add_relaxed(&n_threads_running, -1);
     // wait for all threads
     jl_gc_state_set(ptls, JL_GC_PARALLEL_COLLECTOR_THREAD, JL_GC_STATE_UNSAFE);
@@ -4407,6 +4425,7 @@ void jl_concurrent_gc_threadfun(void *arg)
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     JL_GC_PROMISE_ROOTED(ct);
+    jl_gc_init_thread_malloc();
     (void)jl_atomic_fetch_add_relaxed(&n_threads_running, -1);
     // wait for all threads
     jl_gc_state_set(ptls, JL_GC_CONCURRENT_COLLECTOR_THREAD, JL_GC_STATE_UNSAFE);
@@ -4425,6 +4444,7 @@ void jl_concurrent_gc_threadfun(void *arg)
 // System-wide initializations
 void jl_gc_init(void)
 {
+    jl_gc_init_malloc();
     JL_MUTEX_INIT(&heapsnapshot_lock, "heapsnapshot_lock");
     JL_MUTEX_INIT(&finalizers_lock, "finalizers_lock");
     JL_MUTEX_INIT(&image_remset_lock, "image_remset_lock");
