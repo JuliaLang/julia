@@ -321,8 +321,12 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
         assert(sharedmodules.empty());
     }
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
-    jl_ExecutionEngine->addModule(std::move(result_m));
-    uintptr_t Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    uintptr_t Addr;
+    {
+        jl_llvm_region LLVM;
+        jl_ExecutionEngine->addModule(std::move(result_m));
+        Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    }
     jl_gc_safe_leave(ct->ptls, gc_state);
     assert(Addr);
     return (void*)Addr;
@@ -645,23 +649,30 @@ static void complete_emit(jl_code_instance_t *edge) JL_NOTSAFEPOINT_LEAVE JL_NOT
 
 
 // set the invoke field for codeinst (and all deps, and assist with other pending work from other threads) now
+// n.b. this waits for engine_lock and engine_wait outside LLVM regions, as a thread may park in one holding engine_lock
 static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
 {
     jl_unique_gcsafe_lock lock(engine_lock);
     if (!invokenames.count(codeinst))
         return;
     threads_in_compiler_phase++;
-    prepare_compile(codeinst); // may safepoint
+    {
+        jl_llvm_region LLVM;
+        prepare_compile(codeinst); // may safepoint
+    }
     while (1) {
         // TODO: split up this work by ThreadSafeContext, so two threads don't need to get the same locks and stall
         if (!sharedmodules.empty()) {
             auto TSM = sharedmodules.pop_back_val();
             lock.native.unlock();
             {
-                auto Lock = TSM.getContext().getLock();
-                jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                jl_llvm_region LLVM;
+                {
+                    auto Lock = TSM.getContext().getLock();
+                    jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                }
+                jl_ExecutionEngine->addModule(std::move(TSM));
             }
-            jl_ExecutionEngine->addModule(std::move(TSM));
             lock.native.lock();
         }
         else if (!compileready.empty()) {
@@ -677,10 +688,13 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
             lock.native.unlock();
             uint64_t start_time = jl_hrtime();
             {
-                auto Lock = TSM.getContext().getLock();
-                jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                jl_llvm_region LLVM;
+                {
+                    auto Lock = TSM.getContext().getLock();
+                    jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                }
+                jl_ExecutionEngine->addModule(std::move(TSM)); // may safepoint
             }
-            jl_ExecutionEngine->addModule(std::move(TSM)); // may safepoint
             // If logging of the compilation stream is enabled,
             // then dump the method-instance specialization type to the stream
             jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
@@ -705,6 +719,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
     codeinst = nullptr;
     // barrier until all threads have finished calling addModule
     if (--threads_in_compiler_phase == 0) {
+        jl_llvm_region LLVM;
         // the last thread out will finish linking everything
         // then release all of the other threads
         // move the function pointers out from invokenames to the codeinst
@@ -831,6 +846,7 @@ void jl_emit_codeinst_to_jit_impl(
         auto release = std::move(params.tsctx_lock);
     }
     jl_unique_gcsafe_lock lock(engine_lock);
+    jl_llvm_region LLVM;
     if (invokenames.count(codeinst) || jl_is_compiled_codeinst(codeinst))
         return; // destroy everything
     const std::string &specf = decls.specFunctionObject;
