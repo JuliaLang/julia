@@ -56,8 +56,6 @@ let collides = 0
     @test collides <= 516
 end
 @test hash(0.0) != hash(-0.0)
-
-# hash of Float16 NaN
 @test hash(NaN16, zero(UInt)) == hash(NaN32, zero(UInt))
 
 # issue #8619
