@@ -220,6 +220,8 @@ extern _Atomic(unsigned) _threadedregion;
 extern _Atomic(uint16_t) io_loop_tid;
 
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage) JL_CANSAFEPOINT_ENTER;
+int jl_atexit_hook_(int exitcode, int raising) JL_CANSAFEPOINT_LEAVE;
+void JL_NORETURN jl_exit_skipping_destructors(int exitcode) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_enter_threaded_region(void);
 JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
@@ -1811,6 +1813,8 @@ void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
 // The caller should set it **BEFORE** calling this function.
 void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT;
 void jl_safepoint_wait_thread_resume(jl_task_t *ct) JL_NOTSAFEPOINT;
+int jl_safepoint_wait_llvm_regions(jl_ptls_t self, uint64_t timeout_ns) JL_NOTSAFEPOINT;
+int jl_safepoint_llvm_wait_started(void) JL_NOTSAFEPOINT;
 void jl_safepoint_take_sleep_lock(jl_ptls_t ptls) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
