@@ -254,6 +254,12 @@ static void gc_sync_all_caches(jl_ptls_t ptls) JL_NOTSAFEPOINT
     }
 }
 
+// Without parallel marker threads, nothing races with the thread that marks
+STATIC_INLINE int gc_mark_is_serial(void) JL_NOTSAFEPOINT
+{
+    return jl_n_markthreads == 0;
+}
+
 // Atomically set the mark bit for object and return whether it was previously unmarked
 FORCE_INLINE int gc_try_setmark_tag(jl_taggedvalue_t *o, uint8_t mark_mode) JL_NOTSAFEPOINT
 {
@@ -276,6 +282,11 @@ FORCE_INLINE int gc_try_setmark_tag(jl_taggedvalue_t *o, uint8_t mark_mode) JL_N
     // page metadata for pool allocated objects.
     // The second step is **not** idempotent, so we need a compare exchange here
     // (instead of a pair of load&store) to avoid marking an object twice
+    if (gc_mark_is_serial()) {
+        o->header = tag;
+        verify_val(jl_valueof(o));
+        return 1;
+    }
     tag = jl_atomic_exchange_relaxed((_Atomic(uintptr_t)*)&o->header, tag);
     verify_val(jl_valueof(o));
     return !gc_marked(tag);
@@ -313,7 +324,10 @@ STATIC_INLINE void gc_setmark_pool_(jl_ptls_t ptls, jl_taggedvalue_t *o,
     if (mark_mode == GC_OLD_MARKED) {
         ptls->gc_tls.gc_cache.perm_scanned_bytes += page->osize;
         static_assert(sizeof(_Atomic(uint16_t)) == sizeof(page->nold), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
+        if (gc_mark_is_serial())
+            page->nold++;
+        else
+            jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
     }
     else {
         ptls->gc_tls.gc_cache.scanned_bytes += page->osize;
@@ -2072,7 +2086,10 @@ STATIC_INLINE void gc_ptr_queue_push(jl_gc_markqueue_t *mq, jl_value_t *obj) JL_
 STATIC_INLINE jl_value_t *gc_ptr_queue_pop(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
 {
     jl_value_t *v = NULL;
-    ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    if (gc_mark_is_serial())
+        ws_queue_pop_nosteal(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    else
+        ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
     return v;
 }
 
