@@ -96,7 +96,7 @@ typedef struct _jl_gc_chunk_t {
     jl_gc_chunk_shared_t *shared; // set for the chunks of an old array that are scanned in parallel
 } jl_gc_chunk_t;
 
-#define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
+#define GC_CHUNK_BATCH_SIZE (1 << 12)       // maximum number of references that can be processed
                                             // without creating a chunk
 
 #ifndef GC_PTR_STEAL_BATCH_SIZE
