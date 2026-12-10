@@ -812,6 +812,7 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 #pragma GCC diagnostic pop
     JL_GC_PROMISE_ROOTED(ct);
     _finish_jl_init_(sysimage, ptls, ct);
+    jl_atomic_store_release(&jl_user_breakpoints_enabled, 1);
 }
 
 #ifdef __cplusplus

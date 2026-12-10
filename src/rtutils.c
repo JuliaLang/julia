@@ -1757,6 +1757,24 @@ JL_DLLEXPORT void jl_breakpoint(jl_value_t *v)
     // put a breakpoint in your debugger here
 }
 
+_Atomic(int) jl_user_breakpoints_enabled = 0;
+
+JL_DLLEXPORT void jl_user_breakpoint(jl_value_t* v)
+{
+    if (!jl_atomic_load_acquire(&jl_user_breakpoints_enabled))
+        return;
+
+    jl_datatype_t *dt = (jl_datatype_t *)jl_typeof(v);
+    jl_module_t *m = dt->name->module;
+
+    if (m && jl_base_module && jl_core_module &&
+        !jl_is_submodule(m, jl_base_module) &&
+        !jl_is_submodule(m, jl_core_module)) {
+        // put a breakpoint in jl_breakpoint(not here)
+        jl_breakpoint(v);
+    }
+}
+
 JL_DLLEXPORT void jl_test_failure_breakpoint(jl_value_t *v)
 {
     // put a breakpoint in your debugger here

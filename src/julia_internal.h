@@ -388,6 +388,12 @@ static inline void memassign_safe(int hasptr, char *dst, const jl_value_t *src, 
     memcpy(dst, jl_assume_aligned(src, sizeof(void*)), nb);
 }
 
+// Enabled after runtime initialization, including sysimage module initializers.
+extern _Atomic(int) jl_user_breakpoints_enabled;
+// Call this function wherever you want to break after jl_init_.
+// Quickly trace Julia code without distractions from Base/Core objects.
+JL_DLLEXPORT void jl_user_breakpoint(jl_value_t* v);
+
 // -- GC -- //
 
 #define GC_CLEAN  0 // freshly allocated
