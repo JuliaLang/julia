@@ -2825,6 +2825,29 @@ end
 @test_throws ErrorException("cannot declare Mod3.f constant; it was already declared as an import") Core.eval(Mod3, :(const f = 3))
 @test_throws ErrorException("cannot declare Mod.maybe_undef constant; it was already declared global") Core.eval(Mod, :(const maybe_undef = 3))
 
+@testset "constructor warning with multiply reexported type" begin
+    mktempdir() do dir
+        path = joinpath(dir, "stderr.txt")
+        redirect_stdio(stderr=path) do
+            @eval module ConstructorWarning58552
+                module A
+                export T
+                struct T end
+                end
+                module B
+                using ..A
+                export T
+                end
+                using .A, .B
+                T(x) = 1
+            end
+        end
+        msg = read(path, String)
+        @test occursin("refers to `A.T`", msg)
+        @test !occursin("<null>", msg)
+    end
+end
+
 z = 42
 import .z as also_z
 @test also_z == 42
