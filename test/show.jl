@@ -2080,6 +2080,61 @@ end
     @test replstr([ 1f-7 + 2.0f-11im, 2.0f-5 + 4f0im]) == "2-element Vector{ComplexF32}:\n 1.0f-7 + 2.0f-11im\n 2.0f-5 + 4.0f0im"
 end
 
+@testset "alignment for big floats" begin
+    @test replstr(
+ Any[123456789e-15  1
+ big"123456789e-15" 1
+            .00001  2
+        big".00001" 2
+             .0001  3
+         big".0001" 3
+          12340.0/3 4
+      big"12340."/3 4
+         123400.0/3 5
+     big"123400."/3 5
+        1234000.0/3 6
+    big"1234000."/3 6
+           big"Inf" 7
+                Inf 7
+           big"NaN" 8
+                NaN 8]) == """
+16×2 Matrix{Any}:
+        1.23457e-7  1
+        1.23457e-7  1
+        1.0e-5      2
+        1.0e-5      2
+       0.0001       3
+       0.0001       3
+    4113.33         4
+    4113.33         4
+   41133.3          5
+   41133.3          5
+ 4.11333e5          6
+ 4.11333e5          6
+     Inf            7
+     Inf            7
+     NaN            8
+     NaN            8"""
+
+    @test replstr(Any[123456789f-15, 123456789e-15, big"123456789e-15", .00001f0, .00001, nextfloat(big".00001"), .0001f0, .0001, big".0001", 12340f0/3, 12340.0/3, big"12340."/3, 1234567891f0/3, 1234567891e8/3, big"1234567891e70"/3]) == """
+15-element Vector{Any}:
+                                                                                     1.2345679f-7
+                                                                                     1.23456789e-7
+                                                                                 big"1.234567890000000000000000000000000000000000000000000000000000000000000000000004e-7"
+                                                                                     1.0f-5
+                                                                                     1.0e-5
+                                                                                 big"1.000000000000000000000000000000000000000000000000000000000000000000000000000007e-5"
+                                                                                    0.0001f0
+                                                                                    0.0001
+                                                                                big"0.0001000000000000000000000000000000000000000000000000000000000000000000000000000005"
+                                                                                 4113.3335f0
+                                                                                 4113.333333333333
+                                                                             big"4113.333333333333333333333333333333333333333333333333333333333333333333333333357"
+                                                                            4.1152266f8
+                                                                   4.1152263033333336e16
+ big"4.115226303333333333333333333333333333333333333333333333333333333333333333333312e78\""""
+end
+
 @testset "display arrays non-compactly when size(⋅, 2) == 1" begin
     # 0-dim
     @test replstr(zeros(Complex{Int})) == "0-dimensional Array{Complex{$Int}, 0}:\n0 + 0im"
@@ -3072,7 +3127,7 @@ Base.show(io::IO, ces::⛵) = Base.print(io, '⛵')
 @test Base.alignment(stdout, -Inf) == (4, 0)
 @test Base.alignment(stdout, Inf32) == (5, 0)
 @test Base.alignment(stdout, 1.5f0) == (1, 4)
-@test Base.alignment(stdout, 1.5f10) == (1, 5)
+@test Base.alignment(stdout, 1.5f10) == (3, 3)
 
 # spacing around dots in Diagonal, etc:
 redminusthree = sprint((io, x) -> printstyled(io, x, color=:red), "-3", context=stdout)
