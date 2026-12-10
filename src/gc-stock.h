@@ -88,7 +88,7 @@ typedef struct _jl_gc_chunk_t {
     uintptr_t nptr;             // (`nptr` & 0x1) if array has young element and (`nptr` & 0x2) if array owner is old
 } jl_gc_chunk_t;
 
-#define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
+#define GC_CHUNK_BATCH_SIZE (1 << 12)       // maximum number of references that can be processed
                                             // without creating a chunk
 
 #define GC_PTR_QUEUE_INIT_SIZE (1 << 18)    // initial size of queue of `jl_value_t *`
