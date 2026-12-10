@@ -2299,7 +2299,8 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             }
         }
     }
-    size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step; // use this order of operations to avoid idiv
+    // the pre-scan may leave `obj_begin` past `obj_end`, so compare as signed
+    size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > (ptrdiff_t)step; // use this order of operations to avoid idiv
     jl_value_t **scan_end = obj_end;
     int pushed_chunk = 0;
     if (too_big) {
