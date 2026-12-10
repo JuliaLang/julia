@@ -3416,8 +3416,7 @@ JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
 // Companion to jl_collect_methtable_from_mod: method tables owned by the worklist
 // are serialized without their contents, since all of their (currently valid)
 // methods were collected as extext methods, to be re-added and re-activated on
-// load by jl_add_methods / jl_activate_methods, which also restores their
-// dispatch status.
+// load by jl_activate_methods, which also restores their dispatch status.
 static int jl_prune_internal_mtable(jl_methtable_t *mt, void *env)
 {
     (void)env;
@@ -5204,10 +5203,6 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
 
     // jl_printf(JL_STDOUT, "%ld blobs to link against\n", n_linkage_blobs());
     jl_gc_enable(en);
-
-    if (s.incremental)
-        jl_add_methods(*extext_methods);
-
 }
 
 static jl_value_t *jl_validate_cache_file(ios_t *f, jl_array_t *depmods, uint32_t *checksum,
