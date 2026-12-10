@@ -11,6 +11,7 @@ using .Base.Cartesian
 using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
+public broadcasted
 
 ## Computing the result's axes: deprecated name
 const broadcast_axes = axes
@@ -1401,6 +1402,13 @@ end
         return broadcasted((args...) -> f(args...; kwargs...), args...)
     end
 end
+"""
+    broadcasted(f, args...)
+
+Return a lazy [`Broadcasted`](@ref) object that represents applying `f` elementwise to `args...`.
+Define methods for a type's broadcasting style to customize the resulting expression, and call
+[`materialize`](@ref) to compute it.
+"""
 @inline function broadcasted(f::F, args...) where {F}
     args′ = map(broadcastable, args)
     broadcasted(combine_styles(args′...), f, args′...)
