@@ -411,6 +411,56 @@ define ptr addrspace(10) @two_objref_fields_no_merge(ptr addrspace(10) %a, ptr a
 }
 ; CHECK-LABEL: }{{$}}
 
+; An object whose fields are all references, read at an unknown offset, is moved to the
+; stack whole. Its slots are cleared where it was allocated, every time, since the fields
+; it leaves undefined are otherwise only cleared when the GC lowers the allocation.
+; CHECK-LABEL: @refs_unknown_offset
+; CHECK: %v = alloca ptr addrspace(10), i64 2, align 16
+; CHECK: loop:
+; CHECK: call void @llvm.lifetime.start.p0({{.*}}ptr %v)
+; CHECK-NEXT: call void @llvm.memset.p0.i64(ptr align 16 %v, i8 0, i64 16, i1 false)
+; CHECK: load atomic ptr addrspace(10), ptr %fld unordered, align 8
+; CHECK-LABEL: }{{$}}
+define void @refs_unknown_offset(i64 %i) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  br label %loop
+loop:
+  %k = phi i64 [ 0, %top ], [ %k1, %loop ]
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0, i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %fld = getelementptr [8 x i8], ptr addrspace(11) %v_derived, i64 %i
+  %ref = load atomic ptr addrspace(10), ptr addrspace(11) %fld unordered, align 8
+  call void @escape_alloc(ptr addrspace(10) %ref)
+  %k1 = add i64 %k, 1
+  %done = icmp eq i64 %k1, 2
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; Unless the allocation is marked uninitialized (all fields are stored right after it).
+; CHECK-LABEL: @refs_unknown_offset_uninitialized
+; CHECK: %v = alloca ptr addrspace(10), i64 2, align 16
+; CHECK-NOT: @llvm.memset
+; CHECK: load atomic ptr addrspace(10), ptr %fld unordered, align 8
+; CHECK-NOT: @llvm.memset
+; CHECK-LABEL: }{{$}}
+define void @refs_unknown_offset_uninitialized(i64 %i, ptr addrspace(10) %a, ptr addrspace(10) %b) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 0, i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic ptr addrspace(10) %a, ptr addrspace(11) %v_derived release, align 8
+  %f1 = getelementptr inbounds i8, ptr addrspace(11) %v_derived, i64 8
+  store atomic ptr addrspace(10) %b, ptr addrspace(11) %f1 release, align 8
+  %fld = getelementptr [8 x i8], ptr addrspace(11) %v_derived, i64 %i
+  %ref = load atomic ptr addrspace(10), ptr addrspace(11) %fld unordered, align 8
+  call void @escape_alloc(ptr addrspace(10) %ref)
+  ret void
+}
+
 declare ptr @julia.ptls_states()
 
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
