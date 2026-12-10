@@ -7779,9 +7779,12 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
             emit_error(ctx, "(INTERNAL ERROR - IR Validity): opaque closure source must be constant");
             return jl_cgval_t();
         }
+        // these must match the checks in `new_opaque_closure`, which throws otherwise
         bool can_optimize = argt.constant != NULL && lb.constant != NULL && ub.constant != NULL &&
-            jl_is_tuple_type(argt.constant) &&
-            jl_is_type(lb.constant) && jl_is_type(ub.constant) && jl_is_method(source.constant) &&
+            jl_is_tuple_type(argt.constant) && !jl_has_free_typevars(argt.constant) &&
+            jl_is_type(lb.constant) && jl_is_type(ub.constant) &&
+            !jl_has_free_typevars(lb.constant) && !jl_has_free_typevars(ub.constant) &&
+            jl_is_method(source.constant) &&
             ((jl_method_t*)source.constant)->nargs > 0 &&
             jl_is_valid_oc_argtype((jl_tupletype_t*)argt.constant, (jl_method_t*)source.constant);
 
