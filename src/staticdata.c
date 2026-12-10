@@ -4130,7 +4130,7 @@ JL_DLLEXPORT jl_image_buf_t jl_preload_sysimg(const char *fname)
         // .ji extension => load .ji file only
         ios_t f;
 
-        if (ios_file(&f, fname, 1, 0, 0, 0) == NULL)
+        if (ios_file(&f, fname, 1, 0, 0, 0, 0) == NULL)
             jl_errorf("System image file \"%s\" not found.", fname);
         ios_bufmode(&f, bm_none);
 
@@ -4341,7 +4341,7 @@ static size_t jl_image_read_split_ji(const char *ji_path, void *handle, char **d
     size_t size;
     uint32_t flags = 0, checksum = 0;
     int64_t dataendpos = 0, datastartpos = 0;
-    if (!ios_file(&s, ji_path, 1, 0, 0, 0)) {
+    if (!ios_file(&s, ji_path, 1, 0, 0, 0, 0)) {
         if (!handle) { // let the caller report it
             *dest = NULL;
             return 0;
@@ -5405,7 +5405,7 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental_from_buf(jl_image_buf_t buf, jl_
 JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname)
 {
     ios_t f;
-    if (ios_file(&f, fname, 1, 0, 0, 0) == NULL) {
+    if (ios_file(&f, fname, 1, 0, 0, 0, 0) == NULL) {
         return jl_get_exceptionf(jl_errorexception_type,
             "Cache file \"%s\" not found.\n", fname);
     }

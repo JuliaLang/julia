@@ -4445,7 +4445,7 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
             s_precompile = JL_STDERR;
         }
         else {
-            if (ios_file(&f_precompile, t, 1, 1, 1, 1) == NULL)
+            if (ios_file(&f_precompile, t, 1, 1, 1, 1, 0) == NULL)
                 jl_errorf("cannot open precompile statement file \"%s\" for writing", t);
             s_precompile = (JL_STREAM*) &f_precompile;
         }
@@ -4508,7 +4508,7 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
             s_dispatch = JL_STDERR;
         }
         else {
-            if (ios_file(&f_dispatch, t, 1, 1, 1, 1) == NULL)
+            if (ios_file(&f_dispatch, t, 1, 1, 1, 1, 0) == NULL)
                 jl_errorf("cannot open dispatch statement file \"%s\" for writing", t);
             s_dispatch = (JL_STREAM*) &f_dispatch;
         }
