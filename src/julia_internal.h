@@ -501,6 +501,9 @@ extern JL_DLLEXPORT jl_value_t *jl_collect_and_infer_func JL_GLOBALLY_ROOTED;
 extern JL_DLLEXPORT size_t jl_typeinf_world;
 extern JL_DLLEXPORT jl_value_t *jl_libdl_dlopen_func JL_GLOBALLY_ROOTED;
 extern _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
+// values of `jl_datatype_t.dispatch_hint` for the type of a callee
+#define DISPATCH_HINT_TYPE_VALUES 0x01 // the call-site cache may have an entry with a `TypeEgal{T}` slot
+#define DISPATCH_HINT_BUILTIN 0x80     // a builtin, whose index in `jl_builtin_f_addrs` is in the low bits
 
 void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 
@@ -1160,10 +1163,7 @@ JL_DLLEXPORT jl_value_t *jl_get_binding_partition_leaf_value(jl_binding_partitio
 JL_DLLEXPORT jl_binding_partition_t *jl_get_binding_leaf_partition_depwarn(jl_binding_t *b JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_get_leaf_binding_partition(jl_binding_partition_t *bpart JL_PROPAGATES_ROOT, size_t world, int depwarn) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
 jl_value_t *jl_apply_generic_site(jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite) JL_CANSAFEPOINT;
-jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                    jl_genericmemory_t *sites, size_t i, uint32_t callsite,
-                                    size_t world) JL_CANSAFEPOINT;
-// the interpreter's dispatch caches, by the code they are for (see interpreter.c)
+// the interpreter's per-statement caches, by the code they are for (see interpreter.c)
 extern jl_genericmemory_t *jl_interp_call_sites JL_GLOBALLY_ROOTED;
 extern jl_mutex_t jl_interp_call_sites_lock;
 jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *clos, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
@@ -2444,6 +2444,23 @@ void jl_typemap_insert(_Atomic(jl_typemap_t*) *cache, jl_value_t *parent,
 jl_typemap_entry_t *jl_typemap_alloc(
         jl_tupletype_t *type, jl_svec_t *guardsigs,
         jl_value_t *newvalue, size_t min_world, size_t max_world) JL_CANSAFEPOINT;
+
+// Whether the type value `a` is `T`, rejecting most distinct objects before `jl_egal` by the
+// name and the hash of the (unwrapped) datatype, which are the same for egal types
+STATIC_INLINE int typeegal_match(jl_value_t *T, jl_value_t *a) JL_NOTSAFEPOINT
+{
+    if (a == T)
+        return 1;
+    if (jl_typetagof(a) != jl_typetagof(T))
+        return 0;
+    jl_value_t *ua = jl_unwrap_unionall(a), *uT = jl_unwrap_unionall(T);
+    if (jl_is_datatype(ua) && jl_is_datatype(uT)) {
+        jl_datatype_t *da = (jl_datatype_t*)ua, *dT = (jl_datatype_t*)uT;
+        if (da->name != dT->name || (da->hash && dT->hash && da->hash != dT->hash))
+            return 0;
+    }
+    return jl_egal(T, a);
+}
 
 struct jl_typemap_assoc {
     // inputs
