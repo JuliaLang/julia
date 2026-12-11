@@ -564,7 +564,7 @@ end
 function narrow_cycle_call_flags!(sv::InferenceState)
     for (caller, pc) in sv.cycle_backedges
         flags = flags_for_effects(cycle_call_effects(sv, caller, pc))
-        caller.ssaflags[pc] &= flags | ~(IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA | IR_FLAG_RSIIMO)
+        caller.ssaflags[pc] &= flags | ~(IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA)
     end
     return nothing
 end
