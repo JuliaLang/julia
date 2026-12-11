@@ -4972,8 +4972,8 @@ function get_preferences_blob()
     return String(take!(buf))
 end
 
-function check_clone_targets(clone_targets)
-    rejection_reason = ccall(:jl_check_pkgimage_clones, Any, (Ptr{Cchar},), clone_targets)
+function check_clone_targets(clone_targets, native_code::Bool)
+    rejection_reason = ccall(:jl_check_pkgimage_clones, Any, (Ptr{Cchar}, Cint), clone_targets, native_code)
     if rejection_reason !== nothing
         return rejection_reason
     end
@@ -5329,7 +5329,7 @@ end
         # a cache written with `--pkgimages=yes` records its CPU target even if it has no
         # code, since its heap may depend on it
         if !isempty(clone_targets)
-            rejection_reasons = check_clone_targets(clone_targets)
+            rejection_reasons = check_clone_targets(clone_targets, header.flags & JI_FLAG_SPLIT != 0)
             if !isnothing(rejection_reasons)
                 @debug("Rejecting cache file $cachefile for $modkey:",
                     Reasons=rejection_reasons,
