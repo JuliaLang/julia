@@ -902,7 +902,7 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
 
 #ifdef __APPLE__
     Dl_info dlinfo;
-    if (jl_macho_is_handle(handle) && jl_macho_dladdr(handle, &dlinfo, /* find_symbol */ 0))
+    if (jl_macho_is_handle(handle) && jl_macho_dladdr(handle, &dlinfo))
         return dlinfo.dli_fname;
 
     // Iterate through all images currently in memory
