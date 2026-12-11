@@ -9189,12 +9189,23 @@ const VI = Vector{Int}
 const SP = Union{A,B} where {A<:VI,B<:VI}
 isvi(x::AbstractVector{T}) where {T} = T === Type{VI}
 elof(::Type{Tuple{T}}) where {T} = Val(T)
+unionvi(x::Union{Vector{T},Set{T}}, y) where {T} = T === Type{VI}
+boundvi(x::Set{<:AbstractVector{T}}, y) where {T} = T === Type{VI}
+varargvi(x, y::Union{Vector{T},Set{T}}...) where {T} = T === Type{VI}
 end
 let v = SparamEqOnly.SP
     @test SparamEqOnly.isvi(Type{v}[]) === false
     @test !(Type{v}[] isa AbstractVector{Type{SparamEqOnly.VI}})
     # an abstract argument type pins it exactly as well
     @test Base.code_typed(SparamEqOnly.isvi, (AbstractVector{Type{SparamEqOnly.VI}},))[1][1].code[end] == Core.ReturnNode(true)
+    # so do concrete argument types, wherever the signature mentions it
+    for (f, ts) in Any[(SparamEqOnly.unionvi, (Vector{Type{SparamEqOnly.VI}}, Any)),
+                       (SparamEqOnly.boundvi, (Set{Vector{Type{SparamEqOnly.VI}}}, Any)),
+                       (SparamEqOnly.varargvi, (Any, Vector{Type{SparamEqOnly.VI}}, Set{Type{SparamEqOnly.VI}}))]
+        @test Base.code_typed(f, ts)[1][1].code[end] == Core.ReturnNode(true)
+    end
+    @test !SparamEqOnly.unionvi(Type{v}[], 1)
+    @test !SparamEqOnly.boundvi(Set{Vector{Type{v}}}(), 1)
     # a parameter compared by identity is the only object `==` to itself
     @test Base.return_types(SparamEqOnly.elof, (Type{Tuple{Base.RefValue{Vector}}},)) == Any[Val{Base.RefValue{Vector}}]
 end

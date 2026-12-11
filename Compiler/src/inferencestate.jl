@@ -1111,6 +1111,17 @@ end
 # whether a parameter `==` to `t` may be a different object (the runtime's rule)
 may_hold_spellings(@nospecialize(t)) = ccall(:jl_param_may_have_spellings, Cint, (Any,), t) != 0
 
+# whether every covered call has the same type for each argument that mentions a sparam,
+# and so binds all of them to the same objects
+function sparam_args_exact(sigtypes::Core.SimpleVector, spectypes::Core.SimpleVector)
+    nsig = length(sigtypes)
+    for i = 1:length(spectypes)
+        has_free_typevars(sigtypes[min(i, nsig)]) || continue
+        isdispatchelem(spectypes[i]) || return false
+    end
+    return true
+end
+
 # whether every call covered by `specTypes` binds `v` to the same object: an invariant
 # occurrence reads the parameter object of the argument's type, which agrees with that
 # of a closed `specarg` (other than `Type{}`, an `==` class), and a `Type{}` argument is
@@ -1118,6 +1129,7 @@ may_hold_spellings(@nospecialize(t)) = ccall(:jl_param_may_have_spellings, Cint,
 function sparam_spelling_pinned(v::TypeVar, sigtypes::Core.SimpleVector, @nospecialize(specTypes))
     spec = unwrap_unionall(specTypes)
     spec isa DataType || return false
+    sparam_args_exact(sigtypes, spec.parameters) && return true
     for i = 1:min(length(sigtypes), length(spec.parameters))
         sigarg = sigtypes[i]
         specarg = spec.parameters[i]
