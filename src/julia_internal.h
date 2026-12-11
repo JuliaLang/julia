@@ -2202,6 +2202,7 @@ JL_DLLEXPORT extern void *jl_exe_handle;
 // runtime's functions taking a library handle accept the handles of jl_macho_dlopen too.
 void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT;
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
+void *jl_macho_dlsym_default(const char *symbol) JL_NOTSAFEPOINT;
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT;
