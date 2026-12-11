@@ -708,7 +708,7 @@ function _to_lowered_expr(ex::SyntaxTree)
         @jl_assert Base.Compiler.is_valid_return(v) ex
         Core.ReturnNode(v)
     elseif k == :inert
-        est_to_expr(ex)
+        syntax_to_expr(ex, nothing)
     elseif k == :syntaxinert
         ex[1]
     elseif k == :code_info
@@ -925,7 +925,7 @@ function include_string(mapexpr::Function, mod::Module, code::AbstractString,
         sc = SyntaxContext(mod, Core.get_edition(mod))
         for c in children(st)
             last = eval(mod, expr_to_est(
-                mapexpr(est_to_expr(c)), first_linenode(c), sc))
+                mapexpr(syntax_to_expr(c)), first_linenode(c), sc))
         end
         last
     else

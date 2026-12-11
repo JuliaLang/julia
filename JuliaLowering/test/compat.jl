@@ -498,8 +498,8 @@ test_toplevel_programs = [
         @testset "Parse Julia stdlib at $(Sys.STDLIB)" begin
             for stdlib in readdir(Sys.STDLIB)
                 fulldir = joinpath(Sys.STDLIB, stdlib)
-                if isdir(fulldir)
-                    test_each_in_path(test_est, joinpath(Sys.STDLIB, fulldir))
+                if isfile(joinpath(fulldir, "Project.toml"))
+                    test_each_in_path(test_est, fulldir)
                 end
             end
         end
