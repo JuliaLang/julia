@@ -2952,23 +2952,7 @@ Value *jl_gc_roots_t::get(jl_codectx_t &ctx, size_t i) const
     if (ptr) {
         // Lazy mode - load the root on demand
         Type *T_prjlvalue = ctx.types().T_prjlvalue;
-        IRBuilderBase::InsertPointGuard guard(ctx.builder);
-        Value *base = ptr;
-        // The roots of an argument are constant for the whole call: load them in the
-        // entry block, so that the load dominates all its uses and metadata attached
-        // to it (e.g. `!dereferenceable`) need not be dropped when LLVM hoists it.
-        if (ctx.topalloca && ai.isConstant()) {
-            const DataLayout &DL = ctx.topalloca->getModule()->getDataLayout();
-            APInt offset(DL.getIndexTypeSizeInBits(ptr->getType()), 0);
-            Value *stripped = ptr->stripAndAccumulateConstantOffsets(DL, offset, /*AllowNonInbounds*/true);
-            auto *arg = dyn_cast<Argument>(stripped);
-            if (arg && arg->getParent() == ctx.topalloca->getFunction()) {
-                ctx.builder.SetInsertPoint(ctx.topalloca->getParent(), ++ctx.topalloca->getIterator());
-                ctx.builder.SetCurrentDebugLocation(ctx.topalloca->getStableDebugLoc());
-                base = emit_ptrgep(ctx, arg, offset.getSExtValue());
-            }
-        }
-        LoadInst *load = ctx.builder.CreateAlignedLoad(T_prjlvalue, emit_ptrgep(ctx, base, i * sizeof(jl_value_t*)), Align(sizeof(void*)));
+        LoadInst *load = ctx.builder.CreateAlignedLoad(T_prjlvalue, emit_ptrgep(ctx, ptr, i * sizeof(jl_value_t*)), Align(sizeof(void*)));
         ai.decorateInst(load);
         return load;
     }

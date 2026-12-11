@@ -321,9 +321,9 @@ emit(small_column_copy, Matrix{Float64}, Matrix{Float64})
 
 # COM: An immutable array wrapping a `Memory` next to its dimensions (as e.g.
 # COM: FixedSizeArrays.jl does) is passed as separate bits and roots. The loads of
-# COM: its GC pointers must be emitted in the entry block and marked dereferenceable,
-# COM: or loops which use the array only conditionally, or whose bounds checks LLVM
-# COM: must prove redundant, are not vectorized.
+# COM: its GC pointers must be marked dereferenceable, and remain so when hoisted, or
+# COM: loops which use the array only conditionally, or whose bounds checks LLVM must
+# COM: prove redundant, are not vectorized.
 
 struct SplitRootsArray{T, N} <: AbstractArray{T, N}
     mem::Memory{T}
@@ -342,8 +342,6 @@ Base.@propagate_inbounds function Base.setindex!(a::SplitRootsArray, x, i::Int)
 end
 
 # UNOPT-LABEL: @julia_split_roots_conditional
-# UNOPT: top:
-# UNOPT-NOT: {{^[^ ]+:}}
 # UNOPT: load ptr addrspace(10), ptr %.roots.a, {{.*}}!nonnull {{.*}}!dereferenceable
 # ALL-LABEL: @julia_split_roots_conditional
 # ALL: vector.body

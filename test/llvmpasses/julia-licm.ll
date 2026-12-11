@@ -349,3 +349,37 @@ loop:
 exit:
   ret void
 }
+
+; A load of an argument root is hoisted out of a conditional with its metadata intact.
+; CHECK-LABEL: @hoist_arg_root
+; CHECK: preheader:
+; CHECK-NEXT: %slot = getelementptr inbounds i8, ptr %roots, i64 8
+; CHECK-NEXT: %root = load ptr addrspace(10), ptr %slot, align 8, !invariant.load {{.*}}, !nonnull {{.*}}, !dereferenceable
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NOT: load ptr addrspace(10), ptr %slot
+; CHECK: %dynroot = load
+; CHECK: ret void
+define void @hoist_arg_root(ptr noalias readonly align 8 dereferenceable(16) %roots, i1 %cond, i1 %done, i64 %n) {
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %cond, label %use, label %latch
+use:
+  %slot = getelementptr inbounds i8, ptr %roots, i64 8
+  %root = load ptr addrspace(10), ptr %slot, align 8, !invariant.load !100, !nonnull !100, !dereferenceable !101
+  call void @use(ptr addrspace(10) %root)
+  ; not known to be in bounds
+  %dynslot = getelementptr inbounds ptr addrspace(10), ptr %roots, i64 %n
+  %dynroot = load ptr addrspace(10), ptr %dynslot, align 8, !invariant.load !100
+  call void @use(ptr addrspace(10) %dynroot)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+!100 = !{}
+!101 = !{i64 16}

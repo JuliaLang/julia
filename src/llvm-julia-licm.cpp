@@ -29,6 +29,7 @@ STATISTIC(HoistedPreserveBegin, "Number of gc_preserve_begin instructions hoiste
 STATISTIC(SunkPreserveEnd, "Number of gc_preserve_end instructions sunk out of a loop");
 STATISTIC(ErasedPreserveEnd, "Number of gc_preserve_end instructions removed from nonterminating loops");
 STATISTIC(HoistedWriteBarrier, "Number of write barriers hoisted out of a loop");
+STATISTIC(HoistedArgRoot, "Number of loads of argument roots hoisted out of a loop");
 STATISTIC(HoistedAllocation, "Number of allocations hoisted out of a loop");
 
 /*
@@ -123,6 +124,16 @@ static bool makeLoopInvariant(Loop *L, Value *V, bool &Changed, Instruction *Ins
   return true; // All non-instructions are loop-invariant.
 }
 
+// Whether `load` reads a root of an argument. The signature fixes where an argument holds its
+// tracked pointers, and to what they point, so the metadata on the load is true on every path.
+static bool isArgRootLoad(const LoadInst *load)
+{
+    auto PT = dyn_cast<PointerType>(load->getType());
+    return PT && PT->getAddressSpace() == AddressSpace::Tracked &&
+        isConstantArgument(load->getPointerOperand()->stripInBoundsConstantOffsets()) &&
+        isSafeToSpeculativelyExecute(load);
+}
+
 struct JuliaLICM : public JuliaPassContext {
     function_ref<DominatorTree &()> GetDT;
     function_ref<LoopInfo &()> GetLI;
@@ -173,9 +184,11 @@ struct JuliaLICM : public JuliaPassContext {
         // `gc_preserve_end_func` is optional since the input to
         // `gc_preserve_end_func` must be from `gc_preserve_begin_func`.
         // We also hoist write barriers here, so we don't exit if a write barrier func exists
+        // Loads of argument roots need none of these functions.
+        bool has_constant_args = any_of(header->getParent()->args(), [](Argument &arg) { return isConstantArgument(&arg); });
         if (!gc_preserve_begin_func && !object_write_barrier_func && !field_write_barrier_p11_func &&
-            !field_write_barrier_p13_func && !alloc_obj_func) {
-            LLVM_DEBUG(dbgs() << "No gc_preserve_begin_func or write barrier or alloc_obj_func found, skipping JuliaLICM\n");
+            !field_write_barrier_p13_func && !alloc_obj_func && !has_constant_args) {
+            LLVM_DEBUG(dbgs() << "No gc_preserve_begin_func or write barrier or alloc_obj_func or constant argument found, skipping JuliaLICM\n");
             return false;
         }
         auto LI = &GetLI();
@@ -211,7 +224,26 @@ struct JuliaLICM : public JuliaPassContext {
         worklist.perform(LI);
         for (auto *bb : worklist) {
             for (BasicBlock::iterator II = bb->begin(), E = bb->end(); II != E;) {
-                auto call = dyn_cast<CallInst>(&*II++);
+                Instruction *I = &*II++;
+                if (auto load = dyn_cast<LoadInst>(I)) {
+                    // LICM would hoist this load too, but speculatively, and so stripped of the
+                    // `!dereferenceable` that lets a load through this root follow it.
+                    if (has_constant_args && isArgRootLoad(load) &&
+                        makeLoopInvariant(L, load->getPointerOperand(), changed,
+                                          preheader->getTerminator(), MSSAU, SE)) {
+                        ++HoistedArgRoot;
+                        moveInstructionBefore(*load, *preheader->getTerminator(), MSSAU, SE);
+                        load->updateLocationAfterHoist();
+                        LLVM_DEBUG(dbgs() << "Hoisted load of argument root: " << *load << "\n");
+                        REMARK([&](){
+                            return OptimizationRemark(DEBUG_TYPE, "Hoisted", load)
+                                << "hoisting load of argument root " << ore::NV("ArgRoot", load);
+                        });
+                        changed = true;
+                    }
+                    continue;
+                }
+                auto call = dyn_cast<CallInst>(I);
                 if (!call)
                     continue;
                 Value *callee = call->getCalledOperand();
