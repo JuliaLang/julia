@@ -684,10 +684,8 @@ void Optimizer::initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, 
 {
     if ((allockind & AllocFnKind::Uninitialized) != AllocFnKind::Unknown)
         return;
-    assert(!buff->isArrayAllocation());
-    Type *T = buff->getAllocatedType();
     const DataLayout &DL = F.getParent()->getDataLayout();
-    prolog_builder.CreateMemSet(buff, ConstantInt::get(Type::getInt8Ty(prolog_builder.getContext()), 0), DL.getTypeAllocSize(T), buff->getAlign());
+    prolog_builder.CreateMemSet(buff, ConstantInt::get(Type::getInt8Ty(prolog_builder.getContext()), 0), *buff->getAllocationSize(DL), buff->getAlign());
 
 }
 
@@ -849,7 +847,9 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
         ptr = cast<Instruction>(buff);
     }
     insertLifetime(ptr, orig_inst);
-    if (sz != 0 && !has_ref) { // TODO: fix has_ref case too
+    // With references, this also clears the fields that `new` left undefined, which the GC
+    // lowering of a heap allocation would have cleared.
+    if (sz != 0) {
         IRBuilder<> builder(orig_inst);
         initializeAlloca(builder, buff, allockind);
     }
