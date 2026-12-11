@@ -71,12 +71,23 @@ Value *map_get(T &&vmap, Value *key, Value *def=nullptr)
     return val;
 }
 
+// Whether a value of type `ty` is passed in vector registers.
+static bool is_vector(Type *ty)
+{
+    if (ty->isVectorTy())
+        return true;
+    // A vector that is passed as pieces.
+    if (auto *AT = dyn_cast<ArrayType>(ty))
+        return AT->getElementType()->isVectorTy();
+    return false;
+}
+
 static bool is_vector(FunctionType *ty)
 {
-    if (ty->getReturnType()->isVectorTy())
+    if (is_vector(ty->getReturnType()))
         return true;
     for (auto arg: ty->params()) {
-        if (arg->isVectorTy()) {
+        if (is_vector(arg)) {
             return true;
         }
     }

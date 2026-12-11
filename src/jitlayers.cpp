@@ -1329,6 +1329,7 @@ public:
         auto Mod =
             jl_create_llvm_module(*Sym, *Ctx, JIT.getDataLayout(), JIT.getTargetTriple());
         jl_codegen_output_t Out{*Mod};
+        Out.imaging_mode = false;
 
         jl_task_t *ct = jl_current_task;
         uint8_t state = jl_gc_unsafe_enter(ct->ptls);

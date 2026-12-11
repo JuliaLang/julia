@@ -9,6 +9,7 @@
 #define __STDC_CONSTANT_MACROS
 #endif
 
+#include <numeric>
 #include <setjmp.h>
 #include <string>
 #include <fstream>
@@ -1802,10 +1803,93 @@ static bool deserves_unionbox(jl_value_t* t) JL_CANSAFEPOINT
 {
     return !deserves_stack(t);
 }
+// Whether a specsig function takes an argument of LLVM type `T` by reference and returns it
+// through `sret`. Aggregates are. On x86 so are the vectors wider than 128 bits that are
+// not split evenly over registers: where their elements go depends on the CPU features a
+// function is compiled for, and code in an image and in the JIT need not share them.
+static bool specsig_in_memory(Type *T)
+{
+    if (T->isAggregateType())
+        return true;
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+    if (auto *VT = dyn_cast<FixedVectorType>(T)) {
+        Type *ET = VT->getElementType();
+        unsigned N = VT->getNumElements();
+        // An `LLVMPtr` in one of these address spaces is tracked by the GC or differs in
+        // size from its Julia layout, so the vector cannot be handled as plain memory.
+        if (ET->isPointerTy()) {
+            unsigned AS = ET->getPointerAddressSpace();
+            if ((AS >= AddressSpace::FirstSpecial && AS <= AddressSpace::LastSpecial) || (AS >= 270 && AS <= 272))
+                return false;
+        }
+        uint64_t ebits = ET->isPointerTy() ? sizeof(void*) * 8 : ET->getPrimitiveSizeInBits().getFixedValue();
+        return ebits * PowerOf2Ceil(N) > 128 && (!isPowerOf2_32(N) || ET->isHalfTy() || ET->isBFloatTy());
+    }
+#endif
+    return false;
+}
+// The remaining vectors are split evenly over registers when they are wider than the
+// registers of the target. Code compiled for a wider target than the loaded images passes
+// such a vector as an array of pieces of their register width, which uses the same
+// registers. An image that is not loaded into this session only calls its own code.
+static Type *specsig_abi_type(jl_codegen_output_t &out, const DataLayout &DL, Type *T)
+{
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+    bool own_image = out.imaging_mode && jl_generating_output() && !jl_options.incremental;
+    unsigned W = own_image ? 0 : jl_specsig_vector_bits();
+    auto *VT = dyn_cast<FixedVectorType>(T);
+    if (W == 0 || VT == nullptr || !isPowerOf2_32(VT->getNumElements()))
+        return T;
+    Type *ET = VT->getElementType();
+    if (!(ET->isPointerTy() || ET->isFloatTy() || ET->isDoubleTy() || ET->isIntegerTy()))
+        return T;
+    uint64_t ebits = DL.getTypeSizeInBits(ET).getFixedValue();
+    if (ebits != 8 && ebits != 16 && ebits != 32 && ebits != 64)
+        return T;
+    if (ebits * VT->getNumElements() <= W)
+        return T;
+    unsigned k = W / ebits;
+    return ArrayType::get(FixedVectorType::get(ET, k), VT->getNumElements() / k);
+#else
+    return T;
+#endif
+}
+static Value *specsig_to_abi(IRBuilder<> &builder, Value *V, Type *AbiT)
+{
+    if (V->getType() == AbiT)
+        return V;
+    auto *AT = cast<ArrayType>(AbiT);
+    unsigned k = cast<FixedVectorType>(AT->getElementType())->getNumElements();
+    Value *R = PoisonValue::get(AT);
+    for (unsigned i = 0; i < AT->getNumElements(); i++) {
+        SmallVector<int, 16> mask(k);
+        std::iota(mask.begin(), mask.end(), i * k);
+        R = builder.CreateInsertValue(R, builder.CreateShuffleVector(V, mask), i);
+    }
+    return R;
+}
+static Value *specsig_from_abi(IRBuilder<> &builder, Value *V, Type *T)
+{
+    if (V->getType() == T)
+        return V;
+    auto *AT = cast<ArrayType>(V->getType());
+    unsigned k = cast<FixedVectorType>(AT->getElementType())->getNumElements();
+    Value *R = builder.CreateExtractValue(V, 0);
+    for (unsigned i = 1; i < AT->getNumElements(); i++) {
+        // Append piece `i`, widened to the length of the pieces before it.
+        SmallVector<int, 64> widen(i * k, PoisonMaskElem), concat((i + 1) * k);
+        std::iota(widen.begin(), widen.begin() + k, 0);
+        std::iota(concat.begin(), concat.end(), 0);
+        Value *P = builder.CreateShuffleVector(builder.CreateExtractValue(V, i), widen);
+        R = builder.CreateShuffleVector(R, P, concat);
+    }
+    return R;
+}
 static bool deserves_sret(jl_value_t *dt, Type *T)
 {
     assert(jl_is_datatype(dt));
-    return (size_t)jl_datatype_size(dt) > sizeof(void*) && !T->isFloatingPointTy() && !T->isVectorTy();
+    return (size_t)jl_datatype_size(dt) > sizeof(void*) && !T->isFloatingPointTy() &&
+           (!T->isVectorTy() || specsig_in_memory(T));
 }
 static void union_alloca_type(jl_uniontype_t *ut,
         bool &allunbox, size_t &nbytes, size_t &align, size_t &min_align, size_t &inline_roots) JL_CANSAFEPOINT;
@@ -6350,7 +6434,7 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
             if (isboxed) {
                 argvals[idx] = boxed(ctx, arg);
             }
-            else if (et->isAggregateType()) {
+            else if (specsig_in_memory(et)) {
                 auto tracked = CountTrackedPointers(et);
                 if (tracked.count && !tracked.all) {
                     auto [val, roots, result_tbaa] = split_value(ctx, arg, Align(julia_alignment(jt)), /*copy_required*/false);
@@ -6372,7 +6456,7 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
                     emit_error(ctx, "(INTERNAL ERROR - IR Validity): Argument type mismatch in Expr(:invoke)");
                     return jl_cgval_t();
                 }
-                argvals[idx] = val;
+                argvals[idx] = specsig_to_abi(ctx.builder, val, returninfo.decl.getFunctionType()->getParamType(idx));
             }
         }
         idx++;
@@ -6396,9 +6480,16 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
         case jl_returninfo_t::Boxed:
             retval = mark_julia_type(ctx, call, true, jlretty);
             break;
-        case jl_returninfo_t::Register:
-            retval = mark_julia_type(ctx, call, false, jlretty);
+        case jl_returninfo_t::Register: {
+            Value *val = call;
+            if (call->getType()->isArrayTy()) {
+                Type *lrt = julia_type_to_llvm(ctx, jlretty);
+                if (lrt->isVectorTy())
+                    val = specsig_from_abi(ctx.builder, call, lrt);
+            }
+            retval = mark_julia_type(ctx, val, false, jlretty);
             break;
+        }
         case jl_returninfo_t::SRet:
             assert(result);
             retval = mark_julia_slot(result,
@@ -8254,7 +8345,7 @@ static void emit_specsig_to_specsig(
         else {
             Value *arg_v = &*AI;
             ++AI;
-            if (!isboxed && et->isAggregateType()) {
+            if (!isboxed && specsig_in_memory(et)) {
                 auto tracked = CountTrackedPointers(et);
                 jl_gc_roots_t roots;
                 if (tracked.count && !tracked.all) {
@@ -8264,7 +8355,7 @@ static void emit_specsig_to_specsig(
                 myargs[i] = mark_julia_slot(arg_v, jt, NULL, ctx.alias().constant, std::move(roots));
             }
             else {
-                assert(arg_v->getType() == et);
+                arg_v = specsig_from_abi(ctx.builder, arg_v, et);
                 myargs[i] = mark_julia_type(ctx, arg_v, isboxed, jt);
             }
         }
@@ -8294,7 +8385,11 @@ static void emit_specsig_to_specsig(
             ctx.builder.CreateRetVoid();
         }
         else {
-            ctx.builder.CreateRet(emit_unbox(ctx, gfrt, gf_retval));
+            Type *lrt = julia_type_to_llvm(ctx, rettype);
+            if (gfrt->isArrayTy() && lrt->isVectorTy())
+                ctx.builder.CreateRet(specsig_to_abi(ctx.builder, emit_unbox(ctx, lrt, gf_retval), gfrt));
+            else
+                ctx.builder.CreateRet(emit_unbox(ctx, gfrt, gf_retval));
         }
         break;
     }
@@ -9275,6 +9370,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         }
         else {
             props.cc = jl_returninfo_t::Register;
+            rt = specsig_abi_type(out, M->getDataLayout(), rt);
         }
     }
     else {
@@ -9347,7 +9443,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         }
         AttrBuilder param(M->getContext());
         Type *ty = et;
-        if (et == nullptr || et->isAggregateType()) { // aggregate types are passed by pointer
+        if (et == nullptr || specsig_in_memory(et)) { // passed by pointer
             addNoCaptureAttr(param);
             param.addAttribute(Attribute::ReadOnly);
             ty = PointerType::get(M->getContext(), AddressSpace::Derived);
@@ -9359,6 +9455,9 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
             bool issigned = jl_signed_type && jl_subtype(jt, (jl_value_t*)jl_signed_type);
             Attribute::AttrKind attr = issigned ? Attribute::SExt : Attribute::ZExt;
             param.addAttribute(attr);
+        }
+        else if (!isboxed) {
+            ty = specsig_abi_type(out, M->getDataLayout(), ty);
         }
         attrs.push_back(AttributeSet::get(M->getContext(), param));
         fsig.push_back(ty);
@@ -9373,7 +9472,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
             const char *arg_typename = jl_is_datatype(jt) ? jl_symbol_name(((jl_datatype_t*)jt)->name->name) : "<unknown type>";
             argnames.push_back((genname + StringRef("::") + arg_typename).str());
         }
-        if (et && et->isAggregateType()) {
+        if (et && specsig_in_memory(et)) {
             auto tracked = CountTrackedPointers(et);
             if (tracked.count && !tracked.all) {
                 attrs.push_back(AttributeSet::get(M->getContext(), param));
@@ -10154,7 +10253,7 @@ static jl_llvm_functions_t
         ++AI;
         AttrBuilder param(ctx.builder.getContext(), f->getAttributes().getParamAttrs(Arg->getArgNo()));
         jl_cgval_t theArg;
-        if (!isboxed && llvmArgType->isAggregateType()) {
+        if (!isboxed && specsig_in_memory(llvmArgType)) {
             maybe_mark_argument_dereferenceable(param, argType);
             jl_gc_roots_t roots;
             auto tracked = CountTrackedPointers(llvmArgType);
@@ -10174,7 +10273,8 @@ static jl_llvm_functions_t
         else {
             if (isboxed)
                 maybe_mark_argument_dereferenceable(param, argType);
-            theArg = mark_julia_type(ctx, Arg, isboxed, argType);
+            Value *ArgV = isboxed ? (Value*)Arg : specsig_from_abi(ctx.builder, Arg, llvmArgType);
+            theArg = mark_julia_type(ctx, ArgV, isboxed, argType);
             // The caller roots an immutable argument for the whole call and nothing
             // may write its payload while we hold it, so the callee may read it as
             // constant memory.
@@ -10704,10 +10804,16 @@ static jl_llvm_functions_t
                 retval = boxed(ctx, retvalinfo); // skip the gcroot on the return path
                 break;
             case jl_returninfo_t::Register:
-                if (type_is_ghost(retty))
+                if (type_is_ghost(retty)) {
                     retval = NULL;
-                else
-                    retval = emit_unbox(ctx, retty, retvalinfo);
+                }
+                else {
+                    Type *lrt = retty->isArrayTy() ? julia_type_to_llvm(ctx, jlrettype) : retty;
+                    if (lrt->isVectorTy())
+                        retval = specsig_to_abi(ctx.builder, emit_unbox(ctx, lrt, retvalinfo), retty);
+                    else
+                        retval = emit_unbox(ctx, retty, retvalinfo);
+                }
                 break;
             case jl_returninfo_t::SRet: {
                 retval = NULL;
