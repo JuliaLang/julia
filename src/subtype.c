@@ -7105,6 +7105,10 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
     jl_varbinding_t *v = e->vars;
     while (v != NULL) {
         jl_value_t *b0, *b1, *b2;
+        // a var stays pinned only if every merged branch pinned it to the same object
+        if (!v->value_pinned || !jl_type_param_equiv(merged[n], v->lb) ||
+            !jl_type_param_equiv(merged[n+1], v->ub))
+            me->buf[m+9] = 0;
         // merge `lb`
         b0 = saved[n];
         b1 = merged[n];

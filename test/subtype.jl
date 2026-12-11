@@ -3935,6 +3935,27 @@ end
     @test Pair{U,Ref{U}} <: Pair{Union{T,VA},Ref{T}} where T
 end
 
+@testset "var pinned by only some `Union` branches" begin
+    X = Ref{U} where U<:Union{Float64,ComplexF64}
+    A = Tuple{X,X,Ref{Float64}}
+    B = Tuple{Ref{U},Ref{U},Ref{T}} where {T,U<:Union{T,Complex{T}}}
+    W = Tuple{Ref{Float64},Ref{Float64},Ref{Float64}}
+    @test W <: typeintersect(A, B)
+    @test W <: typeintersect(B, A)
+    # nor do branches that pin it to two spellings agree on either
+    VI = Type{Vector{Int}}
+    SP = Type{Union{P,Q} where {P<:Vector{Int},Q<:Vector{Int}}}
+    X = Ref{U} where U<:Union{Ref{VI},Val{SP}}
+    B = Tuple{Ref{U},Ref{U},Ref{T}} where {T,U<:Union{Ref{T},Val{T}}}
+    for (P, S) in ((Ref{VI}, VI), (Val{SP}, SP))
+        A = Tuple{X,X,Ref{S}}
+        W = Tuple{Ref{P},Ref{P},Ref{S}}
+        @test W <: A && W <: B
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+end
+
 # a singleton once defined, so it sorts first only then
 struct UnionOrderLate <: Ref{Union{UnionOrderLate,Int}} end
 @testset "concrete types are subtypes only of themselves" begin
