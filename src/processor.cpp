@@ -311,7 +311,6 @@ static int32_t sysimage_matched_target_index = -1;
 static int specsig_vector_bits = 0;
 // A package image records that width in the flags of its first target, in bytes.
 static const uint32_t TF_SPECSIG_VECTOR_SHIFT = 16;
-static const uint32_t TF_SPECSIG_VECTOR_MASK = 0xffu << TF_SPECSIG_VECTOR_SHIFT;
 
 static bool valid_target_bases(const std::vector<tp::LLVMTargetSpec> &specs, bool report) JL_NOTSAFEPOINT
 {
@@ -704,7 +703,7 @@ static uint32_t match_pkgimg_target(void *ctx, const void *id, jl_value_t **reje
     if (result.first == UINT32_MAX)
         return UINT32_MAX;
     auto image_targets = tp::deserialize_targets((const uint8_t *)id);
-    int recorded = ((image_targets[0].flags & TF_SPECSIG_VECTOR_MASK) >> TF_SPECSIG_VECTOR_SHIFT) * 8;
+    int recorded = ((image_targets[0].flags >> TF_SPECSIG_VECTOR_SHIFT) & 0xff) * 8;
     int session_bits = specsig_vector_bits ? specsig_vector_bits : tp::max_vector_size(target.en_features) * 8;
     int idx = pkgimg_target_for_width(image_targets, recorded, target, session_bits);
     if (idx < 0 && rejection_reason) {
