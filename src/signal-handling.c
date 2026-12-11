@@ -135,11 +135,14 @@ static uintptr_t jl_lock_profile_rd_held(void) JL_NOTSAFEPOINT
 
 void jl_lock_profile(void)
 {
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         abort();
 }
 
-int jl_trylock_profile(void)
+// Take the debuginfo read lock, nesting if this thread already holds it. This blocks
+// like any read lock; it returns 0 only when this thread holds the write lock (or was
+// interrupted while acquiring the read lock), where waiting would deadlock.
+int jl_lock_profile_rd(void)
 {
     uintptr_t held = jl_lock_profile_rd_held();
     if (held == -1)

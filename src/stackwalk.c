@@ -86,7 +86,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         skip--;
     }
 #endif
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return 0;
 #endif
 // Windows guards RtlVirtualUnwind in jl_unw_step so recovery cannot bypass
