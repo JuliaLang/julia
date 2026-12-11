@@ -3839,9 +3839,11 @@ static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e, in
 {
     if (e->intersection)
         return 1;
+    if (early && (identity_undecided(xi, e) || identity_undecided(yi, e)))
+        return 1; // the answer `identity_match` would give
     int spell = may_have_param_spellings(xi) || may_have_param_spellings(yi);
     int any = 0, open = 0;
-    for (jl_varbinding_t *vb = e->vars; vb != NULL; vb = vb->prev) {
+    for (jl_varbinding_t *vb = e->vars; vb != NULL && !(spell && (early ? any : open)); vb = vb->prev) {
         if (jl_has_typevar(xi, vb->var) || jl_has_typevar(yi, vb->var)) {
             any = 1;
             spell = spell ||
