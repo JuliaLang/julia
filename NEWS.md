@@ -32,6 +32,9 @@ Compiler/Runtime improvements
   values whose call result is unused. Inference deliberately widens the return type of unused
   calls to `Any` to avoid committing a backedge, so the annotation carried no real information
   ([#52772]).
+* Julia now starts much faster when loading a system image, even when it is very large, and many
+  pages of the image can be shared between processes, reducing memory consumption on machines
+  running many instances of Julia ([#64840]).
 
 Command-line option changes
 ---------------------------
@@ -73,6 +76,10 @@ Build system changes
   that used to resolve to openlibm across the process, including those called with `ccall` or by
   binary dependencies, now come from the system libm, so their results can differ slightly.
   `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
+* The build system now produces a split image (introduced in [#61649]) by default.  Binary
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and `lib/julia/sys.ji`,
+  which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  the old behavior ([#64840]).
 
 New library functions
 ---------------------
