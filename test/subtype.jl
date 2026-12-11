@@ -3999,6 +3999,9 @@ end
     @test W <: a
     @test W <: b
     @test W <: typeintersect(a, b)
+    # as does a closed `Ref{VI}`, and `Union{P,Q}` with `P`, `Q` fixed is built as `VI`
+    @test W <: typeintersect(Tuple{Ref{VI}, Ref}, b)
+    @test Tuple{Base.RefValue{Type{SP}}, Base.RefValue{VI}} <: Tuple{Ref{Type{K}}, Ref{K}} where K
 end
 
 # a singleton once defined, so it sorts first only then

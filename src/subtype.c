@@ -3645,6 +3645,7 @@ static size_t identity_union_components(jl_value_t *t, jl_value_t **out, jl_type
 typedef struct {
     jl_typeenv_t *env;
     jl_stenv_t *e;
+    int intype;
 } identity_open_ctx_t;
 
 // stops at a var the bindings found leave without a closed value
@@ -3663,6 +3664,29 @@ static int identity_open_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, vo
 
 JL_TYPE_WALKER(identity_open_walk, identity_open_visit)
 
+// stops at a var the bindings found give a value
+static int identity_subst_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    identity_open_ctx_t *ctx = (identity_open_ctx_t*)ctx_;
+    if (!jl_is_typevar(v))
+        return jl_is_known_closed(v) ? -1 : 0;
+    for (jl_typeenv_t *pe = binders; pe != NULL; pe = pe->prev) {
+        if (pe->var == (jl_tvar_t*)v)
+            return 0;
+    }
+    return !jl_is_typevar(identity_value(v, ctx->env, ctx->e, ctx->intype));
+}
+
+JL_TYPE_WALKER(identity_subst_walk, identity_subst_visit)
+
+// whether construction rebuilds `Union` `u` by `jl_type_union` for the bindings found,
+// which merges the members they make the same object
+static int identity_union_rebuilt(jl_value_t *u, jl_typeenv_t *env, jl_stenv_t *e, int intype) JL_NOTSAFEPOINT
+{
+    identity_open_ctx_t ctx = { env, e, intype };
+    return jl_is_uniontype(u) && identity_subst_walk(u, 0, NULL, &ctx);
+}
+
 // the number of elements tuple `t` has once built for the bindings found: a trailing
 // `Vararg` whose `N` they fix is expanded (`*expanded`) where construction expands it,
 // which is in the body a parameter's `UnionAll`s wrap or when its element type is closed
@@ -3677,7 +3701,7 @@ static size_t identity_tuple_length(jl_datatype_t *t, int side, jl_typeenv_t *en
     if (n < 0)
         return np;
     if (side != IDM_WRAPPED) {
-        identity_open_ctx_t ctx = { env, e };
+        identity_open_ctx_t ctx = { env, e, 0 };
         if (identity_open_walk(jl_unwrap_vararg(last), 0, NULL, &ctx))
             return np;
     }
@@ -3733,9 +3757,10 @@ static int identity_undecided(jl_value_t *t, jl_stenv_t *e) JL_NOTSAFEPOINT
 static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_stenv_t *e, int intype, int where) JL_NOTSAFEPOINT
 {
     int sa = where & 3, sb = where >> 2;
-    // a `Union` an existential var goes into (not a var whose value is a `Union`)
-    int hole = (jl_is_uniontype(a) && has_existential_typevar(a, e)) ||
-        (jl_is_uniontype(b) && has_existential_typevar(b, e));
+    // a `Union` an existential var goes into (not a var whose value is a `Union`), or one
+    // whose members the bindings found may merge
+    int hole = (jl_is_uniontype(a) && (has_existential_typevar(a, e) || identity_union_rebuilt(a, env, e, intype))) ||
+        (jl_is_uniontype(b) && (has_existential_typevar(b, e) || identity_union_rebuilt(b, env, e, intype)));
     if (e->identity_open && (identity_undecided(a, e) || identity_undecided(b, e)))
         return 1;
     a = identity_value(a, env, e, intype);
@@ -5670,8 +5695,9 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         varval = vb->ub;
     }
     // a parameter compared by identity distinguishes `==` spellings of x, so only a
-    // value matched there pins T to the object x
-    else if (!(vb->value_pinned == 2 || (vb->value_pinned && !var_in_param_type(res, vb->var, 0, 0))) &&
+    // value matched there pins T to the object x, save in a `Type{}` that keeps the
+    // spellings that parameter is normalized from
+    else if (!(vb->value_pinned && !var_in_param_type(res, vb->var, 0, 0)) &&
              jl_is_type(vb->ub) &&
              (may_have_param_spellings(vb->ub) || var_under_typeeq(res, vb->var)) &&
              var_is_concrete_param(res, vb->var)) {
