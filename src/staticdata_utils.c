@@ -630,7 +630,8 @@ typedef struct _jl_ji_header_t {
     uint16_t format_version;
     uint16_t bom;
     uint8_t pointer_size;
-    uint8_t reserved[3];
+    uint8_t reserved;
+    uint16_t header_size;
     uint32_t flags;
     uint32_t checksum;
     char compat[JI_COMPAT_SIZE];
@@ -669,6 +670,7 @@ static jl_ji_header_t ji_header_init(uint32_t flags) JL_CANSAFEPOINT
     h.format_version = JI_FORMAT_VERSION;
     h.bom = BOM;
     h.pointer_size = sizeof(void*);
+    h.header_size = sizeof(jl_ji_header_t);
     h.flags = flags;
     return h;
 }
@@ -951,7 +953,7 @@ static int jl_verify_header(const jl_ji_header_t *h) JL_NOTSAFEPOINT
 {
     if (memcmp(h->magic, JI_MAGIC, sizeof(h->magic)) != 0 ||
         h->format_version != JI_FORMAT_VERSION || h->bom != BOM ||
-        h->pointer_size != sizeof(void *))
+        h->pointer_size != sizeof(void *) || h->header_size != sizeof(jl_ji_header_t))
         return 0; // not this format, so `flags` means nothing
     if ((h->flags & JI_FLAG_INCREMENTAL) && !jl_git_commit)
         return 0; // an incremental image can't match before the system image sets the commit

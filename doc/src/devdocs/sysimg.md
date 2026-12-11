@@ -227,26 +227,27 @@ format of heap images (also called a `.ji`) will be described first.
 
 #### `.ji` header
 
-| Field                 | Encoding  | Notes                                                             |
-|:----------------------|:----------|:------------------------------------------------------------------|
-| `magic`               | 8 bytes   | `fb 6a 6c 69 0d 0a 1a 0a` / `"\373jli\r\n\032\n"`                 |
-| `format_version`      | u16       | Currently `19`                                                    |
-| `bom`                 | u16       | Byte order mark, `0xfeff`                                         |
-| `pointer_size`        | u8        | `sizeof(void*)`                                                   |
-| `reserved`            | u8[3]     | 0                                                                 |
-| `flags`               | u32       |                                                                   |
-| `checksum`            | u32       | CRC-32C of uncompressed payload                                   |
-| `compat`              | byte[128] | An arbitrary string that must match exactly.                      |
-| `preferred_base`      | u64       | If the heap is at this address, slide relocations are free.       |
-| `payload_start`       | u64       | Offset of the payload from the start of the `.ji`                 |
-| `payload_size`        | u64       | Size of the payload as stored (compressed if it is)               |
-| `heap_size`           | u64       |                                                                   |
-| `pointer_free_offset` | u64       | Payload offset                                                    |
-| `gvar_objects`        | u64       | Number of GC-tracked gvars                                        |
-| `world`               | u64       | `jl_world_counter` and `jl_require_world`; 0 in incremental image |
-| `typeinf_world`       | u64       | `jl_typeinf_world`; 0 in incremental image                        |
-| `gensym_counter`      | u64       | 0 in incremental image                                            |
-| section table         | see below |                                                                   |
+| Field                 | Encoding  | Notes                                                              |
+|:----------------------|:----------|:-------------------------------------------------------------------|
+| `magic`               | 8 bytes   | `fb 6a 6c 69 0d 0a 1a 0a` / `"\373jli\r\n\032\n"`                  |
+| `format_version`      | u16       | Currently `19`                                                     |
+| `bom`                 | u16       | Byte order mark, `0xfeff`                                          |
+| `pointer_size`        | u8        | `sizeof(void*)`                                                    |
+| `reserved`            | u8        | 0                                                                  |
+| `header_size`         | u16       | Size of this header (the incremental header starts at this offset) |
+| `flags`               | u32       |                                                                    |
+| `checksum`            | u32       | CRC-32C of uncompressed payload; see below                         |
+| `compat`              | byte[128] | An arbitrary string that must match exactly.                       |
+| `preferred_base`      | u64       | If the heap is at this address, slide relocations are free.        |
+| `payload_start`       | u64       | Offset of the payload from the start of the `.ji`                  |
+| `payload_size`        | u64       | Size of the payload as stored (compressed if it is)                |
+| `heap_size`           | u64       |                                                                    |
+| `pointer_free_offset` | u64       | Payload offset                                                     |
+| `gvar_objects`        | u64       | Number of GC-tracked gvars                                         |
+| `world`               | u64       | `jl_world_counter` and `jl_require_world`; 0 in incremental image  |
+| `typeinf_world`       | u64       | `jl_typeinf_world`; 0 in incremental image                         |
+| `gensym_counter`      | u64       | 0 in incremental image                                             |
+| section table         | see below |                                                                    |
 
 The "payload" consists of the heap, followed by the sections of the section
 table, in its order.  The payload is optionally compressed.  The
@@ -310,7 +311,7 @@ NUL to 128 bytes:
 #### Incremental header
 
 This header is present only when the `JI_FLAG_INCREMENTAL` flag is set in the
-main header.
+main header.  It starts at offset `header_size` from the start of the `.ji`.
 
 | Field              | Encoding | Notes                                                                    |
 |:-------------------|:---------|:-------------------------------------------------------------------------|

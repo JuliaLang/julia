@@ -4318,7 +4318,8 @@ struct JIHeader
     format_version::UInt16
     bom::UInt16
     pointer_size::UInt8
-    reserved::NTuple{3, UInt8}
+    reserved::UInt8
+    header_size::UInt16
     flags::UInt32
     checksum::UInt32
     compat::NTuple{128, UInt8}
