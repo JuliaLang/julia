@@ -254,6 +254,7 @@ typedef struct {
  * The result owns malloc-allocated memory; release it with jl_free_clone_targets.
  */
 JL_DLLEXPORT jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_specsig_vector_bits(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_free_clone_targets(jl_clone_targets_t *targets) JL_NOTSAFEPOINT;
 
 /**

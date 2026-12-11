@@ -6870,6 +6870,14 @@ precompile_test_harness("@ccallable name conflicts") do load_path
     @test !occursin("@ccallable", output)
 end
 
+# The sysimage entry matched for this CPU as a target of its own, with `changes` appended.
+# `clone_all` and `base(N)` only apply to an entry of a target list.
+function matched_sysimage_target_with(changes::AbstractString)
+    options = filter!(option -> option != "clone_all" && !startswith(option, "base("),
+                      map(strip, split(Sys.matched_sysimage_target(), ',')))
+    return join(options, ',') * changes
+end
+
 "Run a package-image subprocess and report its output and command on failure."
 function check_image_process(label::AbstractString, command::Cmd;
                              target::AbstractString, check_target::Bool=false)
@@ -6971,7 +6979,7 @@ function _libm_test_pkgimage(dir)
         end
         """)
     depot = joinpath(dir, "depot")
-    target = Sys.matched_sysimage_target() * ",-fma,-fma4"
+    target = matched_sysimage_target_with(",-fma,-fma4")
     separator = Sys.iswindows() ? ';' : ':'
     env = ("JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
            "JULIA_DEPOT_PATH" => depot,
@@ -7052,7 +7060,7 @@ end
                     end
                 end
                 """)
-            target = Sys.matched_sysimage_target() * ",-sse4.1,-avx"
+            target = matched_sysimage_target_with(",-sse4.1,-avx")
             probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
             if !check_image_process("rint target compatibility", probe; target, check_target=true)
                 return
@@ -7124,6 +7132,67 @@ end
                     check_image_process("rint / $T / $mode", `$julia $checks $T $column`; target)
                 end
             end
+        end
+    else
+        @test_skip Sys.ARCH in (:x86_64, :i686)
+    end
+end
+
+# Code compiled with AVX for a session on the `generic` sysimage target calls a package
+# image built for `generic`, which takes a wide `VecElement` tuple in several registers.
+@testset "wide vector arguments across images" begin
+    if Sys.ARCH in (:x86_64, :i686) &&
+            Base.BinaryPlatforms.CPUID.test_cpu_feature(Base.BinaryPlatforms.CPUID.JL_X86_avx)
+        mkdepottempdir() do dir
+            write(joinpath(dir, "VecImage.jl"), raw"""
+                module VecImage
+                    for N in (4, 8)
+                        V = NTuple{N,VecElement{Float64}}
+                        code = "%r = fadd <$N x double> %0, %1\nret <$N x double> %r"
+                        @eval @noinline add(a::$V, b::$V) = Base.llvmcall($code, $V, Tuple{$V,$V}, a, b)
+                        @assert precompile(add, (V, V))
+                    end
+                end
+                """)
+            target = "generic,+avx"
+            probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
+            if !check_image_process("vector target compatibility", probe; target, check_target=true)
+                return
+            end
+            separator = Sys.iswindows() ? ';' : ':'
+            julia = addenv(`$(Base.julia_cmd(; cpu_target=target)) --startup-file=no --compiled-modules=yes --pkgimages=yes`,
+                "JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
+                "JULIA_DEPOT_PATH" => joinpath(dir, "depot"), "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "build-vec", julia, "using VecImage"; target) || return
+            check_image_script(dir, "check-vec", julia, raw"""
+                using VecImage, InteractiveUtils
+                for N in (4, 8)
+                    V = NTuple{N,VecElement{Float64}}
+                    instance = only(mi for mi in Base.specializations(which(VecImage.add, (V, V)))
+                                    if mi.specTypes === Tuple{typeof(VecImage.add),V,V})
+                    @assert ccall(:jl_object_in_image, UInt8, (Any,), instance.cache) != 0
+                    @assert instance.cache.specptr != C_NULL "Missing native entry for N=$N"
+                    @eval caller(a::$V, b::$V) = VecImage.add(a, b)
+                    pieces = "[$(N ÷ 2) x <2 x double>]"
+                    ir = sprint(io -> code_llvm(io, caller, (V, V); raw=true))
+                    @assert occursin("call swiftcc $pieces", ir) "N=$N is not passed as $pieces"
+                    a = ntuple(i -> VecElement(Float64(i)), N)
+                    b = ntuple(i -> VecElement(Float64(100i)), N)
+                    expected = ntuple(i -> VecElement(Float64(101i)), N)
+                    actual = Base.invokelatest(caller, a, b)
+                    @assert actual === expected "N=$N: expected $expected, got $actual"
+                end
+                """; target)
+            # A session uses a sysimage target that agrees with its package image target.
+            narrow = addenv(`$(Base.julia_cmd()) --startup-file=no`, "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "check-sysimage-vec", narrow, raw"""
+                using Random
+                V = NTuple{4,VecElement{UInt64}}
+                @eval caller(x::$V) = @noinline Random.XoshiroSimd._bits2float(x, Float64)
+                x = ntuple(i -> VecElement(UInt64(i) << 60), 4)
+                actual = map(y -> reinterpret(Float64, y.value), Base.invokelatest(caller, x))
+                @assert actual == (0.0625, 0.125, 0.1875, 0.25) "got $actual"
+                """; target="generic")
         end
     else
         @test_skip Sys.ARCH in (:x86_64, :i686)
