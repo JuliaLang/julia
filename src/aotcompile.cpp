@@ -1010,7 +1010,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 extern "C" JL_DLLEXPORT_CODEGEN
 void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
 {
-    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {!jl_options.trim});
+    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1});
 }
 
 static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
@@ -2734,7 +2734,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                 jl_value_t *mi = jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
                 if (mi == jl_nothing)
                     continue;
-                jl_code_instance_t *codeinst = jl_type_infer((jl_method_instance_t*)mi, latestworld, SOURCE_MODE_NOT_REQUIRED, jl_options.trim);
+                jl_code_instance_t *codeinst = jl_type_infer((jl_method_instance_t*)mi, latestworld, SOURCE_MODE_NOT_REQUIRED);
                 if (codeinst == nullptr || output.ci_funcs.count(codeinst))
                     continue;
                 jl_emit_codedecls(output, codeinst);

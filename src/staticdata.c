@@ -666,11 +666,6 @@ static void jl_rewrite_mi_caches(jl_code_instance_t **cis, size_t n) JL_GC_DISAB
         // this CodeInstance terminates its MethodInstance's chain, unless a
         // later CodeInstance for the same MethodInstance extends it below
         record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->next, NULL);
-        if (ci->owner == (jl_value_t*)jl_trim_sym) {
-            // `:trim` only keeps the inference of this build apart from the live caches:
-            // store it as an ordinary cache entry
-            record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->owner, jl_nothing);
-        }
         void **bp = ptrhash_bp(&mi_last, mi);
         // Register unconditionally (not via record_field_change) so this
         // cache rebuilds correctly, even if it matches what was there (which would
@@ -1048,6 +1043,12 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->edges, (jl_value_t*)jl_emptysvec);
         if (image_options.strip_metadata)
             record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->debuginfo, (jl_value_t*)jl_nulldebuginfo);
+        if (ci->owner == (jl_value_t*)jl_trim_sym)
+            record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->owner, jl_nothing);
+        // a CodeInstance outside the caches collected for the image (jl_rewrite_mi_caches)
+        // is only referenced, e.g. as an edge, so cut its link into the live cache
+        if (!image_options.preserve_method_caches && !has_field_change((jl_value_t**)&ci->next))
+            record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->next, NULL);
         if (s->incremental) {
             // make sure we don't serialize other reachable cache entries of foreign methods
             // Should this now be:
@@ -3197,8 +3198,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     if (worklist)
         jl_foreach_reachable_mtable(jl_prune_internal_mtable, mod_array, NULL);
     jl_nulldebuginfo = (jl_debuginfo_t*)jl_get_global(jl_core_module, jl_symbol("NullDebugInfo"));
-    // strip metadata and IR when requested
-    if (image_options.strip_metadata || image_options.strip_ir) {
+    // strip metadata and IR and backedges when requested
+    if (image_options.strip_metadata || image_options.strip_ir || image_options.trim) {
         if (image_options.strip_metadata && jl_nulldebuginfo == NULL)
             jl_errorf("Core.NullDebugInfo required for --strip-metadata option");
         // FIXME: stripping should not rely on objects being installed in the
@@ -3206,8 +3207,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         // the AOT-compiled CodeInstances etc. are (partially) provided up-front
         // to the serializer and may not be in the cache at all in this process
         jl_strip_all_codeinfos(mod_array);
-        jl_strip_all_docmeta(mod_array);
     }
+    if (image_options.strip_metadata || image_options.strip_ir)
+        jl_strip_all_docmeta(mod_array);
     // collect needed methods and prepare method table replacements
     htable_new(&new_methtables, 0);
     arraylist_t MIs;

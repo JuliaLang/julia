@@ -2173,10 +2173,9 @@ end
                                                    compile_all = false)
             Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
             native = Compiler.create_native(code; use_method_roots = false)
-            # native code that reuses method roots, as for an untrimmed image
+            # native code that reuses method roots, as for an image that keeps its IR
             unstripped = Compiler.create_native(Compiler.ImageCode())
             stripped = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; strip_ir = true); "serialized" catch e; sprint(showerror, e) end
-            trimmed = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; trim = true); "serialized" catch e; sprint(showerror, e) end
             # the hooks run before the image is written, and are not stored in it
             hook_ran = Ref(false)
             atexit(() -> (hook_ran[] = true))
@@ -2197,13 +2196,13 @@ end
             GC.gc()
             finalizers = "finalized before writing: \$finalized_before, after: \$(finalized[])"
             write(result, again, "\n", stripped, "\n", hooks, "\n", late, "\n",
-                  finalizers, "\n", mismatched, "\n", reused, "\n", trimmed)
+                  finalizers, "\n", mismatched, "\n", reused)
             end
             # called in place of the compiler's own function once the program returns
             var"#__write_compiler_output__#" = build
             """
-        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0 --experimental
-                       --trim=unsafe-warn --strip-ir --strip-metadata --output-o $o_file
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0
+                       --strip-ir --strip-metadata --output-o $o_file
                        -e $script $result`)
         lines = readlines(result)
         @test lines[1] == "the heap was written already"
@@ -2213,7 +2212,6 @@ end
         @test lines[5] == "finalized before writing: false, after: true"
         @test lines[6] == "the heap must be written with the native code it was serialized with"
         @test lines[7] == "the native code was written already"
-        @test endswith(lines[8], "needs its native code generated with `use_method_roots = false`")
         @test filesize(o_file) > 0
     end
 end
