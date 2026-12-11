@@ -582,12 +582,14 @@ first_linenode(lnn::LineNumberNode) = lnn
 # Expr <-> Syntax
 #
 # Adding more cases to these functions is almost certainly wrong, since these
-# operates on arbitrary heads and arguments throughout macro expansion, not
-# well-formed syntax after expansion is done.  Most of the complexity here is
-# LineNumberNode absorption logic: linenodes are always considered provenance if
-# unquoted, then removed in certain forms.  If `src` is not a linenode, it is
-# assumed to be a better provenance source, so linenodes in `e` are not used for
-# provenance, but still removed (exception: macrocall's linenode takes priority).
+# operate on arbitrary heads and arguments throughout macro expansion, not
+# well-formed syntax after expansion is done.
+#
+# Most of the complexity here is LineNumberNode absorption logic: linenodes are
+# always considered provenance if unquoted, then removed in certain forms.  If
+# `src` is not a linenode, it is assumed to be a better provenance source, so
+# linenodes in `e` are not used for provenance, but still removed (exception:
+# macrocall's linenode takes priority).
 
 function _first_linenode(e::Expr)
     if e.head === :macrocall
@@ -710,17 +712,27 @@ function is_eventually_call(e)
         e.head in (:escape, :where, :(::)) && is_eventually_call(e.args[1]))
 end
 
+# TODO: replace with SyntaxError
+struct SyntaxDowngradeError <: Exception
+    syntax::Syntax
+    context::SyntaxContext
+end
+
+# `sc` is the assumed syntax context of the resulting Expr.
 # `suppress_linenodes` is true if `st`'s parent knows `st` is an exception to
 # normal linenode rules.  It only applies to `st`, and not transitively to its
 # children.
-function syntax_to_expr(s::Syntax, suppress_linenodes=false)
+syntax_to_expr(s::Syntax, sc::Union{SyntaxContext, Nothing}=s.context) =
+    _syntax_to_expr(s, sc, false)
+
+function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
     push_lno!(ex::Expr, lno::LineNumberNode, first::Bool=false) =
         if lno.file !== :var"" || lno.line != 0
             first ? pushfirst!(ex.args, lno) : push!(ex.args, lno)
         end
+    sc === nothing || s.context === sc || throw(SyntaxDowngradeError(s, sc))
     h = head(s)
     if h === :identifier
-        # @assert scope layer is base
         n = Symbol(s.value::String)
         mod = s.mod
         !isnothing(mod) ? GlobalRef(mod, n) : n
@@ -734,7 +746,7 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
         # Expr(s.value).
         isa_lowering_ast_node(v) ? QuoteNode(v) : v
     elseif h === :inert
-        QuoteNode(syntax_to_expr(s[1]))
+        QuoteNode(_syntax_to_expr(s[1], sc, false))
     else
         # TODO: should handle post-lowering forms as well
         @assert !is_leaf(s) (s, "syntax_to_expr should only be used pre-desugaring")
@@ -752,7 +764,7 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
         for (i, c) in enumerate(children(s))
             need_lnns && push_lno!(out, first_linenode(c))
             let suppress_c = i == 1 && (h == :for || h == :let) || i == 2 && h == :do
-                push!(out.args, syntax_to_expr(c, suppress_c))
+                push!(out.args, _syntax_to_expr(c, sc, suppress_c))
             end
         end
         # Add extra linenodes to some blocks for better provenance
