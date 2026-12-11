@@ -4157,7 +4157,7 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
 #else
     Dl_info dlinfo;
 #ifdef _OS_DARWIN_
-    if (jl_macho_dladdr(addr, &dlinfo, /* find_symbol */ 0))
+    if (jl_macho_dladdr(addr, &dlinfo))
         return (intptr_t)dlinfo.dli_fbase;
 #endif
     if (dladdr((void*)addr, &dlinfo) != 0)

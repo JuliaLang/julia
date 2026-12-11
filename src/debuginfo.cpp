@@ -1122,7 +1122,7 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
     if (pointer == ~(size_t)0) {
         return false;
     }
-    if (jl_macho_dladdr((void*)pointer, &dlinfo, saddr || name))
+    if (jl_macho_dladdr((void*)pointer, &dlinfo))
         dladdr_success = 1;
     else
 #endif

@@ -2204,7 +2204,7 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
-JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info, int find_symbol) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT;
 #endif
 
 JL_DLLEXPORT extern void *jl_libjulia_handle;
