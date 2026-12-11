@@ -450,7 +450,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # Step 4: Perform type inference on tocompile to create codeinfos
     # and the ordered CodeInstances to place in the method caches of
     # the output image.
-    codeinfos, ci_order = typeinf_ext_toplevel(tocompile, worlds, trim ? TRIM_SAFE : TRIM_NO, package_image)
+    codeinfos, ci_order = typeinf_ext_toplevel(tocompile, worlds, trim, package_image)
     return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image)
 
 end
@@ -526,7 +526,7 @@ end
 
 Generate the native code for `code`. With `use_method_roots=false`, the code will not embed
 references to any existing objects in the method roots tables. This allows the tables to be
-safely dropped / stripped downstream (by `trim` or `strip_ir`).
+safely dropped / stripped downstream (by `strip_ir`).
 """
 function create_native(code::ImageCode; use_method_roots::Bool = true)
     ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint), code.codeinfos, code.package_image,
@@ -590,8 +590,8 @@ function serialize_heap(code::ImageCode, native::NativeCode = NativeCode();
         !(isempty(code.codeinfos) && isempty(code.ci_order) && isempty(code.ext_foreign_cis)) &&
         error("`preserve_method_caches` needs empty `code`")
     native.consumed && error("the native code was written already")
-    native.ptr != C_NULL && (trim || strip_ir) && native.use_method_roots &&
-        error("trimming or stripping the IR of an image needs its native code generated with `use_method_roots = false`")
+    native.ptr != C_NULL && strip_ir && native.use_method_roots &&
+        error("stripping the IR of an image needs its native code generated with `use_method_roots = false`")
     data = ccall(:jl_serialize_heap, Any, (Any, Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Cint),
                  image_code_as_svec(code), native.ptr, trim, split, strip_ir,
                  strip_metadata, compress, preserve_method_caches)::SimpleVector
@@ -666,7 +666,6 @@ function write_compiler_output()
     # run atexit hooks before waiting, since they may close handles that keep the event loop alive
     isdefined(Base, :__finish_build) && invokelatest(Base.__finish_build)
     wait_and_disable_finalizers()
-    trim = opts.trim != 0
     # a system image without native code saves its method caches as they are
     preserve_method_caches = !incremental && !emit_native &&
         ccall(:jl_precompile_suppressed, Cint, ()) == 0
@@ -678,11 +677,11 @@ function write_compiler_output()
         compile_all = !incremental && opts.compile_enabled == Base.JL_OPTIONS_COMPILE_ALL
         latest = get_world_counter()
         typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
-        # An untrimmed system image also keeps the code of the compiler, for its own world
-        worlds = !incremental && !trim && typeinf_world ∉ (0, latest) ?
+        # A system image also keeps the code of the compiler, for its own world
+        worlds = !incremental && typeinf_world ∉ (0, latest) ?
             UInt[typeinf_world, latest] : UInt[latest]
         try
-            collect_and_infer_code(worlds; trim, compile_all)
+            collect_and_infer_code(worlds; trim = false, compile_all)
         catch exc
             exc isa CCallableConflict || rethrow()
             # Report the conflict without the backtrace of the compiler
@@ -691,25 +690,12 @@ function write_compiler_output()
         end
     end
 
-    # Check that the code can be trimmed, in the world chosen by the build script
-    if (opts.trim == TRIM_SAFE || opts.trim == TRIM_UNSAFE_WARN)
-        try
-            Core._call_in_world(_verify_trim_world_age[], TrimVerifier.verify_typeinf_trim,
-                                Base.stderr, code.codeinfos, opts.trim == TRIM_UNSAFE_WARN)
-        catch exc
-            exc isa Core.TrimFailure || rethrow()
-            # the verifier printed its errors already
-            invokelatest(invokelatest(getglobal, Base, :exit), 1)
-        end
-    end
-
     strip_ir = opts.strip_ir != 0
-    native = emit_native ? create_native(code; use_method_roots = !(trim || strip_ir)) : NativeCode()
+    native = emit_native ? create_native(code; use_method_roots = !strip_ir) : NativeCode()
 
     # Emit a split image (heap in the .ji) if both are requested
     split = ji !== nothing && emit_native
-    # a system image without native code saves its method caches as they are, untrimmed
-    heap = serialize_heap(code, native; split, trim = trim && emit_native, strip_ir,
+    heap = serialize_heap(code, native; split, strip_ir,
                           strip_metadata = opts.strip_metadata != 0,
                           compress = split && opts.compress_sysimage != 0,
                           preserve_method_caches)

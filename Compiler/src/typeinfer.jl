@@ -2634,9 +2634,8 @@ function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, s
 end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on a single Method match
-function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8, trim_mode::UInt8)
-    inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO)
-    interp = NativeInterpreter(world; inf_params)
+function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8)
+    interp = NativeInterpreter(world)
     return typeinf_ext_toplevel(interp, mi, source_mode)
 end
 
@@ -2731,16 +2730,11 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
 end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on set of Method matches
-# The trim_mode can be any of:
-const TRIM_NO = 0x0
-const TRIM_SAFE = 0x1
-const TRIM_UNSAFE = 0x2
-const TRIM_UNSAFE_WARN = 0x3
-function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool)
+function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::Bool, external_linkage::Bool)
     # During `--trim`, infer against an isolated cache namespace. The owner is re-stamped
     # back to `nothing` at serialization time (see `src/staticdata.c`).
-    cache_owner = trim_mode == TRIM_NO ? nothing : :trim
-    inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO, cache_owner)
+    cache_owner = trim ? :trim : nothing
+    inf_params = InferenceParams(; force_enable_inference = trim, cache_owner)
 
     # Most CodeInstances are valid in every world compiled here, so share their source
     # between the interpreters and emit each of them only once.
@@ -2762,14 +2756,14 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
 
         append!(workqueue, methods)
         compile!(codeinfos, workqueue; invokelatest_queue, external_linkage,
-                 trim = trim_mode != TRIM_NO, emitted)
+                 trim, emitted)
     end
 
     if invokelatest_queue !== nothing
         # This queue is intentionally aliased, to handle e.g. a `finalizer` calling `Core.finalizer`
         # (it will enqueue into itself and immediately drain)
         compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
-                 trim = trim_mode != TRIM_NO, emitted)
+                 trim, emitted)
     end
 
     # `methods` is processed once per world, and may list the same entrypoint more than
@@ -2815,7 +2809,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     #
     # Skip under `--trim` where inferred-but-not-compiled entries are not useful
     # at runtime without a Compiler / JIT.
-    if trim_mode == TRIM_NO
+    if !trim
         i = 1
         while i <= length(cis)
             ci = cis[i]::CodeInstance
@@ -2847,9 +2841,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
 
     return Core.svec(codeinfos, cis)
 end
-
-# world in which `--trim` verifies an image written at exit
-const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
 
 function _return_type_opaque_closure(@nospecialize(oc::Core.OpaqueClosure), t::DataType)
     ocargt, ocrt = typeof(oc).parameters
