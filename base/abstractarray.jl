@@ -3613,14 +3613,15 @@ they must all have the same [`axes`](@ref), and the answer will too.
 See also [`broadcast`](@ref), which allows mismatched sizes.
 
 # Examples
-```julia-repl
+```jldoctest
 julia> map(//, [1 2; 3 4], [4 3; 2 1])
 2×2 Matrix{Rational{$Int}}:
  1//4  2//3
- 3//2  4//1
+ 3//2   4
 
 julia> map(+, [1 2; 3 4], zeros(2,1))
-ERROR: DimensionMismatch
+ERROR: DimensionMismatch: a has size (2, 2), b has size (2, 1), mismatch at dim 2
+[...]
 
 julia> map(+, [1 2; 3 4], [1,10,100,1000], zeros(3,1))  # iterates until 3rd is exhausted
 3-element Vector{Float64}:
