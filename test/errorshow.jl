@@ -1204,6 +1204,13 @@ end
     @test_throws expected_message X.x
 end
 
+redirect_stdio(stderr=devnull) do
+    @eval module ImportedUndef
+        using Base: imported_undefined_binding_60227
+    end
+end
+@test_throws "Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value." Core.eval(ImportedUndef, :imported_undefined_binding_60227)
+
 # Module for UndefVarError world age testing
 module TestWorldAgeUndef end
 
