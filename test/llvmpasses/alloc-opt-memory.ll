@@ -213,6 +213,28 @@ top:
   ret ptr addrspace(10) %val
 }
 
+; That includes one whose header is never accessed: on the stack, the header would be stored
+; in an array of references.
+; CHECK-LABEL: @pointerful_memory_preserved
+; CHECK-NOT: alloca
+; CHECK: @julia.gc_alloc_memory(ptr %task, i64 24, ptr addrspace(10) addrspacecast (ptr @tag to ptr addrspace(10)), i64 3, i1 true)
+; CHECK: ret void
+define void @pointerful_memory_preserved(ptr addrspace(10) %x, i64 %i) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %task = getelementptr inbounds i8, ptr %pgcstack, i64 -152
+  %mem = call noalias nonnull align 16 ptr addrspace(10) @julia.gc_alloc_memory(ptr %task, i64 24, ptr addrspace(10) addrspacecast (ptr @tag to ptr addrspace(10)), i64 3, i1 true)
+  %mem_derived = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
+  %first = getelementptr inbounds i8, ptr addrspace(11) %mem_derived, i64 16
+  store ptr addrspace(10) %x, ptr addrspace(11) %first, align 8
+  %elt = getelementptr inbounds i8, ptr addrspace(11) %mem_derived, i64 %i
+  store ptr addrspace(10) %x, ptr addrspace(11) %elt, align 8
+  %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %mem)
+  call void @use(ptr null)
+  call void @llvm.julia.gc_preserve_end(token %token)
+  ret void
+}
+
 ; Allocations that are too large for a GC pool, or of non-constant size, stay on the heap.
 ; CHECK-LABEL: @too_large
 ; CHECK: @julia.gc_alloc_memory(ptr %task, i64 4096,
