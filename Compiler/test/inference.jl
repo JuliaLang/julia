@@ -7076,6 +7076,68 @@ end
     irinterp_invoke(x, true)
 end |> only == Core.TypeEgal{Int}
 
+# irinterp recovers static parameters from `Core._compute_sparams`
+struct SparamsIrinterp{L,ID,D}
+    data::D
+end
+SparamsIrinterp{L,ID}(data) where {L,ID} = SparamsIrinterp{L,ID,typeof(data)}(data)
+sparams_irinterp_conv(x::SparamsIrinterp{L}) where {L} = SparamsIrinterp{L,nothing}(x.data)
+struct SparamsIrinterpCallable{T}
+    xs::T
+end
+(c::SparamsIrinterpCallable)(i) = sparams_irinterp_conv(c.xs[i])
+sparams_irinterp_ntuple(xs) = ntuple(i -> sparams_irinterp_conv(xs[i]), Val(8))
+let Ls = (Nothing, Float32, Float64, Int),
+    xs = ntuple(i -> SparamsIrinterp{Ls[mod1(i, 4)],i}([1f0]), 8)
+    # Exceeds the union-splitting limit; the constant index recovers the concrete type.
+    @test Base.infer_return_type((SparamsIrinterpCallable{typeof(xs)},)) do c
+        c(1)
+    end == SparamsIrinterp{Nothing,nothing,Vector{Float32}}
+    rt = Base.infer_return_type(sparams_irinterp_ntuple, (typeof(xs),))
+    @test rt == Tuple{(SparamsIrinterp{Ls[mod1(i, 4)],nothing,Vector{Float32}} for i = 1:8)...}
+    @test sparams_irinterp_ntuple(xs) isa rt
+end
+let m = only(methods(sparams_irinterp_conv)),
+    tf(@nospecialize args...) = Compiler._compute_sparams_tfunc(Compiler.fallback_lattice, args...),
+    f = Const(sparams_irinterp_conv)
+    env = tf(Const(m), f, SparamsIrinterp{Nothing,1,Vector{Float32}})
+    @test env isa Const && env.val === Core.svec(Nothing)
+    @test env.val === Core._compute_sparams(m, sparams_irinterp_conv, SparamsIrinterp{Nothing,1}([1f0]))
+    @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), Core._compute_sparams,
+        Any[Const(m), f, SparamsIrinterp{Nothing,1,Vector{Float32}}], nothing) isa Const
+    @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), Core._compute_sparams,
+        Any[Const(m), f, Vararg{SparamsIrinterp{Nothing,1,Vector{Float32}}}], nothing) === Core.SimpleVector
+    # inexact argument types
+    @test tf(Const(m), f, SparamsIrinterp{L,1,Vector{Float32}} where L) === Core.SimpleVector
+    @test tf(Const(m), f, Any) === Core.SimpleVector
+    @test tf(Const(m), f, Vararg{SparamsIrinterp{Nothing,1,Vector{Float32}}}) === Core.SimpleVector
+    @test tf(Method, f, SparamsIrinterp{Nothing,1,Vector{Float32}}) === Core.SimpleVector
+    @test tf(Const(m), f, Int) === Core.SimpleVector
+end
+# Type-valued arguments require egality for static parameter inference.
+sparams_irinterp_type(::Type{T}) where {T} = T
+sparams_irinterp_vararg(x::S, ys::Vararg{T,N}) where {S,T,N} = (S, T, N)
+# `T` is unbound for `Nothing`.
+sparams_irinterp_undef(x::Union{Nothing,T}) where {T} = x
+let tf(@nospecialize args...) = Compiler._compute_sparams_tfunc(Compiler.fallback_lattice, args...)
+    let m = only(methods(sparams_irinterp_type)), f = Const(sparams_irinterp_type),
+        W = Union{U,V} where {U<:Int,V<:Int} # equal but not egal to `Int`
+        @test tf(Const(m), f, Const(Int)).val === Core._compute_sparams(m, sparams_irinterp_type, Int) === Core.svec(Int)
+        @test tf(Const(m), f, Core.TypeEgal{Int}).val === Core.svec(Int)
+        @test tf(Const(m), f, Core.TypeEgal{W}).val === Core._compute_sparams(m, sparams_irinterp_type, W)
+        @test tf(Const(m), f, Type{Int}) === Core.SimpleVector
+        @test tf(Const(m), f, DataType) === Core.SimpleVector
+    end
+    let m = only(methods(sparams_irinterp_vararg)), f = Const(sparams_irinterp_vararg)
+        @test tf(Const(m), f, String, Int, Int).val ===
+            Core._compute_sparams(m, sparams_irinterp_vararg, "", 1, 2) === Core.svec(String, Int, 2)
+    end
+    let m = only(methods(sparams_irinterp_undef)), f = Const(sparams_irinterp_undef)
+        @test tf(Const(m), f, Nothing) === Core.SimpleVector
+        @test tf(Const(m), f, Int).val === Core.svec(Int)
+    end
+end
+
 # recursion detection for semi-concrete interpretation
 # avoid direct infinite loop via `concrete_eval_invoke`
 Base.@assume_effects :foldable function recur_irinterp1(x, y)
