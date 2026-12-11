@@ -3,7 +3,7 @@
 environment_id = "66bc455b-a42e-4ee7-933e-b71daf3215a2"  # generated
 julia_version = "1.14.0-DEV"
 manifest_format = "2.2"
-project_hash = "4cf4a371f11a32424c6567c8834df6cfd25ae82a"
+project_hash = "1683bcacd20240976490bb7fb78a8d0e4e91892d"
 
 [[deps.ArgTools]]
 uuid = "0dad84c5-d112-42e6-8d28-ef12dabb789f"
@@ -78,8 +78,8 @@ version = "1.8.0"
 
 [[deps.JuliaC]]
 deps = ["LIEF_Patchelf_jll", "LazyArtifacts", "Libdl", "Mmap", "ObjectFile", "PackageCompiler", "Pkg", "Preferences", "RelocatableFolders", "SHA", "StructIO", "TOML"]
-git-tree-sha1 = "8e44682ed2bf064211da72632f5f86a1b7dc0d4d"
-repo-rev = "main"
+git-tree-sha1 = "1608eaf093b105a791969769949b11139a580204"
+repo-rev = "gb/test-subprocess-project"
 repo-url = "https://github.com/JuliaLang/JuliaC.jl.git"
 uuid = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
 version = "0.3.12"
