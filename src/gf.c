@@ -4567,6 +4567,25 @@ void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_c
     }
 }
 
+// The first caller to set the specptr publishes its code; any other waits for that to finish.
+void jl_write_codeinst_invoke(jl_code_instance_t *ci, jl_callptr_t invoke, void *specptr, uint8_t flags)
+{
+    void *prev = NULL;
+    if (jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, specptr)) {
+        if (flags)
+            jl_atomic_fetch_or_relaxed(&ci->flags, flags);
+        // we might overwrite invokeptr here; that's ok, anybody who relied on the identity
+        // of invokeptr either assumes that specptr was null, doesn't care about specptr, or
+        // will wait until flags has 0b10 set before reloading invoke
+        jl_atomic_store_release(&ci->invoke, invoke);
+        jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
+    }
+    else {
+        while (!(jl_atomic_load_acquire(&ci->flags) & JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR))
+            jl_cpu_pause();
+    }
+}
+
 JL_DLLEXPORT jl_method_instance_t *jl_normalize_to_compilable_mi(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *srcs)
@@ -4663,23 +4682,11 @@ static jl_code_instance_t *copy_to_mi_cache(jl_method_instance_t *mi JL_PROPAGAT
             fptr = NULL;
         }
         if (fptr != NULL) {
-            void *prev_fptr = NULL;
-            // see jitlayers.cpp for the ordering restrictions here
-            if (jl_atomic_cmpswap_acqrel(&codeinst->specptr.fptr, &prev_fptr, fptr)) {
-                jl_atomic_store_release(&codeinst->invoke, invoke);
-                // unspec is not specsig (that is checked above), but might be
-                // using specptr in a compatible way (jl_fptr_args passes the
-                // arguments through unmodified and jl_fptr_sparam substitutes
-                // this MethodInstance's own sparam_vals)
-                jl_atomic_fetch_or_relaxed(&codeinst->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
-            }
-            else {
-                // someone else already compiled it
-                while (!(jl_atomic_load_acquire(&codeinst->flags) & JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR)) {
-                    jl_cpu_pause();
-                }
-                // codeinst is now set up fully, safe to return
-            }
+            // unspec is not specsig (that is checked above), but might be
+            // using specptr in a compatible way (jl_fptr_args passes the
+            // arguments through unmodified and jl_fptr_sparam substitutes
+            // this MethodInstance's own sparam_vals)
+            jl_write_codeinst_invoke(codeinst, invoke, fptr, 0);
         }
         else {
             jl_callptr_t prev = NULL;
