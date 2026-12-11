@@ -254,21 +254,24 @@ let mt = MersenneTwister(0)
     resize!(a, 1000) # could be 8-byte aligned
     b = Vector{Float64}(undef, 1000) # should be 16-byte aligned
     c8 = Vector{UInt64}(undef, 1001)
-    pc8 = pointer(c8)
-    if Int(pc8) % 16 == 0
-        # Make sure pc8 is not 16-byte aligned since that's what we want to test.
-        # It still has to be 8-byte aligned since it is otherwise invalid on
-        # certain architectures (e.g. ARM)
-        pc8 += 8
-    end
-    c = unsafe_wrap(Array, Ptr{Float64}(pc8), 1000) # Int(pointer(c)) % 16 == 8
+    GC.@preserve c8 begin
+        pc8 = pointer(c8)
+        if Int(pc8) % 16 == 0
+            # Make sure pc8 is not 16-byte aligned since that's what we want to test.
+            # It still has to be 8-byte aligned since it is otherwise invalid on
+            # certain architectures (e.g. ARM)
+            pc8 += 8
+        end
+        # `c` does not keep `c8` alive, so `c8` must stay preserved while `c` is used
+        c = unsafe_wrap(Array, Ptr{Float64}(pc8), 1000) # Int(pointer(c)) % 16 == 8
 
-    for A in (a, b, c)
-        local A
-        Random.seed!(mt, 0)
-        rand(mt) # this is to fill mt.vals, cf. #9040
-        rand!(mt, A) # must not segfault even if Int(pointer(A)) % 16 != 0
-        test_uniform(A)
+        for A in (a, b, c)
+            local A
+            Random.seed!(mt, 0)
+            rand(mt) # this is to fill mt.vals, cf. #9040
+            rand!(mt, A) # must not segfault even if Int(pointer(A)) % 16 != 0
+            test_uniform(A)
+        end
     end
 end
 
