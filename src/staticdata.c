@@ -4156,6 +4156,10 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
     return (intptr_t)jl_find_dynamic_library_by_addr((void*)addr, /* throw_err */ 0, /* close */ 0);
 #else
     Dl_info dlinfo;
+#ifdef _OS_DARWIN_
+    if (jl_macho_dladdr(addr, &dlinfo, /* find_symbol */ 0))
+        return (intptr_t)dlinfo.dli_fbase;
+#endif
     if (dladdr((void*)addr, &dlinfo) != 0)
         return (intptr_t)dlinfo.dli_fbase;
     return 0;
@@ -4806,10 +4810,26 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_END();
 }
 
+static void *jl_dlopen_pkgimage(const char *fname) JL_CANSAFEPOINT
+{
+#ifdef _OS_DARWIN_
+    // skip dyld, whose cost per library grows with the number already loaded
+    const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
+    if (!env || !env[0] || strcmp(env, "0") == 0) {
+        char err[256];
+        void *handle = jl_macho_dlopen(fname, err, sizeof(err));
+        if (!handle)
+            jl_errorf("could not load package image \"%s\"\n%s", fname, err);
+        return handle;
+    }
+#endif
+    return jl_dlopen_e(fname, JL_RTLD_LAZY);
+}
+
 // `fname` is the native image of a split incremental image
 JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
 {
-    void *pkgimg_handle = jl_dlopen_e(fname, JL_RTLD_LAZY);
+    void *pkgimg_handle = jl_dlopen_pkgimage(fname);
     jl_image_buf_t buf = get_image_buf(pkgimg_handle, /* is_pkgimage */ 1);
     if (buf.header == NULL) {
         // unload it, so that a recompiled image at the same path is not served this handle
