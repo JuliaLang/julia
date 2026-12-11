@@ -3144,6 +3144,40 @@ end
     @test accumulate(*, ['a' 'b'; 'c' 'd'], dims=1) == ["a" "b"; "ac" "bd"]
     @test accumulate(*, ['a' 'b'; 'c' 'd'], dims=2) == ["a" "ab"; "c" "cd"]
 
+    @testset "along a dimension of an array of several dimensions" begin
+        # Each 1d vector along `dims` is accumulated as a vector is, for any array type,
+        # without dynamic dispatch (so without allocation) when `dims` is not a constant.
+        byslices(op, A, dims; kw...) = mapslices(v -> accumulate(op, v; kw...), A; dims)
+        A = reshape([(7i) % 11 - 5 for i in 1:120], 4, 5, 3, 2)
+        arrays = (A, view(A, 4:-1:2, :, 2:3, :), view(A, :, 3, :, 1), PermutedDimsArray(A, (3, 1, 4, 2)),
+                  OffsetArray(A, (-2, 0, 3, -1)), reshape(A, 4, 5, 6, 1))
+        for X in arrays, dims in 1:ndims(X), op in (+, (x, y) -> 2x + y)
+            @test accumulate(op, X; dims) == byslices(op, X, dims)
+            @test accumulate(op, X; dims, init=3) == byslices(op, X, dims; init=3)
+            @test accumulate!(op, similar(X), X; dims) == byslices(op, X, dims)
+        end
+        @test cumsum(A; dims=3) == byslices(+, A, 3)
+        @test cumprod(A; dims=4) == byslices(*, A, 4)
+        @test accumulate(+, A; dims=5) == A
+        @test accumulate(+, A; dims=5, init=1) == A .+ 1
+        for dims in 1:4
+            @test accumulate(+, zeros(Int, 3, 0, 2); dims, init=1) == zeros(Int, 3, 0, 2)
+        end
+        @test accumulate!(+, zeros(Float32, size(A)), A ./ 3; dims=2) ≈ byslices(+, A ./ 3, 2)
+        @test_throws DimensionMismatch accumulate!(+, zeros(Int, 4, 5, 3, 3), A; dims=2)
+        @test_throws ArgumentError accumulate(+, A; dims=0)
+
+        allocated(B, X, dims) = @allocated accumulate!(+, B, X; dims)
+        allocated_init(B, X, dims) = @allocated accumulate!(+, B, X; dims, init=1)
+        let X = rand(4, 5, 3), B = similar(X)
+            for dims in 1:4
+                allocated(B, X, dims); allocated_init(B, X, dims)
+                @test allocated(B, X, dims) == 0
+                @test allocated_init(B, X, dims) == 0
+            end
+        end
+    end
+
     # #53438
     v = [(1, 2), (3, 4)]
     @test_throws MethodError accumulate(+, v)

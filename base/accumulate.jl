@@ -376,7 +376,8 @@ function _accumulate!(op, B, A, dims::Integer, init::Union{Nothing, Some})
     dims > 0 || throw(ArgumentError("dims must be a positive integer"))
     inds_t = axes(A)
     axes(B) == inds_t || throw(DimensionMismatch("shape of B must match A"))
-    dims > ndims(A) && return _accumulaten!(op, B, A, CartesianIndices(inds_t), OneTo(1), CartesianIndices(()), init)
+    # A dimension after the last is a trailing dimension of length 1
+    dims > ndims(A) && return _accumulaten!(op, B, A, (inds_t..., OneTo(1)), ndims(A) + 1, init)
     isempty(inds_t[dims]) && return B
     if dims == 1
         # We can accumulate to a temporary variable, which allows
@@ -395,41 +396,35 @@ function _accumulate!(op, B, A, dims::Integer, init::Union{Nothing, Some})
             end
         end
     else
-        R1 = CartesianIndices(axes(A)[1:dims-1])   # not type-stable
-        R2 = CartesianIndices(axes(A)[dims+1:end])
-        _accumulaten!(op, B, A, R1, inds_t[dims], R2, init) # use function barrier
+        _accumulaten!(op, B, A, inds_t, dims, init)
     end
     return B
 end
 
-@noinline function _accumulaten!(op, B, A, R1, ind, R2, init::Nothing)
-    # Copy the initial element in each 1d vector along dimension `dim`
-    ii = first(ind)
-    for J in R2, I in R1
-        tmp = reduce_first(op, @inbounds(A[I, ii, J]))
-        @inbounds B[I, ii, J] = tmp
+# Accumulate along dimension `dims` of the indices `inds`: the axes of `A`, or those with a
+# trailing dimension of length 1.
+function _accumulaten!(op, B, A, inds::NTuple{N,Any}, dims, init) where {N}
+    ind = inds[dims]
+    i1 = first(ind)
+    # The indices with dimension `dims` restricted to `r`, in column-major order. Splitting
+    # `inds` at `dims` instead gives tuples whose lengths depend on the value of `dims`,
+    # which is not type-stable.
+    along(r) = CartesianIndices(ntuple(d -> d == dims ? r : first(inds[d]):last(inds[d]), Val(N)))
+    prev = CartesianIndex(ntuple(d -> d == dims ? 1 : 0, Val(N)))
+    # Copy the initial element in each 1d vector along dimension `dims`
+    for I in along(i1:i1)
+        if init === nothing
+            tmp = reduce_first(op, @inbounds(A[I]))
+        else
+            tmp = op(something(init), @inbounds(A[I]))
+        end
+        @inbounds B[I] = tmp
     end
     # Accumulate
-    for J in R2, i in first(ind)+1:last(ind), I in R1
-        @inbounds Bv, Av = B[I, i-1, J], A[I, i, J]
+    for I in along(i1+1:last(ind))
+        @inbounds Bv, Av = B[I - prev], A[I]
         tmp = op(Bv, Av)
-        @inbounds B[I, i, J] = tmp
-    end
-    B
-end
-
-@noinline function _accumulaten!(op, B, A, R1, ind, R2, init::Some)
-    # Copy the initial element in each 1d vector along dimension `dim`
-    ii = first(ind)
-    for J in R2, I in R1
-        tmp = op(something(init), @inbounds(A[I, ii, J]))
-        @inbounds B[I, ii, J] = tmp
-    end
-    # Accumulate
-    for J in R2, i in first(ind)+1:last(ind), I in R1
-        @inbounds Bv, Av = B[I, i-1, J], A[I, i, J]
-        tmp = op(Bv, Av)
-        @inbounds B[I, i, J] = tmp
+        @inbounds B[I] = tmp
     end
     B
 end
