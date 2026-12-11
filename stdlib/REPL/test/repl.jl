@@ -2433,6 +2433,29 @@ end
     end
 end
 
+@testset "show_project_in_prompt option" begin
+    mktempdir() do tmpdir
+        tdir = mkpath(joinpath(tmpdir, "Foo"))
+        write(joinpath(tdir, "Project.toml"), "name = \"Foo\"\n")
+        old_project = Base.ACTIVE_PROJECT[]
+        try
+            Base.set_active_project(joinpath(tdir, "Project.toml"))
+            @test REPL.project_prefix() == "(Foo) "
+            @test REPL.Pkg_promptf() == "(Foo) pkg> "
+            term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer(), false)
+            repl = REPL.LineEditREPL(term, false)
+            @test REPL.contextual_prompt(repl, "julia> ")() == "julia> "
+            repl.options.show_project_in_prompt = true
+            @test REPL.contextual_prompt(repl, "julia> ")() == "(Foo) julia> "
+            repl.options.show_project_in_prompt = false
+            @test REPL.contextual_prompt(repl, "julia> ")() == "julia> "
+        finally
+            Base.ACTIVE_PROJECT[] = old_project
+        end
+    end
+    @test REPL.Options().show_project_in_prompt == false
+end
+
 # Issue #58158 add alias for Char display in REPL
 @testset "REPL show_repl Char alias" begin
     # Test character with a known emoji alias
