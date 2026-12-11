@@ -88,7 +88,7 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
 
 jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
 {
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return nullptr;
     auto region = cimap.lower_bound(pointer);
     jl_code_instance_t *linfo = NULL;
@@ -1670,7 +1670,7 @@ uint64_t jl_getUnwindInfo_impl(uint64_t dwAddr) JL_NOTSAFEPOINT
 {
     // Might be called from unmanaged thread
     uint64_t ipstart = 0;
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return ipstart;
     auto &objmap = getJITDebugRegistry().getObjectMap();
     auto it = objmap.lower_bound(dwAddr);
