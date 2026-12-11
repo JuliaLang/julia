@@ -77,6 +77,13 @@ typedef enum {
     GC_finlist_chunk,   // for chunk of finalizer list
 } gc_chunk_id_t;
 
+// Shared by the chunks of an old array, which are scanned in parallel: the last
+// chunk to finish puts the array in the remset if any of them saw a young reference
+typedef struct {
+    _Atomic(int32_t) nchunks; // chunks that are not fully scanned yet
+    _Atomic(int32_t) young;   // whether a reference to a young object was seen
+} jl_gc_chunk_shared_t;
+
 typedef struct _jl_gc_chunk_t {
     gc_chunk_id_t cid;          // chunk type identifier
     struct _jl_value_t *parent; // array parent
@@ -86,11 +93,15 @@ typedef struct _jl_gc_chunk_t {
     void *elem_end;             // used to scan pointers within objects when marking `ary8` or `ary16`
     uint32_t step;              // step-size used when marking objarray
     uintptr_t nptr;             // (`nptr` & 0x1) if array has young element and (`nptr` & 0x2) if array owner is old
+    jl_gc_chunk_shared_t *shared; // set for the chunks of an old array that are scanned in parallel
 } jl_gc_chunk_t;
 
-#define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
+#define GC_CHUNK_BATCH_SIZE (1 << 12)       // maximum number of references that can be processed
                                             // without creating a chunk
 
+#ifndef GC_PTR_STEAL_BATCH_SIZE
+#define GC_PTR_STEAL_BATCH_SIZE 32          // maximum number of pointers a thread steals at once
+#endif
 #define GC_PTR_QUEUE_INIT_SIZE (1 << 18)    // initial size of queue of `jl_value_t *`
 #define GC_CHUNK_QUEUE_INIT_SIZE (1 << 14)  // initial size of chunk-queue
 
@@ -272,7 +283,8 @@ extern gc_heapstatus_t gc_heap_stats;
  * - Level 0: pagetable0_t
  *   - Lowest level of the page table.
  *   - Each entry in `meta` represents the state of a single GC page
- *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.).
+ *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.), and each entry in `pg`
+ *     points to the metadata of an allocated page.
  *   - Size is determined by REGION0_PG_COUNT, which varies by page size and
  *     architecture.
  *
@@ -330,6 +342,7 @@ extern gc_heapstatus_t gc_heap_stats;
 
 typedef struct {
     uint8_t meta[REGION0_PG_COUNT];
+    struct _jl_gc_pagemeta_t *pg[REGION0_PG_COUNT];
 } pagetable0_t;
 
 typedef struct {
@@ -442,17 +455,27 @@ STATIC_INLINE jl_gc_pagemeta_t *page_metadata_unsafe(void *_data) JL_NOTSAFEPOIN
     return *(jl_gc_pagemeta_t**)(gc_page_data(_data));
 }
 
+// Unlike the copy in the page, the pointer in `alloc_map` is usually cached while marking.
 STATIC_INLINE jl_gc_pagemeta_t *page_metadata(void *_data) JL_NOTSAFEPOINT
 {
-    if (!gc_alloc_map_is_set((char*)_data)) {
+    uintptr_t data = ((uintptr_t)_data);
+    pagetable1_t *r1 = alloc_map.meta1[REGION_INDEX(data)];
+    if (r1 == NULL)
         return NULL;
-    }
-    return page_metadata_unsafe(_data);
+    pagetable0_t *r0 = r1->meta0[REGION1_INDEX(data)];
+    if (r0 == NULL)
+        return NULL;
+    unsigned i = REGION0_INDEX(data);
+    if (r0->meta[i] != GC_PAGE_ALLOCATED)
+        return NULL;
+    return r0->pg[i];
 }
 
 STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
-    *(jl_gc_pagemeta_t**)(pg->data) = pg;
+    uintptr_t data = (uintptr_t)pg->data;
+    *(jl_gc_pagemeta_t**)data = pg;
+    alloc_map.meta1[REGION_INDEX(data)]->meta0[REGION1_INDEX(data)]->pg[REGION0_INDEX(data)] = pg;
 }
 
 STATIC_INLINE void push_page_metadata_back(jl_gc_pagemeta_t **ppg, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
