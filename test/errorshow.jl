@@ -1204,21 +1204,12 @@ end
     @test_throws expected_message X.x
 end
 
-@testset "UndefVarError hint for an imported undefined binding" begin
-    redirect_stdio(stderr=devnull) do
-        @eval module ImportedUndef
-            using Base: imported_undefined_binding_60227
-        end
+redirect_stdio(stderr=devnull) do
+    @eval module ImportedUndef
+        using Base: imported_undefined_binding_60227
     end
-    ex = try
-        Core.eval(ImportedUndef, :imported_undefined_binding_60227)
-    catch e
-        e
-    end
-    @test ex isa UndefVarError
-    err_str = sprint(Base.showerror, ex)
-    @test occursin("Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value.", err_str)
 end
+@test_throws "Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value." Core.eval(ImportedUndef, :imported_undefined_binding_60227)
 
 # Module for UndefVarError world age testing
 module TestWorldAgeUndef end
