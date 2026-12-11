@@ -9372,6 +9372,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         if (et == nullptr || et->isAggregateType()) { // aggregate types are passed by pointer
             addNoCaptureAttr(param);
             param.addAttribute(Attribute::ReadOnly);
+            param.addAttribute(Attribute::NoAlias); // it aliases no memory that is written during the call
             ty = PointerType::get(M->getContext(), AddressSpace::Derived);
         }
         else if (isboxed && jl_may_be_immutable_datatype(jt) && !jl_is_abstracttype(jt)) {

@@ -402,6 +402,18 @@ top:
   ret {} addrspace(10)* %v
 }
 
+; The caller roots what a `noalias readonly` argument points to, with or without `!invariant.load`.
+define ptr addrspace(10) @no_root_constant_argument(ptr noalias readonly %roots, i64 %a) {
+top:
+; CHECK-LABEL: @no_root_constant_argument
+; CHECK-NOT: @julia.new_gc_frame
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %v = load ptr addrspace(10), ptr %roots, align 8
+  %r = call i64 @safepoint_callee(i64 %a)
+; CHECK: ret ptr addrspace(10) %v
+  ret ptr addrspace(10) %v
+}
+
 ; A vector of untracked pointers can be addrspacecast to tracked:
 ; the loop vectorizer can form this from the scalar case.
 define void @vector_literal_cast(ptr %p, ptr %q, i64 %x) {

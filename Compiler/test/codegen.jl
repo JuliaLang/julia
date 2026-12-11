@@ -1770,3 +1770,13 @@ srem_index(i::UInt16, n::Int) = rem(i % Int, n)
         @test_throws DivideError srem_dynamic(x, zero(T))
     end
 end
+
+# Arguments passed by pointer are constant memory
+struct ConstantArgument
+    mem::Memory{Any}
+    n::Int
+end
+constant_argument(x::ConstantArgument) = length(x.mem) + x.n
+let ir = get_llvm(constant_argument, Tuple{ConstantArgument}, true, false, false)
+    @test occursin(r"ptr addrspace\(11\) noalias [^,]*readonly [^,]*%\"x::ConstantArgument\", ptr noalias [^,]*readonly [^,]*%\.roots\.x\)", ir)
+end
