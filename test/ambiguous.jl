@@ -1662,4 +1662,54 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# two methods can cover a third between them without any `Union` in the
+# query: here a tuple of length one and the tuples of length two or more
+module CoverVarargLengths
+f() = 1
+f(x::typeof(f), xs::typeof(f)...) = 2
+f(xs::Function...) = 3
+end
+let F = typeof(CoverVarargLengths.f),
+    ms = Base._methods_by_ftype(Tuple{F,Vararg{Union{Int,F}}}, -1, Base.get_world_counter())
+    @test length(ms) == 2
+    @test all(m -> m.method !== which(CoverVarargLengths.f, Tuple{Function}), ms)
+end
+
+# a method stays in the matches when the more specific ones do not cover it
+# between them, here at `(Int, String)`
+module CoverUnionGap
+const U = Union{Int,String}
+f(x, y::U) = 1
+f(x, y::Int) = 2
+f(x::String, y::U) = 3
+f(x::U, y::Int) = 4
+end
+let ms = Base._methods_by_ftype(Tuple{typeof(CoverUnionGap.f),CoverUnionGap.U,Union{Int,String,Float64}}, -1, Base.get_world_counter())
+    @test any(m -> m.method === which(CoverUnionGap.f, Tuple{Int,String}), ms)
+end
+@test CoverUnionGap.f(1, "s") == 1
+
+# the same with many more specific methods: `f` is covered at each member of
+# the `Union`, `g` is not covered at `Missing`
+module CoverUnionMany
+abstract type Node end
+for i in 1:20
+    S = Symbol(:S, i)
+    @eval struct $S <: Node end
+    @eval f(::$S) = $i
+    @eval g(::$S) = $i
+end
+f(::Node) = -1
+f(::Missing) = -2
+f(::Union{Node,Missing}) = 0
+g(::Union{Node,Missing}) = 0
+end
+let fallback = which(CoverUnionMany.f, Tuple{Union{CoverUnionMany.Node,Missing}}),
+    ms = Base._methods_by_ftype(Tuple{typeof(CoverUnionMany.f),Any}, -1, Base.get_world_counter())
+    @test length(ms) == 22
+    @test all(m -> m.method !== fallback, ms)
+end
+@test length(Base._methods_by_ftype(Tuple{typeof(CoverUnionMany.g),Any}, -1, Base.get_world_counter())) == 21
+@test CoverUnionMany.g(missing) == 0
+
 nothing
