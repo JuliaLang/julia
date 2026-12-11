@@ -1579,6 +1579,9 @@ function show(io::IO, codeinst::Core.CodeInstance)
     if codeinst.owner !== nothing
         print(io, " (foreign)")
     end
+    if codeinst.fpflags != 0
+        print(io, " (fast-math flags 0x", string(codeinst.fpflags, base=16, pad=2), ")")
+    end
 end
 
 function show_mi(io::IO, mi::Core.MethodInstance, from_stackframe::Bool=false)

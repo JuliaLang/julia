@@ -681,6 +681,9 @@ function abstract_call_method(interp::AbstractInterpreter,
         sig = get_nospecializeinfer_sig(method, sig, sparams)
     end
 
+    # Methods that inherit the caller's fast-math flags are inferred and cached for those flags
+    interp = callee_fastmath_interp(interp, method, sv)
+
     # Limit argument type tuple growth of functions:
     # look through the parents list to see if there's a call to the same method
     # and from the same method.
@@ -821,7 +824,8 @@ function edge_matches_sv(interp::I, frame::AbsIntState,
     # Frames in one callstack share the same interpreter type (enforced by the
     # `AbsIntState{I}` parameter), but distinct instances of that type may still
     # have different cache owners.
-    if isa(frame, InferenceState) && cache_owner(frame.interp::I) !== cache_owner(interp)
+    if isa(frame, InferenceState) && (cache_owner(frame.interp::I) !== cache_owner(interp) ||
+                                      fastmath_flags(frame.interp::I) != fastmath_flags(interp))
         return false
     end
     if !hardlimit || InferenceParams(interp).ignore_recursion_hardlimit
@@ -1477,6 +1481,8 @@ end
 function const_prop_call(interp::AbstractInterpreter,
     mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
     concrete_eval_result::Union{Nothing,ConstCallResult}=nothing)
+    # Use the inference cache for the callee's fast-math flags, like `abstract_call_method`
+    interp = callee_fastmath_interp(interp, mi.def::Method, sv)
     𝕃ᵢ = typeinf_lattice(interp)
     forwarded_argtypes = compute_forwarded_argtypes(interp, arginfo, sv)
     # use `cache_argtypes` that has been constructed for fresh regular inference if available
@@ -3046,6 +3052,10 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         rt = abstract_call_builtin(interp, f, arginfo, vtypes, sv)
         ft = popfirst!(argtypes)
         effects = builtin_effects(𝕃ᵢ, f, argtypes, rt)
+        if f isa IntrinsicFunction && contains_is(_FLOAT_INTRINSICS, f) && has_curr_fastmath_flags(sv)
+            # Like the `*_fast` intrinsics, the result may differ between evaluations.
+            effects = Effects(effects; consistent=ALWAYS_FALSE)
+        end
         if effects.nothrow
             exct = Union{}
         else

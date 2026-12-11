@@ -54,7 +54,7 @@ function is_compiled_invalidated(mi::MethodInstance, world::UInt)
     isdefined(mi, :cache) || return false
     ci = mi.cache
     while true
-        if ci.owner === nothing && ci.invoke != C_NULL && ci.min_world <= world <= ci.max_world
+        if ci.owner === nothing && ci.fpflags == 0 && ci.invoke != C_NULL && ci.min_world <= world <= ci.max_world
             return ci.max_world != typemax(UInt)
         end
         isdefined(ci, :next) || return false

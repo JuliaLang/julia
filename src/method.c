@@ -481,6 +481,8 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
     // last(inline_flags) == 0: callsite noinline region
     arraylist_t *inline_flags = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
     arraylist_t *purity_exprs = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
+    // stack of `@fastmath` regions, the innermost one decides the flags
+    arraylist_t *fastmath_flags = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
     size_t j;
     for (j = 0; j < n; j++) {
         jl_value_t *st = bd[j];
@@ -585,6 +587,22 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
             }
             bd[j] = jl_nothing;
         }
+        else if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_fastmath_sym) {
+            is_flag_stmt = 1;
+            size_t na = jl_expr_nargs(st);
+            if (na == 1) { // enter `@fastmath` region
+                jl_value_t *bits = jl_exprarg(st, 0);
+                if (!jl_is_uint32(bits))
+                    jl_error("malformed fastmath expression");
+                arraylist_push(fastmath_flags, (void*)(uintptr_t)(jl_unbox_uint32(bits) &
+                                                                  (JL_FASTMATH_ALL | JL_FASTMATH_DISABLE)));
+            }
+            else { // exit `@fastmath` region
+                assert(na == 0);
+                arraylist_pop(fastmath_flags);
+            }
+            bd[j] = jl_nothing;
+        }
         else if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_boundscheck_sym)
             // Don't set IR_FLAG_INBOUNDS on boundscheck at the same level
             is_flag_stmt = 1;
@@ -623,12 +641,21 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
                     }
                 }
             }
+            // The flags of the regions inside the innermost disabling region (or all regions)
+            uint32_t fmbits = 0;
+            for (size_t k = fastmath_flags->len; k > 0; k--) {
+                uint32_t bits = (uint32_t)(uintptr_t)fastmath_flags->items[k - 1];
+                fmbits |= bits;
+                if (bits & JL_FASTMATH_DISABLE)
+                    break;
+            }
+            flag |= fmbits << IR_FLAG_FASTMATH_SHIFT;
             jl_array_uint32_set(li->ssaflags, j, flag);
         }
     }
-    assert(inline_flags->len == 0 && purity_exprs->len == 0); // malformed otherwise
-    arraylist_free(inline_flags); arraylist_free(purity_exprs);
-    free(inline_flags); free(purity_exprs);
+    assert(inline_flags->len == 0 && purity_exprs->len == 0 && fastmath_flags->len == 0); // malformed otherwise
+    arraylist_free(inline_flags); arraylist_free(purity_exprs); arraylist_free(fastmath_flags);
+    free(inline_flags); free(purity_exprs); free(fastmath_flags);
     jl_array_t *vinfo = (jl_array_t*)jl_exprarg(ir, 1);
     jl_array_t *vis = (jl_array_t*)jl_array_ptr_ref(vinfo, 0);
     size_t nslots = jl_array_nrows(vis);
@@ -957,6 +984,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
     m->nospecializeinfer = src->nospecializeinfer;
     m->constprop = src->constprop;
     m->purity.bits = src->purity.bits;
+    m->fastmath = 0;
 
     jl_array_t *copy = NULL;
     jl_svec_t *sparam_vars = jl_outer_unionall_vars(m->sig);
@@ -969,6 +997,26 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
         jl_value_t *st = jl_array_ptr_ref(stmts, i);
         if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_meta_sym) {
             size_t nargs = jl_expr_nargs(st);
+            // `Expr(:meta, Expr(:inherit_fastmath))` from `Base.@inherit_fastmath`.
+            // Record it in the method and remove it from the code.
+            size_t ins = 0;
+            jl_array_t *meta_args = ((jl_expr_t*)st)->args;
+            for (size_t k = 0; k < nargs; k++) {
+                jl_value_t *ma = jl_array_ptr_ref(meta_args, k);
+                if (jl_is_expr(ma) && ((jl_expr_t*)ma)->head == jl_inherit_fastmath_sym &&
+                    jl_expr_nargs(ma) == 0) {
+                    m->fastmath = JL_METHOD_FASTMATH_INHERIT;
+                }
+                else {
+                    jl_array_ptr_set(meta_args, ins++, ma);
+                }
+            }
+            if (ins < nargs) {
+                jl_array_del_end(meta_args, nargs - ins);
+                nargs = ins;
+                if (nargs == 0)
+                    st = jl_nothing;
+            }
             if (nargs >= 1 && jl_exprarg(st, 0) == (jl_value_t*)jl_nospecialize_sym) {
                 if (nargs == 1) // bare `@nospecialize` is special: it prevents specialization on all args
                     m->nospecialize = -1;
@@ -1096,6 +1144,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     jl_atomic_store_relaxed(&m->did_scan_source, 0);
     m->constprop = 0;
     m->purity.bits = 0;
+    m->fastmath = 0;
     m->max_varargs = UINT8_MAX;
     JL_MUTEX_INIT(&m->writelock, "method->writelock");
     jl_atomic_store_relaxed(&m->interp_sites, NULL);

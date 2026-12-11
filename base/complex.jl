@@ -148,9 +148,9 @@ false
 isreal(x::Real) = true
 isreal(z::Complex) = iszero(imag(z))
 isinteger(z::Complex) = isreal(z) & isinteger(real(z))
-isfinite(z::Complex) = isfinite(real(z)) & isfinite(imag(z))
-isnan(z::Complex) = isnan(real(z)) | isnan(imag(z))
-isinf(z::Complex) = isinf(real(z)) | isinf(imag(z))
+@inherit_fastmath isfinite(z::Complex) = isfinite(real(z)) & isfinite(imag(z))
+@inherit_fastmath isnan(z::Complex) = isnan(real(z)) | isnan(imag(z))
+@inherit_fastmath isinf(z::Complex) = isinf(real(z)) | isinf(imag(z))
 iszero(z::Complex) = iszero(real(z)) & iszero(imag(z))
 isone(z::Complex) = isone(real(z)) & iszero(imag(z))
 
@@ -287,11 +287,11 @@ function inv(z::Complex)
 end
 inv(z::Complex{<:Integer}) = inv(float(z))
 
-+(z::Complex) = Complex(+real(z), +imag(z))
--(z::Complex) = Complex(-real(z), -imag(z))
-+(z::Complex, w::Complex) = Complex(real(z) + real(w), imag(z) + imag(w))
--(z::Complex, w::Complex) = Complex(real(z) - real(w), imag(z) - imag(w))
-*(z::Complex, w::Complex) = Complex(real(z) * real(w) - imag(z) * imag(w),
+@inherit_fastmath +(z::Complex) = Complex(+real(z), +imag(z))
+@inherit_fastmath -(z::Complex) = Complex(-real(z), -imag(z))
+@inherit_fastmath +(z::Complex, w::Complex) = Complex(real(z) + real(w), imag(z) + imag(w))
+@inherit_fastmath -(z::Complex, w::Complex) = Complex(real(z) - real(w), imag(z) - imag(w))
+@inherit_fastmath *(z::Complex, w::Complex) = Complex(real(z) * real(w) - imag(z) * imag(w),
                                     real(z) * imag(w) + imag(z) * real(w))
 
 -%(z::Complex) = Complex(-%(real(z)), -%(imag(z)))
@@ -300,11 +300,11 @@ inv(z::Complex{<:Integer}) = inv(float(z))
 *%(z::Complex, w::Complex) = Complex(real(z) *% real(w) -% imag(z) *% imag(w),
                                      real(z) *% imag(w) +% imag(z) *% real(w))
 
-_mulsub(a, b, c) = _mulsub(promote(a, b, c)...)
-_mulsub(a::T, b::T, c::T) where {T<:Real} = muladd(a, b, -c)
-_muladdz(a, b, c) = _muladdz(promote(a, b, c)...)
-_muladdz(a::T, b::T, c::T) where {T<:Real} = a * b
-muladd(z::Complex, w::Complex, x::Complex) =
+@inherit_fastmath _mulsub(a, b, c) = _mulsub(promote(a, b, c)...)
+@inherit_fastmath _mulsub(a::T, b::T, c::T) where {T<:Real} = muladd(a, b, -c)
+@inherit_fastmath _muladdz(a, b, c) = _muladdz(promote(a, b, c)...)
+@inherit_fastmath _muladdz(a::T, b::T, c::T) where {T<:Real} = a * b
+@inherit_fastmath muladd(z::Complex, w::Complex, x::Complex) =
     Complex(muladd(real(z), real(w), -_mulsub(imag(z), imag(w), real(x))),
             muladd(real(z), imag(w), muladd(imag(z), real(w), imag(x))))
 
@@ -345,14 +345,14 @@ function -(x::Real, z::Complex)
 end
 -(z::Complex, x::Real) = Complex(real(z) - x, imag(z))
 *(x::Real, z::Complex) = Complex(x * real(z), x * imag(z))
-*(z::Complex, x::Real) = Complex(x * real(z), x * imag(z))
+@inherit_fastmath *(z::Complex, x::Real) = Complex(x * real(z), x * imag(z))
 
-muladd(x::Real, z::Complex, y::Union{Real,Complex}) = muladd(z, x, y)
-muladd(z::Complex, x::Real, y::Real) = Complex(muladd(real(z),x,y), _muladdz(imag(z), x, y))
-muladd(z::Complex, x::Real, w::Complex) =
+@inherit_fastmath muladd(x::Real, z::Complex, y::Union{Real,Complex}) = muladd(z, x, y)
+@inherit_fastmath muladd(z::Complex, x::Real, y::Real) = Complex(muladd(real(z),x,y), _muladdz(imag(z), x, y))
+@inherit_fastmath muladd(z::Complex, x::Real, w::Complex) =
     Complex(muladd(real(z),x,real(w)), muladd(imag(z),x,imag(w)))
-muladd(x::Real, y::Real, z::Complex) = Complex(muladd(x,y,real(z)), imag(z))
-muladd(z::Complex, w::Complex, x::Real) =
+@inherit_fastmath muladd(x::Real, y::Real, z::Complex) = Complex(muladd(x,y,real(z)), imag(z))
+@inherit_fastmath muladd(z::Complex, w::Complex, x::Real) =
     Complex(muladd(real(z), real(w), -_mulsub(imag(z), imag(w), x)),
             muladd(real(z), imag(w), _muladdz(imag(z), real(w), x)))
 

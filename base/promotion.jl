@@ -461,10 +461,10 @@ function sametype_error(input)
           " failed to change any arguments")
 end
 
-+(x::Number, y::Number) = +(promote(x,y)...)
-*(x::Number, y::Number) = *(promote(x,y)...)
--(x::Number, y::Number) = -(promote(x,y)...)
-/(x::Number, y::Number) = /(promote(x,y)...)
+@inherit_fastmath +(x::Number, y::Number) = +(promote(x,y)...)
+@inherit_fastmath *(x::Number, y::Number) = *(promote(x,y)...)
+@inherit_fastmath -(x::Number, y::Number) = -(promote(x,y)...)
+@inherit_fastmath /(x::Number, y::Number) = /(promote(x,y)...)
 
 +%(x::Number, y::Number) = +%(promote(x,y)...)
 *%(x::Number, y::Number) = *%(promote(x,y)...)

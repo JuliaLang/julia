@@ -2292,6 +2292,11 @@ public:
     // compiler inserts on its own (prologue, phi copies, error paths) can
     // never be tagged from a stale statement.
     ssize_t current_stmt_idx = -1;
+    // Extra fast-math flags (JL_FASTMATH_* bits) that math_builder adds to
+    // every floating-point operation emitted while this is set.
+    uint32_t fastmath_bits = 0;
+    // The inherited fast-math flags of the CodeInstance being compiled (`fpflags`)
+    uint8_t ci_fpflags = 0;
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
@@ -2566,6 +2571,18 @@ static bool current_stmt_is_reset_safe(jl_codectx_t &ctx)
         return false;
     uint32_t flag = jl_array_data(ctx.source->ssaflags, uint32_t)[ctx.current_stmt_idx];
     return (flag & IR_FLAG_RESET_SAFE) != 0;
+}
+
+// The fast-math flags (JL_FASTMATH_* bits) the compiler attached to the current statement
+static uint32_t current_stmt_fastmath_bits(jl_codectx_t &ctx)
+{
+    if (ctx.current_stmt_idx < 0 || ctx.source == nullptr || ctx.source->ssaflags == nullptr)
+        return 0;
+    size_t nstmts = jl_array_dim0(ctx.source->ssaflags);
+    if ((size_t)ctx.current_stmt_idx >= nstmts)
+        return 0;
+    uint32_t flag = jl_array_data(ctx.source->ssaflags, uint32_t)[ctx.current_stmt_idx];
+    return (flag >> IR_FLAG_FASTMATH_SHIFT) & JL_FASTMATH_ALL;
 }
 
 // Check whether a set of encoded ipo_purity_bits proves the callee's own IPO
@@ -6035,6 +6052,14 @@ isdefined_unknown_idx:
         return true;
     }
 
+    else if (f == BUILTIN(_fastmath_flags) && (nargs == 0)) {
+        // the flags of the statement being emitted (usually already folded by inference)
+        *ret = mark_julia_type(ctx, ConstantInt::get(getInt32Ty(ctx.builder.getContext()),
+                                                     current_stmt_fastmath_bits(ctx)),
+                               false, jl_uint32_type);
+        return true;
+    }
+
     else if (f == BUILTIN(current_scope) && (nargs == 0)) {
         Instruction *v = ctx.alias().mutab_nonconst.decorateInst(
             ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, get_scope_field(ctx), ctx.types().alignof_ptr));
@@ -6508,7 +6533,10 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
             return jl_cgval_t();
         }
         assert(jl_is_method_instance(mi));
-        if (mi == ctx.linfo) {
+        // A CodeInstance of the same MethodInstance compiled for other fast-math flags
+        // is not self-recursion.
+        bool same_fpflags = !ci || ((jl_code_instance_t*)ci)->fpflags == ctx.ci_fpflags;
+        if (mi == ctx.linfo && same_fpflags) {
             // handle self-recursion specially (TODO: assuming ci is a valid invoke for mi?)
             Function *f = ctx.f;
             FunctionType *ft = f->getFunctionType();
@@ -6540,8 +6568,9 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
                     bool specsig, needsparams;
                     std::tie(specsig, needsparams) = uses_specsig(get_ci_abi(codeinst), mi, codeinst->rettype, ctx.params->prefer_specsig);
                     if (needsparams) {
-                        // `jl_invoke` dispatches natively, so a foreign CI must be called through itself
-                        Value *r = codeinst->owner != jl_nothing
+                        // `jl_invoke` dispatches natively, so a foreign CI (or one for inherited
+                        // fast-math flags) must be called through itself
+                        Value *r = !jl_is_plain_native_ci(codeinst)
                             ? emit_jlcall(ctx, jlinvoketarget_func, track_pjlvalue(ctx, literal_pointer_val(ctx, ci)), argv, nargs, julia_call2)
                             : emit_jlcall(ctx, jlinvoke_func, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)mi)), argv, nargs, julia_call2);
                         result = mark_julia_type(ctx, r, true, rt);
@@ -8155,9 +8184,10 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
     if (theFunc) {
         theFarg = literal_pointer_val(ctx, (jl_value_t*)codeinst);
     }
-    else if (codeinst->owner != jl_nothing) {
+    else if (!jl_is_plain_native_ci(codeinst)) {
         // `jl_invoke` would run the native specialization; a foreign CI must be
-        // compiled by its owner, otherwise `jl_invoke_target` errors
+        // compiled by its owner, otherwise `jl_invoke_target` errors. Code for inherited
+        // fast-math flags is also compiled itself, so that the flags are not dropped.
         theFunc = prepare_call(jlinvoketarget_func);
         theFarg = literal_pointer_val(ctx, (jl_value_t*)codeinst);
     }
@@ -9499,6 +9529,7 @@ static jl_llvm_functions_t
     JL_GC_PUSH2(&ctx.code, &vatyp);
     ctx.code = src->code;
     ctx.source = src;
+    ctx.ci_fpflags = codeinst ? codeinst->fpflags : 0;
 
     ctx.module = jl_is_method(lam->def.method) ? lam->def.method->module : lam->def.module;
     ctx.linfo = lam;

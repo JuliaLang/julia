@@ -403,6 +403,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         end
         src.ssavaluetypes = ssavaluetypes = Any[ NOT_FOUND for _ = 1:nssavalues ]
         ssaflags = copy(src.ssaflags)
+        if def isa Method
+            apply_inherited_fastmath!(ssaflags, interp, def)
+        end
 
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
@@ -1445,6 +1448,38 @@ end
 merge_effects!(::AbstractInterpreter, ::IRInterpretationState, ::Effects) = return
 
 decode_statement_effects_override(sv::InferenceState) = decode_statement_effects_override(sv.src.ssaflags[sv.currpc])
+
+# Fast-math flags inherited from the caller (see `fastmath_interp`)
+
+# Add the flags inherited by the code inferred with `interp` to the statements of `def`,
+# except in `@fastmath :disable` regions
+function apply_inherited_fastmath!(ssaflags::Vector{UInt32}, interp::AbstractInterpreter, def::Method)
+    flags = fastmath_flags(interp)
+    (flags == 0 || def.fastmath != METHOD_FASTMATH_INHERIT) && return
+    bits = flags << IR_FLAG_FASTMATH_SHIFT
+    for i = 1:length(ssaflags)
+        iszero(ssaflags[i] & IR_FLAG_FASTMATH_DISABLE) || continue
+        ssaflags[i] |= bits
+    end
+    return
+end
+
+# Whether the current statement runs with any fast-math flags
+has_curr_fastmath_flags(sv::InferenceState) = !iszero(sv.ssaflags[sv.currpc] & IR_FLAGS_FASTMATH)
+has_curr_fastmath_flags(sv::IRInterpretationState) =
+    !iszero(sv.ir.stmts[sv.curridx][:flag] & IR_FLAGS_FASTMATH)
+
+# The fast-math flags the current statement runs with, which it passes on to the function it calls
+stmt_fastmath_flags(sv::InferenceState) =
+    (sv.ssaflags[sv.currpc] >> IR_FLAG_FASTMATH_SHIFT) & FASTMATH_FLAGS_ALL
+stmt_fastmath_flags(sv::IRInterpretationState) =
+    (sv.ir.stmts[sv.curridx][:flag] >> IR_FLAG_FASTMATH_SHIFT) & FASTMATH_FLAGS_ALL
+
+# The interpreter to infer a call to `callee` from the current statement of `sv` with
+function callee_fastmath_interp(interp::AbstractInterpreter, callee::Method, sv::AbsIntState)
+    flags = callee.fastmath == 0 ? UInt32(0) : stmt_fastmath_flags(sv)
+    return fastmath_interp(interp, flags)
+end
 decode_statement_effects_override(::IRInterpretationState) = decode_statement_effects_override(UInt32(0))
 
 struct InferenceLoopState
