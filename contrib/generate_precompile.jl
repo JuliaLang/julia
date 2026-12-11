@@ -431,7 +431,9 @@ generate_precompile_statements()
 
 println("Outputting sysimage file...")
 
-# Print report after sysimage has been saved so all time spent can be captured
+# Print report after the sysimage has been serialized. This does not include
+# compiling the native code, which happens after the postoutput hooks, once the
+# Julia heap has been released and no more Julia code can run.
 let pre_output_time = time_ns()
     Base.postoutput() do
         output_time = time_ns() - pre_output_time
