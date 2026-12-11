@@ -343,6 +343,11 @@ int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 {
+    // subtyping asks this of every var in scope, mostly about another var
+    if (jl_is_typevar(t))
+        return t == (jl_value_t*)v;
+    if (jl_is_known_closed(t))
+        return 0;
     jl_typeenv_t env = { v, NULL, NULL };
     return jl_has_bound_typevars(t, &env);
 }

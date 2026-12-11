@@ -3933,6 +3933,13 @@ end
     # `T = U`, not the `T = VB` that matching the first parameter alone finds
     @test Pair{U,U} <: Pair{Union{T,VA},T} where T
     @test Pair{U,Ref{U}} <: Pair{Union{T,VA},Ref{T}} where T
+    # trying that does not search the other members of a nested `Union` again
+    bounded(t, ub) = (P = TypeVar(:P, ub); UnionAll(P, t{P}))
+    nest(n, v, top) = n == 0 ? Ref{v} :
+        (t = nest(n-1, v, top); bounded(Pair{P,Int} where P, Union{top,bounded(Ref,t),t}))
+    G, S = TypeVar(:G, AbstractDict), TypeVar(:S, AbstractDict)
+    A, B = UnionAll(G, nest(11, G, Dict{Int,Int})), UnionAll(S, nest(11, S, S))
+    @test @elapsed(@test !(A <: B)) < 10
 end
 
 @testset "var pinned by only some `Union` branches" begin

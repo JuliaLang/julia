@@ -3076,7 +3076,7 @@ static int typeeq_is_dangling_key(jl_value_t *t, jl_stenv_t *e, typeeq_varctx_t 
     return jl_has_free_typevars(t) && !typeeq_vars_bound_in_env(t, e, wenv);
 }
 
-static int union_has_existential_var(jl_value_t *u, jl_stenv_t *e)
+static int union_has_existential_var(jl_value_t *u, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
     int n = jl_count_union_components(u);
     for (int i = 0; i < n; i++) {
@@ -3088,6 +3088,21 @@ static int union_has_existential_var(jl_value_t *u, jl_stenv_t *e)
         }
     }
     return 0;
+}
+
+// `pick_union_element` among only the existential var members of `u`
+static jl_value_t *pick_union_existential_var(jl_value_t *u JL_PROPAGATES_ROOT, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    while (jl_is_uniontype(u)) {
+        jl_value_t *a = ((jl_uniontype_t*)u)->a, *b = ((jl_uniontype_t*)u)->b;
+        if (!union_has_existential_var(a, e))
+            u = b;
+        else if (!union_has_existential_var(b, e))
+            u = a;
+        else
+            u = pick_union_decision(e, 1) ? b : a;
+    }
+    return u;
 }
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
@@ -3140,10 +3155,14 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 typeeq_subtype_kind_cover(xp0, y))
                 return 1;
         }
-        // a left `UnionAll` may also match an existential var member of `y` whole
-        if (jl_is_unionall(x) && (!union_has_existential_var(y, e) || pick_union_decision(e, 1) == 0))
-            return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
-        int ui = 1;
+        // a left `UnionAll` may also match an existential var member of `y` whole, but
+        // against any other member it would only be unwrapped again
+        if (jl_is_unionall(x)) {
+            if (!union_has_existential_var(y, e) || pick_union_decision(e, 1) == 0)
+                return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
+            y = pick_union_existential_var(y, e);
+        }
+        int ui = jl_is_uniontype(y);
         if (jl_is_typevar(x)) {
             // The `convert(Type{T},T)` pattern, where T is a Union, required changing priority
             // of unions and vars: if matching `typevar <: union`, first try to match the whole
