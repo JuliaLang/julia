@@ -152,6 +152,10 @@ Standard library changes
 External dependencies
 ---------------------
 
+* On Linux and Windows, the garbage collector now allocates large objects with mimalloc instead of
+  the system allocator. Tools that intercept `malloc` no longer see these allocations; build with
+  `WITH_MIMALLOC=0` to use the system allocator ([#60568]).
+
 Tooling Improvements
 --------------------
 
