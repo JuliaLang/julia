@@ -603,7 +603,12 @@ end
         @noinline f(x::Float32) = Core.Intrinsics.fptrunc(Core.BFloat16, x)
         code_native(stdout, f, (Float32,); debuginfo=:none, dump_module=false)
     """
-    for cpu_target in ("native,+avx512bf16,+avx512vl", "native,+avxneconvert")
+    # The child process can execute instructions of the features its target enables, so
+    # skip a target on a CPU without the features that the added ones imply.
+    cpuid = Base.BinaryPlatforms.CPUID
+    for (cpu_target, required) in (("native,+avx512bf16,+avx512vl", (cpuid.JL_X86_avx512vl, cpuid.JL_X86_avx512bw)),
+                                   ("native,+avxneconvert", (cpuid.JL_X86_avx2,)))
+        all(cpuid.test_cpu_feature, required) || continue
         asm = read(`$(Base.julia_cmd(; cpu_target)) --startup-file=no -e $script`, String)
         @test !occursin("vcvtneps2bf16", asm)
     end

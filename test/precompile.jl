@@ -7108,6 +7108,57 @@ end
     end
 end
 
+# Code compiled with AVX calls a package image built for `generic`. Both must pass and
+# return wide `VecElement` tuples in 128-bit pieces.
+@testset "wide vector arguments across images" begin
+    if Sys.ARCH in (:x86_64, :i686) &&
+            Base.BinaryPlatforms.CPUID.test_cpu_feature(Base.BinaryPlatforms.CPUID.JL_X86_avx)
+        mkdepottempdir() do dir
+            write(joinpath(dir, "VecImage.jl"), raw"""
+                module VecImage
+                    for N in (4, 8)
+                        V = NTuple{N,VecElement{Float64}}
+                        code = "%r = fadd <$N x double> %0, %1\nret <$N x double> %r"
+                        @eval @noinline add(a::$V, b::$V) = Base.llvmcall($code, $V, Tuple{$V,$V}, a, b)
+                        @assert precompile(add, (V, V))
+                    end
+                end
+                """)
+            target = "generic,+avx"
+            probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
+            if !check_image_process("vector target compatibility", probe; target, check_target=true)
+                return
+            end
+            separator = Sys.iswindows() ? ';' : ':'
+            julia = addenv(`$(Base.julia_cmd(; cpu_target=target)) --startup-file=no --compiled-modules=yes --pkgimages=yes`,
+                "JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
+                "JULIA_DEPOT_PATH" => joinpath(dir, "depot"), "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "build-vec", julia, "using VecImage"; target) || return
+            check_image_script(dir, "check-vec", julia, raw"""
+                using VecImage, InteractiveUtils
+                for N in (4, 8)
+                    V = NTuple{N,VecElement{Float64}}
+                    instance = only(mi for mi in Base.specializations(which(VecImage.add, (V, V)))
+                                    if mi.specTypes === Tuple{typeof(VecImage.add),V,V})
+                    @assert ccall(:jl_object_in_image, UInt8, (Any,), instance.cache) != 0
+                    @assert instance.cache.specptr != C_NULL "Missing native entry for N=$N"
+                    @eval caller(a::$V, b::$V) = VecImage.add(a, b)
+                    pieces = "[$(N ÷ 2) x <2 x double>]"
+                    ir = sprint(io -> code_llvm(io, caller, (V, V); raw=true))
+                    @assert occursin("call swiftcc $pieces", ir) "N=$N is not passed as $pieces"
+                    a = ntuple(i -> VecElement(Float64(i)), N)
+                    b = ntuple(i -> VecElement(Float64(100i)), N)
+                    expected = ntuple(i -> VecElement(Float64(101i)), N)
+                    actual = Base.invokelatest(caller, a, b)
+                    @assert actual === expected "N=$N: expected $expected, got $actual"
+                end
+                """; target)
+        end
+    else
+        @test_skip Sys.ARCH in (:x86_64, :i686)
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

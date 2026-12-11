@@ -202,7 +202,7 @@ JL_DLLEXPORT jl_value_t *jl_cpu_codegen_features(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_cpu_target_features(const char *cpu_name) JL_CANSAFEPOINT;
 // Dump the name and feature set of the host CPU
 JL_DLLEXPORT void jl_dump_host_cpu(void);
-JL_DLLEXPORT jl_value_t* jl_check_pkgimage_clones(char* data) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t* jl_check_pkgimage_clones(char* data, int native_code) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT int32_t jl_set_zero_subnormals(int8_t isZero) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int32_t jl_get_zero_subnormals(void) JL_NOTSAFEPOINT;
@@ -256,6 +256,7 @@ typedef struct {
  * The result owns malloc-allocated memory; release it with jl_free_clone_targets.
  */
 JL_DLLEXPORT jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_specsig_vector_bits(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_free_clone_targets(jl_clone_targets_t *targets) JL_NOTSAFEPOINT;
 
 /**

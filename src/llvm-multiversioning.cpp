@@ -71,12 +71,23 @@ Value *map_get(T &&vmap, Value *key, Value *def=nullptr)
     return val;
 }
 
+// Whether `ty` is a vector as it appears in a signature: a vector, or an array of
+// vectors (see `specsig_abi_type` in codegen.cpp).
+static bool is_vector(Type *ty)
+{
+    if (ty->isVectorTy())
+        return true;
+    if (auto *AT = dyn_cast<ArrayType>(ty))
+        return AT->getElementType()->isVectorTy();
+    return false;
+}
+
 static bool is_vector(FunctionType *ty)
 {
-    if (ty->getReturnType()->isVectorTy())
+    if (is_vector(ty->getReturnType()))
         return true;
     for (auto arg: ty->params()) {
-        if (arg->isVectorTy()) {
+        if (is_vector(arg)) {
             return true;
         }
     }
