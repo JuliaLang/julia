@@ -87,9 +87,9 @@ typedef struct jl_varbinding_t {
     int8_t occurs;      // occurs in any position
     int8_t occurs_inv;  // occurs in invariant position
     int8_t pinned;      // an invariant occurrence matched a term free of existential vars
-    int8_t value_pinned; // set to a closed value at an invariant position (2: as the object
-                         // a parameter of a type compared by identity requires, and then
-                         // frozen: see `var_frozen`)
+    int8_t value_pinned; // `lb === ub` is the object that a parameter of a type compared by
+                         // identity requires (1: with free vars, so it may still change;
+                         // 2: closed, and then frozen: see `var_frozen`)
     int8_t identity_recheck; // a parameter compared by identity mentioning this var could not
                              // be checked before its value was known: recheck at scope exit
     int8_t occurs_cov;  // # of occurrences in covariant position within the
@@ -213,9 +213,11 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // canonical (type-tag-derived) spelling of the same
                               // binding (see `jl_varbinding_t.lb_spell`)
     int tag_param;            // in intersection, the current invariant position is a
-                              // whole parameter (or its `Type{}` argument) of a type
-                              // compared by identity, so a var matched there takes
-                              // the closed value's object
+                              // whole parameter (or the `Type{}` argument of one, if the
+                              // other side is closed) of a type compared by identity, so
+                              // a var matched there takes the other side's object
+    int identity_open;        // `identity_match` is to match whatever a var not yet frozen
+                              // could still change
     int intersection;         // true iff subtype is being called from intersection
     int emptiness_only;       // true iff intersection only needs to test for emptiness
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
@@ -2284,7 +2286,7 @@ static int check_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e) JL_CANSA
 }
 
 static int forall_exists_equal(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
-static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL_CANSAFEPOINT;
+static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e, int early) JL_CANSAFEPOINT;
 
 // whether each closed instance of `dt`'s name is a distinct object unless its parameters
 // are cache-equivalent, so those parameters compare by identity: all but `Type{}`, whose
@@ -3447,7 +3449,8 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 }
                 continue;
             }
-            if (!forall_exists_equal(xi, yi, e) || (conc && !slot_identity_check(xi, yi, e))) {
+            if ((conc && !slot_identity_check(xi, yi, e, 1)) || !forall_exists_equal(xi, yi, e) ||
+                    (conc && !slot_identity_check(xi, yi, e, 0))) {
                 ans = 0; break;
             }
         }
@@ -3688,6 +3691,21 @@ static int identity_wrapped(int side) JL_NOTSAFEPOINT
     return side == IDM_PARAM ? IDM_WRAPPED : side;
 }
 
+// whether the form `t` takes is up to vars that are not frozen: such a var itself, a
+// `Union` it is a member of, a `UnionAll` (see `identity_fixed_bound`), or a `Tuple` with
+// a `Vararg` (see `identity_tuple_length`)
+static int identity_undecided(jl_value_t *t, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(t))
+        return identity_undecided(((jl_uniontype_t*)t)->a, e) || identity_undecided(((jl_uniontype_t*)t)->b, e);
+    if (jl_is_typevar(t)) {
+        jl_varbinding_t *vb = lookup(e, (jl_tvar_t*)t);
+        return vb && vb->existential && (!var_frozen(vb) || var_open(vb, e));
+    }
+    return jl_is_unionall(t) || (jl_is_tuple_type(t) && jl_nparams(t) > 0 &&
+                                 jl_is_vararg(jl_tparam(t, jl_nparams(t) - 1)));
+}
+
 // whether `a` and `b`, parts of a parameter compared by identity, are the same object
 // for the bindings found. Since `where S` asks for any value of `S` that makes them so,
 // a `Union` that an existential var is replaced into has no order of its own: it is
@@ -3699,9 +3717,13 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
     // a `Union` an existential var goes into (not a var whose value is a `Union`)
     int hole = (jl_is_uniontype(a) && has_existential_typevar(a, e)) ||
         (jl_is_uniontype(b) && has_existential_typevar(b, e));
+    if (e->identity_open && (identity_undecided(a, e) || identity_undecided(b, e)))
+        return 1;
     a = identity_value(a, env, e, intype);
     b = identity_value(b, env, e, intype);
     if (a == b)
+        return 1;
+    if (e->identity_open && (identity_undecided(a, e) || identity_undecided(b, e)))
         return 1;
     jl_value_t *fixed;
     if (jl_is_unionall(a) && (fixed = identity_fixed_bound(a, env, e, intype, sa))) {
@@ -3811,7 +3833,9 @@ static int identity_match(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_st
 // var it mentions is fixed (`lb === ub`, not in terms of another existential var),
 // match the two sides by `identity_match`, freezing those vars. Until then, defer the
 // check to the end of the outermost such var's scope (`identity_recheck`).
-static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL_CANSAFEPOINT
+// `early`, before that matching, refuses what no binding can make the same object: the
+// matching may find it `==` in many ways, and search every `Union` for one to accept.
+static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e, int early) JL_CANSAFEPOINT
 {
     if (e->intersection)
         return 1;
@@ -3820,7 +3844,8 @@ static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL
     for (jl_varbinding_t *vb = e->vars; vb != NULL; vb = vb->prev) {
         if (jl_has_typevar(xi, vb->var) || jl_has_typevar(yi, vb->var)) {
             any = 1;
-            spell = spell || may_have_param_spellings(vb->lb) || may_have_param_spellings(vb->ub) ||
+            spell = spell ||
+                (!early && (may_have_param_spellings(vb->lb) || may_have_param_spellings(vb->ub))) ||
                 // a forall var ranging over several objects
                 (!vb->existential && !(obviously_egal(vb->lb, vb->ub) && !may_have_param_spellings(vb->lb)));
             open = open || var_open(vb, e);
@@ -3828,6 +3853,12 @@ static int slot_identity_check(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL
     }
     if (!any || !spell)
         return 1;
+    if (early) {
+        e->identity_open = 1;
+        int ans = identity_match(xi, yi, NULL, e, 0, IDM_PARAMS);
+        e->identity_open = 0;
+        return ans;
+    }
     if (open) {
         defer_identity_check(xi, yi, e);
         return 1;
@@ -4031,6 +4062,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
         }
     }
     JL_GC_POP();
+    if (vb->value_pinned == 1 && vb->ub != x)
+        vb->value_pinned = 0;
     if (!e->intersection || !reachable_var(x, v, e))
         vb->ub = x;
     assert((vb->lb != (jl_value_t*)v) && (vb->ub != (jl_value_t*)v));
@@ -4157,6 +4190,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->bound_channel = BOUND_EGAL;
     e->spell_channel = BOUND_EGAL;
     e->tag_param = 0;
+    e->identity_open = 0;
     e->value_descent = 0;
     e->intersection = 0;
     e->emptiness_only = 0;
@@ -5312,12 +5346,16 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                     return a;
                 }
             }
+            jl_value_t *oldub = bb->ub;
             bb->ub = ub;
             if ((jl_is_uniontype(ub) && !jl_is_uniontype(a)) ||
                 (jl_is_unionall(ub) && !jl_is_unionall(a)))
                 ub = (jl_value_t*)b;
             else
                 bb->lb = ub;
+            // the result gets `ub` as the parameter itself, so that is what this var is
+            if (bb->value_pinned != 2)
+                bb->value_pinned = tag ? bb->lb == ub && jl_has_free_typevars(ub) : bb->value_pinned && bb->ub == oldub;
         }
         JL_GC_POP();
         return ub;
@@ -5536,6 +5574,35 @@ static int var_under_typeeq(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
     return 0;
 }
 
+// whether `v` occurs in `t` inside a `Type{}` in a parameter compared by identity, but not
+// in a parameter of its own there: only such a place tells apart the spellings of `v` that
+// another parameter is normalized from
+static int var_in_param_type(jl_value_t *t, jl_tvar_t *v, int inparam, int intype) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)v)
+        return intype;
+    if (jl_is_typeeq(t))
+        return var_in_param_type(jl_typeeq_T(t), v, inparam, inparam);
+    if (jl_is_unionall(t)) {
+        jl_unionall_t *ua = (jl_unionall_t*)t;
+        return ua->var != v && (var_in_param_type(ua->var->lb, v, inparam, intype) ||
+                                var_in_param_type(ua->var->ub, v, inparam, intype) ||
+                                var_in_param_type(ua->body, v, inparam, intype));
+    }
+    if (jl_is_uniontype(t))
+        return var_in_param_type(((jl_uniontype_t*)t)->a, v, inparam, intype) ||
+            var_in_param_type(((jl_uniontype_t*)t)->b, v, inparam, intype);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T && var_in_param_type(((jl_vararg_t*)t)->T, v, inparam, intype);
+    if (jl_is_datatype(t) && ((jl_datatype_t*)t)->hasfreetypevars) {
+        int istuple = ((jl_datatype_t*)t)->name == jl_tuple_typename;
+        for (size_t i = 0; i < jl_nparams(t); i++)
+            if (var_in_param_type(jl_tparam(t, i), v, istuple ? inparam : 1, istuple ? intype : 0))
+                return 1;
+    }
+    return 0;
+}
+
 // Caller might not have rooted `res`
 // whether `v` occurs in a parameter of a type compared by identity (not `Tuple`) in `t`
 static int var_is_concrete_param(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
@@ -5582,8 +5649,9 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         varval = vb->ub;
     }
     // a parameter compared by identity distinguishes `==` spellings of x, so only a
-    // closed value matched there pins T to the object x
-    else if (!vb->value_pinned && jl_is_type(vb->ub) &&
+    // value matched there pins T to the object x
+    else if (!(vb->value_pinned == 2 || (vb->value_pinned && !var_in_param_type(res, vb->var, 0, 0))) &&
+             jl_is_type(vb->ub) &&
              (may_have_param_spellings(vb->ub) || var_under_typeeq(res, vb->var)) &&
              var_is_concrete_param(res, vb->var)) {
     }
@@ -5740,6 +5808,9 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             if (btemp->root == vb || bdepth0 != vb->depth0 ||
                 has_typevar_via_flatten_env(vb->lb, ivar, allvars, checked) ||
                 has_typevar_via_flatten_env(vb->ub, ivar, allvars, checked)) {
+                // no longer the object matched
+                if (btemp->lb == &btemp->root->lb && btemp->root->value_pinned == 1)
+                    btemp->root->value_pinned = 0;
                 if (innerflag & 1)
                     set_ivar_slot(btemp, btemp->lb, jl_new_unionall(vb->var, ilb));
                 if (innerflag & 2)
@@ -6857,6 +6928,8 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                 else
                     lb = simple_join(xlb, ylb);
                 if (yy && xoffset == 0) {
+                    if (yy->value_pinned == 1 && (lb != yy->lb || ub != yy->ub))
+                        yy->value_pinned = 0;
                     yy->lb = lb;
                     if (!reachable_var(ub, (jl_tvar_t*)y, e))
                         yy->ub = ub;
@@ -7008,7 +7081,8 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                 jl_value_t *xi = jl_tparam(xd, i), *yi = jl_tparam(yd, i);
                 jl_value_t *ii;
                 e->tag_param = conc && ((is_slot_var(xi) && !jl_has_free_typevars(yi)) ||
-                                    (is_slot_var(yi) && !jl_has_free_typevars(xi)));
+                                    (is_slot_var(yi) && !jl_has_free_typevars(xi)) ||
+                                    jl_is_typevar(xi) != jl_is_typevar(yi));
                 if (conc && xi != yi && !jl_has_free_typevars(xi) && !jl_has_free_typevars(yi)) {
                     ii = jl_type_param_equiv(xi, yi) ? yi : NULL; // as in `subtype`
                 }

@@ -3956,6 +3956,44 @@ end
     end
 end
 
+@testset "parameter that no binding can make the same object" begin
+    # refused before the `==` match, which finds a way per choice of `Union` members
+    V(n) = [TypeVar(:T, Union{AbstractChar,AbstractString,Number}) for _ = 1:n]
+    wrap(t, vs) = foldl((t, v) -> UnionAll(v, t), vs; init=t)
+    U(vs, b) = Union{(Val{v} for v in vs)..., b}
+    let vs = V(4), b = TypeVar(:B), K = TypeVar(:K, U(vs, b), U(vs, b)), ws = V(3), c = TypeVar(:C)
+        @test !(wrap(Vector{K}, [K; vs; b]) <: wrap(Vector{U(ws, c)}, [ws; c]))
+        @test wrap(Vector{U(vs, b)}, [vs; b]) <: wrap(Vector{U(ws, c)}, [ws; c])
+    end
+    let B = TypeVar(:B), X = Type{Union{Nothing,B}}, A = TypeVar(:A, X, X),
+            D = TypeVar(:D), C = TypeVar(:C, Union{Nothing,D})
+        @test !(wrap(Vector{Type{Type{A}}}, [A, B]) <:
+                wrap(Vector{Type{Type{Type{Union{Nothing,C}}}}}, [C, D]))
+    end
+end
+
+@testset "var matched to a whole parameter with free vars" begin
+    # `Vector{K}` is the same object as `A`, so `K` is substituted
+    A = Vector{Union{Val{T},B}} where {T<:Union{AbstractChar,Number},B}
+    for (a, b) in Any[(Tuple{Type{Vector{X}} where X, A}, Tuple{Type{Vector{K}}, Vector{K}} where K),
+                      (Tuple{Ref, A}, Tuple{Ref{K}, Vector{K}} where K)]
+        I = typeintersect(a, b)
+        while I isa UnionAll
+            @test I.var.lb === Union{}
+            I = I.body
+        end
+    end
+    # but a `Type{}` there tells apart the spellings that `Ref{K}` is normalized from
+    VI = Vector{Int}
+    SP = Union{P,Q} where {P<:VI,Q<:VI}
+    W = Tuple{Base.RefValue{VI}, Base.RefValue{Type{Type{SP}}}}
+    a = Tuple{Ref{Vector{S}} where S, Ref{Type{T}} where T}
+    b = Tuple{Ref{K}, Ref{Type{Type{K}}}} where K
+    @test W <: a
+    @test W <: b
+    @test W <: typeintersect(a, b)
+end
+
 # a singleton once defined, so it sorts first only then
 struct UnionOrderLate <: Ref{Union{UnionOrderLate,Int}} end
 @testset "concrete types are subtypes only of themselves" begin
