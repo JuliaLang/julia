@@ -4790,6 +4790,77 @@ end
     end
 end
 
+# A package requested from a later environment in the load path must wait for the graph's
+# packages that it loads, including extensions, or its cache is checked against theirs before
+# they are processed and is rebuilt needlessly.
+@testset "precompilation dep graph orders a stacked package after its deps in the active env" begin
+    mktempdir() do dir
+        front  = Base.PkgId(Base.UUID("30000000-0000-0000-0000-000000000001"), "Front")
+        shared = Base.PkgId(Base.UUID("30000000-0000-0000-0000-000000000002"), "Shared")
+        parent = Base.PkgId(Base.UUID("30000000-0000-0000-0000-000000000003"), "Parent")
+        top    = Base.PkgId(Base.UUID("30000000-0000-0000-0000-000000000004"), "Top")
+        ext    = Base.PkgId(Base.uuid5(parent.uuid, "SharedExt"), "SharedExt")
+        deplines(deps) = join(("$(d.name) = \"$(d.uuid)\"" for d in deps), "\n")
+        function mkpkg(pkg, deps)
+            mkpath(joinpath(dir, "dev", pkg.name, "src"))
+            write(joinpath(dir, "dev", pkg.name, "src", "$(pkg.name).jl"), "module $(pkg.name)\nend\n")
+            write(joinpath(dir, "dev", pkg.name, "Project.toml"), """
+                name = "$(pkg.name)"
+                uuid = "$(pkg.uuid)"
+                version = "0.1.0"
+
+                [deps]
+                $(deplines(deps))
+                """)
+        end
+        mkpkg(front, [shared])
+        mkpkg(shared, [])
+        mkpkg(parent, [])
+        mkpkg(top, [shared, parent])
+        function manifest_entry(pkg, deps; ext=false)
+            entry = """
+                [[deps.$(pkg.name)]]
+                deps = [$(join(("\"$(d.name)\"" for d in deps), ", "))]
+                path = "../dev/$(pkg.name)/"
+                uuid = "$(pkg.uuid)"
+                version = "0.1.0"
+                """
+            ext || return entry
+            return entry * """
+
+                [deps.$(pkg.name).weakdeps]
+                $(deplines([shared]))
+
+                [deps.$(pkg.name).extensions]
+                SharedExt = "Shared"
+                """
+        end
+        function mkenv(name, direct, entries)
+            mkpath(joinpath(dir, name))
+            write(joinpath(dir, name, "Project.toml"), "[deps]\n$(deplines(direct))\n")
+            write(joinpath(dir, name, "Manifest.toml"), "manifest_format = \"2.0\"\n\n" * join(entries, "\n"))
+        end
+        mkenv("active", [front, parent], [manifest_entry(front, [shared]), manifest_entry(shared, []),
+                                          manifest_entry(parent, []; ext=true)])
+        mkenv("stacked", [top], [manifest_entry(top, [shared, parent]), manifest_entry(shared, []),
+                                 manifest_entry(parent, [])])
+
+        old_load_path = copy(LOAD_PATH)
+        old_proj = Base.active_project()
+        try
+            append!(empty!(LOAD_PATH), ["@", joinpath(dir, "stacked"), "@stdlib"])
+            Base.set_active_project(joinpath(dir, "active"))
+            env = Base.Precompilation.ExplicitEnv()
+            graph = Base.Precompilation.build_dep_graph(env, false, true, [front, top])
+            @test graph.serial_deps == [top]
+            @test issetequal(graph.direct_deps[top], [shared, parent, ext])
+        finally
+            Base.set_active_project(old_proj)
+            append!(empty!(LOAD_PATH), old_load_path)
+        end
+    end
+end
+
 # Test that warn_loaded names loaded packages and counts affected dependents
 @testset "warn_loaded names packages and counts dependents" begin
     Sys.iswindows() || isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
