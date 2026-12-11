@@ -308,6 +308,11 @@ static int32_t sysimage_matched_target_index = -1;
 // `specsig_abi_type` in codegen.cpp). Set to the vector register width of the selected
 // sysimage target when the JIT target has wider registers. 0 leaves vectors whole.
 static int specsig_vector_bits = 0;
+// The target of the processes that build package images for this session, when
+// `JULIA_CPU_TARGET` sets one. A build process loads the caches of its dependencies, so
+// the session only reuses a cache that this target can load.
+static tp::LLVMTargetSpec pkgimage_build_target;
+static bool has_pkgimage_build_target = false;
 // A package image stores this width in bytes in bits 16-23 of the flags of its first
 // target. It applies to all targets of the image.
 static const uint32_t TF_SPECSIG_VECTOR_SHIFT = 16;
@@ -662,9 +667,74 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     // Remember which sysimage clone was selected so Base can report it.
     sysimage_matched_target_index = match_result.first;
 
+    // The package images of this session are built for the targets in `JULIA_CPU_TARGET`.
+    // A session that uses no native code from package images has nothing to agree with.
+    bool uses_pkgimages = !jl_options.incremental && jl_options.use_pkgimages &&
+                          jl_options.use_compiled_modules;
+    // A session that only loads existing caches starts no process to build one.
+    bool builds_pkgimages = uses_pkgimages &&
+                            jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_YES &&
+                            jl_options.use_compiled_modules == JL_OPTIONS_USE_COMPILED_MODULES_YES;
+    const char *pkg_target = uses_pkgimages ? getenv("JULIA_CPU_TARGET") : nullptr;
+    std::vector<tp::LLVMTargetSpec> pkg_specs;
+    if (pkg_target && *pkg_target && *pkg_target != ';')
+        pkg_specs = resolve_codegen_targets(expand_sysimage_keyword(pkg_target));
+    bool valid = !pkg_specs.empty() && valid_target_bases(pkg_specs, false);
+    for (auto &spec : pkg_specs)
+        valid &= !(spec.flags & tp::TF_UNKNOWN_NAME);
+    if (valid && builds_pkgimages) {
+        // The process that builds a package image may then use CPU features that this
+        // session does not, so the two can disagree on which images are usable.
+        tp::FeatureBits missing;
+        tp::feature_and_out(&missing, &pkg_specs[0].en_features, &target.dis_features);
+        tp::feature_andnot(&missing, &missing, &tp::uarch_feature_mask);
+        if (tp::feature_popcount(&missing) > 0) {
+            std::string build = expand_sysimage_keyword(pkg_target);
+            build = build.substr(0, build.find(';'));
+            jl_safe_printf("WARNING: the first target of `JULIA_CPU_TARGET` (%s) needs CPU features that "
+                           "the target of this session (%s) lacks. Package images are built for that "
+                           "target and may not load in this session.\n",
+                           build.c_str(), first.c_str());
+        }
+    }
+    // The process that builds a package image runs with the first of these targets.
+    // It cannot start if the sysimage has no code for that target.
+    if (valid && builds_pkgimages && tp::match_targets(tp::deserialize_targets((const uint8_t *)id), pkg_specs[0]).best_idx >= 0) {
+        pkgimage_build_target = pkg_specs[0];
+        has_pkgimage_build_target = true;
+    }
+
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
-    if (match_result.second < tp::max_vector_size(target.en_features))
-        specsig_vector_bits = match_result.second * 8;
+    {
+        // Check that the session can load the package images it builds: try sysimage
+        // targets from the vector width matched above down to 128 bits, and use the first
+        // one for which those package images have a usable target. Keep the match above
+        // if there is none.
+        if (valid) {
+            auto sysimg_targets = tp::deserialize_targets((const uint8_t *)id);
+            // The width a package image built by this session will record. The process
+            // that builds it uses the first target of the list for its JIT and selects
+            // a sysimage target for that. It records a width only if that sysimage target
+            // has narrower registers.
+            int build_bits = 0;
+            auto build_match = tp::match_targets(sysimg_targets, pkg_specs[0]);
+            if (build_match.best_idx >= 0 &&
+                build_match.vreg_size < tp::max_vector_size(pkg_specs[0].en_features))
+                build_bits = build_match.vreg_size * 8;
+            for (int bits = match_result.second * 8; bits >= 128; bits /= 2) {
+                auto narrow = tp::match_targets(sysimg_targets, narrow_vector_target(target, bits));
+                if (narrow.best_idx < 0 || narrow.vreg_size * 8 != bits)
+                    continue;
+                if (pkgimg_target_for_width(pkg_specs, build_bits, target, bits) < 0)
+                    continue;
+                match_result = {(uint32_t)narrow.best_idx, narrow.vreg_size};
+                sysimage_matched_target_index = match_result.first;
+                break;
+            }
+        }
+        if (match_result.second < tp::max_vector_size(target.en_features))
+            specsig_vector_bits = match_result.second * 8;
+    }
 #endif
 
     finalize_codegen_target(target);
@@ -767,13 +837,16 @@ JL_DLLEXPORT void jl_dump_host_cpu(void)
 
 // Whether this session can use a package image with the serialized targets `data`, as
 // `nothing` or the reason it cannot. An image without native code (`native_code == 0`)
-// only has to match the CPU: it has no code that passes vectors.
+// only has to match the CPU: it has no code that passes vectors. With `JULIA_CPU_TARGET`
+// set, the image must also be usable by the processes that build package images.
 JL_DLLEXPORT jl_value_t *jl_check_pkgimage_clones(char *data, int native_code)
 {
     jl_value_t *rejection_reason = NULL;
     JL_GC_PUSH1(&rejection_reason);
     uint32_t match_idx = native_code ? match_pkgimg_target(NULL, data, &rejection_reason) :
         match_image_targets(data, jit_targets.front(), &rejection_reason, false).first;
+    if (match_idx != UINT32_MAX && has_pkgimage_build_target)
+        match_idx = match_image_targets(data, pkgimage_build_target, &rejection_reason, false).first;
     JL_GC_POP();
     if (match_idx == UINT32_MAX)
         return rejection_reason;
