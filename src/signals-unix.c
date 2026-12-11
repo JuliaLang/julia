@@ -119,10 +119,10 @@ static inline uintptr_t jl_get_rsp_from_ctx(const void *_ctx)
 
 static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
 {
+    char *lo, *hi;
+    jl_signal_stack(ptls, &lo, &hi);
     // One guard page for signal_stack.
-    return ptls->signal_stack == NULL ||
-           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
-            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
+    return lo == NULL || ((char*)ptr >= lo - jl_page_size && (char*)ptr <= hi);
 }
 
 // Modify signal context `_ctx` so that `fptr` will execute when the signal returns
@@ -285,6 +285,7 @@ static int is_addr_on_stack(jl_task_t *ct, void *addr) JL_NOTSAFEPOINT
         return ((char*)addr > (char*)ptls->stackbase - ptls->stacksize &&
                 (char*)addr < (char*)ptls->stackbase);
     }
+    // empty for a root task whose lower bound is unknown
     return ((char*)addr > (char*)ct->ctx.stkbuf &&
             (char*)addr < (char*)ct->ctx.stkbuf + ct->ctx.bufsz);
 }
@@ -1077,6 +1078,13 @@ void jl_install_thread_signal_handler(jl_ptls_t ptls)
     }
 }
 
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT
+{
+    *lo = (char*)ptls->signal_stack;
+    // A signal stack from malloc records a size of 0.
+    *hi = *lo == NULL ? NULL : *lo + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size);
+}
+
 const static int sigwait_sigs[] = {
     SIGINT, SIGTERM, SIGQUIT,
 #ifdef SIGINFO
@@ -1196,9 +1204,10 @@ static void do_critical_profile(void)
 
         // do backtrace on thread contexts for critical signals
         // this part must be signal-handler safe
-        signal_bt_size += rec_backtrace_ctx(signal_bt_data + signal_bt_size,
+        signal_bt_size += rec_backtrace_ctx_target(signal_bt_data + signal_bt_size,
                 JL_MAX_BT_SIZE / nthreads - 1,
-                &signal_context, NULL);
+                &signal_context, NULL,
+                jl_atomic_load_relaxed(&jl_all_tls_states)[i], NULL);
         signal_bt_data[signal_bt_size++].uintptr = 0;
         jl_thread_resume(i);
     }
@@ -1234,9 +1243,10 @@ static void do_profile(void) JL_NOTSAFEPOINT
             jl_safe_printf("WARNING: profiler attempt to access an invalid memory location\n");
         }
         else {
-            // Get backtrace data
-            profile_bt_size_cur += rec_backtrace_ctx((jl_bt_element_t*)profile_bt_data_prof + profile_bt_size_cur,
-                    profile_bt_size_max - profile_bt_size_cur - 1, &signal_context, NULL);
+            // Get backtrace data; pass the suspended thread, so the walk stays on its task's stack.
+            profile_bt_size_cur += rec_backtrace_ctx_target((jl_bt_element_t*)profile_bt_data_prof + profile_bt_size_cur,
+                    profile_bt_size_max - profile_bt_size_cur - 1, &signal_context, NULL,
+                    jl_atomic_load_relaxed(&jl_all_tls_states)[tid], NULL);
         }
         jl_set_safe_restore(old_buf);
         if (profile_bt_size_cur == bt_size_start) {
@@ -1396,6 +1406,12 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
     sigset_t sset;
     int sig, critical, profile;
     jl_sigsetset(&sset);
+#ifdef JL_USE_FRAMEHOP
+    // Pre-fault framehop's TLS, and the current-task TLS that jl_active_task_stack reads,
+    // off the suspend window; the first access can allocate.
+    fh_thread_register();
+    (void)jl_get_current_task();
+#endif
 #if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
     siginfo_t info;
 #endif
@@ -1554,6 +1570,10 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
             do_critical_profile();
         }
         else if (profile) {
+#ifdef JL_USE_FRAMEHOP
+            // Pick up libraries loaded without jl_dlopen, before any thread is suspended.
+            fh_modules_refresh();
+#endif
             if (profile_all_tasks) {
                 // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
                 jl_profile_task();

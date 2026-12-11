@@ -42,6 +42,9 @@ extern void jl_fin_stackwalk(void);
 #else
 #include <sys/resource.h>
 #include <unistd.h>
+#if defined(_OS_LINUX_)
+#include <sys/syscall.h>
+#endif
 #endif
 
 // list of modules being deserialized with __init__ methods
@@ -50,10 +53,67 @@ jl_array_t *jl_module_init_order;
 JL_DLLEXPORT size_t jl_page_size;
 JL_DLLEXPORT size_t jl_hugepage_size;
 
-void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
+#if !defined(_OS_WINDOWS_)
+#if defined(_OS_DARWIN_)
+extern void *pthread_get_stackaddr_np(pthread_t thread);
+extern size_t pthread_get_stacksize_np(pthread_t thread);
+extern int pthread_main_np(void);
+#endif
+
+// Whether the calling thread is the main thread of the process.
+static int is_main_thread(void) JL_NOTSAFEPOINT
+{
+#if defined(_OS_LINUX_)
+    return syscall(SYS_gettid) == getpid();
+#elif defined(_OS_DARWIN_) || defined(_OS_FREEBSD_)
+    return pthread_main_np() == 1;
+#else
+    return 0;
+#endif
+}
+
+// The calling thread's stack, as recorded by the threads library. Returns 0 on failure.
+static int get_thread_stack_bounds(void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT
+{
+#if defined(_OS_LINUX_) || defined(_OS_FREEBSD_)
+    pthread_attr_t attr;
+    void *stackaddr;
+    size_t stacksize;
+#if defined(_OS_FREEBSD_)
+    int err = pthread_attr_init(&attr);
+    if (err == 0) {
+        err = pthread_attr_get_np(pthread_self(), &attr);
+#else
+    int err = pthread_getattr_np(pthread_self(), &attr);
+    if (err == 0) {
+#endif
+        if (err == 0)
+            err = pthread_attr_getstack(&attr, &stackaddr, &stacksize);
+        pthread_attr_destroy(&attr);
+    }
+    if (err != 0)
+        return 0;
+    *stack_lo = stackaddr;
+    *stack_hi = (char*)stackaddr + stacksize;
+    return 1;
+#elif defined(_OS_DARWIN_)
+    pthread_t thread = pthread_self();
+    char *stackaddr = (char*)pthread_get_stackaddr_np(thread);
+    *stack_lo = stackaddr - pthread_get_stacksize_np(thread);
+    *stack_hi = stackaddr;
+    return 1;
+#else
+#  warning "Getting precise stack size for thread is not supported."
+    (void)stack_lo; (void)stack_hi;
+    return 0;
+#endif
+}
+#endif
+
+// The calling thread's stack, as [stack_lo, stack_hi). `stack_lo` is NULL if unknown.
+void jl_init_stack_limits(void **stack_lo, void **stack_hi)
 {
 #ifdef _OS_WINDOWS_
-    (void)ismaster;
     // https://en.wikipedia.org/wiki/Win32_Thread_Information_Block
 #  ifdef _P64
     *stack_hi = (void**)__readgsqword(0x08); // Stack Base / Bottom of stack (high address)
@@ -63,43 +123,21 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     *stack_lo = (void**)__readfsdword(0x08); // Stack Limit / Ceiling of stack (low address)
 #  endif // _P64
 #else // !_OS_WINDOWS_
-    // Only use pthread_*_np functions to get stack address for non-master
-    // threads since it seems to return bogus values for master thread on Linux
-    // and possibly OSX.
-    if (!ismaster) {
-#  if defined(_OS_LINUX_) || defined(_OS_FREEBSD_)
-        pthread_attr_t attr;
-#if defined(_OS_FREEBSD_)
-        pthread_attr_init(&attr);
-        pthread_attr_get_np(pthread_self(), &attr);
-#else
-        pthread_getattr_np(pthread_self(), &attr);
-#endif
-        void *stackaddr;
-        size_t stacksize;
-        pthread_attr_getstack(&attr, &stackaddr, &stacksize);
-        pthread_attr_destroy(&attr);
-        *stack_lo = stackaddr;
-        *stack_hi = (char*)stackaddr + stacksize;
+    char *frame = (char*)jl_get_frame_addr();
+    if (!get_thread_stack_bounds(stack_lo, stack_hi))
+        *stack_hi = frame; // top unknown
+    else if (!is_main_thread())
         return;
-#  elif defined(_OS_DARWIN_)
-        extern void *pthread_get_stackaddr_np(pthread_t thread);
-        extern size_t pthread_get_stacksize_np(pthread_t thread);
-        pthread_t thread = pthread_self();
-        void *stackaddr = pthread_get_stackaddr_np(thread);
-        size_t stacksize = pthread_get_stacksize_np(thread);
-        *stack_lo = (char*)stackaddr - stacksize;
-        *stack_hi = stackaddr;
-        return;
-#  else
-#      warning "Getting precise stack size for thread is not supported."
-#  endif
-    }
+    char *base = (char*)*stack_hi;
     struct rlimit rl;
-    getrlimit(RLIMIT_STACK, &rl);
-    size_t stacksize = rl.rlim_cur;
-    *stack_hi = __builtin_frame_address(0);
-    *stack_lo = (void*)((char*)*stack_hi - stacksize);
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur <= (uintptr_t)base && base - rl.rlim_cur <= frame) {
+        // The threads library makes up the lower bound of the main stack - it snapshots
+        // the current memory mapping, rather than expecting it to grow downward.
+        *stack_lo = base - rl.rlim_cur;
+    } else {
+        *stack_lo = NULL;
+    }
 #endif
 }
 
@@ -750,7 +788,7 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 
     jl_prep_sanitizers();
     void *stack_lo, *stack_hi;
-    jl_init_stack_limits(1, &stack_lo, &stack_hi);
+    jl_init_stack_limits(&stack_lo, &stack_hi);
 
     // Note that if we ever want to be able to unload Julia entirely, we will
     // have to dlclose() these handles.
@@ -788,6 +826,12 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
     jl_init_engine();
     jl_init_threading();
     jl_init_threadinginfra();
+#ifdef JL_USE_FRAMEHOP
+    // Bring up framehop before signal handlers are installed so early crashes get
+    // native backtraces. Idempotent; thread 0 registers in jl_init_threadtls below.
+    fh_init(8);
+    jl_unw_init_pools();
+#endif
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON)
         jl_install_default_signal_handlers();
 

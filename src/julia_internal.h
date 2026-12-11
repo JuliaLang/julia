@@ -950,6 +950,7 @@ void restore_signals(void) JL_NOTSAFEPOINT;
 void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 #endif
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
@@ -1762,7 +1763,7 @@ static inline uint64_t jl_fpctrl_enter_default(void) JL_NOTSAFEPOINT
 }
 
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
-void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
+void jl_init_stack_limits(void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT;
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
@@ -2033,6 +2034,16 @@ typedef struct {
     int inlined;
 } jl_frame_t;
 
+// framehop-backed unwinding (opt-in). The build defines JL_ENABLE_FRAMEHOP to turn this
+// on; JL_USE_FRAMEHOP is then derived for the (os, arch) combinations framehop supports.
+// When off, everything below is byte-for-byte the existing libunwind/dbghelp path.
+// Requires libunwind (the framehop path lives in the !JL_DISABLE_LIBUNWIND branch below).
+#if !defined(JL_USE_FRAMEHOP) && defined(JL_ENABLE_FRAMEHOP) && !defined(JL_DISABLE_LIBUNWIND)
+#  if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || defined(_OS_DARWIN_)) && (defined(_CPU_X86_64_) || defined(_CPU_AARCH64_))
+#    define JL_USE_FRAMEHOP 1
+#  endif
+#endif
+
 #ifdef _OS_WINDOWS_
 #include <dbghelp.h>
 JL_DLLEXPORT EXCEPTION_DISPOSITION NTAPI __julia_personality(
@@ -2057,7 +2068,23 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include <libunwind.h>
 #pragma GCC visibility pop
 typedef unw_context_t bt_context_t;
+// framehop integration is additive: libunwind stays linked (unw_getcontext, and JIT
+// registration and proc-info lookup in debuginfo.cpp still use it), but the backtrace
+// cursor is framehop's. On
+// Linux/FreeBSD unw_context_t == ucontext_t, so jl_unw_init can extract framehop's
+// registers straight from a bt_context_t.
+#  ifdef JL_USE_FRAMEHOP
+// Default visibility so the fh_* references bind to the shared libframehopunwind
+// (Julia builds with -fvisibility=hidden; same treatment as libunwind.h above).
+#    pragma GCC visibility push(default)
+#    include "framehopunwind.h"
+#    pragma GCC visibility pop
+extern const size_t jl_guard_size;
+void jl_unw_init_pools(void) JL_NOTSAFEPOINT;
+typedef fh_cursor bt_cursor_t;
+#  else
 typedef unw_cursor_t bt_cursor_t;
+#  endif
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
@@ -2074,9 +2101,18 @@ size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTS
 // which was asynchronously interrupted.
 size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t *ctx,
                          jl_gcframe_t *pgcstack) JL_NOTSAFEPOINT;
-#ifdef LLVMLIBUNWIND
+// The macOS profiler's compact-unwind-fault DWARF retry; libunwind-only (framehop
+// recovers faults via safe_restore instead, see signals-mach.c).
+#if defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
 size_t rec_backtrace_ctx_dwarf(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t *ctx, jl_gcframe_t *pgcstack) JL_NOTSAFEPOINT;
 #endif
+// rec_backtrace_ctx for a context belonging to another (suspended) thread or a
+// not-currently-running task. The walk may start on the signal stack of `target_ptls`,
+// or of the thread running `target_task`. Under framehop it also stays on the stack of
+// `target_task`, or of the task running on `target_ptls`.
+size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t *ctx,
+                                jl_gcframe_t *pgcstack, jl_ptls_t target_ptls,
+                                jl_task_t *target_task) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_backtrace(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip) JL_CANSAFEPOINT;
 void jl_fprint_critical_error(ios_t *t, int sig, int si_code, bt_context_t *context, jl_task_t *ct) JL_CANSAFEPOINT;

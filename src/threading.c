@@ -483,13 +483,19 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     jl_fence();
     uv_mutex_unlock(&tls_lock);
 
-#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND)
+#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
     // ensures libunwind TLS space for this thread is allocated eagerly
     // to make unwinding async-signal-safe even when using thread local caches.
     unw_tls_ensure_func jl_unw_ensure_tls = NULL;
     jl_dlsym(jl_RTLD_DEFAULT_handle, "unw_ensure_tls", (void**)&jl_unw_ensure_tls, 0, 1);
     if (jl_unw_ensure_tls)
         jl_unw_ensure_tls();
+#endif
+
+#ifdef JL_USE_FRAMEHOP
+    // Pre-fault framehop's TLS and record this thread's pthread-stack bounds, which
+    // framehop uses when this thread walks its own stack.
+    fh_thread_register();
 #endif
 
     return ptls;
@@ -530,7 +536,7 @@ JL_DLLEXPORT jl_gcframe_t **jl_adopt_thread(void)
     // initialize this thread (assign tid, create heap, set up root task)
     jl_ptls_t ptls = jl_init_threadtls(-1);
     void *stack_lo, *stack_hi;
-    jl_init_stack_limits(0, &stack_lo, &stack_hi);
+    jl_init_stack_limits(&stack_lo, &stack_hi);
 
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi); // assumes the GC is disabled

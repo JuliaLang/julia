@@ -136,7 +136,8 @@ JL_DLLEXPORT jl_value_t *jl_gc_internal_obj_base_ptr(void *p) JL_NOTSAFEPOINT;
 
 // Query the active and total stack range for the given task, and set
 // *active_start and *active_end, and *total_start and *total_end, respectively. The range
-// for the active part is a best-effort approximation and may not be tight.
+// for the active part is a best-effort approximation and may not be tight. *total_start is 0
+// if the stack's lower bound is unknown.
 JL_DLLEXPORT void jl_active_task_stack(jl_task_t *task,
                                        char **active_start, char **active_end,
                                        char **total_start, char **total_end) JL_NOTSAFEPOINT;
