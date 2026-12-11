@@ -314,6 +314,11 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
 end
 
 function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, time_before::UInt64) where {I<:AbstractInterpreter}
+    if !isempty(frame.cycle_backedges)
+        # a self-recursive frame has called itself while in progress: a cycle of one
+        converge_cycle_effects!(frame.callstack, frame.cycleid)
+        narrow_cycle_call_flags!(frame)
+    end
     opt_cache = IdDict{MethodInstance,CodeInstance}()
     finishinfer!(frame, interp::I, frame.cycleid, opt_cache)
     opt = frame.result.src
@@ -548,9 +553,15 @@ end
 
 function adjust_cycle_frame!(sv::InferenceState, world::UInt, cycle_valid_worlds::WorldRange)
     update_valid_age!(sv, world, cycle_valid_worlds)
-    # The flags of the calls into `sv` were computed from its partial effects. Drop those
-    # its converged effects no longer provide. Flags are never added: the call may have
-    # other targets, or throw a `MethodError`.
+    narrow_cycle_call_flags!(sv)
+    return nothing
+end
+
+# The flags of the calls into `sv` while it was in progress were computed from its partial
+# effects. Drop those its final effects no longer provide. Flags are never added: the call
+# may have other targets, or throw a `MethodError`. Like `cycle_call_effects`, this must run
+# before `finishinfer!` of the callers.
+function narrow_cycle_call_flags!(sv::InferenceState)
     for (caller, pc) in sv.cycle_backedges
         flags = flags_for_effects(cycle_call_effects(sv, caller, pc))
         caller.ssaflags[pc] &= flags | ~(IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA | IR_FLAG_RSIIMO)

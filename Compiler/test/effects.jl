@@ -207,6 +207,26 @@ Base.infer_effects(x -> recur_late1(x), (Int,)) # start the cycle at `recur_late
 @test !Compiler.is_effect_free(Base.infer_effects(recur_late3, (Int,)))
 @test !fully_eliminated(recur_late3, (Int,))
 
+# and so does a frame that calls itself
+const recur_self_count = Ref(0)
+Base.@assume_effects :terminates_globally function recur_self(x::Int)
+    x > 0 || return 0
+    recur_self(x - 1)
+    recur_self_count[] += 1
+    return 0
+end
+@test any(isinvoke(:recur_self), only(Base.code_typed(recur_self, (Int,)))[1].code)
+
+# a `:terminates_globally` caller lets an unused call into another cycle member be removed
+Base.@assume_effects :terminates_globally function recur_dce1(x::Int)
+    x > 0 || return 0
+    recur_dce2(x - 1)
+    return x
+end
+recur_dce2(x::Int) = (recur_dce1(x); 0)
+# (`recur_dce1` is inlined here, and then nothing is left to call)
+@test !any(x -> Meta.isexpr(x, :invoke), only(Base.code_typed(x -> recur_dce1(x), (Int,)))[1].code)
+
 # an `@inbounds` call keeps such a taint of `:noub`, rather than taking on the callee's
 # `:noub_if_noinbounds` override (`recur_noub_taint` keeps the return and exception types,
 # which would revisit the call)
@@ -234,6 +254,18 @@ Base.@propagate_inbounds recur_noub_prop2(x::Int) = (recur_noub_prop1(x); 0)
 Base.@propagate_inbounds recur_noub_prop3(x::Int) = recur_noub_prop2(x)
 Base.infer_effects(x -> recur_noub_prop1(x), (Int,)) # start the cycle at `recur_noub_prop1`
 @test Base.infer_effects(recur_noub_prop3, (Int,)).noub === Compiler.NOUB_IF_NOINBOUNDS
+
+# a frame that calls itself under `@inbounds` turns the conditional `:noub` it only
+# acquires after that call into a taint, as a cycle would
+Base.@assume_effects :noub_if_noinbounds :nothrow :terminates_globally recur_noub_cond_taint() =
+    (Base.llvmcall("ret void", Cvoid, Tuple{}); nothing)
+Base.@propagate_inbounds function recur_noub_self(x::Int)
+    x > 0 || return 0
+    @inbounds recur_noub_self(x - 1)
+    recur_noub_cond_taint()
+    return 0
+end
+@test Base.infer_effects(x -> recur_noub_self(x), (Int,)).noub === Compiler.ALWAYS_FALSE
 
 # without overrides, a taint that a cycle member acquires late reaches all members, also
 # those that only call it through others
