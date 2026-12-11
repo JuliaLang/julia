@@ -8952,6 +8952,13 @@ struct ModTparamTestStruct{M}; end
 end
 @test ModTparamTestStruct{@__MODULE__}() == 2
 @test ModTparamTestStruct{ModTparamTest}() == 1
+# Modules nested in (named)tuples
+@test ModTparamTestStruct{(ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest, :a, 1)} isa DataType
+@test ModTparamTestStruct{(a=ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{((1, (ModTparamTest,)),)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest,)} !== ModTparamTestStruct{(@__MODULE__,)}
+@test_throws TypeError ModTparamTestStruct{(ModTparamTest, [1])}
 
 # issue #47476
 f47476(::Union{Int, NTuple{N,Int}}...) where {N} = N
