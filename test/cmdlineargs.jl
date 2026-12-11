@@ -472,6 +472,15 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test !v[1]
         @test contains(v[3], "Invalid base for cpu target 1")
     end
+    # A partial target must have every feature of its base.
+    if Sys.ARCH === :x86_64
+        let v = readchomperrors(`$exename --cpu-target='generic;haswell,clone_all;sandybridge,base(1)' --output-o=$(tempname())`)
+            @test !v[1]
+            @test contains(v[3], "Invalid base for cpu target 2")
+            @test contains(v[3], "it lacks features of its base, target 1 (\"haswell\")")
+            @test contains(v[3], "avx2")
+        end
+    end
 
     # -t, --threads
     code = "print(Threads.threadpoolsize())"
