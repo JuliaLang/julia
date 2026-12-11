@@ -762,6 +762,29 @@ static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_
                       clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
             exit(1);
         }
+        if (clone_all)
+            continue;
+        // A partial target uses its base's code for functions it skips.
+        // Every CPU that runs the target must be able to run the base.
+        tp::FeatureBits missing;
+        tp::feature_andnot(&missing, &specs[base].en_features, &specs[i].en_features);
+        tp::feature_andnot(&missing, &missing, &tp::uarch_feature_mask);
+        if (tp::feature_popcount(&missing) != 0) {
+            // "+avx,+xsave" -> "avx, xsave"
+            std::string features;
+            for (char c : tp::build_feature_string(missing)) {
+                if (c == '+')
+                    continue;
+                features += c;
+                if (c == ',')
+                    features += ' ';
+            }
+            jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it lacks features of "
+                      "its base, target %d (\"%s\"): %s\n",
+                      (int)i, specs[i].cpu_name.c_str(), base, specs[base].cpu_name.c_str(),
+                      features.c_str());
+            exit(1);
+        }
     }
 }
 
