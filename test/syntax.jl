@@ -2825,6 +2825,14 @@ end
 @test_throws ErrorException("cannot declare Mod3.f constant; it was already declared as an import") Core.eval(Mod3, :(const f = 3))
 @test_throws ErrorException("cannot declare Mod.maybe_undef constant; it was already declared global") Core.eval(Mod, :(const maybe_undef = 3))
 
+module Mod4
+global undefined_imported_function
+end
+module Mod5
+import ..Mod4: undefined_imported_function
+end
+@test_throws ErrorException("invalid method definition in Mod5: imported function Mod4.undefined_imported_function does not exist") Core.eval(Mod5, :(undefined_imported_function(x::Int) = x))
+
 z = 42
 import .z as also_z
 @test also_z == 42
