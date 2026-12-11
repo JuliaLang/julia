@@ -317,6 +317,18 @@
             "summary": "nghttp2 is an implementation of HTTP/2 and its header compression algorithm HPACK in C."
         },
         {
+            "name": "mimalloc",
+            "SPDXID": "SPDXRef-mimalloc",
+            "downloadLocation": "git+https://github.com/microsoft/mimalloc.git",
+            "filesAnalyzed": false,
+            "homepage": "https://github.com/microsoft/mimalloc",
+            "sourceInfo": "The git hash of the version in use can be found in the file deps/mimalloc.version",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen",
+            "summary": "mimalloc is a general purpose memory allocator. Julia uses it for large garbage-collected objects on Linux and Windows."
+        },
+        {
             "name": "PicoSAT",
             "SPDXID": "SPDXRef-PicoSAT",
             "downloadLocation": "git+https://github.com/JuliaLang/PicoSAT.git",
@@ -603,6 +615,11 @@
         },
         {
             "spdxElementId": "SPDXRef-NGHTTP2",
+            "relationshipType": "BUILD_DEPENDENCY_OF",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-mimalloc",
             "relationshipType": "BUILD_DEPENDENCY_OF",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },

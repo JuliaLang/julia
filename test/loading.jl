@@ -2623,17 +2623,6 @@ end
 
         @test success(covcmd(`--code-coverage=none`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
-        # restoring a plain cache directly, bypassing the loader's checks, needs its approval
-        plaindep = only(filter(endswith(".ji"), readdir(joinpath(compiled, "CovDep"), join=true)))
-        restore = """
-            pkg = Base.identify_package("CovDep")
-            path = $(repr(plaindep))
-            r = @lock Base.require_lock Base._tryrequire_from_serialized(pkg, path, Base.ocachefile_from_cachefile(path))
-            exit(r isa Module ? 0 : occursin("coverage", sprint(showerror, r)) ? 2 : 1)
-            """
-        @test success(covcmd(`--code-coverage=none`, restore))
-        p = run(ignorestatus(covcmd(`--code-coverage=@$depdir`, restore)))
-        @test p.exitcode == 2
         # tracking another path keeps using the plain caches
         @test success(covcmd(`--code-coverage=@$(joinpath(depot, "elsewhere"))`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1

@@ -14,6 +14,10 @@
 # Set to zero to turn off extra precompile (e.g. for the REPL)
 JULIA_PRECOMPILE ?= 1
 
+# Set to zero to write the heap of the system image into sys.$(SHLIB_EXT) instead of
+# sys.ji beside it
+SPLIT_SYSIMAGE ?= 1
+
 # Set to 1 to compile coverage instrumentation into the sysimage and the
 # stdlib pkgimages. The resulting images collect coverage without recompiling
 # any image code when run with `--code-coverage` in the default `hit` mode,
@@ -1440,6 +1444,27 @@ else
   LIBUV_INC := $(build_includedir)
 endif
 
+# Allocate the GC's large objects with mimalloc instead of the system allocator.
+# Linux and Windows only: it is not faster than the system allocator on macOS, and is
+# not benchmarked elsewhere.
+ifneq ($(filter Linux WINNT,$(OS)),)
+WITH_MIMALLOC ?= 1
+else
+WITH_MIMALLOC ?= 0
+endif
+# The sanitizers need to intercept the allocations.
+ifeq ($(SANITIZE),1)
+override WITH_MIMALLOC := 0
+endif
+
+ifeq ($(WITH_MIMALLOC), 1)
+  MIMALLOC := $(build_libdir)/libmimalloc.a
+  JCFLAGS += -DMIMALLOC_ENABLED
+  JCXXFLAGS += -DMIMALLOC_ENABLED
+else
+  MIMALLOC :=
+endif
+
 ifeq ($(USE_SYSTEM_UTF8PROC), 1)
   LIBUTF8PROC := -lutf8proc
   UTF8PROC_INC := $(LOCALBASE)/include
@@ -1544,7 +1569,7 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # Note: we explicitly _do not_ define `CSL` here, since it requires some more
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
-BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT
+BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT MIMALLOC
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting

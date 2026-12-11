@@ -121,7 +121,7 @@ JL_DLLEXPORT void jl_gc_set_cb_notify_gc_pressure(jl_gc_cb_notify_gc_pressure_t 
 // malloc wrappers, aligned allocation
 // =========================================================================== //
 
-#if defined(_OS_WINDOWS_)
+#if defined(_OS_WINDOWS_) && !defined(MIMALLOC_ENABLED)
 // helper function based partly on wine msvcrt80+ heap.c
 // but with several fixes to improve the correctness of the computation and remove unnecessary parameters
 #define SAVED_PTR(x) ((void *)((DWORD_PTR)((char *)x - sizeof(void *)) & \
@@ -136,11 +136,15 @@ static size_t _jl_aligned_msize(void *p)
 
 size_t memory_block_usable_size(void *p, int isaligned) JL_NOTSAFEPOINT
 {
-#if defined(_OS_WINDOWS_)
+#if defined(MIMALLOC_ENABLED)
+    if (isaligned)
+        return mi_usable_size(p);
+#elif defined(_OS_WINDOWS_)
     if (isaligned)
         return _jl_aligned_msize(p);
-    else
-        return _msize(p);
+#endif
+#if defined(_OS_WINDOWS_)
+    return _msize(p);
 #elif defined(_OS_DARWIN_)
     return malloc_size(p);
 #else

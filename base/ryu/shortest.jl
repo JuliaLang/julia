@@ -114,7 +114,7 @@ integer. If a `maxsignif` argument is provided, then `b < maxsignif`.
                 while true
                     a_div10 = div(a, 10)
                     a_mod10 = (a % UInt32) -% UInt32(10) *% (a_div10 % UInt32)
-                    if a_mod10 != 0 && (maxsignif === nothing || b < maxsignif)
+                    if a_mod10 != 0
                         break
                     end
                     c_div10 = div(c, 10)
