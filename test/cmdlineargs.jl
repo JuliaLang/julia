@@ -2143,6 +2143,97 @@ end
     end
 end
 
+# A build script chooses the function that writes the requested output, and writes its image itself
+@testset "write the image from a script" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        result = joinpath(dir, "result.txt")
+        script = """
+            module ImageScript
+            answer() = Cint(42)
+            end
+            Base.Experimental.entrypoint(ImageScript.answer, ())
+            const result = ARGS[1]
+            const Compiler = Base.Compiler
+            const finalized = Ref(false)
+            const holder = Ref{Any}(nothing)
+            function build()
+            o_file = unsafe_string(Base.JLOptions().outputo)
+            Compiler.wait_for_other_tasks()
+            GC.gc()
+            GC.enable_finalizers(false)
+            Compiler.wait_for_other_tasks()
+            # finalizers do not run until they are enabled again (the object escapes, so that its
+            # finalizer is not called where its lifetime ends)
+            holder[] = finalizer(_ -> (finalized[] = true), Ref(0))
+            holder[] = nothing
+            GC.gc()
+            finalized_before = finalized[]
+            code = Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                   compile_all = false)
+            Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
+            native = Compiler.create_native(code; use_method_roots = false)
+            # native code that reuses method roots, as for an untrimmed image
+            unstripped = Compiler.create_native(Compiler.ImageCode())
+            stripped = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            trimmed = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; trim = true); "serialized" catch e; sprint(showerror, e) end
+            # the hooks run before the image is written, and are not stored in it
+            hook_ran = Ref(false)
+            atexit(() -> (hook_ran[] = true))
+            Base.__finish_build()
+            hooks = hook_ran[] && isempty(Base.atexit_hooks) ? "hooks ran" : "hooks did not run"
+            late = try atexit(() -> nothing); "registered" catch e; sprint(showerror, e) end
+            # serializing changes neither the code nor the native code, so it can be repeated
+            unwritten = Compiler.serialize_heap(code, native; trim = true, strip_ir = true)
+            heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                           strip_metadata = true)
+            # a heap is written with the native code it was serialized with
+            mismatched = try Compiler.write_image!(heap, unstripped; o = o_file); "written" catch e; sprint(showerror, e) end
+            Compiler.write_image!(heap, native; o = o_file)
+            # which frees both
+            again = try Compiler.write_image!(heap, native; o = o_file); "written again" catch e; sprint(showerror, e) end
+            reused = try Compiler.serialize_heap(code, native; trim = true, strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            GC.enable_finalizers(true)
+            GC.gc()
+            finalizers = "finalized before writing: \$finalized_before, after: \$(finalized[])"
+            write(result, again, "\n", stripped, "\n", hooks, "\n", late, "\n",
+                  finalizers, "\n", mismatched, "\n", reused, "\n", trimmed)
+            end
+            # called in place of the compiler's own function once the program returns
+            var"#__write_compiler_output__#" = build
+            """
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0 --experimental
+                       --trim=unsafe-warn --strip-ir --strip-metadata --output-o $o_file
+                       -e $script $result`)
+        lines = readlines(result)
+        @test lines[1] == "the heap was written already"
+        @test endswith(lines[2], "needs its native code generated with `use_method_roots = false`")
+        @test lines[3] == "hooks ran"
+        @test endswith(lines[4], "cannot register new atexit hook; already exiting.")
+        @test lines[5] == "finalized before writing: false, after: true"
+        @test lines[6] == "the heap must be written with the native code it was serialized with"
+        @test lines[7] == "the native code was written already"
+        @test endswith(lines[8], "needs its native code generated with `use_method_roots = false`")
+        @test filesize(o_file) > 0
+    end
+end
+
+# The image is written once the program returns, so exiting before that is an error
+@testset "exit before the image is written" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        script = "module ImageScript end; atexit(code -> println(\"hook ran with \$code\")); exit()"
+        out = IOBuffer()
+        p = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --output-o $o_file
+                                       -e $script`); stdout=out, stderr=out))
+        output = String(take!(out))
+        @test p.exitcode == 1
+        @test occursin("exited before writing the image requested by --output", output)
+        @test occursin("hook ran with 1", output)
+        @test !isfile(o_file)
+    end
+end
+
 # Build and use a system image, exercising both split (--output-o together with
 # --output-ji, heap goes into the .ji) and non-split (--output-o only, heap goes
 # into the .so) layouts, with --compress-sysimage on and off in each.

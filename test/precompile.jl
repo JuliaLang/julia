@@ -6816,7 +6816,29 @@ precompile_test_harness("@ccallable name conflicts") do load_path
         mktempdir() do dir
             cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
             if output_o
-                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $(joinpath(dir, "out.o"))`
+                o_file = joinpath(dir, "out.o")
+                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $o_file`
+                # write a trimmed image, as a build script does
+                script *= """
+                    const Compiler = Base.Compiler
+                    function build()
+                    Compiler.wait_for_other_tasks()
+                    code = try
+                        Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                        compile_all = false)
+                    catch e
+                        e isa Compiler.CCallableConflict || rethrow()
+                        println(stderr, e.msg)
+                        exit(1)
+                    end
+                    native = Compiler.create_native(code; use_method_roots = false)
+                    Base.__finish_build()
+                    heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                                   strip_metadata = true)
+                    Compiler.write_image!(heap, native; o = $(repr(o_file)))
+                    end
+                    var"#__write_compiler_output__#" = build
+                    """
             end
             cmd = addenv(`$cmd -e $script`,
                          "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),

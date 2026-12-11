@@ -873,9 +873,8 @@ function _start()
     empty!(Base.postoutput_hooks)
     if generating_output(false)
         # `__init__` does not run when writing a system image, so set up enough to run user
-        # code here, and undo it before the image is written
+        # code here, and undo it before the image is written (see `__finish_build`)
         __init_build()
-        atexit(__uninit_build)
     end
     local ret = 0
     # `--project` has been processed, so use its edition if specified

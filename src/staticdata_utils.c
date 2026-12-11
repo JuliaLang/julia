@@ -20,6 +20,18 @@ static uint64_t jl_worklist_key(jl_array_t *worklist) JL_NOTSAFEPOINT
     return 0;
 }
 
+// the package image being made stores no code (see `Compiler.write_compiler_output`)
+static int suppress_precompile = 0;
+JL_DLLEXPORT void jl_suppress_precompile(int suppress)
+{
+    suppress_precompile = suppress;
+}
+
+JL_DLLEXPORT int jl_precompile_suppressed(void)
+{
+    return suppress_precompile;
+}
+
 static jl_array_t *newly_inferred JL_GLOBALLY_ROOTED /*FIXME*/;
 // Mutex for newly_inferred
 jl_mutex_t newly_inferred_mutex;

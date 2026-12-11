@@ -7,7 +7,7 @@
 
 function activate_codegen!()
     ccall(:jl_set_typeinf_func, Cvoid, (Any,), typeinf_ext_toplevel)
-    ccall(:jl_set_collect_and_infer_func, Cvoid, (Any,), collect_and_infer_code)
+    ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), write_compiler_output)
     Core.eval(Compiler, quote
         Core.OptimizedGenerics.CompilerPlugins.typeinf(::Nothing, mi::MethodInstance, source_mode::UInt8) =
             Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode, Compiler.TRIM_NO)
