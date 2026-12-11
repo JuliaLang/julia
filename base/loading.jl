@@ -719,6 +719,47 @@ function pkgversion(m::Module)
     end
 end
 
+"""
+    pkgrevision(m::Module)
+
+If the module `m` belongs to a package that was added from a git repository at a
+specific revision (e.g. with `Pkg.add(url=..., rev="main")`), return that revision
+as recorded in the manifest of the environment the package was loaded from, at the
+time it was loaded.
+Otherwise return `nothing`.
+
+The revision is returned as it was given when the package was added (a branch, tag
+or commit), not resolved to the commit that is checked out.
+
+!!! compat "Julia 1.15"
+    This function was introduced in Julia 1.15.
+"""
+function pkgrevision(m::Module)
+    @lock require_lock begin
+        pkg = PkgId(moduleroot(m))
+        triggers = get(EXT_PRIMED, pkg, nothing)
+        triggers === nothing || (pkg = triggers[1])
+        pkgorigin = get(pkgorigins, pkg, nothing)
+        pkgorigin === nothing && return nothing
+        return pkgorigin.revision
+    end
+end
+
+function get_pkgrevision_from_env(pkg::PkgId, path::String)
+    pkg.uuid === nothing && return nothing
+    haskey(EXT_PRIMED, pkg) && return nothing
+    specenv = locate_package_env(pkg)
+    specenv === nothing && return nothing
+    spec, env = specenv
+    # The package may have been loaded from a path other than the one the load path gives.
+    spec.path == path || return nothing
+    project_file = env_project_file(env)
+    project_file isa String || return nothing
+    entry = explicit_manifest_entry(project_file, pkg)
+    entry === nothing && return nothing
+    return get(entry, "repo-rev", nothing)::Union{Nothing, String}
+end
+
 ## generic project & manifest API ##
 
 const project_names = ("JuliaProject.toml", "Project.toml")
@@ -922,7 +963,6 @@ function manifest_uuid_load_spec(env::String, pkg::PkgId)::Union{Nothing,PkgLoad
         return explicit_manifest_uuid_load_spec(project_file, pkg)
     elseif project_file
         # if env names a directory, search it
-        # Implicit environments do not participate in syntax versioning
         proj = implicit_manifest_uuid_load_spec(env, pkg)
         proj === nothing || return proj
         # if not found, this might be an extension - first we fast path needing
@@ -962,7 +1002,7 @@ function project_file_ext_load_spec(project_file::String, ext::PkgId)
     exts = get(d, "extensions", nothing)::Union{Dict{String, Any}, Nothing}
     if exts !== nothing
         if ext.name in keys(exts) && ext.uuid == uuid5(UUID(d["uuid"]::String), ext.name)
-            # Syntax version of the main package applies to its extensions
+            # Edition of the main package applies to its extensions
             return PkgLoadSpec(find_ext_path(p, ext.name),
                                something(project_get_edition(d), OLDEST_EDITION))
         end
@@ -979,18 +1019,52 @@ function project_file_name_uuid(project_file::String, name::String)::PkgId
     return PkgId(uuid, name)
 end
 
-function project_get_edition(d::Dict)
-    # Syntax Evolution. First check syntax.julia_version entry
-    ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
-    if ds !== nothing
-        return normalized_edition(VersionNumber(ds["julia_version"]::String))
+supported_edition(v::Union{Tuple{Int, Int}, VersionNumber}) =
+    min(normalized_edition(v), LATEST_EDITION)
+
+"""
+Return the edition corresponding to `s`.  If `s` is not a supported edition in
+"major.minor" form, throw an ArgumentError.
+"""
+function parse_edition(s::String)
+    valid_ed = LATEST_EDITION
+    v = tryparse(VersionNumber, s)
+    if v !== nothing
+        valid_ed = supported_edition(v)
+        s == edition_string(valid_ed) && return valid_ed
     end
+    throw(ArgumentError("\"$s\" doesn't correspond to a known edition.  Closest supported edition: $(edition_string(valid_ed))"))
+end
+
+"""
+The inverse of `parse_edition`.  If `ed` is not a supported edition, throw an
+ArgumentError.
+"""
+function edition_string(ed::Tuple{Int, Int})
+    ed == supported_edition(ed) || throw(ArgumentError("`$ed` doesn't correspond to a known edition.  Closest supported edition: $(supported_edition(ed))"))
+    return string(ed[1], '.', ed[2])
+end
+
+function toml_get_edition(d::Dict)
+    dj = get(d, "julia", nothing)::Union{Nothing, Dict{String, Any}}
+    v = dj === nothing ? nothing : get(dj, "edition", nothing)::Union{Nothing, String}
+    v === nothing || return parse_edition(v)
+    # TODO: deprecate syntax.julia_version, as julia.edition is more consistent
+    # terminology and its value is normalized
+    ds = get(d, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
+    v = ds === nothing ? nothing : get(ds, "julia_version", nothing)::Union{Nothing, String}
+    return v === nothing ? nothing : supported_edition(VersionNumber(v))
+end
+
+function project_get_edition(d::Dict)
+    ed = toml_get_edition(d)
+    ed === nothing || return ed
     # If not found, try minimum(compat["julia"])
     cs = get(d, "compat", nothing)::Union{Nothing, Dict{String, Any}}
     if cs !== nothing
         jv = get(cs, "julia", nothing)::Union{Nothing, String}
         if jv !== nothing
-            return normalized_edition(VersionNumber(minimum(semver_spec(jv)).t...))
+            return supported_edition(VersionNumber(minimum(semver_spec(jv)).t...))
         end
     end
     nothing
@@ -1238,23 +1312,31 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
     return nothing
 end
 
+function manifest_deps_entry(d::Dict{String, Any}, pkg::PkgId)::Union{Nothing, Dict{String, Any}}
+    entries = get(d, pkg.name, nothing)::Union{Nothing, Vector{Any}}
+    entries === nothing && return nothing
+    for entry in entries
+        entry = entry::Dict{String, Any}
+        uuid = get(entry, "uuid", nothing)::Union{Nothing, String}
+        uuid !== nothing && UUID(uuid) === pkg.uuid && return entry
+    end
+    return nothing
+end
+
+function explicit_manifest_entry(project_file::String, pkg::PkgId)::Union{Nothing, Dict{String, Any}}
+    manifest_file = project_file_manifest_path(project_file)
+    manifest_file === nothing && return nothing
+    return manifest_deps_entry(get_deps(parsed_toml(manifest_file)), pkg)
+end
+
 # find `uuid` stanza, return the corresponding path
 function explicit_manifest_uuid_load_spec(project_file::String, pkg::PkgId)::Union{Nothing,PkgLoadSpec,Missing}
     manifest_file = project_file_manifest_path(project_file)
     manifest_file === nothing && return nothing # no manifest, skip env
 
     d = get_deps(parsed_toml(manifest_file))
-    entries = get(d, pkg.name, nothing)::Union{Nothing, Vector{Any}}
-    if entries !== nothing
-        for entry in entries
-            entry = entry::Dict{String, Any}
-            uuid = get(entry, "uuid", nothing)::Union{Nothing, String}
-            uuid === nothing && continue
-            if UUID(uuid) === pkg.uuid
-                return explicit_manifest_entry_load_spec(manifest_file, pkg, entry)
-            end
-        end
-    end
+    entry = manifest_deps_entry(d, pkg)
+    entry === nothing || return explicit_manifest_entry_load_spec(manifest_file, pkg, entry)
     # Extensions
     for (name, entries) in d
         entries = entries::Vector{Any}
@@ -1277,19 +1359,10 @@ function explicit_manifest_uuid_load_spec(project_file::String, pkg::PkgId)::Uni
 end
 
 function explicit_manifest_entry_load_spec(manifest_file::String, pkg::PkgId, entry::Dict{String,Any})::Union{Nothing, Missing, PkgLoadSpec}
-    # Resolve syntax version. N.B.: Unlike in project files, an absent syntax.julia_version
-    # entry in manifest files means defaulting to 1.13. This is because we assume the
-    # manifest was created by an older version of julia that did not support syntax versioning.
-    # Newer versions of Pkg will provide syntax version information in the manifest,
-    # even if absent from the project file.
-    edition = OLDEST_EDITION
-    syntax_table = get(entry, "syntax", nothing)::Union{Nothing, Dict{String, Any}}
-    if syntax_table !== nothing
-        edition = normalized_edition(
-            VersionNumber(syntax_table["julia_version"]::String))
-    end
-
-    # Resolve path
+    # Newer versions of Pkg will put edition in the manifest, even if absent
+    # from the project file.  Default to OLDEST_EDITION if there's no manifest
+    # entry.
+    edition = something(toml_get_edition(entry), OLDEST_EDITION)
     path = get(entry, "path", nothing)::Union{Nothing, String}
     entryfile = get(entry, "entryfile", nothing)::Union{Nothing, String}
     if path !== nothing
@@ -3221,8 +3294,9 @@ mutable struct PkgOrigin
     path::Union{String,Nothing}
     cachepath::Union{String,Nothing}
     version::Union{VersionNumber,Nothing}
+    revision::Union{String,Nothing}
 end
-PkgOrigin() = PkgOrigin(nothing, nothing, nothing)
+PkgOrigin() = PkgOrigin(nothing, nothing, nothing, nothing)
 const pkgorigins = Dict{PkgId,PkgOrigin}()
 
 const loaded_modules = Dict{PkgId,Module}() # available to be explicitly loaded
@@ -3323,6 +3397,7 @@ function set_pkgorigin_version_path(pkg::PkgId, path::String)
         pkgorigin.version = get_pkgversion_from_path(joinpath(dirname(path), ".."))
     end
     pkgorigin.path = path
+    pkgorigin.revision = get_pkgrevision_from_env(pkg, path)
     nothing
 end
 
@@ -4960,7 +5035,7 @@ const CACHE_REJECT_REASONS = Dict{Symbol,Pair{Symbol,String}}(
     :preferences_changed     => :actionable  => "package preferences changed",
     :incompatible_header     => :wrong_julia => "incompatible cache header",
     :julia_version           => :wrong_julia => "different Julia version",
-    :syntax_version          => :wrong_julia => "different Julia syntax version",
+    :syntax_version          => :wrong_julia => "different Julia edition",
     :pkgid_mismatch          => :internal    => "different package identifier",
     :buildid_mismatch        => :internal    => "different build identifier",
     :dep_buildid_mismatch    => :internal    => "different dependency build identifier",
@@ -5220,7 +5295,7 @@ end
             end
         end
         if stalecheck && syntax_version != cache_edition(modspec.julia_edition)
-            @debug "Rejecting cache file $cachefile for $modkey since it was parsed for a different Julia syntax version"
+            @debug "Rejecting cache file $cachefile for $modkey since it was parsed for a different Julia edition"
             record_reason(reasons, :syntax_version)
             return true
         end

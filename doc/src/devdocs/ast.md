@@ -443,14 +443,20 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
   * `new`
 
-    Allocates a new struct-like object. First argument is the type. The [`new`](@ref) pseudo-function is lowered
-    to this, and the type is always inserted by the compiler. This is very much an internal-only
-    feature, and does no checking. Evaluating arbitrary `new` expressions can easily segfault.
+    Allocates a new struct-like object. First argument is the type, and the rest are the values
+    of its leading fields. The [`new`](@ref) pseudo-function is lowered to this, and the type is
+    always inserted by the compiler. This is very much an internal-only feature, and it does not
+    `convert` the values (lowering inserts those calls). It throws if the type is not a concrete
+    `DataType` or is one that only the runtime may allocate, if it is given fewer values than the
+    fields that every instance has initialized (all of them, unless the `new` calls of the inner
+    constructors leave some uninitialized) or more values than fields, or if a value is not an
+    instance of its field type. The fields without a value are left uninitialized.
 
   * `splatnew`
 
-    Similar to `new`, except field values are passed as a single tuple. Works similarly to
-    `splat(new)` if `new` were a first-class function, hence the name.
+    Similar to `new`, except field values are passed as a single tuple, which must hold a value
+    for every field. Works similarly to `splat(new)` if `new` were a first-class function, hence
+    the name.
 
   * `isdefined`
 

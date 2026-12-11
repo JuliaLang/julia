@@ -1888,15 +1888,14 @@ function typeeq_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     return TypeEq
 end
 
-# like `TypeEq`, but only closed type values are valid parameters
+# like `TypeEq`, but only type values (open or closed) are valid parameters
 function typeegal_apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any})
     length(argtypes) == 2 || return false
     ai = widenslotwrapper(widenconditional(argtypes[2]))
     if isa(ai, Const)
-        v = ai.val
-        return isa(v, Type) && !has_free_typevars(v)
+        return isa(ai.val, Type)
     end
-    # for a non-constant parameter we cannot rule out non-types or free typevars
+    # for a non-constant parameter we cannot rule out non-types
     return false
 end
 
@@ -1905,7 +1904,7 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     ai = widenslotwrapper(argtypes[2])
     if isa(ai, Const)
         v = ai.val
-        (isa(v, Type) && !has_free_typevars(v)) || return Bottom
+        isa(v, Type) || return Bottom
         return Const(Core.apply_type(Core.TypeEgal, v))
     end
     return Core.TypeEgal
@@ -2535,19 +2534,40 @@ end
     return Type
 end
 
+# Mirrors `jl_is_valid_oc_argtype`: whether the arity of the tuple type `argt` is compatible
+# with the opaque closure method `source` (`new_opaque_closure` throws otherwise).
+function is_valid_oc_argtype(argt::DataType, source::Method)
+    nparams = length(argt.parameters)
+    isva = isvatuple(argt)
+    if !source.isva
+        isva && return false
+        nparams + 1 > source.nargs && return false
+    end
+    return nparams + 1 - isva >= source.nargs - source.isva
+end
+
 @nospecs function opaque_closure_tfunc(𝕃::AbstractLattice, arg, lb, ub, source, env::Vector{Any}, mi::MethodInstance)
     argt, argt_exact = instanceof_tfunc(arg)
     lbt, lb_exact = instanceof_tfunc(lb)
+    ubt, ub_exact = instanceof_tfunc(ub)
+    # `new_opaque_closure` throws on free type variables in the argument type or the bounds.
+    # An exact type with free type variables is the value itself, not just a type `==` to it.
+    if ((argt_exact && has_free_typevars(argt)) || (lb_exact && has_free_typevars(lbt)) ||
+        (ub_exact && has_free_typevars(ubt)))
+        return Bottom
+    end
     if !lb_exact
         lbt = Union{}
     end
-
-    ubt, _ub_exact = instanceof_tfunc(ub)
 
     t = (argt_exact ? Core.OpaqueClosure{argt, T} : Core.OpaqueClosure{<:argt, T}) where T
     t = lbt == ubt ? t{ubt} : (t{T} where lbt <: T <: ubt)
 
     (isa(source, Const) && isa(source.val, Method)) || return t
+    if argt_exact && isa(argt, DataType) && argt.name === Tuple.name &&
+       !is_valid_oc_argtype(argt, source.val)
+        return Bottom
+    end
 
     return PartialOpaque(t, tuple_tfunc(𝕃, env), mi, source.val)
 end

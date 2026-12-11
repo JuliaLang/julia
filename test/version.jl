@@ -249,7 +249,7 @@ let r = Base.VersionRange("*-2")
     @test v"2.5.0" in Base.VersionRange(string(r))
 end
 
-# Semver compat specs, as used for `[compat]` entries and syntax versions
+# Semver compat specs, as used for `[compat]` entries and editions
 @testset "VersionSpec and semver_spec" begin
     using Base: VersionBound, VersionRange, VersionSpec, semver_spec, isjoinable,
         matches_spec_range!

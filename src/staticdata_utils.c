@@ -819,26 +819,11 @@ static void write_dependency_list(ios_t *s, jl_array_t* worklist, jl_array_t **u
 
 // Deserialization
 
-// Add methods to external (non-worklist-owned) functions
-// mutating external to point at the new methodtable entry instead of the new method
-static void jl_add_methods(jl_array_t *external) JL_CANSAFEPOINT
-{
-    size_t i, l = jl_array_nrows(external);
-    for (i = 0; i < l; i++) {
-        jl_method_t *meth = (jl_method_t*)jl_array_ptr_ref(external, i);
-        assert(jl_is_method(meth));
-        assert(!meth->is_for_opaque_closure);
-        jl_methtable_t *mt = jl_method_get_table(meth);
-        assert((jl_value_t*)mt != jl_nothing);
-        jl_typemap_entry_t *entry = jl_method_table_add(mt, meth);
-        jl_array_ptr_set(external, i, entry);
-    }
-}
-
 extern _Atomic(int) allow_new_worlds;
 
-// `records` holds, in parallel with `external`, each method's activation record (or
-// `nothing`); `image` is the linkage blob of the loading image
+// Add the methods in `external` to their tables. `records` holds, in parallel with
+// `external`, each method's activation record (or `nothing`); `image` is the linkage blob of
+// the loading image
 static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_array_t *internal, size_t world, const char *pkgname, size_t image) JL_CANSAFEPOINT
 {
     size_t i, l = jl_array_nrows(internal);
@@ -880,12 +865,14 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_ar
         jl_array_t *deferred = _jl_debug_method_invalidation ? NULL : jl_alloc_vec_any(0);
         JL_GC_PUSH1(&deferred);
         for (i = 0; i < l; i++) {
-            jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_array_ptr_ref(external, i);
+            jl_method_t *meth = (jl_method_t*)jl_array_ptr_ref(external, i);
+            assert(jl_is_method(meth));
+            assert(!meth->is_for_opaque_closure);
             jl_value_t *record = jl_array_ptr_ref(records, i);
             //uint64_t t0 = uv_hrtime();
-            jl_method_table_activate_with_record(entry, record == jl_nothing ? NULL : (jl_array_t*)record, image, deferred);
+            jl_method_table_activate_with_record(meth, record == jl_nothing ? NULL : (jl_array_t*)record, image, deferred);
             //jl_printf(JL_STDERR, "%f ", (double)(uv_hrtime() - t0) / 1e6);
-            //jl_static_show(JL_STDERR, entry->func.value);
+            //jl_static_show(JL_STDERR, (jl_value_t*)meth);
             //jl_printf(JL_STDERR, "\n");
         }
         if (deferred)

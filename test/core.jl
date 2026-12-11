@@ -1888,6 +1888,24 @@ let x = [1,2,3]
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) == x
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) === x
 end
+# The reference from `unsafe_pointer_to_objref` keeps the object alive once nothing else does
+@noinline function objref_outlives_preserve(r::Base.RefValue{Any}, w::WeakRef, c::Bool)
+    x = GC.@preserve r unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any),
+                                                      getindex, r))
+    r[] = nothing
+    GC.gc()
+    w.value === nothing && return :collected
+    c && return x
+    return nothing
+end
+@noinline function objref_and_weakref()
+    obj = Ref(314159)
+    return Ref{Any}(obj), WeakRef(obj)
+end
+let (r, w) = objref_and_weakref()
+    x = objref_outlives_preserve(r, w, true)
+    @test x isa Base.RefValue{Int} && x[] == 314159
+end
 
 let
     local a, aa
@@ -4308,6 +4326,43 @@ end
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:new, Complex.body))
 @test_throws TypeError("new", DataType, Complex) eval(Expr(:splatnew, Complex, ()))
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:splatnew, Complex.body, ()))
+
+# compiled code throws like the interpreter when given fewer arguments than the fields
+# that are always initialized or more arguments than fields, whether or not the result is
+# used
+struct C
+    a::Int
+    b::Any
+end
+mutable struct D
+    a::Any
+    b::Any
+end
+mutable struct E
+    a::Int
+    b::Any
+    E(a) = new(a)
+end
+@eval f4() = $(Expr(:new, C, 1))
+@eval f5() = ($(Expr(:new, C, 1)); nothing)
+@eval f6() = $(Expr(:new, C, 1, 2, 3))
+@eval f7() = $(Expr(:new, E, 1))
+@eval f8() = $(Expr(:new, E))
+@test_throws ErrorException("invalid struct allocation") f4()
+@test_throws ErrorException("invalid struct allocation") f5()
+@test_throws ErrorException("invalid struct allocation") f6()
+@test f7().a == 1 && !isdefined(f7(), :b)
+@test_throws ErrorException("invalid struct allocation") f8()
+# also when `:new` is not inferred to throw
+let ir = first(only(Base.code_ircode(a -> D(a, a), (Int,))))
+    ir.argtypes[1] = Tuple{}
+    args = ir.stmts.stmt[findfirst(stmt -> Meta.isexpr(stmt, :new), ir.stmts.stmt)].args
+    @test Core.OpaqueClosure(ir)(1) isa D
+    pop!(args)
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+    push!(args, args[2], args[2])
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+end
 
 end
 

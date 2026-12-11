@@ -6928,7 +6928,7 @@ end
 applysparam62001(::Type{Vector{T}}) where T = Vector{T}
 let v = Base.unwrap_unionall(Vector)
     @test applysparam62001(v) === v
-    @test only(Base.return_types(applysparam62001, (Type{v},))) == Type{v}
+    @test only(Base.return_types(applysparam62001, (Type{v},))) == Core.TypeEgal{v}
 end
 # Identityless TypeVar values as type parameters widen to the top kind forms.
 applytypevar62001(tv::TypeVar) = Vector{tv}
@@ -6936,7 +6936,8 @@ applytypevar62001b(tv::TypeVar) = isa(Vector{tv}, Type{Vector{_A}} where _A)
 applytypevar62001c(tv::TypeVar) = Vararg{tv}
 let x = TypeVar(:x)
     @test applytypevar62001(x).parameters[1] === x
-    @test applytypevar62001b(x) === false
+    # `isa` of an open type answers what dispatch on its `TypeEgal` key would
+    @test applytypevar62001b(x) === true
     @test applytypevar62001c(x) isa Core.TypeofVararg
     @test only(Base.return_types(applytypevar62001, (TypeVar,))) == Type
     @test only(Base.return_types(applytypevar62001c, (TypeVar,))) == Core.TypeofVararg
@@ -7603,11 +7604,42 @@ end |> only === Float64
 @test Base.infer_exception_type(c::Any -> c ? 1 : 2) == TypeError
 
 # exception type inference for `:new`
-struct NewExctInference
+@eval struct NewExctInference
     a::Int
-    @eval NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
+    NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
 end
 @test Base.infer_exception_type(NewExctInference, (Float64,)) == TypeError
+
+# `:new` throws `ErrorException` when it is given fewer arguments than the fields that are
+# always initialized or more arguments than fields, before it checks their types
+struct NewArgCount
+    x::Int
+    y::Int
+end
+@eval new_too_few_args() = $(Expr(:new, NewArgCount, 1))
+@eval new_too_few_args_badarg() = $(Expr(:new, NewArgCount, 1.0))
+@eval new_too_many_args() = $(Expr(:new, NewArgCount, 1, 2, 3))
+@test Base.infer_return_type(new_too_few_args, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(new_too_few_args, ()))
+@test Base.infer_exception_type(new_too_few_args_badarg, ()) == ErrorException
+@test Base.infer_return_type(new_too_many_args, ()) === Union{}
+@test Base.infer_exception_type(new_too_many_args, ()) == ErrorException
+mutable struct NewArgCountPartial
+    x::Int
+    y::Any
+    NewArgCountPartial(x) = new(x)
+end
+@eval new_min_args() = $(Expr(:new, NewArgCountPartial, 1))
+@eval new_below_min_args() = $(Expr(:new, NewArgCountPartial))
+@test Base.infer_return_type(new_min_args, ()) === NewArgCountPartial
+@test Compiler.is_nothrow(Base.infer_effects(new_min_args, ()))
+@test Base.infer_return_type(new_below_min_args, ()) === Union{}
+@test Base.infer_exception_type(new_below_min_args, ()) == ErrorException
+# with an inexact type, `:new` may also throw a `TypeError` for the type itself
+@eval new_too_few_args_inexact(T) = $(Expr(:new, :T, 1))
+@test Base.infer_return_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) === Union{}
+@test Base.infer_exception_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) ==
+    Union{ErrorException,TypeError}
 
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})
@@ -9058,5 +9090,114 @@ memoryref_at_offset(i::Int) = Core.memoryrefoffset(Core.memoryrefnew(memoryref_a
 apply_empty_vararg_callee(xs...) = length(xs)
 apply_empty_vararg(t) = apply_empty_vararg_callee((t...)...)
 @test Base.infer_return_type(apply_empty_vararg, (Tuple{Vararg{Tuple{}}},)) == Int
+
+# a slot reassigned on a path that jumps back between the load and the check is not narrowed
+function reassigned_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    x = y
+    @goto check
+end
+function reassigned_in_try_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    try
+        x = y
+        error("fail")
+    catch
+        @goto check
+    end
+end
+@test Base.infer_return_type(reassigned_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+@test Base.infer_return_type(reassigned_in_try_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+function reassigned_after_typeassert_in_loop(x::Int, y::Float64)
+    n = 0
+    Core.typeassert(x, begin
+        @label again
+        Int
+    end)
+    z = x
+    x = y
+    n += 1
+    n < 2 && @goto again
+    return z
+end
+@test Base.infer_return_type(reassigned_after_typeassert_in_loop, (Int, Float64)) == Union{Int, Float64}
+# ... while a check that spans blocks still narrows the slot
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, c ? Int : Int)
+    x
+end == Int
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function reassigned_after_assigning_typeassert(x::Int, y::Float64, n::Int)
+    Core.typeassert(begin
+        x = identity(x)
+    end, begin
+        @label check
+        Int
+    end)
+    n <= 0 && return x
+    x = y
+    n -= 1
+    @goto check
+end
+@test Base.infer_return_type(reassigned_after_assigning_typeassert, (Int, Float64, Int)) == Union{Int, Float64}
+# an assignment in an earlier `try` or in dead code does not stop the narrowing
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    try
+        x = identity(x)
+    catch
+        return 0
+    end
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function assigned_in_dead_code_before_typeassert(x, c::Bool)
+    x = x
+    Core.typeassert(x, begin
+        @label check
+        c ? Int : Int
+    end)
+    return x
+    x = nothing
+    @goto check
+end
+@test Base.infer_return_type(assigned_in_dead_code_before_typeassert, (Union{Int,Nothing}, Bool)) == Int
+# a slot assigned from a value still narrows when the slot the value was loaded from does not
+function reassigned_load_assigned_copy(x)
+    if isa(begin y = x end, begin x = nothing; Int end)
+        return y
+    end
+    return 0
+end
+@test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
+@test reassigned_load_assigned_copy(1.5) === 0
 
 end # module inference

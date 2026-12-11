@@ -3522,8 +3522,25 @@ _typeegal_id(::Type{T}) where {T} = T
     @test !(Type{Int} <: TE{Int})
     @test Union{} <: TE{Int}
     @test Base.iskindtype(TE)
-    # free typevars are disallowed inside `TypeEgal`, but closed parameters are fine
-    @test_throws TypeError TE{TypeVar(:T)}
+    # a `TypeEgal` parameter may have free typevars (it is the `Core.Typeof` of
+    # every type value), but a binder may not reach into it: the parameter is an
+    # egality key, not a pattern
+    let T = TypeVar(:T)
+        @test_throws TypeError TE{T} # a `TypeVar` is not a type
+        @test Core.Typeof(T) === TypeVar
+        @test Core.Typeof(Vector{T}) === TE{Vector{T}}
+        @test isa(Vector{T}, TE{Vector{T}})
+        @test !isa(Vector{TypeVar(:T)}, TE{Vector{T}})
+        @test Base.has_free_typevars(TE{Vector{T}})
+        @test_throws ErrorException UnionAll(T, TE{Vector{T}})
+        @test_throws ErrorException UnionAll(T, Tuple{T, TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Type{TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Union{Int, TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Tuple{Vararg{TE{Vector{T}}}})
+        @test_throws ErrorException UnionAll(T, Ref{S} where S<:TE{Vector{T}})
+        # a binder over a different variable is fine
+        @test isa(UnionAll(T, Tuple{T, TE{Vector{TypeVar(:S)}}}), UnionAll)
+    end
     @test isa(TE{Vector{S} where S}, TE)
     @test isa(Vector{S} where S, TE{Vector{S} where S})
     # intersection keeps the more-specific `TypeEgal`; wrappers are freshly
@@ -3893,4 +3910,14 @@ end
 @testset "intersection requiring T == Tuple{T}" begin
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
+end
+
+# issue #65566: each variable of a `Union` member used to be intersected twice, nested
+struct Cache65566{P, M} end
+struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
+let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
+            a1, b1, c1, d1, e1, f1, g1, h1, i1, j1, C1 <: Cache65566{Problem65566{a1, b1, c1, d1, e1, f1, g1, h1, i1, j1}, Int},
+            a2, b2, c2, d2, e2, f2, g2, h2, i2, j2, C2 <: Cache65566{Problem65566{a2, b2, c2, d2, e2, f2, g2, h2, i2, j2}, Int}},
+    B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
+    @test @elapsed(typeintersect(A, B)) < 10
 end

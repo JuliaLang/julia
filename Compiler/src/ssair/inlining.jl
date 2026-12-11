@@ -1227,6 +1227,8 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         ubt = argextype(stmt.args[3], ir)
         ub, exact = instanceof_tfunc(ubt)
         exact || return
+        # the runtime rejects bounds with free type variables, so keep them as is
+        (has_free_typevars(lb) || has_free_typevars(ub)) && return
         # Narrow opaque closure type
         𝕃ₒ = optimizer_lattice(state.interp)
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))

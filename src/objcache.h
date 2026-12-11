@@ -5,7 +5,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <shared_mutex>
 
 #include <llvm/ADT/FunctionExtras.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -92,9 +91,6 @@ private:
     bool Started = false;
     std::atomic<bool> Exiting = false;
     std::atomic<bool> WriterExited = false;
-    // held shared to start a transaction, and exclusively at exit to remove the semaphores
-    std::shared_mutex TxnLock;
-    bool LocksReleased = false; // guarded by TxnLock
     // Non-null MemoryBuffer -> cache miss, want to write new entry
     // Null MemoryBuffer     -> cache hit, want to update atime
     std::vector<std::pair<Hash, std::unique_ptr<llvm::MemoryBuffer>>> ObjQueue;

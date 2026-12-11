@@ -317,6 +317,39 @@ function find_ssavalue_uses(body::Vector{Any}, nvals::Int)
     return SSAUses(offsets, data)
 end
 
+# The statements that define each slot (`x = ...` or `NewvarNode(x)`), in the same
+# compressed-sparse-row form as `SSAUses`, with each slot's statements in order.
+function find_slot_defs(body::Vector{Any}, nslots::Int)
+    offsets = zeros(Int, nslots + 1)
+    for e in body
+        id = slot_def_id(e)
+        id == 0 || (offsets[id + 1] += 1)
+    end
+    offsets[1] = 1
+    for i = 1:nslots
+        offsets[i + 1] += offsets[i]
+    end
+    data = Vector{Int}(undef, offsets[nslots + 1] - 1)
+    cursors = offsets[1:nslots]
+    for line = 1:length(body)
+        id = slot_def_id(body[line])
+        id == 0 && continue
+        data[cursors[id]] = line
+        cursors[id] += 1
+    end
+    return SSAUses(offsets, data)
+end
+
+function slot_def_id(@nospecialize e)
+    if isexpr(e, :(=))
+        lhs = e.args[1]
+        isa(lhs, SlotNumber) && return slot_id(lhs)
+    elseif isa(e, NewvarNode)
+        return slot_id(e.slot)
+    end
+    return 0
+end
+
 # Call `f(ssa_id, line)` for each SSA value used as an operand in `body`.
 function foreach_ssavalue_use(@specialize(f), body::Vector{Any})
     for line in 1:length(body)
@@ -416,6 +449,6 @@ function inbounds_option()
     return :off
 end
 
-is_asserts() = ccall(:jl_is_assertsbuild, Cint, ()) == 1
+is_asserts() = !iszero(ccall(:jl_is_assertsbuild, Int8, ()))
 
 _time_ns() = ccall(:jl_hrtime, UInt64, ())

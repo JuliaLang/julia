@@ -484,7 +484,7 @@ end
 function from_intermustalias(𝕃ᵢ::AbstractLattice, rt::InterMustAlias, arginfo::ArgInfo, vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
     fargs = arginfo.fargs
     if fargs !== nothing && 1 ≤ rt.slot ≤ length(fargs)
-        arg = ssa_def_slot(fargs[rt.slot], sv)
+        arg = ssa_def_slot(fargs[rt.slot], vtypes, sv)
         if isa(arg, SlotNumber)
             @assert vtypes !== nothing
             argtyp = widenslotwrapper(arginfo.argtypes[rt.slot])
@@ -516,7 +516,7 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
         # and intersect all equivalent arguments with it
         argtyp = argtypes[i]
         if alias === nothing
-            arg = ssa_def_slot(fargs[i], sv)
+            arg = ssa_def_slot(fargs[i], vtypes, sv)
             if isa(arg, SlotNumber) && widenslotwrapper(argtyp) isa Type
                 # refine the slot itself
                 old = argtyp
@@ -1275,12 +1275,8 @@ function is_const_prop_profitable_conditional(cnd::Conditional, fargs::Vector{An
 end
 
 function find_constrained_arg(cnd::Conditional, fargs::Vector{Any}, sv::InferenceState)
-    slot = cnd.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], cnd.slot, cnd.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1574,12 +1570,8 @@ struct ForwardableArgtypes
 end
 
 function find_mustalias_target_arg(ma::MustAlias, fargs::Vector{Any}, sv::InferenceState)
-    slot = ma.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], ma.slot, ma.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1630,62 +1622,77 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
     return pick_const_args!(𝕃, given_argtypes, cache_argtypes)
 end
 
-# This is only for use with `Conditional`.
-# In general, usage of this is wrong.
-function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
+# Call `f(slot, def)` for each slot whose value `arg` may hold, where `def` is the definition
+# of `slot` that the value came from, `typemin(Int)` if that is not known, or `nothing` if
+# `arg` is the slot itself. Stops at the first result of `f` other than `nothing`, and returns it.
+function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where {F}
+    isa(arg, Argument) && (arg = SlotNumber(arg.n))
+    isa(arg, SlotNumber) && return f(arg, nothing)
+    isa(arg, SSAValue) || return nothing
     code = sv.src.code
-    init = sv.currpc
-    while isa(arg, SSAValue)
-        init = arg.id
-        arg = code[init]
+    init = arg.id
+    while isa(code[init], SSAValue)
+        init = (code[init]::SSAValue).id
     end
-    if isa(arg, Argument)
-        arg = SlotNumber(arg.n)
+    src = code[init]
+    isa(src, Argument) && (src = SlotNumber(src.n))
+    if isa(src, SlotNumber) # %init = x
+        r = f(src, slot_ssadef_before(sv, src, init))
+        r === nothing || return r
     end
-    if arg isa SlotNumber
-        # found this kind of pattern:
-        # %init = SlotNumber(x)
-        # [...]
-        # goto if not isa(%init, T)
-        # now conservatively make sure there isn't potentially another conflicting assignment
-        # to the same slot between the def and usage
-        # we can assume the IR is sorted, since the front-end only creates SSA values in order
-        for i = init:(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=)) && e.args[1] === arg
-                return nothing
-            end
-        end
-    else
-        # there might still be the following kind of pattern (see #45499):
-        # %init = ...
-        # [...]
-        # SlotNumber(x) = %init
-        # [...]
-        # goto if not isa(%init, T)
-        # let's check if there is a slot assigned to the def SSA value but also there isn't
-        # any potentially conflicting assignment to the same slot
-        arg = nothing
-        def = SSAValue(init)
-        for i = (init+1):(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=))
-                lhs = e.args[1]
-                if isa(lhs, SlotNumber)
-                    lhs === arg && return nothing
-                    rhs = e.args[2]
-                    if rhs === def
-                        arg = lhs
-                    end
-                end
+    def = SSAValue(init)
+    for i in sv.ssavalue_uses[init] # x = %init
+        e = code[i]
+        if isexpr(e, :(=)) && e.args[2] === def
+            lhs = e.args[1]
+            if isa(lhs, SlotNumber)
+                r = f(lhs, i)
+                r === nothing || return r
             end
         end
     end
-    return arg
+    return nothing
+end
+
+# Whether `slot` still has the definition `def` at the current statement.
+function slot_has_def(slot::SlotNumber, def::Union{Int,Nothing}, vtypes::Union{VarTable,Nothing},
+                      sv::InferenceState)
+    def === nothing && return true
+    def == typemin(Int) && return false
+    if vtypes === nothing
+        return slot_ssadef_before(sv, slot, sv.currpc) == def
+    end
+    return vtypes[slot_id(slot)].ssadef == def
+end
+
+# Whether `arg` holds the value of slot `slot` from its current definition `ssadef`.
+holds_slot_value(@nospecialize(arg), slot::Int, ssadef::Int, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_id(s) == slot && (def === nothing || def == ssadef) ? true : nothing
+    end === true
+holds_slot_value(@nospecialize(arg), ::Int, ::Int, ::IRInterpretationState) = false
+
+# A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
+ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_has_def(s, def, vtypes, sv) ? s : nothing
+    end
+
+# The reaching definition of `slot` just before statement `pc` (see `VarState`).
+function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
+    bb = block_for_inst(sv.cfg, pc)
+    entry = sv.bb_states[bb]
+    entry === nothing && return typemin(Int)
+    defs = sv.slot_defs[slot_id(slot)]
+    i = searchsortedlast(defs.data, pc - 1, defs.start, defs.stop, Forward)
+    if i ≥ defs.start && defs.data[i] ≥ first(sv.cfg.blocks[bb].stmts)
+        return defs.data[i]
+    end
+    return entry.vartable[slot_id(slot)].ssadef
 end
 
 # No slots in irinterp
-ssa_def_slot(@nospecialize(arg), ::IRInterpretationState) = nothing
+ssa_def_slot(@nospecialize(arg), ::Union{VarTable,Nothing}, ::IRInterpretationState) = nothing
 
 struct AbstractIterationResult
     cti::Vector{Any}
@@ -2255,12 +2262,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return newcnd.val::Bool ? tx : ty
             else
                 # try to simulate this as a real conditional (`cnd ? x : y`), so that the penalty for using `ifelse` instead isn't too high
-                a = ssa_def_slot(fargs[3], sv)
-                b = ssa_def_slot(fargs[4], sv)
-                if isa(a, SlotNumber) && cnd.slot == slot_id(a)
+                if holds_slot_value(fargs[3], cnd.slot, cnd.ssadef, sv)
                     tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
                 end
-                if isa(b, SlotNumber) && cnd.slot == slot_id(b)
+                if holds_slot_value(fargs[4], cnd.slot, cnd.ssadef, sv)
                     ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
                 end
                 return tx ⊔ ty
@@ -2274,7 +2279,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         a3 = argtypes[3]
         if isa(a3, Const)
             if rt !== Bottom && !isalreadyconst(rt)
-                var = ssa_def_slot(fargs[2], sv)
+                var = ssa_def_slot(fargs[2], vtypes, sv)
                 if isa(var, SlotNumber)
                     vartyp = widenslotwrapper(argtypes[2])
                     fldidx = maybe_const_fldidx(vartyp, a3.val)
@@ -2291,7 +2296,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         # perform very limited back-propagation of type information for `is` and `isa`
         if f === isa
             # try splitting value argument, based on types
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             a2 = argtypes[2]
             a3 = argtypes[3]
             if isa(a, SlotNumber)
@@ -2312,7 +2317,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
             end
             # try splitting type argument, based on value
             if isdispatchelem(widenconst(a2)) && a3 isa Union && !has_free_typevars(a3) && !isa(rt, Const)
-                b = ssa_def_slot(fargs[3], sv)
+                b = ssa_def_slot(fargs[3], vtypes, sv)
                 if isa(b, SlotNumber)
                     # !(x isa T) implies !(Type{a2} <: T)
                     # TODO: complete splitting, based on which portions of the Union a3 for which isa_tfunc returns Const(true) or Const(false) instead of Bool
@@ -2323,8 +2328,8 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 end
             end
         elseif f === (===)
-            a = ssa_def_slot(fargs[2], sv)
-            b = ssa_def_slot(fargs[3], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
+            b = ssa_def_slot(fargs[3], vtypes, sv)
             aty = argtypes[2]
             bty = argtypes[3]
             # if doing a comparison to a singleton, consider returning a `Conditional` instead
@@ -2394,7 +2399,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return Conditional(aty.slot, vtyp.ssadef, thentype, elsetype)
             end
         elseif f === isdefined
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             if isa(a, SlotNumber)
                 argtype2 = argtypes[2]
                 if isa(argtype2, Union)
@@ -3052,7 +3057,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             if f === typeassert
                 # perform very limited back-propagation of invariants after this type assertion
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refinements = SlotRefinement(farg2, rt)
                     end
@@ -3061,7 +3066,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 # from there on we know that the struct field will never be undefined,
                 # so we try to encode that information with a `PartialStruct`
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refined = form_partially_defined_struct(𝕃ᵢ, argtypes[2], argtypes[3])
                         if refined !== nothing
@@ -3499,6 +3504,14 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         ismutable = ismutabletype(ut)
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
+        # whether the type passes `check_new_struct_type`: `:new` throws on a `UnionAll` or
+        # `Union` rep that is only `==` to `rt` (#61323)
+        typenothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
+        # the runtime requires a value for every field that is always initialized, and no more
+        # values than fields (see `jl_new_structv`)
+        if nargs < datatype_min_ninitialized(ut) || (fcount !== nothing && nargs > fcount)
+            return RTEffects(Bottom, typenothrow ? ErrorException : exct, EFFECTS_THROWS)
+        end
         has_any_uninitialized = fcount === nothing || (fcount > nargs &&
             any_field_pointerfree(ut, (nargs+1):fcount))
         if has_any_uninitialized
@@ -3516,9 +3529,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         # have well-defined field count, and field-level extended lattice elements carry
         # information beyond the declared type.
         if fcount !== nothing
-            # `:new` throws on a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
-            nothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
-            @assert nargs ≤ fcount "malformed :new expression" # syntactically enforced by the front-end
+            nothrow = typenothrow
             ats = Vector{Any}(undef, nargs)
             local anyrefine = false
             local allconst = isconcretedispatch(rt)
@@ -3700,7 +3711,9 @@ function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, 
             mi = frame_instance(sv)
             rt = opaque_closure_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], argtypes[3],
                 argtypes[5], argtypes[6:end], mi)
-            if ea[4] !== true && isa(rt, PartialOpaque)
+            if rt === Bottom
+                effects = EFFECTS_THROWS
+            elseif ea[4] !== true && isa(rt, PartialOpaque)
                 rt = widenconst(rt)
                 # Propagation of PartialOpaque disabled
             end
@@ -4831,7 +4844,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     @goto branch
                 elseif isa(stmt, GotoIfNot)
                     condx = stmt.cond
-                    condslot = ssa_def_slot(condx, frame)
+                    condslot = ssa_def_slot(condx, currstate, frame)
                     condt = abstract_eval_value(interp, condx, StatementState(currstate, currsaw_latestworld), frame)
                     if condt === Bottom
                         ssavaluetypes[currpc] = Bottom

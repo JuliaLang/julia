@@ -1174,6 +1174,32 @@ end
     end
 end
 
+# a dead `:new` with fewer arguments than the fields that are always initialized throws,
+# so DCE must keep it
+struct NewTooFewArgsDCE
+    x::Int
+    y::Int
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewTooFewArgsDCE, 1), NewTooFewArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 1
+end
+# but it may still remove a dead `:new` that initializes only the fields that every inner
+# constructor initializes
+mutable struct NewMinArgsDCE
+    x::Int
+    y::Any
+    NewMinArgsDCE(x) = new(x)
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewMinArgsDCE, 1), NewMinArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 0
+end
+
 # allow branch folding to look at type information
 let ci = code_typed1(optimize=false) do
         cond = 1 + 1 == 2
@@ -1349,17 +1375,17 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
 end
 
 # Test that we can eliminate new{typeof(x)}(x)
-struct TParamTypeofTest1{T}
+@eval struct TParamTypeofTest1{T}
     x::T
-    @eval TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
+    TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
 end
 tparam_typeof_test_elim1(x) = TParamTypeofTest1(x).x
 @test fully_eliminated(tparam_typeof_test_elim1, Tuple{Any})
 
-struct TParamTypeofTest2{S,T}
+@eval struct TParamTypeofTest2{S,T}
     x::S
     y::T
-    @eval TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
+    TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
 end
 tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 @test fully_eliminated(tparam_typeof_test_elim2, Tuple{Any,Any})
@@ -1367,8 +1393,8 @@ tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 # Test that sroa doesn't get confused by free type parameters in struct types
 struct Wrap1{T}
     x::T
-    @eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 end
+@eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 Wrap1(x) = Wrap1{typeof(x)}(x)
 
 function wrap1_wrap1_ifelse(b, x, w1)
