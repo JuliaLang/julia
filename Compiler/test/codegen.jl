@@ -2055,3 +2055,13 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# Arguments passed by pointer are constant memory
+struct ConstantArgument
+    mem::Memory{Any}
+    n::Int
+end
+constant_argument(x::ConstantArgument) = length(x.mem) + x.n
+let ir = get_llvm(constant_argument, Tuple{ConstantArgument}, true, false, false)
+    @test occursin(r"ptr addrspace\(11\) noalias [^,]*readonly [^,]*%\"x::ConstantArgument\", ptr noalias [^,]*readonly [^,]*%\.roots\.x\)", ir)
+end
