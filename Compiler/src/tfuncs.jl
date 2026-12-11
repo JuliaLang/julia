@@ -2166,23 +2166,18 @@ end
                 ub = Any
             end
             if !istuple && unionall_depth(ai) > 3
-                # Heuristic: if we are adding more than N unknown parameters here to the
-                # outer type, use the wrapper type, instead of letting it nest more
-                # complexity here. This is not monotonic, but seems to work out pretty well.
-                if isT
-                    ub = unwrap_unionall(type_parameter(unw))
-                    if ub isa DataType
-                        ub = ub.name.wrapper
-                        unw = Type{unwrap_unionall(ub)}
-                        ai = rewrap_unionall(unw, ub)
-                    else
-                        isT = false
-                        ai = unw = ub = Any
-                    end
+                # Prefer the wrapper shortcut when it is a sound widening. If it
+                # excludes possible type values, use the general size limiter.
+                if isT && (wrapper_body = unwrap_unionall(type_parameter(unw))) isa DataType
+                    wrapper = wrapper_body.name.wrapper
+                    shortcut = rewrap_unionall(Type{unwrap_unionall(wrapper)}, wrapper)
+                    ai = ai <: shortcut ? shortcut : limit_type_size(ai, Type, Type, 0, 0)
                 else
-                    isT = false
-                    ai = unw = ub = Any
+                    ai = Any
                 end
+                unw = unwrap_unionall(ai)
+                isT = isType(unw)
+                ub = isT ? rewrap_unionall(type_parameter(unw), ai) : Any
             elseif !isT
                 # if we didn't have isType to compute ub directly, try to use instanceof_tfunc to refine this guess
                 ai_w = widenconst(ai)
