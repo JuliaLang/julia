@@ -291,10 +291,12 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                 arraylist_push(stack, (void*)current->mi);
                 current->depth = stack->len;
                 *bp = (void*)((char*)HT_NOTFOUND + 4 + current->depth); // preliminarily mark as in-progress
-                current->backedges = jl_mi_get_backedges(current->mi);
+                assert(!(jl_atomic_load_relaxed(&current->mi->flags) & MI_FLAG_BACKEDGES_ALL));
+                current->backedges = current->mi->backedges;
                 current->backedges_len = current->backedges ? jl_array_nrows(current->backedges) : 0;
                 current->cycle = current->depth;
-                current->edge_index = 0;
+                // skip the link of a chained list, which is followed once this array is done
+                current->edge_index = current->backedges && jl_backedges_chained(current->backedges);
                 // Don't reset current->found if it was already set by early termination logic above
                 if (current->found == 0) {
                     current->state = STATE_PROCESSING_EDGES;
@@ -324,7 +326,15 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                 }
 
                 // Process backedges iteratively
-                while (current->edge_index < current->backedges_len && current->backedges) {
+                while (current->backedges) {
+                    if (current->edge_index >= current->backedges_len) {
+                        if (!jl_backedges_chained(current->backedges))
+                            break;
+                        current->backedges = (jl_array_t*)jl_array_ptr_ref(current->backedges, 0);
+                        current->backedges_len = jl_array_nrows(current->backedges);
+                        current->edge_index = jl_backedges_chained(current->backedges);
+                        continue;
+                    }
                     jl_code_instance_t *be;
                     current->edge_index = get_next_edge(current->backedges, current->edge_index, NULL, &be);
                     if (!be)
@@ -630,7 +640,7 @@ static const char *jl_git_commit(void) JL_CANSAFEPOINT
 
 
 // "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 18;
+static const int JI_FORMAT_VERSION = 19;
 static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
 static const uint16_t BOM = 0xFEFF; // byte-order marker
 

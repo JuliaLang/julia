@@ -539,6 +539,7 @@ typedef struct {
     jl_array_t *link_ids_external_fnvars;
     jl_array_t *method_roots_list;
     jl_array_t *type_supers;    // (type, supertype) pairs, for the `super` left unset in the image
+    jl_array_t *image_backedges; // the caller lists of the callees of the image's code
     htable_t method_roots_index;
     uint64_t worklist_key;
     jl_query_cache *query_cache;
@@ -1046,6 +1047,8 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         jl_value_t *backedges = get_replaceable_field((jl_value_t**)&mi->backedges, 1);
         if (backedges) {
             assert(!jl_options.trim && !jl_options.strip_ir);
+            if (jl_backedges_chained((jl_array_t*)backedges))
+                backedges = (jl_value_t*)jl_flatten_backedges((jl_array_t*)backedges);
             backedges = copy_for_image(backedges);
             record_field_change((jl_value_t*)mi, (jl_value_t**)&mi->backedges, backedges);
             jl_queue_for_serialization_(s, (jl_value_t*)((jl_array_t*)backedges)->ref.mem, 0, 1);
@@ -2969,6 +2972,102 @@ static void trim_array_memory(jl_array_t *a) JL_GC_DISABLED
         ptrhash_put(&memory_trims, mem, a);
 }
 
+// Add the backedge from `callee` to `caller` to the caller list of `callee` in `table`.
+static void image_backedge_add(jl_array_t *table, htable_t *lists, jl_value_t *invokesig,
+                               jl_method_instance_t *callee, jl_code_instance_t *caller) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    if (!jl_is_method_instance(callee) || !jl_is_method(callee->def.method))
+        return;
+    void **bp = ptrhash_bp(lists, callee);
+    jl_array_t *callers = (jl_array_t*)*bp;
+    if (callers == HT_NOTFOUND) {
+        callers = jl_alloc_vec_any(1); // the first slot links to the callee's other backedges at load
+        *ptrhash_bp(lists, callee) = callers;
+        jl_array_ptr_1d_push(table, (jl_value_t*)callee);
+        jl_array_ptr_1d_push(table, (jl_value_t*)callers);
+    }
+    // the edges of `caller` are the tail of the list: skip one already there
+    size_t i = jl_array_nrows(callers);
+    while (i > 1 && jl_array_ptr_ref(callers, i - 1) == (jl_value_t*)caller) {
+        jl_value_t *sig = i > 2 ? jl_array_ptr_ref(callers, i - 2) : NULL;
+        if (sig != NULL && jl_is_code_instance(sig))
+            sig = NULL;
+        if (sig == invokesig || (sig != NULL && invokesig != NULL && jl_types_equal(sig, invokesig)))
+            return;
+        i -= sig ? 2 : 1;
+    }
+    push_edge(callers, invokesig, caller);
+}
+
+// The backedges that the code of the image needs on its callees (cf. `ForwardToBackedgeIterator`),
+// as one list of callers for each callee. Loading links each list to its callee.
+static jl_array_t *jl_collect_image_backedges(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_array_t *table = jl_alloc_vec_any(0);
+    htable_t lists;
+    htable_new(&lists, 0);
+    for (size_t q = 0; q < serialization_queue.len; q++) {
+        jl_code_instance_t *caller = (jl_code_instance_t*)serialization_queue.items[q];
+        if (!jl_is_code_instance(caller) || jl_atomic_load_relaxed(&caller->max_world) != ~(size_t)0)
+            continue;
+        if (!jl_is_method(jl_get_ci_mi(caller)->def.method))
+            continue;
+        jl_svec_t *edges = (jl_svec_t*)get_replaceable_field((jl_value_t**)&caller->edges, 0);
+        if (edges == NULL || !jl_is_svec(edges))
+            continue;
+        size_t i = 0, n = jl_svec_len(edges);
+        while (i < n) {
+            jl_value_t *item = jl_svecref(edges, i);
+            if (jl_typetagis(item, jl_possibly_ambiguous_type) || jl_is_method(item) || jl_is_binding(item)) {
+                i += 1;
+            }
+            else if (jl_is_long(item)) {
+                i += 2;
+            }
+            else if (jl_is_code_instance(item)) {
+                image_backedge_add(table, &lists, NULL, jl_get_ci_mi((jl_code_instance_t*)item), caller);
+                i += 1;
+            }
+            else if (jl_is_method_instance(item)) {
+                image_backedge_add(table, &lists, NULL, (jl_method_instance_t*)item, caller);
+                i += 1;
+            }
+            else {
+                jl_value_t *callee = i + 1 < n ? jl_svecref(edges, i + 1) : NULL;
+                i += 2;
+                if (callee == NULL)
+                    continue;
+                if (jl_is_code_instance(callee))
+                    callee = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)callee);
+                if (jl_is_method_instance(callee))
+                    image_backedge_add(table, &lists, item, (jl_method_instance_t*)callee, caller);
+            }
+        }
+    }
+    htable_free(&lists);
+    // lay the lists out in one memory, each with its callee in the first slot
+    size_t nlists = jl_array_nrows(table) / 2, total = 0;
+    for (size_t i = 0; i < nlists; i++)
+        total += jl_array_nrows((jl_array_t*)jl_array_ptr_ref(table, 2 * i + 1));
+    jl_genericmemory_t *mem = jl_alloc_memory_any(total);
+    jl_array_t *image_lists = jl_alloc_vec_any(nlists);
+    size_t offset = 0;
+    for (size_t i = 0; i < nlists; i++) {
+        jl_array_t *callers = (jl_array_t*)jl_array_ptr_ref(table, 2 * i + 1);
+        size_t n = jl_array_nrows(callers);
+        jl_array_t *list = jl_alloc_vec_any(0);
+        list->ref.mem = mem;
+        list->ref.ptr_or_offset = (void*)((jl_value_t**)mem->ptr + offset);
+        list->dimsize[0] = n;
+        jl_genericmemory_ptr_set(mem, offset, jl_array_ptr_ref(table, 2 * i));
+        for (size_t j = 1; j < n; j++)
+            jl_genericmemory_ptr_set(mem, offset + j, jl_array_ptr_ref(callers, j));
+        jl_array_ptr_set(image_lists, i, list);
+        offset += n;
+    }
+    return image_lists;
+}
+
 static void jl_prune_mi_backedges(jl_array_t *backedges) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     if (backedges == NULL)
@@ -3610,6 +3709,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     s.link_ids_external_fnvars = jl_alloc_array_1d(jl_array_int32_type, 0);
     s.method_roots_list = NULL;
     s.type_supers = NULL;
+    s.image_backedges = NULL;
     htable_new(&s.method_roots_index, 0);
     jl_value_t **_tags[NUM_TAGS];
     jl_value_t ***tags = s.incremental ? NULL : _tags;
@@ -3691,6 +3791,10 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
             }
             // Queue the new roots array
             jl_queue_for_serialization(&s, s.method_roots_list);
+            jl_serialize_reachable(&s);
+            // Queue the backedges of the code, now that all of it is known
+            s.image_backedges = jl_collect_image_backedges(&s);
+            jl_queue_for_serialization(&s, s.image_backedges);
             jl_serialize_reachable(&s);
         }
         // step 1.4: prune (garbage collect) special weak references from the jl_global_roots_list
@@ -3856,6 +3960,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
             jl_write_value(&s, new_ext);
             jl_write_value(&s, s.method_roots_list);
             jl_write_value(&s, s.type_supers);
+            jl_write_value(&s, s.image_backedges);
         }
         write_uint32(f, jl_array_len(s.link_ids_gctags));
         ios_write(f, (char*)jl_array_data(s.link_ids_gctags, uint32_t), jl_array_len(s.link_ids_gctags) * sizeof(uint32_t));
@@ -4636,6 +4741,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
                                                  jl_array_t **extext_records JL_REQUIRE_ROOTED_SLOT,
                                                  jl_array_t **internal_methods JL_REQUIRE_ROOTED_SLOT,
                                                  jl_array_t **method_roots_list JL_REQUIRE_ROOTED_SLOT,
+                                                 jl_array_t **image_backedges JL_REQUIRE_ROOTED_SLOT,
                                                  pkgcachesizes *cachesizes,
                                                  image_metadata_t **meta_out) JL_CANSAFEPOINT JL_GC_DISABLED
 {
@@ -4708,7 +4814,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     ios_seek(f, LLT_ALIGN(ios_pos(f), 8));
     assert(!ios_eof(f));
     s.s = f;
-    uintptr_t offset_restored = 0, offset_init_order = 0, offset_extext_methods = 0, offset_extext_records = 0, offset_new_ext = 0, offset_method_roots_list = 0, offset_type_supers = 0;
+    uintptr_t offset_restored = 0, offset_init_order = 0, offset_extext_methods = 0, offset_extext_records = 0, offset_new_ext = 0, offset_method_roots_list = 0, offset_type_supers = 0, offset_image_backedges = 0;
     jl_array_t *type_supers = NULL; // in the image
     if (!s.incremental) {
         size_t i;
@@ -4749,6 +4855,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
         offset_new_ext = jl_read_offset(&s);
         offset_method_roots_list = jl_read_offset(&s);
         offset_type_supers = jl_read_offset(&s);
+        offset_image_backedges = jl_read_offset(&s);
     }
     s.buildid_depmods_idxs = depmod_to_imageidx(depmods);
     size_t nlinks_gctags = read_uint32(f);
@@ -4781,6 +4888,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
         (void)(jl_array_t*)jl_delayed_reloc(&s, offset_new_ext);
         *method_roots_list = (jl_array_t*)jl_delayed_reloc(&s, offset_method_roots_list);
         type_supers = (jl_array_t*)jl_delayed_reloc(&s, offset_type_supers);
+        *image_backedges = (jl_array_t*)jl_delayed_reloc(&s, offset_image_backedges);
         *internal_methods = jl_alloc_vec_any(0);
     }
     s.s = NULL;
@@ -5284,8 +5392,9 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
 
     jl_value_t *restored = NULL;
     jl_array_t *init_order = NULL, *extext_methods = NULL, *extext_records = NULL, *internal_methods = NULL, *method_roots_list = NULL;
+    jl_array_t *image_backedges = NULL;
     jl_svec_t *cachesizes_sv = NULL;
-    JL_GC_PUSH7(&restored, &init_order, &extext_methods, &extext_records, &internal_methods, &method_roots_list, &cachesizes_sv);
+    JL_GC_PUSH8(&restored, &init_order, &extext_methods, &extext_records, &internal_methods, &method_roots_list, &cachesizes_sv, &image_backedges);
 
     { // make a permanent in-memory copy of f (excluding the header)
         ios_bufmode(f, bm_none);
@@ -5311,7 +5420,7 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             ios_static_buffer(f, sysimg, len);
             pkgcachesizes cachesizes;
             image_metadata_t *meta = NULL;
-            jl_restore_system_image_from_stream_(f, image, depmods, checksum, (jl_array_t**)&restored, &init_order, &extext_methods, &extext_records, &internal_methods, &method_roots_list, &cachesizes, &meta);
+            jl_restore_system_image_from_stream_(f, image, depmods, checksum, (jl_array_t**)&restored, &init_order, &extext_methods, &extext_records, &internal_methods, &method_roots_list, &image_backedges, &cachesizes, &meta);
             JL_SIGATOMIC_END();
 
             // Add roots to methods
@@ -5360,10 +5469,10 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
                 // `extext_methods` contains all worklist methods; `internal_methods`
                 // only partially overlaps it and exists only for per-object world-stamp
                 // updates during the fixup walk.
-                restored = (jl_value_t*)jl_svec(6, restored, init_order, internal_methods, extext_methods, method_roots_list, cachesizes_sv);
+                restored = (jl_value_t*)jl_svec(7, restored, init_order, internal_methods, extext_methods, method_roots_list, cachesizes_sv, image_backedges);
             }
             else {
-                restored = (jl_value_t*)jl_svec(3, restored, init_order, internal_methods);
+                restored = (jl_value_t*)jl_svec(4, restored, init_order, internal_methods, image_backedges);
             }
         }
     }
@@ -5385,7 +5494,7 @@ static void jl_restore_system_image_from_stream(ios_t *f, jl_image_t *image) JL_
     ios_t f_payload;
     ios_static_buffer(&f_payload, f->buf + datastartpos, f->size - datastartpos);
     jl_restore_system_image_from_stream_(&f_payload, image, NULL,
-                                         checksum, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                                         checksum, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 JL_DLLEXPORT jl_value_t *jl_restore_incremental_from_buf(jl_image_buf_t buf, jl_image_t *image, jl_array_t *depmods, int completeinfo, const char *pkgname, int needs_permalloc) JL_CANSAFEPOINT
