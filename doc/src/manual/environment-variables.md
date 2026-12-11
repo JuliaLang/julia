@@ -585,19 +585,27 @@ A few special features are supported:
 
 ### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
 
-On macOS, set `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia to load package images
-through the system dynamic loader (`dlopen`). This makes their native code visible to
-external tools such as LLDB and Instruments, and to macOS crash reports, at the cost of
-slower package loading. For example:
+On macOS and 64-bit Windows, set `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia to load
+package images through the system dynamic loader (`dlopen`, or `LoadLibrary` on Windows).
+This makes their native code visible to external tools such as LLDB, Instruments, WinDbg
+and Visual Studio, and to crash reports, at the cost of slower package loading on macOS.
+For example:
 
 ```sh
 JULIA_PKGIMAGE_DLOPEN=1 julia
 ```
 
-By default, Julia maps package images directly for faster loading. Julia's own
+By default, Julia maps package images directly, which loads them faster on macOS. Julia's own
 backtraces and profiler support these images without setting this variable.
 Any nonempty value other than `0` enables `dlopen`; an unset or empty variable, or `0`,
-keeps the default behavior. This variable has no effect on other operating systems.
+keeps the default behavior. This variable has no effect on other platforms.
+
+On Windows, the default loader does not create an image section for a package image, as
+`LoadLibrary` does. A package image is then not evaluated by code integrity policies such as
+Smart App Control, which with `LoadLibrary` can delay or refuse the loading of a package
+image that was just compiled. Its code is still mapped from the file and shared between
+Julia processes; a package image compiled by an earlier version of Julia is read into
+private memory instead, until it is compiled again.
 
 !!! compat "Julia 1.15"
     This environment variable requires Julia 1.15 or later.

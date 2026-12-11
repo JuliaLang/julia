@@ -96,6 +96,9 @@ function ld(; strict_definitions::Bool = false)
         m = Sys.ARCH == :x86_64 ? "i386pep" : "i386pe"
         entry = Sys.ARCH == :x86_64 ? "DllMainCRTStartup" : "_DllMainCRTStartup"
         default_args = `-m $m -Bdynamic -e $entry --enable-auto-image-base --disable-auto-import --disable-runtime-pseudo-reloc`
+        # with its sections at page boundaries in the file, the runtime's own loader of
+        # package images maps the code of an image from the file instead of copying it
+        default_args = `$default_args --file-alignment=4096`
         if !strict_definitions
             default_args = `$default_args --allow-multiple-definition`
         end

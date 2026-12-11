@@ -20,12 +20,13 @@ Language changes
 Compiler/Runtime improvements
 -----------------------------
 
-* On macOS, package images are now mapped directly instead of using the system dynamic
-  loader, reducing package loading time. To make their native code visible
-  to external tools such as LLDB and Instruments, and to macOS crash reports, set
-  `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia. This restores loading through `dlopen`
-  at the cost of slower package loading. Julia's own backtraces and profiler continue to
-  work with the default loader ([#65219]).
+* On macOS and 64-bit Windows, package images are now mapped directly instead of using the
+  system dynamic loader. On macOS this reduces package loading time. To make their native
+  code visible to external tools such as LLDB, Instruments, WinDbg and Visual Studio, and
+  to crash reports, set `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia. This restores
+  loading through `dlopen` (`LoadLibrary` on Windows), which on macOS makes package loading
+  slower. Julia's own backtraces and profiler continue to work with the default loader
+  ([#65219]).
 * After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and

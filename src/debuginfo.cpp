@@ -1065,21 +1065,32 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
 // GOAL: Determine containing Library
 // Assigning fname, fbase
 #ifdef _OS_WINDOWS_
+    StringRef fname;
+    DWORD64 fbase;
     IMAGEHLP_MODULE64 ModuleInfo;
-    ModuleInfo.SizeOfStruct = sizeof(IMAGEHLP_MODULE64);
-    uv_mutex_lock(&jl_in_stackwalk);
-    uv_mutex_lock(&jl_dll_notify_lock);
-    jl_profile_process_dll_events();
-    uv_mutex_unlock(&jl_dll_notify_lock);
-    bool isvalid = SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)pointer, &ModuleInfo);
-    uv_mutex_unlock(&jl_in_stackwalk);
-    if (!isvalid)
-        return false;
+    void *pe_base;
+    const char *pe_path;
+    if (jl_pe_dladdr((void*)pointer, &pe_base, &pe_path)) {
+        // package image loaded without the Windows loader, which dbghelp does not know
+        fname = pe_path;
+        fbase = (DWORD64)(uintptr_t)pe_base;
+    }
+    else {
+        ModuleInfo.SizeOfStruct = sizeof(IMAGEHLP_MODULE64);
+        uv_mutex_lock(&jl_in_stackwalk);
+        uv_mutex_lock(&jl_dll_notify_lock);
+        jl_profile_process_dll_events();
+        uv_mutex_unlock(&jl_dll_notify_lock);
+        bool isvalid = SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)pointer, &ModuleInfo);
+        uv_mutex_unlock(&jl_in_stackwalk);
+        if (!isvalid)
+            return false;
 
-    StringRef fname = ModuleInfo.LoadedImageName;
-    if (fname.empty()) // empirically, LoadedImageName might be missing
-        fname = ModuleInfo.ImageName;
-    DWORD64 fbase = ModuleInfo.BaseOfImage;
+        fname = ModuleInfo.LoadedImageName;
+        if (fname.empty()) // empirically, LoadedImageName might be missing
+            fname = ModuleInfo.ImageName;
+        fbase = ModuleInfo.BaseOfImage;
+    }
     JITDebugInfoRegistry::image_info_t image_info;
     bool inimage = getJITDebugRegistry().get_image_info(fbase, &image_info);
     if (isImage)

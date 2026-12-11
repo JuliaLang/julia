@@ -921,6 +921,11 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
 
 #elif defined(_OS_WINDOWS_)
 
+    void *fbase;
+    const char *fname;
+    if (jl_pe_is_handle(handle) && jl_pe_dladdr(handle, &fbase, &fname))
+        return strdup(fname); // freed by the caller, as below
+
     wchar_t *pth16 = (wchar_t*)malloc_s(32768 * sizeof(*pth16)); // max long path length
     DWORD n16 = GetModuleFileNameW((HMODULE)handle, pth16, 32768);
     if (n16 <= 0) {

@@ -306,6 +306,8 @@ int jl_dlclose(void *handle)
     if (!handle) {
         return -1;
     }
+    if (jl_pe_is_handle(handle))
+        return jl_pe_dlclose(handle);
     return !FreeLibrary((HMODULE) handle);
 #else
     if (!handle) {
@@ -499,6 +501,12 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 
     /* First, get the symbol value */
 #if defined(_OS_WINDOWS_)
+    if (jl_pe_is_handle(handle)) {
+        *value = jl_pe_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
     if (jl_macho_is_handle(handle)) {

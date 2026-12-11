@@ -2177,13 +2177,25 @@ JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT extern void *jl_exe_handle;
 #ifdef _OS_DARWIN_
 #include <dlfcn.h>
-// macho-image.c: `dlopen` and friends for package image dylibs, without dyld. The rest of the
-// runtime's functions taking a library handle accept the handles of jl_macho_dlopen too.
+// loader/macho-image.c: `dlopen` and friends for package image dylibs, without dyld. The rest
+// of the runtime's functions taking a library handle accept the handles of jl_macho_dlopen too.
 void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT;
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info, int find_symbol) JL_NOTSAFEPOINT;
+#endif
+#ifdef _OS_WINDOWS_
+// loader/pe-image.c: `dlopen` and friends for package image DLLs, without the Windows loader.
+// The rest of the runtime's functions taking a library handle accept the handles of
+// jl_pe_dlopen too.
+#ifdef _CPU_X86_64_
+void *jl_pe_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT;
+#endif
+void *jl_pe_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
+int jl_pe_dlclose(void *handle) JL_NOTSAFEPOINT;
+int jl_pe_is_handle(void *handle) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_pe_dladdr(const void *addr, void **fbase, const char **fname) JL_NOTSAFEPOINT;
 #endif
 
 JL_DLLEXPORT extern void *jl_libjulia_handle;

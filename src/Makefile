@@ -122,8 +122,12 @@ ifeq ($(OS),WINNT)
 SRCS += win32_ucontext
 endif
 
+# package image loaders in loader/, which load images without the system dynamic loader
 ifeq ($(OS),Darwin)
-SRCS += macho-image
+SRCS += mapped-images macho-image
+endif
+ifeq ($(OS),WINNT)
+SRCS += mapped-images pe-image
 endif
 
 ifeq ($(WITH_DTRACE),1)
@@ -412,6 +416,14 @@ $(BUILDDIR)/arch_%.static.o: $(SRCDIR)/arch/$(ASM_ARCH)/%.S $(SRCDIR)/arch/commo
 	@$(call PRINT_CC, $(CC) $(SHIPFLAGS) $(JCPPFLAGS) -c $< -o $@)
 $(BUILDDIR)/arch_%.static.dbg.obj: $(SRCDIR)/arch/$(ASM_ARCH)/%.S $(SRCDIR)/arch/common.h | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(DEBUGFLAGS) $(JCPPFLAGS) -c $< -o $@)
+$(BUILDDIR)/%.o: $(SRCDIR)/loader/%.c $(SRCDIR)/loader/mapped-images.h $(HEADERS) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCFLAGS) $(DISABLE_ASSERTIONS) -c $< -o $@)
+$(BUILDDIR)/%.dbg.obj: $(SRCDIR)/loader/%.c $(SRCDIR)/loader/mapped-images.h $(HEADERS) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(DEBUGFLAGS) $(JCPPFLAGS) $(JCFLAGS) -c $< -o $@)
+$(BUILDDIR)/%.static.o: $(SRCDIR)/loader/%.c $(SRCDIR)/loader/mapped-images.h $(HEADERS) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCFLAGS) $(DISABLE_ASSERTIONS) -c $< -o $@)
+$(BUILDDIR)/%.static.dbg.obj: $(SRCDIR)/loader/%.c $(SRCDIR)/loader/mapped-images.h $(HEADERS) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(DEBUGFLAGS) $(JCPPFLAGS) $(JCFLAGS) -c $< -o $@)
 $(BUILDDIR)/gc-mmtk.o $(BUILDDIR)/gc-mmtk.static.o: $(SRCDIR)/gc-mmtk/gc-mmtk.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCFLAGS) $(DISABLE_ASSERTIONS) -c $< -o $@)
 $(BUILDDIR)/gc-mmtk.dbg.obj $(BUILDDIR)/gc-mmtk.static.dbg.obj: $(SRCDIR)/gc-mmtk/gc-mmtk.c $(HEADERS) | $(BUILDDIR)
@@ -855,9 +867,12 @@ SKIP_GC_CHECK := codegen.cpp rtutils.c
 
 CLANGSA_GC_CHECKERS := core,julia.GCChecker,apiModeling,unix.cstring.CStringModeling,unix.DynamicMemoryModeling,nullability.NullPassedToNonnull,nullability.NullReturnedFromNonnull
 
+# the C sources are here or in loader/
+vpath %.c $(SRCDIR) $(SRCDIR)/loader
+
 # make sure LLVM's invariant information is not discarded with -DNDEBUG
 clang-sagc-%: JCPPFLAGS_COMMON += -UNDEBUG
-clang-sagc-%: $(SRCDIR)/%.c $(GCCHECKER_PLUGIN) .FORCE | analyzegc-deps-check
+clang-sagc-%: %.c $(GCCHECKER_PLUGIN) .FORCE | analyzegc-deps-check
 	@$(call PRINT_ANALYZE, $(build_depsbindir)/clang -D__clang_gcanalyzer__ --analyze -Xanalyzer -analyzer-werror -Xanalyzer -analyzer-output=text --analyzer-no-default-checks \
 		-Xclang -load -Xclang $(GCCHECKER_PLUGIN) -Xclang -analyzer-checker=$(CLANGSA_GC_CHECKERS) \
 		$(SA_EXCEPTIONS-$(notdir $<)) \
@@ -869,7 +884,7 @@ clang-sagc-%: $(SRCDIR)/%.cpp $(GCCHECKER_PLUGIN) .FORCE | analyzegc-deps-check
 		$(CLANG_TOOLING_CXX_FLAGS) -fcolor-diagnostics -x c++ $<)
 
 clang-sa-%: JCPPFLAGS_COMMON += -UNDEBUG
-clang-sa-%: $(SRCDIR)/%.c .FORCE | analyzegc-deps-check
+clang-sa-%: %.c .FORCE | analyzegc-deps-check
 	@$(call PRINT_ANALYZE, $(build_depsbindir)/clang --analyze -Xanalyzer -analyzer-werror -Xanalyzer -analyzer-output=text \
 		-Xanalyzer -analyzer-disable-checker=deadcode.DeadStores \
 		$(SA_EXCEPTIONS-$(notdir $<)) \
@@ -892,7 +907,7 @@ clang-sa-%: $(SRCDIR)/%.cpp .FORCE | analyzegc-deps-check
 clang-safety-%: JCPPFLAGS_COMMON += -UNDEBUG -D__clang_safetyanalysis__ -fsyntax-only -fcolor-diagnostics \
 		-Wthread-safety -Wthread-safety-negative -Werror=thread-safety \
 		-Wno-ignored-attributes -Wno-thread-safety-attributes
-clang-safety-%: $(SRCDIR)/%.c .FORCE | analyzegc-deps-check
+clang-safety-%: %.c .FORCE | analyzegc-deps-check
 	@$(call PRINT_ANALYZE, $(build_depsbindir)/clang $(CLANG_TOOLING_C_FLAGS) -x c $<)
 clang-safety-%: $(SRCDIR)/%.cpp .FORCE | analyzegc-deps-check
 	@$(call PRINT_ANALYZE, $(build_depsbindir)/clang \
@@ -908,7 +923,7 @@ TIDY_PLUGIN_NAMES := $(filter-out GCChecker,$(CLANGSA_PLUGIN_NAMES))
 TIDY_PLUGIN_LIBS := $(addsuffix Plugin.$(SHLIB_EXT),$(addprefix $(build_shlibdir)/lib,$(TIDY_PLUGIN_NAMES)))
 TIDY_PLUGINS := $(addprefix -load ,$(TIDY_PLUGIN_LIBS))
 TIDY_CHECKS := -clang-analyzer-*,-clang-diagnostic-*,clang-diagnostic-ignored-attributes,concurrency-implicit-atomics,julia-first-decl-annotations,julia-static-or-declared
-clang-tidy-%: $(SRCDIR)/%.c $(TIDY_PLUGIN_LIBS) .FORCE | analyzegc-deps-check
+clang-tidy-%: %.c $(TIDY_PLUGIN_LIBS) .FORCE | analyzegc-deps-check
 	@$(call PRINT_ANALYZE, $(build_depsbindir)/clang-tidy $< -header-filter='.*' --quiet \
 		$(TIDY_PLUGINS) --checks='$(TIDY_CHECKS)' --warnings-as-errors='*' $(TIDY_EXTRA_FLAGS) \
 		-- $(CLANG_TOOLING_C_FLAGS) -fcolor-diagnostics -fno-caret-diagnostics -x c)
@@ -959,6 +974,7 @@ regenerate-compile_commands:
 				cmd="$${CLANG_TOOLING_CXX_FLAGS}, \"-DJL_LIBRARY_EXPORTS_INTERNAL\", \"$$src.cpp\""; \
 				file_path="$$src.cpp"; \
 			else \
+				[ -f $(SRCDIR)/$$src.c ] || [ ! -f $(SRCDIR)/loader/$$src.c ] || src=loader/$$src; \
 				cmd="$${CLANG_TOOLING_C_FLAGS}, \"-DJL_LIBRARY_EXPORTS_INTERNAL\", \"$$src.c\""; \
 				file_path="$$src.c"; \
 			fi; \

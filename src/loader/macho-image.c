@@ -21,6 +21,7 @@
 #include "julia.h"
 #include "julia_internal.h"
 #include "julia_assert.h"
+#include "mapped-images.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,9 +34,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    _Atomic(uintptr_t) base; // 0 once unmapped
-    size_t size;
-    const char *path;
+    jl_mapped_image_t hdr;
     uintptr_t unwind_info, eh_frame;
     size_t unwind_info_size, eh_frame_size;
     const struct nlist_64 *syms;
@@ -43,47 +42,6 @@ typedef struct {
     const char *strtab;
     uint32_t strsize;
 } macho_image_t;
-
-// Read from signal handlers and by the unwinder of a suspended thread, so neither the
-// images nor the tables listing them are ever moved or freed: a full table is copied
-// into one twice its size, and the old one is left in place for readers still in it.
-typedef struct {
-    size_t capacity;
-    _Atomic(macho_image_t*) images[];
-} macho_table_t;
-static _Atomic(macho_table_t*) macho_table;
-static _Atomic(size_t) macho_nimages;
-static pthread_mutex_t macho_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static macho_image_t *macho_find(uintptr_t addr) JL_NOTSAFEPOINT
-{
-    size_t n = jl_atomic_load_acquire(&macho_nimages);
-    macho_table_t *table = jl_atomic_load_acquire(&macho_table);
-    for (size_t i = 0; i < n; i++) {
-        macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
-        uintptr_t base = jl_atomic_load_relaxed(&img->base);
-        if (base && addr - base < img->size)
-            return img;
-    }
-    return NULL;
-}
-
-static void macho_add(macho_image_t *img) JL_NOTSAFEPOINT
-{
-    size_t n = jl_atomic_load_relaxed(&macho_nimages);
-    macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
-    if (table == NULL || n == table->capacity) {
-        size_t capacity = table ? 2 * table->capacity : 64;
-        macho_table_t *grown = (macho_table_t*)calloc_s(sizeof(macho_table_t) + capacity * sizeof(macho_image_t*));
-        grown->capacity = capacity;
-        for (size_t i = 0; i < n; i++)
-            jl_atomic_store_relaxed(&grown->images[i], jl_atomic_load_relaxed(&table->images[i]));
-        jl_atomic_store_release(&macho_table, grown);
-        table = grown;
-    }
-    jl_atomic_store_relaxed(&table->images[n], img);
-    jl_atomic_store_release(&macho_nimages, n + 1);
-}
 
 struct unw_dynamic_unwind_sections {
     uintptr_t dso_base;
@@ -98,10 +56,10 @@ extern int __unw_add_find_dynamic_unwind_sections(unw_find_dynamic_unwind_sectio
 
 static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_sections *info) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find(addr);
+    macho_image_t *img = (macho_image_t*)jl_mapped_image_find(addr);
     if (img == NULL)
         return 0;
-    info->dso_base = jl_atomic_load_relaxed(&img->base);
+    info->dso_base = jl_atomic_load_relaxed(&img->hdr.base);
     info->dwarf_section = img->eh_frame;
     info->dwarf_section_length = img->eh_frame_size;
     info->compact_unwind_section = img->unwind_info;
@@ -109,7 +67,7 @@ static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_
     return 1;
 }
 
-static void macho_register_unwinder(void) JL_NOTSAFEPOINT
+static void macho_register_unwinder(void)
 {
     __unw_add_find_dynamic_unwind_sections(macho_find_unwind_sections);
     // C++ exceptions unwind with the copy in libSystem
@@ -124,8 +82,8 @@ static void macho_register_unwinder(void) JL_NOTSAFEPOINT
 // The image that `handle`, the address of its Mach-O header, was returned for by jl_macho_dlopen
 static macho_image_t *macho_from_handle(void *handle) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find((uintptr_t)handle);
-    return img && jl_atomic_load_relaxed(&img->base) == (uintptr_t)handle ? img : NULL;
+    macho_image_t *img = (macho_image_t*)jl_mapped_image_find((uintptr_t)handle);
+    return img && jl_atomic_load_relaxed(&img->hdr.base) == (uintptr_t)handle ? img : NULL;
 }
 
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
@@ -136,12 +94,12 @@ int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
 JL_DLLEXPORT int jl_macho_dladdr(const void *paddr, Dl_info *info, int find_symbol) JL_NOTSAFEPOINT
 {
     uintptr_t addr = (uintptr_t)paddr;
-    macho_image_t *img = macho_find(addr);
+    macho_image_t *img = (macho_image_t*)jl_mapped_image_find(addr);
     if (img == NULL)
         return 0;
-    uintptr_t base = jl_atomic_load_relaxed(&img->base);
+    uintptr_t base = jl_atomic_load_relaxed(&img->hdr.base);
     info->dli_fbase = (void*)base;
-    info->dli_fname = img->path;
+    info->dli_fname = img->hdr.path;
     info->dli_saddr = NULL;
     info->dli_sname = NULL;
     if (!find_symbol)
@@ -172,7 +130,7 @@ void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
         return NULL;
     for (uint32_t i = 0; i < img->nextdefsym; i++) {
         const struct nlist_64 *nl = &img->syms[img->iextdefsym + i];
-        if ((nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize || nl->n_value >= img->size)
+        if ((nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize || nl->n_value >= img->hdr.size)
             continue;
         const char *name = img->strtab + nl->n_un.n_strx;
         if (name[0] == '_' && strcmp(name + 1, symbol) == 0)
@@ -186,8 +144,8 @@ int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
     macho_image_t *img = macho_from_handle(handle);
     if (img == NULL)
         return -1;
-    jl_atomic_store_release(&img->base, 0);
-    return munmap(handle, img->size);
+    jl_atomic_store_release(&img->hdr.base, 0);
+    return munmap(handle, img->hdr.size);
 }
 
 // Whether `name` is `lib` or its debug build, as in "libjulia-debug.1.15.dylib"
@@ -317,7 +275,7 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
 // `err` says which property of the file this loader does not handle.
 void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT
 {
-    static int unwinder_registered = 0;
+    static pthread_once_t unwinder_registered = PTHREAD_ONCE_INIT;
     char *cmds = NULL, *base = (char*)MAP_FAILED;
     const char *le, *strtab, *why;
     size_t size = 0, off = 0;
@@ -486,8 +444,8 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
         FAIL("malformed string table");
 
     img = (macho_image_t*)malloc_s(sizeof(macho_image_t));
-    img->size = size;
-    img->path = strdup(path);
+    img->hdr.size = size;
+    img->hdr.path = strdup(path);
     img->unwind_info = unwind_info_size ? (uintptr_t)base + unwind_info : 0;
     img->unwind_info_size = unwind_info_size;
     img->eh_frame = eh_frame_size ? (uintptr_t)base + eh_frame : 0;
@@ -498,14 +456,9 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
     img->nextdefsym = dysymtab->nextdefsym;
     img->strtab = strtab;
     img->strsize = symtab->strsize;
-    jl_atomic_store_relaxed(&img->base, (uintptr_t)base);
-    pthread_mutex_lock(&macho_lock);
-    macho_add(img);
-    if (!unwinder_registered) {
-        unwinder_registered = 1;
-        macho_register_unwinder();
-    }
-    pthread_mutex_unlock(&macho_lock);
+    jl_atomic_store_relaxed(&img->hdr.base, (uintptr_t)base);
+    pthread_once(&unwinder_registered, macho_register_unwinder);
+    jl_mapped_image_add(&img->hdr);
     close(fd);
     free(cmds);
     free(segs);

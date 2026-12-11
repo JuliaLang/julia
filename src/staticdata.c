@@ -4404,6 +4404,10 @@ JL_DLLEXPORT void jl_image_unpack_split_zstd(void *handle, jl_image_buf_t *image
 static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
 {
 #ifdef _OS_WINDOWS_
+    void *fbase;
+    const char *fname;
+    if (jl_pe_dladdr(addr, &fbase, &fname))
+        return (intptr_t)fbase;
     // an HMODULE is the load address of the module
     return (intptr_t)jl_find_dynamic_library_by_addr((void*)addr, /* throw_err */ 0, /* close */ 0);
 #else
@@ -5386,12 +5390,17 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
 
 static void *jl_dlopen_pkgimage(const char *fname) JL_CANSAFEPOINT
 {
-#ifdef _OS_DARWIN_
-    // skip dyld, whose cost per library grows with the number already loaded
+#if defined(_OS_DARWIN_) || (defined(_OS_WINDOWS_) && defined(_CPU_X86_64_))
     const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
     if (!env || !env[0] || strcmp(env, "0") == 0) {
         char err[256];
+#ifdef _OS_DARWIN_
+        // skip dyld, whose cost per library grows with the number already loaded
         void *handle = jl_macho_dlopen(fname, err, sizeof(err));
+#else
+        // skip the Windows loader, which has a code integrity policy judge every new image
+        void *handle = jl_pe_dlopen(fname, err, sizeof(err));
+#endif
         if (!handle)
             jl_errorf("could not load package image \"%s\"\n%s", fname, err);
         return handle;
