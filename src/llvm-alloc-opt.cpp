@@ -271,7 +271,9 @@ void Optimizer::optimizeAll()
             removeAlloc(orig);
             continue;
         }
-        bool has_unboxed = use_info.has_unknown_unboxed;
+        // The header of a Memory (its length and data pointer) is unboxed, and `moveToStack`
+        // writes it even when nothing here accesses it.
+        bool has_unboxed = use_info.has_unknown_unboxed || is_memory;
         bool has_ref = use_info.has_unknown_objref;
         bool has_refaggr = use_info.has_unknown_objrefaggr;
         for (auto memop: use_info.memops) {
