@@ -91,6 +91,20 @@ FORCE_INLINE void ws_queue_pop(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTS
     }
 }
 
+// Pop for a queue that no other thread can steal from
+FORCE_INLINE void ws_queue_pop_nosteal(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
+{
+    int64_t b = jl_atomic_load_relaxed(&q->bottom) - 1;
+    if (__likely(jl_atomic_load_relaxed(&q->top) <= b)) {
+        ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
+        jl_atomic_store_relaxed(&q->bottom, b);
+        memcpy(dest, ary->buffer + (b & ary->mask) * eltsz, eltsz);
+    }
+    else {
+        memset(dest, 0, eltsz);
+    }
+}
+
 static inline void ws_queue_steal_from(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
 {
     int64_t t = jl_atomic_load_acquire(&q->top);
