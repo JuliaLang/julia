@@ -1333,12 +1333,8 @@ else
 LIBLMDB := $(build_libdir)/liblmdb.a
 endif
 
-# framehop-backed unwinder (opt-in via USE_FRAMEHOP=1). When enabled on a supported
-# (os, arch), this defines JL_ENABLE_FRAMEHOP (so stackwalk.c routes the backtrace cursor
-# to framehop) and links the libframehopunwind built by deps/framehopunwind.mk. libunwind
-# stays linked (unw_getcontext, and JIT registration + proc-info lookup in debuginfo.cpp
-# still use it). The arch is further
-# gated by the JL_USE_FRAMEHOP predicate in julia_internal.h (x86_64/aarch64 only).
+# USE_FRAMEHOP=1 unwinds with the libframehopunwind built by deps/framehopunwind.mk. On
+# Linux and FreeBSD the runtime then does not link libunwind.
 # DO NOT MERGE: default USE_FRAMEHOP to 1 on supported platforms so every CI
 # pipeline exercises the framehop unwinder. Unsupported combinations keep 0 so
 # they don't trip the $(error) gates below; musl is skipped because
@@ -1358,7 +1354,7 @@ USE_FRAMEHOP ?= 0
 FRAMEHOPUNWIND :=
 ifeq ($(USE_FRAMEHOP), 1)
 ifneq ($(DISABLE_LIBUNWIND), 0)
-$(error USE_FRAMEHOP=1 requires libunwind (framehop replaces only the backtrace cursor) — unset DISABLE_LIBUNWIND)
+$(error USE_FRAMEHOP=1 cannot be combined with DISABLE_LIBUNWIND, which disables backtraces)
 endif
 ifeq ($(findstring $(OS),Linux FreeBSD Darwin),)
 $(error USE_FRAMEHOP=1 is not supported on OS=$(OS) (supported: Linux, FreeBSD, Darwin))
@@ -1368,6 +1364,9 @@ $(error USE_FRAMEHOP=1 is not supported on ARCH=$(ARCH) (supported: x86_64, aarc
 endif
 FRAMEHOPUNWIND := -lframehopunwind
 JCPPFLAGS_COMMON += -DJL_ENABLE_FRAMEHOP
+ifneq ($(OS), Darwin)
+LIBUNWIND :=
+endif
 endif
 
 ifeq ($(origin LLVM_CONFIG), undefined)

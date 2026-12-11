@@ -2025,10 +2025,7 @@ typedef struct {
     int inlined;
 } jl_frame_t;
 
-// framehop-backed unwinding (opt-in). The build defines JL_ENABLE_FRAMEHOP to turn this
-// on; JL_USE_FRAMEHOP is then derived for the (os, arch) combinations framehop supports.
-// When off, everything below is byte-for-byte the existing libunwind/dbghelp path.
-// Requires libunwind (the framehop path lives in the !JL_DISABLE_LIBUNWIND branch below).
+// The build defines JL_ENABLE_FRAMEHOP to unwind with framehop where it is supported.
 #if !defined(JL_USE_FRAMEHOP) && defined(JL_ENABLE_FRAMEHOP) && !defined(JL_DISABLE_LIBUNWIND)
 #  if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || defined(_OS_DARWIN_)) && (defined(_CPU_X86_64_) || defined(_CPU_AARCH64_))
 #    define JL_USE_FRAMEHOP 1
@@ -2053,32 +2050,35 @@ extern JL_DLLEXPORT uv_mutex_t jl_dll_notify_lock;
 extern JL_DLLEXPORT uv_mutex_t jl_in_stackwalk;
 JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #elif !defined(JL_DISABLE_LIBUNWIND)
-// This gives unwind only local unwinding options ==> faster code
-#  define UNW_LOCAL_ONLY
-#pragma GCC visibility push(default)
-#  include <libunwind.h>
-#pragma GCC visibility pop
-typedef unw_context_t bt_context_t;
-// framehop integration is additive: libunwind stays linked (unw_getcontext, and JIT
-// registration and proc-info lookup in debuginfo.cpp still use it), but the backtrace
-// cursor is framehop's. On
-// Linux/FreeBSD unw_context_t == ucontext_t, so jl_unw_init can extract framehop's
-// registers straight from a bt_context_t.
 #  ifdef JL_USE_FRAMEHOP
-// Default visibility so the fh_* references bind to the shared libframehopunwind
-// (Julia builds with -fvisibility=hidden; same treatment as libunwind.h above).
+// Default visibility, as the runtime is built with -fvisibility=hidden.
 #    pragma GCC visibility push(default)
 #    include "framehopunwind.h"
 #    pragma GCC visibility pop
 extern const size_t jl_guard_size;
 extern uintptr_t jl_unw_thread0_stack_lo;
-void jl_unw_init_pools(void) JL_NOTSAFEPOINT;
 extern uintptr_t jl_unw_thread0_stack_hi;
+void jl_unw_init_pools(void) JL_NOTSAFEPOINT;
 typedef fh_cursor bt_cursor_t;
-#  else
-typedef unw_cursor_t bt_cursor_t;
 #  endif
-#  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
+#  if defined(JL_USE_FRAMEHOP) && !defined(_OS_DARWIN_)
+// libunwind is not linked.
+#    include <ucontext.h>
+typedef ucontext_t bt_context_t;
+#  else
+// This gives unwind only local unwinding options ==> faster code
+#    define UNW_LOCAL_ONLY
+#pragma GCC visibility push(default)
+#    include <libunwind.h>
+#pragma GCC visibility pop
+#    define JL_HAVE_LIBUNWIND 1
+typedef unw_context_t bt_context_t;
+#    ifndef JL_USE_FRAMEHOP
+typedef unw_cursor_t bt_cursor_t;
+#    endif
+#  endif
+#  if defined(JL_HAVE_LIBUNWIND) && \
+      (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
 // on a newer release

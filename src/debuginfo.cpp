@@ -771,7 +771,7 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
     bool needs_name = name && (!*name || untrusted_dladdr);
     // Try platform specific methods first since they are usually faster
     if (needs_saddr) {
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
+#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_HAVE_LIBUNWIND)
         unw_proc_info_t pip;
         // Seems that libunwind may return NULL IP depending on what info it finds...
         if (unw_get_proc_info_by_ip(unw_local_addr_space, pointer,
@@ -1193,7 +1193,7 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
     llvm::DIContext *context = NULL;
     uint64_t slide;
     bool isImage;
-    void *saddr;
+    void *saddr = NULL;
     uint64_t fbase;
     if (!jl_dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, &frame0->func_name, &frame0->file_name)) {
         frame0->fromC = 1;
@@ -1652,13 +1652,6 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
         _U_dyn_register(di);
     });
 
-#ifdef JL_USE_FRAMEHOP
-    // Also register with framehop (the backtrace unwinder). [start_ip, end_ip) is the code
-    // range already computed above. framehop reads the .eh_frame bytes in place, so Addr
-    // must stay valid until deregister_eh_frames. framehop's readers take no locks, so this
-    // needs neither the profile lock nor blocked signals.
-    fh_register_jit(Addr, Size, (uint64_t)start_ip, (uint64_t)end_ip);
-#endif
 }
 
 void deregister_eh_frames(uint8_t *Addr, size_t Size)
@@ -1669,10 +1662,27 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // Deregistering with our unwinder (_U_dyn_cancel) requires a lookup table
     // to find the allocated entry above (or looking into libunwind's internal
     // data structures).
-#ifdef JL_USE_FRAMEHOP
-    // framehop keys JIT modules by .eh_frame address, so Addr is enough to deregister.
+}
+
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+    // For C++ exceptions.
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+    // framehop reads the bytes in place, so they must stay valid until
+    // deregister_eh_frames, and until the walks running at that time finish.
+    fh_register_jit_auto(Addr, Size);
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
     fh_deregister_jit_eh_frame(Addr);
-#endif
 }
 
 #else

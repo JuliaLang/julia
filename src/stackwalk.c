@@ -19,12 +19,21 @@
 uv_mutex_t jl_in_stackwalk;
 uv_mutex_t jl_dll_notify_lock;
 #define jl_unw_get(context) (RtlCaptureContext(context), 0)
+#elif defined(JL_USE_FRAMEHOP)
+#define jl_unw_get(context) (fh_capture_context(context), 0)
 #elif !defined(JL_DISABLE_LIBUNWIND)
-// Also used under JL_USE_FRAMEHOP: libunwind stays linked and unw_getcontext fills a
-// bt_context_t (== ucontext_t) that jl_unw_init converts to framehop registers.
 #define jl_unw_get(context) unw_getcontext(context)
 #else
 int jl_unw_get(void *context) { return -1; }
+#endif
+
+// What `jl_unw_get` fills, and the start of a walk from it.
+#if defined(JL_USE_FRAMEHOP)
+typedef fh_context jl_unw_here_t;
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int from_signal_handler) JL_NOTSAFEPOINT;
+#else
+typedef bt_context_t jl_unw_here_t;
+#define jl_unw_init_here jl_unw_init
 #endif
 
 // Release the cursor's resources when stepping is finished. framehop cursors own a pooled
@@ -327,13 +336,13 @@ size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsize,
 NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
     jl_unw_refresh();
-    bt_context_t context;
+    jl_unw_here_t context;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
     if (r < 0)
         return 0;
     bt_cursor_t cursor;
-    if (!jl_unw_init(&cursor, &context, 0))
+    if (!jl_unw_init_here(&cursor, &context, 0))
         return 0;
     if (maxsize == 0) {
         jl_unw_fini(&cursor);
@@ -352,12 +361,11 @@ NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip
 // dump of a fatal signal: framehop does not rescan the loaded libraries or allocate.
 static NOINLINE size_t rec_backtrace_async_safe(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
-    bt_context_t context;
-    memset(&context, 0, sizeof(context));
+    jl_unw_here_t context;
     if (maxsize == 0 || jl_unw_get(&context) < 0)
         return 0;
     bt_cursor_t cursor;
-    if (!jl_unw_init(&cursor, &context, 1))
+    if (!jl_unw_init_here(&cursor, &context, 1))
         return 0;
     jl_gcframe_t *pgcstack = jl_pgcstack;
     size_t bt_size = 0;
@@ -417,13 +425,13 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     sp = returnsp ? jl_alloc_array_1d(array_ptr_void_type, 0) : NULL;
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
-    bt_context_t context;
+    jl_unw_here_t context;
     bt_cursor_t cursor;
     memset(&context, 0, sizeof(context));
     jl_unw_refresh();
     int r = jl_unw_get(&context);
     jl_gcframe_t *pgcstack = jl_pgcstack;
-    if (r == 0 && jl_unw_init(&cursor, &context, 0)) {
+    if (r == 0 && jl_unw_init_here(&cursor, &context, 0)) {
         // Skip frame for jl_backtrace_from_here itself
         skip += 1;
         size_t offset = 0;
@@ -1011,7 +1019,7 @@ static void jl_unw_fh_context(fh_context *c, bt_context_t *context) JL_NOTSAFEPO
     // On macOS bt_context_t holds a mach thread state (not a ucontext_t).
     fh_context_from_thread_state(c, (const void*)context);
 #else
-    // On Linux/FreeBSD bt_context_t is a ucontext_t (== unw_context_t).
+    // On Linux/FreeBSD bt_context_t is a ucontext_t.
     fh_context_from_ucontext(c, (const void*)context);
 #endif
 }
@@ -1088,31 +1096,47 @@ static void jl_unw_target_bounds(jl_ptls_t target_ptls, jl_task_t *target_task, 
 }
 
 // `pool`: the slot pool for a walk that cannot allocate, or NULL.
+static int jl_unw_init_fh(bt_cursor_t *cursor, fh_context *c,
+                          jl_ptls_t target_ptls, jl_task_t *target_task,
+                          const int *pool) JL_NOTSAFEPOINT
+{
+    // r[1] is the stack pointer.
+    uint64_t bounds[4];
+    jl_unw_target_bounds(target_ptls, target_task, (uintptr_t)c->r[1], bounds);
+    if (pool == NULL)
+        return fh_cursor_init(cursor, c, bounds[0], bounds[1], bounds[2], bounds[3]) == 0;
+    return fh_cursor_init_no_alloc(cursor, c, bounds[0], bounds[1], bounds[2], bounds[3], *pool) == 0;
+}
+
 static int jl_unw_init_target(bt_cursor_t *cursor, bt_context_t *context,
                               jl_ptls_t target_ptls, jl_task_t *target_task,
                               const int *pool) JL_NOTSAFEPOINT
 {
     fh_context c;
     jl_unw_fh_context(&c, context);
-    // fh_context.r[1] is the captured sp on both supported arches.
-    uint64_t bounds[4];
-    jl_unw_target_bounds(target_ptls, target_task, (uintptr_t)c.r[1], bounds);
-    if (pool == NULL)
-        return fh_cursor_init(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3]) == 0;
-    return fh_cursor_init_no_alloc(cursor, &c, bounds[0], bounds[1], bounds[2], bounds[3], *pool) == 0;
+    return jl_unw_init_fh(cursor, &c, target_ptls, target_task, pool);
+}
+
+// The task whose stack bounds a walk of the calling thread. A root task runs on the
+// thread's own stack, whose bounds framehop has from fh_thread_register.
+static jl_task_t *jl_unw_own_task(void) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct == ct->ptls->root_task)
+        ct = NULL;
+    return ct;
 }
 
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
-    // framehop initializes the cursor from the exact interrupted register snapshot, so the
-    // top frame is handled correctly whether or not it came from a signal handler.
-    // A walk of the calling thread, bounded by its current task's stack. The root task runs
-    // on the thread's own stack, whose bounds framehop already has from fh_thread_register.
-    jl_task_t *ct = jl_get_current_task();
-    if (ct != NULL && ct == ct->ptls->root_task)
-        ct = NULL;
-    return jl_unw_init_target(cursor, context, NULL, ct,
+    return jl_unw_init_target(cursor, context, NULL, jl_unw_own_task(),
                               from_signal_handler ? &jl_unw_signal_pool : NULL);
+}
+
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int from_signal_handler)
+{
+    return jl_unw_init_fh(cursor, context, NULL, jl_unw_own_task(),
+                          from_signal_handler ? &jl_unw_signal_pool : NULL);
 }
 
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
@@ -1703,7 +1727,7 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     if (!jl_ptr_demangle_available())
         return 0;
     __jmp_buf *_ctx = &mctx->__jmpbuf;
-    #if defined(_CPU_AARCH64_)
+    #if defined(_CPU_AARCH64_) && defined(JL_HAVE_LIBUNWIND)
     // Only on aarch64-linux libunwind uses a different struct than system's one:
     // <https://github.com/libunwind/libunwind/blob/e63e024b72d35d4404018fde1a546fde976da5c5/include/libunwind-aarch64.h#L193-L205>.
     struct unw_sigcontext *mc = &c->uc_mcontext;
@@ -1782,7 +1806,11 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // https://github.com/bminor/glibc/blame/master/sysdeps/aarch64/jmpbuf-offsets.h
     // https://github.com/bminor/musl/blame/master/src/setjmp/aarch64/longjmp.s
     // https://github.com/libunwind/libunwind/blob/ec171c9ba7ea3abb2a1383cee2988a7abd483a1f/src/aarch64/unwind_i.h#L62
+    #if defined(JL_HAVE_LIBUNWIND)
     unw_fpsimd_context_t *mcfp = (unw_fpsimd_context_t*)&mc->__reserved;
+    #else
+    struct fpsimd_context *mcfp = (struct fpsimd_context*)&mc->__reserved;
+    #endif
     mc->regs[19] = (*_ctx)[0];
     mc->regs[20] = (*_ctx)[1];
     mc->regs[21] = (*_ctx)[2];
@@ -1797,6 +1825,10 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
+    #if !defined(JL_HAVE_LIBUNWIND)
+    for (int i = 0; i < 8; i++)
+        mcfp->vregs[8 + i] = (*_ctx)[14 + i]; // d8 to d15
+    #else
     mcfp->vregs[7] = (*_ctx)[14]; // aka d8
     mcfp->vregs[8] = (*_ctx)[15]; // aka d9
     mcfp->vregs[9] = (*_ctx)[16]; // aka d10
@@ -1805,6 +1837,7 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mcfp->vregs[12] = (*_ctx)[19]; // aka d13
     mcfp->vregs[13] = (*_ctx)[20]; // aka d14
     mcfp->vregs[14] = (*_ctx)[21]; // aka d15
+    #endif
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);
