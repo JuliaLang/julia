@@ -108,6 +108,7 @@ typedef struct jl_varbinding_t {
     // 1 - var.ub = ub; return var
     // 2 - var.lb = lb; return ub
     int8_t constraintkind;
+    int8_t constraint_used; // `constraintkind` decided how this variable was intersected
     int8_t intvalued; // intvalued: must be integer-valued; i.e. occurs as N in Vararg{_,N}
     int8_t limited;
     int8_t intersected; // whether this variable has been intersected
@@ -3674,7 +3675,22 @@ static int concrete_min(jl_value_t *t)
     if (jl_is_some_Type(t))
         return 0; // Type{T}/TypeEgal{T} may have the concrete supertype `typeof(T)`, so don't try to handle them here
     if (jl_is_datatype(t)) {
-        return jl_is_concrete_type(t) ? 1 : 2;
+        if (jl_is_concrete_type(t))
+            return 1;
+        if (jl_is_tuple_type(t)) {
+            // covariant, so an element with a concrete supertype may give the tuple one
+            int count = 1;
+            size_t i, np = jl_nparams(t);
+            for (i = 0; i < np; i++) {
+                int n = concrete_min(jl_tparam(t, i));
+                if (n > 1)
+                    return n;
+                if (n == 0)
+                    count = 0;
+            }
+            return count;
+        }
+        return 2;
     }
     if (jl_is_vararg(t))
         return 0;
@@ -4769,6 +4785,7 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         set_bound(&bb->ub, ub, b, e);
         return (jl_value_t*)b;
     }
+    bb->constraint_used = 1;
     if (bb->constraintkind == 1) {
         if (!jl_is_some_Type(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
             // this branch is a fast path if there are no `Type`s and not needed for correctness
@@ -5448,6 +5465,37 @@ static int unionall_always_cov(jl_unionall_t *u, jl_param_pos_t param) JL_NOTSAF
                                 never_occurs_in_inside_ub(u->body, u->var));
 }
 
+// Record what `restore_env` does not reset: whether each variable is concrete,
+// and how many inner variables it has.
+static void snapshot_env_extra(jl_stenv_t *e, int8_t *concrete, size_t *ninner) JL_NOTSAFEPOINT
+{
+    int i = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
+        concrete[i] = v->concrete;
+        ninner[i] = v->innervars ? jl_array_nrows(v->innervars) : 0;
+    }
+}
+
+// Whether every variable in `e` has the bounds `se` saved and is otherwise as
+// `snapshot_env_extra` found it.
+static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const int8_t *concrete, const size_t *ninner) JL_NOTSAFEPOINT
+{
+    jl_value_t **roots = NULL;
+    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
+        roots = jl_svec_data((jl_svec_t*)se->roots[0]);
+    else if (se->gcframe.nroots)
+        roots = se->roots;
+    if (roots == NULL)
+        return e->vars == NULL;
+    int i = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
+        if (v->lb != roots[3*i] || v->ub != roots[3*i + 1] || (jl_value_t*)v->innervars != roots[3*i + 2] ||
+            v->concrete != concrete[i] || (v->innervars ? jl_array_nrows(v->innervars) : 0) != ninner[i])
+            return 0;
+    }
+    return 1;
+}
+
 static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     jl_value_t *res = NULL;
@@ -5464,6 +5512,10 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.prev = e->vars;
     JL_GC_PUSH4(&res, &vb.lb, &vb.ub, &vb.innervars);
     save_env(e, &se, 1);
+    int envlen = current_env_length(e);
+    int8_t *outer_concrete = (int8_t*)alloca(envlen);
+    size_t *outer_ninner = (size_t*)alloca(envlen * sizeof(size_t));
+    snapshot_env_extra(e, outer_concrete, outer_ninner);
     int noinv = !body_occurs_inv;
     if (is_leaf_typevar(u->var) && noinv && unionall_always_cov(u, param))
         vb.constraintkind = 1;
@@ -5483,6 +5535,16 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
         else if (cov_count(&vb) && vb.occurs < 2 && noinv && never_occurs_in_inside_ub(u->body, u->var))
             vb.constraintkind = 1;
         int reintersection = constraint1 != vb.constraintkind || vb.concrete || (vb.occurs_inv == 1 && vb.occurs > 1);
+        // If only `constraintkind` changed but the first pass never consulted it and left
+        // every bound as it found it, the second pass would start from the same state and
+        // repeat the first. Skipping it keeps nested variables from doubling the work each (#65566).
+        if (reintersection && constraint1 != vb.constraintkind && !vb.concrete &&
+            !(vb.occurs_inv == 1 && vb.occurs > 1) && !vb.constraint_used && !vb.intvalued &&
+            vb.max_offset == -1 && vb.innervars == NULL && !vb.pinned && !vb.widened_to_kind &&
+            !vb.lb_certainty && !vb.lb_required && !vb.lb_spell &&
+            vb.lb == u->var->lb && vb.ub == u->var->ub &&
+            env_unchanged_since(e, &se, outer_concrete, outer_ninner))
+            reintersection = 0;
         if (reintersection) {
             if (constraint1 == 1) {
                 vb.lb = vb.var->lb;

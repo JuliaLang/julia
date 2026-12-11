@@ -90,6 +90,10 @@ size_t isLegalHA(jl_datatype_t *dt, Type *&base, LLVMContext &ctx) const JL_CANS
 
         size_t parent_members = jl_datatype_nfields(dt);
         for (size_t i = 0; i < parent_members; ++i) {
+            // a zero-size field adds no member, and its declared type may be
+            // `Type{Union{}}`, which is not a DataType
+            if (jl_field_size(dt, i) == 0)
+                continue;
             jl_datatype_t *fdt = (jl_datatype_t*)jl_field_type(dt,i);
             if (!jl_is_datatype(fdt))
                 return 0;
@@ -280,6 +284,12 @@ Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const
 
     Type *T = Type::getIntNTy(ctx, align*8);
     return ArrayType::get(T, (jl_datatype_size(dt) + align - 1) / align);
+}
+
+bool caller_extends_param(unsigned nbits, const Triple &TT) const override
+{
+    // AAPCS stage B extends sub-word integers to a full word.
+    return nbits < 32;
 }
 
 };

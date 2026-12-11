@@ -2518,8 +2518,8 @@ end
         proj2 = joinpath(tmpdir, "proj2")
         mkpath(proj1)
         mkpath(proj2)
-        write(joinpath(proj1, "Project.toml"), "syntax.julia_version = \"1.13\"\n")
-        write(joinpath(proj2, "Project.toml"), "syntax.julia_version = \"1.14\"\n")
+        write(joinpath(proj1, "Project.toml"), "julia.edition = \"1.13\"\n")
+        write(joinpath(proj2, "Project.toml"), "julia.edition = \"1.14\"\n")
         found_113 = found_114 = false
 
         old_active_project = Base.ACTIVE_PROJECT[]

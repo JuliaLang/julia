@@ -949,6 +949,7 @@ void push_edge(jl_array_t *list, jl_value_t *invokesig, jl_code_instance_t *call
 void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t old_flags);
 
 JL_DLLEXPORT void jl_add_method_root(jl_method_t *m, jl_module_t *mod, jl_value_t* root) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_method_has_root(jl_method_t *m, jl_value_t *root) JL_CANSAFEPOINT;
 void jl_append_method_roots(jl_method_t *m, uint64_t modid, jl_array_t* roots) JL_CANSAFEPOINT;
 int get_root_reference(rle_reference *rr, jl_method_t *m, size_t i) JL_NOTSAFEPOINT;
 jl_value_t *lookup_root(jl_method_t *m, uint64_t key, int index) JL_NOTSAFEPOINT;
@@ -1416,6 +1417,7 @@ enum jl_type_walk_pos {
     JL_WALK_TYPEEGAL  = 1 << 3, // under a `TypeEgal{}` parameter
     JL_WALK_UNIONALL  = 1 << 4, // under the bounds or body of a UnionAll met during the walk
     JL_WALK_UB        = 1 << 5, // under the upper bound of a UnionAll met during the walk
+    JL_WALK_LB        = 1 << 6, // under the lower bound of a UnionAll met during the walk
 };
 typedef int (*jl_type_visit_t)(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
 
@@ -1456,7 +1458,7 @@ FORCE_INLINE int jl_type_walk_node(jl_value_t *t, int pos, jl_typeenv_t *binders
             jl_unionall_t *ua = (jl_unionall_t*)t;
             pos |= JL_WALK_UNIONALL;
             if (ua->var->lb != jl_bottom_type) {
-                r = walk(ua->var->lb, pos, binders, ctx);
+                r = walk(ua->var->lb, pos | JL_WALK_LB, binders, ctx);
                 if (r)
                     return r;
             }
@@ -1635,10 +1637,18 @@ JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t* v) JL_NOTSAFEPOINT;
 // the range is empty until the sysimage is loaded.
 extern uintptr_t jl_sysimage_start;
 extern uintptr_t jl_sysimage_size;
+// Package images whose heap is read from a .ji are mapped in
+// [jl_pkgimage_range_start, jl_pkgimage_range_start + jl_pkgimage_range_size),
+// which holds nothing else. The size is 0 where no range could be reserved.
+extern uintptr_t jl_pkgimage_range_start;
+extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image) JL_CANSAFEPOINT;
+int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
 void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
@@ -2444,6 +2454,7 @@ jl_sym_t *_jl_symbol(const char *str, size_t len) JL_NOTSAFEPOINT;
 // means by destroying some old state before we start destroying that state in atexit hooks.
 void post_boot_hooks(void) JL_CANSAFEPOINT;
 int obviously_disjoint(jl_value_t *a, jl_value_t *b, int specificity) JL_NOTSAFEPOINT;
+int tname_intersection(jl_value_t *a, jl_typename_t *bname, int8_t tparam) JL_NOTSAFEPOINT;
 JL_CALLABLE(jl_f_opaque_closure_call) JL_CANSAFEPOINT;
 uint_t bindingkey_hash(size_t idx, jl_value_t *data);
 uint_t speccache_hash(size_t idx, jl_value_t *data);

@@ -653,6 +653,20 @@ jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint32_t editio
 }
 
 
+// Policy check (like method overwriting during precompilation, see gf.c): refuse to
+// redefine a constant, e.g. by a second `const`, `struct` or `module` definition of the
+// same name with a different value, which is most likely a duplicate `include`. This does
+// not apply to explicit binding changes such as `Base.delete_binding`.
+static void check_precompile_const_redefinition(jl_binding_t *b) JL_CANSAFEPOINT
+{
+    if (!(jl_options.incremental && jl_generating_output()))
+        return;
+    jl_printf(JL_STDERR, "ERROR: Redefinition of constant `%s.%s` is not permitted during Module precompilation "
+              "(check for duplicate calls to `include`). Use `__precompile__(false)` to opt-out of precompilation.\n",
+              jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
+    jl_throw(jl_precompilable_error);
+}
+
 // Precondition: world_counter_lock is held
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
     jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val,
@@ -677,6 +691,12 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
             if (val == old || (val && old && jl_egal(val, old))) {
                 new_bpart = bpart;
                 break;
+            }
+            // Giving a value to `const x` (declared without one) is not a redefinition
+            if (kind != PARTITION_KIND_UNDEF_CONST) {
+                // Report the semantic restriction (on closed modules) before the policy one
+                check_safe_newbinding(b->globalref->mod, b->globalref->name);
+                check_precompile_const_redefinition(b);
             }
         } else if (jl_bkind_is_some_explicit_import(kind)) {
             jl_errorf("cannot declare %s.%s constant; it was already declared as an import",
@@ -1626,6 +1646,10 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
         jl_atomic_store_relaxed(&to->has_reexports, 1);
     }
 
+    // Adding a using can change name resolution without replacing an existing binding.
+    if (to != jl_main_module)
+        jl_image_binding_replaced(to, new_world);
+
     JL_UNLOCK(&to->lock);
 
     // Go through all exported bindings. If we have a binding for this in the
@@ -1971,7 +1995,6 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked(jl_binding_t *b,
         new_world);
 }
 
-extern JL_DLLEXPORT _Atomic(size_t) jl_first_image_replacement_world;
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, size_t kind, size_t new_world)
 {
@@ -1991,17 +2014,13 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
                       jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
     }
 
-    // Check if this is a replacing a binding in the system or a package image.
-    // Until the first such replacement, we can fast-path validation.
-    // For these purposes, we consider the `Main` module to be a non-sysimg module.
-    // This is legal, because we special case the `Main` in check_safe_import_from.
-    if (jl_object_in_image((jl_value_t*)b) && b->globalref->mod != jl_main_module && jl_atomic_load_relaxed(&jl_first_image_replacement_world) == ~(size_t)0) {
+    // Record binding replacements in system and package images so dependent images
+    // use full validation. Exclude `Main`, which check_safe_import_from handles separately.
+    if (b->globalref->mod != jl_main_module && jl_image_binding_replaced(b->globalref->mod, new_world)) {
         // During incremental compilation replacement of image bindings is forbidden;
         // We use this to avoid inserting backedges while loading pkgimages.
-        // `check_safe_newbinding` checks an equivalent condition on `b->globalref->mod`,
-        // but doesn't quite query `jl_object_in_image`, so assert here to be extra sure.
+        // This also follows from check_safe_newbinding's check on `b->globalref->mod`.
         assert(!(jl_options.incremental && jl_generating_output()));
-        jl_atomic_store_relaxed(&jl_first_image_replacement_world, new_world);
     }
 
     assert(jl_atomic_load_relaxed(&b->partitions) == old_bpart);

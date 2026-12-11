@@ -645,7 +645,8 @@ JL_CALLABLE(jl_f_sizeof)
             else
                 jl_errorf("Argument is an incomplete %s type and does not have a definite size.", jl_symbol_name(dx->name->name));
         }
-        if (jl_is_layout_opaque(dx->layout)) // includes all GenericMemory{kind,T}
+        if (jl_is_genericmemory_type(dx) ||    // non-concrete ones have no layout
+            jl_is_layout_opaque(dx->layout))
             jl_errorf("Type %s does not have a definite size.", jl_symbol_name(dx->name->name));
         return jl_box_long(jl_datatype_size(x));
     }
@@ -1977,8 +1978,8 @@ static int is_nestable_type_param(jl_value_t *t)
         size_t i, l = jl_nparams(t);
         for (i = 0; i < l; i++) {
             jl_value_t *pi = jl_tparam(t, i);
-            if (!(pi == (jl_value_t*)jl_symbol_type || jl_isbits(pi) || is_nestable_type_param(pi) ||
-        jl_is_module(pi)))
+            if (!(pi == (jl_value_t*)jl_symbol_type || pi == (jl_value_t*)jl_module_type ||
+                  jl_isbits(pi) || is_nestable_type_param(pi)))
                 return 0;
         }
         return 1;

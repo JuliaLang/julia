@@ -3397,6 +3397,21 @@ let X = Tuple{Vector{M62174{D,F,V,A}} where {D,F,V<:P62174{D},A<:P62174{F}}},
     @test p[4].ub.parameters[1] === p[2]
 end
 
+# a tuple of `TypeEgal`s is not concrete, but has a concrete supertype
+let Y = (Tuple{Vararg{T}} where T)
+    for X in (Tuple{Tuple{Core.TypeEgal{Int}}, Tuple{DataType}},
+              Tuple{Tuple{Int, Tuple{Core.TypeEgal{Int}}}, Tuple{Int, Tuple{DataType}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Tuple{Integer}, Tuple{Int}},
+              Tuple{Tuple{Integer, Core.TypeEgal{Int}}, Tuple{Int, DataType}})
+        @test !(X <: Y)
+        @test obvious_subtype_33136(X, Y) === false
+    end
+end
+
 # Static-parameter values must not contain method variables left unresolved by dependent bounds.
 struct DependentSparams57427{N, Tup}
     DependentSparams57427{N, Tup}() where {N, Tuple{Vararg{Nothing, N}} <: Tup <: Tuple{Vararg{Nothing, N}}} = new{N, Tup}()
@@ -3859,4 +3874,14 @@ end
 @testset "intersection requiring T == Tuple{T}" begin
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
+end
+
+# issue #65566: each variable of a `Union` member used to be intersected twice, nested
+struct Cache65566{P, M} end
+struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
+let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
+            a1, b1, c1, d1, e1, f1, g1, h1, i1, j1, C1 <: Cache65566{Problem65566{a1, b1, c1, d1, e1, f1, g1, h1, i1, j1}, Int},
+            a2, b2, c2, d2, e2, f2, g2, h2, i2, j2, C2 <: Cache65566{Problem65566{a2, b2, c2, d2, e2, f2, g2, h2, i2, j2}, Int}},
+    B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
+    @test @elapsed(typeintersect(A, B)) < 10
 end

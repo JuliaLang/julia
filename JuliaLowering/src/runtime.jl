@@ -372,20 +372,19 @@ function is_defined_and_owned_global(mod, name, world::UInt=Base.get_world_count
     return _invoke_in_world(world, Base.binding_kind, mod, name) === Base.PARTITION_KIND_GLOBAL
 end
 
-function lookup_method_instance(@nospecialize(func), args::Vector{Any}, world::Integer)
-    allargs = Any[func]
-    append!(allargs, args)
-    mi = @ccall jl_method_lookup(allargs::Ptr{Any}, length(allargs)::Csize_t,
-                                 world::Csize_t)::Ptr{Cvoid}
-    return mi == C_NULL ? nothing : unsafe_pointer_to_objref(mi)
-end
-
-# Like `Base.methods()` but with world age support
-function methods_in_world(func, arg_sig, world, err_ex)
+function macro_method(func, arg_sig, world, err_ex)
+    if world == typemax(UInt)
+        world = ccall(:jl_is_in_pure_context, Int8, ()) != 0 ?
+            # wrong, terrible hack, see #65558
+            Core._call_in_world_total(typemax(UInt), Base.tls_world_age) :
+            # still reached by Meta.lower and others; TODO deprecate
+            world = Base.get_world_counter()
+    end
     out = Base._methods(func, arg_sig, -1, world)
     @jl_assert(out isa Vector{Any},
                (err_ex, string(
                    "Base._methods returned non-vector;",
                    " bad world age provided? (", world, ")")))
     out::Vector{Any}
+    isempty(out) ? nothing : (out[1]::Core.MethodMatch).method
 end

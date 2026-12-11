@@ -3767,15 +3767,19 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
             continue;
         if (!*has_ambiguity) {
             jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(t, idx);
-            region = jl_type_intersection(ti, (jl_value_t*)matc2->spec_types);
             // A match's region can lose a constraint its signature imposes
-            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so keep
-            // re-intersecting with the signatures to try to eliminate the
+            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so intersect
+            // both regions with both signatures to try to eliminate the
             // intersection before setting the (potentially costly) ambiguity flag.
+            // Start with `m2->sig`: intersecting the two regions first can give a
+            // `Union` of variables whose bounds mention many outer variables, and
+            // intersecting that with a signature with dependent bounds is very
+            // slow (#65566).
+            region = jl_type_intersection(ti, (jl_value_t*)m2->sig);
+            if (region != jl_bottom_type)
+                region = jl_type_intersection(region, (jl_value_t*)matc2->spec_types);
             if (region != jl_bottom_type)
                 region = jl_type_intersection(region, (jl_value_t*)m->sig);
-            if (region != jl_bottom_type)
-                region = jl_type_intersection(region, (jl_value_t*)m2->sig);
             if (region == jl_bottom_type) {
                 // The pair is recorded as overlapping, but not anywhere inside
                 // this query, so nothing here can dispatch ambiguously between
@@ -5127,37 +5131,6 @@ jl_value_t *jl_get_specialization1(jl_tupletype_t *types, size_t world)
     return mi;
 }
 
-// A compile request like `precompile(f, (Type{A},))` means the runtime calls it
-// denotes, and a closed type-valued argument keys runtime dispatch by egality:
-// narrow such slots to the dispatch spelling `TypeEgal{A}` (#61323). `Type{Union{}}`
-// stays: the bottom object is the unique instance of its `Type`.
-static jl_tupletype_t *egal_normalize_hint_types(jl_tupletype_t *types JL_PROPAGATES_ROOT) JL_CANSAFEPOINT
-{
-    jl_svec_t *newparams = NULL;
-    JL_GC_PUSH1(&newparams);
-    size_t i, np = jl_nparams(types);
-    for (i = 0; i < np; i++) {
-        jl_value_t *elt = jl_tparam(types, i);
-        if (!jl_is_vararg(elt)) {
-            if (elt == (jl_value_t*)jl_typeofbottom_type) {
-                if (!newparams)
-                    newparams = jl_svec_copy(types->parameters);
-                jl_svecset(newparams, i, jl_wrap_Type(jl_bottom_type));
-            }
-            else if (jl_is_typeeq(elt) && !jl_has_free_typevars(elt) &&
-                     jl_typeeq_T(elt) != jl_bottom_type) {
-                if (!newparams)
-                    newparams = jl_svec_copy(types->parameters);
-                jl_svecset(newparams, i, jl_wrap_TypeEgal(jl_typeeq_T(elt)));
-            }
-        }
-    }
-    if (newparams)
-        types = (jl_tupletype_t*)jl_apply_tuple_type(newparams, 1);
-    JL_GC_POP();
-    return types;
-}
-
 // Try to get a MethodInstance for a precompile() call. This uses a special kind of lookup that
 // tries to find a method for which the requested signature is compileable.
 JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *types JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT
@@ -5170,15 +5143,11 @@ JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *type
     size_t min_valid2 = 1;
     size_t max_valid2 = ~(size_t)0;
     int ambig = 0;
-    jl_value_t *matches = NULL;
-    JL_GC_PUSH2(&types, &matches);
-    types = egal_normalize_hint_types(types);
-    matches = jl_matching_methods(types, jl_nothing, -1, 0, world, &min_valid2, &max_valid2, &ambig);
+    jl_value_t *matches = jl_matching_methods(types, jl_nothing, -1, 0, world, &min_valid2, &max_valid2, &ambig);
     size_t i, n = jl_array_nrows(matches);
-    if (n == 0) {
-        JL_GC_POP();
+    if (n == 0)
         return jl_nothing;
-    }
+    JL_GC_PUSH1(&matches);
     jl_method_match_t *match = NULL;
     if (n == 1) {
         match = (jl_method_match_t*)jl_array_ptr_ref(matches, 0);
@@ -5242,12 +5211,8 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
 
 JL_DLLEXPORT void jl_compile_method_sig(jl_method_t *m, jl_value_t *types, jl_svec_t *env, size_t world)
 {
-    JL_GC_PUSH1(&types);
-    if (jl_is_datatype(types))
-        types = (jl_value_t*)egal_normalize_hint_types((jl_tupletype_t*)types);
     jl_method_instance_t *mi = jl_specializations_get_linfo(m, types, env);
     jl_compile_method_instance(mi, NULL, world);
-    JL_GC_POP();
 }
 
 JL_DLLEXPORT int jl_is_compilable(jl_tupletype_t *types) JL_CANSAFEPOINT

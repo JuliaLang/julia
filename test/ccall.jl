@@ -198,6 +198,50 @@ end
 test_struct1(Struct1)
 test_struct1(Struct1I)
 
+# the zero-size `Type{Union{}}` field leaves the C layout of `struct1`
+struct Struct1TypeofBottom
+    x::Float32
+    z::Type{Union{}}
+    y::Float64
+end
+let a = Struct1TypeofBottom(1.5f0, Union{}, 2.5)
+    x = ccall((:test_1, libccalltest), Struct1TypeofBottom, (Struct1TypeofBottom, Float32), a, 0.25f0)
+    @test (x.x, x.y) === (1.75f0, 2.0)
+end
+
+# zero-size fields leave `struct15` a homogeneous floating-point aggregate
+struct Struct15ZeroSize
+    z::Type{Union{}}
+    x::Float64
+    n::Nothing
+    y::Float64
+end
+let a = Struct15ZeroSize(Union{}, 1.5, nothing, 2.5)
+    x = ccall((:test_15, libccalltest), Struct15ZeroSize, (Struct15ZeroSize, Float64), a, 0.25)
+    @test (x.x, x.y) === (1.75, 2.0)
+end
+
+# a struct of `VecElement`s that is not a tuple is no LLVM vector, so `struct19`
+# holds twelve floats, too many for a homogeneous aggregate
+struct FourVecElements
+    a::VecElement{Float32}
+    b::VecElement{Float32}
+    c::VecElement{Float32}
+    d::VecElement{Float32}
+end
+struct Struct19ZeroSize
+    z::Type{Union{}}
+    x::FourVecElements
+    y::FourVecElements
+    w::FourVecElements
+end
+let fourvec(v...) = FourVecElements(map(VecElement, Float32.(v))...),
+    a = Struct19ZeroSize(Union{}, fourvec(1, 2, 3, 4), fourvec(5, 6, 7, 8), fourvec(9, 10, 11, 12)),
+    floats(s) = Float32[getfield(getfield(s, f), i).value for f in (:x, :y, :w) for i in 1:4]
+    x = ccall((:test_19, libccalltest), Struct19ZeroSize, (Struct19ZeroSize, Float32), a, 0.25f0)
+    @test floats(x) == floats(a) .+ 0.25f0 .* [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+end
+
 let a, b, x
     a = Struct1(352.39422f23, 19.287577)
     b = Float32(123.456)
@@ -885,6 +929,17 @@ end
 @test cfunction_sparam_env(nothing, 1, "s") === "s"
 cfunction_undef_sparam_env(::Union{Nothing,Ref{S}}) where {S} = @cfunction(identity, Ptr{Cvoid}, (Ptr{S},))
 @test_throws UndefVarError(:S, :static_parameter) cfunction_undef_sparam_env(nothing)
+
+# closure cfunction which never returns and has no parameter attributes of its own
+let cfun_noreturn_int(@nospecialize f) = @cfunction($f, Union{}, (Int,)),
+    cfun_noreturn_u8(@nospecialize f) = @cfunction($f, Union{}, (UInt8,)),
+    y = 7
+    f = x -> error("got $x $y")
+    cf = cfun_noreturn_int(f)
+    @test_throws ErrorException("got 3 7") GC.@preserve cf ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Union{}, (Int,), 3)
+    cf = cfun_noreturn_u8(f)
+    @test_throws ErrorException("got 3 7") GC.@preserve cf ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Union{}, (UInt8,), 3)
+end
 
 verbose && println("Testing cfunction roundtrip: ")
 
@@ -1787,6 +1842,26 @@ end
 (::CallableSingleton)(x, y) = x + y
 @test ccall(@cfunction(CallableSingleton(), Int, (Int, Int)),
             Int, (Int, Int), 1, 2) === 3
+
+# Most ABIs let a C caller leave the high bits of a small integer argument
+# unspecified, so a cfunction must not assume that they were extended.
+cfun_small_ints(x::UInt8, y::Int16) = Int(x) * 100_000 + Int(y)
+cfun_small_ints_ptr() = @cfunction(cfun_small_ints, Int, (UInt8, Int16))
+if Sys.ARCH in (:x86_64, :i686, :aarch64) && !Sys.isapple()
+    @test ccall(cfun_small_ints_ptr(), Int, (UInt32, UInt32), 0x00018034, 0x00018001) ===
+          cfun_small_ints(0x34, 0x8001 % Int16)
+    let ir = sprint(io -> code_llvm(io, cfun_small_ints_ptr, (); dump_module=true, debuginfo=:none))
+        wrapper = match(r"^define [^\n]*@jlcapi_cfun_small_ints_[^\n]*"m, ir).match
+        @test !contains(wrapper, r"zeroext|signext")
+    end
+end
+# Where the ABI makes the callee extend a small integer result, so must a cfunction.
+cfun_ret_i8(x::Int32) = x % Int8
+cfun_ret_u16(x::Int32) = x % UInt16
+if Sys.isapple() || Sys.ARCH in (:riscv64, :powerpc64le)
+    @test ccall(@cfunction(cfun_ret_i8, Int8, (Int32,)), Int32, (Int32,), 0x00012381) === Int32(-127)
+    @test ccall(@cfunction(cfun_ret_u16, UInt16, (Int32,)), Int32, (Int32,), 0x00018001) === Int32(0x8001)
+end
 
 # 19805
 mutable struct callinfos_19805{FUNC_FT<:Function}

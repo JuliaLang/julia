@@ -119,6 +119,7 @@ Glossary
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 #include "valgrind.h"
@@ -203,7 +204,13 @@ typedef struct {
                              // this one was loaded against, and itself
     _Atomic(size_t) world;   // the world in which the image's methods were activated
                              // (0 until then)
+    _Atomic(uint8_t) binding_replaced; // a binding of one of its modules has been replaced
+    _Atomic(size_t) deps_unreplaced;   // n_images_replaced at the last check that found
+                                     // no replaced bindings in `deps`
 } image_metadata_t;
+
+// number of images with `binding_replaced` set
+static _Atomic(size_t) n_images_replaced;
 
 // readers use a snapshot without passing a safepoint, so free it after the next collection
 static void image_tree_retire(void *snapshot) JL_NOTSAFEPOINT
@@ -233,6 +240,52 @@ static htable_t new_methtables;
 
 uintptr_t jl_sysimage_start = 0;
 uintptr_t jl_sysimage_size = 0;
+
+uintptr_t jl_pkgimage_range_start = 0;
+uintptr_t jl_pkgimage_range_size = 0;
+
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+#define PKGIMAGE_RANGE_RESERVE ((uintptr_t)1 << 36)
+#define PKGIMAGE_RANGE_ALIGN ((uintptr_t)1 << 21) // huge page size
+static uv_once_t pkgimage_range_once = UV_ONCE_INIT;
+static _Atomic(uintptr_t) pkgimage_range_used;
+
+static void pkgimage_range_init(void) JL_NOTSAFEPOINT
+{
+    // the reservation counts toward an address space limit
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur != RLIM_INFINITY)
+        return;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void *p = mmap(NULL, PKGIMAGE_RANGE_RESERVE, PROT_NONE, flags, -1, 0);
+    if (p == MAP_FAILED)
+        return;
+    jl_pkgimage_range_start = LLT_ALIGN((uintptr_t)p, PKGIMAGE_RANGE_ALIGN);
+    jl_pkgimage_range_size = PKGIMAGE_RANGE_RESERVE - PKGIMAGE_RANGE_ALIGN;
+}
+#endif
+
+#ifndef _OS_WINDOWS_
+// Where to map a package image of `size` bytes, or NULL to let the kernel choose.
+static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
+{
+#ifdef _P64
+    uv_once(&pkgimage_range_once, pkgimage_range_init);
+    size = LLT_ALIGN(size, PKGIMAGE_RANGE_ALIGN);
+    if (size > jl_pkgimage_range_size)
+        return NULL;
+    uintptr_t offset = jl_atomic_fetch_add_relaxed(&pkgimage_range_used, size);
+    if (offset > jl_pkgimage_range_size - size)
+        return NULL;
+    return (char*)(jl_pkgimage_range_start + offset);
+#else
+    return NULL;
+#endif
+}
+#endif
 
 // Query if a Julia object is in a permalloc region (due to part of a sys- pkg-image)
 static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT
@@ -301,6 +354,76 @@ JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTS
     size_t world = jl_atomic_load_relaxed(&blobmeta->world);
     assert(world != 0);
     return world;
+}
+
+// Record a binding replacement or new `using` in `m`. Requires world_counter_lock.
+// Return whether `m` belongs to an image; dependent images now require full validation.
+int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = external_blob_metadata((jl_value_t*)m);
+    if (meta == NULL)
+        return 0;
+    if (!jl_atomic_load_relaxed(&meta->binding_replaced)) {
+        // set before the count, which readers load first
+        jl_atomic_store_release(&meta->binding_replaced, 1);
+        if (jl_atomic_load_relaxed(&jl_first_image_replacement_world) == ~(size_t)0)
+            jl_atomic_store_release(&jl_first_image_replacement_world, new_world);
+        jl_atomic_store_release(&n_images_replaced, jl_atomic_load_relaxed(&n_images_replaced) + 1);
+    }
+    return 1;
+}
+
+static int image_binding_replaced(void *meta) JL_NOTSAFEPOINT
+{
+    return meta != EYT_NOTFOUND && meta != NULL &&
+           jl_atomic_load_acquire(&((image_metadata_t*)meta)->binding_replaced);
+}
+
+// Check for replaced bindings in the sysimage and the restored image's dependencies.
+static int depmods_binding_replaced(jl_array_t *depmods) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_acquire(&n_images_replaced) == 0)
+        return 0;
+    if (image_binding_replaced(eyt_tree_range_data(&image_tree, 0)))
+        return 1;
+    for (size_t i = 0, ld = depmods ? jl_array_nrows(depmods) : 0; i < ld; i++) {
+        if (image_binding_replaced(external_blob_metadata(jl_array_ptr_ref(depmods, i))))
+            return 1;
+    }
+    return 0;
+}
+
+// Check for replaced bindings in `image` and its dependencies, including the sysimage.
+// For an unknown image, check whether any image has replaced bindings.
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT
+{
+    size_t n = jl_atomic_load_acquire(&n_images_replaced);
+    if (n == 0)
+        return 0;
+    void *data = eyt_tree_range_data(&image_tree, image);
+    if (data == EYT_NOTFOUND)
+        return 1;
+    image_metadata_t *meta = (image_metadata_t*)data;
+    if (meta->deps == NULL)
+        return 1;
+    if (jl_atomic_load_relaxed(&meta->deps_unreplaced) == n)
+        return 0;
+    for (size_t blob = 0; blob <= image; blob++) {
+        if (bitvector_get(meta->deps, blob) &&
+            image_binding_replaced(eyt_tree_range_data(&image_tree, blob)))
+            return 1;
+    }
+    jl_atomic_store_relaxed(&meta->deps_unreplaced, n);
+    return 0;
+}
+
+// Wait for any ongoing replacement to finish invalidation and publish its world before checking.
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image)
+{
+    JL_LOCK(&world_counter_lock);
+    int replaced = jl_linkage_blob_deps_replaced(image);
+    JL_UNLOCK(&world_counter_lock);
+    return replaced;
 }
 
 JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t *obj) JL_NOTSAFEPOINT
@@ -933,8 +1056,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         }
     }
     if (s->incremental && jl_is_binding_partition(v)) {
-        // Partitions that have ended cannot be reached after loading (they are written
-        // with an empty world range), so leave them out of the chain.
+        // Drop binding partitions that have been replaced. Their world ages
+        // are only meaningful in the current session. The worlds they refer to
+        // will not exist after loading this image, so drop them from the chain.
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
         jl_value_t *next = (jl_value_t*)jl_atomic_load_relaxed(&bpart->next);
         while (next && jl_is_binding_partition(next) &&
@@ -4215,7 +4339,9 @@ static size_t jl_image_read_split_ji(const char *ji_path, void *handle, char **d
         size_t readsize = LLT_ALIGN(jl_image_split_ji_objects_end(&s, size), jl_getpagesize());
         if (readsize > size)
             readsize = size;
-        *dest = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *addr = pkgimage_range_alloc(size);
+        *dest = (char *)mmap(addr, size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | (addr ? MAP_FIXED : 0), -1, 0);
         if (*dest == MAP_FAILED)
             goto error;
         madvise(*dest, readsize, MADV_HUGEPAGE);
@@ -4229,7 +4355,9 @@ static size_t jl_image_read_split_ji(const char *ji_path, void *handle, char **d
         if (ios_readall(&s, *dest, readsize) != readsize)
             goto error;
 #else
-        *dest = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, s.fd, 0);
+        char *addr = pkgimage_range_alloc(size);
+        *dest = (char *)mmap(addr, size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | (addr ? MAP_FIXED : 0), s.fd, 0);
         if (*dest == MAP_FAILED)
             goto error;
 #endif
@@ -4901,7 +5029,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
         }
     }
     if (s.incremental) {
-        int no_replacement = jl_atomic_load_relaxed(&jl_first_image_replacement_world) == ~(size_t)0;
+        int no_replacement = !depmods_binding_replaced(depmods);
         for (size_t i = 0; i < s.fixup_objs.len; i++) {
             uintptr_t item = (uintptr_t)s.fixup_objs.items[i];
             jl_value_t *obj = (jl_value_t*)(image_base + item);
@@ -4915,6 +5043,8 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
                     if ((jl_value_t*)b == jl_nothing)
                         continue;
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
+                    if (!bpart)
+                        continue;
                     if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
                         unchanged_implicit = all_usings_unchanged_implicit(mod);
                     }
@@ -4982,6 +5112,8 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     // the sysimage's methods are active by jl_require_world; a package image's
     // are activated by the caller, which records the world
     jl_atomic_store_relaxed(&meta->world, restored == NULL ? jl_require_world : 0);
+    jl_atomic_store_relaxed(&meta->binding_replaced, 0);
+    jl_atomic_store_relaxed(&meta->deps_unreplaced, 0);
     if (meta_out)
         *meta_out = meta;
     // adopt the image's coverage counters

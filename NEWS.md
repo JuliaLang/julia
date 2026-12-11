@@ -5,9 +5,9 @@ New language features
 ---------------------
 
 * It is now possible to control which version of the Julia syntax will be used to parse a package by setting the
-  `compat.julia` or `syntax.julia_version` key in Project.toml. This feature is similar to the notion of "editions"
+  `compat.julia` or `julia.edition` key in Project.toml. This feature is similar to the notion of "editions"
   in other language ecosystems and will allow non-breaking evolution of Julia syntax in future versions.
-  See the "Editions" section in the code loading documentation ([#60018]).
+  See the "Editions" page of the manual ([#60018]).
 * `ᵅ` (U+U+1D45), `ᵋ` (U+1D4B), `ᶲ` (U+1DB2), `˱` (U+02F1), `˲` (U+02F2), and `ₔ` (U+2094) can now also be used as
   operator suffixes, accessible as `\^alpha`, `\^epsilon`, `\^ltphi`, `\_<`, `\_>`, and `\_schwa` at the REPL
   ([#60285]).
@@ -64,6 +64,10 @@ Language changes
   no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
   `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
+* Redefining a constant (including a module or a type) with a different value during incremental
+  precompilation is an error, as is overwriting a method; the package is then not precompiled. Such
+  a redefinition is usually caused by `include`ing a file twice. Explicitly deleting the binding
+  with `Base.delete_binding` before defining it again remains permitted ([#65562]).
 
 Compiler/Runtime improvements
 -----------------------------
@@ -350,7 +354,7 @@ Standard library changes
 * Manifests now record an `environment_id` (the project `uuid`, or a generated UUID kept from then on) and,
   when the project has a `name`, an `environment_name`. Julia mixes the id into precompile cache file names
   ([#63268]). Writing them bumps the manifest format to `"2.2"` ([Pkg.jl#4824](https://github.com/JuliaLang/Pkg.jl/pull/4824)).
-* A project's `syntax.julia_version` is recorded in the manifest ([Pkg.jl#4520](https://github.com/JuliaLang/Pkg.jl/pull/4520)).
+* A project's `julia.edition` is recorded in the manifest ([Pkg.jl#4520](https://github.com/JuliaLang/Pkg.jl/pull/4520)).
 
 ##### Precompilation
 

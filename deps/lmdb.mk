@@ -15,40 +15,34 @@ LMDB_BUILD_OPTS += XCFLAGS="$(CFLAGS) $(fPIC)"
 # nothing overrides CFLAGS; so restore the default LMDB CFLAGS here
 # (this is important for libjulia_jll)
 LMDB_BUILD_OPTS += CFLAGS='$$(THREADS) $$(OPT) $$(W) $$(XCFLAGS)'
-# Select LMDB's robust lock backend, including SysV semaphores on Apple/BSD.
+# Select LMDB's robust lock backend: robust pthread mutexes on Linux, flock()
+# locks (patched in, see 0008) on Apple and the BSDs.
 LMDB_BUILD_OPTS += CPPFLAGS="-DMDB_USE_ROBUST=1"
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0002-Refuse-to-open-environments-on-network-filesystems.patch
-	echo 1 > $@
+# The patches are applied to the extracted source, where a patch can be applied only
+# once and cannot be taken out again. Extract the source again when a patch changes,
+# and when this file does, which is what changes when a patch is added or removed.
+# (A Git checkout of LMDB is left alone: it is not extracted, and may have local edits.)
+LMDB_PATCHES := \
+	0002-Refuse-to-open-environments-on-network-filesystems.patch \
+	0003-Refuse-to-open-environments-across-pid-namespaces.patch \
+	0006-Retry-when-commits-race-a-reader-copying-the-meta-page.patch \
+	0007-Reject-pages-newer-than-the-transaction.patch \
+	0008-Add-a-flock-lock-backend.patch
+ifeq (,$(filter lmdb 1,$(DEPS_GIT)))
+$(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted: $(SRCDIR)/lmdb.mk $(addprefix $(SRCDIR)/patches/,$(LMDB_PATCHES))
+endif
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/remote-fs.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0003-Refuse-to-open-environments-across-pid-namespaces.patch
-	echo 1 > $@
+LMDB_PATCH_PREV := $(BUILDDIR)/$(LMDB_SRC_DIR)/source-extracted
+define LMDB_PATCH
+$$(BUILDDIR)/$$(LMDB_SRC_DIR)/$1-applied: $$(LMDB_PATCH_PREV)
+	cd $$(BUILDDIR)/$$(LMDB_SRC_DIR) && patch -p1 -f < $$(SRCDIR)/patches/$1
+	echo 1 > $$@
+LMDB_PATCH_PREV := $$(BUILDDIR)/$$(LMDB_SRC_DIR)/$1-applied
+endef
+$(foreach p,$(LMDB_PATCHES),$(eval $(call LMDB_PATCH,$p)))
 
-$(BUILDDIR)/$(LMDB_SRC_DIR)/release-locks.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/pidns.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0004-Add-mdb_env_release_locks.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/freebsd-pshared.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/release-locks.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0005-Register-process-shared-mutexes-with-libthr.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/freebsd-pshared.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0006-Retry-when-commits-race-a-reader-copying-the-meta-page.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied: $(BUILDDIR)/$(LMDB_SRC_DIR)/reader-meta-race.patch-applied
-	cd $(BUILDDIR)/$(LMDB_SRC_DIR) && \
-		patch -p1 -f < $(SRCDIR)/patches/0007-Reject-pages-newer-than-the-transaction.patch
-	echo 1 > $@
-
-$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(BUILDDIR)/$(LMDB_SRC_DIR)/newer-pages.patch-applied
+$(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched: $(LMDB_PATCH_PREV)
 	echo 1 > $@
 
 $(BUILDDIR)/$(LMDB_SRC_DIR)/build-configured: $(BUILDDIR)/$(LMDB_SRC_DIR)/source-patched

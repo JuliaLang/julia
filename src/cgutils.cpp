@@ -2943,8 +2943,10 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         store_ai.decorateInst(store);
         instr = store;
     }
-    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype)) {
+    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype) &&
+             (cmpop.isghost || cmpop.constant)) {
         // emit this only if we have a possibility of optimizing it
+        // (cmpop is used inside the helper function, so it cannot refer to a value of this function)
         if (Order == AtomicOrdering::Unordered)
             Order = AtomicOrdering::Monotonic;
         if (jl_is_pointerfree(rhs.typ) && !rhs.isghost && (rhs.constant || rhs.isboxed || rhs.ispointer())) {

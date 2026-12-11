@@ -2027,6 +2027,36 @@ precompile_test_harness("Recursive types") do load_path
     end
 end
 
+@testset "precompile compile hint hack" begin
+    # To support `precompile` statements generated on pre-TypeEgal versions
+    # of julia, we rewrite Type{Int} to TypeEgal{Int}. Test this.
+    hint_type(::Type{T}) where {T} = T
+    m = only(methods(hint_type))
+    callsig = Tuple{typeof(hint_type), Core.TypeEgal{Int}}
+    @test precompile(hint_type, (Type{Int},), m)
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+    @test precompile(hint_type, (Type{Int},))
+    @test Base.isprecompilable(hint_type, (Type{Int},))
+    @test precompile(callsig)
+    @test hint_type(Int) === Int
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+
+    @test Base.hint_call_signature(Tuple{typeof(hint_type), Type{Int}, Vararg{Type{Int}}}) ===
+        Tuple{typeof(hint_type), Core.TypeEgal{Int}, Vararg{Type{Int}}}
+    @test Base.hint_call_signature(callsig) === callsig
+
+    # The hack does not apply to UnionAll signatures, which the precompile
+    # printing does not emit on its own (#62692)
+    hint_minus(a::T, b::T) where {T<:Integer} = a - b
+    @test precompile(Tuple{typeof(hint_minus), T, T} where T<:Union{Int64, UInt64}) isa Bool
+    @test precompile(Tuple{typeof(identity), T} where T) isa Bool
+    @test precompile(Union{Tuple{typeof(sin), Float64}, Tuple{typeof(cos), Float64}}) isa Bool
+    @test Base.hint_call_signature(Pair{Type{Some}, Type{Int}}) === Pair{Type{Some}, Type{Int}}
+    @test !precompile(Pair{Type{Some}, Type{Int}})
+    @test !Base.isprecompilable(Pair{Type{Some}, Type{Int}})
+    @test precompile(Tuple{typeof(hint_minus), Int64, Int64})
+end
+
 @testset "issue 46778" begin
     f46778(::Any, ::Type{Int}) = 1
     f46778(::Any, ::DataType) = 2
@@ -2068,6 +2098,34 @@ precompile_test_harness("Module immediate serialization") do load_path
         @test m isa Module
         @test nameof(m) === :Anon
         @test ModuleImmediateInline.value === Val(m)
+    end
+end
+
+# Issue #65562: a submodule that is no longer bound under its name (here, its binding was
+# deleted and the name defined again) is still in the worklist, so it is saved, but the
+# pre-save walk over the module tree does not visit it, so its bindings may never have been
+# resolved. (`OldSub` only lets the test reach it.)
+precompile_test_harness("Deleted submodule") do load_path
+    write(joinpath(load_path, "DeletedSubmodule.jl"),
+        """
+        module DeletedSubmodule
+            module Sub
+                g() = sin
+            end
+            const OldSub = Sub
+            Base.delete_binding(@__MODULE__, :Sub)
+            module Sub
+                h() = cos
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("DeletedSubmodule")) isa Tuple
+    (@eval (using DeletedSubmodule))
+    invokelatest() do
+        @test DeletedSubmodule.OldSub !== DeletedSubmodule.Sub
+        @test DeletedSubmodule.OldSub.g() === sin
+        @test DeletedSubmodule.Sub.h() === cos
+        @test !isdefined(DeletedSubmodule.Sub, :g)
     end
 end
 
@@ -3098,6 +3156,80 @@ precompile_test_harness("BindingReplaceDisallow") do load_path
     invokelatest() do
         @test BindingReplaceDisallow.sinreplace.msg == "Creating a new global in closed module `Base` (`sin`) breaks incremental compilation because the side effects will not be permanent."
     end
+end
+
+# Like method overwriting, redefining a constant is not permitted during precompilation
+# (#65562), but explicitly deleting its binding first is
+precompile_test_harness("ConstRedefineDisallow") do load_path
+    write(joinpath(load_path, "ConstRedefineDisallow.jl"),
+        """
+        module ConstRedefineDisallow
+            macro caught(ex)
+                quote
+                    try
+                        Core.eval(@__MODULE__, \$(QuoteNode(ex)))
+                    catch e
+                        e isa Core.PrecompilableError || rethrow()
+                        e
+                    end
+                end
+            end
+            const x = 1
+            const x_redefined = @caught const x = 2
+            module Sub
+                f() = sin
+            end
+            const Sub_redefined = @caught module Sub end
+            const Sub_replaced = @caught const Sub = 1
+            # Definitions that do not change the value are fine
+            const x = 1
+            Core.declare_const(@__MODULE__, :y)
+            const y = 3
+            export Sub
+            # Deleting the binding explicitly allows defining the name again
+            module Del
+                const x = 1
+            end
+            const OldDel = Del
+            Base.delete_binding(@__MODULE__, :Del)
+            module Del
+                const x = 2
+            end
+        end
+        """)
+    err = IOBuffer()
+    Base.compilecache(Base.PkgId("ConstRedefineDisallow"), err)
+    errs = String(take!(err))
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.x` is not permitted", errs) == 1
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.Sub` is not permitted", errs) == 2
+    @eval using ConstRedefineDisallow
+    invokelatest() do
+        M = ConstRedefineDisallow
+        @test M.x_redefined isa Core.PrecompilableError
+        @test M.Sub_redefined isa Core.PrecompilableError
+        @test M.Sub_replaced isa Core.PrecompilableError
+        @test M.x == 1
+        @test M.y == 3
+        @test M.Sub isa Module && parentmodule(M.Sub) === M
+        @test M.Sub.f() === sin
+        @test Base.isexported(M, :Sub)
+        @test M.OldDel.x == 1
+        @test M.Del.x == 2
+    end
+
+    # Uncaught, the package is not precompiled, as with `__precompile__(false)`
+    write(joinpath(load_path, "ConstRedefineUncaught.jl"),
+        """
+        module ConstRedefineUncaught
+            module Sub
+                g() = sin
+            end
+            module Sub
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("ConstRedefineUncaught"), err) isa Base.PrecompilableError
+    @test occursin("ERROR: Redefinition of constant `ConstRedefineUncaught.Sub` is not permitted", String(take!(err)))
 end
 
 precompile_test_harness("MainImportDisallow") do load_path
@@ -4558,6 +4690,17 @@ end
         try
             push!(empty!(DEPOT_PATH), depot)
             Base.set_active_project(project_path)
+
+            # a request builds the extensions it triggers only in packages already precompiled
+            parent = Base.PkgId(Base.UUID(parent_uuid), "ParentPkg")
+            exta = Base.PkgId(Base.uuid5(parent.uuid, "ExtA"), "ExtA")
+            extab = Base.PkgId(Base.uuid5(parent.uuid, "ExtAB"), "ExtAB")
+            Base.Precompilation.precompilepkgs(["TrigA"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled([parent, exta]) == [false, false]
+            Base.Precompilation.precompilepkgs(["ParentPkg"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled([exta, extab]) == [true, false]
+            Base.Precompilation.precompilepkgs(["TrigB"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(extab)
 
             # First precompilation: compile everything
             Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
