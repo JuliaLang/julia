@@ -527,6 +527,11 @@ Unlike the `--cpu-target`, or `-C`, [command line option](@ref cli), it does not
 just-in-time (JIT) code generation within a Julia session where machine code is only
 stored in memory.
 
+On x86 it has one effect on a session it is set for when the session starts: the session
+selects a target of the system image whose vector registers have the same width as those
+of the package image target it will use, and its compiled code passes vector arguments
+to match.
+
 Valid values for [`JULIA_CPU_TARGET`](@ref JULIA_CPU_TARGET) can be obtained by executing `julia -C help`.
 
 To get the CPU target string that was used to build the current system image,

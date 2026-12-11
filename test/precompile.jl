@@ -7153,6 +7153,16 @@ end
                     @assert actual === expected "N=$N: expected $expected, got $actual"
                 end
                 """; target)
+            # A session uses a sysimage target that agrees with its package image target.
+            narrow = addenv(`$(Base.julia_cmd()) --startup-file=no`, "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "check-sysimage-vec", narrow, raw"""
+                using Random
+                V = NTuple{4,VecElement{UInt64}}
+                @eval caller(x::$V) = @noinline Random.XoshiroSimd._bits2float(x, Float64)
+                x = ntuple(i -> VecElement(UInt64(i) << 60), 4)
+                actual = map(y -> reinterpret(Float64, y.value), Base.invokelatest(caller, x))
+                @assert actual == (0.0625, 0.125, 0.1875, 0.25) "got $actual"
+                """; target="generic")
         end
     else
         @test_skip Sys.ARCH in (:x86_64, :i686)

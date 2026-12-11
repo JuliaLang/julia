@@ -313,6 +313,29 @@ static int specsig_vector_bits = 0;
 static const uint32_t TF_SPECSIG_VECTOR_SHIFT = 16;
 static const uint32_t TF_SPECSIG_VECTOR_MASK = 0xffu << TF_SPECSIG_VECTOR_SHIFT;
 
+static bool valid_target_bases(const std::vector<tp::LLVMTargetSpec> &specs, bool report) JL_NOTSAFEPOINT
+{
+    for (size_t i = 1; i < specs.size(); i++) {
+        int base = specs[i].base;
+        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
+        if (base < 0 || (size_t)base >= i ||
+            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
+            if (report)
+                jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
+                          (int)i, specs[i].cpu_name.c_str(),
+                          clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
+{
+    if (!valid_target_bases(specs, true))
+        exit(1);
+}
+
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
 // `spec` without the features that need vector registers wider than `bits`.
 static tp::LLVMTargetSpec narrow_vector_target(tp::LLVMTargetSpec spec, int bits) JL_NOTSAFEPOINT
@@ -632,8 +655,40 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     sysimage_matched_target_index = match_result.first;
 
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
-    if (match_result.second < tp::max_vector_size(target.en_features))
-        specsig_vector_bits = match_result.second * 8;
+    {
+        // The sysimage target, the package image targets and compiled code must all split
+        // vectors at one width, so use the widest sysimage target for which the package
+        // images built in this session can be loaded. They are built for `JULIA_CPU_TARGET`.
+        const char *pkg_target = jl_options.incremental ? nullptr : getenv("JULIA_CPU_TARGET");
+        std::vector<tp::LLVMTargetSpec> pkg_specs;
+        if (pkg_target && *pkg_target && *pkg_target != ';' && !strstr(pkg_target, ";;"))
+            pkg_specs = resolve_codegen_targets(expand_sysimage_keyword(pkg_target));
+        bool valid = !pkg_specs.empty() && valid_target_bases(pkg_specs, false);
+        for (auto &spec : pkg_specs)
+            valid &= !(spec.flags & tp::TF_UNKNOWN_NAME);
+        if (valid) {
+            auto sysimg_targets = tp::deserialize_targets((const uint8_t *)id);
+            // The process that builds them runs with their first target and records the
+            // width it splits vectors at.
+            int build_bits = 0;
+            auto build_match = tp::match_targets(sysimg_targets, pkg_specs[0]);
+            if (build_match.best_idx >= 0 &&
+                build_match.vreg_size < tp::max_vector_size(pkg_specs[0].en_features))
+                build_bits = build_match.vreg_size * 8;
+            for (int bits = match_result.second * 8; bits >= 128; bits /= 2) {
+                auto narrow = tp::match_targets(sysimg_targets, narrow_vector_target(target, bits));
+                if (narrow.best_idx < 0 || narrow.vreg_size * 8 != bits)
+                    continue;
+                if (pkgimg_target_for_width(pkg_specs, build_bits, target, bits) < 0)
+                    continue;
+                match_result = {(uint32_t)narrow.best_idx, narrow.vreg_size};
+                sysimage_matched_target_index = match_result.first;
+                break;
+            }
+        }
+        if (match_result.second < tp::max_vector_size(target.en_features))
+            specsig_vector_bits = match_result.second * 8;
+    }
 #endif
 
     finalize_codegen_target(target);
@@ -779,21 +834,6 @@ jl_value_t *jl_cpu_has_fma(int bits)
 // Each target after target 0 must name an earlier target as its base.
 // A partial target uses its base's copy of each function it skips.
 // Only target 0 and `clone_all` targets have a complete set of functions.
-
-static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
-{
-    for (size_t i = 1; i < specs.size(); i++) {
-        int base = specs[i].base;
-        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
-        if (base < 0 || (size_t)base >= i ||
-            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
-            jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
-                      (int)i, specs[i].cpu_name.c_str(),
-                      clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
-            exit(1);
-        }
-    }
-}
 
 // Validate cpu_target string before any processing.
 // Called from init.c early in startup.
