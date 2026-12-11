@@ -7153,6 +7153,25 @@ end
                     @assert actual === expected "N=$N: expected $expected, got $actual"
                 end
                 """; target)
+            # With `JULIA_CPU_TARGET=generic`, compiled code can also pass a wide vector to
+            # a function in the sysimage.
+            narrow = addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes --compiled-modules=yes`,
+                            "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "check-sysimage-vec", narrow, raw"""
+                using Random
+                # A sysimage with a `generic` target has one with 128-bit vector registers
+                # for this session to select, which the JIT for this CPU then splits at.
+                cpu_target = Base.JLOptions().cpu_target
+                if (cpu_target == C_NULL || unsafe_string(cpu_target) == "native") &&
+                        first(split(Sys.sysimage_target(), ';')) == "generic"
+                    @assert ccall(:jl_specsig_vector_bits, Cint, ()) == 128
+                end
+                V = NTuple{4,VecElement{UInt64}}
+                @eval caller(x::$V) = @noinline Random.XoshiroSimd._bits2float(x, Float64)
+                x = ntuple(i -> VecElement(UInt64(i) << 60), 4)
+                actual = map(y -> reinterpret(Float64, y.value), Base.invokelatest(caller, x))
+                @assert actual == (0.0625, 0.125, 0.1875, 0.25) "got $actual"
+                """; target="generic")
         end
     else
         @test_skip Sys.ARCH in (:x86_64, :i686)

@@ -522,10 +522,17 @@ environment variable is [commonly recognized by command-line applications](https
 
 Modify the target machine architecture for (pre)compiling
 [system](@ref sysimg-multi-versioning) and [package images](@ref pkgimgs-multi-versioning).
-`JULIA_CPU_TARGET` only affects machine code image generation being output to a disk cache.
-Unlike the `--cpu-target`, or `-C`, [command line option](@ref cli), it does not influence
-just-in-time (JIT) code generation within a Julia session where machine code is only
-stored in memory.
+`JULIA_CPU_TARGET` affects machine code image generation being output to a disk cache.
+Unlike the `--cpu-target`, or `-C`, [command line option](@ref cli), it does not change
+which CPU features just-in-time (JIT) compiled code uses within a Julia session.
+
+On x86, Julia also reads `JULIA_CPU_TARGET` when it starts, to choose which target of the
+system image to use. The system image, the package images and JIT-compiled code have to
+agree on how SIMD vectors are passed between functions, and that depends on the width of
+the vector registers each was compiled for. For example, with `JULIA_CPU_TARGET=generic`
+on a CPU with AVX, Julia uses the `generic` target of the system image instead of a faster
+one, because the package images it builds will be `generic` too. JIT-compiled code still
+uses AVX. A cached package image that has no target of the right width is compiled again.
 
 Valid values for [`JULIA_CPU_TARGET`](@ref JULIA_CPU_TARGET) can be obtained by executing `julia -C help`.
 

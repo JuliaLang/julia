@@ -665,8 +665,46 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     sysimage_matched_target_index = match_result.first;
 
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
-    if (match_result.second < tp::max_vector_size(target.en_features))
-        specsig_vector_bits = match_result.second * 8;
+    {
+        // This session builds its package images for the targets in `JULIA_CPU_TARGET`.
+        // Check that it can load them: try sysimage targets from the vector width matched
+        // above down to 128 bits, and use the first one for which those package images
+        // have a usable target. Keep the match above if there is none.
+        // A session that uses no native code from package images has nothing to agree with.
+        bool builds_pkgimages = !jl_options.incremental && jl_options.use_pkgimages &&
+                                jl_options.use_compiled_modules;
+        const char *pkg_target = builds_pkgimages ? getenv("JULIA_CPU_TARGET") : nullptr;
+        std::vector<tp::LLVMTargetSpec> pkg_specs;
+        if (pkg_target && *pkg_target && *pkg_target != ';')
+            pkg_specs = resolve_codegen_targets(expand_sysimage_keyword(pkg_target));
+        bool valid = !pkg_specs.empty() && valid_target_bases(pkg_specs, false);
+        for (auto &spec : pkg_specs)
+            valid &= !(spec.flags & tp::TF_UNKNOWN_NAME);
+        if (valid) {
+            auto sysimg_targets = tp::deserialize_targets((const uint8_t *)id);
+            // The width a package image built by this session will record. The process
+            // that builds it uses the first target of the list for its JIT and selects
+            // a sysimage target for that. It records a width only if that sysimage target
+            // has narrower registers.
+            int build_bits = 0;
+            auto build_match = tp::match_targets(sysimg_targets, pkg_specs[0]);
+            if (build_match.best_idx >= 0 &&
+                build_match.vreg_size < tp::max_vector_size(pkg_specs[0].en_features))
+                build_bits = build_match.vreg_size * 8;
+            for (int bits = match_result.second * 8; bits >= 128; bits /= 2) {
+                auto narrow = tp::match_targets(sysimg_targets, narrow_vector_target(target, bits));
+                if (narrow.best_idx < 0 || narrow.vreg_size * 8 != bits)
+                    continue;
+                if (pkgimg_target_for_width(pkg_specs, build_bits, target, bits) < 0)
+                    continue;
+                match_result = {(uint32_t)narrow.best_idx, narrow.vreg_size};
+                sysimage_matched_target_index = match_result.first;
+                break;
+            }
+        }
+        if (match_result.second < tp::max_vector_size(target.en_features))
+            specsig_vector_bits = match_result.second * 8;
+    }
 #endif
 
     finalize_codegen_target(target);
