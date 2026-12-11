@@ -317,6 +317,70 @@ int8_t jl_safepoint_take_sleep_lock(jl_ptls_t ptls)
     return gc_state;
 }
 
+// A GC-safe thread keeps running when suspended. At exit, it must not use LLVM while exit() runs
+// the C++ static destructors of LLVM and codegen, so GC-safe code that uses LLVM marks itself
+// (ptls->llvm_region), and jl_safepoint_wait_llvm_regions waits for each suspended thread to
+// leave such a region or park in it. The outermost region boundaries park a suspended thread.
+
+static void jl_llvm_region_changed(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    // either jl_safepoint_wait_llvm_regions sees the new value, or we see the suspension
+    atomic_thread_fence(memory_order_seq_cst);
+    if (jl_atomic_load_relaxed(&ptls->suspend_count))
+        jl_safepoint_wait_thread_resume(jl_atomic_load_relaxed(&ptls->current_task));
+}
+
+// Call while GC-safe and not holding a lock that a thread in an LLVM region may wait for, since
+// this and jl_llvm_region_leave can park. Returns the state for jl_llvm_region_leave.
+JL_DLLEXPORT int8_t jl_llvm_region_enter(jl_ptls_t ptls)
+{
+    int8_t old = jl_atomic_load_relaxed(&ptls->llvm_region);
+    jl_atomic_store_relaxed(&ptls->llvm_region, 1);
+    if (!old)
+        jl_llvm_region_changed(ptls);
+    return old;
+}
+
+JL_DLLEXPORT void jl_llvm_region_leave(jl_ptls_t ptls, int8_t old)
+{
+    jl_atomic_store_release(&ptls->llvm_region, old);
+    if (!old)
+        jl_llvm_region_changed(ptls);
+}
+
+static _Atomic(int) llvm_wait_started = 0;
+
+int jl_safepoint_llvm_wait_started(void)
+{
+    return jl_atomic_load_relaxed(&llvm_wait_started);
+}
+
+// Call after suspending the other threads. Returns 0 if one is still in an LLVM region after
+// `timeout_ns`, e.g. compiling a large module or blocked on a lock that a parked thread holds.
+int jl_safepoint_wait_llvm_regions(jl_ptls_t self, uint64_t timeout_ns)
+{
+    jl_atomic_store_relaxed(&llvm_wait_started, 1);
+    uint64_t deadline = jl_hrtime() + timeout_ns;
+    atomic_thread_fence(memory_order_seq_cst); // pairs with jl_llvm_region_changed
+    uv_mutex_lock(&safepoint_lock);
+    for (int i = 0; i < jl_atomic_load_acquire(&jl_n_threads); i++) {
+        jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[i];
+        if (ptls2 == NULL || ptls2 == self || !jl_atomic_load_relaxed(&ptls2->suspend_count))
+            continue;
+        while (jl_atomic_load_acquire(&ptls2->llvm_region) &&
+               jl_atomic_load_acquire(&ptls2->gc_state) != JL_GC_STATE_WAITING) {
+            uint64_t now = jl_hrtime();
+            if (now >= deadline) {
+                uv_mutex_unlock(&safepoint_lock);
+                return 0;
+            }
+            uv_cond_timedwait(&safepoint_cond_begin, &safepoint_lock, deadline - now);
+        }
+    }
+    uv_mutex_unlock(&safepoint_lock);
+    return 1;
+}
+
 // n.b. suspended threads may still run in the GC or GC safe regions
 // but shouldn't be observable, depending on which enum the user picks (only 1 and 2 are typically recommended here)
 // waitstate = 0 : do not wait for suspend to finish

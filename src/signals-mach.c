@@ -591,7 +591,7 @@ static void jl_exit_thread0_cb(int signo)
 {
     jl_atomic_fetch_add(&jl_gc_disable_counter, -1);
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    jl_atexit_hook_(128, 1);
     jl_raise(signo);
 }
 
