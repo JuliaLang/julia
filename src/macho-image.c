@@ -157,18 +157,37 @@ JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOIN
     return 1;
 }
 
-void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
+static void *macho_export(macho_image_t *img, uintptr_t base, const char *symbol) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_from_handle(handle);
-    if (img == NULL)
-        return NULL;
     for (uint32_t i = 0; i < img->nexports; i++) {
         const struct nlist_64 *nl = &img->exports[i];
         if ((nl->n_type & N_TYPE) != N_SECT || nl->n_un.n_strx >= img->strsize || nl->n_value >= img->size)
             continue;
         const char *name = img->strtab + nl->n_un.n_strx;
         if (name[0] == '_' && strcmp(name + 1, symbol) == 0)
-            return (char*)handle + nl->n_value;
+            return (char*)base + nl->n_value;
+    }
+    return NULL;
+}
+
+void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
+{
+    macho_image_t *img = macho_from_handle(handle);
+    return img ? macho_export(img, (uintptr_t)handle, symbol) : NULL;
+}
+
+// What `dlsym(RTLD_DEFAULT, symbol)` finds in the package images dyld loads: the C entry
+// points of `@ccallable`
+void *jl_macho_dlsym_default(const char *symbol) JL_NOTSAFEPOINT
+{
+    size_t n = jl_atomic_load_acquire(&macho_nimages);
+    macho_table_t *table = jl_atomic_load_acquire(&macho_table);
+    for (size_t i = 0; i < n; i++) {
+        macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
+        uintptr_t base = jl_atomic_load_relaxed(&img->base);
+        void *addr = base ? macho_export(img, base, symbol) : NULL;
+        if (addr)
+            return addr;
     }
     return NULL;
 }
