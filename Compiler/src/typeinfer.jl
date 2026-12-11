@@ -314,6 +314,11 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
 end
 
 function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, time_before::UInt64) where {I<:AbstractInterpreter}
+    if !isempty(frame.cycle_backedges)
+        # a self-recursive frame has called itself while in progress: a cycle of one
+        converge_cycle_effects!(frame.callstack, frame.cycleid)
+        narrow_cycle_call_flags!(frame)
+    end
     opt_cache = IdDict{MethodInstance,CodeInstance}()
     finishinfer!(frame, interp::I, frame.cycleid, opt_cache)
     opt = frame.result.src
@@ -428,21 +433,22 @@ end
 function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}}, cycleid::Int, time_before::UInt64) where {I<:AbstractInterpreter}
     world = get_inference_world(interp::I)
     cycle_valid_worlds = WorldRange()
-    cycle_valid_effects = EFFECTS_TOTAL
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         @assert caller.cycleid == cycleid
-        # converge the world age range and effects for this cycle here:
-        # all frames in the cycle should have the same bits of `valid_worlds` and `effects`
-        # that are simply the intersection of each partial computation, without having
-        # dependencies on each other (unlike rt and exct)
+        # converge the world age range for this cycle here:
+        # all frames in the cycle should have the same `valid_worlds`, which is simply the
+        # intersection of each partial computation, without having dependencies on each
+        # other (unlike rt and exct)
         cycle_valid_worlds = intersect(cycle_valid_worlds, caller.valid_worlds)
-        cycle_valid_effects = merge_effects(cycle_valid_effects, caller.ipo_effects)
+    end
+    converge_cycle_effects!(frames, cycleid)
+    for frameid = cycleid:length(frames)
+        adjust_cycle_frame!(frames[frameid]::InferenceState, world, cycle_valid_worlds)
     end
     opt_cache = IdDict{MethodInstance,CodeInstance}()
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
-        adjust_cycle_frame!(caller, world, cycle_valid_worlds, cycle_valid_effects)
         finishinfer!(caller, caller.interp::I, cycleid, opt_cache)
         time_now = _time_ns()
         caller.time_self_ns += (time_now - time_before)
@@ -509,17 +515,56 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
     return time_before
 end
 
-function adjust_cycle_frame!(sv::InferenceState, world::UInt, cycle_valid_worlds::WorldRange, cycle_valid_effects::Effects)
+# Unlike rt and exct, effects are not converged during inference: a call into an in-progress
+# frame merges that frame's partial effects and is recorded in its `cycle_backedges`, but a
+# change of those effects alone does not revisit it. Propagate the effects along those calls
+# until they reach a fixed point. Overrides apply as they do during inference (see
+# `cycle_call_effects`), so e.g. `@consistent_overlay` or `:terminates_globally` on one
+# method of the cycle also covers the other members it calls.
+function converge_cycle_effects!(frames::Vector{AbsIntState{I}}, cycleid::Int) where {I<:AbstractInterpreter}
+    worklist = BitSet(cycleid:length(frames))
+    while !isempty(worklist)
+        callee = frames[pop!(worklist)]::InferenceState
+        for (caller, pc) in callee.cycle_backedges
+            @assert caller.cycleid == cycleid
+            effects = merge_effects(caller.ipo_effects, cycle_call_effects(callee, caller, pc))
+            if effects !== caller.ipo_effects
+                caller.ipo_effects = effects
+                push!(worklist, caller.frameid)
+            end
+        end
+    end
+    return nothing
+end
+
+# What the call at `pc` in `caller` merges from the in-progress frame `callee` (other targets
+# of the call may add more), adjusted as by `typeinf_edge`, `MethodCallResult`,
+# `abstract_eval_basic_statement` and `merge_override_effects!`, in that order. Must run
+# before `finishinfer!(caller)`, which replaces the statement overrides in
+# `caller.src.ssaflags`.
+function cycle_call_effects(callee::InferenceState, caller::InferenceState, pc::Int)
+    effects = effects_for_cycle(callee, callee.linfo.def::Method)
+    if is_effect_overridden(frame_instance(caller), :terminates_globally)
+        effects = Effects(effects; terminates=true)
+    end
+    effects = adjust_noub_for_inbounds(effects, caller, pc)
+    return override_effects(effects, decode_statement_effects_override(caller.src.ssaflags[pc]))
+end
+
+function adjust_cycle_frame!(sv::InferenceState, world::UInt, cycle_valid_worlds::WorldRange)
     update_valid_age!(sv, world, cycle_valid_worlds)
-    sv.ipo_effects = cycle_valid_effects
-    # traverse the callees of this cycle that are tracked within `sv.cycle_backedges`
-    # and adjust their statements so that they are consistent with the new `cycle_valid_effects`
-    new_flags = flags_for_effects(cycle_valid_effects)
-    for (callee, pc) in sv.cycle_backedges
-        old_currpc = callee.currpc
-        callee.currpc = pc
-        set_curr_ssaflag!(callee, new_flags, IR_FLAGS_EFFECTS)
-        callee.currpc = old_currpc
+    narrow_cycle_call_flags!(sv)
+    return nothing
+end
+
+# The flags of the calls into `sv` while it was in progress were computed from its partial
+# effects. Drop those its final effects no longer provide. Flags are never added: the call
+# may have other targets, or throw a `MethodError`. Like `cycle_call_effects`, this must run
+# before `finishinfer!` of the callers.
+function narrow_cycle_call_flags!(sv::InferenceState)
+    for (caller, pc) in sv.cycle_backedges
+        flags = flags_for_effects(cycle_call_effects(sv, caller, pc))
+        caller.ssaflags[pc] &= flags | ~(IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA | IR_FLAG_RSIIMO)
     end
     return nothing
 end
@@ -1487,7 +1532,7 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
             # Do not expose this frame's provisional CI. The ordinary Method/MI lookup
             # edge is sufficient until the cycle resolves, and an existing published
             # target may still be reused when one was available at scheduling time.
-            effects = adjust_effects(effects_for_cycle(frame.ipo_effects), method)
+            effects = effects_for_cycle(frame, method)
             add_cycle_backedge!(caller, frame)
         end
         # Both provisional SCC results and completed tombstones can contribute body
@@ -1602,7 +1647,7 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
     # return the current knowledge about this cycle
     frame = frame::InferenceState
     update_valid_age!(caller, get_inference_world(interp), frame.valid_worlds)
-    effects = adjust_effects(effects_for_cycle(frame.ipo_effects), method)
+    effects = effects_for_cycle(frame, method)
     bestguess = frame.bestguess
     exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
     add_cycle_backedge!(caller, frame)
@@ -1617,10 +1662,12 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
         force_edgecycle=false, needs_mi_edge=edge === nothing))
 end
 
+# The effects of a call into the in-progress `frame` of `method`.
 # The `:terminates` effect bit must be conservatively tainted unless recursion cycle has
 # been fully resolved. As for other effects, there's no need to taint them at this moment
 # because they will be tainted as we try to resolve the cycle.
-effects_for_cycle(effects::Effects) = Effects(effects; terminates=false)
+effects_for_cycle(frame::InferenceState, method::Method) =
+    adjust_effects(Effects(frame.ipo_effects; terminates=false), method)
 
 function cached_return_type(code::CodeInstance)
     rettype = code.rettype
