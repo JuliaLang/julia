@@ -2269,55 +2269,59 @@ STATIC_INLINE jl_value_t *gc_mark_obj32(jl_ptls_t ptls, char *obj32_parent, uint
     return new_obj;
 }
 
-// Mark object array
-// Whether the chunks of an array with this `nptr` have to share what they find: its
-// owner is old and no young reference was seen yet, so whether it goes in the remset
-// is only known once all of it is scanned
-STATIC_INLINE int gc_chunks_need_shared(uintptr_t nptr, jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
+// Queue what is past the first `GC_CHUNK_BATCH_SIZE` elements of an array as a chunk, so
+// that other threads can scan it, and return the end of what is left to the caller.
+// The chunks of an old array share what they find: whether it goes in the remset is
+// only known once all of it is scanned
+STATIC_INLINE jl_value_t **gc_chunk_split(jl_gc_markqueue_t *mq, gc_chunk_id_t cid, jl_value_t *parent,
+                                          jl_value_t **begin, jl_value_t **end, void *elem_begin,
+                                          void *elem_end, size_t step, uintptr_t nptr,
+                                          jl_gc_chunk_shared_t **pshared) JL_NOTSAFEPOINT
 {
-    return shared != NULL || ((nptr & 0x3) == 0x2 && jl_n_markthreads != 0);
-}
-
-// Account for one more chunk of the array, which the caller queues
-STATIC_INLINE jl_gc_chunk_shared_t *gc_chunk_shared_add(jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
-{
-    if (shared == NULL) {
-        shared = (jl_gc_chunk_shared_t*)malloc_s(sizeof(jl_gc_chunk_shared_t));
-        jl_atomic_store_relaxed(&shared->nchunks, 1);
-        jl_atomic_store_relaxed(&shared->young, 0);
+    if ((end - begin) / GC_CHUNK_BATCH_SIZE <= (ptrdiff_t)step) // use this order of operations to avoid idiv
+        return end;
+    jl_gc_chunk_shared_t *shared = *pshared;
+    if (nptr & 0x2) {
+        if (shared == NULL) {
+            shared = (jl_gc_chunk_shared_t*)malloc_s(sizeof(jl_gc_chunk_shared_t));
+            jl_atomic_store_relaxed(&shared->nchunks, 1);
+            jl_atomic_store_relaxed(&shared->young, 0);
+            *pshared = shared;
+        }
+        jl_atomic_fetch_add_relaxed(&shared->nchunks, 1);
     }
-    jl_atomic_fetch_add_relaxed(&shared->nchunks, 1);
-    return shared;
+    jl_value_t **rest = begin + step * GC_CHUNK_BATCH_SIZE;
+    jl_gc_chunk_t c = {cid, parent, rest, end, elem_begin, elem_end, (uint32_t)step, nptr, shared};
+    gc_chunkqueue_push(mq, &c);
+    return rest;
 }
 
-// A chunk of the array is scanned
-STATIC_INLINE void gc_chunk_shared_done(jl_ptls_t ptls, jl_value_t *parent, uintptr_t nptr,
-                                        jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
+// A chunk of the array is scanned: the last one puts an old array in the remset if any
+// of them saw a young reference
+STATIC_INLINE void gc_chunk_done(jl_ptls_t ptls, jl_value_t *parent, uintptr_t nptr,
+                                 jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
 {
-    if (nptr & 0x1)
-        jl_atomic_store_relaxed(&shared->young, 1);
-    if (jl_atomic_fetch_add(&shared->nchunks, -1) == 1) {
-        gc_mark_push_remset(ptls, parent, nptr | jl_atomic_load_relaxed(&shared->young));
+    if (shared != NULL) {
+        if (nptr & 0x1)
+            jl_atomic_store_relaxed(&shared->young, 1);
+        if (jl_atomic_fetch_add(&shared->nchunks, -1) != 1)
+            return;
+        nptr |= jl_atomic_load_relaxed(&shared->young);
         free(shared);
     }
+    gc_mark_push_remset(ptls, parent, nptr);
 }
 
+// Mark object array
 STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_value_t **obj_begin,
                       jl_value_t **obj_end, uint32_t step, uintptr_t nptr,
                       jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
 {
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
     jl_value_t *new_obj;
-    // Decide whether need to chunk objary
     assert(step > 0);
     (void)jl_assume(step > 0);
-    if (gc_chunks_need_shared(nptr, shared) && (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step) {
-        shared = gc_chunk_shared_add(shared);
-        jl_value_t **rest = obj_begin + step * GC_CHUNK_BATCH_SIZE;
-        jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, rest, obj_end, NULL, NULL, step, nptr, shared};
-        gc_chunkqueue_push(mq, &c);
-        obj_end = rest;
-    }
+    obj_end = gc_chunk_split(mq, GC_objary_chunk, obj_parent, obj_begin, obj_end, NULL, NULL, step, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2339,24 +2343,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
             }
         }
     }
-    size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = obj_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = obj_begin + step * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
-    for (; obj_begin < scan_end; obj_begin += step) {
+    for (; obj_begin < obj_end; obj_begin += step) {
         jl_value_t **slot = obj_begin;
         new_obj = *obj_begin;
         if (new_obj != NULL) {
@@ -2367,18 +2354,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
             gc_heap_snapshot_record_array_edge(obj_parent, slot);
         }
     }
-    if (shared != NULL) {
-        gc_chunk_shared_done(ptls, obj_parent, nptr, shared);
-    }
-    else if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, obj_parent, nptr);
-    }
+    gc_chunk_done(ptls, obj_parent, nptr, shared);
 }
 
 STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_value_t **obj_begin,
@@ -2396,14 +2372,7 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
     jl_value_t *new_obj;
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
-    // Decide whether need to chunk objary
-    if (gc_chunks_need_shared(nptr, shared) && (ary8_end - ary8_begin) / GC_CHUNK_BATCH_SIZE > elsize) {
-        shared = gc_chunk_shared_add(shared);
-        jl_value_t **rest = ary8_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, rest, ary8_end, elem_begin, elem_end, elsize, nptr, shared};
-        gc_chunkqueue_push(mq, &c);
-        ary8_end = rest;
-    }
+    ary8_end = gc_chunk_split(mq, GC_ary8_chunk, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end, elsize, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2432,24 +2401,7 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
                 break;
         }
     }
-    size_t too_big = (ary8_end - ary8_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = ary8_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = ary8_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
-    for (; ary8_begin < scan_end; ary8_begin += elsize) {
+    for (; ary8_begin < ary8_end; ary8_begin += elsize) {
         for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
             jl_value_t **slot = &ary8_begin[*pindex];
             new_obj = *slot;
@@ -2462,18 +2414,7 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
             }
         }
     }
-    if (shared != NULL) {
-        gc_chunk_shared_done(ptls, ary8_parent, nptr, shared);
-    }
-    else if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, ary8_parent, nptr);
-    }
+    gc_chunk_done(ptls, ary8_parent, nptr, shared);
 }
 
 STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_value_t **ary8_begin,
@@ -2492,14 +2433,7 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
     jl_value_t *new_obj;
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
-    // Decide whether need to chunk objary
-    if (gc_chunks_need_shared(nptr, shared) && (ary16_end - ary16_begin) / GC_CHUNK_BATCH_SIZE > elsize) {
-        shared = gc_chunk_shared_add(shared);
-        jl_value_t **rest = ary16_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, rest, ary16_end, elem_begin, elem_end, elsize, nptr, shared};
-        gc_chunkqueue_push(mq, &c);
-        ary16_end = rest;
-    }
+    ary16_end = gc_chunk_split(mq, GC_ary16_chunk, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end, elsize, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2528,24 +2462,7 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
                 break;
         }
     }
-    size_t too_big = (ary16_end - ary16_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = ary16_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = ary16_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
-    for (; ary16_begin < scan_end; ary16_begin += elsize) {
+    for (; ary16_begin < ary16_end; ary16_begin += elsize) {
         for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
             jl_value_t **slot = &ary16_begin[*pindex];
             new_obj = *slot;
@@ -2558,18 +2475,7 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
             }
         }
     }
-    if (shared != NULL) {
-        gc_chunk_shared_done(ptls, ary16_parent, nptr, shared);
-    }
-    else if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr, NULL};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, ary16_parent, nptr);
-    }
+    gc_chunk_done(ptls, ary16_parent, nptr, shared);
 }
 
 STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl_value_t **ary16_begin,
