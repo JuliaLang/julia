@@ -264,8 +264,9 @@ static inline bool isConstGV(llvm::GlobalVariable *gv)
 }
 
 // Whether `LI` loads a derived pointer from memory marked constant (a constant
-// global or `jtbaa_const`). Such memory can only hold pointers that are perm
-// rooted, e.g. a switch lookup table built by SimplifyCFG.
+// global or `jtbaa_const`). Codegen never stores derived pointers, so one found
+// there is an LLVM constant, e.g. in a switch lookup table built by SimplifyCFG,
+// and is perm rooted.
 static inline bool isDerivedLoadFromConstMemory(llvm::LoadInst *LI)
 {
     using namespace llvm;
