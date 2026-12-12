@@ -1072,8 +1072,11 @@ end
 precision(x::BigFloat; base::Integer=2) = _precision(x, base)
 
 
-_convert_precision_from_base(precision::Integer, base::Integer) =
-    base == 2 ? precision : ceil(Int, precision * log2(base))
+function _convert_precision_from_base(precision::Integer, base::Integer)
+    base > 1 || throw(DomainError(base, "`base` cannot be less than 2."))
+    precision > 0 || throw(DomainError(precision, "`precision` cannot be less than 1."))
+    return base == 2 ? precision : ceil(Int, precision * log2(base))
+end
 
 _precision_with_base_2(::Type{BigFloat}) =
     Int(@something(Base.ScopedValues.get(CURRENT_PRECISION), DEFAULT_PRECISION[])) # default precision of the type BigFloat itself
@@ -1095,8 +1098,6 @@ at least `precision` digits in the given `base`.
     The `base` keyword requires at least Julia 1.8.
 """
 function setprecision(::Type{BigFloat}, precision::Integer; base::Integer=2)
-    base > 1 || throw(DomainError(base, "`base` cannot be less than 2."))
-    precision > 0 || throw(DomainError(precision, "`precision` cannot be less than 1."))
     DEFAULT_PRECISION[] = _convert_precision_from_base(precision, base)
     return precision
 end
