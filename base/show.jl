@@ -3247,23 +3247,41 @@ julia> Base.alignment(stdout, 1 + 10im)
 alignment(io::IO, x::Any) = (0, alignment_from_show(io, x))
 alignment(io::IO, x::Number) = (alignment_from_show(io, x), 0)
 alignment(io::IO, x::Integer) = (alignment_from_show(io, x), 0)
+
+function _alignment_at(s, right, width=textwidth)
+    newline = findfirst('\n', s)
+    if right === nothing || (newline !== nothing && newline != lastindex(s))
+        return (width(s), 0)
+    end
+    stop = newline === nothing ? lastindex(s) : prevind(s, newline)
+    return (width(SubString(s, 1, prevind(s, right))), width(SubString(s, right, stop)))
+end
+
 function alignment(io::IO, x::Real)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
-    m = match(r"^(.*?)((?:(?:[\.eE]|(?<=\d)[fF]).*)?)$", s)
-    m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+    for (idx, char) in pairs(s)
+        if char in ('.', 'e', 'E') || (char in ('f', 'F') && idx > 1 &&
+                Unicode.category_code(s[prevind(s, idx)]) == Unicode.UTF8PROC_CATEGORY_ND)
+            return _alignment_at(s, idx)
+        end
+    end
+    return (textwidth(s), 0)
 end
+
 function alignment(io::IO, x::Complex)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
-    m = match(r"^(.*[^ef][\+\-])(.*)$", s)
-    m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+    for idx in Iterators.reverse(eachindex(s))
+        if s[idx] in ('+', '-') && idx > 1 && s[prevind(s, idx)] ∉ ('e', 'f')
+            return _alignment_at(s, idx + 1)
+        end
+    end
+    return (textwidth(s), 0)
 end
+
 function alignment(io::IO, x::Rational)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
-    m = match(r"^(.*?/)(/.*)$", s)
-    m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+    sep = findfirst("//", s)
+    return _alignment_at(s, sep === nothing ? nothing : last(sep))
 end
 
 function alignment(io::IO, x::Pair)
