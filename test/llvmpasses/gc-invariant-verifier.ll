@@ -44,3 +44,16 @@ top:
   %v = load i64, ptr addrspace(11) %p, align 8
   ret i64 %v
 }
+
+; So may a derived pointer in `jtbaa_const` memory
+; CHECK-LABEL: @load_derived_from_const_memory
+define i64 @load_derived_from_const_memory(ptr %table) {
+top:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !0
+  %v = load i64, ptr addrspace(11) %p, align 8
+  ret i64 %v
+}
+
+!0 = !{!1, !1, i64 0, i64 1}
+!1 = !{!"jtbaa_const", !2}
+!2 = !{!"jtbaa"}

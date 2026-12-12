@@ -263,6 +263,21 @@ static inline bool isConstGV(llvm::GlobalVariable *gv)
     return gv->isConstant() || gv->getMetadata("julia.constgv");
 }
 
+// Whether `LI` loads a derived pointer from memory marked constant (a constant
+// global or `jtbaa_const`). Such memory can only hold pointers that are perm
+// rooted, e.g. a switch lookup table built by SimplifyCFG.
+static inline bool isDerivedLoadFromConstMemory(llvm::LoadInst *LI)
+{
+    using namespace llvm;
+    if (!LI->getType()->isPointerTy() ||
+            LI->getType()->getPointerAddressSpace() != AddressSpace::Derived)
+        return false;
+    if (isTBAA(LI->getMetadata(LLVMContext::MD_tbaa), {"jtbaa_const"}))
+        return true;
+    auto *GV = dyn_cast<GlobalVariable>(LI->getPointerOperand()->stripInBoundsOffsets());
+    return GV && GV->isConstant();
+}
+
 // Get PTLS through current task.
 static inline llvm::Value *get_current_task_from_pgcstack(llvm::IRBuilder<> &builder, llvm::Value *pgcstack)
 {
