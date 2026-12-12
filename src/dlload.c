@@ -332,6 +332,11 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
         return NULL;
     }
 #else
+#ifdef _OS_DARWIN_
+    Dl_info dlinfo;
+    if (jl_macho_dladdr(symbol, &dlinfo))
+        return dlinfo.dli_fbase;
+#endif
     const char *path = jl_pathname_for_symbol(symbol);
     if (path == NULL) {
         if (throw_err)
