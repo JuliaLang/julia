@@ -18,6 +18,9 @@ JULIA_PRECOMPILE ?= 1
 # sys.ji beside it
 SPLIT_SYSIMAGE ?= 1
 
+# scripts run by the build must not leave script caches in the user's depot
+export JULIA_SCRIPT_CACHE=0
+
 # Set to 1 to compile coverage instrumentation into the sysimage and the
 # stdlib pkgimages. The resulting images collect coverage without recompiling
 # any image code when run with `--code-coverage` in the default `hit` mode,

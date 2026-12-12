@@ -168,6 +168,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude
+                        -1, // script_cache
     };
     jl_options_initialized = 1;
 }
@@ -206,7 +207,10 @@ static const char opts[]  =
     " --pkgimages={yes*|no|existing}                Enable or disable usage of native code caching in the\n"
     "                                               form of pkgimages. The `existing` option allows use\n"
     "                                               of existing pkgimages but disallows creation of new\n"
-    "                                               ones ($)\n\n"
+    "                                               ones ($)\n"
+    " --cache[={yes*|no}]                           Save the package and Base code a script compiles\n"
+    "                                               on its first run, and load it on later runs of\n"
+    "                                               the same script\n\n"
 
     // actions
     " -e, --eval <expr>                             Evaluate <expr>\n"
@@ -449,6 +453,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_permalloc_pkgimg,
            opt_trim,
            opt_trace_eval,
+           opt_script_cache,
            opt_experimental_features,
            opt_compress_sysimage,
            opt_target_sanitize,
@@ -526,6 +531,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "trim",  optional_argument, 0, opt_trim },
         { "compress-sysimage", required_argument, 0, opt_compress_sysimage },
         { "trace-eval",       optional_argument, 0, opt_trace_eval },
+        { "cache",            optional_argument, 0, opt_script_cache },
         { "target-sanitize", required_argument, 0, opt_target_sanitize },
         { 0, 0, 0, 0 }
     };
@@ -1143,6 +1149,14 @@ restart_switch:
                 jl_options.trace_eval = 0;
             else
                 jl_errorf("julia: invalid argument to --trace-eval={yes|no} (%s)", optarg);
+            break;
+        case opt_script_cache:
+            if (optarg == NULL || !strcmp(optarg, "yes"))
+                jl_options.script_cache = 1;
+            else if (!strcmp(optarg, "no"))
+                jl_options.script_cache = 0;
+            else
+                jl_errorf("julia: invalid argument to --cache={yes|no} (%s)", optarg);
             break;
         case opt_task_metrics:
             if (!strcmp(optarg, "no"))

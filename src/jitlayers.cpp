@@ -454,6 +454,8 @@ static void jl_do_dump_compile(jl_code_instance_t *codeinst, uint64_t time) JL_N
 {
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
     if (jl_is_method(mi->def.method)) {
+        if (codeinst->owner == jl_nothing && !mi->def.method->is_for_opaque_closure)
+            jl_queue_precompile_statement(mi->specTypes);
         auto stream = *jl_ExecutionEngine->get_dump_compiles_stream();
         if (stream) {
             ios_printf(stream, "%" PRIu64 "\t\"", time);

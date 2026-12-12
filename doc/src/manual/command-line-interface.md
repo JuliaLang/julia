@@ -159,6 +159,49 @@ end
 If [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) is set, the startup file should be located there:
 `$JULIA_DEPOT_PATH/config/startup.jl`.
 
+## [Caching what a script compiles](@id script-cache)
+
+By default, running a script saves the package, standard library and Base code that the run
+compiled, so that later runs of the same script start faster. `--cache=no` or
+`JULIA_SCRIPT_CACHE=0` turns this off, and `--cache` turns it on whatever the environment says:
+
+```
+#!/usr/bin/env -S julia --cache
+```
+
+*Note:* the script's own code is *never* cached. Its functions, and any code specialized on its
+types or functions, compile on every run.
+
+On the first run, a second Julia process starts alongside the script. It loads the packages the
+script loads and compiles the code the script compiles, as the script runs, so it uses extra CPU
+time and memory during that run. When the run exits, it waits for that process to save what it
+compiled as a package image. Later runs load the image once the script has loaded all the
+packages that the first run loaded, including those loaded indirectly. Every run that starts
+before an image exists builds one.
+
+Code that runs before the image loads compiles as usual. To get the most from the cache, load
+all the packages the script uses at its top, before it does any work. Only a run that exits
+successfully is saved.
+
+The image holds what the run that saved it compiled. Later runs that take other paths through
+the script, for example because of different `ARGS`, compile the rest as usual. A script that
+is moved, or whose environment manifests change, starts a new cache. Like a package, a script
+gets a separate image for each Julia build, code generation option and CPU target it runs with.
+When the script or a file it `include`s is edited, the next run still loads the image, as it
+holds no code from the script, and builds a newer image alongside, which keeps what the older
+one held. An image that fails to load, for example because a package was updated, is removed,
+and the next run builds a new one.
+
+The images are package images of a package named `ScriptCache`, stored with their source in
+`compiled/v<major>.<minor>/ScriptCache` in the first depot of
+[`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH). As for a package, a new build removes the older
+builds that no running process has loaded.
+
+The cache is not used for a script that is not a regular file, such as standard input, with
+`--compiled-modules=no`, `--compiled-modules=existing`, `--compiled-modules=strict`,
+`--pkgimages=no`, `--pkgimages=existing` or `--track-allocation`, or in processes that generate
+an image.
+
 ## [Command-line switches for Julia](@id command-line-interface)
 
 There are various ways to run Julia code and provide options, similar to those available for the
@@ -183,6 +226,7 @@ The following is a complete list of command-line switches available when launchi
 |`--sysimage-native-code={yes*\|no}`    |Use native code from system image if available|
 |`--compiled-modules={yes*\|no\|existing\|strict}` |Enable or disable incremental precompilation of modules. The `existing` option allows use of existing compiled modules that were previously precompiled, but disallows creation of new precompile files. The `strict` option is similar, but will error if no precompile file is found. |
 |`--pkgimages={yes*\|no\|existing}`     |Enable or disable usage of native code caching in the form of pkgimages. The `existing` option allows use of existing pkgimages but disallows creation of new ones|
+|`--cache[={yes*\|no}]`                |Save the package and Base code a script compiles on its first run, and load it on later runs of the same script. See [Caching what a script compiles](@ref script-cache)|
 |`-e`, `--eval <expr>`                  |Evaluate `<expr>`|
 |`-E`, `--print <expr>`                 |Evaluate `<expr>` and display the result|
 |`-m`, `--module <Package> [args]`      |Run entry point of `Package` (`@main` function) with `args`|
