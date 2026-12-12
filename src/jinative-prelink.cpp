@@ -1,6 +1,6 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// Links the objects of an image into the native code section of a .ji file
+// Links the objects of an incremental image into its native code file
 // (see jinative.h), with JITLink used as a static linker.
 //
 // Every object becomes one LinkGraph. All graphs are laid out in one address
@@ -99,6 +99,7 @@ struct Prelinker {
     uint64_t PageSize;
     uint64_t VBase;
     unsigned PtrSize;
+    uint32_t HeapChecksum = 0;
     std::string Err;
     ImageMemoryManager MemMgr{*this};
     std::vector<PendingAlloc> Allocs;
@@ -726,6 +727,7 @@ void Prelinker::write(SmallVectorImpl<char> &Out)
     H.vm_size = Image.size();
     H.link_base = VBase;
     H.ptr_size = PtrSize;
+    H.heap_checksum = HeapChecksum;
     H.text_off = RegionOff[RX]; H.text_size = RegionSize[RX];
     H.rodata_off = RegionOff[RO]; H.rodata_size = RegionSize[RO];
     H.relro_off = RegionOff[RELRO]; H.relro_size = RegionSize[RELRO];
@@ -830,7 +832,8 @@ void Prelinker::write(SmallVectorImpl<char> &Out)
 } // namespace
 
 bool jl_prelink_native_image(ArrayRef<MemoryBufferRef> Objects, const Triple &TT, uint64_t PageSize,
-                             SmallVectorImpl<char> &Out, std::string &Err, std::string *Stats)
+                             uint32_t HeapChecksum, SmallVectorImpl<char> &Out, std::string &Err,
+                             std::string *Stats)
 {
     if (!(TT.isAArch64() || TT.getArch() == Triple::x86_64 ||
           (TT.getArch() == Triple::x86 && TT.isOSBinFormatELF()))) {
@@ -841,6 +844,7 @@ bool jl_prelink_native_image(ArrayRef<MemoryBufferRef> Objects, const Triple &TT
     P.TT = TT;
     P.PageSize = PageSize;
     P.PtrSize = TT.isArch64Bit() ? 8 : 4;
+    P.HeapChecksum = HeapChecksum;
     P.VBase = TT.isArch64Bit() ? VBase64 : VBase32;
     auto SSP = std::make_shared<orc::SymbolStringPool>();
     for (auto &Obj : Objects) {
@@ -923,7 +927,7 @@ int main(int argc, char **argv)
     }
     SmallVector<char, 0> Out;
     std::string Err, Stats;
-    if (!jl_prelink_native_image(Objects, TT, TT.isAArch64() ? 16384 : 4096, Out, Err, &Stats)) {
+    if (!jl_prelink_native_image(Objects, TT, TT.isAArch64() ? 16384 : 4096, 0, Out, Err, &Stats)) {
         errs() << "error: " << Err << "\n";
         return 1;
     }

@@ -744,7 +744,7 @@ openDebugInfo(StringRef debuginfopath, const debug_link_info &info) JL_NOTSAFEPO
             std::move(error_splitobj.get()),
             std::move(SplitFile.get()));
 }
-// Unwind tables of the native code section of a .ji, as for code from the JIT
+// Unwind tables of the native code file of an incremental image, as for code from the JIT
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_register_eh_frames_impl(uint8_t *addr, size_t size)
 {
@@ -1055,7 +1055,7 @@ static object::SectionRef getModuleSectionForAddress(const object::ObjectFile *o
 }
 
 
-// Debug info of the native code section of a .ji (see jinative.h). The DWARF
+// Debug info of the native code file of an incremental image (see jinative.h). The DWARF
 // sections of each object that was linked into it are in the file, already
 // relocated, so all there is to do is to hand them to a DWARFContext.
 static jl_object_file_entry_t find_native_debug_info(size_t pointer) JL_NOTSAFEPOINT
@@ -1119,7 +1119,7 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
     bool untrusted_dladdr = false;
 #endif
 
-    // The native code section of a .ji, which the dynamic loader does not know
+    // The native code file of an incremental image, which the dynamic loader does not know
     uint64_t native_base;
     const char *native_path, *native_name;
     void *native_saddr;

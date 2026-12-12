@@ -9,7 +9,6 @@
 
 #include "julia.h"
 #include "julia_internal.h"
-#include "jinative.h"
 #include "julia_assert.h"
 #include "serialize.h"
 
@@ -126,11 +125,12 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
     void *native_code = NULL;
 
     bool_t emit_native = jl_options.outputo || jl_options.outputbc || jl_options.outputunoptbc || jl_options.outputasm ||
-                         jl_embed_native_code();
+                         jl_output_native_code_file();
 
     const char *outputji = jl_options.outputji;
 
-    bool_t emit_split = outputji && emit_native;
+    // --output-native asks for a package image even where no code can be written for it
+    bool_t emit_split = outputji && (emit_native || jl_options.outputnative);
     int comp = jl_options.compress_sysimage;
 
     ios_t *s = NULL;
@@ -168,18 +168,17 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
         // this helps reduce live memory significantly
         ios_t native;
         jl_emission_params_t params = {1, NULL};
-        int embed = emit_split && jl_options.incremental && jl_embed_native_code();
-        if (embed) {
-            ios_mem(&native, 0);
+        // the linked native code of an incremental image, which goes with its .ji
+        if (jl_output_native_code_file()) {
+            if (ios_file(&native, jl_options.outputnative, 1, 1, 1, 1) == NULL)
+                jl_errorf("cannot open native code file \"%s\" for writing", jl_options.outputnative);
             params.native_image = &native;
         }
         jl_dump_native(native_code, jl_options.outputbc, jl_options.outputunoptbc,
                        jl_options.outputo, jl_options.outputasm, outputji ? NULL : s,
                        checksum, unpack_func, &params);
-        if (embed) {
-            jl_image_append_native(&f, native.buf, native.size, ((jl_native_header_t*)native.buf)->page_size);
+        if (jl_output_native_code_file())
             ios_close(&native);
-        }
         jl_postoutput_hook();
     }
 

@@ -220,6 +220,7 @@ The following is a complete list of command-line switches available when launchi
 |`--compile={yes*\|no\|all\|min}`       |Enable or disable JIT compiler, or request exhaustive or minimal compilation|
 |`--output-o <name>`                    |Generate an object file (including system image data)|
 |`--output-ji <name>`                   |Generate a system image data file (.ji)|
+|`--output-native <name>`               |Generate the native code file of an incremental image, to go with its .ji|
 |`--strip-metadata`                     |Remove docstrings and source location info from system image|
 |`--strip-ir`                           |Remove IR (intermediate representation) of compiled functions|
 |`--output-unopt-bc <name>`             |Generate unoptimized LLVM bitcode (.bc)|

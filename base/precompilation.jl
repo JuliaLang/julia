@@ -448,13 +448,16 @@ end
 # 8 spaces account for `timing_string`'s width so columns line up.
 format_verbose_timing_header() = "   total │ include   (deps)   (comp) │ methods  img-gen     cache  ~pk-rss"
 
-# The on-disk size of the `.ji` cache file. Returns 0 if it is missing.
-function _precompile_cache_bytes(cf_jl::AbstractString)
+# Sum the on-disk size of the `.ji` cache file and (optionally) its companion
+# native code file. Returns 0 if files are missing.
+function _precompile_cache_bytes(cf_jl::AbstractString, cf_so::Union{Nothing,AbstractString})
+    total = Int64(0)
     try
-        isfile(cf_jl) && return Int64(filesize(cf_jl))
+        isfile(cf_jl) && (total += filesize(cf_jl))
+        cf_so === nothing || (isfile(cf_so) && (total += filesize(cf_so)))
     catch
     end
-    return Int64(0)
+    return total
 end
 
 
@@ -2965,8 +2968,8 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                         else
                             cache_bytes = Int64(0)
                             if ret !== nothing
-                                cf_jl, _ = ret::Tuple{String, Union{Nothing, String}}
-                                cache_bytes = _precompile_cache_bytes(cf_jl)
+                                cf_jl, cf_so = ret::Tuple{String, Union{Nothing, String}}
+                                cache_bytes = _precompile_cache_bytes(cf_jl, cf_so)
                             end
                             !s.fancyprint && !s.brief && BG.monitoring && @lock s.print_lock begin
                                 verbose_prefix = BG.verbose ? format_verbose_timing(job.verbose_timing, t, cache_bytes, job.peak_rss_bytes, s.hascolor) : ""

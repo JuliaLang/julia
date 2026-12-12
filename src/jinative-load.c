@@ -1,7 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// Loads the native code section of a .ji file (see jinative.h) without the
-// dynamic loader of the system: map the segments from the file, add the load
+// Loads the native code file of an incremental image (see jinative.h) without
+// the dynamic loader of the system: map the segments from the file, add the load
 // address to the rebase slots, store the addresses of the imports in the bind
 // slots, and tell the unwinder where the unwind tables are.
 
@@ -541,19 +541,107 @@ static int native_tables_ok(const jl_native_header_t *h, const char *meta) JL_NO
     return 1;
 }
 
-// Load the native code section at offset `off` of the open file `fd`, which this
-// takes over; `path` is what backtraces show. Returns NULL, with the reason in
-// `err`, if it cannot be loaded.
-jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, const char **err) JL_CANSAFEPOINT
+#ifdef _OS_WINDOWS_
+typedef PVOID (WINAPI *native_VirtualAlloc2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+typedef PVOID (WINAPI *native_MapViewOfFile3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+
+// The three views of a mapped file: the header, the code and the constants, which
+// are never written; the data that is fixed up; the tables
+static void native_views(const jl_native_header_t *hdr, size_t off[4], DWORD prot[3]) JL_NOTSAFEPOINT
+{
+    off[0] = 0;
+    off[1] = hdr->relro_off;
+    off[2] = hdr->vm_size;
+    off[3] = hdr->codesig_off;
+    prot[0] = PAGE_EXECUTE_READ;
+    prot[1] = PAGE_WRITECOPY;
+    prot[2] = PAGE_READONLY;
+}
+
+static void native_unmap_views(char *base, const jl_native_header_t *hdr) JL_NOTSAFEPOINT
+{
+    size_t off[4];
+    DWORD prot[3];
+    native_views(hdr, off, prot);
+    for (int i = 0; i < 3; i++) {
+        if (off[i + 1] > off[i])
+            UnmapViewOfFile(base + off[i]);
+    }
+}
+
+// Map the file the way a DLL is mapped: the code is a read-only view, which is
+// backed by the file, shared with every process that has it mapped, and not
+// charged to the commit of the process; only the data that is fixed up is a
+// copy-on-write view. The views have to be next to each other and start on
+// pages, not on multiples of the allocation granularity, which is what
+// placeholders are for (Windows 10 1803). Returns NULL if this cannot be done.
+static char *native_map_views(HANDLE file, const jl_native_header_t *hdr) JL_NOTSAFEPOINT
+{
+    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    native_VirtualAlloc2_t alloc2 = NULL;
+    native_MapViewOfFile3_t map3 = NULL;
+    if (kernelbase != NULL) {
+        alloc2 = (native_VirtualAlloc2_t)(void*)GetProcAddress(kernelbase, "VirtualAlloc2");
+        map3 = (native_MapViewOfFile3_t)(void*)GetProcAddress(kernelbase, "MapViewOfFile3");
+    }
+    if (alloc2 == NULL || map3 == NULL)
+        return NULL;
+    size_t off[4];
+    DWORD prot[3];
+    native_views(hdr, off, prot);
+    size_t total = LLT_ALIGN(off[3], jl_getpagesize());
+    char *base = (char*)alloc2(GetCurrentProcess(), NULL, total, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                               PAGE_NOACCESS, NULL, 0);
+    if (base == NULL)
+        return NULL;
+    // one placeholder for every view; the tables are never empty
+    int nsplit = 0, nmapped = 0;
+    for (; nsplit < 2; nsplit++) {
+        if (off[nsplit + 1] > off[nsplit] &&
+            !VirtualFree(base + off[nsplit], off[nsplit + 1] - off[nsplit], MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+            break;
+    }
+    if (nsplit == 2) {
+        for (; nmapped < 3; nmapped++) {
+            // the last view ends where the file does, which can be inside a page
+            size_t size = off[nmapped + 1] - off[nmapped];
+            if (size == 0)
+                continue;
+            HANDLE hmap = CreateFileMappingW(file, NULL, prot[nmapped], 0, 0, NULL);
+            void *view = hmap == NULL ? NULL :
+                map3(hmap, GetCurrentProcess(), base + off[nmapped], off[nmapped], size, MEM_REPLACE_PLACEHOLDER,
+                     prot[nmapped], NULL, 0);
+            if (hmap != NULL)
+                CloseHandle(hmap);
+            if (view == NULL)
+                break;
+        }
+        if (nmapped == 3)
+            return base;
+    }
+    // undo: views, then the placeholders that are left
+    for (int i = 0; i < 3; i++) {
+        if (off[i + 1] == off[i] && i < 2)
+            continue;
+        if (i < nmapped)
+            UnmapViewOfFile(base + off[i]);
+        else if (i <= nsplit)
+            VirtualFree(base + off[i], 0, MEM_RELEASE);
+    }
+    return NULL;
+}
+#endif
+
+// Load the native code file that is open as `fd`, which this takes over; `path`
+// is what backtraces show. Returns NULL, with the reason in `err`, if it cannot
+// be loaded.
+jl_native_image_t *jl_native_image_load(const char *path, int fd, const char **err) JL_CANSAFEPOINT
 {
     jl_native_header_t hdr;
     jl_native_image_t *img = NULL;
     // `meta` is such that the offsets of the tables, which follow the segments in
     // the file, can be used as they are; `meta_mem` is where they really are
     char *base = NULL, *meta = NULL, *meta_mem = NULL;
-#ifdef _OS_WINDOWS_
-    char *view = NULL;
-#endif
     void **imports = NULL;
     size_t pagesz = jl_getpagesize(), text_end = 0, meta_size = 0;
     int perf = 0, copy = 0, mapped = 0, unresolved = 0;
@@ -581,64 +669,44 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     }
     ios_bufmode(&f, bm_none);
     hdr.vm_size = hdr.codesig_off = 0;
-    *err = "not a native code section";
+    *err = "not a native code file";
     fsize = ios_filesize(&f);
-    if (fsize < 0 || off > (uint64_t)fsize || !native_read(&f, &hdr, sizeof(hdr), off) ||
+    if (fsize < 0 || !native_read(&f, &hdr, sizeof(hdr), 0) ||
         memcmp(hdr.magic, JL_NATIVE_MAGIC, sizeof(hdr.magic)) != 0 || hdr.version != JL_NATIVE_VERSION)
         goto fail;
-    *err = "native code section is damaged";
-    if (!native_header_ok(&hdr, (uint64_t)fsize - off))
+    *err = "native code file is damaged";
+    if (!native_header_ok(&hdr, (uint64_t)fsize))
         goto fail;
-    *err = "native code section is laid out for another page size";
-    if (hdr.page_size % pagesz != 0 || off % pagesz != 0)
+    *err = "native code file is laid out for another page size";
+    if (hdr.page_size % pagesz != 0)
         goto fail;
-    *err = "cannot map the native code section";
+    *err = "cannot map the native code file";
     text_end = hdr.rodata_off;
     meta_size = hdr.codesig_off - hdr.vm_size;
     // perf only looks symbols up in its map file for code that is not in a file
     perf = native_env_flag("ENABLE_JITPROFILING", 0);
     copy = perf || getenv("JULIA_NATIVE_IMAGE_COPY") != NULL;
 #ifdef _OS_WINDOWS_
-    // One copy-on-write view of the segments and the tables: the code is shared
-    // with every process that has the file mapped and is only read when it runs,
-    // and a page that is fixed up becomes a private copy. A view starts on a
-    // multiple of the allocation granularity in the file, which can be before
-    // the section.
     if (!copy) {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        size_t before = off % si.dwAllocationGranularity;
         HANDLE hexec = ReOpenFile((HANDLE)_get_osfhandle(f.fd), GENERIC_READ | GENERIC_EXECUTE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-        HANDLE hmap = hexec == INVALID_HANDLE_VALUE ? NULL :
-            CreateFileMappingW(hexec, NULL, PAGE_EXECUTE_WRITECOPY, 0, 0, NULL);
-        if (hmap != NULL) {
-            uint64_t voff = off - before;
-            view = (char*)MapViewOfFile(hmap, FILE_MAP_COPY | FILE_MAP_EXECUTE, (DWORD)(voff >> 32), (DWORD)voff,
-                                        before + hdr.codesig_off);
-            CloseHandle(hmap);
-        }
-        if (hexec != INVALID_HANDLE_VALUE)
+        if (hexec != INVALID_HANDLE_VALUE) {
+            base = native_map_views(hexec, &hdr);
             CloseHandle(hexec);
-        if (view != NULL) {
-            DWORD old;
+        }
+        if (base != NULL) {
             mapped = 1;
-            base = view + before;
             meta_mem = base + hdr.vm_size;
-            // what is not the image needs no more access than this
-            if (before != 0)
-                VirtualProtect(view, before, PAGE_NOACCESS, &old);
-            if (meta_size != 0)
-                VirtualProtect(meta_mem, meta_size, PAGE_READONLY, &old);
         }
     }
     if (!mapped) {
-        // e.g. a file that cannot be opened for execution: use a private copy
+        // e.g. a file that cannot be opened for execution: use a private copy,
+        // which is charged to the commit of the process
         base = (char*)VirtualAlloc(NULL, hdr.vm_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (base == NULL || !native_read(&f, base, hdr.vm_size, off))
+        if (base == NULL || !native_read(&f, base, hdr.vm_size, 0))
             goto fail;
         meta_mem = (char*)malloc(meta_size);
-        if (meta_mem == NULL || !native_read(&f, meta_mem, meta_size, off + hdr.vm_size))
+        if (meta_mem == NULL || !native_read(&f, meta_mem, meta_size, hdr.vm_size))
             goto fail;
     }
 #else
@@ -649,9 +717,8 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     }
     // The header and the code, shared with every process that has the file mapped
 #ifdef _OS_DARWIN_
-    // The kernel only maps signed files executable; the signature is the last part of the section
+    // The kernel only maps signed files executable; the signature is the last part of the file
     memset(&sig, 0, sizeof(sig));
-    sig.fs_file_start = off;
     sig.fs_blob_start = (void*)(uintptr_t)hdr.codesig_off;
     sig.fs_blob_size = hdr.codesig_size;
     mapped = hdr.codesig_size != 0 && !copy && fcntl(f.fd, F_ADDFILESIGS_RETURN, &sig) != -1;
@@ -659,11 +726,11 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     mapped = !copy;
 #endif
     if (mapped)
-        mapped = mmap(base, text_end, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, f.fd, off) != MAP_FAILED;
+        mapped = mmap(base, text_end, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, f.fd, 0) != MAP_FAILED;
     if (!mapped) {
         // e.g. a file system that is mounted noexec: use a private copy
         if (mprotect(base, text_end, PROT_READ | PROT_WRITE) != 0 ||
-            !native_read(&f, base, text_end, off) ||
+            !native_read(&f, base, text_end, 0) ||
             mprotect(base, text_end, PROT_READ | PROT_EXEC) != 0)
             goto fail;
 #ifdef _OS_DARWIN_
@@ -672,14 +739,14 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     }
     if (hdr.relro_off > hdr.rodata_off &&
         mmap(base + hdr.rodata_off, hdr.relro_off - hdr.rodata_off, PROT_READ, MAP_PRIVATE | MAP_FIXED,
-             f.fd, off + hdr.rodata_off) == MAP_FAILED)
+             f.fd, hdr.rodata_off) == MAP_FAILED)
         goto fail;
     // Everything that is fixed up; the first part of it is made read-only afterwards
     if (hdr.vm_size > hdr.relro_off &&
         mmap(base + hdr.relro_off, hdr.vm_size - hdr.relro_off, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
-             f.fd, off + hdr.relro_off) == MAP_FAILED)
+             f.fd, hdr.relro_off) == MAP_FAILED)
         goto fail;
-    meta_mem = (char*)mmap(NULL, meta_size, PROT_READ, MAP_PRIVATE, f.fd, off + hdr.vm_size);
+    meta_mem = (char*)mmap(NULL, meta_size, PROT_READ, MAP_PRIVATE, f.fd, hdr.vm_size);
     if (meta_mem == MAP_FAILED) {
         meta_mem = NULL;
         goto fail;
@@ -688,7 +755,7 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     meta = meta_mem - hdr.vm_size;
     t1 = jl_hrtime();
 
-    *err = "native code section is damaged";
+    *err = "native code file is damaged";
     strtab = meta + hdr.strtab_off;
     if (strtab[hdr.strtab_size - 1] != 0 || !native_tables_ok(&hdr, meta))
         goto fail;
@@ -711,7 +778,7 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     t2 = jl_hrtime();
 
     // every slot is in the two segments that are still writable
-    *err = "native code section is damaged";
+    *err = "native code file is damaged";
     p = (const uint8_t*)(meta + hdr.rebase_off);
     pend = (const uint8_t*)(meta + hdr.codesig_off);
     for (uint32_t i = 0; i < hdr.nrebase; i++) {
@@ -743,17 +810,18 @@ jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, 
     }
     free(imports);
     imports = NULL;
-    *err = "cannot map the native code section";
+    *err = "cannot map the native code file";
 #ifdef _OS_WINDOWS_
     {
+        // the constants and the fixed up data can be in different views
         DWORD old;
         if (!VirtualProtect(base, text_end, PAGE_EXECUTE_READ, &old) ||
-            (hdr.data_off > text_end && !VirtualProtect(base + text_end, hdr.data_off - text_end, PAGE_READONLY, &old)))
+            (hdr.relro_off > text_end && !VirtualProtect(base + text_end, hdr.relro_off - text_end, PAGE_READONLY, &old)) ||
+            (hdr.data_off > hdr.relro_off &&
+             !VirtualProtect(base + hdr.relro_off, hdr.data_off - hdr.relro_off, PAGE_READONLY, &old)))
             goto fail;
-        // the view is executable as a whole; the data does not have to be
-        if (mapped && hdr.vm_size > hdr.data_off)
-            VirtualProtect(base + hdr.data_off, hdr.vm_size - hdr.data_off, PAGE_WRITECOPY, &old);
-        FlushInstructionCache(GetCurrentProcess(), base, text_end);
+        if (!mapped)
+            FlushInstructionCache(GetCurrentProcess(), base, text_end);
     }
 #else
     if (hdr.data_off > hdr.relro_off)
@@ -827,8 +895,8 @@ fail:
         jl_safe_printf("native image %s: %s\n", path, *err);
     free(imports);
 #ifdef _OS_WINDOWS_
-    if (view != NULL) {
-        UnmapViewOfFile(view);
+    if (mapped) {
+        native_unmap_views(base, &hdr);
     }
     else {
         free(meta_mem);

@@ -13,8 +13,9 @@ top of a running Julia process.  This is used to speed up loading packages.
 Pure heap images, without any native code, are `.ji` files.  System images with
 native code always contain a heap image, which is either embedded in the dynamic
 library, or is in a sidecar `.ji` file (a **split image**).  An incremental
-image with native code is a single `.ji` file, with the code in a section that
-Julia links and loads without the dynamic loader of the system.
+image with native code is always split, and its code is not in a dynamic library
+but in a file (`.jn`) that Julia links and loads without the dynamic loader of
+the system.
 
 Users who wish to create customized system images to speed up starting Julia
 with a large set of packages should see the [`PackageCompiler.jl`
@@ -31,7 +32,7 @@ package](https://github.com/JuliaLang/PackageCompiler.jl).
 | Incremental image            | An image designed to be loaded into a process that already has a Julia heap. It contains relocations that are fixed up to refer to objects in the existing heap, and speeds up package loading. |
 | Native image                 | An image containing native code in a dynamic library, in addition to its heap image.                                                                                                            |
 | Split image                  | A native image whose heap image is in a sidecar `.ji` file instead of embedded in the dynamic library.                                                                                          |
-| Package image                | An incremental image with native code, which is in a section of its `.ji`.  Historically it has also referred to any incremental image.                                                         |
+| Package image                | An incremental image with native code, which is in a `.jn` file next to its `.ji`.  Historically it has also referred to any incremental image.                                                 |
 
 ## Using images
 
@@ -40,7 +41,9 @@ set.  `--output-ji` will produce a pure heap image when used alone, while the
 `--output-o` option, or one of the `--output-bc`, `--output-unopt-bc` and
 `--output-asm` debugging options trigger the generation of a native image.  If
 both `--output-ji` and `--output-o` are used, a split image may be created (no
-native code will be produced if none is required).
+native code will be produced if none is required).  For an incremental image,
+`--output-native` together with `--output-ji` writes the native code file of a
+package image.
 
 When dumping an image, no default system image is loaded.  One can be specified
 with `-J`, but if that option is not provided, Julia begins the bootstrapping
@@ -225,7 +228,6 @@ format of heap images (also called a `.ji`) will be described first.
 | incremental header | Present only for incremental images |
 | padding            | Zeros, up to `payload_start`        |
 | payload            |                                     |
-| native code        | Present only for package images     |
 | source text        | Present only for incremental images |
 
 #### `.ji` header
@@ -251,7 +253,6 @@ format of heap images (also called a `.ji`) will be described first.
 | `typeinf_world`       | u64       | `jl_typeinf_world`; 0 in incremental image                         |
 | `gensym_counter`      | u64       | 0 in incremental image                                             |
 | section table         | see below |                                                                    |
-| `native`              | u64, u64  | Offset from the start of the `.ji` and size of the native code     |
 
 The "payload" consists of the heap, followed by the sections of the section
 table, in its order.  The payload is optionally compressed.  The
@@ -290,7 +291,11 @@ The native library of every native image defines a symbol called
 `jl_system_image_checksum`, a `u32` that must match the checksum in this
 header.
 
-Before the payload of a native image is loaded, the runtime calls the function
+The native code file of a package image has no symbols; the checksum is the
+`heap_checksum` field of its header (`src/jinative.h`), and `JI_FLAG_COMPRESSED`
+says if the payload is compressed.
+
+Before the payload of any other native image is loaded, the runtime calls the function
 pointed to by the `jl_image_unpack` symbol in the image.  Typical unpack
 functions are `jl_image_unpack_uncomp`, which does no preprocessing,
 `jl_image_unpack_split`, which maps the `.ji` for a split image, and
@@ -303,8 +308,7 @@ Flags:
 |----:|:----------------------|:---------------------------------------------|
 |   0 | `JI_FLAG_INCREMENTAL` | This is an incremental image.                |
 |   1 | `JI_FLAG_SPLIT`       | This `.ji` has a corresponding native image. |
-|   2 | `JI_FLAG_NATIVE_EMBEDDED` | This `.ji` has a native code section.    |
-|   3 | `JI_FLAG_COMPRESSED`  | The payload of this `.ji`, which is loaded on its own, is compressed. |
+|   2 | `JI_FLAG_COMPRESSED`  | The payload of this incremental `.ji` is compressed. |
 
 The `compat` field contains these strings, separated by `;`, and padded with
 NUL to 128 bytes:
@@ -439,7 +443,7 @@ modules can come from a single image.
 
 ##### Clone targets
 
-In an image written with `--pkgimages=no`, the `data_size` will be zero.  The format of the
+Unless `JI_FLAG_SPLIT` is set, the `data_size` will be zero.  The format of the
 `data` is not yet described here.
 
 | Field       | Encoding |
@@ -751,19 +755,17 @@ function in the fptrs table.
 
 #### Native code
 
-The native code section of a package image starts on a page boundary after the
-payload.  It holds the objects that the compiler produced for the image, linked
-into one position-independent blob: segments that are mapped from the file as
-they are, and tables of the pointer slots to fix up, of symbols, and of debug
-info.  Its layout is the same on every platform and is described in
-`src/jinative.h`; see also [Package Images](@ref pkgimages).  The section is
-never compressed.
+The native code file of a package image (`.jn`) holds the objects that the
+compiler produced for the image, linked into one position-independent blob:
+segments that are mapped from the file as they are, and tables of the pointer
+slots to fix up, of symbols, and of debug info.  Its layout is the same on every
+platform and is described in `src/jinative.h`; see also
+[Package Images](@ref pkgimages).
 
 #### Source text
 
-The source text section starts after the native code section if there is one, and
-at `payload_start + payload_size` otherwise.  It contains an `i32(0)`-terminated
-list of source text records:
+The source text section starts at `payload_start + payload_size`, and contains an
+`i32(0)`-terminated list of source text records:
 
 | Field            | Encoding | Notes                                  |
 |:-----------------|:---------|:---------------------------------------|
@@ -774,8 +776,10 @@ list of source text records:
 
 #### Checksums
 
-An incremental image ends with a checksum, appended once it is complete:
+An incremental image ends with two checksums, appended after its native
+code file, if any, is written:
 
 | Field        | Encoding | Notes                                                       |
 |:-------------|:---------|:------------------------------------------------------------|
+| `native_crc` | u32      | CRC-32C of the native code file, or 0 if there is none      |
 | `file_crc`   | u32      | CRC-32C of the file before this field                       |

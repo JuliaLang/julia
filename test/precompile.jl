@@ -447,8 +447,12 @@ precompile_test_harness(false) do dir
     @test isfile(cachefile)
     do_pkgimg = Base.JLOptions().use_pkgimages == 1 && Base.JLOptions().permalloc_pkgimg == 1
     if do_pkgimg ||  Base.JLOptions().use_pkgimages == 0
-        # a package image is restored from its .ji
-        ocachefile = do_pkgimg ? cachefile : nothing
+        if do_pkgimg
+            ocachefile = Base.ocachefile_from_cachefile(cachefile)::String
+            @test isfile(ocachefile)
+        else
+            ocachefile = nothing
+        end
         # use _require_from_serialized to ensure that the test fails if
         # the module doesn't reload from the image:
         @test_logs (:warn, "Replacing module `$Foo_module`") begin
@@ -683,8 +687,8 @@ precompile_test_harness(false) do dir
     cachefile, _ = @test_logs (:debug, r"Generating object cache file for FooBar") min_level=Logging.Debug match_mode=:any Base.compilecache(Base.PkgId("FooBar"))
     @test cachefile == Base.compilecache_path(Base.PkgId("FooBar"), "")
     @test isfile(joinpath(cachedir, "FooBar.ji"))
-    # FooBar has no native code
-    @test !Base.cache_embeds_native_code(cachefile)
+    # FooBar has no native code, so it gets no package image file
+    @test !isfile(Base.ocachefile_from_cachefile(cachefile))
     # ... and, like FooBar1, is restored from the .ji alone
     Tsc = Tuple{<:Vector, Nothing, UInt128}
     @test Base.stale_cachefile(FooBar_file, joinpath(cachedir, "FooBar.ji")) isa Tsc
@@ -2314,8 +2318,7 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
             """)
 
         ji_2, ofile_2 = Base.compilecache(Base.PkgId(name))
-        @test ofile_2 == (code ? ji_2 : nothing)
-        @test Base.cache_embeds_native_code(ji_2) == code
+        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : nothing)
     end
 end
 
@@ -6363,6 +6366,29 @@ precompile_test_harness("Ambiguities and package-image edge validation") do load
     end
 end
 
+# A .ji paired with the .so of another build is rejected without unloading anything
+# needed later, so the package is recompiled to the same path and loaded from it.
+precompile_test_harness("mismatched package image .so is recompiled") do load_path
+    srcfile = joinpath(load_path, "MismatchedSo.jl")
+    write(srcfile, "module MismatchedSo\nf(x) = x + 1\nprecompile(f, (Int,))\nend\n")
+    pkg = Base.PkgId("MismatchedSo")
+    Base.compilecache(pkg)
+    cachefile = only(Base.find_all_in_cache_path(pkg))
+    ocachefile = Base.ocachefile_from_cachefile(cachefile)
+    oldso = read(ocachefile)
+    write(srcfile, "module MismatchedSo\nf(x) = x + 2\nprecompile(f, (Int,))\nend\n")
+    Base.compilecache(pkg)
+    @test only(Base.find_all_in_cache_path(pkg)) == cachefile
+    write(ocachefile, oldso)
+    script = "using MismatchedSo; MismatchedSo.f(1) == 3 && Base.pkgorigins[Base.PkgId(MismatchedSo)].cachepath !== nothing || exit(1)"
+    pathsep = Sys.iswindows() ? ';' : ':'
+    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                 "JULIA_DEPOT_PATH" => join(DEPOT_PATH, pathsep),
+                 "JULIA_LOAD_PATH" => join([load_path, "@stdlib"], pathsep))
+    @test success(pipeline(cmd; stdout, stderr))
+    @test read(ocachefile) != oldso
+end
+
 # Asking about several packages at once gives the same answers as asking about each one.
 precompile_test_harness("isprecompiled for several packages") do load_path
     depfile = joinpath(load_path, "BatchDep.jl")
@@ -6409,6 +6435,7 @@ precompile_test_harness("cache files are only touched in the primary depot") do 
         # invalid cache file ahead of the real one.
         decoy = replace(cachefile, r"_[^_]*\.ji$" => "_decoy.ji")
         write(decoy, "not a cache file")
+        touch(Base.ocachefile_from_cachefile(decoy))
         return cachefile
     end
     primary, secondary = cachefiles
@@ -6877,7 +6904,7 @@ function _libm_write_checks(dir, image, cases)
         using LibmImage
         image = $(repr(image))
 
-        # the package image whose native code section `pointer` is in
+        # the native code file that `pointer` is in
         function image_owner(pointer)
             path = Ref{Cstring}(C_NULL)
             found = ccall(:jl_native_image_for_addr, Cint,
@@ -6964,10 +6991,9 @@ function _libm_test_pkgimage(dir)
         if built
             for (root, dirs, files) in walkdir(depot)
                 append!(images, (joinpath(root, file) for file in files
-                    if endswith(file, ".ji") && occursin("LibmImage", joinpath(root, file))))
+                    if endswith(file, ".jn") && occursin("LibmImage", joinpath(root, file))))
             end
             @test length(images) == 1 context=images
-            @test all(Base.cache_embeds_native_code, images)
         end
     end
     built && length(images) == 1 || return
@@ -7040,10 +7066,9 @@ end
                 if built
                     for (root, dirs, files) in walkdir(depot)
                         append!(images, (joinpath(root, file) for file in files
-                            if endswith(file, ".ji") && occursin("RintImage", joinpath(root, file))))
+                            if endswith(file, ".jn") && occursin("RintImage", joinpath(root, file))))
                     end
                     @test length(images) == 1 context=images
-                    @test all(Base.cache_embeds_native_code, images)
                 end
             end
             built && length(images) == 1 || return
@@ -7102,14 +7127,7 @@ end
     end
 end
 
-finish_precompile_test!()
-if original_num_precompile_tasks === nothing
-    delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
-else
-    ENV["JULIA_NUM_PRECOMPILE_TASKS"] = original_num_precompile_tasks
-end
-
-# the native code of package images is mapped from their cache files, not copied
+# the native code of package images is mapped from their files, not copied
 if !haskey(ENV, "JULIA_NATIVE_IMAGE_COPY") && get(ENV, "ENABLE_JITPROFILING", "0") == "0"
     let time = zeros(UInt64, 4), count = zeros(UInt64, 4)
         ccall(:jl_native_image_stats, Cvoid, (Ptr{UInt64}, Ptr{UInt64}), time, count)
@@ -7126,4 +7144,11 @@ let params = Ref(Base.CodegenParams())
     ccall(:jl_dump_native, Cvoid,
           (Ptr{Cvoid}, Cstring, Cstring, Cstring, Cstring, Ptr{Cvoid}, UInt32, Cstring, Ptr{Cvoid}),
           native, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL, 0, C_NULL, C_NULL)
+end
+
+finish_precompile_test!()
+if original_num_precompile_tasks === nothing
+    delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
+else
+    ENV["JULIA_NUM_PRECOMPILE_TASKS"] = original_num_precompile_tasks
 end

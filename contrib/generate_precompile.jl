@@ -58,7 +58,8 @@ precompile(Tuple{typeof(Base.getindex), Type{Pair{Base.PkgId, UInt128}}, Pair{Ba
 precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}, Core.SimpleVector})
 precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, Nothing, Vector{Base.PreresolvedPkg}))
 precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, String, Vector{Base.PreresolvedPkg}))
-precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
+precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
+precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Nothing, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
 
 # LazyArtifacts (but more generally helpful)
 precompile(Tuple{Type{Base.Val{x} where x}, Module})

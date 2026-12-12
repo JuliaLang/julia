@@ -6,7 +6,7 @@ In fact the underlying serialization format is the same, and the system image is
 
 ## High-level overview
 
-A package image is the `.ji` cache file of a package: its heap image and, in a section of its own, its native code; see [Julia images](@ref).
+A package image is a file of native code (`.jn`), paired with the package's `.ji` heap image; see [Julia images](@ref).
 
 The command line option `--pkgimages=no` can be used to turn off object caching for this session. Note that this means that cache files have to likely be regenerated.
 See [`JULIA_MAX_NUM_PRECOMPILE_FILES`](@ref JULIA_MAX_NUM_PRECOMPILE_FILES) for the upper limit of variants Julia caches per default.
@@ -16,9 +16,11 @@ See [`JULIA_MAX_NUM_PRECOMPILE_FILES`](@ref JULIA_MAX_NUM_PRECOMPILE_FILES) for 
 
 ## Linking and loading
 
-The objects that the compiler produces for a package are linked in the precompile process itself, with LLVM's JITLink used as a static linker (`src/jinative-prelink.cpp`). The result is a section of the `.ji`, laid out the same way on every platform (`src/jinative.h`): code and read-only data that are mapped from the file as they are, data, and a list of the slots in the data that hold an address of the image or of a symbol that it imports.
+The objects that the compiler produces for a package are linked in the precompile process itself, with LLVM's JITLink used as a static linker (`src/jinative-prelink.cpp`). The result is the `.jn` file next to the `.ji`, laid out the same way on every platform (`src/jinative.h`): code and read-only data that are mapped from the file as they are, data, and a list of the slots in the data that hold an address of the image or of a symbol that it imports.
 
-Loading (`src/jinative-load.c`) maps the segments, adds the load address to the first kind of slot, stores the address of the import in the second, and tells the unwinder where the unwind tables are. The dynamic loader of the system is not involved, and no linker is needed where packages are precompiled. On macOS the section carries an ad-hoc code signature, which the kernel requires to map a file executable.
+Loading (`src/jinative-load.c`) maps the segments, adds the load address to the first kind of slot, stores the address of the import in the second, and tells the unwinder where the unwind tables are. The dynamic loader of the system is not involved, and no linker is needed where packages are precompiled. On macOS the file carries an ad-hoc code signature, which the kernel requires to map a file executable. The first time a file is mapped executable there, the system reads all of it, which is one reason that the code is not in the much larger `.ji`. On Windows the code is a read-only view of the file, as the code of a DLL is: it is shared between processes and not charged to the commit of any of them.
+
+The native code file records the checksum of the heap in its `.ji`, and the two are only loaded together.
 
 On architectures that the prelinker does not support (anything but x86-64, AArch64 and 32-bit x86 on ELF), package images are written without native code.
 

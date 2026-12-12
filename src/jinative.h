@@ -1,8 +1,9 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// On-disk layout of the native code section of a .ji file.
+// On-disk layout of the native code file of an incremental image, which goes with
+// the .ji that holds its heap.
 //
-// The section is written by the prelinker (jinative-prelink.cpp), which links the
+// The file is written by the prelinker (jinative-prelink.cpp), which links the
 // objects of an image into one position-independent blob, and loaded by
 // jinative-load.c without the system dynamic loader. It does not depend on the
 // object format of the platform: the only load-time work is to map three
@@ -19,16 +20,15 @@ extern "C" {
 #endif
 
 #define JL_NATIVE_MAGIC "\177JLNATV"
-#define JL_NATIVE_VERSION 4
+#define JL_NATIVE_VERSION 5
 
-// All offsets are relative to the start of the section, which is page aligned in
-// the file. For the four segments the file offset is also the offset from the
-// load address.
+// All offsets are from the start of the file. For the four segments the file
+// offset is also the offset from the load address.
 typedef struct {
     char magic[8];
     uint32_t version;
     uint32_t page_size;
-    uint64_t file_size; // size of the section in the file
+    uint64_t file_size;
     uint64_t vm_size; // address space the image occupies
     uint64_t text_off, text_size; // r-x, never written at load time
     uint64_t rodata_off, rodata_size; // r--, never written at load time
@@ -44,7 +44,7 @@ typedef struct {
     uint64_t strtab_off, strtab_size;
     uint32_t nrebase, nbind, nimports, nsyms, nobjects, ndebug;
     uint32_t ptr_size; // of the slots that the fixups patch
-    uint32_t pad;
+    uint32_t heap_checksum; // `checksum` in the header of the .ji that the code belongs to
     uint64_t link_base; // the address the image was linked at, which the debug info uses
     // image offsets of the symbols the loader needs (0 if absent)
     uint64_t image_pointers; // jl_image_pointers

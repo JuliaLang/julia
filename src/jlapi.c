@@ -1406,6 +1406,8 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
         jl_options.outputo = absrealpath(jl_options.outputo, 0);
     if (jl_options.outputji)
         jl_options.outputji = absrealpath(jl_options.outputji, 0);
+    if (jl_options.outputnative)
+        jl_options.outputnative = absrealpath(jl_options.outputnative, 0);
     if (jl_options.outputbc)
         jl_options.outputbc = absrealpath(jl_options.outputbc, 0);
     if (jl_options.outputasm)

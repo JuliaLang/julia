@@ -840,7 +840,7 @@ static int should_store_source(jl_code_instance_t *ci, jl_value_t *inferred, int
 JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects)
 {
     int has_native = jl_options.outputo || jl_options.outputbc || jl_options.outputunoptbc || jl_options.outputasm ||
-                     jl_embed_native_code();
+                     jl_output_native_code_file();
     if (!has_native || jl_get_type_infer_preserve_ir())
         return 0;
     if (def->source == NULL && def->generator == NULL)
@@ -3646,20 +3646,6 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     write_mod_list(f, mod_array);
 }
 
-// Whether the package image that this process writes gets native code, which is
-// linked into the .ji (see jinative.h). Where the prelinker has no support for
-// the target, package images are written without code.
-JL_DLLEXPORT int jl_embed_native_code(void) JL_NOTSAFEPOINT
-{
-#if !(defined(_CPU_AARCH64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_)) || (defined(_OS_WINDOWS_) && !defined(_CPU_X86_64_))
-    return 0;
-#else
-    // an object output that is asked for is written as well
-    return jl_options.incremental && jl_options.outputji != NULL &&
-           (jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_YES || jl_options.outputo != NULL);
-#endif
-}
-
 JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *worklist,
                                              bool_t emit_split, bool_t compress, ios_t **s,
                                              jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT,
@@ -3703,15 +3689,18 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
 
     jl_ji_header_t h;
     if (worklist) {
-        // A package image is loaded from its .ji alone: the native code, if there is any,
-        // is linked into a section of it (see jinative.h), so the .ji is standalone rather
-        // than split.  It is written with the cache flags and clone targets of `emit_split`
-        // below whether or not it has code, so that it is found by the same sessions.
+        // An image without code gets no native code file, so its .ji is standalone rather than
+        // split, and is left uncompressed so that it can be mapped like any other .ji.  It is
+        // still written with the cache flags and clone targets of a split image (`emit_split`
+        // below), so that it is found by the same sessions as an image with code.
         uint32_t flags = JI_FLAG_INCREMENTAL;
-        if (_native_data != NULL && emit_split && !jl_native_code_is_empty(*_native_data))
-            flags |= jl_embed_native_code() ? JI_FLAG_NATIVE_EMBEDDED : JI_FLAG_SPLIT;
-        // nothing else says so for an image that is loaded on its own
-        if (compress && !(flags & JI_FLAG_SPLIT))
+        if (emit_split && (_native_data == NULL || jl_native_code_is_empty(*_native_data)))
+            compress = 0;
+        else if (emit_split)
+            flags |= JI_FLAG_SPLIT;
+        // The native code file names no function that unpacks the image, as the
+        // shared library of a system image does.
+        if (compress)
             flags |= JI_FLAG_COMPRESSED;
         h = ji_header_init(flags);
         ios_write(f, (const char *)&h, sizeof(h));
@@ -3824,19 +3813,6 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     JL_GC_POP();
     *s = f;
     return checksum;
-}
-
-// Append the native code section (see jinative.h) to the .ji that was written to `f`:
-// it follows the payload, on a multiple of `align`, and the header says where.
-void jl_image_append_native(ios_t *f, const char *native, size_t size, size_t align) JL_NOTSAFEPOINT
-{
-    int64_t pos = ios_pos(f);
-    jl_image_section_t sec = { LLT_ALIGN(pos, align), size };
-    write_padding(f, sec.offset - pos);
-    ios_write(f, native, size);
-    ios_seek(f, offsetof(jl_ji_header_t, native));
-    ios_write(f, (const char*)&sec, sizeof(sec));
-    ios_seek_end(f);
 }
 
 #ifdef JL_LIBRARY_STATIC
@@ -4119,16 +4095,11 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #endif
 }
 
-static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
+// The path of the .ji that goes with the native image `lib_path`: the file extension
+// is replaced with ".ji". The "extension" starts at the first '.' after the last path
+// separator, so e.g. "/foo/bar/baz.so.1.2.3" becomes "/foo/bar/baz.ji".
+static void jl_image_split_ji_path(const char *lib_path, char ji_path[JL_PATH_MAX]) JL_NOTSAFEPOINT
 {
-    const char *lib_path = jl_pathname_for_handle(handle);
-    if (!lib_path)
-        jl_error("unable to find path to native image\n");
-
-    // Replace the file extension with ".ji". The "extension" starts at the
-    // first '.' after the last path separator, so e.g. "/foo/bar/baz.so.1.2.3"
-    // becomes "/foo/bar/baz.ji".
-    char ji_path[JL_PATH_MAX];
     const char *basename = lib_path;
     for (const char *p = lib_path; *p; p++) {
 #ifdef _OS_WINDOWS_
@@ -4143,7 +4114,17 @@ static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) 
     if (ji_path_len > JL_PATH_MAX - 4)
         abort();
     memcpy(ji_path, lib_path, ji_path_len);
-    snprintf(ji_path + ji_path_len, sizeof ji_path - ji_path_len, ".ji");
+    snprintf(ji_path + ji_path_len, JL_PATH_MAX - ji_path_len, ".ji");
+}
+
+static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
+{
+    const char *lib_path = jl_pathname_for_handle(handle);
+    if (!lib_path)
+        jl_error("unable to find path to native image\n");
+
+    char ji_path[JL_PATH_MAX];
+    jl_image_split_ji_path(lib_path, ji_path);
 #ifdef _OS_WINDOWS_
     free((char *)lib_path);
 #endif
@@ -4819,6 +4800,24 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_END();
 }
 
+JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname)
+{
+    ios_t f;
+    if (ios_file(&f, fname, 1, 0, 0, 0) == NULL) {
+        return jl_get_exceptionf(jl_errorexception_type,
+            "Cache file \"%s\" not found.\n", fname);
+    }
+    jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
+    if (!jl_image_read_ji(&f, &buf, 1))
+        jl_image_fatal("The header of cache file \"%s\" is not valid for this version of Julia.", fname);
+    ios_close(&f);
+    jl_gc_notify_image_load(buf.heap, buf.heap_size);
+    jl_image_t pkgimage = {};
+    jl_value_t *ret = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
+    free((char*)buf.data);
+    return ret;
+}
+
 // Give back the heap and the buffer of an image that turns out not to be loadable.
 static void jl_image_buf_release(jl_image_buf_t *buf, int compressed) JL_NOTSAFEPOINT
 {
@@ -4839,83 +4838,99 @@ static void jl_image_buf_release(jl_image_buf_t *buf, int compressed) JL_NOTSAFE
     free((char*)buf->data);
 }
 
-// Restore an incremental image from its .ji, which holds its native code too if it has any.
-static jl_value_t *jl_restore_incremental_from_file(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
+// Read the .ji of a split incremental image, whose header says if its payload is
+// compressed. Returns 0 if the header is not valid.
+static int jl_image_read_incremental_ji(ios_t *s, jl_image_buf_t *image) JL_CANSAFEPOINT
 {
-    ios_t f;
-    if (ios_file(&f, fname, 1, 0, 0, 0) == NULL) {
-        return jl_get_exceptionf(jl_errorexception_type,
-            "Cache file \"%s\" not found.\n", fname);
-    }
     jl_ji_header_t h;
-    if (!jl_read_verify_header(&f, &h))
-        jl_image_fatal("The header of cache file \"%s\" is not valid for this version of Julia.", fname);
-    if (h.flags & JI_FLAG_SPLIT) {
-        ios_close(&f);
-        return jl_get_exceptionf(jl_errorexception_type,
-            "Cache file \"%s\" needs a native image file, which package images no longer have.", fname);
-    }
+    ios_seek(s, 0);
+    if (!jl_read_verify_header(s, &h))
+        return 0;
     int compressed = (h.flags & JI_FLAG_COMPRESSED) != 0;
-    ios_seek(&f, 0);
-    jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
-    if (!jl_image_read_ji(&f, &buf, !compressed))
-        jl_image_fatal("Cache file \"%s\" changed while it was being loaded.", fname);
+    ios_seek(s, 0);
+    if (!jl_image_read_ji(s, image, !compressed))
+        return 0;
     if (compressed) {
-        char *comp_data = (char*)buf.data;
-        jl_image_decompress(&buf, comp_data);
+        char *comp_data = (char*)image->data;
+        jl_image_decompress(image, comp_data);
         free(comp_data);
     }
-    jl_image_t pkgimage = {};
-    if (h.flags & JI_FLAG_NATIVE_EMBEDDED) {
-        // The heap and the code have to come from one file, and the path can name
-        // another one a moment later, so the code is loaded from this descriptor.
-#ifdef _OS_WINDOWS_
-        int native_fd = _dup(f.fd);
-#else
-        int native_fd = fcntl(f.fd, F_DUPFD_CLOEXEC, 0); // not for a process spawned meanwhile
-#endif
-        ios_close(&f);
-        const char *err = "cannot open the file again";
-        jl_native_image_t *native = native_fd == -1 ? NULL : jl_native_image_load(fname, native_fd, h.native.offset, &err);
-        if (native == NULL) {
-            jl_image_buf_release(&buf, compressed);
-            return jl_get_exceptionf(jl_errorexception_type,
-                "Cache file \"%s\": %s.", fname, err);
-        }
-        buf.kind = JL_IMAGE_KIND_SO;
-        buf.pointers = (const jl_image_pointers_t*)(native->base + native->hdr->image_pointers);
-        buf.base = (uintptr_t)native->base;
-        buf.heap_checksum = h.checksum;
-        if (native->hdr->image_coverage)
-            buf.coverage = native->base + native->hdr->image_coverage;
-        jl_gc_notify_image_load(buf.heap, buf.heap_size);
-        // Despite the name, this function actually parses the pkgimage
-        pkgimage = jl_load_pkgimg(buf);
-        if (ignore_native) {
-            // Must disable using native code in possible downstream users of this code:
-            // https://github.com/JuliaLang/julia/pull/52123#issuecomment-1959965395.
-            // The easiest way to do that is to disable it in all of them.
-            IMAGE_NATIVE_CODE_TAINTED = 1;
-        }
-    }
-    else {
-        ios_close(&f);
-        jl_gc_notify_image_load(buf.heap, buf.heap_size);
-    }
-    jl_value_t *ret = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
-    free((char*)buf.data);
-    return ret;
+    return 1;
 }
 
-JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname)
-{
-    return jl_restore_incremental_from_file(fname, depmods, completeinfo, pkgname, 0);
-}
-
-// `fname` is the .ji of a package image, which holds its native code
+// `fname` is the native code file of a split incremental image (see jinative.h)
 JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
 {
-    return jl_restore_incremental_from_file(fname, depmods, completeinfo, pkgname, ignore_native);
+    ios_t nf;
+    if (ios_file(&nf, fname, 1, 0, 0, 0) == NULL) {
+        return jl_get_exceptionf(jl_errorexception_type,
+            "Native code file \"%s\" not found.\n", fname);
+    }
+    jl_native_header_t nh;
+    if (ios_readall(&nf, (char*)&nh, sizeof(nh)) != sizeof(nh) ||
+        memcmp(nh.magic, JL_NATIVE_MAGIC, sizeof(nh.magic)) != 0 || nh.version != JL_NATIVE_VERSION) {
+        ios_close(&nf);
+        return jl_get_exceptionf(jl_errorexception_type,
+            "\"%s\" is not a native code file of this version of Julia.", fname);
+    }
+
+    // the .ji next to it has to be the one that the code was compiled with
+    char ji_path[JL_PATH_MAX];
+    jl_image_split_ji_path(fname, ji_path);
+    ios_t f;
+    jl_ji_header_t h;
+    int have_ji = ios_file(&f, ji_path, 1, 0, 0, 0) != NULL;
+    if (!have_ji || !jl_read_verify_header(&f, &h) || h.checksum != nh.heap_checksum) {
+        if (have_ji)
+            ios_close(&f);
+        ios_close(&nf);
+        return jl_get_exceptionf(jl_errorexception_type,
+            "Image checksum mismatch: the heap image (.ji) was not "
+            "compiled for use with \"%s\".", fname);
+    }
+    jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
+    buf.is_split = 1;
+    buf.heap_checksum = h.checksum;
+    if (!jl_image_read_incremental_ji(&f, &buf))
+        jl_image_fatal("%s changed while it was being loaded.", ji_path);
+    ios_close(&f);
+
+    // The code is loaded from the file that the checksum was read from: the path can
+    // name another one a moment later.
+#ifdef _OS_WINDOWS_
+    int native_fd = _dup(nf.fd);
+#else
+    int native_fd = fcntl(nf.fd, F_DUPFD_CLOEXEC, 0); // not for a process spawned meanwhile
+#endif
+    ios_close(&nf);
+    const char *err = "cannot open the file again";
+    jl_native_image_t *native = native_fd == -1 ? NULL : jl_native_image_load(fname, native_fd, &err);
+    if (native == NULL) {
+        jl_image_buf_release(&buf, (h.flags & JI_FLAG_COMPRESSED) != 0);
+        return jl_get_exceptionf(jl_errorexception_type,
+            "Native code file \"%s\": %s.", fname, err);
+    }
+    buf.kind = JL_IMAGE_KIND_SO;
+    buf.pointers = (const jl_image_pointers_t*)(native->base + native->hdr->image_pointers);
+    buf.base = (uintptr_t)native->base;
+    if (native->hdr->image_coverage)
+        buf.coverage = native->base + native->hdr->image_coverage;
+
+    jl_gc_notify_image_load(buf.heap, buf.heap_size);
+
+    // Despite the name, this function actually parses the pkgimage
+    jl_image_t pkgimage = jl_load_pkgimg(buf);
+
+    if (ignore_native) {
+        // Must disable using native code in possible downstream users of this code:
+        // https://github.com/JuliaLang/julia/pull/52123#issuecomment-1959965395.
+        // The easiest way to do that is to disable it in all of them.
+        IMAGE_NATIVE_CODE_TAINTED = 1;
+    }
+
+    jl_value_t* mod = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
+    free((char*)buf.data);
+    return mod;
 }
 
 

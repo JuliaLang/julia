@@ -2196,17 +2196,26 @@ JL_DLLEXPORT void jl_srand(uint64_t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
-// jinative-load.c: native code sections of .ji files
+// Whether --output-native writes a native code file: where the prelinker
+// (jinative-prelink.cpp) does not support the target, the image is written as one
+// without code instead.
+STATIC_INLINE int jl_output_native_code_file(void) JL_NOTSAFEPOINT
+{
+#if (defined(_CPU_AARCH64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_)) && !(defined(_OS_WINDOWS_) && !defined(_CPU_X86_64_))
+    return jl_options.outputnative != NULL;
+#else
+    return 0;
+#endif
+}
+
+// jinative-load.c: native code files of incremental images
 struct _jl_native_image_t;
-struct _jl_native_image_t *jl_native_image_load(const char *path, int fd, uint64_t off, const char **err) JL_CANSAFEPOINT;
+struct _jl_native_image_t *jl_native_image_load(const char *path, int fd, const char **err) JL_CANSAFEPOINT;
 // `dladdr` for the images loaded by jl_native_image_load
 JL_DLLEXPORT int jl_native_image_for_addr(uintptr_t addr, uint64_t *base, const char **path,
                                           void **saddr, const char **sname) JL_NOTSAFEPOINT;
 JL_DLLEXPORT size_t jl_native_image_symbol_size(uintptr_t addr) JL_NOTSAFEPOINT;
 struct _jl_native_object_t;
-// Write the native code of package images into their .ji
-JL_DLLEXPORT int jl_embed_native_code(void) JL_NOTSAFEPOINT;
-void jl_image_append_native(ios_t *f, const char *native, size_t size, size_t align) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_libjulia_handle;
 JL_DLLEXPORT extern void *jl_libjulia_internal_handle;

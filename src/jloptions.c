@@ -144,6 +144,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         NULL, // output-o
                         NULL, // output-asm
                         NULL, // output-ji
+                        NULL, // output-native
                         NULL, // output-code_coverage
                         0, // incremental
                         0, // image_file_specified
@@ -334,6 +335,8 @@ static const char opts_hidden[] =
     // compiler output options
     " --output-o <name>                             Generate an object file (including system image data)\n"
     " --output-ji <name>                            Generate a system image data file (.ji)\n"
+    " --output-native <name>                        Generate the native code file of an incremental\n"
+    "                                               image, to go with its .ji\n"
     " --strip-metadata                              Remove docstrings and source location info from\n"
     "                                               system image\n"
     " --strip-ir                                    Remove IR (intermediate representation) of compiled\n"
@@ -427,6 +430,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_output_o,
            opt_output_asm,
            opt_output_ji,
+           opt_output_native,
            opt_use_precompiled,
            opt_use_compilecache,
            opt_incremental,
@@ -496,6 +500,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "output-o",        required_argument, 0, opt_output_o },
         { "output-asm",      required_argument, 0, opt_output_asm },
         { "output-ji",       required_argument, 0, opt_output_ji },
+        { "output-native",   required_argument, 0, opt_output_native },
         { "output-incremental",required_argument, 0, opt_incremental },
         { "depwarn",         required_argument, 0, opt_depwarn },
         { "warn-overwrite",  required_argument, 0, opt_warn_overwrite },
@@ -949,6 +954,9 @@ restart_switch:
             jl_options.outputji = optarg;
             if (!jl_options.image_file_specified) jl_options.image_file = NULL;
             break;
+        case opt_output_native:
+            jl_options.outputnative = optarg;
+            break;
         case opt_incremental:
             if (!strcmp(optarg,"yes"))
                 jl_options.incremental = 1;
@@ -1181,8 +1189,10 @@ restart_switch:
     }
     jl_options.code_coverage = codecov;
     jl_options.malloc_log = malloclog;
+    if (jl_options.outputnative && !(jl_options.incremental && jl_options.outputji))
+        jl_errorf("julia: --output-native requires --output-incremental=yes and --output-ji");
     bool_t emit_native = jl_options.outputo || jl_options.outputbc ||
-                         jl_options.outputunoptbc || jl_options.outputasm || jl_embed_native_code();
+                         jl_options.outputunoptbc || jl_options.outputasm || jl_options.outputnative;
     if (jl_options.compress_sysimage && !emit_native && jl_options.outputji) {
         jl_safe_printf(
             "WARNING: --compress-sysimage=yes is unsupported when emitting non-split .ji; disabling.\n");

@@ -645,18 +645,17 @@ typedef struct _jl_ji_header_t {
     uint64_t gvar_objects;
     uint64_t world, typeinf_world, gensym_counter;
     jl_image_section_t imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types, fixup_objs, fptrs;
-    // native code (see jinative.h); its offset is from the start of the file
-    jl_image_section_t native;
 } jl_ji_header_t;
 
 // This .ji is for an incremental image and not a system image.
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
-// This .ji must be loaded from the associated native image (.so/.dylib/.dll).
+// This .ji must be loaded from the associated native image: the shared library of a
+// system image (.so/.dylib/.dll), or the native code file of an incremental image
+// (see jinative.h).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
-// This .ji has native code, in a section of it (see jinative.h).
-static const uint32_t JI_FLAG_NATIVE_EMBEDDED = 1 << 2;
-// The payload of this .ji, which is loaded on its own, is compressed.
-static const uint32_t JI_FLAG_COMPRESSED = 1 << 3;
+// The payload of this incremental .ji is compressed. (The shared library of a system
+// image says so by the function it names to unpack the image.)
+static const uint32_t JI_FLAG_COMPRESSED = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {

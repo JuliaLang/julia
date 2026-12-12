@@ -2594,7 +2594,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc");
         WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc");
         if (params->native_image) {
-            // link the objects here, into a section of the .ji
+            // link the objects here, into the native code file of the image
             SmallVector<MemoryBufferRef, 16> objects;
             for (size_t i = 0; i < shards; i++)
                 objects.push_back(MemoryBufferRef(StringRef(data_outputs[i].obj.data(), data_outputs[i].obj.size()), "text"));
@@ -2603,7 +2603,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             std::string err;
             // aarch64 kernels other than Darwin's are built for 4, 16 or 64 KiB pages
             uint64_t page_size = TheTriple.isAArch64() && !TheTriple.isOSDarwin() ? 65536 : jl_page_size;
-            if (!jl_prelink_native_image(objects, TheTriple, page_size, image, err, nullptr))
+            if (!jl_prelink_native_image(objects, TheTriple, page_size, checksum, image, err, nullptr))
                 report_fatal_error(Twine("cannot link the native code of the image: ") + err);
             ios_write(params->native_image, image.data(), image.size());
         }

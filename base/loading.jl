@@ -1472,32 +1472,44 @@ function cache_file_entry(pkg::PkgId)
         uuid === nothing ? pkg.name : package_slug(uuid)
 end
 
-# Return the cache file candidates in `depot`, from a single directory listing
-# without opening or stat'ing any entry; invalid entries are rejected during
-# validation.
+# Return the cache file candidates in `depot` and whether each has a pkgimage
+# next to it, from a single directory listing without opening or stat'ing any
+# entry; invalid entries are rejected during validation.
 function cachefile_candidates_in_depot(pkg::PkgId, depot::String)
     entrypath, entryfile = cache_file_entry(pkg)
     dir = joinpath(depot, entrypath)
     paths = String[]
-    isdir(dir) || return paths
-    for file in readdir(dir, sort = false)
+    pkgimages = Bool[]
+    isdir(dir) || return paths, pkgimages
+    entries = readdir(dir, sort = false)
+    use_pkgimages = JLOptions().use_pkgimages != 0
+    for file in entries
         if !((pkg.uuid === nothing && file == entryfile * ".ji") ||
              (pkg.uuid !== nothing && startswith(file, entryfile * "_") &&
               endswith(file, ".ji")))
              continue
         end
         push!(paths, joinpath(dir, file))
+        push!(pkgimages, use_pkgimages && ocachefile_from_cachefile(file) in entries)
     end
-    return paths
+    return paths, pkgimages
 end
 
-# Sort candidates most recently modified first, so that `touch`ing a cache
+# Sort candidates best-first: those with a pkgimage before those without, and
+# most recently modified first within each group, so that `touch`ing a cache
 # file makes it the first one tried on the next load.
-function sort_cachefile_candidates!(paths::Vector{String})
+function sort_cachefile_candidates!(paths::Vector{String}, pkgimages::Vector{Bool})
     length(paths) > 1 || return paths
-    # allocating the sort vector is less expensive than using sort!(.. by=mtime),
+    sort_by(i) = (; pkgimage=pkgimages[i], mtime=mtime(paths[i]))
+    function sort_lt(a, b)
+        if a.pkgimage != b.pkgimage
+            return a.pkgimage < b.pkgimage
+        end
+        return a.mtime < b.mtime
+    end
+    # allocating the sort vector is less expensive than using sort!(.. by=sort_by),
     # which would call the relatively slow mtime multiple times per path
-    p = sortperm(mtime.(paths), rev=true)
+    p = sortperm(sort_by.(eachindex(paths)), lt=sort_lt, rev=true)
     permute!(paths, p)
     return paths
 end
@@ -1521,7 +1533,7 @@ function touch_cachefile(pkg::PkgId, path::String)
 end
 
 function sorted_cachefile_candidates_in_depot(pkg::PkgId, depot::String)
-    return sort_cachefile_candidates!(cachefile_candidates_in_depot(pkg, depot))
+    return sort_cachefile_candidates!(cachefile_candidates_in_depot(pkg, depot)...)
 end
 
 # Search the depot containing Sys.STDLIB first for bundled stdlibs.
@@ -1539,15 +1551,19 @@ end
 
 function find_all_in_cache_path(pkg::PkgId, DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
     paths = String[]
+    pkgimages = Bool[]
     for depot in DEPOT_PATH
-        append!(paths, cachefile_candidates_in_depot(pkg, depot))
+        depot_paths, depot_pkgimages = cachefile_candidates_in_depot(pkg, depot)
+        append!(paths, depot_paths)
+        append!(pkgimages, depot_pkgimages)
     end
-    return sort_cachefile_candidates!(paths)
+    return sort_cachefile_candidates!(paths, pkgimages)
 end
 
-# The native image file that a cache file of an earlier version had next to it, which
-# Pkg removes with the cache file
-ocachefile_from_cachefile(cachefile) = string(chopsuffix(cachefile, ".ji"), ".", Libc.Libdl.dlext)
+# The native code of a package image is in a file next to its `.ji`
+ocachefile_from_cachefile(cachefile) = string(chopsuffix(cachefile, ".ji"), ".jn")
+cachefile_from_ocachefile(cachefile) = string(chopsuffix(cachefile, ".jn"), ".ji")
+
 
 # use an Int counter so that nested @time_imports calls all remain open
 const TIMING_IMPORTS = Threads.Atomic{Int}(0)
@@ -1557,7 +1573,6 @@ const TIMING_IMPORTS = Threads.Atomic{Int}(0)
 # these return either the array of modules loaded from the path / content given
 # or an Exception that describes why it couldn't be loaded
 # and it reconnects the Base.Docs.META
-# `ocachepath` is `path` for a package image and `nothing` for a cache without one
 function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{Nothing, String}, depmods::Vector{Any}; register::Bool=true)
     assert_havelock(require_lock)
     timing_imports = TIMING_IMPORTS[] > 0
@@ -2535,10 +2550,14 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
         h === nothing && return ArgumentError("Incompatible header in cache file $path.")
         _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
 
-        if h.flags & JI_FLAG_NATIVE_EMBEDDED != 0
-            ocachepath = path # a package image is restored from its .ji, which holds its native code
+        if h.flags & JI_FLAG_SPLIT != 0
+            ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
+            isfile(ocachepath) || return ArgumentError("Ocachepath $ocachepath is not a file.")
+            ocachepath == ocachefile_from_cachefile(path) || return ArgumentError("$ocachepath is not the expected ocachefile")
+            # TODO: Check for valid clone_targets?
         else
-            h.flags & JI_FLAG_SPLIT == 0 || return ArgumentError("Cache file $path needs a native image file, which package images no longer have.")
+            # a .ji without a native image (including one without code written with
+            # `--pkgimages=yes`) is restored from the .ji alone
             ocachepath = nothing
             isvalid_file_crc(io) || return ArgumentError("Invalid checksum in cache file $path.")
         end
@@ -3475,7 +3494,11 @@ function __require_prelocked(pkg::PkgId, env)
                             if precompiled !== nothing
                                 isempty(precompiled) && return PrecompilableError() # oops, Precompilation forgot to report what this might actually be
                                 local cachefile = precompiled[1]::String
-                                return cachefile, nothing
+                                local ocachefile = nothing
+                                if JLOptions().use_pkgimages == 1
+                                    ocachefile = ocachefile_from_cachefile(cachefile)
+                                end
+                                return cachefile, ocachefile
                             end
                         end
                         triggers = get(EXT_PRIMED, pkg, nothing)
@@ -3946,7 +3969,7 @@ const PRECOMPILE_TRACE_COMPILE = Ref{String}()
 # Marker prefix used by the precompile subprocess to report per-package timing
 # buckets back to the parent process; the parent surfaces them in verbose mode.
 const PRECOMPILE_VERBOSE_TIMING_MARKER = "__JL_PRECOMP_VERBOSE_TIMING__"
-function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String,
+function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, output_o::Union{Nothing, String},
                            flags::Cmd=``, cacheflags::CacheFlags=CacheFlags(),
                            internal_stderr::Redirectable = stderr, internal_stdout::Redirectable = stdout, loadable_exts::Union{Vector{PkgId},Nothing}=nothing;
                            report_timing::Bool=false,
@@ -3976,7 +3999,7 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String,
     any(path -> path_sep in path, load_path) &&
         error("LOAD_PATH entries cannot contain $(repr(path_sep))")
 
-    if !cacheflags.use_pkgimages
+    if output_o === nothing
         # remove options that make no difference given the other cache options
         cacheflags = CacheFlags(cacheflags, opt_level=0)
     end
@@ -3984,10 +4007,11 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String,
     # julia_cmd forwards --code-coverage only for pid-dependent output paths,
     # so request the image's instrumentation explicitly (later options win)
     append!(opts, coverage_cache_options(cacheflags))
-    if cacheflags.use_pkgimages
-        # the worker links the native code into the cache file
+    if output_o !== nothing
         @debug "Generating object cache file for $(repr(MIME"text/plain"(), pkg))"
         cpu_target = get(ENV, "JULIA_CPU_TARGET", nothing)
+        # the worker links the native code itself
+        push!(opts, "--output-native", output_o)
     else
         @debug "Generating cache file for $(repr(MIME"text/plain"(), pkg))"
         cpu_target = nothing
@@ -4115,12 +4139,21 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     # create a temporary file in `cachepath` directory, write the cache in it,
     # write the checksum, _and then_ atomically move the file to `cachefile`.
     mkpath(cachepath)
+    cache_objects = cacheflags.use_pkgimages
     tmppath, tmpio = mktemp(cachepath)
 
+    if cache_objects
+        tmppath_o, tmpio_o = mktemp(cachepath)
+    else
+        tmppath_o = nothing
+    end
     local p::Base.Process
     try
         close(tmpio)
-        p = create_expr_cache(pkg, spec, tmppath, flags, cacheflags, internal_stderr, internal_stdout, loadable_exts; report_timing, preresolved)
+        if cache_objects
+            close(tmpio_o)
+        end
+        p = create_expr_cache(pkg, spec, tmppath, tmppath_o, flags, cacheflags, internal_stderr, internal_stdout, loadable_exts; report_timing, preresolved)
 
         # Report the PID of the compilation subprocess
         if pid_channel !== nothing
@@ -4160,15 +4193,25 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
             slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
 
-            # the worker linked the native code, if there is any, into the cache file
-            has_native = header_flags[] & JI_FLAG_NATIVE_EMBEDDED != 0
+            # an image with no native code is not split, and has no native code file
+            has_native = header_flags[] & JI_FLAG_SPLIT != 0
 
-            # append the crc to the end of the .ji file:
+            # append checksum for the native code file to the end of the .ji file:
+            crc_so = if has_native
+                open(_crc32c, tmppath_o, "r")
+            else
+                UInt32(0)
+            end
+
+            # append extra crc to the end of the .ji file:
             open(tmppath, "r+") do f
                 if isvalid_cache_header(f) === nothing
                     error("Incompatible header for $(repr(MIME"text/plain"(), pkg)) in new cache file $(repr(tmppath)).")
                 end
-                write(f, _crc32c(seekstart(f)))
+                seekend(f)
+                write(f, crc_so)
+                seekstart(f)
+                write(f, _crc32c(f))
             end
 
             # inherit permission from the source file, but keep it readable and writable
@@ -4184,18 +4227,36 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                 session_only = built_against_other_sources(required_modules)
                 session_only && keep_session_build_lock(pkg, slot_cachefile, cachefile, lock_cachefile_shared(tmppath))
             end
-            # A loaded image keeps its .ji mapped, which Windows will not replace,
-            # so fall back to a new name.
-            cachefile = rename_unique_cachefile(tmppath, cachefile)
+            ocachefile = has_native ? ocachefile_from_cachefile(cachefile) : nothing
+
+            if has_native
+                ocachefile_new = rename_unique_ocachefile(tmppath_o, ocachefile)
+                if ocachefile_new != ocachefile
+                    cachefile = cachefile_from_ocachefile(ocachefile_new)
+                    ocachefile = ocachefile_new
+                end
+            end
+            if !has_native
+                # A loaded image keeps its .ji mapped, which Windows will not replace,
+                # so fall back to a new name as for a loaded native image.
+                cachefile = rename_unique_ocachefile(tmppath, cachefile)
+            else
+                # this is atomic according to POSIX (not Win32):
+                # but force=true means it will fall back to non atomic
+                # move if the initial rename fails.
+                mv(tmppath, cachefile; force=true)
+            end
             pkg.uuid === nothing || prune_cachefiles(pkg, slot_cachefile, cachefile; session_only)
-            # the second value is the file that the native code is restored from
-            return cachefile, has_native ? cachefile : nothing
+            return cachefile, ocachefile
         end
     finally
         if signal_channel !== nothing
             close(signal_channel)
         end
         rm(tmppath, force=true)
+        if cache_objects
+            rm(tmppath_o::String, force=true)
+        end
     end
     if p.exitcode == 125
         return PrecompilableError()
@@ -4204,25 +4265,25 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     end
 end
 
-function rename_unique_cachefile(tmppath::String, cachefile_orig::String, cachefile::String = cachefile_orig, num = 0)
+function rename_unique_ocachefile(tmppath_so::String, ocachefile_orig::String, ocachefile::String = ocachefile_orig, num = 0)
     try
-        mv(tmppath, cachefile; force=true)
+        mv(tmppath_so, ocachefile; force=true)
     catch e
         e isa IOError || rethrow()
         # If `rm` was called on a dir containing a loaded image, we moved it to temp for cleanup
         # on restart. However the old path cannot be used (UV_EACCES) while the image is loaded
-        if !isfile(cachefile) && e.code != Base.UV_EACCES
+        if !isfile(ocachefile) && e.code != Base.UV_EACCES
             rethrow()
         end
         # Windows prevents renaming a file that is in use so if there is a Julia session started
         # with a package image loaded, we cannot rename that file.
         # The code below appends a `_i` to the name of the cache file where `i` is the smallest number such that
         # that cache file does not exist.
-        cachename, cacheext = splitext(cachefile_orig)
-        cachefile_unique = cachename * "_$num" * cacheext
-        cachefile = rename_unique_cachefile(tmppath, cachefile_orig, cachefile_unique, num + 1)
+        ocachename, ocacheext = splitext(ocachefile_orig)
+        ocachefile_unique = ocachename * "_$num" * ocacheext
+        ocachefile = rename_unique_ocachefile(tmppath_so, ocachefile_orig, ocachefile_unique, num + 1)
     end
-    return cachefile
+    return ocachefile
 end
 
 function object_build_id(obj)
@@ -4235,8 +4296,7 @@ end
 
 const JI_FLAG_INCREMENTAL::UInt32 = 1 << 0
 const JI_FLAG_SPLIT::UInt32 = 1 << 1
-const JI_FLAG_NATIVE_EMBEDDED::UInt32 = 1 << 2
-const JI_FLAG_COMPRESSED::UInt32 = 1 << 3
+const JI_FLAG_COMPRESSED::UInt32 = 1 << 2
 
 struct JIImageSection
     offset::UInt64
@@ -4273,13 +4333,6 @@ struct JIHeader
     fixup_types::JIImageSection
     fixup_objs::JIImageSection
     fptrs::JIImageSection
-    native::JIImageSection
-end
-
-# Does this cache file have native code?
-function cache_embeds_native_code(cachefile::String)
-    h = open(read_cache_header, cachefile, "r")
-    return h !== nothing && h.flags & JI_FLAG_NATIVE_EMBEDDED != 0
 end
 
 function read_cache_header(f::IOStream)
@@ -4296,18 +4349,37 @@ function isvalid_cache_header(f::IOStream, flags::Ref{UInt32}=Ref{UInt32}())
 end
 isvalid_file_crc(f::IOStream) = (_crc32c(seekstart(f), filesize(f) - 4) == read(f, UInt32))
 
+function isvalid_pkgimage_crc(f::IOStream, ocachefile::String)
+    seekstart(f) # TODO necessary
+    seek(f, filesize(f) - 8)
+    expected_crc_so = read(f, UInt32)
+    crc_so = open(_crc32c, ocachefile, "r")
+    expected_crc_so == crc_so
+end
+
 # Cache files whose checksums passed in this process; a replaced file gets a new key.
-# Only the precompile driver's freshness scan uses it; loading checks only caches without an image.
-const checksums_valid = Set{NTuple{5, Float64}}() # protected by require_lock
+# Only the precompile driver's freshness scan uses it; loading checks only .ji-only caches.
+const checksums_valid = Set{NTuple{2, NTuple{5, Float64}}}() # protected by require_lock
 
 file_identity(st::StatStruct) = (Float64(st.device), Float64(st.inode), Float64(st.size), st.mtime, st.ctime)
 
-# With `split_checksums = false` a package image is not checksummed
+function checksum_key(io::IOStream, ocachefile::Union{Nothing, String})
+    oid = ocachefile === nothing ? ntuple(_ -> 0.0, 5) : file_identity(stat(ocachefile))
+    return (file_identity(stat(io)), oid)
+end
+
+# With `split_checksums = false` a package image with a native code file is not checksummed:
+# the loader matches the .ji to that file through the heap checksum in its header.
 function checksums_invalid(io::IOStream, cachefile::String, ocachefile::Union{Nothing, String}, reasons; split_checksums::Bool=true)
     split_checksums || ocachefile === nothing || return false
     if !isvalid_file_crc(io)
         @debug "Rejecting cache file $cachefile because it has an invalid checksum"
         record_reason(reasons, :checksum_invalid)
+        return true
+    end
+    if ocachefile !== nothing && !isvalid_pkgimage_crc(io, ocachefile)
+        @debug "Rejecting cache file $cachefile because $ocachefile has an invalid checksum"
+        record_reason(reasons, :ocache_checksum_invalid)
         return true
     end
     return false
@@ -4332,7 +4404,7 @@ function checksums_invalid(cachefile::String, ocachefile::Union{Nothing, String}
         end
         unverified === nothing && return checksums_invalid(io, cachefile, ocachefile, reasons; split_checksums)
         assert_havelock(require_lock)
-        key = file_identity(stat(io))
+        key = checksum_key(io, ocachefile)
         if key in checksums_valid
             push!(unverified, cachefile)
             return false
@@ -4352,8 +4424,10 @@ function checksums_valid_now(cachefile::String)
         open(cachefile, "r") do io
             h = read_cache_header(io)
             h === nothing && return false
-            ocachefile = h.flags & JI_FLAG_NATIVE_EMBEDDED != 0 ? cachefile : nothing
-            key = file_identity(stat(io))
+            opath = ocachefile_from_cachefile(cachefile)
+            # a sibling native code file of a .ji that is not split is left over from another build
+            ocachefile = h.flags & JI_FLAG_SPLIT != 0 && isfile(opath) ? opath : nothing
+            key = checksum_key(io, ocachefile)
             invalid = checksums_invalid(io, cachefile, ocachefile, nothing)
             invalid && @lock require_lock delete!(checksums_valid, key)
             return !invalid
@@ -4496,8 +4570,7 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     # the source text follows the payload
     pos = position(f)
     h = read!(seekstart(f), Ref{JIHeader}())[]
-    # the source text follows the last section of the image
-    srctextpos = Int64(max(h.payload_start + h.payload_size, h.native.offset + h.native.size))
+    srctextpos = Int64(h.payload_start + h.payload_size)
     seek(f, pos)
 
     srcfiles = srctext_files(f, srctextpos, includes)
@@ -4961,11 +5034,13 @@ const CACHE_REJECT_REASONS = Dict{Symbol,Pair{Symbol,String}}(
     :flags_mismatch          => :actionable  => "different compilation options",
     :pkgimages_disabled      => :actionable  => "native code caching disabled",
     :cpu_target              => :actionable  => "different system or CPU target",
+    :ocachefile_missing      => :actionable  => "native code cache file not found",
     :dep_loaded_incompatible => :actionable  => "a dependency is already loaded at a different version",
     :dep_missing             => :actionable  => "dependency source file not found",
     :source_path_changed     => :actionable  => "different source file path",
     :dep_identity_changed    => :actionable  => "dependency identifier changed",
     :checksum_invalid        => :actionable  => "cache file checksum is invalid",
+    :ocache_checksum_invalid => :actionable  => "native code cache checksum is invalid",
     :preferences_changed     => :actionable  => "package preferences changed",
     :incompatible_header     => :wrong_julia => "incompatible cache header",
     :julia_version           => :wrong_julia => "different Julia version",
@@ -5237,12 +5312,7 @@ end
             record_reason(reasons, :syntax_version)
             return true
         end
-        if header.flags & JI_FLAG_SPLIT != 0
-            @debug "Rejecting cache file $cachefile for $modkey since it needs a native image file, which package images no longer have"
-            record_reason(reasons, :incompatible_header)
-            return true
-        end
-        if header.flags & JI_FLAG_NATIVE_EMBEDDED != 0 && JLOptions().use_pkgimages == 0
+        if header.flags & JI_FLAG_SPLIT != 0 && JLOptions().use_pkgimages == 0
             @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
             record_reason(reasons, :pkgimages_disabled)
             return true
@@ -5260,8 +5330,16 @@ end
                 return true
             end
         end
-        # the file that the native code is restored from
-        ocachefile = header.flags & JI_FLAG_NATIVE_EMBEDDED != 0 ? cachefile : nothing
+        if header.flags & JI_FLAG_SPLIT != 0
+            ocachefile = ocachefile_from_cachefile(cachefile)
+            if !isfile(ocachefile)
+                @debug "Rejecting cache file $cachefile for $modkey since pkgimage $ocachefile was not found"
+                record_reason(reasons, :ocachefile_missing)
+                return true
+            end
+        else
+            ocachefile = nothing
+        end
         id = first(modules)
         if id.first != modkey && modkey != PkgId("")
             @debug "Rejecting cache file $cachefile for $modkey since it is for $id instead"

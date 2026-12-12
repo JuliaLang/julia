@@ -51,6 +51,7 @@ struct JLOptions
     outputo::Ptr{UInt8}
     outputasm::Ptr{UInt8}
     outputji::Ptr{UInt8}
+    outputnative::Ptr{UInt8}
     output_code_coverage::Ptr{UInt8}
     incremental::Int8
     image_file_specified::Int8

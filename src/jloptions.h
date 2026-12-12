@@ -57,6 +57,7 @@ typedef struct {
     const char *outputo;
     const char *outputasm;
     const char *outputji;
+    const char *outputnative;
     const char *output_code_coverage;
     int8_t incremental;
     int8_t image_file_specified;
