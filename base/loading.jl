@@ -4486,7 +4486,8 @@ function normalize_depots_for_relocation()
 end
 
 function restore_depot_path(path::AbstractString, depot::AbstractString)
-    replace(path, r"^@depot" => depot; count=1)
+    startswith(path, "@depot") || return String(path)
+    return string(depot, chopprefix(path, "@depot"))
 end
 
 resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing) = resolve_depot_stat(inc, hint)[1]
