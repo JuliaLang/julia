@@ -3073,6 +3073,16 @@ Base.show(io::IO, ces::⛵) = Base.print(io, '⛵')
 @test Base.alignment(stdout, Inf32) == (5, 0)
 @test Base.alignment(stdout, 1.5f0) == (1, 4)
 @test Base.alignment(stdout, 1.5f10) == (1, 5)
+@test Base.alignment(stdout, 1.0e-7 - 2.0e-7im) == (8, 9)
+@test Base.alignment(stdout, -12//5) == (4, 2)
+@test Base.alignment(stdout, π) == (1, 0)
+
+struct MultilineIrrational <: AbstractIrrational
+    repr::String
+end
+Base.show(io::IO, val::MultilineIrrational) = print(io, val.repr)
+@test Base.alignment(stdout, MultilineIrrational("τ=6.28\n")) == (1, 5)
+@test Base.alignment(stdout, MultilineIrrational("τ=6\n.28")) == (7, 0)
 
 # spacing around dots in Diagonal, etc:
 redminusthree = sprint((io, x) -> printstyled(io, x, color=:red), "-3", context=stdout)
