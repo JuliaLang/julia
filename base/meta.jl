@@ -348,7 +348,7 @@ _is_parse_error(@nospecialize(ex)) = isexpr(ex, :error) ||
     (isdefined(Base, :Syntax) && ex isa Base.Syntax && Base.head(ex) === :error)
 
 """
-    parse(str, start; greedy=true, raise=true, depwarn=true, filename="none")
+    parse(str, start; greedy=true, raise=true, depwarn=true, filename="none", mod=nothing)
 
 Parse the expression string and return an expression (which could later be
 passed to eval for execution). `start` is the code unit index into `str` of the
@@ -361,6 +361,11 @@ syntax errors other than incomplete expressions will raise an error. If `raise`
 is `false`, `parse` will return an expression that will raise an error upon
 evaluation. If `depwarn` is `false`, deprecation warnings will be suppressed.
 The `filename` argument is used to display diagnostics when an error is raised.
+
+The string is parsed with the syntax of the [edition](@ref editions) of module `mod`.
+If `mod` is `nothing` (default), the oldest edition is used, so syntax added in a later
+edition is rejected even if the running Julia version supports it. Pass
+`mod=@__MODULE__` to parse with the edition of the calling module.
 
 ```jldoctest
 julia> Meta.parse("(α, β) = 3, 5", 1) # start of string
@@ -396,13 +401,18 @@ function parse(str::AbstractString, pos::Integer;
 end
 
 """
-    parse(str; raise=true, depwarn=true, filename="none")
+    parse(str; raise=true, depwarn=true, filename="none", mod=nothing)
 
 Parse the expression string greedily, returning a single expression. An error is thrown if
 there are additional characters after the first expression. If `raise` is `true` (default),
 syntax errors will raise an error; otherwise, `parse` will return an expression that will
 raise an error upon evaluation.  If `depwarn` is `false`, deprecation warnings will be
 suppressed. The `filename` argument is used to display diagnostics when an error is raised.
+
+The string is parsed with the syntax of the [edition](@ref editions) of module `mod`.
+If `mod` is `nothing` (default), the oldest edition is used, so syntax added in a later
+edition is rejected even if the running Julia version supports it. Pass
+`mod=@__MODULE__` to parse with the edition of the calling module.
 
 ```jldoctest; filter=r"(?<=Expr\\(:error).*|(?<=Expr\\(:incomplete).*"
 julia> Meta.parse("x = 3")
