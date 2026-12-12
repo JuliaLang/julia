@@ -119,6 +119,52 @@ static inline void ws_queue_steal_from(ws_queue_t *q, void *dest, int32_t eltsz)
     }
 }
 
+// Variants for queues of pointers that let a thief take several items with one CAS.
+// The owner may then only take the bottom item without a CAS while at least `margin`
+// items, the most a thief takes at once, are left above it.
+FORCE_INLINE void *ws_queue_pop_ptr(ws_queue_t *q, int64_t margin) JL_NOTSAFEPOINT
+{
+    int64_t b = jl_atomic_load_relaxed(&q->bottom) - 1;
+    ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
+    int64_t t = jl_atomic_load_relaxed(&q->top);
+    if (__likely(b - t >= margin)) {
+        jl_atomic_store_relaxed(&q->bottom, b);
+        jl_fence();
+        t = jl_atomic_load_relaxed(&q->top);
+        if (__likely(b - t >= margin))
+            return ((void**)ary->buffer)[b & ary->mask];
+        jl_atomic_store_relaxed(&q->bottom, b + 1);
+    }
+    // few items left: compete with the thieves for the oldest one
+    while (t <= b) {
+        void *v = ((void**)ary->buffer)[t & ary->mask];
+        if (jl_atomic_cmpswap(&q->top, &t, t + 1))
+            return v;
+    }
+    return NULL;
+}
+
+// Steal half of the items, at most `max` (no more than the owner's `margin`).
+// Returns how many were stolen.
+static inline int ws_queue_steal_ptrs_from(ws_queue_t *q, void **dest, int max) JL_NOTSAFEPOINT
+{
+    int64_t t = jl_atomic_load_acquire(&q->top);
+    jl_fence();
+    int64_t b = jl_atomic_load_acquire(&q->bottom);
+    int64_t n = b - t;
+    if (n <= 0)
+        return 0;
+    n = (n + 1) / 2;
+    if (n > max)
+        n = max;
+    ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
+    for (int64_t i = 0; i < n; i++)
+        dest[i] = ((void**)ary->buffer)[(t + i) & ary->mask];
+    if (!jl_atomic_cmpswap(&q->top, &t, t + n))
+        return 0;
+    return (int)n;
+}
+
 #ifdef __cplusplus
 }
 #endif
