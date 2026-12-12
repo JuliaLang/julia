@@ -578,6 +578,55 @@ top:
   ret ptr addrspace(10) %aboxed
 }
 
+@const.a = private unnamed_addr constant i64 1
+@const.b = private unnamed_addr constant i64 2
+@switch.table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @const.a to ptr addrspace(11)), ptr addrspace(11) addrspacecast (ptr @const.b to ptr addrspace(11))]
+declare void @derived_user(ptr addrspace(11))
+
+; SimplifyCFG can turn a switch over derived constants into a table lookup.
+; The loaded pointer is not GC rooted, so it needs no gc frame slot.
+define void @load_derived_from_constant_table(i64 %i, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_constant_table
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %gep = getelementptr inbounds [2 x ptr addrspace(11)], ptr @switch.table, i64 0, i64 %i
+  %p = load ptr addrspace(11), ptr %gep, align 8
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
+; The same holds for a derived pointer loaded from `jtbaa_const` memory.
+define void @load_derived_from_const_memory(ptr %table, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_const_memory
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !3
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
