@@ -130,6 +130,9 @@ Compiler/Runtime improvements
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
   keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* Julia now starts much faster when loading a system image, even when it is very large, and many
+  pages of the image can be shared between processes, reducing memory consumption on machines
+  running many instances of Julia ([#64840]).
 
 Command-line option changes
 ---------------------------
@@ -184,6 +187,10 @@ Build system changes
 * `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.
+* The build system now produces a split image (introduced in [#61649]) by default.  Binary
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and `lib/julia/sys.ji`,
+  which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  the old behavior ([#64840]).
 
 New library functions
 ---------------------
