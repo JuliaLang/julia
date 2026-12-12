@@ -2102,6 +2102,20 @@ function partial_typeofvararg_value(@nospecialize(t))
     end
 end
 
+# `v` occurs in `uw` only as an element of a `Tuple`, where `==` spellings give `==` tuples
+function tuple_element_only(@nospecialize(uw), v::TypeVar)
+    isa(uw, DataType) && uw.name === Tuple.name || return false
+    for p in uw.parameters
+        if isvarargtype(p)
+            isdefined(p, :N) && has_typevar(p.N, v) && return false
+            isdefined(p, :T) || continue
+            p = p.T
+        end
+        p === v || !has_typevar(p, v) || return false
+    end
+    return true
+end
+
 @nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any})
     largs = length(argtypes)
     istuple = headtype === Tuple
@@ -2112,6 +2126,8 @@ end
     uncertain = false
     canconst = true
     anyeq = false # some argument is only known up to type equality (`==`)
+    anyspell = false # ... and such an argument may be a different object
+    spellvals = Pair{Int,Any}[] # positions of those bounded vars, with the value each stands for
     tparams = Any[]
     outervars = TypeVar[]
 
@@ -2138,7 +2154,24 @@ end
             aip1 = type_parameter(ai)
             canconst &= !has_free_typevars(aip1)
             anyeq = true
-            push!(tparams, aip1)
+            if !has_free_typevars(aip1) && may_hold_spellings(aip1)
+                anyspell = true
+                if !istuple && !isTypeEq(uw) && !(isa(ua, UnionAll) && tuple_element_only(uw, ua.var))
+                    # a parameter compared by identity tells `==` spellings apart:
+                    # the result is that type for some `S == aip1`
+                    tvname = varnamectr <= length(_tvarnames) ? _tvarnames[varnamectr] : :_Z
+                    varnamectr += 1
+                    v = TypeVar(tvname, aip1, aip1)
+                    push!(tparams, v)
+                    push!(outervars, v)
+                    push!(spellvals, length(tparams) => aip1)
+                    canconst = false
+                else
+                    push!(tparams, aip1)
+                end
+            else
+                push!(tparams, aip1)
+            end
         elseif istuple && (pva = partial_typeofvararg_value(ai)) !== nothing
             anyeq = true
             push!(tparams, pva)
@@ -2238,6 +2271,14 @@ end
     end
     local appl
     try
+        if !isempty(spellvals)
+            # a bounded var stands for `aip1`: the instantiation must accept that value
+            vals = copy(tparams)
+            for (j, val) in spellvals
+                vals[j] = val
+            end
+            apply_type(headtype, vals...)
+        end
         appl = apply_type(headtype, tparams...)
     catch ex
         ex isa InterruptException && rethrow()
@@ -2267,12 +2308,12 @@ end
             end
         end
     end
-    # An `==`-only (`Type{X}`) argument still yields a `Const`: datatype instantiation
-    # normalizes and `==`-deduplicates its (invariant) parameters, so all `S == X` reps
-    # apply to the same (egal) object. Wrapper (`Type{...}`), `UnionAll` and covariant
+    # An `==`-only (`Type{X}`) argument still yields a `Const` when datatype instantiation
+    # normalizes every `S == X` rep to the same (egal) parameter, which holds unless `X`
+    # contains a `Type{}` (handled above). Wrapper (`Type{...}`), `UnionAll` and covariant
     # `Tuple` results do not canonicalize and stay egal-distinct across reps (#61323).
     !uncertain && canconst &&
-        (!anyeq || (isa(appl, DataType) && appl.name !== Tuple.name)) && return Const(appl)
+        (!anyeq || (!anyspell && isa(appl, DataType) && appl.name !== Tuple.name)) && return Const(appl)
     if isvarargtype(appl)
         !uncertain && canconst && !anyeq && return Const(appl)
         if !uncertain && canconst && 2 <= largs <= 3
