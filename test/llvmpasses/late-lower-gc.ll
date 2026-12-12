@@ -606,6 +606,27 @@ join:
   ret void
 }
 
+; The same holds for a derived pointer loaded from `jtbaa_const` memory.
+define void @load_derived_from_const_memory(ptr %table, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_const_memory
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !3
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
