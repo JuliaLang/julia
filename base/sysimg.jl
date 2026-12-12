@@ -71,7 +71,6 @@ isfile("userimg.jl") && error("""
     system image with `julia --sysimage <image> --output-o <file> <script>`.""")
 
 Base.__init_build()
-atexit(Base.__uninit_build)
 
 # load some stdlib packages but don't put their names in Main
 let

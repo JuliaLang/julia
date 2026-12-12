@@ -22,19 +22,15 @@ one of them), most real-world programs do not do things like this.
 Less extreme cases occur, for example, when there are type instabilities that make it impossible
 for the compiler to predict which method will be called. However, if code is well-typed and does
 not use reflection, a complete and (hopefully) relatively small set of needed methods can be
-determined, and the rest can be removed. The `--trim` command-line option requests this kind of
-compilation.
+determined, and the rest can be removed. The `--trim` option of
+[JuliaC](https://github.com/JuliaLang/JuliaC.jl) requests this kind of compilation.
 
-When `--trim` is specified in a command used to build a system image, the compiler begins
-tracing calls starting at methods marked using `Base.Experimental.entrypoint`. If a call is too
-dynamic to reasonably narrow down the possible call targets, an error is given at compile
-time showing the location of the call. For testing purposes, it is possible to skip these
-errors by specifying `--trim=unsafe` or `--trim=unsafe-warn`. Then you will get a system
-image built, but it may crash at run time if needed code is not present.
+`Compiler.TrimVerifier` can be used to enforce that a trimmed image is complete: it reports
+every call whose possible targets are too dynamic to narrow down, with the location of the
+call, since the code those calls need may be missing from the image.
 
-It typically makes sense to specify `--strip-ir` along with `--trim`, since trimmed binaries
-are fully compiled and therefore don't need Julia IR. At some point we may make `--trim` imply
-`--strip-ir`, but for now we have kept them orthogonal.
+It typically makes sense to strip the IR from a trimmed image, since trimmed binaries are fully
+compiled and therefore don't need Julia IR.
 
 To get the smallest possible binary, it will also help to specify `--strip-metadata` and
 run the Unix `strip` utility. However, those steps remove Julia-specific and native (DWARF format)

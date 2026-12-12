@@ -97,7 +97,6 @@
     XX(jl_precompile_jobserver_acquire) \
     XX(jl_precompile_jobserver_release) \
     XX(jl_crc32c_sw) \
-    XX(jl_create_system_image) \
     XX(jl_cstr_to_string) \
     XX(jl_current_exception) \
     XX(jl_debug_method_invalidation) \

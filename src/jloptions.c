@@ -157,7 +157,6 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // hard-heap-limit
                         0, // heap-target-increment
                         0, // trace_compile_timing
-                        JL_TRIM_NO, // trim
                         0, // trace-eval
                         0, // task_metrics
                         -1, // timeout_for_safepoint_straggler_s
@@ -362,13 +361,6 @@ static const char opts_hidden[] =
     " --image-codegen                               Force generate code in imaging mode\n"
     " --permalloc-pkgimg={yes|no*}                  Copy the data section of package images into memory\n\n"
 
-    " --trim={no*|safe|unsafe|unsafe-warn}          Build a sysimage including only code provably\n"
-    "                                               reachable from methods marked by calling\n"
-    "                                               `entrypoint`. In unsafe mode, the resulting binary\n"
-    "                                               might be missing needed code and can throw errors.\n"
-    "                                               With unsafe-warn warnings will be printed for\n"
-    "                                               dynamic call sites that might lead to such errors.\n"
-    "                                               In safe mode compile-time errors are given instead.\n"
     " --trace-eval={loc|full|no*}                   Show the expression being evaluated before eval.\n"
     " --hard-heap-limit=<size>[<unit>]              Set a hard limit on the heap size: if we ever\n"
     "                                               go above this limit, we will abort. The value\n"
@@ -447,7 +439,6 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_gc_sweep_always_full,
            opt_gc_threads,
            opt_permalloc_pkgimg,
-           opt_trim,
            opt_trace_eval,
            opt_experimental_features,
            opt_compress_sysimage,
@@ -523,7 +514,6 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "hard-heap-limit", required_argument, 0, opt_hard_heap_limit },
         { "heap-target-increment", required_argument, 0, opt_heap_target_increment },
         { "gc-sweep-always-full", no_argument, 0, opt_gc_sweep_always_full },
-        { "trim",  optional_argument, 0, opt_trim },
         { "compress-sysimage", required_argument, 0, opt_compress_sysimage },
         { "trace-eval",       optional_argument, 0, opt_trace_eval },
         { "target-sanitize", required_argument, 0, opt_target_sanitize },
@@ -1122,18 +1112,6 @@ restart_switch:
         case opt_gc_sweep_always_full:
             jl_options.gc_sweep_always_full = 1;
             break;
-        case opt_trim:
-            if (optarg == NULL || !strcmp(optarg,"safe"))
-                jl_options.trim = JL_TRIM_SAFE;
-            else if (!strcmp(optarg,"no"))
-                jl_options.trim = JL_TRIM_NO;
-            else if (!strcmp(optarg,"unsafe"))
-                jl_options.trim = JL_TRIM_UNSAFE;
-            else if (!strcmp(optarg,"unsafe-warn"))
-                jl_options.trim = JL_TRIM_UNSAFE_WARN;
-            else
-                jl_errorf("julia: invalid argument to --trim={safe|no|unsafe|unsafe-warn} (%s)", optarg);
-            break;
         case opt_trace_eval:
             if (optarg == NULL || !strcmp(optarg,"loc"))
                 jl_options.trace_eval = 1;
@@ -1175,10 +1153,6 @@ restart_switch:
     }
     jl_options.program_file = optind < argc ? strdup(argv[optind]) : "";
     parsing_args_done:
-    if (!jl_options.use_experimental_features) {
-        if (jl_options.trim != JL_TRIM_NO)
-            jl_errorf("julia: --trim is an experimental feature, you must enable it with --experimental");
-    }
     jl_options.code_coverage = codecov;
     jl_options.malloc_log = malloclog;
     bool_t emit_native = jl_options.outputo || jl_options.outputbc ||
