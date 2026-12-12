@@ -222,6 +222,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Nesting depth of Vararg element intersections, where disjoint types admit empty tuples.
     // Each intersect_all starts a new scope.
     int vararg_elements;
+    jl_varbinding_t *enum_vars; // `vars` when the innermost intersect_all began
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -3659,6 +3660,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->intersecting = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
+    e->enum_vars = NULL;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -5666,6 +5668,22 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
 static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
 
 // check n = (length of vararg type v)
+static int equal_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int ok = subtype_in_env_existential(x, y, e);
+    if (ok) {
+        restore_env(e, &se, 1);
+        flip_offset(e);
+        ok = subtype_in_env_existential(y, x, e);
+        flip_offset(e);
+    }
+    restore_env(e, &se, 1);
+    free_env(&se);
+    return ok;
+}
+
 static int intersect_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e, int8_t R) JL_CANSAFEPOINT
 {
     jl_value_t *N = jl_unwrap_vararg_num(v);
@@ -5689,9 +5707,16 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
     // simulate the possibility of multiple arguments, which is needed
     // to implement the diagonal rule correctly.
-    if (intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
-        return jl_bottom_type;
-    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param);
+    if (ii != jl_bottom_type && param != PARAM_INVARIANT)
+        ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    if (ii != jl_bottom_type && param == PARAM_INVARIANT &&
+        !(jl_is_typevar(xp1) && jl_is_typevar(yp1) && jl_is_typevar(ii))) {
+        JL_GC_PUSH1(&ii);
+        if (!equal_in_env(xp1, yp1, e))
+            ii = jl_bottom_type;
+        JL_GC_POP();
+    }
     if (ii == jl_bottom_type)
         return jl_bottom_type;
     if (!xp2 && !yp2) {
@@ -5763,6 +5788,15 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     return ii;
 }
 
+
+static int length_is_choice(jl_value_t *v, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (jl_varbinding_t *b = e->vars; b != NULL && b != e->enum_vars; b = b->prev) {
+        if ((jl_value_t*)b->var == v)
+            return b->depth0 == 0;
+    }
+    return 0;
+}
 
 static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
@@ -5844,7 +5878,15 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
             break;
         }
         jl_value_t *ii = NULL;
-        if (vx && vy) {
+        if (vx && vy && param == PARAM_INVARIANT && vvx == JL_VARARG_BOUND && vvy == JL_VARARG_BOUND &&
+            (jl_has_free_typevars(jl_unwrap_vararg((jl_vararg_t*)xi)) ||
+             jl_has_free_typevars(jl_unwrap_vararg((jl_vararg_t*)yi))) &&
+            length_is_choice(jl_unwrap_vararg_num((jl_vararg_t*)xi), e) &&
+            length_is_choice(jl_unwrap_vararg_num((jl_vararg_t*)yi), e) &&
+            pick_union_decision(e, 1)) {
+            ii = jl_bottom_type;
+        }
+        else if (vx && vy) {
             jl_savedenv_t se;
             save_env(e, &se, 1);
             e->vararg_elements++;
@@ -5875,7 +5917,8 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                 assert(ylen == NULL || jl_is_typevar(ylen));
                 if (ylen) yb = lookup(e, (jl_tvar_t*)ylen);
                 int len = i > j ? i : j;
-                if ((xb && jl_is_long(xb->lb) && llx-1+jl_unbox_long(xb->lb) != len) ||
+                if ((param == PARAM_INVARIANT && (xlen == NULL || ylen == NULL)) ||
+                    (xb && jl_is_long(xb->lb) && llx-1+jl_unbox_long(xb->lb) != len) ||
                     (yb && jl_is_long(yb->lb) && lly-1+jl_unbox_long(yb->lb) != len)) {
                     res = jl_bottom_type;
                 }
@@ -5981,20 +6024,9 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         flip_vars(e); flip_offset(e);
         return jl_bottom_type;
     }
-    jl_savedenv_t se;
     JL_GC_PUSH1(&ii);
-    save_env(e, &se, 1);
-    if (!subtype_in_env_existential(x, y, e))
+    if (!equal_in_env(x, y, e))
         ii = NULL;
-    else {
-        restore_env(e, &se, 1);
-        flip_offset(e);
-        if (!subtype_in_env_existential(y, x, e))
-            ii = NULL;
-        flip_offset(e);
-    }
-    restore_env(e, &se, 1);
-    free_env(&se);
     JL_GC_POP();
     return ii;
 }
@@ -6620,6 +6652,8 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
     e->Runions.used = 0;
     int vararg_elements = e->vararg_elements;
     e->vararg_elements = 0;
+    jl_varbinding_t *enum_vars = e->enum_vars;
+    e->enum_vars = e->vars;
     jl_value_t **is;
     JL_GC_PUSHARGS(is, 2);
     jl_savedenv_t se, me;
@@ -6674,6 +6708,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
     }
     free_env(&se);
     e->vararg_elements = vararg_elements;
+    e->enum_vars = enum_vars;
     JL_GC_POP();
     return is[0];
 }

@@ -3912,6 +3912,21 @@ end
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
 
+@testset "length of a `Vararg` in invariant position" begin
+    @testintersect(Ref{NTuple{K, Real}} where K, Ref{NTuple{K, Int}} where K, Ref{Tuple{}})
+    @testintersect(Tuple{Ref{NTuple{K, V}} where K, Vector{V}} where V,
+                   Tuple{Ref{NTuple{K, String}} where K, Vector{Int}},
+                   Tuple{Ref{Tuple{}}, Vector{Int}})
+    let U = Union{Int, String}
+        @testintersect(Tuple{Ref{NTuple{K, U}} where K, Ref{NTuple{K, U}} where K},
+                       Tuple{Ref{Tuple{U}}, Ref{NTuple{K, Union{String, V}}} where K} where V,
+                       Tuple{Ref{Tuple{U}}, Ref{NTuple{K, U}} where K})
+        @testintersect(Tuple{Ref{Tuple{Vararg{U}}}, Ref{Float64}},
+                       Tuple{Ref{Tuple{Vararg{Union{String, V}}}}, Ref{V}} where V,
+                       Union{})
+    end
+end
+
 @testset "issue #65046" begin
     let S = MemoryRef{Union{Vector{A}, A}} where A
         @test _type_intersect(Tuple{S, S}, Tuple{MemoryRef{T}, MemoryRef{T}} where T) ==
