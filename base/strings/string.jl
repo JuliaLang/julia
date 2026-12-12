@@ -308,200 +308,213 @@ end
 end
 
 ## checking UTF-8 & ASCII validity ##
-#=
-    The UTF-8 Validation is performed by a shift based DFA.
-    ┌───────────────────────────────────────────────────────────────────┐
-    │    UTF-8 DFA State Diagram    ┌──────────────2──────────────┐     │
-    │                               ├────────3────────┐           │     │
-    │                 ┌──────────┐  │     ┌─┐        ┌▼┐          │     │
-    │      ASCII      │  UTF-8   │  ├─5──►│9├───1────► │          │     │
-    │                 │          │  │     ├─┤        │ │         ┌▼┐    │
-    │                 │  ┌─0─┐   │  ├─6──►│8├─1,7,9──►4├──1,7,9──► │    │
-    │      ┌─0─┐      │  │   │   │  │     ├─┤        │ │         │ │    │
-    │      │   │      │ ┌▼───┴┐  │  ├─11─►│7├──7,9───► │ ┌───────►3├─┐  │
-    │     ┌▼───┴┐     │ │     │  ▼  │     └─┘        └─┘ │       │ │ │  │
-    │     │  0  ├─────┘ │  1  ├─► ──┤                    │  ┌────► │ │  │
-    │     └─────┘       │     │     │     ┌─┐            │  │    └─┘ │  │
-    │                   └──▲──┘     ├─10─►│5├─────7──────┘  │        │  │
-    │                      │        │     ├─┤               │        │  │
-    │                      │        └─4──►│6├─────1,9───────┘        │  │
-    │          INVALID     │              └─┘                        │  │
-    │           ┌─*─┐      └──────────────────1,7,9──────────────────┘  │
-    │          ┌▼───┴┐                                                  │
-    │          │  2  ◄─── All undefined transitions result in state 2   │
-    │          └─────┘                                                  │
-    └───────────────────────────────────────────────────────────────────┘
 
-        Validation States
-            0 -> _UTF8_DFA_ASCII is the start state and will only stay in this state if the string is only ASCII characters
-                        If the DFA ends in this state the string is ASCII only
-            1 -> _UTF8_DFA_ACCEPT is the valid complete character state of the DFA once it has encountered a UTF-8 Unicode character
-            2 -> _UTF8_DFA_INVALID is only reached by invalid bytes and once in this state it will not change
-                    as seen by all 1s in that column of table below
-            3 -> One valid continuation byte needed to return to state 0
-        4,5,6 -> Two valid continuation bytes needed to return to state 0
-        7,8,9 -> Three valid continuation bytes needed to return to state 0
+# The UTF8 DFA code below is adapted from code by Orson Raphael Lennard Peters
+# originally published at https://orlp.net/blog/utf8-dfa/ under zlib license,
+# with slight modifications here.
+# ┌────────────────────────────────────────────────────────────────────────────┐
+# │  UTF-8 DFA State Diagram                                                   │
+# │   ┌─80-BF─┐           ┌─00-7F─┐                                            │
+# │  ┌▼───────┴┐         ┌▼───────┴┐                                           │
+# │  │  SYNC   ├──00-7F──►   ACC   ◄────────────────────────────────────────┐  │
+# │  └────┬────┘         └────┬────┘                                        │  │
+# │       └─────────┬─────────┘                                             │  │
+# │                 │              ┌─────┐                                  │  │
+# │                 ├─C2-DF────────► 1/2 ├─80-BF────────────────────────────┤  │
+# │                 │              ├─────┤                                  │  │
+# │                 ├─E0───────────►  E0 ├─A0-BF─┐                          │  │
+# │                 │              ├─────┤       │ ┌─────┐                  │  │
+# │                 ├─E1-EC,EE-EF──► 1/3 ├─80-BF─┼─► 2/3 ├─80-BF────────────┤  │
+# │                 │              ├─────┤       │ └─────┘                  │  │
+# │                 ├─ED───────────►  ED ├─80-9F─┘                          │  │
+# │                 │              ├─────┤                                  │  │
+# │                 ├─F0───────────►  F0 ├─90-BF─┐                          │  │
+# │                 │              ├─────┤       │ ┌─────┐       ┌─────┐    │  │
+# │                 ├─F1-F3────────► 1/4 ├─80-BF─┼─► 2/4 ├─80-BF─► 3/4 ├────┘  │
+# │                 │              ├─────┤       │ └─────┘       └─────┘       │
+# │                 └─F4───────────►  F4 ├─80-8F─┘                             │
+# │                                └─────┘                                     │
+# │  Every edge not drawn leads to an error state.                             │
+# └────────────────────────────────────────────────────────────────────────────┘
+# ACC: Start state, and accept state (state at end of a valid codepoint)
+# SYNC: Like ACC, but skips leading continuation bytes. If the first n-4 bytes
+#   have been validated, you can validate from the n'th byte, not having to start
+#   at the beginning, by starting at this state. Thus,
+#   SYNC enables parallel validation.
+# n/m: n bytes of an m byte codepoint has been read
+# E0, ED, F0, F4: Lead bytes to limit overlong encodings, surrogates and
+#   codepoints above U+10FFFF.
 
-                        Current State
-                    0̲  1̲  2̲  3̲  4̲  5̲  6̲  7̲  8̲  9̲
-                0 | 0  1  2  2  2  2  2  2  2  2
-                1 | 2  2  2  1  3  2  3  2  4  4
-                2 | 3  3  2  2  2  2  2  2  2  2
-                3 | 4  4  2  2  2  2  2  2  2  2
-                4 | 6  6  2  2  2  2  2  2  2  2
-    Character   5 | 9  9  2  2  2  2  2  2  2  2     <- Next State
-    Class       6 | 8  8  2  2  2  2  2  2  2  2
-                7 | 2  2  2  1  3  3  2  4  4  2
-                8 | 2  2  2  2  2  2  2  2  2  2
-                9 | 2  2  2  1  3  2  3  4  4  2
-               10 | 5  5  2  2  2  2  2  2  2  2
-               11 | 7  7  2  2  2  2  2  2  2  2
-
-           Shifts | 0  4 10 14 18 24  8 20 12 26
-
-    The shifts that represent each state were derived using the SMT solver Z3, to ensure when encoded into
-    the rows the correct shift was a result.
-
-    Each character class row is encoding 10 states with shifts as defined above. By shifting the bits of a row by
-    the current state then masking the result with 0x11110 give the shift for the new state
-
-
-=#
-
-#State type used by UTF-8 DFA
-const _UTF8DFAState = UInt32
-# Fill the table with 256 UInt64 representing the DFA transitions for all bytes
-const _UTF8_DFA_TABLE = let # let block rather than function doesn't pollute base
-    num_classes=12
-    num_states=10
-
-    # These shifts were derived using a SMT solver
-    state_shifts = [0, 4, 10, 14, 18, 24, 8, 20, 12, 26]
-
-    character_classes = [   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                            9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
-                            7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-                            7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-                            8, 8, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                            10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3,
-                            11, 6, 6, 6, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8 ]
-
-    # These are the rows discussed in comments above
-    state_arrays = [ 0  1  2  2  2  2  2  2  2  2;
-                     2  2  2  1  3  2  3  2  4  4;
-                     3  3  2  2  2  2  2  2  2  2;
-                     4  4  2  2  2  2  2  2  2  2;
-                     6  6  2  2  2  2  2  2  2  2;
-                     9  9  2  2  2  2  2  2  2  2;
-                     8  8  2  2  2  2  2  2  2  2;
-                     2  2  2  1  3  3  2  4  4  2;
-                     2  2  2  2  2  2  2  2  2  2;
-                     2  2  2  1  3  2  3  4  4  2;
-                     5  5  2  2  2  2  2  2  2  2;
-                     7  7  2  2  2  2  2  2  2  2]
-
-    #This converts the state_arrays into the shift encoded _UTF8DFAState
-    class_row = zeros(_UTF8DFAState, num_classes)
-
-    for i = 1:num_classes
-        row = _UTF8DFAState(0)
-        for j in 1:num_states
-            #Calculate the shift required for the next state
-            to_shift = UInt8((state_shifts[state_arrays[i,j]+1]) )
-            #Shift the next state into the position of the current state
-            row = row | (_UTF8DFAState(to_shift) << state_shifts[j])
+const UTF8_DFA = let
+    m = Memory{UInt32}(undef, 256)
+    for (span, value) in [
+            (0x00:0x7f, 0xcae2bb8a),
+            (0x80:0x8f, 0xaef05f22),
+            (0x90:0x9f, 0xbff05f22),
+            (0xa0:0xbf, 0xbf905f22),
+            (0xc0:0xc1, 0xc6318cbb),
+            (0xc2:0xdf, 0xcb8dc637),
+            (0xe0:0xe0, 0xc6565dd9),
+            (0xe1:0xec, 0xc8c7771d),
+            (0xed:0xed, 0xc63318cc),
+            (0xee:0xef, 0xc8c7771d),
+            (0xf0:0xf0, 0xcbbaeeeb),
+            (0xf1:0xf3, 0xc8c97725),
+            (0xf4:0xf4, 0xc6546551),
+            (0xf5:0xff, 0xc6318cbb),
+        ]
+        for b in span
+            m[Int(b) + 1] = value
         end
-        class_row[i]=row
     end
-
-    map(c->class_row[c+1],character_classes)
+    m
 end
 
+const UTF8_DFA_ACCEPT = UInt32(2)
+const UTF8_DFA_SYNC = UInt32(16)
+const HIGH_BIT_MASK_U64 = 0x8080808080808080
+const HIGH_BIT_MASK_U32 = HIGH_BIT_MASK_U64 % UInt32
 
-const _UTF8_DFA_ASCII = _UTF8DFAState(0) #This state represents the start and end of any valid string
-const _UTF8_DFA_ACCEPT = _UTF8DFAState(4) #This state represents the start and end of any valid string
-const _UTF8_DFA_INVALID = _UTF8DFAState(10) # If the state machine is ever in this state just stop
+utf8_dfa_step(state::UInt32, byte::UInt8) = @inbounds(UTF8_DFA[byte + 1]) >> (state & 31)
+utf8_dfa_is_error(state::UInt32) = iseven(0x4459a285 >> (state & 31))
 
-# The dfa step is broken out so that it may be used in other functions. The mask was calculated to work with state shifts above
-@inline _utf_dfa_step(state::_UTF8DFAState, byte::UInt8) = @inbounds (_UTF8_DFA_TABLE[byte+1] >> state) & _UTF8DFAState(0x0000001E)
+# Number of bytes of the current incomplete character. So e.g. if the fourth
+# byte of a codepoint is bad, this returns 3. This is used to rewind back to
+# the end of the last valid UTF8 character if the input stops midway through
+# a character
+utf8_dfa_partial(state::UInt32) = ((0x92283845 >> ((state + 0x0c) & 31)) & 3) % Int
+utf8_dfa_is_accept(state::UInt32) = state & 31 == UTF8_DFA_ACCEPT
 
-@inline function _isvalid_utf8_dfa(state::_UTF8DFAState, bytes::AbstractVector{UInt8}, first::Int = firstindex(bytes), last::Int = lastindex(bytes))
-    for i = first:last
-       @inbounds state = _utf_dfa_step(state, bytes[i])
+# Returns `(n, all_ascii)`, where `n` is the number of leading bytes of `v` that form
+# valid, complete UTF-8 characters, and `all_ascii` is whether all of `v` is ASCII.
+function n_valid_utf8_bytes(v::AbstractVector{UInt8})
+    len = length(v)
+    off = firstindex(v) - 1
+    state = UTF8_DFA_ACCEPT
+    # Scan ASCII first. Most text is ASCII and scanning to the end of
+    # valid ASCII is much faster than using the full UTF8 checking.
+    # We inline this call site because most strings are probably short
+    # ASCII strings where this path needs to be super fast
+    i = @inline ascii_until(v, 0)
+    i == len && return (i, true)
+    while i + 64 <= len
+        # Process chunks of 64 bytes as overlapping streams: Bytes 1:34
+        # in one stream and bytes 31:64 in the other.
+        # This allows instruction level parallelism (two streams is enough
+        # to saturate).
+        # The second stream's UTF8_DFA_SYNC state is a more permissive state that
+        # reports valid UTF8 even when starting partway through a character.
+        # By overlapping with 4 bytes with the first stream, we detect cases
+        # where the second stream incorrectly starts in the middle of a
+        # character.
+        (s1, s2) = (state, UTF8_DFA_SYNC)
+        @inbounds for j in 0:33
+            s1 = utf8_dfa_step(s1, v[off + i + j + 1])
+            s2 = utf8_dfa_step(s2, v[off + i + j + 31])
+        end
+        (utf8_dfa_is_error(s1) | utf8_dfa_is_error(s2)) && break
+        state = s2
+        i += 64
+        # Often, we have some non-ASCII text in otherwise mostly ASCII, e.g.
+        # French or Norwegian, or English when using emoji or mathematical
+        # notation. Do a cheap check here to see if we can enter the fast ASCII
+        # path again: We must be in the accept state (not in the middle of a char),
+        # and the next 8 bytes must be ASCII, checked via a cheap SWAR trick.
+        # We check 8 bytes and not 1 to guard against single ASCII characters common
+        # in e.g. Chinese or Russian, where the full ASCII path does not pay off.
+        # The 8 bytes are checked first to help the branch predictor.
+        if i + 8 <= len &&
+            iszero(unsafe_load_u64(v, i) & HIGH_BIT_MASK_U64) &&
+            utf8_dfa_is_accept(state)
+            i = ascii_until(v, i)
+        end
     end
-    return (state)
+    # Tail end of the loop for the fewer than 64 bytes remaining.
+    while i < len
+        new_state = utf8_dfa_step(state, @inbounds(v[off + i + 1]))
+        utf8_dfa_is_error(new_state) && break
+        state = new_state
+        i += 1
+    end
+    return (i - utf8_dfa_partial(state), false)
 end
 
-@inline function  _find_nonascii_chunk(chunk_size,cu::AbstractVector{CU}, first,last) where {CU}
-    n=first
-    while n <= last - chunk_size
-        _isascii(cu,n,n+chunk_size-1) || return n
-        n += chunk_size
+# Does not check the first `offset` bytes, except on strings < 8 bytes.
+# Hence, do not call this with nonzero offset for short strings.
+function ascii_until(v::AbstractVector{UInt8}, offset::Int)
+    i = offset
+    len = length(v)
+    off = firstindex(v) - 1
+    # Fast vectorized loop. Length 128 is about as fast as larger chunks,
+    # even with AVX-512, and making chunks larger results in this branch being
+    # taken less often, for an overall speed loss.
+    while i < len - 127
+        # This boolean pattern is easier to vectorize for LLVM than
+        # accumulating with OR in a UInt8 and checking top bit.
+        acc = false
+        for j in 0:127
+            acc |= @inbounds v[off + i + j + 1] > 0x7f
+        end
+        acc && break
+        i += 128
     end
-    n= last-chunk_size+1
-    _isascii(cu,n,last) || return n
-    return nothing
+    # Semi-fast path: Does not vectorize, but handles 8 bytes at a time using
+    # SWAR. The trailing zeros trick avoids entering the last loop on a non-
+    # ASCII char.
+    while i < len - 7
+        u64 = unsafe_load_u64(v, i) & HIGH_BIT_MASK_U64
+        if !iszero(u64)
+            return i + (trailing_zeros(u64) >> 3)
+        end
+        i += 8
+    end
+    # Handle ends of strings without a scalar loop. This is worth it
+    # because most strings are short, and these may be hit even when
+    # neither of the above fast loops are hit.
+    return if len > 7
+        u64 = unsafe_load_u64(v, len - 8) & HIGH_BIT_MASK_U64
+        n_ascii = trailing_zeros(u64) >> 3
+        len - 8 + n_ascii
+    elseif len > 3
+        a = unsafe_load_u32(v, 0) & HIGH_BIT_MASK_U32
+        iszero(a) || return trailing_zeros(a) >> 3
+        b = unsafe_load_u32(v, len - 4) & HIGH_BIT_MASK_U32
+        len - 4 + (trailing_zeros(b) >> 3)
+    else
+        @inbounds while i < len
+            iszero(v[off + i + 1] & 0x80) || return i
+            i += 1
+        end
+        len
+    end
 end
 
-##
+@inline function unsafe_load_u64(v::AbstractVector{UInt8}, offset)
+    off = firstindex(v) - 1 + offset
+    ltoh(reinterpret(UInt64, ntuple(idx -> @inbounds(v[off + idx]), Val{8}())))
+end
+
+@inline function unsafe_load_u32(v::AbstractVector{UInt8}, offset)
+    off = firstindex(v) - 1 + offset
+    ltoh(reinterpret(UInt32, ntuple(idx -> @inbounds(v[off + idx]), Val{4}())))
+end
 
 # Classifications of string
     # 0: neither valid ASCII nor UTF-8
     # 1: valid ASCII
     # 2: valid UTF-8
- byte_string_classify(s::AbstractString) = byte_string_classify(codeunits(s))
-
-
 function byte_string_classify(bytes::AbstractVector{UInt8})
-    chunk_size = 1024
-    chunk_threshold =  chunk_size + (chunk_size ÷ 2)
-    first, last = firstindex(bytes), lastindex(bytes)
-    if length(bytes) > chunk_threshold
-        start = _find_nonascii_chunk(chunk_size,bytes,first,last)
-        isnothing(start) && return 1
-    else
-        _isascii(bytes,first,last) && return 1
-        start = first
-    end
-    return _byte_string_classify_nonascii(bytes,start,last)
+    n, all_ascii = n_valid_utf8_bytes(bytes)
+    all_ascii && return 1
+    return n == length(bytes) ? 2 : 0
 end
+byte_string_classify(s::AbstractString) = byte_string_classify(codeunits(s))
 
-function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
-    chunk_size = 256
+isvalid(::Type{String}, bytes::AbstractVector{UInt8}) = first(@inline n_valid_utf8_bytes(bytes)) == length(bytes)
+isvalid(::Type{String}, s::AbstractString) = @inline isvalid(String, codeunits(s))
 
-    start = first
-    stop = min(last,first + chunk_size - 1)
-    state = _UTF8_DFA_ACCEPT
-    while start <= last
-        # try to process ascii chunks
-        while state == _UTF8_DFA_ACCEPT
-            _isascii(bytes,start,stop) || break
-            (start = start + chunk_size) <= last || break
-            stop = min(last,stop + chunk_size)
-        end
-        # Process non ascii chunk
-        state = _isvalid_utf8_dfa(state,bytes,start,stop)
-        state == _UTF8_DFA_INVALID && return 0
-
-        start = start + chunk_size
-        stop = min(last,stop + chunk_size)
-    end
-    return ifelse(state == _UTF8_DFA_ACCEPT,2,0)
-end
-
-isvalid(::Type{String}, bytes::AbstractVector{UInt8}) = (@inline byte_string_classify(bytes)) ≠ 0
-isvalid(::Type{String}, s::AbstractString) =  (@inline byte_string_classify(s)) ≠ 0
-
-@inline isvalid(s::AbstractString) = @inline isvalid(String, codeunits(s))
+# Type assert for inference when `s` is abstract, to reduce invalidations
+@inline isvalid(s::AbstractString) = (@inline isvalid(String, codeunits(s)))::Bool
 
 is_valid_continuation(c) = c & 0xc0 == 0x80
 
