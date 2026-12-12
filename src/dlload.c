@@ -312,6 +312,10 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
+#ifdef _OS_DARWIN_
+    if (jl_macho_is_handle(handle))
+        return jl_macho_dlclose(handle);
+#endif
     return dlclose(handle);
 #endif
 }
@@ -328,6 +332,11 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
         return NULL;
     }
 #else
+#ifdef _OS_DARWIN_
+    Dl_info dlinfo;
+    if (jl_macho_dladdr(symbol, &dlinfo))
+        return dlinfo.dli_fbase;
+#endif
     const char *path = jl_pathname_for_symbol(symbol);
     if (path == NULL) {
         if (throw_err)
@@ -497,11 +506,19 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #if defined(_OS_WINDOWS_)
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
+    if (jl_macho_is_handle(handle)) {
+        *value = jl_macho_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     /* When !search_deps and the handle isn't special, force RTLD_FIRST. */
     if (!search_deps && handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
+    if (*value == NULL && handle == jl_RTLD_DEFAULT_handle)
+        *value = jl_macho_dlsym_default(symbol);
 #else
     *value = dlsym(handle, symbol);
 #endif

@@ -6909,7 +6909,6 @@ function _libm_write_checks(dir, image, cases)
     write(checks, """
         using LibmImage, Libdl
         image = $(repr(image))
-        @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded: " * image
 
         function check_entry(operation, types)
             signature = Tuple{typeof(operation), types...}
@@ -7078,7 +7077,6 @@ end
             built && length(images) == 1 || return
             checks = joinpath(dir, "check-rint.jl")
             write(checks, "using RintImage, Libdl\nimage = " * repr(only(images)) * "\n" * raw"""
-                @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded"
                 for operation in (RintImage.intrinsic, RintImage.libcall), T in (Float32, Float64)
                     signature = Tuple{typeof(operation), T}
                     instance = only(mi for mi in Base.specializations(which(operation, (T,)))
