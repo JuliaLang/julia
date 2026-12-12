@@ -438,6 +438,7 @@ function exec_options(opts)
             if PROGRAM_FILE == "-"
                 __script_entry_include_string(Main, read(stdin, String), "stdin")
             else
+                ScriptCache.enabled() && ScriptCache.start(PROGRAM_FILE)
                 __script_entry_include(Main, PROGRAM_FILE)
             end
         catch

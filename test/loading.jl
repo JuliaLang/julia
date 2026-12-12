@@ -3315,3 +3315,67 @@ end
         @test !occursin("WARNING", String(take!(err)))
     end
 end
+
+@testset "--cache" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), """
+            [deps]
+            Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+            """)
+        script = joinpath(dir, "script.jl")
+        write(script, """
+            using Printf: @sprintf
+            println(@sprintf("%5.1f", Float16(2.5)), " ", reduce(+, (Int8(1), Int16(2), Int32(3))))
+            print(any(p -> p.name == "ScriptCache", keys(Base.loaded_modules)))
+            """)
+        sep = Sys.iswindows() ? ';' : ':'
+        julia(args...) = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $args`,
+                                "JULIA_DEPOT_PATH" => depot * sep)
+        out = "  2.5 6\n"
+        compiled = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "ScriptCache")
+        images() = isdir(compiled) ? filter(endswith(".ji"), readdir(compiled)) : String[]
+        # off unless asked for, and when package images can't be written
+        @test readchomp(julia(script)) == out * "false"
+        @test readchomp(julia("--cache", "--pkgimages=existing", script)) == out * "false"
+        @test isempty(images())
+        @test readchomp(julia("--cache", script)) == out * "false"
+        @test length(images()) == 1
+        # later runs load the image, and the code it holds doesn't compile again
+        @test readchomp(julia("--cache", script)) == out * "true"
+        traced(flag, s = script) = (err = IOBuffer(); read(pipeline(julia(flag, "--trace-compile=stderr", s); stderr = err)); String(take!(err)))
+        @test occursin("Printf.format", traced("--cache=no"))
+        @test !occursin("Printf.format", traced("--cache"))
+        # an edited script still loads the image, and builds none if it compiles nothing new
+        write(script, read(script, String) * "\n")
+        @test readchomp(julia("--cache", script)) == out * "true"
+        @test length(images()) == 1
+        # an edit that compiles more builds a newer image, which keeps what the older one held
+        write(script, read(script, String) * "print(\" \", sum(abs2, Float16[1.5, 2]))\n")
+        @test readchomp(julia("--cache", script)) == out * "true 6.25"
+        @test length(images()) == 2
+        compiles = traced("--cache")
+        @test !occursin("abs2", compiles)
+        @test !occursin("Printf.format", compiles)
+        # an edit that stops loading a package builds an image that doesn't need it
+        write(script, "print(any(p -> p.name == \"ScriptCache\", keys(Base.loaded_modules)))")
+        @test readchomp(julia("--cache", script)) == "false"
+        @test readchomp(julia("--cache", script)) == "true"
+        # so does an edit to a file the script includes
+        inc = joinpath(dir, "inc.jl")
+        main = joinpath(dir, "main.jl")
+        write(inc, "x = 1\n")
+        write(main, "include($(repr(inc))); print(x)")
+        @test readchomp(julia("--cache", main)) == "1"
+        write(inc, "x = sum(abs2, Int16[1, 2])\n")
+        @test readchomp(julia("--cache", main)) == "5"
+        @test occursin("Int16", traced("--cache=no", main))
+        @test !occursin("Int16", traced("--cache", main))
+    end
+    # the statements are rebuilt as types without running code
+    resolve(s) = Base.ScriptCache.resolve(Base, Meta.parse(s), Dict{Symbol,Any}())
+    @test resolve("Tuple{Type{Array{T, 1} where T}, Base.Val{Char(0x61000000)}, Base.Val{Int8(3)}}") ==
+        Tuple{Type{Vector}, Val{'a'}, Val{Int8(3)}}
+    @test_throws ErrorException resolve("Tuple{Base.Val{Base.Dict(1 => 2)}}")
+    @test_throws ErrorException resolve("Tuple{Base.Val{begin; 1; end}}")
+end

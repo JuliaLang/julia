@@ -43,6 +43,8 @@ Command-line option changes
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* `--cache` saves the package and Base code a script compiles as a package image when it exits,
+  and later runs of the same script load it instead of compiling that code again ([#65672]).
 
 Multi-threading changes
 -----------------------
