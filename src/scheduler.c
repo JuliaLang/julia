@@ -510,6 +510,14 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
         }
 
         jl_cpu_pause();
+#ifdef _OS_WINDOWS_
+        // Windows parks idle cores and queues a thread we wake on a core that
+        // is still running rather than unparking one, so several of our threads
+        // can share a core. Linux puts a woken thread on an idle core instead.
+        // Let a thread queued on this core run while we have no work; this
+        // returns immediately if there is none.
+        SwitchToThread();
+#endif
         jl_ptls_t ptls = ct->ptls;
         if (sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
             // acquire sleep-check lock
