@@ -9200,4 +9200,13 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# issue #65046
+const ExtV65046{P} = Union{P, Vector{P}}
+f65046(x) = (T = typeof(x); Dict(1 => Dict{T, ExtV65046{T}}(), 2 => Dict{T, ExtV65046{T}}()))
+@test Base.infer_return_type(f65046, (Any,)) <: Dict
+g65046(::Ref{V}, ::Ref{V}) where {V} = V
+h65046(x::Ref{Tuple{Vector{T}, T}} where T, y::Ref{Tuple{Vector{T}, T}} where T) = g65046(x, y)
+@test h65046(Ref((Int[], 1)), Ref((Int[], 2))) isa
+    Base.infer_return_type(h65046, (Ref{Tuple{Vector{T}, T}} where T, Ref{Tuple{Vector{T}, T}} where T))
+
 end # module inference

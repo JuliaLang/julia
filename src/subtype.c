@@ -147,7 +147,7 @@ typedef struct jl_varbinding_t {
     // array of typevars that our bounds depend on, whose UnionAlls need to be
     // moved outside ours.
     jl_array_t *innervars;
-    jl_unionall_t *ua;      // the UnionAll, for computing `body_occurs_inv` on demand
+    jl_unionall_t *ua;      // the UnionAll that binds this variable
     struct jl_varbinding_t *prev;
 } jl_varbinding_t;
 
@@ -4717,6 +4717,59 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip) JL_CANSAFEPOINT;
 
+static int count_all_occurs(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)v)
+        return 1;
+    if (jl_is_uniontype(t))
+        return count_all_occurs(((jl_uniontype_t*)t)->a, v) + count_all_occurs(((jl_uniontype_t*)t)->b, v);
+    if (jl_is_unionall(t)) {
+        jl_unionall_t *ua = (jl_unionall_t*)t;
+        if (ua->var == v)
+            return 0;
+        return count_all_occurs(ua->var->lb, v) + count_all_occurs(ua->var->ub, v) + count_all_occurs(ua->body, v);
+    }
+    if (jl_is_vararg(t)) {
+        jl_vararg_t *vm = (jl_vararg_t*)t;
+        return (vm->T ? 2 * count_all_occurs(vm->T, v) : 0) + (vm->N ? count_all_occurs(vm->N, v) : 0);
+    }
+    if (jl_is_typeapp(t))
+        return count_all_occurs(((jl_typeapp_t*)t)->head, v) + count_all_occurs(((jl_typeapp_t*)t)->param, v);
+    if (jl_is_some_Type(t))
+        return count_all_occurs(jl_some_Type_T(t), v);
+    if (jl_is_datatype(t)) {
+        int n = 0;
+        for (size_t i = 0; i < jl_nparams(t); i++)
+            n += count_all_occurs(jl_tparam(t, i), v);
+        return n;
+    }
+    return 0;
+}
+
+static int accepts_pinned_value(jl_value_t *val, jl_value_t *a, jl_varbinding_t *bb, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    jl_array_t *fv = NULL;
+    jl_value_t *wval = NULL, *wa = NULL;
+    JL_GC_PUSH3(&fv, &wval, &wa);
+    fv = jl_find_free_typevars(a);
+    wval = (jl_value_t*)jl_wrap_Type(val);
+    wa = (jl_value_t*)jl_wrap_Type(a);
+    int ok = 1;
+    for (size_t i = 0; ok && i < jl_array_nrows(fv); i++) {
+        jl_tvar_t *w = (jl_tvar_t*)jl_array_ptr_ref(fv, i);
+        if (jl_has_typevar(val, w))
+            continue;
+        jl_varbinding_t *wb = lookup(e, w);
+        ok = wb != NULL && wb->ua != NULL && wb->ua->var == w && wb->depth0 <= bb->depth0 &&
+             count_all_occurs(wb->ua->body, w) == count_all_occurs(a, w);
+        if (ok)
+            wa = jl_type_unionall(w, wa);
+    }
+    ok = ok && jl_subtype(wval, wa);
+    JL_GC_POP();
+    return ok;
+}
+
 static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int innervar = 0;
@@ -4741,8 +4794,8 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
     if (!jl_is_type(a) && !jl_is_typevar(a))
         return set_var_to_const(bb, a, e, R);
     if (param == PARAM_INVARIANT) {
-        jl_value_t *ub = NULL;
-        JL_GC_PUSH1(&ub);
+        jl_value_t *ub = NULL, *val = NULL;
+        JL_GC_PUSH2(&ub, &val);
         if (!jl_has_free_typevars(a)) {
             if (R) flip_offset(e);
             int ccheck = intersect_var_ccheck_in_env(bb->lb, bb->ub, a, a, e, !R);
@@ -4758,6 +4811,8 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                 ub = a;
             }
             else {
+                if (bb->lb == bb->ub && jl_is_type(bb->ub))
+                    val = bb->ub;
                 int old_triangular = e->triangular;
                 // Memorize the side we meet the triangular intersection on.
                 e->triangular = R + 1;
@@ -4785,6 +4840,8 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                     return a;
                 }
             }
+            if (val && ub != val && !obviously_egal(ub, a) && accepts_pinned_value(val, a, bb, e))
+                ub = val;
             bb->ub = ub;
             if ((jl_is_uniontype(ub) && !jl_is_uniontype(a)) ||
                 (jl_is_unionall(ub) && !jl_is_unionall(a)))
@@ -5355,6 +5412,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
     if (may_capture_free_var(t, u->var, e))
         u = jl_rename_unionall(u);
     vb->var = u->var;
+    vb->ua = u;
     e->vars = vb;
     jl_value_t *res;
     if (R) {
