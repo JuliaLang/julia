@@ -235,6 +235,8 @@ length(A::ReshapedArray) = length(parent(A))
 similar(A::ReshapedArray, eltype::Type, dims::Dims) = similar(parent(A), eltype, dims)
 similar(::Type{TA}, dims::Dims) where {T,N,P,TA<:ReshapedArray{T,N,P}} = similar(P, dims)
 IndexStyle(::Type{<:ReshapedArrayLF}) = IndexLinear()
+_unwrap_contiguous(A::ReshapedArrayLF) = _unwrap_contiguous(parent(A))
+_unreshape(A::ReshapedArray) = _unreshape(parent(A))
 parent(A::ReshapedArray) = A.parent
 parentindices(A::ReshapedArray) = map(oneto, size(parent(A)))
 elsize(::Type{<:ReshapedArray{<:Any,<:Any,P}}) where {P} = elsize(P)
@@ -447,9 +449,6 @@ map(f, R::ReshapedArray) = reshape(map(f, parent(R)), size(R))
 
 iterate(R::ReshapedArray) = iterate(parent(R))
 iterate(R::ReshapedArray, state) = iterate(parent(R), state)
-
-copyto_unaliased!(deststyle::IndexLinear, dest::AbstractArray, ::IndexStyle, src::ReshapedArray) =
-    copyto_unaliased!(deststyle, dest, IndexStyle(parent(src)), parent(src))
 
 mapfoldl_impl(f, op, nt, R::ReshapedArray) = mapfoldl_impl(f, op, nt, parent(R))
 mapfoldr_impl(f, op, nt, R::ReshapedArray) = mapfoldr_impl(f, op, nt, parent(R))

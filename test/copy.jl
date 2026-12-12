@@ -290,6 +290,12 @@ end
     @test copyto!(a, 2:3, 1:1, a, 1:2, 1:1) == [1;1:2;]
 end
 
+@testset "copyto! from a LogicalIndex" begin
+    L = Base.LogicalIndex(BitVector([true, false, true, true]))
+    @test copyto!(zeros(Int, 2), 1, L, 2, 2) == [3, 4]
+    @test copyto!(zeros(Int, 3), reshape(L, 3, 1)) == [1, 3, 4]
+end
+
 @testset "`deepcopy` a `GenericCondition`" begin
     a = Base.GenericCondition(ReentrantLock())
     # Test printing
