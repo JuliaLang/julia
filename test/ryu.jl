@@ -80,6 +80,8 @@ end
     # compact
     @test "0.333333" == Ryu.writeshortest(1/3, false, false, true, -1, UInt8('e'), false, UInt8('.'), false, true)
     @test "1.75621e16" == Ryu.writeshortest(1.7562091489257724e16, false, false, true, -1, UInt8('e'), false, UInt8('.'), false, true)
+    @test "8.02272e16" == Ryu.writeshortest(8.022725e16, false, false, true, -1, UInt8('e'), false, UInt8('.'), false, true)
+    @test "9.43427e9" == Ryu.writeshortest(9.434266f9, false, false, true, -1, UInt8('e'), false, UInt8('.'), true, true)
 end
 
 @testset "SwitchToSubnormal" begin
