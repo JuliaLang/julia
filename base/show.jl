@@ -76,8 +76,6 @@ show(io::IO, ::MIME"text/plain", c::ComposedFunction) = show(io, c)
 show(io::IO, ::MIME"text/plain", c::Returns) = show(io, c)
 show(io::IO, ::MIME"text/plain", s::Splat) = show(io, s)
 
-const ansi_regex = r"(?s)(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]))|."
-
 # Pseudo-character representing an ANSI delimiter
 struct ANSIDelimiter
     del::SubString{String}
@@ -86,18 +84,41 @@ ncodeunits(c::ANSIDelimiter) = ncodeunits(c.del)
 textwidth(::ANSIDelimiter) = 0
 
 # An iterator similar to `pairs(::String)` but whose values are Char or ANSIDelimiter
-struct ANSIIterator{S}
-    captures::RegexMatchIterator{S}
+struct ANSIIterator{S<:Union{String,SubString{String}}}
+    str::S
 end
-ANSIIterator(s::AbstractString) = ANSIIterator(eachmatch(ansi_regex, s))
+ANSIIterator(s::AbstractString) = ANSIIterator(String(s))
+
+function _ansi_escape_end(str, start)
+    start > ncodeunits(str) && return nothing
+    byte = codeunit(str, start)
+    UInt8('@') <= byte <= UInt8('_') || return nothing
+    byte == UInt8('[') || return start
+    idx = start + 1
+    while idx <= ncodeunits(str) && UInt8('0') <= codeunit(str, idx) <= UInt8('?')
+        idx += 1
+    end
+    while idx <= ncodeunits(str) && UInt8(' ') <= codeunit(str, idx) <= UInt8('/')
+        idx += 1
+    end
+    idx <= ncodeunits(str) && UInt8('@') <= codeunit(str, idx) <= UInt8('~') || return nothing
+    return idx
+end
 
 IteratorSize(::Type{<:ANSIIterator}) = SizeUnknown()
 eltype(::Type{<:ANSIIterator}) = Pair{Int, Union{Char,ANSIDelimiter}}
-function iterate(I::ANSIIterator, (i, m_st)=(1, iterate(I.captures)))
-    m_st === nothing && return nothing
-    m, (j, new_m_st) = m_st
-    c = lastindex(m.match) == 1 ? only(m.match) : ANSIDelimiter(m.match)
-    return (i => c, (j, iterate(I.captures, (j, new_m_st))))
+function iterate(iter::ANSIIterator, idx=1)
+    str = iter.str
+    item = iterate(str, idx)
+    item === nothing && return nothing
+    char, next = item
+    if char == '\e'
+        stop = _ansi_escape_end(str, next)
+        if stop !== nothing
+            return (idx => ANSIDelimiter(SubString(str, idx, stop)), stop + 1)
+        end
+    end
+    return (idx => char, next)
 end
 textwidth(I::ANSIIterator) = mapreduce(textwidth∘last, +, I; init=0)
 
