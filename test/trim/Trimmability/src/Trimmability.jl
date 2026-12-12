@@ -202,7 +202,7 @@ end
 function _test_dates()
     day = Date("2026-03-08")
     time = DateTime("2026-03-08 16:00:00.5", dateformat"yyyy-mm-dd HH:MM:SS.s")
-    fmt = format(time, Base.inferencebarrier("yyyy-mm-dd HH:MM:SS.s"))
+    fmt = format(time, Base.compilerbarrier(:const, "yyyy-mm-dd HH:MM:SS.s"))
     println(Core.stdout, "dates: ", day, " ", time, " ", fmt)
 end
 
