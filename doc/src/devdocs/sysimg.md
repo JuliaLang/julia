@@ -10,9 +10,11 @@ load the built-in system image, found in `lib/julia/sys.{so,dylib,dll}`.
 It is also possible to create **incremental images**, which can be loaded on
 top of a running Julia process.  This is used to speed up loading packages.
 
-Pure heap images, without any native code, are `.ji` files.  Images with native
-code always contain a heap image, which is either embedded in the dynamic
-library, or is in a sidecar `.ji` file (a **split image**).
+Pure heap images, without any native code, are `.ji` files.  System images with
+native code always contain a heap image, which is either embedded in the dynamic
+library, or is in a sidecar `.ji` file (a **split image**).  An incremental
+image with native code is a single `.ji` file, with the code in a section that
+Julia links and loads without the dynamic loader of the system.
 
 Users who wish to create customized system images to speed up starting Julia
 with a large set of packages should see the [`PackageCompiler.jl`
@@ -29,7 +31,7 @@ package](https://github.com/JuliaLang/PackageCompiler.jl).
 | Incremental image            | An image designed to be loaded into a process that already has a Julia heap. It contains relocations that are fixed up to refer to objects in the existing heap, and speeds up package loading. |
 | Native image                 | An image containing native code in a dynamic library, in addition to its heap image.                                                                                                            |
 | Split image                  | A native image whose heap image is in a sidecar `.ji` file instead of embedded in the dynamic library.                                                                                          |
-| Package image                | A native incremental image.  Historically it has also referred to any incremental image.                                                                                                        |
+| Package image                | An incremental image with native code, which is in a section of its `.ji`.  Historically it has also referred to any incremental image.                                                         |
 
 ## Using images
 
@@ -223,6 +225,7 @@ format of heap images (also called a `.ji`) will be described first.
 | incremental header | Present only for incremental images |
 | padding            | Zeros, up to `payload_start`        |
 | payload            |                                     |
+| native code        | Present only for package images     |
 | source text        | Present only for incremental images |
 
 #### `.ji` header
@@ -230,7 +233,7 @@ format of heap images (also called a `.ji`) will be described first.
 | Field                 | Encoding  | Notes                                                              |
 |:----------------------|:----------|:-------------------------------------------------------------------|
 | `magic`               | 8 bytes   | `fb 6a 6c 69 0d 0a 1a 0a` / `"\373jli\r\n\032\n"`                  |
-| `format_version`      | u16       | Currently `19`                                                     |
+| `format_version`      | u16       | Currently `20`                                                     |
 | `bom`                 | u16       | Byte order mark, `0xfeff`                                          |
 | `pointer_size`        | u8        | `sizeof(void*)`                                                    |
 | `reserved`            | u8        | 0                                                                  |
@@ -248,6 +251,7 @@ format of heap images (also called a `.ji`) will be described first.
 | `typeinf_world`       | u64       | `jl_typeinf_world`; 0 in incremental image                         |
 | `gensym_counter`      | u64       | 0 in incremental image                                             |
 | section table         | see below |                                                                    |
+| `native`              | u64, u64  | Offset from the start of the `.ji` and size of the native code     |
 
 The "payload" consists of the heap, followed by the sections of the section
 table, in its order.  The payload is optionally compressed.  The
@@ -299,6 +303,8 @@ Flags:
 |----:|:----------------------|:---------------------------------------------|
 |   0 | `JI_FLAG_INCREMENTAL` | This is an incremental image.                |
 |   1 | `JI_FLAG_SPLIT`       | This `.ji` has a corresponding native image. |
+|   2 | `JI_FLAG_NATIVE_EMBEDDED` | This `.ji` has a native code section.    |
+|   3 | `JI_FLAG_COMPRESSED`  | The payload of this `.ji`, which is loaded on its own, is compressed. |
 
 The `compat` field contains these strings, separated by `;`, and padded with
 NUL to 128 bytes:
@@ -433,7 +439,7 @@ modules can come from a single image.
 
 ##### Clone targets
 
-Unless `JI_FLAG_SPLIT` is set, the `data_size` will be zero.  The format of the
+In an image written with `--pkgimages=no`, the `data_size` will be zero.  The format of the
 `data` is not yet described here.
 
 | Field       | Encoding |
@@ -743,10 +749,21 @@ their lowest bit (`FPTR_INVOKE`) set, as opposed to functions with the specptr
 calling convention.  Invoke wrappers must come before the corresponding specptr
 function in the fptrs table.
 
+#### Native code
+
+The native code section of a package image starts on a page boundary after the
+payload.  It holds the objects that the compiler produced for the image, linked
+into one position-independent blob: segments that are mapped from the file as
+they are, and tables of the pointer slots to fix up, of symbols, and of debug
+info.  Its layout is the same on every platform and is described in
+`src/jinative.h`; see also [Package Images](@ref pkgimages).  The section is
+never compressed.
+
 #### Source text
 
-The source text section starts at `payload_start + payload_size`, and contains an
-`i32(0)`-terminated list of source text records:
+The source text section starts after the native code section if there is one, and
+at `payload_start + payload_size` otherwise.  It contains an `i32(0)`-terminated
+list of source text records:
 
 | Field            | Encoding | Notes                                  |
 |:-----------------|:---------|:---------------------------------------|
@@ -757,10 +774,8 @@ The source text section starts at `payload_start + payload_size`, and contains a
 
 #### Checksums
 
-An incremental image ends with two checksums, appended after its native
-library, if any, is linked:
+An incremental image ends with a checksum, appended once it is complete:
 
 | Field        | Encoding | Notes                                                       |
 |:-------------|:---------|:------------------------------------------------------------|
-| `native_crc` | u32      | CRC-32C of the native library, or 0 if there is none        |
 | `file_crc`   | u32      | CRC-32C of the file before this field                       |
