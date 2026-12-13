@@ -1187,6 +1187,23 @@ let task = @async gft_yield_caller1(2)
 end
 @test gft_yield_caller1(2) == 15
 
+# A factory can be the cache owner. Another factory with that owner reuses its target.
+const gft_shared_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::KeyedOwnerInterp) = gft_shared_codegen
+gft_shared_owner(world::UInt) = KeyedOwnerInterp(gft_shared_owner; world)
+for (name, gen) in ((:gft_named, gft_shared_owner), (:gft_wrapped, world -> gft_shared_owner(world)))
+    @eval function $name(f, x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
+    end
+end
+let types = (typeof(keyed_owner_target), Int)
+    ci = only(only(code_lowered(gft_named, types)).edges)
+    @test ci.owner === gft_shared_owner
+    @test ci === only(only(code_lowered(gft_wrapped, types)).edges)
+    @test invoke(keyed_owner_target, ci, 3) == 4
+end
+
 # `gen` and the interpreter's methods are not dependencies of a generated body: redefining
 # them leaves bodies generated before as they are, and redefining the generated method
 # regenerates them.

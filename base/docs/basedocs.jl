@@ -4345,7 +4345,14 @@ effects of `ci`, except that the call is never `nothrow` or `:consistent`.
 
 Unlike other generators, which run in the world their method was defined in, this one
 runs in `world`, so `gen`, the interpreter's methods and the lookup see every method
-defined by then.
+defined by then. Each generation calls `gen(world)`, even when another interpreter
+requested the body. The requesting interpreter supplies the world, not its own state
+or method table.
+
+The identity of the compiler is `Compiler.cache_owner(interp)`. It can be `gen` itself,
+but different factories may share an owner. For a given specialization and world, all
+interpreters with the same owner must produce the same function and calling convention.
+To reuse code from a package image, the owner must compare `===` to the saved owner.
 
 `gen` and the methods of the interpreter are part of the compiler, not of the program it
 compiles. A generated body depends on `ci` and on nothing else, so:
