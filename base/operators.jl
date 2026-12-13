@@ -837,6 +837,9 @@ end
 Remainder from Euclidean division, returning a value of the same sign as `x`, and smaller in
 magnitude than `y`. This value is always exact.
 
+For built-in signed and unsigned integers of different signedness, the result has
+the signedness of `x` and the width of the wider input.
+
 See also [`div`](@ref), [`mod`](@ref), [`mod1`](@ref), [`divrem`](@ref).
 
 # Examples

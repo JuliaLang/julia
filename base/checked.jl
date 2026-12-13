@@ -39,6 +39,13 @@ checked_abs(x::T) where {T<:Integer} = no_op_err("checked_abs", T)
 const SignedInt = Union{Int8,Int16,Int32,Int64,Int128}
 const UnsignedInt = Union{UInt8,UInt16,UInt32,UInt64,UInt128}
 
+# The built-in mixed signed/unsigned remainder methods already check for
+# division by zero and choose the result type without converting the operands.
+checked_rem(x::SignedInt, y::UnsignedInt) = rem(x, y)
+checked_rem(x::UnsignedInt, y::SignedInt) = rem(x, y)
+checked_mod(x::SignedInt, y::UnsignedInt) = mod(x, y)
+checked_mod(x::UnsignedInt, y::SignedInt) = mod(x, y)
+
 # LLVM has several code generation bugs for checked integer arithmetic (see e.g.
 # #4905). We thus distinguish between operations that can be implemented via
 # intrinsics, and operations for which we have to provide workarounds.
