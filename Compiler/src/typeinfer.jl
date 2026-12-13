@@ -716,6 +716,10 @@ function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance
             ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, encode_effects(ipo_effects)) != 0 &&
             return ci
     end
+    return maybe_compress_codeinfo(interp, def, ci)
+end
+
+function maybe_compress_codeinfo(interp::AbstractInterpreter, def::Method, ci::CodeInfo)
     # TODO: do we want to augment edges here with any :invoke targets that we got from inlining (such that we didn't have a direct edge to it already)?
     may_compress(interp) && return ccall(:jl_compress_ir, String, (Any, Any), def, ci)
     return ci
@@ -1558,6 +1562,10 @@ end
 # compute (and cache) an inferred AST and return the current best estimate of the result type
 function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize(atype), sparams::SimpleVector, caller::AbsIntState, edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
     mi = specialize_method(method, atype, sparams)
+    staged = maybe_stage_gft(interp, mi)
+    if staged === :unavailable
+        return Future(MethodCallResult(interp, caller, method, Any, Any, Effects(), nothing, edgecycle, edgelimited, edgerecursed))
+    end
     cache_mode = CACHE_MODE_GLOBAL # cache edge targets globally by default
     force_inline = is_stmt_inline(get_curr_ssaflag(caller))
     edge_ci = nothing
@@ -1624,7 +1632,7 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
             result.ci = ccall(:jl_new_codeinst_uninit, Any, (Any, Any),
                 mi, cache_owner(interp))::CodeInstance
         end
-        frame = InferenceState(result, cache_mode, interp) # always use the cache for edge targets
+        frame = InferenceState(result, cache_mode, interp, staged)
         if frame === nothing
             add_remark!(interp, caller, "[typeinf_edge] Failed to retrieve source")
             # can't get the source for this, so we know nothing
@@ -1754,7 +1762,15 @@ typeinf_ircode(interp::AbstractInterpreter, method::Method, @nospecialize(atype)
     typeinf_ircode(interp, specialize_method(method, atype, sparams), optimize_until)
 function typeinf_ircode(interp::AbstractInterpreter, mi::MethodInstance,
                         optimize_until::Union{Int,String,Nothing})
-    frame = typeinf_frame(interp, mi, false)
+    # A derived body is already optimized. Only a full request can use it.
+    staged = optimize_until === nothing ? maybe_stage_gft(interp, mi) : nothing
+    staged === :unavailable && return nothing, Any
+    if staged isa CodeInstance
+        src = ci_get_source(interp, staged)
+        src isa CodeInfo || return nothing, Any
+        return IRCode(inflate_ir(src, mi), proof_worlds(staged)), staged.rettype
+    end
+    frame = typeinf_frame(interp, mi, false, staged)
     if frame === nothing
         return nothing, Any
     end
@@ -1771,9 +1787,9 @@ typeinf_frame(interp::AbstractInterpreter, match::MethodMatch, run_optimizer::Bo
 typeinf_frame(interp::AbstractInterpreter, method::Method, @nospecialize(atype), sparams::SimpleVector,
               run_optimizer::Bool) =
     typeinf_frame(interp, specialize_method(method, atype, sparams), run_optimizer)
-function typeinf_frame(interp::AbstractInterpreter, mi::MethodInstance, run_optimizer::Bool)
+function typeinf_frame(interp::AbstractInterpreter, mi::MethodInstance, run_optimizer::Bool, staged=nothing)
     result = InferenceResult(mi, typeinf_lattice(interp))
-    frame = InferenceState(result, #=cache_mode=#:no, interp)
+    frame = InferenceState(result, CACHE_MODE_NULL, interp, staged)
     frame === nothing && return nothing
     typeinf(interp, frame)
     is_inferred(frame) || return nothing
@@ -2037,6 +2053,8 @@ end
 
 # compute (and cache) an inferred AST and return type
 function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
+    staged = maybe_stage_gft(interp, mi)
+    staged === :unavailable && return nothing
     start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
     valid_worlds = WorldRange(get_inference_world(interp))
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
@@ -2063,7 +2081,7 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     if !InferenceParams(interp).force_enable_inference
         if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
-            src = retrieve_code_info(mi, get_inference_world(interp))
+            src = staged isa CodeInfo ? staged : retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)
             else
@@ -2077,7 +2095,7 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     result = InferenceResult(mi, typeinf_lattice(interp))
     result.ci = ci
-    frame = InferenceState(result, #=cache_mode=#:global, interp)
+    frame = InferenceState(result, CACHE_MODE_GLOBAL, interp, staged)
     if frame === nothing
         engine_reject(interp, ci)
         ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)

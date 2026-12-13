@@ -2543,6 +2543,13 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
             end
             @test invokelatest(M.caller, 3.0) === 7.5
             @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated
+            # The owner can still read the derived IR from the image, without the stub.
+            if derive === returns_ir
+                ir, rt = Base.Compiler.typeinf_ircode(M.GFTExtensionInterp(), mi, nothing)
+                @test rt === Tuple{Float64,Float64}
+                @test any(stmt -> Meta.isexpr(stmt, :call) && 100.0 in stmt.args, ir.stmts.stmt)
+                @test M.GEN_CALLS[] == 1
+            end
             # a new caller needs a body again; it uses the code the image carries
             caller2 = Core.eval(M, :(caller2(x::Float64) = Rule()(x)[2]))
             @test invokelatest(caller2, 3.0) === 300.0

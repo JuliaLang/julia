@@ -717,12 +717,16 @@ JL_DLLEXPORT jl_code_info_t *jl_new_code_info_uninit(void)
 
 // invoke (compiling if necessary) the jlcall function pointer for a method template
 static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
-        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
+        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs, jl_value_t *owner) JL_CANSAFEPOINT
 {
     size_t n_sparams = jl_svec_len(sparam_vals);
-    jl_value_t **gargs;
+    jl_value_t **argv;
+    size_t offset = owner != NULL;
     size_t totargs = 2 + n_sparams + def->nargs;
-    JL_GC_PUSHARGS(gargs, totargs);
+    JL_GC_PUSHARGS(argv, totargs + offset);
+    if (owner)
+        argv[0] = owner;
+    jl_value_t **gargs = argv + offset;
     gargs[0] = jl_box_ulong(world);
     gargs[1] = (jl_value_t*)def;
     memcpy(&gargs[2], jl_svec_data(sparam_vals), n_sparams * sizeof(void*));
@@ -737,7 +741,7 @@ static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
     memcpy(&gargs[2 + n_sparams], args, (def->nargs - def->isva) * sizeof(void*));
     if (def->isva)
         gargs[totargs - 1] = jl_f_tuple(NULL, &args[def->nargs - 1], nargs - def->nargs + 1);
-    jl_value_t *code = jl_apply_generic(generator, gargs, totargs);
+    jl_value_t *code = jl_apply_generic(generator, argv, totargs + offset);
     JL_GC_POP();
     return code;
 }
@@ -776,9 +780,25 @@ static void set_staged_worlds(jl_code_info_t *src, size_t min_world, size_t max_
     src->max_world = has_edges && max_world > validated_world ? validated_world : max_world;
 }
 
-// Return a newly allocated CodeInfo for the function signature
-// effectively described by the tuple (specTypes, env, Method) inside linfo
-JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
+// A caller can refer to the method of an opaque closure in a PartialOpaque
+// lattice element. Keep that method's identity fixed for a given world.
+static int staged_needs_cache(jl_code_info_t *src) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < jl_array_nrows(src->code); ++i) {
+        jl_value_t *stmt = jl_array_ptr_ref(src->code, i);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_new_opaque_closure_sym) {
+            if (jl_expr_nargs(stmt) >= 4 && jl_is_bool(jl_exprarg(stmt, 3)) && !jl_unbox_bool(jl_exprarg(stmt, 3)))
+                continue; // prohibited from sourcing PartialOpaque
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A GeneratedFunctionTransform may return the code it published directly to its
+// owner. All other requests, including ordinary reflection, get the lowered body.
+static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world,
+        jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0), jl_value_t *owner) JL_CANSAFEPOINT
 {
     // Code with edges, as returned from here, is provisional, like an inference result before
     // `finish!`: a method defined after this point may invalidate before the caller has
@@ -788,6 +808,10 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
     size_t validated_world = jl_atomic_load_acquire(&jl_world_counter);
     jl_code_instance_t *cache_ci = jl_atomic_load_relaxed(&mi->cache);
     jl_code_instance_t *uninferred_ci = jl_cached_uninferred(cache_ci, world);
+    // A stub cached by the runtime interpreter cannot answer an owner's request
+    // for the derived code on a private cache miss. Only reuse it if required.
+    if (owner && uninferred_ci && !staged_needs_cache((jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred)))
+        uninferred_ci = NULL;
     if (uninferred_ci) {
         // The uninferred code is in `inferred`, but that is a bit of a misnomer here.
         // This is the cached output the generated function (or top-level thunk).
@@ -803,7 +827,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // filled it since, and still expects `*cache` set.
         if (cache)
             *cache = uninferred_ci;
-        return src;
+        return (jl_value_t*)src;
     }
 
     JL_TIMING(STAGED_FUNCTION, STAGED_FUNCTION);
@@ -834,6 +858,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             ct->world_age = world;
         }
         else {
+            assert(owner == NULL);
             ct->ptls->in_pure_callback = 1;
             ct->world_age = jl_atomic_load_relaxed(&def->primary_world);
         }
@@ -842,40 +867,25 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
 
         // invoke code generator
         jl_tupletype_t *ttdt = (jl_tupletype_t*)jl_unwrap_unionall(tt);
-        ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt));
+        ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt), owner);
+        int needs_cache_for_correctness = 0;
+        jl_array_t *edge_array;
+        if (owner && jl_is_code_instance(ex))
+            goto done;
 
         // do some post-processing
         if (!jl_is_code_info(ex)) {
             jl_error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.");
         }
         func = (jl_code_info_t*)ex;
-        jl_array_t *stmts = (jl_array_t*)func->code;
-        jl_resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, NULL, 1);
+        jl_resolve_definition_effects_in_ir((jl_array_t*)func->code, def->module, mi->sparam_vals, NULL, 1);
         ex = NULL;
 
-        // If this generated function has an opaque closure, cache it for
-        // correctness of method identity. In particular, other methods that call
-        // this method may end up referencing it in a PartialOpaque lattice element
-        // type. If the method identity were to change (for the same world age)
-        // in between invocations of this method, that return type inference would
-        // no longer be correct.
-        int needs_cache_for_correctness = 0;
-        for (int i = 0; i < jl_array_nrows(func->code); ++i) {
-            jl_value_t *stmt = jl_array_ptr_ref(func->code, i);
-            if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_new_opaque_closure_sym) {
-                if (jl_expr_nargs(stmt) >= 4 && jl_is_bool(jl_exprarg(stmt, 3)) && !jl_unbox_bool(jl_exprarg(stmt, 3))) {
-                    // If this new_opaque_closure is prohibited from sourcing PartialOpaque,
-                    // there is no problem
-                    continue;
-                }
-                if (jl_options.incremental && jl_generating_output())
-                    jl_error("Impossible to correctly handle OpaqueClosure inside @generated returned during precompile process.");
-                needs_cache_for_correctness = 1;
-                break;
-            }
-        }
+        needs_cache_for_correctness = staged_needs_cache(func);
+        if (needs_cache_for_correctness && jl_options.incremental && jl_generating_output())
+            jl_error("Impossible to correctly handle OpaqueClosure inside @generated returned during precompile process.");
 
-        jl_array_t *edge_array = jl_is_array(func->edges) ? (jl_array_t*)func->edges : NULL;
+        edge_array = jl_is_array(func->edges) ? (jl_array_t*)func->edges : NULL;
         if (func->edges != jl_nothing && !jl_is_svec(func->edges) &&
             !(edge_array && jl_array_ndims(edge_array) == 1 &&
               ((jl_datatype_t*)jl_typetagof(edge_array->ref.mem))->layout->flags.arrayelem_isboxed)) {
@@ -950,7 +960,9 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
                 func->max_world = validated_world;
             }
         }
+        ex = (jl_value_t*)func;
 
+    done:
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
@@ -963,7 +975,17 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         jl_rethrow();
     }
     JL_GC_POP();
-    return func;
+    return ex;
+}
+
+JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
+{
+    return (jl_code_info_t*)code_for_staged(mi, world, cache, NULL);
+}
+
+JL_DLLEXPORT jl_value_t *jl_code_for_staged_with_owner(jl_method_instance_t *mi, size_t world, jl_value_t *owner)
+{
+    return code_for_staged(mi, world, NULL, owner);
 }
 
 JL_DLLEXPORT jl_code_info_t *jl_copy_code_info(jl_code_info_t *src)

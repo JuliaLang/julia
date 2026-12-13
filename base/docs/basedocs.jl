@@ -4341,8 +4341,11 @@ for what such a method must ensure.
 
 Inference caches the code of `ci` independently of the body that invokes it. It can
 request the body again without deriving the code again. Invalidating `ci`, for example
-by redefining `f` or a method it calls, invalidates its callers. Callers see the return
-type and effects of `ci`, except that the call is never `nothrow` or `:consistent`.
+by redefining `f` or a method it calls, invalidates its callers. A caller of the
+`invoke` body sees the return type and effects of `ci`, except that the call is never
+`nothrow` or `:consistent`. When the hook returns typed IR, inference with the same
+owner uses that code directly, with its full effects. `Compiler.typeinf_ircode` with
+that owner can retrieve a copy of the optimized IR.
 
 Unlike other generators, which run in the world their method was defined in, this one
 runs in `world`, so `gen`, the interpreter's methods and the lookup see every method

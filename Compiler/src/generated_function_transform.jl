@@ -29,6 +29,31 @@ function is_derived_gft(ci::CodeInstance, mi::MethodInstance, @nospecialize(owne
         traverse_analysis_results(r -> r isa DerivedGFT ? true : nothing, ci) === true
 end
 
+# Stage before reserving the specialization for inference: the generator may
+# itself publish the result that inference was about to compute. Otherwise use
+# the lowered body we got, including when the factory chose a different owner.
+function maybe_stage_gft(interp::AbstractInterpreter, mi::MethodInstance)
+    def = mi.def
+    def isa Method && hasgenerator(def) && def.generator isa Core.GeneratedFunctionTransform || return nothing
+    owner = cache_owner(interp)
+    is_native_owner(owner) && return nothing
+    world = get_inference_world(interp)
+    cache = code_cache(interp)
+    ci = get(cache, mi, nothing)
+    if ci isa CodeInstance
+        return is_derived_gft(ci, mi, owner, world) ? ci : nothing
+    end
+    body = retrieve_code_info(mi, world, owner)
+    body === nothing && return :unavailable
+    if body isa CodeInstance
+        # The factory and the requesting interpreter can have private caches
+        # even when they agree on the owner.
+        is_derived_gft(body, mi, owner, world) || return :unavailable
+        get(cache, mi, nothing) === nothing && (cache[mi] = body)
+    end
+    return body
+end
+
 # Whether `x`, a statement of untyped code or a part of one, refers to a CodeInstance that
 # is not among `edges`.
 function has_unlisted_codeinstance(@nospecialize(x), @nospecialize(edges))
@@ -54,7 +79,7 @@ end
 # are made here, around the call of the function an interpreter may add a method to, so
 # that they hold for such a method as well.
 function generated_function_transform_body(interp::AbstractInterpreter, world::UInt, source::Method,
-                                           @nospecialize(genargs::Tuple))
+                                           @nospecialize(genargs::Tuple), @nospecialize(requester=nothing))
     owner = cache_owner(interp)
     if codegen_cache(interp) === nothing
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: the interpreter `", typeof(interp),
@@ -88,14 +113,11 @@ function generated_function_transform_body(interp::AbstractInterpreter, world::U
     end
     reservation = engine_reserve(mi, key)
     src = try
-        transformed_body(interp, world, source, genargs, mi)
+        transformed_body(interp, world, source, genargs, mi, requester)
     finally
         engine_reject(interp, reservation)
     end
-    if !(src isa CodeInfo)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `generate_transformed_body` for `",
-            typeof(interp), "` must return a `CodeInfo`, or an `IRCode` and its edges")))
-    end
+    src isa CodeInstance && return src
     if !(src.min_world <= world <= src.max_world)
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body generated for ", source,
             " is not valid in world ", world)))
@@ -187,14 +209,18 @@ discarded_for_output(ci::CodeInstance) = ccall(:jl_generating_output, Cint, ()) 
 # other rules would give that caller the dispatch of `interp`, and only once `interp`
 # had happened to compile the call.
 function transformed_body(interp::AbstractInterpreter, world::UInt, source::Method, @nospecialize(genargs::Tuple),
-                          mi::MethodInstance)
+                          mi::MethodInstance, @nospecialize(requester))
     valid_worlds = WorldRange(world, typemax(UInt))
     owner = cache_owner(interp)
     ci = find_typeinf_cached_ci(interp, mi, WorldRange(world), SOURCE_MODE_ABI)
     if ci === nothing || discarded_for_output(ci) || !is_derived_gft(ci, mi, owner, world)
         validation_world = get_world_counter()
         result = generate_transformed_body(interp, world, source, genargs)
-        result isa Tuple{IRCode,Any} || return result
+        result isa CodeInfo && return result
+        if !(result isa Tuple{IRCode,Any})
+            throw(ArgumentError(LazyString("GeneratedFunctionTransform: `generate_transformed_body` for `",
+                typeof(interp), "` must return a `CodeInfo`, or an `IRCode` and its edges")))
+        end
         ir, edges = result
         valid_worlds = ir.valid_worlds
         ci = publish_transformed_ir!(interp, mi, ir, edges, validation_world)
@@ -204,6 +230,7 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` discarded the code of ",
             mi.specTypes, ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")))
     end
+    is_derived_gft(ci, mi, requester, world) && return ci
     return invoke_body(world, source, genargs, ci, valid_worlds, 1)
 end
 
@@ -332,7 +359,8 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
     # the lookups behind the IR were made in `world`: the result starts there, and
     # `publish_codeinst!` decides whether it outlives it
     src.min_world = src.max_world = world
-    inferred = maybe_compress_codeinfo(interp, mi, src, effects)
+    # Inferring the stub cannot reconstruct this source after codegen discards it.
+    inferred = maybe_compress_codeinfo(interp, def, src)
     stack_analysis_result!(result, DerivedGFT())
 
     # everything that can throw comes before the reservation
@@ -419,7 +447,10 @@ The compiler then does what it does for inferred code:
   stored and no method was defined since before this was called, entered in
   `codegen_cache(interp)` and compiled. If another thread published code for the
   specialization meanwhile, that is used.
-- It returns the body `invoke(self, ci, args...)` with that `CodeInstance` as its edge.
+- Inference with the same owner uses the published code directly. A full
+  `typeinf_ircode` request with that owner returns a copy of the optimized IR.
+  Other owners get the body `invoke(self, ci, args...)` with that `CodeInstance`
+  as its edge.
 
 What the tool must ensure, and nothing checks beyond the number and types of the
 arguments, the format of `edges` and the well-formedness of the IR (`verify_ir`):

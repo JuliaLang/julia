@@ -80,10 +80,13 @@ end
 invoke_api(li::CodeInstance) = ccall(:jl_invoke_api, Cint, (Any,), li)
 use_const_api(li::CodeInstance) = invoke_api(li) == 2
 
-function get_staged(mi::MethodInstance, world::UInt)
+function get_staged(mi::MethodInstance, world::UInt, @nospecialize(owner=nothing))
     may_invoke_generator(mi) || return nothing
     cache = (mi.def::Method).generator isa Core.CachedGenerator
     try
+        if owner !== nothing
+            return ccall(:jl_code_for_staged_with_owner, Any, (Any, UInt, Any), mi, world, owner)::Union{CodeInfo,CodeInstance}
+        end
         return call_get_staged(mi, world, cache)
     catch # user code might throw errors – ignore them
         return nothing
@@ -107,7 +110,7 @@ function get_cached_uninferred(mi::MethodInstance, world::UInt)
     ccall(:jl_cached_uninferred, Any, (Any, UInt), mi.cache, world)::CodeInstance
 end
 
-function retrieve_code_info(mi::MethodInstance, world::UInt)
+function retrieve_code_info(mi::MethodInstance, world::UInt, @nospecialize(owner=nothing))
     def = mi.def
     if !isa(def, Method)
         ci = get_cached_uninferred(mi, world)
@@ -118,7 +121,8 @@ function retrieve_code_info(mi::MethodInstance, world::UInt)
         # @atomic ci.inferred = C_NULL
         return src
     end
-    c = hasgenerator(def) ? get_staged(mi, world) : nothing
+    c = hasgenerator(def) ? get_staged(mi, world, owner) : nothing
+    c isa CodeInstance && return c
     if c === nothing && isdefined(def, :source)
         src = def.source
         if src === nothing

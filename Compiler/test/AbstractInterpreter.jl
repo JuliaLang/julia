@@ -1572,8 +1572,9 @@ gft_source_mode[] = :ir
 # the body invokes that code. Code published before that is still valid is used without
 # deriving it again.
 @newinterp GFTIRInterp
+@newinterp GFTPrivateIRInterp true
 const gft_ir_codegen = IdDict{CodeInstance,CodeInfo}()
-Compiler.codegen_cache(::GFTIRInterp) = gft_ir_codegen
+Compiler.codegen_cache(::Union{GFTIRInterp,GFTPrivateIRInterp}) = gft_ir_codegen
 const gft_ir_derivations = Ref(0)
 struct GFTIRRule end
 @eval function (rule::GFTIRRule)(x::Float64, y::Float64)
@@ -1584,7 +1585,8 @@ gft_ir_leaf(x::Float64) = 2x
 @noinline gft_ir_callee(x::Float64) = x + 1.0
 gft_ir_source(x::Float64, y::Float64) = gft_ir_leaf(x) + y
 gft_ir_extra(x::Float64) = (x, gft_ir_callee(x))
-function Compiler.generate_transformed_body(interp::GFTIRInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+function Compiler.generate_transformed_body(interp::Union{GFTIRInterp,GFTPrivateIRInterp}, world::UInt,
+                                            method::Method, @nospecialize(genargs::Tuple))
     gft_ir_derivations[] += 1
     interp.meta === :notir && return (1, Core.svec())
     native = Compiler.NativeInterpreter(world)
@@ -1595,7 +1597,7 @@ function Compiler.generate_transformed_body(interp::GFTIRInterp, world::UInt, me
     ir = Compiler.typeinf_ircode(native, mi, nothing)[1]::Compiler.IRCode
     # the code of the source, for the arguments of the rule, with one more call applied
     # to what it returns: the type of that call is left to the compiler
-    ir.argtypes[1] = GFTIRRule
+    ir.argtypes[1] = genargs[1]
     interp.meta === :arity && pop!(ir.argtypes)
     idx = findfirst(stmt -> stmt isa Core.ReturnNode, ir.stmts.stmt)::Int
     call = Compiler.insert_node!(ir, Core.SSAValue(idx), Compiler.NewInstruction(
@@ -1610,6 +1612,12 @@ end
 gft_ir_code(world::UInt = Base.get_world_counter()) = Compiler.find_typeinf_cached_ci(GFTIRInterp(; world),
     Base.method_instance(GFTIRRule(), (Float64, Float64); world), Compiler.WorldRange(world), Compiler.SOURCE_MODE_ABI)
 gft_ir_caller(x::Float64) = GFTIRRule()(x, 1.0)[2] + 0.5
+# Even the first call from this interpreter gets the derived effects, not those of `invoke`.
+let mi = Base.method_instance(gft_ir_caller, (Float64,))
+    caller = Compiler.typeinf_ext(GFTIRInterp(), mi, Compiler.SOURCE_MODE_GET_SOURCE)
+    @test caller.exctype === Union{}
+    @test Compiler.is_nothrow(Compiler.ipo_effects(caller))
+end
 @test GFTIRRule()(3.0, 1.0) === (7.0, 8.0)
 @test gft_ir_derivations[] == 1
 let ci = gft_ir_code()::CodeInstance
@@ -1672,3 +1680,41 @@ end
 @test_throws "must be a `SimpleVector` or a `Vector{Any}`" gft_ir_bad_vector(3.0, 1.0)
 @test_throws "is a signature without a `MethodTable` or callee after it" gft_ir_bad_trailing(3.0, 1.0)
 @test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)
+
+# A fresh interpreter with a private cache hands the derived target to the requesting
+# interpreter. Only its owner sees that IR, even after the codegen cache is cleared.
+const gft_private_factories = Ref(0)
+function gft_private_factory(world::UInt)
+    gft_private_factories[] += 1
+    return GFTPrivateIRInterp(; world)
+end
+Compiler.cache_owner(::GFTPrivateIRInterp) = gft_private_factory
+@eval function gft_private(x::Float64, y::Float64)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> gft_private_factory(world))))
+end
+let mi = Base.method_instance(gft_private, (Float64, Float64)), interp = GFTPrivateIRInterp()
+    ir, rt = Compiler.typeinf_ircode(interp, mi, nothing)
+    @test rt === Tuple{Float64,Float64}
+    @test any(isinvoke(:gft_ir_callee), ir.stmts.stmt)
+    ci = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_GET_SOURCE)
+    @test ci.owner === gft_private_factory
+    @test ir.valid_worlds == Compiler.WorldRange(ci.min_world, ci.max_world)
+    @test invoke(gft_private, ci, 3.0, 1.0) === (10.0, 21.0)
+    ir.stmts.stmt[1] = nothing
+    @test Compiler.ci_get_source(interp, ci).code[1] !== nothing
+    delete!(gft_ir_codegen, ci)
+    @test Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_GET_SOURCE) === ci
+    @test any(isinvoke(:gft_ir_callee), Compiler.typeinf_ircode(interp, mi, nothing)[1].stmts.stmt)
+    @test gft_private_factories[] == 1
+    for other in (GFTIRInterp(), Compiler.NativeInterpreter())
+        stub, _ = Compiler.typeinf_ircode(other, mi, nothing)
+        @test any(isinvoke(:gft_private), stub.stmts.stmt)
+    end
+    @test gft_private_factories[] == 3
+    # The runtime interpreter can cache a stub. It must not hide the target
+    # from a new instance of the owning interpreter with an empty cache.
+    Compiler.call_get_staged(mi, Base.get_world_counter(), true)
+    fresh, _ = Compiler.typeinf_ircode(GFTPrivateIRInterp(), mi, nothing)
+    @test any(isinvoke(:gft_ir_callee), fresh.stmts.stmt)
+end

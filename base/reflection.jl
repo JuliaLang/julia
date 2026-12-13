@@ -351,9 +351,11 @@ end
 
 # The generator of a method whose body is produced by `Core.GeneratedFunctionTransform`,
 # implemented by the `Compiler` module the interpreter belongs to.
-function (g::Core.GeneratedFunctionTransform)(world::UInt, source::Method, @nospecialize args...)
+(g::Core.GeneratedFunctionTransform)(world::UInt, source::Method, @nospecialize args...) =
+    g(nothing, world, source, args...)
+function (g::Core.GeneratedFunctionTransform)(@nospecialize(owner), world::UInt, source::Method, @nospecialize args...)
     interp = g.gen(world)
-    return invoke_interp_compiler(interp, :generated_function_transform_body, interp, world, source, args)
+    return invoke_interp_compiler(interp, :generated_function_transform_body, interp, world, source, args, owner)
 end
 
 function invoke_mt_compiler(mt, fname::Symbol, args...)

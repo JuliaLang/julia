@@ -150,6 +150,11 @@ The pieces involved:
   published this way for that `MethodInstance` and owner is invoked without generating
   anything. Code the interpreter inferred from a returned body is not: an ordinary call
   in a body is resolved by whichever compiler infers it.
+- `maybe_stage_gft` lets a non-native interpreter stage a miss before it reserves the
+  specialization for inference. `jl_code_for_staged_with_owner` passes the requesting
+  owner to the generator, which can return the derived `CodeInstance` directly even
+  when the two interpreters have separate caches. `DerivedGFT` in `analysis_results`
+  distinguishes this code from an inferred stub. Its source is kept for reflection.
 - Inference does not request caching of the unoptimized stub. The expensive part, the
   derived code, is already cached. `method_for_inference_heuristics` skips this generator
   so that checking for recursion does not generate the body a second time.
