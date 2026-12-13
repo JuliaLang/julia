@@ -1050,6 +1050,44 @@ static jl_value_t *widen_intersect(jl_value_t *t) JL_CANSAFEPOINT
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
 
+static int subtype_unionall_env(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R,
+                                jl_param_pos_t param, jl_value_t *super,
+                                jl_svec_t *parameters, size_t i) JL_CANSAFEPOINT;
+
+// Compare a declared supertype without instantiating it. Each wrapper variable
+// is fixed to the corresponding parameter of the loaded type, so subtyping can
+// use the declaration while its canonical instantiation is still in progress.
+static int subtype_super_env(jl_value_t *wrapper, jl_svec_t *parameters, size_t i,
+                             jl_value_t *super, jl_value_t *y, jl_stenv_t *e,
+                             jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    if (!jl_is_unionall(wrapper))
+        return subtype(super, y, e, param);
+    return subtype_unionall_env(y, (jl_unionall_t*)wrapper, e, 0, param, super, parameters, i);
+}
+
+static int subtype_declared_super(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e,
+                                  jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    jl_value_t *wrapper = x->name->wrapper;
+    if (wrapper == NULL)
+        return -1;
+    jl_datatype_t *primary = (jl_datatype_t*)jl_unwrap_unionall(wrapper);
+    jl_datatype_t *super = jl_atomic_load_relaxed(&primary->super);
+    // An instantiation under construction has no field types yet. Keep the
+    // circularity error for it and for a definition whose parent is not set.
+    if (x == primary || x->hasfreetypevars || x->types == NULL || super == NULL)
+        return -1;
+    // Do not capture a wrapper variable already used by the current comparison.
+    for (jl_value_t *w = wrapper; jl_is_unionall(w); w = ((jl_unionall_t*)w)->body) {
+        int innervar = 0;
+        jl_tvar_t *var = ((jl_unionall_t*)w)->var;
+        if (lookup_binding(e, var, &innervar) || innervar || jl_has_typevar(y, var))
+            return -1;
+    }
+    return subtype_super_env(wrapper, x->parameters, 0, (jl_value_t*)super, y, e, param);
+}
+
 static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow) JL_CANSAFEPOINT;
 
 static int is_leaf_typevar(jl_tvar_t *v) JL_NOTSAFEPOINT;
@@ -1960,7 +1998,9 @@ static int may_capture_free_var(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_N
     return !e->closed_inputs && jl_has_typevar(t, v);
 }
 
-static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
+static int subtype_unionall_env(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R,
+                                jl_param_pos_t param, jl_value_t *super,
+                                jl_svec_t *parameters, size_t i) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
     jl_value_t *new_tvar = NULL;
@@ -1977,6 +2017,8 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     vb.var = u->var;
     vb.lb = u->var->lb;
     vb.ub = u->var->ub;
+    if (parameters != NULL)
+        vb.lb = vb.ub = jl_svecref(parameters, i);
     vb.body_occurs_inv = -1;
     vb.ua = u;
     e->vars = &vb;
@@ -1985,6 +2027,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         e->envidx++;
         ans = subtype(t, u->body, e, param);
         e->envidx--;
+    }
+    else if (parameters != NULL) {
+        ans = subtype_super_env(u->body, parameters, i + 1, super, t, e, param);
     }
     else {
         // ∀ path: a variable with a trivial lower bound, a union upper bound,
@@ -2180,6 +2225,12 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
 
     JL_GC_POP();
     return ans;
+}
+
+static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R,
+                            jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    return subtype_unionall_env(t, u, e, R, param, NULL, NULL, 0);
 }
 
 // check n <: (length of vararg type v)
@@ -3310,6 +3361,9 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 if (nsuper == jl_any_type)
                     return 0;
                 assert(xd->parameters && jl_is_typename(xd->name));
+                int ans = subtype_declared_super(xd, y, e, param);
+                if (ans != -1)
+                    return ans;
                 jl_errorf("circular type parameter constraint in definition of %s", jl_symbol_name(xd->name->name));
             }
             xd = xsuper;
