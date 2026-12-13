@@ -1230,6 +1230,31 @@ gft_factory(world::UInt) = GFTFactoryOverlayInterp(; world)
 gft_factory_define()
 @test gft_factory_caller(2) == 24
 
+# Adding a hook leaves compiled callers alone. On a miss, asking for the old world
+# first must not fill the current one, nor may a new body reach back into the old one.
+@newinterp GFTHistoryInterp
+const gft_history_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::GFTHistoryInterp) = gft_history_codegen
+@eval function gft_history(f, x)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTHistoryInterp(; world))))
+end
+gft_early(x::Int) = x + 1
+gft_old_first(x::Int) = x + 1
+gft_new_first(x::Int) = x + 1
+gft_history_caller(f, x) = gft_history(f, x)
+const gft_old_world = Base.get_world_counter()
+@test gft_history_caller(gft_early, 2) == 3
+function Compiler.generate_transformed_body(::GFTHistoryInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    stub = Core.GeneratedFunctionStub(identity, Core.svec(Symbol("#self#"), :f, :x), Core.svec())
+    return stub(world, method, :(100 + x))
+end
+@test gft_history_caller(gft_early, 2) == 3
+@test Base.invoke_in_world(gft_old_world, gft_history_caller, gft_old_first, 2) == 3
+@test gft_history_caller(gft_old_first, 2) == 102
+@test gft_history_caller(gft_new_first, 2) == 102
+@test Base.invoke_in_world(gft_old_world, gft_history_caller, gft_new_first, 2) == 3
+
 # A method defined while the generator runs, after it looked the call up and inferred it,
 # misses the caller's code in its invalidation pass, since the caller has not recorded its
 # backedges yet. The body handed to the caller's inference is therefore valid at most up to

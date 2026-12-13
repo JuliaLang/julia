@@ -119,6 +119,15 @@ function generated_function_transform_body(interp::AbstractInterpreter, world::U
                 " refers to a `CodeInstance` that is not in its `edges`")))
         end
     end
+    # The edges say nothing about which version of the tool ran. Don't use a new
+    # body in an older world, or extend a historical lookup past the requested world.
+    # An edgeless body with an open upper bound would have to hold in every world.
+    max_world = world < get_world_counter() || edges === nothing || isempty(edges) ? world : src.max_world
+    if src.min_world != world || src.max_world != max_world
+        src = copy(src) # the tool may keep the original
+        src.min_world = world
+        src.max_world = max_world
+    end
     return src
 end
 
@@ -154,7 +163,7 @@ function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple),
     stub = Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())
     src = stub(world, source, body)::CodeInfo
     src.edges = lookup === nothing ? Core.svec(ci) : Core.svec(ci, lookup, Core.methodtable)
-    src.min_world = max(ci.min_world, valid_worlds.min_world)
+    src.min_world = world
     src.max_world = min(ci.max_world, valid_worlds.max_world)
     return src
 end
@@ -453,7 +462,8 @@ A method that publishes its own `CodeInstance` must:
 - Set `edges` of the `CodeInfo` to hold `ci`, and its `min_world` and `max_world` to a
   range that contains `world` and lies within the range of `ci` and of every other
   `CodeInstance` in `edges`, and within the range in which any method lookup it made holds
-  (as returned by `findsup`).
+  (as returned by `findsup`). The compiler narrows this range to start at `world` and,
+  for a request in an old world or a body without edges, to end there too.
 - Publish `ci` so that it can be invoked: `ci` must be in the cache of its `MethodInstance`
   (`code_cache(interp)`), valid in `world`, and compiled or compilable from
   `codegen_cache(interp)` (see `add_codeinsts_to_jit!`). A package image can only carry
