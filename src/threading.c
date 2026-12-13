@@ -590,23 +590,35 @@ JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_E
     return jl_adopt_thread();
 }
 
+// Held while one thread suspends all the others, lest two doing so at once each suspend
+// the other. It need not be held longer, for no other thread remains to resume them.
+static jl_mutex_t suspend_all_lock;
+
 void jl_safepoint_suspend_all_threads(jl_task_t *ct)
 {
-    // TODO: prevent jl_n_threads changing or jl_safepoint_resume_thread calls on another thread
-    //uv_mutex_lock(&tls_lock);
-    //disallow_resume = ct->tid;
-    //uv_mutex_unlock(&tls_lock);
+    // TODO: prevent jl_n_threads changing
+    while (1) {
+        JL_LOCK(&suspend_all_lock);
+        if (jl_atomic_load_relaxed(&ct->ptls->suspend_count) == 0)
+            break;
+        // Suspended already, by the last holder or by any other thread: park, but not
+        // holding the lock, which the thread that would resume this one may yet want.
+        JL_UNLOCK(&suspend_all_lock);
+        jl_safepoint_wait_thread_resume(ct);
+    }
     for (int16_t tid = 0; tid < jl_atomic_load_relaxed(&jl_n_threads); tid++) {
         if (tid != jl_atomic_load_relaxed(&ct->tid))
             jl_safepoint_suspend_thread(tid, 1);
     };
+    // no finalizers from `JL_UNLOCK` now, with every other thread stopped and perhaps holding
+    // a lock they need
+    ct->ptls->finalizers_inhibited++;
+    JL_UNLOCK(&suspend_all_lock);
+    ct->ptls->finalizers_inhibited--;
 }
 
 void jl_safepoint_resume_all_threads(jl_task_t *ct)
 {
-    //uv_mutex_lock(&tls_lock);
-    //if (disallow_resume != ct->tid) return;
-    //uv_mutex_unlock(&tls_lock);
     for (int16_t tid = 0; tid < jl_atomic_load_relaxed(&jl_n_threads); tid++) {
         if (tid != jl_atomic_load_relaxed(&ct->tid))
             jl_safepoint_resume_thread(tid);
@@ -695,6 +707,7 @@ static void jl_delete_thread(void *value)
 #else
     pthread_mutex_unlock(&in_signal_lock);
 #endif
+    jl_safepoint_delete_thread(ptls);
     free(ptls->bt_data);
     small_arraylist_free(&ptls->locks);
     // Nothing can reach this thread's task now that `current_task` is
@@ -834,6 +847,7 @@ void jl_init_threading(void)
     char *cp;
 
     uv_mutex_init(&tls_lock);
+    JL_MUTEX_INIT(&suspend_all_lock, "suspend_all_lock");
     for (int i = 0; i < JL_MUTEX_NPARK; i++) {
         uv_mutex_init(&jl_mutex_park[i].mtx);
         uv_cond_init(&jl_mutex_park[i].cond);

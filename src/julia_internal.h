@@ -1817,6 +1817,8 @@ void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
 // The caller should set it **BEFORE** calling this function.
 void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT;
 void jl_safepoint_wait_thread_resume(jl_task_t *ct) JL_NOTSAFEPOINT;
+void jl_safepoint_wait_suspend_page(jl_task_t *ct, uintptr_t addr) JL_NOTSAFEPOINT;
+void jl_safepoint_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void jl_safepoint_take_sleep_lock(jl_ptls_t ptls) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;

@@ -30,8 +30,12 @@ char *jl_safepoint_pages = NULL;
 // so that both safepoint load and pending signal load falls in this page.
 // The initialization of the `safepoint` pointer is done `ti_initthread`
 // in `threading.c`.
-// The fourth page is where the `safepoint` tls pointer of a suspended thread points.
-// Its count is the number of suspended threads, and one more while a collection runs.
+// The fourth page is where the `safepoint` tls pointer of a newly suspended thread
+// points. It is a signal, not a state: armed until each such thread has parked (or been
+// resumed before it did), when that thread's pointer is put back. Its count is the number
+// of suspended threads not yet parked, and one more while a collection runs. A thread
+// asleep in the scheduler or dead is never signaled this way: the first checks its
+// `suspend_count` on its way out of sleep, and the second runs no more.
 // A thread resumed from a fault here retries the load with this page's address still
 // in its register. Should a collection have begun before it left the handler, that
 // retry must fault again, or the thread runs Julia code through the collection.
@@ -49,6 +53,8 @@ uint16_t jl_safepoint_enable_cnt[4] = {0, 0, 0, 0};
 uv_mutex_t safepoint_lock;
 uv_cond_t safepoint_cond_begin;
 uv_cond_t safepoint_cond_end;
+// The number of threads whose `safepoint` points at the fourth page, under `safepoint_lock`
+static int jl_safepoint_suspend_pending = 0;
 
 static void jl_safepoint_enable(int idx) JL_NOTSAFEPOINT
 {
@@ -90,6 +96,26 @@ static void jl_safepoint_disable(int idx) JL_NOTSAFEPOINT
     int r = mprotect(pageaddr, jl_page_size, PROT_READ);
     (void)r; //if (r) perror("mprotect");
 #endif
+}
+
+static size_t *jl_safepoint_suspend_addr(void) JL_NOTSAFEPOINT
+{
+    return (size_t*)(jl_safepoint_pages + jl_page_size * 3 + sizeof(void*));
+}
+
+// The thread has parked in its suspension, or been resumed: point its `safepoint` back
+// at its GC page, and disarm the fourth page on its account. Under `safepoint_lock`.
+static void jl_safepoint_suspend_caught(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_relaxed(&ptls2->safepoint) != jl_safepoint_suspend_addr())
+        return;
+    if (ptls2->tid == 0)
+        jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size));
+    else
+        jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size * 2 + sizeof(void*)));
+    jl_safepoint_disable(3);
+    if (--jl_safepoint_suspend_pending == 0)
+        uv_cond_broadcast(&safepoint_cond_begin); // for `jl_safepoint_wait_suspend_page`
 }
 
 void jl_safepoint_init(void)
@@ -354,27 +380,78 @@ void jl_safepoint_wait_thread_resume(jl_task_t *ct)
     // will observe the change to the safepoint, even though the other thread
     // might have already observed our gc_state.
     // if (!jl_atomic_load_relaxed(&ct->ptls->suspend_count)) return;
-    int8_t state = jl_atomic_load_relaxed(&ct->ptls->gc_state);
-    jl_atomic_store_release(&ct->ptls->gc_state, JL_GC_STATE_WAITING);
-    uv_mutex_lock(&ct->ptls->sleep_lock);
-    if (jl_atomic_load_relaxed(&ct->ptls->suspend_count)) {
+    jl_ptls_t ptls = ct->ptls;
+    int8_t state = jl_atomic_load_relaxed(&ptls->gc_state);
+    jl_atomic_store_release(&ptls->gc_state, JL_GC_STATE_WAITING);
+    uv_mutex_lock(&ptls->sleep_lock);
+    if (jl_atomic_load_relaxed(&ptls->suspend_count)) {
         // defer this broadcast until we determine whether uv_cond_wait is really going to be needed
-        uv_mutex_unlock(&ct->ptls->sleep_lock);
+        uv_mutex_unlock(&ptls->sleep_lock);
         uv_mutex_lock(&safepoint_lock);
-        uv_cond_broadcast(&safepoint_cond_begin);
+        uv_mutex_lock(&ptls->sleep_lock);
+        while (jl_atomic_load_relaxed(&ptls->suspend_count)) {
+            // parked: this completes the handshake for each suspension, even one made
+            // while it slept
+            jl_safepoint_suspend_caught(ptls);
+            uv_cond_broadcast(&safepoint_cond_begin);
+            uv_mutex_unlock(&safepoint_lock);
+            uv_cond_wait(&ptls->wake_signal, &ptls->sleep_lock);
+            uv_mutex_unlock(&ptls->sleep_lock);
+            uv_mutex_lock(&safepoint_lock);
+            uv_mutex_lock(&ptls->sleep_lock);
+        }
         uv_mutex_unlock(&safepoint_lock);
-        uv_mutex_lock(&ct->ptls->sleep_lock);
-        while (jl_atomic_load_relaxed(&ct->ptls->suspend_count))
-            uv_cond_wait(&ct->ptls->wake_signal, &ct->ptls->sleep_lock);
     }
     // must exit gc while still holding the sleep_lock, so we know other
     // threads in jl_safepoint_suspend_thread will observe this thread in the
     // correct GC state, and not still stuck in JL_GC_STATE_WAITING
-    jl_atomic_store_release(&ct->ptls->gc_state, state);
-    uv_mutex_unlock(&ct->ptls->sleep_lock);
+    jl_atomic_store_release(&ptls->gc_state, state);
+    uv_mutex_unlock(&ptls->sleep_lock);
     jl_gc_notify_task_resume(ct);
 }
-// This takes the sleep lock and puts the thread in GC_SAFE
+
+// A thread that faulted on the suspension page retries that load at the same address
+// once the handler returns, and the page stays armed until every suspended thread has
+// parked. A thread resumed before then waits here, rather than faulting again and again
+// on a thread asleep in some gc-safe call.
+void jl_safepoint_wait_suspend_page(jl_task_t *ct, uintptr_t addr)
+{
+    uintptr_t page = (uintptr_t)jl_safepoint_pages + jl_page_size * 3;
+    if (addr < page || addr >= page + jl_page_size)
+        return;
+    int last_errno = errno;
+#ifdef _OS_WINDOWS_
+    DWORD last_error = GetLastError();
+#endif
+    jl_ptls_t ptls = ct->ptls;
+    int8_t state = jl_atomic_load_relaxed(&ptls->gc_state);
+    jl_atomic_store_release(&ptls->gc_state, JL_GC_STATE_WAITING);
+    uv_mutex_lock(&safepoint_lock);
+    uv_cond_broadcast(&safepoint_cond_begin); // for a suspender or collector waiting on this gc_state
+    // unless suspended once more, when it must fault again to park
+    while (jl_safepoint_suspend_pending && jl_atomic_load_relaxed(&ptls->safepoint) != jl_safepoint_suspend_addr())
+        uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+    uv_mutex_unlock(&safepoint_lock);
+    // the retried load is the poll for this transition: the page is protected again
+    // if a thread was suspended or a collection began since
+    jl_atomic_store_release(&ptls->gc_state, state);
+#ifdef _OS_WINDOWS_
+    SetLastError(last_error);
+#endif
+    errno = last_errno;
+}
+
+// A dead thread polls no more: drop its suspension's claim on the fourth page
+void jl_safepoint_delete_thread(jl_ptls_t ptls)
+{
+    uv_mutex_lock(&safepoint_lock);
+    jl_safepoint_suspend_caught(ptls);
+    uv_mutex_unlock(&safepoint_lock);
+}
+
+// This takes the sleep lock and puts the thread in GC_SAFE.
+// The caller has set `sleep_parked`, and checks `suspend_count` under the sleep lock
+// before clearing it: until then, a suspension needs no signal.
 void jl_safepoint_take_sleep_lock(jl_ptls_t ptls)
 {
     uv_mutex_lock(&ptls->sleep_lock);
@@ -387,6 +464,7 @@ void jl_safepoint_take_sleep_lock(jl_ptls_t ptls)
         uv_mutex_unlock(&ptls->sleep_lock);
         uv_mutex_lock(&safepoint_lock);
         uv_cond_broadcast(&safepoint_cond_begin);
+        jl_safepoint_suspend_caught(ptls); // suspended before it parked
         uv_mutex_unlock(&safepoint_lock);
         uv_mutex_lock(&ptls->sleep_lock);
     }
@@ -412,16 +490,25 @@ int jl_safepoint_suspend_thread(int tid, int waitstate)
     }
     uv_mutex_lock(&safepoint_lock);
     uv_mutex_lock(&ptls2->sleep_lock);
+    if (jl_atomic_load_relaxed(&ptls2->current_task) == NULL) {
+        // died since the check above
+        uv_mutex_unlock(&ptls2->sleep_lock);
+        uv_mutex_unlock(&safepoint_lock);
+        return 0;
+    }
     int16_t suspend_count = jl_atomic_load_relaxed(&ptls2->suspend_count) + 1;
     jl_atomic_store_relaxed(&ptls2->suspend_count, suspend_count);
-    if (suspend_count == 1) { // first to suspend
+    int signal = suspend_count == 1 && !jl_atomic_load_relaxed(&ptls2->sleep_parked);
+    if (signal) { // first to suspend a thread not asleep
+        jl_safepoint_suspend_pending++;
         jl_safepoint_enable(3);
-        jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size * 3 + sizeof(void*)));
+        jl_atomic_store_relaxed(&ptls2->safepoint, jl_safepoint_suspend_addr());
+        uv_cond_broadcast(&safepoint_cond_begin); // in case it waits in `jl_safepoint_wait_suspend_page`
         if (jl_atomic_load(&_threadedregion) != 0 || tid == jl_atomic_load_relaxed(&io_loop_tid))
             jl_wake_libuv(); // our integration with libuv right now doesn't handle except by waking it
     }
     uv_mutex_unlock(&ptls2->sleep_lock);
-    if (suspend_count == 1) {
+    if (signal) {
         // The heavy half of an asymmetric fence, whose light half is the compiler-only
         // fence between the `gc_state` store and the safepoint load in `jl_gc_state_set`:
         // either that thread's next poll reads the new `safepoint`, or the loads below see
@@ -456,7 +543,7 @@ int jl_safepoint_suspend_thread(int tid, int waitstate)
 }
 
 // return old suspend count on success, 0 on failure
-// n.b. threads often do not resume until after all suspended threads have been resumed!
+// n.b. a thread resumed before all suspended threads have parked (or slept) does not run until they have
 int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT
 {
     if (0 > tid || tid >= jl_atomic_load_acquire(&jl_n_threads))
@@ -471,17 +558,12 @@ int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT
     uv_mutex_lock(&ptls2->sleep_lock);
     int16_t suspend_count = jl_atomic_load_relaxed(&ptls2->suspend_count);
     if (suspend_count == 1) { // last to unsuspend
-        if (tid == 0)
-            jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size));
-        else
-            jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size * 2 + sizeof(void*)));
+        jl_safepoint_suspend_caught(ptls2);
         uv_cond_signal(&ptls2->wake_signal);
         uv_cond_broadcast(&safepoint_cond_begin);
     }
     if (suspend_count != 0) {
         jl_atomic_store_relaxed(&ptls2->suspend_count, suspend_count - 1);
-        if (suspend_count == 1)
-            jl_safepoint_disable(3);
     }
     uv_mutex_unlock(&ptls2->sleep_lock);
     uv_mutex_unlock(&safepoint_lock);

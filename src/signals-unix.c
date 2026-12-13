@@ -530,6 +530,7 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
     }
     if (sig == SIGSEGV && info->si_code == SEGV_ACCERR && jl_addr_is_safepoint((uintptr_t)info->si_addr) && !is_write_fault(context, info->si_addr)) {
         jl_set_gc_and_wait(ct);
+        jl_safepoint_wait_suspend_page(ct, (uintptr_t)info->si_addr);
         // (vestigial thread-0 gate from the old sigint force-throw, which
         // is now delivered through the cancellation system instead - see
         // jl_sigint_request_cancellation; nothing arms the sigint page

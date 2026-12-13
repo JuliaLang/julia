@@ -307,6 +307,16 @@ static void mach_safepoint_trampoline(jl_ptls_t ptls) JL_CANSAFEPOINT
     // and nothing arms the sigint page anymore.)
 }
 
+// The same, for a fault on the suspension page
+static void mach_suspend_page_trampoline(jl_ptls_t ptls) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_atomic_load_relaxed(&ptls->current_task);
+    if (ct == NULL)
+        return; // thread is dead, just resume
+    jl_set_gc_and_wait(ct);
+    jl_safepoint_wait_suspend_page(ct, (uintptr_t)jl_safepoint_pages + jl_page_size * 3);
+}
+
 // Defined in arch/<arch>/macos_restore_trigger.S
 extern void jl_mach_restore_trigger(void);
 
@@ -457,7 +467,9 @@ kern_return_t catch_mach_exception_raise_state_identity(
         assert(float_count == jl_mach_float_state_info.count);
         // Hijack the faulting thread to handle the safepoint on its own
         // stack, using the same jl_set_gc_and_wait() codepath as Unix signals.
-        jl_call_in_state(state, (void (*)(void))&mach_safepoint_trampoline,
+        int suspend_page = fault_addr >= (uintptr_t)jl_safepoint_pages + jl_page_size * 3;
+        jl_call_in_state(state, suspend_page ? (void (*)(void))&mach_suspend_page_trampoline
+                                             : (void (*)(void))&mach_safepoint_trampoline,
                          (uintptr_t)ptls2, float_state);
         return KERN_SUCCESS;
     } else if (jl_addr_is_restore_trigger(fault_addr)) {

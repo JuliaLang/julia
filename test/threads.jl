@@ -1197,3 +1197,52 @@ let code = """
     # JULIA_COPY_STACKS is broken on Windows (#35147)
     @test read(cmd, String) == "75025" skip=Sys.iswindows()
 end
+
+# A thread resumed while another suspended thread has yet to park waits for it, without
+# spinning, and then runs while that one stays suspended. A thread asleep in the scheduler
+# holds up no one, and once woken runs nothing until resumed.
+let code = """
+    stop = Threads.Atomic{Bool}(false)
+    inside = Threads.Atomic{Bool}(false)
+    count = Threads.Atomic{Int}(0)
+    tids = zeros(Int, 2)
+    t1 = Threads.@spawn begin
+        tids[1] = Threads.threadid() - 1
+        while !stop[]
+            Threads.atomic_add!(count, 1)
+            GC.safepoint()
+        end
+    end
+    t2 = Threads.@spawn begin
+        tids[2] = Threads.threadid() - 1
+        inside[] = true
+        @ccall gc_safe=true sleep(2::Cuint)::Cuint
+    end
+    while count[] == 0 || !inside[]; sleep(0.01); end
+    sleep(0.2)
+    cputime() = ccall(:clock, Clong, ()) / 1e6
+    suspend(tid, waitstate) = ccall(:jl_safepoint_suspend_thread, Cint, (Cint, Cint), tid, waitstate)
+    resume(tid) = ccall(:jl_safepoint_resume_thread, Cint, (Cint,), tid)
+    suspend(tids[1], 2); suspend(tids[2], 1); resume(tids[1])
+    c0, t0 = count[], cputime()
+    sleep(0.5)
+    print(count[] == c0, " ", cputime() - t0 < 0.25, " ", timedwait(() -> count[] > c0, 10) === :ok, " ")
+    resume(tids[2])
+    wait(t2)
+    sleep(0.2)
+    suspend(tids[1], 2); suspend(tids[2], 1); resume(tids[1])
+    c0 = count[]
+    print(timedwait(() -> count[] > c0, 10) === :ok, " ")
+    ran = Threads.Atomic{Int}(-1)
+    t3 = Threads.@spawn ran[] = Threads.threadid() - 1
+    sleep(0.5)
+    print(ran[] == -1, " ")
+    resume(tids[2])
+    wait(t3)
+    print(ran[] == tids[2])
+    stop[] = true
+    wait(t1)
+    """
+    # `clock` measures wall time on Windows, which has no `sleep` either
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t2,1 -e $code`) == "true true true true true true" skip=Sys.iswindows()
+end

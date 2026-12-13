@@ -676,8 +676,13 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 assert(jl_atomic_load_relaxed(&ptls->sleep_check_state) == not_sleeping);
                 assert(jl_atomic_load_relaxed(&n_threads_running));
                 start_cycles = 0;
-                uv_mutex_unlock(&ptls->sleep_lock);
+                // a suspension made while parked armed no safepoint for this thread
+                // (see `jl_safepoint_suspend_thread`), so look for one before unparking
                 jl_atomic_store_relaxed(&ptls->sleep_parked, 0);
+                int suspended = jl_atomic_load_relaxed(&ptls->suspend_count) != 0;
+                uv_mutex_unlock(&ptls->sleep_lock);
+                if (suspended)
+                    jl_safepoint_wait_thread_resume(ct);
                 JULIA_DEBUG_SLEEPWAKE( ptls->sleep_leave = cycleclock() );
                 jl_gc_notify_task_resume(ct);
                 jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint
