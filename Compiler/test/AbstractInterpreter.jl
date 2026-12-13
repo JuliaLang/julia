@@ -1617,6 +1617,8 @@ let mi = Base.method_instance(gft_ir_caller, (Float64,))
     caller = Compiler.typeinf_ext(GFTIRInterp(), mi, Compiler.SOURCE_MODE_GET_SOURCE)
     @test caller.exctype === Union{}
     @test Compiler.is_nothrow(Compiler.ipo_effects(caller))
+    # The rule inlines here, leaving only its explicitly non-inlined callee.
+    @test any(isinvoke(:gft_ir_callee), gft_ir_codegen[caller].code)
 end
 @test GFTIRRule()(3.0, 1.0) === (7.0, 8.0)
 @test gft_ir_derivations[] == 1

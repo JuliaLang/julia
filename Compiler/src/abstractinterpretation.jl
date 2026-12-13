@@ -1477,6 +1477,12 @@ end
 function const_prop_call(interp::AbstractInterpreter,
     mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
     concrete_eval_result::Union{Nothing,ConstCallResult}=nothing)
+    # Derived IR has no lowered source. Re-inferring the stub with constant
+    # arguments would replace the owner's inlineable body with a call to it.
+    if hasgenerator(mi) && result.edge !== nothing &&
+            is_derived_gft(result.edge, mi, cache_owner(interp), get_inference_world(interp))
+        return nothing
+    end
     𝕃ᵢ = typeinf_lattice(interp)
     forwarded_argtypes = compute_forwarded_argtypes(interp, arginfo, sv)
     # use `cache_argtypes` that has been constructed for fresh regular inference if available

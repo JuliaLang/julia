@@ -353,6 +353,8 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         # IR that was not inferred from a method names nothing, as for `Core.OpaqueClosure(ir)`
         ir.debuginfo.def = mi
     end
+    result.result = rettype
+    src.inlining_cost = inline_cost_model(interp, result, #=inline_flag=#0x00, ir)
     src = ir_to_codeinf!(src, ir)
     src.rettype = rettype
     src.edges = edges
@@ -447,8 +449,9 @@ The compiler then does what it does for inferred code:
   stored and no method was defined since before this was called, entered in
   `codegen_cache(interp)` and compiled. If another thread published code for the
   specialization meanwhile, that is used.
-- Inference with the same owner uses the published code directly. A full
-  `typeinf_ircode` request with that owner returns a copy of the optimized IR.
+- Inference with the same owner uses the published code directly and can inline
+  it at the usual cost. A full `typeinf_ircode` request with that owner returns
+  a copy of the optimized IR.
   Other owners get the body `invoke(self, ci, args...)` with that `CodeInstance`
   as its edge.
 
