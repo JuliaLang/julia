@@ -854,7 +854,7 @@ end
 
 # This function is used for computing alternate limit heuristics
 function method_for_inference_heuristics(method::Method, @nospecialize(sig), sparams::SimpleVector, world::UInt)
-    if (hasgenerator(method) && !(method.generator isa Core.GeneratedFunctionStub) &&
+    if (hasgenerator(method) && !(method.generator isa Union{Core.GeneratedFunctionStub,Core.GeneratedFunctionTransform}) &&
         may_invoke_generator(method, sig, sparams))
         mi = specialize_method(method, sig, sparams)
         cinfo = get_staged(mi, world)

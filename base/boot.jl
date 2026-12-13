@@ -1068,7 +1068,7 @@ abstract type CachedGenerator end
 # A generator that enters the compiler, with the `Compiler.AbstractInterpreter` returned
 # by `gen(world)`, instead of running user code: the runtime calls it as it enters
 # inference (`jl_code_for_staged`), and its body is `invoke` of the result.
-struct GeneratedFunctionTransform <: CachedGenerator
+struct GeneratedFunctionTransform
     gen # (world::UInt) -> Compiler.AbstractInterpreter
     GeneratedFunctionTransform(@nospecialize(gen)) = new(gen)
 end

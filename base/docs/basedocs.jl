@@ -4339,9 +4339,10 @@ function. Callers trust the types and flags of the IR, and the return type, exce
 type and effects of a `CodeInstance` built by hand. See the documentation of that function
 for what such a method must ensure.
 
-The body is cached like any generated body and regenerated when `ci` is invalidated, for
-example when `f` or a method it calls is redefined. Callers see the return type and
-effects of `ci`, except that the call is never `nothrow` or `:consistent`.
+Inference caches the code of `ci` independently of the body that invokes it. It can
+request the body again without deriving the code again. Invalidating `ci`, for example
+by redefining `f` or a method it calls, invalidates its callers. Callers see the return
+type and effects of `ci`, except that the call is never `nothrow` or `:consistent`.
 
 Unlike other generators, which run in the world their method was defined in, this one
 runs in `world`, so `gen`, the interpreter's methods and the lookup see every method

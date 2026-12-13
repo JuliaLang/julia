@@ -150,8 +150,9 @@ The pieces involved:
   published this way for that `MethodInstance` and owner is invoked without generating
   anything. Code the interpreter inferred from a returned body is not: an ordinary call
   in a body is resolved by whichever compiler infers it.
-- As a `CachedGenerator`, the stub is cached on the generated method's `MethodInstance`
-  and registered as a backedge of the inner `MethodInstance`.
+- Inference does not request caching of the unoptimized stub. The expensive part, the
+  derived code, is already cached. `method_for_inference_heuristics` skips this generator
+  so that checking for recursion does not generate the body a second time.
 - In a caller, inference resolves `invoke` with a constant `CodeInstance` to
   `InvokeCICallInfo` (`abstract_invoke`), and inlining (`handle_invoke_call!`) turns
   the call into an `:invoke` of exactly that `CodeInstance`, never another compilation
