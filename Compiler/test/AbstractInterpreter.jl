@@ -1596,13 +1596,9 @@ end
 function Compiler.generate_transformed_body(interp::GFTSourceInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     sig = Tuple{typeof(gft_source_leaf),Int}
     if interp.meta === :ir
-        native = Compiler.NativeInterpreter(world)
-        match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
-        mi = Compiler.specialize_method(match::Core.MethodMatch)
-        dep = Compiler.typeinf_ext(native, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
-        ir = Compiler.typeinf_ircode(native, mi, nothing)[1]::Compiler.IRCode
+        ir, edges = Compiler.get_transform_input(interp, sig)
         ir.argtypes[1] = genargs[1]
-        return Compiler.IRCode(ir, valid_worlds), Core.svec(dep, sig, Core.methodtable)
+        return ir, edges
     end
     src = gft_ext_stub(world, method, (Symbol("#self#"), :x), Expr(:call, gft_source_leaf, :x))
     src.edges = Core.svec(sig, Core.methodtable)
@@ -1628,6 +1624,8 @@ gft_source_mode[] = :ir
 # deriving it again.
 @newinterp GFTIRInterp
 @newinterp GFTPrivateIRInterp true
+@MethodTable GFT_IR_MT
+Compiler.method_table(interp::GFTIRInterp) = Compiler.OverlayMethodTable(interp.world, GFT_IR_MT)
 const gft_ir_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::Union{GFTIRInterp,GFTPrivateIRInterp}) = gft_ir_codegen
 const gft_ir_derivations = Ref(0)
@@ -1644,12 +1642,8 @@ function Compiler.generate_transformed_body(interp::Union{GFTIRInterp,GFTPrivate
                                             method::Method, @nospecialize(genargs::Tuple))
     gft_ir_derivations[] += 1
     interp.meta === :notir && return (1, Core.svec())
-    native = Compiler.NativeInterpreter(world)
     sig = Tuple{typeof(gft_ir_source),Float64,Float64}
-    match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
-    mi = Compiler.specialize_method(match::Core.MethodMatch)
-    dep = Compiler.typeinf_ext(native, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
-    ir = Compiler.typeinf_ircode(native, mi, nothing)[1]::Compiler.IRCode
+    ir, edges = Compiler.get_transform_input(interp, sig)
     # the code of the source, for the arguments of the rule, with one more call applied
     # to what it returns: the type of that call is left to the compiler
     ir.argtypes[1] = genargs[1]
@@ -1658,11 +1652,11 @@ function Compiler.generate_transformed_body(interp::Union{GFTIRInterp,GFTPrivate
     call = Compiler.insert_node!(ir, Core.SSAValue(idx), Compiler.NewInstruction(
         Expr(:call, gft_ir_extra, ir[Core.SSAValue(idx)][:stmt].val), Any, Compiler.NoCallInfo(), nothing, Compiler.IR_FLAG_REFINED))
     ir[Core.SSAValue(idx)][:stmt] = Core.ReturnNode(call)
-    edges = interp.meta === :vector   ? CodeInstance[dep] :
-            interp.meta === :trailing ? Core.svec(dep, sig) :
-            interp.meta === :notedge  ? Core.svec(:dep, dep) :
-            Core.svec(dep, sig, Core.methodtable)
-    return Compiler.IRCode(ir, valid_worlds), edges
+    dep = edges[1]
+    interp.meta === :vector   && return ir, CodeInstance[dep]
+    interp.meta === :trailing && return ir, Core.svec(dep, sig)
+    interp.meta === :notedge  && return ir, Core.svec(:dep, dep)
+    return ir, edges
 end
 gft_ir_code(world::UInt = Base.get_world_counter()) = Compiler.find_typeinf_cached_ci(GFTIRInterp(; world),
     Base.method_instance(GFTIRRule(), (Float64, Float64); world), Compiler.WorldRange(world), Compiler.SOURCE_MODE_ABI)
@@ -1774,4 +1768,20 @@ let mi = Base.method_instance(gft_private, (Float64, Float64)), interp = GFTPriv
     Compiler.call_get_staged(mi, Base.get_world_counter(), true)
     fresh, _ = Compiler.typeinf_ircode(GFTPrivateIRInterp(), mi, nothing)
     @test any(isinvoke(:gft_ir_callee), fresh.stmts.stmt)
+end
+
+# An overlay invalidates the lookup of the input even though its native code is
+# still valid. The old lookup bounds the copy, without changing that code.
+const gft_ir_before_overlay = Base.get_world_counter()
+@test gft_ir_caller(3.0) === 21.5
+@overlay GFT_IR_MT gft_ir_source(x::Float64, y::Float64) = 4x + y
+@test gft_ir_caller(3.0) === 24.5
+@test Base.invoke_in_world(gft_ir_before_overlay, gft_ir_caller, 3.0) === 21.5
+let interp = GFTIRInterp(; world=gft_ir_before_overlay), sig = Tuple{typeof(gft_ir_source),Float64,Float64}
+    ir, edges = Compiler.get_transform_input(interp, sig)
+    @test gft_ir_before_overlay in ir.valid_worlds
+    @test ir.valid_worlds.max_world < Base.get_world_counter() <= edges[1].max_world
+    ir.stmts.stmt[1] = nothing
+    @test Compiler.ci_get_source(interp, edges[1]).code[1] !== nothing
+    @test_throws "no unique method" Compiler.get_transform_input(interp, Tuple{typeof(gft_ir_source),Int})
 end

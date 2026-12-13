@@ -170,4 +170,5 @@ The contract of the extension point:
 
 ```@docs
 Base.Compiler.generate_transformed_body
+Base.Compiler.get_transform_input
 ```

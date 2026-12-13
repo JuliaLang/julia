@@ -168,10 +168,9 @@ function generated_argnames(source::Method)
 end
 
 # The body `invoke(f, ci, args...)` of a specialization of `source`, where `f, args...` are
-# its arguments from the one at `from` on, with `ci` as its edge, and the lookup `lookup`
-# that found the method of `ci` unless it is `nothing`.
+# its arguments from the one at `from` on.
 function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple), ci::CodeInstance,
-                     valid_worlds::WorldRange, from::Int, @nospecialize(lookup=nothing))
+                     valid_worlds::WorldRange, from::Int, edges::SimpleVector=Core.svec(ci))
     argnames = generated_argnames(source)
     # the number of varargs is known, so each is spread out with `getfield`
     args = Any[argnames[from:end]...]
@@ -184,7 +183,7 @@ function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple),
     body = Expr(:call, GlobalRef(Core, :invoke), args[1], ci, args[2:end]...)
     stub = Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())
     src = stub(world, source, body)::CodeInfo
-    src.edges = lookup === nothing ? Core.svec(ci) : Core.svec(ci, lookup, Core.methodtable)
+    src.edges = edges
     src.min_world = world
     src.max_world = min(ci.max_world, valid_worlds.max_world)
     return src
@@ -405,7 +404,8 @@ the matching method with `interp`, and returns the body `invoke(f, ci, args...)`
 resulting `CodeInstance` `ci`.
 
 An interpreter that needs other code, for example code derived from `f` that takes other
-arguments, adds a method for its own type.
+arguments, adds a method for its own type. To start from the IR of one call and the
+edges of that lookup, use [`get_transform_input`](@ref).
 
 # Returning IR
 
@@ -558,33 +558,59 @@ function generate_transformed_body(interp::AbstractInterpreter, world::UInt, sou
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: ", source,
             " must be called with the function to call as its first argument")))
     end
-    match, valid_worlds = findsup(callsig, method_table(interp))
-    if match === nothing
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: no unique method of the interpreter's method table matches ",
-            callsig)))
-    end
-    ci = typeinf_ext_toplevel(interp, specialize_method(match), SOURCE_MODE_ABI)
-    if !(ci isa CodeInstance)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: inference of ", callsig, " with `",
-            typeof(interp), "` produced no code")))
-    end
-    if !(world in valid_worlds && ci.min_world <= world <= ci.max_world)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the code for ", callsig,
-            " is not valid in world ", world)))
-    end
+    ci, valid_worlds, edges = lookup_transform_code(interp, callsig, SOURCE_MODE_ABI)
     if discarded_for_output(ci)
         # a caller compiled without this body dispatches to the generated method at run
         # time and regenerates it then
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` discarded the code of ",
             callsig, ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")))
     end
-    # also bounded by the lookup: a replaced method's own instances are never capped, so a
-    # body generated in an old world must not be valid for the current one. As for a call
-    # that inference resolves by dispatch to its only match, the edge `ci` stands for the
-    # code and for the lookup that found its method. Its backedge is checked only against
-    # methods added to the table that holds that method, and a lookup in an overlay table
-    # may fall through to the native one, so that lookup is recorded as well. A package
-    # image does not check it when it is loaded.
-    return invoke_body(world, source, genargs, ci, valid_worlds, 2,
-        isoverlayed(method_table(interp)) ? callsig : nothing)
+    return invoke_body(world, source, genargs, ci, valid_worlds, 2, edges)
+end
+
+"""
+    get_transform_input(interp::AbstractInterpreter, sig::Type) -> (ir::IRCode, edges::SimpleVector)
+
+Look up one input to [`generate_transformed_body`](@ref) with `findsup` in the method
+table of `interp`. `sig` includes the type of the function as its first parameter.
+Return a copy of the optimized IR to transform, with `ir.valid_worlds` restricted to
+the worlds of both the lookup and the code. `edges` records the input `CodeInstance`
+and, for an overlay method table, the lookup even when it found a native method.
+
+The hook can modify `ir` and return `(ir, edges)`. It must record any other inputs,
+bindings and failed lookups it depends on and narrow `ir.valid_worlds` accordingly.
+"""
+function get_transform_input(interp::AbstractInterpreter, @nospecialize(sig::Type))
+    ci, valid_worlds, edges = lookup_transform_code(interp, sig, SOURCE_MODE_GET_SOURCE)
+    src = ci_get_source(interp, ci)::CodeInfo
+    return IRCode(inflate_ir(src, get_ci_mi(ci)), valid_worlds), edges
+end
+
+function lookup_transform_code(interp::AbstractInterpreter, @nospecialize(callsig::Type), source_mode::UInt8)
+    table = method_table(interp)
+    match, valid_worlds = findsup(callsig, table)
+    if match === nothing
+        throw(ArgumentError(LazyString("GeneratedFunctionTransform: no unique method of the interpreter's method table matches ",
+            callsig)))
+    end
+    mi = specialize_method(match)
+    # Only a forwarding body needs a compilable signature and executable code.
+    ci = source_mode == SOURCE_MODE_ABI ? typeinf_ext_toplevel(interp, mi, source_mode) :
+         typeinf_ext(interp, mi, source_mode)
+    if !(ci isa CodeInstance)
+        throw(ArgumentError(LazyString("GeneratedFunctionTransform: inference of ", callsig, " with `",
+            typeof(interp), "` produced no code")))
+    end
+    world = get_inference_world(interp)
+    code_worlds = proof_worlds(ci)
+    if !(world in valid_worlds && world in code_worlds)
+        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the code for ", callsig,
+            " is not valid in world ", world)))
+    end
+    # A replaced method's own instances are not capped, so also bound the result by
+    # the lookup. The backedge on `ci` only sees methods added to its own table.
+    # An overlay lookup can fall through to the native table, so record it separately.
+    # A package image does not check this edge when it is loaded.
+    edges = isoverlayed(table) ? Core.svec(ci, callsig, Core.methodtable) : Core.svec(ci)
+    return ci, intersect(valid_worlds, code_worlds), edges
 end

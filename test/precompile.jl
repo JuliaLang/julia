@@ -2468,15 +2468,13 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
     # code again, and invalidating one of its edges regenerates the body.
     newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
     returns_ir = """
-        impl = Compiler.specialize_method(match::Core.MethodMatch)
-        dep = Compiler.typeinf_ext(interp, impl, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
-        ir = Compiler.typeinf_ircode(interp, impl, nothing)[1]::Compiler.IRCode
+        ir, edges = Compiler.get_transform_input(interp, sig)
         DERIVED[] += 1
         ir.argtypes[1] = Rule
-        valid_worlds = Compiler.intersect(valid_worlds, Compiler.WorldRange(dep.min_world, dep.max_world))
-        return Compiler.IRCode(ir, valid_worlds), Core.svec(dep)
+        return ir, edges
         """
     returns_body = """
+        match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
         mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
         ci = publish_generated_code!(interp, mi) do
             DERIVED[] += 1
@@ -2514,7 +2512,6 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
                                                         @nospecialize(genargs::Tuple))
                 GEN_CALLS[] += 1
                 sig = Tuple{RuleImpl,Float64}
-                match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
                 $derive
             end
             @eval function (rule::Rule)(x::Float64)
