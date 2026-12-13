@@ -23,7 +23,7 @@ Language changes
 * `==` for tuples throws a `TypeError` if comparing two elements returns neither a `Bool` nor
   `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
   with fewer elements used to treat any such result as `true`, so that, for example, two tuples
-  of SIMD vectors compared as equal when their elements differed.
+  of SIMD vectors compared as equal when their elements differed ([#65678]).
 
 Compiler/Runtime improvements
 -----------------------------
