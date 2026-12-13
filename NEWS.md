@@ -20,6 +20,10 @@ Language changes
 * The classification of operators that printing uses (`Base.isoperator`, `Base.operator_precedence`
   etc.) comes from JuliaSyntax, and `Base.operator_precedence` returns its precedence levels, which
   are those of before for all operators except `.`, whose precedence is now `18` rather than `17`.
+* `==` for tuples throws a `TypeError` if comparing two elements returns neither a `Bool` nor
+  `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
+  with fewer elements used to treat any such result as `true`, so that, for example, two tuples
+  of SIMD vectors compared as equal when their elements differed.
 
 Compiler/Runtime improvements
 -----------------------------

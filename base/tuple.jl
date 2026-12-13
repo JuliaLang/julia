@@ -574,20 +574,20 @@ _eq(t1::Tuple{}, t2::Tuple{}) = true
 _eq_missing(t1::Tuple{}, t2::Tuple{}) = missing
 function _eq(t1::Tuple, t2::Tuple)
     eq = t1[1] == t2[1]
-    if eq === false
-        return false
-    elseif ismissing(eq)
+    if ismissing(eq)
         return _eq_missing(tail(t1), tail(t2))
-    else
+    elseif eq
         return _eq(tail(t1), tail(t2))
+    else
+        return false
     end
 end
 function _eq_missing(t1::Tuple, t2::Tuple)
     eq = t1[1] == t2[1]
-    if eq === false
-        return false
-    else
+    if ismissing(eq) || eq
         return _eq_missing(tail(t1), tail(t2))
+    else
+        return false
     end
 end
 function _eq(t1::Any32, t2::Any32)
