@@ -17,6 +17,11 @@ end
 function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, argtypes::Vector{Any}, parent::IRInterpretationState)
     world = get_inference_world(interp)
     effects = decode_effects(ci.ipo_purity_bits)
+    # Another compiler can rewrite a method even without overlays. Neither
+    # native execution nor interpreting its IR with our rules is equivalent.
+    if is_foreign_owned(interp, ci)
+        return Pair{Any,Tuple{Bool,Bool}}(nothing, (false, is_noub(effects)))
+    end
     def = ci.def
     if (def isa MethodInstance && (method = def.def) isa Method &&
         is_all_const_arg(argtypes, #=start=#1))
@@ -24,12 +29,17 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
         callee = popfirst!(args)
         result = MethodCallResult(ci.rettype, ci.exctype, effects, ci, false, false)
         eligible = concrete_eval_eligible(interp, callee, result, ArgInfo(nothing, argtypes), parent) === :concrete_eval
+        if eligible && !is_native_owner(ci.owner)
+            # An analysis-only interpreter can authorize native execution when
+            # there is no code for the method. Even before JIT compilation, the
+            # owner may already have supplied different IR.
+            eligible = codegen_cache(interp) === nothing && !ci_has_invoke(ci) &&
+                (@atomic :monotonic ci.inferred) === nothing
+        end
     else
         eligible = false
     end
     if eligible
-        # Code of another owner must never run; with the interpreter's consent,
-        # the native code of the same method stands in for it.
         target = ci.owner === nothing ? ci : method
         value = try
             Core._call_in_world_total(world, invoke, callee, target, args...)

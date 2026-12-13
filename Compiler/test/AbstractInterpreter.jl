@@ -886,6 +886,44 @@ let src = code_typed1(owner_swap_const, (Int,))
 end
 @test owner_swap_const(0) == 10
 
+# A foldable wrapper can trigger semi-concrete evaluation of the `:invoke` even
+# though the foreign call itself is not consistent. Keep its exact target.
+Base.@assume_effects :foldable owner_swap_fold(x::Int, y::Int) = invoke(owner_swap_target, owner_swap_ci, x) + y
+owner_swap_folded(y::Int) = owner_swap_fold(2, y)
+@test owner_swap_folded(-8) == 2
+@test any(get_code(owner_swap_folded, (Int,))) do @nospecialize stmt
+    isexpr(stmt, :invoke) && stmt.args[1] === owner_swap_ci
+end
+
+# Even without overlays, the interpreter may have changed the code of a method.
+@newinterp RewriteInvokeInterp
+Compiler.codegen_cache(interp::RewriteInvokeInterp) = interp.meta
+rewrite_product(x::Int) = x * 10
+function Compiler.transform_result_for_cache(
+    interp::RewriteInvokeInterp, result::Compiler.InferenceResult, edges::Core.SimpleVector)
+    src = @invoke Compiler.transform_result_for_cache(
+        interp::Compiler.AbstractInterpreter, result::Compiler.InferenceResult, edges::Core.SimpleVector)
+    if result.linfo.def.name === :rewrite_product
+        mul = only(stmt for stmt in src.code if isexpr(stmt, :call))
+        mul.args[3] = 11
+    end
+    return src
+end
+const rewrite_product_ci = Compiler.typeinf_ext(RewriteInvokeInterp(IdDict{CodeInstance,CodeInfo}()),
+    Base.method_instance(rewrite_product, (Int,)), Compiler.SOURCE_MODE_GET_SOURCE)
+@test Compiler.is_nonoverlayed(Compiler.ipo_effects(rewrite_product_ci))
+@test rewrite_product(2) == 20
+Base.@assume_effects :foldable rewrite_offset(x::Int, y::Int) = invoke(rewrite_product, rewrite_product_ci, x) + y
+rewrite_folded(y::Int) = rewrite_offset(2, y)
+# The same owner can fold from the stored IR even before JIT compilation,
+# without the original interpreter's codegen cache.
+@test !Compiler.ci_has_invoke(rewrite_product_ci)
+@test any(get_code(rewrite_folded, (Int,); interp=RewriteInvokeInterp())) do @nospecialize stmt
+    isexpr(stmt, :call) && 22 in stmt.args
+end
+@test rewrite_folded(-8) == 14
+@test invoke(rewrite_product, rewrite_product_ci, 2) == 22
+
 # inference's reservations of two cache owners that are not egal are separate, whatever
 # their hashes: two modules of one name have the same `objectid`
 @newinterp KeyedOwnerInterp
@@ -990,6 +1028,10 @@ end
 gft_target(x::Int) = owner_swap_leaf(x) * 10
 @test gft_target(2) == 30
 @test gft_overdub(gft_target, 2) == 10
+# Folding a call through a generated stub must also keep its foreign target.
+Base.@assume_effects :foldable gft_offset(x::Int, y::Int) = gft_overdub(gft_target, x) + y
+gft_folded(y::Int) = gft_offset(2, y)
+@test gft_folded(-8) == 2
 gft_caller(x::Int) = gft_overdub(gft_target, x) + 1
 @test Base.return_types(gft_caller, (Int,)) == Any[Int]
 let src = code_typed1(gft_caller, (Int,))
@@ -1001,6 +1043,7 @@ end
 gft_target(x::Int) = owner_swap_leaf(x) * 100
 @test gft_overdub(gft_target, 2) == 100
 @test gft_caller(2) == 101
+@test gft_folded(-8) == 92
 @test_throws "no unique method" gft_overdub(gft_target, "not an Int")
 # the lookup in the overlay table is an edge too: an overlay method added later, which the
 # lookup would now find, regenerates the body
