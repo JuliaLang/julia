@@ -168,7 +168,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude
-                        0, // script_cache
+                        -1, // script_cache
     };
     jl_options_initialized = 1;
 }
@@ -208,7 +208,7 @@ static const char opts[]  =
     "                                               form of pkgimages. The `existing` option allows use\n"
     "                                               of existing pkgimages but disallows creation of new\n"
     "                                               ones ($)\n"
-    " --cache[={yes|no*}]                           Save the package and Base code a script compiles\n"
+    " --cache[={yes*|no}]                           Save the package and Base code a script compiles\n"
     "                                               on its first run, and load it on later runs of\n"
     "                                               the same script\n\n"
 

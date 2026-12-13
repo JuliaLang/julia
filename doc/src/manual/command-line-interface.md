@@ -161,11 +161,11 @@ If [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) is set, the startup file should b
 
 ## [Caching what a script compiles](@id script-cache)
 
-With `--cache` (`julia --cache script.jl`, or `#!/usr/bin/env -S julia --cache`), a run of a script
-that exits successfully saves the package, standard library and Base code it compiled as a package
-image before it exits. Later runs load the image once the packages it needs are loaded, so that code
-does not compile again. The script's own code, and code specialized on its functions or types, is not
-saved and compiles on every run.
+By default, a run of a script that exits successfully saves the package, standard library and
+Base code it compiled as a package image before it exits. Later runs load the image once the
+packages it needs are loaded, so that code does not compile again. The script's own code, and code specialized on its functions or types, is not
+saved and compiles on every run. `--cache=no` or `JULIA_SCRIPT_CACHE=0` turns this off, and
+`--cache` turns it on whatever the environment says.
 
 An edited script still loads its image, as the image holds no code from the script. A run whose
 script was edited builds a newer image only if it compiled something the image lacks, and that
@@ -197,7 +197,7 @@ The following is a complete list of command-line switches available when launchi
 |`--sysimage-native-code={yes*\|no}`    |Use native code from system image if available|
 |`--compiled-modules={yes*\|no\|existing\|strict}` |Enable or disable incremental precompilation of modules. The `existing` option allows use of existing compiled modules that were previously precompiled, but disallows creation of new precompile files. The `strict` option is similar, but will error if no precompile file is found. |
 |`--pkgimages={yes*\|no\|existing}`     |Enable or disable usage of native code caching in the form of pkgimages. The `existing` option allows use of existing pkgimages but disallows creation of new ones|
-|`--cache[={yes\|no*}]`                |Save the package and Base code a script compiles on its first run, and load it on later runs of the same script. See [Caching what a script compiles](@ref script-cache)|
+|`--cache[={yes*\|no}]`                |Save the package and Base code a script compiles on its first run, and load it on later runs of the same script. See [Caching what a script compiles](@ref script-cache)|
 |`-e`, `--eval <expr>`                  |Evaluate `<expr>`|
 |`-E`, `--print <expr>`                 |Evaluate `<expr>` and display the result|
 |`-m`, `--module <Package> [args]`      |Run entry point of `Package` (`@main` function) with `args`|

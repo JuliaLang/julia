@@ -2,6 +2,9 @@
 
 include("testenv.jl")
 
+# tests run many short scripts once each, so saving their compiled code would only slow them down
+ENV["JULIA_SCRIPT_CACHE"] = "0"
+
 # Stdlib pkgimages for `--check-bounds=yes` are not bundled by default. Build any missing
 # ones for this process and the workers up front, before loading any stdlib, instead of
 # having every process that loads one wait for it to be built.
