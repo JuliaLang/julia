@@ -4383,7 +4383,8 @@ body leads back to the first, as with mutually recursive functions; with a metho
 to `Compiler.generate_transformed_body`, the code derived for a recursive function may
 call the generated method for that function. The call that would close such a cycle is
 not transformed at compile time. It is inferred as returning `Any` and dispatched at run
-time, where it uses the completed body.
+time, where it uses the completed body. In a long chain of distinct specializations,
+inference also defers a nested call to run time if the task is low on stack space.
 
 Each specialization is generated independently, in the world of the request that finds
 no valid body for it. A tool that derives several functions from one, such as a forward

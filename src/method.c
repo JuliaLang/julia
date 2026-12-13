@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include "julia.h"
 #include "julia_internal.h"
+#include "julia_gcext.h"
 #include "julia_assert.h"
 #include "builtin_proto.h"
 
@@ -846,11 +847,22 @@ static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, 
     jl_task_t *ct = jl_current_task;
     int last_lineno = jl_atomic_load_relaxed(&jl_lineno);
     int last_in = ct->ptls->in_pure_callback;
+    uint8_t last_reentrant = ct->reentrant_timing;
     size_t last_age = ct->world_age;
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     JL_TRY {
         if (jl_typetagis(generator, jl_generated_function_transform_type)) {
+            // Each distinct specialization can start another round of inference
+            // without closing a cycle. Leave room to finish the outer compilation;
+            // inference will defer this call to runtime, where it can start fresh.
+            if (last_reentrant & 0b10000) {
+                char *sp, *end, *lo, *hi;
+                jl_active_task_stack(ct, &sp, &end, &lo, &hi);
+                if ((uintptr_t)sp - (uintptr_t)lo < JL_STACK_SIZE / 4)
+                    jl_error("GeneratedFunctionTransform: not enough stack for nested generation");
+            }
+            ct->reentrant_timing |= 0b10000;
             // this generator enters the compiler rather than running user code: run it in
             // the requested world, and not as a pure callback, so that the inner inference
             // sees the world counter it must cap its results at
@@ -963,12 +975,14 @@ static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, 
         ex = (jl_value_t*)func;
 
     done:
+        ct->reentrant_timing = last_reentrant;
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
         jl_fpctrl_restore(last_fpctrl);
     }
     JL_CATCH {
+        ct->reentrant_timing = last_reentrant;
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         jl_fpctrl_restore(last_fpctrl);

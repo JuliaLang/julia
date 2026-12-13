@@ -1134,6 +1134,18 @@ gft_fact(n::Int) = n <= 1 ? 1 : n * gft_fact(n - 1)
 gft_gen_count[] = 0
 @test gft_overdub_counting(gft_fact, 5) == 120
 @test gft_gen_count[] == 1
+# On a small stack the outer specialization still runs, but inference leaves the
+# distinct nested one to runtime. It must still run under the overlay.
+gft_stack_leaf(x::Int) = owner_swap_leaf(x)
+gft_stack_parent(x::Int) = gft_overdub_counting(gft_stack_leaf, x)
+let
+    gft_gen_count[] = 0
+    task = Task(Sys.WORD_SIZE == 64 ? 1024^2 : 512*1024) do
+        rt = only(Base.return_types(gft_overdub_counting, (typeof(gft_stack_parent), Int)))
+        return rt, gft_gen_count[], Base.invokelatest(gft_overdub_counting, gft_stack_parent, 3)
+    end
+    @test fetch(schedule(task)) === (Any, 1, 2)
+end
 # the bound holds for an owner that is a fresh, egal object on every request
 struct GFTOwnerKey; version::Int; end
 @newinterp GFTEgalOwnerInterp
