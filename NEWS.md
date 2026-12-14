@@ -141,6 +141,8 @@ Standard library changes
   commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
   longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
   commands in shell mode set and remove environment variables for later commands ([#20401]).
+* The active project/environment can now be shown in the `julia>` prompt by setting the
+  `show_project_in_prompt` REPL option, for example in `startup.jl` with `atreplinit` ([#35876]).
 
 #### SharedArrays
 
