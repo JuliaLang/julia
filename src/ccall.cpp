@@ -1156,9 +1156,8 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     // copy module properties that should always match
     Mod->setTargetTriple(jl_Module->getTargetTriple());
     Mod->setDataLayout(jl_Module->getDataLayout());
-    // `Module::setStackProtectorGuard` and `Module::setOverrideStackAlignment` add a flag,
-    // also when the module has that flag already. The module of an llvmcall can have it,
-    // since it may be bitcode that this function annotated before. Replace the flag instead.
+    // `Module::setStackProtectorGuard` and `Module::setOverrideStackAlignment` add the flag
+    // even when it's already set, replace it instead
     Mod->setModuleFlag(Module::Error, "stack-protector-guard",
                        MDString::get(Mod->getContext(), jl_Module->getStackProtectorGuard()));
     Mod->setModuleFlag(Module::Error, "override-stack-alignment",
