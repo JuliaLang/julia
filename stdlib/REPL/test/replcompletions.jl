@@ -380,6 +380,18 @@ let s = "\\alpha"
     @test length(c) == 1
 end
 
+# `completion_text` and the old `bslash` property work for backslash completions (#65687)
+let s = "\\alpha"
+    c = only(bslash_completions(s, lastindex(s))[2][1])
+    @test completion_text(c) == "α"
+    @test c.bslash == "α"
+end
+let s = "\\:ko"
+    c, r = map_completion_text(@inferred(completions(s, lastindex(s))))
+    @test "\\:koala:" in c
+    @test r == 1:lastindex(s)
+end
+
 # test latex symbol completions after unicode #9209
 let s = "α\\alpha"
     c, r = test_bslashcomplete(s)
