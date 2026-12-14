@@ -403,6 +403,12 @@ static void buildEarlyOptimizerPipeline(ModulePassManager &MPM, PassBuilder *PB,
             FPM.addPass(EarlyCSEPass(true));
             FPM.addPass(InstCombinePass());
             FPM.addPass(AggressiveInstCombinePass());
+            // JumpThreading folds a branch on a phi by simplifying the condition
+            // for each incoming value, without the facts that hold on the incoming
+            // edge. Let CVP add those facts first (e.g. `nsw` on `n + 1` where
+            // `n < 1`): this lets the empty case of a reversed range (`n:-1:1`,
+            // whose last element is then `n + 1`) skip the loop directly.
+            FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(JumpThreadingPass());
             FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(ReassociatePass());
