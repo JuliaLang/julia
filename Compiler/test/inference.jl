@@ -2650,6 +2650,10 @@ mutable struct ABCDconst
     c
     const d::Union{Int,Nothing}
 end
+mutable struct UndefConstField
+    const x
+    UndefConstField() = new()
+end
 let setfield!_tfunc(@nospecialize xs...) =
         Compiler.setfield!_tfunc(Compiler.fallback_lattice, xs...)
     @test setfield!_tfunc(Base.RefValue{Int}, Const(:x), Int) === Int
@@ -2710,7 +2714,68 @@ let setfield!_tfunc(@nospecialize xs...) =
     @test setfield!_tfunc(ABCDconst, Const(1), Any) === Union{}
     @test setfield!_tfunc(ABCDconst, Const(2), Any) === Union{}
     @test setfield!_tfunc(ABCDconst, Const(4), Any) === Union{}
+    # a `const` field of a constant object can't be written either, although its value is
+    # known, and a write to another field is checked against its declared type only
+    let obj = ABCDconst(1, 2, 3, 4)
+        @test setfield!_tfunc(Const(obj), Const(:a), Any) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:b), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:d), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(1), Any) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(2), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(4), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:c), Any) === Any
+        @test setfield!_tfunc(Const(obj), Const(:c), String) === String
+        @test setfield!_tfunc(Const(obj), Const(3), Any) === Any
+        @test setfield!_tfunc(Const(obj), Symbol, Any) === Any
+        @test setfield!_tfunc(Const(obj), Int, Any) === Any
+    end
+    @test setfield!_tfunc(Const(UndefConstField()), Const(:x), Any) === Union{}
+    @test setfield!_tfunc(Const(Memory{Int}(undef, 1)), Const(:length), Int) === Union{}
+    @test setfield!_tfunc(Const(Int.name), Const(:name), Symbol) === Union{}
+    # of all kinds of type objects, only `DataType` can be written, and a write to one of
+    # its fields is checked against the declared type of the field only
+    @test setfield!_tfunc(Const(Int), Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Core.TypeEgal{Int}, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Int}, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Int}, Const(1), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Vector{T}} where T, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Union{Core.TypeEgal{Int},Base.RefValue{Any}}, Const(:name), Any) === Union{}
+    @test setfield!_tfunc(Type{Int}, Symbol, Core.TypeName) === Union{}
+    @test setfield!_tfunc(Const(Vector), Const(:var), TypeVar) === Union{}
+    @test setfield!_tfunc(Type{Vector{T}} where T, Const(:body), Any) === Union{}
+    @test setfield!_tfunc(Const(Vector), Const(:super), DataType) === Union{}
+    @test setfield!_tfunc(Const(Vector), Symbol, Any) === Union{}
+    @test setfield!_tfunc(Core.TypeEgal{Vector}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Const(Union{Int,Float64}), Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Type{Union{}}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Type{Type{Int}}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Const(Int), Const(:super), Type{Any}, Const(:release)) === Type{Any}
+    @test setfield!_tfunc(Type{Int}, Const(2), Type{Any}, Const(:release)) === Type{Any}
+    @test setfield!_tfunc(Type{Some{T}} where T, Const(:super), Type{Integer}, Const(:release)) === Type{Integer}
+    @test setfield!_tfunc(Type{Tuple{Int}}, Const(:super), Type{Integer}, Const(:release)) === Type{Integer}
+    @test setfield!_tfunc(Type{Int}, Const(:super), String, Const(:release)) === Union{}
+    @test setfield!_tfunc(Type{Tuple{Int}}, Const(:super), String, Const(:release)) === Union{}
 end
+mutable struct ConstFieldWrite
+    const x::Int
+    y::Int
+end
+const CONST_FIELD_WRITE = ConstFieldWrite(1, 2)
+@test Base.infer_return_type(() -> (CONST_FIELD_WRITE.x = 2)) === Union{}
+@test Base.infer_return_type(() -> (CONST_FIELD_WRITE.y = 2)) === Int
+@test Base.infer_return_type(() -> (obj = ConstFieldWrite(1, 2); obj.x = 2)) === Union{}
+@test Base.infer_return_type(() -> (obj = ConstFieldWrite(1, 2); obj.y = 2)) === Int
+@test Base.infer_return_type((obj::ConstFieldWrite) -> (obj.x = 2), (ConstFieldWrite,)) === Union{}
+@test Base.infer_return_type(() -> swapfield!(CONST_FIELD_WRITE, :x, 2)) === Union{}
+@test Base.infer_return_type(() -> replacefield!(CONST_FIELD_WRITE, :x, 1, 2)) === Union{}
+@test Base.infer_return_type(() -> modifyfield!(CONST_FIELD_WRITE, :x, +, 1)) === Union{}
+@test Base.infer_return_type(() -> setfieldonce!(CONST_FIELD_WRITE, :x, 2)) === Union{}
+@test Base.infer_return_type(() -> swapfield!(CONST_FIELD_WRITE, :y, 2)) === Int
+@test Base.infer_return_type(() -> replacefield!(CONST_FIELD_WRITE, :y, 1, 2)) ===
+    ccall(:jl_apply_cmpswap_type, Any, (Any,), Int)
+@test Base.infer_return_type(() -> modifyfield!(CONST_FIELD_WRITE, :y, +, 1)) === Pair{Int,Int}
+@test Base.infer_return_type(() -> setfieldonce!(CONST_FIELD_WRITE, :y, 2)) === Bool
+@test Base.infer_return_type(() -> setfield!(Vector, :flags, 0x0000)) === Union{}
 let setfield!_nothrow(@nospecialize xs...) =
         Compiler.setfield!_nothrow(Compiler.SimpleInferenceLattice.instance, xs...)
     @test setfield!_nothrow(Base.RefValue{Int}, Const(:x), Int)
