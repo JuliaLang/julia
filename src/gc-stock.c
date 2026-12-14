@@ -335,7 +335,7 @@ STATIC_INLINE void gc_setmark_pool_(jl_ptls_t ptls, jl_taggedvalue_t *o,
     else {
         ptls->gc_tls.gc_cache.scanned_bytes += page->osize;
         if (mark_reset_age) {
-            page->has_young = 1;
+            gc_page_set_young(page);
             page->has_finalized = 1;
         }
     }
@@ -476,8 +476,10 @@ void jl_gc_set_needs_weak_processing(jl_ptls_t ptls, jl_value_t *v) JL_NOTSAFEPO
     jl_gc_pagemeta_t *pg = page_metadata(v);
     // relaxed: two mutators may set the flag concurrently for a shared
     // page (both write 1; the GC only reads it inside the STW sweep)
-    if (pg != NULL)
+    if (pg != NULL) {
         jl_atomic_store_relaxed(&pg->has_weak_processing, 1);
+        gc_invalidate_old_page_list(pg);
+    }
     // big objects are always swept per-object; no flag needed
 }
 
@@ -948,6 +950,7 @@ STATIC_INLINE jl_taggedvalue_t *gc_reset_page(jl_ptls_t ptls2, const jl_gc_pool_
     pg->has_marked = 0;
     pg->has_finalized = 0;
     jl_atomic_store_relaxed(&pg->has_weak_processing, 0);
+    pg->on_old_list = 0;
     pg->prev_nold = 0;
     pg->nold = 0;
     pg->fl_begin_offset = UINT16_MAX;
@@ -974,18 +977,18 @@ static _Atomic(int) gc_partial_pages_epoch = 0;
 jl_gc_pagemeta_t *gc_next_page(gc_page_iterator_t *it) JL_NOTSAFEPOINT
 {
     while (it->next == NULL) {
-        if (it->stack_idx >= gc_n_threads + 2 * JL_GC_N_POOLS)
+        if (it->stack_idx >= 2 * gc_n_threads + 2 * JL_GC_N_POOLS)
             return NULL;
         int i = it->stack_idx++;
         jl_gc_page_stack_t *stack;
-        if (i < gc_n_threads) {
-            jl_ptls_t ptls = gc_all_tls_states[i];
+        if (i < 2 * gc_n_threads) {
+            jl_ptls_t ptls = gc_all_tls_states[i % gc_n_threads];
             if (ptls == NULL)
                 continue;
-            stack = &ptls->gc_tls.page_metadata_allocd;
+            stack = i < gc_n_threads ? &ptls->gc_tls.page_metadata_allocd : &ptls->gc_tls.page_metadata_old;
         }
         else {
-            i -= gc_n_threads;
+            i -= 2 * gc_n_threads;
             stack = &global_page_pool_partial[i / JL_GC_N_POOLS][i % JL_GC_N_POOLS].stack;
         }
         it->next = jl_atomic_load_relaxed(&stack->bottom);
@@ -1322,6 +1325,11 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
     return freedall;
 }
 
+STATIC_INLINE int gc_page_needs_quick_scan(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    return pg->has_young || jl_atomic_load_relaxed(&pg->has_weak_processing);
+}
+
 // Walks over a page, reconstruting the free lists if the page contains at least one live object. If not,
 // queues up the page for later decommit (i.e. through `madvise` on Unix).
 static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, jl_gc_page_stack_t *allocd, jl_gc_pagemeta_t *pg, int osize) JL_NOTSAFEPOINT
@@ -1333,6 +1341,7 @@ static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, jl_
     if (gc_page_data((char*)p->newpages - 1) == data) {
         lim_newpages = (char*)p->newpages;
     }
+    pg->on_old_list = 0;
     size_t old_nfree = pg->nfree;
     size_t nfree;
     // avoid loading a global variable in the hot path
@@ -1358,8 +1367,7 @@ static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, jl_
     // still be scanned: dead promoted cancellation sources must be unlinked
     // in the same collection that frees their young referents. Otherwise a
     // cancellation walk can reach a dead source with dangling fields.
-    if (!current_sweep_full && !pg->has_young &&
-            !jl_atomic_load_relaxed(&pg->has_weak_processing)) {
+    if (!current_sweep_full && !gc_page_needs_quick_scan(pg)) {
         assert(!prev_sweep_full || pg->prev_nold >= pg->nold);
         if (!prev_sweep_full || pg->prev_nold == pg->nold) {
             freedall = 0;
@@ -1394,7 +1402,7 @@ done:
     }
     gc_page_profile_write_to_file(s);
     if (GC_TIME_ENABLED)
-        gc_time_count_page(freedall, pg_skpd);
+        gc_time_count_pages(freedall, pg_skpd, 1);
     // Note that we aggregate the `pool_live_bytes` over all threads before returning this
     // value to the user. It doesn't matter how the `pool_live_bytes` are partitioned among
     // the threads as long as the sum is correct. Let's add the `pool_live_bytes` to the current thread
@@ -1634,8 +1642,7 @@ static int gc_sweep_prescan(jl_ptls_t ptls, jl_gc_padded_page_stack_t *new_gc_al
                 should_scan = 0;
             }
             // Keep the quick-sweep condition in sync with gc_sweep_page.
-            if (!current_sweep_full && !pg->has_young &&
-                    !jl_atomic_load_relaxed(&pg->has_weak_processing)) {
+            if (!current_sweep_full && !gc_page_needs_quick_scan(pg)) {
                 assert(!prev_sweep_full || pg->prev_nold >= pg->nold);
                 if (!prev_sweep_full || pg->prev_nold == pg->nold) {
                     should_scan = 0;
@@ -1793,6 +1800,76 @@ static void gc_free_pages(void) JL_NOTSAFEPOINT
     }
 }
 
+// Old pages: a full page whose cells are all old waits between sweeps on its owner's
+// `page_metadata_old` list. Quick sweeps leave these lists alone and only count their pages.
+// This is safe for two reasons. Nothing allocates from a page without free cells.
+// `gc_sweep_page` skips a page that needs no quick scan, unless the previous sweep was full.
+// So the full old pages on these lists add no time to a quick sweep.
+// Every list returns to `page_metadata_allocd` before a full sweep, the quick sweep after a
+// full sweep (it can free old cells, see `prev_nold`), and a sweep that writes a page profile.
+// A list also returns when marking or a mutator flags one of its pages for a scan
+// (`gc_invalidate_old_page_list`).
+
+// Whether every quick sweep up to the next full sweep skips `pg`, while nothing flags it for a scan.
+STATIC_INLINE int gc_page_is_old_and_full(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    return pg->fl_begin_offset == UINT16_MAX && pg->has_marked && !gc_page_needs_quick_scan(pg);
+}
+
+// Move the old pages of `ptls2` back onto the pages that this sweep visits.
+static void gc_return_old_pages(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_gc_tls_states_t *tls = &ptls2->gc_tls;
+    jl_atomic_store_relaxed(&tls->page_metadata_old_stale, 0);
+    jl_gc_pagemeta_t *tail = tls->page_metadata_old_tail;
+    if (tail == NULL)
+        return;
+    tail->next = jl_atomic_load_relaxed(&tls->page_metadata_allocd.bottom);
+    jl_atomic_store_relaxed(&tls->page_metadata_allocd.bottom, jl_atomic_load_relaxed(&tls->page_metadata_old.bottom));
+    jl_atomic_store_relaxed(&tls->page_metadata_old.bottom, NULL);
+    tls->page_metadata_old_tail = NULL;
+    memset(tls->page_metadata_old_n, 0, sizeof(tls->page_metadata_old_n));
+}
+
+// Count the old pages of `ptls2` as `gc_sweep_page` counts a page that it skips.
+static void gc_count_old_pages(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_gc_tls_states_t *tls = &ptls2->gc_tls;
+    if (tls->page_metadata_old_tail == NULL)
+        return;
+    size_t n_pages = 0;
+    for (int i = 0; i < JL_GC_N_POOLS; i++) {
+        size_t pages_in_pool = tls->page_metadata_old_n[i];
+        n_pages += pages_in_pool;
+        // the pages have no free cells, so `n_freed_objs` does not change
+        if (pages_in_pool != 0)
+            jl_atomic_fetch_add_relaxed(&jl_gc_page_fragmentation_stats[i].n_pages_allocd, pages_in_pool);
+    }
+    jl_atomic_store_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes,
+        jl_atomic_load_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes) + n_pages * (GC_PAGE_SZ - GC_PAGE_OFFSET));
+    if (GC_TIME_ENABLED)
+        gc_time_count_pages(0, n_pages, n_pages);
+}
+
+#ifndef JL_NDEBUG
+// Check that each page on the old list of `ptls2` still qualifies and is counted.
+static void gc_verify_old_pages(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_gc_tls_states_t *tls = &ptls2->gc_tls;
+    size_t pages_by_pool[JL_GC_N_MAX_POOLS] = {0};
+    jl_gc_pagemeta_t *last = NULL;
+    for (jl_gc_pagemeta_t *pg = jl_atomic_load_relaxed(&tls->page_metadata_old.bottom); pg != NULL; pg = pg->next) {
+        assert(gc_page_is_old_and_full(pg) && pg->nfree == 0);
+        assert(pg->on_old_list);
+        assert(pg->thread_n == ptls2->tid);
+        pages_by_pool[pg->pool_n]++;
+        last = pg;
+    }
+    assert(last == tls->page_metadata_old_tail);
+    assert(memcmp(pages_by_pool, tls->page_metadata_old_n, sizeof(pages_by_pool)) == 0);
+}
+#endif
+
 // setup the data-structures for a sweep over all memory pools
 static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 {
@@ -1814,6 +1891,23 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
             assert(ptls2 != NULL);
             push_lf_back_nosync(&ptls2->gc_tls.page_metadata_allocd, pg);
         }
+    }
+
+    // return the old pages that this sweep must visit
+    int return_all_old_pages = current_sweep_full || prev_sweep_full || gc_page_profile_is_enabled();
+    for (int t_i = 0; t_i < n_threads; t_i++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+        if (ptls2 == NULL) {
+            continue;
+        }
+        if (return_all_old_pages || jl_atomic_load_relaxed(&ptls2->gc_tls.page_metadata_old_stale)) {
+            gc_return_old_pages(ptls2);
+        }
+#ifndef JL_NDEBUG
+        else {
+            gc_verify_old_pages(ptls2);
+        }
+#endif
     }
 
     // update metadata of pages that were pointed to by freelist or newpages from a pool
@@ -1851,6 +1945,12 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         jl_gc_padded_page_stack_t *new_gc_allocd_scratch = (jl_gc_padded_page_stack_t *) calloc_s(n_threads * sizeof(jl_gc_padded_page_stack_t));
         jl_ptls_t ptls = jl_current_task->ptls;
         gc_reset_fragmentation_data_for_size_classes();
+        for (int t_i = 0; t_i < n_threads; t_i++) {
+            jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+            if (ptls2 != NULL) {
+                gc_count_old_pages(ptls2);
+            }
+        }
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
         gc_sweep_pool_parallel(ptls);
         gc_sweep_wait_for_all_pages();
@@ -1867,12 +1967,11 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
             }
         }
 
-        // pool the pages that still have free cells per size class, for adoption by any
-        // thread; pages without free cells stay on the list of the thread that owns them.
-        // Pages are appended rather than pushed so that both lists keep the order in which
-        // this sweep visited the pages. That order does not carry over to later sweeps:
-        // pages that a thread adopts or allocates are pushed onto the front of its list,
-        // and pages that nobody adopted are pushed back in reverse at the next sweep.
+        // Pool the pages with free cells by size class, for adoption by any thread.
+        // Pages without free cells stay with their owner: on its old list if `gc_page_is_old_and_full`.
+        // Appending keeps this sweep's page order on both lists.
+        // That order does not last: threads push adopted and new pages onto the front of their list,
+        // and the next sweep pushes back unadopted pages in reverse.
         jl_gc_padded_page_stack_t *partial = global_page_pool_partial[epoch ^ 1];
         jl_gc_pagemeta_t *partial_tail[JL_GC_N_POOLS];
         memset(partial_tail, 0, sizeof(partial_tail));
@@ -1888,14 +1987,22 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
             jl_gc_page_stack_t full;
             memset(&full, 0, sizeof(full));
             jl_gc_pagemeta_t *full_tail = NULL;
-            jl_gc_pagemeta_t *pg = jl_atomic_load_relaxed(&ptls2->gc_tls.page_metadata_allocd.bottom);
+            jl_gc_tls_states_t *tls = &ptls2->gc_tls;
+            jl_gc_pagemeta_t *pg = jl_atomic_load_relaxed(&tls->page_metadata_allocd.bottom);
             while (pg != NULL) {
                 jl_gc_pagemeta_t *pg2 = pg->next;
+                assert(!pg->on_old_list);
                 if (pg->fl_begin_offset != UINT16_MAX) {
                     // each page carries its own NULL-terminated free list
                     jl_taggedvalue_t *fl_end = (jl_taggedvalue_t*)(pg->data + pg->fl_end_offset);
                     fl_end->next = NULL;
                     gc_page_list_append_nosync(&partial[pg->pool_n].stack, &partial_tail[pg->pool_n], pg);
+                }
+                else if (gc_page_is_old_and_full(pg)) {
+                    assert(pg->nfree == 0 && pg->thread_n == ptls2->tid);
+                    pg->on_old_list = 1;
+                    tls->page_metadata_old_n[pg->pool_n]++;
+                    gc_page_list_append_nosync(&tls->page_metadata_old, &tls->page_metadata_old_tail, pg);
                 }
                 else {
                     gc_page_list_append_nosync(&full, &full_tail, pg);
