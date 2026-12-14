@@ -1462,6 +1462,36 @@ gft_ext_stale_leaf(x::Float64) = -x
 gft_ext_target(x::Float64) = gft_ext_leaf(x) - 2.0
 @test gft_ext_plain(gft_ext_target, 3.0) === 13.0
 
+# A body of ordinary calls is source: each compiler that infers it resolves the calls by
+# its own rules. What the interpreter infers for the generated method through its overlay
+# table is its own code of the body, and a native caller is not given it in place of the
+# body, whether or not the interpreter compiled the call first.
+@newinterp GFTSourceInterp
+@MethodTable GFT_SOURCE_MT
+Compiler.method_table(interp::GFTSourceInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), GFT_SOURCE_MT)
+Compiler.codegen_cache(::GFTSourceInterp) = gft_ext_codegen
+gft_source_leaf(x::Int) = x + 1
+@overlay GFT_SOURCE_MT gft_source_leaf(x::Int) = x + 100
+struct GFTSourceRule end
+@eval function (rule::GFTSourceRule)(x::Int)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTSourceInterp(; world))))
+end
+function Compiler.generate_transformed_body(interp::GFTSourceInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    sig = Tuple{typeof(gft_source_leaf),Int}
+    src = gft_ext_stub(world, method, (Symbol("#self#"), :x), Expr(:call, gft_source_leaf, :x))
+    src.edges = Core.svec(sig, Core.methodtable)
+    src.min_world = world
+    return src
+end
+let world = Base.get_world_counter(), mi = Base.method_instance(GFTSourceRule(), (Int,); world)
+    ci = Compiler.typeinf_ext_toplevel(GFTSourceInterp(; world), mi, Compiler.SOURCE_MODE_ABI)::CodeInstance
+    @test ci.owner === GFTSourceInterp && ci.def === mi
+    @test invoke(GFTSourceRule(), ci, 3) === 103
+    @test GFTSourceRule()(3) === 4
+    @test invoke(GFTSourceRule(), ci, 3) === 103
+end
+
 # A method of `generate_transformed_body` may instead return typed IR for the
 # specialization, with the edges only it knows. The compiler types the statements left to
 # it, optimizes the IR, and publishes it as the interpreter's code of the specialization

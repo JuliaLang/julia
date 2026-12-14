@@ -147,7 +147,9 @@ The pieces involved:
   runs the optimizer's IR passes, computes the effects with `ipo_dataflow_analysis!`,
   and publishes the result with `publish_codeinst!` (`Compiler/src/typeinfer.jl`), the
   tail of `finish!` for code that did not come out of an `InferenceState`. Code already
-  cached for that `MethodInstance` and owner is invoked without generating anything.
+  published this way for that `MethodInstance` and owner is invoked without generating
+  anything. Code the interpreter inferred from a returned body is not: an ordinary call
+  in a body is resolved by whichever compiler infers it.
 - As a `CachedGenerator`, the stub is cached on the generated method's `MethodInstance`
   and registered as a backedge of the inner `MethodInstance`.
 - In a caller, inference resolves `invoke` with a constant `CodeInstance` to

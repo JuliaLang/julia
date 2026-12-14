@@ -20,6 +20,15 @@ struct GeneratingBody
     GeneratingBody(@nospecialize(owner)) = new(owner)
 end
 
+# Distinguish code published from IR from an inference of the stub on the same
+# MethodInstance. The latter is not a source for another transformation.
+struct DerivedGFT end
+
+function is_derived_gft(ci::CodeInstance, mi::MethodInstance, @nospecialize(owner), world::UInt)
+    return ci.def === mi && ci.owner === owner && world in proof_worlds(ci) &&
+        traverse_analysis_results(r -> r isa DerivedGFT ? true : nothing, ci) === true
+end
+
 # Whether `x`, a statement of untyped code or a part of one, refers to a CodeInstance that
 # is not among `edges`.
 function has_unlisted_codeinstance(@nospecialize(x), @nospecialize(edges))
@@ -158,17 +167,22 @@ discarded_for_output(ci::CodeInstance) = ccall(:jl_generating_output, Cint, ()) 
 # What `generated_function_transform_body` returns, before it is checked, for the
 # specialization `mi` of `source`.
 #
-# Code that the cache of `interp` already holds for `mi` and that is valid in `world` is
-# invoked as it is, and `generate_transformed_body` is not called. That is code published
-# from IR in an earlier run of the generator, when the body made then is gone or was never
-# kept (as after loading a package image), or the code `interp` inferred for the generated
-# method when it met a call of it, which is the body an earlier run returned with what it
-# invokes: the same function either way.
+# Code published from IR in an earlier run of the generator that is valid in `world` is
+# invoked as it is, and `generate_transformed_body` is not called: the body made then is
+# gone or was never kept, as after loading a package image.
+#
+# No other code that the cache of `interp` holds for `mi` stands in for the body. When
+# `interp` meets a call of the generated method it infers the body it is given, and a
+# body that is ordinary source then has its calls resolved by the rules of `interp`.
+# That code is what the body means to `interp`. Invoking it from a caller compiled by
+# other rules would give that caller the dispatch of `interp`, and only once `interp`
+# had happened to compile the call.
 function transformed_body(interp::AbstractInterpreter, world::UInt, source::Method, @nospecialize(genargs::Tuple),
                           mi::MethodInstance)
     valid_worlds = WorldRange(world, typemax(UInt))
+    owner = cache_owner(interp)
     ci = find_typeinf_cached_ci(interp, mi, WorldRange(world), SOURCE_MODE_ABI)
-    if ci === nothing || discarded_for_output(ci)
+    if ci === nothing || discarded_for_output(ci) || !is_derived_gft(ci, mi, owner, world)
         validation_world = get_world_counter()
         result = generate_transformed_body(interp, world, source, genargs)
         result isa Tuple{IRCode,Any} || return result
@@ -310,14 +324,19 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
     # `publish_codeinst!` decides whether it outlives it
     src.min_world = src.max_world = world
     inferred = maybe_compress_codeinfo(interp, mi, src, effects)
+    stack_analysis_result!(result, DerivedGFT())
 
     # everything that can throw comes before the reservation
     ci = engine_reserve(interp, mi)
     code = find_typeinf_cached_ci(interp, mi, WorldRange(world), SOURCE_MODE_ABI)
     if code !== nothing
-        # another thread published first
         engine_reject(interp, ci)
-        return code
+        # another thread published first
+        is_derived_gft(code, mi, cache_owner(interp), world) && return code
+        # Inference with this owner takes all code of `mi` for one function, so this IR
+        # cannot be published next to code inferred from a body returned earlier.
+        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` already holds code for ",
+            mi, " that was not published from IR, so `generate_transformed_body` returned a body for it before")))
     end
     publish_codeinst!(interp, mi, ci, src, rettype, exctype, inferred, encode_effects(effects),
         result.analysis_results, edges, validation_world)
@@ -334,7 +353,7 @@ the compiler publishes as code of `interp` and invokes.
 
 This is called when inference or the runtime needs that body in a world in which none is
 cached, which includes each time the code the previous body depended on has been
-invalidated, unless the cache of `interp` holds code of the specialization that is valid
+invalidated, unless code the compiler published from IR this returned before is valid
 in `world`: that code is invoked without calling this. `genargs` is what the runtime
 passes to a generator: the values of the method's static parameters, then the types of
 its arguments, the types of trailing varargs as one tuple. When this is called, `interp`
@@ -408,7 +427,18 @@ arguments, the format of `edges` and the well-formedness of the IR (`verify_ir`)
 A method may instead build the `CodeInstance` itself and return the body, or return a
 body that invokes nothing. Of what follows, the generator checks only that the result is
 a `CodeInfo` with a world range as described whose `edges` hold every `CodeInstance` it
-refers to. Such a method must:
+refers to.
+
+A body is source for whichever compiler asks for it. `interp` infers it too when it meets
+a call of the generated method, and an ordinary call in the body is then dispatched by
+the rules of the compiler that infers it: by the method table of `interp` there, and
+natively in a native caller. To give every caller the code of `interp`, invoke a
+`CodeInstance` or return IR. Code that `interp` infers from the body is never invoked in
+place of the body, so this is called for each request that finds no body, and a method
+that publishes its own `CodeInstance` looks for the one it published before it builds
+another.
+
+A method that publishes its own `CodeInstance` must:
 
 - Store the code on the `MethodInstance` of the specialization being generated, and on no
   other. Inference uses whatever code it finds for a `MethodInstance` and an owner in place
@@ -443,12 +473,14 @@ refers to. Such a method must:
 
 # Notes
 
-The code of a specialization that is found in the cache of `interp` and invoked without
-calling this is code published from IR by an earlier call, whose body is gone or was not
-kept (as for a new caller after a package image was loaded), or code `interp` inferred
-for the generated method when it met a call of it: the body an earlier call returned,
-with what it invokes. Either is the function this would produce again, which is why all
-code stored for the specialization and `cache_owner(interp)` must be that function.
+The code of a specialization that is invoked without calling this is code the compiler
+published from IR an earlier call returned, whose body is gone or was not kept (as for a
+new caller after a package image was loaded). It is the function this would produce
+again. Code `interp` inferred for the generated method when it met a call of it is not
+used that way: it is the body as `interp` resolves it, which for a body of ordinary calls
+is not what another compiler makes of the same body. All code stored for the
+specialization and `cache_owner(interp)` must still be one function, so returning IR for
+a specialization whose body `interp` has already inferred throws.
 
 While this runs, the thread holds a reservation of the specialization for
 `cache_owner(interp)`. A request for the same body on that thread meanwhile throws instead
