@@ -1,4 +1,4 @@
 SPARSEARRAYS_BRANCH = main
-SPARSEARRAYS_SHA1 = 9e2c73280e8489ef5551db872baf0b1a6a34834a
+SPARSEARRAYS_SHA1 = e113613561d65cfa9071ea6e83b6171abf51ce4e
 SPARSEARRAYS_GIT_URL := https://github.com/JuliaSparse/SparseArrays.jl.git
 SPARSEARRAYS_TAR_URL = https://api.github.com/repos/JuliaSparse/SparseArrays.jl/tarball/$1
