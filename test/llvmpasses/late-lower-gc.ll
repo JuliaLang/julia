@@ -578,6 +578,72 @@ top:
   ret ptr addrspace(10) %aboxed
 }
 
+; An object used only by an identity comparison must stay rooted across the
+; safepoint, or its address can be reused by the next allocation (#65412).
+define i1 @root_icmp_use(i64 %a) {
+top:
+; CHECK-LABEL: @root_icmp_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %x = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %x, ptr [[SLOT]]
+; CHECK-NEXT: %y = call ptr addrspace(10) @jl_box_int64
+  %y = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: %cmp = icmp eq ptr addrspace(10) %x, %y
+  %cmp = icmp eq ptr addrspace(10) %x, %y
+  ret i1 %cmp
+}
+
+@const.a = private unnamed_addr constant i64 1
+@const.b = private unnamed_addr constant i64 2
+@switch.table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @const.a to ptr addrspace(11)), ptr addrspace(11) addrspacecast (ptr @const.b to ptr addrspace(11))]
+declare void @derived_user(ptr addrspace(11))
+
+; SimplifyCFG can turn a switch over derived constants into a table lookup.
+; The loaded pointer is not GC rooted, so it needs no gc frame slot.
+define void @load_derived_from_constant_table(i64 %i, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_constant_table
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %gep = getelementptr inbounds [2 x ptr addrspace(11)], ptr @switch.table, i64 0, i64 %i
+  %p = load ptr addrspace(11), ptr %gep, align 8
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
+; The same holds for a derived pointer loaded from `jtbaa_const` memory.
+define void @load_derived_from_const_memory(ptr %table, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_const_memory
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !3
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }

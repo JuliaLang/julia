@@ -48,12 +48,13 @@ cp_q(src, dest) = isfile(dest) || cp(src, dest)
 # make links for stdlib package docs, this is needed until #552 in Documenter.jl is finished
 link_stdlib_doc(src, dest) = Sys.iswindows() ? cp_q(src, dest) : symlink_q(src, dest)
 const STDLIB_DOCS = []
-const STDLIB_EXTRA_DOCS = String[]
 const EXT_STDLIB_DOCS = ["Pkg"]
 cd(joinpath(buildrootdoc, "src")) do
     Base.rm("stdlib"; recursive=true, force=true)
     mkdir("stdlib")
     for dir in readdir(STDLIB_DIR)
+        # The page documents the solvers, which a build without GPL libraries leaves out
+        dir == "SuiteSparse" && !Base.USE_GPL_LIBS && continue
         sourcefile = joinpath(STDLIB_DIR, dir, "docs", "src")
         if dir in EXT_STDLIB_DOCS
             sourcefile = joinpath(sourcefile, "basedocs.md")
@@ -65,13 +66,6 @@ cd(joinpath(buildrootdoc, "src")) do
             push!(STDLIB_DOCS, (stdlib = Symbol(dir), targetfile = targetfile))
             link_stdlib_doc(sourcefile, targetfile)
         end
-    end
-    # The solvers need GPL libraries, so their docs are a separate page
-    solverfile = joinpath(STDLIB_DIR, "SparseArrays", "docs", "src", "solvers.md")
-    if Base.USE_GPL_LIBS && isfile(solverfile)
-        targetfile = joinpath("stdlib", "SparseArrays-solvers.md")
-        push!(STDLIB_EXTRA_DOCS, targetfile)
-        link_stdlib_doc(solverfile, targetfile)
     end
 end
 
@@ -407,7 +401,7 @@ BaseDocs = [
     "base/simd-types.md",
 ]
 
-StdlibDocs = [[stdlib.targetfile for stdlib in STDLIB_DOCS]; STDLIB_EXTRA_DOCS]
+StdlibDocs = [stdlib.targetfile for stdlib in STDLIB_DOCS]
 
 # HACK: get nicer sorting here, even though we don't have the header
 # of the .md files at hand.
@@ -435,6 +429,7 @@ DevDocs = [
         "devdocs/isbitsunionarrays.md",
         "devdocs/sysimg.md",
         "devdocs/pkgimg.md",
+        "devdocs/trim.md",
         "devdocs/llvm-passes.md",
         "devdocs/llvm.md",
         "devdocs/stdio.md",
@@ -558,6 +553,14 @@ DocMeta.setdocmeta!(
     maybe_revise(:(using SparseArrays, LinearAlgebra));
     recursive=true, warn=false,
 )
+if Base.USE_GPL_LIBS
+    DocMeta.setdocmeta!(
+        SuiteSparse,
+        :DocTestSetup,
+        maybe_revise(:(using SuiteSparse, SparseArrays, LinearAlgebra));
+        recursive=true, warn=false,
+    )
+end
 DocMeta.setdocmeta!(
     UUIDs,
     :DocTestSetup,
@@ -605,12 +608,8 @@ else
     )
 end
 
-# Pkg has its own manual. Without GPL libraries the SparseArrays solvers page is left out,
-# and with it the only references to the SuiteSparse library docstrings.
+# Pkg has its own manual.
 const CHECKDOCS_IGNORED_MODULES = Module[Pkg]
-if joinpath("stdlib", "SparseArrays-solvers.md") ∉ STDLIB_EXTRA_DOCS
-    push!(CHECKDOCS_IGNORED_MODULES, SparseArrays.LibSuiteSparse)
-end
 
 const output_path = joinpath(buildrootdoc, "_build", (render_pdf ? "pdf" : "html"), "en")
 doc = makedocs(

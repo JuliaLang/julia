@@ -2215,16 +2215,13 @@ end
         # The heap payload in the .ji must be zstd-compressed exactly when a
         # compressed split pkgimage with code was requested.
         open(ji_file) do io
-            flags = Ref{UInt32}()
-            checksum = Ref{UInt32}()
-            dataendpos = Ref{Int64}()
-            datastartpos = Ref{Int64}()
-            err = ccall(:jl_read_verify_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}, Ptr{Int64}, Ptr{Int64}), io.ios, flags, checksum, dataendpos, datastartpos)
-            @test err == 0
-            @test flags[] & Base.JI_FLAG_PKGIMAGE != 0
-            @test (flags[] & Base.JI_FLAG_SPLIT != 0) == native
-            @test (flags[] & Base.JI_FLAG_NO_NATIVE != 0) == (native && !code)
-            seek(io, datastartpos[])
+            h = Base.read_cache_header(io)
+            @test h !== nothing
+            @test (h.flags & Base.JI_FLAG_SPLIT != 0) == (native && code)
+            # the CPU target is recorded with --pkgimages=yes, even without code
+            clone_targets = Base._parse_cache_header(io, ji_file)[6]
+            @test isempty(clone_targets) == !native
+            seek(io, h.payload_start)
             zstd_magic = UInt8[0x28, 0xb5, 0x2f, 0xfd]
             @test (read(io, 4) == zstd_magic) == (native && code && compress)
         end

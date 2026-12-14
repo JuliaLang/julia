@@ -41,9 +41,29 @@ Julia's pool allocator stores memory blocks into different global lock-free list
 
 ### Large Object Allocation
 
-Sufficiently large objects, above the 2k byte threshold mentioned in the previous section, are allocated through `libc` `malloc`. Large allocations are typically less performance-critical than small allocations, as they occur less frequently.
+Sufficiently large objects, above the 2k byte threshold mentioned in the previous section, are allocated through a general-purpose `malloc`. Large allocations are typically less performance-critical than small allocations, as they occur less frequently.
 
-Although Julia currently uses `libc` `malloc`, it also supports pre-loading other dynamic memory allocators (e.g., `jemalloc`).
+On Linux and Windows, this is [mimalloc](https://github.com/microsoft/mimalloc), which is linked statically into `libjulia-internal`. On other platforms, and when Julia is built with `WITH_MIMALLOC=0`, it is the system allocator. On macOS mimalloc is not faster than the system allocator.
+
+#### Which memory comes from mimalloc
+
+mimalloc only provides the GC's own large blocks: objects above the pool size limit, and the buffers of large `Memory` objects. These are allocated with `jl_malloc_aligned`, and must be freed with `jl_free_aligned` and measured with `memory_block_usable_size(p, 1)`. Everything else stays on `libc` `malloc`:
+
+- `Libc.malloc`, and the C++ runtime and LLVM.
+- The exported allocators `jl_malloc`, `jl_calloc`, `jl_realloc`, `jl_free` and the `jl_gc_counted_*` functions. C libraries install these as allocator hooks, sometimes when they already hold memory from `libc` `malloc`, so the two must be interchangeable.
+- Buffers that the GC takes over with `unsafe_wrap(Array, ptr, dims; own=true)`. The GC frees these with `libc` `free`. They are the entries of `mallocarrays` without the `GC_MALLOCD_ALIGNED` flag.
+
+mimalloc can ignore a pointer that it did not allocate rather than crash, so a mix-up of the two allocators may only show as a memory leak.
+
+#### Returning memory to the operating system
+
+mimalloc gives large freed ranges back to the operating system (it *purges* them) at once, and smaller ones some seconds after they were freed. It only checks for memory that is due every so many slow-path allocations, so the GC also calls `mi_collect` after a collection, at most once per second.
+
+The GC changes the mimalloc option `arena_eager_commit` in `jl_gc_init_malloc`, for the reason given there. The environment variable `MIMALLOC_ARENA_EAGER_COMMIT` takes precedence. `MIMALLOC_VERBOSE=1` prints the values mimalloc starts with, before this change, and `MIMALLOC_SHOW_STATS=1` prints statistics at exit. See the [mimalloc documentation](https://microsoft.github.io/mimalloc/environment.html) for the other options. All `MIMALLOC_*` variables in the environment affect Julia.
+
+#### Debugging memory problems
+
+Tools that intercept `malloc`, such as Valgrind, the sanitizers, heaptrack or a pre-loaded `jemalloc`, do not see the allocations that go to mimalloc. Build Julia with `WITH_MIMALLOC=0` in `Make.user` to use them. `SANITIZE=1` does this by itself. Run `make -C src clean` when changing this option in an existing build.
 
 ## Marking and Generational Collection
 

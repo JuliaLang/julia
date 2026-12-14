@@ -1276,8 +1276,12 @@ end
                 end
                 return Bottom
             end
-            r = _getfield_tfunc_const(sv, name)
-            r !== nothing && return r
+            # the current value of a field says nothing about whether it may be written, or
+            # with which values, so `setfield!` is left to the type-level checks
+            if !setfield
+                r = _getfield_tfunc_const(sv, name)
+                r !== nothing && return r
+            end
         end
         s00 = widenconst(s00)
     end
@@ -1291,6 +1295,14 @@ end
                       _getfield_tfunc(𝕃, rewrap_unionall(s.b, s00), name, setfield))
     end
     if isType(s)
+        if setfield
+            # of all kinds of type objects, only `DataType` is mutable, so a write throws
+            # unless the type object may be a `DataType`, and is otherwise checked against
+            # the declared field types of `DataType`, not against the current field values
+            # that the refinements below are derived from
+            hasintersect(s00, DataType) || return Bottom
+            return _getfield_tfunc(𝕃, DataType, name, setfield)
+        end
         if isconstType(s)
             sv = type_parameter(s)
             if isa(name, Const)

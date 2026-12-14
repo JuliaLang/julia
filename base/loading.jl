@@ -2545,20 +2545,19 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
         return e
     end
     try
-        flags = Ref{UInt32}()
-        isvalid_cache_header(io, flags) === nothing && return ArgumentError("Incompatible header in cache file $path.")
-        _, _, depmodnames, _, _, clone_targets, _ = _parse_cache_header(io, path)
+        h = read_cache_header(io)
+        h === nothing && return ArgumentError("Incompatible header in cache file $path.")
+        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
 
-        pkgimage = !isempty(clone_targets)
-        if flags[] & JI_FLAG_NO_NATIVE != 0
-            ocachepath = path # an image without code is restored from its .ji alone
-        elseif pkgimage
+        if h.flags & JI_FLAG_SPLIT != 0
             ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
             isfile(ocachepath) || return ArgumentError("Ocachepath $ocachepath is not a file.")
             ocachepath == ocachefile_from_cachefile(path) || return ArgumentError("$ocachepath is not the expected ocachefile")
             # TODO: Check for valid clone_targets?
         else
-            @assert ocachepath === nothing
+            # a .ji without a native image (including one without code written with
+            # `--pkgimages=yes`) is restored from the .ji alone
+            ocachepath = nothing
             isvalid_file_crc(io) || return ArgumentError("Invalid checksum in cache file $path.")
         end
     finally
@@ -4194,8 +4193,8 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
             slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
 
-            # an image with no native code gets no object to link
-            has_native = cache_objects && header_flags[] & JI_FLAG_NO_NATIVE == 0
+            # an image with no native code is not split, and gets no object to link
+            has_native = header_flags[] & JI_FLAG_SPLIT != 0
             if has_native
                 # Run linker over tmppath_o
                 Compiler.@zone "PRECOMPILE_LINK" Linking.link_image(tmppath_o, tmppath_so)
@@ -4246,11 +4245,10 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                     rm(joinpath(ocachefile * ".dSYM", "Contents", "Resources", "Relocations"); force=true, recursive=true)
                 end
             end
-            if cache_objects && !has_native
+            if !has_native
                 # A loaded image keeps its .ji mapped, which Windows will not replace,
                 # so fall back to a new name as for a loaded native image.
                 cachefile = rename_unique_ocachefile(tmppath, cachefile)
-                ocachefile = cachefile # an image without code is restored from its .ji alone
             else
                 # this is atomic according to POSIX (not Win32):
                 # but force=true means it will fall back to non atomic
@@ -4306,19 +4304,57 @@ function object_build_id(obj)
     return module_build_id(mod::Module)
 end
 
-const JI_FLAG_PKGIMAGE::UInt32 = 1 << 0
+const JI_FLAG_INCREMENTAL::UInt32 = 1 << 0
 const JI_FLAG_SPLIT::UInt32 = 1 << 1
-const JI_FLAG_NO_NATIVE::UInt32 = 1 << 2
+
+struct JIImageSection
+    offset::UInt64
+    size::UInt64
+end
+
+# NOTE: This struct must be kept in sync with jl_ji_header_t in src/staticdata_utils.c
+struct JIHeader
+    magic::NTuple{8, UInt8}
+    format_version::UInt16
+    bom::UInt16
+    pointer_size::UInt8
+    reserved::UInt8
+    header_size::UInt16
+    flags::UInt32
+    checksum::UInt32
+    compat::NTuple{128, UInt8}
+    preferred_base::UInt64
+    payload_start::UInt64
+    payload_size::UInt64
+    heap_size::UInt64
+    pointer_free_offset::UInt64
+    gvar_objects::UInt64
+    world::UInt64
+    typeinf_world::UInt64
+    gensym_counter::UInt64
+    imports::JIImageSection
+    auxdata::JIImageSection
+    strtab::JIImageSection
+    binds::JIImageSection
+    slides::JIImageSection
+    specials::JIImageSection
+    gvars::JIImageSection
+    fixup_types::JIImageSection
+    fixup_objs::JIImageSection
+    fptrs::JIImageSection
+end
+
+function read_cache_header(f::IOStream)
+    h = Ref{JIHeader}()
+    ok = ccall(:jl_read_verify_incremental_header, Cint, (Ptr{Cvoid}, Ref{JIHeader}), f.ios, h)
+    return ok != 0 ? h[] : nothing
+end
 
 function isvalid_cache_header(f::IOStream, flags::Ref{UInt32}=Ref{UInt32}())
-    checksum = Ref{UInt32}()
-    err = ccall(:jl_read_verify_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}, Ptr{Int64}, Ptr{Int64}), f.ios, flags, checksum, Ref{Int64}(), Ref{Int64}())
-
-    if err == 0 && (flags[] & JI_FLAG_PKGIMAGE == 0)
-        @debug "Cache header was for a system image"
-        return nothing # We somehow read the header for a system image
-    end
-    return err == 0 ? checksum[] : nothing
+    h = read_cache_header(f)
+    h === nothing && return nothing
+    flags[] = h.flags
+    return h.checksum
 end
 isvalid_file_crc(f::IOStream) = (_crc32c(seekstart(f), filesize(f) - 4) == read(f, UInt32))
 
@@ -4350,7 +4386,7 @@ function checksums_invalid(io::IOStream, cachefile::String, ocachefile::Union{No
         record_reason(reasons, :checksum_invalid)
         return true
     end
-    if ocachefile !== nothing && ocachefile != cachefile && !isvalid_pkgimage_crc(io, ocachefile)
+    if ocachefile !== nothing && !isvalid_pkgimage_crc(io, ocachefile)
         @debug "Rejecting cache file $cachefile because $ocachefile has an invalid checksum"
         record_reason(reasons, :ocache_checksum_invalid)
         return true
@@ -4395,11 +4431,11 @@ end
 function checksums_valid_now(cachefile::String)
     try
         open(cachefile, "r") do io
-            flags = Ref{UInt32}(0)
-            isvalid_cache_header(io, flags)
+            h = read_cache_header(io)
+            h === nothing && return false
             opath = ocachefile_from_cachefile(cachefile)
-            # a sibling .so of an image without code is left over from another build
-            ocachefile = flags[] & JI_FLAG_NO_NATIVE != 0 ? cachefile : isfile(opath) ? opath : nothing
+            # a sibling .so of a .ji that is not split is left over from another build
+            ocachefile = h.flags & JI_FLAG_SPLIT != 0 && isfile(opath) ? opath : nothing
             key = checksum_key(io, ocachefile)
             invalid = checksums_invalid(io, cachefile, ocachefile, nothing)
             invalid && @lock require_lock delete!(checksums_valid, key)
@@ -4418,10 +4454,12 @@ mutable struct CacheHeaderIncludes
     const hash::UInt32
     const mtime::Float64
     const modpath::Vector{String}   # seemingly not needed in Base, but used by Revise
+    # Depot lookup stat, consumed by any_includes_stale.
+    stat::Union{Nothing, StatStruct}
 end
 
 function CacheHeaderIncludes(dep_tuple::Tuple{Module, String, UInt64, UInt32, Float64})
-    return CacheHeaderIncludes(PkgId(dep_tuple[1]), dep_tuple[2:end]..., String[])
+    return CacheHeaderIncludes(PkgId(dep_tuple[1]), dep_tuple[2:end]..., String[], nothing)
 end
 
 function replace_depot_path(path::AbstractString, depots::Vector{String}=normalize_depots_for_relocation())
@@ -4451,17 +4489,22 @@ function restore_depot_path(path::AbstractString, depot::AbstractString)
     replace(path, r"^@depot" => depot; count=1)
 end
 
-function resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing)
-    startswith(inc, string("@depot", Filesystem.pathsep())) || return :not_relocatable
+resolve_depot(inc::AbstractString, hint::Union{String, Nothing}=nothing) = resolve_depot_stat(inc, hint)[1]
+
+# Return the depot and file stat for reuse by the caller.
+function resolve_depot_stat(inc::AbstractString, hint::Union{String, Nothing}=nothing)
+    startswith(inc, string("@depot", Filesystem.pathsep())) || return :not_relocatable, nothing
     # include_dependency() files usually live in the same depot as the source
     # files of their cache, so try that depot first.
-    if hint !== nothing && ispath(restore_depot_path(inc, hint))
-        return hint
+    if hint !== nothing
+        st = stat(restore_depot_path(inc, hint))
+        ispath(st) && return hint, st
     end
     for depot in DEPOT_PATH
-        ispath(restore_depot_path(inc, depot)) && return depot
+        st = stat(restore_depot_path(inc, depot))
+        ispath(st) && return depot, st
     end
-    return :no_depot_found
+    return :no_depot_found, nothing
 end
 
 function read_module_list(f::IO, has_buildid_hi::Bool)
@@ -4482,7 +4525,7 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     flags = CacheFlags(read(f, UInt8), read(f, UInt8))
     syntax_version = read(f, UInt8)
     modules = read_module_list(f, false)
-    totbytes = Int64(read(f, UInt64)) # total bytes for file dependencies + preferences
+    totbytes = Int64(read(f, UInt64)) - 8 # total bytes for file dependencies + preferences
     # read the list of requirements
     # and split the list into include and requires statements
     includes = CacheHeaderIncludes[]
@@ -4521,20 +4564,23 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
         if depname[1] == '\0'
             push!(requires, modkey => binunpack(depname))
         else
-            push!(includes, CacheHeaderIncludes(modkey, depname, fsize, hash, mtime, modpath))
+            push!(includes, CacheHeaderIncludes(modkey, depname, fsize, hash, mtime, modpath, nothing))
         end
     end
     n2 = read(f, Int32)
     totbytes -= 4
     prefs_blob = String(read(f, n2))
     totbytes -= n2
-    srctextpos = read(f, Int64)
-    totbytes -= 8
     @assert totbytes == 0 "header of cache file appears to be corrupt (totbytes == $(totbytes))"
     # read the list of modules that are required to be present during loading
     required_modules = read_module_list(f, true)
-    l = read(f, Int32)
+    l = read(f, UInt32)
     clone_targets = read(f, l)
+    # the source text follows the payload
+    pos = position(f)
+    h = read!(seekstart(f), Ref{JIHeader}())[]
+    srctextpos = Int64(h.payload_start + h.payload_size)
+    seek(f, pos)
 
     srcfiles = srctext_files(f, srctextpos, includes)
 
@@ -4584,9 +4630,17 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
         end
     end
     srcdepot = nothing
+    srcstats = Dict{String, StatStruct}() # keyed by @depot path
     if !isempty(relocatable_srcfiles)
         for depot in DEPOT_PATH
-            if all(src -> ispath(restore_depot_path(src, depot)), relocatable_srcfiles)
+            empty!(srcstats)
+            found = all(relocatable_srcfiles) do src
+                st = stat(restore_depot_path(src, depot))
+                ispath(st) || return false
+                srcstats[src] = st
+                return true
+            end
+            if found
                 srcdepot = depot
                 break
             end
@@ -4615,6 +4669,7 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
         @debug("Some include() files from $cachefile are distributed over multiple depots", srcfiles, _group=:relocatable)
     elseif !isnothing(srcdepot)
         for inc in includes_srcfiles
+            inc.stat = get(srcstats, inc.filename, nothing)
             inc.filename = restore_depot_path(inc.filename, srcdepot)
         end
     end
@@ -4622,13 +4677,14 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     # unlike include() files, we allow each relocatable include_dependency() file to resolve
     # to a separate depot, #52161
     for inc in includes_depfiles
-        depot = resolve_depot(inc.filename, srcdepot)
+        depot, st = resolve_depot_stat(inc.filename, srcdepot)
         if depot === :no_depot_found
             @debug("Unable to resolve @depot tag for include_dependency() file $(inc.filename) from cache file $cachefile", _group=:relocatable)
         elseif depot === :not_relocatable
             @debug("include_dependency() file $(inc.filename) from $cachefile is not relocatable", _group=:relocatable)
         else
             inc.filename = restore_depot_path(inc.filename, depot)
+            inc.stat = st
         end
     end
 
@@ -4676,7 +4732,6 @@ end
 
 function read_dependency_src(io::IO, cachefile::AbstractString, filename::AbstractString)
     _, (includes, _, _), _, srctextpos, _, _, _ = parse_cache_header(io, cachefile)
-    srctextpos == 0 && error("no source-text stored in cache file")
     seek(io, srctextpos)
     return _read_dependency_src(io, filename, includes)
 end
@@ -4716,7 +4771,6 @@ end
 
 function srctext_files(f::IO, srctextpos::Int64, includes::Vector{CacheHeaderIncludes})
     files = Set{String}()
-    srctextpos == 0 && return files
     seek(f, srctextpos)
     while !eof(f)
         filenamelen = read(f, Int32)
@@ -5089,9 +5143,13 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
             record_reason(reasons, :unresolved_depot)
             return true
         end
-        # A single stat provides existence, mtime and size; permission errors
-        # propagate like they did from ispath()/mtime()/stat() before.
-        fstat = stat(f)
+        # Reuse the depot lookup stat once; subsequent checks need a fresh stat.
+        fstat = chi.stat
+        if fstat === nothing
+            fstat = stat(f)
+        else
+            chi.stat = nothing
+        end
         if !ispath(fstat)
             _f = fixup_stdlib_path(f)
             if _f != f && isfile(_f) && startswith(_f, Sys.STDLIB)
@@ -5215,13 +5273,13 @@ end
         return true
     end
     try
-        header_flags = Ref{UInt32}()
-        checksum = isvalid_cache_header(io, header_flags)
-        if checksum === nothing
+        header = read_cache_header(io)
+        if header === nothing
             @debug "Rejecting cache file $cachefile due to it containing an incompatible cache header"
             record_reason(reasons, :incompatible_header)
             return true # incompatible cache file
         end
+        checksum = header.checksum
         # Check the flags, which come first, before parsing the rest of the header.
         # A depot often holds caches of the same package for different flags (e.g.
         # the bundled stdlibs, with and without `--check-bounds=yes`), and which one
@@ -5263,15 +5321,14 @@ end
             record_reason(reasons, :syntax_version)
             return true
         end
-        pkgimage = !isempty(clone_targets)
-        if pkgimage
-            ocachefile = ocachefile_from_cachefile(cachefile)
-            if JLOptions().use_pkgimages == 0
-                # presence of clone_targets means native code cache
-                @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
-                record_reason(reasons, :pkgimages_disabled)
-                return true
-            end
+        if header.flags & JI_FLAG_SPLIT != 0 && JLOptions().use_pkgimages == 0
+            @debug "Rejecting cache file $cachefile for $modkey since it would require usage of pkgimage"
+            record_reason(reasons, :pkgimages_disabled)
+            return true
+        end
+        # a cache written with `--pkgimages=yes` records its CPU target even if it has no
+        # code, since its heap may depend on it
+        if !isempty(clone_targets)
             rejection_reasons = check_clone_targets(clone_targets)
             if !isnothing(rejection_reasons)
                 @debug("Rejecting cache file $cachefile for $modkey:",
@@ -5281,9 +5338,10 @@ end
                 record_reason(reasons, :cpu_target)
                 return true
             end
-            if header_flags[] & JI_FLAG_NO_NATIVE != 0
-                ocachefile = cachefile # an image without code is restored from its .ji alone
-            elseif !isfile(ocachefile)
+        end
+        if header.flags & JI_FLAG_SPLIT != 0
+            ocachefile = ocachefile_from_cachefile(cachefile)
+            if !isfile(ocachefile)
                 @debug "Rejecting cache file $cachefile for $modkey since pkgimage $ocachefile was not found"
                 record_reason(reasons, :ocachefile_missing)
                 return true

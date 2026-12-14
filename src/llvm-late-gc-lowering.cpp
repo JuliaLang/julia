@@ -494,6 +494,10 @@ int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
         // Externally rooted somehow hopefully (otherwise there's a bug in the
         // input IR)
         Number = -1;
+    } else if (isa<LoadInst>(CurrentV) &&
+            isDerivedLoadFromConstMemory(cast<LoadInst>(CurrentV))) {
+        // Perm rooted
+        Number = -2;
     } else if (isa<SelectInst>(CurrentV) && !isTrackedValue(CurrentV)) {
         LiftSelect(S, cast<SelectInst>(CurrentV));
         Number = S.AllPtrNumbering[CurrentV];
@@ -1366,7 +1370,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     RefinedPtr.push_back(task_local ? -1 : -2);
                     refined_globally = true;
                 }
-                if (!hasLoadedTy(Ty))
+                if (!hasLoadedTy(Ty) && !isDerivedLoadFromConstMemory(LI))
                     if (MaybeNoteDef(S, BBS, LI, std::move(RefinedPtr)))
                         if (!refined_globally)
                             BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
@@ -1434,7 +1438,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                 NoteOperandUses(S, BBS, I);
                 if (MaybeTrackStore(S, SI))
                     BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
-            } else if (isa<ReturnInst>(&I)) {
+            } else if (isa<ReturnInst>(&I) || isa<ICmpInst>(&I)) {
                 NoteOperandUses(S, BBS, I);
             } else if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
                 if (isTrackedValue(ASCI)) {

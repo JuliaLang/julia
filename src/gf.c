@@ -1838,7 +1838,13 @@ static jl_typemap_entry_t *mt_find_cache_entry(_Atomic(jl_typemap_t*) *cache JL_
     }
     struct jl_typemap_assoc search = {(jl_value_t*)tt, world, NULL};
     assert(cache);
-    jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(jl_atomic_load_relaxed(cache), &search, offs, /*subtype*/1);
+    // the lookup can reach a safepoint, and another thread may replace the
+    // cache (via Base.drop_all_caches) when the caller doesn't hold the
+    // method cache's writelock, so keep the root rooted
+    jl_typemap_t *root = jl_atomic_load_relaxed(cache);
+    JL_GC_PUSH1(&root);
+    jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(root, &search, offs, /*subtype*/1);
+    JL_GC_POP();
     return entry;
 }
 
@@ -5461,12 +5467,20 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     if (leafcache != (jl_genericmemory_t*)jl_an_empty_memory_any && (cache_entry_count == 0 || cache_entry_count >= 8)) {
         // hashing args is expensive, but so do that only if looking at mc->cache is probably even more expensive
         tt = lookup_arg_type_tuple(F, args, nargs);
-        if (tt != NULL)
+        // lookup_arg_type_tuple can reach a safepoint (via jl_types_equal),
+        // so mc->leafcache may have been replaced and the old one freed
+        if (tt != NULL) {
+            leafcache = jl_atomic_load_relaxed(&mc->leafcache);
             entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
+        }
     }
     if (entry == NULL) {
-        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root required?
+        // the lookup can reach a safepoint, and another thread may replace
+        // mc->cache (via Base.drop_all_caches), so keep the root rooted
+        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+        JL_GC_PUSH1(&cache);
         entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
+        JL_GC_POP();
         if (entry == NULL) {
             last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
             if (tt == NULL) {
@@ -5686,8 +5700,15 @@ JL_DLLEXPORT jl_method_instance_t *jl_method_lookup(jl_value_t **args, size_t na
 {
     assert(nargs > 0 && "expected caller to handle this case");
     jl_methcache_t *mc = jl_method_table->cache;
-    jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root for this?
-    jl_typemap_entry_t *entry = jl_typemap_assoc_exact(cache, args[0], &args[1], nargs, jl_cachearg_offset(), world);
+    // the lookup can reach a safepoint, and another thread may replace
+    // mc->cache (via Base.drop_all_caches), so keep the root rooted
+    jl_typemap_entry_t *entry;
+    {
+        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+        JL_GC_PUSH1(&cache);
+        entry = jl_typemap_assoc_exact(cache, args[0], &args[1], nargs, jl_cachearg_offset(), world);
+        JL_GC_POP();
+    }
     if (entry)
         return typemap_entry_linfo(entry);
     jl_tupletype_t *tt = arg_type_tuple(args[0], &args[1], nargs);
@@ -6507,7 +6528,12 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
 
         // then check the full cache if it seems profitable
         if (((jl_datatype_t*)unw)->isdispatchtuple) {
-            jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(jl_atomic_load_relaxed(&mc->cache), &search, jl_cachearg_offset(), /*subtype*/1);
+            // the lookup can reach a safepoint, and another thread may replace
+            // mc->cache (via Base.drop_all_caches), so keep the root rooted
+            jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+            JL_GC_PUSH1(&cache);
+            jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(cache, &search, jl_cachearg_offset(), /*subtype*/1);
+            JL_GC_POP();
             if (entry && (((jl_datatype_t*)unw)->isdispatchtuple || entry->guardsigs == jl_emptysvec)) {
                 // full cache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds

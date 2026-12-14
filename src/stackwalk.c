@@ -86,7 +86,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         skip--;
     }
 #endif
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return 0;
 #endif
 // Windows guards RtlVirtualUnwind in jl_unw_step so recovery cannot bypass
@@ -780,9 +780,15 @@ static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *Context, int from_sign
     _Atomic(int) *abort_ptr;
     if (!profile_abort_window_open(&abort_ptr))
         return 0;
+    // Fails only if this thread holds the write lock; jl_unw_stepn would fail too.
+    if (!jl_lock_profile_rd()) {
+        profile_abort_window_close(abort_ptr);
+        return 0;
+    }
     uv_mutex_lock(&jl_in_stackwalk);
     result = jl_stackwalk_x86(cursor, 0);
     uv_mutex_unlock(&jl_in_stackwalk);
+    jl_unlock_profile();
     if (!profile_abort_window_close(abort_ptr))
         return 0;
 #else
