@@ -20,6 +20,13 @@ Language changes
 * The classification of operators that printing uses (`Base.isoperator`, `Base.operator_precedence`
   etc.) comes from JuliaSyntax, and `Base.operator_precedence` returns its precedence levels, which
   are those of before for all operators except `.`, whose precedence is now `18` rather than `17`.
+* For integer arguments, `rem(x, y, r)`, `divrem(x, y, r)` and `fldmod(x, y)` return the exact
+  remainder, or throw an `InexactError` if it is not representable in the result type, instead
+  of a value only congruent to it. The result type is that of `mod(x, y)` for `RoundDown` (and
+  so `fldmod`), and that of `mod(x, -signed(y))` for `RoundUp`, `RoundFromZero` and the
+  nearest rounding modes, which is signed even for an unsigned `y`. For example,
+  `rem(0x07, 0x02, RoundUp) === Int8(-1)` and `fldmod(Int8(-7), 0x03) === (Int8(-3), 0x02)`
+  ([#34325]).
 
 Compiler/Runtime improvements
 -----------------------------
