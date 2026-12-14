@@ -1792,3 +1792,32 @@ end
     @test_throws UndefRefError undef_ref_fields_getfield(1)
     @test_throws UndefRefError undef_ref_fields_loop(1)
 end
+
+# SimplifyCFG can sink calls that pass different constants into one call and turn the
+# switch over the constants into a lookup table of derived pointers
+@noinline function switch_table_consume!(A::Vector{Int}, t::NTuple{9,Int})
+    for i in 1:9; A[i] = t[i]; end
+    A
+end
+function switch_table_tuples(d::Int)
+    A = Vector{Int}(undef, 9)
+    if d == -1
+        switch_table_consume!(A, (0, 1, 0, -1, 0, 0, 0, 0, 1))
+    elseif d == 1
+        switch_table_consume!(A, (0, 0, 1, 1, 0, 0, 0, 1, 0))
+    elseif d == -2
+        switch_table_consume!(A, (0, 0, 1, 0, -1, 0, 1, 0, 0))
+    elseif d == -3
+        switch_table_consume!(A, (1, 0, 0, 0, 0, -1, 0, 1, 0))
+    elseif d == 3
+        switch_table_consume!(A, (0, 1, 0, 0, 0, 1, 1, 0, 0))
+    else
+        switch_table_consume!(A, (1, 0, 0, 0, 1, 0, 0, 0, 1))
+    end
+    return A
+end
+@testset "switch lookup table of constant tuples" begin
+    @test switch_table_tuples(3) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
+    @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
+    @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
+end
