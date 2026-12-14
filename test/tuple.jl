@@ -215,6 +215,15 @@ end
         @test get(()->0, (), 4) == 0
         @test get(()->0, (1,), 3) == 0
     end
+
+    @testset "haskey() method for Tuple (Issue #35516)" begin
+        @test haskey((5, 6, 7), 1)
+        @test haskey((5, 6, 7), 3)
+        @test !haskey((5, 6, 7), 0)
+        @test !haskey((5, 6, 7), 4)
+        @test !haskey((), 1)
+        @test_throws MethodError haskey((5, 6, 7), 2.0)
+    end
 end
 
 @testset "fill to length" begin

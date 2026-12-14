@@ -109,6 +109,8 @@ New library features
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
 
+* `haskey(t::Tuple, key::Int)` returns whether `key` is a valid index of `t` ([#35516]).
+
 Standard library changes
 ------------------------
 
