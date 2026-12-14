@@ -122,6 +122,14 @@ checksum-llvm.*unwind: checksum-llvmunwind
 pack-checksum-llvmunwind: | pack-checksum-llvm.*unwind # override general rule below
 	cd "$(JULIAHOME)/deps/checksums" && mv 'llvm.*unwind' llvmunwind
 
+# The LibCURL stdlib checksum is packed into deps/checksums/curl together with curl and
+# LibCURL_jll (the `grep -i curl` in pack-checksum-% picks it up), so regenerate it
+# whenever that file is rebuilt; otherwise `clean-curl` drops it.
+checksum-curl-stdlib: clean-curl
+	-+$(MAKE) $(QUIET_MAKE) -C "$(JULIAHOME)/stdlib" DEPS_GIT=0 checksum-LibCURL
+.PHONY: checksum-curl-stdlib
+checksum-curl: checksum-curl-stdlib
+
 clean-%: FORCE
 	rm -f "$(JULIAHOME)/deps/checksums"/'$*'
 
