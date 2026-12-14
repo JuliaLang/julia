@@ -15,7 +15,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 llvmlibunwind_path::String = ""
-const llvmlibunwind = LazyLibrary(BundledLazyLibraryPath("libunwind"))
+const llvmlibunwind = LazyLibrary(BundledLazyLibraryPath("libunwind.1.dylib"))
 
 function eager_mode()
     dlopen(llvmlibunwind)
