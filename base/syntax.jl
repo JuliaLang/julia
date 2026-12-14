@@ -595,6 +595,9 @@ function _first_linenode(e::Expr)
     if e.head === :macrocall
         loc = length(e.args) >= 2 ? e.args[2] : nothing
         return loc isa LineNumberNode ? loc : nothing
+    elseif e.head === :var"hygienic-scope" && length(e.args) >= 3
+        loc = e.args[3]
+        return loc isa LineNumberNode ? loc : nothing
     end
     e.head in (:quote, :inert) || for a in e.args
         a isa LineNumberNode && return a
@@ -616,7 +619,7 @@ _unescape_lnn(@nospecialize(e)) =
 # Linenodes usually apply to the following form, but some forms contain the
 # relevant line node as an argument.
 function _get_inner_lnn(e::Expr, default::LineNumberNode)
-    if e.head === :struct || e.head === :macrocall
+    if e.head in (:struct, :macrocall, :var"hygienic-scope")
         something(_first_linenode(e), default)
     elseif (e.head === :quote || e.head === :inert) &&
             length(e.args) > 0 && e.args[1] isa Expr
