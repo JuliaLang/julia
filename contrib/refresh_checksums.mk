@@ -30,6 +30,14 @@ BB_CXX_EXPANDED_PROJECTS=gmp llvm clang llvm-tools lld
 # These are non-BB source-only deps
 NON_BB_PROJECTS=patchelf mozillacert lapack libwhich utf8proc ittapi cpufeatures lmdb
 
+# External stdlib source tarball checksums live in their own deps/checksums/<Name>-<sha>.tar.gz/
+# directories and must not be packed into a dependency's file just because the names match
+# (e.g. `grep -i curl` matching LibCURL, `grep -i suitesparse` matching SuiteSparse)
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+STDLIB_NAMES := $(basename $(notdir $(wildcard $(JULIAHOME)/stdlib/*.version)))
+STDLIB_NAMES_RE := $(subst $(SPACE),|,$(strip $(STDLIB_NAMES)))
+
 ifneq ($(VERBOSE),1)
 QUIET_MAKE := -s
 else
@@ -122,14 +130,6 @@ checksum-llvm.*unwind: checksum-llvmunwind
 pack-checksum-llvmunwind: | pack-checksum-llvm.*unwind # override general rule below
 	cd "$(JULIAHOME)/deps/checksums" && mv 'llvm.*unwind' llvmunwind
 
-# The LibCURL stdlib checksum is packed into deps/checksums/curl together with curl and
-# LibCURL_jll (the `grep -i curl` in pack-checksum-% picks it up), so regenerate it
-# whenever that file is rebuilt; otherwise `clean-curl` drops it.
-checksum-curl-stdlib: clean-curl
-	-+$(MAKE) $(QUIET_MAKE) -C "$(JULIAHOME)/stdlib" DEPS_GIT=0 checksum-LibCURL
-.PHONY: checksum-curl-stdlib
-checksum-curl: checksum-curl-stdlib
-
 clean-%: FORCE
 	rm -f "$(JULIAHOME)/deps/checksums"/'$*'
 
@@ -137,7 +137,7 @@ clean-%: FORCE
 pack-checksum-%: FORCE | checksum-%
 	@echo making "$(JULIAHOME)/deps/checksums/"'$*'
 	@cd "$(JULIAHOME)/deps/checksums" && \
-		for each in $$(ls | grep -i '$*'); do \
+		for each in $$(ls | grep -i '$*' | grep -Ev '^($(STDLIB_NAMES_RE))-[0-9a-f]{40}\.tar\.gz$$'); do \
 			if [ -d "$$each" ]; then \
 				for type in $$(ls "$$each"); do \
 					echo "$$each"/"$$type"/$$(cat "$$each"/"$$type"); \

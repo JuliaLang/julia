@@ -112,20 +112,8 @@ bump_one() {
         return 0
     fi
 
-    # Some stdlib checksums are packed into a shared file together with a related
-    # dependency (e.g. LibCURL in deps/checksums/curl); keep them in that file
-    local CHECKSUM_LINE_RE="^$NAME-[0-9a-f]{40}\.tar\.gz/"
-    local PACKFILE="" f
-    for f in "$JULIAHOME"/deps/checksums/*; do
-        if [ -f "$f" ] && grep -Eq "$CHECKSUM_LINE_RE" "$f"; then
-            PACKFILE="deps/checksums/$(basename "$f")"
-            break
-        fi
-    done
-    local CHANGED_PATHS=("deps/checksums/$NAME-*" "stdlib/$NAME.version" ${PACKFILE:+"$PACKFILE"})
-
-    if [ -n "$(git -C "$JULIAHOME" status --porcelain -- "${CHANGED_PATHS[@]}")" ]; then
-        echo "error: ${CHANGED_PATHS[*]} has uncommitted changes, commit or stash them first" >&2
+    if [ -n "$(git -C "$JULIAHOME" status --porcelain -- "deps/checksums/$NAME-*" "stdlib/$NAME.version")" ]; then
+        echo "error: stdlib/$NAME.version or deps/checksums/$NAME-* has uncommitted changes, commit or stash them first" >&2
         return 1
     fi
 
@@ -153,16 +141,6 @@ bump_one() {
     for f in "$JULIAHOME/deps/checksums/$NAME-"*; do
         [ "$f" = "$NEW_CHECKSUM_DIR" ] || rm -rf "$f"
     done
-    if [ -n "$PACKFILE" ]; then
-        {
-            grep -Ev "$CHECKSUM_LINE_RE" "$JULIAHOME/$PACKFILE" || true
-            for type in md5 sha512; do
-                echo "$NAME-$NEW_SHA.tar.gz/$type/$(cat "$NEW_CHECKSUM_DIR/$type")"
-            done
-        } | LC_ALL=C sort > "$JULIAHOME/$PACKFILE.tmp"
-        mv "$JULIAHOME/$PACKFILE.tmp" "$JULIAHOME/$PACKFILE"
-        rm -rf "$NEW_CHECKSUM_DIR"
-    fi
 
     # Commit message extras, all optional (github.com URLs only)
     local OWNER_REPO JULIA_VERSION STDLIB_VERSION GITLOG JQEXPR
@@ -215,14 +193,8 @@ bump_one() {
         fi
     } > "$MSGFILE"
 
-    # the deps/checksums/$NAME-* pathspec matches nothing when the checksums are packed
-    local COMMIT_PATHS=("stdlib/$NAME.version" ${PACKFILE:+"$PACKFILE"})
-    if [ -n "$(git -C "$JULIAHOME" ls-files -- "deps/checksums/$NAME-*")" ] ||
-       compgen -G "$JULIAHOME/deps/checksums/$NAME-*" > /dev/null; then
-        COMMIT_PATHS+=("deps/checksums/$NAME-*")
-    fi
-    git -C "$JULIAHOME" add -A -- "${COMMIT_PATHS[@]}" || return 1
-    git -C "$JULIAHOME" commit --quiet -F "$MSGFILE" -- "${COMMIT_PATHS[@]}" || return 1
+    git -C "$JULIAHOME" add -A -- "deps/checksums/$NAME-*" "stdlib/$NAME.version" || return 1
+    git -C "$JULIAHOME" commit --quiet -F "$MSGFILE" -- "deps/checksums/$NAME-*" "stdlib/$NAME.version" || return 1
     git -C "$JULIAHOME" --no-pager log -1 --format="committed %h: %s"
 }
 
