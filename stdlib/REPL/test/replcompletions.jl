@@ -292,6 +292,20 @@ let s = "Main.CompletionFoo.@f"
     @test !("foo" in c)
 end
 
+let s = "Base.@"
+    c, r = test_complete(s)
+    @test "@time" in c
+    @test r == 6:6
+    @test s[r] == "@"
+end
+
+let s = "x = @"
+    c, r = test_complete(s)
+    @test "@time" in c
+    @test r == 5:5
+    @test s[r] == "@"
+end
+
 let s = "Main.CompletionFoo.type_test.x"
     c, r = test_complete(s)
     @test "xx" in c
@@ -2585,6 +2599,19 @@ let s = "using Base.Sort, Base.Th"
     c, r, res = test_complete_context(s)
     @test res
     @test "Threads" in c
+end
+let s = "import Base.@ti"
+    c, r, res = test_complete_context(s)
+    @test res
+    @test "@time" in c
+    @test r == 13:15
+    @test s[r] == "@ti"
+end
+let s = "import Base.var\"sigatomic_b"
+    c, r, res = test_complete_context(s)
+    @test res
+    @test "sigatomic_begin" in c
+    @test r == 13:27
 end
 # test cases with the `.` accessor
 module Issue52922
