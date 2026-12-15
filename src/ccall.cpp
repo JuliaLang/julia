@@ -2155,11 +2155,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         null_pointer_check(ctx, symarg.jl_ptr, nullptr);
         llvmf = symarg.jl_ptr;
     }
-    else if (!ctx.params->use_jlplt) {
+    else if (ctx.params->ccall_linkage == JL_CCALL_EXTERNAL) {
         if ((symarg.f_lib && !((symarg.f_lib == JL_EXE_LIBNAME) ||
               (symarg.f_lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME) ||
               (symarg.f_lib == JL_LIBJULIA_DL_LIBNAME))) || symarg.f_lib_expr) {
-            // n.b. this is not semantically valid, but use_jlplt=1 when semantic correctness is desired
             emit_error(ctx, "ccall: Had library expression, but symbol lookup was disabled");
         }
         if (symarg.f_name == nullptr)
@@ -2170,7 +2169,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         assert(symarg.f_name || symarg.f_name_expr);
         ++DeferredCCallLookups;
         uint64_t site = symarg.target ? jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1) : 0;
-        if (ctx.params->use_jlplt == 2) {
+        if (ctx.params->ccall_linkage == JL_CCALL_SLOT) {
             // Another thread may bind the slot while we load the target.
             GlobalVariable *slot = ctx.emission_context.get_ccall_slot(
                 symarg.f_name, (void *)symarg.f_lib, symarg.target, site, cc);

@@ -428,7 +428,7 @@ public:
     StringRef get_call_target(jl_code_instance_t *ci, bool specsig, bool always_inline) JL_CANSAFEPOINT;
     Function *get_ccall_target(const char *f_name, void *f_lib,
                                jl_value_t *target, uint64_t site, CallingConv::ID cc);
-    // The slot to call a foreign symbol through, for `use_jlplt == 2`
+    // The slot to call a foreign symbol through, for `JL_CCALL_SLOT`
     GlobalVariable *get_ccall_slot(const char *f_name, void *f_lib,
                                    jl_value_t *target, uint64_t site, CallingConv::ID cc);
 
@@ -448,7 +448,7 @@ public:
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
     // foreign symbol -> LLVM function declaration
     DenseMap<jl_ccall_spec_t, Function *> ccall_targets;
-    // foreign symbol -> declaration of the slot to call it through (use_jlplt == 2)
+    // foreign symbol -> declaration of the slot to call it through (JL_CCALL_SLOT)
     DenseMap<jl_ccall_spec_t, GlobalVariable *> ccall_slots;
 
     SmallVector<cfunc_decl_t,0> cfuncs;

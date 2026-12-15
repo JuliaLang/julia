@@ -2597,16 +2597,30 @@ Base.@ccallable ccallable_default_name()::Cint = Cint(7)
     false, Any[only(methods(l)), only(methods(ccallable_default_name))], Any[])
 end
 
-# With use_jlplt = 2, ccall loads its target directly from the slot.
-let ir = sprint(io -> code_llvm(io, ccall_test_func, (Int,); debuginfo=:none,
-                                params=Base.CodegenParams(use_jlplt=2)))
-    @test occursin(r"load atomic ptr, ptr @\"[^\"]*\$slot_", ir)
-    @test !occursin(r"call i32 @", ir)
+@testset "ccall linkage" begin
+    stub = Base.CodegenParams(ccall_linkage=:stub)
+    slot = Base.CodegenParams(ccall_linkage=:slot)
+    external = Base.CodegenParams(ccall_linkage=:external)
+    @test Base.CodegenParams() == stub
+    @test Base.CodegenParams(use_jlplt=true) == stub
+    @test Base.CodegenParams(use_jlplt=false) == external
+    @test Base.CodegenParams(use_jlplt=false, ccall_linkage=:slot) == slot
+    @test_throws ArgumentError Base.CodegenParams(ccall_linkage=:invalid)
+
+    f() = ccall(:ccall_linkage_test, Cvoid, ())
+    ir(params) = sprint(io -> code_llvm(io, f, (); debuginfo=:none, params))
+    @test occursin("@ccall_linkage_test()", ir(external))
+    @test occursin(r"@ccall_linkage_test_\d+\(\)", ir(stub))
+    slot_ir = ir(slot)
+    @test occursin(r"load atomic ptr, ptr @\"ccall_linkage_test\$slot_", slot_ir)
+    @test occursin("call void %", slot_ir)
 end
+
+# Exercise slot calls in the JIT without changing the test process's defaults.
 let script = """
     params = cglobal(:jl_default_cgparams) +
-        fieldoffset(Base.CodegenParams, findfirst(==(:use_jlplt), fieldnames(Base.CodegenParams)))
-    unsafe_store!(Ptr{Cint}(params), 2)
+        fieldoffset(Base.CodegenParams, findfirst(==(:ccall_linkage), fieldnames(Base.CodegenParams)))
+    unsafe_store!(Ptr{Cint}(params), Base.CodegenParams(ccall_linkage=:slot).ccall_linkage)
     f(x) = ccall((:testUcharX, "$libccalltest"), Int32, (UInt8,), x % UInt8)
     g(s) = ccall(:strlen, Csize_t, (Cstring,), s)
     h() = ccall((:no_such_symbol, "$libccalltest"), Cvoid, ())
