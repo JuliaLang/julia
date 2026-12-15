@@ -500,11 +500,7 @@ size_t u8_vprintf(const char *fmt, va_list ap)
     uint32_t *wcs;
     va_list al;
 
-#if defined(_OS_WINDOWS_) && !defined(_COMPILER_GCC_)
-    al = ap;
-#else
     va_copy(al, ap);
-#endif
     sz = 512;
     buf = (char*)alloca(sz);
     cnt = vsnprintf(buf, sz, fmt, al);
