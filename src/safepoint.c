@@ -16,13 +16,12 @@
 extern "C" {
 #endif
 
-_Atomic(uint32_t) jl_gc_running = 0;
 char *jl_safepoint_pages = NULL;
-// The number of safepoints enabled on the three pages.
+// The three safepoint pages.
 // The first page was the legacy SIGINT force-throw page; nothing arms it
 // anymore (SIGINT is delivered through the cancellation system), but it is
 // kept in the layout so the GC pages' addresses and the tls safepoint
-// pointer arithmetic stay unchanged.
+// pointer arithmetic stay unchanged. The owner of a mutator pause polls it.
 // The second page, is the GC page for the master thread, this is where
 // the `safepoint` tls pointer points to for the master thread.
 // The third page is the GC page for the other threads. The thread's
@@ -30,66 +29,102 @@ char *jl_safepoint_pages = NULL;
 // so that both safepoint load and pending signal load falls in this page.
 // The initialization of the `safepoint` pointer is done `ti_initthread`
 // in `threading.c`.
-// The fourth page is where the `safepoint` tls pointer of a suspended thread points.
-// Its count is the number of suspended threads, and one more while a collection runs.
-// A thread resumed from a fault here retries the load with this page's address still
-// in its register. Should a collection have begun before it left the handler, that
-// retry must fault again, or the thread runs Julia code through the collection.
-uint16_t jl_safepoint_enable_cnt[4] = {0, 0, 0, 0};
+// Individual suspensions use a private page per thread (`suspend_page`).
 
-// This lock should be acquired before enabling/disabling the safepoint
-// or accessing one of the following variables:
-//
-// * jl_gc_running
-// * jl_safepoint_enable_cnt
-//
-// Additionally accessing `jl_gc_running` should use acquire/release
-// load/store so that threads waiting for the GC doesn't have to also
-// fight on the safepoint lock...
-uv_mutex_t safepoint_lock;
-uv_cond_t safepoint_cond_begin;
-uv_cond_t safepoint_cond_end;
+// Serialize all stop requests, page protection changes and wakeups.
+static uv_mutex_t safepoint_lock;
+static uv_cond_t safepoint_cond_begin;
+static uv_cond_t safepoint_cond_end;
+static int pause_active;
 
-static void jl_safepoint_enable(int idx) JL_NOTSAFEPOINT
+// Unlike the GC, the owner of a mutator pause may allocate and take
+// runtime locks, both of which poll.
+static jl_ptls_t pause_owner;
+
+// Protected by safepoint_lock. An ordinary individual stop on any
+// marked thread can keep the entire group from releasing its locks.
+static int pending_unlocks;
+static int pause_conflict;
+
+// A lock-aware stop that finds its target holding runtime locks is deferred
+// until the last unlock. Both an individual stop and the mutator pause can
+// be deferred at once. Writers hold safepoint_lock. Last unlock and unwind
+// only test for nonzero.
+enum { DEFER_PAUSE = 1, DEFER_THREAD = 2 };
+
+static void set_deferred(jl_ptls_t t, int mask, int enable) JL_NOTSAFEPOINT
 {
-    // safepoint_lock should be held
-    assert(0 <= idx && idx <= 3);
-    if (jl_safepoint_enable_cnt[idx]++ != 0) {
-        // We expect this to be enabled at most twice
-        // one for the GC, one for SIGINT.
-        // Update this if this is not the case anymore in the future.
-        assert(jl_safepoint_enable_cnt[idx] <= (idx == 3 ? INT16_MAX : 2));
-        return;
-    }
-    // Now that we are requested to mprotect the page and it wasn't already.
-    char *pageaddr = jl_safepoint_pages + jl_page_size * idx;
+    uint8_t old = jl_atomic_load_relaxed(&t->deferred_stops);
+    jl_atomic_store_relaxed(&t->deferred_stops, enable ? old | mask : old & ~mask);
+}
+
+static int deferred(jl_ptls_t t, int mask) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&t->deferred_stops) & mask;
+}
+
+// An individual lock-aware stop lets the target run until its last unlock.
+static int must_wait(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    return t->suspend_count && !(t->suspend_lock_aware && t->locks.len);
+}
+
+// Make polls that read these pages fault (trap) or pass.
+static void set_poll_trap(char *addr, size_t bytes, int trap) JL_NOTSAFEPOINT
+{
 #ifdef _OS_WINDOWS_
     DWORD old_prot;
-    VirtualProtect(pageaddr, jl_page_size, PAGE_NOACCESS, &old_prot);
+    if (!VirtualProtect(addr, bytes, trap ? PAGE_NOACCESS : PAGE_READONLY, &old_prot))
+        abort();
 #else
-    int r = mprotect(pageaddr, jl_page_size, PROT_NONE);
-    (void)r; //if (r) perror("mprotect");
+    if (mprotect(addr, bytes, trap ? PROT_NONE : PROT_READ))
+        abort();
 #endif
 }
 
-static void jl_safepoint_disable(int idx) JL_NOTSAFEPOINT
+// Trap every mutator's GC poll: the shared pages behind each thread's poll
+// address, used by collections and mutator pauses alike.
+static void set_gc_poll_trap(int trap) JL_NOTSAFEPOINT
 {
-    // safepoint_lock should be held
-    assert(0 <= idx && idx <= 3);
-    if (--jl_safepoint_enable_cnt[idx] != 0) {
-        assert(jl_safepoint_enable_cnt[idx] > 0);
-        return;
-    }
-    // Now that we are requested to un-mprotect the page and no one else
-    // want it to be kept protected.
-    char *pageaddr = jl_safepoint_pages + jl_page_size * idx;
+    set_poll_trap(jl_safepoint_pages + jl_page_size, 2 * jl_page_size, trap);
+}
+
+// Point t's polls at the page for its current stop state.
+static void update_safepoint(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    char *private_page = jl_atomic_load_relaxed(&t->suspend_page);
+    int stop = t->suspend_count && !deferred(t, DEFER_THREAD);
+    assert(!stop || private_page);
+    size_t *page;
+    if (t == pause_owner)
+        page = (size_t*)jl_safepoint_pages + 1; // both polls on the page that never traps
+    else if (stop)
+        page = (size_t*)private_page + 1;
+    else if (t->tid == 0)
+        page = (size_t*)(jl_safepoint_pages + jl_page_size);
+    else
+        page = (size_t*)(jl_safepoint_pages + jl_page_size * 2) + 1;
+    jl_atomic_store_relaxed(&t->safepoint, page);
+}
+
+// A fault retries its original load even after we change the TLS pointer.
+// Give each target a private page so one thread can retry without
+// releasing any of its peers. Keep it for the lifetime of the TLS record.
+static int ensure_suspend_page(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_relaxed(&t->suspend_page))
+        return 1;
 #ifdef _OS_WINDOWS_
-    DWORD old_prot;
-    VirtualProtect(pageaddr, jl_page_size, PAGE_READONLY, &old_prot);
+    char *addr = (char*)VirtualAlloc(NULL, jl_page_size, MEM_COMMIT, PAGE_READONLY);
+    if (!addr)
+        return 0;
 #else
-    int r = mprotect(pageaddr, jl_page_size, PROT_READ);
-    (void)r; //if (r) perror("mprotect");
+    char *addr = (char*)mmap(NULL, jl_page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (addr == MAP_FAILED)
+        return 0;
 #endif
+    jl_atomic_store_release(&t->suspend_page, addr);
+    return 1;
 }
 
 void jl_safepoint_init(void)
@@ -100,9 +135,9 @@ void jl_safepoint_init(void)
     // jl_page_size isn't available yet.
     size_t pgsz = jl_getpagesize();
 #ifdef _OS_WINDOWS_
-    char *addr = (char*)VirtualAlloc(NULL, pgsz * 4, MEM_COMMIT, PAGE_READONLY);
+    char *addr = (char*)VirtualAlloc(NULL, pgsz * 3, MEM_COMMIT, PAGE_READONLY);
 #else
-    char *addr = (char*)mmap(0, pgsz * 4, PROT_READ,
+    char *addr = (char*)mmap(0, pgsz * 3, PROT_READ,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (addr == MAP_FAILED)
         addr = NULL;
@@ -112,24 +147,28 @@ void jl_safepoint_init(void)
         jl_gc_debug_fprint_critical_error(ios_safe_stderr);
         abort();
     }
-//    // If we able to skip past the faulting safepoint instruction conditionally,
-//    // then we can make this safepoint page unconditional. But otherwise we
-//    // only enable this page when required, though it gives us less
-//    // fine-grained control over individual resume.
-//    char *pageaddr = addr + pgsz * 3;
-//#ifdef _OS_WINDOWS_
-//    DWORD old_prot;
-//    VirtualProtect(pageaddr, pgsz, PAGE_NOACCESS, &old_prot);
-//#else
-//    int r = mprotect(pageaddr, pgsz, PROT_NONE);
-//    (void)r; //if (r) perror("mprotect");
-//#endif
     // The signal page is for the gc safepoint.
     // The page before it is the legacy (never armed) SIGINT page.
     jl_safepoint_pages = addr;
 }
 
-extern void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_threads) JL_CANSAFEPOINT
+// Sleep until a mutator makes progress or it is time to report a straggler.
+static int wait_for_safepoint(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    int ret = 0;
+    uv_mutex_lock(&safepoint_lock);
+    if (jl_atomic_load_relaxed(&t->gc_state) == JL_GC_STATE_UNSAFE) {
+        int timeout = jl_options.timeout_for_safepoint_straggler_s;
+        if (timeout == -1)
+            uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+        else
+            ret = uv_cond_timedwait(&safepoint_cond_begin, &safepoint_lock, timeout * 1000000000LL);
+    }
+    uv_mutex_unlock(&safepoint_lock);
+    return ret;
+}
+
+static void wait_for_the_world(jl_ptls_t *gc_all_tls_states, int gc_n_threads, jl_ptls_t skip, int wake_uv) JL_CANSAFEPOINT
 {
     JL_TIMING(GC, GC_Stop);
 #ifdef USE_TRACY
@@ -138,11 +177,11 @@ extern void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_thre
 #endif
     assert(gc_n_threads);
     int is_mutator = jl_get_pgcstack() != NULL;
-    if (gc_n_threads > 1 || !is_mutator)
+    if (wake_uv && (gc_n_threads > 1 || !is_mutator))
         jl_wake_libuv();
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls2 = gc_all_tls_states[i];
-        if (ptls2 != NULL) {
+        if (ptls2 != NULL && ptls2 != skip) {
             // This acquire load pairs with the release stores
             // in the signal handler of safepoint so we are sure that
             // all the stores on those threads are visible.
@@ -150,40 +189,20 @@ extern void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_thre
             // (in jl_gc_state_set), but we may want to use signals to flush the
             // memory operations on those threads lazily instead.
             while (!jl_atomic_load_relaxed(&ptls2->gc_state) || !jl_atomic_load_acquire(&ptls2->gc_state)) {
-                // Use system mutexes rather than spin locking to minimize wasted CPU time
-                // while we wait for other threads reach a safepoint.
-                // This is particularly important when run under rr.
-                if (jl_options.timeout_for_safepoint_straggler_s == -1) { // timeout was not specified: no need to dump the backtrace
-                    uv_mutex_lock(&safepoint_lock);
-                    if (!jl_atomic_load_relaxed(&ptls2->gc_state)) {
-                        uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+                if (wait_for_safepoint(ptls2) == UV_ETIMEDOUT) {
+                    jl_safe_printf("===== Thread %d failed to reach safepoint after %d seconds, printing backtrace below =====\n", ptls2->tid + 1, jl_options.timeout_for_safepoint_straggler_s);
+                    if (jl_get_pgcstack() == NULL) {
+                        // Not a Julia thread (e.g. an MMTk GC worker) -- no ptls/bt_data to
+                        // record a backtrace into, so just report that instead.
+                        jl_safe_printf("(backtrace unavailable: the thread waiting for this safepoint is not a Julia thread)\n");
                     }
-                    uv_mutex_unlock(&safepoint_lock);
-                }
-                else {
-                    const int64_t timeout = jl_options.timeout_for_safepoint_straggler_s * 1000000000LL; // convert to nanoseconds
-                    int ret = 0;
-                    uv_mutex_lock(&safepoint_lock);
-                    if (!jl_atomic_load_relaxed(&ptls2->gc_state)) {
-                        ret = uv_cond_timedwait(&safepoint_cond_begin, &safepoint_lock, timeout);
-                    }
-                    uv_mutex_unlock(&safepoint_lock);
-                    // If we woke up because of a timeout, print the backtrace of the straggler
-                    if (ret == UV_ETIMEDOUT) {
-                        jl_safe_printf("===== Thread %d failed to reach safepoint after %d seconds, printing backtrace below =====\n", ptls2->tid + 1, jl_options.timeout_for_safepoint_straggler_s);
-                        if (jl_get_pgcstack() == NULL) {
-                            // Not a Julia thread (e.g. an MMTk GC worker) -- no ptls/bt_data to
-                            // record a backtrace into, so just report that instead.
-                            jl_safe_printf("(backtrace unavailable: the thread waiting for this safepoint is not a Julia thread)\n");
-                        }
-                        else {
-                            // Try to record the backtrace of the straggler using `jl_try_record_thread_backtrace`
-                            jl_ptls_t ptls = jl_current_task->ptls;
-                            size_t bt_size = jl_try_record_thread_backtrace(ptls2, ptls->bt_data, JL_MAX_BT_SIZE);
-                            // Print the backtrace of the straggler
-                            for (size_t i = 0; i < bt_size; i += jl_bt_entry_size(ptls->bt_data + i)) {
-                                jl_fprint_bt_entry_codeloc(ios_safe_stderr, ptls->bt_data + i);
-                            }
+                    else {
+                        // Try to record the backtrace of the straggler using `jl_try_record_thread_backtrace`
+                        jl_ptls_t ptls = jl_current_task->ptls;
+                        size_t bt_size = jl_try_record_thread_backtrace(ptls2, ptls->bt_data, JL_MAX_BT_SIZE);
+                        // Print the backtrace of the straggler
+                        for (size_t i = 0; i < bt_size; i += jl_bt_entry_size(ptls->bt_data + i)) {
+                            jl_fprint_bt_entry_codeloc(ios_safe_stderr, ptls->bt_data + i);
                         }
                     }
                 }
@@ -192,79 +211,215 @@ extern void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_thre
     }
 }
 
-int jl_safepoint_start_gc(jl_task_t *ct)
+extern void jl_gc_wait_for_the_world(jl_ptls_t *threads, int n) JL_CANSAFEPOINT
 {
-    // The thread should have just set this before entry
-    assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) == JL_GC_STATE_WAITING);
-    uv_mutex_lock(&safepoint_lock);
-    uv_cond_broadcast(&safepoint_cond_begin);
-    // make sure we are permitted to run GC now (we might be required to stop instead)
-    while (jl_atomic_load_relaxed(&ct->ptls->suspend_count)) {
-        uv_mutex_unlock(&safepoint_lock);
-        jl_safepoint_wait_thread_resume(ct);
-        uv_mutex_lock(&safepoint_lock);
-    }
-    // In case multiple threads enter the GC at the same time, only allow
-    // one of them to actually run the collection. We can't just let the
-    // master thread do the GC since it might be running unmanaged code
-    // and can take arbitrarily long time before hitting a safe point.
-    uint32_t running = 0;
-    if (!jl_atomic_cmpswap(&jl_gc_running, &running, 1)) {
-        uv_mutex_unlock(&safepoint_lock);
-        jl_safepoint_wait_gc(ct);
-        return 0;
-    }
-    // Foreign thread adoption disables the GC and waits for it to finish, however, that may
-    // introduce a race between it and this thread checking if the GC is enabled and only
-    // then setting jl_gc_running. To avoid that, check again now that we won that race.
-    if (!jl_gc_is_globally_enabled()) {
-        jl_atomic_store_release(&jl_gc_running, 0);
-        uv_mutex_unlock(&safepoint_lock);
-        return 0;
-    }
-    jl_safepoint_enable(1);
-    jl_safepoint_enable(2);
-    jl_safepoint_enable(3);
-    uv_mutex_unlock(&safepoint_lock);
-    return 1;
+    wait_for_the_world(threads, n, NULL, 1);
 }
 
-// Arm the GC safepoint on behalf of a GC worker thread -- one that is not itself a registered
-// Julia mutator (no `ptls`/`jl_current_task` of its own) and is never among the threads a pause
-// stops. Used by third-party GC backends (e.g. MMTk). Only one GC thread should call this per pause.
-//
-// This is `jl_safepoint_start_gc` without the parts that only make sense for a mutator calling
-// on its own behalf: there is no `ct`/`suspend_count` to check, and no need to retry-or-defer on
-// `jl_gc_running`, since the caller is already guaranteed unique.
+// Called with safepoint_lock held and gc_state == WAITING. On return
+// either publish reentry under the lock or poll after restoring UNSAFE.
+static void wait_for_resume(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    assert(jl_atomic_load_relaxed(&t->gc_state) == JL_GC_STATE_WAITING);
+    if (!t->locks.len && jl_atomic_load_relaxed(&t->deferred_stops)) {
+        if (deferred(t, DEFER_PAUSE)) {
+            assert(pending_unlocks > 0);
+            pending_unlocks--;
+        }
+        jl_atomic_store_relaxed(&t->deferred_stops, 0);
+    }
+    uv_cond_broadcast(&safepoint_cond_begin);
+    // A stop can arrive while we are waiting for another one. Test both
+    // requests together, including after every wakeup. Only the pause
+    // owner can grant a lock holder permission to retry a shared poll.
+    while ((pause_active && !deferred(t, DEFER_PAUSE)) || must_wait(t))
+        uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
+    if (t->suspend_count) {
+        assert(t->suspend_lock_aware && t->locks.len);
+        set_deferred(t, DEFER_THREAD, 1);
+    }
+    // Anyone can arm a private page, but only its target disarms it, here.
+    // A remote resume cannot tell whether the target already loaded the
+    // private address for a GC state transition and is about to read it
+    // during a collection.
+    char *private_page = jl_atomic_load_relaxed(&t->suspend_page);
+    if (private_page && jl_atomic_load_relaxed(&t->safepoint) == (size_t*)private_page + 1) {
+        update_safepoint(t);
+        assert(jl_atomic_load_relaxed(&t->safepoint) != (size_t*)private_page + 1);
+        set_poll_trap(private_page, jl_page_size, 0);
+    }
+}
+
+static void start_pause(jl_ptls_t owner) JL_NOTSAFEPOINT
+{
+    assert(!pause_active);
+    pause_active = 1;
+    pause_owner = owner;
+    if (owner)
+        update_safepoint(owner);
+    set_gc_poll_trap(1);
+}
+
+int jl_safepoint_start_gc(jl_task_t *ct)
+{
+    uv_mutex_lock(&safepoint_lock);
+    int concurrent = pause_active;
+    wait_for_resume(ct->ptls);
+    // A concurrent collection satisfies this request. Foreign thread
+    // adoption can also disable GC before we acquire safepoint_lock.
+    int collect = !concurrent && !pause_active && jl_gc_is_globally_enabled();
+    if (collect)
+        start_pause(NULL);
+    uv_mutex_unlock(&safepoint_lock);
+    return collect;
+}
+
+// Third-party GC workers (e.g. MMTk) have no mutator state to wait in. The
+// backend must ensure that only one worker requests the pause.
 void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT
 {
     uv_mutex_lock(&safepoint_lock);
-    uint32_t running = 0;
-    int won = jl_atomic_cmpswap(&jl_gc_running, &running, 1);
-    if (!won) {
+    if (pause_active) {
         // Must never happen: the caller guarantees exactly one worker thread calls this per pause.
         jl_safe_printf("jl_safepoint_start_gc_from_gc_thread must have no concurrent caller\n");
         abort();
     }
-    jl_safepoint_enable(1);
-    jl_safepoint_enable(2);
-    jl_safepoint_enable(3);
+    start_pause(NULL);
     uv_mutex_unlock(&safepoint_lock);
+}
+
+static void end_pause(jl_ptls_t owner) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&safepoint_lock);
+    assert(pause_active);
+    // Need to reset the page protection before resetting the flag since
+    // the thread will trigger a segfault immediately after returning from
+    // the signal handler.
+    set_gc_poll_trap(0);
+    assert(owner == pause_owner);
+    if (owner) {
+        pause_owner = NULL;
+        update_safepoint(owner);
+    }
+    pause_active = 0;
+    uv_cond_broadcast(&safepoint_cond_begin); // individual waitstates 2 and 3
+    uv_mutex_unlock(&safepoint_lock);
+    uv_cond_broadcast(&safepoint_cond_end);
 }
 
 void jl_safepoint_end_gc(void)
 {
-    assert(jl_atomic_load_relaxed(&jl_gc_running));
+    end_pause(NULL);
+}
+
+static int try_start_mutator_pause(jl_ptls_t self) JL_NOTSAFEPOINT
+{
     uv_mutex_lock(&safepoint_lock);
-    // Need to reset the page protection before resetting the flag since
-    // the thread will trigger a segfault immediately after returning from
-    // the signal handler.
-    jl_safepoint_disable(3);
-    jl_safepoint_disable(2);
-    jl_safepoint_disable(1);
-    jl_atomic_store_release(&jl_gc_running, 0);
+    assert(pause_owner != self);
+    if (pause_active || must_wait(self) ||
+        jl_atomic_load_acquire(&jl_adopting_threads)) {
+        uv_mutex_unlock(&safepoint_lock);
+        return 0;
+    }
+    start_pause(self);
     uv_mutex_unlock(&safepoint_lock);
-    uv_cond_broadcast(&safepoint_cond_end);
+    return 1;
+}
+
+// Only the pause owner accesses this.
+static int pause_gc_enabled;
+
+enum unlock_result {
+    NO_LOCKS_HELD,  // every mutator is stopped outside runtime locks
+    LOCKS_RELEASED, // lock holders ran to their last unlock: handshake again
+    UNLOCK_BLOCKED, // an ordinary individual stop holds a lock holder
+};
+
+static enum unlock_result wait_for_unlocks(jl_ptls_t *threads, int n) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&safepoint_lock);
+    assert(!pending_unlocks && !pause_conflict);
+    for (int i = 0; i < n; i++) {
+        jl_ptls_t t = threads[i];
+        if (t && t->locks.len) {
+            set_deferred(t, DEFER_PAUSE, 1);
+            pending_unlocks++;
+            if (must_wait(t))
+                pause_conflict = 1;
+        }
+    }
+    if (!pending_unlocks) {
+        uv_mutex_unlock(&safepoint_lock);
+        return NO_LOCKS_HELD;
+    }
+    if (!pause_conflict) {
+        set_gc_poll_trap(0);
+        uv_cond_broadcast(&safepoint_cond_end);
+        while (pending_unlocks && !pause_conflict)
+            uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+        set_gc_poll_trap(1);
+    }
+    if (pause_conflict) {
+        for (int i = 0; i < n; i++)
+            if (threads[i])
+                set_deferred(threads[i], DEFER_PAUSE, 0);
+        pending_unlocks = pause_conflict = 0;
+        uv_mutex_unlock(&safepoint_lock);
+        return UNLOCK_BLOCKED;
+    }
+    uv_mutex_unlock(&safepoint_lock);
+    return LOCKS_RELEASED;
+}
+
+// Use a GC handshake to inspect stable lock stacks. Keep ownership of the
+// rendezvous throughout, including while the pages are readable for threads
+// releasing locks. Only marked waiters may leave the rendezvous.
+// A GC-safe thread can reenter while stops are deferred, so always
+// handshake again.
+int jl_safepoint_suspend_all_threads(jl_task_t *ct, int flags)
+{
+    if (flags & ~JL_SUSPEND_LOCK_AWARE)
+        return 0;
+    int lock_aware = flags != 0;
+    jl_ptls_t self = ct->ptls;
+    assert(!lock_aware || !self->locks.len);
+    assert(jl_atomic_load_relaxed(&self->gc_state) == JL_GC_STATE_UNSAFE);
+    // The owner may allocate, but must not collect or run finalizers.
+    int gc_enabled = jl_gc_enable(0);
+    self->finalizers_inhibited++;
+    int wake_uv = !jl_mutex_held(&jl_uv_mutex);
+    while (!try_start_mutator_pause(self))
+        jl_set_gc_and_wait(ct);
+    pause_gc_enabled = gc_enabled;
+    // Don't let a thread with a deferred stop block in uv_run holding jl_uv_mutex.
+    jl_atomic_fetch_add_relaxed(&jl_uv_n_waiters, 1);
+    jl_fence();
+    int n = jl_atomic_load_acquire(&jl_n_threads);
+    jl_ptls_t *threads = jl_atomic_load_relaxed(&jl_all_tls_states);
+    enum unlock_result unlocks;
+    do {
+        wait_for_the_world(threads, n, self, wake_uv);
+        unlocks = lock_aware ? wait_for_unlocks(threads, n) : NO_LOCKS_HELD;
+        if (unlocks == LOCKS_RELEASED)
+            jl_fence();
+    } while (unlocks == LOCKS_RELEASED);
+    jl_atomic_fetch_add_relaxed(&jl_uv_n_waiters, -1);
+    if (unlocks == UNLOCK_BLOCKED) {
+        jl_safepoint_resume_all_threads(ct);
+        return 0;
+    }
+    return 1;
+}
+
+void jl_safepoint_resume_all_threads(jl_task_t *ct)
+{
+    jl_ptls_t self = ct->ptls;
+    int gc_enabled = pause_gc_enabled;
+    end_pause(self);
+    self->finalizers_inhibited--;
+    jl_gc_safepoint_(self); // honor any pending individual suspension
+    if (gc_enabled)
+        jl_gc_enable(1);
 }
 
 // `jl_gc_safe_enter` for a thread that is no longer a mutator with a valid current task
@@ -275,8 +430,23 @@ void jl_gc_safe_enter_from_nonmutator(jl_ptls_t ptls) JL_NO_SAFEPOINT_ANALYSIS
     jl_atomic_store_release(&ptls->gc_state, JL_GC_STATE_SAFE);
     uv_mutex_lock(&safepoint_lock);
     uv_cond_broadcast(&safepoint_cond_begin);
+    while (pause_active)
+        uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
     uv_mutex_unlock(&safepoint_lock);
-    jl_safepoint_wait_gc(NULL);
+}
+
+// Don't poll between publishing WAITING and restoring the original state:
+// from a signal handler the poll would fault again.
+static void wait_at_safepoint(jl_ptls_t t) JL_NOTSAFEPOINT
+{
+    int8_t state = jl_atomic_load_relaxed(&t->gc_state);
+    jl_atomic_store_release(&t->gc_state, JL_GC_STATE_WAITING);
+    uv_mutex_lock(&safepoint_lock);
+    wait_for_resume(t);
+    // Publish reentry under the same lock used to start either stop.
+    // The fault retries its original address, which may no longer be our poll.
+    jl_atomic_store_release(&t->gc_state, state);
+    uv_mutex_unlock(&safepoint_lock);
 }
 
 void jl_set_gc_and_wait(jl_task_t *ct)
@@ -285,17 +455,11 @@ void jl_set_gc_and_wait(jl_task_t *ct)
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
 #endif
-    // reading own gc state doesn't need atomic ops since no one else
-    // should store to it.
-    int8_t state = jl_atomic_load_relaxed(&ct->ptls->gc_state);
-    jl_atomic_store_release(&ct->ptls->gc_state, JL_GC_STATE_WAITING);
-    uv_mutex_lock(&safepoint_lock);
-    uv_cond_broadcast(&safepoint_cond_begin);
-    uv_mutex_unlock(&safepoint_lock);
-    jl_safepoint_wait_gc(ct);
-    jl_gc_notify_task_resume(ct);
-    jl_atomic_store_release(&ct->ptls->gc_state, state);
-    jl_safepoint_wait_thread_resume(ct); // block in thread-suspend now if requested, after clearing the gc_state
+    {
+        JL_TIMING_SUSPEND_TASK(GC_SAFEPOINT, ct);
+        wait_at_safepoint(ct->ptls);
+        jl_gc_notify_task_resume(ct);
+    }
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif
@@ -314,7 +478,7 @@ void jl_set_gc_and_wait(jl_task_t *ct)
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
 {
     uv_mutex_lock(&safepoint_lock);
-    while (jl_atomic_load_acquire(&jl_gc_running))
+    while (pause_active)
         uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
 }
 
@@ -323,73 +487,35 @@ void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
     uv_mutex_unlock(&safepoint_lock);
 }
 
-// this is the core of jl_set_gc_and_wait
-void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
+// An unregistered thread has no poll address and cannot be individually suspended.
+void jl_safepoint_wait_gc(void) JL_NOTSAFEPOINT
 {
-    if (ct) {
-        JL_TIMING_SUSPEND_TASK(GC_SAFEPOINT, ct);
-        // The thread should have set this already
-        assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) != JL_GC_STATE_UNSAFE);
-    }
-    // Use normal volatile load in the loop for speed until GC finishes.
-    // Then use an acquire load to make sure the GC result is visible on this thread.
-    while (jl_atomic_load_relaxed(&jl_gc_running) || jl_atomic_load_acquire(&jl_gc_running)) {
-        // Use system mutexes rather than spin locking to minimize wasted CPU
-        // time on the idle cores while we wait for the GC to finish.
-        // This is particularly important when run under rr.
-        uv_mutex_lock(&safepoint_lock);
-        if (jl_atomic_load_relaxed(&jl_gc_running))
-            uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
-        uv_mutex_unlock(&safepoint_lock);
-    }
-    if (ct != NULL)
-        jl_gc_notify_task_resume(ct);
+    jl_safepoint_exclude_gc_begin();
+    jl_safepoint_exclude_gc_end();
 }
 
-// equivalent to jl_set_gc_and_wait, but waiting on resume-thread lock instead
-void jl_safepoint_wait_thread_resume(jl_task_t *ct)
+static void wait_for_suspend(jl_ptls_t t, uint32_t generation, int waitstate) JL_NOTSAFEPOINT
 {
-    // n.b. we do not permit a fast-path here that skips the lock acquire since
-    // we otherwise have no synchronization point to ensure that this thread
-    // will observe the change to the safepoint, even though the other thread
-    // might have already observed our gc_state.
-    // if (!jl_atomic_load_relaxed(&ct->ptls->suspend_count)) return;
-    int8_t state = jl_atomic_load_relaxed(&ct->ptls->gc_state);
-    jl_atomic_store_release(&ct->ptls->gc_state, JL_GC_STATE_WAITING);
-    uv_mutex_lock(&ct->ptls->sleep_lock);
-    if (jl_atomic_load_relaxed(&ct->ptls->suspend_count)) {
-        // defer this broadcast until we determine whether uv_cond_wait is really going to be needed
-        uv_mutex_unlock(&ct->ptls->sleep_lock);
-        uv_mutex_lock(&safepoint_lock);
-        uv_cond_broadcast(&safepoint_cond_begin);
-        uv_mutex_unlock(&safepoint_lock);
-        uv_mutex_lock(&ct->ptls->sleep_lock);
-        while (jl_atomic_load_relaxed(&ct->ptls->suspend_count))
-            uv_cond_wait(&ct->ptls->wake_signal, &ct->ptls->sleep_lock);
+    // A caller waiting for a mutator must itself permit GC. Publish the new
+    // poll address before accepting a passive GC-safe acknowledgment. The
+    // heavy barrier pairs with the compiler fence on GC state transitions.
+    // A thread going to sleep either publishes SAFE before we check or
+    // polls the protected page before sleeping. No sleep_lock is needed.
+    // Some platforms interrupt other threads here, so drop safepoint_lock first.
+    jl_membarrier();
+    uv_mutex_lock(&safepoint_lock);
+    while (t->suspend_generation == generation && t->suspend_count) {
+        int8_t gc = jl_atomic_load_acquire(&t->gc_state);
+        // jl_delete_thread clears current_task before publishing SAFE and
+        // waking us. A deleted thread will never poll again to enter WAITING.
+        if (gc != JL_GC_STATE_UNSAFE &&
+            (waitstate < 3 || gc == JL_GC_STATE_WAITING || !jl_atomic_load_relaxed(&t->current_task)) &&
+            (waitstate == 1 || !pause_active) &&
+            (!t->suspend_lock_aware || (!deferred(t, DEFER_THREAD) && !t->locks.len)))
+            break;
+        uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
     }
-    // must exit gc while still holding the sleep_lock, so we know other
-    // threads in jl_safepoint_suspend_thread will observe this thread in the
-    // correct GC state, and not still stuck in JL_GC_STATE_WAITING
-    jl_atomic_store_release(&ct->ptls->gc_state, state);
-    uv_mutex_unlock(&ct->ptls->sleep_lock);
-    jl_gc_notify_task_resume(ct);
-}
-// This takes the sleep lock and puts the thread in GC_SAFE
-void jl_safepoint_take_sleep_lock(jl_ptls_t ptls)
-{
-    uv_mutex_lock(&ptls->sleep_lock);
-    if (jl_atomic_load_relaxed(&ptls->suspend_count)) {
-        // This dance with the locks is because we are not allowed to hold both these locks at the same time
-        // This avoids a situation where  jl_safepoint_suspend_thread loads our GC state and sees GC_UNSAFE
-        // But we are in the process of becoming GC_SAFE, and also trigger the old safepoint, this causes us
-        // to go sleep in scheduler and the suspender thread to go to sleep in safepoint_cond_begin meaning we hang
-        // To avoid this we do the broadcast below to force it to observe the new gc_state
-        uv_mutex_unlock(&ptls->sleep_lock);
-        uv_mutex_lock(&safepoint_lock);
-        uv_cond_broadcast(&safepoint_cond_begin);
-        uv_mutex_unlock(&safepoint_lock);
-        uv_mutex_lock(&ptls->sleep_lock);
-    }
+    uv_mutex_unlock(&safepoint_lock);
 }
 
 // n.b. suspended threads may still run in the GC or GC safe regions
@@ -397,66 +523,61 @@ void jl_safepoint_take_sleep_lock(jl_ptls_t ptls)
 // waitstate = 0 : do not wait for suspend to finish
 // waitstate = 1 : wait for gc_state != 0 (JL_GC_STATE_WAITING or JL_GC_STATE_SAFE)
 // waitstate = 2 : wait for gc_state != 0 (JL_GC_STATE_WAITING or JL_GC_STATE_SAFE) and that GC is not running on that thread
-// waitstate = 3 : wait for full suspend (gc_state == JL_GC_STATE_WAITING) -- this may never happen if thread is sleeping currently
+// waitstate = 3 : wait until the thread is waiting or deleted. A sleeping thread may never poll.
 // if another thread comes along and calls jl_safepoint_resume, we also return early
 // return new suspend count on success, 0 on failure
 int jl_safepoint_suspend_thread(int tid, int waitstate)
 {
-    if (0 > tid || tid >= jl_atomic_load_acquire(&jl_n_threads))
+    if (0 > tid || tid >= jl_atomic_load_acquire(&jl_n_threads) || (waitstate & ~7))
         return 0;
+    int aware = (waitstate & JL_SUSPEND_LOCK_AWARE) != 0;
+    waitstate &= 3;
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
     jl_task_t *ct2 = ptls2 ? jl_atomic_load_relaxed(&ptls2->current_task) : NULL;
     if (ct2 == NULL) {
         // this thread is not alive yet or already dead
         return 0;
     }
+    jl_task_t *ct = jl_get_current_task();
+    if (waitstate && ct && (ct->ptls == ptls2 || (aware && ct->ptls->locks.len)))
+        return 0;
     uv_mutex_lock(&safepoint_lock);
-    uv_mutex_lock(&ptls2->sleep_lock);
-    int16_t suspend_count = jl_atomic_load_relaxed(&ptls2->suspend_count) + 1;
-    jl_atomic_store_relaxed(&ptls2->suspend_count, suspend_count);
+    if (ptls2->suspend_count == INT16_MAX ||
+        (ptls2->suspend_count && ptls2->suspend_lock_aware != aware) ||
+        !ensure_suspend_page(ptls2)) {
+        uv_mutex_unlock(&safepoint_lock);
+        return 0;
+    }
+    int suspend_count = ++ptls2->suspend_count;
     if (suspend_count == 1) { // first to suspend
-        jl_safepoint_enable(3);
-        jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size * 3 + sizeof(void*)));
+        ptls2->suspend_lock_aware = aware;
+        ptls2->suspend_generation++;
+        set_poll_trap(jl_atomic_load_relaxed(&ptls2->suspend_page), jl_page_size, 1);
+        update_safepoint(ptls2);
+        if (!aware && deferred(ptls2, DEFER_PAUSE)) {
+            pause_conflict = 1;
+            uv_cond_broadcast(&safepoint_cond_begin);
+        }
         if (jl_atomic_load(&_threadedregion) != 0 || tid == jl_atomic_load_relaxed(&io_loop_tid))
             jl_wake_libuv(); // our integration with libuv right now doesn't handle except by waking it
     }
-    uv_mutex_unlock(&ptls2->sleep_lock);
-    if (suspend_count == 1) {
-        // The heavy half of an asymmetric fence, whose light half is the compiler-only
-        // fence between the `gc_state` store and the safepoint load in `jl_gc_state_set`:
-        // either that thread's next poll reads the new `safepoint`, or the loads below see
-        // its new `gc_state`. The `mprotect` above cannot serve, for it precedes the
-        // `safepoint` store and is skipped when page 3 is already protected. Without this,
-        // both sides may read the old values, and the wait below sleeps on a thread that
-        // has already passed into a gc-safe call.
-        jl_membarrier();
-    }
+    uint32_t generation = ptls2->suspend_generation;
+    uv_mutex_unlock(&safepoint_lock);
     if (waitstate) {
         // wait for suspend (or another thread to call resume)
-        if (waitstate >= 2) {
-            // We currently cannot distinguish if a thread is helping run GC or
-            // not, so assume it is running GC and wait for GC to finish first.
-            // It will be unable to reenter helping with GC because we have
-            // changed its safepoint page.
-            uv_mutex_unlock(&safepoint_lock);
-            jl_set_gc_and_wait(jl_current_task);
-            uv_mutex_lock(&safepoint_lock);
+        if (ct) {
+            int8_t state = jl_gc_safe_enter(ct->ptls);
+            wait_for_suspend(ptls2, generation, waitstate);
+            jl_gc_safe_leave(ct->ptls, state);
         }
-        while (jl_atomic_load_acquire(&ptls2->suspend_count) != 0) {
-            int8_t state2 = jl_atomic_load_acquire(&ptls2->gc_state);
-            if (waitstate <= 2 && state2 != JL_GC_STATE_UNSAFE)
-                break;
-            if (waitstate == 3 && state2 == JL_GC_STATE_WAITING)
-                break;
-            uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+        else {
+            wait_for_suspend(ptls2, generation, waitstate);
         }
     }
-    uv_mutex_unlock(&safepoint_lock);
     return suspend_count;
 }
 
 // return old suspend count on success, 0 on failure
-// n.b. threads often do not resume until after all suspended threads have been resumed!
 int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT
 {
     if (0 > tid || tid >= jl_atomic_load_acquire(&jl_n_threads))
@@ -468,22 +589,15 @@ int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT
         return 0;
     }
     uv_mutex_lock(&safepoint_lock);
-    uv_mutex_lock(&ptls2->sleep_lock);
-    int16_t suspend_count = jl_atomic_load_relaxed(&ptls2->suspend_count);
+    int suspend_count = ptls2->suspend_count;
+    if (suspend_count != 0)
+        ptls2->suspend_count--;
     if (suspend_count == 1) { // last to unsuspend
-        if (tid == 0)
-            jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size));
-        else
-            jl_atomic_store_relaxed(&ptls2->safepoint, (size_t*)(jl_safepoint_pages + jl_page_size * 2 + sizeof(void*)));
-        uv_cond_signal(&ptls2->wake_signal);
+        set_deferred(ptls2, DEFER_THREAD, 0);
+        // Leave any private poll armed until the target checks for GC.
         uv_cond_broadcast(&safepoint_cond_begin);
+        uv_cond_broadcast(&safepoint_cond_end);
     }
-    if (suspend_count != 0) {
-        jl_atomic_store_relaxed(&ptls2->suspend_count, suspend_count - 1);
-        if (suspend_count == 1)
-            jl_safepoint_disable(3);
-    }
-    uv_mutex_unlock(&ptls2->sleep_lock);
     uv_mutex_unlock(&safepoint_lock);
     return suspend_count;
 }
