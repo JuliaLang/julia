@@ -310,6 +310,17 @@ end
 end
 end
 
+# The only pointer of an element is more than a batch of the array scan into it on 32-bit.
+struct FarPointerElem
+    pad::NTuple{8000,Int32}
+    p::Any
+end
+@testset "old array of elements with a far pointer" begin
+    a = Vector{FarPointerElem}(undef, 4)
+    GC.gc(true); GC.gc(true); GC.gc(true)
+    @test length(a) == 4
+end
+
 @testset "Base.GC docstrings" begin
     @test isempty(Docs.undocumented_names(GC))
 end
