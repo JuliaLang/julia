@@ -666,23 +666,21 @@ function valid_semver_bound(s::AbstractString)
     return digit
 end
 
-_semver_space(char) = isspace(char) || char == '\u180e'
-
 function semver_interval(ver::AbstractString)
     dash = findfirst('-', ver)
     if dash !== nothing
         lower = SubString(ver, 1, prevind(ver, dash))
         upper = SubString(ver, dash + 1)
         !isempty(lower) && !isempty(upper) || return nothing
-        _semver_space(last(lower)) && _semver_space(first(upper)) || return nothing
-        lower, upper = rstrip(_semver_space, lower), lstrip(_semver_space, upper)
+        isspace(last(lower)) && isspace(first(upper)) || return nothing
+        lower, upper = rstrip(lower), lstrip(upper)
         valid_semver_bound(lower) && valid_semver_bound(upper) || return nothing
         return VersionRange(parse_version_bound(Int, lower), parse_version_bound(Int, upper))
     end
 
     for op in ("<", "=", ">=", "≥")
         if startswith(ver, op)
-            value = lstrip(_semver_space, chopprefix(ver, op))
+            value = lstrip(chopprefix(ver, op))
             value = chopprefix(value, "v")
             valid_semver_bound(value) || return nothing
             return inequality_interval(op, parse_version_bound(Int, value))

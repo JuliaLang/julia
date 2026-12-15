@@ -284,9 +284,6 @@ end
     end
     @test semver_spec("v1.2\t-\tv2") == VersionSpec("1.2 - 2")
     @test semver_spec("~v1.2, ≥ v2") == VersionSpec(["1.2", "2.0.0-*"])
-    @test semver_spec(">=\u180e1.2") == semver_spec(">=1.2")
-    @test semver_spec("1\u180e-\u180e2") == semver_spec("1 - 2")
-    @test semver_spec("\u180e1"; throw=false) === nothing
 
     @test v"1.5.2" in semver_spec("1.2.3")
     @test !(v"2.0.0" in semver_spec("1.2.3"))
