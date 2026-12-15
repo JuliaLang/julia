@@ -536,6 +536,9 @@ function _atexit(exitcode::Cint)
     # to minimize scheduler issues later
     ct = current_task()
     q = ct.queue; q === nothing || list_deletefirst!(q::IntrusiveLinkedList{Task}, ct)
+    return _run_atexit_hooks(exitcode)
+end
+function _run_atexit_hooks(exitcode::Cint)
     # Don't hold the lock around the iteration, just in case any other thread executing in
     # parallel tries to register a new atexit hook while this is running. We don't want to
     # block that thread from proceeding, and we can allow it to register its hook which we
@@ -584,9 +587,13 @@ function init_build_rng()
     nothing
 end
 
+# set while the runtime is set up by `__init_build`
+global _build_initialized::Bool = false
+
 # Limited equivalent to `__init__` that sets up enough of the runtime to run top-level
 # code "normally".
 function __init_build()
+    global _build_initialized = true
     global _atexit_hooks_finished = false
     init_build_rng()
     Sys.__init_build()
@@ -600,8 +607,10 @@ function __init_build()
 end
 
 # Modifications to the global heap from __init_build() are (mostly) reversed
-# here, to avoid polluting the image.
+# here, to avoid polluting the image. This does nothing if they are reversed already.
 function __uninit_build()
+    _build_initialized || return nothing
+    global _build_initialized = false
     uninit_toml_cache()
     uninit_exec_options()
     uninit_args()
@@ -612,6 +621,13 @@ function __uninit_build()
     uninit_depot_path()
     uninit_stdio()
     Sys.__uninit_build()
+    nothing
+end
+
+# Runs the `atexit` hooks, then undoes `__init_build()`, before an image is written
+function __finish_build()
+    _run_atexit_hooks(Cint(0))
+    __uninit_build()
     nothing
 end
 
