@@ -936,18 +936,14 @@ static bool isLoadFromConstGV(LoadInst *LI, bool &task_local, PhiSet *seen)
     auto load_base = LI->getPointerOperand()->stripInBoundsOffsets();
     assert(load_base); // Static analyzer
     auto gv = dyn_cast<GlobalVariable>(load_base);
-    if (isLoadFromRootedRegion(LI)) {
+    // A load from a constant argument may have lost its `!invariant.load` when hoisted
+    if (isLoadFromRootedRegion(LI) || isConstantArgument(load_base)) {
         if (gv)
             return true;
         return isLoadFromConstGV(load_base, task_local, seen);
     }
     if (gv)
         return isConstGV(gv);
-    // A hoisted load is stripped of its `!invariant.load`, and yet its argument remains constant.
-    if (isConstantArgument(load_base)) {
-        task_local = true;
-        return true;
-    }
     return false;
 }
 
