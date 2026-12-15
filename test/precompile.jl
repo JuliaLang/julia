@@ -28,6 +28,94 @@ using .ConflictingBindings
     @test Base.object_build_id(Base) == Base.module_build_id(Base)
 end
 
+# Run an initializer during compilation and check the saved graph before replaying it on load.
+precompile_test_harness("module binding snapshots") do dir
+    write(joinpath(dir, "SnapshotGroup.jl"), """
+        module SnapshotGroup
+        module Early
+        global slot::Int
+        global old = Ref(42)
+        const shared = Ref(0)
+        global alias = shared
+        const data = [10, 20, 30, 40]
+        const matrix = reshape(data, 2, 2)
+        const tail = view(data, 2:4)
+        const tags = Union{Int, Nothing}[1, nothing]
+        const cycle = Any[]
+        push!(cycle, cycle)
+        const nested = (Ref(3),)
+        let literal = Ref(5)
+            @eval f(x::Int) = \$literal
+        end
+        const mi = Base.method_instance(f, (Int,))
+        let literal = Ref(7)
+            @eval g(x::Int) = \$literal
+        end
+        const method = Base.method_instance(g, (Int,)).def
+        const saved_roots = method.roots
+        const number = BigInt(-1234)
+        const token = Base.CancellationTokenSource()
+        const weak = WeakRef(shared)
+        const before = Ref{Any}()
+        function __init__()
+            before[] = (isdefined(@__MODULE__, :slot), old[], alias === shared,
+                        shared[], copy(data), copy(tags), only(cycle) === cycle, nested[1][])
+            global slot = 1
+            global old = Ref(-1)
+            global alias = Ref(-2)
+            shared[] += 1
+            data[2] = -1
+            resize!(data, 1000)
+            tags[1] = nothing
+            cycle[1] = :changed
+            nested[1][] += 1
+        end
+        end
+        ccall(:jl_snapshot_modules, Cvoid, (Any,), Any[Early])
+        Early.__init__()
+        Early.f(1)[] = 11
+        Early.g(1)[] = 13
+        Base.GMP.MPZ.set_si!(Early.number, 42)
+        ccall(:jl_add_method_root, Cvoid, (Any, Any, Any), Early.method, Early, :late_root)
+        GC.gc()
+        module Later
+        import ..Early
+        const observed = Early.shared[]
+        const link = Any[Early.shared, Early.matrix]
+        end
+        ccall(:jl_snapshot_modules, Cvoid, (Any,), Any[Later])
+        empty!(Later.link)
+        const late = (Early.shared, Later.link)
+        GC.gc()
+        end
+        """)
+    pkg = Base.PkgId("SnapshotGroup")
+    Base.compilecache(pkg)
+    group = Base.require(pkg)
+    Base.invokelatest() do
+        early, later = group.Early, group.Later
+        @test early.before[] == (false, 42, true, 0, [10, 20, 30, 40],
+                                 Union{Int, Nothing}[1, nothing], true, 3)
+        @test early.mi === Base.method_instance(early.f, (Int,))
+        @test early.f(1)[] == 11
+        @test early.g(1)[] == 7
+        @test :late_root in early.method.roots
+        @test :late_root ∉ early.saved_roots
+        @test any(x -> x === early.g(1), early.saved_roots)
+        @test early.weak.value === early.shared
+        @test early.number == -1234
+        @test early.token isa Base.CancellationTokenSource
+        @test early.slot == 1
+        @test early.shared[] == 1
+        @test early.matrix[2, 1] == -1
+        @test parent(early.tail) === early.data
+        @test later.observed == 1
+        @test later.link[1] === early.shared === group.late[1]
+        @test later.link[2] === early.matrix
+        @test group.late[2] === later.link
+    end
+end
+
 # method root provenance
 
 rootid(m::Module) = Base.module_build_id(Base.parentmodule(m)) % UInt64

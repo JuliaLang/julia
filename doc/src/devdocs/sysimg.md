@@ -203,6 +203,44 @@ Commit the updated headers and update Julia's cpufeatures dependency. A
 `static_assert` in `src/processor.cpp` checks `TARGET_TABLES_LLVM_VERSION_MAJOR`
 against Julia's LLVM version, so mismatches are caught at build time.
 
+## Capturing module data during image construction
+
+The internal `jl_snapshot_modules` entry point lets a build driver save the data of
+a completed group of modules before running code that mutates it. The caller supplies
+a `Vector{Any}` of modules, including the desired submodules. Explicit capture
+does not invoke `__init__`.
+
+Capture and final heap serialization use the same mutator pause. The caller
+disables collection and finalizers and enters without runtime locks. The
+safepoint handshake stops other Julia mutators, then checks their `JL_LOCK`
+stacks. Threads parked without locks stay parked. Lock holders run until
+their last unlock or exception unwind. Threads in GC-safe code may reenter
+during this interval, so the owner repeats the handshake before accessing
+the heap. An independent thread suspension that prevents draining a lock
+causes capture to fail without revoking the suspension.
+The owner can allocate and acquire runtime locks during the pause. It must
+resume mutators before invoking Julia callbacks, including initializers.
+
+Julia locks such as `ReentrantLock` do not delay the pause. A snapshot can
+therefore observe an intermediate state of a user critical section. The
+build driver must still choose a meaningful capture boundary and coordinate
+any writers outside the Julia safepoint protocol.
+
+Each call extends one table for the build. The first visit saves a mutable global's
+value (including its unassigned state) and the contents of each reachable mutable
+data object. Constant bindings also contribute roots. Copies refer to the original
+identities, so later modules can refer to previously captured objects and observe
+their live contents during evaluation. The final serializer follows the saved edges
+and emits the captured data and any newly reached objects into one heap. Its usual
+reachability, relocation, and external image rules apply.
+
+References to runtime objects such as modules, methods, method instances and code
+instances are shallow. For example, saving a method leaves its root list available
+for compilation. If a user binding separately holds that list, the binding gets the
+captured vector and the method can get a current copy. Weak references retain their
+normal weak edges. Capture assumes stable binding declarations and provides no
+rollback of definitions made during initialization.
+
 ## Format specification
 
 Julia images contain a snapshot of the heap in a form that can be used directly

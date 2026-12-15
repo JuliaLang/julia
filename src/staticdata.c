@@ -713,13 +713,66 @@ static int effects_foldable(uint32_t effects)
 #define jl_queue_for_serialization(s, v) jl_queue_for_serialization_((s), (jl_value_t*)(v), 1)
 static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, int recursive) JL_CANSAFEPOINT JL_GC_DISABLED;
 
-static void visit_image_field(jl_serializer_state *s,
-                              jl_value_t **slot, int mutabl) JL_CANSAFEPOINT JL_GC_DISABLED
+// A build owns one identity table. Keys are live objects, values are shallow
+// copies whose edges still point to the original objects. A binding's entry
+// instead holds (partition, slot), including NULL for an unassigned slot.
+// Keep the table in a globally rooted cell so a rehash can replace it. The
+// image writer prunes global roots that aren't reachable from the image.
+static jl_array_t *snapshot_root JL_GLOBALLY_ROOTED;
+
+static jl_genericmemory_t *snapshot_table(void) JL_NOTSAFEPOINT
 {
-    jl_queue_for_serialization_(s, get_replaceable_field(slot, mutabl), 1);
+    return (jl_genericmemory_t*)jl_array_ptr_ref(snapshot_root, 0);
 }
 
-static void visit_image_data(jl_serializer_state *s,
+// Read contents through this function. Always use v for object identity,
+// queue membership, object IDs and relocation targets.
+static jl_value_t *image_contents(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (!snapshot_root || !jl_is_mutable_datatype(jl_typeof(v)) || jl_is_binding(v))
+        return v;
+    jl_value_t *saved = jl_eqtable_get(snapshot_table(), v, v);
+    // BigInt has a separate representation for its out-of-line limbs.
+    return jl_is_svec(saved) ? v : saved;
+}
+
+typedef struct {
+    htable_t seen;
+    arraylist_t work;
+    arraylist_t entries;
+    jl_value_t *bigint;
+    int limb_size;
+} snapshot_walk_t;
+
+static void snapshot_visit(snapshot_walk_t *walk, jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (!v || (jl_options.incremental && jl_object_in_image(v)))
+        return;
+    // This includes the runtime's mutation-free views of types and modules.
+    // Module bindings are visited explicitly for the completed group.
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    if (t->ismutationfree)
+        return;
+    if (t->name->mutabl && jl_eqtable_get(snapshot_table(), v, NULL))
+        return;
+    if (!ptrhash_has(&walk->seen, v)) {
+        ptrhash_put(&walk->seen, v, v);
+        arraylist_push(&walk->work, v);
+    }
+}
+
+// Traverse the pointer slots of ordinary data in both the capture and
+// queueing passes. Runtime metadata has its own rules in the final pass.
+static void visit_image_field(jl_serializer_state *s, snapshot_walk_t *walk,
+                              jl_value_t **slot, int mutabl) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    if (walk)
+        snapshot_visit(walk, *slot);
+    else
+        jl_queue_for_serialization_(s, get_replaceable_field(slot, mutabl), 1);
+}
+
+static void visit_image_data(jl_serializer_state *s, snapshot_walk_t *walk,
                              jl_value_t *v) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
@@ -727,24 +780,27 @@ static void visit_image_data(jl_serializer_state *s,
     if (jl_is_svec(v)) {
         for (size_t i = 0; i < jl_svec_len(v); i++) {
             jl_value_t *child = jl_svecref(v, i);
-            jl_queue_for_serialization_(s, child, 1);
+            if (walk)
+                snapshot_visit(walk, child);
+            else
+                jl_queue_for_serialization_(s, child, 1);
         }
     }
     else if (jl_is_array(v)) {
         jl_array_t *ar = (jl_array_t*)v;
-        visit_image_field(s, (jl_value_t**)&ar->ref.mem, 1);
+        visit_image_field(s, walk, (jl_value_t**)&ar->ref.mem, 1);
     }
     else if (jl_is_genericmemory(v)) {
         jl_genericmemory_t *mem = (jl_genericmemory_t*)v;
         char *data = (char*)mem->ptr;
         if (layout->flags.arrayelem_isboxed) {
             for (size_t i = 0; i < mem->length; i++)
-                visit_image_field(s, &((jl_value_t**)data)[i], 1);
+                visit_image_field(s, walk, &((jl_value_t**)data)[i], 1);
         }
         else if (layout->first_ptr >= 0) {
             for (size_t i = 0; i < mem->length; i++, data += layout->size) {
                 for (size_t j = 0; j < layout->npointers; j++)
-                    visit_image_field(s, &((jl_value_t**)data)[jl_ptr_offset(t, j)], 1);
+                    visit_image_field(s, walk, &((jl_value_t**)data)[jl_ptr_offset(t, j)], 1);
             }
         }
     }
@@ -755,9 +811,180 @@ static void visit_image_data(jl_serializer_state *s,
             size_t offset = ptr * sizeof(jl_value_t*);
             while (fldidx < layout->nfields && offset >= jl_field_offset(t, fldidx))
                 fldidx++;
-            visit_image_field(s, &jl_data_ptr(v)[ptr], !jl_field_isconst(t, fldidx - 1));
+            visit_image_field(s, walk, &jl_data_ptr(v)[ptr], !jl_field_isconst(t, fldidx - 1));
         }
     }
+}
+
+static void snapshot_bindings(snapshot_walk_t *walk, jl_module_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_svec_t *bindings = jl_atomic_load_relaxed(&m->bindings);
+    for (size_t i = 0; i < jl_svec_len(bindings); i++) {
+        jl_value_t *key = jl_svecref(bindings, i);
+        if (key == jl_nothing)
+            break;
+        jl_binding_t *b = (jl_binding_t*)key;
+        jl_binding_partition_t *part = jl_atomic_load_relaxed(&b->partitions);
+        if (!part)
+            continue;
+        enum jl_partition_kind kind = jl_binding_kind(part);
+        if (jl_bkind_is_some_global(kind)) {
+            if (jl_eqtable_get(snapshot_table(), key, NULL))
+                continue;
+            jl_value_t *value = jl_atomic_load_relaxed(&b->value);
+            arraylist_push(&walk->entries, b);
+            arraylist_push(&walk->entries, jl_svec2(part, value));
+            snapshot_visit(walk, value);
+        }
+        else if (kind == PARTITION_KIND_CONST) {
+            snapshot_visit(walk, part->restriction);
+        }
+    }
+}
+
+static int bigint_limb_size(void) JL_CANSAFEPOINT
+{
+    jl_module_t *gmp = (jl_module_t*)jl_get_global(jl_base_module, jl_symbol("GMP"));
+    return jl_unbox_long(jl_get_global(gmp, jl_symbol("BITS_PER_LIMB"))) / 8;
+}
+
+static int32_t bigint_limb_count(int32_t size) JL_NOTSAFEPOINT
+{
+    return size == 0 ? 1 : (size < 0 ? -size : size);
+}
+
+static void snapshot_object(snapshot_walk_t *walk, jl_value_t *v) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    // A reference to runtime metadata preserves its identity. Reaching
+    // a Method, for example, does not capture its roots or specializations.
+    // An independent reference to one of those containers takes the normal
+    // data path. runtime_container handles the runtime edge at write time.
+    if (jl_is_method_instance(v) || jl_is_method(v) || jl_is_code_instance(v) ||
+        jl_is_binding(v) || jl_is_binding_partition(v) || jl_is_mtable(v) ||
+        jl_is_mcache(v) || jl_typetagis(v, jl_typemap_level_type) ||
+        jl_typetagis(v, jl_typemap_entry_type))
+        return;
+    if (jl_is_svec(v)) {
+        visit_image_data(NULL, walk, v);
+        return;
+    }
+    // The writer reconstructs cancellation links and clears transient
+    // wait state. Leave unsupported objects to its reachability checks too.
+    if (jl_is_cancel_source(v) || jl_is_wait_entry(v) || jl_is_task(v) ||
+        jl_typetagis(v, jl_weakref_type) || jl_is_foreign_type(t) ||
+        (jl_is_layout_opaque(t->layout) && !jl_is_genericmemory(v)))
+        return;
+    if ((jl_value_t*)t == walk->bigint) {
+        // A shallow copy would retain a pointer into reallocatable GMP storage.
+        jl_value_t *size = jl_get_nth_field(v, 1);
+        size_t bytes = (size_t)bigint_limb_count(jl_unbox_int32(size)) * walk->limb_size;
+        char *limbs = (char*)jl_unbox_voidpointer(jl_get_nth_field(v, 2));
+        arraylist_push(&walk->entries, v);
+        arraylist_push(&walk->entries, jl_svec2(size, jl_pchar_to_string(limbs, bytes)));
+        return;
+    }
+    jl_value_t *data = v;
+    if (jl_is_genericmemory(v)) {
+        data = (jl_value_t*)jl_genericmemory_copy((jl_genericmemory_t*)v);
+    }
+    else if (t->name->mutabl) {
+        size_t size = jl_is_array(v) ? sizeof(jl_array_t) + jl_array_ndims((jl_array_t*)v) * sizeof(size_t)
+                                     : jl_datatype_size(t);
+        data = jl_gc_alloc(jl_current_task->ptls, size, t);
+        if (t->smalltag)
+            jl_set_typetagof(data, t->smalltag, 0);
+        memcpy(data, v, size);
+    }
+    if (data != v) {
+        arraylist_push(&walk->entries, v);
+        arraylist_push(&walk->entries, data);
+    }
+    visit_image_data(NULL, walk, data);
+}
+
+// The lock-aware pause keeps GC disabled until the saved objects and
+// any replacement table are reachable from snapshot_root.
+static void finish_snapshot_walk(snapshot_walk_t *walk) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    while (walk->work.len)
+        snapshot_object(walk, (jl_value_t*)arraylist_pop(&walk->work));
+    jl_genericmemory_t *table = snapshot_table();
+    for (size_t i = 0; i < walk->entries.len; i += 2)
+        table = jl_eqtable_put(table, (jl_value_t*)walk->entries.items[i],
+                               (jl_value_t*)walk->entries.items[i + 1], NULL);
+    jl_array_ptr_set(snapshot_root, 0, table);
+}
+
+static void free_snapshot_walk(snapshot_walk_t *walk) JL_NOTSAFEPOINT
+{
+    htable_free(&walk->seen);
+    arraylist_free(&walk->work);
+    arraylist_free(&walk->entries);
+    free(walk);
+}
+
+// The pause serializes concurrent captures and protects the walk from
+// mutation. Validate the module list inside the same pause as its use.
+JL_DLLEXPORT void jl_snapshot_modules(jl_array_t *modules) JL_CANSAFEPOINT
+{
+    if (!jl_generating_output())
+        jl_error("module snapshots require image generation");
+    jl_task_t *ct = jl_current_task;
+    if (ct->ptls->locks.len)
+        jl_error("cannot snapshot modules while holding a runtime lock");
+    snapshot_walk_t *walk = (snapshot_walk_t*)malloc_s(sizeof(snapshot_walk_t));
+    htable_new(&walk->seen, 0);
+    arraylist_new(&walk->work, 0);
+    arraylist_new(&walk->entries, 0);
+    int paused = jl_safepoint_suspend_all_threads(ct, JL_SUSPEND_LOCK_AWARE);
+    JL_TRY {
+        if (!paused)
+            jl_error("cannot drain runtime locks on an individually suspended thread");
+        JL_TYPECHK(snapshot_modules, array_any, (jl_value_t*)modules);
+        for (size_t i = 0; i < jl_array_nrows(modules); i++) {
+            jl_value_t *mod = jl_array_ptr_ref(modules, i);
+            if (!mod)
+                jl_throw(jl_undefref_exception);
+            JL_TYPECHK(snapshot_modules, module, mod);
+        }
+        if (!snapshot_root) {
+            jl_array_t *root = jl_alloc_vec_any(1);
+            JL_GC_PUSH1(&root);
+            jl_array_ptr_set(root, 0, jl_an_empty_memory_any);
+            snapshot_root = (jl_array_t*)jl_as_global_root((jl_value_t*)root, 1);
+            JL_GC_POP();
+        }
+        walk->bigint = jl_base_module ? jl_get_global(jl_base_module, jl_symbol("BigInt")) : NULL;
+        walk->limb_size = walk->bigint ? bigint_limb_size() : 0;
+        for (size_t i = 0; i < jl_array_nrows(modules); i++)
+            snapshot_bindings(walk, (jl_module_t*)jl_array_ptr_ref(modules, i));
+        finish_snapshot_walk(walk);
+    }
+    JL_CATCH {
+        if (paused)
+            jl_safepoint_resume_all_threads(ct);
+        free_snapshot_walk(walk);
+        jl_rethrow();
+    }
+    jl_safepoint_resume_all_threads(ct);
+    free_snapshot_walk(walk);
+}
+
+// A runtime index can also be reachable as ordinary user data. Give
+// the runtime edge a current copy in that case. Other references keep
+// the captured header and storage, including aliases of the backing Memory.
+static jl_value_t *runtime_container(jl_value_t *owner, jl_value_t **slot) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_value_t *v = get_replaceable_field(slot, 1);
+    if (snapshot_root && v && (jl_is_array(v) || jl_is_genericmemory(v))) {
+        jl_value_t *mem = jl_is_array(v) ? (jl_value_t*)((jl_array_t*)v)->ref.mem : v;
+        if (image_contents(v) != v || image_contents(mem) != mem) {
+            v = copy_for_image(v);
+            record_field_change(owner, slot, v);
+        }
+    }
+    return v;
 }
 
 static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
@@ -790,7 +1017,7 @@ static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_
     }
     else {
         jl_queue_for_serialization(s, jl_atomic_load_relaxed(&m->bindings));
-        jl_queue_for_serialization(s, jl_atomic_load_relaxed(&m->bindingkeyset));
+        jl_queue_for_serialization(s, runtime_container((jl_value_t*)m, (jl_value_t**)&m->bindingkeyset));
     }
 
     for (size_t i = 0; i < module_usings_length(m); i++) {
@@ -802,8 +1029,8 @@ static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_
         record_field_change((jl_value_t*)m, (jl_value_t**)&m->scanned_methods, jl_nothing);
     }
     else {
-        jl_queue_for_serialization(s, m->usings_backedges);
-        jl_queue_for_serialization(s, m->scanned_methods);
+        jl_queue_for_serialization(s, runtime_container((jl_value_t*)m, &m->usings_backedges));
+        jl_queue_for_serialization(s, runtime_container((jl_value_t*)m, &m->scanned_methods));
     }
 }
 
@@ -1222,7 +1449,24 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             //    jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
             //}
         }
-        visit_image_data(s, v);
+        if (snapshot_root && jl_is_method(v)) {
+            jl_method_t *m = (jl_method_t*)v;
+            runtime_container(v, (jl_value_t**)&m->roots);
+            runtime_container(v, (jl_value_t**)&m->root_blocks);
+            runtime_container(v, (jl_value_t**)&m->speckeyset);
+            runtime_container(v, (jl_value_t**)&m->interferences);
+        }
+        else if (snapshot_root && jl_is_mcache(v)) {
+            runtime_container(v, (jl_value_t**)&((jl_methcache_t*)v)->leafcache);
+        }
+        else if (snapshot_root && jl_typetagis(v, jl_typemap_level_type)) {
+            jl_typemap_level_t *level = (jl_typemap_level_t*)v;
+            runtime_container(v, (jl_value_t**)&level->arg1);
+            runtime_container(v, (jl_value_t**)&level->targ);
+            runtime_container(v, (jl_value_t**)&level->name1);
+            runtime_container(v, (jl_value_t**)&level->tname);
+        }
+        visit_image_data(s, NULL, image_contents(v));
     }
 
 done_fields: ;
@@ -1847,7 +2091,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
         if (s->incremental && needs_recaching(v, s->query_cache))
             arraylist_push(jl_is_datatype(v) ? &s->fixup_types : &s->fixup_objs, (void*)reloc_offset);
 
-        // write data
+        // The header and layout belong to the original object. Only its payload can be frozen.
+        v = image_contents(v);
         if (jl_is_array(v)) {
             assert(f == s->s);
             // Internal data for types in julia.h with `jl_array_t` field(s)
@@ -2033,14 +2278,15 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
         else if (jl_bigint_type && jl_typetagis(v, jl_bigint_type)) {
             // foreign types require special handling
             assert(f == s->s);
-            jl_value_t *sizefield = jl_get_nth_field(v, 1);
-            int32_t sz = jl_unbox_int32(sizefield);
-            int32_t nw = (sz == 0 ? 1 : (sz < 0 ? -sz : sz));
-            size_t nb = nw * gmp_limb_size;
+            jl_value_t *saved = snapshot_root ? jl_eqtable_get(snapshot_table(), v, NULL) : NULL;
+            int32_t sz = jl_unbox_int32(saved ? jl_svecref(saved, 0) : jl_get_nth_field(v, 1));
+            int32_t nw = bigint_limb_count(sz);
+            size_t nb = (size_t)nw * gmp_limb_size;
             ios_write(f, (char*)&nw, sizeof(int32_t));
             ios_write(f, (char*)&sz, sizeof(int32_t));
             record_reloc(s, reloc_offset + 8, bits_alloc(s, 8));
-            void *pdata = jl_unbox_voidpointer(jl_get_nth_field(v, 2));
+            void *pdata = saved ? jl_string_data(jl_svecref(saved, 1))
+                                : jl_unbox_voidpointer(jl_get_nth_field(v, 2));
             ios_write(s->bits, (char*)pdata, nb);
             write_pointer(f);
         }
@@ -3177,7 +3423,7 @@ static void write_relocs_section(ios_t *f, size_t payload, jl_image_section_t *o
 static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array_t *mod_array,
                                            jl_array_t *module_init_order,
                                            jl_array_t *worklist, jl_array_t *extext_methods,
-                                           jl_array_t *extext_records, jl_array_t *new_ext, jl_query_cache *query_cache) JL_CANSAFEPOINT
+                                           jl_array_t *extext_records, jl_array_t *new_ext, jl_query_cache *query_cache) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     htable_new(&serialization_order, 25000);
     htable_new(&field_replace, 0);
@@ -3189,8 +3435,6 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     queueing_done = 0;
 #endif
     htable_new(&memory_trims, 0);
-    // the replacements recorded below are only reachable from these tables
-    int en = jl_gc_enable(0);
     if (worklist)
         jl_foreach_reachable_mtable(jl_prune_internal_mtable, mod_array, NULL);
     jl_nulldebuginfo = (jl_debuginfo_t*)jl_get_global(jl_core_module, jl_symbol("NullDebugInfo"));
@@ -3213,6 +3457,19 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     arraylist_new(&gvars, 0);
     arraylist_t external_fns;
     arraylist_new(&external_fns, 0);
+    if (snapshot_root) {
+        jl_genericmemory_t *table = snapshot_table();
+        for (size_t i = 0; i < table->length; i += 2) {
+            jl_value_t *key = jl_genericmemory_ptr_ref(table, i);
+            if (!key || !jl_is_binding(key))
+                continue;
+            jl_binding_t *b = (jl_binding_t*)key;
+            jl_svec_t *saved = (jl_svec_t*)jl_genericmemory_ptr_ref(table, i + 1);
+            if ((jl_value_t*)jl_atomic_load_relaxed(&b->partitions) != jl_svecref(saved, 0))
+                jl_errorf("declaration of %s changed after snapshot", jl_symbol_name(b->globalref->name));
+            record_field_change(key, (jl_value_t**)&b->value, jl_svecref(saved, 1));
+        }
+    }
     // prepare hash table with any fields the user wanted us to rewrite during serialization
     if (precompile_field_replace) {
         jl_array_t *vals = (jl_array_t*)jl_svecref(precompile_field_replace, 0);
@@ -3226,7 +3483,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             jl_value_t *newval = jl_array_ptr_ref(newvals, i);
             jl_datatype_t *st = (jl_datatype_t*)jl_typeof(val);
             size_t offs = jl_field_offset(st, field);
-            char *fldaddr = (char*)val + offs;
+            char *fldaddr = (char*)image_contents(val) + offs;
             if (jl_field_isptr(st, field)) {
                 record_field_change(val, (jl_value_t**)fldaddr, newval);
             }
@@ -3330,8 +3587,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
 
     jl_bigint_type = jl_base_module ? jl_get_global(jl_base_module, jl_symbol("BigInt")) : NULL;
     if (jl_bigint_type) {
-        gmp_limb_size = jl_unbox_long(jl_get_global((jl_module_t*)jl_get_global(jl_base_module, jl_symbol("GMP")),
-                                                    jl_symbol("BITS_PER_LIMB"))) / 8;
+        gmp_limb_size = bigint_limb_size();
     }
     jl_genericmemory_t *global_roots_list = NULL;
     jl_genericmemory_t *global_roots_keyset = NULL;
@@ -3595,8 +3851,6 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_free(&nullptrs);
     htable_free(&fptr_to_id);
     htable_free(&new_methtables);
-
-    jl_gc_enable(en);
 }
 
 static int ci_not_internal_cache(jl_code_instance_t *ci)
@@ -3646,6 +3900,8 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     JL_TIMING(SYSIMG_DUMP, SYSIMG_DUMP);
 
     jl_task_t *ct = jl_current_task;
+    if (ct->ptls->locks.len)
+        jl_error("cannot serialize an image while holding a runtime lock");
     ios_t *f = (ios_t*)malloc_s(sizeof(ios_t));
     ios_mem(f, 0);
 
@@ -3764,8 +4020,23 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
 
     jl_query_cache query_cache;
     init_query_cache(&query_cache);
-    jl_save_system_image_to_stream(f, &h, mod_array, module_init_order, worklist,
-                                   extext_methods, extext_records, new_ext, &query_cache);
+    // The replacement tables hold unrooted objects. Keep the heap stable
+    // from preparation of those tables through the last relocation.
+    int paused = jl_safepoint_suspend_all_threads(ct, JL_SUSPEND_LOCK_AWARE);
+    JL_TRY {
+        if (!paused)
+            jl_error("cannot drain runtime locks on an individually suspended thread");
+        jl_save_system_image_to_stream(f, &h, mod_array, module_init_order, worklist,
+                                       extext_methods, extext_records, new_ext, &query_cache);
+    }
+    JL_CATCH {
+        if (paused)
+            jl_safepoint_resume_all_threads(ct);
+        ct->reentrant_timing &= ~0b1000u;
+        jl_gc_enable_finalizers(ct, 1);
+        jl_rethrow();
+    }
+    jl_safepoint_resume_all_threads(ct);
     if (_native_data != NULL)
         native_functions = NULL;
     image_code = NULL;
