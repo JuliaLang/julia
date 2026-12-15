@@ -1145,11 +1145,10 @@ gft_owner_target(x::Int) = owner_swap_leaf(x) * 10
 end
 @test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2)
 @test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2; k = 3)
-# recursion through the generated method: the transformed body of one callee reaches the
-# generated method for another, whose transformed body reaches the first. Inference does
-# not recur on a `MethodInstance` the thread is already inferring, so the request that
-# would close the cycle gets no body; that call site is compiled without knowledge of its
-# result, and at run time it finds the finished body.
+# recursion through the generated method: the code of one callee reaches the generated
+# method for another, whose code reaches the first. The interpreter infers a call of the
+# generated method as the call it forwards, in its own run, so this is an ordinary
+# inference cycle: no generation nests in another, and the calls are typed.
 const gft_gen_count = Ref(0)
 @eval function gft_overdub_counting(f, args...)
     $(Expr(:meta, :generated_only))
@@ -1167,11 +1166,33 @@ gft_gen_count[] = 0
 gft_ping(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_pong, n - 1) + 1
 gft_pong(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_ping, n - 1) + 1
 @test gft_overdub_counting(gft_ping, 4) == 4
-@test gft_gen_count[] == 3       # `ping`, `pong`, and the refused request for `ping` again
+@test gft_gen_count[] == 4       # the native body, `ping`, `pong`, and `ping` again as the cycle converges
+@test Base.return_types(gft_overdub_counting, (typeof(gft_ping), Int)) == Any[Int]
+@test Base.return_types(gft_overdub_counting, (typeof(gft_pong), Int)) == Any[Int]
 gft_self(n::Int) = n <= 0 ? 0 : gft_overdub_counting(gft_self, n - 1) + 1
 gft_gen_count[] = 0
 @test gft_overdub_counting(gft_self, 3) == 3
-@test gft_gen_count[] == 2       # generated once, and the refused request
+@test gft_gen_count[] == 3       # the native body, `self`, and `self` again as the cycle converges
+@test Base.return_types(gft_overdub_counting, (typeof(gft_self), Int)) == Any[Int]
+# redefining a function of the cycle reaches the callers compiled through it
+gft_self(n::Int) = n <= 0 ? 10 : gft_overdub_counting(gft_self, n - 1) + 1
+@test gft_overdub_counting(gft_self, 3) == 13
+# the interpreter's own code for a forwarded call is the call, with its effects
+let caller = Compiler.typeinf_ext(OwnerSwapInterp(), Base.method_instance(gft_caller, (Int,)), Compiler.SOURCE_MODE_GET_SOURCE)
+    @test caller.rettype === Int
+    @test Compiler.is_nothrow(Compiler.ipo_effects(caller))
+    @test !any(owner_swap_codegen[caller].code) do @nospecialize stmt
+        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && Compiler.get_ci_mi(stmt.args[1]).def === only(methods(gft_overdub))
+    end
+end
+# constants propagated into a forwarded call reach the call, not a body that invokes it
+const gft_cp_ref = Ref(1)
+gft_cp_target(x::Bool) = x ? gft_cp_ref[] : 0
+gft_cp_caller() = gft_overdub(gft_cp_target, true)
+let caller = Compiler.typeinf_ext(OwnerSwapInterp(), Base.method_instance(gft_cp_caller, ()), Compiler.SOURCE_MODE_GET_SOURCE)
+    @test !any(@nospecialize(stmt) -> isexpr(stmt, :invoke), owner_swap_codegen[caller].code)
+end
+@test gft_cp_caller() == 1
 # a callee calling itself directly is an ordinary inference cycle, not a generator cycle
 gft_fact(n::Int) = n <= 1 ? 1 : n * gft_fact(n - 1)
 gft_gen_count[] = 0
@@ -1204,7 +1225,8 @@ gft_egal_ping(n::Int) = n <= 0 ? 0 : gft_overdub_egal(gft_egal_pong, n - 1) + 1
 gft_egal_pong(n::Int) = n <= 0 ? 0 : gft_overdub_egal(gft_egal_ping, n - 1) + 1
 gft_gen_count[] = 0
 @test gft_overdub_egal(gft_egal_ping, 4) == 4
-@test gft_gen_count[] == 3
+@test gft_gen_count[] == 4
+@test Base.return_types(gft_overdub_egal, (typeof(gft_egal_ping), Int)) == Any[Int]
 
 # The factory may switch tasks. Inference reserves the generated method for the thread
 # that runs the factory, not for its task, so a call of the same method that another task
@@ -1496,6 +1518,15 @@ gft_ext_calls[] = 0
 gft_ext_leaf(x::Float64) = 5x
 @test gft_ext_overdub(gft_ext_target, 3.0) === 14.0
 @test gft_ext_calls[] == 2
+# A call the method leaves to the default is forwarded as the default forwards it: the
+# interpreter infers the call in its own run, so recursion through it is typed.
+gft_ext_ping(n::Int) = n <= 0 ? 0 : gft_ext_overdub(gft_ext_pong, n - 1) + 1
+gft_ext_pong(n::Int) = n <= 0 ? 0 : gft_ext_overdub(gft_ext_ping, n - 1) + 1
+@test gft_ext_overdub(gft_ext_ping, 4) == 4
+@test Base.return_types(gft_ext_overdub, (typeof(gft_ext_ping), Int)) == Any[Int]
+@test Base.return_types(gft_ext_overdub, (typeof(gft_ext_pong), Int)) == Any[Int]
+gft_ext_pong(n::Int) = n <= 0 ? 10 : gft_ext_overdub(gft_ext_ping, n - 1) + 1
+@test gft_ext_overdub(gft_ext_ping, 3) == 13
 
 # The recursion heuristic must not generate the uncached body a second time.
 let mi = Base.method_instance(gft_chain, (Val{4}, Int))
@@ -1525,7 +1556,7 @@ function Compiler.generate_transformed_body(interp::Union{GFTExtBadInterp,GFTExt
         src.min_world = world
         return src
     end
-    src = @invoke Compiler.generate_transformed_body(GFTExtInterp(; world)::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
+    src = Compiler.forwarded_invoke_body(GFTExtInterp(; world), world, method, genargs)
     if interp.meta === :worlds
         src.max_world = typemax(UInt)
         src.edges = Core.svec(src.edges..., gft_ext_stale)

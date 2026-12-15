@@ -722,7 +722,7 @@ end
 function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::AbstractInterpreter, staged=nothing)
     # prepare an InferenceState object for inferring lambda
     mi = result.linfo
-    src = staged isa CodeInfo ? staged : retrieve_code_info(mi, get_inference_world(interp))
+    src = staged isa CodeInfo ? staged : retrieve_code_info(interp, mi)
     src === nothing && return nothing
     maybe_validate_code(mi, src, "lowered")
     return InferenceState(result, src, cache_mode, interp)

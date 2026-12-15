@@ -947,6 +947,16 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
         return nothing
     end
     eligibility = concrete_eval_eligible(interp, f, result, arginfo, sv)
+    if eligibility !== :semi_concrete_eval && is_transform_generated(match.method)
+        # Evaluating the call would run the generated method as a native caller does,
+        # which requests its native body and compiles what that invokes, inside this
+        # inference. Such a request can fail for reasons that say nothing about the
+        # call, as while this thread is generating that body, and a failed evaluation
+        # is taken for a call that throws. Only propagate the constants into the body,
+        # also when that makes the call foldable: the calls the body makes are
+        # evaluated like any other.
+        eligibility = :const_prop
+    end
     concrete_eval_result = nothing
     always_nothrow = false
     if eligibility === :concrete_eval

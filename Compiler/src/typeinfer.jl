@@ -2081,7 +2081,7 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     if !InferenceParams(interp).force_enable_inference
         if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
-            src = staged isa CodeInfo ? staged : retrieve_code_info(mi, get_inference_world(interp))
+            src = staged isa CodeInfo ? staged : retrieve_code_info(interp, mi)
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)
             else

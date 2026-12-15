@@ -4333,7 +4333,8 @@ compiler types the statements left to it, optimizes the IR, and publishes it as 
 return type and effects it finds, as it publishes inferred code; the body `invoke`s it
 with the method's own arguments, so the generated method need not take the function to
 call first. A method may also build and publish the `CodeInstance` itself and return the
-body. The code is stored on the generated method's own specialization and nowhere else
+body, and returns `Compiler.ForwardedCall()` for a specialization it leaves to the
+default. The code is stored on the generated method's own specialization and nowhere else
 because inference takes all code stored for one `MethodInstance` and owner to be the same
 function. Callers trust the types and flags of the IR, and the return type, exception
 type and effects of a `CodeInstance` built by hand. See the documentation of that function
@@ -4343,8 +4344,9 @@ Inference caches the code of `ci` independently of the body that invokes it. It 
 request the body again without deriving the code again. Invalidating `ci`, for example
 by redefining `f` or a method it calls, invalidates its callers. A caller of the
 `invoke` body sees the return type and effects of `ci`, except that the call is never
-`nothrow` or `:consistent`. When the hook returns typed IR, inference with the same
-owner uses that code directly, with its full effects. `Compiler.typeinf_ircode` with
+`nothrow` or `:consistent`. Inference with the same owner does not go through the
+`invoke`: it infers the call `f(args...)` itself or, when the hook returns typed IR, uses
+that code directly, with its full effects. `Compiler.typeinf_ircode` with
 that owner can retrieve a copy of the optimized IR.
 
 Unlike other generators, which run in the world their method was defined in, this one
@@ -4377,14 +4379,18 @@ compiles. A generated body depends on `ci` and on nothing else, so:
   let two of its tasks transform on one thread at once. `gen` runs before the reservation
   is taken and may switch tasks.
 
-Generating a body may lead back to a request for the same body. With the default, the
-transformed body of a callee may call the generated method for a callee whose transformed
-body leads back to the first, as with mutually recursive functions; with a method added
-to `Compiler.generate_transformed_body`, the code derived for a recursive function may
+Generating a body may lead back to a request for the same body: with a method added to
+`Compiler.generate_transformed_body`, the code derived for a recursive function may
 call the generated method for that function. The call that would close such a cycle is
 not transformed at compile time. It is inferred as returning `Any` and dispatched at run
 time, where it uses the completed body. In a long chain of distinct specializations,
 inference also defers a nested call to run time if the task is low on stack space.
+
+A forwarded call makes no such cycle, with the default or when a method returns
+`Compiler.ForwardedCall()`. When inference with the owner meets a call of the generated
+method, it is given the call `f(args...)` as the body and infers it in its own run, where
+a call that leads back to a function being inferred, as with mutually recursive
+functions, is typed as any recursive call is.
 
 Each specialization is generated independently, in the world of the request that finds
 no valid body for it. A tool that derives several functions from one, such as a forward

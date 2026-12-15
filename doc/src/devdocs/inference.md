@@ -138,11 +138,20 @@ The pieces involved:
   a key of its own, so that a request for the same body on the same thread throws
   instead of recurring and other threads wait, calls `generate_transformed_body`, and
   checks the world range and the edges of the body it returns.
-- `generate_transformed_body` is the extension point. Its default method runs
-  `typeinf_ext_toplevel` on the looked-up `MethodInstance` and returns the stub with the
-  resulting `CodeInstance` as its edge, its world range bounded by that instance and by
-  the lookup. An interpreter that needs other code adds a method for its own type, which
-  returns typed IR for the generated method's own `MethodInstance` (see below).
+- `generate_transformed_body` is the extension point. Its default method returns
+  `ForwardedCall()`, for which `forwarded_invoke_body` runs `typeinf_ext_toplevel` on the
+  looked-up `MethodInstance` and makes the stub with the resulting `CodeInstance` as its
+  edge, its world range bounded by that instance and by the lookup. An interpreter that
+  needs other code adds a method for its own type, which returns typed IR for the
+  generated method's own `MethodInstance` (see below), and `ForwardedCall()` for what it
+  does not transform.
+- When the request for a forwarding body comes from inference with the same owner,
+  `forwarded_call_body` answers it with the call `f(args...)` as source, and no inner
+  inference is started. The call is inferred as a frame of the requesting run, so
+  recursion through the generated method is an ordinary inference cycle. While
+  `forwarded_invoke_body` runs for another requester, the thread holds a second
+  reservation of the specialization, so that the owner's inference in that run is
+  answered with the call as well instead of being refused.
 - For IR, `publish_transformed_ir!` types it with `ir_abstract_constant_propagation`,
   runs the optimizer's IR passes, computes the effects with `ipo_dataflow_analysis!`,
   and publishes the result with `publish_codeinst!` (`Compiler/src/typeinfer.jl`), the
