@@ -1315,6 +1315,8 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     }
 
     def->setLinkage(GlobalVariable::LinkOnceODRLinkage);
+    // Mark the llvmcall body so image generation can recognize it as a helper.
+    def->addFnAttr("julia.llvmcall");
 
     // generate a call
     FunctionType *decl_typ = FunctionType::get(rettype, argtypes, def->isVarArg());

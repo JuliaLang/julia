@@ -258,6 +258,24 @@ static inline bool isLoadFromRootedRegion(llvm::LoadInst *LI)
     return found;
 }
 
+// A call-only helper is a local llvmcall body or alwaysinline function.
+// Every use must be a direct call. Only llvmcall bodies may have noinline calls.
+static inline bool isCallOnlyHelper(const llvm::Function &F)
+{
+    using namespace llvm;
+    bool llvmcall = F.hasFnAttribute("julia.llvmcall");
+    if (!F.hasLocalLinkage() || !(llvmcall || F.hasFnAttribute(Attribute::AlwaysInline)))
+        return false;
+    for (const Use &U : F.uses()) {
+        auto call = dyn_cast<CallBase>(U.getUser());
+        if (!call || !call->isCallee(&U))
+            return false;
+        if (!llvmcall && call->getAttributes().hasFnAttr(Attribute::NoInline))
+            return false;
+    }
+    return true;
+}
+
 static inline bool isConstGV(llvm::GlobalVariable *gv)
 {
     return gv->isConstant() || gv->getMetadata("julia.constgv");
