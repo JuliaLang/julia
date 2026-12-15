@@ -1839,5 +1839,5 @@ struct NestedRoots
 end
 nested_roots(x::NestedRoots) = x.inner[3][]
 let ir = get_llvm(nested_roots, Tuple{NestedRoots}, true, false, false)
-    @test occursin(r"load ptr addrspace\(10\), ptr %[^,]*, .*!nonnull .*!dereferenceable ", ir)
+    @test occursin(r"(%[\w.]+) = getelementptr [^\n]*%\.roots\.x,[^\n]*\n(?:[^\n]*\n)*?[^\n]*load ptr addrspace\(10\), ptr \1, [^\n]*!nonnull [^\n]*!dereferenceable ", ir)
 end

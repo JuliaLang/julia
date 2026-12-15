@@ -1967,8 +1967,7 @@ private:
     Value *ptr = nullptr;
     size_t count = 0;
     jl_aliasinfo_t ai;
-    // If known, the type of the split value these roots belong to, and the index
-    // of the first of them among its roots
+    // The type of the split value, if known, and the index of its first root here
     jl_datatype_t *typ = nullptr;
     size_t first = 0;
 

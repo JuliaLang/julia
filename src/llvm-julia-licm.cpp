@@ -224,22 +224,21 @@ struct JuliaLICM : public JuliaPassContext {
         for (auto *bb : worklist) {
             for (BasicBlock::iterator II = bb->begin(), E = bb->end(); II != E;) {
                 Instruction *I = &*II++;
-                if (auto load = dyn_cast<LoadInst>(I)) {
-                    // LICM would hoist it speculatively, dropping its `!dereferenceable`,
-                    // and so could not hoist the loads through it.
-                    if (isArgRootLoad(load) &&
-                        makeLoopInvariant(L, load->getPointerOperand(), changed,
-                                          preheader->getTerminator(), MSSAU, SE)) {
-                        ++HoistedArgRoot;
-                        moveInstructionBefore(*load, *preheader->getTerminator(), MSSAU, SE);
-                        load->updateLocationAfterHoist();
-                        LLVM_DEBUG(dbgs() << "Hoisted load of argument root: " << *load << "\n");
-                        REMARK([&](){
-                            return OptimizationRemark(DEBUG_TYPE, "Hoisted", load)
-                                << "hoisting load of argument root " << ore::NV("ArgRoot", load);
-                        });
-                        changed = true;
-                    }
+                // LICM would hoist a load of an argument root speculatively, dropping its
+                // `!dereferenceable`, and so could not hoist the loads through it.
+                auto load = dyn_cast<LoadInst>(I);
+                if (load && isArgRootLoad(load) &&
+                    makeLoopInvariant(L, load->getPointerOperand(), changed,
+                                      preheader->getTerminator(), MSSAU, SE)) {
+                    ++HoistedArgRoot;
+                    moveInstructionBefore(*load, *preheader->getTerminator(), MSSAU, SE);
+                    load->updateLocationAfterHoist();
+                    LLVM_DEBUG(dbgs() << "Hoisted load of argument root: " << *load << "\n");
+                    REMARK([&](){
+                        return OptimizationRemark(DEBUG_TYPE, "Hoisted", load)
+                            << "hoisting load of argument root " << ore::NV("ArgRoot", load);
+                    });
+                    changed = true;
                     continue;
                 }
                 auto call = dyn_cast<CallInst>(I);
