@@ -2062,3 +2062,22 @@ end
 if threadpoolsize(:default) > 1
     @test relink_race_misses(Module(), 5000) == 0
 end
+
+# waking a task that is parked on a thread which is switching to other work
+function park_wake_race(npairs, n)
+    stop = Threads.Atomic{Bool}(false)
+    noise = [Threads.@spawn(while !stop[]; fetch(Threads.@spawn sum(sqrt, 1:rand(1:300))); end) for _ in 1:2]
+    done = Threads.Atomic{Int}(0)
+    @sync for _ in 1:npairs
+        a = Base.Event(true); b = Base.Event(true)
+        Threads.@spawn for _ in 1:n; wait(a); notify(b); end
+        Threads.@spawn begin
+            for _ in 1:n; notify(a); wait(b); end
+            Threads.atomic_add!(done, 1)
+        end
+    end
+    stop[] = true
+    foreach(wait, noise)
+    return done[]
+end
+@test park_wake_race(4, 20_000) == 4

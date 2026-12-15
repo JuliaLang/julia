@@ -1237,11 +1237,38 @@ function list_deletefirst!(W::IntrusiveLinkedListSynchronized{T}, t::T) where T
     return W
 end
 
+# Remove `t` from `W` if it is queued there; return whether it was.
+function trydeletefirst!(W::IntrusiveLinkedListSynchronized{T}, t::T) where T
+    lock(W.lock)
+    try
+        t.queue === W || return false
+        list_deletefirst!(waitqueue(W), t)
+        return true
+    finally
+        unlock(W.lock)
+    end
+end
+
 const StickyWorkqueue = IntrusiveLinkedListSynchronized{Task}
 const Workqueues = OncePerThread{StickyWorkqueue}(StickyWorkqueue)
 const Workqueue = Workqueues[1] # default work queue is thread 1 // TODO: deprecate this variable
 
 workqueue_for(tid::Int) = Workqueues[tid]
+
+# Called by `jl_switch` on a thread that unpinned `t` and found it in its work queue.
+function requeue_unpinned_task(t::Task)
+    W = workqueue_for(Threads.threadid())
+    trydeletefirst!(W, t) || return nothing
+    try
+        Partr.multiq_insert(t, t.priority)
+    catch
+        # no caller to report this to; this thread can still run `t`
+        push!(W, t)
+        return nothing
+    end
+    ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(Threads.threadpool(t)))
+    return nothing
+end
 
 function enq_work(t::Task)
     state = t._state
@@ -1297,25 +1324,23 @@ function enq_work(t::Task)
             ccall(:jl_set_task_tid, Cint, (Any, Cint), t, tid-1)
             push!(workqueue_for(tid), t)
         else
-            # Otherwise, put the task in the multiqueue.
-            Partr.multiq_insert(t, t.priority)
             tid = Threads.threadid(t)
             if tid != 0 && tid != Threads.threadid()
-                # The task's tid is pinned to another thread: typically it is that
-                # thread's current task, parked hosting its thread-sleep logic in
-                # wait(), and only that thread can resume it, so wake it directly
-                # (#58689). If that thread was already awake (busy with other work),
-                # this wake added no running thread; wake a pool thread too so the
-                # number of running threads still scales with enqueued work — the
-                # task is not sticky, so its tid may be cleared later, making it
-                # runnable by any pool thread.
-                if ccall(:jl_wakeup_thread, Cint, (Int16,), (tid - 1) % Int16) == 0
-                    ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
+                # `t` is still the current task of another thread, parked in `wait()`,
+                # so only that thread can resume it (#58689): use its work queue.
+                W = workqueue_for(tid)
+                push!(W, t)
+                Threads.atomic_fence() # `jl_switch` stores `tid`, then loads `queue`
+                if Threads.threadid(t) == tid || !trydeletefirst!(W, t)
+                    ccall(:jl_wakeup_thread, Cint, (Int16,), (tid - 1) % Int16)
+                    return t
                 end
-            else
-                # Wake one sleeping thread in the task's pool rather than all of them. See #61820, #50425.
-                ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
+                # that thread switched away from `t` before it saw it queued
             end
+            # Otherwise, put the task in the multiqueue and wake one thread of its
+            # pool rather than all of them. See #61820, #50425.
+            Partr.multiq_insert(t, t.priority)
+            ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
             return t
         end
     end

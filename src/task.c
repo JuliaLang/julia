@@ -663,6 +663,40 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
     sanitizer_finish_switch_fiber(&ptls->previous_task->ctx, &lastt->ctx);
 }
 
+#ifdef MIGRATE_TASKS
+// Unpin `t` after this thread switched away from it. Returns 1 if a waker queued
+// `t` on this thread in the meantime (see `enq_work`), so that it must be requeued.
+static int release_task_pin(jl_task_t *t) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_release(&t->tid, -1);
+    int8_t tpid = t->threadpoolid;
+    if (tpid < 0 || jl_n_threads_per_pool[tpid] <= 1)
+        return 0;
+    jl_fence(); // the waker stores `queue`, then loads `tid`
+    jl_value_t *q = jl_atomic_load_relaxed((_Atomic(jl_value_t*)*)&t->queue);
+    return q != NULL && q != jl_nothing;
+}
+
+static void requeue_unpinned_task(jl_task_t *t) JL_CANSAFEPOINT
+{
+    static _Atomic(jl_value_t*) requeue_f = NULL;
+    jl_value_t **args;
+    JL_GC_PUSHARGS(args, 2);
+    args[1] = (jl_value_t*)t; // another thread may already have run `t` to completion
+    jl_value_t *f = jl_atomic_load_relaxed(&requeue_f);
+    if (f == NULL) {
+        f = jl_get_global(jl_base_module, jl_symbol("requeue_unpinned_task"));
+        if (f != NULL)
+            jl_atomic_store_relaxed(&requeue_f, f);
+    }
+    if (f != NULL) {
+        args[0] = f;
+        jl_apply(args, 2);
+    }
+    JL_GC_POP();
+}
+#endif
+
 JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     jl_task_t *ct = jl_current_task;
@@ -702,8 +736,9 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
     ptls->previous_task = NULL;
     assert(t != ct);
     assert(jl_atomic_load_relaxed(&t->tid) == ptls->tid);
+    int requeue = 0;
     if (!t->sticky && !t->ctx.copy_stack)
-        jl_atomic_store_release(&t->tid, -1);
+        requeue = release_task_pin(t);
 #else
     assert(ptls == ct->ptls);
 #endif
@@ -715,6 +750,10 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
     ptls->finalizers_inhibited = finalizers_inhibited;
     jl_timing_block_task_enter(ct, ptls, blk); (void)blk;
     jl_fpctrl_restore(ct->fpctrl);
+#ifdef MIGRATE_TASKS
+    if (requeue)
+        requeue_unpinned_task(t);
+#endif
 
     sig_atomic_t other_defer_signal = ptls->defer_signal;
     ptls->defer_signal = defer_signal;
@@ -1248,8 +1287,9 @@ CFI_NORETURN
 #ifdef MIGRATE_TASKS
     jl_task_t *pt = ptls->previous_task;
     ptls->previous_task = NULL;
+    int requeue = 0;
     if (!pt->sticky && !pt->ctx.copy_stack)
-        jl_atomic_store_release(&pt->tid, -1);
+        requeue = release_task_pin(pt);
 #endif
 
     ct->ctx.started = 1;
@@ -1262,6 +1302,10 @@ CFI_NORETURN
     jl_fpctrl_restore(ct->fpctrl);
     JL_PROBE_RT_START_TASK(ct);
     jl_timing_block_task_enter(ct, ptls, NULL);
+#ifdef MIGRATE_TASKS
+    if (requeue)
+        requeue_unpinned_task(pt);
+#endif
     if (jl_atomic_load_relaxed(&ct->_isexception)) {
         record_backtrace(ptls, 0);
         jl_push_excstack(ct, &ct->excstack, ct->result,
