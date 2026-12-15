@@ -66,6 +66,17 @@ struct MacroContext
     macrocall::Syntax
 end
 
+"""
+An error with detailed printing containing a main message, one or more `Syntax`,
+and an optional message per tree
+"""
+struct SyntaxError <: Exception
+    msg::String
+    sts::Vector{Syntax}
+    msgs::Vector{Union{String, Nothing}}
+    internal::Bool
+end
+
 # A default context corresponding to no expansion
 function SyntaxContext(mod::Module, edition::Tuple{Int, Int})
     SyntaxContext(ScopeLayer(mod, nothing), nothing, edition, false)
@@ -464,6 +475,70 @@ end
 Base.show(io::IO, sc::SyntaxContext) = Base.show(io::IO, MIME"text/plain"(), sc)
 
 #-------------------------------------------------------------------------------
+# SyntaxError
+
+@noinline SyntaxError(st::Syntax, msg::String) =
+    SyntaxError(msg, Syntax[st], [nothing], false)
+
+function showerror(io::IO, err::SyntaxError)
+    print(io, "syntax: ")
+    print(io, err.msg)
+    if err.internal
+        print(io, " (internal bug)")
+    end
+    for i in eachindex(err.sts)
+        st = err.sts[i]
+        msg = err.msgs[i]
+        src = sourceref(st)
+        print(io, "\n")
+        lnn = src isa LineNumberNode ? src : first_linenode(src)
+        l_str = lnn.file === nothing ? "" : String(lnn.file)
+        printstyled(io, "@ $(l_str):$(lnn.line)\n"; color=:light_black)
+        if src isa LineNumberNode
+            printstyled(io, "└───"; color=:light_black)
+            if msg isa String
+                print(io, "$msg\n    ")
+            end
+            print(io, "Expression: ")
+            show(io, MIME"text/x.sexpression"(), prov_end(st))
+        else
+            @invokelatest JuliaSyntax.highlight(io, src; note=msg)
+        end
+        i !== lastindex(err.sts) && print(io, "\n")
+    end
+    if err.internal
+        print(io, "\nDetailed provenance:\n  ")
+        _show_provtree(io, err.sts[1], "  ")
+    end
+end
+
+function _show_provtree(io::IO, ex::Syntax, indent)
+    print(io, ex)
+    if ex.jl_source !== nothing
+        printstyled(io, " @$(ex.jl_source)", color=:light_black)
+    end
+    prov = provenance(ex)
+
+    print(io, "\n")
+
+    src = ex.source
+    msrc = macro_prov(ex)
+    printstyled(io, string(
+        indent, msrc === nothing ? "└─ " : "├─ "); color=:light_black)
+    if src isa Syntax
+        _show_provtree(io, src, string(indent, msrc === nothing ? "   " : "│  "))
+    else
+        @assert ex.source isa Union{LineNumberNode, SourceRef}
+        lno = first_linenode(ex)
+        printstyled(io, "@ $(lno.file):$(lno.line)\n", color=:light_black)
+    end
+    if msrc isa Syntax
+        printstyled(io, string(indent, "└─ "); color=:light_black)
+        _show_provtree(io, msrc, indent*"   ")
+    end
+end
+
+#-------------------------------------------------------------------------------
 # Provenance
 
 """
@@ -715,12 +790,6 @@ function is_eventually_call(e)
         e.head in (:escape, :where, :(::)) && is_eventually_call(e.args[1]))
 end
 
-# TODO: replace with SyntaxError
-struct SyntaxDowngradeError <: Exception
-    syntax::Syntax
-    context::SyntaxContext
-end
-
 # `sc` is the assumed syntax context of the resulting Expr.
 # `suppress_linenodes` is true if `st`'s parent knows `st` is an exception to
 # normal linenode rules.  It only applies to `st`, and not transitively to its
@@ -733,7 +802,13 @@ function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
         if lno.file !== :var"" || lno.line != 0
             first ? pushfirst!(ex.args, lno) : push!(ex.args, lno)
         end
-    sc === nothing || s.context === sc || throw(SyntaxDowngradeError(s, sc))
+    throw_syntax_downgrade(st) = throw(SyntaxError(s, """
+cannot convert this `Syntax` to bare expression.  To fix this, do one of the following:
+- Remove or overwrite the syntax context (if this can be done correctly)
+- Upgrade the consumer to accept `Syntax` so conversion isn't needed
+- Use `expand_expr_hygiene`"""))
+
+    sc === nothing || s.context === sc || throw_syntax_downgrade(s)
     h = head(s)
     if h === :identifier
         n = Symbol(s.value::String)

@@ -32,6 +32,7 @@ const DEBUG = DEBUG_LOWERING
 
 const JL_NEW_EDITION = Base.EXPERIMENTAL_EDITION # TODO: set this to (1, 15)
 const JL_OLD_EDITION = Base.FLISP_EDITION
+const LoweringError = Base.SyntaxError
 
 const TypeEqOf = isdefinedglobal(Core, :TypeEqOf) ? "TypeEqOf" : "Typeof"
 
