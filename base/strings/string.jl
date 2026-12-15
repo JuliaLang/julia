@@ -475,7 +475,13 @@ function byte_string_classify(bytes::AbstractVector{UInt8})
     return _byte_string_classify_nonascii(bytes,start,last)
 end
 
+# Whether `bytes[first:last]` is valid UTF-8, or `nothing` when there is no
+# vectorized check for this input. See strings/utf8validate.jl.
+_isvalid_utf8_simd(bytes::AbstractVector{UInt8}, first::Int, last::Int) = nothing
+
 function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+    valid = _isvalid_utf8_simd(bytes, first, last)
+    valid === nothing || return ifelse(valid, 2, 0)
     chunk_size = 256
 
     start = first
