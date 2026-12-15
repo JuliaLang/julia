@@ -2081,3 +2081,13 @@ function park_wake_race(npairs, n)
     return done[]
 end
 @test park_wake_race(4, 20_000) == 4
+
+@testset "yield() with nothing else to run" begin
+    @test fetch(Threads.@spawn (for _ in 1:1000; yield(); end; true))
+    # still gives way to a task that becomes runnable
+    ran = Threads.Atomic{Bool}(false)
+    t = @async (ran[] = true)
+    yield()
+    @test ran[]
+    wait(t)
+end

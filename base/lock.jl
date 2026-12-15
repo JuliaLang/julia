@@ -229,6 +229,10 @@ Each `lock` must be matched by an [`unlock`](@ref).
                 # If there is no queue, try spinning a few times
                 if iteration <= MAX_SPIN_ITERS
                     Base.yield()
+                    # `yield` returns at once when no other task is runnable, so back off
+                    for _ in 1:min(1 << (iteration >> 1), 32)
+                        ccall(:jl_cpu_pause, Cvoid, ())
+                    end
                     iteration += 1
                     continue
                 end

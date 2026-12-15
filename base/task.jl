@@ -1481,6 +1481,17 @@ tasks.
 """
 function yield()
     ct = current_task()
+    W = workqueue_for(Threads.threadid())
+    if isempty(W) && Partr.multiq_check_empty()
+        GC.safepoint()
+        process_events()
+        if isempty(W) && Partr.multiq_check_empty()
+            # nothing to yield to; the no-op switch still errors where a switch is forbidden
+            set_next_task(ct)
+            ccall(:jl_switch, Cvoid, ())
+            return
+        end
+    end
     enq_work(ct)
     try
         wait()
