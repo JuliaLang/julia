@@ -1075,10 +1075,13 @@ Return the module in which the given method `m` is defined.
 parentmodule(m::Method) = m.module
 
 """
-    hasmethod(f, t::Type{<:Tuple}[, kwnames]; world=get_world_counter())::Bool
+    hasmethod(f, t::Type{<:Tuple}; world=get_world_counter())::Bool
+    hasmethod(f, t::Type{<:Tuple}, kwnames; world=get_world_counter())::Bool
 
 Determine whether the given generic function has a method matching the given
-`Tuple` of argument types with the upper bound of world age given by `world`.
+`Tuple` of argument types. Without an explicit `world`, the lookup uses the
+current task's world age. When `world` is provided, it sets the upper bound of
+the world age used for the lookup.
 
 If a tuple of keyword argument names `kwnames` is provided, this also checks
 whether the method of `f` matching `t` has the given keyword argument names.
