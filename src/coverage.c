@@ -392,7 +392,7 @@ static int coverage_path_is_selected(const char *path) JL_NOTSAFEPOINT
 }
 
 // Base source locations in system images are relative to the installed base
-// directory. Resolve them only when applying a path filter to a report.
+// directory. Complete them only when applying a path filter to a report.
 static int coverage_file_is_selected(logdata_t *logData, const char *filename) JL_NOTSAFEPOINT
 {
     if (logData != &coverageData ||
@@ -402,11 +402,9 @@ static int coverage_file_is_selected(logdata_t *logData, const char *filename) J
         return coverage_path_is_selected(filename);
     char path[4096];
     snprintf(path, sizeof(path), "%s/../share/julia/base/%s", jl_options.julia_bindir, filename);
-    uv_fs_t req;
-    int selected = jl_options.code_coverage != JL_LOG_PATH;
-    if (uv_fs_realpath(NULL, &req, path, NULL) == 0)
-        selected = coverage_path_is_selected((const char*)req.ptr);
-    uv_fs_req_cleanup(&req);
+    char *abspath = jl_abspath(path, strlen(path));
+    int selected = coverage_path_is_selected(abspath);
+    free(abspath);
     return selected;
 }
 

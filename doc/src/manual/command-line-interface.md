@@ -243,6 +243,13 @@ Note that options of the form `--option[=...]` can **not** be specified as `--op
     directory of a Git repository for the `Project.toml` file. From Julia 1.1 forward, it
     does.
 
+The paths given to `--code-coverage=@<paths>`, `--code-coverage=-<paths>` and
+`--track-allocation=@<paths>` are made absolute and normalized as [`abspath`](@ref) does, then
+compared with the paths of source files as strings. Symbolic links are not resolved in either,
+so a file is selected when it was loaded through the path that was given: a directory given
+through a symbolic link does not select the files loaded through its target, nor the reverse.
+The current directory is a resolved path, so this applies to relative paths as well.
+
 For `--code-coverage=@<path>`, the path filters the report. Package images carry
 instrumentation independently of the selected path, and newly compiled or
 interpreted code is instrumented as for `--code-coverage=user`. Compatible
