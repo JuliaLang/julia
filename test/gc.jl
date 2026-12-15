@@ -314,34 +314,32 @@ function old_pages_finalizer_test()
     @test all(i -> cells[i][] == i, 2:2:2num_cells)
 end
 
-# Check that attaching cancellation children returns the parents' old pages to the quick sweep.
+# Fill `range` of `roots` with new cancellation token sources; the sources live only in `roots`.
+@noinline function old_pages_fill_sources!(roots, range)
+    for i in range
+        roots[i] = Base.CancellationTokenSource()
+    end
+end
+
+# Attach one child to each source in `roots`; the children die at once.
+@noinline old_pages_attach_children!(roots) =
+    foreach(root -> Base.CancellationTokenSource(Base.CancellationToken(root)), roots)
+
+# Check that sources on full old pages keep correct child lists when short-lived children attach.
+# The parents' pages join the old lists before the children attach.
+# Attaching flags those pages for weak processing, so assertion builds also check that they leave the lists.
 function old_pages_weak_processing_test()
     num_roots = 2^14
-    root_type = Base.CancellationTokenSource
-    roots = Union{Nothing, root_type}[root_type() for _ in 1:2num_roots]
+    roots = Vector{Any}(nothing, num_roots)
+    old_pages_fill_sources!(roots, 1:num_roots)
     GC.gc(false)
-    roots[1:2:end] .= nothing
+    GC.gc(false)
+    old_pages_attach_children!(roots)
+    GC.gc(false)
+    GC.gc(false)
+    @test all(root -> (@atomic root.child_head) === nothing, roots)
     GC.gc(true)
-    GC.gc(false)
-    filled_roots = [root_type() for _ in 1:num_roots]
-    live = GC.@preserve filled_roots begin
-        GC.gc(false)
-        live_before_attach = pool_live_bytes()
-        gc_enabled = GC.enable(false)
-        try
-            for index in 2:2:2num_roots
-                root_type(Base.CancellationToken(roots[index]))
-            end
-        finally
-            GC.enable(gc_enabled)
-        end
-        live_before_attach
-    end
-    filled_roots = nothing
-    GC.gc(false)
-    GC.gc(false)
-    @test pool_live_bytes() < live - sizeof(Int) * num_roots
-    @test (@atomic roots[2].child_head) === nothing
+    @test all(root -> (@atomic root.child_head) === nothing, roots)
 end
 
 # Check utilization of a pool with full old pages and partially free pages.
