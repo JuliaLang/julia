@@ -173,28 +173,25 @@ static void *macho_export(macho_image_t *img, uintptr_t base, const char *symbol
     return NULL;
 }
 
+// Search the exports of one or all package images mapped by this loader.
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
-{
-    pthread_mutex_lock(&macho_lock);
-    macho_image_t *img = macho_from_handle(handle);
-    void *addr = img ? macho_export(img, (uintptr_t)handle, symbol) : NULL;
-    pthread_mutex_unlock(&macho_lock);
-    return addr;
-}
-
-// What `dlsym(RTLD_DEFAULT, symbol)` finds in the package images dyld loads: the C entry
-// points of `@ccallable`
-void *jl_macho_dlsym_default(const char *symbol) JL_NOTSAFEPOINT
 {
     void *addr = NULL;
     pthread_mutex_lock(&macho_lock);
-    size_t n = jl_atomic_load_relaxed(&macho_nimages);
-    macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
-    for (size_t i = 0; addr == NULL && i < n; i++) {
-        macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
-        uintptr_t base = jl_atomic_load_relaxed(&img->base);
-        if (base)
-            addr = macho_export(img, base, symbol);
+    if (handle == RTLD_DEFAULT) {
+        size_t n = jl_atomic_load_relaxed(&macho_nimages);
+        macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
+        for (size_t i = 0; addr == NULL && i < n; i++) {
+            macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
+            uintptr_t base = jl_atomic_load_relaxed(&img->base);
+            if (base)
+                addr = macho_export(img, base, symbol);
+        }
+    }
+    else {
+        macho_image_t *img = macho_from_handle(handle);
+        if (img)
+            addr = macho_export(img, (uintptr_t)handle, symbol);
     }
     pthread_mutex_unlock(&macho_lock);
     return addr;
@@ -310,6 +307,9 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
             break;
         }
         void *addr = dlsym(lib, name);
+        // Flat lookup includes exports of package images that dyld cannot see.
+        if (addr == NULL && ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
+            addr = jl_macho_dlsym(RTLD_DEFAULT, name);
         if (addr == NULL && !weak_import) {
             snprintf(errbuf, errlen, "symbol \"%s\" not found", name);
             err = errbuf;

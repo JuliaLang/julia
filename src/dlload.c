@@ -503,6 +503,10 @@ success:
  * handle and all its dependencies.  Use this option only when compatibility
  * with dlsym(3) is required, though this behaviour is not possible on Windows.
  *
+ * On macOS, handles for package images mapped by Julia always behave as if
+ * opened with RTLD_FIRST. Even when search_deps is 1, jl_macho_dlsym searches
+ * only the image's own exports and skips its dependencies.
+ *
  * At time of writing, only Base.dlsym() uses search_deps = 1.
  */
 JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int throw_err, int search_deps) JL_NOTSAFEPOINT
@@ -525,7 +529,7 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
     if (*value == NULL && handle == jl_RTLD_DEFAULT_handle)
-        *value = jl_macho_dlsym_default(symbol);
+        *value = jl_macho_dlsym(handle, symbol);
 #else
     *value = dlsym(handle, symbol);
 #endif
