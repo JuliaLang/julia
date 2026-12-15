@@ -1232,6 +1232,14 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test 3 == @invoke f(1::Any; kw1 = 1, kw2 = 2)
     end
 
+    # splatted arguments get the types of their elements
+    let f(x, ys...; kw = 0) = (ys, kw)
+        f(::Integer, ys...; kw = 0) = error("don't call me")
+        @test @invoke(f(1::Any, ()...)) === ((), 0)
+        @test @invoke(f(1::Any, (2, 3)...)) === ((2, 3), 0)
+        @test @invoke(f(1::Any, [2, 3]...; kw = 1)) === ((2, 3), 1)
+    end
+
     # additional syntax test
     let x = InvokeX2(nothing)
         @test_throws "overload InvokeX" @invoke (x::InvokeX).x
