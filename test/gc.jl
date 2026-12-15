@@ -169,6 +169,7 @@ end
     run_gctest("gc/linkedlist.jl")
     run_gctest("gc/objarray.jl")
     run_gctest("gc/chunks.jl")
+    run_gctest("gc/old_array_chunks.jl")
     run_gctest("gc/copyto.jl")
 end
 
