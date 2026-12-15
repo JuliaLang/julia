@@ -2133,12 +2133,133 @@ end
     @test test_read_success(`$exename --timeout-for-safepoint-straggler=$timeout -E "Base.JLOptions().timeout_for_safepoint_straggler_s"`, Int) == timeout
 end
 
-@testset "--strip-metadata" begin
+@testset "--strip-metadata and standalone module initialization" begin
     mktempdir() do dir
-        @test "" == test_read_success(`$(Base.julia_cmd()) --strip-metadata -t1,0 --output-o $(dir)/sys.o.a -e 0`)
+        # Share the native build with the metadata test. A child without
+        # __init__ contributes data mutated by its parent and a later module.
+        write(joinpath(dir, "SnapshotDep.jl"), """
+            module SnapshotDep
+            const state = Ref(0)
+            function __init__()
+                @assert state[] == 0
+                state[] = 1
+            end
+            end
+            """)
+        compile = """print(first(Base.compilecache(Base.PkgId("SnapshotDep"))))"""
+        cmd = addenv(`$(Base.julia_cmd()) -e $compile`, "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => dir)
+        cache = test_read_success(cmd)
+        build = """
+            # The standalone loader normally prefers source. Explicitly load
+            # the cache to exercise forwarding into the same heap.
+            const Dep = let path = $(repr(cache))
+                pkg = Base.PkgId("SnapshotDep")
+                ocache = Base.ocachefile_from_cachefile(path)
+                m = @lock Base.require_lock Base._tryrequire_from_serialized(pkg, path, ocache)
+                m isa Exception && throw(m)
+                m
+            end
+            module Initial
+            module Storage
+            const data = [Main.Dep.state[]]
+            end
+            module Child
+            global slot::Int
+            function __init__()
+                @assert !isdefined(@__MODULE__, :slot)
+                global slot = 3
+            end
+            end
+            @assert !isdefined(Child, :slot)
+            push!(Storage.data, 2)
+            function __init__()
+                @assert Main.Dep.state[] == 1
+                Main.Dep.state[] = 2
+                @assert Storage.data == [1, 2]
+                push!(Storage.data, Child.slot)
+            end
+            end
+            module Later
+            import ..Initial
+            const alias = Initial.Storage.data
+            const observed = last(alias)
+            function __init__()
+                @assert alias === Initial.Storage.data && alias == [1, 2, 3]
+                push!(alias, 4)
+            end
+            end
+            """
+        check = "@assert Dep.state[] == 2 && Later.observed == 3 && Later.alias == [1, 2, 3, 4]"
+        # Individual suspension and capture can both wait for the same last
+        # unlock. The Julia lock and signal shield can outlive both requests.
+        contention = """
+            let mods = Any[Initial], user_lock = ReentrantLock(),
+                    ready = Threads.Atomic{Bool}(false), done = Threads.Atomic{Bool}(false),
+                    drained = Threads.Atomic{Bool}(false)
+                capture(ms) = ccall(:jl_snapshot_modules, Cvoid, (Any,), ms)
+                try
+                    capture(Any[1])
+                    error("expected a module type error")
+                catch err
+                    @assert err isa TypeError
+                end
+                Threads.@threads :static for i in 1:2
+                    if i == 1
+                        @lock user_lock begin
+                            # A signal shield can outlive the last runtime lock.
+                            Base.disable_sigint() do
+                                Base.iolock_begin()
+                                try
+                                    Base.iolock_begin()
+                                    try
+                                        ready[] = true
+                                        while !done[] && ccall(:jl_gc_is_globally_enabled, Cint, ()) != 0
+                                            GC.safepoint()
+                                        end
+                                        GC.safepoint()
+                                    finally
+                                        Base.iolock_end()
+                                    end
+                                    drained[] = true
+                                finally
+                                    Base.iolock_end()
+                                end
+                                while !done[]
+                                    GC.safepoint()
+                                end
+                            end
+                        end
+                    else
+                        while !ready[]
+                            GC.safepoint()
+                        end
+                        aware = 4 # JL_SUSPEND_LOCK_AWARE
+                        @assert ccall(:jl_safepoint_suspend_thread, Cint, (Cint, Cint), 0, aware) == 1
+                        try
+                            capture(mods)
+                            @assert drained[] && islocked(user_lock)
+                            @assert ccall(:jl_safepoint_suspend_thread, Cint, (Cint, Cint), 0, aware | 2) == 2
+                            @assert ccall(:jl_safepoint_resume_thread, Cint, (Cint,), 0) == 2
+                        finally
+                            done[] = true
+                            @assert ccall(:jl_safepoint_resume_thread, Cint, (Cint,), 0) == 1
+                        end
+                    end
+                    for _ in 1:8
+                        capture(mods)
+                        GC.gc(false)
+                    end
+                end
+            end
+            """
+        cmd = `$(Base.julia_cmd()) --strip-metadata -t2,0 --output-o $(dir)/sys.o.a`
+        @test "" == test_read_success(`$cmd -e $build -e $contention -e $check`)
         if isfile(joinpath(dir, "sys.o.a"))
             Base.Linking.link_image(joinpath(dir, "sys.o.a"), joinpath(dir, "sys.so"))
-            @test readchomp(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -E 'hasmethod(sort, (Vector{Int},), (:dims,))'`) == "true"
+            cmd = `$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so`
+            @test test_read_success(`$cmd -e $check -E 'hasmethod(sort, (Vector{Int},), (:dims,))'`) == "true"
+            # A build based on this image also replays the initializers once.
+            @test "" == test_read_success(`$cmd --output-ji=$(dir)/next.ji -e $check`)
         end
     end
 end

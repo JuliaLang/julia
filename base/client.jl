@@ -872,8 +872,7 @@ function _start()
     # clear any postoutput hooks that were saved in the sysimage
     empty!(Base.postoutput_hooks)
     if generating_output(false)
-        # `__init__` does not run when writing a system image, so set up enough to run user
-        # code here, and undo it before the image is written
+        # Use limited Base initialization before replaying the other modules.
         __init_build()
         atexit(__uninit_build)
     end

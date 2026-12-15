@@ -2547,9 +2547,11 @@ JL_DLLEXPORT void jl_clear_implicit_imports(jl_module_t *m) JL_CANSAFEPOINT
 
 JL_DLLEXPORT void jl_add_to_module_init_list(jl_value_t *mod) JL_CANSAFEPOINT
 {
+    JL_LOCK(&jl_modules_mutex);
     if (jl_module_init_order == NULL)
         jl_module_init_order = jl_alloc_vec_any(0);
     jl_array_ptr_1d_push(jl_module_init_order, mod);
+    JL_UNLOCK(&jl_modules_mutex);
 }
 
 JL_DLLEXPORT jl_svec_t *jl_module_get_bindings(jl_module_t *m)
@@ -2564,6 +2566,8 @@ JL_DLLEXPORT void jl_init_restored_module(jl_value_t *mod) JL_CANSAFEPOINT
     }
     else {
         jl_add_to_module_init_list(mod);
+        if (jl_module_snapshots_enabled)
+            jl_module_run_initializer((jl_module_t*)mod);
     }
 }
 

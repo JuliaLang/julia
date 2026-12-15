@@ -203,6 +203,63 @@ Commit the updated headers and update Julia's cpufeatures dependency. A
 `static_assert` in `src/processor.cpp` checks `TARGET_TABLES_LLVM_VERSION_MAJOR`
 against Julia's LLVM version, so mismatches are caught at build time.
 
+## Capturing module data during image construction
+
+A standalone image build starts capturing module data after Base's limited
+initialization in `__init_build`. The build driver uses the module fixups of the
+incoming system image to find even modules without initializers. It captures them
+together, then replays the incoming initialization order. A restored package
+contributes its worklist after relocation, uniquing and method activation, before
+its initialization callbacks. This reuses the loader's resolution of dependency
+identities, including objects shared by multiple package images.
+
+For source modules, closing the outermost module captures the group before
+running its initializers in completion order. The build keeps the replay list
+for the next process. An incremental package build still defers the package's
+own initialization.
+
+Core, Base and their submodules (including the compiler), and Main itself,
+remain under bootstrap control. For instance, Base's loaded module registries
+must reflect later additions. The driver saves unassigned globals in Base so
+that hooks installed by libraries such as FileWatching start unassigned on
+the next load. Base continues to undo its own temporary setup at exit.
+
+The internal `jl_snapshot_modules` entry point lets a build driver save the data of
+a completed group of modules before running code that mutates it. The caller supplies
+a `Vector{Any}` of modules, including the desired submodules. Explicit capture
+does not invoke `__init__`.
+
+Capture and final heap serialization use the same mutator pause. The caller
+disables collection and finalizers and enters without runtime locks. The
+safepoint handshake stops other Julia mutators, then checks their `JL_LOCK`
+stacks. Threads parked without locks stay parked. Lock holders run until
+their last unlock or exception unwind. Threads in GC-safe code may reenter
+during this interval, so the owner repeats the handshake before accessing
+the heap. An independent thread suspension that prevents draining a lock
+causes capture to fail without revoking the suspension.
+The owner can allocate and acquire runtime locks during the pause. It must
+resume mutators before invoking Julia callbacks, including initializers.
+
+Julia locks such as `ReentrantLock` do not delay the pause. A snapshot can
+therefore observe an intermediate state of a user critical section. The
+build driver must still choose a meaningful capture boundary and coordinate
+any writers outside the Julia safepoint protocol.
+
+Each call extends one table for the build. The first visit saves a mutable global's
+value (including its unassigned state) and the contents of each reachable mutable
+data object. Constant bindings also contribute roots. Copies refer to the original
+identities, so later modules can refer to previously captured objects and observe
+their live contents during evaluation. The final serializer follows the saved edges
+and emits the captured data and any newly reached objects into one heap. Its usual
+reachability, relocation, and external image rules apply.
+
+References to runtime objects such as modules, methods, method instances and code
+instances are shallow. For example, saving a method leaves its root list available
+for compilation. If a user binding separately holds that list, the binding gets the
+captured vector and the method can get a current copy. Weak references retain their
+normal weak edges. Capture assumes stable binding declarations and provides no
+rollback of definitions made during initialization.
+
 ## Format specification
 
 Julia images contain a snapshot of the heap in a form that can be used directly
