@@ -221,6 +221,10 @@ end
     @test JuliaLowering.include_string(test_mod, "let; local _::Int = 1; end") === 1
     @test JuliaLowering.include_string(test_mod, "let; local (a0, _, a2) = [1,2,3]; end") == [1,2,3]
     @test JuliaLowering.include_string(test_mod, "let; local (a0, _::Int, a2) = [1,2,3]; end") == [1,2,3]
+    @test JuliaLowering.include_string(test_mod, "_::Float64 = 1") === 1
+    @test_throws MethodError JuliaLowering.include_string(test_mod, "_::Int = \"not an int\"")
+    @test_throws MethodError JuliaLowering.include_string(test_mod, "let; local _::Int = \"not an int\"; end")
+    @test_throws UndefVarError JuliaLowering.include_string(test_mod, "let; local _::NotDefinedPlaceHolderType; end")
     @test JuliaLowering.include_string(test_mod, "_{x} = Vector{x}") == Vector
     @test !Base.isdefinedglobal(test_mod, :_)
 end

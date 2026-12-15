@@ -1456,13 +1456,27 @@ function expand_assignment(ctx, ex, is_const=false)
                     tmp]]]
             end
             expand_forms_2(ctx, out)
+        elseif head(x) === :placeholder
+            # Placeholder with type declaration, eg `_::T = rhs`:
+            # convert/typeassert rhs to T and discard the converted value,
+            # returning rhs (matching `x::T = rhs`).
+            rhs_tmp = ssavar(ctx, rhs)
+            type_tmp = ssavar(ctx, T)
+            @ast ctx ex [:block
+                [:(=) type_tmp T]
+                [:(=) rhs_tmp rhs]
+                [:if [:call "isa"::core rhs_tmp type_tmp]
+                    (::nothing)
+                    [:call "typeassert"::core
+                        [:call "convert"::top type_tmp rhs_tmp]
+                        type_tmp]]
+                rhs_tmp
+            ]
         elseif is_identifier_like(x)
             # Identifier in lhs[1] is a variable type declaration, eg
             # x::T = rhs
             @ast ctx ex [:block
-                if head(x) !== :placeholder
-                     [:decl x T]
-                end
+                [:decl x T]
                 [:(=) x rhs]
             ]
         else
@@ -2280,12 +2294,10 @@ function make_lhs_decls(ctx, stmts, declkind, declmeta, ex, type_decls=true)
                                  head=:decl, children=SyntaxList(x, t2)))
             make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         end
-        ([:(::) [:placeholder] t], when=type_decls) -> let
-            # TODO: Currently, this ignores the LHS in `_::T = val`.
-            # We should probably do one of the following:
-            # - Throw a LoweringError if that's not too breaking
-            # - `convert(T, rhs)::T` and discard the result which is what
-            #   `x::T = rhs` would do if x is never used again.
+        ([:(::) [:placeholder] t], when=type_decls) -> begin
+            # No binding to declare for `_`, but still evaluate `t`
+            push!(stmts, expand_forms_2(ctx, t))
+            nothing
         end
         ([:(::) x t], when=!type_decls) ->
             make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
