@@ -2357,6 +2357,43 @@ let exename = `$(Base.julia_cmd()) --startup-file=no`
     end
 end
 
+# A native image whose .ji was written by another build is unloaded, and the package is
+# then recompiled and loaded at the same path.
+precompile_test_harness("mismatched native image") do load_path
+    name = "MismatchedNativeImage"
+    source = joinpath(load_path, "$name.jl")
+    write(source, "module $name\nf() = 1\nprecompile(f, ())\nend\n")
+    _, ofile = Base.compilecache(Base.PkgId(name))
+    ofile === nothing && return # no native code in this configuration
+    old_image = joinpath(load_path, "old-image")
+    cp(ofile, old_image)
+    write(source, "module $name\nf() = 2\nprecompile(f, ())\nend\n")
+    ji, ofile = Base.compilecache(Base.PkgId(name))
+    cp(old_image, ofile; force=true)
+
+    # whether dyld lists a native image of the package
+    listed = """
+        using Libdl
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(DEPOT_PATH[1])))
+        using $name
+        images = filter(endswith("." * Libdl.dlext), readdir($(repr(dirname(ji))); join=true))
+        print($name.f(), " ", any(image -> any(path -> samefile(path, image), Libdl.dllist()), images))
+        """
+    julia = `$(Base.julia_cmd()) --startup-file=no`
+    check_mismatch = """
+        err = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Cstring, Any, Cint, Cstring, Cint),
+                    $(repr(ofile)), $(repr(ji)), Any[], false, $(repr(name)), false)
+        print(err isa ErrorException && occursin("checksum mismatch", err.msg), " ")
+        """ * listed
+    out = readchomp(addenv(`$julia -e $check_mismatch`, "JULIA_PKGIMAGE_DLOPEN" => "0"))
+    # dyld does not list the package images that Julia maps itself on macOS
+    @test out == "true 2 $(!Sys.isapple())"
+    if Sys.isapple()
+        @test readchomp(addenv(`$julia -e $listed`, "JULIA_PKGIMAGE_DLOPEN" => "1")) == "2 true"
+    end
+end
+
 # whether every method a signature can match came from an image or its dependencies
 precompile_test_harness("method contributors") do load_path
     write(joinpath(load_path, "ContribDep.jl"),

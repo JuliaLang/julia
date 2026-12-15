@@ -44,10 +44,10 @@ typedef struct {
     uint32_t strsize;
 } macho_image_t;
 
-// Read from signal handlers and by the unwinder of a suspended thread, so neither the
-// images nor the tables listing them are ever moved or freed: a full table is copied
-// into one twice its size, and the old one is left in place for readers still in it.
-// The entry of a closed image is kept for the next image to be mapped.
+// Read without `macho_lock` from signal handlers and by the unwinder of a suspended thread.
+// An entry does not change once its `base` is set, except that `base` goes back to 0 when
+// the image is closed. Entries and the tables listing them are never reused, moved or
+// freed: a full table is copied into one twice its size, and the old one is left in place.
 typedef struct {
     size_t capacity;
     _Atomic(macho_image_t*) images[];
@@ -56,15 +56,19 @@ static _Atomic(macho_table_t*) macho_table;
 static _Atomic(size_t) macho_nimages;
 static pthread_mutex_t macho_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static macho_image_t *macho_find(uintptr_t addr) JL_NOTSAFEPOINT
+// The image mapped over `addr`, and in `*pbase` where it is mapped. `img->base` may be 0 by
+// the time the caller reads it again.
+static macho_image_t *macho_find(uintptr_t addr, uintptr_t *pbase) JL_NOTSAFEPOINT
 {
     size_t n = jl_atomic_load_acquire(&macho_nimages);
     macho_table_t *table = jl_atomic_load_acquire(&macho_table);
     for (size_t i = 0; i < n; i++) {
         macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
-        uintptr_t base = jl_atomic_load_relaxed(&img->base);
-        if (base && addr - base < img->size)
+        uintptr_t base = jl_atomic_load_acquire(&img->base);
+        if (base && addr - base < img->size) {
+            *pbase = base;
             return img;
+        }
     }
     return NULL;
 }
@@ -75,12 +79,6 @@ static macho_image_t *macho_new_entry(void) JL_NOTSAFEPOINT
 {
     size_t n = jl_atomic_load_relaxed(&macho_nimages);
     macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
-    for (size_t i = 0; i < n; i++) {
-        // left by jl_macho_dlclose
-        macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
-        if (jl_atomic_load_relaxed(&img->base) == 0)
-            return img;
-    }
     if (table == NULL || n == table->capacity) {
         size_t capacity = table ? 2 * table->capacity : 64;
         macho_table_t *grown = (macho_table_t*)calloc_s(sizeof(macho_table_t) + capacity * sizeof(macho_image_t*));
@@ -109,10 +107,11 @@ extern int __unw_add_find_dynamic_unwind_sections(unw_find_dynamic_unwind_sectio
 
 static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_sections *info) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find(addr);
+    uintptr_t base;
+    macho_image_t *img = macho_find(addr, &base);
     if (img == NULL)
         return 0;
-    info->dso_base = jl_atomic_load_relaxed(&img->base);
+    info->dso_base = base;
     info->dwarf_section = img->eh_frame;
     info->dwarf_section_length = img->eh_frame_size;
     info->compact_unwind_section = img->unwind_info;
@@ -135,8 +134,9 @@ static void macho_register_unwinder(void) JL_NOTSAFEPOINT
 // The image that `handle`, the address of its Mach-O header, was returned for by jl_macho_dlopen
 static macho_image_t *macho_from_handle(void *handle) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find((uintptr_t)handle);
-    return img && jl_atomic_load_relaxed(&img->base) == (uintptr_t)handle ? img : NULL;
+    uintptr_t base;
+    macho_image_t *img = macho_find((uintptr_t)handle, &base);
+    return img && base == (uintptr_t)handle ? img : NULL;
 }
 
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
@@ -147,16 +147,19 @@ int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
 // Only names the image: its symbols are looked up in the object file (see debuginfo.cpp)
 JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT
 {
-    macho_image_t *img = macho_find((uintptr_t)addr);
+    uintptr_t base;
+    macho_image_t *img = macho_find((uintptr_t)addr, &base);
     if (img == NULL)
         return 0;
-    info->dli_fbase = (void*)jl_atomic_load_relaxed(&img->base);
+    info->dli_fbase = (void*)base;
     info->dli_fname = img->path;
     info->dli_saddr = NULL;
     info->dli_sname = NULL;
     return 1;
 }
 
+// Reads the symbol table in the mapping of the image, so `macho_lock` is held to keep
+// jl_macho_dlclose from unmapping it.
 static void *macho_export(macho_image_t *img, uintptr_t base, const char *symbol) JL_NOTSAFEPOINT
 {
     for (uint32_t i = 0; i < img->nexports; i++) {
@@ -172,28 +175,34 @@ static void *macho_export(macho_image_t *img, uintptr_t base, const char *symbol
 
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
 {
+    pthread_mutex_lock(&macho_lock);
     macho_image_t *img = macho_from_handle(handle);
-    return img ? macho_export(img, (uintptr_t)handle, symbol) : NULL;
+    void *addr = img ? macho_export(img, (uintptr_t)handle, symbol) : NULL;
+    pthread_mutex_unlock(&macho_lock);
+    return addr;
 }
 
 // What `dlsym(RTLD_DEFAULT, symbol)` finds in the package images dyld loads: the C entry
 // points of `@ccallable`
 void *jl_macho_dlsym_default(const char *symbol) JL_NOTSAFEPOINT
 {
-    size_t n = jl_atomic_load_acquire(&macho_nimages);
-    macho_table_t *table = jl_atomic_load_acquire(&macho_table);
-    for (size_t i = 0; i < n; i++) {
+    void *addr = NULL;
+    pthread_mutex_lock(&macho_lock);
+    size_t n = jl_atomic_load_relaxed(&macho_nimages);
+    macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
+    for (size_t i = 0; addr == NULL && i < n; i++) {
         macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
         uintptr_t base = jl_atomic_load_relaxed(&img->base);
-        void *addr = base ? macho_export(img, base, symbol) : NULL;
-        if (addr)
-            return addr;
+        if (base)
+            addr = macho_export(img, base, symbol);
     }
-    return NULL;
+    pthread_mutex_unlock(&macho_lock);
+    return addr;
 }
 
-// Nothing of the image stays behind but its entry in the table, which the next image
-// to be mapped takes over.
+// Unmaps the image. Its entry and path stay behind for readers that still hold them. As
+// with `dlclose`, the caller makes sure that no thread is running code of the image.
+// TODO: libunwind and debuginfo.cpp may still cache what they read from the image.
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
 {
     pthread_mutex_lock(&macho_lock);
@@ -202,8 +211,6 @@ int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
     if (img != NULL) {
         jl_atomic_store_release(&img->base, 0);
         ret = munmap(handle, img->size);
-        free(img->path);
-        img->path = NULL;
     }
     pthread_mutex_unlock(&macho_lock);
     return ret;
