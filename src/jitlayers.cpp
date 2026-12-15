@@ -1701,6 +1701,34 @@ namespace {
         T &transform;
     };
 
+    // Whether `Asm` defines a directional label (e.g. `1:`). May report extra labels.
+    static bool definesDirectionalLabel(StringRef Asm) JL_NOTSAFEPOINT {
+        for (size_t Colon = Asm.find(':'); Colon != StringRef::npos; Colon = Asm.find(':', Colon + 1)) {
+            size_t Start = Colon;
+            while (Start > 0 && isDigit(Asm[Start - 1]))
+                Start--;
+            if (Start == Colon)
+                continue;
+            if (Start == 0 || !(isAlnum(Asm[Start - 1]) || StringRef("_.$").contains(Asm[Start - 1])))
+                return true;
+        }
+        return false;
+    }
+
+    static bool definesDirectionalLabel(const Module &M) JL_NOTSAFEPOINT {
+        for (auto &Fragment : M.getModuleInlineAsm())
+            if (definesDirectionalLabel(Fragment.Asm))
+                return true;
+        for (auto &F : M)
+            for (auto &BB : F)
+                for (auto &I : BB)
+                    if (auto CB = dyn_cast<CallBase>(&I))
+                        if (auto IA = dyn_cast<InlineAsm>(CB->getCalledOperand()))
+                            if (definesDirectionalLabel(IA->getAsmString()))
+                                return true;
+        return false;
+    }
+
     // Build the pipeline once for every module compiled with this target machine.
     struct EmitterT {
         std::unique_ptr<TargetMachine> TM;
@@ -1721,9 +1749,17 @@ namespace {
                                                    inconvertibleErrorCode());
                 PM = std::move(NewPM);
             }
+            // MCContext::reset() leaves the symbols of directional labels dangling
+            // (https://github.com/llvm/llvm-project/blob/llvmorg-23.1.4/llvm/lib/MC/MCContext.cpp),
+            // so a pipeline that has seen one is not used again.
+            bool Reusable = !definesDirectionalLabel(M);
             PM->run(M);
             Out = std::move(ObjBuffer);
             ObjBuffer.clear();
+            if (!Reusable) {
+                PM.reset();
+                ObjStream.reset();
+            }
             return Error::success();
         }
     };

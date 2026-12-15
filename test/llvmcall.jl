@@ -499,3 +499,18 @@ end
     script = "using Libdl; print(any(contains(\"openlibm\"), Libdl.dllist()))"
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "false"
 end
+
+# Modules that each define the same directional label in inline assembly
+@static if Sys.ARCH === :x86_64 || Sys.ARCH === :i686
+@testset "directional labels in inline asm" begin
+    fs = map(1:4) do i
+        asm = "jmp 1f\\0A1: " * "nop\\0A"^i
+        @eval () -> Base.llvmcall($("""
+            call void asm "$asm", ""()
+            ret void"""), Cvoid, Tuple{})
+    end
+    for f in fs
+        @test Base.invokelatest(f) === nothing
+    end
+end
+end
