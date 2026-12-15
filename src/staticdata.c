@@ -4795,7 +4795,7 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
 static void *jl_dlopen_pkgimage(const char *fname) JL_CANSAFEPOINT
 {
 #ifdef _OS_DARWIN_
-    // skip dyld, whose cost per library grows with the number already loaded
+    // Use a custom loader to avoid the superlinear cost of loading many libraries with dyld.
     const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
     if (!env || !env[0] || strcmp(env, "0") == 0) {
         char err[256];

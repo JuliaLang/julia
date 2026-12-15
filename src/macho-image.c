@@ -237,16 +237,9 @@ int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
     return ret;
 }
 
-// Whether `name` is `lib` or its debug build, as in "libjulia-debug.1.15.dylib"
-static int macho_is_lib(const char *name, const char *lib) JL_NOTSAFEPOINT
+static int starts_with(const char *name, const char *prefix) JL_NOTSAFEPOINT
 {
-    size_t n = strlen(lib);
-    if (strncmp(name, lib, n) != 0)
-        return 0;
-    name += n;
-    if (strncmp(name, "-debug", 6) == 0)
-        name += 6;
-    return name[0] == '.';
+    return strncmp(name, prefix, strlen(prefix)) == 0;
 }
 
 // The libraries `link_image_cmd` links package images with
@@ -255,9 +248,9 @@ static void *macho_lib_handle(const char *install_name) JL_NOTSAFEPOINT
     static void *libsystem = NULL;
     const char *name = strrchr(install_name, '/');
     name = name ? name + 1 : install_name;
-    if (macho_is_lib(name, "libjulia-internal"))
+    if (starts_with(name, "libjulia-internal.") || starts_with(name, "libjulia-internal-debug."))
         return jl_libjulia_internal_handle;
-    if (macho_is_lib(name, "libjulia"))
+    if (starts_with(name, "libjulia.") || starts_with(name, "libjulia-debug."))
         return jl_libjulia_handle;
     if (strcmp(install_name, "/usr/lib/libSystem.B.dylib") == 0) {
         if (libsystem == NULL)
