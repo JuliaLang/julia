@@ -342,21 +342,27 @@ function old_pages_weak_processing_test()
     @test all(root -> (@atomic root.child_head) === nothing, roots)
 end
 
-# Check utilization of a pool with full old pages and partially free pages.
+# Check that a quick sweep that skips full old pages reports the pool utilization that a walk reports.
+# Other tests' objects share the pool, so the checks compare utilizations of this pool only.
 function old_pages_fragmentation_test(payload)
     num_cells = 2048
-    cell_type = typeof(Ref(payload))
-    cells = Union{Nothing, cell_type}[Ref(payload) for _ in 1:num_cells]
-    cells[(num_cells ÷ 2 + 1):2:end] .= nothing
+    cells = Union{Nothing, typeof(Ref(payload))}[Ref(payload) for _ in 1:num_cells]
+    # a live view of the runtime's per-pool statistics, updated by each sweep
+    utilization = Base.gc_page_utilization_data()
     GC.@preserve cells begin
         GC.gc(false)
         GC.gc(true)
-        utilization = Base.gc_page_utilization_data()
-        largest_pool = findlast(!iszero, utilization)
-        walked_utilization = utilization[largest_pool]
         GC.gc(false)
-        skipped_utilization = utilization[largest_pool]
-        @test 0.65 < walked_utilization < 0.85
+        pool = findlast(!iszero, utilization)
+        all_live_utilization = utilization[pool]
+        cells[(num_cells ÷ 2 + 1):2:end] .= nothing
+        GC.gc(true)
+        # the first quick sweep after a full sweep walks every page and fills the old lists
+        GC.gc(false)
+        walked_utilization = utilization[pool]
+        GC.gc(false)
+        skipped_utilization = utilization[pool]
+        @test walked_utilization < all_live_utilization - 0.02
         @test isapprox(skipped_utilization, walked_utilization; atol=0.03)
     end
 end
