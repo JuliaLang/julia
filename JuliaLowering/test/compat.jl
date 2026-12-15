@@ -738,3 +738,8 @@ end
     @test_throws "macrocall Expr requires a name and location" jl_eval(
         test_mod, Expr(:macrocall, :foo); edition=JL_NEW_EDITION)
 end
+
+@testset "dotted-operator GlobalRef (issue #65711)" begin
+    @test jl_eval(test_mod, Expr(:call, GlobalRef(Base, :.+), [1, 2], 3)) == [4, 5]
+    @test jl_eval(test_mod, Expr(:comparison, [1, 2], GlobalRef(Base, :.==), [1, 3])) == [true, false]
+end
