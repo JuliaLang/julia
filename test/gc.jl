@@ -278,28 +278,37 @@ function old_pages_live_bytes_test()
     @test pool_live_bytes() < live - sizeof(Int) * num_cells
 end
 
+# Fill `range` of `cells` with new cells, each with finalizer `finalize` unless it is `nothing`.
+# The cells live only in `cells`, so no stale stack slot keeps a dropped cell alive.
+@noinline function old_pages_fill!(cells, range, finalize=nothing)
+    for i in range
+        cells[i] = finalize === nothing ? Ref(i) : finalizer(finalize, Ref(i))
+    end
+end
+
+@noinline old_pages_drop!(cells, range) = foreach(i -> cells[i] = nothing, range)
+
 # Check that a quick sweep reclaims finalized cells on full old pages.
+# Refilled cells share full old pages with old marked cells, then die one collection after promotion.
+# Marking them for finalization must return their pages to the walk.
 function old_pages_finalizer_test()
     num_cells = 2^18
-    cells = Any[Ref(i) for i in 1:2num_cells]
+    cells = Vector{Any}(nothing, 2num_cells)
+    old_pages_fill!(cells, 1:2num_cells)
     GC.gc(false)
     GC.gc(false)
-    cells[1:2:end] .= nothing
+    old_pages_drop!(cells, 1:2:2num_cells)
     GC.gc(true)
     GC.gc(false)
     finalized = Threads.Atomic{Int}(0)
-    count_finalized = _ -> Threads.atomic_add!(finalized, 1)
-    filled_cells = [finalizer(count_finalized, Ref(i)) for i in 1:num_cells]
-    live = GC.@preserve filled_cells begin
-        GC.gc(false)
-        pool_live_bytes()
-    end
-    finalized_before_release = finalized[]
-    filled_cells = nothing
+    old_pages_fill!(cells, 1:2:2num_cells, _ -> (Threads.atomic_add!(finalized, 1); nothing))
+    GC.gc(false)
+    live = pool_live_bytes()
+    @test finalized[] == 0
+    old_pages_drop!(cells, 1:2:2num_cells)
     for _ in 1:3
         GC.gc(false)
     end
-    @test finalized_before_release == 0
     @test finalized[] == num_cells
     @test pool_live_bytes() < live - sizeof(Int) * num_cells
     @test all(i -> cells[i][] == i, 2:2:2num_cells)
