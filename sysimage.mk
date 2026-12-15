@@ -208,6 +208,7 @@ $$(build_private_libdir)/sys$1-o.a $$(build_private_libdir)/sys$1-bc.a : $$(buil
 		 JULIA_PROJECT= \
 		 JULIA_DEPOT_PATH=':' \
 		 JULIA_NUM_THREADS=1 \
+		 JULIA_SYSIMG_TIMING_FILE=$$(call cygpath_w,$$@).timing \
 			$$(call spawn, $3) $2 -C "$$(JULIA_CPU_TARGET)" $$(HEAPLIM) --output-$$* $$(call cygpath_w,$$@).tmp $$(JULIA_SYSIMG_BUILD_FLAGS) \
 			$$(call split_sysimage_ji,--output-ji $$(call cygpath_w,$$(build_private_libdir)/sys$1.ji).tmp) \
 			$(bootstrap_julia_flags) \
@@ -215,6 +216,10 @@ $$(build_private_libdir)/sys$1-o.a $$(build_private_libdir)/sys$1-bc.a : $$(buil
 		echo '*** This error is usually fixed by running `make clean`. If the error persists$$(COMMA) try `make cleanall`. ***'; \
 		false; \
 	fi )
+	@if [ -f $$@.timing ]; then \
+		perl -MTime::HiRes=time -ne 'printf "Compile ───── %10.6f seconds\n", time - $$$$_' $$@.timing; \
+		rm -f $$@.timing; \
+	fi
 # sys$1.ji is replaced first: if that fails, sys$1-o.a stays out of date and both are rebuilt.
 	@$$(call split_sysimage_ji,mv $$(build_private_libdir)/sys$1.ji.tmp $$(build_private_libdir)/sys$1.ji &&) mv $$@.tmp $$@ \
 		$$(call nosplit_sysimage_ji,&& rm -f $$(build_private_libdir)/sys$1.ji)
