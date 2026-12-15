@@ -4086,38 +4086,13 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #endif
 }
 
-static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
+// Load the heap image of a split image from `ji_path` if it was built together
+// with the native image. Returns whether the file exists.
+static int jl_image_try_split_ji(const char *ji_path, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
 {
-    const char *lib_path = jl_pathname_for_handle(handle);
-    if (!lib_path)
-        jl_error("unable to find path to native image\n");
-
-    // Replace the file extension with ".ji". The "extension" starts at the
-    // first '.' after the last path separator, so e.g. "/foo/bar/baz.so.1.2.3"
-    // becomes "/foo/bar/baz.ji".
-    char ji_path[JL_PATH_MAX];
-    const char *basename = lib_path;
-    for (const char *p = lib_path; *p; p++) {
-#ifdef _OS_WINDOWS_
-        if (*p == '/' || *p == '\\')
-#else
-        if (*p == '/')
-#endif
-            basename = p + 1;
-    }
-    const char *dot_pos = strchr(basename, '.');
-    int ji_path_len = dot_pos ? dot_pos - lib_path : strlen(lib_path);
-    if (ji_path_len > JL_PATH_MAX - 4)
-        abort();
-    memcpy(ji_path, lib_path, ji_path_len);
-    snprintf(ji_path + ji_path_len, sizeof ji_path - ji_path_len, ".ji");
-#ifdef _OS_WINDOWS_
-    free((char *)lib_path);
-#endif
-
     ios_t s;
     if (!ios_file(&s, ji_path, 1, 0, 0, 0))
-        return;
+        return 0;
     jl_ji_header_t h;
     if (!jl_read_verify_header(&s, &h))
         jl_image_fatal("The header of %s is not valid for this version of Julia.", ji_path);
@@ -4127,6 +4102,51 @@ static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) 
             jl_image_fatal("%s changed while it was being loaded.", ji_path);
     }
     ios_close(&s);
+    return 1;
+}
+
+static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
+{
+    const char *lib_path = jl_pathname_for_handle(handle);
+    if (!lib_path)
+        jl_error("unable to find path to native image\n");
+
+    char ji_path[JL_PATH_MAX];
+    int exists = 0;
+
+    // First try the full name of the library with ".ji" appended, following
+    // symlinks, so e.g. "/foo/bar/baz.so.1.2.3" uses "/foo/bar/baz.so.1.2.3.ji".
+    // This lets several versions of a library live in the same directory.
+    uv_fs_t req;
+    if (uv_fs_realpath(NULL, &req, lib_path, NULL) >= 0 &&
+            snprintf(ji_path, sizeof ji_path, "%s.ji", (const char *)req.ptr) < (int)sizeof ji_path)
+        exists = jl_image_try_split_ji(ji_path, image, map);
+    uv_fs_req_cleanup(&req);
+
+    // If that file does not exist, replace the file extension with ".ji". The
+    // "extension" starts at the first '.' after the last path separator, so e.g.
+    // "/foo/bar/baz.so.1.2.3" uses "/foo/bar/baz.ji".
+    if (!exists) {
+        const char *basename = lib_path;
+        for (const char *p = lib_path; *p; p++) {
+#ifdef _OS_WINDOWS_
+            if (*p == '/' || *p == '\\')
+#else
+            if (*p == '/')
+#endif
+                basename = p + 1;
+        }
+        const char *dot_pos = strchr(basename, '.');
+        int ji_path_len = dot_pos ? dot_pos - lib_path : strlen(lib_path);
+        if (ji_path_len > JL_PATH_MAX - 4)
+            abort();
+        memcpy(ji_path, lib_path, ji_path_len);
+        snprintf(ji_path + ji_path_len, sizeof ji_path - ji_path_len, ".ji");
+        jl_image_try_split_ji(ji_path, image, map);
+    }
+#ifdef _OS_WINDOWS_
+    free((char *)lib_path);
+#endif
 }
 
 JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT

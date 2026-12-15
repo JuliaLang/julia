@@ -2175,6 +2175,37 @@ These tests are disabled because they significantly increase CI time.
 end
 =#
 
+# The .ji of a split image is found under the full name of the library, or with
+# its extension replaced.
+let so_file = unsafe_string(Base.JLOptions().image_file),
+    ji_file = joinpath(dirname(so_file), split(basename(so_file), '.')[1] * ".ji")
+    if isfile(ji_file)
+        @testset "split system image .ji lookup" begin
+            mktempdir() do dir
+                so = joinpath(dir, "sys.v1." * Libdl.dlext)
+                cp(so_file, so)
+                cmd = `$(Base.julia_cmd()) -J $so --startup-file=no -e 'print(1+1)'`
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("heap image (.ji) of the system image is missing", err)
+                for ji in (so * ".ji", joinpath(dir, "sys.ji"))
+                    cp(ji_file, ji)
+                    @test readchomp(cmd) == "2"
+                    rm(ji)
+                end
+                # a mismatched .ji under the full name is not skipped
+                bytes = read(ji_file)
+                bytes[fieldoffset(Base.JIHeader, Base.fieldindex(Base.JIHeader, :checksum)) + 1] ⊻= 0x01
+                write(so * ".ji", bytes)
+                cp(ji_file, joinpath(dir, "sys.ji"))
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("was not compiled for use with it", err)
+            end
+        end
+    end
+end
+
 # Precompile and load a package, exercising the split pkgimage layout
 # (--pkgimages=yes: native code goes into the ocachefile, the heap stays in the
 # .ji) and the plain serialized .ji (--pkgimages=no), with --compress-sysimage
