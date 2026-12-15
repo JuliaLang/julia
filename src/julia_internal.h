@@ -2220,7 +2220,8 @@ JL_DLLEXPORT extern void *jl_exe_handle;
 #include <dlfcn.h>
 // macho-image.c: `dlopen` and friends for package image dylibs, without dyld. The rest of the
 // runtime's functions taking a library handle accept the handles of jl_macho_dlopen too.
-void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT;
+// Like dlopen, jl_macho_dlopen takes native RTLD_* flags.
+void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT;
 void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
 int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;

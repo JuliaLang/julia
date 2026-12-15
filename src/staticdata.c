@@ -4799,7 +4799,7 @@ static void *jl_dlopen_pkgimage(const char *fname) JL_CANSAFEPOINT
     const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
     if (!env || !env[0] || strcmp(env, "0") == 0) {
         char err[256];
-        void *handle = jl_macho_dlopen(fname, err, sizeof(err));
+        void *handle = jl_macho_dlopen(fname, RTLD_LAZY, err, sizeof(err));
         if (!handle)
             jl_errorf("could not load package image \"%s\"\n%s", fname, err);
         return handle;

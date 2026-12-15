@@ -266,6 +266,19 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
     if (jl_use_rtld_deepbind(/*recheck*/0))
         real_flags = real_flags | JL_RTLD(flags, DEEPBIND);
 #endif
+#ifdef _OS_DARWIN_
+    // Reuse an existing package image before dyld can load a second copy.
+    if (filename) {
+        // dyld ignores RTLD_NODELETE on an explicit RTLD_NOLOAD probe.
+        // Preserve it when probing on behalf of an ordinary open.
+        int probe = real_flags | RTLD_NOLOAD;
+        if (real_flags & RTLD_NOLOAD)
+            probe &= ~RTLD_NODELETE;
+        void *image = jl_macho_dlopen(filename, probe, NULL, 0);
+        if (image)
+            return image;
+    }
+#endif
     void *hnd = dlopen_fptr(filename, real_flags);
 #if defined(_COMPILER_MSAN_ENABLED_) && defined(__GLIBC__)
     struct link_map *map = (struct link_map*)hnd;

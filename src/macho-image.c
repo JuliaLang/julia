@@ -14,6 +14,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach-o/fixup-chains.h>
@@ -36,6 +37,10 @@ typedef struct {
     _Atomic(uintptr_t) base; // 0 once unmapped
     size_t size;
     char *path;
+    dev_t dev;
+    ino_t ino;
+    size_t refcount; // protected by macho_lock
+    int nodelete; // sticky once requested, protected by macho_lock
     uintptr_t unwind_info, eh_frame;
     size_t unwind_info_size, eh_frame_size;
     const struct nlist_64 *exports;
@@ -45,7 +50,7 @@ typedef struct {
 } macho_image_t;
 
 // Read without `macho_lock` from signal handlers and by the unwinder of a suspended thread.
-// An entry does not change once its `base` is set, except that `base` goes back to 0 when
+// Fields read without the lock do not change once published, except that `base` goes back to 0 when
 // the image is closed. Entries and the tables listing them are never reused, moved or
 // freed: a full table is copied into one twice its size, and the old one is left in place.
 typedef struct {
@@ -197,17 +202,36 @@ void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT
     return addr;
 }
 
-// Unmaps the image. Its entry and path stay behind for readers that still hold them. As
-// with `dlclose`, the caller makes sure that no thread is running code of the image.
-// TODO: libunwind and debuginfo.cpp may still cache what they read from the image.
+// Retain a mapping of the same file, even through a different path. Called with macho_lock held.
+static void *macho_find_loaded(const struct stat *st, size_t first, int flags) JL_NOTSAFEPOINT
+{
+    size_t n = jl_atomic_load_relaxed(&macho_nimages);
+    macho_table_t *table = jl_atomic_load_relaxed(&macho_table);
+    for (size_t i = first; i < n; i++) {
+        macho_image_t *img = jl_atomic_load_relaxed(&table->images[i]);
+        if ((img->refcount || img->nodelete) && img->dev == st->st_dev && img->ino == st->st_ino) {
+            img->refcount++;
+            img->nodelete |= flags & RTLD_NODELETE;
+            return (void*)jl_atomic_load_relaxed(&img->base);
+        }
+    }
+    return NULL;
+}
+
+// The last close unmaps the image unless opened with RTLD_NODELETE.
+// Before unmapping, the caller must ensure no thread is still using the image.
 int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
 {
     pthread_mutex_lock(&macho_lock);
     macho_image_t *img = macho_from_handle(handle);
     int ret = -1;
-    if (img != NULL) {
-        jl_atomic_store_release(&img->base, 0);
-        ret = munmap(handle, img->size);
+    if (img != NULL && img->refcount) {
+        ret = 0;
+        if (--img->refcount == 0 && !img->nodelete) {
+            jl_atomic_store_release(&img->base, 0);
+            // TODO: libunwind and debuginfo.cpp may still cache what they read from the image.
+            ret = munmap(handle, img->size);
+        }
     }
     pthread_mutex_unlock(&macho_lock);
     return ret;
@@ -370,9 +394,10 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
     return err;
 }
 
-// Package images are linked (see `link_image_cmd`) to always be loadable here: on failure
-// `err` says which property of the file this loader does not handle.
-void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOINT
+// Return a retained handle to the package image at `path`, mapping it if needed.
+// With RTLD_NOLOAD, return NULL without writing to `err` if the image isn't mapped.
+// Otherwise, report load failures in `err` and return NULL.
+void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT
 {
     static int unwinder_registered = 0;
     char *cmds = NULL, *base = (char*)MAP_FAILED;
@@ -380,6 +405,9 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
     size_t size = 0, off = 0;
     size_t pagesz = jl_getpagesize();
     struct mach_header_64 mh;
+    struct stat st;
+    void *handle;
+    size_t nchecked;
     const struct segment_command_64 **segs = NULL;
     const struct segment_command_64 *linkedit = NULL;
     const struct linkedit_data_command *fixups = NULL, *signature = NULL;
@@ -393,11 +421,24 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
     macho_image_t *img;
 #define FAIL(msg) do { why = (msg); goto fail; } while (0)
 #define FAIL_ERRNO(msg) do { snprintf(err, errlen, "%s: %s", (msg), strerror(errno)); why = NULL; goto fail; } while (0)
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
-        snprintf(err, errlen, "open: %s", strerror(errno));
-        return NULL;
+    int fd = -1;
+    if (flags & RTLD_NOLOAD) {
+        if (!jl_atomic_load_relaxed(&macho_nimages) || stat(path, &st) != 0)
+            return NULL;
     }
+    else {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd == -1)
+            FAIL_ERRNO("open");
+        if (fstat(fd, &st) != 0)
+            FAIL_ERRNO("identifying package image");
+    }
+    pthread_mutex_lock(&macho_lock);
+    handle = macho_find_loaded(&st, 0, flags);
+    nchecked = jl_atomic_load_relaxed(&macho_nimages);
+    pthread_mutex_unlock(&macho_lock);
+    if (handle || (flags & RTLD_NOLOAD))
+        goto done;
     if (pread(fd, &mh, sizeof(mh), 0) != sizeof(mh) || mh.magic != MH_MAGIC_64 ||
         mh.cputype != JL_MACHO_CPUTYPE || mh.filetype != MH_DYLIB || mh.sizeofcmds > (1 << 20))
         FAIL("not a 64-bit Mach-O dylib for this architecture");
@@ -537,9 +578,20 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
         FAIL("malformed string table");
 
     pthread_mutex_lock(&macho_lock);
+    // Another thread may have mapped the same file while we applied fixups.
+    handle = macho_find_loaded(&st, nchecked, flags);
+    if (handle) {
+        pthread_mutex_unlock(&macho_lock);
+        munmap(base, size);
+        goto done;
+    }
     img = macho_new_entry();
     img->size = size;
     img->path = strdup(path);
+    img->refcount = 1;
+    img->nodelete = flags & RTLD_NODELETE;
+    img->dev = st.st_dev;
+    img->ino = st.st_ino;
     img->unwind_info = unwind_info_size ? (uintptr_t)base + unwind_info : 0;
     img->unwind_info_size = unwind_info_size;
     img->eh_frame = eh_frame_size ? (uintptr_t)base + eh_frame : 0;
@@ -554,22 +606,22 @@ void *jl_macho_dlopen(const char *path, char *err, size_t errlen) JL_NOTSAFEPOIN
         macho_register_unwinder();
     }
     pthread_mutex_unlock(&macho_lock);
-    close(fd);
-    free(cmds);
-    free(segs);
-    free(libs);
-    return base;
+    handle = base;
+    goto done;
 
 fail:
+    handle = NULL;
     if (why && why != err)
         snprintf(err, errlen, "%s", why);
     if (base != (char*)MAP_FAILED)
         munmap(base, size);
-    close(fd);
+done:
+    if (fd != -1)
+        close(fd);
     free(cmds);
     free(segs);
     free(libs);
-    return NULL;
+    return handle;
 #undef FAIL
 #undef FAIL_ERRNO
 #undef IN_LINKEDIT
