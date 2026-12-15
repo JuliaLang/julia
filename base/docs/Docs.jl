@@ -373,10 +373,15 @@ function metadata(__source__, __module__, expr, ismodule)
         last_docstr = nothing
         for each in (expr.args[3]::Expr).args
             eachex = unescape(each)
-            if isa(eachex, Symbol) || isexpr(eachex, :(::))
+            # look through `const` and `@atomic` (already expanded by `docm`) field modifiers
+            fieldex = eachex
+            while isexpr(fieldex, (:const, :atomic), 1)
+                fieldex = unescape(fieldex.args[1])
+            end
+            if isa(fieldex, Symbol) || isexpr(fieldex, :(::))
                 # a field declaration
                 if last_docstr !== nothing
-                    push!(fields, P(namify(eachex)::Symbol, last_docstr))
+                    push!(fields, P(namify(fieldex)::Symbol, last_docstr))
                     last_docstr = nothing
                 end
             elseif isexpr(eachex, :function) || isexpr(eachex, :(=))
