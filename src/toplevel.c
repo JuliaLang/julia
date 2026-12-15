@@ -197,8 +197,8 @@ JL_DLLEXPORT void jl_end_new_module(jl_module_t *newm) JL_CANSAFEPOINT {
 
     // Defer init of direct children until parent is done being defined then
     // initialize all in definition-finished order.
-    // At build time, don't run them at all - defer for runtime
-    if (!jl_generating_output()) {
+    // A standalone build also needs the complete order for replay on load.
+    if (!jl_generating_output() || jl_module_snapshots_enabled) {
         if (!ptrhash_has(&jl_current_modules, (void*)newm->parent)) {
             size_t i, l = jl_array_nrows(jl_module_init_order);
             size_t ns = 0;
@@ -208,17 +208,19 @@ JL_DLLEXPORT void jl_end_new_module(jl_module_t *newm) JL_CANSAFEPOINT {
                 if (jl_is_submodule(m, newm)) {
                     jl_array_ptr_1d_push((jl_array_t*)form, (jl_value_t*)m);
                 }
-                else if (ns++ != i) {
+                else if (!jl_module_snapshots_enabled && ns++ != i) {
                     jl_array_ptr_set(jl_module_init_order, ns - 1, (jl_value_t*)m);
                 }
             }
-            if (ns < l)
+            if (!jl_module_snapshots_enabled && ns < l)
                 jl_array_del_end(jl_module_init_order, l - ns);
         }
     }
     JL_UNLOCK(&jl_modules_mutex);
 
     if (form) {
+        if (jl_module_snapshots_enabled)
+            jl_snapshot_modules((jl_array_t*)form);
         size_t i, l = jl_array_nrows(form);
         for (i = 0; i < l; i++) {
             jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(form, i);

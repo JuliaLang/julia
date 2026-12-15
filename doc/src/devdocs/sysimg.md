@@ -205,6 +205,25 @@ against Julia's LLVM version, so mismatches are caught at build time.
 
 ## Capturing module data during image construction
 
+A standalone image build starts capturing module data after Base's limited
+initialization in `__init_build`. The build driver uses the module fixups of the
+incoming system image to find even modules without initializers. It captures them
+together, then replays the incoming initialization order. A restored package
+contributes its worklist after relocation, uniquing and method activation, before
+its initialization callbacks. This reuses the loader's resolution of dependency
+identities, including objects shared by multiple package images.
+
+For source modules, closing the outermost module captures the group before
+running its initializers in completion order. The build keeps the replay list
+for the next process. An incremental package build still defers the package's
+own initialization.
+
+Core, Base and their submodules (including the compiler), and Main itself,
+remain under bootstrap control. For instance, Base's loaded module registries
+must reflect later additions. The driver saves unassigned globals in Base so
+that hooks installed by libraries such as FileWatching start unassigned on
+the next load. Base continues to undo its own temporary setup at exit.
+
 The internal `jl_snapshot_modules` entry point lets a build driver save the data of
 a completed group of modules before running code that mutates it. The caller supplies
 a `Vector{Any}` of modules, including the desired submodules. Explicit capture

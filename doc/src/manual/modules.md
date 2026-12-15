@@ -566,13 +566,12 @@ To accommodate this, explicitly separate any initialization steps that must occu
 from steps that can occur at *compile time*.
 For this purpose, Julia allows you to define an `__init__()` function in your module that executes
 any initialization steps that must occur at runtime.
-This function will not be called during compilation (`--output-*`).
-Effectively, you can assume it will be run exactly once in the lifetime of the code.
-You may, of course, call it manually if necessary, but the default is to assume this function deals with computing
-state for the local machine, which does not need to be – or even should not be – captured
-in the compiled image. It will be called after the module is loaded into a process, including
-if it is being loaded into an incremental compile (`--output-incremental=yes`), but not if it
-is being loaded into a full-compilation process.
+When Julia precompiles a package, it defers that package's initialization until load
+time. Dependencies loaded into the precompilation process can run their initializers.
+A system image build also runs initializers so later modules can use
+initialized dependencies. Julia saves module data before initialization and runs the
+initializers again when another process loads the image. Keep process-specific setup
+in `__init__` and account for external side effects in both processes.
 
 In particular, if you define a `function __init__()` in a module, then Julia will call `__init__()`
 immediately *after* the module is loaded (e.g., by `import`, `using`, or `require`) at runtime

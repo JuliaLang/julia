@@ -816,7 +816,7 @@ static void visit_image_data(jl_serializer_state *s, snapshot_walk_t *walk,
     }
 }
 
-static void snapshot_bindings(snapshot_walk_t *walk, jl_module_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
+static void snapshot_bindings(snapshot_walk_t *walk, jl_module_t *m, int undefined_only) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_svec_t *bindings = jl_atomic_load_relaxed(&m->bindings);
     for (size_t i = 0; i < jl_svec_len(bindings); i++) {
@@ -832,11 +832,13 @@ static void snapshot_bindings(snapshot_walk_t *walk, jl_module_t *m) JL_CANSAFEP
             if (jl_eqtable_get(snapshot_table(), key, NULL))
                 continue;
             jl_value_t *value = jl_atomic_load_relaxed(&b->value);
+            if (undefined_only && value)
+                continue;
             arraylist_push(&walk->entries, b);
             arraylist_push(&walk->entries, jl_svec2(part, value));
             snapshot_visit(walk, value);
         }
-        else if (kind == PARTITION_KIND_CONST) {
+        else if (!undefined_only && kind == PARTITION_KIND_CONST) {
             snapshot_visit(walk, part->restriction);
         }
     }
@@ -924,9 +926,20 @@ static void free_snapshot_walk(snapshot_walk_t *walk) JL_NOTSAFEPOINT
     free(walk);
 }
 
+int jl_module_snapshots_enabled;
+// Only used between system image relocation and Base.__init_build. These
+// objects live in the permanent image, including modules without __init__.
+static arraylist_t restored_modules;
+
+static int bootstrap_module(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    return m == jl_main_module || jl_is_submodule(m, jl_core_module) ||
+           jl_is_submodule(m, jl_base_module);
+}
+
 // The pause serializes concurrent captures and protects the walk from
 // mutation. Validate the module list inside the same pause as its use.
-JL_DLLEXPORT void jl_snapshot_modules(jl_array_t *modules) JL_CANSAFEPOINT
+static void snapshot_modules(jl_array_t *modules, int bootstrap) JL_CANSAFEPOINT
 {
     if (!jl_generating_output())
         jl_error("module snapshots require image generation");
@@ -958,7 +971,11 @@ JL_DLLEXPORT void jl_snapshot_modules(jl_array_t *modules) JL_CANSAFEPOINT
         walk->bigint = jl_base_module ? jl_get_global(jl_base_module, jl_symbol("BigInt")) : NULL;
         walk->limb_size = walk->bigint ? bigint_limb_size() : 0;
         for (size_t i = 0; i < jl_array_nrows(modules); i++)
-            snapshot_bindings(walk, (jl_module_t*)jl_array_ptr_ref(modules, i));
+            snapshot_bindings(walk, (jl_module_t*)jl_array_ptr_ref(modules, i), 0);
+        // Base is still assembling its registries. Preserve unassigned
+        // slots (e.g. the FileWatching hooks) across build-time callbacks.
+        if (bootstrap)
+            snapshot_bindings(walk, jl_base_module, 1);
         finish_snapshot_walk(walk);
     }
     JL_CATCH {
@@ -969,6 +986,39 @@ JL_DLLEXPORT void jl_snapshot_modules(jl_array_t *modules) JL_CANSAFEPOINT
     }
     jl_safepoint_resume_all_threads(ct);
     free_snapshot_walk(walk);
+}
+
+JL_DLLEXPORT void jl_snapshot_modules(jl_array_t *modules) JL_CANSAFEPOINT
+{
+    snapshot_modules(modules, 0);
+}
+
+// Called once after limited Base initialization, in both the bootstrap
+// driver and the startup path for builds on an existing system image.
+JL_DLLEXPORT void jl_start_module_snapshots(void) JL_CANSAFEPOINT
+{
+    if (!jl_generating_output() || jl_options.incremental || jl_module_snapshots_enabled)
+        jl_error("expected the start of a standalone image build");
+    jl_array_t *modules = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&modules);
+    for (size_t i = 0; i < restored_modules.len; i++) {
+        jl_module_t *m = (jl_module_t*)restored_modules.items[i];
+        if (!bootstrap_module(m))
+            jl_array_ptr_1d_push(modules, (jl_value_t*)m);
+    }
+    if (restored_modules.items)
+        arraylist_free(&restored_modules);
+    snapshot_modules(modules, 1);
+    // Callbacks may load more modules on other threads and resize the list.
+    modules = jl_module_init_order ? jl_array_copy(jl_module_init_order) : NULL;
+    jl_module_snapshots_enabled = 1;
+    size_t n = modules ? jl_array_nrows(modules) : 0;
+    for (size_t i = 0; i < n; i++) {
+        jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(modules, i);
+        if (!bootstrap_module(m))
+            jl_module_run_initializer(m);
+    }
+    JL_GC_POP();
 }
 
 // A runtime index can also be reachable as ordinary user data. Give
@@ -4797,6 +4847,11 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             // and we are already bad at that
             jl_module_t *mod = (jl_module_t*)obj;
             mod->build_id.hi = checksum;
+            if (!pkg && jl_generating_output() && !jl_options.incremental) {
+                if (!restored_modules.items)
+                    arraylist_new(&restored_modules, 0);
+                arraylist_push(&restored_modules, mod);
+            }
             if (mod->usings.items != &mod->usings._space[0]) {
                 // arraylist_t assumes we called malloc to get this memory, so make that true now
                 void **newitems = (void**)malloc_s(mod->usings.max * sizeof(void*));
@@ -4997,6 +5052,8 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         // now permit more methods to be added again
         JL_UNLOCK(&world_counter_lock);
 
+        if (jl_module_snapshots_enabled)
+            jl_snapshot_modules(pkg.worklist);
         if (completeinfo) {
             // the sizes of the image's parts, for PkgCacheInspector
             const jl_ji_header_t *h = buf->header;

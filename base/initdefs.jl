@@ -615,6 +615,7 @@ function __init_build()
     init_debuginfo_source_paths()
     init_frontend()
     init_loaded_modules()
+    ccall(:jl_start_module_snapshots, Cvoid, ())
     nothing
 end
 
