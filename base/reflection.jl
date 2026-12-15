@@ -1348,9 +1348,19 @@ macro invoke(ex)
     types = Expr(:curly, :Tuple)
     out = Expr(:call, GlobalRef(Core, :invoke))
     isempty(kwargs) || push!(out.args, Expr(:parameters, Any[esc(kw) for kw in kwargs]...))
-    if isempty(args)
+    needs_binding = any(arg -> isexpr(arg, :...) || (!isexpr(arg, :(::)) && arg isa Expr), args)
+    if !needs_binding
         push!(out.args, esc(f))
         push!(out.args, types)
+        for arg in args
+            if isexpr(arg, :(::))
+                push!(out.args, esc(arg.args[1]))
+                push!(types.args, esc(arg.args[2]))
+            else
+                push!(out.args, esc(arg))
+                push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), esc(arg)))
+            end
+        end
         return out
     end
     f_tmp = gensym(:f)
