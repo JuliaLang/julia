@@ -713,6 +713,53 @@ static int effects_foldable(uint32_t effects)
 #define jl_queue_for_serialization(s, v) jl_queue_for_serialization_((s), (jl_value_t*)(v), 1)
 static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, int recursive) JL_CANSAFEPOINT JL_GC_DISABLED;
 
+static void visit_image_field(jl_serializer_state *s,
+                              jl_value_t **slot, int mutabl) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_queue_for_serialization_(s, get_replaceable_field(slot, mutabl), 1);
+}
+
+static void visit_image_data(jl_serializer_state *s,
+                             jl_value_t *v) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    const jl_datatype_layout_t *layout = t->layout;
+    if (jl_is_svec(v)) {
+        for (size_t i = 0; i < jl_svec_len(v); i++) {
+            jl_value_t *child = jl_svecref(v, i);
+            jl_queue_for_serialization_(s, child, 1);
+        }
+    }
+    else if (jl_is_array(v)) {
+        jl_array_t *ar = (jl_array_t*)v;
+        visit_image_field(s, (jl_value_t**)&ar->ref.mem, 1);
+    }
+    else if (jl_is_genericmemory(v)) {
+        jl_genericmemory_t *mem = (jl_genericmemory_t*)v;
+        char *data = (char*)mem->ptr;
+        if (layout->flags.arrayelem_isboxed) {
+            for (size_t i = 0; i < mem->length; i++)
+                visit_image_field(s, &((jl_value_t**)data)[i], 1);
+        }
+        else if (layout->first_ptr >= 0) {
+            for (size_t i = 0; i < mem->length; i++, data += layout->size) {
+                for (size_t j = 0; j < layout->npointers; j++)
+                    visit_image_field(s, &((jl_value_t**)data)[jl_ptr_offset(t, j)], 1);
+            }
+        }
+    }
+    else {
+        size_t fldidx = 1;
+        for (size_t i = 0; i < layout->npointers; i++) {
+            uint32_t ptr = jl_ptr_offset(t, i);
+            size_t offset = ptr * sizeof(jl_value_t*);
+            while (fldidx < layout->nfields && offset >= jl_field_offset(t, fldidx))
+                fldidx++;
+            visit_image_field(s, &jl_data_ptr(v)[ptr], !jl_field_isconst(t, fldidx - 1));
+        }
+    }
+}
+
 static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_queue_for_serialization(s, m->name);
@@ -1126,45 +1173,6 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     if (layout->npointers == 0) {
         // bitstypes do not require recursion
     }
-    else if (jl_is_svec(v)) {
-        size_t i, l = jl_svec_len(v);
-        jl_value_t **data = jl_svec_data(v);
-        for (i = 0; i < l; i++) {
-            jl_queue_for_serialization_(s, data[i], 1);
-        }
-    }
-    else if (jl_is_array(v)) {
-        jl_array_t *ar = (jl_array_t*)v;
-        jl_value_t *mem = get_replaceable_field((jl_value_t**)&ar->ref.mem, 1);
-        jl_queue_for_serialization_(s, mem, 1);
-    }
-    else if (jl_is_genericmemory(v)) {
-        jl_genericmemory_t *m = (jl_genericmemory_t*)v;
-        const char *data = (const char*)m->ptr;
-        if (jl_genericmemory_how(m) == JL_GENERICMEMORY_STRINGOWNED) {
-            assert(jl_is_string(jl_genericmemory_data_owner_field(m)));
-        }
-        else if (layout->flags.arrayelem_isboxed) {
-            size_t i, l = m->length;
-            for (i = 0; i < l; i++) {
-                jl_value_t *fld = get_replaceable_field(&((jl_value_t**)data)[i], 1);
-                jl_queue_for_serialization_(s, fld, 1);
-            }
-        }
-        else if (layout->first_ptr >= 0) {
-            uint16_t elsz = layout->size;
-            size_t i, l = m->length;
-            size_t j, np = layout->npointers;
-            for (i = 0; i < l; i++) {
-                for (j = 0; j < np; j++) {
-                    uint32_t ptr = jl_ptr_offset(t, j);
-                    jl_value_t *fld = get_replaceable_field(&((jl_value_t**)data)[ptr], 1);
-                    jl_queue_for_serialization_(s, fld, 1);
-                }
-                data += elsz;
-            }
-        }
-    }
     else if (jl_is_module(v)) {
         jl_queue_module_for_serialization(s, (jl_module_t*)v);
     }
@@ -1182,7 +1190,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         // cancel-source case above, which skips its transient
         // waiters_head/walk_lock).
     }
-    else if (layout->nfields > 0) {
+    else if (layout->nfields > 0 || jl_is_svec(v) || jl_is_genericmemory(v)) {
         if (jl_options.trim) {
             if (jl_is_method(v)) {
                 jl_method_t *m = (jl_method_t *)v;
@@ -1214,18 +1222,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             //    jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
             //}
         }
-        char *data = (char*)jl_data_ptr(v);
-        size_t i, np = layout->npointers;
-        size_t fldidx = 1;
-        for (i = 0; i < np; i++) {
-            uint32_t ptr = jl_ptr_offset(t, i);
-            size_t offset = jl_ptr_offset(t, i) * sizeof(jl_value_t*);
-            while (offset >= (fldidx == layout->nfields ? jl_datatype_size(t) : jl_field_offset(t, fldidx)))
-                fldidx++;
-            int mutabl = !jl_field_isconst(t, fldidx - 1);
-            jl_value_t *fld = get_replaceable_field(&((jl_value_t**)data)[ptr], mutabl);
-            jl_queue_for_serialization_(s, fld, 1);
-        }
+        visit_image_data(s, v);
     }
 
 done_fields: ;
