@@ -30,6 +30,14 @@ BB_CXX_EXPANDED_PROJECTS=gmp llvm clang llvm-tools lld
 # These are non-BB source-only deps
 NON_BB_PROJECTS=patchelf mozillacert lapack libwhich utf8proc ittapi cpufeatures lmdb
 
+# External stdlib source tarball checksums live in their own deps/checksums/<Name>-<sha>.tar.gz/
+# directories and must not be packed into a dependency's file just because the names match
+# (e.g. `grep -i curl` matching LibCURL, `grep -i suitesparse` matching SuiteSparse)
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+STDLIB_NAMES := $(basename $(notdir $(wildcard $(JULIAHOME)/stdlib/*.version)))
+STDLIB_NAMES_RE := $(subst $(SPACE),|,$(strip $(STDLIB_NAMES)))
+
 ifneq ($(VERBOSE),1)
 QUIET_MAKE := -s
 else
@@ -129,7 +137,7 @@ clean-%: FORCE
 pack-checksum-%: FORCE | checksum-%
 	@echo making "$(JULIAHOME)/deps/checksums/"'$*'
 	@cd "$(JULIAHOME)/deps/checksums" && \
-		for each in $$(ls | grep -i '$*'); do \
+		for each in $$(ls | grep -i '$*' | grep -Ev '^($(STDLIB_NAMES_RE))-[0-9a-f]{40}\.tar\.gz$$'); do \
 			if [ -d "$$each" ]; then \
 				for type in $$(ls "$$each"); do \
 					echo "$$each"/"$$type"/$$(cat "$$each"/"$$type"); \
