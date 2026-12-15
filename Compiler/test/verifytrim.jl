@@ -5,7 +5,7 @@ include("setup_Compiler.jl")
 # revise: Core.include(Compiler.TrimVerifier, joinpath(@__DIR__, "../src/verifytrim.jl"))
 
 using Test
-using .Compiler: typeinf_ext_toplevel, TrimVerifier, TRIM_SAFE, TRIM_UNSAFE
+using .Compiler: typeinf_ext_toplevel, TrimVerifier
 using .TrimVerifier: get_verify_typeinf_trim, verify_print_error, CallMissing, CCallableMissing
 
 function sprint(f, args...)
@@ -33,7 +33,7 @@ end
 let infos = typeinf_ext_toplevel(
     Any[Base.method_instance(scoped_trim_read, ())],
     [Base.get_world_counter()],
-    TRIM_UNSAFE,
+    true,
     false,
 )[1]
     errors, _ = get_verify_typeinf_trim(infos)
@@ -46,7 +46,7 @@ end
 let infos = typeinf_ext_toplevel(
     Any[Base.method_instance(Base.hint_call_signature, (Type,))],
     [Base.get_world_counter()],
-    TRIM_UNSAFE,
+    true,
     false,
 )[1]
     errors, _ = get_verify_typeinf_trim(infos)
@@ -55,7 +55,7 @@ end
 
 finalizer(@nospecialize(f), @nospecialize(o)) = Core.finalizer(f, o)
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer), typeof(identity), Any})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer), typeof(identity), Any})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test !isempty(errors) # unresolvable finalizer
 
@@ -75,14 +75,13 @@ end
 
 # test that basic `cfunction` generation is allowed, when the dispatch target can be resolved
 make_cfunction() = @cfunction(+, Float64, (Int64,Int64))
-let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_cfunction)})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_cfunction)})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
 end
 
-# use TRIM_UNSAFE to bypass verifier inside typeinf_ext_toplevel
 make_cfunction_bad(@nospecialize(f::Any)) = @cfunction($f, Float64, (Int64,Int64))::Base.CFunction
-let infos = typeinf_ext_toplevel(Any[Core.svec(Base.CFunction, Tuple{typeof(make_cfunction_bad), Any})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Base.CFunction, Tuple{typeof(make_cfunction_bad), Any})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test !isempty(errors) # missing cfunction
 
@@ -107,7 +106,7 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Base.CFunction, Tuple{typeof(make
     @test repr == "unresolved ccallable for Tuple{$(typeof(make_cfunction_bad)), Any} => Base.CFunction\n\n"
 end
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Base.SecretBuffer, Tuple{Type{Base.SecretBuffer}})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Base.SecretBuffer, Tuple{Type{Base.SecretBuffer}})], [Base.get_world_counter()], true, false)[1]
     @test length(infos) > 4
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
@@ -125,7 +124,7 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Base.SecretBuffer, Tuple{Type{Bas
     @test repr == "unresolved ccallable for Tuple{Type{Base.SecretBuffer}} => Base.SecretBuffer\n\n"
 end
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Float64, Tuple{typeof(+), Int32, Int64})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Float64, Tuple{typeof(+), Int32, Int64})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     (warn, desc) = only(errors)
     @test !warn
@@ -137,7 +136,7 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Float64, Tuple{typeof(+), Int32, 
     @test repr == "ccallable declared return type does not match inference for Tuple{typeof(+), Int32, Int64} => Int64\n\n"
 end
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Int64, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Int64, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     (warn, desc) = only(errors)
     @test warn  # this is a warning since Union{Int64, UInt64} <: Int64 is false but not an error
@@ -147,17 +146,17 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Int64, Tuple{typeof(ifelse), Bool
     @test repr == "ccallable declared return type does not match inference for Tuple{typeof(ifelse), Bool, Int64, UInt64} => Union{Int64, UInt64}\n\n"
 end
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Union{Int64,UInt64}, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], TRIM_SAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Union{Int64,UInt64}, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
-    infos = typeinf_ext_toplevel(Any[Core.svec(Real, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], TRIM_SAFE, false)[1]
+    infos = typeinf_ext_toplevel(Any[Core.svec(Real, Tuple{typeof(ifelse), Bool, Int64, UInt64})], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
 end
 
 
 mi = Base.method_instance(sum, (Vector{Union{Int64,Float64, Float32,UInt32}},))
-let infos = typeinf_ext_toplevel(Any[mi], [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+let infos = typeinf_ext_toplevel(Any[mi], [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test !isempty(errors)
 end
@@ -173,7 +172,7 @@ Base.Libc.Libdl.dlopen(::StaticTrimLib) =
 trim_ccall_static_lib() = ccall((:jl_getpid, static_trim_lib), Int32, ())
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(trim_ccall_static_lib)})],
-                                 [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+                                 [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
     # the `dlopen(::StaticTrimLib)` call the runtime makes was enqueued and compiled
@@ -190,7 +189,7 @@ global loose_trim_lib = static_trim_lib
 trim_ccall_loose_lib() = ccall((:jl_getpid, loose_trim_lib), Int32, ())
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(trim_ccall_loose_lib)})],
-                                 [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+                                 [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     (warn, desc) = only(errors)
     @test !warn
@@ -229,7 +228,7 @@ end
 # errors at the callback invocation in `trim_invoke_on_load` (other roots, such as stdlib
 # callbacks loading their libraries, rely on overrides that `--trim` builds add)
 function trim_on_load_errors(roots)
-    infos = typeinf_ext_toplevel(roots, [Base.get_world_counter()], TRIM_UNSAFE, false)[1]
+    infos = typeinf_ext_toplevel(roots, [Base.get_world_counter()], true, false)[1]
     errors, parents = get_verify_typeinf_trim(infos)
     return filter(errors) do (warn, desc)
         desc isa CallMissing && Compiler.get_ci_mi(desc.codeinst).def.name === :trim_invoke_on_load

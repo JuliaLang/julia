@@ -214,14 +214,8 @@ if isdefined(Base, :end_base_include)
     include(TrimVerifier, "verifytrim.jl")
 else
     function load_irshow!()
-        Base.delete_method(Base.which(verify_typeinf_trim, (IO, Vector{Any}, Bool)),)
         include(IRShow, "ssair/show.jl")
         include(TrimVerifier, "verifytrim.jl")
-    end
-    function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
-        # stub implementation
-        msg = "--trim verifier not defined"
-        onlywarn ? println(io, msg) : error(msg)
     end
     # During bootstrap, skip including these files and defer to base/show.jl to include it later
 end
