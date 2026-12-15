@@ -350,13 +350,11 @@ emit(reversed_range_copy, DimsArray{Float64,1}, DimsArray{Float64,1})
 
 # COM: An immutable array wrapping a `Memory` next to its dimensions, like `DimsArray`
 # COM: above, is passed as separate bits and roots. The loads of its GC pointers must be
-# COM: emitted in the entry block and marked dereferenceable, or loops which use the
-# COM: array only conditionally, or whose bounds checks LLVM must prove redundant, are
-# COM: not vectorized.
+# COM: marked dereferenceable, and remain so when hoisted, or loops which use the array
+# COM: only conditionally, or whose bounds checks LLVM must prove redundant, are not
+# COM: vectorized.
 
 # UNOPT-LABEL: @julia_split_roots_conditional
-# UNOPT: top:
-# UNOPT-NOT: {{^[^ ]+:}}
 # UNOPT: load ptr addrspace(10), ptr %.roots.a, {{.*}}!nonnull {{.*}}!dereferenceable
 # ALL-LABEL: @julia_split_roots_conditional
 # ALL: vector.body

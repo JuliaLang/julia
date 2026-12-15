@@ -563,11 +563,13 @@ static llvm::SmallVector<Value*,0> extract_gc_roots(jl_codectx_t &ctx, const jl_
 }
 
 
-static jl_gc_roots_t make_lazy_gc_roots(Value *inline_roots_ptr, size_t npointers, const jl_aliasinfo_t &ai)
+// `typ` is the concrete type whose roots these are, or NULL if that depends on a union tindex
+static jl_gc_roots_t make_lazy_gc_roots(Value *inline_roots_ptr, size_t npointers, const jl_aliasinfo_t &ai, jl_datatype_t *typ)
 {
     if (npointers == 0)
         return jl_gc_roots_t();
-    return jl_gc_roots_t(inline_roots_ptr, npointers, ai);
+    assert(!typ || (jl_is_concrete_type((jl_value_t*)typ) && typ->layout->npointers == npointers));
+    return jl_gc_roots_t(inline_roots_ptr, npointers, ai, typ);
 }
 
 static bool is_uniontype_unboxed_pointerfree(jl_value_t *typ) JL_CANSAFEPOINT;
@@ -1375,7 +1377,7 @@ static std::pair<size_t,size_t> split_value_size(jl_datatype_t *typ)
     return std::make_pair(size, npointers);
 }
 
-static void store_all_roots(jl_codectx_t &ctx, const jl_gc_roots_t &inline_roots, Value *inline_roots_ptr, jl_aliasinfo_t const &roots_ai, bool isVolatileStore)
+static void store_all_roots(jl_codectx_t &ctx, const jl_gc_roots_t &inline_roots, Value *inline_roots_ptr, jl_aliasinfo_t const &roots_ai, bool isVolatileStore) JL_CANSAFEPOINT
 {
     // TODO: often we could skip stores of NULL
     for (size_t i = 0; i < inline_roots.size(); i++) {
@@ -1549,6 +1551,21 @@ static std::pair<ssize_t,ssize_t> split_value_field(jl_datatype_t *typ, unsigned
         }
     }
     return std::make_pair((ssize_t)fldoff, (ssize_t)-1);
+}
+
+// The declared type of the pointer field held in the `i`th root of a split value of type `typ`.
+static jl_value_t *split_root_type(jl_datatype_t *typ, size_t i)
+{
+    size_t nfields = jl_datatype_nfields(typ);
+    for (size_t idx = 0; idx < nfields; idx++) {
+        jl_value_t *ft = jl_field_type(typ, idx);
+        bool isptr = jl_field_isptr(typ, idx);
+        size_t nroots = isptr ? 1 : jl_type_hasptr(ft) ? ((jl_datatype_t*)ft)->layout->npointers : 0;
+        if (i < nroots)
+            return isptr ? ft : split_root_type((jl_datatype_t*)ft, i);
+        i -= nroots;
+    }
+    jl_unreachable();
 }
 
 // Copy `x` to `dst`, where `x` was a split value and dst needs to have a native layout, copying any inlined roots back into their native location.
@@ -3628,19 +3645,8 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
         if (hasptr) {
             size_t nroots = jl_field_isptr(jt, idx) ? 1 : ((jl_datatype_t*)jfty)->layout->npointers;
             roots = strct.inline_roots.slice(ctx, offsets.second, nroots);
-            if (jl_field_isptr(jt, idx)) {
-                bool fresh = roots.is_lazy();
-                Value *root = roots.get(ctx, 0);
-                // As in the by-pointer case below: the field value is known to be
-                // dereferenceable (and non-null, unless `maybe_null`). Only mark a load
-                // emitted for this access: an existing value may be shared with other
-                // uses (e.g. the null check of an enclosing inline field that may be
-                // undefined), which must not see this information.
-                if (fresh)
-                    if (auto *LI = dyn_cast<LoadInst>(root))
-                        maybe_mark_load_dereferenceable(LI, maybe_null, jl_field_type(jt, idx));
-                roots = jl_gc_roots_t(ArrayRef<Value*>(root));
-            }
+            if (jl_field_isptr(jt, idx))
+                roots = jl_gc_roots_t(ArrayRef<Value*>(roots.get(ctx, 0)));
             if (maybe_null)
                 null_pointer_check(ctx, roots.get(ctx, 0), nullcheck);
         }
