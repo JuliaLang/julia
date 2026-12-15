@@ -654,7 +654,7 @@ function _repl(x, brief::Bool=true, mod::Module=Main, internal_accesses::Union{N
     else
         docs
     end
-    docs = log_nonpublic_access(macroexpand(mod, docs), mod, internal_accesses)
+    docs = log_nonpublic_access(macroexpand(mod, docs; legacyscope=true), mod, internal_accesses)
     :(REPL.trimdocs($docs, $brief))
 end
 
