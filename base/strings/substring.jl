@@ -157,6 +157,17 @@ function iterate(s::SubString, i::Integer=firstindex(s))
     return c, i - s.offset
 end
 
+# Decode within `s`, so a character truncated by its end is not read from the parent.
+function iterate(s::SubString{<:Union{String, StringView}}, i::Integer=firstindex(s))
+    i == ncodeunits(s)+1 && return nothing
+    @boundscheck checkbounds(s, i)
+    i = Int(i)
+    b = @inbounds codeunit(s, i)
+    u = UInt32(b) << 24
+    between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
+    return @noinline iterate_continued(s, i, u)
+end
+
 function getindex(s::SubString, i::Integer)
     @boundscheck checkbounds(s, i)
     @inbounds return getindex(s.string, s.offset + i)
