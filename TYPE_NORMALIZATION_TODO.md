@@ -209,6 +209,52 @@ the element type to see whether the bindings close it.
 - Until then, print the `Vararg` when the element type is free, so the
   spellings can be told apart.
 
+### 10. `Type{Union{}}` and `TypeofBottom`
+
+`Type{Union{}}` and `typeof(Union{})` are `==` but are different objects, and
+both are closed. As parameters they are kept apart, so `Ref{Type{Union{}}}`
+and `Ref{Core.TypeofBottom}` are disjoint. So are `Ref{Tuple{Type{Union{}}}}`
+and `Ref{Tuple{Core.TypeofBottom}}`. On master the cache merged them under
+`==` and stored whichever spelling was built first, so
+`W{Type{Union{}}} <: W{Type{T}} where T` depended on history. The branch
+makes it deterministic: true for that spelling, false for `TypeofBottom`.
+
+Which spelling code gets depends on how the type is built, not on the value.
+A value `Union{}` binds a static parameter, diagonal or not, and `typeof`
+to `TypeofBottom` (`Ref(Union{})`, `[Union{}]`, `(Union{},)`). A
+`::Type{T}` method builds `Type{Union{}}`, so `Some(Union{})` is not a
+`Some{typeof(Union{})}`. Inference matches the runtime in every case tried.
+
+- Direction: `TypeofBottom`. Types built from values already have it, and
+  `TypeEgal{Union{}}` already normalizes to it. A tuple element must keep
+  it: `Tuple{Core.TypeofBottom}` is the concrete `typeof((Union{},))`, while
+  `Tuple{Type{Union{}}}` is `==` to it but not concrete.
+- Needs the counterpart in `identity_match`: `Type{T}` must match a
+  `TypeofBottom` parameter with `T = Union{}`, within `T`'s bounds. Both
+  builds give `!(Vector{Core.TypeofBottom} <: Vector{Type{T}} where T)` today.
+- Covers tuple elements nested in a parameter. That also removes a diagonal
+  split: as an argument, `Tuple{Type{Union{}},Core.TypeofBottom}` is in
+  `Tuple{T,T} where T`, but `Ref{Tuple{Type{Union{}},Core.TypeofBottom}}`
+  is not in `Ref{Tuple{T,T}} where T`. `typeintersect` of those two returns
+  the left side, an over-approximation that the rule makes exact.
+- Do not apply it to method signatures, or at `Tuple` construction where
+  it would reach them: either direction changes specificity there.
+  `Tuple{Type{Union{}}}` is more specific than `Tuple{DataType}`,
+  `Tuple{Union}` and `Tuple{TypeEq}`, while `Tuple{Core.TypeofBottom}` is
+  not (same on master). Those pairs are disjoint, so only the order of
+  sorted matches changes, and no dispatch outcome was found to depend on it.
+  It would also make `Tuple{Type{Union{}}}` concrete.
+- `Type{Type{Union{}}}` is already `Type{Core.TypeofBottom}` (`jl_wrap_Type`).
+- The commit message says the spelling is kept "as #62001 requires". What
+  #62001 has is one test, `TypeofBottomParam62001` in
+  `Compiler/test/inference.jl`. It checks that a static parameter taken
+  from an invariant parameter keeps the exact spelling, and that inference
+  predicts it. On master that test passes only because of construction
+  order: build `P{Core.TypeofBottom}` first and the runtime returns `""`
+  (inference agrees). Under this rule the test should expect
+  `TypeofBottom` instead, still checking that inference matches the
+  runtime.
+
 ## Measuring what each rule buys
 
 On a master build, log each cache lookup in `typekey_eq` that matches a
