@@ -1967,7 +1967,8 @@ private:
     Value *ptr = nullptr;
     size_t count = 0;
     jl_aliasinfo_t ai;
-    // The concrete type whose roots these are, from its `first`th, if known
+    // If known, the type of the split value these roots belong to, and the index
+    // of the first of them among its roots
     jl_datatype_t *typ = nullptr;
     size_t first = 0;
 
@@ -2957,7 +2958,8 @@ Value *jl_gc_roots_t::get(jl_codectx_t &ctx, size_t i) const
         Type *T_prjlvalue = ctx.types().T_prjlvalue;
         LoadInst *load = ctx.builder.CreateAlignedLoad(T_prjlvalue, emit_ptrgep(ctx, ptr, i * sizeof(jl_value_t*)), Align(sizeof(void*)));
         ai.decorateInst(load);
-        if (typ) // a type whose pointers may be undef is never split, so this is not null
+        // A type whose pointers may be undefined is not stored inline, and so never split
+        if (typ)
             maybe_mark_load_dereferenceable(load, /*can_be_null*/false, split_root_type(typ, first + i));
         return load;
     }
@@ -9361,7 +9363,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         if (et == nullptr || et->isAggregateType()) { // aggregate types are passed by pointer
             addNoCaptureAttr(param);
             param.addAttribute(Attribute::ReadOnly);
-            param.addAttribute(Attribute::NoAlias); // it aliases no memory that is written during the call
+            param.addAttribute(Attribute::NoAlias); // nothing writes to it during the call
             ty = PointerType::get(M->getContext(), AddressSpace::Derived);
         }
         else if (isboxed && jl_may_be_immutable_datatype(jt) && !jl_is_abstracttype(jt)) {

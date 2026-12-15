@@ -563,7 +563,7 @@ static llvm::SmallVector<Value*,0> extract_gc_roots(jl_codectx_t &ctx, const jl_
 }
 
 
-// `typ` is the concrete type whose roots these are, or NULL if that depends on a union tindex
+// `typ` is the type of the split value, or NULL if that depends on a union's tindex
 static jl_gc_roots_t make_lazy_gc_roots(Value *inline_roots_ptr, size_t npointers, const jl_aliasinfo_t &ai, jl_datatype_t *typ)
 {
     if (npointers == 0)
@@ -1553,7 +1553,7 @@ static std::pair<ssize_t,ssize_t> split_value_field(jl_datatype_t *typ, unsigned
     return std::make_pair((ssize_t)fldoff, (ssize_t)-1);
 }
 
-// The declared type of the pointer field held in the `i`th root of a split value of type `typ`.
+// The declared type of the field held in the `i`th root of a split value of type `typ`
 static jl_value_t *split_root_type(jl_datatype_t *typ, size_t i)
 {
     size_t nfields = jl_datatype_nfields(typ);
