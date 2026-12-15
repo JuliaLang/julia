@@ -409,3 +409,31 @@ end
         @test any(f -> f.func === :qsort_with_backtrace, frames)
     end
 end
+
+# Recording backtraces while the JIT registers code used to deadlock on 32-bit
+# Windows, the only platform where this can deadlock; the timeout also catches severe
+# starvation of the JIT by the throwing threads. Runs in a child process, so that a hang
+# fails this test only.
+@testset "backtraces while the JIT registers code" begin
+    script = """
+        struct Tag{N} end
+        f(::Tag{N}, x) where {N} = x + N
+        const stop = Threads.Atomic{Bool}(false)
+        function throw_loop()
+            while !stop[]
+                try error() catch; end
+            end
+        end
+        throwers = [Threads.@spawn(throw_loop()) for _ in 1:3]
+        for n in 1:100
+            Base.invokelatest(f, Tag{n}(), n) # each specialization registers a JIT object
+        end
+        stop[] = true
+        foreach(wait, throwers)
+        """
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`; stderr); wait=false)
+    finished = timedwait(() -> process_exited(p), 120) === :ok
+    finished || kill(p, Base.SIGKILL)
+    wait(p)
+    @test finished && success(p)
+end

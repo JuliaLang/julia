@@ -549,12 +549,11 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         jl_gc_safepoint();
                     }
                     JL_UV_UNLOCK();
-                    if (enter_eventloop && !active) {
-                        // The unlock may have run finalizers, and those can take the
-                        // iolock (e.g. `uvfinalize`). A thread that armed a handle in
-                        // the meantime and found the iolock held relies on us to get
-                        // the loop serviced, so check again that it is idle, this
-                        // time without running finalizers.
+                    if (!active) {
+                        // The unlock can run a finalizer that takes the iolock. Another
+                        // thread can see the finalizer holding or waiting for the lock
+                        // and park, leaving us to service the loop. Check after
+                        // finalizers return, even if we skipped `uv_run` for a waiter.
                         // The GCChecker on this branch cannot model a failed trylock
                         // (JL_NOTSAFEPOINT_ENTER is unconditional), so use the bare
                         // lock primitives here.
