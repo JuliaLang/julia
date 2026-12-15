@@ -227,7 +227,7 @@ struct JuliaLICM : public JuliaPassContext {
                 if (auto load = dyn_cast<LoadInst>(I)) {
                     // LICM would hoist it speculatively, dropping its `!dereferenceable`,
                     // and so could not hoist the loads through it.
-                    if (has_constant_args && isArgRootLoad(load) &&
+                    if (isArgRootLoad(load) &&
                         makeLoopInvariant(L, load->getPointerOperand(), changed,
                                           preheader->getTerminator(), MSSAU, SE)) {
                         ++HoistedArgRoot;
