@@ -156,13 +156,20 @@ struct CodegenParams
     gcstack_arg::Cint
 
     """
-    If enabled, use the Julia PLT mechanism to support lazy-resolution of `ccall`
-    targets. The option may be disabled for use in environments where the julia
-    runtime is unavailable, but is otherwise recommended to be enabled, even if
-    lazy resolution is not required, as the Julia PLT mechanism may have superior
-    performance compared to the native platform mechanism. The option is enabled by default.
+    How to link `ccall` targets specified by name.
+
+    * `:stub` (default) calls a stub that jumps through a slot, as with `-fplt`.
+    * `:slot` loads the target directly from the slot, as with `-fno-plt`.
+    * `:external` emits an external symbol reference. This requires a static name
+      and no explicit library.
+
+    Both `:stub` and `:slot` support lazy binding. GCC's `-fno-plt` resolves
+    external symbols at load time.
+
+    If `ccall_linkage` is omitted, `use_jlplt=true` selects `:stub` and
+    `use_jlplt=false` selects `:external`.
     """
-    use_jlplt::Cint
+    ccall_linkage::Cint
 
     """
         If enabled emit LLVM IR for all functions even if they wouldn't be compiled
@@ -202,16 +209,22 @@ struct CodegenParams
                    prefer_specsig::Bool=false,
                    gnu_pubnames::Bool=true, debug_info_kind::Cint = default_debug_info_kind(),
                    debug_info_level::Cint = Cint(JLOptions().debug_level), safepoint_on_entry::Bool=true,
-                   gcstack_arg::Bool=true, use_jlplt::Bool=true, force_emit_all::Bool=false,
+                   gcstack_arg::Bool=true, use_jlplt::Bool=true,
+                   ccall_linkage::Symbol=use_jlplt ? :stub : :external, force_emit_all::Bool=false,
                    sanitize_memory::Bool=false, sanitize_thread::Bool=false, sanitize_address::Bool=false,
                    unique_names::Bool=false,
                    debug_info_inline_scopes::Bool=true)
+        # Keep in sync with enum jl_ccall_linkage in julia.h.
+        linkage = ccall_linkage === :external ? 0 :
+                  ccall_linkage === :stub ? 1 :
+                  ccall_linkage === :slot ? 2 :
+                  throw(ArgumentError("ccall_linkage must be :external, :stub or :slot"))
         return new(
             Cint(track_allocations), Cint(code_coverage),
             Cint(prefer_specsig),
             Cint(gnu_pubnames), debug_info_kind,
             debug_info_level, Cint(safepoint_on_entry),
-            Cint(gcstack_arg), Cint(use_jlplt), Cint(force_emit_all),
+            Cint(gcstack_arg), Cint(linkage), Cint(force_emit_all),
             Cint(sanitize_memory), Cint(sanitize_thread), Cint(sanitize_address),
             Cint(unique_names), Cint(debug_info_inline_scopes))
     end

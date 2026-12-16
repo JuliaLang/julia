@@ -38,6 +38,14 @@
 
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 #include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
+#include <llvm/ExecutionEngine/JITLink/aarch32.h>
+#include <llvm/ExecutionEngine/JITLink/aarch64.h>
+#include <llvm/ExecutionEngine/JITLink/ppc64.h>
+#include <llvm/ExecutionEngine/JITLink/riscv.h>
+#include <llvm/ExecutionEngine/JITLink/x86.h>
+#include <llvm/ExecutionEngine/JITLink/x86_64.h>
+#include <llvm/Support/Endian.h>
+#include <llvm/TargetParser/SubtargetFeature.h>
 #include <llvm/ExecutionEngine/Orc/Shared/WrapperFunctionUtils.h>
 #include <llvm/ExecutionEngine/Orc/ObjectFileInterface.h>
 #include <llvm/ExecutionEngine/Orc/DebugUtils.h>
@@ -56,6 +64,7 @@
 using namespace llvm;
 
 #include "jitlayers.h"
+#include "ccall_data.h"
 #include "julia_assert.h"
 #include "processor.h"
 #include "julia-task-dispatcher.h"
@@ -273,6 +282,37 @@ StringRef jl_codegen_output_t::get_call_target(jl_code_instance_t *ci, bool spec
     return target.decl->getName();
 }
 
+Function *jl_codegen_output_t::get_ccall_target(const char *f_name, void *f_lib,
+                                                jl_value_t *target, uint64_t site,
+                                                CallingConv::ID cc)
+{
+    assert(f_name || target);
+    auto &f = ccall_targets[{f_name, f_lib, target, site, cc}];
+    if (f)
+        return f;
+    std::string name = f_name ? names(f_name, "_") : names("ccall_dyn", "_");
+    auto fty = FunctionType::get(Type::getVoidTy(get_context()), false);
+    f = Function::Create(fty, Function::ExternalLinkage, name, get_module());
+    f->setCallingConv(cc);
+    return f;
+}
+
+GlobalVariable *jl_codegen_output_t::get_ccall_slot(const char *f_name, void *f_lib,
+                                                    jl_value_t *target, uint64_t site,
+                                                    CallingConv::ID cc)
+{
+    assert(f_name || target);
+    auto &gv = ccall_slots[{f_name, f_lib, target, site, cc}];
+    if (gv)
+        return gv;
+    std::string name = f_name ? names(f_name, "$slot_") : names("ccall_dyn$slot_");
+    auto PtrTy = PointerType::getUnqual(get_context());
+    gv = new GlobalVariable(get_module(), PtrTy, /*isConstant=*/false,
+                            GlobalVariable::ExternalLinkage, nullptr, name);
+    gv->setAlignment(Align(sizeof(void *)));
+    return gv;
+}
+
 jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx,
                                                 std::unique_ptr<Module> mod,
                                                 orc::SymbolStringPool &SSP)
@@ -293,9 +333,12 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
     }
     for (auto &[call, target] : call_targets)
         info->call_targets[call] = intern(target.decl->getName());
-    for (auto [val, gv] : global_targets) {
+    for (auto [val, gv] : global_targets)
         info->global_targets[val] = intern(gv->getName());
-    }
+    for (auto [func, target] : ccall_targets)
+        info->ccall_targets[func] = intern(target->getName());
+    for (auto [func, slot] : ccall_slots)
+        info->ccall_slots[func] = intern(slot->getName());
     if (!deferred_gots.empty()) {
         // Kept, and their addresses taken, so that they stay in the object for the JIT to
         // find and point at the code, even if optimizing removes the calls through them, and
@@ -1367,6 +1410,178 @@ private:
     bool Deferred; // see linkCallTarget
 };
 
+// The kind of the edges that fill in a pointer-sized absolute address, and their
+// names, for each target the JIT supports (see jl_plt_jit_stubs_t)
+static std::pair<jitlink::Edge::Kind, jitlink::LinkGraph::GetEdgeKindNameFunction>
+pointerEdgeKind(const Triple &TT) JL_NOTSAFEPOINT
+{
+    using namespace jitlink;
+    switch (TT.getArch()) {
+    case Triple::x86_64:
+        return {x86_64::Pointer64, x86_64::getEdgeKindName};
+    case Triple::x86:
+        return {x86::Pointer32, x86::getEdgeKindName};
+    case Triple::aarch64:
+        return {aarch64::Pointer64, aarch64::getEdgeKindName};
+    case Triple::arm:
+        return {aarch32::Data_Pointer32, aarch32::getEdgeKindName};
+    case Triple::ppc64le:
+        return {ppc64::Pointer64, ppc64::getEdgeKindName};
+    case Triple::riscv64:
+        return {riscv::R_RISCV_64, riscv::getEdgeKindName};
+    default:
+        report_fatal_error("no PLT stub for target " + Twine(TT.str()));
+    }
+}
+
+// A graph of the stub `Name` of a lazily bound call (see src/plt.h), with the entry
+// {`Resolve`, slot, `Fields`...}: a copy of jl_plt_jit_stubs, and the slot, entry and
+// cells. `SlotName`, if not NULL, exports the slot under that name; `SlotTarget`, if
+// not 0, is the slot's initial value instead of the trampoline.
+static std::unique_ptr<jitlink::LinkGraph>
+buildPLTStub(JuliaOJIT &JIT, orc::SymbolStringPtr Name, void *Resolve,
+             ArrayRef<JLPLTEntryField> Fields, orc::SymbolStringPtr SlotName,
+             uint64_t SlotTarget) JL_NOTSAFEPOINT
+{
+    using namespace jitlink;
+    const Triple &TT = JIT.getTargetTriple();
+    auto EdgeKinds = pointerEdgeKind(TT);
+    const Edge::Kind PtrEdge = EdgeKinds.first;
+    auto G = std::make_unique<LinkGraph>(
+        (*Name).str(), JIT.getExecutionSession().getSymbolStringPool(), TT,
+        SubtargetFeatures(), EdgeKinds.second);
+    const size_t PtrSize = G->getPointerSize();
+    assert(PtrSize == sizeof(void *) && "the JIT's target is the host");
+    auto WritePtr = [&](MutableArrayRef<char> Content, size_t Offset,
+                        uint64_t Value) JL_NOTSAFEPOINT {
+        assert(Offset + PtrSize <= Content.size());
+        if (PtrSize == 8)
+            support::endian::write64(Content.data() + Offset, Value, G->getEndianness());
+        else
+            support::endian::write32(Content.data() + Offset, Value, G->getEndianness());
+    };
+
+    // The code, with the address of jl_plt_resolver filled in
+    const jl_plt_jit_stubs_t &Stubs = jl_plt_jit_stubs;
+    auto Code = G->allocateContent(
+        ArrayRef<char>((const char *)&Stubs + Stubs.code, Stubs.size));
+    WritePtr(Code, Stubs.tramp_resolver, (uintptr_t)&jl_plt_resolver);
+    auto &Text = G->createSection("__jl_plt_text", orc::MemProt::Read | orc::MemProt::Exec);
+    Block &CodeB = G->createMutableContentBlock(Text, Code, orc::ExecutorAddr(), 16, 0);
+
+    // The slot, then the entry, then the cells of the fields in cells
+    size_t NCells = 0;
+    for (auto &F : Fields)
+        NCells += F.InCell;
+    const size_t EntryOffset = PtrSize;
+    const size_t FieldsOffset = EntryOffset + sizeof(jl_plt_entry_t);
+    const size_t CellsOffset = FieldsOffset + Fields.size() * PtrSize;
+    auto &DataSec = G->createSection("__jl_plt_data", orc::MemProt::Read | orc::MemProt::Write);
+    Block &DataB = G->createMutableContentBlock(DataSec, CellsOffset + NCells * PtrSize,
+                                                orc::ExecutorAddr(), PtrSize, 0);
+    auto Data = DataB.getMutableContent(*G);
+
+    G->addDefinedSymbol(CodeB, 0, Name, Stubs.tramp, Linkage::Strong, Scope::Default,
+                        /*IsCallable=*/true, /*IsLive=*/true);
+    Symbol &Tramp = G->addAnonymousSymbol(CodeB, Stubs.tramp, Stubs.size - Stubs.tramp,
+                                          /*IsCallable=*/true, /*IsLive=*/false);
+    Symbol &Slot = SlotName
+        ? G->addDefinedSymbol(DataB, 0, SlotName, PtrSize, Linkage::Strong, Scope::Default,
+                              /*IsCallable=*/false, /*IsLive=*/true)
+        : G->addAnonymousSymbol(DataB, 0, PtrSize, /*IsCallable=*/false, /*IsLive=*/false);
+    // The code addresses the slot and the entry (from the slot) PC-relative where the
+    // stub has such a load, as its own relocations would
+    auto AddNearRef = [&](size_t Offset, size_t Addend) JL_NOTSAFEPOINT {
+        switch (TT.getArch()) {
+        case Triple::x86_64:
+            CodeB.addEdge(x86_64::PCRel32, Offset, Slot, Addend);
+            break;
+        case Triple::aarch64:
+            CodeB.addEdge(aarch64::Page21, Offset, Slot, Addend);
+            CodeB.addEdge(aarch64::PageOffset12, Offset + 4, Slot, Addend);
+            break;
+        case Triple::riscv64: {
+            // the low part refers to the `auipc` with the high part
+            CodeB.addEdge(riscv::R_RISCV_PCREL_HI20, Offset, Slot, Addend);
+            Symbol &Hi = G->addAnonymousSymbol(CodeB, Offset, 4, /*IsCallable=*/false,
+                                               /*IsLive=*/false);
+            CodeB.addEdge(riscv::R_RISCV_PCREL_LO12_I, Offset + 4, Hi, 0);
+            break;
+        }
+        default:
+            CodeB.addEdge(PtrEdge, Offset, Slot, Addend);
+        }
+    };
+    AddNearRef(Stubs.stub_slot, 0);
+    AddNearRef(Stubs.tramp_entry, EntryOffset);
+    if (SlotTarget)
+        WritePtr(Data, 0, SlotTarget);
+    else
+        DataB.addEdge(PtrEdge, 0, Tramp, 0);
+    WritePtr(Data, EntryOffset + offsetof(jl_plt_entry_t, resolve), (uintptr_t)Resolve);
+    DataB.addEdge(PtrEdge, EntryOffset + offsetof(jl_plt_entry_t, slot), Slot, 0);
+    size_t Cell = CellsOffset;
+    for (size_t i = 0; i < Fields.size(); i++) {
+        size_t Offset = FieldsOffset + i * PtrSize;
+        if (Fields[i].InCell) {
+            WritePtr(Data, Cell, Fields[i].Value);
+            DataB.addEdge(PtrEdge, Offset, Slot, Cell);
+            Cell += PtrSize;
+        }
+        else {
+            WritePtr(Data, Offset, Fields[i].Value);
+        }
+    }
+    return G;
+}
+
+// Defines `Sym` as the stub of a lazily bound call (see buildPLTStub).
+class JLPLTStubUnit : public orc::MaterializationUnit {
+public:
+    JLPLTStubUnit(JuliaOJIT &JIT, ObjectLinkingLayer &OL, SymbolStringPtr Sym, void *Resolve,
+                  ArrayRef<JLPLTEntryField> Fields, SymbolStringPtr SlotSym = nullptr,
+                  uint64_t SlotTarget = 0) JL_NOTSAFEPOINT
+      : orc::MaterializationUnit(interface(JIT, Sym, SlotSym)),
+        JIT(JIT),
+        OL(OL),
+        Sym(Sym),
+        Resolve(Resolve),
+        Fields(Fields.begin(), Fields.end()),
+        SlotSym(SlotSym),
+        SlotTarget(SlotTarget)
+    {}
+
+    void materialize(std::unique_ptr<MaterializationResponsibility> R) JL_NOTSAFEPOINT override // NOLINT[julia-first-decl-annotations]
+    {
+        OL.emit(std::move(R),
+                buildPLTStub(JIT, JIT.mangle(*Sym), Resolve, Fields,
+                             SlotSym ? JIT.mangle(*SlotSym) : nullptr, SlotTarget));
+    }
+
+    StringRef getName() const override JL_NOTSAFEPOINT { return *Sym; }
+
+    void discard(const JITDylib &JD, const SymbolStringPtr &Name) override {}
+
+private:
+    JuliaOJIT &JIT;
+    ObjectLinkingLayer &OL;
+    SymbolStringPtr Sym;
+    void *Resolve;
+    SmallVector<JLPLTEntryField, 3> Fields;
+    SymbolStringPtr SlotSym;
+    uint64_t SlotTarget;
+
+    static Interface interface(JuliaOJIT &JIT, SymbolStringPtr Sym,
+                               SymbolStringPtr SlotSym) JL_NOTSAFEPOINT
+    {
+        orc::SymbolFlagsMap Flags;
+        Flags[JIT.mangle(*Sym)] = JITSymbolFlags::Exported | JITSymbolFlags::Callable;
+        if (SlotSym)
+            Flags[JIT.mangle(*SlotSym)] = JITSymbolFlags::Exported;
+        return Interface(std::move(Flags), nullptr);
+    }
+};
+
 #if defined(LLVM_SHLIB)
 namespace JLEHFrames {
 static Error registerEHFrames(orc::ExecutorAddrRange EHFrameSection) {
@@ -1855,182 +2070,6 @@ private:
 };
 
 
-struct JuliaOJIT::DLSymOptimizer {
-    DLSymOptimizer(bool named) JL_NOTSAFEPOINT {
-        this->named = named;
-#define INIT_RUNTIME_LIBRARY(libname, handle) \
-        do { \
-            auto libidx = (uintptr_t) libname; \
-            if (libidx >= runtime_symbols.size()) { \
-                runtime_symbols.resize(libidx + 1); \
-            } \
-            runtime_symbols[libidx].first = handle; \
-        } while (0)
-
-        INIT_RUNTIME_LIBRARY(NULL, jl_RTLD_DEFAULT_handle);
-        INIT_RUNTIME_LIBRARY(JL_EXE_LIBNAME, jl_exe_handle);
-        INIT_RUNTIME_LIBRARY(JL_LIBJULIA_INTERNAL_DL_LIBNAME, jl_libjulia_internal_handle);
-        INIT_RUNTIME_LIBRARY(JL_LIBJULIA_DL_LIBNAME, jl_libjulia_handle);
-
-#undef INIT_RUNTIME_LIBRARY
-    }
-    ~DLSymOptimizer() JL_NOTSAFEPOINT = default;
-
-    void *lookup_symbol(void *libhandle, const char *fname) JL_NOTSAFEPOINT {
-        void *addr;
-        jl_dlsym(libhandle, fname, &addr, 0, 1);
-        return addr;
-    }
-
-    // TODO: analysis disabled since we aren't able to annotate that it was safe to lock
-    // std::mutex here because we asserted !jl_gcunsaferegion, so we don't need to assert jl_notsafepoint
-    void *lookup(const char *libname, const char *fname) JL_CANSAFEPOINT_ENTER_LEAVE JL_NO_SAFEPOINT_ANALYSIS {
-        StringRef lib(libname);
-        StringRef f(fname);
-        std::lock_guard<std::mutex> lock(symbols_mutex);
-        auto uit = user_symbols.find(lib);
-        if (uit == user_symbols.end()) {
-            jl_task_t *ct = jl_current_task;
-            int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
-            void *handle = jl_get_library_(libname, 0);
-            jl_gc_unsafe_leave(ct->ptls, gc_state);
-            if (!handle)
-                return nullptr;
-            uit = user_symbols.insert(std::make_pair(lib, std::make_pair(handle, StringMap<void*>()))).first;
-        }
-        auto &symmap = uit->second.second;
-        auto it = symmap.find(f);
-        if (it != symmap.end()) {
-            return it->second;
-        }
-        void *handle = lookup_symbol(uit->second.first, fname);
-        symmap[f] = handle;
-        return handle;
-    }
-
-    void *lookup(uintptr_t libidx, const char *fname) JL_NOTSAFEPOINT {
-        std::lock_guard<std::mutex> lock(symbols_mutex);
-        runtime_symbols.resize(std::max(runtime_symbols.size(), libidx + 1));
-        auto it = runtime_symbols[libidx].second.find(fname);
-        if (it != runtime_symbols[libidx].second.end()) {
-            return it->second;
-        }
-        auto handle = lookup_symbol(runtime_symbols[libidx].first, fname);
-        runtime_symbols[libidx].second[fname] = handle;
-        return handle;
-    }
-
-    void operator()(Module &M) JL_CANSAFEPOINT_ENTER_LEAVE {
-        for (auto &GV : M.globals()) {
-            auto Name = GV.getName();
-            if (Name.starts_with("jlplt") && Name.ends_with("got")) {
-                auto fname = GV.getAttribute("julia.fname").getValueAsString().str();
-                void *addr;
-                if (GV.hasAttribute("julia.libname")) {
-                    auto libname = GV.getAttribute("julia.libname").getValueAsString().str();
-                    addr = lookup(libname.data(), fname.data());
-                } else {
-                    assert(GV.hasAttribute("julia.libidx") && "PLT entry should have either libname or libidx attribute!");
-                    auto libidx = (uintptr_t)std::stoull(GV.getAttribute("julia.libidx").getValueAsString().str());
-                    addr = lookup(libidx, fname.data());
-                }
-                if (addr) {
-                    Function *Thunk = nullptr;
-                    if (!GV.isDeclaration()) {
-                        Thunk = cast<Function>(GV.getInitializer()->stripPointerCasts());
-                        assert(++Thunk->uses().begin() == Thunk->uses().end() && "Thunk should only have one use in PLT initializer!");
-                        assert(Thunk->hasLocalLinkage() && "Thunk should not have non-local linkage!");
-                    }
-                    else {
-                        GV.setLinkage(GlobalValue::PrivateLinkage);
-                    }
-                    auto init = ConstantExpr::getIntToPtr(ConstantInt::get(M.getDataLayout().getIntPtrType(M.getContext()), (uintptr_t)addr), GV.getValueType());
-                    if (named) {
-                        auto T = GV.getValueType();
-                        assert(T->isPointerTy());
-                        init = GlobalAlias::create(T, 0, GlobalValue::PrivateLinkage, GV.getName() + ".jit", init, &M);
-                    }
-                    GV.setInitializer(init);
-                    GV.setConstant(true);
-                    GV.setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
-                    if (Thunk) {
-                        Thunk->eraseFromParent();
-                    }
-                }
-            }
-        }
-
-        for (auto &F : M) {
-            for (auto &BB : F) {
-                SmallVector<Instruction *, 0> to_delete;
-                for (auto &I : make_early_inc_range(BB)) {
-                    auto CI = dyn_cast<CallInst>(&I);
-                    if (!CI)
-                        continue;
-                    auto Callee = CI->getCalledFunction();
-                    if (!Callee || Callee->getName() != XSTR(jl_load_and_lookup))
-                        continue;
-                    // Long-winded way of extracting fname without needing a second copy in an attribute
-                    auto fname = cast<ConstantDataArray>(cast<GlobalVariable>(CI->getArgOperand(1)->stripPointerCasts())->getInitializer())->getAsCString();
-                    auto libarg = CI->getArgOperand(0)->stripPointerCasts();
-                    // Should only use in store and phi node
-                    // Note that this uses the raw output of codegen,
-                    // which is why we can assume this
-                    assert(++++CI->use_begin() == CI->use_end());
-                    void *addr;
-                    if (auto GV = dyn_cast<GlobalVariable>(libarg)) {
-                        // Can happen if the library is the empty string, just give up when that happens
-                        if (isa<ConstantAggregateZero>(GV->getInitializer()))
-                            continue;
-                        auto libname = cast<ConstantDataArray>(GV->getInitializer())->getAsCString();
-                        addr = lookup(libname.data(), fname.data());
-                    } else {
-                        // Can happen if we fail the compile time dlfind i.e when we try a symbol that doesn't exist in libc
-                        if (dyn_cast<ConstantPointerNull>(libarg))
-                            continue;
-                        assert(cast<ConstantExpr>(libarg)->getOpcode() == Instruction::IntToPtr && "libarg should be either a global variable or a integer index!");
-                        libarg = cast<ConstantExpr>(libarg)->getOperand(0);
-                        auto libidx = cast<ConstantInt>(libarg)->getZExtValue();
-                        addr = lookup(libidx, fname.data());
-                    }
-                    if (addr) {
-                        auto init = ConstantExpr::getIntToPtr(ConstantInt::get(M.getDataLayout().getIntPtrType(M.getContext()), (uintptr_t)addr), CI->getType());
-                        if (named) {
-                            auto T = CI->getType();
-                            assert(T->isPointerTy());
-                            init = GlobalAlias::create(T, 0, GlobalValue::PrivateLinkage, CI->getName() + ".jit", init, &M);
-                        }
-                        // DCE and SimplifyCFG will kill the branching structure around
-                        // the call, so we don't need to worry about removing everything
-                        for (auto user : make_early_inc_range(CI->users())) {
-                            if (auto SI = dyn_cast<StoreInst>(user)) {
-                                to_delete.push_back(SI);
-                            } else {
-                                auto PHI = cast<PHINode>(user);
-                                PHI->replaceAllUsesWith(init);
-                                to_delete.push_back(PHI);
-                            }
-                        }
-                        to_delete.push_back(CI);
-                    }
-                }
-                for (auto I : to_delete) {
-                    I->eraseFromParent();
-                }
-            }
-        }
-    }
-
-    std::mutex symbols_mutex;
-    StringMap<std::pair<void *, StringMap<void *>>> user_symbols;
-    SmallVector<std::pair<void *, StringMap<void *>>, 0> runtime_symbols;
-    bool named;
-};
-
-void optimizeDLSyms(Module &M) {
-    JuliaOJIT::DLSymOptimizer(true)(M);
-}
-
 void fixupTM(TargetMachine &TM) {
     auto TheTriple = TM.getTargetTriple();
     if (jl_options.opt_level < 2) {
@@ -2065,7 +2104,6 @@ JuliaOJIT::JuliaOJIT()
     SessionJD(ES.createBareJITDylib("JuliaSession")),
     GlobalJD(ES.createBareJITDylib("JuliaGlobals")),
     JD(ES.createBareJITDylib("JuliaOJIT")),
-    DLSymOpt(std::make_unique<DLSymOptimizer>(false)),
     OCache(),
     MemMgr(createJITLinkMemoryManager()),
     ObjectLayer(ES, *MemMgr),
@@ -2794,6 +2832,19 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
         }
     }
 
+    for (auto &[CCall, T] : Info->ccall_targets) {
+        auto It = Syms.find(T);
+        if (It == Syms.end())
+            continue;
+        linkCCall(G, *It->second, CCall);
+    }
+    for (auto &[CCall, T] : Info->ccall_slots) {
+        auto It = Syms.find(T);
+        if (It == Syms.end())
+            continue;
+        linkCCallSlot(G, *It->second, CCall);
+    }
+
     // Rename globals and add mappings
     // TODO: don't leak when we have a way to GC code
     void **Ptrs;
@@ -2876,6 +2927,63 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
     return Sym->specptr;
 }
 
+// Look up a fully static spec, if its library is already loaded.
+static bool ccall_lookup(jl_ccall_spec_t spec, void *&addr) JL_NOTSAFEPOINT
+{
+    if (spec.func == nullptr || spec.target != nullptr)
+        return false;
+    void *l = jl_get_library_if_loaded((const char *)spec.lib);
+    // `l` is NULL for RTLD_DEFAULT (spec.lib == NULL)
+    if (spec.lib != nullptr && l == nullptr)
+        return false;
+    return jl_dlsym(l, spec.func, &addr, /*throw_err=*/0, /*search_deps=*/1);
+}
+
+// The fields of the csymbol_data_t of a foreign symbol after its slot: the lib and func,
+// and the target, in a cell as in images
+static std::array<JLPLTEntryField, 3> ccallEntryFields(const jl_ccall_spec_t &CCall) JL_NOTSAFEPOINT
+{
+    static_assert(offsetof(csymbol_data_t, lib) == sizeof(jl_plt_entry_t) &&
+                  offsetof(csymbol_data_t, func) == sizeof(jl_plt_entry_t) + sizeof(void *) &&
+                  offsetof(csymbol_data_t, target) == sizeof(jl_plt_entry_t) + 2 * sizeof(void *),
+                  "the fields follow the entry");
+    return {JLPLTEntryField{(uintptr_t)CCall.lib}, JLPLTEntryField{(uintptr_t)CCall.func},
+            JLPLTEntryField{(uintptr_t)CCall.target, /*InCell=*/true}};
+}
+
+void JuliaOJIT::linkCCall(jitlink::LinkGraph &G,
+                          jitlink::Symbol &Sym,
+                          jl_ccall_spec_t CCall) JL_NOTSAFEPOINT
+{
+    void *Addr;
+    if (ccall_lookup(CCall, Addr)) {
+        G.makeAbsolute(Sym, ExecutorAddr::fromPtr(Addr));
+        return;
+    }
+
+    // Otherwise, call a new stub
+    auto Name = ES.intern(Names("jlcstub#", CCall.func ? CCall.func : "dyn", "#"));
+    cantFail(JD.define(std::make_unique<JLPLTStubUnit>(
+        *this, ObjectLayer, Name, (void *)jl_bind_foreignsymbol_slot, ccallEntryFields(CCall))));
+    Sym.setName(mangle(*Name));
+}
+
+void JuliaOJIT::linkCCallSlot(jitlink::LinkGraph &G,
+                              jitlink::Symbol &Sym,
+                              jl_ccall_spec_t CCall) JL_NOTSAFEPOINT
+{
+    // The slot of a new stub, bound already if the symbol's library is loaded
+    void *Addr;
+    uint64_t Target = ccall_lookup(CCall, Addr) ? (uintptr_t)Addr : 0;
+    const char *Func = CCall.func ? CCall.func : "dyn";
+    auto Name = ES.intern(Names("jlcstub#", Func, "#"));
+    auto SlotName = ES.intern(Names("jlcslot#", Func, "#"));
+    cantFail(JD.define(std::make_unique<JLPLTStubUnit>(
+        *this, ObjectLayer, Name, (void *)jl_bind_foreignsymbol_slot, ccallEntryFields(CCall),
+        SlotName, Target)));
+    Sym.setName(mangle(*SlotName));
+}
+
 jl_code_instance_t *JuliaOJIT::findCompatibleCI(jl_code_instance_t *ci)
 {
     // add_codeinsts_to_jit! may have added an equivalent ci to the JIT, but
@@ -2937,8 +3045,6 @@ CISymbolPtr *JuliaOJIT::linkCISymbol(jl_code_instance_t *CI)
 
 void JuliaOJIT::optimizeModule(Module &M)
 {
-    if (!OCache.isEnabled())
-        optimizeDLSyms(M);
     (*Optimizers)(M);
     if (!OCache.isEnabled())
         (*JITPointers)(M);
@@ -2981,10 +3087,6 @@ void JuliaOJIT::printTimers()
         printer();
     }
     reportAndResetTimings();
-}
-
-void JuliaOJIT::optimizeDLSyms(Module &M) {
-    (*DLSymOpt)(M);
 }
 
 void JuliaOJIT::shutdown()

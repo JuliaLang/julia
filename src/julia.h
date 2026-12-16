@@ -3003,6 +3003,12 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *) JL_NOTSAFEPOINT;
 
 // codegen interface ----------------------------------------------------------
+enum jl_ccall_linkage {
+    JL_CCALL_EXTERNAL = 0, // Emit an external symbol reference
+    JL_CCALL_STUB = 1,     // Call a stub that jumps through the slot
+    JL_CCALL_SLOT = 2,     // Load the target directly from the slot
+};
+
 // The root propagation here doesn't have to be literal, but callers should
 // ensure that the return value outlives the MethodInstance
 // Must be kept in sync with `base/reflection.jl` (CodegenParams)
@@ -3019,7 +3025,7 @@ typedef struct {
     int safepoint_on_entry; // Emit a safepoint on entry to each function
     int gcstack_arg; // Pass the ptls value as an argument with swiftself
 
-    int use_jlplt; // Whether to use the Julia PLT mechanism or emit symbols directly
+    int ccall_linkage; // enum jl_ccall_linkage
     int force_emit_all; // Force emission of code for const return functions
 
     // These options control the sanitizer passes and are used to AOT compile instrumented sysimages
