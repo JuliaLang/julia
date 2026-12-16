@@ -289,7 +289,11 @@ end
     @test_throws ErrorException semver_spec("0.0.0")
     @test_throws ErrorException semver_spec(">=0.0.0")
     @test_throws ErrorException semver_spec("1.2.3.4")
-    @test semver_spec("1.2.3.4"; throw = false) === nothing
+    for invalid in ("1.2.3.4", "1..2", "1.", "1-2", "1 -2", "1- 2", "1,", "~ v1", ">=+1", "*")
+        @test semver_spec(invalid; throw = false) === nothing
+    end
+    @test semver_spec("v1.2\t-\tv2") == VersionSpec("1.2 - 2")
+    @test semver_spec("~v1.2, ≥ v2") == VersionSpec(["1.2", "2.0.0-*"])
 
     @test v"1.5.2" in semver_spec("1.2.3")
     @test !(v"2.0.0" in semver_spec("1.2.3"))
