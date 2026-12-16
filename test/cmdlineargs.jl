@@ -1636,6 +1636,19 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         end
     end
 
+    # CI debug variables enable `--trace-eval=loc` and `JULIA_TEST_VERBOSE`; values that do
+    # not parse as booleans are ignored instead of stopping startup
+    let cmd = `$exename -e 'print(Base.TRACE_EVAL, " ", get(ENV, "JULIA_TEST_VERBOSE", "unset"))'`
+        unset = ("RUNNER_DEBUG" => nothing, "CI_DEBUG_TRACE" => nothing,
+                 "SYSTEM_DEBUG" => nothing, "JULIA_TEST_VERBOSE" => nothing)
+        @test readchomperrors(addenv(cmd, unset...))[1:2] == (true, "nothing unset")
+        for var in ("RUNNER_DEBUG", "CI_DEBUG_TRACE", "SYSTEM_DEBUG")
+            @test readchomperrors(addenv(cmd, unset..., var => "true"))[1:2] == (true, "loc true")
+            @test readchomperrors(addenv(cmd, unset..., var => "0"))[1:2] == (true, "nothing unset")
+            @test readchomperrors(addenv(cmd, unset..., var => "on"))[1:2] == (true, "nothing unset")
+        end
+    end
+
     # test passing arguments
     mktempdir() do dir
         testfile, io = mktemp(dir)
