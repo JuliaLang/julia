@@ -6892,6 +6892,14 @@ precompile_test_harness("@ccallable name conflicts") do load_path
     @test !occursin("@ccallable", output)
 end
 
+# The sysimage target selected for this CPU as a `-C` argument, with `changes` appended.
+# `clone_all` and `base(N)` say how to build an image; `-C` rejects `clone_all`.
+function matched_sysimage_target_with(changes::AbstractString)
+    options = filter!(option -> option != "clone_all" && !startswith(option, "base("),
+                      map(strip, split(Sys.matched_sysimage_target(), ',')))
+    return join(options, ',') * changes
+end
+
 "Run a package-image subprocess and report its output and command on failure."
 function check_image_process(label::AbstractString, command::Cmd;
                              target::AbstractString, check_target::Bool=false)
@@ -6993,7 +7001,7 @@ function _libm_test_pkgimage(dir)
         end
         """)
     depot = joinpath(dir, "depot")
-    target = Sys.matched_sysimage_target() * ",-fma,-fma4"
+    target = matched_sysimage_target_with(",-fma,-fma4")
     separator = Sys.iswindows() ? ';' : ':'
     env = ("JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
            "JULIA_DEPOT_PATH" => depot,
@@ -7074,7 +7082,7 @@ end
                     end
                 end
                 """)
-            target = Sys.matched_sysimage_target() * ",-sse4.1,-avx"
+            target = matched_sysimage_target_with(",-sse4.1,-avx")
             probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
             if !check_image_process("rint target compatibility", probe; target, check_target=true)
                 return
@@ -7146,6 +7154,135 @@ end
                     check_image_process("rint / $T / $mode", `$julia $checks $T $column`; target)
                 end
             end
+        end
+    else
+        @test_skip Sys.ARCH in (:x86_64, :i686)
+    end
+end
+
+# Code compiled with AVX calls a package image built for `generic`. Both must pass and
+# return wide `VecElement` tuples in 128-bit pieces.
+@testset "wide vector arguments across images" begin
+    if Sys.ARCH in (:x86_64, :i686) &&
+            Base.BinaryPlatforms.CPUID.test_cpu_feature(Base.BinaryPlatforms.CPUID.JL_X86_avx)
+        mkdepottempdir() do dir
+            write(joinpath(dir, "VecImage.jl"), raw"""
+                module VecImage
+                    for N in (4, 8)
+                        V = NTuple{N,VecElement{Float64}}
+                        code = "%r = fadd <$N x double> %0, %1\nret <$N x double> %r"
+                        @eval @noinline add(a::$V, b::$V) = Base.llvmcall($code, $V, Tuple{$V,$V}, a, b)
+                        @assert precompile(add, (V, V))
+                    end
+                end
+                """)
+            target = "generic,+avx"
+            probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
+            if !check_image_process("vector target compatibility", probe; target, check_target=true)
+                return
+            end
+            # The process that builds a package image here runs with `-C generic`.
+            probe = `$(Base.julia_cmd(; cpu_target="generic")) --startup-file=no -e 'exit()'`
+            check_image_process("generic target compatibility", probe; target="generic", check_target=true) || return
+            # A session warns when `JULIA_CPU_TARGET` starts with a target that needs CPU
+            # features its own target lacks.
+            quiet = `$(Base.julia_cmd(; cpu_target="generic")) --startup-file=no --compiled-modules=yes --pkgimages=yes -e 'exit()'`
+            function warns(cmd)
+                output = IOBuffer()
+                run(pipeline(cmd; stdout=output, stderr=output))
+                return occursin("WARNING: the first target of `JULIA_CPU_TARGET`", String(take!(output)))
+            end
+            @test warns(addenv(quiet, "JULIA_CPU_TARGET" => target))
+            @test !warns(addenv(quiet, "JULIA_CPU_TARGET" => "generic"))
+            separator = Sys.iswindows() ? ';' : ':'
+            julia = addenv(`$(Base.julia_cmd(; cpu_target=target)) --startup-file=no --compiled-modules=yes --pkgimages=yes`,
+                "JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
+                "JULIA_DEPOT_PATH" => joinpath(dir, "depot"), "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "build-vec", julia, "using VecImage"; target) || return
+            check_image_script(dir, "check-vec", julia, raw"""
+                using VecImage, InteractiveUtils
+                for N in (4, 8)
+                    V = NTuple{N,VecElement{Float64}}
+                    instance = only(mi for mi in Base.specializations(which(VecImage.add, (V, V)))
+                                    if mi.specTypes === Tuple{typeof(VecImage.add),V,V})
+                    @assert ccall(:jl_object_in_image, UInt8, (Any,), instance.cache) != 0
+                    @assert instance.cache.specptr != C_NULL "Missing native entry for N=$N"
+                    @eval caller(a::$V, b::$V) = VecImage.add(a, b)
+                    pieces = "[$(N ÷ 2) x <2 x double>]"
+                    ir = sprint(io -> code_llvm(io, caller, (V, V); raw=true))
+                    @assert occursin("call swiftcc $pieces", ir) "N=$N is not passed as $pieces"
+                    a = ntuple(i -> VecElement(Float64(i)), N)
+                    b = ntuple(i -> VecElement(Float64(100i)), N)
+                    expected = ntuple(i -> VecElement(Float64(101i)), N)
+                    actual = Base.invokelatest(caller, a, b)
+                    @assert actual === expected "N=$N: expected $expected, got $actual"
+                end
+                """; target)
+            # With `JULIA_CPU_TARGET=generic`, compiled code can also pass a wide vector to
+            # a function in the sysimage.
+            narrow = addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes --compiled-modules=yes`,
+                            "JULIA_CPU_TARGET" => "generic")
+            check_image_script(dir, "check-sysimage-vec", narrow, raw"""
+                using Random
+                # A sysimage with a `generic` target has one with 128-bit vector registers
+                # for this session to select, which the JIT for this CPU then splits at.
+                cpu_target = Base.JLOptions().cpu_target
+                if (cpu_target == C_NULL || unsafe_string(cpu_target) == "native") &&
+                        first(split(Sys.sysimage_target(), ';')) == "generic"
+                    @assert ccall(:jl_specsig_vector_bits, Cint, ()) == 128
+                end
+                V = NTuple{4,VecElement{UInt64}}
+                @eval caller(x::$V) = @noinline Random.XoshiroSimd._bits2float(x, Float64)
+                x = ntuple(i -> VecElement(UInt64(i) << 60), 4)
+                actual = map(y -> reinterpret(Float64, y.value), Base.invokelatest(caller, x))
+                @assert actual == (0.0625, 0.125, 0.1875, 0.25) "got $actual"
+                """; target="generic")
+            # A session with `JULIA_CPU_TARGET=generic` builds `CodeUser` again. The process
+            # that builds it must be able to load the cache of `NoCode`, which has no
+            # native code and was built for this CPU.
+            env = joinpath(dir, "env")
+            nocode, codeuser = "6d0b4e6c-0000-4000-8000-000000000001", "6d0b4e6c-0000-4000-8000-000000000002"
+            mkpath(joinpath(env, "NoCode", "src"))
+            mkpath(joinpath(env, "CodeUser", "src"))
+            write(joinpath(env, "NoCode", "Project.toml"), "name = \"NoCode\"\nuuid = \"$nocode\"\nversion = \"0.1.0\"\n")
+            write(joinpath(env, "NoCode", "src", "NoCode.jl"), "module NoCode\nconst x = 1\nend\n")
+            write(joinpath(env, "CodeUser", "Project.toml"), """
+                name = "CodeUser"
+                uuid = "$codeuser"
+                version = "0.1.0"
+                [deps]
+                NoCode = "$nocode"
+                """)
+            write(joinpath(env, "CodeUser", "src", "CodeUser.jl"), """
+                module CodeUser
+                    using NoCode
+                    @noinline f(a::Float64) = a + NoCode.x
+                    @assert precompile(f, (Float64,))
+                end
+                """)
+            write(joinpath(env, "Project.toml"), "[deps]\nCodeUser = \"$codeuser\"\n")
+            write(joinpath(env, "Manifest.toml"), """
+                julia_version = "$VERSION"
+                manifest_format = "2.0"
+
+                [[deps.CodeUser]]
+                deps = ["NoCode"]
+                path = "CodeUser"
+                uuid = "$codeuser"
+                version = "0.1.0"
+
+                [[deps.NoCode]]
+                path = "NoCode"
+                uuid = "$nocode"
+                version = "0.1.0"
+                """)
+            native = addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes --compiled-modules=yes --project=$env`,
+                "JULIA_LOAD_PATH" => string(env, separator, "@stdlib"),
+                "JULIA_DEPOT_PATH" => joinpath(dir, "depot"), "JULIA_CPU_TARGET" => nothing)
+            build = "Base.Precompilation.precompilepkgs([\"CodeUser\"])\nusing CodeUser\n@assert CodeUser.f(1.0) == 2.0"
+            check_image_script(dir, "build-code-user", native, build; target="native") || return
+            check_image_script(dir, "rebuild-code-user", addenv(native, "JULIA_CPU_TARGET" => "generic"),
+                build; target="generic")
         end
     else
         @test_skip Sys.ARCH in (:x86_64, :i686)

@@ -304,19 +304,104 @@ static std::string get_host_feature_string()
 static std::vector<tp::LLVMTargetSpec> jit_targets;
 // The sysimage clone selected at load time (unset until a sysimage is loaded).
 static int32_t sysimage_matched_target_index = -1;
-// Vector features removed from the JIT target to match the sysimage clone's vector ABI.
-// Package images are built without them too, or they could not be loaded.
-static tp::FeatureBits jit_vector_clamp{};
+// Largest width in bits of each piece of a vector argument or return value (see
+// `specsig_abi_type` in codegen.cpp). Set to the vector register width of the selected
+// sysimage target when the JIT target has wider registers. 0 leaves vectors whole.
+static int specsig_vector_bits = 0;
+// The target of the processes that build package images for this session, when
+// `JULIA_CPU_TARGET` sets one. A build process loads the caches of its dependencies, so
+// the session only reuses a cache that this target can load.
+static tp::LLVMTargetSpec pkgimage_build_target;
+static bool has_pkgimage_build_target = false;
+// A package image stores this width in bytes in bits 16-23 of the flags of its first
+// target. It applies to all targets of the image.
+static const uint32_t TF_SPECSIG_VECTOR_SHIFT = 16;
 
-static void disable_features(tp::LLVMTargetSpec &spec, const tp::FeatureBits &to_disable) JL_NOTSAFEPOINT
+// Each target after target 0 must name an earlier target as its base.
+// A partial target uses its base's copy of each function it skips.
+// Only target 0 and `clone_all` targets have a complete set of functions.
+static bool valid_target_bases(const std::vector<tp::LLVMTargetSpec> &specs, bool report) JL_NOTSAFEPOINT
 {
-    // Features that imply the cleared ones (e.g. avxvnni implies avx2) are
-    // cleared with them; otherwise LLVM would enable the cleared ones again.
+    for (size_t i = 1; i < specs.size(); i++) {
+        int base = specs[i].base;
+        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
+        if (base < 0 || (size_t)base >= i ||
+            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
+            if (report)
+                jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
+                          (int)i, specs[i].cpu_name.c_str(),
+                          clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
+{
+    if (!valid_target_bases(specs, true))
+        exit(1);
+}
+
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+// A copy of `spec` without the features that need vector registers wider than `bits`
+// bits, to match image targets against.
+static tp::LLVMTargetSpec narrow_vector_target(tp::LLVMTargetSpec spec, int bits) JL_NOTSAFEPOINT
+{
+    static const char *avx512[] = {
+        "avx512f", "avx512dq", "avx512ifma", "avx512cd",
+        "avx512bw", "avx512vl", "avx512vbmi", "avx512vpopcntdq",
+        "avx512vbmi2", "avx512vnni", "avx512bitalg",
+        "avx512vp2intersect", "avx512bf16", "avx512fp16", nullptr
+    };
+    static const char *avx[] = {
+        "avx", "avx2", "fma", "f16c", "fma4", "xop",
+        "vaes", "vpclmulqdq", nullptr
+    };
+    tp::FeatureBits to_disable{};
+    for (const char **f = avx512; bits < 512 && *f; f++) {
+        const tp::FeatureEntry *fe = tp::find_feature(*f);
+        if (fe) tp::feature_set(&to_disable, fe->bit);
+    }
+    for (const char **f = avx; bits < 256 && *f; f++) {
+        const tp::FeatureEntry *fe = tp::find_feature(*f);
+        if (fe) tp::feature_set(&to_disable, fe->bit);
+    }
+    // This also disables the features that depend on these, such as avxvnni on avx2.
     tp::apply_feature_delta(&spec.en_features, tp::FeatureBits{}, to_disable);
     for (int w = 0; w < TARGET_FEATURE_WORDS; w++)
         spec.dis_features.bits[w] = tp::llvm_feature_mask.bits[w] & ~spec.en_features.bits[w];
-    spec.cpu_features = tp::build_llvm_feature_string(spec.en_features, spec.dis_features);
+    return spec;
 }
+#endif
+
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+// Index of a target of a package image that passes vectors in pieces of `session_bits`
+// bits, or -1 if there is none.
+//
+// A target passes vectors in pieces of its own register width, or of `recorded_bits` bits
+// if the image records a smaller width (0 means it records none).
+//
+// The target that fits the CPU best is tried first, then the one that fits best without
+// the features that need registers wider than `session_bits` bits.
+static int pkgimg_target_for_width(const std::vector<tp::LLVMTargetSpec> &image_targets, int recorded_bits,
+                                   const tp::LLVMTargetSpec &target, int session_bits) JL_NOTSAFEPOINT
+{
+    auto matches = [&](const tp::TargetMatch &match) JL_NOTSAFEPOINT {
+        if (match.best_idx < 0)
+            return false;
+        int bits = match.vreg_size * 8;
+        if (recorded_bits && recorded_bits < bits)
+            bits = recorded_bits;
+        return bits == session_bits;
+    };
+    auto best = tp::match_targets(image_targets, target);
+    if (matches(best))
+        return best.best_idx;
+    auto narrow = tp::match_targets(image_targets, narrow_vector_target(target, session_bits));
+    return matches(narrow) ? narrow.best_idx : -1;
+}
+#endif
 
 // If cpu_target starts with "sysimage", replace it with the target string
 // stored in the loaded sysimage. Otherwise return as-is.
@@ -582,48 +667,74 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     // Remember which sysimage clone was selected so Base can report it.
     sysimage_matched_target_index = match_result.first;
 
-    // Clamp JIT vector features to match the sysimage target's vector width.
-    // On x86, AVX/AVX-512 change how VecElement tuples are passed in registers
-    // (FixedVectorType maps to xmm/ymm/zmm), so the JIT must not use wider
-    // vectors than the sysimage clone it calls into.
-    // TODO: aarch64 SVE uses scalable vectors which Julia doesn't generate
-    // (only FixedVectorType/NEON), so SVE clamping is not needed for ABI
-    // correctness. RISC-V V is similar. Revisit if Julia adds scalable vector
-    // support.
-    int matched_vreg = match_result.second;
-    int host_vreg = tp::max_vector_size(target.en_features);
-#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
-    if (matched_vreg != host_vreg) {
-        tp::FeatureBits to_disable{};
-        if (matched_vreg < 64) {
-            static const char *avx512[] = {
-                "avx512f", "avx512dq", "avx512ifma", "avx512cd",
-                "avx512bw", "avx512vl", "avx512vbmi", "avx512vpopcntdq",
-                "avx512vbmi2", "avx512vnni", "avx512bitalg",
-                "avx512vp2intersect", "avx512bf16", "avx512fp16", nullptr
-            };
-            for (const char **f = avx512; *f; f++) {
-                const tp::FeatureEntry *fe = tp::find_feature(*f);
-                if (fe) tp::feature_set(&to_disable, fe->bit);
-            }
+    // The package images of this session are built for the targets in `JULIA_CPU_TARGET`.
+    // A session that uses no native code from package images has nothing to agree with.
+    bool uses_pkgimages = !jl_options.incremental && jl_options.use_pkgimages &&
+                          jl_options.use_compiled_modules;
+    // A session that only loads existing caches starts no process to build one.
+    bool builds_pkgimages = uses_pkgimages &&
+                            jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_YES &&
+                            jl_options.use_compiled_modules == JL_OPTIONS_USE_COMPILED_MODULES_YES;
+    const char *pkg_target = uses_pkgimages ? getenv("JULIA_CPU_TARGET") : nullptr;
+    std::vector<tp::LLVMTargetSpec> pkg_specs;
+    if (pkg_target && *pkg_target && *pkg_target != ';')
+        pkg_specs = resolve_codegen_targets(expand_sysimage_keyword(pkg_target));
+    bool valid = !pkg_specs.empty() && valid_target_bases(pkg_specs, false);
+    for (auto &spec : pkg_specs)
+        valid &= !(spec.flags & tp::TF_UNKNOWN_NAME);
+    if (valid && builds_pkgimages) {
+        // The process that builds a package image may then use CPU features that this
+        // session does not, so the two can disagree on which images are usable.
+        tp::FeatureBits missing;
+        tp::feature_and_out(&missing, &pkg_specs[0].en_features, &target.dis_features);
+        tp::feature_andnot(&missing, &missing, &tp::uarch_feature_mask);
+        if (tp::feature_popcount(&missing) > 0) {
+            std::string build = expand_sysimage_keyword(pkg_target);
+            build = build.substr(0, build.find(';'));
+            jl_safe_printf("WARNING: the first target of `JULIA_CPU_TARGET` (%s) needs CPU features that "
+                           "the target of this session (%s) lacks. Package images are built for that "
+                           "target and may not load in this session.\n",
+                           build.c_str(), first.c_str());
         }
-        if (matched_vreg < 32) {
-            static const char *avx[] = {
-                "avx", "avx2", "fma", "f16c", "fma4", "xop",
-                "vaes", "vpclmulqdq", nullptr
-            };
-            for (const char **f = avx; *f; f++) {
-                const tp::FeatureEntry *fe = tp::find_feature(*f);
-                if (fe) tp::feature_set(&to_disable, fe->bit);
-            }
-        }
-        CF_DEBUG("[cpufeatures]   clamping JIT vector width %d -> %d\n", host_vreg, matched_vreg);
-        disable_features(target, to_disable);
-        jit_vector_clamp = to_disable;
     }
-#else
-    (void)matched_vreg;
-    (void)host_vreg;
+    // The process that builds a package image runs with the first of these targets.
+    // It cannot start if the sysimage has no code for that target.
+    if (valid && builds_pkgimages && tp::match_targets(tp::deserialize_targets((const uint8_t *)id), pkg_specs[0]).best_idx >= 0) {
+        pkgimage_build_target = pkg_specs[0];
+        has_pkgimage_build_target = true;
+    }
+
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+    {
+        // Check that the session can load the package images it builds: try sysimage
+        // targets from the vector width matched above down to 128 bits, and use the first
+        // one for which those package images have a usable target. Keep the match above
+        // if there is none.
+        if (valid) {
+            auto sysimg_targets = tp::deserialize_targets((const uint8_t *)id);
+            // The width a package image built by this session will record. The process
+            // that builds it uses the first target of the list for its JIT and selects
+            // a sysimage target for that. It records a width only if that sysimage target
+            // has narrower registers.
+            int build_bits = 0;
+            auto build_match = tp::match_targets(sysimg_targets, pkg_specs[0]);
+            if (build_match.best_idx >= 0 &&
+                build_match.vreg_size < tp::max_vector_size(pkg_specs[0].en_features))
+                build_bits = build_match.vreg_size * 8;
+            for (int bits = match_result.second * 8; bits >= 128; bits /= 2) {
+                auto narrow = tp::match_targets(sysimg_targets, narrow_vector_target(target, bits));
+                if (narrow.best_idx < 0 || narrow.vreg_size * 8 != bits)
+                    continue;
+                if (pkgimg_target_for_width(pkg_specs, build_bits, target, bits) < 0)
+                    continue;
+                match_result = {(uint32_t)narrow.best_idx, narrow.vreg_size};
+                sysimage_matched_target_index = match_result.first;
+                break;
+            }
+        }
+        if (match_result.second < tp::max_vector_size(target.en_features))
+            specsig_vector_bits = match_result.second * 8;
+    }
 #endif
 
     finalize_codegen_target(target);
@@ -635,7 +746,26 @@ static uint32_t match_pkgimg_target(void *ctx, const void *id, jl_value_t **reje
 {
     auto &target = jit_targets.front();
     auto result = match_image_targets(id, target, rejection_reason, false);
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
+    if (result.first == UINT32_MAX)
+        return UINT32_MAX;
+    auto image_targets = tp::deserialize_targets((const uint8_t *)id);
+    int recorded = ((image_targets[0].flags >> TF_SPECSIG_VECTOR_SHIFT) & 0xff) * 8;
+    int session_bits = specsig_vector_bits ? specsig_vector_bits : tp::max_vector_size(target.en_features) * 8;
+    int idx = pkgimg_target_for_width(image_targets, recorded, target, session_bits);
+    if (idx < 0 && rejection_reason) {
+        int image_bits = tp::max_vector_size(image_targets[result.first].en_features) * 8;
+        if (recorded && recorded < image_bits)
+            image_bits = recorded;
+        std::string msg = "the package image passes vector arguments in pieces of up to " +
+            std::to_string(image_bits) + " bits but this session uses " +
+            std::to_string(session_bits) + " bits";
+        *rejection_reason = jl_pchar_to_string(msg.data(), msg.size());
+    }
+    return idx < 0 ? UINT32_MAX : (uint32_t)idx;
+#else
     return result.first;
+#endif
 }
 
 // ============================================================================
@@ -705,11 +835,18 @@ JL_DLLEXPORT void jl_dump_host_cpu(void)
     jl_safe_printf("\n");
 }
 
-JL_DLLEXPORT jl_value_t *jl_check_pkgimage_clones(char *data)
+// Whether this session can use a package image with the serialized targets `data`, as
+// `nothing` or the reason it cannot. An image without native code (`native_code == 0`)
+// only has to match the CPU: it has no code that passes vectors. With `JULIA_CPU_TARGET`
+// set, the image must also be usable by the processes that build package images.
+JL_DLLEXPORT jl_value_t *jl_check_pkgimage_clones(char *data, int native_code)
 {
     jl_value_t *rejection_reason = NULL;
     JL_GC_PUSH1(&rejection_reason);
-    uint32_t match_idx = match_pkgimg_target(NULL, data, &rejection_reason);
+    uint32_t match_idx = native_code ? match_pkgimg_target(NULL, data, &rejection_reason) :
+        match_image_targets(data, jit_targets.front(), &rejection_reason, false).first;
+    if (match_idx != UINT32_MAX && has_pkgimage_build_target)
+        match_idx = match_image_targets(data, pkgimage_build_target, &rejection_reason, false).first;
     JL_GC_POP();
     if (match_idx == UINT32_MAX)
         return rejection_reason;
@@ -745,24 +882,6 @@ jl_value_t *jl_cpu_has_fma(int bits)
     }
 #endif
     return jl_false;
-}
-
-// Each target after target 0 must name an earlier target as its base.
-// A partial target uses its base's copy of each function it skips.
-// Only target 0 and `clone_all` targets have a complete set of functions.
-static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
-{
-    for (size_t i = 1; i < specs.size(); i++) {
-        int base = specs[i].base;
-        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
-        if (base < 0 || (size_t)base >= i ||
-            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
-            jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
-                      (int)i, specs[i].cpu_name.c_str(),
-                      clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
-            exit(1);
-        }
-    }
 }
 
 // Validate cpu_target string before any processing.
@@ -853,7 +972,12 @@ jl_llvm_target_t jl_get_llvm_disasm_target(void)
     return {"generic", features.c_str()};
 }
 
-extern "C" jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target)
+extern "C" int jl_specsig_vector_bits(void)
+{
+    return specsig_vector_bits;
+}
+
+jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target)
 {
     auto target_str = expand_sysimage_keyword(cpu_target);
     auto specs = resolve_codegen_targets(target_str);
@@ -864,14 +988,8 @@ extern "C" jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target)
     // The startup check may have seen only `native`.
     check_target_bases(specs);
 
-    // A package image runs against the loaded sysimage and the JIT, so it must
-    // not use the vector features that were removed from the JIT target.
-    if (jl_options.incremental && tp::feature_popcount(&jit_vector_clamp) != 0) {
-        for (auto &s : specs) {
-            disable_features(s, jit_vector_clamp);
-            finalize_codegen_target(s);
-        }
-    }
+    if (jl_options.incremental)
+        specs[0].flags |= (uint32_t)(specsig_vector_bits / 8) << TF_SPECSIG_VECTOR_SHIFT;
 
     jl_clone_targets_t result;
 
