@@ -175,7 +175,7 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
     }
 
     if (!fvars.empty()) {
-        auto ptrs = (void**) malloc(sizeof(void*) * fvars.size());
+        auto ptrs = (void**) malloc_s(sizeof(void*) * fvars.size());
         for (size_t i = 0; i < fvars.size(); i++) {
             assert(fvars[i] && "Missing function pointer!");
             ptrs[i] = fvars[i];
@@ -185,7 +185,7 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
     }
 
     if (!gvars.empty()) {
-        auto offsets = (int32_t*)malloc(sizeof(int32_t) * gvars.size());
+        auto offsets = (int32_t*)malloc_s(sizeof(int32_t) * gvars.size());
         res.gvars_base = (const char*)pointers->header;
         for (size_t i = 0; i < gvars.size(); i++) {
             assert(gvars[i] && "Missing global variable pointer!");
@@ -201,8 +201,8 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
             [](const std::pair<uint32_t, const void*> &a, const std::pair<uint32_t, const void*> &b) {
                 return (a.first & jl_sysimg_val_mask) < (b.first & jl_sysimg_val_mask);
         });
-        auto clone_ptrs = (void**) malloc(sizeof(void*) * clones.size());
-        auto clone_idxs = (uint32_t *) malloc(sizeof(uint32_t) * clones.size());
+        auto clone_ptrs = (void**) malloc_s(sizeof(void*) * clones.size());
+        auto clone_idxs = (uint32_t *) malloc_s(sizeof(uint32_t) * clones.size());
         for (size_t i = 0; i < clones.size(); i++) {
             clone_idxs[i] = clones[i].first;
             clone_ptrs[i] = clones[i].second;
