@@ -75,6 +75,11 @@ static inline int jl_addr_is_restore_trigger(uintptr_t addr)
 void *mach_segv_listener(void *arg)
 {
     (void)arg;
+#ifdef JL_USE_FRAMEHOP
+    // Pre-fault the current-task TLS that jl_active_task_stack reads now; the first access
+    // from a thread can allocate.
+    (void)jl_get_current_task();
+#endif
     int ret = mach_msg_server(mach_exc_server, 2048, segv_port, MACH_MSG_TIMEOUT_NONE);
     mach_error("mach_msg_server" XSTR(: __FILE__:__LINE__:), ret);
     abort();
@@ -309,8 +314,8 @@ static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread
     else {
         assert(exception);
         ptls2->bt_size =
-            rec_backtrace_ctx(ptls2->bt_data, JL_MAX_BT_SIZE, (bt_context_t *)state,
-                            NULL /*current_task?*/);
+            rec_backtrace_ctx_target(ptls2->bt_data, JL_MAX_BT_SIZE, (bt_context_t *)state,
+                            NULL /*current_task?*/, ptls2, NULL);
         ptls2->sig_exception = exception;
         ptls2->io_wait = 0;
         jl_task_t *ct = jl_atomic_load_relaxed(&ptls2->current_task);
@@ -1041,7 +1046,9 @@ void jl_profile_thread_mach(int tid)
 
         forceDwarf = -2;
 #else
-        profile_bt_size_cur += rec_backtrace_ctx((jl_bt_element_t*)profile_bt_data_prof + profile_bt_size_cur, profile_bt_size_max - profile_bt_size_cur - 1, uc, NULL);
+        // Pass the suspended thread, so the walk stays on its task's stack.
+        profile_bt_size_cur += rec_backtrace_ctx_target((jl_bt_element_t*)profile_bt_data_prof + profile_bt_size_cur, profile_bt_size_max - profile_bt_size_cur - 1, uc, NULL,
+                                                        jl_atomic_load_relaxed(&jl_all_tls_states)[tid], NULL);
 #endif
         if (profile_bt_size_cur == bt_size_start) {
             // unwinding produced no frames: record a marker so the sample is not silently dropped
@@ -1077,6 +1084,12 @@ void *mach_profile_listener(void *arg)
     const int max_size = 512;
     attach_exception_port(mach_thread_self(), 1);
     mach_profiler_thread = mach_thread_self();
+#endif
+#ifdef JL_USE_FRAMEHOP
+    // Pre-fault the current-task TLS that jl_active_task_stack reads, off the suspend
+    // window; the first access can allocate.
+    (void)jl_get_current_task();
+#endif
     mig_reply_error_t *bufRequest = (mig_reply_error_t*)malloc_s(max_size);
     while (1) {
         kern_return_t ret = mach_msg(&bufRequest->Head, MACH_RCV_MSG,
