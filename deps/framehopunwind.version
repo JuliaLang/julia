@@ -1,0 +1,9 @@
+# -*- makefile -*-
+
+## jll artifact
+FRAMEHOPUNWIND_JLL_NAME := LibFramehopUnwind
+FRAMEHOPUNWIND_JLL_VER := 0.3.1+0
+
+## source build
+FRAMEHOPUNWIND_BRANCH=v0.3.1
+FRAMEHOPUNWIND_SHA1=f20d56308d588a785e44bcc3b1e7c29eb3131f9d
