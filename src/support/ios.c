@@ -725,9 +725,10 @@ int ios_isopen(ios_t *s)
     return s->fd != -1;
 }
 
-static void _buf_init(ios_t *s, bufmode_t bm)
+static int _buf_init(ios_t *s, bufmode_t bm)
 {
     s->bm = bm;
+    s->size = s->bpos = 0;
     if (s->bm == bm_mem || s->bm == bm_none) {
         s->buf = &s->local[0];
         s->maxsize = IOS_INLSIZE;
@@ -735,9 +736,10 @@ static void _buf_init(ios_t *s, bufmode_t bm)
     else {
         s->buf = NULL;
         s->maxsize = 0;
-        _buf_realloc(s, IOS_BUFSIZE);
+        if (_buf_realloc(s, IOS_BUFSIZE) == NULL)
+            return -1;
     }
-    s->size = s->bpos = 0;
+    return 0;
 }
 
 char *ios_take_buffer(ios_t *s, size_t *psize)
@@ -1056,7 +1058,8 @@ ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
     _ios_init(s);
     s->fd = fd;
     if (isfile) s->rereadable = 1;
-    _buf_init(s, bm_block);
+    if (_buf_init(s, bm_block) != 0)
+        return NULL;
     s->ownfd = own;
     if (fd == STDERR_FILENO)
         s->bm = bm_none;
