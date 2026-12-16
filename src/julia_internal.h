@@ -2066,7 +2066,15 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include <libunwind.h>
 #pragma GCC visibility pop
 typedef unw_context_t bt_context_t;
+#  ifdef JL_USE_FRAMEHOP
+#    pragma GCC visibility push(default)
+#    include "framehopunwind.h"
+#    pragma GCC visibility pop
+void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
+typedef fh_cursor bt_cursor_t;
+#  else
 typedef unw_cursor_t bt_cursor_t;
+#  endif
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
