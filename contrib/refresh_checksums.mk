@@ -120,9 +120,10 @@ pack-checksum-suitesparse: | checksum-libsuitesparse
 .PHONY: checksum-suitesparse suitesparse
 checksum-suitesparse: checksum-libsuitesparse
 suitesparse: libsuitesparse
-# This is a bit tricky: we want llvmunwind, clang, and lld to be separate from unwind and llvm,
+# This is a bit tricky: we want llvmunwind, framehopunwind, clang, and lld to be separate from unwind and llvm,
 # so we add a rule to process those first
 pack-checksum-llvm pack-checksum-unwind: | pack-checksum-llvmunwind
+pack-checksum-unwind: | pack-checksum-framehopunwind
 pack-checksum-llvm: | pack-checksum-clang pack-checksum-lld
 # and the name for LLVMLibUnwind is awkward, so handle that packing with a regex
 checksum-llvm.*unwind: checksum-llvmunwind
