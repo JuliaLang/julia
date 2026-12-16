@@ -174,8 +174,8 @@ typedef arm_exception_state64_t host_exception_state_t;
 #define HOST_EXCEPTION_STATE_COUNT ARM_EXCEPTION_STATE64_COUNT
 #endif
 
-#ifdef LLVMLIBUNWIND
 volatile mach_port_t mach_profiler_thread = 0;
+#ifdef LLVMLIBUNWIND
 static kern_return_t profiler_segv_handler(
     mach_port_t exception_port,
     mach_port_t thread,
@@ -444,12 +444,15 @@ kern_return_t catch_mach_exception_raise_state_identity(
     // Copy old state to new state — we'll modify new_state in place
     memcpy(new_state, old_state, old_stateCnt * sizeof(natural_t));
     *new_stateCnt = old_stateCnt;
-#ifdef LLVMLIBUNWIND
     if (thread == mach_profiler_thread) {
+#ifdef LLVMLIBUNWIND
         return profiler_segv_handler(exception_port, thread, task, exception, code, codeCnt,
                                      state, new_stateCnt);
-    }
+#else
+        // no DWARF retry: leave the fault to segv_handler
+        return KERN_FAILURE;
 #endif
+    }
     jl_ptls_t ptls2 = NULL;
     int nthreads = jl_atomic_load_acquire(&jl_n_threads);
     for (int16_t tid = 0; tid < nthreads; tid++) {
@@ -822,6 +825,7 @@ void jl_profile_thread_mach(int tid)
     if (!valid_thread)
         return;
     if (profile_running) {
+        size_t bt_size_start = profile_bt_size_cur;
 #ifdef LLVMLIBUNWIND
         /*
             *  Unfortunately compact unwind info is incorrectly generated for quite a number of
@@ -837,7 +841,6 @@ void jl_profile_thread_mach(int tid)
             *  and during stack unwinding we only ever read memory, but never write it.
             */
 
-        size_t bt_size_start = profile_bt_size_cur;
         forceDwarf = 0;
         unw_getcontext(&profiler_uc); // will resume from this point if the next lines segfault at any point
 
@@ -889,9 +892,7 @@ void *mach_profile_listener(void *arg)
     (void)arg;
     const int max_size = 512;
     attach_exception_port(mach_thread_self(), 1);
-#ifdef LLVMLIBUNWIND
     mach_profiler_thread = mach_thread_self();
-#endif
     mig_reply_error_t *bufRequest = (mig_reply_error_t*)malloc_s(max_size);
     while (1) {
         kern_return_t ret = mach_msg(&bufRequest->Head, MACH_RCV_MSG,

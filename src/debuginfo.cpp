@@ -57,7 +57,7 @@ struct debug_link_info {
 };
 }  // anonymous namespace
 
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || (defined(_OS_DARWIN_) && defined(LLVM_SHLIB)))
+#ifndef _OS_WINDOWS_
 extern "C" {
     JL_DLLIMPORT extern void __register_frame(void*) JL_NOTSAFEPOINT;
     JL_DLLIMPORT extern void __deregister_frame(void*) JL_NOTSAFEPOINT;
@@ -592,7 +592,7 @@ static int lookup_pointer(
 
 
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry) {
     frame_register_func libc_register_frame_ = this->libc_register_frame_.load(std::memory_order_relaxed);
@@ -603,7 +603,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry)
     assert(libc_register_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_register_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also register with the libunwind that Julia links
         __register_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 
@@ -616,7 +618,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_deregister_frame(const char *Entr
     assert(libc_deregister_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_deregister_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also deregister from the libunwind that Julia links
         __deregister_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 #endif
@@ -1301,14 +1305,11 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_code_instance_t *jl_gdblookupci(void *p) JL_N
     return getJITDebugRegistry().lookupCodeInstance((size_t)p);
 }
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 /*
  * We use a custom unwinder, so we need to make sure that when registering dynamic
- * frames, we do so with our unwinder rather than with the system one. If LLVM is
- * statically linked everything works out fine, but if it's dynamically linked
- * it would usually pick up the system one, so we need to do the registration
- * ourselves to ensure the right one gets picked.
+ * frames, we do so with both our unwinder and the system one.
  */
 
 // This implementation handles frame registration for local targets.
@@ -1651,6 +1652,40 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // Deregistering with our unwinder (_U_dyn_cancel) requires a lookup table
     // to find the allocated entry above (or looking into libunwind's internal
     // data structures).
+}
+
+#elif !defined(_OS_WINDOWS_)
+
+// only one unwinder to tell
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    // LLVM libunwind takes one FDE at a time
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __register_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+#endif
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __deregister_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+#endif
 }
 
 #else
