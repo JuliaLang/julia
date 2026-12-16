@@ -376,8 +376,8 @@ static void add_edge(arraylist_t *edges_list, arraylist_t *inlinestack, int32_t 
             break;
     }
     if (i == edges_list->len) {
-        edge = (arraylist_t*)malloc(sizeof(arraylist_t));
-        arraylist_t *edge_list2 = (arraylist_t*)malloc(sizeof(arraylist_t));
+        edge = (arraylist_t*)malloc_s(sizeof(arraylist_t));
+        arraylist_t *edge_list2 = (arraylist_t*)malloc_s(sizeof(arraylist_t));
         arraylist_new(edge, 0);
         arraylist_new(edge_list2, 0);
         arraylist_push(edge, (void*)filesym);
