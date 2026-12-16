@@ -22,13 +22,10 @@ struct GeneratingBody
     GeneratingBody(@nospecialize(owner)) = new(owner)
 end
 
-"""
-    ForwardedCall()
-
-What the default method of [`generate_transformed_body`](@ref) returns, and what a method
-added to it may return: the body of the specialization is to forward the call
-`f(args...)` of its arguments to the code that `interp` compiles for it.
-"""
+# What the default method of `generate_transformed_body` returns: the body of the
+# specialization is to forward the call `f(args...)` of its arguments to the code that
+# `interp` compiles for it. A method added for an interpreter gets it by calling the
+# default method.
 struct ForwardedCall end
 
 # The key under which a thread that generates a forwarding body for `owner` also reserves
@@ -292,7 +289,7 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
         end
         if !(result isa Tuple{IRCode,Any})
             gft_error("`generate_transformed_body` for `",
-                typeof(interp), "` must return a `ForwardedCall`, or an `IRCode` and its edges")
+                typeof(interp), "` must return an `IRCode` and its edges, or what the default method returns")
         end
         ir, edges = result
         valid_worlds = ir.valid_worlds
@@ -466,7 +463,7 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         # Inference with this owner takes all code of `mi` for one function, so this IR
         # cannot be published next to code inferred from a call forwarded earlier.
         gft_error("`", typeof(interp), "` already holds code for ",
-            mi, " that was not published from IR, so `generate_transformed_body` returned `ForwardedCall()` for it before")
+            mi, " that was not published from IR, so `generate_transformed_body` left it to the default method before")
     end
     publish_codeinst!(interp, mi, ci, src, rettype, exctype, inferred, encode_effects(effects),
         result.analysis_results, edges, validation_world)
@@ -479,8 +476,8 @@ end
 Produce the body of a specialization of `method`, whose generator is
 `Core.GeneratedFunctionTransform(gen)`, for `interp = gen(world)`: either typed IR of the
 specialization with its edges, `(ir::IRCode, edges)`, which the compiler publishes as code
-of `interp` and invokes, or [`ForwardedCall`](@ref)`()`, for a body that forwards the call
-to what `interp` compiles for it.
+of `interp` and invokes, or what the default method returns, for a body that forwards the
+call to what `interp` compiles for it.
 
 This is called when inference or the runtime needs that body in a world in which none is
 cached, which includes each time the code the previous body depended on has been
@@ -491,11 +488,12 @@ its arguments, the types of trailing varargs as one tuple. When this is called, 
 is known to infer in exactly `world`, to have a `cache_owner` other than the native
 compiler's and a `codegen_cache`, and `method` to have no keyword arguments.
 
-The default method returns [`ForwardedCall`](@ref)`()`, for which the compiler makes the
-forwarding body that `Core.GeneratedFunctionTransform` describes: `method_table(interp)`
-must hold one method that covers the call `f(args...)`. A method added for an
-interpreter gets the same for the specializations it does not transform by returning
-`ForwardedCall()`, or what the default method returns.
+For what the default method returns, the compiler makes the forwarding body that
+`Core.GeneratedFunctionTransform` describes: `method_table(interp)` must hold one method
+that covers the call `f(args...)`. A method added for an interpreter gets the same for
+the specializations it does not transform by calling the default method:
+
+    return @invoke generate_transformed_body(interp::AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
 
 An interpreter that needs other code, for example code derived from `f` that takes other
 arguments, adds a method for its own type. To start from the IR of one call and the
@@ -567,7 +565,7 @@ The code of a specialization that is invoked without calling this is code the co
 published from IR an earlier call returned, whose body is gone or was not kept (as for a
 new caller after a package image was loaded). It is the function this would produce
 again. Inference takes all code stored for one `MethodInstance` and owner to be the same
-function, so the answer for a specialization must not change between `ForwardedCall()`
+function, so the answer for a specialization must not change between a forwarded call
 and IR while code made for the earlier answer is valid: returning IR for a specialization
 whose forwarded call `interp` has already inferred throws.
 

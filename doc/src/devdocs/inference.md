@@ -138,7 +138,7 @@ The pieces involved:
   a key of its own, so that a request for the same body on the same thread throws
   instead of recurring and other threads wait, calls `generate_transformed_body`, and
   makes the body from what it returns.
-- `generate_transformed_body` is the extension point. For `ForwardedCall()`,
+- `generate_transformed_body` is the extension point. For what its default method returns,
   `transformed_body` runs `typeinf_ext_toplevel` on the looked-up `MethodInstance` and
   makes the stub with the resulting `CodeInstance` as its edge, its world range bounded
   by that instance and by the lookup.

@@ -1332,7 +1332,7 @@ gft_race_armed[] = true
 
 # An interpreter that needs other code than a compilation of the call adds a method to
 # `generate_transformed_body` for its own type, which returns IR for the calls it
-# transforms and `ForwardedCall()` for the rest, as the default does.
+# transforms and calls the default method for the rest.
 @newinterp GFTExtInterp
 const gft_ext_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::GFTExtInterp) = gft_ext_codegen
@@ -1361,7 +1361,7 @@ function Compiler.generate_transformed_body(interp::GFTExtInterp, world::UInt, m
         ir.argtypes[1] = genargs[1]
         return ir, edges
     end
-    return Compiler.ForwardedCall()
+    return @invoke Compiler.generate_transformed_body(interp::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
 end
 gft_ext_owned(mi::MethodInstance) = let n = 0, ci = mi.cache
     while true
@@ -1414,7 +1414,7 @@ end
 
 # What the generator requires of the interpreter and of the method is checked before
 # `generate_transformed_body` is called, so a method added to it cannot skip the checks.
-# What it returns is `ForwardedCall()` or IR with its edges: a body is not accepted.
+# What it returns is IR with its edges or what the default method returns: a body is not accepted.
 @newinterp GFTExtBadInterp
 @newinterp GFTExtBadOwnerInterp
 const gft_ext_bad_calls = Ref(0)
@@ -1439,8 +1439,8 @@ gft_method((world::UInt) -> GFTExtBadInterp(; world), :(gft_ext_bad_kw(f, x; k =
 @test_throws "returned an interpreter for world" gft_ext_bad_world(gft_ext_target, 3.0)
 @test_throws "keyword arguments are not supported" gft_ext_bad_kw(gft_ext_target, 3.0)
 @test gft_ext_bad_calls[] == 0
-@test_throws "must return a `ForwardedCall`" gft_ext_bad_expr(gft_ext_target, 3.0)
-@test_throws "must return a `ForwardedCall`" gft_ext_bad_body(gft_ext_target, 3.0)
+@test_throws "must return an `IRCode` and its edges" gft_ext_bad_expr(gft_ext_target, 3.0)
+@test_throws "must return an `IRCode` and its edges" gft_ext_bad_body(gft_ext_target, 3.0)
 @test gft_ext_bad_calls[] > 0
 
 # Inference takes all code stored for one MethodInstance and owner to be the same
@@ -1453,7 +1453,7 @@ gft_source_leaf(x::Int) = x + 1
 gft_source_derived(f, x::Int) = f(x) + 100
 gft_method((world::UInt) -> GFTSourceInterp(gft_source_mode[]; world), :(gft_source(f, x)))
 function Compiler.generate_transformed_body(interp::GFTSourceInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
-    interp.meta === :ir || return Compiler.ForwardedCall()
+    interp.meta === :ir || return @invoke Compiler.generate_transformed_body(interp::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
     ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_source_derived),genargs[2:end]...})
     ir.argtypes[1] = genargs[1]
     return ir, edges
@@ -1573,7 +1573,7 @@ for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; wor
     gft_method(gen, :($name(x::Float64, y::Float64)))
 end
 @test_throws "takes 2 arguments" gft_ir_bad_arity(3.0, 1.0)
-@test_throws "must return a `ForwardedCall`" gft_ir_bad_result(3.0, 1.0)
+@test_throws "must return an `IRCode` and its edges" gft_ir_bad_result(3.0, 1.0)
 @test_throws "must be a `SimpleVector` or a `Vector{Any}`" gft_ir_bad_vector(3.0, 1.0)
 @test_throws "is a signature without a `MethodTable` or callee after it" gft_ir_bad_trailing(3.0, 1.0)
 @test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)

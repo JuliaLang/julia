@@ -4327,8 +4327,9 @@ The body is produced by `Compiler.generate_transformed_body(interp, world, metho
 An interpreter that needs code the default cannot produce, for example code derived from
 `f` that takes other arguments or returns more than `f` does, adds a method to that
 function for its own type. Such a method returns typed IR (`Compiler.IRCode`) of the
-specialization of the generated method itself with its edges, or
-`Compiler.ForwardedCall()` for a specialization it leaves to the default. The compiler
+specialization of the generated method itself with its edges, or calls the default method
+(`@invoke` with `interp::Compiler.AbstractInterpreter`) for a specialization it leaves to
+the default. The compiler
 optimizes the IR and publishes it as a `CodeInstance` owned by
 `Compiler.cache_owner(interp)` on that specialization, and the body `invoke`s it with the
 method's own arguments, so the generated method need not take the function to call
@@ -4379,8 +4380,8 @@ not transformed at compile time. It is inferred as returning `Any` and dispatche
 time, where it uses the completed body. In a long chain of distinct specializations,
 inference also defers a nested call to run time if the task is low on stack space.
 
-A forwarded call makes no such cycle, with the default or when a method returns
-`Compiler.ForwardedCall()`. When inference with the owner meets a call of the generated
+A forwarded call makes no such cycle, with the default or when a method calls the
+default one. When inference with the owner meets a call of the generated
 method, it is given the call `f(args...)` as the body and infers it in its own run, where
 a call that leads back to a function being inferred, as with mutually recursive
 functions, is typed as any recursive call is.
