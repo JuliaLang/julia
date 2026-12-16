@@ -508,6 +508,7 @@ Represents a resolved call to `Core.invoke` targeting a `Core.CodeInstance`
 """
 struct InvokeCICallInfo <: CallInfo
     edge::CodeInstance
+    derived::Bool # the generated stub invoking its own published IR
 end
 add_edges_impl(edges::Vector{Any}, info::InvokeCICallInfo) =
     add_inlining_edge!(edges, info.edge)

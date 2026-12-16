@@ -947,14 +947,16 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
         return nothing
     end
     eligibility = concrete_eval_eligible(interp, f, result, arginfo, sv)
-    if eligibility !== :semi_concrete_eval && is_transform_generated(match.method)
+    if eligibility !== :semi_concrete_eval && !is_native_owner(cache_owner(interp)) &&
+            is_transform_generated(match.method)
         # Evaluating the call would run the generated method as a native caller does,
         # which requests its native body and compiles what that invokes, inside this
-        # inference. Such a request can fail for reasons that say nothing about the
-        # call, as while this thread is generating that body, and a failed evaluation
-        # is taken for a call that throws. Only propagate the constants into the body,
-        # also when that makes the call foldable: the calls the body makes are
-        # evaluated like any other.
+        # inference. For another compiler than the native one, such a request can fail
+        # for reasons that say nothing about the call, as while this thread is
+        # generating that body for its own owner, and a failed evaluation is taken for
+        # a call that throws. Only propagate the constants into the body, also when
+        # that makes the call foldable: the calls the body makes are evaluated like
+        # any other. The native compiler evaluates the body it inferred.
         eligibility = :const_prop
     end
     concrete_eval_result = nothing
@@ -2583,7 +2585,11 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 return Future(CallMeta(Bottom, ErrorException, EFFECTS_THROWS, NoCallInfo()))
             end
             ci_effects = decode_effects(method_or_ci.ipo_purity_bits)
-            if !is_native_owner(method_or_ci.owner)
+            # Only the generated stub invokes its own published IR. Once the JIT
+            # has the code, this call has exactly the effects of that IR.
+            derived = method_or_ci.def === frame_instance(sv) && is_derived_gft(method_or_ci) &&
+                ci_has_invoke(method_or_ci)
+            if !derived && !is_native_owner(method_or_ci.owner)
                 # a foreign CodeInstance throws if its owner has not added code for it to the JIT
                 # (a native one falls back to `jl_invoke` of its MethodInstance). That depends on
                 # the owner, not on the arguments, and folding would evaluate the call through
@@ -2594,7 +2600,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             end
             update_valid_age!(sv, our_world, callee_valid_range)
             return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(ci_effects; nothrow=(exct_ci===Bottom)),
-                InvokeCICallInfo(method_or_ci)))
+                InvokeCICallInfo(method_or_ci, derived)))
         else
             method = method_or_ci::Method
             types = method # argument value

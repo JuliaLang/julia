@@ -43,9 +43,26 @@ end
 # MethodInstance. The latter is not a source for another transformation.
 struct DerivedGFT end
 
+is_derived_gft(ci::CodeInstance) =
+    traverse_analysis_results(r -> r isa DerivedGFT ? true : nothing, ci) === true
+
 function is_derived_gft(ci::CodeInstance, mi::MethodInstance, @nospecialize(owner), world::UInt)
-    return ci.def === mi && ci.owner === owner && world in proof_worlds(ci) &&
-        traverse_analysis_results(r -> r isa DerivedGFT ? true : nothing, ci) === true
+    return ci.def === mi && ci.owner === owner && world in proof_worlds(ci) && is_derived_gft(ci)
+end
+
+# A later pass (e.g. semi-concrete evaluation) would resolve an unpinned call
+# using the caller's method table or code cache instead of the tool's.
+function can_inline_derived_ir(ir::IRCode)
+    for stmt in ir.stmts.stmt
+        if isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
+            stmt.args[1] isa CodeInstance || return false
+        elseif isexpr(stmt, :call)
+            f = singleton_type(argextype(stmt.args[1], ir))
+            f isa Union{Builtin,IntrinsicFunction} || return false
+            (f === _apply_iterate || f === invoke || f === applicable) && return false
+        end
+    end
+    return true
 end
 
 # Whether the body of `method` comes from `Core.GeneratedFunctionTransform`.
@@ -406,6 +423,22 @@ function check_declared_edges(mi::MethodInstance, @nospecialize(edges))
     return nothing
 end
 
+# A statement's termination flag says nothing about loops in the enclosing method.
+# Require forward control flow as well. Returns, branches and phi nodes have no
+# termination flag; their operands have already been evaluated in SSA form.
+function derived_ir_terminates(ir::IRCode)
+    for (i, bb) in enumerate(ir.cfg.blocks)
+        for succ in bb.succs
+            succ <= i && return false
+        end
+        for idx in bb.stmts
+            inst = ir[SSAValue(idx)]
+            inst[:stmt] isa Expr && !has_flag(inst, IR_FLAG_TERMINATES) && return false
+        end
+    end
+    return true
+end
+
 # Finish `ir`, typed IR that `generate_transformed_body` returned for the specialization
 # `mi`, and publish it as the code of `mi` in the cache of `interp`, as inference
 # publishes a result. `declared` are the edges only the tool knows.
@@ -463,10 +496,11 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
     end
     # What callers may assume of the code: the return type, and the effects that the flags
     # of its statements establish, as after optimization of inferred code. Effects that
-    # inference only accumulates while it infers source (`terminates`, `notaskstate`,
-    # `inaccessiblememonly`) are left unknown.
+    # inference only accumulates while it infers source (`notaskstate`, `inaccessiblememonly`)
+    # are left unknown.
     rettype = compute_ir_rettype(ir)
     result = InferenceResult(mi, typeinf_lattice(interp))
+    result.ipo_effects = Effects(result.ipo_effects; terminates=derived_ir_terminates(ir))
     ipo_dataflow_analysis!(interp, nargs, ir, result)
     effects = result.ipo_effects
     exctype = is_nothrow(effects) ? Union{} : Any
@@ -577,9 +611,10 @@ The compiler then does what it does for inferred code:
 - It computes the return type from the IR, and from the flags of its statements the
   effects `consistent`, `effect_free`, `nothrow`, `noub` and `nortcall`, as after the
   optimization of inferred code (`ipo_dataflow_analysis!`). The exception type is
-  `Union{}` if the code is `nothrow` and `Any` otherwise. `terminates`, `notaskstate` and
-  `inaccessiblememonly` are left unknown: inference accumulates them only while it infers
-  source, and the flags of a statement do not record the last two.
+  `Union{}` if the code is `nothrow` and `Any` otherwise. It establishes `terminates`
+  only for forward control flow where every expression is marked as terminating.
+  Statement flags do not record `notaskstate` or `inaccessiblememonly`, so both remain
+  unknown.
 - It publishes the code as a `CodeInstance` of the specialization owned by
   `cache_owner(interp)`, with `edges` and the recorded edges, as inference publishes a
   result: reserved in the engine, valid in later worlds only once its backedges are
@@ -590,7 +625,8 @@ The compiler then does what it does for inferred code:
   it at the usual cost. A full `typeinf_ircode` request with that owner returns
   a copy of the optimized IR.
   Other owners get the body `invoke(self, ci, args...)` with that `CodeInstance`
-  as its edge.
+  as its edge. Once the code is ready to invoke they can use its effects and inline
+  its retained IR at the usual cost if its calls are resolved to exact targets.
 
 What the tool must ensure, and nothing checks beyond the number and types of the
 arguments, the format of `edges` and the well-formedness of the IR (`verify_ir`):

@@ -2462,10 +2462,9 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
     # An interpreter with its own method of `Compiler.generate_transformed_body` either
     # returns typed IR with its edges, which the compiler publishes as a CodeInstance on
     # the specialization of the generated method, or publishes a CodeInstance it built
-    # itself there and returns the body. Either way a package image carries that
-    # CodeInstance with its native code, the precompiled caller keeps `:invoke`ing it
-    # without regenerating the body, a new caller after load uses it without deriving the
-    # code again, and invalidating one of its edges regenerates the body.
+    # itself there and returns the body. The precompiled caller can inline the IR but
+    # must invoke the hand-built CodeInstance. Either way a new caller after load uses
+    # the saved code, and invalidating one of its edges regenerates the body.
     newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
     returns_ir = """
         ir, edges = Compiler.get_transform_input(interp, sig)
@@ -2530,13 +2529,18 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
             mi = only(Base.specializations(only(methods(M.Rule()))))
             ci = check_presence(mi, M.GFTExtensionInterp)
             @test ci !== nothing
-            @test ci.invoke != C_NULL
             callerci = check_presence(only(Base.specializations(only(methods(M.caller)))), nothing)
             @test callerci !== nothing
             src = callerci.inferred
             src isa String && (src = Base._uncompressed_ir(callerci, src))
-            @test src isa Core.CodeInfo && any(src.code) do @nospecialize stmt
-                Meta.isexpr(stmt, :invoke) && stmt.args[1] === ci
+            @test src isa Core.CodeInfo
+            if derive === returns_ir
+                # With no remaining invoke the image need only carry the IR.
+                @test ci.inferred !== nothing
+                @test !any(stmt -> Meta.isexpr(stmt, :invoke), src.code)
+            else
+                @test ci.invoke != C_NULL
+                @test any(stmt -> Meta.isexpr(stmt, :invoke) && stmt.args[1] === ci, src.code)
             end
             @test invokelatest(M.caller, 3.0) === 7.5
             @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated

@@ -168,9 +168,11 @@ The pieces involved:
   derived code, is already cached. `method_for_inference_heuristics` skips this generator
   so that checking for recursion does not generate the body a second time.
 - In a caller, inference resolves `invoke` with a constant `CodeInstance` to
-  `InvokeCICallInfo` (`abstract_invoke`), and inlining (`handle_invoke_call!`) turns
-  the call into an `:invoke` of exactly that `CodeInstance`, never another compilation
-  of its `MethodInstance`.
+  `InvokeCICallInfo` (`abstract_invoke`). When the generated stub invokes its own
+  published `DerivedGFT` code and the JIT has that code, inference uses its effects.
+  `handle_invoke_call!` can inline the retained IR if its calls are resolved. Otherwise
+  it emits an `:invoke` of exactly that `CodeInstance`, never another compilation of
+  its `MethodInstance`.
 - `typeinf_ext` does not recur on a `MethodInstance` this thread is already inferring
   (`jl_engine_hasreserved`, as `jl_type_infer` does), which bounds recursion through the
   generated method.

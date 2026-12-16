@@ -1722,8 +1722,10 @@ let ci = gft_ir_code()::CodeInstance
     @test Base.return_types(GFTIRRule(), (Float64, Float64)) == Any[Tuple{Float64,Float64}]
     @test Base.return_types(gft_ir_caller, (Float64,)) == Any[Float64]
     @test Compiler.is_effect_free(Base.infer_effects(gft_ir_caller, (Float64,)))
+    # Inlining the rule must leave the exact, non-inlined callee chosen by the tool.
+    callee = only(stmt.args[1] for stmt in src.code if isexpr(stmt, :invoke))
     @test count(code_typed1(gft_ir_caller, (Float64,)).code) do @nospecialize stmt
-        isexpr(stmt, :invoke) && stmt.args[1] === ci
+        isexpr(stmt, :invoke) && stmt.args[1] === callee
     end == 1
     # a body that is generated again finds the code and invokes it
     world = Base.get_world_counter()
@@ -1764,7 +1766,7 @@ end
 @test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)
 
 # A fresh interpreter with a private cache hands the derived target to the requesting
-# interpreter. Only its owner sees that IR, even after the codegen cache is cleared.
+# interpreter. Inlining can use its retained source even after the codegen cache is cleared.
 const gft_private_factories = Ref(0)
 function gft_private_factory(world::UInt)
     gft_private_factories[] += 1
@@ -1790,8 +1792,12 @@ let mi = Base.method_instance(gft_private, (Float64, Float64)), interp = GFTPriv
     @test any(isinvoke(:gft_ir_callee), Compiler.typeinf_ircode(interp, mi, nothing)[1].stmts.stmt)
     @test gft_private_factories[] == 1
     for other in (GFTIRInterp(), Compiler.NativeInterpreter())
-        stub, _ = Compiler.typeinf_ircode(other, mi, nothing)
-        @test any(isinvoke(:gft_private), stub.stmts.stmt)
+        body, _ = Compiler.typeinf_ircode(other, mi, nothing)
+        @test any(isinvoke(:gft_ir_callee), body.stmts.stmt)
+        callee = only(stmt.args[1] for stmt in body.stmts.stmt if isexpr(stmt, :invoke))
+        @test callee.owner === gft_private_factory
+        body = Compiler.ssa_inlining_pass!(body, Compiler.InliningState(other), false)
+        @test any(stmt -> isexpr(stmt, :invoke) && stmt.args[1] === callee, body.stmts.stmt)
     end
     @test gft_private_factories[] == 3
     # The runtime interpreter can cache a stub. It must not hide the target
@@ -1816,3 +1822,67 @@ let interp = GFTIRInterp(; world=gft_ir_before_overlay), sig = Tuple{typeof(gft_
     @test Compiler.ci_get_source(interp, edges[1]).code[1] !== nothing
     @test_throws "no unique method" Compiler.get_transform_input(interp, Tuple{typeof(gft_ir_source),Int})
 end
+
+# Callers can optimize the published rule, but must never substitute native dispatch
+# for the overlay, even when folding a call or inlining around a non-inlined call.
+@newinterp GFTOptInterp
+Compiler.method_table(interp::GFTOptInterp) = Compiler.OverlayMethodTable(interp.world, GFT_IR_MT)
+Compiler.codegen_cache(::GFTOptInterp) = gft_ir_codegen
+struct GFTOptRule{F} end
+@eval function (rule::GFTOptRule{F})(x, flag) where F
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> GFTOptInterp(; world))))
+end
+function Compiler.generate_transformed_body(interp::GFTOptInterp, world::UInt, method::Method, @nospecialize(args::Tuple))
+    F, R, X, B = args
+    ir, edges = Compiler.get_transform_input(interp, Tuple{F,X,B})
+    ir.argtypes[1] = R
+    return ir, edges
+end
+gft_opt_leaf(x::Int) = x * x
+@overlay GFT_IR_MT gft_opt_leaf(x::Int) = x + x
+gft_opt_small(x, flag) = flag ? gft_opt_leaf(x) : nothing
+gft_opt_ref(x, _) = Ref(gft_opt_leaf(x))
+@noinline gft_opt_step(x::Int) = x + 1
+gft_opt_big(x, _) = gft_opt_step(gft_opt_step(gft_opt_step(gft_opt_step(
+    gft_opt_step(gft_opt_step(gft_opt_step(gft_opt_leaf(x))))))))
+function gft_opt_loop(x, flag)
+    while flag
+        x += 1
+    end
+    return x
+end
+@noinline gft_opt_spin(x, flag) = gft_opt_loop(x, flag)
+gft_opt_outer(x, flag) = gft_opt_spin(x, flag)
+gft_opt_pick(x) = GFTOptRule{typeof(gft_opt_small)}()(x, true)
+gft_opt_const() = gft_opt_pick(3)
+gft_opt_read(x) = GFTOptRule{typeof(gft_opt_ref)}()(x, false)[]
+gft_opt_dead(x, flag) = (GFTOptRule{typeof(gft_opt_big)}()(x, flag); x)
+gft_opt_fold() = GFTOptRule{typeof(gft_opt_big)}()(3, false)
+@testset "Optimization through a GFT rule" begin
+    for interp in (Compiler.NativeInterpreter(), GFTOptInterp(), GFTPrivateIRInterp())
+        @test only(code_typed(gft_opt_pick, (Int,); interp, optimize=false))[2] === Int
+        @test !any(stmt -> isexpr(stmt, :invoke), get_code(gft_opt_pick, (Int,); interp))
+        @test fully_eliminated(gft_opt_const, (); interp, retval=6)
+        @test Compiler.is_foldable_nothrow(Base.infer_effects(gft_opt_read, (Int,); interp))
+        @test !any(stmt -> isnew(stmt) || isexpr(stmt, :invoke), get_code(gft_opt_read, (Int,); interp))
+        @test fully_eliminated(gft_opt_dead, (Int, Bool); interp)
+        # The large rule needs concrete evaluation, which only the native compiler makes
+        # of a call of the generated method.
+        if interp isa Compiler.NativeInterpreter
+            @test fully_eliminated(gft_opt_fold, (); interp, retval=13)
+        end
+        for f in (gft_opt_loop, gft_opt_outer)
+            @test !Compiler.is_terminates(Base.infer_effects(GFTOptRule{typeof(f)}(), (Int, Bool); interp))
+        end
+    end
+    @test gft_opt_const() === gft_opt_read(3) === 6
+    @test gft_opt_fold() === 13
+    @test gft_opt_leaf(3) === 9
+end
+# Folding away the rule must still record the dependencies of the overlay.
+const gft_opt_world = Base.get_world_counter()
+@overlay GFT_IR_MT gft_opt_leaf(x::Int) = x - 1
+@test gft_opt_const() === 2
+@test gft_opt_fold() === 9
+@test Base.invoke_in_world(gft_opt_world, gft_opt_fold) === 13
