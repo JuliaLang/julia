@@ -1547,14 +1547,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
-    mcfp->vregs[7] = (*_ctx)[14]; // aka d8
-    mcfp->vregs[8] = (*_ctx)[15]; // aka d9
-    mcfp->vregs[9] = (*_ctx)[16]; // aka d10
-    mcfp->vregs[10] = (*_ctx)[17]; // aka d11
-    mcfp->vregs[11] = (*_ctx)[18]; // aka d12
-    mcfp->vregs[12] = (*_ctx)[19]; // aka d13
-    mcfp->vregs[13] = (*_ctx)[20]; // aka d14
-    mcfp->vregs[14] = (*_ctx)[21]; // aka d15
+    // vregs is uint64_t[64] holding the 128-bit V registers as pairs, so the
+    // low half of v_k (aka d_k) is at vregs[2*k]. Only d8-d15 are callee-saved.
+    mcfp->vregs[2*8] = (*_ctx)[14]; // aka d8
+    mcfp->vregs[2*9] = (*_ctx)[15]; // aka d9
+    mcfp->vregs[2*10] = (*_ctx)[16]; // aka d10
+    mcfp->vregs[2*11] = (*_ctx)[17]; // aka d11
+    mcfp->vregs[2*12] = (*_ctx)[18]; // aka d12
+    mcfp->vregs[2*13] = (*_ctx)[19]; // aka d13
+    mcfp->vregs[2*14] = (*_ctx)[20]; // aka d14
+    mcfp->vregs[2*15] = (*_ctx)[21]; // aka d15
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);
