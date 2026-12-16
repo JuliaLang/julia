@@ -326,6 +326,7 @@ function copy(b::GenericIOBuffer{T}) where T
         # Use internal constructor because we want to allow b.maxsize to be larger than data,
         # in case that is the case for `b`.
         ret = _new_generic_iobuffer(T, b.data, b.readable, b.writable, b.seekable, b.append, b.maxsize)
+        ret.size = b.size
         ret.offset_or_compacted = b.offset_or_compacted
         ret.ptr = b.ptr
         ret.mark = b.mark
@@ -890,7 +891,7 @@ function write(to::IO, from::GenericIOBuffer)
     else
         from.readable || _throw_not_readable()
         written = write(to, view(from.data, from.ptr:from.size))
-        from.ptr = from.size + 1
+        from.ptr += written
     end
     return written
 end
@@ -938,9 +939,8 @@ function commit_reserved!(io::IOBuffer, pos::Int)
 end
 
 @inline function _unsafe_write(data::AbstractVector{UInt8}, p::Ptr{UInt8}, from::Int, nb::UInt)
-    for i in 0:nb-1
-        data[from + i] = unsafe_load(p)
-        p += 1
+    for i in UInt(1):nb
+        data[from + (i % Int) - 1] = unsafe_load(p, i)
     end
 end
 
