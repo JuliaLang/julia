@@ -584,6 +584,21 @@ end
         @test edges[starts[1] + 2] === ci1
         @test edges[starts[2] + 2] === ci2
 
+        # Cross the scan limit, then repeat lookups on both sides of it.
+        result = Compiler.InferenceResult(mi, Compiler.typeinf_lattice(interp))
+        frame = Compiler.InferenceState(result, Compiler.CACHE_MODE_LOCAL, interp)
+        misses = Compiler.MethodLookupResult(Any[], Compiler.WorldRange(), false)
+        infos = [Compiler.MethodMatchInfo(misses, Core.methodtable,
+            Tuple{typeof(stmtinfo_edge_target),Val{i}}, false) for i in 1:32]
+        append!(frame.stmt_info, infos)
+        push!(frame.stmt_info, first(infos), last(infos), info1, info1, info2)
+        expected = copy(frame.edges)
+        for info in frame.stmt_info
+            Compiler.add_edges!(expected, info)
+        end
+        Compiler.compute_edges!(frame)
+        @test frame.edges == expected
+
         @test Compiler.getedge(info1, 1) === ci1
         split = Compiler.UnionSplitInfo([info1, info2])
         @test Compiler.getedge(split, 1) === ci1

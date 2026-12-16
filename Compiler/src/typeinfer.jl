@@ -1039,11 +1039,9 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Uni
         end
         return true
     end
-    # Nearly all edge lists are short (a median of three backedges), so a quadratic rescan
-    # avoids allocating any hash table for them. Longer lists key plain dispatch edges in an
-    # `IdSet` and `invoke`/`MethodTable` edges by their signatures: almost every such item is
-    # seen with a single signature, so that is stored bare and only promoted to a vector on
-    # the second one.
+    # Avoid allocating hash tables for short lists (a median of three backedges).
+    # Group invokes by callee and missing-method edges by signature hash.
+    # Store the first signature bare until we see a second one.
     scan = length(edges) <= STORE_BACKEDGES_SCAN_LIMIT
     unique = true
     plain = nothing
@@ -1064,9 +1062,10 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Uni
             if invoked === nothing
                 invoked = IdDict{Any,Any}()
             end
-            signatures = get(invoked, item, nothing)
+            key = item === Core.methodtable ? edge_sig_hash(invokesig) : item
+            signatures = get(invoked, key, nothing)
             if signatures === nothing
-                invoked[item] = invokesig
+                invoked[key] = invokesig
                 duplicate = false
             elseif signatures isa Vector{Any}
                 duplicate = false
@@ -1079,7 +1078,7 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Uni
                 duplicate || push!(signatures, invokesig)
             else
                 duplicate = invokesig_equal(signatures, invokesig)
-                duplicate || (invoked[item] = Any[signatures, invokesig])
+                duplicate || (invoked[key] = Any[signatures, invokesig])
             end
         end
         prev_i = i
@@ -1095,8 +1094,28 @@ end
 
 function compute_edges!(sv::InferenceState)
     edges = sv.edges
+    # An unseen hash rules out both the missing-method edge and the encoded lookup.
+    # Removing a PossiblyAmbiguous marker shifts edges, so don't cache positions.
+    seen = nothing
+    threshold = STORE_BACKEDGES_SCAN_LIMIT
     for i in 1:length(sv.stmt_info)
-        add_edges!(edges, sv.stmt_info[i])
+        info = sv.stmt_info[i]
+        info === NoCallInfo() && continue
+        if info isa MethodMatchInfo
+            if seen === nothing && length(edges) > threshold && !fully_covering(info)
+                # Only rebuild after the list has doubled.
+                threshold = 2 * length(edges)
+                seen = IdSet{UInt}()
+                for edge in edges
+                    edge isa Type && push!(seen, edge_sig_hash(edge))
+                end
+            end
+            _add_edges_impl(edges, info, #=mi_edge=#false, seen)
+        else
+            # Other CallInfos may add lookups without updating seen.
+            seen = nothing
+            add_edges!(edges, info)
+        end
     end
     user_edges = sv.src.edges
     if user_edges isa Union{SimpleVector, Vector{Any}}
