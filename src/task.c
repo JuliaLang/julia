@@ -1618,7 +1618,8 @@ JL_DLLEXPORT int jl_is_task_started(jl_task_t *t) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT int16_t jl_get_task_tid(jl_task_t *t) JL_NOTSAFEPOINT
 {
-    return jl_atomic_load_relaxed(&t->tid);
+    int16_t tid = jl_atomic_load_relaxed(&t->tid);
+    return tid == INT16_MAX ? -1 : tid; // unassigned, but claimed to record its backtrace
 }
 
 JL_DLLEXPORT int8_t jl_get_task_threadpoolid(jl_task_t *t)
