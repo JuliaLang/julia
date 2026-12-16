@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include <stdint.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -391,6 +392,23 @@ static int coverage_path_is_selected(const char *path) JL_NOTSAFEPOINT
     return !jl_path_is_coverage_excluded(path);
 }
 
+static char *coverage_aprintf(const char *fmt, ...) JL_NOTSAFEPOINT
+{
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        va_end(ap2);
+        return NULL;
+    }
+    char *buf = (char*)malloc_s((size_t)n + 1);
+    vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return buf;
+}
+
 // Base source locations in system images are relative to the installed base
 // directory. Resolve them only when applying a path filter to a report.
 static int coverage_file_is_selected(logdata_t *logData, const char *filename) JL_NOTSAFEPOINT
@@ -400,20 +418,21 @@ static int coverage_file_is_selected(logdata_t *logData, const char *filename) J
         return 1;
     if (jl_isabspath(filename))
         return coverage_path_is_selected(filename);
-    char path[4096];
-    snprintf(path, sizeof(path), "%s/../share/julia/base/%s", jl_options.julia_bindir, filename);
-    uv_fs_t req;
     int selected = jl_options.code_coverage != JL_LOG_PATH;
+    char *path = coverage_aprintf("%s/../share/julia/base/%s", jl_options.julia_bindir, filename);
+    if (!path)
+        return selected;
+    uv_fs_t req;
     if (uv_fs_realpath(NULL, &req, path, NULL) == 0)
         selected = coverage_path_is_selected((const char*)req.ptr);
     uv_fs_req_cleanup(&req);
+    free(path);
     return selected;
 }
 
 static void write_log_data(logdata_t *logData, const char *extension) JL_NOTSAFEPOINT
 {
-    char base[4096];
-    snprintf(base, sizeof(base), "%s/../share/julia/base/", jl_options.julia_bindir);
+    char *base = coverage_aprintf("%s/../share/julia/base/", jl_options.julia_bindir);
     size_t sz = logData->size;
     void **tab = logData->table;
     for (size_t i = 0; i < sz; i += 2) {
@@ -425,19 +444,26 @@ static void write_log_data(logdata_t *logData, const char *extension) JL_NOTSAFE
         logdata_vec_t *values = (logdata_vec_t *)tab[i+1];
         if (values->len == 0) continue;
 
-        char fullpath[4096];
-        if (!jl_isabspath(filename))
-            snprintf(fullpath, sizeof(fullpath), "%s%s", base, filename);
-        else
-            snprintf(fullpath, sizeof(fullpath), "%s", filename);
-
-        FILE *inf = coverage_fopen(fullpath, "r");
-        if (!inf)
+        char *fullpath = !jl_isabspath(filename)
+            ? (base ? coverage_aprintf("%s%s", base, filename) : NULL)
+            : coverage_aprintf("%s", filename);
+        if (!fullpath)
             continue;
 
-        char outpath[4096];
-        snprintf(outpath, sizeof(outpath), "%s%s", fullpath, extension);
+        FILE *inf = coverage_fopen(fullpath, "r");
+        if (!inf) {
+            free(fullpath);
+            continue;
+        }
+
+        char *outpath = coverage_aprintf("%s%s", fullpath, extension);
+        free(fullpath);
+        if (!outpath) {
+            fclose(inf);
+            continue;
+        }
         FILE *outf = coverage_fopen(outpath, "wb");
+        free(outpath);
         if (outf) {
             int l = 1;
             unsigned block = 0;
@@ -469,6 +495,7 @@ static void write_log_data(logdata_t *logData, const char *extension) JL_NOTSAFE
         }
         fclose(inf);
     }
+    free(base);
 }
 
 static void write_lcov_data(logdata_t *logData, const char *outfile) JL_NOTSAFEPOINT
