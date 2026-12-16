@@ -974,3 +974,55 @@ end
         @test (@allocated print_show(io, x)) == 0
     end
 end
+
+# View-backed buffers retain the view until growth and can then replace their storage.
+@testset "IOBuffer growth with view storage" begin
+    storage = UInt8[0x00, 0x01, 0x02, 0x03, 0xff]
+    io = IOBuffer(view(storage, 2:4); read=true, write=true, truncate=false)
+    write(io, 0x09)
+    @test storage == UInt8[0x00, 0x09, 0x02, 0x03, 0xff]
+    seekend(io)
+    @test write(io, 0x04) == 1
+    @test position(io) == 4
+    @test take!(io) == UInt8[0x09, 0x02, 0x03, 0x04]
+    @test storage == UInt8[0x00, 0x09, 0x02, 0x03, 0xff]
+    write(io, 0x05)
+    @test take!(io) == UInt8[0x05]
+
+    io = IOBuffer(view(UInt8[1, 2, 3], 1:3); read=true, write=true, truncate=false)
+    seek(io, 1)
+    copied = copy(io)
+    @test position(copied) == 1
+    write(copied, 0x08)
+    @test take!(copied) == UInt8[1, 8, 3]
+    @test take!(io) == UInt8[1, 2, 3]
+    truncate(io, 3)
+    @test take!(io) == zeros(UInt8, 3)
+
+    io = IOBuffer(view(UInt8[], 1:0); read=true, write=true, truncate=false, maxsize=2)
+    @test write(io, UInt8[1, 2, 3]) == 2
+    @test take!(io) == UInt8[1, 2]
+    copied = copy(io)
+    write(copied, 0x03)
+    @test take!(copied) == UInt8[3]
+
+    storage = UInt8[1, 2, 3, 4, 5, 6]
+    io = IOBuffer(view(storage, 1:2:5); read=true, write=true, truncate=false, maxsize=3)
+    @test write(io, UInt8[]) == 0
+    seekend(io)
+    @test write(io, UInt8[7]) == 0
+    @test take!(io) == UInt8[1, 3, 5]
+    @test storage == UInt8[1, 2, 3, 4, 5, 6]
+
+    storage = UInt8[0, 1, 2, 3, 4, 9]
+    pipe = PipeBuffer(view(storage, 2:5))
+    @test read(pipe, 2) == UInt8[1, 2]
+    @test mark(pipe) == 2
+    @test read(pipe, 1) == UInt8[3]
+    @test write(pipe, UInt8[5, 6]) == 2
+    @test reset(pipe) == 2
+    @test read(pipe) == UInt8[3, 4, 5, 6]
+    @test storage == UInt8[0, 1, 2, 3, 4, 9]
+    close(pipe)
+    @test !isopen(pipe)
+end

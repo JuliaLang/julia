@@ -32,7 +32,8 @@
 
 mutable struct GenericIOBuffer{T<:AbstractVector{UInt8}} <: IO
     # T should support: getindex, setindex!, length, copyto!, similar, size and (optionally) resize!
-    data::T
+    # Non-resizable storage can be replaced with memory when the buffer grows.
+    data::Union{T,Memory{UInt8}}
 
     # The user can take control of `data` out of this struct. When that happens, instead of eagerly allocating
     # a new array, we set `.reinit` to true, and then allocate a new one when needed.
@@ -298,6 +299,12 @@ end
 _similar_data(b::GenericIOBuffer, len::Int) = similar(b.data, len)
 _similar_data(b::IOBuffer, len::Int) = StringMemory(len)
 
+function _replacement_data(b::GenericIOBuffer{T}, len::Int) where T
+    data = _similar_data(b, len)
+    data isa Union{T,Memory{UInt8}} && return data
+    return Memory{UInt8}(undef, len)
+end
+
 # Note: Copying may change the value of the position (and mark) for un-seekable streams.
 # However, these values are not stable anyway due to compaction.
 
@@ -305,7 +312,7 @@ function copy(b::GenericIOBuffer{T}) where T
     if b.reinit
         # If buffer is used up, allocate a new size-zero buffer
         # Reinit implies writable, and that ptr, size, offset and mark are already the default values
-        return typeof(b)(_similar_data(b, 0), b.readable, b.writable, b.seekable, b.append, b.maxsize, false)
+        return GenericIOBuffer(_similar_data(b, 0), b.readable, b.writable, b.seekable, b.append, b.maxsize, false)
     elseif b.writable
         # Else, we just copy the reachable bytes. If buffer is seekable, all bytes
         # after offset are reachable, since they can be seeked to
@@ -313,7 +320,7 @@ function copy(b::GenericIOBuffer{T}) where T
         compacted = first(used_span) - get_offset(b) - 1
         len = length(used_span)
         data = copyto!(_similar_data(b, len), view(b.data, used_span))
-        ret = typeof(b)(data, b.readable, b.writable, b.seekable, b.append, b.maxsize, false)
+        ret = GenericIOBuffer(data, b.readable, b.writable, b.seekable, b.append, b.maxsize, false)
         ret.size = len
         # Copying data over implicitly compacts, and may add compaction
         ret.offset_or_compacted = -get_compacted(b) - compacted
@@ -325,7 +332,7 @@ function copy(b::GenericIOBuffer{T}) where T
         # a shallow copy of the IOBuffer struct.
         # Use internal constructor because we want to allow b.maxsize to be larger than data,
         # in case that is the case for `b`.
-        ret = _new_generic_iobuffer(T, b.data, b.readable, b.writable, b.seekable, b.append, b.maxsize)
+        ret = _new_generic_iobuffer(typeof(b.data), b.data, b.readable, b.writable, b.seekable, b.append, b.maxsize)
         ret.offset_or_compacted = b.offset_or_compacted
         ret.ptr = b.ptr
         ret.mark = b.mark
@@ -539,7 +546,7 @@ function _resize!(io::GenericIOBuffer, new_size::Int, exact::Bool)
         used_span = get_used_span(io)
         deleted = first(used_span) - 1
         compacted = deleted - get_offset(io)
-        new_data = _similar_data(io, new_size)
+        new_data = _replacement_data(io, new_size)
         io.data = new_data
         iszero(new_size) && return io
         len_used = length(used_span)
@@ -565,7 +572,7 @@ function truncate(io::GenericIOBuffer, n::Integer)
     if io.reinit
         # If reinit, we don't need to truncate anything but just reinitializes
         # the buffer with zeros. Mark, ptr and offset has already been reset.
-        io.data = fill!(_similar_data(io, n), 0x00)
+        io.data = fill!(_replacement_data(io, n), 0x00)
         io.reinit = false
         io.size = n
     elseif n < current_size
@@ -614,7 +621,7 @@ end
 # Throw error (placed in this function to outline it) or reinit the buffer
 @noinline function ensureroom_reallocate(io::GenericIOBuffer, nshort::UInt)
     io.writable || throw(ArgumentError("ensureroom failed, IOBuffer is not writeable"))
-    io.data = _similar_data(io, min(io.maxsize, nshort % Int))
+    io.data = _replacement_data(io, min(io.maxsize, nshort % Int))
     io.reinit = false
     io.offset_or_compacted = -get_compacted(io)
     return io
@@ -656,7 +663,7 @@ end
 end
 
 # Get the indices in data which cannot be deleted
-function get_used_span(io::IOBuffer)
+function get_used_span(io::GenericIOBuffer)
     # A seekable buffer can recover data before ptr
     return if io.seekable
         get_offset(io) + 1 : io.size
@@ -938,6 +945,7 @@ function commit_reserved!(io::IOBuffer, pos::Int)
 end
 
 @inline function _unsafe_write(data::AbstractVector{UInt8}, p::Ptr{UInt8}, from::Int, nb::UInt)
+    iszero(nb) && return nothing
     for i in 0:nb-1
         data[from + i] = unsafe_load(p)
         p += 1
