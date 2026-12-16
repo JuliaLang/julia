@@ -203,7 +203,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
     return need_more_space;
 }
 
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
 // Some libsystem_kernel syscall stubs have no unwind info but leave SP and
 // callee-saved registers unchanged. Try LR once when unwinding stops at the
 // first frame. Missing unwind info does not prove this assumption.
@@ -231,13 +231,13 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
     bt_cursor_t cursor;
     if (!jl_unw_init(&cursor, context, 1))
         return 0;
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
     bt_context_t caller;
     int try_lr = jl_unw_lr_context(&cursor, context, &caller);
 #endif
     size_t bt_size = 0;
     jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, 0, &pgcstack, 1);
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
     // This needs a new cursor: setting the IP does not clear libunwind's
     // missing-info state.
     if (try_lr && bt_size == 1 && bt_data[0].uintptr != 0 &&
