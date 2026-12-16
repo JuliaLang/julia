@@ -10,6 +10,12 @@ $(eval $(call git-external,framehopunwind,FRAMEHOPUNWIND,,,$(BUILDDIR)))
 FRAMEHOPUNWIND_BUILDDIR := $(BUILDDIR)/$(FRAMEHOPUNWIND_SRC_DIR)
 CARGO ?= cargo
 
+ifeq ($(USE_FRAMEHOP), 1)
+ifneq ($(XC_HOST),)
+$(error cargo builds framehopunwind for the host; use USE_BINARYBUILDER_FRAMEHOPUNWIND=1 to cross-compile)
+endif
+endif
+
 # The `+` hands make's jobserver to cargo.
 $(FRAMEHOPUNWIND_BUILDDIR)/build-compiled: $(FRAMEHOPUNWIND_BUILDDIR)/source-extracted
 	+cd $(dir $<) && $(CARGO) build --release --locked $(FRAMEHOPUNWIND_CARGO_FLAGS)
