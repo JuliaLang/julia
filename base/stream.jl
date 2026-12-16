@@ -745,7 +745,12 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
                 req, s, @cfunction(uv_shutdowncb_task, Cvoid, (Ptr{Cvoid}, Cint)))
     if err < 0
         Libc.free(req)
-        uv_error("shutdown", err)
+        # a Windows named pipe cannot be half-closed: close a write-only one
+        closeall = err == UV_ENOTSOCK && ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) == 0
+        iolock_end()
+        closeall || uv_error("shutdown", err)
+        close(s)
+        return
     end
     # A shutdown request itself cannot be cancelled, so an interrupted wait
     # detaches it (its completion callback frees it).
@@ -959,7 +964,9 @@ function uv_readcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid})
                 # remind the client that stream.buffer is full
                 notify(stream.cond)
             elseif nread == UV_EOF # libuv called uv_stop_reading already
-                if stream.status != StatusClosing
+                if stream.status == StatusPaused
+                    # nobody is reading: leave the EOF for the next reader to find
+                elseif stream.status != StatusClosing
                     stream.status = StatusEOF
                     notify(stream.cond)
                     if stream isa TTY
