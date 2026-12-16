@@ -2417,6 +2417,17 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
                 push!(workqueue, edge)
             end
         end
+        if isexpr(stmt, :call) && length(stmt.args) == 4
+            # `Core._task(f, size, ci)` starts the task through `ci` (see `handle_task_call!`).
+            # The runtime compiles a native `ci` when the task starts, but can only run one
+            # of another owner if it is in the JIT by then.
+            edge = stmt.args[4]
+            if edge isa CodeInstance && edge.owner !== nothing &&
+                    has_valid_abi_sparams(get_ci_mi(edge)) &&
+                    singleton_type(argextype(stmt.args[1], ci, sptypes)) === Core._task
+                push!(workqueue, edge)
+            end
+        end
         if invokelatest_queue !== nothing && isexpr(stmt, :invoke)
             atype = threads_deferred_call_type(stmt, ci, sptypes)
             if atype !== nothing
