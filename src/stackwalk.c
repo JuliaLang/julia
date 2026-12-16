@@ -1683,13 +1683,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->mc_rsp += sizeof(void*);
     // the interrupted code may have set the direction flag, which C code expects clear
     mc->mc_rflags &= ~0x400;
-    assert(mc->mc_rsp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_rsp, mc->mc_rip);
     #elif defined(_CPU_AARCH64_)
     // https://github.com/freebsd/freebsd-src/blob/main/lib/libc/aarch64/gen/_setjmp.S
     // The jump buffer is a packed array of 8-byte words (the __int128_t element
     // type in <machine/setjmp.h> only forces alignment/size, it is not the stride):
     //   [0] magic, [1] sp, [2..13] x19..x30, [14..21] d8..d15
+    uint64_t magic = ((uint64_t*)mctx)[0];
+    if (magic != 0xfb5d25837d7ff700 /* _JB_MAGIC__SETJMP */ &&
+        magic != 0xfb5d25837d7ff701 /* _JB_MAGIC_SETJMP */)
+        return 0;
     mc->mc_gpregs.gp_sp = ((long*)mctx)[1];
     mc->mc_gpregs.gp_x[19] = ((long*)mctx)[2];
     mc->mc_gpregs.gp_x[20] = ((long*)mctx)[3];
@@ -1703,22 +1706,15 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->mc_gpregs.gp_x[28] = ((long*)mctx)[11];
     mc->mc_gpregs.gp_x[29] = ((long*)mctx)[12]; // aka fp
     mc->mc_gpregs.gp_lr = ((long*)mctx)[13]; // aka x30
-    // d8-d15 are the low halves of q8-q15. Zero-extending is fine here: AAPCS64
-    // only requires the bottom 64 bits of v8-v15 to be preserved across a call.
-    mc->mc_fpregs.fp_q[8] = ((long*)mctx)[14]; // aka d8
-    mc->mc_fpregs.fp_q[9] = ((long*)mctx)[15]; // aka d9
-    mc->mc_fpregs.fp_q[10] = ((long*)mctx)[16]; // aka d10
-    mc->mc_fpregs.fp_q[11] = ((long*)mctx)[17]; // aka d11
-    mc->mc_fpregs.fp_q[12] = ((long*)mctx)[18]; // aka d12
-    mc->mc_fpregs.fp_q[13] = ((long*)mctx)[19]; // aka d13
-    mc->mc_fpregs.fp_q[14] = ((long*)mctx)[20]; // aka d14
-    mc->mc_fpregs.fp_q[15] = ((long*)mctx)[21]; // aka d15
+    // d8-d15 are the low halves of q8-q15
+    for (int i = 0; i < 8; i++)
+        mc->mc_fpregs.fp_q[8 + i] = ((uint64_t*)mctx)[14 + i];
+    mc->mc_flags |= _MC_FP_VALID;
     // AArch64 resumes from a signal at ELR, not LR, so the restored return
     // address has to be installed as the pc as well.
     mc->mc_gpregs.gp_elr = mc->mc_gpregs.gp_lr;
     mc->mc_gpregs.gp_x[0] = val;
-    assert(mc->mc_gpregs.gp_sp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_gpregs.gp_sp, mc->mc_gpregs.gp_elr);
     #else
     #pragma message("jl_record_backtrace not defined for ASM/SETJMP on unknown freebsd")
     (void)mctx;
