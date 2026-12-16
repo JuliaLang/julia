@@ -313,6 +313,7 @@ methods. The subtype should have a one-argument constructor taking a description
 any options passed in as keyword arguments.
 
 ```@docs
+Test.AbstractTestSet
 Test.record
 Test.finish
 ```
@@ -404,11 +405,17 @@ function Test.get_test_counts(ts::CustomTestSet)
 end
 ```
 
+To have `Test` print the testsets nested in a custom testset and the errors recorded in it,
+also define `Test.results`. Define `Test.print_verbose` to have `Test` print the nested
+testsets even when none of their tests failed or errored.
+
 ```@docs
 Test.TestCounts
 Test.get_test_counts
 Test.format_duration
 Test.print_test_results
+Test.results
+Test.print_verbose
 ```
 
 ## Test utilities
