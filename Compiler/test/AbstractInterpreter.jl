@@ -1823,6 +1823,35 @@ let interp = GFTIRInterp(; world=gft_ir_before_overlay), sig = Tuple{typeof(gft_
     @test_throws "no unique method" Compiler.get_transform_input(interp, Tuple{typeof(gft_ir_source),Int})
 end
 
+# A statement the method puts in the place of another and flags for typing gets the
+# effects its typing finds, not the flags of the statement it replaced.
+@newinterp GFTStaleInterp
+Compiler.codegen_cache(::GFTStaleInterp) = gft_ir_codegen
+@noinline gft_stale_good(x::Int) = x + 1
+gft_stale_source(x::Int) = gft_stale_good(x)
+@noinline gft_stale_throw(x::Int) = x > 0 ? error("boom") : x
+struct GFTStaleRule end
+@eval function (rule::GFTStaleRule)(x::Int)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> GFTStaleInterp(; world))))
+end
+function Compiler.generate_transformed_body(interp::GFTStaleInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_stale_source),Int})
+    ir.argtypes[1] = genargs[1]
+    i = findfirst(stmt -> isexpr(stmt, :invoke), ir.stmts.stmt)::Int
+    ir.stmts.stmt[i] = Expr(:call, gft_stale_throw, Core.Argument(2))
+    ir.stmts.type[i] = Any
+    ir.stmts.info[i] = Compiler.NoCallInfo()
+    ir.stmts.flag[i] |= Compiler.IR_FLAG_REFINED
+    return ir, edges
+end
+@test_throws "boom" GFTStaleRule()(1)
+let world = Base.get_world_counter(), mi = Base.method_instance(GFTStaleRule(), (Int,); world)
+    ci = Compiler.find_typeinf_cached_ci(GFTStaleInterp(; world), mi, Compiler.WorldRange(world), Compiler.SOURCE_MODE_ABI)::CodeInstance
+    @test !Compiler.is_nothrow(Compiler.decode_effects(ci.ipo_purity_bits))
+    @test ci.exctype !== Union{}
+end
+
 # Callers can optimize the published rule, but must never substitute native dispatch
 # for the overlay, even when folding a call or inlining around a non-inlined call.
 @newinterp GFTOptInterp
@@ -1859,6 +1888,11 @@ gft_opt_const() = gft_opt_pick(3)
 gft_opt_read(x) = GFTOptRule{typeof(gft_opt_ref)}()(x, false)[]
 gft_opt_dead(x, flag) = (GFTOptRule{typeof(gft_opt_big)}()(x, flag); x)
 gft_opt_fold() = GFTOptRule{typeof(gft_opt_big)}()(3, false)
+mutable struct GFTOptBox; x::Int; end
+gft_opt_keep(a::Int, b::Int) = a + b
+gft_opt_keep(a::Int, b::Float64) = a
+gft_opt_modify(box, flag) = Core.modifyfield!(box, :x, gft_opt_keep, flag ? 3 : 3.0)
+gft_opt_modify_caller(box::GFTOptBox, flag::Bool) = GFTOptRule{typeof(gft_opt_modify)}()(box, flag)
 @testset "Optimization through a GFT rule" begin
     for interp in (Compiler.NativeInterpreter(), GFTOptInterp(), GFTPrivateIRInterp())
         @test only(code_typed(gft_opt_pick, (Int,); interp, optimize=false))[2] === Int
@@ -1874,6 +1908,11 @@ gft_opt_fold() = GFTOptRule{typeof(gft_opt_big)}()(3, false)
         end
         for f in (gft_opt_loop, gft_opt_outer)
             @test !Compiler.is_terminates(Base.infer_effects(GFTOptRule{typeof(f)}(), (Int, Bool); interp))
+        end
+        # `modifyfield!` is left to call a function that inference did not resolve. Inlined
+        # into this caller, a later pass would resolve it by the caller's rules.
+        if !(interp isa GFTOptInterp)
+            @test any(stmt -> isexpr(stmt, :invoke), get_code(gft_opt_modify_caller, (GFTOptBox, Bool); interp))
         end
     end
     @test gft_opt_const() === gft_opt_read(3) === 6

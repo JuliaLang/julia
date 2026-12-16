@@ -51,7 +51,9 @@ function is_derived_gft(ci::CodeInstance, mi::MethodInstance, @nospecialize(owne
 end
 
 # A later pass (e.g. semi-concrete evaluation) would resolve an unpinned call
-# using the caller's method table or code cache instead of the tool's.
+# using the caller's method table or code cache instead of the tool's. That includes
+# the builtins that call a function they are given, which inference and inlining
+# resolve as they resolve a call.
 function can_inline_derived_ir(ir::IRCode)
     for stmt in ir.stmts.stmt
         if isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
@@ -59,7 +61,10 @@ function can_inline_derived_ir(ir::IRCode)
         elseif isexpr(stmt, :call)
             f = singleton_type(argextype(stmt.args[1], ir))
             f isa Union{Builtin,IntrinsicFunction} || return false
-            (f === _apply_iterate || f === invoke || f === applicable) && return false
+            (f === _apply_iterate || f === invoke || f === applicable ||
+             f === modifyfield! || f === Core.modifyglobal! || f === Core.modifyglobal_partition ||
+             f === Core.memoryrefmodify! || f === atomic_pointermodify ||
+             f === Core.finalizer || f === Core._task) && return false
         end
     end
     return true
@@ -466,6 +471,18 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " is not valid in world ", world)))
     end
     isempty(ir.new_nodes) || (ir = compact!(ir))
+
+    # Typing a statement adds the flags of the effects it finds and clears none, as when
+    # a statement is typed again with more precise arguments. A statement the tool put in
+    # the place of another may still carry the flags of the one it replaced, so start
+    # those that are typed in full from none.
+    for i in 1:length(ir.stmts)
+        inst = ir[SSAValue(i)]
+        stmt = inst[:stmt]
+        if has_flag(inst, IR_FLAG_REFINED) && stmt isa Expr && stmt.head !== :invoke
+            sub_flag!(inst, IR_FLAGS_EFFECTS)
+        end
+    end
 
     # Type the statements flagged `IR_FLAG_REFINED`, as for IR that is interpreted with
     # more precise argument types. This records the edges of every call it resolves.
