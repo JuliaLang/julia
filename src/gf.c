@@ -1205,6 +1205,227 @@ static int very_general_type(jl_value_t *t) JL_CANSAFEPOINT
     return (t == (jl_value_t*)jl_any_type || jl_types_equal(t, (jl_value_t*)jl_type_type));
 }
 
+// The type value that a signature slot holds an argument to be: exactly, for
+// `TypeEgal{A}`, or up to `==`, for `Type{A}`. `Union{}` has two `==` spellings, the
+// dispatch key `typeof(Union{})` and `Type{Union{}}`, which share its rules. Both are
+// kept: specializations are deduplicated by `==`, so either may be a `specTypes`.
+static jl_value_t *slot_type_value(jl_value_t *elt JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (elt == (jl_value_t*)jl_typeofbottom_type)
+        return jl_bottom_type;
+    if (jl_is_some_Type(elt))
+        return jl_some_Type_T(elt);
+    return NULL;
+}
+
+// Whether `elt` is a nested `Type{Type{...}}` (either spelling of `Union{}` included) that
+// is too deep to specialize on: in a slot with free typevars, which can match one level,
+// only a `Type{Type{Type{...}}}` is
+static int is_nested_Type(jl_value_t *elt, int decl_closed) JL_NOTSAFEPOINT
+{
+    jl_value_t *tval = slot_type_value(elt);
+    tval = tval ? slot_type_value(tval) : NULL;
+    return tval && (decl_closed || slot_type_value(tval));
+}
+
+// What a nested `Type{Type{...}}` argument is widened to, when it is not specialized on:
+// the slot's declared type `type_i` restricted to `Type`, or `Type` if that is a kind so
+// that it lands in the cache ordered as a Type rather than a kind for more efficient lookup
+static jl_value_t *nested_type_widening(jl_value_t *type_i) JL_CANSAFEPOINT
+{
+    jl_value_t *di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
+    assert(di != (jl_value_t*)jl_bottom_type);
+    return jl_is_kind(di) ? (jl_value_t*)jl_type_type : di;
+}
+
+// Whether `elt` is the `nested_type_widening` (other than `Type`) of a slot of declared
+// type `type_i` that some argument `is_nested_Type` can reach. This is a property of the
+// slot, not of the shape of `elt`, which may be `Type{T} where T<:Type` or a `Union`.
+static int is_nested_type_widening(jl_value_t *elt, jl_value_t *type_i, int decl_closed) JL_CANSAFEPOINT
+{
+    jl_value_t *di = NULL, *nested = NULL;
+    JL_GC_PUSH2(&di, &nested);
+    di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
+    int iswidening = !jl_is_kind(di) && jl_types_equal(di, elt);
+    if (iswidening) {
+        // `Type{Type{T}} where T`, or `Type{Type{Type{T}}} where T` in a slot with free typevars
+        jl_unionall_t *typeT = (jl_unionall_t*)jl_type_type;
+        nested = jl_apply_type1((jl_value_t*)jl_type_type, typeT->body);
+        if (!decl_closed)
+            nested = jl_apply_type1((jl_value_t*)jl_type_type, nested);
+        nested = jl_type_unionall(typeT->var, nested);
+        iswidening = !jl_has_empty_intersection(di, nested);
+    }
+    JL_GC_POP();
+    return iswidening;
+}
+
+// The rules of a compilation signature for one slot, in order: the first rule that applies
+// to an element `elt` decides it. The result is what jl_compilation_sig puts in the slot
+// in place of `elt` (NULL keeps `elt`). Only when `compileable` is given, it is also set to
+// whether jl_isa_compileable_sig accepts `elt`: where its rule puts `elt` itself, for an
+// argument that can reach the rule. Lines marked "check:" decide only that.
+// The slot is the `i`th of `definition`, declared as `decl_i` (`type_i` rewrapped in the
+// static parameters it uses); `vararg_elt` is whether `elt` was unwrapped from a `Vararg`.
+static jl_value_t *compile_slot(jl_method_t *definition, size_t i, jl_value_t *decl_i, jl_value_t *type_i,
+                                jl_value_t *elt, int vararg_elt, int *compileable) JL_CANSAFEPOINT
+{
+    // facts about the slot, and about how the method uses the argument in it
+    size_t nargs = definition->nargs;
+    size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
+    int closed = !jl_has_free_typevars(decl_i);
+    int vatail = i >= nargs && definition->isva; // past the first slot of the declared vararg
+    int nospecialize = i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
+                       (definition->nospecialize & (1 << (i_arg - 1)));
+    // `called` records only the first 8 arguments (see jl_method_set_source), and not
+    // the function itself, so neither `called` nor `uncalled` is known for the others
+    int called_known = i_arg > 0 && i_arg <= 8;
+    int called = called_known && (definition->called & (1 << (i_arg - 1)));
+    int uncalled = called_known && !(definition->called & (1 << (i_arg - 1)));
+    jl_value_t *Type = (jl_value_t*)jl_type_type, *Function = (jl_value_t*)jl_function_type;
+    jl_value_t *tval = slot_type_value(elt);
+
+    // a slot declared as a kind: that kind, since the match was against the kind (not a
+    // `Type`). Either spelling of `Union{}` is its kind.
+    if (jl_is_kind(type_i)) {
+        if (compileable)
+            *compileable = tval ? tval == jl_bottom_type && jl_subtype((jl_value_t*)jl_typeofbottom_type, type_i)
+                                : jl_is_kind(elt) && jl_subtype(elt, type_i);
+        return type_i;
+    }
+
+    // a type value in a closed slot that admits it only through its kind (such as
+    // `::Union{DataType,Int}`): the kind, which is simpler to cache than the type, for an
+    // exact type value (one with a single kind)
+    int kind_only = tval && closed && jl_subtype(jl_typeof(tval), type_i) && !jl_subtype(Type, type_i);
+    if (kind_only && (jl_is_typeegal(elt) || tval == jl_bottom_type)) {
+        if (compileable)
+            *compileable = tval == jl_bottom_type;
+        return jl_typeof(tval);
+    }
+
+    // check: the equality key `Type{A}` there also admits `==`-equal values of other kinds,
+    // such as `Union{Tuple{Int},Tuple{String}}` for `Tuple{Union{Int,String}}`, so it is
+    // not compileable
+    if (compileable && kind_only) {
+        *compileable = 0;
+        return NULL;
+    }
+
+    // a kind (not from a dispatch tuple): kept where the slot admits it only as a kind,
+    // with guard entries for the `Type`s, else widened like `Type`
+    if (!tval && jl_is_kind(elt)) {
+        int kept = jl_subtype(elt, type_i) && !jl_subtype(Type, type_i);
+        if (compileable)
+            *compileable = kept;
+        if (kept)
+            return NULL;
+        return nospecialize && closed && !jl_is_kind(decl_i) ? decl_i : Type;
+    }
+
+    // a `@nospecialize` argument in a closed slot that is not a kind: the declared type
+    // (n.b. it is possible that !(elt <: decl_i), if `elt` was something unusual from
+    // intersection, so this may narrow it slightly, still compatibly with the declaration)
+    if (nospecialize && closed && !jl_is_kind(decl_i)) {
+        if (compileable)
+            *compileable = jl_egal(elt, decl_i);
+        return decl_i != elt ? decl_i : NULL;
+    }
+
+    // check: the equality key `Type{A}` admits all `==`-equal argument values, so it is
+    // compileable only where no static parameter can tell them apart (the dispatch key is
+    // the egality key `TypeEgal{A}`). `Type{Union{}}` is the other spelling of the
+    // dispatch key `typeof(Union{})`.
+    if (compileable && jl_is_typeeq(elt) && tval != jl_bottom_type && !closed && !vararg_elt) {
+        *compileable = 0;
+        return NULL;
+    }
+
+    // `Type` itself, in either spelling (specializations are deduplicated by
+    // type-equality): kept. Check: it is the widening of an uncalled type value in a
+    // general slot, or of a nested `Type{Type{...}}` in a slot that admits every type.
+    if (jl_types_equal(elt, Type)) {
+        if (compileable)
+            *compileable = jl_subtype(Type, type_i) || vatail;
+        return NULL;
+    }
+
+    // a non-`DataType` subset of `Type` (not from a dispatch tuple): kept if it is the
+    // widening of a nested `Type{Type{...}}` (below), else widened to `Type`
+    if (!tval && !jl_is_datatype(elt) && jl_subtype(elt, Type)) {
+        int widening = !vatail && !(jl_is_typeeq(decl_i) && closed) &&
+                       is_nested_type_widening(elt, type_i, closed);
+        if (compileable)
+            *compileable = widening;
+        return widening ? NULL : Type;
+    }
+
+    if (tval) {
+        /*
+          Here's a fairly simple heuristic: if this argument slot's
+          declared type is general (Type or Any),
+          then don't specialize for every Type that got passed.
+
+          Since every type x has its own type Type{x}, this would be
+          excessive specialization for an Any slot.
+
+          This may require guard entries due to other potential matches.
+          In particular, TypeConstructors are problematic because they can
+          be alternate representations of any type. Extensionally, TC == TC.body,
+          but typeof(TC) != typeof(TC.body). This creates an ambiguity:
+          Type{TC} is type-equal to Type{TC.body}, yet a slot
+          x::TypeConstructor matches the first but not the second, while
+          also matching all other TypeConstructors. This means neither
+          Type{TC} nor TypeConstructor is more specific.
+
+          But don't apply this heuristic if the argument is called (issue #36783).
+        */
+        if (closed && very_general_type(type_i) && !called) {
+            if (compileable)
+                *compileable = 0;
+            return Type;
+        }
+        // the slot is declared as a concrete `Type{X}`, so only one type matches it, and
+        // the dispatch key `TypeEgal{A}` is kept
+        if (jl_is_typeeq(decl_i) && closed) {
+            if (compileable)
+                *compileable = 1;
+            return NULL;
+        }
+        /*
+          actual argument was Type{...}, we computed its type as
+          Type{Type{...}}. we like to avoid unbounded nesting here, so
+          compile (and hopefully cache) the signature as Type{T},
+          unless something more specific like Type{Type{Int32}} was
+          actually declared. this can be determined using a type
+          intersection.
+        */
+        if (is_nested_Type(elt, closed)) {
+            if (compileable) {
+                *compileable = !vatail && is_nested_type_widening(elt, type_i, closed);
+                return NULL; // avoid computing the widening
+            }
+            return vatail ? Type : nested_type_widening(type_i);
+        }
+        if (compileable)
+            *compileable = 1;
+        return NULL;
+    }
+
+    // a subtype of `Function` that is not called, in a closed slot that admits every
+    // `Function` (Function, Callable, Any, or a Union{Function, T}): `Function`
+    if (uncalled && closed && jl_subtype(elt, Function) && jl_subtype(Function, type_i)) {
+        if (compileable)
+            *compileable = elt == Function;
+        return Function;
+    }
+
+    // otherwise kept. Check: from a dispatch tuple, so it is concrete.
+    if (compileable)
+        *compileable = jl_is_concrete_type(elt);
+    return NULL;
+}
+
 jl_value_t *jl_nth_slot_type(jl_value_t *sig, size_t i) JL_NOTSAFEPOINT
 {
     sig = jl_unwrap_unionall(sig);
@@ -1339,150 +1560,18 @@ static void jl_compilation_sig(
         break;
     }
 
-    jl_value_t *type_i = NULL;
-    JL_GC_PUSH1(&type_i);
+    jl_value_t *type_i = NULL, *target = NULL;
+    JL_GC_PUSH2(&type_i, &target);
     for (i = 0; i < np; i++) {
         jl_value_t *elt = jl_tparam(tt, i);
-        jl_value_t *decl_i = jl_nth_slot_type(decl, i);
-        type_i = jl_rewrap_unionall(decl_i, decl);
-        size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
-
         if (jl_is_vararg(elt))
             elt = jl_unwrap_vararg(elt);
-
-        if (jl_is_kind(type_i)) {
-            // if we can prove the match was against the kind (not a Type)
-            // we want to put that in the cache instead
+        jl_value_t *decl_i = jl_nth_slot_type(decl, i);
+        type_i = jl_rewrap_unionall(decl_i, decl);
+        target = compile_slot(definition, i, decl_i, type_i, elt, 0, NULL);
+        if (target) {
             if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            elt = type_i;
-            jl_svecset(*newparams, i, elt);
-        }
-        else if (jl_is_some_Type(elt)) {
-            // if the declared type was not Any or Union{Type, ...},
-            // then the match must been with the kind (e.g. UnionAll or DataType)
-            // and the result of matching the type signature
-            // needs to be restricted to the concrete type 'kind'
-            jl_value_t *kind = jl_typeof(jl_some_Type_T(elt));
-            if (!jl_has_free_typevars(decl_i) &&
-                    jl_subtype(kind, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i)) {
-                // if we can prove the match was against the kind (not a Type)
-                // it's simpler (and thus better) to put that cache instead
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                elt = kind;
-                jl_svecset(*newparams, i, elt);
-            }
-        }
-        else if (jl_is_kind(elt)) {
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-            // if we get a kind, where we don't expect to accept one, widen it to something more expected (Type{T})
-            if (elt == (jl_value_t*)jl_typeofbottom_type) {
-                // Preserve the singleton `Type{Union{}}` dispatch key. Widening it to
-                // `Type` loses static parameters for compiled calls to `::Type{T}`.
-            }
-            else if (!(jl_subtype(elt, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i))) {
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                elt = (jl_value_t*)jl_type_type;
-                jl_svecset(*newparams, i, elt);
-            }
-        }
-
-
-        if (jl_is_kind(elt)) {
-            // kind slots always need guard entries (checking for subtypes of Type)
-            continue;
-        }
-
-        if (i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
-                (definition->nospecialize & (1 << (i_arg - 1)))) {
-            if (!jl_has_free_typevars(decl_i) && !jl_is_kind(decl_i)) {
-                if (decl_i != elt) {
-                    if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                    // n.b. it is possible here that !(elt <: decl_i), if elt was something unusual from intersection
-                    // so this might narrow the result slightly, though still being compatible with the declared signature
-                    jl_svecset(*newparams, i, (jl_value_t*)decl_i);
-                }
-                continue;
-            }
-        }
-
-        if (jl_types_equal(elt, (jl_value_t*)jl_type_type)) { // elt == Type{T} where T
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-        }
-        else if (!jl_is_some_Type(elt) && !jl_is_datatype(elt) && jl_subtype(elt, (jl_value_t*)jl_type_type)) { // elt <: Type{T}
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-            if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            jl_svecset(*newparams, i, jl_type_type);
-        }
-        else if (jl_is_some_Type(elt)) { // elt isa Type{T} / TypeEgal{T}
-            if (!jl_has_free_typevars(decl_i) && very_general_type(type_i)) {
-                /*
-                  Here's a fairly simple heuristic: if this argument slot's
-                  declared type is general (Type or Any),
-                  then don't specialize for every Type that got passed.
-
-                  Since every type x has its own type Type{x}, this would be
-                  excessive specialization for an Any slot.
-
-                  This may require guard entries due to other potential matches.
-                  In particular, TypeConstructors are problematic because they can
-                  be alternate representations of any type. Extensionally, TC == TC.body,
-                  but typeof(TC) != typeof(TC.body). This creates an ambiguity:
-                  Type{TC} is type-equal to Type{TC.body}, yet a slot
-                  x::TypeConstructor matches the first but not the second, while
-                  also matching all other TypeConstructors. This means neither
-                  Type{TC} nor TypeConstructor is more specific.
-
-                  But don't apply this heuristic if the argument is called (issue #36783).
-                */
-                int iscalled = i_arg > 0 && i_arg <= 8 && (definition->called & (1 << (i_arg - 1)));
-                if (!iscalled) {
-                    if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                    jl_svecset(*newparams, i, jl_type_type);
-                }
-            }
-            else if (jl_is_typeeq(decl_i) && !jl_has_free_typevars(decl_i)) {
-                // the slot is declared as a concrete `Type{X}`, so only one type
-                // matches it and the dispatch key `TypeEgal{A}` is kept
-            }
-            else if (jl_is_some_Type(jl_some_Type_T(elt)) &&
-                     // try to give up on specializing type parameters for Type{Type{Type{...}}}
-                     (jl_is_some_Type(jl_some_Type_T(jl_some_Type_T(elt))) || !jl_has_free_typevars(decl_i))) {
-                /*
-                  actual argument was Type{...}, we computed its type as
-                  Type{Type{...}}. we like to avoid unbounded nesting here, so
-                  compile (and hopefully cache) the signature as Type{T},
-                  unless something more specific like Type{Type{Int32}} was
-                  actually declared. this can be determined using a type
-                  intersection.
-                */
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                if (i < nargs || !definition->isva) {
-                    jl_value_t *di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
-                    assert(di != (jl_value_t*)jl_bottom_type);
-                    // issue #11355: DataType has a UID and so would take precedence in the cache
-                    if (jl_is_kind(di))
-                        jl_svecset(*newparams, i, (jl_value_t*)jl_type_type);
-                    else
-                        jl_svecset(*newparams, i, di);
-                }
-                else {
-                    jl_svecset(*newparams, i, (jl_value_t*)jl_type_type);
-                }
-            }
-        }
-
-        int notcalled_func = (i_arg > 0 && i_arg <= 8 && !(definition->called & (1 << (i_arg - 1))) &&
-                              !jl_has_free_typevars(decl_i) &&
-                              jl_subtype(elt, (jl_value_t*)jl_function_type));
-        if (notcalled_func && (jl_subtype((jl_value_t*)jl_function_type, type_i))) {
-            // and attempt to despecialize types marked as a supertype of Function (i.e.
-            // Function, Callable, Any, or a Union{Function, T})
-            // when called with a subtype of Function but is not called
-            if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            jl_svecset(*newparams, i, (jl_value_t*)jl_function_type);
+            jl_svecset(*newparams, i, target);
         }
     }
 
@@ -1521,7 +1610,7 @@ static void jl_compilation_sig(
         }
         if (all_are_subtypes) {
             // avoid Vararg{Type{Type{...}}}
-            if (jl_is_some_Type(type_i) && jl_is_some_Type(jl_some_Type_T(type_i)))
+            if (is_nested_Type(type_i, 1))
                 type_i = (jl_value_t*)jl_type_type;
             type_i = (jl_value_t*)jl_wrap_vararg(type_i, (jl_value_t*)NULL, 1, 0); // this cannot throw for these inputs
         }
@@ -1594,9 +1683,8 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
     JL_GC_PUSH1(&type_i);
     for (i = 0; i < np; i++) {
         jl_value_t *elt = jl_tparam(type, i);
-        size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
-
-        if (jl_is_vararg(elt)) {
+        int vararg_elt = jl_is_vararg(elt);
+        if (vararg_elt) {
             type_i = inst_varargp_in_env(decl, sparams);
             if (jl_has_free_typevars(type_i)) {
                 JL_GC_POP();
@@ -1605,7 +1693,7 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
             if (jl_egal(elt, type_i))
                 continue; // elt could be chosen by inst_varargp_in_env for these sparams
             elt = jl_unwrap_vararg(elt);
-            if (jl_is_some_Type(elt) && jl_is_some_Type(jl_some_Type_T(elt))) {
+            if (is_nested_Type(elt, 1)) {
                 JL_GC_POP();
                 return 0; // elt would be set equal to jl_type_type instead
             }
@@ -1614,135 +1702,9 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
 
         jl_value_t *decl_i = jl_nth_slot_type(decl, i);
         type_i = jl_rewrap_unionall(decl_i, decl);
-
-        if (i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
-                (definition->nospecialize & (1 << (i_arg - 1)))) {
-            if (!jl_has_free_typevars(decl_i) && !jl_is_kind(decl_i)) {
-                if (jl_egal(elt, decl_i))
-                    continue;
-                JL_GC_POP();
-                return 0;
-            }
-        }
-
-        // a closed type-valued dispatch slot is spelled by egality (`TypeEgal{A}`).
-        // The equality spelling `Type{A}` admits non-egal argument values, so it is
-        // compileable only where the method declares the slot as concrete
-        // `Type{X}` (no static parameter can distinguish those values).
-        // `Type{Union{}}` is exempt: the bottom object is the unique instance of
-        // its `Type` (and `TypeEgal{Union{}}` cannot be spelled; it normalizes to
-        // `typeof(Union{})`).
-        int decl_concrete = jl_is_typeeq(decl_i) && !jl_has_free_typevars(decl_i);
-        if (!jl_is_vararg(jl_tparam(type, i)) && !jl_has_free_typevars(elt)) {
-            if (jl_is_typeeq(elt) && !decl_concrete && jl_typeeq_T(elt) != jl_bottom_type) {
-                JL_GC_POP();
-                return 0;
-            }
-        }
-
-        if (jl_is_kind(elt)) {
-            if (elt == (jl_value_t*)jl_typeofbottom_type && jl_subtype(elt, type_i))
-                continue;
-            // kind slots always get guard entries (checking for subtypes of Type)
-            if (jl_subtype(elt, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i))
-                continue;
-            // jl_compilation_sig keeps a slot declared as a concrete kind (e.g.
-            // `::DataType`) equal to that kind, making it the canonical form
-            if (jl_is_kind(type_i) && jl_egal(elt, type_i))
-                continue;
-            // TODO: other code paths that could reach here?
-            JL_GC_POP();
-            return 0;
-        }
-        else if (jl_is_kind(type_i)) {
-            JL_GC_POP();
-            return 0;
-        }
-
-        // `elt` can be either equal representation of `Type` (specializations are
-        // deduplicated by type-equality): both take the `jl_types_equal(elt,
-        // jl_type_type)` path; an `AnyType` elt must not reach `jl_some_Type_T` below
-        if (jl_is_some_Type(jl_unwrap_unionall(elt)) || elt == (jl_value_t*)jl_anytype_type) {
-            int iscalled = (i_arg > 0 && i_arg <= 8 && (definition->called & (1 << (i_arg - 1)))) ||
-                           jl_has_free_typevars(decl_i);
-            if (jl_types_equal(elt, (jl_value_t*)jl_type_type)) {
-                if (!iscalled && very_general_type(type_i))
-                    continue;
-                if (i >= nargs && definition->isva)
-                    continue;
-                JL_GC_POP();
-                return 0;
-            }
-            if (!iscalled && very_general_type(type_i)) {
-                JL_GC_POP();
-                return 0;
-            }
-            if (!jl_is_datatype(elt) && !jl_is_some_Type(elt)) {
-                JL_GC_POP();
-                return 0;
-            }
-
-            // if the declared type was not Any or Union{Type, ...},
-            // then the match must been with kind, such as UnionAll or DataType,
-            // and the result of matching the type signature
-            // needs to be corrected to the concrete type 'kind' (and not to Type)
-            jl_value_t *kind = jl_typeof(jl_some_Type_T(elt));
-            if (kind == jl_bottom_type) {
-                JL_GC_POP();
-                return 0; // Type{Union{}} gets normalized to typeof(Union{})
-            }
-            if (!jl_has_free_typevars(decl_i) &&
-                    jl_subtype(kind, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i)) {
-                JL_GC_POP();
-                return 0; // gets turned into a kind
-            }
-            else if (decl_concrete) {
-                // jl_compilation_sig keeps the dispatch key for these slots
-            }
-            else if (jl_is_some_Type(jl_some_Type_T(elt)) &&
-                     // give up on specializing static parameters for Type{Type{Type{...}}}
-                     (jl_is_some_Type(jl_some_Type_T(jl_some_Type_T(elt))) || !jl_has_free_typevars(decl_i))) {
-                /*
-                  actual argument was Type{...}, we computed its type as
-                  Type{Type{...}}. we must avoid unbounded nesting here, so
-                  cache the signature as Type{T}, unless something more
-                  specific like Type{Type{Int32}} was actually declared.
-                  this can be determined using a type intersection.
-                */
-                if (i < nargs || !definition->isva) {
-                    type_i = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
-                    assert(type_i != (jl_value_t*)jl_bottom_type);
-                    if (jl_is_kind(type_i)) {
-                        JL_GC_POP();
-                        return 0;
-                    }
-                    else if (!jl_types_equal(type_i, elt)) {
-                        JL_GC_POP();
-                        return 0;
-                    }
-                    continue;
-                }
-                else {
-                    JL_GC_POP();
-                    return 0;
-                }
-            }
-            continue;
-        }
-
-        int notcalled_func = (i_arg > 0 && i_arg <= 8 && !(definition->called & (1 << (i_arg - 1))) &&
-                              !jl_has_free_typevars(decl_i) &&
-                              jl_subtype(elt, (jl_value_t*)jl_function_type));
-        if (notcalled_func && jl_subtype((jl_value_t*)jl_function_type, type_i)) {
-            // and attempt to despecialize types marked as a supertype of Function (i.e.
-            // Function, Callable, Any, or a Union{Function, T})
-            if (elt == (jl_value_t*)jl_function_type)
-                continue;
-            JL_GC_POP();
-            return 0;
-        }
-
-        if (!jl_is_concrete_type(elt)) {
+        int compileable;
+        compile_slot(definition, i, decl_i, type_i, elt, vararg_elt, &compileable);
+        if (!compileable) {
             JL_GC_POP();
             return 0;
         }

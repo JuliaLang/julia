@@ -950,10 +950,8 @@ Determine whether type `T` is a [`Tuple`](@ref) that could appear as a type
 signature in dispatch.  For this to be true, every element of the tuple type
 must be either:
 - [concrete](@ref isconcretetype) but not a [kind type](@ref Base.iskindtype)
-- the egality kind `Core.TypeEgal{U}` with no free type variables in `U` (a
-  `Type{U}` slot is not enough, since it also admits `==`-equal but non-`===`
-  argument values; `Type{Union{}}` is the exception, the bottom object being
-  unique)
+- the egality kind `Core.TypeEgal{U}`
+- `Type{Union{}}` or `typeof(Union{})`, since these all represent the same singleton
 
 !!! note
     A dispatch tuple is relevant for method dispatch because it has no inhabited
