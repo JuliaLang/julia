@@ -6023,7 +6023,7 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
         .child_result = 0,
         .state = STATE_VISITING
     };
-    arraylist_push(&frame_stack, memcpy(malloc(sizeof(sort_stack_frame_t)), &initial_frame, sizeof(sort_stack_frame_t)));
+    arraylist_push(&frame_stack, memcpy(malloc_s(sizeof(sort_stack_frame_t)), &initial_frame, sizeof(sort_stack_frame_t)));
 
     int final_result = 0;
 
@@ -6114,7 +6114,7 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
                             .child_result = 0,
                             .state = STATE_VISITING
                         };
-                        arraylist_push(&frame_stack, memcpy(malloc(sizeof(sort_stack_frame_t)), &child_frame, sizeof(sort_stack_frame_t)));
+                        arraylist_push(&frame_stack, memcpy(malloc_s(sizeof(sort_stack_frame_t)), &child_frame, sizeof(sort_stack_frame_t)));
                         goto continue_main_loop; // Resume processing after child completes
                     }
                 }

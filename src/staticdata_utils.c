@@ -234,7 +234,7 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
         .child_result = 0,
         .state = STATE_VISITING
     };
-    arraylist_push(&frame_stack, memcpy(malloc(sizeof(backedge_stack_frame_t)), &initial_frame, sizeof(backedge_stack_frame_t)));
+    arraylist_push(&frame_stack, memcpy(malloc_s(sizeof(backedge_stack_frame_t)), &initial_frame, sizeof(backedge_stack_frame_t)));
 
     int final_result = 0;
     while (1) {
@@ -380,7 +380,7 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                             .child_result = 0,
                             .state = STATE_VISITING
                         };
-                        arraylist_push(&frame_stack, memcpy(malloc(sizeof(backedge_stack_frame_t)), &child_frame, sizeof(backedge_stack_frame_t)));
+                        arraylist_push(&frame_stack, memcpy(malloc_s(sizeof(backedge_stack_frame_t)), &child_frame, sizeof(backedge_stack_frame_t)));
                         goto continue_main_loop; // Resume processing after child completes
                     }
                 }
