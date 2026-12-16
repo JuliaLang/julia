@@ -10,7 +10,7 @@ ifeq ($(JULIA_COVERAGE_IMAGES),1)
 JULIA_SYSIMG_BUILD_FLAGS += $(JULIA_COVERAGE_IMAGE_FLAGS)
 endif
 
-# With SPLIT_SYSIMAGE=1 (the default), the heap of sys.$(SHLIB_EXT) is written to sys.ji beside it
+# With SPLIT_SYSIMAGE=1 (the default), the heap of sys.$(SHLIB_EXT) is written to sys.$(SHLIB_EXT).ji beside it
 # instead of into the library.  sys-o.a records the setting it was built with through split-sysimage.stamp,
 # which is rewritten only when the setting changes, so that switching it rebuilds the image.
 split_sysimage := $(filter 1,$(SPLIT_SYSIMAGE))
@@ -209,21 +209,21 @@ $$(build_private_libdir)/sys$1-o.a $$(build_private_libdir)/sys$1-bc.a : $$(buil
 		 JULIA_DEPOT_PATH=':' \
 		 JULIA_NUM_THREADS=1 \
 			$$(call spawn, $3) $2 -C "$$(JULIA_CPU_TARGET)" $$(HEAPLIM) --output-$$* $$(call cygpath_w,$$@).tmp $$(JULIA_SYSIMG_BUILD_FLAGS) \
-			$$(call split_sysimage_ji,--output-ji $$(call cygpath_w,$$(build_private_libdir)/sys$1.ji).tmp) \
+			$$(call split_sysimage_ji,--output-ji $$(call cygpath_w,$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji).tmp) \
 			$(bootstrap_julia_flags) \
 			--startup-file=no --warn-overwrite=yes --depwarn=error --sysimage $$(call cygpath_w,$$<) $$(call cygpath_w,$$(JULIAHOME)/contrib/generate_precompile.jl) $(JULIA_PRECOMPILE); then \
 		echo '*** This error is usually fixed by running `make clean`. If the error persists$$(COMMA) try `make cleanall`. ***'; \
 		false; \
 	fi )
-# sys$1.ji is replaced first: if that fails, sys$1-o.a stays out of date and both are rebuilt.
-	@$$(call split_sysimage_ji,mv $$(build_private_libdir)/sys$1.ji.tmp $$(build_private_libdir)/sys$1.ji &&) mv $$@.tmp $$@ \
-		$$(call nosplit_sysimage_ji,&& rm -f $$(build_private_libdir)/sys$1.ji)
+# The .ji is replaced first: if that fails, sys$1-o.a stays out of date and both are rebuilt.
+	@$$(call split_sysimage_ji,mv $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji.tmp $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji &&) mv $$@.tmp $$@ \
+		$$(call nosplit_sysimage_ji,&& rm -f $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji)
 $$(build_private_libdir)/sys$1-o.a: $$(split_sysimage_stamp)
 ifneq ($$(split_sysimage),)
-# sys$1.ji is written by the rule for sys$1-o.a; if it has gone missing, rebuild both.
-$$(build_private_libdir)/sys$1.ji: $$(build_private_libdir)/sys$1-o.a
+# The .ji is written by the rule for sys$1-o.a; if it has gone missing, rebuild both.
+$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji: $$(build_private_libdir)/sys$1-o.a
 	@test -f $$@ || { rm -f $$<; $$(MAKE) -f $$(SRCDIR)/sysimage.mk $$<; }
-$$(build_private_libdir)/sys$1.$$(SHLIB_EXT): $$(build_private_libdir)/sys$1.ji
+$$(build_private_libdir)/sys$1.$$(SHLIB_EXT): $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji
 endif
 .SECONDARY: $$(build_private_libdir)/sys$1-o.a $(build_private_libdir)/sys$1-bc.a # request Make to keep these files around
 .SECONDARY: $$(build_private_libdir)/sysbase$1-o.a $(build_private_libdir)/sysbase$1-bc.a # request Make to keep these files around

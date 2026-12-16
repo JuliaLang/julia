@@ -15,7 +15,7 @@
 JULIA_PRECOMPILE ?= 1
 
 # Set to zero to write the heap of the system image into sys.$(SHLIB_EXT) instead of
-# sys.ji beside it
+# sys.$(SHLIB_EXT).ji beside it
 SPLIT_SYSIMAGE ?= 1
 
 # Set to 1 to compile coverage instrumentation into the sysimage and the

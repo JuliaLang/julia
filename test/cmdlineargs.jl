@@ -2093,7 +2093,7 @@ These tests are disabled because they significantly increase CI time.
 @testset "system image: split=$split compress=$compress" for split in (true, false), compress in (true, false)
     mktempdir() do dir
         o_file  = joinpath(dir, "sys.o.a")
-        ji_file = joinpath(dir, "sys.ji")
+        ji_file = joinpath(dir, "sys.so.ji")
         so_file = joinpath(dir, "sys.so")
         cmd = `$(Base.julia_cmd()) --strip-metadata -t1,0
                --compress-sysimage=$(compress ? "yes" : "no")
@@ -2116,6 +2116,41 @@ These tests are disabled because they significantly increase CI time.
     end
 end
 =#
+
+# The .ji of a split image has the full name of the library with ".ji" appended.
+let so_file = unsafe_string(Base.JLOptions().image_file), ji_file = so_file * ".ji"
+    if isfile(ji_file)
+        @testset "split system image .ji lookup" begin
+            mktempdir() do dir
+                dir = realpath(dir)
+                so = joinpath(dir, "sys.v1." * Libdl.dlext)
+                cp(so_file, so)
+                cmd = `$(Base.julia_cmd()) -J $so --startup-file=no -e 'print(1+1)'`
+                # the name with the extension replaced is not used
+                cp(ji_file, joinpath(dir, "sys.ji"))
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("heap image (.ji) of the system image is missing", err)
+                @test occursin(so * ".ji", err)
+                cp(ji_file, so * ".ji")
+                @test readchomp(cmd) == "2"
+                if !Sys.iswindows()
+                    # a symlink uses the .ji of the library it points to
+                    link = joinpath(mkdir(joinpath(dir, "link")), "sys." * Libdl.dlext)
+                    symlink(so, link)
+                    @test readchomp(`$(Base.julia_cmd()) -J $link --startup-file=no -e 'print(1+1)'`) == "2"
+                end
+                # a .ji that was not built with the library is not loaded
+                bytes = read(ji_file)
+                bytes[fieldoffset(Base.JIHeader, Base.fieldindex(Base.JIHeader, :checksum)) + 1] ⊻= 0x01
+                write(so * ".ji", bytes)
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("was not compiled for use with it", err)
+            end
+        end
+    end
+end
 
 # Precompile and load a package, exercising the split pkgimage layout
 # (--pkgimages=yes: native code goes into the ocachefile, the heap stays in the

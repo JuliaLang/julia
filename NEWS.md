@@ -188,8 +188,8 @@ Build system changes
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.
 * The build system now produces a split image (introduced in [#61649]) by default.  Binary
-  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and `lib/julia/sys.ji`,
-  which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
   the old behavior ([#64840]).
 
 New library functions
