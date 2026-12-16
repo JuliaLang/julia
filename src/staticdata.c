@@ -3784,6 +3784,8 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
         size_t size = payload_end - payload_start;
         size_t bound = ZSTD_compressBound(size);
         char *buf = (char *)malloc(bound);
+        if (!buf)
+            jl_throw(jl_memory_exception);
         size_t comp_size = ZSTD_compress(buf, bound, f->buf + payload_start, size, 15);
         if (ZSTD_isError(comp_size))
             jl_errorf("compression of system image failed: %s", ZSTD_getErrorName(comp_size));
