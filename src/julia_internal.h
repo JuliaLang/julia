@@ -2521,6 +2521,11 @@ JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, si
 JL_DLLEXPORT NOINLINE int failed_to_stop_thread_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 JL_DLLEXPORT NOINLINE int failed_to_unwind_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT;
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#include <mach/thread_status.h>
+// Restores the callee-saved d8-d15 that jl_simulate_longjmp leaves alone.
+void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT;
+#endif
 void export_jl_small_typeof(void);
 void export_jl_sysimg_globals(void);
 

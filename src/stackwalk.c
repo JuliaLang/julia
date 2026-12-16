@@ -1532,14 +1532,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
-    mcfp->vregs[7] = (*_ctx)[14]; // aka d8
-    mcfp->vregs[8] = (*_ctx)[15]; // aka d9
-    mcfp->vregs[9] = (*_ctx)[16]; // aka d10
-    mcfp->vregs[10] = (*_ctx)[17]; // aka d11
-    mcfp->vregs[11] = (*_ctx)[18]; // aka d12
-    mcfp->vregs[12] = (*_ctx)[19]; // aka d13
-    mcfp->vregs[13] = (*_ctx)[20]; // aka d14
-    mcfp->vregs[14] = (*_ctx)[21]; // aka d15
+    // vregs is uint64_t[64] holding the 128-bit V registers as pairs, so the
+    // low half of v_k (aka d_k) is at vregs[2*k]. Only d8-d15 are callee-saved.
+    mcfp->vregs[2*8] = (*_ctx)[14]; // aka d8
+    mcfp->vregs[2*9] = (*_ctx)[15]; // aka d9
+    mcfp->vregs[2*10] = (*_ctx)[16]; // aka d10
+    mcfp->vregs[2*11] = (*_ctx)[17]; // aka d11
+    mcfp->vregs[2*12] = (*_ctx)[18]; // aka d12
+    mcfp->vregs[2*13] = (*_ctx)[19]; // aka d13
+    mcfp->vregs[2*14] = (*_ctx)[20]; // aka d14
+    mcfp->vregs[2*15] = (*_ctx)[21]; // aka d15
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);
@@ -1629,15 +1631,10 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT
     mc->__x[11] = ((uint64_t*)mctx)[11];
     mc->__x[12] = ((uint64_t*)mctx)[12];
     // 13 is reserved/unused
-    double *mcfp = (double*)&mc[1];
-    mcfp[7] = ((uint64_t*)mctx)[14]; // aka d8
-    mcfp[8] = ((uint64_t*)mctx)[15]; // aka d9
-    mcfp[9] = ((uint64_t*)mctx)[16]; // aka d10
-    mcfp[10] = ((uint64_t*)mctx)[17]; // aka d11
-    mcfp[11] = ((uint64_t*)mctx)[18]; // aka d12
-    mcfp[12] = ((uint64_t*)mctx)[19]; // aka d13
-    mcfp[13] = ((uint64_t*)mctx)[20]; // aka d14
-    mcfp[14] = ((uint64_t*)mctx)[21]; // aka d15
+    // 14-21 are d8-d15. What follows `mc` in memory depends on the caller
+    // (NEON state in a signal context, libunwind's FP registers in an
+    // unw_context_t, nothing in a Mach exception reply), so they are
+    // restored separately, by jl_simulate_longjmp_neon.
     mc->__fp = _OS_PTR_UNMUNGE(mc->__x[10]);
     mc->__lr = _OS_PTR_UNMUNGE(mc->__x[11]);
     mc->__x[12] = _OS_PTR_UNMUNGE(mc->__x[12]);
@@ -1667,13 +1664,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT
     mc->mc_r15 = ((long*)mctx)[7];
     mc->mc_rax = 1;
     mc->mc_rsp += sizeof(void*);
-    assert(mc->mc_rsp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_rsp, mc->mc_rip);
     #elif defined(_CPU_AARCH64_)
     // https://github.com/freebsd/freebsd-src/blob/main/lib/libc/aarch64/gen/_setjmp.S
     // The jump buffer is a packed array of 8-byte words (the __int128_t element
     // type in <machine/setjmp.h> only forces alignment/size, it is not the stride):
     //   [0] magic, [1] sp, [2..13] x19..x30, [14..21] d8..d15
+    uint64_t magic = ((uint64_t*)mctx)[0];
+    if (magic != 0xfb5d25837d7ff700 /* _JB_MAGIC__SETJMP */ &&
+        magic != 0xfb5d25837d7ff701 /* _JB_MAGIC_SETJMP */)
+        return 0;
     mc->mc_gpregs.gp_sp = ((long*)mctx)[1];
     mc->mc_gpregs.gp_x[19] = ((long*)mctx)[2];
     mc->mc_gpregs.gp_x[20] = ((long*)mctx)[3];
@@ -1687,22 +1687,15 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT
     mc->mc_gpregs.gp_x[28] = ((long*)mctx)[11];
     mc->mc_gpregs.gp_x[29] = ((long*)mctx)[12]; // aka fp
     mc->mc_gpregs.gp_lr = ((long*)mctx)[13]; // aka x30
-    // d8-d15 are the low halves of q8-q15. Zero-extending is fine here: AAPCS64
-    // only requires the bottom 64 bits of v8-v15 to be preserved across a call.
-    mc->mc_fpregs.fp_q[8] = ((long*)mctx)[14]; // aka d8
-    mc->mc_fpregs.fp_q[9] = ((long*)mctx)[15]; // aka d9
-    mc->mc_fpregs.fp_q[10] = ((long*)mctx)[16]; // aka d10
-    mc->mc_fpregs.fp_q[11] = ((long*)mctx)[17]; // aka d11
-    mc->mc_fpregs.fp_q[12] = ((long*)mctx)[18]; // aka d12
-    mc->mc_fpregs.fp_q[13] = ((long*)mctx)[19]; // aka d13
-    mc->mc_fpregs.fp_q[14] = ((long*)mctx)[20]; // aka d14
-    mc->mc_fpregs.fp_q[15] = ((long*)mctx)[21]; // aka d15
+    // d8-d15 are the low halves of q8-q15
+    for (int i = 0; i < 8; i++)
+        mc->mc_fpregs.fp_q[8 + i] = ((uint64_t*)mctx)[14 + i];
+    mc->mc_flags |= _MC_FP_VALID;
     // AArch64 resumes from a signal at ELR, not LR, so the restored return
     // address has to be installed as the pc as well.
     mc->mc_gpregs.gp_elr = mc->mc_gpregs.gp_lr;
     mc->mc_gpregs.gp_x[0] = 1;
-    assert(mc->mc_gpregs.gp_sp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_gpregs.gp_sp, mc->mc_gpregs.gp_elr);
     #else
     #pragma message("jl_record_backtrace not defined for ASM/SETJMP on unknown freebsd")
     (void)mctx;
@@ -1712,6 +1705,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c) JL_NOTSAFEPOINT
 return 0;
 #endif
 }
+
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT
+{
+    // words 14-21 of the jmp_buf (see jl_simulate_longjmp); writing d_k
+    // zeroes the upper half of v_k, as longjmp's `ldp d8, d9` does
+    for (int i = 0; i < 8; i++)
+        fp->__v[8 + i] = ((uint64_t*)mctx)[14 + i];
+}
+#endif
 
 JL_DLLEXPORT size_t jl_try_record_thread_backtrace(jl_ptls_t ptls2, jl_bt_element_t *bt_data, size_t max_bt_size)
 {
