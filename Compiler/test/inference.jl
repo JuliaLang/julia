@@ -2183,6 +2183,8 @@ let isa_tfunc(@nospecialize xs...) =
     @test isa_tfunc(Union{Int64, Float64}, Type{Real}) === Const(true)
     @test isa_tfunc(Union{Int64, Float64}, Type{Integer}) === Bool
     @test isa_tfunc(Union{Int64, Float64}, Type{AbstractArray}) === Const(false)
+    @test isa_tfunc(Int, Union{Type{Int}, typeof(Union{})}) === Bool # Int isa Union{}
+    @test isa_tfunc(Int, Union{Type{Int}, Int}) === Const(true) # or throws
 end
 
 let subtype_tfunc(@nospecialize xs...) =
@@ -2236,7 +2238,25 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{AbstractArray}) === Const(false)
     @test subtype_tfunc(Type{<:Integer}, Type{String}) === Bool # Union{} <: String
     @test subtype_tfunc(Union{Type{Int}, typeof(Union{})}, Type{String}) === Bool # Union{} <: String
+    @test subtype_tfunc(Type{Int}, Union{Type{Int}, typeof(Union{})}) === Bool # Int <: Union{}
 end
+
+# a type that is either `Int` or `Union{}` is not exactly `Int`
+isa_maybe_bottom(c::Bool) = isa(1, c ? Int : Union{})
+subtype_maybe_bottom(c::Bool) = Int <: (c ? Int : Union{})
+@test Base.infer_return_type(isa_maybe_bottom, (Bool,)) === Bool
+@test Base.infer_return_type(subtype_maybe_bottom, (Bool,)) === Bool
+@test isa_maybe_bottom(Base.inferencebarrier(true))
+@test !isa_maybe_bottom(Base.inferencebarrier(false))
+@test subtype_maybe_bottom(Base.inferencebarrier(true))
+@test !subtype_maybe_bottom(Base.inferencebarrier(false))
+function isa_maybe_bottom_else(c::Bool, x::Union{Int,String})
+    T = c ? Int : Union{}
+    x isa T && return "T"
+    return x # may still be an `Int`
+end
+@test Base.infer_return_type(isa_maybe_bottom_else, (Bool, Union{Int,String})) === Union{Int,String}
+@test isa_maybe_bottom_else(Base.inferencebarrier(false), Base.inferencebarrier(1)) === 1
 
 let egal_tfunc
     function egal_tfunc(a, b)
