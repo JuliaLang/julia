@@ -3339,7 +3339,7 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
         ptrhash_put(&region->pending, ndt, region_encode(low < level ? low : level));
     typecache_stack = stack;
     typecache_region = region;
-    int done = 0;
+    volatile int done = 0;
     JL_TRY {
         res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, 1, defer);
         arraylist_pop(&region->frames);
