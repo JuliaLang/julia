@@ -36,7 +36,7 @@ function check_edges_not_compiled(ci::CodeInstance, target)
     true
 end
 
-# Test fptr1 -> tojlinvoke trampoline
+# Deferred call with the boxed ABI
 module M1
     @noinline foo(xs...) = xs[2]
     bar(x) = 2*foo(x, x, x, x, x, x)
@@ -45,7 +45,7 @@ ci = compile_no_deps(M1.bar, (Int,))
 @test check_edges_not_compiled(ci, M1.foo)
 @test invoke(M1.bar, ci, 100) == 200
 
-# Test specsig -> tojlinvoke trampoline
+# Deferred call with the specialized ABI
 module M2
     @noinline foo(x) = x+100
     bar(x) = 2*foo(x)
@@ -542,6 +542,11 @@ end
 @noinline deferred_double(x) = 2x
 @noinline deferred_step(x) = x + 1
 @noinline deferred_pair(x) = (x, string(x)) # returned through return roots
+@noinline deferred_mixed(r, a, b, c, d, e, f, g, h, x, y) = (r[], a-b+c-d+e-f+g-h, x-y)
+function deferred_maybe_mixed(r, i, x)
+    i > 0 || return nothing
+    deferred_mixed(r, i, i+1, i+2, i+3, i+4, i+5, i+6, i+7, x, 2x)
+end
 @noinline deferred_errno() = throw(SystemError("close", Libc.errno()))
 function deferred_caller(x::Int)
     x < 0 && deferred_neg(x)
@@ -648,7 +653,7 @@ end
     @test !is_compiled(deferred_neg, (Int,))
     @test_throws ArgumentError("negative: -1") deferred_caller(-1)
     @test is_compiled(deferred_neg, (Int,))
-    # the second call goes through the trampoline's GOT entry to the compiled code
+    # The slot stays bound even though the first call threw.
     @test_throws ArgumentError("negative: -2") deferred_caller(-2)
 
     @test deferred_maybe_pair(1) == (1, "")
@@ -657,6 +662,12 @@ end
     @test deferred_maybe_pair(102) == (102, "102")
     GC.gc()
     @test deferred_maybe_pair(103) == (103, "103")
+
+    # Preserve register and stack arguments across compilation on the first call.
+    @test deferred_maybe_mixed(Ref(0), 0, 0.0) === nothing
+    @test !is_compiled(deferred_mixed, (Base.RefValue{Int}, ntuple(_ -> Int, 8)..., Float64, Float64))
+    @test deferred_maybe_mixed(Ref(42), 1, 1.5) == (42, -4, -1.5)
+    @test deferred_maybe_mixed(Ref(43), 2, 2.5) == (43, -4, -2.5)
 
     @test deferred_maybe_six(0) === nothing
     @test deferred_maybe_six(1) == (0x02, 0x03, 0x04, 0x05, 0x06, 0x07)
@@ -703,9 +714,13 @@ code_instance(f, argtypes) = (@nospecialize; Base.method_instance(f, argtypes).c
     @test kept_dep_caller(0) == 0
     uses = code_instance(kept_uses_dep, (Int,))
     @test uses.inferred isa String
+    world = Base.get_world_counter()
     @eval kept_dep() = Base.inferencebarrier(2)::Int
     @test uses.inferred === nothing
     @test kept_dep_caller(1) == 3
+    # Resolve the old caller's slot after compiling the new method.
+    @test Base.invoke_in_world(world, kept_dep_caller, 1) == 2
+    @test Base.invoke_in_world(world, kept_dep_caller, 2) == 3
 end
 
 sleep(5)  # Avoids problems where we don't respond to Distributed.jl fast enough

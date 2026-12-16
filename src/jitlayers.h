@@ -390,8 +390,6 @@ struct jl_linker_info_t {
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     DenseMap<jl_ccall_spec_t, orc::SymbolStringPtr> ccall_targets;
     DenseMap<jl_ccall_spec_t, orc::SymbolStringPtr> ccall_slots;
-    // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
-    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
 };
 
 struct jl_emitted_output_t {
@@ -455,9 +453,6 @@ public:
     std::map<void*, GlobalVariable*> global_targets;
     // Module-local coverage counter globals, keyed by their runtime slots.
     DenseMap<_Atomic(uint64_t) *, GlobalVariable*> coverage_counters;
-    // The GOT entries of the trampolines for deferred calls (see emitDeferredStub), with the
-    // callee and API each is for.
-    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, GlobalVariable *>, 0> deferred_gots;
     // Imaging-mode coverage counter globals keyed by (interned filename, line),
     // and whether the location is user code. Insertion-ordered so the emitted
     // image coverage table is reproducible.
@@ -646,7 +641,6 @@ struct JITObjectInfo {
     StringMap<uint64_t> SectionLoadAddresses;
     std::unique_ptr<jl_linker_info_t> LinkerInfo;
     SmallVector<std::pair<_Atomic(uint64_t) *, jitlink::Symbol *>, 0> CoverageCounters;
-    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, jitlink::Symbol *>, 0> DeferredGOTs;
 };
 
 class JLDebuginfoPlugin : public orc::ObjectLinkingLayer::Plugin {
@@ -852,12 +846,6 @@ public:
     // entries in CISymbols, to prevent invokes to a new CodeInstance with the
     // same address from being linked to old symbol.
     void unregisterCI(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
-    // Point the trampolines for calls to CI made before it had code (see linkCallTarget)
-    // at its code, once CI or an equivalent CodeInstance has some with their API.
-    void linkDeferredStubs(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
-    // Add the GOT entry of a trampoline for calls to CI with API, once linked, for
-    // linkDeferredStubs to point at CI's code.
-    void addDeferredStub(jl_code_instance_t *CI, jl_invoke_api_t API, std::atomic<void *> *GOT) JL_NOTSAFEPOINT;
 
     orc::ThreadSafeContext makeContext() JL_NOTSAFEPOINT;
     const DataLayout& getDataLayout() const JL_NOTSAFEPOINT;
@@ -933,10 +921,8 @@ protected:
     //   to the JIT, return the symbol that was registered by makeUniqueCIName.
     // - If the CI already exists and has code that matches the expected calling
     //   convention, generate a symbol for it and cache it in CISymbols.
-    // - If the CI exists but the code has the wrong calling convention (a
-    //   specialized function is expected but only a jlcall exists, or neither
-    //   exists and we should go through jl_invoke), emit the trampoline into a
-    //   new module and return a symbol for it.
+    // - If a native callee has no code yet, use a PLT stub to compile it on first call.
+    // - Otherwise, emit a trampoline that calls jl_invoke with the expected ABI.
     orc::SymbolStringPtr linkCallTarget(orc::MaterializationResponsibility &MR,
                                         jl_code_instance_t *CI,
                                         jl_invoke_api_t API,
@@ -981,12 +967,6 @@ private:
     // CodeInstance is eligible for garbage collection, it must be removed from
     // this map first, with unregisterCI.
     CISymbolMap CISymbols;
-    // The GOT entries of the trampolines for calls to CodeInstances that had no code yet, not
-    // yet pointed at their code, by the CodeInstance they call, with their API. Protected by
-    // DeferredStubsMutex, which may be taken while holding LinkerMutex but not the other
-    // way around.
-    std::mutex DeferredStubsMutex;
-    DenseMap<jl_code_instance_t *, SmallVector<std::pair<std::atomic<void *> *, jl_invoke_api_t>, 1>> DeferredStubs;
     jl_name_counter_t Names;
 
 
