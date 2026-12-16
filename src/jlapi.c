@@ -1150,7 +1150,8 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[])
         return 0;
     }
     int ret = true_main(argc, (char**)new_argv);
-    jl_atexit_hook(ret);
+    if (!jl_atexit_hook_(ret, 0))
+        jl_exit_skipping_destructors(ret); // the loader calls exit() next
     return ret;
 }
 
