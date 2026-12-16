@@ -2480,6 +2480,7 @@ struct _jl_ji_header_t;
 typedef struct {
     jl_image_kind_t kind;
     bool_t is_split;
+    const char *ji_path;  // the heap image of a split package image, NULL to look beside the library
     const char *data;     // the buffer to free() once the image is loaded, or NULL
     const struct _jl_ji_header_t *header; // followed by the incremental header
     const char *heap;     // non-owning pointer to uncompressed heap section (NULL if failed)

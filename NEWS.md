@@ -83,8 +83,8 @@ Build system changes
   binary dependencies, now come from the system libm, so their results can differ slightly.
   `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
 * The build system now produces a split image (introduced in [#61649]) by default.  Binary
-  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and `lib/julia/sys.ji`,
-  which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
   the old behavior ([#64840]).
 
 New library functions

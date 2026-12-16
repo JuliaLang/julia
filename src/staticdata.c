@@ -4068,38 +4068,36 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #endif
 }
 
+// Load the heap image of a split image. A package image comes with the path of
+// its .ji. Any other image has it beside the library, under the library's full
+// name after following symlinks with ".ji" appended, so "/foo/bar/baz.so.1.2.3"
+// uses "/foo/bar/baz.so.1.2.3.ji".
 static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
 {
-    const char *lib_path = jl_pathname_for_handle(handle);
-    if (!lib_path)
-        jl_error("unable to find path to native image\n");
-
-    // Replace the file extension with ".ji". The "extension" starts at the
-    // first '.' after the last path separator, so e.g. "/foo/bar/baz.so.1.2.3"
-    // becomes "/foo/bar/baz.ji".
-    char ji_path[JL_PATH_MAX];
-    const char *basename = lib_path;
-    for (const char *p = lib_path; *p; p++) {
+    char lib_ji_path[JL_PATH_MAX];
+    const char *ji_path = image->ji_path;
+    if (!ji_path) {
+        const char *lib_path = jl_pathname_for_handle(handle);
+        if (!lib_path)
+            jl_error("unable to find path to native image\n");
+        uv_fs_t req;
+        int ok = uv_fs_realpath(NULL, &req, lib_path, NULL) >= 0 &&
+            snprintf(lib_ji_path, sizeof lib_ji_path, "%s.ji", (const char *)req.ptr) < (int)sizeof lib_ji_path;
+        uv_fs_req_cleanup(&req);
 #ifdef _OS_WINDOWS_
-        if (*p == '/' || *p == '\\')
-#else
-        if (*p == '/')
+        free((char *)lib_path);
 #endif
-            basename = p + 1;
+        if (!ok)
+            jl_error("unable to find path to native image\n");
+        ji_path = lib_ji_path;
     }
-    const char *dot_pos = strchr(basename, '.');
-    int ji_path_len = dot_pos ? dot_pos - lib_path : strlen(lib_path);
-    if (ji_path_len > JL_PATH_MAX - 4)
-        abort();
-    memcpy(ji_path, lib_path, ji_path_len);
-    snprintf(ji_path + ji_path_len, sizeof ji_path - ji_path_len, ".ji");
-#ifdef _OS_WINDOWS_
-    free((char *)lib_path);
-#endif
 
     ios_t s;
-    if (!ios_file(&s, ji_path, 1, 0, 0, 0))
+    if (!ios_file(&s, ji_path, 1, 0, 0, 0)) {
+        if (!image->ji_path)
+            jl_errorf("The heap image (.ji) of the system image is missing: could not open \"%s\".", ji_path);
         return;
+    }
     jl_ji_header_t h;
     if (!jl_read_verify_header(&s, &h))
         jl_image_fatal("The header of %s is not valid for this version of Julia.", ji_path);
@@ -4145,14 +4143,16 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
 }
 
 // From a shared library handle, verify consistency and return a jl_image_buf_t
-static jl_image_buf_t get_image_buf(void *handle, int is_pkgimage) JL_NOTSAFEPOINT
+static jl_image_buf_t get_image_buf(void *handle, const char *pkgimage_ji) JL_NOTSAFEPOINT
 {
+    int is_pkgimage = pkgimage_ji != NULL;
     jl_image_buf_t image = {
         .kind = JL_IMAGE_KIND_SO,
         .pointers = NULL,
         .data = NULL,
         .base = 0,
         .is_split = 0,
+        .ji_path = pkgimage_ji,
     };
 
 #ifdef JL_LIBRARY_STATIC
@@ -4179,7 +4179,7 @@ static jl_image_buf_t get_image_buf(void *handle, int is_pkgimage) JL_NOTSAFEPOI
 
     if (!is_pkgimage && !image.header)
         jl_error(image.is_split ?
-                 "The heap image (.ji) of the system image is missing or was not compiled for use with it." :
+                 "The heap image (.ji) of the system image was not compiled for use with it." :
                  "The header of the system image is not valid for this version of Julia.");
     return image;
 }
@@ -4199,7 +4199,7 @@ JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle)
     if (path != NULL)
         jl_options.image_file = path;
 #endif
-    jl_sysimage_buf = get_image_buf(handle, /* is_pkgimage */ 0);
+    jl_sysimage_buf = get_image_buf(handle, /* pkgimage_ji */ NULL);
     return jl_sysimage_buf;
 }
 
@@ -4788,11 +4788,11 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_END();
 }
 
-// `fname` is the native image of a split incremental image
-JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
+// `fname` is the native image of a split incremental image and `ji_fname` its heap image
+JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, const char *ji_fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
 {
     void *pkgimg_handle = jl_dlopen_e(fname, JL_RTLD_LAZY);
-    jl_image_buf_t buf = get_image_buf(pkgimg_handle, /* is_pkgimage */ 1);
+    jl_image_buf_t buf = get_image_buf(pkgimg_handle, ji_fname);
     if (buf.header == NULL) {
         // unload it, so that a recompiled image at the same path is not served this handle
         jl_dlclose(pkgimg_handle);

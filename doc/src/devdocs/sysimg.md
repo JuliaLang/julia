@@ -293,6 +293,12 @@ functions are `jl_image_unpack_uncomp`, which does no preprocessing,
 `jl_image_unpack_zstd`/`jl_image_unpack_split_zstd`, which decompress a zstd
 payload.
 
+The `.ji` of a split system image is next to its native library, under the
+library's full name with `.ji` appended: `sys.so` uses `sys.so.ji`, and
+`libfoo.so.1.2` uses `libfoo.so.1.2.ji`.  Symlinks to the library are followed
+first.  A package image is loaded together with the path of its `.ji`.  In both
+cases a `.ji` whose checksum does not match the library is not loaded.
+
 Flags:
 
 | Bit | Name                  | Notes                                        |
