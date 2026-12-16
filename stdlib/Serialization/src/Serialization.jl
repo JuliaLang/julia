@@ -1,30 +1,38 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Provide serialization of Julia objects via the functions
-* [`serialize`](@ref)
-* [`deserialize`](@ref)
+    Serialization
+
+Writing Julia objects to a stream with [`serialize`](@ref), and reading them back with
+[`deserialize`](@ref). Newer Julia releases can read what older 1.x releases wrote, but not
+the other way round.
 """
 module Serialization
 
 import Base: Bottom, unsafe_convert
 import Base.ScopedValues: ScopedValue, with
 import Core: svec, SimpleVector
-using Base: unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany
+using Base: @assume_effects, unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany
 using Core.IR
 
 export serialize, deserialize, AbstractSerializer, Serializer
 
 abstract type AbstractSerializer end
 
+# Dict is generally a much better dictionary than IdDict, but we want objectid comparison
+struct IdKey val::Any end
+Base.hash(k::IdKey, h::UInt) = hash(objectid(k.val), h)
+Base.isequal(a::IdKey, b::IdKey) = a.val === b.val
+
 mutable struct Serializer{I<:IO} <: AbstractSerializer
-    io::I
+    const io::I
     counter::Int
-    table::IdDict{Any,Any}
-    pending_refs::Vector{Int}
-    known_object_data::Dict{UInt64,Any}
+    const cycle_table::Dict{IdKey,Int}
+    const backref_table::Vector{Any}
+    const pending_refs::Vector{Int}
+    const known_object_data::Dict{UInt64,Any}
     version::Int
-    Serializer{I}(io::I) where I<:IO = new(io, 0, IdDict(), Int[], Dict{UInt64,Any}(), ser_version)
+    Serializer{I}(io::I) where I<:IO = new(io, 0, Dict{IdKey,Int}(), Any[], Int[], Dict{UInt64,Any}(), ser_version)
 end
 
 Serializer(io::IO) = Serializer{typeof(io)}(io)
@@ -83,21 +91,59 @@ const TAGS = Any[
 const NTAGS = length(TAGS)
 @assert NTAGS == 255
 
-const ser_version = 30 # do not make changes without bumping the version #!
+const ser_version = 31 # do not make changes without bumping the version #!
 
 format_version(::AbstractSerializer) = ser_version
 format_version(s::Serializer) = s.version
 
-function sertag(@nospecialize(v))
-    # NOTE: we use jl_value_ptr directly since we know at least one of the arguments
-    # in the comparison below is a singleton.
-    ptr = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), v)
-    ptags = convert(Ptr{Ptr{Cvoid}}, pointer(TAGS))
-    # note: constant ints & reserved slots never returned here
-    @inbounds for i in 1:(NTAGS-(n_reserved_slots+2*n_int_literals))
-        ptr == unsafe_load(ptags,i) && return i%Int32
+# static lookup table of serializee value --> TAG index via objectid + linear probe
+# omit constant ints & reserved slots from the table as sertag doesn't return these
+const NSERTAG_KEYS = NTAGS - n_reserved_slots - 2*n_int_literals
+
+# keeps >50% sparse so linear probes hit in 1-2 steps. also allows :terminates
+const SERTAG_TABLE_SIZE = nextpow(2, 2 * NSERTAG_KEYS)
+
+struct SertagEmpty end
+const sertag_empty = SertagEmpty()
+
+struct SertagTable
+    keys::Memory{Any}
+    vals::Memory{Int32}
+end
+
+const sertag_table = let
+    keys = Memory{Any}(undef, SERTAG_TABLE_SIZE)
+    vals = Memory{Int32}(undef, SERTAG_TABLE_SIZE)
+    fill!(keys, sertag_empty)
+    @assume_effects :terminates_locally :noub @inbounds for i in Iterators.reverse(1:NSERTAG_KEYS)
+        key = TAGS[i]
+        loc = mod1(objectid(key), SERTAG_TABLE_SIZE)
+        while true
+            k = keys[loc]
+            if k === sertag_empty || k === key
+                keys[loc] = key
+                vals[loc] = Int32(i)
+                break
+            end
+            loc = mod1(loc + 1, SERTAG_TABLE_SIZE)
+        end
     end
-    return Int32(-1)
+    SertagTable(keys, vals)
+end
+
+@inline function sertag(@nospecialize(v))
+    (; keys, vals) = sertag_table
+    loc = mod1(objectid(v), SERTAG_TABLE_SIZE)
+    @assume_effects :terminates_locally :noub @inbounds while true
+        @inbounds k = keys[loc]
+        if k === v
+            return vals[loc]
+        elseif k === sertag_empty
+            return Int32(-1)
+        else
+            loc = mod1(loc + 1, SERTAG_TABLE_SIZE)
+        end
+    end
 end
 desertag(i::Int32) = @inbounds(TAGS[i])
 
@@ -112,7 +158,7 @@ const TUPLE_TAG = sertag(Tuple)
 const SIMPLEVECTOR_TAG = sertag(SimpleVector)
 const SYMBOL_TAG = sertag(Symbol)
 const INT8_TAG = sertag(Int8)
-const ARRAY_TAG = findfirst(==(Array), TAGS)%Int32
+const ARRAY_TAG = sertag(Array)
 const EXPR_TAG = sertag(Expr)
 const MODULE_TAG = sertag(Module)
 const METHODINSTANCE_TAG = sertag(Core.MethodInstance)
@@ -154,22 +200,65 @@ function write_as_tag(s::IO, tag)
 end
 
 # cycle handling
+_getcycle(s::AbstractSerializer, @nospecialize(x)) = get(s.table, x, -1)::Int
+_getcycle(s::Serializer, @nospecialize(x)) = get(s.cycle_table, IdKey(x), -1)
+_setcycle!(s::AbstractSerializer, @nospecialize(x), v::Int) = (s.table[x] = v; nothing)
+_setcycle!(s::Serializer, @nospecialize(x), v::Int) = (s.cycle_table[IdKey(x)] = v; nothing)
+
+_setbackref!(s::AbstractSerializer, slot::Int, @nospecialize(x)) = (s.table[slot] = x; nothing)
+function _setbackref!(s::Serializer, slot::Int, @nospecialize(x))
+    bt = s.backref_table
+    i = slot + 1
+    i > length(bt) && resize!(bt, max(i, 2 * length(bt) + 1))
+    @inbounds bt[i] = x
+    nothing
+end
+
+@noinline function __getbackref_error(id::Int)
+    error("""Inconsistent Serializer state when deserializing.
+            Attempt to access internal table with key $id failed.
+
+            This might occur if the Serializer contexts when serializing and deserializing are inconsistent.
+            In particular, if multiple serialize calls use the same Serializer object then
+            the corresponding deserialize calls should also use the same Serializer object.
+        """)
+end
+
+_getbackref(s::AbstractSerializer, id::Int) = get(() -> __getbackref_error(id), s.table, id)
+function _getbackref(s::Serializer, id::Int)
+    bt = s.backref_table
+    i = id + 1
+    (id < 0 || i > length(bt) || !isassigned(bt, i)) && __getbackref_error(id)
+    @inbounds return bt[i]
+end
+
+_sizehint_cycle!(s::AbstractSerializer, n::Integer) = (sizehint!(s.table, n); nothing)
+_sizehint_cycle!(s::Serializer, n::Integer) = (sizehint!(s.cycle_table, n; shrink=false); nothing)
+
+_sizehint_backref!(s::AbstractSerializer, n::Integer) = (sizehint!(s.table, n); nothing)
+_sizehint_backref!(s::Serializer, n::Integer) = (sizehint!(s.backref_table, n; shrink=false); nothing)
+
+function _emit_backref(io::IO, offs::Int)
+    if offs <= typemax(UInt16)
+        writetag(io, SHORTBACKREF_TAG)
+        write(io, UInt16(offs))
+    elseif offs <= typemax(Int32)
+        writetag(io, BACKREF_TAG)
+        write(io, Int32(offs))
+    else
+        writetag(io, LONGBACKREF_TAG)
+        write(io, Int64(offs))
+    end
+    nothing
+end
+
 function serialize_cycle(s::AbstractSerializer, @nospecialize(x))
-    offs = get(s.table, x, -1)::Int
+    offs = _getcycle(s, x)
     if offs != -1
-        if offs <= typemax(UInt16)
-            writetag(s.io, SHORTBACKREF_TAG)
-            write(s.io, UInt16(offs))
-        elseif offs <= typemax(Int32)
-            writetag(s.io, BACKREF_TAG)
-            write(s.io, Int32(offs))
-        else
-            writetag(s.io, LONGBACKREF_TAG)
-            write(s.io, Int64(offs))
-        end
+        _emit_backref(s.io, offs)
         return true
     end
-    s.table[x] = s.counter
+    _setcycle!(s, x, s.counter)
     s.counter += 1
     return false
 end
@@ -183,6 +272,13 @@ end
 function reset_state(s::AbstractSerializer)
     s.counter = 0
     empty!(s.table)
+    empty!(s.pending_refs)
+    s
+end
+function reset_state(s::Serializer)
+    s.counter = 0
+    empty!(s.cycle_table)
+    empty!(s.backref_table)
     empty!(s.pending_refs)
     s
 end
@@ -258,6 +354,17 @@ function serialize_array_data(s::IO, a)
     end
 end
 
+function _serialize_non_bits_elements!(s::AbstractSerializer, a)
+    _sizehint_cycle!(s, div(length(a), 4))  # prepare for lots of pointers
+    @inbounds for i in eachindex(a)
+        if isassigned(a, i)
+            serialize(s, a[i])
+        else
+            writetag(s.io, UNDEFREF_TAG)
+        end
+    end
+end
+
 function serialize(s::AbstractSerializer, a::Array)
     serialize_cycle(s, a) && return
     elty = eltype(a)
@@ -273,14 +380,7 @@ function serialize(s::AbstractSerializer, a::Array)
     if isbitstype(elty)
         serialize_array_data(s.io, a)
     else
-        sizehint!(s.table, div(length(a),4))  # prepare for lots of pointers
-        @inbounds for i in eachindex(a)
-            if isassigned(a, i)
-                serialize(s, a[i])
-            else
-                writetag(s.io, UNDEFREF_TAG)
-            end
-        end
+        _serialize_non_bits_elements!(s, a)
     end
 end
 
@@ -291,7 +391,7 @@ function serialize(s::AbstractSerializer, a::SubArray{T,N,A}) where {T,N,A<:Arra
     serialize_any(s, b)
 end
 
-serialize(s::AbstractSerializer, m::GenericMemory) = error("GenericMemory{:atomic} currently cannot be serialized")
+serialize(::AbstractSerializer, ::GenericMemory) = error("GenericMemory{:atomic} currently cannot be serialized")
 function serialize(s::AbstractSerializer, m::Memory)
     serialize_cycle_header(s, m) && return
     serialize(s, length(m))
@@ -299,14 +399,7 @@ function serialize(s::AbstractSerializer, m::Memory)
     if isbitstype(elty)
         serialize_array_data(s.io, m)
     else
-        sizehint!(s.table, div(length(m),4))  # prepare for lots of pointers
-        @inbounds for i in eachindex(m)
-            if isassigned(m, i)
-                serialize(s, m[i])
-            else
-                writetag(s.io, UNDEFREF_TAG)
-            end
-        end
+        _serialize_non_bits_elements!(s, m)
     end
 end
 
@@ -409,7 +502,7 @@ end
 # TODO: make this bidirectional, so objects can be sent back via the same key
 const object_numbers = WeakKeyDict()
 const obj_number_salt = Ref{UInt64}(0)
-function object_number(s::AbstractSerializer, @nospecialize(l))
+function object_number(::AbstractSerializer, @nospecialize(l))
     global obj_number_salt, object_numbers
     if haskey(object_numbers, l)
         return object_numbers[l]
@@ -420,9 +513,9 @@ function object_number(s::AbstractSerializer, @nospecialize(l))
     return ln::UInt64
 end
 
-lookup_object_number(s::AbstractSerializer, n::UInt64) = nothing
+lookup_object_number(::AbstractSerializer, ::UInt64) = nothing
 
-remember_object(s::AbstractSerializer, @nospecialize(o), n::UInt64) = nothing
+remember_object(::AbstractSerializer, @nospecialize(_), ::UInt64) = nothing
 
 function lookup_object_number(s::Serializer, n::UInt64)
     return get(s.known_object_data, n, nothing)
@@ -460,7 +553,7 @@ function serialize(s::AbstractSerializer, meth::Method)
         serialize(s, nothing)
     end
     if isdefined(meth, :recursion_relation)
-        serialize(s, method.recursion_relation)
+        serialize(s, meth.recursion_relation)
     else
         serialize(s, nothing)
     end
@@ -477,8 +570,68 @@ function serialize(s::AbstractSerializer, mt::Core.MethodTable)
     nothing
 end
 
-function serialize(s::AbstractSerializer, mc::Core.MethodCache)
+function serialize(::AbstractSerializer, ::Core.MethodCache)
     error("cannot serialize MethodCache objects")
+end
+
+# Only the (strong) parent links and the state bytes are serialized; the
+# weak intrusive child lists are rebuilt on deserialization by relinking
+# the source under its parents as if it were newly constructed (which also
+# re-inherits the parents' current cancellation state).
+function serialize(s::AbstractSerializer, src::Core.CancellationTokenSource)
+    serialize_cycle_header(s, src) && return
+    np = Int(src.nparents)
+    serialize(s, np % Int64)  # fixed width: streams are word-size independent
+    for i in 1:np
+        serialize(s, Base._cancel_parent(src, i))
+    end
+    serialize(s, @atomic src.state)
+    nothing
+end
+
+function deserialize(s::AbstractSerializer, ::Type{Core.CancellationTokenSource})
+    np = Int(deserialize(s)::Int64)
+    parents = Vector{Any}(undef, np)
+    for i in 1:np
+        parents[i] = deserialize(s)::Core.CancellationTokenSource
+    end
+    src = Core._new_cancel_source(parents...)::Core.CancellationTokenSource
+    deserialize_cycle(s, src)
+    state = deserialize(s)::UInt8
+    if state != 0x00
+        # reject severities the API cannot produce rather than letting a
+        # corrupt stream inject an unescalatable bogus level
+        if !(state == 0x1 || state == 0x3 || state == 0x4)
+            throw(ArgumentError("invalid cancellation severity $(repr(state)) in serialized CancellationTokenSource"))
+        end
+        # CAS-max with whatever the relinking inherited from the parents;
+        # severities only ever escalate
+        Base._raise_state!(src, state)
+    end
+    return src
+end
+
+# Core.WaitEntryN has a hidden variable-length slot tail that the generic
+# deserializer - which allocates only the fixed datatype size - cannot
+# reproduce (the GC would then scan a nonexistent tail). Its contents are
+# transient wait-registration state that does not round-trip: only the slot
+# count is written (plus a `nothing` task), and deserialization
+# reconstructs through the runtime allocator with fresh, free slots.
+function serialize(s::AbstractSerializer, w::Core.WaitEntryN)
+    serialize_cycle_header(s, w) && return
+    serialize(s, nothing)  # task: transient, never round-trips
+    serialize(s, Int64(w.nslots))
+    nothing
+end
+
+function deserialize(s::AbstractSerializer, ::Type{Core.WaitEntryN})
+    task = deserialize(s)::Union{Task, Nothing}
+    ns = Int(deserialize(s)::Int64)
+    0 <= ns <= typemax(UInt32) ||
+        throw(ArgumentError("invalid slot count $ns in serialized WaitEntryN"))
+    w = Base.WaitEntryN(task, ns)
+    deserialize_cycle(s, w)
+    return w
 end
 
 
@@ -493,11 +646,20 @@ function serialize(s::AbstractSerializer, linfo::Core.MethodInstance)
     nothing
 end
 
+function serialize(s::AbstractSerializer, @nospecialize(u::Union))
+    serialize_type(s, Union, false)
+    serialize(s, u.a)
+    serialize(s, u.b)
+end
+
 function serialize(s::AbstractSerializer, t::Task)
     serialize_cycle(s, t) && return
     if istaskstarted(t) && !istaskdone(t)
         error("cannot serialize a running Task")
     end
+    # Compiler-injected CodeInstances are process-local optimization metadata and are
+    # intentionally omitted. Other targets carry explicit Core.invoke semantics.
+    has_invoked = isdefined(t, :invoked) && !(getfield(t, :invoked) isa Core.CodeInstance)
     writetag(s.io, TASK_TAG)
     serialize(s, t.code)
     serialize(s, t.storage)
@@ -511,6 +673,10 @@ function serialize(s::AbstractSerializer, t::Task)
         serialize(s, t.result)
     end
     serialize(s, t._isexception)
+    serialize(s, has_invoked)
+    if has_invoked
+        serialize(s, getfield(t, :invoked))
+    end
 end
 
 function serialize(s::AbstractSerializer, g::GlobalRef)
@@ -519,7 +685,7 @@ function serialize(s::AbstractSerializer, g::GlobalRef)
 
         v = getglobal(g.mod, g.name)
         unw = unwrap_unionall(v)
-        if isa(unw,DataType) && v === unw.name.wrapper && should_send_whole_type(s, unw)
+        if isa(unw,DataType) && v === unw.name.wrapper && should_send_whole_type(unw)
             # handle references to types in Main by sending the whole type.
             # needed to be able to send nested functions (#15451).
             writetag(s.io, FULL_GLOBALREF_TAG)
@@ -551,12 +717,12 @@ function serialize_typename(s::AbstractSerializer, t::Core.TypeName)
     serialize(s, t.flags & 0x2 == 0x2) # .mutable
     serialize(s, Int32(length(primary.types) - t.n_uninitialized))
     serialize(s, t.max_methods)
-    ms = Base.matches_to_methods(Base._methods_by_ftype(Tuple{t.wrapper, Vararg}, -1, Base.get_world_counter()), t, nothing).ms
+    ms = Base.matches_to_methods(Base._methods_by_ftype(Tuple{t.wrapper, Vararg}, -1, Base.get_world_counter())::Vector, t, nothing).ms
     if t.singletonname !== t.name || !isempty(ms)
         serialize(s, t.singletonname)
         serialize(s, ms)
         serialize(s, t.max_args)
-        kws = Base.matches_to_methods(Base._methods_by_ftype(Tuple{typeof(Core.kwcall), Any, t.wrapper, Vararg}, -1, Base.get_world_counter()), t, nothing).ms
+        kws = Base.matches_to_methods(Base._methods_by_ftype(Tuple{typeof(Core.kwcall), Any, t.wrapper, Vararg}, -1, Base.get_world_counter())::Vector, t, nothing).ms
         if isempty(kws)
             writetag(s.io, UNDEFREF_TAG)
         else
@@ -569,7 +735,7 @@ function serialize_typename(s::AbstractSerializer, t::Core.TypeName)
 end
 
 # decide whether to send all data for a type (instead of just its name)
-function should_send_whole_type(s, t::DataType)
+function should_send_whole_type(t::DataType)
     tn = t.name
     # TODO improve somehow?
     # send whole type for anonymous functions in Main
@@ -585,7 +751,7 @@ function should_send_whole_type(s, t::DataType)
 end
 
 function serialize_type_data(s, @nospecialize(t::DataType))
-    whole = should_send_whole_type(s, t)
+    whole = should_send_whole_type(t)
     iswrapper = (t === unwrap_unionall(t.name.wrapper))
     if whole && iswrapper
         writetag(s.io, WRAPPER_DATATYPE_TAG)
@@ -691,6 +857,11 @@ function serialize(s::AbstractSerializer, x::Core.AddrSpace)
     write(s.io, Core.bitcast(UInt8, x))
 end
 
+function serialize(s::AbstractSerializer, x::Core.IntrinsicFunction)
+    serialize_type(s, typeof(x))
+    serialize(s, nameof(x))
+end
+
 function serialize_any(s::AbstractSerializer, @nospecialize(x))
     tag = sertag(x)
     if tag > 0
@@ -750,24 +921,27 @@ function writeheader(s::AbstractSerializer)
     nothing
 end
 
+# `io` is often not concretely typed, so `read` would not infer as `T`
+_read(io::IO, ::Type{T}) where {T} = read(io, T)::T
+
 function readheader(s::AbstractSerializer)
     # Tag already read
     io = s.io
-    m1 = read(io, UInt8)
-    m2 = read(io, UInt8)
+    m1 = _read(io, UInt8)
+    m2 = _read(io, UInt8)
     if m1 != UInt8('J') || m2 != UInt8('L')
         error("Unsupported serialization format (got header magic bytes $m1 $m2)")
     end
-    version    = read(io, UInt8)
-    flags      = read(io, UInt8)
-    reserved1  = read(io, UInt8)
-    reserved2  = read(io, UInt8)
-    reserved3  = read(io, UInt8)
+    version    = _read(io, UInt8)
+    flags      = _read(io, UInt8)
+    _reserved1 = _read(io, UInt8)
+    _reserved2 = _read(io, UInt8)
+    _reserved3 = _read(io, UInt8)
     endianflag = flags & 0x3
     wordflag   = (flags >> 2) & 0x3
-    wordsize = wordflag == 0 ? 4 :
-               wordflag == 1 ? 8 :
-               error("Unknown word size flag in header")
+    _wordsize = wordflag == 0 ? 4 :
+                wordflag == 1 ? 8 :
+                error("Unknown word size flag in header")
     endian_bom = endianflag == 0 ? 0x04030201 :
                  endianflag == 1 ? 0x01020304 :
                  error("Unknown endianness flag in header")
@@ -834,6 +1008,11 @@ Read a value written by [`serialize`](@ref). `deserialize` assumes the binary da
 `deserialize` is designed for simplicity and performance, and so does not validate
 the data read. Malformed data can result in process termination. The caller must ensure
 the integrity and correctness of data read from `stream`.
+
+!!! warning
+    `deserialize` is not secure against maliciously constructed data, which can execute
+    arbitrary code when deserialized. Never deserialize data received from an untrusted or
+    unauthenticated source.
 """
 deserialize(s::IO) = deserialize(Serializer(s))
 
@@ -848,12 +1027,12 @@ Open a file and deserialize its contents.
 deserialize(filename::AbstractString) = open(deserialize, filename)
 
 function deserialize(s::AbstractSerializer)
-    handle_deserialize(s, Int32(read(s.io, UInt8)::UInt8))
+    handle_deserialize(s, Int32(_read(s.io, UInt8)))
 end
 
 function deserialize_cycle(s::AbstractSerializer, @nospecialize(x))
     slot = pop!(s.pending_refs)
-    s.table[slot] = x
+    _setbackref!(s, slot, x)
     nothing
 end
 
@@ -861,24 +1040,11 @@ end
 #     slot = s.counter; s.counter += 1
 #     push!(s.pending_refs, slot)
 #     slot = pop!(s.pending_refs)
-#     s.table[slot] = x
+#     _setbackref!(s, slot, x)
 function resolve_ref_immediately(s::AbstractSerializer, @nospecialize(x))
-    s.table[s.counter] = x
+    _setbackref!(s, s.counter, x)
     s.counter += 1
     nothing
-end
-
-function gettable(s::AbstractSerializer, id::Int)
-    get(s.table, id) do
-        errmsg = """Inconsistent Serializer state when deserializing.
-            Attempt to access internal table with key $id failed.
-
-            This might occur if the Serializer contexts when serializing and deserializing are inconsistent.
-            In particular, if multiple serialize calls use the same Serializer object then
-            the corresponding deserialize calls should also use the same Serializer object.
-        """
-        error(errmsg)
-    end
 end
 
 # deserialize_ is an internal function to dispatch on the tag
@@ -886,18 +1052,18 @@ end
 # representations is fixed, so deserialize_ does not get extended.
 function handle_deserialize(s::AbstractSerializer, b::Int32)
     if b == 0
-        return desertag(Int32(read(s.io, UInt8)::UInt8))
+        return desertag(Int32(_read(s.io, UInt8)))
     end
     if b >= VALUE_TAGS
         return desertag(b)
     elseif b == TUPLE_TAG
-        return deserialize_tuple(s, Int(read(s.io, UInt8)::UInt8))
+        return deserialize_tuple(s, Int(_read(s.io, UInt8)))
     elseif b == SHORTBACKREF_TAG
-        id = read(s.io, UInt16)::UInt16
-        return gettable(s, Int(id))
+        id = _read(s.io, UInt16)
+        return _getbackref(s, Int(id))
     elseif b == BACKREF_TAG
-        id = read(s.io, Int32)::Int32
-        return gettable(s, Int(id))
+        id = _read(s.io, Int32)
+        return _getbackref(s, Int(id))
     elseif b == ARRAY_TAG
         return deserialize_array(s)
     elseif b == DATATYPE_TAG
@@ -921,20 +1087,20 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
     elseif b == SHARED_REF_TAG
         slot = s.counter; s.counter += 1
         obj = deserialize(s)
-        s.table[slot] = obj
+        _setbackref!(s, slot, obj)
         return obj
     elseif b == SYMBOL_TAG
-        return deserialize_symbol(s, Int(read(s.io, UInt8)::UInt8))
+        return deserialize_symbol(s, Int(_read(s.io, UInt8)))
     elseif b == SHORTINT64_TAG
-        return Int64(read(s.io, Int32)::Int32)
+        return Int64(_read(s.io, Int32))
     elseif b == EXPR_TAG
-        return deserialize_expr(s, Int(read(s.io, UInt8)::UInt8))
+        return deserialize_expr(s, Int(_read(s.io, UInt8)))
     elseif b == MODULE_TAG
         return deserialize_module(s)
     elseif b == STRING_TAG
-        return deserialize_string(s, Int(read(s.io, UInt8)::UInt8))
+        return deserialize_string(s, Int(_read(s.io, UInt8)))
     elseif b == LONGSTRING_TAG
-        return deserialize_string(s, Int(read(s.io, Int64)::Int64))
+        return deserialize_string(s, Int(_read(s.io, Int64)))
     elseif b == SIMPLEVECTOR_TAG
         return deserialize_svec(s)
     elseif b == GLOBALREF_TAG
@@ -944,45 +1110,45 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
         tn = unwrap_unionall(ty).name
         return GlobalRef(tn.module, tn.name)
     elseif b == LONGTUPLE_TAG
-        return deserialize_tuple(s, Int(read(s.io, Int32)::Int32))
+        return deserialize_tuple(s, Int(_read(s.io, Int32)))
     elseif b == LONGEXPR_TAG
-        return deserialize_expr(s, Int(read(s.io, Int32)::Int32))
+        return deserialize_expr(s, Int(_read(s.io, Int32)))
     elseif b == LONGBACKREF_TAG
-        id = read(s.io, Int64)::Int64
-        return gettable(s, Int(id))
+        id = _read(s.io, Int64)
+        return _getbackref(s, Int(id))
     elseif b == LONGSYMBOL_TAG
-        return deserialize_symbol(s, Int(read(s.io, Int32)::Int32))
+        return deserialize_symbol(s, Int(_read(s.io, Int32)))
     elseif b == HEADER_TAG
         readheader(s)
         return deserialize(s)
     elseif b == INT8_TAG
-        return read(s.io, Int8)
+        return _read(s.io, Int8)
     elseif b == INT8_TAG+1
-        return read(s.io, UInt8)
+        return _read(s.io, UInt8)
     elseif b == INT8_TAG+2
-        return read(s.io, Int16)
+        return _read(s.io, Int16)
     elseif b == INT8_TAG+3
-        return read(s.io, UInt16)
+        return _read(s.io, UInt16)
     elseif b == INT32_TAG
-        return read(s.io, Int32)
+        return _read(s.io, Int32)
     elseif b == INT8_TAG+5
-        return read(s.io, UInt32)
+        return _read(s.io, UInt32)
     elseif b == INT64_TAG
-        return read(s.io, Int64)
+        return _read(s.io, Int64)
     elseif b == INT8_TAG+7
-        return read(s.io, UInt64)
+        return _read(s.io, UInt64)
     elseif b == INT8_TAG+8
-        return read(s.io, Int128)
+        return _read(s.io, Int128)
     elseif b == INT8_TAG+9
-        return read(s.io, UInt128)
+        return _read(s.io, UInt128)
     elseif b == INT8_TAG+10
-        return read(s.io, Float16)
+        return _read(s.io, Float16)
     elseif b == INT8_TAG+11
-        return read(s.io, Float32)
+        return _read(s.io, Float32)
     elseif b == INT8_TAG+12
-        return read(s.io, Float64)
+        return _read(s.io, Float64)
     elseif b == INT8_TAG+13
-        return read(s.io, Char)
+        return _read(s.io, Char)
     elseif b == IDDICT_TAG
         slot = s.counter; s.counter += 1
         push!(s.pending_refs, slot)
@@ -990,7 +1156,7 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
         return deserialize_dict(s, t)
     end
     t = desertag(b)::DataType
-    if ismutabletype(t) && length(t.types) > 0  # manual specialization of fieldcount
+    if ismutabletype(t) && fieldcount(t) > 0
         slot = s.counter; s.counter += 1
         push!(s.pending_refs, slot)
     end
@@ -1007,11 +1173,17 @@ function deserialize_symbol(s::AbstractSerializer, len::Int)
     return sym
 end
 
-deserialize_tuple(s::AbstractSerializer, len) = ntupleany(i->deserialize(s), len)
+function deserialize_tuple(s::AbstractSerializer, len)
+    len == 0 && return ()
+    Base.Cartesian.@nexprs 10 i -> begin
+        len == i && return (Base.Cartesian.@ntuple i _ -> deserialize(s))
+    end
+    return ntupleany(_ -> deserialize(s), len)
+end
 
 function deserialize_svec(s::AbstractSerializer)
-    n = read(s.io, Int32)
-    svec(Any[ deserialize(s) for i=1:n ]...)
+    n = _read(s.io, Int32)
+    svec(Any[ deserialize(s) for _=1:n ]...)
 end
 
 function deserialize_module(s::AbstractSerializer)
@@ -1039,7 +1211,7 @@ function deserialize_module(s::AbstractSerializer)
 end
 
 function deserialize(s::AbstractSerializer, ::Type{Method})
-    lnumber = read(s.io, UInt64)
+    lnumber = _read(s.io, UInt64)
     meth = lookup_object_number(s, lnumber)
     if meth !== nothing
         meth = meth::Method
@@ -1058,6 +1230,7 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
     if syms isa SimpleVector
         # < v1.2
         _ambig = deserialize(s)
+        slot_syms = nothing
     else
         slot_syms = syms::String
     end
@@ -1116,10 +1289,12 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
             end
             meth.source = template
             meth.debuginfo = template.debuginfo
-            if !@isdefined(slot_syms)
+            if slot_syms === nothing
                 slot_syms = ccall(:jl_compress_argnames, Ref{String}, (Any,), meth.source.slotnames)
             end
         end
+        # pre-v1.2 streams carry no slot names, so they can only be recovered from the source
+        slot_syms === nothing && error("cannot deserialize method `$name` without source from a pre-v1.2 stream")
         meth.slot_syms = slot_syms
         if generator !== nothing
             meth.generator = generator
@@ -1130,7 +1305,7 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
         if !is_for_opaque_closure
             mt = Core.methodtable
             if nothing === ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, Base.get_world_counter()) # XXX: quite sketchy?
-                ccall(:jl_method_table_insert, Cvoid, (Any, Any, Ptr{Cvoid}), mt, meth, C_NULL)
+                ccall(:jl_method_table_insert, Cvoid, (Any, Any), mt, meth)
             end
         end
         remember_object(s, meth, lnumber)
@@ -1148,14 +1323,14 @@ function deserialize(s::AbstractSerializer, ::Type{Core.MethodInstance})
     linfo = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, (Ptr{Cvoid},), C_NULL)
     deserialize_cycle(s, linfo)
     if format_version(s) < 28
-        tag = Int32(read(s.io, UInt8)::UInt8)
+        tag = Int32(_read(s.io, UInt8))
         if tag != UNDEFREF_TAG
             code = handle_deserialize(s, tag)::CodeInfo
             ci = ccall(:jl_new_codeinst_for_uninferred, Ref{CodeInstance}, (Any, Any), linfo, code)
             @atomic linfo.cache = ci
         end
     end
-    tag = Int32(read(s.io, UInt8)::UInt8)
+    tag = Int32(_read(s.io, UInt8))
     if tag != UNDEFREF_TAG
         # for reading files prior to v1.2
         handle_deserialize(s, tag)
@@ -1223,15 +1398,16 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
             end
         end
     end
-    if current_module[] !== nothing
-        map!(x->symbol_to_globalref(x, current_module[]), code)
+    cm = current_module[]
+    if cm !== nothing
+        map!(x->symbol_to_globalref(x, cm), code)
     end
     _x = deserialize(s)
     have_debuginfo = _x isa Core.DebugInfo
     if have_debuginfo
         ci.debuginfo = _x
     else
-        codelocs = _x::Vector{Int32}
+        _codelocs = _x::Vector{Int32}
         # TODO: convert codelocs to debuginfo format?
     end
     _x = deserialize(s)
@@ -1245,7 +1421,7 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
     end
     ci.ssavaluetypes = _x
     if pre_12
-        linetable = deserialize(s)
+        _linetable = deserialize(s)
         # TODO: convert linetable to debuginfo format?
     end
     ssaflags = deserialize(s)
@@ -1264,7 +1440,7 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
             ci.method_for_inference_limit_heuristics = deserialize(s)
         end
         if !have_debuginfo # pre v1.11 format
-            linetable = deserialize(s)
+            _linetable = deserialize(s)
             # TODO: convert linetable to debuginfo format?
         end
     end
@@ -1336,6 +1512,32 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
         ci.inlining_cost = deserialize(s)::UInt16
     end
     ci.debuginfo = NullDebugInfo
+    hoist_returned_calls!(ci)
+    return ci
+end
+
+# Lowering before v1.12 put the creation of a generic function directly in a `return`,
+# which `deserialize_expr` rewrites into a `Core.define_method` call in place. Since a
+# `return` value must be an argument, move such a call into a statement of its own. The
+# statement is appended so that no SSA value or label needs renumbering.
+function hoist_returned_calls!(ci::CodeInfo)
+    code = ci.code
+    for i in 1:length(code)
+        stmt = code[i]
+        isa(stmt, ReturnNode) && isdefined(stmt, :val) || continue
+        val = stmt.val
+        isa(val, Expr) && val.head === :call || continue
+        n = length(code)
+        push!(code, val, ReturnNode(SSAValue(n + 1)))
+        code[i] = GotoNode(n + 1)
+        push!(ci.ssaflags, 0x00000000, 0x00000000)
+        ssavaluetypes = ci.ssavaluetypes
+        if isa(ssavaluetypes, Int)
+            ci.ssavaluetypes = ssavaluetypes + 2
+        else
+            push!(ssavaluetypes::Vector{Any}, Any, Any)
+        end
+    end
     return ci
 end
 
@@ -1359,7 +1561,7 @@ function deserialize_array(s::AbstractSerializer)
     if isa(d1, Int32) || isa(d1, Int64)
         if elty !== Bool && isbitstype(elty)
             a = Vector{elty}(undef, d1)
-            s.table[slot] = a
+            _setbackref!(s, slot, a)
             return read!(s.io, a)
         end
         dims = (Int(d1),)
@@ -1374,7 +1576,7 @@ function deserialize_array(s::AbstractSerializer)
             A = Array{Bool, length(dims)}(undef, dims)
             i = 1
             while i <= n
-                b = read(s.io, UInt8)::UInt8
+                b = _read(s.io, UInt8)
                 v = (b >> 7) != 0
                 count = b & 0x7f
                 nxt = i + count
@@ -1386,19 +1588,19 @@ function deserialize_array(s::AbstractSerializer)
         else
             A = read!(s.io, Array{elty}(undef, dims))
         end
-        s.table[slot] = A
+        _setbackref!(s, slot, A)
         return A
     end
     A = Array{elty, length(dims)}(undef, dims)
-    s.table[slot] = A
-    sizehint!(s.table, s.counter + div(length(A)::Int,4))
+    _setbackref!(s, slot, A)
+    _sizehint_backref!(s, s.counter + div(length(A)::Int,4))
     deserialize_fillarray!(A, s)
     return A
 end
 
 function deserialize_fillarray!(A::Union{Array{T},Memory{T}}, s::AbstractSerializer) where {T}
     for i = eachindex(A)
-        tag = Int32(read(s.io, UInt8)::UInt8)
+        tag = Int32(_read(s.io, UInt8))
         if tag != UNDEFREF_TAG
             @inbounds A[i] = handle_deserialize(s, tag)
         end
@@ -1415,7 +1617,7 @@ function deserialize(s::AbstractSerializer, X::Type{Memory{T}} where T)
         if X === Memory{Bool}
             i = 1
             while i <= n
-                b = read(s.io, UInt8)::UInt8
+                b = _read(s.io, UInt8)
                 v = (b >> 7) != 0
                 count = b & 0x7f
                 nxt = i + count
@@ -1427,12 +1629,12 @@ function deserialize(s::AbstractSerializer, X::Type{Memory{T}} where T)
         else
             A = read!(s.io, A)::X
         end
-        s.table[slot] = A
+        _setbackref!(s, slot, A)
         return A
     end
     A = X(undef, n)
-    s.table[slot] = A
-    sizehint!(s.table, s.counter + div(n, 4))
+    _setbackref!(s, slot, A)
+    _sizehint_backref!(s, s.counter + div(n, 4))
     deserialize_fillarray!(A, s)
     return A
 end
@@ -1440,26 +1642,71 @@ end
 function deserialize(s::AbstractSerializer, X::Type{MemoryRef{T}} where T)
     x = Core.memoryref(deserialize(s))::X
     i = deserialize(s)::Int
-    i == 2 || (x = Core.memoryref(x, i, true))
+    i == 1 || (x = Core.memoryrefnew(x, i, true))
     return x::X
 end
 
 function deserialize(s::AbstractSerializer, X::Type{Core.AddrSpace{M}} where M)
-    Core.bitcast(X, read(s.io, UInt8))
+    Core.bitcast(X, _read(s.io, UInt8))
+end
+
+function deserialize(s::AbstractSerializer, ::Type{Core.IntrinsicFunction})
+    name = deserialize(s)::Symbol
+    return getfield(Core.Intrinsics, name)::Core.IntrinsicFunction
 end
 
 function deserialize_expr(s::AbstractSerializer, len)
     e = Expr(:temp)
     resolve_ref_immediately(s, e)
     e.head = deserialize(s)::Symbol
-    e.args = Any[ deserialize(s) for i = 1:len ]
+    e.args = Any[ deserialize(s) for _ = 1:len ]
+
+    # Rewrite old :method expressions to define_method calls
+    if e.head === :method
+        mod = current_module[]
+        if mod === nothing
+            # No current module context, keep the :method expression and hope for the best
+            # This shouldn't happen in practice for deserialization of top-level code
+            return e
+        end
+
+        if len == 1
+            # Short form: (:method name) → (call Core.define_method module (inert name))
+            name = e.args[1]
+            if name isa GlobalRef
+                # Extract module and name from GlobalRef
+                mod_ref = name.mod
+                sym = name.name
+                e = Expr(:call, GlobalRef(Core, :define_method), mod_ref, QuoteNode(sym))
+            else
+                # Simple symbol - use the current module
+                e = Expr(:call, GlobalRef(Core, :define_method), mod, QuoteNode(name))
+            end
+        elseif len == 3
+            # Long form: (:method name_or_mt sigtype code) → (call Core.define_method module name_or_mt sigtype code)
+            name_or_mt = e.args[1]
+            sigtype = e.args[2]
+            code = e.args[3]
+            if name_or_mt isa Symbol
+                name_or_mt = QuoteNode(name_or_mt)
+                e = Expr(:call, GlobalRef(Core, :define_method), mod, name_or_mt, sigtype, code)
+            elseif name_or_mt isa GlobalRef
+                mod_ref = name_or_mt.mod
+                sym = name_or_mt.name
+                e = Expr(:call, GlobalRef(Core, :define_method), mod_ref, QuoteNode(sym), sigtype, code)
+            else
+                # name_or_mt is already something else (like false or a method table)
+                e = Expr(:call, GlobalRef(Core, :define_method), mod, name_or_mt, sigtype, code)
+            end
+        end
+    end
     e
 end
 
 module __deserialized_types__ end
 
 function deserialize(s::AbstractSerializer, ::Type{Core.TypeName})
-    number = read(s.io, UInt64)
+    number = _read(s.io, UInt64)
     return deserialize_typename(s, number)
 end
 
@@ -1511,16 +1758,16 @@ function deserialize_typename(s::AbstractSerializer, number)
         end
     end
 
-    tag = Int32(read(s.io, UInt8)::UInt8)
+    tag = Int32(_read(s.io, UInt8))
     if tag != UNDEFREF_TAG
         mtname = handle_deserialize(s, tag)
-        defs = deserialize(s)
+        _defs = deserialize(s)
         maxa = deserialize(s)::Union{Int,Int32}
         if makenew
             tn.singletonname = mtname
             setfield!(tn, :max_args, Int32(maxa), :monotonic)
         end
-        tag = Int32(read(s.io, UInt8)::UInt8)
+        tag = Int32(_read(s.io, UInt8))
         if tag != UNDEFREF_TAG
             kws = handle_deserialize(s, tag)
             if makenew && !(kws isa Vector{Method})
@@ -1545,7 +1792,7 @@ function deserialize_datatype(s::AbstractSerializer, full::Bool)
     if isa(ty,DataType) && isempty(ty.parameters)
         t = ty
     else
-        np = Int(read(s.io, Int32)::Int32)
+        np = Int(_read(s.io, Int32))
         if np == 0
             t = unwrap_unionall(ty)
         elseif ty === Tuple
@@ -1559,27 +1806,27 @@ function deserialize_datatype(s::AbstractSerializer, full::Bool)
             elseif np == 4
                 t = Tuple{deserialize(s), deserialize(s), deserialize(s), deserialize(s)}
             else
-                t = Tuple{Any[ deserialize(s) for i=1:np ]...}
+                t = Tuple{Any[ deserialize(s) for _=1:np ]...}
             end
         else
             t = ty
-            for i = 1:np
+            for _ = 1:np
                 t = t{deserialize(s)}
             end
         end
     end
-    s.table[slot] = t
+    _setbackref!(s, slot, t)
     return t
 end
 
 function deserialize(s::AbstractSerializer, ::Type{UnionAll})
-    form = read(s.io, UInt8)
+    form = _read(s.io, UInt8)
     if form == 0
         var = deserialize(s)
         body = deserialize(s)
         return UnionAll(var, body)
     else
-        n = read(s.io, Int16)
+        n = _read(s.io, Int16)
         t = deserialize(s)::DataType
         w = t.name.wrapper
         k = 0
@@ -1598,7 +1845,8 @@ function deserialize(s::AbstractSerializer, ::Type{UnionAll})
 end
 
 function deserialize(s::AbstractSerializer, ::Type{Task})
-    t = Task(()->nothing)
+    # The task code is replaced below, so prevent attaching invoke metadata for the dummy closure.
+    t = Task(Base.inferencebarrier(()->nothing))
     deserialize_cycle(s, t)
     t.code = deserialize(s)
     t.storage = deserialize(s)
@@ -1612,7 +1860,7 @@ function deserialize(s::AbstractSerializer, ::Type{Task})
     else
         @assert false
     end
-    t.result = deserialize(s)
+    setfield!(t, :result, deserialize(s))
     exc = deserialize(s)
     if exc === nothing
         t._isexception = false
@@ -1620,7 +1868,10 @@ function deserialize(s::AbstractSerializer, ::Type{Task})
         t._isexception = exc
     else
         t._isexception = true
-        t.result = exc
+        setfield!(t, :result, exc)
+    end
+    if format_version(s) >= 31 && (deserialize(s)::Bool)
+        setfield!(t, :invoked, deserialize(s))
     end
     t
 end
@@ -1633,14 +1884,14 @@ end
 
 # default DataType deserializer
 function deserialize(s::AbstractSerializer, t::DataType)
-    nf = length(t.types)
+    nf = fieldcount(t)
     if isprimitivetype(t)
         return read(s.io, t)
     elseif ismutabletype(t)
         x = ccall(:jl_new_struct_uninit, Any, (Any,), t)
         deserialize_cycle(s, x)
         for i in 1:nf
-            tag = Int32(read(s.io, UInt8)::UInt8)
+            tag = Int32(_read(s.io, UInt8))
             if tag != UNDEFREF_TAG
                 ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), x, i-1, handle_deserialize(s, tag))
             end
@@ -1652,7 +1903,7 @@ function deserialize(s::AbstractSerializer, t::DataType)
         na = nf
         vflds = Vector{Any}(undef, nf)
         for i in 1:nf
-            tag = Int32(read(s.io, UInt8)::UInt8)
+            tag = Int32(_read(s.io, UInt8))
             if tag != UNDEFREF_TAG
                 f = handle_deserialize(s, tag)
                 na >= i && (vflds[i] = f)
@@ -1665,10 +1916,10 @@ function deserialize(s::AbstractSerializer, t::DataType)
 end
 
 function deserialize_dict(s::AbstractSerializer, T::Type{<:AbstractDict})
-    n = read(s.io, Int32)
+    n = _read(s.io, Int32)
     t = T(); sizehint!(t, n)
     deserialize_cycle(s, t)
-    for i = 1:n
+    for _ = 1:n
         k = deserialize(s)
         v = deserialize(s)
         t[k] = v
@@ -1682,7 +1933,7 @@ end
 
 deserialize(s::AbstractSerializer, ::Type{BigInt}) = parse(BigInt, deserialize(s), base = 62)
 
-function deserialize(s::AbstractSerializer, t::Type{Regex})
+function deserialize(s::AbstractSerializer, ::Type{Regex})
     pattern = deserialize(s)
     compile_options = deserialize(s)
     match_options = deserialize(s)
@@ -1708,10 +1959,10 @@ end
 function deserialize(s::AbstractSerializer, ::Type{Base.StackTraces.StackFrame})
     func = deserialize(s)
     file = deserialize(s)
-    line = read(s.io, Int)
-    from_c = read(s.io, Bool)
-    inlined = read(s.io, Bool)
-    pointer = read(s.io, UInt64)
+    line = _read(s.io, Int)
+    from_c = _read(s.io, Bool)
+    inlined = _read(s.io, Bool)
+    pointer = _read(s.io, UInt64)
     return Base.StackTraces.StackFrame(func, file, line, nothing, from_c, inlined, pointer)
 end
 

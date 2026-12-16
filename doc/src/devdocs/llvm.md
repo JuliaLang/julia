@@ -46,9 +46,13 @@ and therefore its arguments must be statically typed.
 
 ### [Alias Analysis](@id LLVM-Alias-Analysis)
 
-Julia currently uses LLVM's [Type Based Alias Analysis](https://llvm.org/docs/LangRef.html#tbaa-metadata).
-To find the comments that document the inclusion relationships, look for `static MDNode*` in
-`src/codegen.cpp`.
+Julia emits two orthogonal kinds of alias metadata: LLVM's
+[Type Based Alias Analysis](https://llvm.org/docs/LangRef.html#tbaa-metadata) describes the
+layout/type of the data at a location (see `jl_tbaacache_t` in `src/codegen.cpp` for the
+inclusion relationships), while `!alias.scope`/`!noalias` metadata describes the disjoint
+memory regions (GC frame, stack, heap data, constant, coverage counters; see
+`jl_noaliascache_t`). Codegen tracks both together in `jl_aliasinfo_t`, with some standard
+pairings precomputed in `jl_aliascache_t`.
 
 The `-O` option enables LLVM's [Basic Alias Analysis](https://llvm.org/docs/AliasAnalysis.html#the-basic-aa-pass).
 
@@ -64,10 +68,14 @@ LLVM_VER = 13.0.0
 Besides the LLVM release numerals, you can also use `DEPS_GIT = llvm` in combination with
 `USE_BINARYBUILDER_LLVM = 0` to build against the latest development version of LLVM.
 
+When changing the LLVM major version, the cpufeatures generated headers must also be
+regenerated to pick up new CPUs and features. See [Upgrading LLVM](@ref) in the
+system image documentation for the procedure.
+
 You can also specify to build a debug version of LLVM, by setting either `LLVM_DEBUG = 1` or
 `LLVM_DEBUG = Release` in your `Make.user` file. The former will be a fully unoptimized build
 of LLVM and the latter will produce an optimized build of LLVM. Depending on your needs the
-latter will suffice and it quite a bit faster. If you use `LLVM_DEBUG = Release` you will also
+latter will suffice and it is quite a bit faster. If you use `LLVM_DEBUG = Release` you will also
 want to set `LLVM_ASSERTIONS = 1` to enable diagnostics for different passes. Only `LLVM_DEBUG = 1`
 implies that option by default.
 
@@ -296,6 +304,8 @@ First, only the following address space casts are allowed:
   others. However, do note that the optimizer has broad license to not root
   such a value. It is never safe to have a value in address space 0 in any part
   of the program if it is (or is derived from) a value that requires a GC root.
+  A pointer that has to become a GC root is converted with the
+  `julia.pointer_to_objref` intrinsic described below instead.
 - Tracked->Derived: This is the standard decay route for interior values. The placement
   pass will look for these to identify the base pointer for any use.
 - Tracked->CalleeRooted: Addrspace CalleeRooted serves merely as a hint that a GC root is not
@@ -303,7 +313,7 @@ First, only the following address space casts are allowed:
   pointers should generally be storable to a GC slot, even in this address space.
 
 Now let us consider what constitutes a use:
-- Loads whose loaded values is in one of the address spaces
+- Loads whose loaded values are in one of the address spaces
 - Stores of a value in one of the address spaces to a location
 - Stores to a pointer in one of the address spaces
 - Calls for which a value in one of the address spaces is an operand
@@ -378,6 +388,24 @@ value is still tracked by the system. I.e. it is not valid to attempt to use the
 result of this operation to establish a global root - the optimizer may have
 already dropped the value.
 
+### Supporting [`unsafe_pointer_to_objref`](@ref)
+
+[`unsafe_pointer_to_objref`](@ref) does the opposite. It takes a raw pointer and establishes
+GC ownership at the return of the function.
+Note that this is not the same as an address space cast from 0 to Tracked.
+In particular, an address space cast is not associated with a well-defined program point.
+As such, such an address space cast does not establish rooting (i.e. it is only allowed
+on pointers that are *legal* to use in GC slots, but that will be rooted externally for
+all uses of the result from such an address space cast).
+To address this, we introduce yet another intrinsic:
+```llvm
+declare ptr addrspace(10) @julia.pointer_to_objref(ptr)
+```
+The compiler will take care of rooting this object from the point of execution
+of the intrinsic. The caller remains responsible for the object being alive when the call is made.
+Note that in particular `@julia.pointer_to_objref(@julia.pointer_from_objref(%obj))` is not
+legal without additional external rooting.
+
 ### Keeping values alive in the absence of uses
 
 In certain cases it is necessary to keep an object alive, even though there is
@@ -391,8 +419,7 @@ void @llvm.julia.gc_preserve_end(token)
 ```
 (The `llvm.` in the name is required in order to be able to use the `token`
 type). The semantics of these intrinsics are as follows:
-At any safepoint that is dominated by a `gc_preserve_begin` call, but that is not
-not dominated by a corresponding `gc_preserve_end` call (i.e. a call whose argument
+At any safepoint that is dominated by a `gc_preserve_begin` call, but that is not dominated by a corresponding `gc_preserve_end` call (i.e. a call whose argument
 is the token returned by a `gc_preserve_begin` call), the values passed as
 arguments to that `gc_preserve_begin` will be kept live. Note that the
 `gc_preserve_begin` still counts as a regular use of those values, so the

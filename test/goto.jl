@@ -2,6 +2,9 @@
 
 # Basic goto tests
 
+# `msg` is flisp's diagnostic; JuliaLowering's are tested separately in JuliaLowering
+is_lowering_error(msg, lwr) = Meta.isexpr(lwr, :error)
+
 function goto_test1()
     @goto a
     return false
@@ -13,10 +16,10 @@ end
 
 @test eval(:(@label a)) === nothing
 
-@test Expr(:error, "label \"a\" referenced but not defined") ==
-    Meta.lower(@__MODULE__, :(@goto a))
+@test is_lowering_error("label \"a\" referenced but not defined",
+    Meta.lower(@__MODULE__, :(@goto a)))
 
-@test Expr(:error, "label \"a\" defined multiple times") ==
+@test is_lowering_error("label \"a\" defined multiple times",
     Meta.lower(@__MODULE__, quote
         function goto_test2()
             @goto a
@@ -24,18 +27,18 @@ end
             @label a
             return
         end
-    end)
+    end))
 
 
-@test Expr(:error, "label \"a\" referenced but not defined") ==
+@test is_lowering_error("label \"a\" referenced but not defined",
     Meta.lower(@__MODULE__, quote
         function goto_test3()
             @goto a
             return
         end
-    end)
+    end))
 
-@test Expr(:error, "misplaced label") ==
+@test is_lowering_error("misplaced label",
     Meta.lower(@__MODULE__, quote
         function goto_test4()
             @goto a
@@ -44,7 +47,7 @@ end
             catch
             end
         end
-    end)
+    end))
 
 
 # test that labels in macros are reassigned if unescaped
@@ -58,14 +61,14 @@ macro goto_test5_macro3()
     return esc(:(@label a))
 end
 
-@test Expr(:error, "label \"a\" referenced but not defined") ==
+@test is_lowering_error("label \"a\" referenced but not defined",
     Meta.lower(@__MODULE__, quote
         function goto_test5_1()
             @goto a
             @goto_test5_macro1
             return
         end
-    end)
+    end))
 
 let e = Meta.lower(@__MODULE__, quote
         function goto_test5_2()
@@ -75,7 +78,6 @@ let e = Meta.lower(@__MODULE__, quote
         end
     end)
     @test (e::Expr).head === :error
-    @test occursin(r"label \"#\d+#a\" referenced but not defined", e.args[1])
 end
 
 function goto_test5_3()
@@ -87,18 +89,52 @@ end
 @test goto_test5_3()
 
 
-@test Expr(:error, "goto from a try/finally block is not permitted around $(@__FILE__):$(3 + @__LINE__)") ==
-    Meta.lower(@__MODULE__, quote
+# Test that symbolicgoto (new syntax version) from try/catch/else with finally is an error
+let lowered = Meta.lower(@__MODULE__, quote
         function goto_test6()
             try
-                @goto a
+                $(Expr(:symbolicgoto, :a))
             finally
             end
-            @label a
+            $(Expr(:symboliclabel, :a))
             return
         end
     end)
+    @test lowered.head === :error
+    @test occursin("`goto` out of a `try` block is not permitted with `finally`", lowered.args[1])
+end
 
+let lowered = Meta.lower(@__MODULE__, quote
+        function goto_test6_catch()
+            try
+                error()
+            catch
+                $(Expr(:symbolicgoto, :a))
+            finally
+            end
+            $(Expr(:symboliclabel, :a))
+            return
+        end
+    end)
+    @test lowered.head === :error
+    @test occursin("`goto` out of a `catch` block is not permitted with `finally`", lowered.args[1])
+end
+
+let lowered = Meta.lower(@__MODULE__, quote
+        function goto_test6_else()
+            try
+            catch
+            else
+                $(Expr(:symbolicgoto, :a))
+            finally
+            end
+            $(Expr(:symboliclabel, :a))
+            return
+        end
+    end)
+    @test lowered.head === :error
+    @test occursin("`goto` out of an `else` block is not permitted with `finally`", lowered.args[1])
+end
 
 function goto_test6()
     @goto a
@@ -236,7 +272,7 @@ end
 @test block_break_test5(-1) == -1
 
 # Error: cannot use @goto to jump to @label block
-@test Expr(:error, "cannot use @goto to jump to @label block \"myblock\"") ==
+@test is_lowering_error("cannot use @goto to jump to @label block \"myblock\"",
     Meta.lower(@__MODULE__, quote
         function block_break_test_error1()
             @goto myblock
@@ -244,7 +280,7 @@ end
                 42
             end
         end
-    end)
+    end))
 
 # Break with value DOES work for labeled loops (returns the value)
 function block_break_value_from_loop()
@@ -255,7 +291,7 @@ end
 @test block_break_value_from_loop() == 42
 
 # Error: duplicate label (symbolicblock and symboliclabel)
-@test Expr(:error, "label \"foo\" defined multiple times") ==
+@test is_lowering_error("label \"foo\" defined multiple times",
     Meta.lower(@__MODULE__, quote
         function block_break_test_error3()
             @label foo begin
@@ -263,7 +299,7 @@ end
             end
             @label foo
         end
-    end)
+    end))
 
 # Nested block breaks
 function block_break_nested()
@@ -513,13 +549,14 @@ end
 # i=3, j=2: k=1->321, k=2 skipped, k=3 continue outer
 @test combined_triple_nested() == [111, 121, 211, 221, 311, 321]
 
-# Unlabeled block inside labeled loop - break should exit the inner block, not the loop
-function unlabeled_block_in_labeled_loop()
+# Anonymous @label block (1-arg form) inside labeled loop
+# break should exit the inner @label block, not the loop
+function anon_block_in_labeled_loop()
     result = Int[]
     @label outer for i in 1:3
-        x = @label _ begin
+        x = @label begin
             if i == 2
-                break _ 100  # break out of unlabeled block with value
+                break _ 100  # break out of anonymous block with value
             end
             i * 10
         end
@@ -531,11 +568,85 @@ function unlabeled_block_in_labeled_loop()
     end
     result
 end
-@test unlabeled_block_in_labeled_loop() == [10, 11, 100, 30, 31]
+@test anon_block_in_labeled_loop() == [10, 11, 100, 30, 31]
 
-# Nested `_` labels should error - `_` doesn't get special treatment
-@test_throws "label \"_\" defined multiple times" @eval @label _ begin
-    @label _ begin
-        break _ 42
+# break / break _ / break _ nothing are all equivalent in @label blocks
+function break_equivalence_test()
+    @test (@label begin; break; error("unreachable"); end) === nothing
+    @test (@label begin; break _; error("unreachable"); end) === nothing
+    @test (@label begin; break _ nothing; error("unreachable"); end) === nothing
+    @test (@label begin; break _ 42; error("unreachable"); end) == 42
+end
+break_equivalence_test()
+
+# @label block inside loop: break exits the @label block, not the loop
+function break_exits_innermost_label()
+    result = Int[]
+    for i in 1:3
+        @label begin
+            if i == 2
+                break  # exits @label block, NOT the for loop
+            end
+            push!(result, i)
+        end
+    end
+    result
+end
+@test break_exits_innermost_label() == [1, 3]
+
+# Nested @label blocks (inner shadows outer)
+function nested_anon_label_blocks()
+    x = @label begin
+        y = @label begin
+            break _ 10
+        end
+        break _ y + 5
+    end
+    x
+end
+@test nested_anon_label_blocks() == 15
+
+# @label _ and @label _ body are errors
+@test_throws "use `@label expr` for anonymous blocks; `@label _` is not allowed" @eval @label _
+@test_throws "use `@label expr` for anonymous blocks; `@label _ expr` is not allowed" @eval @label _ begin
+    42
+end
+
+# Plain break inside named @label block is disallowed
+@test is_lowering_error("plain `break` inside `@label blk` block is disallowed; use `break blk` to exit the block",
+    Meta.lower(@__MODULE__, quote
+        function break_in_named_block()
+            for i in 1:3
+                @label blk begin
+                    break
+                end
+            end
+        end
+    end))
+
+# continue inside anonymous @label block is disallowed
+@test is_lowering_error("`continue` inside an anonymous `@label` block is not allowed",
+    Meta.lower(@__MODULE__, quote
+        function continue_in_label_block()
+            for i in 1:3
+                @label begin
+                    continue
+                end
+            end
+        end
+    end))
+
+# issue #61129 - @goto into a while loop with break should not error
+function goto_into_while_break()
+    @goto foo
+    while true
+        @label foo
+        break
     end
 end
+@test goto_into_while_break() === nothing
+
+# empty label
+@test Core.eval(@__MODULE__,
+                Expr(:symbolicblock, Symbol(""),
+                     Expr(:break, Symbol(""), 1))) == 1

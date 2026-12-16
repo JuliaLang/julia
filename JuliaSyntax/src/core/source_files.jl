@@ -88,7 +88,7 @@ source_location(x) = source_location(sourcefile(x), first_byte(x))
 """
     sourcetext(x)
 
-Get the full source text syntax object `x`
+Get the full source text of syntax object `x`
 """
 function sourcetext(x)
     view(sourcefile(x), byte_range(x))
@@ -286,11 +286,11 @@ function _print_marker_line(io, prefix_str, str, underline, singleline, color,
         indent = "#" * (first(indent) == '\t' ? indent : indent[nextind(indent,1):end])
     end
 
-    midchar = '─'
     startstr, endstr, singlestart = underline ? ("└","┘","╙") : ("┌","┐","╓")
 
     markline =
     if singleline
+        !(note isa AbstractString) && w < 2 ? string(indent, "⊔") :
         w == 0 ? string(indent, startstr)    :
         w == 1 ? string(indent, singlestart) :
                  string(indent, startstr, repeat('─', w-2), endstr)

@@ -5,7 +5,7 @@
 using Random
 using Base: remove_linenums!
 
-using_JuliaSyntax = parentmodule(Core._parse) != Core.Compiler
+using_JuliaSyntax = parentmodule(Core._parse) != Base
 
 macro test_parseerror(str, msg)
     if using_JuliaSyntax
@@ -18,8 +18,9 @@ macro test_parseerror(str, msg)
     return ex
 end
 
+# `msg` is flisp's diagnostic; JuliaLowering's are tested separately in JuliaLowering
 macro test_loweringerror(ex, msg, opt=nothing)
-    code = :(@test Meta.lower(@__MODULE__, $(esc(ex))) == Expr(:error, $(esc(msg))))
+    code = :(@test Meta.isexpr(Meta.lower(@__MODULE__, $(esc(ex))), :error))
     code.args[2] = __source__
     if opt === :broken
         code.args[1] = :var"@test_broken"
@@ -56,7 +57,8 @@ end
 # issue #9704
 let a = :a
     @test :(try catch $a end) == :(try catch a end)
-    @test :(module $a end) == :(module a end)
+    @test_broken :(module $a end) == :(module a end)
+    @test remove_linenums!(:(module $a end)) == remove_linenums!(:(module a end))
 end
 
 # string literals
@@ -116,6 +118,10 @@ macro test999_str(args...); args; end
 @test_parseerror "+="
 @test_parseerror "."
 @test_parseerror "..."
+
+# Wrapping compound assignments parse as distinct assignment heads.
+@test Meta.parse("x -%= y"; mod=@__MODULE__) == Expr(Symbol("-%="), :x, :y)
+@test Meta.parse("x .-%= y"; mod=@__MODULE__) == Expr(Symbol(".-%="), :x, :y)
 
 # issue #10901
 @test Meta.parse("/([1], 1)[1]") == :(([1] / 1)[1])
@@ -188,8 +194,8 @@ macro test999_str(args...); args; end
 # blocks vs. tuples
 @test Meta.parse("()") == Expr(:tuple)
 @test Meta.parse("(;)") == Expr(:tuple, Expr(:parameters))
-@test Meta.parse("(;;)") == Expr(:block)
-@test Meta.parse("(;;;;)") == Expr(:block)
+@test Meta.parse("(;;)") == Expr(:block, LineNumberNode(1,:none))
+@test Meta.parse("(;;;;)") == Expr(:block, LineNumberNode(1,:none))
 @test_parseerror "(,)"
 @test_parseerror "(;,)"
 @test_parseerror "(,;)"
@@ -197,17 +203,17 @@ macro test999_str(args...); args; end
 #@test_parseerror "(1;2,)"
 #@test_parseerror "(1;2,;)"
 #@test_parseerror "(1;2,;3)"
-@test Meta.parse("(x;)") == Expr(:block, :x)
+@test Meta.parse("(x;)") == Expr(:block, LineNumberNode(1,:none), :x)
 @test Meta.parse("(;x)") == Expr(:tuple, Expr(:parameters, :x))
 @test Meta.parse("(;x,)") == Expr(:tuple, Expr(:parameters, :x))
 @test Meta.parse("(x,)") == Expr(:tuple, :x)
 @test Meta.parse("(x,;)") == Expr(:tuple, Expr(:parameters), :x)
-@test Meta.parse("(x;y)") == Expr(:block, :x, LineNumberNode(1,:none), :y)
+@test Meta.parse("(x;y)") == Expr(:block, LineNumberNode(1,:none), :x, LineNumberNode(1,:none), :y)
 @test Meta.parse("(x...;)") == Expr(:tuple, Expr(:parameters), Expr(:(...), :x))
 @test Meta.parse("(;x...)") == Expr(:tuple, Expr(:parameters, Expr(:(...), :x)))
 @test Meta.parse("(x...;y)") == Expr(:tuple, Expr(:parameters, :y), Expr(:(...), :x))
-@test Meta.parse("(x;y...)") == Expr(:block, :x, LineNumberNode(1,:none), Expr(:(...), :y))
-@test Meta.parse("(x=1;y=2)") == Expr(:block, Expr(:(=), :x, 1), LineNumberNode(1,:none), Expr(:(=), :y, 2))
+@test Meta.parse("(x;y...)") == Expr(:block, LineNumberNode(1,:none), :x, LineNumberNode(1,:none), Expr(:(...), :y))
+@test Meta.parse("(x=1;y=2)") == Expr(:block, LineNumberNode(1,:none), Expr(:(=), :x, 1), LineNumberNode(1,:none), Expr(:(=), :y, 2))
 @test Meta.parse("(x,;y)") == Expr(:tuple, Expr(:parameters, :y), :x)
 @test Meta.parse("(x,;y=1)") == Expr(:tuple, Expr(:parameters, Expr(:kw, :y, 1)), :x)
 @test Meta.parse("(x,a;y=1)") == Expr(:tuple, Expr(:parameters, Expr(:kw, :y, 1)), :x, :a)
@@ -578,8 +584,10 @@ end
 let code = Meta.lower(Main, :(@inline f(p::Int=2) = 3)).args[1].code
     local src
     for i = length(code):-1:1
-        if Meta.isexpr(code[i], :method)
-            src = code[i].args[3]
+        if Meta.isexpr(code[i], :call) && length(code[i].args) >= 5 &&
+           code[i].args[1] isa GlobalRef && code[i].args[1].name == :define_method &&
+           code[i].args[5] isa Core.CodeInfo
+            src = code[i].args[5]
             break
         end
     end
@@ -614,7 +622,8 @@ let thismodule = @__MODULE__,
     @test !isdefined(M16096, :foo16096)
     @test !isdefined(M16096, :it)
     @test typeof(local_foo16096).name.module === thismodule
-    @test getfield(thismodule, typeof(local_foo16096).name.singletonname) === local_foo16096
+    # JuliaLowering: the hygienic function has no global binding
+    @test_broken getfield(thismodule, typeof(local_foo16096).name.singletonname) === local_foo16096
     @test getfield(thismodule, typeof(local_foo16096).name.name) === typeof(local_foo16096)
     @test !isdefined(M16096, typeof(local_foo16096).name.singletonname)
     @test !isdefined(M16096, typeof(local_foo16096).name.name)
@@ -626,7 +635,7 @@ macro f16096()
     end
 end
 let g = @f16096
-    @test g(3) == 6
+    @test_throws UndefVarError(:x, @__MODULE__) g(3)
 end
 macro f16096_2()
     quote
@@ -634,7 +643,7 @@ macro f16096_2()
     end
 end
 let g = @f16096_2
-    @test g() == 4
+    @test_throws UndefVarError(:x, @__MODULE__) g()
 end
 
 # issue #15838
@@ -789,6 +798,23 @@ end"""))
     @test !any(x->(x == Expr(:meta, :push_loc, :none)), ex.args)
 end
 
+# LineNumberNode with file=nothing
+let ex = Expr(:toplevel,
+              LineNumberNode(1),
+              Expr(:->, Expr(:tuple),
+                   Expr(:block,
+                        LineNumberNode(2),
+                        Expr(:call, throw, 1))))
+    f = Core.eval(@__MODULE__, ex)
+    @test only(methods(f)).debuginfo.def isa Symbol
+end
+
+# let with linenumbernode
+@test !Core.eval(@__MODULE__,
+                 Expr(:let, Expr(:block, LineNumberNode(1)),
+                      Expr(:block, :(g = 1),
+                           Expr(:isglobal, :g))))
+
 # Check qualified string macros
 Base.r"regex" == r"regex"
 
@@ -921,8 +947,8 @@ macro m20729()
     return ex
 end
 
-@test_throws ErrorException Core.eval(@__MODULE__, :(@m20729))
-@test_loweringerror(:(@m20729), "undefined reference in AST")
+@test_throws UndefRefError Core.eval(@__MODULE__, :(@m20729))
+@test_throws UndefRefError Meta.lower(@__MODULE__, :(@m20729))
 
 macro err20000()
     return Expr(:error, "oops!")
@@ -946,9 +972,8 @@ g21054(>:) = >:2
 @test g21054(-) == -2
 
 # issue #21168
-@test_loweringerror(:(a.[1]), "invalid syntax \"a.[1]\"", broken)
-@test_loweringerror(:(a.[1]), "invalid syntax \"a.[1]\"", broken)
-@test_loweringerror(:(a.{1}), "invalid syntax \"a.{1}\"", broken)
+@test_parseerror "a.[1]"
+@test_parseerror "a.{1}"
 
 # Issue #21225
 let abstr = Meta.parse("abstract type X end")
@@ -969,7 +994,7 @@ end
              Meta.parse("module B
                         using ..x,
                               ..y
-                    end").args[3].args)[1] ==
+                    end").args[end].args)[1] ==
       Expr(:using,
            Expr(:., :., :., :x),
            Expr(:., :., :., :y))
@@ -978,7 +1003,7 @@ end
              Meta.parse("module A
                         using .B,
                               .C
-                    end").args[3].args)[1] ==
+                    end").args[end].args)[1] ==
       Expr(:using,
            Expr(:., :., :B),
            Expr(:., :., :C))
@@ -1079,6 +1104,7 @@ end === (3, String)
 @test Meta.parse("3 +̂′ 4") == Expr(:call, :+̂′, 3, 4)
 @test Meta.parse("3 +⁽¹⁾ 4") == Expr(:call, :+⁽¹⁾, 3, 4)
 @test Meta.parse("3 +₍₀₎ 4") == Expr(:call, :+₍₀₎, 3, 4)
+@test Meta.parse("3 +₝₞₟𝿐 4") == Expr(:call, :+₝₞₟𝿐, 3, 4)
 for bad in ('=', '$', ':', "||", "&&", "->", "<:")
     @test_parseerror "3 $(bad)⁽¹⁾ 4"
 end
@@ -1144,7 +1170,7 @@ let ex = Meta.parse("maximum(@elapsed sleep(1) for k = 1:10)")
 end
 
 # issue #23173
-@test_throws ErrorException("invalid module path") eval(:(import $(:.)))
+@test_throws ErrorException eval(:(import $(:.)))
 
 # issue #23234
 let
@@ -1169,7 +1195,7 @@ end
 # some issues with backquote
 # preserve QuoteNode and LineNumberNode
 @test eval(Expr(:quote, QuoteNode(Expr(:tuple, 1, Expr(:$, :(1+2)))))) == QuoteNode(Expr(:tuple, 1, 3))
-@test eval(Expr(:quote, Expr(:line, Expr(:$, :(1+2))))) === LineNumberNode(3, nothing)
+@test_broken eval(Expr(:quote, Expr(:line, Expr(:$, :(1+2))))) === LineNumberNode(3, nothing)
 # splicing at the top level should be an error
 xs23917 = [1,2,3]
 @test_throws ErrorException eval(:(:($(xs23917...))))
@@ -1183,7 +1209,8 @@ let xs = [:(1+2), :(3+4), :(5+6)]
     ex = quote quote $$(xs...) end end
     @test ex.args[2].args[1].args[2].args[2] == :(3 + 4)
     ex2 = eval(ex)
-    @test ex2.args[2:end] == [3,7,11]
+    @test_broken ex2.args[2:end] == [3,7,11]
+    @test remove_linenums!(ex2).args == [3,7,11]
 end
 
 let x = [3,2,1]
@@ -1221,7 +1248,7 @@ M24289.@m24289
 @test Meta.parse("2e3_\"x\"") == Expr(:call, :*, 2e3, Expr(:macrocall, Symbol("@__str"), LineNumberNode(1, :none), "x"))
 
 # misplaced top-level expressions
-@test_throws ErrorException("syntax: \"\$\" expression outside quote") Core.eval(@__MODULE__, Meta.parse("x->\$x"))
+@test_throws "syntax:" Core.eval(@__MODULE__, Meta.parse("x->\$x"))
 @test_loweringerror(Expr(:$, :x), "\"\$\" expression outside quote")
 @test_loweringerror(:(x->import Foo), "\"import\" expression not at top level")
 @test_loweringerror(:(x->module Foo end), "\"module\" expression not at top level")
@@ -1382,10 +1409,10 @@ end
 # cases where parens are just grouping
 @test Meta.parse("-(x)^2")     == Expr(:call, :-, Expr(:call, :^, :x, 2))
 @test Meta.parse("-(a=1)^2")   == Expr(:call, :-, Expr(:call, :^, Expr(:(=), :a, 1), 2))
-@test Meta.parse("-(x;y)^2")   == Expr(:call, :-, Expr(:call, :^, Expr(:block, :x, LineNumberNode(1,:none), :y), 2))
+@test Meta.parse("-(x;y)^2")   == Expr(:call, :-, Expr(:call, :^, Expr(:block, LineNumberNode(1,:none), :x, LineNumberNode(1,:none), :y), 2))
 @test Meta.parse("-(;)^2")     == Expr(:call, :^, Expr(:call, :-, Expr(:parameters)), 2)
-@test Meta.parse("-(;;;;)^2")  == Expr(:call, :-, Expr(:call, :^, Expr(:block), 2))
-@test Meta.parse("-(x;;;)^2")  == Expr(:call, :-, Expr(:call, :^, Expr(:block, :x), 2))
+@test Meta.parse("-(;;;;)^2")  == Expr(:call, :-, Expr(:call, :^, Expr(:block, LineNumberNode(1,:none)), 2))
+@test Meta.parse("-(x;;;)^2")  == Expr(:call, :-, Expr(:call, :^, Expr(:block, LineNumberNode(1,:none), :x), 2))
 @test Meta.parse("+((1,2))")   == Expr(:call, :+, Expr(:tuple, 1, 2))
 
 @test_parseerror "1 -+ (a=1, b=2)"  "space before \"(\" not allowed in \"+ (\" at none:1"
@@ -1516,10 +1543,7 @@ end
 @test c27964(8) == (8, 2)
 
 # issue #26739
-let exc = try Core.eval(@__MODULE__, :(sin.[1])) catch exc ; exc end
-    @test_broken exc isa ErrorException
-    @test_broken startswith(exc.msg, "syntax: invalid syntax \"sin.[1]\"")
-end
+@test_parseerror "sin.[1]"
 
 # issue #26873
 f26873 = 0
@@ -1531,10 +1555,10 @@ catch e
     @test e.error isa MethodError
 end
 
-@test_loweringerror(:(if true; break; end for i = 1:1), "break or continue outside loop")
-@test_loweringerror(:([if true; break; end for i = 1:1]), "break or continue outside loop")
+@test_loweringerror(:(if true; break; end for i = 1:1), "`break` must be used inside a `while`, `for` loop, or `@label` block")
+@test_loweringerror(:([if true; break; end for i = 1:1]), "`break` must be used inside a `while`, `for` loop, or `@label` block")
 @test_loweringerror(:(Int[if true; break; end for i = 1:1]), "break or continue outside loop")
-@test_loweringerror(:([if true; continue; end for i = 1:1]), "break or continue outside loop")
+@test_loweringerror(:([if true; continue; end for i = 1:1]), "`continue` must be used inside a `while` or `for` loop")
 @test_loweringerror(:(Int[if true; continue; end for i = 1:1]), "break or continue outside loop")
 
 @test_loweringerror(:(return 0 for i=1:2), "\"return\" not allowed inside comprehension or generator")
@@ -1608,7 +1632,7 @@ end
 @test_throws MethodError f27268()([""])
 @test_throws MethodError f27268_2()([""])
 
-@test_throws ErrorException("syntax: local variable x cannot be used in closure declaration") @eval begin
+@test_throws "syntax:" @eval begin
     function g27268()
         x = 1
         h(::Val{x}) = 1
@@ -1666,6 +1690,11 @@ function f32620(x::T) where T
     return (T, y)
 end
 @test f32620(0) === (Int, 2)
+
+# Static parameter reads must be separate statements in lowered IR.
+f_sparam_assign(::Val{S}) where {S} = (println(devnull, repr(begin value = S end)); S)
+@test f_sparam_assign(Val(1)) === 1
+@test isempty(Base.Compiler.validate_code(only(code_lowered(f_sparam_assign, (Val{1},)))))
 
 # issue #28044
 code28044(x) = 10x
@@ -1741,7 +1770,15 @@ end
 # #6080
 @test_loweringerror(:(ccall(:a, Cvoid, (Cint,), &x)), "invalid syntax &x")
 
-@test_loweringerror(:(f(x) = (y = x + 1; ccall((:a, y), Cvoid, ()))), "ccall function name and library expression cannot reference local variables")
+@test_loweringerror(:(f(x) = (y = x + 1; ccall((:a, y), Cvoid, ()))), "ccall/cglobal function name and library expression cannot reference local variable")
+# #38907, #59324
+@test_loweringerror(:(let lib = nothing
+                          () -> (lib = "lib"; ccall((:a, lib), Cvoid, ()))
+                      end), "ccall/cglobal function name and library expression cannot reference local variable")
+@test_loweringerror(:(f(::Type{T}) where {T} = ccall(:a, (T where T), ())), "ccall return type cannot reference local variable")
+@test_loweringerror(:(f(T) = ccall(:a, T, ())), "ccall return type cannot reference local variable")
+@test_loweringerror(:(f(x, T) = ccall(:a, Cvoid, (T,), x)), "ccall argument type cannot reference local variable")
+@test_loweringerror(:(f(x) = ccall(:a, Cvoid, (Ref{<:Any},), x)), "ccall argument type cannot reference local variable")
 
 @test_parseerror "x.'"
 @test_parseerror "0.+1"
@@ -1874,6 +1911,7 @@ end
 @test Meta.parse("1…2") == Expr(:call, :…, 1, 2)
 @test Meta.parse("1⁝2") == Expr(:call, :⁝, 1, 2)
 @test Meta.parse("1..2") == Expr(:call, :.., 1, 2)
+@test Meta.parse("-1e10..2") == Expr(:call, :.., -1e10, 2)
 # we don't parse chains of these since the associativity and meaning aren't clear
 @test_parseerror "1..2..3"
 
@@ -1987,8 +2025,8 @@ let f = f30772(1.0), g = f()
     @test_throws MethodError g(1)
 end
 
-@test_throws ErrorException("syntax: malformed \"using\" statement")  eval(Expr(:using, :X))
-@test_throws ErrorException("syntax: malformed \"import\" statement") eval(Expr(:import, :X))
+@test_throws "syntax:" eval(Expr(:using, :X))
+@test_throws "syntax:" eval(Expr(:import, :X))
 
 # eval'ing :const exprs
 eval(Expr(:const, :_var_30877))
@@ -2491,18 +2529,18 @@ import ..@test_loweringerror
 using Test
 @testset "scope of global declarations" begin
 
-    # global declarations from the top level are not inherited by functions.
-    # don't allow such a declaration to override an outer local, since it's not
-    # clear what it should do.
-    @test_loweringerror(
-        :(let
-              x = 1
+    # issue 61543: global shadowing local not within a function
+    @test Core.eval(GlobalContainment,
+        :(begin
+              x = "global"
               let
-                  global x
+                  x = "local"
+                  let
+                      global x
+                      x
+                  end
               end
-          end),
-        "`global x`: x is a local variable in its enclosing scope"
-    )
+          end)) === "global"
 
     # a declared global can shadow a local in an outer scope
     @test let
@@ -2649,13 +2687,11 @@ end
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :BroadcastFunction)) == 0
 end
 
-module M59008 # dotop with global LHS in macro
+module M59008 # dotop with globalref LHS
 using Test
 global a = 1
-macro counter()
-    :(a += 1)
-end
-@test @counter() === 2 === a
+Core.eval(M59008, Expr(:(+=), GlobalRef(M59008, :a), 1))
+@test a == 2
 end
 
 # issue #37656
@@ -2789,6 +2825,14 @@ end
 @test_throws ErrorException("cannot declare Mod3.f constant; it was already declared as an import") Core.eval(Mod3, :(const f = 3))
 @test_throws ErrorException("cannot declare Mod.maybe_undef constant; it was already declared global") Core.eval(Mod, :(const maybe_undef = 3))
 
+module Mod4
+global undefined_imported_function
+end
+module Mod5
+import ..Mod4: undefined_imported_function
+end
+@test_throws ErrorException("invalid method definition in Mod5: imported function Mod4.undefined_imported_function does not exist") Core.eval(Mod5, :(undefined_imported_function(x::Int) = x))
+
 z = 42
 import .z as also_z
 @test also_z == 42
@@ -2837,14 +2881,10 @@ end
 end
 
 @testset "issue #37393" begin
-    @test remove_linenums!(:(for outer i = 1:3; end)) == Expr(:for, Expr(:(=), Expr(:outer, :i), :(1:3)), :(;;))
+    @test remove_linenums!(:(for outer i = 1:3; end)) == Expr(:for, Expr(:(=), Expr(:outer, :i), :(1:3)), Expr(:block))
     i = :i
-    @test remove_linenums!(:(for outer $i = 1:3; end)) == Expr(:for, Expr(:(=), Expr(:outer, :i), :(1:3)), :(;;))
-    @test remove_linenums!(:(for outer = 1:3; end)) == Expr(:for, Expr(:(=), :outer, :(1:3)), :(;;))
-    # TIL that this is possible
-    for outer $ i = 1:3
-        @test 1 $ 2 in 1:3
-    end
+    @test remove_linenums!(:(for outer $i = 1:3; end)) == Expr(:for, Expr(:(=), Expr(:outer, :i), :(1:3)), Expr(:block))
+    @test remove_linenums!(:(for outer = 1:3; end)) == Expr(:for, Expr(:(=), :outer, :(1:3)), Expr(:block))
 
     # 😭
     @test Meta.isexpr(Meta.parse("""
@@ -2909,7 +2949,7 @@ end
     @test Meta.isexpr(Meta.@lower(begin a, b..., c... = 1, 2, 3 end), :error)
 
     @test_throws BoundsError begin x, y, z... = 1:1 end
-    @test_throws BoundsError begin x, y, _, z... = 1, 2 end
+    @test_throws "syntax:" @eval begin x, y, _, z... = 1, 2 end
 
     car((a, d...)) = a
     cdr((a, d...)) = d
@@ -3103,8 +3143,8 @@ end
 # flisp conversion for quoted SSAValues
 @test eval(:(x = $(QuoteNode(Core.SSAValue(1))))) == Core.SSAValue(1)
 @test eval(:(x = $(QuoteNode(Core.SlotNumber(1))))) == Core.SlotNumber(1)
-@test_throws ErrorException("syntax: SSAValue objects should not occur in an AST") eval(:(x = $(Core.SSAValue(1))))
-@test_throws ErrorException("syntax: SlotNumber objects should not occur in an AST") eval(:(x = $(Core.SlotNumber(1))))
+@test_throws "objects should not occur in an AST" eval(:(x = $(Core.SSAValue(1))))
+@test_throws "objects should not occur in an AST" eval(:(x = $(Core.SlotNumber(1))))
 
 # juxtaposition of radical symbols (#40094)
 @test Meta.parse("2√3") == Expr(:call, :*, 2, Expr(:call, :√, 3))
@@ -3115,7 +3155,7 @@ macro m_underscore_hygiene()
     return :(_ = 1)
 end
 
-@test Meta.@lower(@m_underscore_hygiene()) === 1
+@test Core.eval(@__MODULE__, :(@m_underscore_hygiene())) === 1
 
 macro m_begin_hygiene(a)
     return :($(esc(a))[begin])
@@ -3256,15 +3296,12 @@ end
 end
 
 @testset "slurping into function def" begin
-    x, f1()... = [1, 2, 3]
-    @test x == 1
-    @test f1() == [2, 3]
-    # test that call to `Base.rest` is outside the definition of `f`
-    @test f1() === f1()
-
-    x, f2()... = 1, 2, 3
-    @test x == 1
-    @test f2() == (2, 3)
+    @test Meta.lower(@__MODULE__, :(begin
+        x, f1()... = [1, 2, 3]
+    end)).head === :error
+    @test Meta.lower(@__MODULE__, :(begin
+        x, f2()... = 1, 2, 3
+    end)).head === :error
 end
 
 @testset "long function bodies" begin
@@ -3275,7 +3312,7 @@ end
     @test f() == 1
     ex = Expr(:vcat)
     ex.args = fill!(Vector{Any}(undef, 600000), 1)
-    @test_throws ErrorException("syntax: expression too large") eval(ex)
+    @test_throws "expression too large" eval(ex)
 end
 
 # issue 25678
@@ -3601,7 +3638,7 @@ demo44723()::Any = Base.Experimental.@opaque () -> true ? 1 : 2
     @test z == 5
 
     @test_throws ArgumentError begin x, y..., z = 1:1 end
-    @test_throws BoundsError begin x, y, _..., z = 1, 2 end
+    @test_throws "syntax:" @eval begin x, y, _..., z = 1, 2 end
 
     last((a..., b)) = b
     front((a..., b)) = a
@@ -3747,24 +3784,26 @@ end,quote
 end)
     let exc = try eval(expr); catch exc; exc end
         @test isa(exc, ErrorException)
-        @test startswith(exc.msg, "syntax: invalid \"...\" in non-final positional argument default value")
+        @test startswith(exc.msg, "syntax:")
     end
 end
 
 # Test that bad lowering does not segfault (ref #50518)
-@test_throws ErrorException("syntax: Attempted to use slot marked unused") @eval function funused50518(::Float64)
+@test_throws "syntax:" @eval function funused50518(::Float64)
     $(Symbol("#unused#"))
 end
 
 @testset "public keyword" begin
-    p(str) = Base.remove_linenums!(Meta.parse(str))
+    local test_mod = Module()
+    Base.set_syntax_version(test_mod, v"1.13")
+    p(str) = Base.remove_linenums!(Meta.parse(str; mod=test_mod))
     # tests ported from JuliaSyntax.jl
     @test p("function f(public)\n    public + 3\nend") == Expr(:function, Expr(:call, :f, :public), Expr(:block, Expr(:call, :+, :public, 3)))
     @test p("public A, B") == Expr(:public, :A, :B)
     @test p("if true \n public *= 4 \n end") == Expr(:if, true, Expr(:block, Expr(:*=, :public, 4)))
     @test p("module Mod\n public A, B \n end") == Expr(:module, true, :Mod, Expr(:block, Expr(:public, :A, :B)))
     @test p("module Mod2\n a = 3; b = 6; public a, b\n end") == Expr(:module, true, :Mod2, Expr(:block, Expr(:(=), :a, 3), Expr(:(=), :b, 6), Expr(:public, :a, :b)))
-    @test p("a = 3; b = 6; public a, b") == Expr(:toplevel, Expr(:(=), :a, 3), Expr(:(=), :b, 6), Expr(:public, :a, :b))
+    @test p("a = 3; b = 6; public a, b") == Expr(:toplevel, LineNumberNode(1,:none), Expr(:(=), :a, 3), LineNumberNode(1,:none), Expr(:(=), :b, 6), LineNumberNode(1,:none), Expr(:public, :a, :b))
     @test_throws Meta.ParseError p("begin \n public A, B \n end")
     @test_throws Meta.ParseError p("if true \n public A, B \n end")
     @test_throws Meta.ParseError p("public export=true foo, bar")
@@ -3777,6 +3816,17 @@ end
     @test p("public = 4") == Expr(:(=), :public, 4)
     @test p("public[7] = 5") == Expr(:(=), Expr(:ref, :public, 7), 5)
     @test p("public() = 6") == Expr(:(=), Expr(:call, :public), Expr(:block, 6))
+end
+
+# Nested property access in updating assignments is evaluated once (issue #62436).
+struct PropertyCounter62436
+    x::Base.RefValue{Int}
+    calls::Base.RefValue{Int}
+end
+
+function Base.getproperty(a::PropertyCounter62436, name::Symbol)
+    getfield(a, :calls)[] += 1
+    getfield(a, name)
 end
 
 @testset "removing argument side effects" begin
@@ -3804,6 +3854,53 @@ end
     @test (f60152([1, 2, 3], (pa_execs+=1); kw=(kw_execs+=1)) .*= 2) == [2,4,6]
     @test pa_execs === 1
     @test kw_execs === 1
+
+    calls = Ref(0)
+    value = Ref(1)
+    a = PropertyCounter62436(value, calls)
+    @test (a.x.x += 1) == 2
+    @test (calls[], value[]) == (1, 2)
+
+    @test_throws "syntax:" Core.eval(@__MODULE__, :((a.x, b.x) += rhs))
+    @test_throws "syntax:" Core.eval(@__MODULE__, :((a[], b[]) += rhs))
+end
+
+mutable struct PropLog64814
+    log::Vector{Symbol}
+    v::Vector{Int}
+    i::Int
+    f::Any
+end
+
+function Base.getproperty(p::PropLog64814, name::Symbol)
+    push!(getfield(p, :log), name)
+    getfield(p, name)
+end
+
+@testset "property reads are not repeatable (#64814)" begin
+    log = Symbol[]
+    note(s) = (push!(log, s); s)
+    p = PropLog64814(log, [1, 2], 1, (args...; kws...) -> nothing)
+
+    # the callee `p.f` and the argument `p.i` are read in source order
+    p.f(p.i, note(:b); k=note(:k))
+    @test log == [:f, :i, :b, :k]
+
+    # `a.b[i] += rhs` executes `p.v` and `tmp[p.i]` once each
+    empty!(log)
+    p.v[p.i] += note(:rhs) === :rhs ? 10 : 0
+    @test log == [:v, :i, :rhs]
+    @test getfield(p, :v) == [11, 2]
+
+    # ...so when `rhs` mutates `p.v`, the old `p.v` receives the update
+    old = getfield(p, :v)
+    p.v[1] += (setfield!(p, :v, [100, 200]); 5)
+    @test old == [16, 2]
+    @test getfield(p, :v) == [100, 200]
+
+    # these shouldn't mention "SSAValue" (broken in flisp lowering)
+    @test_throws "syntax:" Core.eval(@__MODULE__, :(Base.f64814(; a=1, a=2)))
+    @test_throws "syntax:" Core.eval(@__MODULE__, :(const a.b.c::Int = 1))
 end
 
 # Allow GlobalRefs in macro definition
@@ -3963,7 +4060,7 @@ module ImplicitCurlies
         ImplicitCurly4{T} = Ref{T}
     end
     @test !@isdefined(ImplicitCurly4)
-    @test_throws "syntax: `global const` declaration not allowed inside function" Core.eval(@__MODULE__, :(function implicit5()
+    @test_throws "syntax:" Core.eval(@__MODULE__, :(function implicit5()
         global ImplicitCurly5
         ImplicitCurly5{T} = Ref{T}
     end))
@@ -4000,11 +4097,9 @@ end
 
 # `const` is permitted before function assignment for legacy reasons
 const fconst_assign() = 1
-const (gconst_assign(), hconst_assign()) = (2, 3)
-@test (fconst_assign(), gconst_assign(), hconst_assign()) == (1, 2, 3)
+@test_throws "syntax:" @eval const (gconst_assign(), hconst_assign()) = (2, 3)
+@test fconst_assign() == 1
 @test isconst(@__MODULE__, :fconst_assign)
-@test isconst(@__MODULE__, :gconst_assign)
-@test isconst(@__MODULE__, :hconst_assign)
 
 # `const` assignment to `_` drops the assignment effect,
 # and the conversion, but not the rhs.
@@ -4046,8 +4141,16 @@ end
     code = src.args[1].code
     for i = length(code):-1:1
         expr = code[i]
-        Meta.isexpr(expr, :method) || continue
-        @test isa(expr.args[1], Union{GlobalRef, Symbol})
+        if Meta.isexpr(expr, :call) && length(expr.args) >= 3 &&
+           expr.args[1] isa GlobalRef && expr.args[1].name == :define_method
+            # args[3] should be a QuoteNode wrapping a Symbol, or a GlobalRef
+            name_arg = expr.args[3]
+            if name_arg isa QuoteNode
+                @test isa(name_arg.value, Symbol)
+            else
+                @test isa(name_arg, GlobalRef)
+            end
+        end
     end
 end
 
@@ -4117,6 +4220,11 @@ module ExtendedIsDefined
         @test !Core.isdefinedglobal(@__MODULE__, :x2, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x3, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x4, false)
+
+        @test Core.isdefinedglobal(@__MODULE__, :x1, true, :monotonic)
+        @test Core.isdefinedglobal(@__MODULE__, :x1, false, :acquire)
+        @test !Core.isdefinedglobal(@__MODULE__, :x2, false, :sequentially_consistent)
+        @test_throws ConcurrencyViolationError Core.isdefinedglobal(@__MODULE__, :x1, true, :not_atomic)
     end
 end
 
@@ -4201,7 +4309,7 @@ begin
 end
 @test f45494() === (0,)
 
-@test_throws "\"esc(...)\" used outside of macro expansion" eval(esc(:(const x=1)))
+@test_throws "syntax:" eval(esc(:(const x=1)))
 
 # Inner function declaration world age
 function create_inner_f_no_methods()
@@ -4259,7 +4367,7 @@ end
 @test callme(3, 3) === 3
 @test callme(4, 4, 4) === 4.0
 
-# Ambiguous 1-arg anymous vs macrosig
+# Ambiguous 1-arg anonymous vs macrosig
 @test_parseerror "function (@foo(a)) end"
 
 # #57267 - Missing `latestworld` after typealias
@@ -4298,7 +4406,7 @@ end
 # #57334
 let
     x57334 = Ref(1)
-    @test_throws "syntax: cannot declare \"x57334[]\" `const`" Core.eval(@__MODULE__, :(const x57334[] = 1))
+    @test_throws "syntax:" Core.eval(@__MODULE__, :(const x57334[] = 1))
 end
 
 # #57470
@@ -4306,7 +4414,7 @@ module M57470
 using ..Test
 
 @test_throws(
-    "syntax: `global const` declaration not allowed inside function",
+    "syntax:",
     Core.eval(@__MODULE__, :(function f57470()
                                  const global x57470 = 1
                              end)))
@@ -4342,18 +4450,16 @@ const X57470{T}, Y57470{T} = Int, Bool
 const A57470{T}, B57470{T} = [Int, Bool]
 @test A57470 === Int
 @test B57470 === Bool
-const a57470, f57470(x), T57470{U} = [1, 2, Int]
-@test a57470 === 1
-@test f57470(0) === 2
-@test T57470 === Int
+# JuliaLowering rejects a call on the left
+@test_throws "syntax:" Core.eval(@__MODULE__, :(const a57470, f57470(x), T57470{U} = [1, 2, Int]))
 
 module M57470_sub end
-@test_throws("syntax: cannot declare \"M57470_sub.x\" `const`",
+@test_throws("syntax:",
              Core.eval(@__MODULE__, :(const M57470_sub.x = 1)))
 
 # # `const global` should not trample previously declared `local`
 @test_throws(
-    "syntax: variable \"v57470\" declared both local and global",
+    "syntax:",
     Core.eval(@__MODULE__, :(let
                                  local v57470
                                  const global v57470 = 1
@@ -4429,12 +4535,27 @@ module DoubleImport
 end
 @test DoubleImport.Random === Test.Random
 
-# Expr(:method) returns the method
+# define_method call returns the method
 let ex = @Meta.lower function return_my_method(); 1; end
     code = ex.args[1].code
-    idx = findfirst(ex->Meta.isexpr(ex, :method) && length(ex.args) > 1, code)
+    idx = findfirst(ex->Meta.isexpr(ex, :call) && length(ex.args) >= 5 &&
+                       ex.args[1] isa GlobalRef && ex.args[1].name == :define_method, code)
     code[end] = Core.ReturnNode(Core.SSAValue(idx))
     @test isa(Core.eval(@__MODULE__, ex), Method)
+end
+
+# Core.define_method validates its internal signature and body representation.
+@test_throws TypeError Core.define_method(@__MODULE__, :invalid_method, nothing, nothing)
+@test_throws ErrorException Core.define_method(@__MODULE__, :invalid_method, Core.svec(), nothing)
+
+# A method defined through a GlobalRef name records the evaluating module,
+# not the GlobalRef's module
+module GlobalRefMethodModule62320
+function no_methods_yet end
+end
+let f = GlobalRefMethodModule62320.no_methods_yet
+    Core.eval(@__MODULE__, Expr(:function, Expr(:call, GlobalRef(GlobalRefMethodModule62320, :no_methods_yet)), nothing))
+    @test only(methods(f)).module === @__MODULE__
 end
 
 # Capturing a @nospecialize argument should result in an Any field in the closure
@@ -4611,12 +4732,12 @@ end
     @testset "Error upon misuse" begin
         @gensym B
         @test_throws(
-            "\"@__FUNCTION__\" can only be used inside a function",
+            "syntax:",
             @eval(module $B; @__FUNCTION__; end)
         )
 
         @test_throws(
-            "\"@__FUNCTION__\" not allowed inside comprehension or generator",
+            "syntax:",
             @eval([(@__FUNCTION__) for _ in 1:10])
         )
     end
@@ -4718,4 +4839,137 @@ module M59755 end
     @test M59755.v5 === 6
     @test M59755.v6 === 5
     @test Base.binding_kind(M59755, :v6) == Base.PARTITION_KIND_CONST
+end
+
+@testset "assignment to where-expr throws unless LHS is `call`" for ex in [
+    :(x where T = 1)
+    :((x...) where T = 1)
+    Expr(:(=), Expr(:where, Expr(:block, :a, :b)), 1)
+    :((((a,b,c::T)     where T<:U where U<:Any) = (a,b,c))(1,2,3))
+    :((((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1))
+    :((((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2))
+    :((((a,b=0,c::T=0) where T<:U where U<:Any) = (a,b,c))(1,2,3))
+    :((((a::T...)      where T<:U where U<:Any) = (a...,))(1,2,3))
+    :((((a::T;)        where T<:U where U<:Any) = a)(1))
+    :((((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1))
+    :((((a::T;b=2)     where T<:U where U<:Any) = (a,b))(1;b=3))
+    :((((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))())
+    :((((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1))
+    :((((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(;b=3))
+    :((((a::T=0;b=2)   where T<:U where U<:Any) = (a,b))(1;b=3))
+    ]
+    @test_throws "syntax:" Core.eval(@__MODULE__, ex)
+end
+
+# issue #20392: the calling convention of `ccall` must survive macro hygiene
+macro ccall_cdecl_20392()
+    :(ccall(:jl_get_world_counter, cdecl, UInt, ()))
+end
+macro ccall_llvmcall_20392()
+    :(ccall("llvm.donothing", llvmcall, Cvoid, ()))
+end
+macro ccall_conv_20392(conv)
+    Expr(:call, :ccall, QuoteNode(:jl_get_world_counter), esc(conv), :UInt, Expr(:tuple))
+end
+macro ccall_conv_nested_20392()
+    :(@ccall_conv_20392 cdecl)
+end
+macro cdecl_20392()
+    :cdecl
+end
+macro ccall_esc_callee_20392()
+    Expr(:call, esc(:ccall), QuoteNode(:jl_get_world_counter), :cdecl, :UInt, Expr(:tuple))
+end
+macro call_cdecl_20392()
+    :(g(cdecl))
+end
+@testset "ccall calling convention in macro (#20392)" begin
+    @test @ccall_cdecl_20392() isa UInt
+    @test @ccall_llvmcall_20392() === nothing
+    @test @ccall_conv_nested_20392() isa UInt
+    @test ccall(:jl_get_world_counter, @cdecl_20392(), UInt, ()) isa UInt
+    @test @ccall_esc_callee_20392() isa UInt
+    # hygiene must leave the convention a plain symbol for any lowerer
+    @test (@macroexpand @ccall_cdecl_20392()).args[3] === :cdecl
+    @test (@macroexpand @ccall_conv_nested_20392()).args[3] === :cdecl
+    @test (@macroexpand ccall(:jl_get_world_counter, @cdecl_20392(), UInt, ())).args[3] === :cdecl
+    @test (@macroexpand @ccall_esc_callee_20392()).args[3] === :cdecl
+    # but only there: the names are ordinary variables elsewhere
+    @test (@macroexpand @call_cdecl_20392()).args[2] == GlobalRef(@__MODULE__, :cdecl)
+end
+
+# The classification of names as operators that printing relies on comes from
+# the frontend: from Base's JuliaSyntax (`JuliaSyntax.operator_info`), and
+# before Base has loaded it, as while bootstrapping, from flisp
+# (jl_frontend_is_operator etc.). The two must agree, except that precedences
+# are JuliaSyntax's `PrecedenceLevel`s, which are flisp's for all levels flisp
+# has but its last: flisp has no `where`, so its `.` is one lower.
+module OperatorQueries
+const _JS = Base.JuliaSyntax
+flisp_info(s) = (
+    ccall(:jl_frontend_is_operator, Cint, (Cstring,), s) != 0,
+    ccall(:jl_frontend_is_unary_operator, Cint, (Cstring,), s) != 0,
+    ccall(:jl_frontend_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0,
+    ccall(:jl_frontend_is_syntactic_operator, Cint, (Cstring,), s) != 0,
+    let prec = Int(ccall(:jl_frontend_operator_precedence, Cint, (Cstring,), s))
+        prec == 17 ? Int(_JS.PREC_DOT) : prec
+    end)
+base_info(s) = let sym = Symbol(s)
+    (Base.Meta._isoperator(sym), Base.isunaryoperator(sym), Base.Meta.is_unary_and_binary_operator(sym),
+     Base.Meta.is_syntactic_operator(sym), Base.operator_precedence(sym))
+end
+juliasyntax_info(s) = let info = _JS.operator_info(s)
+    (info.isop, info.unary, info.unary_binary, info.syntactic, Int(info.prec))
+end
+# The names of operators, and many that are not
+function candidates()
+    cands = String[]
+    for c in 0x21:0x2ffff
+        ((0xd800 <= c <= 0xdfff) || !isvalid(Char, c)) && continue
+        push!(cands, string(Char(c)))
+    end
+    for i in 0:Int(typemax(UInt16))
+        k = try _JS.Kind(i) catch; continue end
+        _JS.is_operator(k) || continue
+        str = _JS.untokenize(k)
+        str === nothing || push!(cands, str)
+    end
+    append!(cands, ["==", "===", "!==", "!=", "<=", ">=", "->", "-->", "<--", "<-->",
+                    "<<", ">>", ">>>", "//", "..", "...", "....", "::", ":::", "'", "''",
+                    "&&", "||", "|>", "<|", "++", "%", "÷", "⊻", "==>", "<==", "<==>",
+                    "isa", "in", "where", "im", "foo", "if", "=", ":=", "~", "?", "\$"])
+    for op in ["+", "-", "*", "/", "//", "\\", "^", "÷", "%", "<<", ">>", ">>>",
+               "|", "&", "⊻", "\$", "==", "<", "..."]
+        push!(cands, op * "=")
+    end
+    for s in copy(cands)
+        push!(cands, "." * s, s * "₁", s * "ᵀ")
+    end
+    opchars = collect("+-*/\\^<>=!~&|%:?.\$")
+    for a in opchars, b in opchars
+        push!(cands, string(a, b), string(a, b, b))
+    end
+    return unique!(cands)
+end
+end
+@testset "operator queries" begin
+    # n.b. in no particular order: flisp interns every name it is asked about,
+    # in a binary tree that sorted names would degenerate
+    cands = sort!(OperatorQueries.candidates(), by=hash)
+    @test isempty(filter(s -> OperatorQueries.flisp_info(s) != OperatorQueries.juliasyntax_info(s), cands))
+    # JuliaSyntax answers from a table, made from the tokenizer's answers
+    _JS = OperatorQueries._JS
+    @test isempty(filter(s -> _JS.operator_info(s) != _JS._operator_info(s), cands))
+    @test all(c -> _JS._is_valid_opsuffix(c) == _JS.Tokenize.isopsuffix(c),
+              (Char(u) for u in 0x00:0x10ffff if !(0xd800 <= u <= 0xdfff)))
+    # (a suffix character is one that is valid UTF-8)
+    @test _JS.operator_info("+\xe2\x82\x81").isop # +₁
+    @test all(s -> _JS.operator_info(s) == _JS.NOT_AN_OP,
+              ["", "+\xb2", "+\xe2\x82", "+\xe2\x82\x81\x81", "+\xe2\x82\x81\x81\x81", "+\xf0\x82\x81",
+               "+\xc0\x81", "+\xed\xa0\x80", "\xe2\x82\x81", ".\xe2\x82\x81"])
+    # Base asks JuliaSyntax (n.b. each name it is asked about becomes a Symbol)
+    ops = filter(s -> OperatorQueries.juliasyntax_info(s)[1], cands)[1:min(end, 5000)]
+    sample = [ops; ["x", "if", "foo", "in", "isa", "where"]]
+    @test isempty(filter(s -> OperatorQueries.base_info(s) != OperatorQueries.juliasyntax_info(s), sample))
+    @test Base.isoperator(:+) && Base.isunaryoperator(:-) && Base.operator_precedence(:*) == 12
 end

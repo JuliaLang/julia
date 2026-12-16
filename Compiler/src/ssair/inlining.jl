@@ -28,8 +28,7 @@ end
 
 struct ConstantCase
     val::Any
-    edge::CodeInstance
-    ConstantCase(@nospecialize(val), edge::CodeInstance) = new(val, edge)
+    ConstantCase(@nospecialize(val)) = new(val)
 end
 
 struct SomeCase
@@ -122,7 +121,6 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
     inlinee_cfg = todo.ir.cfg
     # Figure out if we need to split the BB
     need_split_before = false
-    need_split = true
     block = block_for_inst(ir, idx)
     inline_into_block!(state, block)
 
@@ -131,22 +129,12 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
     else
         @assert inlinee_cfg.blocks[1].preds[1] == 0
     end
-    last_block_idx = last(state.cfg.blocks[block].stmts)
-    if false # TODO: ((idx+1) == last_block_idx && isa(ir[SSAValue(last_block_idx)], GotoNode))
-        need_split = false
-        post_bb_id = -ir[SSAValue(last_block_idx)][:stmt].label
-    else
-        post_bb_id = length(state.new_cfg_blocks) + length(inlinee_cfg.blocks) + (need_split_before ? 1 : 0)
-        need_split = true #!(idx == last_block_idx)
-    end
-
-    need_split || delete!(state.merged_orig_blocks, last(new_range))
+    post_bb_id = length(state.new_cfg_blocks) + length(inlinee_cfg.blocks) + (need_split_before ? 1 : 0)
 
     push!(state.todo_bbs, (length(state.new_cfg_blocks) - 1 + (need_split_before ? 1 : 0), post_bb_id))
 
     from_unionsplit || delete!(state.split_targets, length(state.new_cfg_blocks))
-    local orig_succs
-    need_split && (orig_succs = copy(state.new_cfg_blocks[end].succs))
+    orig_succs = copy(state.new_cfg_blocks[end].succs)
     empty!(state.new_cfg_blocks[end].succs)
     if need_split_before
         l = length(state.new_cfg_blocks)
@@ -160,11 +148,9 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
         append!(state.new_cfg_blocks[end].succs, inlinee_cfg.blocks[1].succs)
         append!(state.new_cfg_blocks, inlinee_cfg.blocks[2:end])
     end
-    if need_split
-        push!(state.new_cfg_blocks, BasicBlock(state.cfg.blocks[block].stmts,
-            Int[], orig_succs))
-        from_unionsplit || push!(state.split_targets, length(state.new_cfg_blocks))
-    end
+    push!(state.new_cfg_blocks, BasicBlock(state.cfg.blocks[block].stmts,
+        Int[], orig_succs))
+    from_unionsplit || push!(state.split_targets, length(state.new_cfg_blocks))
     new_block_range = (length(state.new_cfg_blocks)-length(inlinee_cfg.blocks)+1):length(state.new_cfg_blocks)
 
     # Fixup the edges of the newly added blocks
@@ -201,9 +187,7 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
             if isa(terminator, ReturnNode) && isdefined(terminator, :val)
                 any_edges = true
                 push!(state.new_cfg_blocks[new_block].succs, post_bb_id)
-                if need_split
-                    push!(state.new_cfg_blocks[post_bb_id].preds, new_block)
-                end
+                push!(state.new_cfg_blocks[post_bb_id].preds, new_block)
             end
         end
     end
@@ -325,7 +309,12 @@ function ir_prepare_inlining!(insert_node!::Inserter, inline_target::Union{IRCod
     debuginfo = inline_target isa IRCode ? inline_target.debuginfo : inline_target.ir.debuginfo
     topline = new_inlined_at = ir_inline_linetable!(debuginfo, di, inlined_at)
     if should_insert_coverage(def.module, di)
-        insert_node!(NewInstruction(Expr(:code_coverage_effect), Nothing, topline))
+        # The inlinee's first marker also records its definition line
+        # (coverageVisitStmt in codegen). Hit mode needs no extra entry marker;
+        # count mode keeps it to record each call.
+        if JLOptions().code_coverage_mode != 0 || !has_coverage_effect(ir)
+            insert_node!(NewInstruction(Expr(:code_coverage_effect), Nothing, topline))
+        end
     end
     spvals_ssa = nothing
     if !validate_sparams(mi.sparam_vals)
@@ -446,6 +435,7 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
                 NewInstruction(pn, argextype(SSAValue(idx), compact), compact.result[idx][:line]))
         end
     end
+    @assert @isdefined(return_value) "linearly inlined IR has no return value"
     return_value
 end
 
@@ -506,7 +496,7 @@ For example, given the following method definition:
 
     g(x::T, y::T) where T<:Integer = ...
 
-it is _invalid_ to optimize a cal site like `g(x::Any, y::Any)` into:
+it is _invalid_ to optimize a call site like `g(x::Any, y::Any)` into:
 
     if isa(x, Integer) && isa(y, Integer)
         [inlined/resolved g(x::Integer, y::Integer)]
@@ -720,7 +710,7 @@ function rewrite_apply_exprargs!(todo::Vector{Pair{Int,Any}},
                             # replace singleton types with their equivalent Const object
                             p = Const(p.instance)
                         elseif isconstType(p)
-                            p = Const(p.parameters[1])
+                            p = Const(type_parameter(p))
                         end
                         push!(def_argtypes, p)
                     end
@@ -769,32 +759,34 @@ end
 
 function compileable_specialization(code::Union{MethodInstance,CodeInstance}, effects::Effects,
     et::InliningEdgeTracker, @nospecialize(info::CallInfo), state::InliningState)
-    mi = code isa CodeInstance ? code.def : code
+    mi = code isa CodeInstance ? get_ci_mi(code) : code
     mi_invoke = mi
     method, atype, sparams = mi.def::Method, mi.specTypes, mi.sparam_vals
     if OptimizationParams(state.interp).compilesig_invokes
         new_atype = get_compileable_sig(method, atype, sparams)
         new_atype === nothing && return nothing
         if atype !== new_atype
-            sp_ = ccall(:jl_type_intersection_with_env, Any, (Any, Any), new_atype, method.sig)::SimpleVector
-            sparams = sp_[2]::SimpleVector
+            (_, sparams) = typeintersect_env(new_atype, method.sig)
             mi_invoke = specialize_method(method, new_atype, sparams)
             mi_invoke === nothing && return nothing
-            code = mi_invoke
         end
     else
         # If this caller does not want us to optimize calls to use their
         # declared compilesig, then it is also likely they would handle sparams
         # incorrectly if there were any unknown typevars, so we conservatively return nothing
-        if any(@nospecialize(t)->isa(t, TypeVar), mi.sparam_vals)
+        if any(@nospecialize(t)->isa(t, SimpleVector), mi.sparam_vals)
             return nothing
         end
     end
+    if unionall_depth(method.sig) != length(sparams) || !validate_sparams(sparams)
+        return nothing
+    end
     # prefer using a CodeInstance gotten from the cache, since that is where the invoke target should get compiled to normally
     # TODO: can this code be gotten directly from inference sometimes?
-    code = get(code_cache(state), mi_invoke, nothing)
-    code isa InferenceResult && (code = code.ci)
-    if !isa(code, CodeInstance)
+    cached = get(code_cache(state), mi_invoke, nothing)
+    if cached isa CodeInstance
+        code = cached
+    else
         #println("missing code for ", mi_invoke, " for ", mi)
         code = mi_invoke
     end
@@ -805,49 +797,77 @@ end
 struct InferredCode
     src::Any # CodeInfo or IRCode
     effects::Effects
-    edge::CodeInstance
-    InferredCode(@nospecialize(src), effects::Effects, edge::CodeInstance) = new(src, effects, edge)
+    InferredCode(@nospecialize(src), effects::Effects) = new(src, effects)
 end
-@inline function get_local_code(inf_result::InferenceResult)
-    @assert isdefined(inf_result, :ci_as_edge) "InferenceResult without ci_as_edge"
+@inline function get_local_code(local_result::LocalInferenceResult)
+    inf_result = local_result.result
     effects = inf_result.ipo_effects
     if is_foldable_nothrow(effects)
         res = inf_result.result
         if isa(res, Const) && is_inlineable_constant(res.val)
             # use constant calling convention
-            return ConstantCase(quoted(res.val), inf_result.ci_as_edge)
+            return SomeCase(quoted(res.val))
         end
     end
-    return InferredCode(inf_result.src, effects, inf_result.ci_as_edge)
+    return InferredCode(inf_result.src, effects)
+end
+
+function add_inlining_dispatch_edge!(edges::Vector{Any}, mi::MethodInstance,
+                                     @nospecialize(info::CallInfo))
+    if info isa InvokeCallInfo
+        add_invoke_edge!(edges, info.atype, mi)
+    elseif info isa VirtualMethodMatchInfo
+        add_inlining_dispatch_edge!(edges, mi, info.info)
+    elseif info isa MethodMatchInfo || info isa UnionSplitInfo
+        # A standalone `MethodInstance` edge claims `mi.specTypes` has a single
+        # fully-covering match, which is false when this call matched several methods.
+        # Encode the lookup instead; `mi_edge` keeps the invalidation target.
+        _add_edges_impl(edges, info, #=mi_edge=#true)
+    else
+        add_one_edge!(edges, mi)
+    end
+    return nothing
 end
 
 # the general resolver for usual and const-prop'ed calls
-function resolve_todo(mi::MethodInstance, call_result::Union{Nothing,InferenceResult},
+function resolve_todo(mi::MethodInstance, call_result::Union{Nothing,LocalInferenceResult},
+    call_edge::Union{Nothing,MethodInstance,CodeInstance},
     @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
     et = InliningEdgeTracker(state)
+    target = call_edge === nothing ? mi : call_edge
 
     if call_result === nothing
         # there is no cached source available for this, but there might be code for the compilation sig
-        return compileable_specialization(mi, Effects(), et, info, state)
+        item = compileable_specialization(target, Effects(), et, info, state)
+        if item !== nothing && call_edge === nothing
+            # The inlining edge added above certifies the selected method body, but
+            # a target synthesized by the optimizer must separately certify how the
+            # runtime call selected that method. Add this after the identity edge so
+            # edge deduplication cannot upgrade the dispatch edge into an invoke edge.
+            add_inlining_dispatch_edge!(et.edges, mi, info)
+        end
+        return item
     end
 
+    # The local result's proof justifies its inferred facts and retained source. The
+    # ordinary call edge remains a separate executable target.
+    add_inlining_edge!(et, target)
+    add_inference_proof!(et.edges, inference_proof(call_result), target)
     inferred_result = get_local_code(call_result)
-    if inferred_result isa ConstantCase
-        add_inlining_edge!(et, inferred_result.edge)
-        return inferred_result
+    if inferred_result isa SomeCase
+        return ConstantCase(inferred_result.val)
     end
-    (; src, effects, edge) = inferred_result
+    (; src, effects) = inferred_result
 
     # the duplicated check might have been done already within `analyze_method!`, but still
     # we need it here too since we may come here directly using a constant-prop' result
     if !OptimizationParams(state.interp).inlining || is_stmt_noinline(flag)
-        return compileable_specialization(edge, effects, et, info, state)
+        return compileable_specialization(target, effects, et, info, state)
     end
 
     src_inlining_policy(state.interp, mi, src, info, flag) ||
-        return compileable_specialization(edge, effects, et, info, state)
+        return compileable_specialization(target, effects, et, info, state)
 
-    add_inlining_edge!(et, edge)
     ir, spec_info, debuginfo = retrieve_ir_for_inlining(mi, src, true)
     return InliningTodo(mi, ir, spec_info, debuginfo, effects)
 end
@@ -855,7 +875,7 @@ end
 function validate_sparams(sparams::SimpleVector)
     for i = 1:length(sparams)
         spᵢ = sparams[i]
-        (isa(spᵢ, TypeVar) || isvarargtype(spᵢ)) && return false
+        (isa(spᵢ, SimpleVector) || has_free_typevars(spᵢ) || isvarargtype(spᵢ)) && return false
     end
     return true
 end
@@ -867,8 +887,43 @@ function may_have_fcalls(m::Method)
     return ccall(:jl_ir_flag_has_fcall, Bool, (Any,), src)
 end
 
+function has_coverage_effect(ir::IRCode)
+    for idx in 1:length(ir.stmts)
+        isexpr(ir.stmts[idx][:stmt], :code_coverage_effect) && return true
+    end
+    return false
+end
+
+# Whether a frame inlined at statement `pc` of `di`, in this or an earlier optimization step, is instrumented.
+function has_instrumented_frame(di::DebugInfo, pc::Int)
+    prev, prevpc = prev_debuginfo(di, pc)
+    prev !== nothing && prevpc > 0 && has_instrumented_frame(prev, prevpc) && return true
+    _, edge, edgepc = getdebugidx(di, pc)
+    0 < edge <= length(di.edges) || return false
+    edgedi = di.edges[Int(edge)]::DebugInfo
+    def = edgedi.def
+    def isa MethodInstance && (def = def.def)
+    def isa Method && should_insert_coverage(def.module, edgedi) && return true
+    return has_instrumented_frame(edgedi, Int(edgepc))
+end
+
+# Drop the coverage effects of an uninstrumented inlinee, except for instrumented code inlined into it.
+function strip_untracked_coverage_effects!(mi::MethodInstance, src::Union{CodeInfo,IRCode},
+                                         debuginfo::DebugInfo)
+    method = mi.def::Method
+    should_insert_coverage(method.module, debuginfo) && return src
+    stmts = src isa CodeInfo ? src.code : src.stmts.stmt
+    for idx in 1:length(stmts)
+        isexpr(stmts[idx], :code_coverage_effect) || continue
+        has_instrumented_frame(debuginfo, idx) || (stmts[idx] = nothing)
+    end
+    return src
+end
+
 function analyze_method!(
-        call_result::Union{Nothing,InferenceResult}, match::MethodMatch, argtypes::Vector{Any},
+        call_result::Union{Nothing,LocalInferenceResult},
+        call_edge::Union{Nothing,MethodInstance,CodeInstance},
+        match::MethodMatch, argtypes::Vector{Any},
         @nospecialize(info::CallInfo), flag::UInt32, state::InliningState;
         allow_typevars::Bool
     )
@@ -901,32 +956,40 @@ function analyze_method!(
     # Get the specialization for this method signature
     # (later we will decide what to do with it)
     mi = specialize_method(match)
-    return resolve_todo(mi, call_result, info, flag, state)
+    return resolve_todo(mi, call_result, call_edge, info, flag, state)
 end
 
 function retrieve_ir_for_inlining(cached_result::CodeInstance, src::String)
     src = _uncompressed_ir(cached_result, src)
-    return inflate_ir!(src, cached_result.def), SpecInfo(src), src.debuginfo
+    mi = get_ci_mi(cached_result)
+    strip_untracked_coverage_effects!(mi, src, src.debuginfo)
+    return inflate_ir!(src, mi), SpecInfo(src), src.debuginfo
 end
 function retrieve_ir_for_inlining(cached_result::CodeInstance, src::CodeInfo)
-    return inflate_ir!(copy(src), cached_result.def), SpecInfo(src), src.debuginfo
+    mi = get_ci_mi(cached_result)
+    src = copy(src)
+    strip_untracked_coverage_effects!(mi, src, src.debuginfo)
+    return inflate_ir!(src, mi), SpecInfo(src), src.debuginfo
 end
 function retrieve_ir_for_inlining(mi::MethodInstance, src::CodeInfo, preserve_local_sources::Bool)
     if preserve_local_sources
         src = copy(src)
     end
+    strip_untracked_coverage_effects!(mi, src, src.debuginfo)
     return inflate_ir!(src, mi), SpecInfo(src), src.debuginfo
 end
 function retrieve_ir_for_inlining(mi::MethodInstance, ir::IRCode, preserve_local_sources::Bool)
     if preserve_local_sources
         ir = copy(ir)
     end
+    ir.debuginfo.def = mi
+    debuginfo = DebugInfo(ir.debuginfo, length(ir.stmts))
+    strip_untracked_coverage_effects!(mi, ir, debuginfo)
     # COMBAK this is not correct, we should make `InferenceResult` propagate `SpecInfo`
     spec_info = let m = mi.def::Method
         SpecInfo(Int(m.nargs), m.isva, false, nothing)
     end
-    ir.debuginfo.def = mi
-    return ir, spec_info, DebugInfo(ir.debuginfo, length(ir.stmts))
+    return ir, spec_info, debuginfo
 end
 function retrieve_ir_for_inlining(mi::MethodInstance, opt::OptimizationState, preserve_local_sources::Bool)
     result = opt.optresult
@@ -1023,7 +1086,6 @@ function call_sig(ir::IRCode, stmt::Expr)
     has_free_typevars(ft) && return nothing
     f = singleton_type(ft)
     f === Core.Intrinsics.llvmcall && return nothing
-    f === Core.Intrinsics.cglobal && return nothing
     argtypes = Vector{Any}(undef, length(stmt.args))
     argtypes[1] = ft
     for i = (offset+1):length(stmt.args)
@@ -1116,14 +1178,13 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
     sig::Signature, state::InliningState)
     # InvokeCICallInfo indicates that `abstract_invoke` already analyzed the call
     # and determined it is of the form `invoke(f, ::CodeInstance, args...)`
-    # where the argtypes and worldages are valid for the context, and the invoke
-    # pointer is set. Therefore, we can simply transform this into an
-    # `Expr(:invoke, ...)`
+    # where the worldages are valid for the context. If the argtypes are valid too,
+    # we can transform this into an `Expr(:invoke, ...)` of exactly that CodeInstance,
+    # which must not be replaced with the one for its compilation signature (or by the native one)
     if info isa InvokeCICallInfo
+        invoke_ci_argtypes_valid(argtypes_to_type(invoke_rewrite(sig.argtypes)), info.edge) || return nothing
         stmt.head = :invoke
         stmt.args = [info.edge, stmt.args[2], stmt.args[4:end]...]
-        # Transformed to :invoke, now handle it as such
-        handle_invoke_expr!(todo, ir, idx, stmt, info, flag, sig, state)
         return nothing
     end
     nspl = nsplit(info)
@@ -1137,29 +1198,25 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
     end
     result = getresult(info, 1)
     if isa(result, ConcreteResult)
-        item = concrete_result_item(result, info, state)
+        item = concrete_result_item(result, info.edge, match, info, state)
     elseif isa(result, SemiConcreteResult)
         item = semiconcrete_result_item(result, info, flag, state)
     else
         argtypes = invoke_rewrite(sig.argtypes)
-        if isa(result, InferenceResult)
-            mi = result.linfo
+        if isa(result, LocalInferenceResult)
+            mi = result.result.linfo
             validate_sparams(mi.sparam_vals) || return nothing
             if Union{} !== argtypes_to_type(argtypes) <: mi.def.sig
-                item = resolve_todo(mi, result, info, flag, state)
+                item = resolve_todo(mi, result, info.edge, info, flag, state)
                 handle_single_case!(todo, ir, idx, stmt, item, true)
                 return nothing
             end
         end
-        item = analyze_method!(result, match, argtypes, info, flag, state; allow_typevars=false)
+        item = analyze_method!(result, info.edge, match, argtypes, info, flag, state;
+            allow_typevars=false)
     end
     handle_single_case!(todo, ir, idx, stmt, item, true)
     return nothing
-end
-
-function invoke_signature(argtypes::Vector{Any})
-    ft, argtyps = widenconst(argtypes[2]), instanceof_tfunc(widenconst(argtypes[3]), false)[1]
-    return rewrap_unionall(Tuple{ft, unwrap_unionall(argtyps).parameters...}, argtyps)
 end
 
 function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo), state::InliningState)
@@ -1170,6 +1227,8 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         ubt = argextype(stmt.args[3], ir)
         ub, exact = instanceof_tfunc(ubt)
         exact || return
+        # the runtime rejects bounds with free type variables, so keep them as is
+        (has_free_typevars(lb) || has_free_typevars(ub)) && return
         # Narrow opaque closure type
         𝕃ₒ = optimizer_lattice(state.interp)
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))
@@ -1180,6 +1239,36 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
             stmt.args[3] = newT
         end
     end
+    return nothing
+end
+
+function handle_task_call!(ir::IRCode, idx::Int, stmt::Expr, info::TaskCallInfo, state::InliningState)
+    length(stmt.args) == 3 || return nothing
+    # Extract the CodeInstance from the inference result if available
+    info_edge = extract_indirect_invoke(info.info)
+    info_edge === nothing && return nothing
+    info, edge = info_edge
+    case = compileable_specialization(edge, Effects(), InliningEdgeTracker(state), info, state)
+    case === nothing && return nothing
+    # The runtime (`jl_f_invoke`) only accepts Method/CodeInstance/Type targets, so
+    # decline if compileable_specialization only found an uncached MethodInstance.
+    case.invoke isa CodeInstance || return nothing
+    # Append the CodeInstance as a third argument to the _task call
+    # Core._task(func, size) becomes Core._task(func, size, ci)
+    push!(stmt.args, case.invoke)
+    ir[SSAValue(idx)][:stmt] = stmt
+    return nothing
+end
+
+function extract_indirect_invoke(@nospecialize info::CallInfo)
+    info isa MethodResultPure && (info = info.info)
+    info isa MethodMatchInfo || return nothing
+    length(info.edges) == length(info.results) == 1 || return nothing
+    match = info.results[1]::MethodMatch
+    match.fully_covers || return nothing
+    edge = info.edges[1]
+    edge === nothing && return nothing
+    return info, edge
 end
 
 # As a matter of convenience, this pass also computes effect-freenes.
@@ -1248,8 +1337,10 @@ function process_simple!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, flag
                 f !== Core.finalizer &&
                 f !== modifyfield! &&
                 f !== Core.modifyglobal! &&
+                f !== Core.modifyglobal_partition &&
                 f !== Core.memoryrefmodify! &&
-                f !== atomic_pointermodify)
+                f !== atomic_pointermodify &&
+                f !== Core._task)
                 # No inlining defined for most builtins (just invoke/apply/typeassert/finalizer), so attempt an early exit for them
                 return nothing
             end
@@ -1269,24 +1360,26 @@ end
 
 function handle_any_call_result!(
         cases::Vector{InliningCase}, @nospecialize(call_result::Union{Nothing,InferredCallResult}),
-        match::MethodMatch, argtypes::Vector{Any}, @nospecialize(info::CallInfo),
+        call_edge::Union{Nothing,CodeInstance}, match::MethodMatch, argtypes::Vector{Any},
+        @nospecialize(info::CallInfo),
         flag::UInt32, state::InliningState;
         allow_typevars::Bool
     )
     if isa(call_result, ConcreteResult)
-        return handle_concrete_result!(cases, call_result, match, info, state)
+        return handle_concrete_result!(cases, call_result, call_edge, match, info, state)
     elseif isa(call_result, SemiConcreteResult)
         return handle_semi_concrete_result!(cases, call_result, match, info, flag, state)
     else
-        return handle_call_result!(cases, call_result, match, argtypes, info, flag, state; allow_typevars)
+        return handle_call_result!(cases, call_result, call_edge, match, argtypes, info, flag,
+            state; allow_typevars)
     end
 end
 
 function info_effects(@nospecialize(call_result::Union{Nothing,InferredCallResult}), match::MethodMatch, state::InliningState)
     if call_result === nothing
         return Effects()
-    elseif isa(call_result, InferenceResult)
-        return call_result.ipo_effects
+    elseif isa(call_result, LocalInferenceResult)
+        return call_result.result.ipo_effects
     elseif isa(call_result, ConcreteResult)
         return call_result.effects
     elseif isa(call_result, SemiConcreteResult)
@@ -1315,6 +1408,7 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
         for (j, match) in enumerate(meth)
             all_result_count += 1
             call_result = getresult(info, all_result_count)
+            call_edge = getedge(info, all_result_count)
             joint_effects = merge_effects(joint_effects, info_effects(call_result, match, state))
             split_fully_covered |= match.fully_covers
             if !validate_sparams(match.sparams)
@@ -1328,11 +1422,12 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
                 else
                     handled_all_cases = false
                 end
-            elseif !(match.spec_types <: match.method.sig) # the requirement for correct union-split
+            elseif !(match.fully_covers || match.spec_types <: match.method.sig) # the requirement for correct union-split
                 handled_all_cases = false
             else
                 handled_all_cases &= handle_any_call_result!(cases,
-                    call_result, match, argtypes, info, flag, state; allow_typevars=false)
+                    call_result, call_edge, match, argtypes, info, flag, state;
+                    allow_typevars=false)
             end
         end
         fully_covered &= split_fully_covered
@@ -1347,8 +1442,10 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
             (i, j, k) = revisit_idx
             match = getsplit(info, i)[j]
             call_result = getresult(info, k)
+            call_edge = getedge(info, k)
             handled_all_cases &= handle_any_call_result!(cases,
-                call_result, match, argtypes, info, flag, state; allow_typevars=true)
+                call_result, call_edge, match, argtypes, info, flag, state;
+                allow_typevars=true)
         end
         if !fully_covered
             # We will emit an inline MethodError in this case, but that info already came inference, so we must already have the uncovered edge for it
@@ -1372,8 +1469,9 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
 end
 
 function handle_call_result!(
-        cases::Vector{InliningCase}, call_result::Union{Nothing,InferenceResult},
-        match::MethodMatch, argtypes::Vector{Any}, @nospecialize(info::CallInfo), flag::UInt32,
+        cases::Vector{InliningCase}, call_result::Union{Nothing,LocalInferenceResult},
+        call_edge::Union{Nothing,CodeInstance}, match::MethodMatch, argtypes::Vector{Any},
+        @nospecialize(info::CallInfo), flag::UInt32,
         state::InliningState;
         allow_typevars::Bool
     )
@@ -1382,7 +1480,8 @@ function handle_call_result!(
     # processing this dispatch candidate (unless unmatched type parameters are present)
     !allow_typevars && any(case::InliningCase->case.sig === match.spec_types, cases) && return true
 
-    item = analyze_method!(call_result, match, argtypes, info, flag, state; allow_typevars)
+    item = analyze_method!(call_result, call_edge, match, argtypes, info, flag, state;
+        allow_typevars)
     item === nothing && return false
     push!(cases, InliningCase(match.spec_types, item))
     return true
@@ -1393,6 +1492,8 @@ function semiconcrete_result_item(result::SemiConcreteResult,
     code = result.edge
     mi = get_ci_mi(code)
     et = InliningEdgeTracker(state)
+    add_inlining_edge!(et, code)
+    add_inference_proof!(et.edges, inference_proof(result), code)
 
     if (!OptimizationParams(state.interp).inlining || is_stmt_noinline(flag) ||
         # For `NativeInterpreter`, `SemiConcreteResult` may be produced for
@@ -1404,7 +1505,6 @@ function semiconcrete_result_item(result::SemiConcreteResult,
     src_inlining_policy(state.interp, mi, result.ir, info, flag) ||
         return compileable_specialization(code, result.effects, et, info, state)
 
-    add_inlining_edge!(et, result.edge)
     preserve_local_sources = OptimizationParams(state.interp).preserve_local_sources
     ir, _, debuginfo = retrieve_ir_for_inlining(mi, result.ir, preserve_local_sources)
     return InliningTodo(mi, ir, result.spec_info, debuginfo, result.effects)
@@ -1412,7 +1512,7 @@ end
 
 function handle_semi_concrete_result!(cases::Vector{InliningCase}, result::SemiConcreteResult,
     match::MethodMatch, @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
-    mi = result.edge.def
+    mi = get_ci_mi(result.edge)
     validate_sparams(mi.sparam_vals) || return false
     item = semiconcrete_result_item(result, info, flag, state)
     item === nothing && return false
@@ -1421,8 +1521,9 @@ function handle_semi_concrete_result!(cases::Vector{InliningCase}, result::SemiC
 end
 
 function handle_concrete_result!(cases::Vector{InliningCase}, result::ConcreteResult,
-    match::MethodMatch, @nospecialize(info::CallInfo), state::InliningState)
-    case = concrete_result_item(result, info, state)
+    call_edge::Union{Nothing,CodeInstance}, match::MethodMatch,
+    @nospecialize(info::CallInfo), state::InliningState)
+    case = concrete_result_item(result, call_edge, match, info, state)
     case === nothing && return false
     push!(cases, InliningCase(match.spec_types, case))
     return true
@@ -1431,13 +1532,22 @@ end
 may_inline_concrete_result(result::ConcreteResult) =
     isdefined(result, :result) && is_inlineable_constant(result.result)
 
-function concrete_result_item(result::ConcreteResult, @nospecialize(info::CallInfo), state::InliningState)
+function concrete_result_item(result::ConcreteResult,
+        call_edge::Union{Nothing,CodeInstance}, match::MethodMatch,
+        @nospecialize(info::CallInfo), state::InliningState)
+    target = result.edge === nothing ? call_edge : result.edge
+    target === nothing && (target = specialize_method(match))
+    target === nothing && return nothing
+    et = InliningEdgeTracker(state)
+    add_inlining_edge!(et, target)
+    add_inference_proof!(et.edges, inference_proof(result), target)
     if !may_inline_concrete_result(result)
-        et = InliningEdgeTracker(state)
-        return compileable_specialization(result.edge, result.effects, et, info, state)
+        return compileable_specialization(target, result.effects, et, info, state)
     end
-    @assert result.effects === EFFECTS_TOTAL
-    return ConstantCase(quoted(result.result), result.edge)
+    # a successful concrete evaluation may retain the `:inaccessiblememonly` taint of the call
+    # (see `_concrete_eval_call`), which doesn't matter for replacing it with the constant
+    @assert Effects(result.effects; inaccessiblememonly=ALWAYS_TRUE) === EFFECTS_TOTAL
+    return ConstantCase(quoted(result.result))
 end
 
 function handle_cases!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, stmt::Expr,
@@ -1465,25 +1575,21 @@ function handle_opaque_closure_call!(todo::Vector{Pair{Int,Any}},
     flag::UInt32, sig::Signature, state::InliningState)
     result = info.result
     if isa(result, ConcreteResult)
-        item = concrete_result_item(result, info, state)
+        item = concrete_result_item(result, info.edge, info.match, info, state)
     elseif isa(result, SemiConcreteResult)
         item = semiconcrete_result_item(result, info, flag, state)
     else
-        item = analyze_method!(result, info.match, sig.argtypes, info, flag, state; allow_typevars=false)
+        item = analyze_method!(result, info.edge, info.match, sig.argtypes, info, flag, state;
+            allow_typevars=false)
     end
     handle_single_case!(todo, ir, idx, stmt, item)
     return nothing
 end
 
 function handle_modifyop!_call!(ir::IRCode, idx::Int, stmt::Expr, info::ModifyOpInfo, state::InliningState)
-    info = info.info
-    info isa MethodResultPure && (info = info.info)
-    info isa MethodMatchInfo || return nothing
-    length(info.edges) == length(info.results) == 1 || return nothing
-    match = info.results[1]::MethodMatch
-    match.fully_covers || return nothing
-    edge = info.edges[1]
-    edge === nothing && return nothing
+    info_edge = extract_indirect_invoke(info.info)
+    info_edge === nothing && return nothing
+    info, edge = info_edge
     case = compileable_specialization(edge, Effects(), InliningEdgeTracker(state), info, state)
     case === nothing && return nothing
     stmt.head = :invoke_modify
@@ -1497,6 +1603,10 @@ function handle_finalizer_call!(ir::IRCode, idx::Int, stmt::Expr, info::Finalize
     # Finalizers don't return values, so if their execution is not observable,
     # we can just not register them
     if is_removable_if_unused(info.effects)
+        # The inferred effects are what make deleting this registration legal.
+        # Preserve their dispatch and inference proof so redefining the finalizer
+        # invalidates code in which the registration was removed.
+        add_edges!(state.edges, info.info)
         ir[SSAValue(idx)] = nothing
         return nothing
     end
@@ -1522,12 +1632,13 @@ function handle_finalizer_call!(ir::IRCode, idx::Int, stmt::Expr, info::Finalize
         item1 = cases[1].item
         if isa(item1, InliningTodo)
             code = get(code_cache(state), item1.mi, nothing) # COMBAK: this seems like a bad design, can we use stmt_info instead to store the correct info?
-            code isa InferenceResult && (code = code.ci)
             if code isa CodeInstance
                 push!(stmt.args, true)
                 push!(stmt.args, code)
             end
-        elseif isa(item1, InvokeCase)
+        elseif isa(item1, InvokeCase) && item1.invoke isa CodeInstance
+            # like handle_task_call!, an uncached MethodInstance is unusable here, since
+            # `try_resolve_finalizer!` requires a CodeInstance in this argument position
             push!(stmt.args, false)
             push!(stmt.args, item1.invoke)
         elseif isa(item1, ConstantCase)
@@ -1555,7 +1666,7 @@ function handle_invoke_expr!(todo::Vector{Pair{Int,Any}}, ir::IRCode,
             end
         end
     end
-    item = resolve_todo(mi, call_result, info, flag, state)
+    item = resolve_todo(mi, call_result, edge, info, flag, state)
     handle_single_case!(todo, ir, idx, stmt, item)
     return nothing
 end
@@ -1604,6 +1715,8 @@ function assemble_inline_todo!(ir::IRCode, state::InliningState)
             handle_opaque_closure_call!(todo, ir, idx, stmt, info, flag, sig, state)
         elseif isa(info, ModifyOpInfo)
             handle_modifyop!_call!(ir, idx, stmt, info, state)
+        elseif isa(info, TaskCallInfo)
+            handle_task_call!(ir, idx, stmt, info, state)
         elseif sig.f === Core.invoke
             handle_invoke_call!(todo, ir, idx, stmt, info, flag, sig, state)
         elseif isa(info, FinalizerInfo)
@@ -1628,7 +1741,7 @@ end
 function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
                                    @nospecialize(type), sig::Signature, state::InliningState)
     OptimizationParams(state.interp).inlining || return nothing
-    (; f, ft, argtypes) = sig
+    (; f, argtypes) = sig
 
     if isa(type, Const) # || isconstType(type)
         val = type.val
@@ -1669,6 +1782,9 @@ function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
         elseif ⊑(optimizer_lattice(state.interp), cond, Bool) && stmt.args[3] === stmt.args[4]
             return SomeCase(stmt.args[3])
         end
+    elseif (f === Core.task_result_type && length(argtypes) == 2 &&
+            ⊑(optimizer_lattice(state.interp), argtypes[2], Task))
+        return SomeCase(quoted(instanceof_tfunc(type)[1]))
     end
     return nothing
 end
@@ -1679,7 +1795,7 @@ end
 function late_inline_special_case!(ir::IRCode, idx::Int, stmt::Expr, flag::UInt32,
                                    @nospecialize(type), sig::Signature, state::InliningState)
     OptimizationParams(state.interp).inlining || return nothing
-    (; f, ft, argtypes) = sig
+    (; f, argtypes) = sig
     if length(argtypes) == 3 && f === Core.:(!==)
         # special-case inliner for !== that precedes _methods_by_ftype union splitting
         # and that works, even though inference generally avoids inferring the `!==` Method
@@ -1709,7 +1825,7 @@ function late_inline_special_case!(ir::IRCode, idx::Int, stmt::Expr, flag::UInt3
         return SomeCase(unionall_call)
     elseif is_return_type(f)
         if isconstType(type)
-            return SomeCase(quoted(type.parameters[1]))
+            return SomeCase(quoted(type_parameter(type)))
         elseif isa(type, Const)
             return SomeCase(quoted(type.val))
         end
@@ -1722,15 +1838,32 @@ struct SSASubstitute
     arg_replacements::Vector{Any}
     spvals_ssa::Union{Nothing,SSAValue}
     inlined_at::NTuple{3,Int32} # TODO: add a map also, so that ssaidx doesn't need to equal inlined_idx?
+    # lazily-computed `sptypes_from_meth_instance(mi)`, shared across all
+    # marker-sparam substitutions of this inlined item
+    sptypes_cache::RefValue{Union{Nothing,Vector{VarState}}}
+end
+SSASubstitute(mi::MethodInstance, arg_replacements::Vector{Any},
+              spvals_ssa::Union{Nothing,SSAValue}, inlined_at::NTuple{3,Int32}) =
+    SSASubstitute(mi, arg_replacements, spvals_ssa, inlined_at,
+                  RefValue{Union{Nothing,Vector{VarState}}}(nothing))
+
+function cached_sptypes(ssa_substitute::SSASubstitute)
+    sptypes = ssa_substitute.sptypes_cache[]
+    sptypes === nothing || return sptypes
+    return ssa_substitute.sptypes_cache[] = sptypes_from_meth_instance(ssa_substitute.mi)
 end
 
-function insert_spval!(insert_node!::Inserter, spvals_ssa::SSAValue, spidx::Int, do_isdefined::Bool)
+function insert_spval!(insert_node!::Inserter, spvals_ssa::SSAValue, spidx::Int,
+                       do_isdefined::Bool, @nospecialize(typ = Any))
     ret = insert_node!(
-        removable_if_unused(NewInstruction(Expr(:call, Core._svec_ref, spvals_ssa, spidx), Any)))
+        removable_if_unused(NewInstruction(Expr(:call, Core._svec_ref, spvals_ssa, spidx), typ)))
     tcheck_not = nothing
     if do_isdefined
+        # The caller handles guaranteed-defined static parameters before this
+        # fallback. At runtime, SimpleVector is the undefined sentinel for
+        # sparams.
         tcheck = insert_node!(
-            removable_if_unused(NewInstruction(Expr(:call, Core.isa, ret, Core.TypeVar), Bool)))
+            removable_if_unused(NewInstruction(Expr(:call, Core.isa, ret, Core.SimpleVector), Bool)))
         tcheck_not = insert_node!(
             removable_if_unused(NewInstruction(Expr(:call, not_int, tcheck), Bool)))
     end
@@ -1749,22 +1882,32 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
         if head === :static_parameter
             spidx = e.args[1]::Int
             val = sparam_vals[spidx]
-            if !isa(val, TypeVar) && val !== Vararg
+            val_uncertain = isa(val, SimpleVector) || has_free_typevars(val)
+            if !val_uncertain && val !== Vararg
                 return quoted(val)
             else
                 flag = subst_inst[:flag]
-                maybe_undef = !has_flag(flag, IR_FLAG_NOTHROW) && isa(val, TypeVar)
-                (ret, tcheck_not) = insert_spval!(insert_node!, ssa_substitute.spvals_ssa::SSAValue, spidx, maybe_undef)
+                if isa(val, SimpleVector)
+                    spstate = cached_sptypes(ssa_substitute)[spidx]
+                    maybe_undef = spstate.undef && !has_flag(flag, IR_FLAG_NOTHROW)
+                    typ = spstate.undef ? Any : spstate.typ
+                else
+                    maybe_undef = !has_flag(flag, IR_FLAG_NOTHROW) && val_uncertain
+                    typ = Any
+                end
+                (ret, tcheck_not) = insert_spval!(insert_node!, ssa_substitute.spvals_ssa::SSAValue, spidx, maybe_undef, typ)
                 if maybe_undef
                     insert_node!(
-                        NewInstruction(Expr(:throw_undef_if_not, val.name, tcheck_not), Nothing))
+                        NewInstruction(Expr(:throw_undef_if_not, sp_at_idx(ssa_substitute.mi.def.sig, spidx).name, tcheck_not), Nothing))
                 end
                 return ret
             end
         elseif head === :isdefined && isa(e.args[1], Expr) && e.args[1].head === :static_parameter
             spidx = (e.args[1]::Expr).args[1]::Int
             val = sparam_vals[spidx]
-            if !isa(val, TypeVar)
+            if !isa(val, SimpleVector)
+                return true
+            elseif val[2]::Bool
                 return true
             else
                 (_, tcheck_not) = insert_spval!(insert_node!, ssa_substitute.spvals_ssa::SSAValue, spidx, true)

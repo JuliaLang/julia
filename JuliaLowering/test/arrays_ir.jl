@@ -32,17 +32,19 @@
 # Error: vect syntax with parameters
 [10, 20; 30]
 #---------------------
-LoweringError:
+syntax: unexpected semicolon or `parameters` form
+@ :1
 [10, 20; 30]
-#      └──┘ ── unexpected semicolon
+#      └──┘
 
 ########################################
 # Error: vect syntax with embedded assignments
 [a=20, 30]
 #---------------------
-LoweringError:
+syntax: assignment is not allowed in array expression
+@ :1
 [a=20, 30]
-#└──┘ ── misplaced assignment statement in `[ ... ]`
+#└──┘
 
 ########################################
 # hcat syntax
@@ -84,9 +86,10 @@ T[x xs...]
 # Error: hcat syntax with embedded assignments
 [10 20 a=40]
 #---------------------
-LoweringError:
+syntax: assignment is not allowed in array expression
+@ :1
 [10 20 a=40]
-#     └───┘ ── misplaced assignment statement in `[ ... ]`
+#     └───┘
 
 ########################################
 # vcat syntax
@@ -129,9 +132,10 @@ LoweringError:
 # Error: vcat syntax with assignments
 [a=20; 30]
 #---------------------
-LoweringError:
+syntax: assignment is not allowed in array expression
+@ :1
 [a=20; 30]
-#└──┘ ── misplaced assignment statement in `[ ... ]`
+#└──┘
 
 ########################################
 # typed_vcat syntax
@@ -250,54 +254,58 @@ T[10 ; 20 ; 30 ;;; 40 ; 50 ; 60]
 # Error: splatting with multi-dimensional ncat
 [xs ; ys ;;; zs...]
 #---------------------
-LoweringError:
+syntax: splatting ... in an `ncat` with multiple dimensions is not supported
+@ :1
 [xs ; ys ;;; zs...]
-#            └───┘ ── Splatting ... in an `ncat` with multiple dimensions is not supported
+#            └───┘
 
 ########################################
 # Error: bad nrow nesting
-@ast_ [K"ncat"
-    3::K"Value"
-    [K"nrow"
-        1::K"Value"
-        [K"nrow"
-            1::K"Integer"
-            1::K"Integer"
+@ast_ [:ncat
+    3::value
+    [:nrow
+        1::value
+        [:nrow
+            1::value
+            1::value
         ]
     ]
 ]
 #---------------------
-LoweringError:
-#= line 1 =# - invalid syntax: unknown form `nrow` or number of arguments 2
+syntax: badly nested rows in `ncat`
+@ :1
+└───Expression: ::tombstone
 
 ########################################
 # Error: bad nrow nesting
-@ast_ [K"ncat"
-    3::K"Value"
-    [K"nrow"
-        2::K"Value"
-        [K"row"
-            1::K"Integer"
+@ast_ [:ncat
+    3::value
+    [:nrow
+        2::value
+        [:row
+            1::value
         ]
     ]
 ]
 #---------------------
-LoweringError:
-#= line 1 =# - 2D `nrow` cannot be mixed with `row` in `ncat`
+syntax: 2D `nrow` cannot be mixed with `row` in `ncat`
+@ :1
+└───Expression: ::tombstone
 
 ########################################
 # Error: bad nrow nesting
-@ast_ [K"ncat"
-    3::K"Value"
-    [K"row"
-        [K"row"
-            1::K"Integer"
+@ast_ [:ncat
+    3::value
+    [:row
+        [:row
+            1::value
         ]
     ]
 ]
 #---------------------
-LoweringError:
-#= line 1 =# - Badly nested rows in `ncat`
+syntax: badly nested rows in `ncat`
+@ :1
+└───Expression: ::tombstone
 
 ########################################
 # Simple getindex
@@ -394,9 +402,10 @@ b[a[begin, end], begin, end]
 # Error: parameters in array ref
 a[i, j; w=1]
 #---------------------
-LoweringError:
+syntax: unexpected semicolon or `parameters` form
+@ :1
 a[i, j; w=1]
-#     └───┘ ── unexpected semicolon
+#     └───┘
 
 ########################################
 # simple setindex!

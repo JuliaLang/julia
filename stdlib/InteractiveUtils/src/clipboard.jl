@@ -2,7 +2,23 @@
 
 # clipboard copy and paste
 
+"""
+    has_system_clipboard() -> Bool
+
+Return `true` if the operating system has a clipboard mechanism available.
+On macOS and Windows this is always `true`. On Linux and FreeBSD, it checks
+for the presence of `xclip`, `xsel`, or `wl-copy` (from `wl-clipboard`).
+On other systems, returns `false`.
+
+!!! compat "Julia 1.14"
+    This function requires Julia 1.14 or later.
+
+See also [`clipboard`](@ref).
+"""
+function has_system_clipboard end
+
 if Sys.isapple()
+    has_system_clipboard() = true
     function clipboard(x)
         pbcopy_cmd = `pbcopy`
 
@@ -31,6 +47,14 @@ if Sys.isapple()
     end
 
 elseif Sys.islinux() || Sys.KERNEL === :FreeBSD
+    function has_system_clipboard()
+        try
+            clipboardcmd()
+            return true
+        catch
+            return false
+        end
+    end
     _clipboardcmd = nothing
     const _clipboard_copy = Dict(
             :xsel  => Sys.islinux() ?
@@ -76,6 +100,7 @@ elseif Sys.islinux() || Sys.KERNEL === :FreeBSD
     end
 
 elseif Sys.iswindows()
+    has_system_clipboard() = true
     function clipboard(x::AbstractString)
         if Base.containsnul(x)
             throw(ArgumentError("Windows clipboard strings cannot contain NUL character"))
@@ -120,6 +145,9 @@ elseif Sys.iswindows()
             ""
         end
         ccall((:OpenClipboard, "user32"), stdcall, Cint, (Ptr{Cvoid},), C_NULL) == 0 && return Base.windowserror(:OpenClipboard)
+        # an empty clipboard, or one without text (e.g. an image), reads as "". GetClipboardData's
+        # error for that case differs between Windows versions, so check for the format instead.
+        ccall((:IsClipboardFormatAvailable, "user32"), stdcall, Cint, (Cuint,), 13) == 0 && return cleanup(:success) # CF_UNICODETEXT
         ccall(:SetLastError, stdcall, Cvoid, (UInt32,), 0) # allow distinguishing if the clipboard simply didn't have text
         pdata = ccall((:GetClipboardData, "user32"), stdcall, Ptr{UInt16}, (Cuint,), 13) # CF_UNICODETEXT
         pdata == C_NULL && return cleanup(:GetClipboardData)
@@ -142,7 +170,8 @@ elseif Sys.iswindows()
     end
 
 else
-    clipboard(x="") = error("`clipboard` function not implemented for $(Sys.KERNEL)")
+    has_system_clipboard() = false
+    clipboard(_="") = error("`clipboard` function not implemented for $(Sys.KERNEL)")
 end
 
 

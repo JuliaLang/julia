@@ -22,8 +22,8 @@ import Base: isexpr
 
 ## AST decoding helpers ##
 
-is_id_start_char(c::AbstractChar) = ccall(:jl_id_start_char, Cint, (UInt32,), c) != 0
-is_id_char(c::AbstractChar) = ccall(:jl_id_char, Cint, (UInt32,), c) != 0
+is_id_start_char(c::AbstractChar) = isvalid(c) && ccall(:jl_id_start_char, Cint, (UInt32,), c) != 0
+is_id_char(c::AbstractChar) = isvalid(c) && ccall(:jl_id_char, Cint, (UInt32,), c) != 0
 
 """
      isidentifier(s) -> Bool
@@ -39,6 +39,11 @@ recognize a variable, it uses a limited set of characters (greatly extended by
 Unicode). `isidentifier()` makes it possible to query the parser directly
 whether a symbol contains valid characters.
 
+!!! compat "Julia 1.15"
+    For a `Symbol`, the spelling must also match Julia's
+    [identifier normalization](@ref man-allowed-variable-names). Strings may
+    use spellings that Julia normalizes when parsing.
+
 # Examples
 ```jldoctest
 julia> Meta.isidentifier(:x), Meta.isidentifier("1x")
@@ -53,11 +58,24 @@ function isidentifier(s::AbstractString)
     is_id_start_char(c) || return false
     return all(is_id_char, rest)
 end
-isidentifier(s::Symbol) = isidentifier(string(s))
+function isidentifier(s::Symbol)
+    str = string(s)
+    isidentifier(str) || return false
+    isascii(str) && return true
+    # Map Julia-specific characters before NFC, without a utf8proc callback during bootstrap.
+    mapped = map(str) do c
+        codepoint = UInt32(c)
+        Char(get(Base.Unicode._julia_charmap, codepoint, codepoint))
+    end
+    return str == Base.Unicode.normalize(mapped, :NFC)
+end
 
-is_op_suffix_char(c::AbstractChar) = ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0
+is_op_suffix_char(c::AbstractChar) = isvalid(c) && ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0
 
-_isoperator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
+# How names classify as operators (for printing). These ask the runtime's
+# frontend, for bootstrapping: once Base has loaded JuliaSyntax, Base.jl
+# replaces them with ones that ask it (`JuliaSyntax.operator_info`).
+_isoperator(s) = ccall(:jl_frontend_is_operator, Cint, (Cstring,), s) != 0
 
 """
     isoperator(s::Symbol)
@@ -83,9 +101,9 @@ julia> Meta.isunaryoperator(:-), Meta.isunaryoperator(:√), Meta.isunaryoperato
 (true, true, false)
 ```
 """
-isunaryoperator(s::Symbol) = ccall(:jl_is_unary_operator, Cint, (Cstring,), s) != 0
-is_unary_and_binary_operator(s::Symbol) = ccall(:jl_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
-is_syntactic_operator(s::Symbol) = ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s) != 0
+isunaryoperator(s::Symbol) = ccall(:jl_frontend_is_unary_operator, Cint, (Cstring,), s) != 0
+is_unary_and_binary_operator(s::Symbol) = ccall(:jl_frontend_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
+is_syntactic_operator(s::Symbol) = ccall(:jl_frontend_is_syntactic_operator, Cint, (Cstring,), s) != 0
 
 """
     isbinaryoperator(s::Symbol)
@@ -272,7 +290,8 @@ Takes the expression `x` and returns an equivalent expression in lowered form
 for executing in module `m`.
 See also [`code_lowered`](@ref).
 """
-lower(m::Module, @nospecialize(x)) = Core._lower(x, m, "none", 0, typemax(Csize_t), false)[1]
+lower(m::Module, @nospecialize(x)) =
+    Core._lower(m, x, typemax(Csize_t), false, LineNumberNode(0, :none))[1]
 
 """
     @lower [m] x
@@ -304,23 +323,29 @@ end
 
 ParseError(msg::AbstractString) = ParseError(msg, nothing)
 
-# N.B.: Should match definition in src/ast.c:jl_parse
 function parser_for_module(mod::Union{Module, Nothing})
-    mod === nothing && return Core._parse
-    isdefined(mod, Symbol("#_internal_julia_parse")) ?
-        getglobal(mod, Symbol("#_internal_julia_parse")) :
-        Core._parse
+    if mod isa Module
+        Base.VersionedParse(Core.get_edition(mod))
+    else
+        Base.VersionedParse(Base.OLDEST_EDITION)
+    end
 end
 
 function _parse_string(text::AbstractString, filename::AbstractString,
-                       lineno::Integer, index::Integer, options,
+                       lineno::Integer, index::Integer, options, type,
                        _parse=parser_for_module(nothing))
     if index < 1 || index > ncodeunits(text) + 1
         throw(BoundsError(text, index))
     end
     ex, offset::Int = _parse(text, filename, lineno, index-1, options)
+    if isdefined(Base, :Syntax) && type == Expr && ex isa Base.Syntax
+        ex = Base.syntax_to_expr(ex)
+    end
     ex, offset+1
 end
+
+_is_parse_error(@nospecialize(ex)) = isexpr(ex, :error) ||
+    (isdefined(Base, :Syntax) && ex isa Base.Syntax && Base.head(ex) === :error)
 
 """
     parse(str, start; greedy=true, raise=true, depwarn=true, filename="none")
@@ -355,10 +380,13 @@ julia> Meta.parse("(α, β) = 3, 5", 11, greedy=false)
 ```
 """
 function parse(str::AbstractString, pos::Integer;
-               filename="none", greedy::Bool=true, raise::Bool=true, depwarn::Bool=true, mod::Union{Nothing, Module}=nothing, _parse = parser_for_module(mod))
-    ex, pos = _parse_string(str, String(filename), 1, pos, greedy ? :statement : :atom, _parse)
-    if raise && isexpr(ex, :error)
-        err = ex.args[1]
+               filename="none", greedy::Bool=true, raise::Bool=true,
+               depwarn::Bool=true, mod::Union{Nothing, Module}=nothing,
+               type=Expr, _parse = parser_for_module(mod))
+    ex, pos = _parse_string(str, String(filename), 1, pos,
+                            greedy ? :statement : :atom, type, _parse)
+    if raise && _is_parse_error(ex)
+        err = (ex isa Expr ? ex : Base.syntax_to_expr(ex)).args[1]
         if err isa String
             err = ParseError(err) # For flisp parser
         end
@@ -395,24 +423,32 @@ julia> Meta.parse("x = ")
 ```
 """
 function parse(str::AbstractString;
-               filename="none", raise::Bool=true, depwarn::Bool=true, mod::Union{Nothing, Module}=nothing, _parse = parser_for_module(mod))
-    ex, pos = parse(str, 1; filename, greedy=true, raise, depwarn, _parse)
-    if isexpr(ex, :error)
+               filename="none", raise::Bool=true, depwarn::Bool=true,
+               mod::Union{Nothing, Module}=nothing, type=Expr,
+               _parse = parser_for_module(mod))
+    ex, pos = parse(str, 1; filename, greedy=true, raise, depwarn, type, _parse)
+    if _is_parse_error(ex)
         return ex
     end
     if pos <= ncodeunits(str)
         raise && throw(ParseError("extra token after end of expression"))
-        return Expr(:error, "extra token after end of expression")
+        err = Expr(:error, "extra token after end of expression")
+        return type == Expr ? err :
+            Base.expr_to_syntax(err, LineNumberNode(1, Symbol(filename)))
     end
     return ex
 end
 
-function parseatom(text::AbstractString, pos::Integer; filename="none", lineno=1, mod::Union{Nothing, Module}=nothing, _parse = parser_for_module(mod))
-    return _parse_string(text, String(filename), lineno, pos, :atom, _parse)
+function parseatom(text::AbstractString, pos::Integer; filename="none",
+                   lineno=1, mod::Union{Nothing, Module}=nothing, type=Expr,
+                   _parse = parser_for_module(mod))
+    return _parse_string(text, String(filename), lineno, pos, :atom, type, _parse)
 end
 
-function parseall(text::AbstractString; filename="none", lineno=1, mod::Union{Nothing, Module}=nothing, _parse = parser_for_module(mod))
-    ex,_ = _parse_string(text, String(filename), lineno, 1, :all, _parse)
+function parseall(text::AbstractString; filename="none", lineno=1,
+                  mod::Union{Nothing, Module}=nothing, type=Expr,
+                  _parse = parser_for_module(mod))
+    ex,_ = _parse_string(text, String(filename), lineno, 1, :all, type, _parse)
     return ex
 end
 
@@ -482,7 +518,7 @@ function _partially_inline!(@nospecialize(x), slot_replacements::Vector{Any},
     if isa(x, Core.PhiNode)
         partially_inline!(x.values, slot_replacements, type_signature, static_param_values,
                           slot_offset, statement_offset, boundscheck)
-        x.edges .+= slot_offset
+        x.edges .+= statement_offset
         return x
     end
     if isa(x, Core.UpsilonNode)
@@ -495,8 +531,16 @@ function _partially_inline!(@nospecialize(x), slot_replacements::Vector{Any},
         )
     end
     if isa(x, Core.PhiCNode)
-        _partially_inline!(x.values, slot_replacements, type_signature, static_param_values,
-                           slot_offset, statement_offset, boundscheck)
+        partially_inline!(x.values, slot_replacements, type_signature, static_param_values,
+                          slot_offset, statement_offset, boundscheck)
+        return x
+    end
+    if isa(x, Core.PiNode)
+        return Core.PiNode(
+            _partially_inline!(x.val, slot_replacements, type_signature, static_param_values,
+                               slot_offset, statement_offset, boundscheck),
+            x.typ,
+        )
     end
     if isa(x, Core.ReturnNode)
        # Unreachable doesn't have val defined
@@ -517,10 +561,11 @@ function _partially_inline!(@nospecialize(x), slot_replacements::Vector{Any},
         )
     end
     if isa(x, Core.EnterNode)
-        if x.catch_dest == 0
-            return x
-        end
-        return Core.EnterNode(x, x.catch_dest + statement_offset)
+        catch_dest = x.catch_dest == 0 ? 0 : x.catch_dest + statement_offset
+        isdefined(x, :scope) || return Core.EnterNode(catch_dest)
+        return Core.EnterNode(catch_dest,
+            _partially_inline!(x.scope, slot_replacements, type_signature, static_param_values,
+                               slot_offset, statement_offset, boundscheck))
     end
     if isa(x, Expr)
         head = x.head
@@ -548,7 +593,8 @@ function _partially_inline!(@nospecialize(x), slot_replacements::Vector{Any},
                 elseif i == 4
                     @assert isa(x.args[4], Int)
                 elseif i == 5
-                    @assert isa((x.args[5]::QuoteNode).value, Union{Symbol, Tuple{Symbol, UInt16, Bool}})
+                    @assert isa((x.args[5]::QuoteNode).value,
+                                Union{Symbol, Tuple{Symbol, UInt16, Bool}, Tuple{Symbol, UInt16, Bool, Bool}})
                 else
                     x.args[i] = _partially_inline!(x.args[i], slot_replacements,
                                                    type_signature, static_param_values,
@@ -646,10 +692,10 @@ was escaped, the unescaped expression is wrapped in `:escape` again.
 """
 function reescape(@nospecialize(unescaped_expr), @nospecialize(original_expr))
     if isexpr(original_expr, :escape)
-        return reescape(Expr(:escape, unescaped_expr), original_expr.args[1])
+        return Expr(:escape, reescape(unescaped_expr, original_expr.args[1]))
     elseif isexpr(original_expr, :var"hygienic-scope")
         next, ctx... = original_expr.args
-        return reescape(Expr(:var"hygienic-scope", unescaped_expr, ctx...), next)
+        return Expr(:var"hygienic-scope", reescape(unescaped_expr, next), ctx...)
     else
         return unescaped_expr
     end

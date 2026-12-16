@@ -56,11 +56,76 @@ static int typeenv_has_ne(jl_typeenv_t *env, jl_tvar_t *v) JL_NOTSAFEPOINT
 }
 
 
-static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env)
+static int free_typevars_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
+
+// Is a field or union member of type `t` boxed, whatever is substituted for the typevars free
+// outside `env`? A name without `mayinlinealloc` is; so is a `Type{X}`, unless `X` may yet
+// become `Union{}`, whose class is stored as the `TypeofBottom` singleton.
+static int layout_always_boxed(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    t = normalize_typeofbottom_layout_alias(t);
+    if (jl_is_datatype(t))
+        return !((jl_datatype_t*)t)->name->mayinlinealloc;
+    return jl_is_some_Type(t) && !free_typevars_walk(t, 0, env, NULL);
+}
+
+// the members of a union, in whatever nesting of `Union` and `UnionAll` bodies they are found
+static int union_member_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if (pos & (JL_WALK_LB | JL_WALK_UB))
+        return -1;
+    if (jl_is_uniontype(v) || jl_is_unionall(v))
+        return 0;
+    if (jl_is_intersecttype(v) || jl_is_typeapp(v))
+        return 1; // substitution may make it any type
+    int free = free_typevars_walk(v, 0, binders, NULL);
+    if (!free && jl_is_typevar(v)) // bound here, but its bounds may yet be substituted
+        free = free_typevars_walk(((jl_tvar_t*)v)->lb, 0, binders, NULL) ||
+               free_typevars_walk(((jl_tvar_t*)v)->ub, 0, binders, NULL);
+    int boxed = (pos & JL_WALK_UNIONALL) || layout_always_boxed(v, binders); // a `UnionAll` member is boxed
+    arraylist_push((arraylist_t*)ctx, v);
+    arraylist_push((arraylist_t*)ctx, (void*)(uintptr_t)((free ? 1 : 0) | (boxed ? 0 : 2)));
+    return -1;
+}
+
+JL_TYPE_WALKER(union_members_walk, union_member_visit)
+
+// Substituting the typevars free outside `env` merges two members of `u` only by making one
+// a subtype of the other, which needs their type names' supertype chains to meet. Where
+// they do not, the member set will hold under any field layout rule; although the member
+// order does not. A member that may change on its own, as a tuple or `Type{T}` into
+// `Union{}`, is handled in `layout_uses_free_typevars`.
+static int union_members_may_coincide(jl_value_t *u, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    arraylist_t members; // pairs: a member, and flags (1: has typevars free outside `env`, 2: may be stored inline)
+    arraylist_new(&members, 0);
+    int r = union_members_walk(u, 0, env, &members);
+    size_t i, j, n = members.len;
+    for (i = 0; !r && i < n; i += 2) {
+        jl_value_t *a = (jl_value_t*)members.items[i];
+        for (j = i + 2; !r && j < n; j += 2) {
+            uintptr_t flags = (uintptr_t)members.items[i + 1] | (uintptr_t)members.items[j + 1];
+            if (flags != 3) // closed members never merge; boxed ones merge unseen
+                continue;
+            jl_value_t *b = (jl_value_t*)members.items[j];
+            r = jl_is_datatype(b) ? tname_intersection(a, ((jl_datatype_t*)b)->name, 0) :
+                jl_is_datatype(a) ? tname_intersection(b, ((jl_datatype_t*)a)->name, 0) : 1;
+        }
+    }
+    arraylist_free(&members);
+    return r;
+}
+
+static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env) JL_CANSAFEPOINT
 {
     while (1) {
         if (jl_is_typevar(v))
             return !typeenv_has(env, (jl_tvar_t*)v);
+        if (jl_is_typeapp(v))
+            return 1;
+        // substituting into a `UnionAll` (as into its bounds) may fix its vars
+        if (jl_is_unionall(v) && free_typevars_walk(v, 0, env, NULL))
+            return 1;
         while (jl_is_unionall(v)) {
             jl_unionall_t *ua = (jl_unionall_t*)v;
             jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
@@ -74,10 +139,13 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env)
             jl_datatype_t *dt = (jl_datatype_t*)v;
             if (dt->isconcretetype)
                 return 0;
-            if (dt->layout || !dt->name->mayinlinealloc)
+            if (dt->layout || layout_always_boxed(v, env))
                 return 0;
-            if (dt->name == jl_namedtuple_typename)
-                return layout_uses_free_typevars(jl_tparam0(dt), env) || layout_uses_free_typevars(jl_tparam1(dt), env);
+            if (dt->name == jl_namedtuple_typename) {
+                jl_value_t *names = jl_tparam0(dt);
+                jl_value_t *types = jl_tparam1(dt);
+                return layout_uses_free_typevars(names, env) || layout_uses_free_typevars(types, env);
+            }
             if (dt->name == jl_tuple_typename)
                 // conservative, since we don't want to inline an abstract tuple,
                 // and we currently declare !has_fixed_layout for these, but that
@@ -85,26 +153,45 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env)
                 // except for the use of free type-vars
                 return 1;
             jl_svec_t *types = jl_get_fieldtypes(dt);
+            JL_GC_PUSH1(&types);
             size_t i, l = jl_svec_len(types);
             for (i = 0; i < l; i++) {
                 jl_value_t *ft = jl_svecref(types, i);
                 if (layout_uses_free_typevars(ft, env))
                     // This might be inline-alloc, but we don't know the layout
-                    return 1;
+                    break;
             }
-            return 0;
+            JL_GC_POP();
+            return i < l;
         }
         else if (jl_is_uniontype(v)) {
+            if (union_members_may_coincide(v, env))
+                return 1;
+            int i, n = jl_count_union_components(v);
+            for (i = 0; i < n - 1; i++) {
+                if (layout_uses_free_typevars(jl_nth_union_component(v, i), env))
+                    return 1;
+            }
+            v = jl_nth_union_component(v, n - 1);
+        }
+        else if (jl_is_intersecttype(v)) {
             if (layout_uses_free_typevars(((jl_uniontype_t*)v)->a, env))
                 return 1;
            v = ((jl_uniontype_t*)v)->b;
         }
+        else if (jl_is_some_Type(v)) {
+            if (layout_always_boxed(v, env))
+                return 0;
+            v = jl_some_Type_T(v);
+        }
         else if (jl_is_vararg(v)) {
             jl_vararg_t *vm = (jl_vararg_t*)v;
             if (!vm->T)
                 return 0;
-            if (vm->N && layout_uses_free_typevars(vm->N, env))
-                return 1;
+            if (vm->N) {
+                if (layout_uses_free_typevars(vm->N, env))
+                    return 1;
+            }
             v = vm->T;
         }
         else {
@@ -113,66 +200,73 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env)
     }
 }
 
-static int has_free_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
+// does the UnionAll `u` have free typevars? (memoized in `u->flags`)
+static int unionall_has_free_typevars(jl_unionall_t *u) JL_NOTSAFEPOINT;
+
+static int free_typevar_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
 {
-    while (1) {
-        if (jl_is_typevar(v)) {
-            return !typeenv_has(env, (jl_tvar_t*)v);
-        }
-        while (jl_is_unionall(v)) {
-            jl_unionall_t *ua = (jl_unionall_t*)v;
-            if (ua->var->lb != jl_bottom_type && has_free_typevars(ua->var->lb, env))
-                return 1;
-            if (ua->var->ub != (jl_value_t*)jl_any_type && has_free_typevars(ua->var->ub, env))
-                return 1;
-            jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
-            newenv->var = ua->var;
-            newenv->val = NULL;
-            newenv->prev = env;
-            env = newenv;
-            v = ua->body;
-        }
-        if (jl_is_datatype(v)) {
-            int expect = ((jl_datatype_t*)v)->hasfreetypevars;
-            if (expect == 0 || env == NULL)
-                return expect;
-            size_t i;
-            for (i = 0; i < jl_nparams(v); i++) {
-                if (has_free_typevars(jl_tparam(v, i), env))
-                    return 1;
-            }
-            return 0;
-        }
-        else if (jl_is_uniontype(v)) {
-            if (has_free_typevars(((jl_uniontype_t*)v)->a, env))
-                return 1;
-           v = ((jl_uniontype_t*)v)->b;
-        }
-        else if (jl_is_vararg(v)) {
-            jl_vararg_t *vm = (jl_vararg_t*)v;
-            if (!vm->T)
-                return 0;
-            if (vm->N && has_free_typevars(vm->N, env))
-                return 1;
-            v = vm->T;
-        }
-        else {
-            return 0;
-        }
+    if (jl_is_typevar(v))
+        return !typeenv_has(binders, (jl_tvar_t*)v);
+    if (jl_is_typeapp(v))
+        return 1;
+    // a datatype's flag, and a UnionAll's memo, are authoritative unless an
+    // enclosing binder may bind one of the free typevars; outside every
+    // binder, a UnionAll's memo is computed (once) instead of walking it here
+    if (jl_is_datatype(v)) {
+        if (!((jl_datatype_t*)v)->hasfreetypevars)
+            return -1;
+        if (binders == NULL)
+            return 1;
     }
+    else if (jl_is_unionall(v)) {
+        if (binders == NULL)
+            return unionall_has_free_typevars((jl_unionall_t*)v) ? 1 : -1;
+        if (jl_is_known_closed(v))
+            return -1;
+    }
+    return 0;
 }
+
+JL_TYPE_WALKER(free_typevars_walk, free_typevar_visit)
 
 JL_DLLEXPORT int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT
 {
-    return has_free_typevars(v, NULL);
+    return free_typevars_walk(v, 0, NULL, NULL);
 }
 
-static void find_free_typevars(jl_value_t *v, jl_typeenv_t *env, jl_array_t *out)
+static int unionall_has_free_typevars(jl_unionall_t *u) JL_NOTSAFEPOINT
+{
+    int r = jl_unionall_flag(u, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS);
+    if (r >= 0)
+        return r;
+    jl_typeenv_t binder = { u->var, NULL, NULL };
+    r = free_typevars_walk(u->var->lb, JL_WALK_UNIONALL | JL_WALK_LB, NULL, NULL) ||
+        free_typevars_walk(u->var->ub, JL_WALK_UNIONALL | JL_WALK_UB, NULL, NULL) ||
+        free_typevars_walk(u->body, JL_WALK_UNIONALL, &binder, NULL);
+    return jl_unionall_set_flag(u, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS, r);
+}
+
+static void find_free_typevars(jl_value_t *v, jl_typeenv_t *env, jl_array_t *out) JL_CANSAFEPOINT
 {
     while (1) {
         if (jl_is_typevar(v)) {
-            if (!typeenv_has(env, (jl_tvar_t*)v))
+            jl_tvar_t *var = (jl_tvar_t*)v;
+            if (!typeenv_has(env, var)) {
+                jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
+                newenv->var = var;
+                newenv->val = NULL;
+                newenv->prev = env;
+                env = newenv;
+                if (var->lb != jl_bottom_type)
+                    find_free_typevars(var->lb, env, out);
+                if (var->ub != (jl_value_t*)jl_any_type)
+                    find_free_typevars(var->ub, env, out);
                 jl_array_ptr_1d_push(out, v);
+            }
+            return;
+        }
+        if (jl_is_typeapp(v)) {
+            jl_array_ptr_1d_push(out, v);
             return;
         }
         while (jl_is_unionall(v)) {
@@ -192,20 +286,26 @@ static void find_free_typevars(jl_value_t *v, jl_typeenv_t *env, jl_array_t *out
             if (!((jl_datatype_t*)v)->hasfreetypevars)
                 return;
             size_t i;
-            for (i = 0; i < jl_nparams(v); i++)
-                find_free_typevars(jl_tparam(v, i), env, out);
+            for (i = 0; i < jl_nparams(v); i++) {
+                jl_value_t *p = jl_tparam(v, i);
+                find_free_typevars(p, env, out);
+            }
             return;
         }
-        else if (jl_is_uniontype(v)) {
+        else if (jl_is_uniontype(v) || jl_is_intersecttype(v)) {
             find_free_typevars(((jl_uniontype_t*)v)->a, env, out);
             v = ((jl_uniontype_t*)v)->b;
+        }
+        else if (jl_is_some_Type(v)) {
+            v = jl_some_Type_T(v);
         }
         else if (jl_is_vararg(v)) {
             jl_vararg_t *vm = (jl_vararg_t *)v;
             if (!vm->T)
                 return;
-            if (vm->N) // this swap the visited order, but we don't mind it
+            if (vm->N) { // this swap the visited order, but we don't mind it
                 find_free_typevars(vm->N, env, out);
+            }
             v = vm->T;
         }
         else {
@@ -224,57 +324,21 @@ JL_DLLEXPORT jl_array_t *jl_find_free_typevars(jl_value_t *v)
 }
 
 // test whether a type has vars bound by the given environment
+static int bound_typevar_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *env) JL_NOTSAFEPOINT
+{
+    // a binder met on the way shadows the environment's entry for the same var
+    if (jl_is_typevar(v))
+        return !typeenv_has(binders, (jl_tvar_t*)v) && typeenv_has_ne((jl_typeenv_t*)env, (jl_tvar_t*)v);
+    if (jl_is_known_closed(v))
+        return -1;
+    return 0;
+}
+
+JL_TYPE_WALKER(bound_typevars_walk, bound_typevar_visit)
+
 int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
-    while (1) {
-        if (jl_is_typevar(v)) {
-            return typeenv_has_ne(env, (jl_tvar_t*)v);
-        }
-        while (jl_is_unionall(v)) {
-            jl_unionall_t *ua = (jl_unionall_t*)v;
-            if (ua->var->lb != jl_bottom_type && jl_has_bound_typevars(ua->var->lb, env))
-                return 1;
-            if (ua->var->ub != (jl_value_t*)jl_any_type && jl_has_bound_typevars(ua->var->ub, env))
-                return 1;
-            // Temporarily remove this var from env if necessary
-            // Note that te might be bound more than once in the env, so
-            // we remove it by setting it to itself in a new env.
-            if (typeenv_has_ne(env, ua->var)) {
-                jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
-                newenv->var = ua->var;
-                newenv->val = (jl_value_t*)ua->var;
-                newenv->prev = env;
-                env = newenv;
-            }
-            v = ua->body;
-        }
-        if (jl_is_datatype(v)) {
-            if (!((jl_datatype_t*)v)->hasfreetypevars)
-                return 0;
-            size_t i;
-            for (i = 0; i < jl_nparams(v); i++) {
-                if (jl_has_bound_typevars(jl_tparam(v, i), env))
-                    return 1;
-            }
-            return 0;
-        }
-        else if (jl_is_uniontype(v)) {
-            if (jl_has_bound_typevars(((jl_uniontype_t*)v)->a, env))
-                return 1;
-           v = ((jl_uniontype_t*)v)->b;
-        }
-        else if (jl_is_vararg(v)) {
-            jl_vararg_t *vm = (jl_vararg_t *)v;
-            if (!vm->T)
-                return 0;
-            if (vm->N && jl_has_bound_typevars(vm->N, env))
-                return 1;
-            v = vm->T;
-        }
-        else {
-            return 0;
-        }
-    }
+    return bound_typevars_walk(v, 0, NULL, env);
 }
 
 JL_DLLEXPORT int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
@@ -299,7 +363,10 @@ JL_DLLEXPORT int jl_has_typevar_from_unionall(jl_value_t *t, jl_unionall_t *ua)
 
 int jl_has_fixed_layout(jl_datatype_t *dt)
 {
-    if (dt->isconcretetype)
+    // A type with isconcretetype=1 but types=NULL is currently being instantiated
+    // and doesn't have a fixed layout yet. This prevents infinite recursion when
+    // computing layouts for mutually recursive parametric types.
+    if (dt->isconcretetype && dt->types != NULL)
         return 1;
     if (jl_is_genericmemory_type(dt)) { // GenericMemory{kind,addrspace,T} uses T for final layout, which is a parameter not a field however
         // optionally: return !layout_uses_free_typevars(jl_tparam1(dt), env);
@@ -309,11 +376,17 @@ int jl_has_fixed_layout(jl_datatype_t *dt)
         return 1;
     if (dt->name->abstract)
         return 0;
-    if (dt->name == jl_namedtuple_typename)
-        return !layout_uses_free_typevars(jl_tparam0(dt), NULL) && !layout_uses_free_typevars(jl_tparam1(dt), NULL);
+    if (dt->name == jl_namedtuple_typename) {
+        jl_value_t *names = jl_tparam0(dt);
+        jl_value_t *types = jl_tparam1(dt);
+        return !layout_uses_free_typevars(names, NULL) && !layout_uses_free_typevars(types, NULL);
+    }
     if (dt->name == jl_tuple_typename)
         return 0;
-    jl_svec_t *types = jl_get_fieldtypes(dt);
+    jl_get_fieldtypes(dt);
+    jl_svec_t *types = dt->types;
+    if (types == NULL)
+        return 0; // not kept yet (see `compute_fieldtypes_`): no layout can be computed from them
     size_t i, l = jl_svec_len(types);
     for (i = 0; i < l; i++) {
         jl_value_t *ft = jl_svecref(types, i);
@@ -391,6 +464,21 @@ jl_value_t *jl_nth_union_component(jl_value_t *v, int i) JL_NOTSAFEPOINT
 }
 
 // inverse of jl_nth_union_component
+static int union_component_matches(jl_value_t *haystack, jl_value_t *needle) JL_NOTSAFEPOINT
+{
+    if (needle == haystack)
+        return 1;
+    if (jl_typeofbottom_type == NULL)
+        return 0;
+    if (needle == (jl_value_t*)jl_typeofbottom_type &&
+        jl_is_typeeq(haystack) && jl_typeeq_T(haystack) == jl_bottom_type)
+        return 1;
+    if (haystack == (jl_value_t*)jl_typeofbottom_type &&
+        jl_is_typeeq(needle) && jl_typeeq_T(needle) == jl_bottom_type)
+        return 1;
+    return 0;
+}
+
 int jl_find_union_component(jl_value_t *haystack, jl_value_t *needle, unsigned *nth) JL_NOTSAFEPOINT
 {
     while (jl_is_uniontype(haystack)) {
@@ -399,7 +487,7 @@ int jl_find_union_component(jl_value_t *haystack, jl_value_t *needle, unsigned *
             return 1;
         haystack = u->b;
     }
-    if (needle == haystack)
+    if (union_component_matches(haystack, needle))
         return 1;
     (*nth)++;
     return 0;
@@ -420,6 +508,33 @@ STATIC_INLINE const char *str_(const char *s) JL_NOTSAFEPOINT
 STATIC_INLINE int cmp_(int a, int b) JL_NOTSAFEPOINT
 {
     return a < b ? -1 : a > b;
+}
+
+STATIC_INLINE int is_value_param(jl_value_t *p) JL_NOTSAFEPOINT
+{
+    return !jl_is_type(p) && !jl_is_typevar(p) && !jl_is_vararg(p);
+}
+
+static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+
+// order two value type parameters by their type, then by value; 0 if there is
+// no deterministic order
+static int value_param_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(a);
+    if (dt != (jl_datatype_t*)jl_typeof(b))
+        return datatype_name_cmp((jl_value_t*)dt, jl_typeof(b));
+    if (dt == jl_long_type) {
+        // numerically, so e.g. `Val{-1}` prints before `Val{1}`
+        ssize_t x = jl_unbox_long(a), y = jl_unbox_long(b);
+        return x < y ? -1 : x > y;
+    }
+    if (dt == jl_symbol_type)
+        return strcmp(jl_symbol_name((jl_sym_t*)a), jl_symbol_name((jl_sym_t*)b));
+    // padding bytes are undefined, so only padding-free bits values compare by bytes
+    if (dt->isbitstype && !dt->layout->flags.haspadding)
+        return memcmp(a, b, jl_datatype_size(dt));
+    return 0;
 }
 
 // a/b are jl_datatype_t* & not NULL
@@ -452,6 +567,11 @@ static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
         }
         else if (jl_is_unionall(ap) && jl_is_unionall(bp)) {
             cmp = datatype_name_cmp(jl_unwrap_unionall(ap), jl_unwrap_unionall(bp));
+            if (cmp != 0)
+                return cmp;
+        }
+        else if (is_value_param(ap) && is_value_param(bp)) {
+            cmp = value_param_cmp(ap, bp);
             if (cmp != 0)
                 return cmp;
         }
@@ -497,6 +617,21 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     else {
         if (jl_is_datatype(b))
             return 1;
+        // `Type{T}`/`TypeEgal{T}` wrappers sort like the `Type` datatypes they
+        // used to be: after other datatypes, but before typevars and unionalls,
+        // so that e.g. `Union{T, Type{T}}` keeps its historical component order
+        // (the subtype environment binds a variable from the first matching
+        // branch, and `foo(::Union{T, Type{T}}) where T` must bind `T` from the
+        // `Type{T}` component when both match, #62141)
+        if (jl_is_some_Type(a)) {
+            if (!jl_is_some_Type(b))
+                return -1;
+            // order two wrappers by their parameters, as the parameter
+            // comparison loop used to
+            return datatype_name_cmp(jl_some_Type_T(a), jl_some_Type_T(b));
+        }
+        if (jl_is_some_Type(b))
+            return 1;
         return datatype_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
     }
 }
@@ -522,7 +657,7 @@ static int count_union_components(jl_value_t **types, size_t n, int widen)
     return c;
 }
 
-static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, size_t *idx, int widen)
+static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, size_t *idx, int widen) JL_CANSAFEPOINT
 {
     size_t i;
     for (i = 0; i < n; i++) {
@@ -535,7 +670,7 @@ static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, s
         if (widen && jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e))) {
             // flatten this UnionAll into place by switching the union and unionall
             jl_uniontype_t *u = (jl_uniontype_t*)jl_unwrap_unionall(e);
-            size_t old_idx = 0;
+            size_t old_idx = *idx;
             flatten_type_union(&u->a, 2, out, idx, widen);
             for (; old_idx < *idx; old_idx++)
                 out[old_idx] = jl_rewrap_unionall(out[old_idx], e);
@@ -563,7 +698,7 @@ static void isort_union(jl_value_t **a, size_t len) JL_NOTSAFEPOINT
     }
 }
 
-static int simple_subtype(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion)
+int simple_subtype(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion)
 {
     assert(hasfree == (jl_has_free_typevars(a) | (jl_has_free_typevars(b) << 1)));
     if (a == jl_bottom_type || b == (jl_value_t*)jl_any_type)
@@ -573,8 +708,8 @@ static int simple_subtype(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion
     if (hasfree == 0) {
         int mergeable = isUnion;
         if (!mergeable) // issue #24521: don't merge Type{T} where typeof(T) varies
-            mergeable = !(jl_is_type_type(a) && jl_is_type_type(b) &&
-             jl_typeof(jl_tparam0(a)) != jl_typeof(jl_tparam0(b)));
+            mergeable = !(jl_is_typeeq(a) && jl_is_typeeq(b) &&
+             jl_typeof(jl_typeeq_T(a)) != jl_typeof(jl_typeeq_T(b)));
         return mergeable && jl_subtype(a, b);
     }
     if (jl_is_typevar(a)) {
@@ -592,18 +727,18 @@ static int simple_subtype(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion
         hasfree &= ((jl_has_free_typevars(nb) << 1) | 1);
         return simple_subtype(a, nb, hasfree, isUnion);
     }
-    if (b==(jl_value_t*)jl_datatype_type || b==(jl_value_t*)jl_typeofbottom_type) {
-        // This branch is not valid for `Union`/`UnionAll`, e.g.
-        // (Type{Union{Int,T2} where {T2<:T1}} where {T1}){Int} == Type{Int64}
-        // (Type{Union{Int,T1}} where {T1}){Int} == Type{Int64}
-        return jl_is_type_type(a) && jl_typeof(jl_tparam0(a)) == b;
+    if (b == (jl_value_t*)jl_typeofbottom_type) {
+        // `Type{Union{}} == TypeofBottom` (the bottom object is unique). No
+        // other `Type{T}` lies in a kind: its members include `UnionAll`
+        // spellings of `T` (#33136).
+        return jl_is_typeeq(a) && jl_typeeq_T(a) == jl_bottom_type;
     }
     return 0;
 }
 
 // merge Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}} into Tuple{Vararg{T}}
 // assumes temp is already sorted by number of type parameters
-STATIC_INLINE void merge_vararg_unions(jl_value_t **temp, size_t nt)
+STATIC_INLINE void merge_vararg_unions(jl_value_t **temp, size_t nt) JL_CANSAFEPOINT
 {
     for (size_t i = nt-1; i > 0; i--) {
         // match types of form Tuple{T, ..., Vararg{T}}
@@ -654,6 +789,8 @@ JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
     size_t i;
     for (i = 0; i < n; i++) {
         jl_value_t *pi = ts[i];
+        // reject the internal `Intersect` meet node (see #61917): it must not
+        // be embedded into a user-visible `Union`.
         if (!(jl_is_type(pi) || jl_is_typevar(pi)))
             jl_type_error("Union", (jl_value_t*)jl_type_type, pi);
     }
@@ -696,7 +833,7 @@ JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
     return tu;
 }
 
-static int simple_subtype2(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion)
+static int simple_subtype2(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion) JL_CANSAFEPOINT
 {
     assert(hasfree == (jl_has_free_typevars(a) | (jl_has_free_typevars(b) << 1)));
     int subab = 0, subba = 0;
@@ -713,11 +850,11 @@ static int simple_subtype2(jl_value_t *a, jl_value_t *b, int hasfree, int isUnio
         subab = simple_subtype(a, b, hasfree, isUnion);
         subba = simple_subtype(b, a, ((hasfree & 2) >> 1) | ((hasfree & 1) << 1), isUnion);
     }
-    else if (jl_is_type_type(a) && jl_is_type_type(b) &&
-             jl_typeof(jl_tparam0(a)) != jl_typeof(jl_tparam0(b))) {
+    else if (jl_is_typeeq(a) && jl_is_typeeq(b) &&
+             jl_typeof(jl_typeeq_T(a)) != jl_typeof(jl_typeeq_T(b))) {
         // issue #24521: don't merge Type{T} where typeof(T) varies
     }
-    else if (jl_typeof(a) == jl_typeof(b) && jl_types_egal(a, b)) {
+    else if (jl_typeof(a) == jl_typeof(b) && jl_types_struct_equiv(a, b)) {
         subab = subba = 1;
     }
     else {
@@ -801,8 +938,6 @@ jl_value_t *simple_union(jl_value_t *a, jl_value_t *b)
     return tu;
 }
 
-int obviously_disjoint(jl_value_t *a, jl_value_t *b, int specificity);
-
 jl_value_t *simple_intersect(jl_value_t *a, jl_value_t *b, int overesi)
 {
     // Unlike `Union`, we don't unwrap `UnionAll` here to avoid possible widening.
@@ -881,16 +1016,26 @@ jl_value_t *simple_intersect(jl_value_t *a, jl_value_t *b, int overesi)
         JL_GC_POP();
         return jl_bottom_type;
     }
+    if (!subs[0] && !subs[1] && overesi == 1) {
+        // Neither operand subsumes the other and they are not disjoint, so the
+        // meet is not expressible as a single existing type. With `overesi==1`
+        // (exact-meet mode, used on the subtype path) keep it as an internal
+        // `Intersect{a, b}` node rather than over-approximating to one side,
+        // which would silently drop the other. `overesi==2` falls through to
+        // the legacy over-approximation below (used to widen an `Intersect`
+        // before it could escape into a static parameter). See #61917.
+        JL_GC_POP();
+        return jl_new_struct(jl_intersect_type, a, b);
+    }
     nt = subs[0] ? nta : subs[1] ? nt  : nt;
     i  = subs[0] ? 0   : subs[1] ? nta : 0;
     count = nt - i;
     if (!subs[0] && !subs[1]) {
-        // prepare for over estimation
-        // only preserve `a` with strict <:, but preserve `b` without strict >:
-        for (j = 0; j < nt; j++) {
+        // over-approximate (`overesi==2`): keep only `a` components with strict
+        // `<:` and all of `b`, then union them.
+        for (j = 0; j < nt; j++)
             if (stemp[j] < (j < nta ? 2 : 0))
                 temp[j] = NULL;
-        }
     }
     isort_union(&temp[i], count);
     temp[nt] = jl_bottom_type;
@@ -910,6 +1055,31 @@ jl_value_t *simple_intersect(jl_value_t *a, jl_value_t *b, int overesi)
 }
 
 // unionall types -------------------------------------------------------------
+
+JL_DLLEXPORT jl_value_t *jl_new_unionall(jl_tvar_t *var, jl_value_t *body)
+{
+    jl_task_t *ct = jl_current_task;
+    jl_unionall_t *u = (jl_unionall_t*)jl_gc_alloc(ct->ptls, sizeof(jl_unionall_t), jl_unionall_type);
+    jl_set_typetagof(u, jl_unionall_tag, 0);
+    u->var = var;
+    u->body = body;
+    jl_atomic_store_relaxed(&u->flags, 0);
+    return (jl_value_t*)u;
+}
+
+// does `v` occur inside a `TypeEgal` parameter of `t`?
+static int typevar_in_typeegal_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *v) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)v)
+        return (pos & JL_WALK_TYPEEGAL) != 0;
+    if (jl_is_unionall(t) && ((jl_unionall_t*)t)->var == (jl_tvar_t*)v)
+        return -1; // shadowed
+    if (jl_is_datatype(t) && !((jl_datatype_t*)t)->hasfreetypevars)
+        return -1;
+    return 0;
+}
+
+JL_TYPE_WALKER(typevar_in_typeegal, typevar_in_typeegal_visit)
 
 JL_DLLEXPORT jl_value_t *jl_type_unionall(jl_tvar_t *v, jl_value_t *body)
 {
@@ -941,22 +1111,31 @@ JL_DLLEXPORT jl_value_t *jl_type_unionall(jl_tvar_t *v, jl_value_t *body)
             return (jl_value_t*)jl_wrap_vararg(vm->T, NULL, 1, 0);
         }
     }
-    if (!jl_is_type(body) && !jl_is_typevar(body))
+    if (!jl_is_type(body) && !jl_is_typevar(body) && !jl_is_typeapp(body))
         jl_type_error("UnionAll", (jl_value_t*)jl_type_type, body);
+    // `TypeEgal{T}` is an egality key: its parameter is a value compared by
+    // `===`, never a pattern, so a binder may not reach into it
+    if (typevar_in_typeegal(body, 0, NULL, v))
+        jl_errorf("UnionAll: type variable `%s` occurs inside a `TypeEgal` parameter, which cannot bind a variable",
+                  jl_symbol_name(v->name));
     // normalize `T where T<:S` => S
     if (body == (jl_value_t*)v)
         return v->ub;
     // where var doesn't occur in body just return body
-    if (!jl_has_typevar(body, v))
+    if (jl_is_typeeq(body) && v->ub != (jl_value_t*)jl_any_type) {
+        if (!jl_has_typevar(body, v))
+            return body;
+    }
+    else if (!jl_has_typevar(body, v))
         return body;
     //if (v->lb == v->ub)  // TODO maybe
     //    return jl_substitute_var(body, v, v->ub);
-    return jl_new_struct(jl_unionall_type, v, body);
+    return jl_new_unionall(v, body);
 }
 
 // --- type instantiation and cache ---
 
-static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
+static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n) JL_CANSAFEPOINT
 {
     size_t j;
     // TODO: This shouldn't be necessary
@@ -964,15 +1143,6 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
     size_t tnp = jl_nparams(tt);
     if (n != tnp)
         return 0;
-    if (tt->name == jl_type_typename) {
-        // for Type{T}, require `typeof(T)` to match also, to avoid incorrect
-        // dispatch from changing the type of something.
-        // this should work because `Type`s don't need unique pointers, and aren't the
-        // direct tags of values (concrete) so we don't rely on pointer equality.
-        jl_value_t *kj = key[0];
-        jl_value_t *tj = jl_tparam0(tt);
-        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal(tj, kj)));
-    }
     for (j = 0; j < n; j++) {
         jl_value_t *kj = key[j];
         jl_value_t *tj = jl_svecref(tt->parameters, j);
@@ -981,7 +1151,7 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
                 // require exact same Type{T} in covariant context. see e.g. issue #22842
                 // this should work because `Tuple{Type}`s don't need unique pointers, and aren't the
                 // direct tags of values (concrete) so we don't rely on pointer equality.
-                if (jl_is_type_type(tj) || jl_is_type_type(kj))
+                if (jl_is_some_Type(tj) || jl_is_some_Type(kj))
                     return 0;
             }
             if (jl_type_equality_is_identity(tj, kj))
@@ -995,7 +1165,7 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
 
 // These `value` functions return the same values as the primary functions,
 // but operate on the typeof/Typeof each object in an array
-static int typekeyvalue_eq(jl_datatype_t *tt, jl_value_t *key1, jl_value_t **key, size_t n, int leaf)
+static int typekeyvalue_eq(jl_datatype_t *tt, jl_value_t *key1, jl_value_t **key, size_t n, int leaf) JL_CANSAFEPOINT
 {
     size_t j;
     // TODO: This shouldn't be necessary
@@ -1003,28 +1173,29 @@ static int typekeyvalue_eq(jl_datatype_t *tt, jl_value_t *key1, jl_value_t **key
     size_t tnp = jl_nparams(tt);
     if (n != tnp)
         return 0;
-    if (leaf && tt->name == jl_type_typename) {
-        // for Type{T}, require `typeof(T)` to match also, to avoid incorrect
-        // dispatch from changing the type of something.
-        // this should work because `Type`s don't have uids, and aren't the
-        // direct tags of values so we don't rely on pointer equality.
-        jl_value_t *kj = key1;
-        jl_value_t *tj = jl_tparam0(tt);
-        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal(tj, kj)));
-    }
     for (j = 0; j < n; j++) {
         jl_value_t *kj = j == 0 ? key1 : key[j - 1];
         jl_value_t *tj = jl_svecref(tt->parameters, j);
-        if (leaf && jl_is_type_type(tj)) {
-            jl_value_t *tp0 = jl_tparam0(tj);
-            if (!(kj == tp0 || (jl_typeof(tp0) == jl_typeof(kj) && jl_types_equal(tp0, kj))))
+        if (leaf && jl_is_typeeq(tj)) {
+            // a `Type{T}` key can only belong to a by-type constructed tuple,
+            // which must not capture (`==`-equal but non-egal) argument values
+            // (#61323); `jl_inst_arg_tuple_type` always keys type values by egality
+            return 0;
+        }
+        else if (leaf && jl_is_typeegal(tj)) {
+            // `TypeEgal{T}` matches the argument value by egality (`===`)
+            jl_value_t *tp0 = jl_typeegal_T(tj);
+            if (!(kj == tp0 || jl_egal(tp0, kj)))
                 return 0;
         }
         else if (jl_typeof(kj) != tj) {
             return 0;
         }
         else if (leaf && jl_is_kind(tj)) {
-            return 0;
+            // type-valued arguments are keyed through the wrappers above, except
+            // `Union{}` (the unique instance of `typeof(Union{})`)
+            if (tj != (jl_value_t*)jl_typeofbottom_type)
+                return 0;
         }
     }
     return 1;
@@ -1032,128 +1203,135 @@ static int typekeyvalue_eq(jl_datatype_t *tt, jl_value_t *key1, jl_value_t **key
 
 static unsigned typekey_hash(jl_typename_t *tn, jl_value_t **key, size_t n, int nofail) JL_NOTSAFEPOINT;
 static unsigned typekeyvalue_hash(jl_typename_t *tn, jl_value_t *key1, jl_value_t **key, size_t n, int leaf) JL_NOTSAFEPOINT;
+static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT JL_GLOBALLY_ROOTED;
 
 /* returns val if key is in hash, otherwise NULL */
-static jl_datatype_t *lookup_type_set(jl_svec_t *cache, jl_value_t **key, size_t n, uint_t hv)
+// A comparison may compute a lazy supertype, which can insert into this cache: an
+// insert lands later in this probe, but a rehash (which always grows the table)
+// moves every entry, so reload the cache every step and restart the probe on one.
+static jl_datatype_t *lookup_type_set(jl_typename_t *tn, jl_value_t **key, size_t n, uint_t hv) JL_CANSAFEPOINT
 {
-    size_t sz = jl_svec_len(cache);
-    if (sz == 0)
-        return NULL;
-    size_t maxprobe = max_probe(sz);
-    _Atomic(jl_datatype_t*) *tab = (_Atomic(jl_datatype_t*)*)jl_svec_data(cache);
-    size_t index = h2index(hv, sz);
-    size_t orig = index;
-    size_t iter = 0;
-    do {
-        jl_datatype_t *val = jl_atomic_load_relaxed(&tab[index]);
-        if ((jl_value_t*)val == jl_nothing)
+    while (1) {
+        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->cache);
+        size_t sz = jl_svec_len(cache);
+        if (sz == 0)
             return NULL;
-        if (val->hash == hv && typekey_eq(val, key, n))
-            return val;
-        index = (index + 1) & (sz - 1);
-        iter++;
-    } while (iter <= maxprobe && index != orig);
-    return NULL;
+        size_t maxprobe = max_probe(sz);
+        size_t index = h2index(hv, sz);
+        size_t orig = index;
+        size_t iter = 0;
+        do {
+            jl_datatype_t *val = jl_atomic_load_relaxed(&((_Atomic(jl_datatype_t*)*)jl_svec_data(cache))[index]);
+            if ((jl_value_t*)val == jl_nothing)
+                return NULL;
+            if (val->hash == hv && typekey_eq(val, key, n))
+                return val;
+            cache = jl_atomic_load_relaxed(&tn->cache);
+            if (jl_svec_len(cache) != sz)
+                break; // rehashed: restart the probe in the new table
+            index = (index + 1) & (sz - 1);
+            iter++;
+        } while (iter <= maxprobe && index != orig);
+        if (jl_svec_len(cache) == sz)
+            return NULL;
+    }
 }
 
 /* returns val if key is in hash, otherwise NULL */
-static jl_datatype_t *lookup_type_setvalue(jl_svec_t *cache, jl_value_t *key1, jl_value_t **key, size_t n, uint_t hv, int leaf)
+static jl_datatype_t *lookup_type_setvalue(jl_typename_t *tn, jl_value_t *key1, jl_value_t **key, size_t n, uint_t hv, int leaf) JL_CANSAFEPOINT
 {
-    size_t sz = jl_svec_len(cache);
-    if (sz == 0)
-        return NULL;
-    size_t maxprobe = max_probe(sz);
-    _Atomic(jl_datatype_t*) *tab = (_Atomic(jl_datatype_t*)*)jl_svec_data(cache);
-    size_t index = h2index(hv, sz);
-    size_t orig = index;
-    size_t iter = 0;
-    do {
-        jl_datatype_t *val = jl_atomic_load_relaxed(&tab[index]);
-        if ((jl_value_t*)val == jl_nothing)
+    while (1) {
+        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->cache);
+        size_t sz = jl_svec_len(cache);
+        if (sz == 0)
             return NULL;
-        if (val->hash == hv && typekeyvalue_eq(val, key1, key, n, leaf))
-            return val;
-        index = (index + 1) & (sz - 1);
-        iter++;
-    } while (iter <= maxprobe && index != orig);
-    return NULL;
+        size_t maxprobe = max_probe(sz);
+        size_t index = h2index(hv, sz);
+        size_t orig = index;
+        size_t iter = 0;
+        do {
+            jl_datatype_t *val = jl_atomic_load_relaxed(&((_Atomic(jl_datatype_t*)*)jl_svec_data(cache))[index]);
+            if ((jl_value_t*)val == jl_nothing)
+                return NULL;
+            if (val->hash == hv && typekeyvalue_eq(val, key1, key, n, leaf))
+                return val;
+            cache = jl_atomic_load_relaxed(&tn->cache);
+            if (jl_svec_len(cache) != sz)
+                break; // rehashed: restart the probe in the new table
+            index = (index + 1) & (sz - 1);
+            iter++;
+        } while (iter <= maxprobe && index != orig);
+        if (jl_svec_len(cache) == sz)
+            return NULL;
+    }
 }
 
-// look up a type in a cache by binary or linear search.
+// look up a type in a cache by linear search.
 // if found, returns the index of the found item. if not found, returns
 // ~n, where n is the index where the type should be inserted.
-static ssize_t lookup_type_idx_linear(jl_svec_t *cache, jl_value_t **key, size_t n)
+// A comparison may compute a lazy supertype, which can append to (or regrow) this
+// cache, so reload it every step: entries are only appended, and keep their index.
+static ssize_t lookup_type_idx_linear(jl_typename_t *tn, jl_value_t **key, size_t n) JL_CANSAFEPOINT
 {
     if (n == 0)
         return -1;
-    _Atomic(jl_datatype_t*) *data = (_Atomic(jl_datatype_t*)*)jl_svec_data(cache);
-    size_t cl = jl_svec_len(cache);
-    ssize_t i;
-    for (i = 0; i < cl; i++) {
-        jl_datatype_t *tt = jl_atomic_load_relaxed(&data[i]);
+    for (size_t i = 0; ; i++) {
+        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->linearcache);
+        if (i >= jl_svec_len(cache))
+            return ~(ssize_t)i;
+        jl_datatype_t *tt = jl_atomic_load_relaxed(&((_Atomic(jl_datatype_t*)*)jl_svec_data(cache))[i]);
         if ((jl_value_t*)tt == jl_nothing)
-            return ~i;
+            return ~(ssize_t)i;
         if (typekey_eq(tt, key, n))
             return i;
     }
-    return ~cl;
 }
 
-static ssize_t lookup_type_idx_linearvalue(jl_svec_t *cache, jl_value_t *key1, jl_value_t **key, size_t n)
+static ssize_t lookup_type_idx_linearvalue(jl_typename_t *tn, jl_value_t *key1, jl_value_t **key, size_t n) JL_CANSAFEPOINT
 {
     if (n == 0)
         return -1;
-    _Atomic(jl_datatype_t*) *data = (_Atomic(jl_datatype_t*)*)jl_svec_data(cache);
-    size_t cl = jl_svec_len(cache);
-    ssize_t i;
-    for (i = 0; i < cl; i++) {
-        jl_datatype_t *tt = jl_atomic_load_relaxed(&data[i]);
+    for (size_t i = 0; ; i++) {
+        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->linearcache);
+        if (i >= jl_svec_len(cache))
+            return ~(ssize_t)i;
+        jl_datatype_t *tt = jl_atomic_load_relaxed(&((_Atomic(jl_datatype_t*)*)jl_svec_data(cache))[i]);
         if ((jl_value_t*)tt == jl_nothing)
-            return ~i;
+            return ~(ssize_t)i;
         if (typekeyvalue_eq(tt, key1, key, n, 1))
             return i;
     }
-    return ~cl;
 }
 
-static jl_value_t *lookup_type(jl_typename_t *tn JL_PROPAGATES_ROOT, jl_value_t **key, size_t n)
+static jl_value_t *lookup_type(jl_typename_t *tn JL_PROPAGATES_ROOT, jl_value_t **key, size_t n) JL_CANSAFEPOINT
 {
     JL_TIMING(TYPE_CACHE_LOOKUP, TYPE_CACHE_LOOKUP);
-    if (tn == jl_type_typename) {
-        assert(n == 1);
-        jl_value_t *uw = jl_unwrap_unionall(key[0]);
-        if (jl_is_datatype(uw) && key[0] == ((jl_datatype_t*)uw)->name->wrapper)
-            return jl_atomic_load_acquire(&((jl_datatype_t*)uw)->name->Typeofwrapper);
-    }
     unsigned hv = typekey_hash(tn, key, n, 0);
     if (hv) {
-        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->cache);
-        return (jl_value_t*)lookup_type_set(cache, key, n, hv);
+        return (jl_value_t*)lookup_type_set(tn, key, n, hv);
     }
     else {
-        jl_svec_t *linearcache = jl_atomic_load_relaxed(&tn->linearcache);
-        ssize_t idx = lookup_type_idx_linear(linearcache, key, n);
-        return (idx < 0) ? NULL : jl_svecref(linearcache, idx);
+        ssize_t idx = lookup_type_idx_linear(tn, key, n);
+        return (idx < 0) ? NULL : jl_svecref(jl_atomic_load_relaxed(&tn->linearcache), idx);
     }
 }
 
-static jl_value_t *lookup_typevalue(jl_typename_t *tn, jl_value_t *key1, jl_value_t **key, size_t n, int leaf)
+static jl_value_t *lookup_typevalue(jl_typename_t *tn, jl_value_t *key1, jl_value_t **key, size_t n, int leaf) JL_CANSAFEPOINT
 {
     JL_TIMING(TYPE_CACHE_LOOKUP, TYPE_CACHE_LOOKUP);
     unsigned hv = typekeyvalue_hash(tn, key1, key, n, leaf);
     if (hv) {
-        jl_svec_t *cache = jl_atomic_load_relaxed(&tn->cache);
-        return (jl_value_t*)lookup_type_setvalue(cache, key1, key, n, hv, leaf);
+        return (jl_value_t*)lookup_type_setvalue(tn, key1, key, n, hv, leaf);
     }
     else {
         assert(leaf);
-        jl_svec_t *linearcache = jl_atomic_load_relaxed(&tn->linearcache);
-        ssize_t idx = lookup_type_idx_linearvalue(linearcache, key1, key, n);
-        return (idx < 0) ? NULL : jl_svecref(linearcache, idx);
+        ssize_t idx = lookup_type_idx_linearvalue(tn, key1, key, n);
+        return (idx < 0) ? NULL : jl_svecref(jl_atomic_load_relaxed(&tn->linearcache), idx);
     }
 }
 
-static int cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, int atomic)
+// returns 1 + the probe distance, or 0 if full
+static size_t cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, int atomic)
 {
     _Atomic(jl_value_t*) *tab = (_Atomic(jl_value_t*)*)jl_svec_data(a);
     size_t sz = jl_svec_len(a);
@@ -1167,12 +1345,12 @@ static int cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, i
     do {
         jl_value_t *tab_i = jl_atomic_load_relaxed(&tab[index]);
         if (tab_i == jl_nothing) {
+            jl_gc_wb(a, (void*)&tab[index], (jl_value_t*)val);
             if (atomic)
                 jl_atomic_store_release(&tab[index], (jl_value_t*)val);
             else
                 jl_atomic_store_relaxed(&tab[index], (jl_value_t*)val);
-            jl_gc_wb(a, val);
-            return 1;
+            return iter + 1;
         }
         index = (index + 1) & (sz - 1);
         iter++;
@@ -1181,20 +1359,32 @@ static int cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, i
     return 0;
 }
 
-static void cache_insert_type_set(jl_datatype_t *val, uint_t hv)
+static void cache_insert_type_set(jl_datatype_t *val, uint_t hv) JL_CANSAFEPOINT
 {
     jl_svec_t *a = jl_atomic_load_relaxed(&val->name->cache);
     while (1) {
         JL_GC_PROMISE_ROOTED(a);
-        if (cache_insert_type_set_(a, val, hv, 1))
+        size_t probe = cache_insert_type_set_(a, val, hv, 1);
+        size_t sz = jl_svec_len(a);
+        if (probe) {
+            if (probe - 1 <= jl_table_long_probe(sz))
+                return;
+            jl_value_t **tab = jl_svec_data(a);
+            size_t step = jl_table_sample_stride(sz), n = 0;
+            for (size_t i = 0; i < sz; i += step)
+                n += tab[i] != jl_nothing;
+            if (2 * n * step <= sz)
+                return;
+            a = cache_rehash_set(a, sz << 1);
+            jl_gc_write_atomic(val->name, val->name->cache, jl_svec_t, a, release);
             return;
+        }
 
         /* table full */
         /* rehash to grow and retry the insert */
         /* it's important to grow the table really fast; otherwise we waste */
         /* lots of time rehashing all the keys over and over. */
         size_t newsz;
-        size_t sz = jl_svec_len(a);
         if (sz < HT_N_INLINE)
             newsz = HT_N_INLINE;
         else if (sz >= (1 << 19) || (sz <= (1 << 8)))
@@ -1202,8 +1392,7 @@ static void cache_insert_type_set(jl_datatype_t *val, uint_t hv)
         else
             newsz = sz << 2;
         a = cache_rehash_set(a, newsz);
-        jl_atomic_store_release(&val->name->cache, a);
-        jl_gc_wb(val->name, a);
+        jl_gc_write_atomic(val->name, val->name->cache, jl_svec_t, a, release);
     }
 }
 
@@ -1232,7 +1421,7 @@ jl_svec_t *cache_rehash_set(jl_svec_t *a, size_t newsz)
     }
 }
 
-static void cache_insert_type_linear(jl_datatype_t *type, ssize_t insert_at)
+static void cache_insert_type_linear(jl_datatype_t *type, ssize_t insert_at) JL_CANSAFEPOINT
 {
     jl_svec_t *cache = jl_atomic_load_relaxed(&type->name->linearcache);
     assert(jl_is_svec(cache));
@@ -1240,8 +1429,7 @@ static void cache_insert_type_linear(jl_datatype_t *type, ssize_t insert_at)
     if (n == 0 || jl_svecref(cache, n - 1) != jl_nothing) {
         jl_svec_t *nc = jl_svec_fill(n < 4 ? 4 : n * 2, jl_nothing);
         memcpy(jl_svec_data(nc), jl_svec_data(cache), sizeof(void*) * n);
-        jl_atomic_store_release(&type->name->linearcache, nc);
-        jl_gc_wb(type->name, nc);
+        jl_gc_write_atomic(type->name, type->name->linearcache, jl_svec_t, nc, release);
         cache = nc;
     }
     assert(jl_svecref(cache, insert_at) == jl_nothing);
@@ -1264,23 +1452,15 @@ void jl_cache_type_(jl_datatype_t *type)
     assert(is_cacheable(type));
     jl_value_t **key = jl_svec_data(type->parameters);
     int n = jl_svec_len(type->parameters);
-    if (type->name == jl_type_typename) {
-        assert(n == 1);
-        jl_value_t *uw = jl_unwrap_unionall(key[0]);
-        if (jl_is_datatype(uw) && key[0] == ((jl_datatype_t*)uw)->name->wrapper) {
-            jl_typename_t *tn2 = ((jl_datatype_t*)uw)->name;
-            jl_atomic_store_release(&tn2->Typeofwrapper, (jl_value_t*)type);
-            jl_gc_wb(tn2, type);
-            return;
-        }
-    }
     unsigned hv = typekey_hash(type->name, key, n, 0);
     if (hv) {
         assert(hv == type->hash);
+        // Type cache keys must be unique.
+        assert(jl_lookup_cache_type_(type) == NULL);
         cache_insert_type_set(type, hv);
     }
     else {
-        ssize_t idx = lookup_type_idx_linear(jl_atomic_load_relaxed(&type->name->linearcache), key, n);
+        ssize_t idx = lookup_type_idx_linear(type->name, key, n);
         assert(idx < 0);
         cache_insert_type_linear(type, ~idx);
     }
@@ -1326,7 +1506,7 @@ static int has_concrete_supertype(jl_value_t *kj) JL_NOTSAFEPOINT
     jl_value_t *uw = jl_is_unionall(kj) ? jl_unwrap_unionall(kj) : kj;
     if (jl_is_datatype(uw)) {
         jl_datatype_t *dt = (jl_datatype_t*)uw;
-        if (dt->name->abstract && dt->name != jl_type_typename)
+        if (dt->name->abstract)
             return 0;
         if (!dt->maybe_subtype_of_cache)
             return 0;
@@ -1347,6 +1527,9 @@ static int has_concrete_supertype(jl_value_t *kj) JL_NOTSAFEPOINT
         int ca = has_concrete_supertype(((jl_uniontype_t*)uw)->a);
         int cb = has_concrete_supertype(((jl_uniontype_t*)uw)->b);
         return ca && cb;
+    }
+    else if (jl_is_some_Type(uw)) {
+        return 1;
     }
     else if (uw == jl_bottom_type) {
         return 1;
@@ -1380,7 +1563,7 @@ int jl_type_equality_is_identity(jl_value_t *t1, jl_value_t *t2) JL_NOTSAFEPOINT
 
 // type instantiation
 
-static int within_typevar(jl_value_t *t, jl_value_t *vlb, jl_value_t *vub)
+static int within_typevar(jl_value_t *t, jl_value_t *vlb, jl_value_t *vub) JL_CANSAFEPOINT
 {
     jl_value_t *lb = t, *ub = t;
     if (jl_is_typevar(t) || jl_has_free_typevars(t)) {
@@ -1401,12 +1584,16 @@ struct _jl_typestack_t;
 typedef struct _jl_typestack_t jl_typestack_t;
 
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                       jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow);
+                                       jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow) JL_CANSAFEPOINT;
+static jl_value_t *instantiate_unionall_(jl_unionall_t *u, jl_value_t *p) JL_CANSAFEPOINT;
+static jl_value_t *jl_apply_tuple_type_v_(jl_value_t **p, size_t np, jl_svec_t *params, int check) JL_CANSAFEPOINT;
+static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st, void *stack, int cacheable) JL_CANSAFEPOINT;
+static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable, int *failed) JL_CANSAFEPOINT;
 
 // Build an environment mapping a TypeName's parameters to parameter values.
 // This is the environment needed for instantiating a type's supertype and field types.
 static jl_value_t *inst_datatype_env(jl_value_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                     jl_typestack_t *stack, jl_typeenv_t *env, int c)
+                                     jl_typestack_t *stack, jl_typeenv_t *env, int c) JL_CANSAFEPOINT
 {
     if (jl_is_datatype(dt))
         return inst_datatype_inner((jl_datatype_t*)dt, p, iparams, ntp, stack, env, 1, 0);
@@ -1416,12 +1603,26 @@ static jl_value_t *inst_datatype_env(jl_value_t *dt, jl_svec_t *p, jl_value_t **
     return inst_datatype_env(ua->body, p, iparams, ntp, stack, &e, c + 1);
 }
 
-jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n)
+static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n) JL_CANSAFEPOINT
 {
     if (tc == (jl_value_t*)jl_anytuple_type)
-        return jl_apply_tuple_type_v(params, n);
+        return jl_apply_tuple_type_v_(params, n, NULL, 1);
     if (tc == (jl_value_t*)jl_uniontype_type)
         return (jl_value_t*)jl_type_union(params, n);
+    if (tc == (jl_value_t*)jl_typeeq_type) {
+        if (n == 0)
+            return (jl_value_t*)jl_type_type;
+        if (n != 1)
+            jl_errorf("too many parameters for type `TypeEq`: expected 1, got %zu", n);
+        if (!jl_valid_type_param(params[0]))
+            jl_type_error_rt("TypeEq", "parameter", (jl_value_t*)jl_type_type, params[0]);
+        return (jl_value_t*)jl_wrap_Type(params[0]);
+    }
+    if (tc == (jl_value_t*)jl_typeegal_type) {
+        if (n != 1)
+            jl_errorf("wrong number of parameters for type `TypeEgal`: expected 1, got %zu", n);
+        return jl_wrap_TypeEgal(params[0]); // checks that the parameter is a type
+    }
     size_t i;
     if (n > 1) {
         // detect common case of applying a wrapper, where we know that all parameters will
@@ -1439,7 +1640,7 @@ jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n)
             char *typ = "";
             if (jl_is_datatype(tc0))
                 typ = jl_symbol_name_(((jl_datatype_t*)tc0)->name->name);
-            jl_errorf("too many parameters for type %s", typ);
+            jl_errorf("too many parameters for type `%s`: expected %zu, got %zu", typ, i, n);
         }
         jl_value_t *pi = params[i];
 
@@ -1473,10 +1674,15 @@ jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n)
                                  jl_symbol_name(ua->var->name), (jl_value_t*)ua->var, pi);
         }
 
-        tc = jl_instantiate_unionall(ua, pi);
+        tc = instantiate_unionall_(ua, pi);
     }
     JL_GC_POP();
     return tc;
+}
+
+jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n)
+{
+    return apply_type_(tc, params, n);
 }
 
 JL_DLLEXPORT jl_value_t *jl_apply_type1(jl_value_t *tc, jl_value_t *p1)
@@ -1533,13 +1739,554 @@ JL_EXTENSION struct _jl_typestack_t {
     struct _jl_typestack_t *prev;
 };
 
-static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow);
-static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable);
+// The instantiation stack of the critical region of `inst_datatype_inner`, or
+// of a lazy supertype computation (both under `typecache_lock`), on the task
+// holding the lock, NULL outside one. An instantiation nested in that region
+// continues from it, so that a type the region is still building is found on
+// the stack by name and parameters instead of being instantiated a second time
+static jl_typestack_t *typecache_stack = NULL;
 
-JL_DLLEXPORT jl_value_t *jl_instantiate_unionall(jl_unionall_t *u, jl_value_t *p)
+#ifndef NDEBUG
+// whether `base` is `stack` or one of its tails
+static int typestack_extends(jl_typestack_t *stack, jl_typestack_t *base) JL_NOTSAFEPOINT
+{
+    while (stack != base) {
+        if (stack == NULL)
+            return 0;
+        stack = stack->prev;
+    }
+    return 1;
+}
+#endif
+
+// `typecache_stack` when the current task holds `typecache_lock`, else NULL
+// (it then belongs to another task's region, or to none)
+static jl_typestack_t *typecache_stack_held(void) JL_NOTSAFEPOINT
+{
+    return jl_mutex_held(&typecache_lock) ? typecache_stack : NULL;
+}
+
+// The types of the same region that cannot be published yet (see
+// `jl_deferred_typecache_t`), lent the same way as `typecache_stack`
+static jl_deferred_typecache_t *typecache_region = NULL;
+// the `list` of every region: one exists at a time, and it ends empty
+jl_array_t *jl_typecache_region_list JL_GLOBALLY_ROOTED = NULL;
+// the length of `list` from which its datatypes are indexed by hash
+#define REGION_INDEX_MIN 32
+
+static jl_deferred_typecache_t *typecache_region_held(void) JL_NOTSAFEPOINT
+{
+    return jl_mutex_held(&typecache_lock) ? typecache_region : NULL;
+}
+
+// What an uncommitted type depends on is a level: 0 for the members of a
+// typegroup, `i + 1` for frame `i` of the region. A type is committed (cached,
+// or its pending write performed) when the frame of the lowest level it
+// depends on completes, and dropped when that frame fails.
+#define REGION_NONE INT_MAX
+#define region_encode(level) ((void*)(uintptr_t)(2 + (uintptr_t)(level)))
+#define region_decode_level(v) ((int)((uintptr_t)(v) - 2))
+#define region_entry_level(r, i) ((int)(uintptr_t)(r)->lows.items[i])
+
+#define region_clean(r) ((r)->dirty == REGION_NONE)
+
+// An uncommitted type of `level` was handed out: until that level completes,
+// what a new type references decides whether it may be committed. The frames
+// at `dirty` and deeper are in `pending`
+static void region_dirty(jl_deferred_typecache_t *r, int level) JL_NOTSAFEPOINT
+{
+    if (level >= r->dirty)
+        return;
+    size_t i, end = r->frames.len;
+    if (region_clean(r)) {
+        htable_new(&r->pending, 0);
+        htable_new(&r->writes, 0);
+    }
+    else
+        end = r->dirty - 1;
+    for (i = level > 0 ? level - 1 : 0; i < end; i++)
+        ptrhash_put(&r->pending, r->frames.items[i], region_encode(i + 1));
+    r->dirty = level;
+}
+
+// The frame at `level` is gone: if it was the shallowest one handed out, what
+// depended on it is committed or dropped, and the region is clean again
+static void region_pop(jl_deferred_typecache_t *r, int level) JL_NOTSAFEPOINT
+{
+    if (r->dirty != level || r->lows.len != 0)
+        return;
+    htable_free(&r->pending);
+    htable_free(&r->writes);
+    r->dirty = REGION_NONE;
+}
+
+// The level of the frame of the region building `t`, or 0 if none is
+static int region_frame_level(jl_deferred_typecache_t *r, jl_datatype_t *t) JL_NOTSAFEPOINT
+{
+    for (size_t i = r->frames.len; i > 0; i--)
+        if (r->frames.items[i - 1] == (void*)t)
+            return i;
+    return 0;
+}
+
+// the slot of an entry of the index since committed or dropped
+#define REGION_INDEX_GONE ((void*)(uintptr_t)1)
+
+// Whether lookups of the key of `dt` go by hash: as in the cache, only a key
+// with a stable hash (`typekey_hash`) does, and then it is `dt->hash`
+static int region_hashed(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    return typekey_hash(dt->name, jl_svec_data(dt->parameters), jl_svec_len(dt->parameters), 0) != 0;
+}
+
+static void region_index_insert(jl_deferred_typecache_t *r, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (!region_hashed(dt))
+        return;
+    size_t mask = r->indexsz - 1, i = dt->hash & mask;
+    while (r->index[i] != NULL && r->index[i] != REGION_INDEX_GONE)
+        i = (i + 1) & mask;
+    if (r->index[i] == NULL)
+        r->nindexed++;
+    r->index[i] = dt;
+}
+
+static void region_index_remove(jl_deferred_typecache_t *r, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (r->index == NULL)
+        return;
+    size_t mask = r->indexsz - 1;
+    for (size_t i = dt->hash & mask; r->index[i] != NULL; i = (i + 1) & mask) {
+        if (r->index[i] == dt) {
+            r->index[i] = REGION_INDEX_GONE;
+            return;
+        }
+    }
+}
+
+// Index the datatypes of the list anew
+static void region_reindex(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
+{
+    size_t i, len = r->lows.len;
+    free(r->index);
+    r->indexgen++;
+    r->indexsz = next_power_of_two(4 * len);
+    r->index = (void**)calloc_s(r->indexsz * sizeof(void*));
+    r->nindexed = 0;
+    for (i = 0; i < len; i++) {
+        jl_datatype_t *e = (jl_datatype_t*)jl_array_ptr_ref(r->list, i);
+        if (e != NULL && jl_is_datatype(e))
+            region_index_insert(r, e);
+    }
+}
+
+static void region_unindex(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
+{
+    free(r->index);
+    r->index = NULL;
+    r->indexsz = r->nindexed = 0;
+    r->indexgen++;
+}
+
+static void region_init(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
+{
+    r->list = jl_typecache_region_list;
+    r->dirty = REGION_NONE;
+    r->index = NULL;
+    r->indexsz = r->nindexed = r->indexgen = 0;
+    arraylist_new(&r->lows, 0);
+    arraylist_new(&r->frames, 0);
+}
+
+static void region_free(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
+{
+    if (!region_clean(r)) {
+        htable_free(&r->pending);
+        htable_free(&r->writes);
+    }
+    region_unindex(r);
+    arraylist_free(&r->lows);
+    arraylist_free(&r->frames);
+}
+
+typedef struct {
+    jl_deferred_typecache_t *r;
+    int low;
+} region_low_ctx_t;
+
+static int region_low_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
+
+// stops the walk once level 0 is found
+static int region_low_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    region_low_ctx_t *ctx = (region_low_ctx_t*)ctx_;
+    if (jl_is_datatype(t)) {
+        void *v = ptrhash_get(&ctx->r->pending, t);
+        if (v == HT_NOTFOUND) // an instantiation of a typegroup's member
+            v = ptrhash_get(&ctx->r->pending, ((jl_datatype_t*)t)->name);
+        if (v == HT_NOTFOUND)
+            return 0;
+        int level = region_decode_level(v);
+        if (level < ctx->low)
+            ctx->low = level;
+        return ctx->low == 0 ? 1 : -1;
+    }
+    if (jl_is_typevar(t)) {
+        // the walk does not enter the bounds of a typevar itself
+        jl_tvar_t *tv = (jl_tvar_t*)t;
+        return region_low_walk(tv->lb, 0, NULL, ctx) || region_low_walk(tv->ub, 0, NULL, ctx);
+    }
+    return 0;
+}
+
+JL_TYPE_WALKER(region_low_walk, region_low_visit)
+
+// The lowest level among `low` and those of the uncommitted types `t` (a type
+// or an svec of them) mentions
+static int region_low(jl_deferred_typecache_t *r, jl_value_t *t, int low) JL_NOTSAFEPOINT
+{
+    if (t == NULL || low == 0)
+        return low;
+    region_low_ctx_t ctx = { r, low };
+    if (jl_is_svec(t)) {
+        size_t i, l = jl_svec_len(t);
+        for (i = 0; i < l; i++) {
+            jl_value_t *e = jl_svecref(t, i);
+            if (e != NULL && region_low_walk(e, 0, NULL, &ctx))
+                break;
+        }
+    }
+    else {
+        region_low_walk(t, 0, NULL, &ctx);
+    }
+    return ctx.low;
+}
+
+// a key for the supertype (`types == 0`) or the field types (`types == 1`) of `t`
+#define region_write_key(t, types) ((void*)((char*)(t) + (types)))
+
+// Record `v` (an uncommitted type, or a pending write) as depending on level `low`
+static void region_defer(jl_deferred_typecache_t *r, jl_value_t *v, int low) JL_CANSAFEPOINT
+{
+    assert(!region_clean(r));
+    JL_GC_PUSH1(&v);
+    if (r->list == NULL)
+        r->list = jl_typecache_region_list = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(r->list, v);
+    arraylist_push(&r->lows, (void*)(uintptr_t)low);
+    if (jl_is_datatype(v)) {
+        jl_datatype_t *dt = (jl_datatype_t*)v;
+        ptrhash_put(&r->pending, v, region_encode(low));
+        if (r->index != NULL ? 2 * (r->nindexed + 1) > r->indexsz : r->lows.len > REGION_INDEX_MIN)
+            region_reindex(r);
+        else if (r->index != NULL)
+            region_index_insert(r, dt);
+    }
+    else {
+        jl_value_t *t = jl_svecref(v, 0);
+        ptrhash_put(&r->writes, region_write_key(t, jl_is_svec(jl_svecref(v, 1))), v);
+    }
+    JL_GC_POP();
+}
+
+// Look up a type in the region: a linear scan while it holds few, since it
+// holds only the types that depend on one still in progress, else by hash
+static jl_value_t *lookup_deferred_type(jl_deferred_typecache_t *r, jl_typename_t *tn, jl_value_t **key, size_t n) JL_CANSAFEPOINT
+{
+restart:
+    if (r == NULL || region_clean(r) || r->lows.len == 0)
+        return NULL;
+    unsigned hv = r->index == NULL ? 0 : typekey_hash(tn, key, n, 0);
+    if (hv != 0) {
+        size_t gen = r->indexgen, mask = r->indexsz - 1;
+        for (size_t i = hv & mask; r->index[i] != NULL; i = (i + 1) & mask) {
+            jl_datatype_t *e = (jl_datatype_t*)r->index[i];
+            if (e == REGION_INDEX_GONE || e->hash != hv || e->name != tn)
+                continue;
+            if (typekey_eq(e, key, n))
+                return (jl_value_t*)e;
+            if (r->indexgen != gen) // `typekey_eq` added entries, and rebuilt it
+                goto restart;
+        }
+        return NULL;
+    }
+    // `typekey_eq` may add entries; the ones scanned stay put meanwhile
+    size_t gen = r->indexgen;
+    for (size_t j = 0; j < r->lows.len; j++) {
+        jl_datatype_t *e = (jl_datatype_t*)jl_array_ptr_ref(r->list, j);
+        if (e != NULL && jl_is_datatype(e) && e->name == tn && jl_svec_len(e->parameters) == n &&
+                (r->index == NULL || !region_hashed(e)) && typekey_eq(e, key, n))
+            return (jl_value_t*)e;
+        if (r->indexgen != gen) // it built the index, which the rest must be looked up in
+            goto restart;
+    }
+    return NULL;
+}
+
+// The supertype (`types == 0`) or field types (`types == 1`) of `t` computed
+// lazily in the region, waiting there for a type they depend on
+static jl_value_t *region_pending_write(jl_deferred_typecache_t *r, jl_datatype_t *t, int types) JL_NOTSAFEPOINT
+{
+    if (r == NULL || region_clean(r))
+        return NULL;
+    jl_value_t *w = (jl_value_t*)ptrhash_get(&r->writes, region_write_key(t, types));
+    return w == HT_NOTFOUND ? NULL : jl_svecref(w, 1);
+}
+
+// Whether the lazily computed supertype or field types `v` of `t` must wait in
+// the region instead of being published now: they mention a type that may
+// still fail. Those of a frame's own type are not kept at all: the frame sets
+// its own, and nothing (such as a layout) may be computed from them meanwhile
+static int region_hold_write(jl_deferred_typecache_t *r, jl_datatype_t *t, jl_value_t *v) JL_CANSAFEPOINT
+{
+    if (r == NULL || region_clean(r))
+        return 0;
+    if (region_frame_level(r, t))
+        return 1;
+    int low = region_low(r, v, REGION_NONE);
+    if (low == REGION_NONE)
+        return 0;
+    jl_value_t *w = NULL;
+    JL_GC_PUSH2(&v, &w);
+    w = (jl_value_t*)jl_svec2(t, v);
+    region_defer(r, w, low);
+    JL_GC_POP();
+    return 1;
+}
+
+// Remove the entry `e` of the list from the lookups of the region
+static void region_forget(jl_deferred_typecache_t *r, jl_value_t *e) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(e)) {
+        ptrhash_remove(&r->pending, e);
+        region_index_remove(r, (jl_datatype_t*)e);
+    }
+    else {
+        void *key = region_write_key(jl_svecref(e, 0), jl_is_svec(jl_svecref(e, 1)));
+        assert(ptrhash_get(&r->writes, key) == (void*)e); // one pending write per slot
+        ptrhash_remove(&r->writes, key);
+    }
+}
+
+// Compute the layout of `t` if it is concrete, has its field types and has none yet
+static void region_layout(jl_datatype_t *t) JL_CANSAFEPOINT
+{
+    if (t->layout == NULL && t->types != NULL && t->isconcretetype)
+        jl_compute_field_offsets(t);
+}
+
+static void region_publish(jl_value_t *e) JL_CANSAFEPOINT
+{
+    if (jl_is_svec(e)) {
+        jl_datatype_t *t = (jl_datatype_t*)jl_svecref(e, 0);
+        jl_value_t *v = jl_svecref(e, 1);
+        if (jl_is_svec(v)) {
+            jl_publish_fieldtypes(t, (jl_svec_t*)v);
+        }
+        else {
+            jl_datatype_t *unset = NULL;
+            jl_gc_wb(t, (void*)&t->super, v);
+            jl_atomic_cmpswap(&t->super, &unset, (jl_datatype_t*)v);
+        }
+    }
+    else {
+        // the region owns every type with this key: lookups find it there
+        jl_datatype_t *t = (jl_datatype_t*)e;
+        region_layout(t);
+        jl_cache_type_(t);
+    }
+}
+
+// Remove the entries from `mark` on at `level` or above (all of them for 0:
+// their frame failed), publishing them first if `publish`, so that a lookup
+// nested in the publication still finds each in the region or in the cache.
+// What the publication adds at that level depends on them: it goes with them
+static void region_remove(jl_deferred_typecache_t *r, size_t mark, int level, int publish) JL_CANSAFEPOINT
+{
+    if (region_clean(r) || r->lows.len == mark)
+        return;
+    size_t i, j;
+    if (publish) {
+        for (i = mark; i < r->lows.len; i++) {
+            jl_value_t *e = jl_array_ptr_ref(r->list, i);
+            if (e != NULL && region_entry_level(r, i) >= level)
+                region_publish(e);
+        }
+    }
+    for (i = j = mark; i < r->lows.len; i++) {
+        jl_value_t *e = jl_array_ptr_ref(r->list, i);
+        if (region_entry_level(r, i) >= level) {
+            if (e != NULL)
+                region_forget(r, e);
+            continue;
+        }
+        jl_array_ptr_set(r->list, j, e);
+        r->lows.items[j] = r->lows.items[i];
+        j++;
+    }
+    jl_array_del_end(r->list, r->lows.len - j);
+    r->lows.len = j;
+    if (j == 0)
+        region_unindex(r);
+}
+
+// Compute the layouts of the entries from `mark` on at `level` or above before
+// any is published: if one fails, they all go
+static void region_layouts(jl_deferred_typecache_t *r, size_t mark, int level) JL_CANSAFEPOINT
+{
+    for (size_t i = mark; i < r->lows.len; i++) {
+        jl_datatype_t *t = (jl_datatype_t*)jl_array_ptr_ref(r->list, i);
+        if (t != NULL && jl_is_datatype(t) && region_entry_level(r, i) >= level)
+            region_layout(t);
+    }
+}
+
+// `ndt`, the type of the region's frame at `level` whose entries start at
+// `mark`, is complete: cache it, with the entries that depend only on it, if it
+// depends on no type of a lower level; else it waits in the region with them
+static void region_finish(jl_deferred_typecache_t *r, jl_datatype_t *ndt, int level, size_t mark) JL_CANSAFEPOINT
+{
+    // no frame shallower than `dirty` was handed out: the one at it is a root
+    int low = REGION_NONE;
+    if (r->dirty < level) {
+        // `ndt` itself, for its typename (an instantiation of a typegroup's member
+        // depends on the group, whatever its parameters) and its parameters
+        low = region_low(r, (jl_value_t*)ndt, low);
+        low = region_low(r, (jl_value_t*)jl_atomic_load_relaxed(&ndt->super), low);
+        low = region_low(r, (jl_value_t*)ndt->types, low);
+    }
+    if (low >= level) {
+        // laid out only when it is cached: until what it depends on is complete,
+        // a layout would bake in wrong assumptions about it (cf. #40050)
+        region_layout(ndt);
+        region_layouts(r, mark, level);
+        jl_cache_type_(ndt);
+        region_remove(r, mark, level, 1);
+    }
+    else {
+        // the entries at its level may mention it
+        for (size_t i = mark; i < r->lows.len; i++) {
+            if (region_entry_level(r, i) >= level) {
+                r->lows.items[i] = (void*)(uintptr_t)low;
+                jl_value_t *e = jl_array_ptr_ref(r->list, i);
+                if (jl_is_datatype(e))
+                    ptrhash_put(&r->pending, e, region_encode(low));
+            }
+        }
+        region_defer(r, (jl_value_t*)ndt, low);
+    }
+}
+
+void jl_typecache_region_begin(jl_deferred_typecache_t *r)
+{
+    JL_LOCK(&typecache_lock); // Might GC
+    assert(typecache_region == NULL);
+    region_init(r);
+    region_dirty(r, 0);
+    typecache_region = r;
+}
+
+void jl_typegroup_region_member(jl_deferred_typecache_t *r, jl_datatype_t *dt)
+{
+    ptrhash_put(&r->pending, dt, region_encode(0));
+    ptrhash_put(&r->pending, dt->name, region_encode(0));
+}
+
+// Drop entry `i` of a region of level 0 before its publication
+void jl_typegroup_region_drop(jl_deferred_typecache_t *r, size_t i)
+{
+    assert(typecache_region == r && r->dirty == 0);
+    jl_value_t *e = jl_array_ptr_ref(r->list, i);
+    if (e != NULL) {
+        region_forget(r, e);
+        jl_array_ptr_set(r->list, i, NULL);
+    }
+}
+
+// Compute the layouts of the types a region of level 0 (a typegroup's, or the
+// image loader's) waits to publish. They may fail, so this precedes
+// `jl_typecache_region_end` (and can go before what must not)
+void jl_typecache_region_layouts(jl_deferred_typecache_t *r)
+{
+    assert(typecache_region == r && r->frames.len == 0);
+    region_layouts(r, 0, 0);
+}
+
+// Publish the entries of a region of level 0 that are not NULL, if `publish`
+// (after `jl_typecache_region_layouts`), and close it
+void jl_typecache_region_end(jl_deferred_typecache_t *r, int publish)
+{
+    assert(typecache_region == r && r->frames.len == 0);
+    JL_TRY {
+        for (size_t i = 0; publish && i < r->lows.len; i++) {
+            jl_value_t *e = jl_array_ptr_ref(r->list, i);
+            if (e != NULL)
+                region_publish(e);
+        }
+    }
+    JL_CATCH {
+        jl_typecache_region_end(r, 0);
+        jl_rethrow();
+    }
+    if (r->lows.len != 0)
+        jl_array_del_end(r->list, r->lows.len);
+    typecache_region = NULL;
+    region_free(r);
+    JL_UNLOCK(&typecache_lock); // Might GC
+}
+
+// For the image loader, inside the region it holds (`jl_typecache_region_begin`):
+// return the type with the key of `dt` (a complete type whose name and parameters
+// are already unique), cached or waiting in the region, else `dt` itself, which
+// waits in the region at level 0 until the loader publishes it, with whatever is
+// built meanwhile that mentions it. The lookup compares keys by subtyping, which
+// may compute a lazy supertype that instantiates this very key: `dt` stands for it
+// on the instantiation stack meanwhile, as a type of level 0, so that
+// instantiation adopts `dt` instead of creating the type
+jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt)
+{
+    jl_deferred_typecache_t *r = typecache_region_held();
+    assert(r != NULL && r->dirty == 0);
+    jl_svec_t *p = dt->parameters;
+    ptrhash_put(&r->pending, dt, region_encode(0));
+    jl_typestack_t *saved = typecache_stack;
+    jl_typestack_t top = { dt, saved };
+    typecache_stack = &top;
+    jl_datatype_t *lkup = NULL;
+    JL_TRY {
+        lkup = jl_lookup_cache_type_(dt);
+        if (lkup == NULL)
+            lkup = (jl_datatype_t*)lookup_deferred_type(r, dt->name, jl_svec_data(p), jl_svec_len(p));
+        if (lkup == NULL) {
+            region_defer(r, (jl_value_t*)dt, 0);
+            lkup = dt;
+        }
+    }
+    JL_CATCH {
+        typecache_stack = saved;
+        ptrhash_remove(&r->pending, dt);
+        jl_rethrow();
+    }
+    typecache_stack = saved;
+    if (lkup != dt) // nothing adopted it: the lookups that missed this key found it nowhere either
+        ptrhash_remove(&r->pending, dt);
+    return lkup;
+}
+
+static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT;
+static jl_vararg_t *wrap_vararg_(jl_value_t *t, jl_value_t *n, int check, int nothrow,
+                                 jl_typestack_t *stack) JL_CANSAFEPOINT;
+static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable, int *failed) JL_CANSAFEPOINT;
+
+static jl_value_t *instantiate_unionall_(jl_unionall_t *u, jl_value_t *p)
 {
     jl_typeenv_t env = { u->var, p, NULL };
     return inst_type_w_(u->body, &env, NULL, 1, 0);
+}
+
+JL_DLLEXPORT jl_value_t *jl_instantiate_unionall(jl_unionall_t *u, jl_value_t *p)
+{
+    return instantiate_unionall_(u, p);
 }
 
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u)
@@ -1549,18 +2296,26 @@ jl_unionall_t *jl_rename_unionall(jl_unionall_t *u)
     JL_GC_PUSH2(&v, &t);
     jl_typeenv_t env = { u->var, (jl_value_t *)v, NULL };
     t = inst_type_w_(u->body, &env, NULL, 0, 0);
-    t = jl_new_struct(jl_unionall_type, v, t);
+    t = jl_new_unionall(v, t);
+    // the memoized facts are invariant under renaming the binder
+    jl_atomic_store_relaxed(&((jl_unionall_t*)t)->flags, jl_atomic_load_relaxed(&u->flags));
     JL_GC_POP();
     return (jl_unionall_t*)t;
 }
 
-jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow)
+static jl_value_t *substitute_var_(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow,
+                                   jl_typestack_t *stack) JL_CANSAFEPOINT
 {
     if (val == (jl_value_t*)var)
         return t;
     nothrow = jl_is_typevar(val) ? 0 : nothrow;
     jl_typeenv_t env = { var, val, NULL };
-    return inst_type_w_(t, &env, NULL, 1, nothrow);
+    return inst_type_w_(t, &env, stack, 1, nothrow);
+}
+
+jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow)
+{
+    return substitute_var_(t, var, val, nothrow, NULL);
 }
 
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val)
@@ -1596,7 +2351,7 @@ jl_value_t *jl_rewrap_unionall(jl_value_t *t, jl_value_t *u)
     //if (v->lb == v->ub)  // TODO maybe
     //    t = jl_substitute_var(body, v, v->ub);
     //else
-    t = jl_new_struct(jl_unionall_type, v, t);
+    t = jl_new_unionall(v, t);
     JL_GC_POP();
     return t;
 }
@@ -1609,7 +2364,7 @@ jl_value_t *jl_rewrap_unionall_(jl_value_t *t, jl_value_t *u)
         return t;
     t = jl_rewrap_unionall_(t, ((jl_unionall_t*)u)->body);
     JL_GC_PUSH1(&t);
-    t = jl_new_struct(jl_unionall_type, ((jl_unionall_t*)u)->var, t);
+    t = jl_new_unionall(((jl_unionall_t*)u)->var, t);
     JL_GC_POP();
     return t;
 }
@@ -1650,7 +2405,7 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
             jl_datatype_t *uw = typ->name == x->name ? y : typ; // substitution occurs here
             jl_value_t *wrapper = uw->name->wrapper;
             jl_datatype_t *w = (jl_datatype_t*)jl_unwrap_unionall(wrapper);
-            jl_svec_t *sv = jl_alloc_svec_uninit(jl_svec_len(uw->parameters));
+            jl_svec_t *sv = jl_alloc_svec(jl_svec_len(uw->parameters));
             JL_GC_PUSH1(&sv);
             jl_value_t **vals = jl_svec_data(sv);
             // no JL_GC_PUSHARGS(vals, ...) since GC is already aware of sv
@@ -1661,7 +2416,7 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
                 vals[i_firstnewparam] = firstnewparam;
             }
             for (size_t i = i_firstnewparam+1; i < nparams; i++) { // insert the remaining parameters
-                vals[i] = jl_substitute_datatype(jl_svecref(typ->parameters, i), x, y);
+                jl_svecset(sv, i, jl_substitute_datatype(jl_svecref(typ->parameters, i), x, y));
             }
             if (jl_is_tuple_type(wrapper)) {
                 // special case for tuples, since the wrapper (Tuple) does not have as
@@ -1687,11 +2442,11 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
             jl_tvar_t *newtvar = jl_new_typevar(ut->var->name, lb, ub);
             JL_GC_PUSH1(&newtvar);
             body = jl_substitute_var(body, ut->var, (jl_value_t*)newtvar);
-            t = jl_new_struct(jl_unionall_type, newtvar, body);
+            t = jl_new_unionall(newtvar, body);
             JL_GC_POP();
         }
         else if (body != ut->body) {
-            t = jl_new_struct(jl_unionall_type, ut->var, body);
+            t = jl_new_unionall(ut->var, body);
         }
         JL_GC_POP();
     }
@@ -1705,6 +2460,16 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
         if (a != u->a || b != u->b) {
             t = jl_new_struct(jl_uniontype_type, a, b);
         }
+        JL_GC_POP();
+    }
+    else if (jl_is_some_Type(t)) {
+        int egal = jl_is_typeegal(t);
+        jl_typeeq_t *te = (jl_typeeq_t*)t;
+        jl_value_t *T = NULL;
+        JL_GC_PUSH1(&T);
+        T = jl_substitute_datatype(te->T, x, y);
+        if (T != te->T)
+            t = egal ? jl_wrap_TypeEgal(T) : (jl_value_t*)jl_wrap_Type(T);
         JL_GC_POP();
     }
     else if jl_is_vararg(t) { // recursively call itself on T
@@ -1727,7 +2492,7 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
 }
 
 static jl_value_t *lookup_type_stack(jl_typestack_t *stack, jl_datatype_t *tt, size_t ntp,
-                                     jl_value_t **iparams)
+                                     jl_value_t **iparams) JL_CANSAFEPOINT
 {
     // if an identical instantiation is already in process somewhere up the
     // stack, return it. this computes a fixed point for recursive types.
@@ -1737,6 +2502,14 @@ static jl_value_t *lookup_type_stack(jl_typestack_t *stack, jl_datatype_t *tt, s
         if (stack->tt->name == tn &&
             ntp == jl_svec_len(stack->tt->parameters) &&
             typekey_eq(stack->tt, iparams, ntp)) {
+            // an unfinished type handed out: what mentions it must wait for it
+            // (a type that is not cacheable has no frame and is not in
+            // `pending`: `region_low` looks through it to its parameters)
+            jl_deferred_typecache_t *region = typecache_region_held();
+            if (region != NULL) {
+                int level = region_frame_level(region, stack->tt);
+                region_dirty(region, level ? level : region->frames.len);
+            }
             return (jl_value_t*)stack->tt;
         }
         stack = stack->prev;
@@ -1744,60 +2517,102 @@ static jl_value_t *lookup_type_stack(jl_typestack_t *stack, jl_datatype_t *tt, s
     return NULL;
 }
 
+static unsigned typeeq_hash(jl_value_t *T, int nofail) JL_NOTSAFEPOINT;
+static unsigned typeegal_hash(jl_value_t *T) JL_NOTSAFEPOINT;
+
 // stable numbering for types--starts with name->hash, then falls back to objectid
-// sets *failed if the hash value isn't stable (if this param not set on entry)
-static unsigned type_hash(jl_value_t *kj, int *failed) JL_NOTSAFEPOINT
+// returns 0 if (and only if) the hash value isn't stable, unless nofail is set
+static unsigned type_hash(jl_value_t *kj, int nofail) JL_NOTSAFEPOINT
 {
     jl_value_t *uw = jl_is_unionall(kj) ? jl_unwrap_unionall(kj) : kj;
     if (jl_is_datatype(uw)) {
         jl_datatype_t *dt = (jl_datatype_t*)uw;
         unsigned hash = dt->hash;
         if (!hash) {
-            if (!*failed) {
-                *failed = 1;
+            // A typename wrapper whose body has no stable hash (e.g. because its typevars'
+            // bounds contain a Union, such as `Broadcasted`) can still be hashed
+            // structurally, since everything `==` to the wrapper is normalized to the
+            // wrapper itself at construction.
+            if (!nofail && dt->name->wrapper != kj)
                 return 0;
-            }
             // compute a hash now, only for the parent object we are putting in the cache
-            hash = typekey_hash(dt->name, jl_svec_data(dt->parameters), jl_svec_len(dt->parameters), *failed);
+            hash = typekey_hash(dt->name, jl_svec_data(dt->parameters), jl_svec_len(dt->parameters), 1);
         }
         return hash;
     }
     else if (jl_is_typevar(uw)) {
         // ignore var and lb, since those might get normalized out in equality testing
-        return type_hash(((jl_tvar_t*)uw)->ub, failed);
+        return type_hash(((jl_tvar_t*)uw)->ub, nofail);
     }
     else if (jl_is_uniontype(uw)) {
-        if (!*failed) {
-            *failed = 1;
+        if (!nofail)
             return 0;
-        }
         // compute a hash now, only for the parent object we are putting in the cache
-        unsigned hasha = type_hash(((jl_uniontype_t*)uw)->a, failed);
-        unsigned hashb = type_hash(((jl_uniontype_t*)uw)->b, failed);
-        // use a associative mixing function, with well-defined overflow
+        unsigned hasha = type_hash(((jl_uniontype_t*)uw)->a, 1);
+        unsigned hashb = type_hash(((jl_uniontype_t*)uw)->b, 1);
+        // use an associative mixing function, with well-defined overflow
         // since Union is associative
-        return hasha + hashb;
+        unsigned hash = hasha + hashb;
+        return hash ? hash : 1;
+    }
+    else if (jl_is_typeeq(uw)) {
+        if (jl_is_typeofbottom_param(uw))
+            return jl_typeofbottom_type->hash;
+        return typeeq_hash(jl_typeeq_T(uw), nofail);
+    }
+    else if (jl_is_typeegal(uw)) {
+        return typeegal_hash(jl_typeegal_T(uw));
     }
     else {
-        return jl_object_id(uw);
+        unsigned hash = jl_object_id(uw);
+        return hash ? hash : 1;
     }
 }
 
+// return true if T isa TypeVar with no constraints (Union{}<:T<:Any), traced recursively
+static int typevar_admits_all(jl_value_t *T) JL_NOTSAFEPOINT
+{
+    if (!jl_is_typevar(T))
+        return 0;
+    while (jl_is_typevar(T) && ((jl_tvar_t*)T)->lb == jl_bottom_type)
+        T = ((jl_tvar_t*)T)->ub;
+    return T == (jl_value_t*)jl_any_type;
+}
+
+// hash of `TypeEq{T}`, similar to a normal datatype, with three exceptions
+static unsigned typeeq_hash(jl_value_t *T, int nofail) JL_NOTSAFEPOINT
+{
+    // `TypeEq{Union{}}` is hashed as `typeof(Union{})` by the callers, not here
+    assert(T != jl_bottom_type);
+    // `TypeEq{T} where T == AnyType`
+    if (typevar_admits_all(T))
+        return type_hash((jl_value_t*)jl_anytype_type, nofail);
+
+    // `TypeEq{TypeEq{T}} == TypeEq` (for a free typevar `T`)
+    // There is a special case TODO in subtype.c to remove this case.
+    if (jl_is_typeeq(T) && typevar_admits_all(jl_typeeq_T(T)))
+        return type_hash((jl_value_t*)jl_typeeq_type, nofail);
+    return typekey_hash(jl_type_typename, &T, 1, nofail);
+}
+
+// hash of `TypeEgal{T}`. Its keys compare by egality, so it never fails (returns 0) for a non-structural hash.
+static unsigned typeegal_hash(jl_value_t *T) JL_NOTSAFEPOINT
+{
+    unsigned hash = bitmix(jl_typeegal_type->name->hash, type_hash(T, 1));
+    return hash ? hash : 1;
+}
+
+// the hash of `v` (may be 0 if its `==` class has no stable hash defined)
 JL_DLLEXPORT uintptr_t jl_type_hash(jl_value_t *v) JL_NOTSAFEPOINT
 {
-    // NOTE: The value of `failed` is purposefully ignored here. The parameter is relevant
-    // for other parts of the internal algorithm but not for exposing to the Julia side.
-    int failed = 0;
-    return type_hash(v, &failed);
+    return type_hash(v, 0);
 }
 
 static unsigned typekey_hash(jl_typename_t *tn, jl_value_t **key, size_t n, int nofail) JL_NOTSAFEPOINT
 {
-    if (tn == jl_type_typename && key[0] == jl_bottom_type)
-        return jl_typeofbottom_type->hash;
+    assert(tn != jl_type_typename || n == 0 || key[0] != jl_bottom_type); // `TypeEq{Union{}}` gets returned directly by `jl_wrap_Type`, so the hash isn't relevant to compute here
     size_t j;
     unsigned hash = 3;
-    int failed = nofail;
     for (j = 0; j < n; j++) {
         jl_value_t *p = key[j];
         size_t repeats = 1;
@@ -1809,8 +2624,8 @@ static unsigned typekey_hash(jl_typename_t *tn, jl_value_t **key, size_t n, int 
                 hash = bitmix(0x064eeaab, hash); // 0x064eeaab is just a randomly chosen constant
             p = vm->T ? vm->T : (jl_value_t*)jl_any_type;
         }
-        unsigned hashp = type_hash(p, &failed);
-        if (failed && !nofail)
+        unsigned hashp = type_hash(p, nofail);
+        if (!hashp)
             return 0;
         while (repeats--)
             hash = bitmix(hashp, hash);
@@ -1827,9 +2642,12 @@ static unsigned typekeyvalue_hash(jl_typename_t *tn, jl_value_t *key1, jl_value_
         jl_value_t *kj = j == 0 ? key1 : key[j - 1];
         uint_t hj;
         if (leaf && jl_is_kind(jl_typeof(kj))) {
-            hj = typekey_hash(jl_type_typename, &kj, 1, 0);
-            if (hj == 0)
-                return 0;
+            // hash to match whichever key `jl_inst_arg_tuple_type` stores
+            // (`Union{}` is keyed as `typeof(Union{})`, see `jl_wrap_TypeEgal`)
+            if (kj == jl_bottom_type)
+                hj = jl_typeofbottom_type->hash;
+            else
+                hj = typeegal_hash(kj);
         }
         else {
             hj = ((jl_datatype_t*)jl_typeof(kj))->hash;
@@ -1857,17 +2675,24 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
         }
         if (istuple) {
             if (dt->isconcretetype)
-                dt->isconcretetype = (jl_is_datatype(p) && ((jl_datatype_t*)p)->isconcretetype) || p == jl_bottom_type;
+                dt->isconcretetype = (jl_is_datatype(p) && ((jl_datatype_t*)p)->isconcretetype) ||
+                    p == jl_bottom_type;
             if (dt->isdispatchtuple) {
-                dt->isdispatchtuple = jl_is_datatype(p) &&
-                    ((!jl_is_kind(p) && ((jl_datatype_t*)p)->isconcretetype) ||
-                     (p == (jl_value_t*)jl_typeofbottom_type) || // == Type{Union{}}, so needs to be consistent
-                     (((jl_datatype_t*)p)->name == jl_type_typename && !((jl_datatype_t*)p)->hasfreetypevars));
+                // a type-valued slot is a dispatch slot only in the egality form
+                // `TypeEgal{T}` that `jl_inst_arg_tuple_type` produces; an equality
+                // `Type{T}` slot also admits `==`-equal but non-egal arguments --
+                // except `Type{Union{}}`, whose sole instance is the unique bottom
+                // object (and which aliases the dispatch slot `typeof(Union{})`)
+                dt->isdispatchtuple =
+                    (jl_is_datatype(p) && ((!jl_is_kind(p) && ((jl_datatype_t*)p)->isconcretetype) ||
+                     (p == (jl_value_t*)jl_typeofbottom_type))) ||
+                    jl_is_typeegal(p) ||
+                    (jl_is_typeeq(p) && jl_typeeq_T(p) == jl_bottom_type);
             }
         }
         if (jl_is_vararg(p))
             p = ((jl_vararg_t*)p)->T;
-        if (istuple && dt->has_concrete_subtype) {
+        else if (istuple && dt->has_concrete_subtype) {
             // tuple types like Tuple{:x} and Tuple{Union{}} cannot have instances
             if (p && !jl_is_type(p) && !jl_is_typevar(p))
                 dt->has_concrete_subtype = 0;
@@ -1879,20 +2704,11 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
         }
     }
     assert(dt->isconcretetype || dt->isdispatchtuple ? dt->maybe_subtype_of_cache : 1);
-    if (dt->name == jl_type_typename) {
-        jl_value_t *p = jl_tparam(dt, 0);
-        if (!jl_is_type(p) && !jl_is_typevar(p)) // Type{v} has no subtypes, if v is not a Type
-            dt->has_concrete_subtype = 0;
-        dt->maybe_subtype_of_cache = 1;
-        jl_value_t *uw = jl_unwrap_unionall(p);
-        // n.b. the cache for Type ignores parameter normalization except for Typeofwrapper, so it can't be used to make a stable hash value
-        if (!jl_is_datatype(uw) || ((jl_datatype_t*)uw)->name->wrapper != p)
-            cacheable = 0;
-    }
     dt->hash = typekey_hash(dt->name, jl_svec_data(dt->parameters), l, cacheable);
 }
 
-static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, size_t np, int nothrow)
+static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, size_t np, int nothrow,
+                                     jl_typestack_t *stack) JL_CANSAFEPOINT
 {
     jl_value_t *wrapper = tn->wrapper;
     jl_value_t **bounds;
@@ -1930,7 +2746,7 @@ static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, siz
                 // `nothrow == 2` or `nothrow == 0`. If `nothrow` is initially set to 1
                 // then we might miss some inner error, perhaps the normal path should
                 // also follow this rule？
-                jl_value_t *nb = jl_substitute_var_nothrow(bj, tv, params[i], nothrow ? (isub ? 2 : 1) : 0 );
+                jl_value_t *nb = substitute_var_(bj, tv, params[i], nothrow ? (isub ? 2 : 1) : 0, stack);
                 if (nb == NULL) {
                     assert(nothrow);
                     JL_GC_POP();
@@ -1960,56 +2776,25 @@ static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEP
     return NULL;
 }
 
-static int _may_substitute_ub(jl_value_t *v, jl_tvar_t *var, int inside_inv, int *cov_count) JL_NOTSAFEPOINT
+typedef struct {
+    jl_tvar_t *var;
+    int cov_count;
+} may_substitute_ub_ctx_t;
+
+// stops at an occurrence of `var` that forbids the substitution
+static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
 {
-    while (1) {
-        if (v == (jl_value_t*)var) {
-            if (inside_inv) {
-                return 0;
-            }
-            else {
-                (*cov_count)++;
-                return *cov_count <= 1 || jl_is_concrete_type(var->ub);
-            }
-        }
-        while (jl_is_unionall(v)) {
-            jl_unionall_t *ua = (jl_unionall_t*)v;
-            if (ua->var == var)
-                return 1;
-            if (ua->var->lb != jl_bottom_type && !_may_substitute_ub(ua->var->lb, var, inside_inv, cov_count))
-                return 0;
-            if (ua->var->ub != (jl_value_t*)jl_any_type && !_may_substitute_ub(ua->var->ub, var, inside_inv, cov_count))
-                return 0;
-            v = ua->body;
-        }
-        if (jl_is_datatype(v)) {
-            int invar = inside_inv || !jl_is_tuple_type(v);
-            for (size_t i = 0; i < jl_nparams(v); i++) {
-                if (!_may_substitute_ub(jl_tparam(v, i), var, invar, cov_count))
-                    return 0;
-            }
+    may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
+    if (v == (jl_value_t*)ctx->var) {
+        // treat as invariant inside vararg, for the sake of this algorithm
+        if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
             return 1;
-        }
-        else if (jl_is_uniontype(v)) {
-            // TODO: is !inside_inv, these don't have to share the changes to cov_count
-            if (!_may_substitute_ub(((jl_uniontype_t*)v)->a, var, inside_inv, cov_count))
-                return 0;
-            v = ((jl_uniontype_t*)v)->b;
-        }
-        else if (jl_is_vararg(v)) {
-            jl_vararg_t *va = (jl_vararg_t*)v;
-            if (!va->T)
-                return 1;
-            if (va->N && !_may_substitute_ub(va->N, var, 1, cov_count))
-                return 0;
-            if (!jl_is_concrete_type(var->ub))
-                inside_inv = 1; // treat as invariant inside vararg, for the sake of this algorithm
-            v = va->T;
-        }
-        else {
-            return 1;
-        }
+        ctx->cov_count++;
+        return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->var->ub));
     }
+    if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
+        return -1; // shadowed
+    return 0;
 }
 
 // Check whether `var` may be replaced with its upper bound `ub` in `v where var<:ub`
@@ -2017,39 +2802,55 @@ static int _may_substitute_ub(jl_value_t *v, jl_tvar_t *var, int inside_inv, int
 //  * `var` does not appear in invariant position
 //  * `var` appears at most once (in covariant position) and not in a `Vararg`
 //    unless the upper bound is concrete (diagonal rule)
+JL_TYPE_WALKER(may_not_substitute_ub_walk, may_substitute_ub_visit)
+
 static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
-    int cov_count = 0;
-    return _may_substitute_ub(v, var, 0, &cov_count);
+    may_substitute_ub_ctx_t ctx = { var, 0 };
+    return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
 }
 
-static jl_value_t *normalize_unionalls(jl_value_t *t)
+static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_CANSAFEPOINT
 {
     if (jl_is_uniontype(t)) {
         jl_uniontype_t *u = (jl_uniontype_t*)t;
         jl_value_t *a = NULL;
         jl_value_t *b = NULL;
         JL_GC_PUSH2(&a, &b);
-        a = normalize_unionalls(u->a);
-        b = normalize_unionalls(u->b);
+        a = normalize_unionalls(u->a, stack);
+        b = normalize_unionalls(u->b, stack);
         if (a != u->a || b != u->b) {
             t = jl_new_struct(jl_uniontype_type, a, b);
         }
         JL_GC_POP();
     }
+    else if (jl_is_typeeq(t)) {
+        jl_typeeq_t *te = (jl_typeeq_t*)t;
+        jl_value_t *T = normalize_unionalls(te->T, stack);
+        JL_GC_PUSH1(&T);
+        if (T != te->T && jl_typeof(T) == jl_typeof(te->T))
+            t = (jl_value_t*)jl_wrap_Type(T);
+        JL_GC_POP();
+    }
+    else if (jl_is_typeegal(t)) {
+        // `TypeEgal{T}` pins `T` by object identity: substituting a normalized
+        // (`==`-equal but non-egal) rep would change which object the kind
+        // claims its instance is
+    }
     else if (jl_is_unionall(t)) {
         jl_unionall_t *u = (jl_unionall_t*)t;
-        jl_value_t *body = normalize_unionalls(u->body);
+        jl_value_t *body = normalize_unionalls(u->body, stack);
         JL_GC_PUSH2(&body, &t);
         if (body != u->body) {
-            t = jl_new_struct(jl_unionall_type, u->var, body);
+            t = jl_new_unionall(u->var, body);
             u = (jl_unionall_t*)t;
         }
 
         if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var)) {
             body = (jl_value_t*)u;
             JL_TRY {
-                t = jl_instantiate_unionall(u, u->var->ub);
+                jl_typeenv_t env = { u->var, u->var->ub, NULL };
+                t = inst_type_w_(u->body, &env, stack, 1, 0);
             }
             JL_CATCH {
                 // just skip normalization
@@ -2062,7 +2863,8 @@ static jl_value_t *normalize_unionalls(jl_value_t *t)
 }
 
 // used to expand an NTuple to a flat representation
-static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int nothrow)
+static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int nothrow,
+                                     jl_typestack_t *stack) JL_CANSAFEPOINT
 {
     jl_value_t *p = NULL;
     JL_GC_PUSH1(&p);
@@ -2077,7 +2879,7 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
             jl_type_error_rt("Vararg", "type", (jl_value_t*)jl_type_type, t);
         }
         // jl_wrap_vararg sometimes simplifies the type, so we only do this 1 time, instead of for each n later
-        t = normalize_unionalls(t);
+        t = normalize_unionalls(t, stack);
         p = t;
         jl_value_t *tw = extract_wrapper(t);
         if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
@@ -2086,12 +2888,81 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
         check = 0; // remember that checks are already done now
     }
     p = (jl_value_t*)jl_svec_fill(n, t);
-    p = jl_apply_tuple_type((jl_svec_t*)p, check);
+    p = inst_datatype_inner(jl_anytuple_type, (jl_svec_t*)p, jl_svec_data((jl_svec_t*)p), n, stack, NULL, check, 0);
     JL_GC_POP();
     return p;
 }
 
-static jl_value_t *_jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals, jl_typeenv_t *prev, jl_typestack_t *stack);
+static jl_value_t *_jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals, jl_typeenv_t *prev, jl_typestack_t *stack) JL_CANSAFEPOINT;
+
+// the number of instantiations of `tn` in progress on `stack`, up to `max`
+static int typename_depth_on_stack(jl_typestack_t *stack, jl_typename_t *tn, int max) JL_NOTSAFEPOINT
+{
+    int depth = 0;
+    while (stack != NULL && depth < max) {
+        if (stack->tt && stack->tt->name == tn)
+            depth++;
+        stack = stack->prev;
+    }
+    return depth;
+}
+
+// is a definition still proving its supertype graph: are the field types of
+// `primarydt` still being evaluated, or is `stack` draining a definition's `partial`
+// list (`jl_reinstantiate_inner_types`, whose bottom frame is a primary type)?
+static int definition_in_progress(jl_datatype_t *primarydt, jl_typestack_t *stack) JL_NOTSAFEPOINT
+{
+    if (primarydt->types == NULL)
+        return 1;
+    if (stack == NULL)
+        return 0;
+    while (stack->prev != NULL)
+        stack = stack->prev;
+    jl_datatype_t *tt = stack->tt;
+    return tt != NULL && (jl_value_t*)tt == jl_unwrap_unionall(tt->name->wrapper);
+}
+
+// does `t` (a type or parameter value) mention an application of `tn`? Used to
+// recognize self-referential definitions, whose supertype/field-type graph may
+// have no finite materialization when the recursive applications are
+// structurally increasing (issue #61347), and is refused instead.
+static int typename_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *tn) JL_NOTSAFEPOINT
+{
+    return jl_is_datatype(t) && ((jl_datatype_t*)t)->name == (jl_typename_t*)tn;
+}
+
+JL_TYPE_WALKER(typename_walk, typename_visit)
+
+static int typename_occurs_in(jl_value_t *t, jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    // n.b. free TypeVar bounds are not walked: materialized typevar bound
+    // graphs may be cyclic
+    return t != NULL && typename_walk(t, 0, NULL, tn);
+}
+
+// Does the supertype declaration `decl` of `tn` close a cycle of declarations
+// on `stack`: is `tn` in progress, and does `decl` mention it or a typename
+// instantiated since (`struct S{T} <: A{R{Tuple{T}}}` with
+// `struct R{T} <: A{S{Tuple{T}}}`)?
+static int super_cycle_on_stack(jl_typestack_t *stack, jl_typename_t *tn, jl_value_t *decl) JL_NOTSAFEPOINT
+{
+    if (!typename_depth_on_stack(stack, tn, 1))
+        return 0;
+    for (; stack != NULL; stack = stack->prev) {
+        if (stack->tt == NULL)
+            continue;
+        if (typename_occurs_in(decl, stack->tt->name))
+            return 1;
+        if (stack->tt->name == tn)
+            return 0;
+    }
+    return 0;
+}
+
+static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                                          jl_typeenv_t *env, int check, int nothrow, int cacheable, int defer) JL_CANSAFEPOINT;
+static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                                        jl_typeenv_t *env, int check, int nothrow, int low) JL_CANSAFEPOINT;
 
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
                                        jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow)
@@ -2102,11 +2973,23 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
     int isnamedtuple = (tn == jl_namedtuple_typename);
 
     // check if type cache will be applicable
+    // n.b. for deferred instantiations, `cacheable` still controls the cache
+    // lookup, hash computation and eager field/layout instantiation; only the
+    // write side (cache insertion, global-root interning) is redirected below
     int cacheable = 1;
     if (istuple) {
         size_t i;
         for (i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
+            if (jl_is_vararg(pi) && !((jl_vararg_t*)pi)->T && jl_anytuple_type) {
+                // normalize Tuple{..., Vararg} to Tuple{..., Vararg{Any}}, so the
+                // two spellings are `===` (the replacement is globally rooted)
+                pi = jl_tparam0(jl_anytuple_type);
+                if (p)
+                    jl_gc_write(p, iparams[i], jl_value_t, pi);
+                else
+                    iparams[i] = pi;
+            }
             if (jl_is_vararg(pi) && jl_unwrap_vararg(pi) == jl_bottom_type) {
                 jl_value_t *va1 = jl_unwrap_vararg_num(pi);
                 if (va1 && jl_is_long(va1)) {
@@ -2141,13 +3024,18 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                 cacheable = 0;
     }
     // if applicable, check the cache first for a match
+    jl_deferred_typecache_t *region = typecache_region_held();
     if (cacheable) {
         jl_value_t *lkup = (jl_value_t*)lookup_type(tn, iparams, ntp);
+        if (lkup == NULL)
+            lkup = lookup_deferred_type(region, tn, iparams, ntp);
         if (lkup != NULL)
             return lkup;
     }
+    jl_datatype_t *ndt = NULL;
+    jl_value_t *res = NULL;
+    JL_GC_PUSH3(&p, &ndt, &res);
     // if some normalization might be needed, do that now
-    // it is probably okay to mutate iparams, and we only store globally rooted objects here
     if (check) {
         size_t i;
         for (i = 0; i < ntp; i++) {
@@ -2161,45 +3049,54 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                 continue;
             if (!cacheable && jl_has_free_typevars(pi))
                 continue;
-            // normalize types equal to wrappers (prepare for Typeofwrapper)
+            // normalize types equal to wrappers
             jl_value_t *tw = extract_wrapper(pi);
-            if (tw && tw != pi && (tn != jl_type_typename || jl_typeof(pi) == jl_typeof(tw)) &&
+            if (tw && tw != pi &&
                     !jl_has_free_typevars(pi) && jl_types_equal(pi, tw)) {
-                iparams[i] = tw;
-                if (p) jl_gc_wb(p, tw);
+                if (p == NULL) {
+                    // Normalize a copy rather than the caller's iparams: those
+                    // may be the only root of values that are still in use,
+                    // such as the env built by inst_datatype_env.
+                    p = jl_alloc_svec_uninit(ntp);
+                    for (size_t k = 0; k < ntp; k++)
+                        jl_gc_write_fresh(p, jl_svec_data(p)[k], jl_value_t, iparams[k]);
+                    iparams = jl_svec_data(p);
+                }
+                jl_gc_write(p, iparams[i], jl_value_t, tw);
             }
-        }
-        if (tn == jl_type_typename && jl_is_datatype(iparams[0]) && ((jl_datatype_t*)iparams[0])->name == jl_type_typename &&
-            jl_tparam0(iparams[0]) == jl_bottom_type) {
-            // normalize Type{Type{Union{}}} to Type{TypeofBottom}
-            iparams[0] = (jl_value_t*)jl_typeofbottom_type;
         }
     }
     // then check the cache again, if applicable
     if (cacheable) {
         jl_value_t *lkup = (jl_value_t*)lookup_type(tn, iparams, ntp);
-        if (lkup != NULL)
+        if (lkup != NULL) {
+            JL_GC_POP();
             return lkup;
+        }
     }
+    if (stack == NULL)
+        stack = typecache_stack_held();
     jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams);
-    if (stack_lkup)
+    if (stack_lkup) {
+        JL_GC_POP();
         return stack_lkup;
+    }
 
     // check parameters against bounds in type definition
     // for whether this is even valid
     if (check && !istuple) {
         assert(ntp > 0);
-        if (check_datatype_parameters(tn, iparams, ntp, nothrow))
+        if (check_datatype_parameters(tn, iparams, ntp, nothrow, stack)) {
+            JL_GC_POP();
             return NULL;
+        }
     }
     else if (ntp == 0 && jl_emptytuple_type != NULL) {
         // empty tuple type case
         assert(istuple);
+        JL_GC_POP();
         return (jl_value_t*)jl_emptytuple_type;
     }
-
-    jl_datatype_t *ndt = NULL;
-    JL_GC_PUSH2(&p, &ndt);
 
     jl_value_t *last = iparams[ntp - 1];
     if (istuple && ntp > 0 && jl_is_vararg(last)) {
@@ -2217,7 +3114,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             if (nt == 0 || !jl_has_free_typevars(va0)) {
                 if (ntp == 1) {
                     JL_GC_POP();
-                    return jl_tupletype_fill(nt, va0, 0, 0);
+                    return jl_tupletype_fill(nt, va0, 0, 0, stack);
                 }
                 size_t i, l;
                 p = jl_alloc_svec(ntp - 1 + nt);
@@ -2228,25 +3125,36 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                     jl_svecset(p, i, va0);
                 size_t np = jl_svec_len(p);
                 jl_value_t **pp = jl_svec_data(p);
-                jl_value_t *ndt = inst_datatype_inner(jl_anytuple_type, p, pp, np, NULL, NULL, check, nothrow);
+                jl_value_t *ndt = inst_datatype_inner(jl_anytuple_type, p, pp, np, stack, NULL, check, nothrow);
                 JL_GC_POP();
                 return ndt;
             }
         }
     }
 
+    if (p == NULL) {
+        // slots in iparams are untracked by the GC static analyzer so it won't
+        // complain, but this is used as rooting storage for normalized types
+        // below so it must be rooted properly by the GC
+        p = jl_alloc_svec_uninit(ntp);
+        for (size_t i = 0; i < ntp; i++) {
+            jl_gc_write_fresh(p, jl_svec_data(p)[i], jl_value_t, iparams[i]);
+        }
+        iparams = jl_svec_data(p);
+    }
+    assert(jl_is_svec(p) && iparams == jl_svec_data(p));
+
     // try to simplify some type parameters
-    if (check && tn != jl_type_typename) {
+    if (check) {
         int changed = 0;
         if (istuple) // normalization might change Tuple's, but not other types's, cacheable status
             cacheable = 1;
         size_t i;
         for (i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
-            jl_value_t *newp = normalize_unionalls(pi);
+            jl_value_t *newp = normalize_unionalls(pi, stack);
             if (newp != pi) {
-                iparams[i] = newp;
-                if (p) jl_gc_wb(p, newp);
+                jl_gc_write(p, iparams[i], jl_value_t, newp);
                 changed = 1;
             }
             if (istuple && cacheable && !jl_is_concrete_type(newp))
@@ -2259,6 +3167,8 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             // e.g. return inst_datatype_inner(dt, p, iparams, ntp, stack, env, 0);
             if (cacheable) {
                 jl_value_t *lkup = (jl_value_t*)lookup_type(tn, iparams, ntp);
+                if (lkup == NULL)
+                    lkup = lookup_deferred_type(region, tn, iparams, ntp);
                 if (lkup != NULL) {
                     JL_GC_POP();
                     return lkup;
@@ -2272,6 +3182,18 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         }
     }
 
+    // the level of the unfinished types the parameters mention (see
+    // `region_finish`), or of its typename, a typegroup's member; one that
+    // depends on a typegroup (`defer`) is made without its layout
+    int low = REGION_NONE;
+    if (cacheable && region != NULL && !region_clean(region)) {
+        void *v = ptrhash_get(&region->pending, tn);
+        if (v != HT_NOTFOUND)
+            low = region_decode_level(v);
+        low = region_low(region, (jl_value_t*)p, low);
+    }
+    int defer = low == 0;
+
     // try to reduce duplication in objects (if the caller didn't already check) by
     // comparing them against a list of objects already known to be globally rooted and
     // swapping them as possible
@@ -2279,57 +3201,28 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         for (size_t i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
             if (cacheable || !jl_has_free_typevars(pi)) {
-                pi = jl_as_global_root(pi, cacheable);
+                pi = jl_as_global_root(pi, cacheable && low == REGION_NONE);
                 if (pi != NULL) {
-                    iparams[i] = pi;
-                    if (p) jl_gc_wb(p, pi);
+                    jl_gc_write(p, iparams[i], jl_value_t, pi);
                 }
             }
         }
     }
 
-    // move array of instantiated parameters to heap; we need to keep it
-    if (p == NULL) {
-        p = jl_alloc_svec_uninit(ntp);
-        for (size_t i = 0; i < ntp; i++) {
-            jl_svecset(p, i, iparams[i]);
-        }
-    }
-
     ndt = jl_new_uninitialized_datatype();
-
-    // now that most allocations are done
-    // acquire the write lock now that we know we need a new object
-    // since we're going to immediately leak it globally via the instantiation stack
-    if (cacheable) {
-        JL_LOCK(&typecache_lock); // Might GC
-        jl_value_t *lkup = (jl_value_t*)lookup_type(tn, iparams, ntp);
-        if (lkup) {
-            JL_UNLOCK(&typecache_lock); // Might GC
-            JL_GC_POP();
-            return lkup;
-        }
-    }
 
     // create and initialize new type
     ndt->isprimitivetype = dt->isprimitivetype;
     // Usually dt won't have ismutationfree set at this point, but it is
     // overridden for `Type`, which we handle here.
     ndt->ismutationfree = dt->ismutationfree;
-    // associate these parameters with the new type on
-    // the stack, in case one of its field types references it.
-    top.tt = (jl_datatype_t*)ndt;
-    top.prev = stack;
-    stack = &top;
-    ndt->name = tn;
-    jl_gc_wb(ndt, ndt->name);
-    ndt->super = NULL;
-    ndt->parameters = p;
-    jl_gc_wb(ndt, ndt->parameters);
+    jl_gc_write(ndt, ndt->name, jl_typename_t, tn);
+    jl_atomic_store_relaxed(&ndt->super, NULL);
+    jl_gc_write(ndt, ndt->parameters, jl_svec_t, p);
     ndt->types = NULL; // to be filled in below
     int invalid = 0;
     if (istuple) {
-        ndt->types = p; // TODO: this may need to filter out certain types
+        jl_gc_write(ndt, ndt->types, jl_svec_t, p); // TODO: this may need to filter out certain types
     }
     else if (isnamedtuple) {
         jl_value_t *names_tup = jl_svecref(p, 0);
@@ -2358,21 +3251,24 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                 if (invalid) break;
             }
             if (values_tt == jl_bottom_type && nf > 0) {
-                ndt->types = jl_svec_fill(nf, jl_bottom_type);
+                jl_gc_write(ndt, ndt->types, jl_svec_t, jl_svec_fill(nf, jl_bottom_type));
             }
             else {
                 if (!jl_is_datatype(values_tt)) {
-                    // should have been checked within `check_datatype_parameters`.
-                    jl_error("NamedTuple field type must be a tuple datatype");
-                }
-                if (jl_is_va_tuple((jl_datatype_t*)values_tt) || jl_nparams(values_tt) != nf) {
+                    // reachable for `NamedTuple{(), Union{}}`, e.g. from type intersection
                     if (!nothrow)
-                        jl_error("NamedTuple names and field types must have matching lengths");
+                        jl_error("NamedTuple field type must be a tuple datatype");
                     invalid = 1;
                 }
-                ndt->types = ((jl_datatype_t*)values_tt)->parameters;
+                else {
+                    if (jl_is_va_tuple((jl_datatype_t*)values_tt) || jl_nparams(values_tt) != nf) {
+                        if (!nothrow)
+                            jl_error("NamedTuple names and field types must have matching lengths");
+                        invalid = 1;
+                    }
+                    jl_gc_write(ndt, ndt->types, jl_svec_t, ((jl_datatype_t*)values_tt)->parameters);
+                }
             }
-            jl_gc_wb(ndt, ndt->types);
         }
         else {
             ndt->types = jl_emptysvec; // XXX: this is essentially always incorrect
@@ -2394,39 +3290,178 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
     }
 
     if (nothrow && invalid) {
-        if (cacheable)
-            JL_UNLOCK(&typecache_lock);
         JL_GC_POP();
         return NULL;
     }
-    jl_datatype_t *primarydt = ((jl_datatype_t*)jl_unwrap_unionall(tn->wrapper));
     jl_precompute_memoized_dt(ndt, cacheable);
-    if (primarydt->layout)
+    // associate these parameters with the new type on
+    // the stack, in case one of its field types references it.
+    top.tt = (jl_datatype_t*)ndt;
+    top.prev = stack;
+    stack = &top;
+    if (cacheable)
+        res = inst_datatype_region(dt, ndt, stack, env, check, nothrow, low);
+    else
+        res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, cacheable, defer);
+    JL_GC_POP();
+    return res;
+}
+
+// Complete the cacheable `ndt` under `typecache_lock`, as a frame of the
+// current region (`typecache_region`), or of a new one if there is none.
+// `low` is the level of what its parameters mention
+static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                                        jl_typeenv_t *env, int check, int nothrow, int low)
+{
+    int defer = low == 0;
+    jl_value_t *res = NULL;
+    JL_GC_PUSH1(&res);
+    // acquire the write lock now that we know we need a new object
+    // since we're going to immediately leak it globally via the instantiation stack
+    JL_LOCK(&typecache_lock); // Might GC
+    jl_deferred_typecache_t local;
+    region_init(&local);
+    // lend the stack and the region to what is nested in this region: lazy
+    // supertypes and field types, and every instantiation that starts without a
+    // stack (`typecache_stack_held`); every exit takes them back, so no dead
+    // frame is ever reachable from the globals
+    jl_typestack_t *saved = typecache_stack;
+    // a nested region continues the stack it replaces (every instantiation
+    // hands over its stack), so lazy supertypes still see the outer types
+    assert(typestack_extends(stack, saved));
+    jl_deferred_typecache_t *region = typecache_region ? typecache_region : &local;
+    assert(region != &local || local.list == NULL || jl_array_nrows(local.list) == 0);
+    size_t mark = region->lows.len;
+    arraylist_push(&region->frames, ndt);
+    int level = region->frames.len;
+    // what mentions the frame also waits for what its parameters mention
+    if (!region_clean(region))
+        ptrhash_put(&region->pending, ndt, region_encode(low < level ? low : level));
+    typecache_stack = stack;
+    typecache_region = region;
+    int done = 0;
+    JL_TRY {
+        res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, 1, defer);
+        arraylist_pop(&region->frames);
+        if (!region_clean(region))
+            ptrhash_remove(&region->pending, ndt);
+        done = 1;
+        if (res == (jl_value_t*)ndt) {
+            region_finish(region, ndt, level, mark);
+        }
+        else { // a `nothrow` failure, or a duplicate of a cached type: what mentions it goes with it
+            region_remove(region, mark, 0, 0);
+        }
+        region_pop(region, level);
+    }
+    JL_CATCH {
+        if (!done) {
+            arraylist_pop(&region->frames);
+            if (!region_clean(region))
+                ptrhash_remove(&region->pending, ndt);
+        }
+        region_remove(region, mark, 0, 0);
+        region_pop(region, level);
+        typecache_stack = saved;
+        typecache_region = region == &local ? NULL : region;
+        region_free(&local);
+        jl_rethrow();
+    }
+    typecache_stack = saved;
+    typecache_region = region == &local ? NULL : region;
+    assert(local.lows.len == 0);
+    region_free(&local);
+    JL_UNLOCK(&typecache_lock); // Might GC
+    JL_GC_POP();
+    return res;
+}
+
+// the supertype declaration of `primarydt`, the definition of `ndt`, at its parameters
+static jl_value_t *inst_declared_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                                       int check, int nothrow) JL_CANSAFEPOINT
+{
+    size_t nparams = jl_svec_len(primarydt->parameters), pi;
+    jl_typeenv_t *penv = (jl_typeenv_t*)alloca(nparams * sizeof(jl_typeenv_t));
+    for (pi = 0; pi < nparams; pi++) {
+        penv[pi].var = (jl_tvar_t*)jl_svecref(primarydt->parameters, pi);
+        penv[pi].val = jl_svecref(ndt->parameters, pi);
+        penv[pi].prev = pi == 0 ? NULL : &penv[pi - 1];
+    }
+    return inst_type_w_((jl_value_t*)jl_atomic_load_relaxed(&primarydt->super), nparams == 0 ? NULL : &penv[nparams - 1],
+                        stack, check, nothrow);
+}
+
+// Finish `ndt`, which has its name, parameters and memoized flags and sits on
+// top of `stack`: look the key up once more under `typecache_lock` (it was
+// taken for a cacheable, non-deferred type), then compute the layout, the
+// supertype and the field types, and publish. The lookup compares keys by
+// subtyping, which may compute a lazy supertype whose instantiation reaches
+// the key of `ndt` itself; it finds `ndt` on the stack (`typecache_stack`).
+// Returns the cached type if one exists, NULL for a `nothrow` failure, else `ndt`
+static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                                          jl_typeenv_t *env, int check, int nothrow, int cacheable, int defer)
+{
+    jl_typename_t *tn = ndt->name;
+    int istuple = (tn == jl_tuple_typename);
+    int isnamedtuple = (tn == jl_namedtuple_typename);
+    if (cacheable) {
+        jl_svec_t *p = ndt->parameters;
+        jl_value_t *lkup = defer ? NULL : (jl_value_t*)lookup_type(tn, jl_svec_data(p), jl_svec_len(p));
+        if (lkup == NULL)
+            lkup = lookup_deferred_type(typecache_region_held(), tn, jl_svec_data(p), jl_svec_len(p));
+        if (lkup)
+            return lkup;
+    }
+    jl_datatype_t *primarydt = ((jl_datatype_t*)jl_unwrap_unionall(tn->wrapper));
+    // for deferred instantiations, the layout is computed at publication:
+    // the group's types are still incomplete here, and computing it now
+    // would bake in wrong assumptions (cf. #40050)
+    if (primarydt->layout && !defer)
         jl_compute_field_offsets(ndt);
 
+    // A supertype declaration that applies the type being defined at structurally
+    // increasing parameters (issue #61347, e.g. `struct S{T} <: A{S{Tuple{T}}} end`),
+    // directly or through other declarations, has an infinite supertype graph. Until the
+    // definition has its field types and has instantiated its template levels, the
+    // declaration is refused once the typename is this deep on the stack, which a finite
+    // graph does not reach. Any later graph substitutes into a finite one, so it is not
+    // counted.
+    // Same-parameter self-references never get here (`lookup_type_stack` ties that knot).
+    // the supertype declaration is still being evaluated: the definition fills in the
+    // supertypes of the types made meanwhile when it completes (`partial`)
+    int super_pending = jl_atomic_load_relaxed(&primarydt->super) == NULL;
     if (istuple || isnamedtuple) {
-        ndt->super = jl_any_type;
+        jl_atomic_store_relaxed(&ndt->super, jl_any_type);
     }
-    else if (dt->super) {
-        jl_value_t *super = inst_type_w_((jl_value_t*)dt->super, env, stack, check, nothrow);
-        if (nothrow && super == NULL) {
-            if (cacheable)
-                JL_UNLOCK(&typecache_lock);
-            JL_GC_POP();
-            return NULL;
+    else if (!super_pending) {
+        if (super_cycle_on_stack(stack->prev, tn, (jl_value_t*)jl_atomic_load_relaxed(&primarydt->super)) &&
+                typename_depth_on_stack(stack->prev, tn, 64) == 64 && definition_in_progress(primarydt, stack)) {
+            if (nothrow)
+                return NULL;
+            jl_errorf("supertype declaration of %s applies it at structurally increasing parameters, "
+                      "so its supertypes cannot be instantiated", jl_symbol_name(tn->name));
         }
-        ndt->super = (jl_datatype_t *)super;
-        jl_gc_wb(ndt, ndt->super);
+        // from the declaration, not from `dt`: it may be a template loaded from an
+        // image, with its supertype unset
+        jl_value_t *super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
+        if (nothrow && super == NULL)
+            return NULL;
+        // on the lent stack, a cacheable `ndt` is never given one lazily meanwhile
+        // (`jl_datatype_compute_super`); one that is not may be, and ours replaces it
+        assert(!cacheable || jl_atomic_load_relaxed(&ndt->super) == NULL);
+        jl_gc_write_atomic(ndt, ndt->super, jl_datatype_t, (jl_datatype_t*)super, release);
     }
     jl_svec_t *ftypes = dt->types;
     if (ftypes == NULL)
         ftypes = primarydt->types;
-    if (ftypes == NULL || dt->super == NULL) {
+    // `partial` is drained only when the definition completes, so a type made
+    // afterwards never goes there, even from a template whose supertype is
+    // unset: its supertype and field types are computed lazily
+    if (ftypes == NULL || super_pending) {
         // in the process of creating this type definition:
         // need to instantiate the super and types fields later
         if (tn->partial == NULL) {
-            tn->partial = jl_alloc_vec_any(0);
-            jl_gc_wb(tn, tn->partial);
+            jl_gc_write(tn, tn->partial, jl_array_t, jl_alloc_vec_any(0));
         }
         jl_array_ptr_1d_push(tn->partial, (jl_value_t*)ndt);
     }
@@ -2434,30 +3469,20 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         assert(ftypes != jl_emptysvec || jl_field_names(ndt) == jl_emptysvec);
         assert(ftypes == jl_emptysvec || !ndt->name->abstract);
         if (ftypes == jl_emptysvec) {
-            ndt->types = ftypes;
+            jl_publish_fieldtypes(ndt, ftypes);
         }
         else if (cacheable) {
             // recursively instantiate the types of the fields
+            // a lazy query does not publish the field types of a frame
+            // (`region_hold_write`), so this sets them
             if (dt->types == NULL)
-                ndt->types = jl_compute_fieldtypes(ndt, stack, cacheable);
+                jl_publish_fieldtypes(ndt, inst_fieldtypes(ndt, stack, cacheable && !defer, NULL));
             else
-                ndt->types = inst_ftypes(ftypes, env, stack, cacheable);
-            jl_gc_wb(ndt, ndt->types);
+                jl_publish_fieldtypes(ndt, inst_ftypes(ftypes, env, stack, cacheable && !defer, NULL));
         }
     }
 
-    // now publish the finished result
-    // XXX: if the stack was used, this will publish in the wrong order,
-    // leading to incorrect layouts and data races (#40050: the A{T} should be
-    // an isbitstype singleton of size 0)
-    if (cacheable) {
-        if (ndt->layout == NULL && ndt->types != NULL && ndt->isconcretetype)
-            jl_compute_field_offsets(ndt);
-        jl_cache_type_(ndt);
-        JL_UNLOCK(&typecache_lock); // Might GC
-    }
-
-    JL_GC_POP();
+    // the caller publishes a cacheable result (`region_finish`)
     return (jl_value_t*)ndt;
 }
 
@@ -2491,11 +3516,14 @@ jl_tupletype_t *jl_inst_arg_tuple_type(jl_value_t *arg1, jl_value_t **args, size
         for (i = 0; i < nargs; i++) {
             jl_value_t *ai = (i == 0 ? arg1 : args[i - 1]);
             if (leaf && jl_is_type(ai)) {
-                // if `ai` has free type vars this will not be a valid (concrete) type.
-                // TODO: it would be really nice to only dispatch and cache those as
-                // `jl_typeof(ai)`, but that will require some redesign of the caching
-                // logic.
-                ai = (jl_value_t*)jl_wrap_Type(ai);
+                // key the dispatch cache on the type value by egality, so `==`-equal
+                // but non-egal type objects get distinct entries (#61323). If `ai`
+                // has free type vars this will not be a valid (concrete) type, but
+                // the key still binds static parameters (#61242).
+                // TODO: it would be really nice to only dispatch and cache
+                // those as `jl_typeof(ai)`, but that will require some
+                // redesign of the caching logic.
+                ai = jl_wrap_TypeEgal(ai);
             }
             else {
                 ai = jl_typeof(ai);
@@ -2508,13 +3536,16 @@ jl_tupletype_t *jl_inst_arg_tuple_type(jl_value_t *arg1, jl_value_t **args, size
     return tt;
 }
 
-static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable)
+// Instantiate the field types `p` in `env`. One whose instantiation throws is
+// `Union{}`, and sets `*failed` if given
+static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable, int *failed)
 {
     size_t i;
     size_t lp = jl_svec_len(p);
     jl_svec_t *np = jl_alloc_svec(lp);
     jl_value_t *pi = NULL;
     JL_GC_PUSH2(&np, &pi);
+    jl_deferred_typecache_t *region = typecache_region_held();
     for (i = 0; i < lp; i++) {
         pi = jl_svecref(p, i);
         JL_TRY {
@@ -2525,15 +3556,20 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
         }
         JL_CATCH {
             pi = jl_bottom_type;
+            if (failed)
+                *failed = 1;
         }
-        jl_value_t *globalpi = jl_as_global_root(pi, cacheable);
+        // one that mentions a type that may still fail is not made a global root
+        int root = cacheable && (region == NULL || region_clean(region) ||
+                                 region_low(region, pi, REGION_NONE) == REGION_NONE);
+        jl_value_t *globalpi = jl_as_global_root(pi, root);
         jl_svecset(np, i, globalpi ? globalpi : pi);
     }
     JL_GC_POP();
     return np;
 }
 
-static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow)
+static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT
 {
     jl_datatype_t *tt = (jl_datatype_t*)t;
     jl_svec_t *tp = tt->parameters;
@@ -2561,7 +3597,7 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
             // Since this is skipping jl_wrap_vararg, we inline the checks from it here
             ssize_t nt = jl_unbox_long(N);
             if (nt >= 0)
-                return jl_tupletype_fill(nt, T, check, nothrow);
+                return jl_tupletype_fill(nt, T, check, nothrow, stack);
             if (nothrow)
                 return NULL;
             jl_errorf("Vararg length is negative: %zd", nt);
@@ -2590,9 +3626,10 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
                 pi = jl_bottom_type;
             }
         }
-        iparams[i] = pi;
         if (ip_heap)
-            jl_gc_wb(ip_heap, pi);
+            jl_gc_write(ip_heap, iparams[i], jl_value_t, pi);
+        else
+            iparams[i] = pi;
         bound |= (pi != elt);
     }
     if (t != NULL && bound)
@@ -2608,6 +3645,8 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow)
 {
     size_t i;
+    if (jl_is_typeapp(t))
+        return t;
     if (jl_is_typevar(t)) {
         jl_typeenv_t *e = env;
         while (e != NULL) {
@@ -2652,14 +3691,17 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
             if (newbody == NULL) {
                 t = NULL;
             }
-            else if (!jl_has_typevar(newbody, (jl_tvar_t *)var)) {
-                // inner instantiation might make a typevar disappear, e.g.
-                // NTuple{0,T} => Tuple{}
+            else if (!jl_has_typevar(newbody, (jl_tvar_t *)var) && jl_has_typevar(ua->body, ua->var)) {
+                // inner instantiation made a typevar disappear, e.g.
+                // NTuple{0,T} => Tuple{}; drop the now-vacuous UnionAll
+                // However, if the original body was degenerate and didn't have the typevar (special
+                // case in method signature creation, then we don't normalize it here either to avoid
+                // confusing subtyping).
                 t = newbody;
             }
             else if (newbody != ua->body || var != (jl_value_t*)ua->var) {
                 // if t's parameters are not bound in the environment, return it uncopied (#9378)
-                t = jl_new_struct(jl_unionall_type, var, newbody);
+                t = jl_new_unionall((jl_tvar_t*)var, newbody);
             }
         }
         JL_GC_POP();
@@ -2696,6 +3738,34 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
         JL_GC_POP();
         return t;
     }
+    if (jl_is_typeeq(t)) {
+        jl_typeeq_t *te = (jl_typeeq_t*)t;
+        jl_value_t *T = inst_type_w_(te->T, env, stack, check, nothrow ? 1 : 0);
+        JL_GC_PUSH1(&T);
+        if (T == NULL) {
+            assert(nothrow);
+            t = NULL;
+        }
+        else if (T != te->T) {
+            t = (jl_value_t*)jl_wrap_Type(T);
+        }
+        JL_GC_POP();
+        return t;
+    }
+    if (jl_is_typeegal(t)) {
+        jl_typeeq_t *te = (jl_typeeq_t*)t;
+        jl_value_t *T = inst_type_w_(te->T, env, stack, check, nothrow ? 1 : 0);
+        JL_GC_PUSH1(&T);
+        if (T == NULL) {
+            assert(nothrow);
+            t = NULL;
+        }
+        else if (T != te->T) {
+            t = jl_wrap_TypeEgal(T);
+        }
+        JL_GC_POP();
+        return t;
+    }
     if (jl_is_vararg(t)) {
         jl_vararg_t *v = (jl_vararg_t*)t;
         jl_value_t *T = NULL;
@@ -2717,7 +3787,7 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
             }
         }
         if (t && (T != v->T || N != v->N))
-            t = (jl_value_t*)jl_wrap_vararg(T, N, check, nothrow);
+            t = (jl_value_t*)wrap_vararg_(T, N, check, nothrow, stack);
         JL_GC_POP();
         return t;
     }
@@ -2753,7 +3823,7 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
     return t;
 }
 
-static jl_value_t *instantiate_with(jl_value_t *t, jl_value_t **env, size_t n, jl_typeenv_t *te)
+static jl_value_t *instantiate_with(jl_value_t *t, jl_value_t **env, size_t n, jl_typeenv_t *te) JL_CANSAFEPOINT
 {
     if (n > 0) {
         jl_typeenv_t en = { (jl_tvar_t*)env[0], env[1], te };
@@ -2769,7 +3839,17 @@ jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n)
 
 static jl_value_t *_jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals, jl_typeenv_t *prev, jl_typestack_t *stack)
 {
-    jl_typeenv_t en = { env->var, vals[0], prev };
+    // `svec(inner, constrained::Bool)` is the env-entry marker for an uncertain
+    // sparam value produced by subtyping/intersection. `inner` is either the
+    // TypeVar itself (identity preserved) or a DataType that still contains
+    // free typevars; either way it is the value to substitute here.
+    jl_value_t *val = vals[0];
+    if (jl_is_svec(val) && jl_svec_len((jl_svec_t*)val) == 2) {
+        jl_value_t *second = jl_svecref((jl_svec_t*)val, 1);
+        if (second == jl_true || second == jl_false)
+            val = jl_svecref((jl_svec_t*)val, 0);
+    }
+    jl_typeenv_t en = { env->var, val, prev };
     if (jl_is_unionall(env->body))
         return _jl_instantiate_type_in_env(ty, (jl_unionall_t*)env->body, vals + 1, &en, stack);
     else
@@ -2790,12 +3870,56 @@ JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_
     return typ;
 }
 
-jl_datatype_t *jl_wrap_Type(jl_value_t *t)
+jl_typeeq_t *jl_wrap_Type(jl_value_t *t)
 {
-    return (jl_datatype_t*)jl_instantiate_unionall(jl_type_type, t);
+    if (jl_is_typeeq(t) && jl_typeeq_T(t) == jl_bottom_type)
+        t = (jl_value_t*)jl_typeofbottom_type;
+    jl_value_t *tw = extract_wrapper(t);
+    if (tw && tw != t && jl_typeof(t) == jl_typeof(tw) &&
+            !jl_has_free_typevars(t) && jl_types_equal(t, tw)) {
+        t = tw;
+    }
+    if (t == jl_bottom_type && jl_typeofbottom_type && jl_typeofbottom_type->name) {
+        jl_value_t *cached = jl_atomic_load_relaxed(&jl_typeofbottom_type->name->Typeofwrapper);
+        if (cached)
+            return (jl_typeeq_t*)cached;
+    }
+    jl_task_t *ct = jl_current_task;
+    JL_GC_PUSH1(&t);
+    jl_typeeq_t *te = (jl_typeeq_t*)jl_gc_alloc(ct->ptls, sizeof(jl_typeeq_t), jl_typeeq_type);
+    jl_set_typetagof(te, jl_typeeq_tag, 0);
+    te->T = t;
+    if (t == jl_bottom_type && jl_typeofbottom_type && jl_typeofbottom_type->name) {
+        jl_gc_write_atomic(jl_typeofbottom_type->name, jl_typeofbottom_type->name->Typeofwrapper, jl_value_t, (jl_value_t*)te, relaxed);
+    }
+    JL_GC_POP();
+    return te;
 }
 
-jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow)
+jl_value_t *jl_wrap_TypeEgal(jl_value_t *t)
+{
+    // `TypeEgal` pins a type value by egality; non-type parameters are not
+    // valid. A parameter may have free typevars (`Core.Typeof` of any type
+    // value is its `TypeEgal`); what it may not do is bind one of them later:
+    // `jl_type_unionall` refuses to close a binder over a `TypeEgal` parameter,
+    // so an egality key is always a closed value to the type system.
+    if (!jl_is_type(t))
+        jl_type_error_rt("TypeEgal", "parameter", (jl_value_t*)jl_type_type, t);
+    // `typeof(Union{})` already denotes exactly the single-instance set `{Union{}}`
+    // (the bottom object is unique), so normalize to it
+    if (t == jl_bottom_type)
+        return (jl_value_t*)jl_typeofbottom_type;
+    jl_task_t *ct = jl_current_task;
+    JL_GC_PUSH1(&t);
+    jl_value_t *te = jl_gc_alloc(ct->ptls, sizeof(jl_typeeq_t), jl_typeegal_type);
+    jl_set_typetagof(te, jl_typeegal_tag, 0);
+    ((jl_typeeq_t*)te)->T = t;
+    JL_GC_POP();
+    return te;
+}
+
+static jl_vararg_t *wrap_vararg_(jl_value_t *t, jl_value_t *n, int check, int nothrow,
+                                 jl_typestack_t *stack)
 {
     int valid = 1;
     jl_vararg_t *vm = NULL;
@@ -2834,7 +3958,7 @@ jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow
                 valid = 0;
             }
             if (valid) {
-                t = normalize_unionalls(t);
+                t = normalize_unionalls(t, stack);
                 jl_value_t *tw = extract_wrapper(t);
                 if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
                     t = tw;
@@ -2851,7 +3975,13 @@ jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow
     return vm;
 }
 
-JL_DLLEXPORT jl_svec_t *jl_compute_fieldtypes(jl_datatype_t *st JL_PROPAGATES_ROOT, void *stack, int cacheable)
+jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow)
+{
+    return wrap_vararg_(t, n, check, nothrow, NULL);
+}
+
+// Instantiate the field types of `st` from its type's declaration
+static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable, int *failed) JL_CANSAFEPOINT
 {
     assert(st->name != jl_namedtuple_typename && st->name != jl_tuple_typename);
     jl_datatype_t *wt = (jl_datatype_t*)jl_unwrap_unionall(st->name->wrapper);
@@ -2868,18 +3998,133 @@ JL_DLLEXPORT jl_svec_t *jl_compute_fieldtypes(jl_datatype_t *st JL_PROPAGATES_RO
         env[i].val = jl_svecref(st->parameters, i);
         env[i].prev = i == 0 ? NULL : &env[i - 1];
     }
-    jl_typestack_t top;
-    top.tt = st;
-    top.prev = (jl_typestack_t*)stack;
-    st->types = inst_ftypes(wt->types, &env[n - 1], &top, cacheable);
-    jl_gc_wb(st, st->types);
-    return st->types;
+    // a lazy query continues the stack of the instantiation it is nested in.
+    // Unlike `jl_datatype_compute_super`, it does not lend `st`: the types left
+    // lazy are those of a type with free typevars, or of a provisional type the
+    // loader lends itself (`jl_lookup_or_defer_type_`)
+    jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held() };
+    return inst_ftypes(wt->types, &env[n - 1], &top, cacheable, failed);
 }
 
+// The result is not always kept (in `st` or in the region): the caller roots it
+static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st, void *stack, int cacheable) JL_CANSAFEPOINT
+{
+    jl_value_t *held = region_pending_write(typecache_region_held(), st, 1);
+    if (held != NULL)
+        return (jl_svec_t*)held;
+    int failed = 0;
+    jl_svec_t *types = inst_fieldtypes(st, stack, cacheable, &failed);
+    jl_deferred_typecache_t *region = typecache_region_held();
+    // a field that failed in a region that is still building types may have
+    // failed on its state (such as a supertype still being computed): it is not
+    // kept, and the next query computes it again
+    if (failed && region != NULL && !region_clean(region))
+        return types;
+    JL_GC_PUSH1(&types);
+    if (!region_hold_write(region, st, (jl_value_t*)types))
+        types = jl_publish_fieldtypes(st, types);
+    JL_GC_POP();
+    return types;
+}
+
+// Set the field types of `st` unless they are already set, and return the ones
+// it keeps. Field types are filled in lazily (`jl_get_fieldtypes`) and published
+// by the instantiation or the loader that made `st`, so several writers can race
+// on the same type: they compute equal values, and the compare-and-swap keeps a
+// single winner
+jl_svec_t *jl_publish_fieldtypes(jl_datatype_t *st, jl_svec_t *types)
+{
+    _Atomic(jl_svec_t*) *typesp = (_Atomic(jl_svec_t*)*)&st->types;
+    jl_svec_t *unset = NULL;
+    jl_gc_wb(st, (void*)typesp, types);
+    if (jl_atomic_cmpswap(typesp, &unset, types))
+        return types;
+    return unset;
+}
+
+JL_DLLEXPORT jl_svec_t *jl_compute_fieldtypes(jl_datatype_t *st, void *stack, int cacheable)
+{
+    return compute_fieldtypes_(st, stack, cacheable);
+}
+
+
+// Fill in the supertype of an instantiation that does not have it yet, from
+// its type's declaration. Returns NULL if the type's definition is still in
+// progress, or if its own instantiation is still computing it. Consumers that do not funnel through here (raw `getfield`,
+// direct C reads) see either the published value or an undefined field: the
+// Julia-side metadata declares `super` maybe-undefined, non-const and atomic,
+// so an unfilled slot reads as `UndefRefError`, never as garbage.
+JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROPAGATES_ROOT)
+{
+    // one-time lazy initialization; the acquire pairs with the releasing
+    // compare-and-swap below and makes the computed object graph visible
+    _Atomic(jl_datatype_t*) *superp = &ndt->super;
+    jl_datatype_t *super = jl_atomic_load_acquire(superp);
+    if (super != NULL)
+        return super;
+    if (ndt->name->wrapper == NULL)
+        return NULL; // too early in bootstrap
+    jl_datatype_t *primarydt = (jl_datatype_t*)jl_unwrap_unionall(ndt->name->wrapper);
+    if (primarydt == ndt || jl_atomic_load_relaxed(&primarydt->super) == NULL)
+        return NULL; // definition in progress
+    jl_value_t *held = region_pending_write(typecache_region_held(), ndt, 0);
+    if (held != NULL)
+        return (jl_datatype_t*)held;
+    JL_LOCK(&typecache_lock); // Might GC
+    super = jl_atomic_load_acquire(superp);
+    if (super != NULL) { // another task published it while we waited
+        JL_UNLOCK(&typecache_lock);
+        return super;
+    }
+    // nested in an instantiation of the current task (through the subtyping
+    // of a cache lookup), continue its stack: a type that instantiation is
+    // still building is found there instead of being created a second time
+    jl_typestack_t *stack = typecache_stack;
+    // computing it again would reach the same demand (`struct S{T} <: A{B{S{T}}}`
+    // with `B{X<:A}`): as for a definition, subtyping reports the circularity
+    for (jl_typestack_t *st = stack; st != NULL; st = st->prev) {
+        if (st->tt == ndt) {
+            JL_UNLOCK(&typecache_lock);
+            return NULL;
+        }
+    }
+    // `ndt` is lent with the stack, or the check above never sees it: a cache
+    // lookup made for this declaration asks subtyping for this very supertype,
+    // and the computation begins again, without end
+    jl_typestack_t stop = { ndt, stack };
+    typecache_stack = &stop;
+    jl_value_t *s = NULL;
+    JL_GC_PUSH1(&s);
+    JL_TRY {
+        s = inst_declared_super(primarydt, ndt, &stop, 1, 0);
+    }
+    JL_CATCH {
+        typecache_stack = stack;
+        jl_rethrow();
+    }
+    typecache_stack = stack;
+    // one that mentions a type the instantiation may still fail to make waits
+    // for it in the region
+    int waits = region_hold_write(typecache_region, ndt, s);
+    JL_UNLOCK(&typecache_lock);
+    JL_GC_POP();
+    if (waits)
+        return (jl_datatype_t*)s;
+    // concurrent first queries compute equal values; the compare-and-swap
+    // keeps a single winner
+    super = NULL;
+    jl_gc_wb(ndt, (void*)superp, s);
+    if (jl_atomic_cmpswap(superp, &super, (jl_datatype_t*)s)) {
+        super = (jl_datatype_t*)s;
+    }
+    return super;
+}
 
 void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
 {
     assert(jl_is_datatype(t));
+    // `t` is the bottom frame (`definition_in_progress`): no instantiation is lent
+    assert(typecache_stack_held() == NULL);
     jl_typestack_t top;
     top.tt = t;
     top.prev = NULL;
@@ -2904,38 +4149,60 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
         if (ndt == NULL)
             continue;
         assert(jl_unwrap_unionall(ndt->name->wrapper) == (jl_value_t*)t);
+        // one computed lazily since step 3 set the declaration is kept: it
+        // came from that declaration
+        if (jl_atomic_load_relaxed(&ndt->super) == NULL) {
+            jl_value_t *super = inst_declared_super(t, ndt, &top, 1, 0);
+            jl_datatype_t *unset = NULL;
+            jl_gc_wb(ndt, (void*)&ndt->super, super);
+            jl_atomic_cmpswap(&ndt->super, &unset, (jl_datatype_t*)super);
+        }
+    }
+
+    assert(t->types != jl_emptysvec || jl_field_names(t) == jl_emptysvec);
+    jl_deferred_typecache_t *region = typecache_region_held();
+    for (j = 0; j < jl_array_nrows(partial); j++) {
+        jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
+        if (ndt == NULL)
+            continue;
         for (i = 0; i < n; i++)
             env[i].val = jl_svecref(ndt->parameters, i);
-
-        ndt->super = (jl_datatype_t*)inst_type_w_((jl_value_t*)t->super, &env[n - 1], &top, 1, 0);
-        jl_gc_wb(ndt, ndt->super);
-    }
-
-    if (t->types != jl_emptysvec) {
-        for (j = 0; j < jl_array_nrows(partial); j++) {
-            jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
-            if (ndt == NULL)
-                continue;
-            for (i = 0; i < n; i++)
-                env[i].val = jl_svecref(ndt->parameters, i);
-            assert(ndt->types == NULL);
-            ndt->types = inst_ftypes(t->types, &env[n - 1], &top, 1);
-            jl_gc_wb(ndt, ndt->types);
-            if (ndt->isconcretetype) { // cacheable
-                jl_compute_field_offsets(ndt);
-            }
+        // Push ndt onto the stack for cycle detection.
+        // This is important for mutually recursive types: if a field type
+        // of ndt references ndt (directly or indirectly), we need ndt on
+        // the stack so lookup_type_stack can find it and return the
+        // in-progress type instead of recursing infinitely.
+        jl_typestack_t ndt_top = { ndt, &top };
+        jl_publish_fieldtypes(ndt, inst_ftypes(t->types, &env[n - 1], &ndt_top, region == NULL, NULL));
+        // in a region, the layout is computed at publication, once every
+        // instantiation of the group has its field types
+        if (region == NULL && ndt->isconcretetype)
+            jl_compute_field_offsets(ndt);
+        assert(region == NULL || !ndt->isconcretetype || ptrhash_get(&region->pending, ndt) != HT_NOTFOUND);
+        // a non-concrete one takes the layout of `t`, which is computed next
+        if (ndt->isconcretetype)
             jl_array_ptr_set(partial, j, NULL);
-        }
-        t->name->partial = NULL;
     }
-    else {
-        assert(jl_field_names(t) == jl_emptysvec);
+}
+
+// Once `t` has its layout, give it to the instantiations made during its
+// definition that take it, as it is given to those made afterwards
+void jl_finish_inner_types(jl_datatype_t *t)
+{
+    jl_array_t *partial = t->name->partial;
+    if (partial == NULL)
+        return;
+    for (size_t j = 0; t->layout && j < jl_array_nrows(partial); j++) {
+        jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
+        if (ndt != NULL && ndt->layout == NULL)
+            jl_compute_field_offsets(ndt);
     }
+    jl_gc_write(t->name, t->name->partial, jl_array_t, NULL);
 }
 
 // initialization -------------------------------------------------------------
 
-static jl_tvar_t *tvar(const char *name)
+static jl_tvar_t *tvar(const char *name) JL_CANSAFEPOINT
 {
     return jl_new_typevar(jl_symbol(name), (jl_value_t*)jl_bottom_type,
                           (jl_value_t*)jl_any_type);
@@ -2943,9 +4210,28 @@ static jl_tvar_t *tvar(const char *name)
 
 void export_jl_small_typeof(void)
 {
+#define XX(name) \
+    ijl_small_typeof[(jl_##name##_tag << 4) / sizeof(*ijl_small_typeof)] = jl_##name##_type;
+    JL_SMALL_TYPEOF(XX)
+#undef XX
     memcpy(&jl_small_typeof, &ijl_small_typeof, sizeof(jl_small_typeof));
 }
 
+#ifdef JL_LIBRARY_STATIC
+// defined in static_exports.c
+extern const void **const jl_static_exported_data_ptrs[];
+
+void export_jl_sysimg_globals(void)
+{
+    // fill the public copies defined in static_exports.c through the table,
+    // since their names are macros for the internal copies here
+    size_t i = 0;
+#define XX(name, type) *jl_static_exported_data_ptrs[i++] = (const void*)jl_##name;
+    JL_EXPORTED_DATA_POINTERS(XX)
+    JL_CONST_GLOBAL_VARS(XX)
+#undef XX
+}
+#else
 void export_jl_sysimg_globals(void)
 {
     // Use jl_dlsym to reference "jl_"#name from the jl_libjulia_handle instead
@@ -2965,12 +4251,19 @@ void export_jl_sysimg_globals(void)
     JL_CONST_GLOBAL_VARS(YY)
 #undef YY
 }
+#endif
 
 #define XX(name) \
     ijl_small_typeof[(jl_##name##_tag << 4) / sizeof(*ijl_small_typeof)] = jl_##name##_type; \
     jl_##name##_type->smalltag = jl_##name##_tag;
 void jl_init_types(void) JL_GC_DISABLED
 {
+    // n.b. When adding fields to existing types, update const/atomic field bitvectors carefully:
+    //   Bits represent field positions (0-indexed).
+    //   Prefer `0b` notation (converting if needed from `0x`).
+    //   Only set bits for new atomic/const fields, shift existing bits as needed.
+    //   Only 32 bits in one field, overflow goes into the next field.
+
     jl_module_t *core = NULL; // will need to be assigned later
     jl_task_t *ct = jl_current_task;
 
@@ -2987,23 +4280,27 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_table = jl_new_method_table(jl_symbol("methodtable"), core);
 
     jl_emptysvec = (jl_svec_t*)jl_gc_permobj(ct->ptls, sizeof(void*), jl_simplevector_type, 0);
-    jl_set_typetagof(jl_emptysvec, jl_simplevector_tag, GC_OLD_MARKED);
+    jl_set_typetagof(jl_emptysvec, jl_simplevector_tag, GC_PERM_BITS);
     jl_svec_set_len_unsafe(jl_emptysvec, 0);
 
     jl_any_type = (jl_datatype_t*)jl_new_abstracttype((jl_value_t*)jl_symbol("Any"), core, NULL, jl_emptysvec);
-    jl_any_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_any_type->super, jl_any_type);
 
-    jl_datatype_t *type_type = jl_new_abstracttype((jl_value_t*)jl_symbol("Type"), core, jl_any_type, jl_emptysvec);
-    jl_type_type = (jl_unionall_t*)type_type;
-    jl_type_typename = type_type->name;
+    jl_anytype_type = jl_new_abstracttype((jl_value_t*)jl_symbol("AnyType"), core, jl_any_type, jl_emptysvec);
+    jl_type_type = (jl_unionall_t*)jl_any_type; // replaced with TypeEq(T) where T below
+    jl_type_typename = NULL;
 
     // initialize them. lots of cycles.
     // NOTE: types are not actually mutable, but we want to ensure they are heap-allocated with stable addresses
     jl_datatype_type->name = jl_new_typename_in(jl_symbol("DataType"), core, 0, 1);
     jl_datatype_type->name->wrapper = (jl_value_t*)jl_datatype_type;
-    jl_datatype_type->super = type_type;
+    jl_atomic_store_relaxed(&jl_datatype_type->super, jl_anytype_type);
     jl_datatype_type->parameters = jl_emptysvec;
-    jl_datatype_type->name->n_uninitialized = 8 - 3;
+    // only `name` is guaranteed initialized: `super` of a deferred
+    // self-referential instantiation stays NULL until
+    // `jl_datatype_compute_super` fills it (reads then see an undefined
+    // field, matching the interpreter), and `types`/`layout` are lazy too
+    jl_datatype_type->name->n_uninitialized = 8 - 1;
     jl_datatype_type->name->names = jl_perm_symsvec(8,
             "name",
             "super",
@@ -3022,44 +4319,46 @@ void jl_init_types(void) JL_GC_DISABLED
             jl_any_type /*jl_voidpointer_type*/,
             jl_any_type /*jl_int32_type*/,
             jl_any_type /*jl_uint16_type*/);
-    const static uint32_t datatype_constfields[1] = { 0x00000057 }; // (1<<0)|(1<<1)|(1<<2)|(1<<4)|(1<<6)
-    const static uint32_t datatype_atomicfields[1] = { 0x00000028 }; // (1<<3)|(1<<5)
+    const static uint32_t datatype_constfields[1] = { 0x00000055 }; // (1<<0)|(1<<2)|(1<<4)|(1<<6)
+    const static uint32_t datatype_atomicfields[1] = { 0x0000002a }; // (1<<1)|(1<<3)|(1<<5)
     jl_datatype_type->name->constfields = datatype_constfields;
     jl_datatype_type->name->atomicfields = datatype_atomicfields;
     jl_precompute_memoized_dt(jl_datatype_type, 1);
 
     jl_typename_type->name = jl_new_typename_in(jl_symbol("TypeName"), core, 0, 1);
     jl_typename_type->name->wrapper = (jl_value_t*)jl_typename_type;
-    jl_typename_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_typename_type->super, jl_any_type);
     jl_typename_type->parameters = jl_emptysvec;
-    jl_typename_type->name->n_uninitialized = 18 - 2;
-    jl_typename_type->name->names = jl_perm_symsvec(18, "name", "module", "singletonname",
+    jl_typename_type->name->n_uninitialized = 19 - 2;
+    jl_typename_type->name->names = jl_perm_symsvec(19, "name", "module", "singletonname",
                                                     "names", "atomicfields", "constfields",
                                                     "wrapper", "Typeofwrapper", "cache", "linearcache",
                                                     "partial", "hash", "max_args", "n_uninitialized",
-                                                    "flags", // "abstract", "mutable", "mayinlinealloc",
-                                                    "cache_entry_count", "max_methods", "constprop_heuristic");
-    const static uint32_t typename_constfields[1]  = { 0b000110100001001011 }; // TODO: put back atomicfields and constfields in this list
-    const static uint32_t typename_atomicfields[1] = { 0b001001001110000000 };
+                                                    "flags", // "abstract", "mutable", "mayinlinealloc", "hiddenfields",
+                                                    "cache_entry_count", "max_methods", "constprop_heuristic",
+                                                    "concrete_only");
+    const static uint32_t typename_constfields[1]  = { 0b0000110100001001011 }; // TODO: put back atomicfields and constfields in this list
+    const static uint32_t typename_atomicfields[1] = { 0b0001001001110000000 };
     jl_typename_type->name->constfields = typename_constfields;
     jl_typename_type->name->atomicfields = typename_atomicfields;
     jl_precompute_memoized_dt(jl_typename_type, 1);
-    jl_typename_type->types = jl_svec(18, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_symbol_type,
+    jl_typename_type->types = jl_svec(19, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_symbol_type,
                                       jl_simplevector_type,
                                       jl_any_type/*jl_voidpointer_type*/, jl_any_type/*jl_voidpointer_type*/,
                                       jl_type_type, jl_simplevector_type, jl_simplevector_type,
-                                      jl_methcache_type, jl_any_type,
+                                      jl_simplevector_type, jl_any_type,
                                       jl_any_type /*jl_long_type*/,
                                       jl_any_type /*jl_int32_type*/,
                                       jl_any_type /*jl_int32_type*/,
                                       jl_any_type /*jl_uint8_type*/,
                                       jl_any_type /*jl_uint8_type*/,
                                       jl_any_type /*jl_uint8_type*/,
-                                      jl_any_type /*jl_uint8_type*/);
+                                      jl_any_type /*jl_uint8_type*/,
+                                      jl_any_type /*jl_bool_type*/);
 
     jl_methcache_type->name = jl_new_typename_in(jl_symbol("MethodCache"), core, 0, 1);
     jl_methcache_type->name->wrapper = (jl_value_t*)jl_methcache_type;
-    jl_methcache_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_methcache_type->super, jl_any_type);
     jl_methcache_type->parameters = jl_emptysvec;
     jl_methcache_type->name->n_uninitialized = 4 - 2;
     jl_methcache_type->name->names = jl_perm_symsvec(4, "leafcache", "cache", "", "");
@@ -3070,20 +4369,20 @@ void jl_init_types(void) JL_GC_DISABLED
 
     jl_methtable_type->name = jl_new_typename_in(jl_symbol("MethodTable"), core, 0, 1);
     jl_methtable_type->name->wrapper = (jl_value_t*)jl_methtable_type;
-    jl_methtable_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_methtable_type->super, jl_any_type);
     jl_methtable_type->parameters = jl_emptysvec;
     jl_methtable_type->name->n_uninitialized = 0;
-    jl_methtable_type->name->names = jl_perm_symsvec(5, "defs", "cache", "name", "module", "backedges");
-    const static uint32_t methtable_constfields[1] = { 0b01110 };
-    const static uint32_t methtable_atomicfields[1] = { 0b00001 };
+    jl_methtable_type->name->names = jl_perm_symsvec(6, "defs", "cache", "name", "module", "backedges", "contributors");
+    const static uint32_t methtable_constfields[1] = { 0b001110 };
+    const static uint32_t methtable_atomicfields[1] = { 0b100001 };
     jl_methtable_type->name->constfields = methtable_constfields;
     jl_methtable_type->name->atomicfields = methtable_atomicfields;
     jl_precompute_memoized_dt(jl_methtable_type, 1);
-    jl_methtable_type->types = jl_svec(5, jl_any_type, jl_methcache_type, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_any_type);
+    jl_methtable_type->types = jl_svec(6, jl_any_type, jl_methcache_type, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_any_type, jl_any_type);
 
     jl_symbol_type->name = jl_new_typename_in(jl_symbol("Symbol"), core, 0, 1);
     jl_symbol_type->name->wrapper = (jl_value_t*)jl_symbol_type;
-    jl_symbol_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_symbol_type->super, jl_any_type);
     jl_symbol_type->parameters = jl_emptysvec;
     jl_symbol_type->name->n_uninitialized = 0;
     jl_symbol_type->name->names = jl_emptysvec;
@@ -3092,7 +4391,7 @@ void jl_init_types(void) JL_GC_DISABLED
 
     jl_simplevector_type->name = jl_new_typename_in(jl_symbol("SimpleVector"), core, 0, 1);
     jl_simplevector_type->name->wrapper = (jl_value_t*)jl_simplevector_type;
-    jl_simplevector_type->super = jl_any_type;
+    jl_atomic_store_relaxed(&jl_simplevector_type->super, jl_any_type);
     jl_simplevector_type->parameters = jl_emptysvec;
     jl_simplevector_type->name->n_uninitialized = 0;
     jl_simplevector_type->name->names = jl_emptysvec;
@@ -3113,14 +4412,14 @@ void jl_init_types(void) JL_GC_DISABLED
     const static uint32_t tvar_constfields[1] = { 0x00000007 }; // all fields are constant, even though TypeVar itself has identity
     jl_tvar_type->name->constfields = tvar_constfields;
 
-    jl_typeofbottom_type = jl_new_datatype(jl_symbol("TypeofBottom"), core, type_type, jl_emptysvec,
+    jl_typeofbottom_type = jl_new_datatype(jl_symbol("TypeofBottom"), core, jl_anytype_type, jl_emptysvec,
                                            jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
     XX(typeofbottom);
     jl_bottom_type = jl_gc_permobj(ct->ptls, 0, jl_typeofbottom_type, 0);
-    jl_set_typetagof(jl_bottom_type, jl_typeofbottom_tag, GC_OLD_MARKED);
+    jl_set_typetagof(jl_bottom_type, jl_typeofbottom_tag, GC_PERM_BITS);
     jl_typeofbottom_type->instance = jl_bottom_type;
 
-    jl_unionall_type = jl_new_datatype(jl_symbol("UnionAll"), core, type_type, jl_emptysvec,
+    jl_unionall_type = jl_new_datatype(jl_symbol("UnionAll"), core, jl_anytype_type, jl_emptysvec,
                                        jl_perm_symsvec(2, "var", "body"),
                                        jl_svec(2, jl_tvar_type, jl_any_type),
                                        jl_emptysvec, 0, 0, 2);
@@ -3128,7 +4427,7 @@ void jl_init_types(void) JL_GC_DISABLED
     // It seems like we probably usually end up needing the box for kinds (often used in an Any context), so force it to exist
     jl_unionall_type->name->mayinlinealloc = 0;
 
-    jl_uniontype_type = jl_new_datatype(jl_symbol("Union"), core, type_type, jl_emptysvec,
+    jl_uniontype_type = jl_new_datatype(jl_symbol("Union"), core, jl_anytype_type, jl_emptysvec,
                                         jl_perm_symsvec(2, "a", "b"),
                                         jl_svec(2, jl_any_type, jl_any_type),
                                         jl_emptysvec, 0, 0, 2);
@@ -3136,13 +4435,48 @@ void jl_init_types(void) JL_GC_DISABLED
     // It seems like we probably usually end up needing the box for kinds (often used in an Any context), so force it to exist
     jl_uniontype_type->name->mayinlinealloc = 0;
 
+    jl_value_t *anytype_or_typevar_types[2] = { (jl_value_t*)jl_anytype_type, (jl_value_t*)jl_tvar_type };
+    jl_value_t *kind_or_typevar_type = jl_type_union(anytype_or_typevar_types, 2);
+    jl_svecset(jl_tvar_type->types, 1, kind_or_typevar_type);
+    jl_svecset(jl_tvar_type->types, 2, kind_or_typevar_type);
+
+    // Internal-use-only kind dual to Union (see #61917). Not registered as a
+    // small_typeof tag: it is recognized by identity (jl_is_intersecttype) and
+    // only ever lives transiently inside the subtyping algorithm.
+    jl_intersect_type = jl_new_datatype(jl_symbol("Intersect"), core, jl_anytype_type, jl_emptysvec,
+                                        jl_perm_symsvec(2, "a", "b"),
+                                        jl_svec(2, jl_any_type, jl_any_type),
+                                        jl_emptysvec, 0, 0, 2);
+    jl_intersect_type->name->mayinlinealloc = 0;
+
+    // `T` must be declared `Any`: jl_valid_type_param admits non-type values
+    // (`Type{1}`), so a narrower field type would be unsound (#62897)
+    jl_typeeq_type = jl_new_datatype(jl_symbol("TypeEq"), core, jl_anytype_type, jl_emptysvec,
+                                     jl_perm_symsvec(1, "T"),
+                                     jl_svec(1, jl_any_type),
+                                     jl_emptysvec, 0, 0, 1);
+    XX(typeeq);
+    // It seems like we probably usually end up needing the box for kinds (often used in an Any context), so force it to exist
+    jl_typeeq_type->name->mayinlinealloc = 0;
+    jl_typeeq_type->ismutationfree = 1;
+    jl_type_typename = jl_typeeq_type->name;
+
     jl_tvar_t *tttvar = tvar("T");
-    type_type->parameters = jl_svec(1, tttvar);
-    jl_precompute_memoized_dt(type_type, 0); // update the hash value ASAP
-    type_type->hasfreetypevars = 1;
-    type_type->ismutationfree = 1;
-    jl_type_typename->wrapper = jl_new_struct(jl_unionall_type, tttvar, (jl_value_t*)jl_type_type);
-    jl_type_type = (jl_unionall_t*)jl_type_typename->wrapper;
+    jl_value_t *typeeq_body = (jl_value_t*)jl_wrap_Type((jl_value_t*)tttvar);
+    JL_GC_PUSH1(&typeeq_body);
+    jl_type_type = (jl_unionall_t*)jl_new_unionall(tttvar, typeeq_body);
+    JL_GC_POP();
+    jl_wrap_Type(jl_bottom_type);
+
+    // egality-based dual of `TypeEq`: the only instance of `TypeEgal{T}` is `T`
+    // itself, matched by `===` (see `boot.jl`)
+    jl_typeegal_type = jl_new_datatype(jl_symbol("TypeEgal"), core, jl_anytype_type, jl_emptysvec,
+                                       jl_perm_symsvec(1, "T"),
+                                       jl_svec(1, jl_anytype_type),
+                                       jl_emptysvec, 0, 0, 1);
+    XX(typeegal);
+    jl_typeegal_type->name->mayinlinealloc = 0;
+    jl_typeegal_type->ismutationfree = 1;
 
     jl_vararg_type = jl_new_datatype(jl_symbol("TypeofVararg"), core, jl_any_type, jl_emptysvec,
                                             jl_perm_symsvec(2, "T", "N"),
@@ -3163,8 +4497,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_anytuple_type->maybe_subtype_of_cache = 0;
     jl_anytuple_type->layout = NULL;
 
-    jl_typeofbottom_type->super = jl_wrap_Type(jl_bottom_type);
-    jl_typeofbottom_type->super->layout = jl_typeofbottom_type->layout; // the only abstract type with a layout
+    jl_atomic_store_relaxed(&jl_typeofbottom_type->super, jl_anytype_type);
     jl_emptytuple_type = (jl_datatype_t*)jl_apply_tuple_type(jl_emptysvec, 0);
     jl_emptytuple = jl_gc_permobj(ct->ptls, 0, jl_emptytuple_type, 0);
     jl_emptytuple_type->instance = jl_emptytuple;
@@ -3205,6 +4538,7 @@ void jl_init_types(void) JL_GC_DISABLED
                                        jl_perm_symsvec(1, "n"),
                                        jl_svec1(jl_long_type),
                                        jl_emptysvec, 0, 0, 1);
+    XX(argument);
 
     jl_bool_type = NULL;
     jl_bool_type = jl_new_primitivetype((jl_value_t*)jl_symbol("Bool"), core,
@@ -3245,10 +4579,9 @@ void jl_init_types(void) JL_GC_DISABLED
 
     jl_typemap_entry_type =
         jl_new_datatype(jl_symbol("TypeMapEntry"), core, jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(10,
+                        jl_perm_symsvec(9,
                             "next",
                             "sig",
-                            "simplesig",
                             "guardsigs",
                             "min_world",
                             "max_world",
@@ -3256,10 +4589,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             "isleafsig",
                             "issimplesig",
                             "va"),
-                        jl_svec(10,
+                        jl_svec(9,
                             jl_any_type, // Union{TypeMapEntry, Nothing}
                             jl_type_type, // TupleType
-                            jl_any_type, // TupleType
                             jl_any_type, // SimpleVector{TupleType}
                             jl_ulong_type, // UInt
                             jl_ulong_type, // UInt
@@ -3268,9 +4600,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             jl_bool_type,
                             jl_bool_type),
                         jl_emptysvec,
-                        0, 1, 4);
-    const static uint32_t typemap_entry_constfields[1] = { 0x000003ce }; // (1<<1)|(1<<2)|(1<<3)|(1<<6)|(1<<7)|(1<<8)|(1<<9)
-    const static uint32_t typemap_entry_atomicfields[1] = { 0x00000031 }; // (1<<0)|(1<<4)|(1<<5)
+                        0, 1, 3);
+    const static uint32_t typemap_entry_constfields[1] = { 0x000001e6 }; // (1<<1)|(1<<2)|(1<<5)|(1<<6)|(1<<7)|(1<<8)
+    const static uint32_t typemap_entry_atomicfields[1] = { 0x00000019 }; // (1<<0)|(1<<3)|(1<<4)
     jl_typemap_entry_type->name->constfields = typemap_entry_constfields;
     jl_typemap_entry_type->name->atomicfields = typemap_entry_atomicfields;
 
@@ -3290,7 +4622,7 @@ void jl_init_types(void) JL_GC_DISABLED
         jl_new_datatype(jl_symbol("BindingPartition"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(5, "restriction", "min_world", "max_world", "next", "kind"),
                         jl_svec(5, jl_any_type,
-                        jl_ulong_type, jl_ulong_type, jl_any_type/*jl_binding_partition_type*/, jl_ulong_type),
+                        jl_ulong_type, jl_ulong_type, jl_any_type/*Union{jl_binding_partition_type, jl_binding_type}*/, jl_ulong_type),
                         jl_emptysvec, 0, 1, 0);
     const static uint32_t binding_partition_atomicfields[] = { 0b01110 }; // Set fields 2, 3, 4 as atomic
     jl_binding_partition_type->name->atomicfields = binding_partition_atomicfields;
@@ -3314,8 +4646,9 @@ void jl_init_types(void) JL_GC_DISABLED
                         jl_svec(3, jl_module_type, jl_symbol_type, jl_binding_type),
                         jl_emptysvec, 0, 0, 3);
     jl_globalref_type->name->mayinlinealloc = 0; // not at all worthwhile, since the only constructor returns a boxed object
+    XX(globalref);
 
-    jl_core_module = jl_new_module(jl_symbol("Core"), NULL);
+    jl_core_module = jl_new_module_(jl_symbol("Core"), NULL, BOOTSTRAP_EDITION, 1, 1);
 
     tv = jl_svec1(tvar("Backend"));
     jl_addrspace_typename =
@@ -3406,6 +4739,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_table->module = core;
     jl_atomic_store_relaxed(&jl_method_table->cache->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
     jl_method_table->backedges = (jl_genericmemory_t*)jl_an_empty_memory_any;
+    jl_atomic_store_relaxed(&jl_method_table->contributors, (jl_genericmemory_t*)jl_an_empty_memory_any);
     jl_atomic_store_relaxed(&core->bindingkeyset, (jl_genericmemory_t*)jl_an_empty_memory_any);
     // export own name, so "using Foo" makes "Foo" itself visible
     jl_set_initial_const(core, core->name, (jl_value_t*)core, 1);
@@ -3437,54 +4771,63 @@ void jl_init_types(void) JL_GC_DISABLED
                         jl_perm_symsvec(1, "label"),
                         jl_svec(1, jl_long_type),
                         jl_emptysvec, 0, 0, 1);
+    XX(gotonode);
 
     jl_gotoifnot_type =
         jl_new_datatype(jl_symbol("GotoIfNot"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(2, "cond", "dest"),
                         jl_svec(2, jl_any_type, jl_long_type),
                         jl_emptysvec, 0, 0, 2);
+    XX(gotoifnot);
 
     jl_enternode_type =
         jl_new_datatype(jl_symbol("EnterNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(2, "catch_dest", "scope"),
                         jl_svec(2, jl_long_type, jl_any_type),
                         jl_emptysvec, 0, 0, 1);
+    XX(enternode);
 
     jl_returnnode_type =
         jl_new_datatype(jl_symbol("ReturnNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(1, "val"),
                         jl_svec(1, jl_any_type),
                         jl_emptysvec, 0, 0, 0);
+    XX(returnnode);
 
     jl_pinode_type =
         jl_new_datatype(jl_symbol("PiNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(2, "val", "typ"),
                         jl_svec(2, jl_any_type, jl_any_type),
                         jl_emptysvec, 0, 0, 2);
+    XX(pinode);
 
     jl_phinode_type =
         jl_new_datatype(jl_symbol("PhiNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(2, "edges", "values"),
                         jl_svec(2, jl_array_int32_type, jl_array_any_type),
                         jl_emptysvec, 0, 0, 2);
+    XX(phinode);
 
     jl_phicnode_type =
         jl_new_datatype(jl_symbol("PhiCNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(1, "values"),
                         jl_svec(1, jl_array_any_type),
                         jl_emptysvec, 0, 0, 1);
+    XX(phicnode);
 
     jl_upsilonnode_type =
         jl_new_datatype(jl_symbol("UpsilonNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(1, "val"),
                         jl_svec(1, jl_any_type),
                         jl_emptysvec, 0, 0, 0);
+    XX(upsilonnode);
 
     jl_quotenode_type =
         jl_new_datatype(jl_symbol("QuoteNode"), core, jl_any_type, jl_emptysvec,
                         jl_perm_symsvec(1, "value"),
                         jl_svec(1, jl_any_type),
                         jl_emptysvec, 0, 0, 1);
+    XX(quotenode);
 
     jl_newvarnode_type =
         jl_new_datatype(jl_symbol("NewvarNode"), core, jl_any_type, jl_emptysvec,
@@ -3643,7 +4986,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_instance_type =
         jl_new_datatype(jl_symbol("MethodInstance"), core,
                         jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(8,
+                        jl_perm_symsvec(9,
                             "def",
                             "specTypes",
                             "sparam_vals",
@@ -3651,8 +4994,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             "cache",
                             "cache_with_orig",
                             "flags",
-                            "dispatch_status"),
-                        jl_svec(8,
+                            "dispatch_status",
+                            "precompile"),
+                        jl_svec(9,
                             jl_new_struct(jl_uniontype_type, jl_method_type, jl_module_type),
                             jl_any_type,
                             jl_simplevector_type,
@@ -3660,12 +5004,13 @@ void jl_init_types(void) JL_GC_DISABLED
                             jl_any_type/*jl_code_instance_type*/,
                             jl_bool_type,
                             jl_bool_type,
-                            jl_uint8_type),
+                            jl_uint8_type,
+                            jl_bool_type),
                         jl_emptysvec,
                         0, 1, 3);
     // These fields should be constant, but Serialization wants to mutate them in initialization
     //const static uint32_t method_instance_constfields[1] = { 0b00000111 }; // fields 1, 2, 3
-    const static uint32_t method_instance_atomicfields[1]  = { 0b11010000 }; // fields 5, 7, 8
+    const static uint32_t method_instance_atomicfields[1]  = { 0b111010000 }; // fields 5, 7, 8, 9
     //Fields 4 and 5 must be protected by method->write_lock, and thus all operations on jl_method_instance_t are threadsafe.
     //jl_method_instance_type->name->constfields = method_instance_constfields;
     jl_method_instance_type->name->atomicfields = method_instance_atomicfields;
@@ -3673,7 +5018,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_code_instance_type =
         jl_new_datatype(jl_symbol("CodeInstance"), core,
                         jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(21,
+                        jl_perm_symsvec(20,
                             "def",
                             "owner",
                             "next",
@@ -3692,9 +5037,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             "time_infer_self",
                             "time_compile",
                             //"absolute_max",
-                            "flags", "precompile",
+                            "flags",
                             "invoke", "specptr"), // function object decls
-                        jl_svec(21,
+                        jl_svec(20,
                             jl_any_type,
                             jl_any_type,
                             jl_any_type,
@@ -3714,13 +5059,12 @@ void jl_init_types(void) JL_GC_DISABLED
                             jl_uint16_type,
                             //jl_bool_type,
                             jl_uint8_type,
-                            jl_bool_type,
                             jl_any_type, jl_any_type), // fptrs
                         jl_emptysvec,
                         0, 1, 1);
     jl_svecset(jl_code_instance_type->types, 2, jl_code_instance_type);
-    const static uint32_t code_instance_constfields[1]  = { 0b000001110000011100011 }; // Set fields 1, 2, 6-8, 14-16 as const
-    const static uint32_t code_instance_atomicfields[1] = { 0b111110001011100011100 }; // Set fields 3-5, 9-12, 13, 17-21 as atomic
+    const static uint32_t code_instance_constfields[1]  = { 0b00001110000011100011 }; // Set fields 1, 2, 6-8, 14-16 as const
+    const static uint32_t code_instance_atomicfields[1] = { 0b11110001011100011100 }; // Set fields 3-5, 9-12, 13, 17-20 as atomic
     // Fields 4-5 are only operated on by construction and deserialization, so are effectively const at runtime
     // Fields ipo_purity_bits and analysis_results are not currently threadsafe or reliable, as they get mutated after optimization, but are not declared atomic
     // and there is no way to tell (during inference) if their value is finalized yet (to wait for them to be narrowed if applicable)
@@ -3750,8 +5094,7 @@ void jl_init_types(void) JL_GC_DISABLED
     tttvar = jl_new_typevar(jl_symbol("T"),
                             (jl_value_t*)jl_bottom_type,
                             (jl_value_t*)jl_anytuple_type);
-    jl_anytuple_type_type = (jl_unionall_t*)jl_new_struct(jl_unionall_type,
-                                                          tttvar, (jl_value_t*)jl_wrap_Type((jl_value_t*)tttvar));
+    jl_anytuple_type_type = (jl_unionall_t*)jl_new_unionall(tttvar, (jl_value_t*)jl_wrap_Type((jl_value_t*)tttvar));
 
     jl_tvar_t *ntval_var = jl_new_typevar(jl_symbol("T"), (jl_value_t*)jl_bottom_type,
                                           (jl_value_t*)jl_anytuple_type);
@@ -3762,12 +5105,67 @@ void jl_init_types(void) JL_GC_DISABLED
     ((jl_datatype_t*)jl_unwrap_unionall((jl_value_t*)jl_namedtuple_type))->layout = NULL;
     jl_namedtuple_typename = ntt->name;
 
+    // Variable-sized (see jl_cancel_source_t) - only the fixed fields are exposed to
+    // julia.
+    jl_cancel_source_type = (jl_datatype_t*)
+        jl_new_datatype(jl_symbol("CancellationTokenSource"), core, jl_any_type,
+                        jl_emptysvec,
+                        jl_perm_symsvec(7,
+                                        "child_head",
+                                        "waiters_head",
+                                        "walk_lock",
+                                        "state",
+                                        "nparents",
+                                        "dead_count",
+                                        "reg_count"),
+                        jl_svec(7,
+                                jl_any_type, // Union{Nothing, CancellationTokenSource}, weak
+                                jl_any_type, // Union{Nothing, WaitEntry}, strong
+                                jl_any_type, // Union{Nothing, ReentrantLock}, strong
+                                jl_uint8_type,
+                                jl_uint16_type,
+                                jl_uint32_type,
+                                jl_uint32_type),
+                        jl_emptysvec,
+                        0, 1, 7);
+    // Field 5 (nparents) is const; fields 1-4 (child_head, waiters_head,
+    // walk_lock, state), 6 (dead_count) and 7 (reg_count) are atomic
+    const static uint32_t cancel_source_constfields[1]  = { 0b0010000 };
+    const static uint32_t cancel_source_atomicfields[1] = { 0b1101111 };
+    jl_cancel_source_type->name->constfields = cancel_source_constfields;
+    jl_cancel_source_type->name->atomicfields = cancel_source_atomicfields;
+    XX(cancel_source);
+    assert(jl_datatype_size(jl_cancel_source_type) == sizeof(jl_cancel_source_t));
+
+    // Variable-sized (see jl_wait_entry_t) - only the fixed fields are exposed
+    // to julia; the trailing wait slots are reached through the
+    // jl_wait_entry_slot_* accessors.
+    jl_wait_entry_type = (jl_datatype_t*)
+        jl_new_datatype(jl_symbol("WaitEntryN"), core, jl_any_type,
+                        jl_emptysvec,
+                        jl_perm_symsvec(2,
+                                        "task",
+                                        "nslots"),
+                        jl_svec(2,
+                                jl_any_type, // Union{Nothing, Task}
+                                jl_uint32_type),
+                        jl_emptysvec,
+                        0, 1, 2);
+    // Field 2 (nslots) is const; field 1 (task) is atomic (accessed
+    // relaxed - see jl_wait_entry_t)
+    const static uint32_t wait_entry_constfields[1] = { 0b10 };
+    const static uint32_t wait_entry_atomicfields[1] = { 0b01 };
+    jl_wait_entry_type->name->constfields = wait_entry_constfields;
+    jl_wait_entry_type->name->atomicfields = wait_entry_atomicfields;
+    XX(wait_entry);
+    assert(jl_datatype_size(jl_wait_entry_type) == sizeof(jl_wait_entry_t));
+
     jl_task_type = (jl_datatype_t*)
         jl_new_datatype(jl_symbol("Task"),
                         NULL,
                         jl_any_type,
                         jl_emptysvec,
-                        jl_perm_symsvec(27,
+                        jl_perm_symsvec(32,
                                         "next",
                                         "queue",
                                         "storage",
@@ -3779,8 +5177,8 @@ void jl_init_types(void) JL_GC_DISABLED
                                         "sticky",
                                         "priority",
                                         "_isexception",
-                                        "pad00",
-                                        "pad01",
+                                        "preempt_request",
+                                        "bound_cancel_default",
                                         "pad02",
                                         "rngState0",
                                         "rngState1",
@@ -3794,8 +5192,13 @@ void jl_init_types(void) JL_GC_DISABLED
                                         "first_enqueued_at",
                                         "last_started_running_at",
                                         "running_time_ns",
-                                        "finished_at"),
-                        jl_svec(27,
+                                        "finished_at",
+                                        "waiting_on",
+                                        "cached_wait_entry",
+                                        "cached_cancel_entry",
+                                        "invoked",
+                                        "bound_cancel_token"),
+                        jl_svec(32,
                                 jl_any_type,
                                 jl_any_type,
                                 jl_any_type,
@@ -3822,16 +5225,28 @@ void jl_init_types(void) JL_GC_DISABLED
                                 jl_uint64_type,
                                 jl_uint64_type,
                                 jl_uint64_type,
-                                jl_uint64_type),
+                                jl_uint64_type,
+                                jl_any_type,
+                                jl_any_type,
+                                jl_any_type,
+                                jl_any_type,
+                                jl_any_type),
                         jl_emptysvec,
                         0, 1, 6);
     XX(task);
     jl_value_t *listt = jl_new_struct(jl_uniontype_type, jl_task_type, jl_nothing_type);
     jl_svecset(jl_task_type->types, 0, listt);
+    // Declare bound_cancel_token as Union{Nothing, CancellationTokenSource}
+    // so reads narrow with a `=== nothing` check instead of a type-tag load
+    // (the tag load is a volatile unsafe point that would tear a published
+    // reset region on every cache-hit token lookup).
+    jl_value_t *boundt = jl_new_struct(jl_uniontype_type, (jl_value_t*)jl_cancel_source_type, jl_nothing_type);
+    jl_svecset(jl_task_type->types, 31, boundt);
     // Set field 20 (metrics_enabled) as const
-    // Set fields 8 (_state) and 24-27 (metric counters) as atomic
+    // Set fields 8 (_state), 12 (preempt_request), 24-27 (metric counters),
+    // 28 (waiting_on) and 32 (bound_cancel_token) as atomic
     const static uint32_t task_constfields[1]  = { 0b00000000000010000000000000000000 };
-    const static uint32_t task_atomicfields[1] = { 0b00000111100000000000000010000000 };
+    const static uint32_t task_atomicfields[1] = { 0b10001111100000000000100010000000 };
     jl_task_type->name->constfields = task_constfields;
     jl_task_type->name->atomicfields = task_atomicfields;
 
@@ -3862,21 +5277,28 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_svecset(jl_typename_type->types, 15, jl_uint8_type);
     jl_svecset(jl_typename_type->types, 16, jl_uint8_type);
     jl_svecset(jl_typename_type->types, 17, jl_uint8_type);
+    jl_svecset(jl_typename_type->types, 18, jl_bool_type);
     jl_svecset(jl_methcache_type->types, 2, jl_long_type); // voidpointer
     jl_svecset(jl_methcache_type->types, 3, jl_long_type); // uint32_t plus alignment
     jl_svecset(jl_methtable_type->types, 3, jl_module_type);
     jl_svecset(jl_method_type->types, 14, jl_method_instance_type);
     //jl_svecset(jl_debuginfo_type->types, 0, jl_method_instance_type); // union(jl_method_instance_type, jl_method_type, jl_symbol_type)
     jl_svecset(jl_method_instance_type->types, 4, jl_code_instance_type);
+    jl_svecset(jl_code_instance_type->types, 18, jl_voidpointer_type);
     jl_svecset(jl_code_instance_type->types, 19, jl_voidpointer_type);
-    jl_svecset(jl_code_instance_type->types, 20, jl_voidpointer_type);
     jl_svecset(jl_binding_type->types, 0, jl_globalref_type);
     jl_svecset(jl_binding_type->types, 3, jl_array_any_type);
-    jl_svecset(jl_binding_partition_type->types, 3, jl_binding_partition_type);
+    jl_value_t *partition_next_types[2] = { (jl_value_t*)jl_binding_partition_type, (jl_value_t*)jl_binding_type };
+    jl_svecset(jl_binding_partition_type->types, 3, jl_type_union(partition_next_types, 2));
+    jl_value_t *wait_entry_task_types[2] = { (jl_value_t*)jl_nothing_type, (jl_value_t*)jl_task_type };
+    jl_svecset(jl_wait_entry_type->types, 0, jl_type_union(wait_entry_task_types, 2));
 
     jl_compute_field_offsets(jl_datatype_type);
     jl_compute_field_offsets(jl_typename_type);
     jl_compute_field_offsets(jl_uniontype_type);
+    jl_compute_field_offsets(jl_intersect_type);
+    jl_compute_field_offsets(jl_typeeq_type);
+    jl_compute_field_offsets(jl_typeegal_type);
     jl_compute_field_offsets(jl_tvar_type);
     jl_compute_field_offsets(jl_methtable_type);
     jl_compute_field_offsets(jl_methcache_type);
@@ -3886,6 +5308,25 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_compute_field_offsets(jl_simplevector_type);
     jl_compute_field_offsets(jl_symbol_type);
     jl_compute_field_offsets(jl_binding_partition_type);
+    // now with the size of the whole C struct (see `hidden_struct_size`)
+    jl_compute_field_offsets(jl_method_type);
+    jl_compute_field_offsets(jl_task_type);
+    assert(jl_datatype_size(jl_method_type) == sizeof(jl_method_t));
+    assert(jl_datatype_size(jl_task_type) == sizeof(jl_task_t));
+    assert(jl_datatype_size(jl_unionall_type) == sizeof(jl_unionall_t));
+
+    // types whose instances hold data that their Julia-visible fields do not describe
+    jl_method_type->name->hiddenfields = 1; // writelock, interp_sites
+    jl_task_type->name->hiddenfields = 1; // stack, context, gcstack, ...
+    jl_unionall_type->name->hiddenfields = 1; // flags
+    jl_cancel_source_type->name->hiddenfields = 1; // trailing parent links
+    jl_wait_entry_type->name->hiddenfields = 1; // trailing slots
+    // opaque layouts
+    jl_module_type->name->hiddenfields = 1;
+    jl_symbol_type->name->hiddenfields = 1;
+    jl_string_type->name->hiddenfields = 1;
+    jl_simplevector_type->name->hiddenfields = 1;
+    jl_genericmemory_typename->hiddenfields = 1;
 
     // override ismutationfree for builtin types that are mutable for identity
     jl_string_type->ismutationfree = jl_string_type->isidentityfree = 1;
@@ -3894,7 +5335,10 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_typename_type->ismutationfree = 1;
     jl_datatype_type->ismutationfree = 1;
     jl_uniontype_type->ismutationfree = 1;
+    jl_intersect_type->ismutationfree = 1;
     jl_unionall_type->ismutationfree = 1;
+    jl_typeeq_type->ismutationfree = 1;
+    jl_typeegal_type->ismutationfree = 1;
     assert(((jl_datatype_t*)jl_array_any_type)->ismutationfree == 0);
     assert(((jl_datatype_t*)jl_array_uint8_type)->ismutationfree == 0);
 
@@ -3908,7 +5352,7 @@ void jl_init_types(void) JL_GC_DISABLED
     export_jl_sysimg_globals();
 }
 
-static jl_value_t *core(const char *name)
+static jl_value_t *core(const char *name) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
 {
     return jl_get_global(jl_core_module, jl_symbol(name));
 }
@@ -3937,13 +5381,13 @@ void post_boot_hooks(void)
     jl_datatype_t *jl_unsigned_type = (jl_datatype_t*)core("Unsigned");
     jl_datatype_t *jl_integer_type = (jl_datatype_t*)core("Integer");
 
-    jl_bool_type->super = jl_integer_type;
-    jl_uint8_type->super = jl_unsigned_type;
-    jl_uint16_type->super = jl_unsigned_type;
-    jl_uint32_type->super = jl_unsigned_type;
-    jl_uint64_type->super = jl_unsigned_type;
-    jl_int32_type->super = jl_signed_type;
-    jl_int64_type->super = jl_signed_type;
+    jl_gc_write_atomic(jl_bool_type, jl_bool_type->super, jl_datatype_t, jl_integer_type, relaxed);
+    jl_gc_write_atomic(jl_uint8_type, jl_uint8_type->super, jl_datatype_t, jl_unsigned_type, relaxed);
+    jl_gc_write_atomic(jl_uint16_type, jl_uint16_type->super, jl_datatype_t, jl_unsigned_type, relaxed);
+    jl_gc_write_atomic(jl_uint32_type, jl_uint32_type->super, jl_datatype_t, jl_unsigned_type, relaxed);
+    jl_gc_write_atomic(jl_uint64_type, jl_uint64_type->super, jl_datatype_t, jl_unsigned_type, relaxed);
+    jl_gc_write_atomic(jl_int32_type, jl_int32_type->super, jl_datatype_t, jl_signed_type, relaxed);
+    jl_gc_write_atomic(jl_int64_type, jl_int64_type->super, jl_datatype_t, jl_signed_type, relaxed);
 
     jl_stackovf_exception       = jl_new_struct_uninit((jl_datatype_t*)core("StackOverflowError"));
     jl_diverror_exception       = jl_new_struct_uninit((jl_datatype_t*)core("DivideError"));
@@ -3970,6 +5414,15 @@ void post_boot_hooks(void)
     jl_kwcall_type = (jl_datatype_t*)jl_typeof(kwcall_func);
     jl_atomic_store_relaxed(&jl_kwcall_type->name->max_args, 0);
 
+    // Initialize TypeApp type reference for mutually recursive types
+    jl_typeapp_type = (jl_datatype_t*)core("TypeApp");
+    // While a typegroup is defined, a TypeVar bound may be a TypeApp (see
+    // jl_new_typevar), so declare the bound fields accordingly now that it exists
+    jl_value_t *bound_types[3] = { (jl_value_t*)jl_anytype_type, (jl_value_t*)jl_tvar_type, (jl_value_t*)jl_typeapp_type };
+    jl_value_t *bound_type = jl_type_union(bound_types, 3);
+    jl_svecset(jl_tvar_type->types, 1, bound_type);
+    jl_svecset(jl_tvar_type->types, 2, bound_type);
+
     jl_weakref_type = (jl_datatype_t*)core("WeakRef");
     jl_vecelement_typename = ((jl_datatype_t*)jl_unwrap_unionall(core("VecElement")))->name;
     jl_abioverride_type = (jl_datatype_t*)core("ABIOverride");
@@ -3978,6 +5431,9 @@ void post_boot_hooks(void)
     jl_partial_struct_type = (jl_datatype_t*)core("PartialStruct");
     jl_interconditional_type = (jl_datatype_t*)core("InterConditional");
     jl_partial_opaque_type = (jl_datatype_t*)core("PartialOpaque");
+    jl_partial_task_type = (jl_datatype_t*)core("PartialTask");
+    jl_possibly_ambiguous_type = (jl_datatype_t*)core("PossiblyAmbiguous");
+    jl_inter_must_alias_type = (jl_datatype_t*)core("InterMustAlias");
 
     export_jl_small_typeof();
     export_jl_sysimg_globals();

@@ -70,7 +70,7 @@ function randstring end
 let b = UInt8['0':'9';'A':'Z';'a':'z']
     global randstring
 
-    function randstring(r::AbstractRNG, chars=b, n::Integer=8)
+    function randstring(r::AbstractRNG, chars, n::Int)
         T = eltype(chars)
         if T === UInt8
             str = Base._string_n(n)
@@ -83,9 +83,18 @@ let b = UInt8['0':'9';'A':'Z';'a':'z']
         end
     end
 
-    randstring(r::AbstractRNG, n::Integer) = randstring(r, b, n)
-    randstring(chars=b, n::Integer=8) = randstring(default_rng(), chars, n)
-    randstring(n::Integer) = randstring(default_rng(), b, n)
+    # Zero-arg methods:
+    randstring() = randstring(default_rng(), b, 8)
+    # One-arg methods:
+    randstring(r::AbstractRNG) = randstring(r, b, 8)
+    randstring(chars) = randstring(default_rng(), chars, 8)
+    randstring(n::Integer) = randstring(default_rng(), b, convert(Int, n))
+    # Two-arg methods:
+    randstring(r::AbstractRNG, chars) = randstring(r, chars, 8)
+    randstring(r::AbstractRNG, n::Integer) = randstring(r, b, convert(Int, n))
+    randstring(chars, n::Integer) = randstring(default_rng(), chars, convert(Int, n))
+    # Three-arg methods:
+    randstring(r::AbstractRNG, chars, n::Integer) = randstring(r, chars, convert(Int, n))
 end
 
 
@@ -122,7 +131,7 @@ function randsubseq!(r::AbstractRNG, S::AbstractArray, A::AbstractArray, p::Real
         while true
             s = randexp(r) * L
             s >= n - i && return S # compare before ceil to avoid overflow
-            push!(S, A[i += ceil(Int,s)])
+            push!(S, A[i += max(1, ceil(Int,s))]) # randexp can return 0.0
         end
         # [This algorithm is similar in spirit to, but much simpler than,
         #  the one by Vitter for a related problem in "Faster methods for

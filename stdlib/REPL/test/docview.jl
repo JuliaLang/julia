@@ -22,6 +22,24 @@ get_help_standard(input) = string(eval(REPL.helpmode(IOBuffer(), input)))
     @test all(duplicates .∈ Ref(keys(REPLCompletions.symbols_latex_canonical)))
 end
 
+@testset "help for comments, broadcast booleans and LaTeX" begin
+    @test startswith(get_help_standard("#= text"), "```julia\n#= =#\n```")
+    @test startswith(get_help_standard("# text"), "```julia\n#\n```")
+    @test get_help_standard("x .|| y") ==
+        "`x .|| y` broadcasts the boolean operator `||` to `x` and `y`. See [`broadcast`](@ref).\n"
+    @test sprint(REPL.repl_latex, "x̂₂") == "\"x̂₂\" can be typed by x\\hat<tab>\\_2<tab>\n\n"
+    @test sprint(io -> Markdown.term(io, REPL.Message("hi"), 80)) == "hi"
+    @test first(string.(REPL.doc_completions(:sin))) == "sin"
+end
+
+@testset "docsearch" begin
+    @test REPL.docsearch(:abc, "b")
+    @test !REPL.docsearch(nothing, "b")
+    @test REPL.docsearch(["x", :yb], "b")
+    @test !REPL.docsearch(["x"], "b")
+    @test (@test_logs (:warn, "Unable to search documentation of type $Int") REPL.docsearch(1, "b")) == false
+end
+
 @testset "quoting in doc search" begin
     str = get_help_io("mutable s")
     @test occursin("'mutable struct'", str)
@@ -75,6 +93,21 @@ end
     inexact_match_public = REPL.fuzzyscore("thing", REPL.AccessibleBinding("A", "thang"))
     @test exact_match_export > exact_match_public > inexact_match_export > inexact_match_public
     @test exact_match_export ≈ 1.0
+end
+
+@testset "string distance skips a shared prefix" begin
+    distance(a, b) = REPL.string_distance(a, length(a), b, length(b))
+
+    @test distance("kitten", "sitting") == 3
+    @test distance("abc", "acb") == 1
+
+    # a prefix shared by both strings contributes nothing, so skipping it must not
+    # change the distance
+    for (a, b) in (("kitten", "sitting"), ("abc", "acb"), ("αkδψm", "αkδm"), ("", "abc")),
+        prefix in ("x", "prefix_", "αβ")
+
+        @test distance(prefix * a, prefix * b) == distance(a, b)
+    end
 end
 
 @testset "Unicode doc lookup (#41589)" begin
@@ -176,6 +209,75 @@ end
 # Issue #51344, don't print "internal binding" warning for non-existent bindings.
 @test string(eval(REPL.helpmode("Base.no_such_symbol"))) == "No documentation found.\n\nBinding `Base.no_such_symbol` does not exist.\n"
 
+module AliasUsingTests
+    using Base: sum as sun
+end
+@testset "alias in using" begin
+    docstr = string(eval(REPL.helpmode(IOBuffer(), "sun", AliasUsingTests)))
+    @test contains(docstr, "sum")
+    @test !contains(docstr, "No documentation found.")
+end
+
+# Regression: by-name re-exports without `as`-rename must keep normalising
+# the binding through the full import chain.
+module ChainedReexportInner
+    """
+        target
+
+    chained re-export docstring
+    """
+    const target = 42
+end
+module ChainedReexportMid
+    import ..ChainedReexportInner: target
+end
+module ChainedReexportOuter
+    import ..ChainedReexportMid: target
+end
+@testset "chained by-name re-export resolves docstring" begin
+    docstr = string(eval(REPL.helpmode(IOBuffer(), "target", ChainedReexportOuter)))
+    @test contains(docstr, "chained re-export docstring")
+    @test !contains(docstr, "No documentation found")
+    # All three modules in the chain must produce the same canonical Binding.
+    inner_b = Base.Docs.Binding(ChainedReexportInner, :target)
+    outer_b = Base.Docs.Binding(ChainedReexportOuter, :target)
+    @test inner_b.mod === outer_b.mod
+    @test inner_b.var === outer_b.var
+end
+
+# Regression: `as`-rename composed with a plain re-export, in either order.
+module RenameOrigin
+    """
+        renamed_origin
+
+    renamed_origin docstring
+    """
+    renamed_origin() = 1
+end
+module RenameThenReexportMid
+    using ..RenameOrigin: renamed_origin as renamed_alias
+end
+module RenameThenReexportOuter
+    using ..RenameThenReexportMid: renamed_alias
+end
+module ReexportThenRenameMid
+    using ..RenameOrigin: renamed_origin
+end
+module ReexportThenRenameOuter
+    using ..ReexportThenRenameMid: renamed_origin as renamed_alias
+end
+@testset "chained renamed re-exports resolve docstring" begin
+    origin_b = Base.Docs.Binding(RenameOrigin, :renamed_origin)
+    for outr in (RenameThenReexportOuter, ReexportThenRenameOuter)
+        b = Base.Docs.Binding(outr, :renamed_alias)
+        @test b.mod === origin_b.mod
+        @test b.var === origin_b.var
+        docstr = string(eval(REPL.helpmode(IOBuffer(), "renamed_alias", outr)))
+        @test contains(docstr, "renamed_origin docstring")
+        @test !contains(docstr, "No documentation found")
+    end
+end
+
 module TestSuggestPublic
     export dingo
     public dango
@@ -197,4 +299,18 @@ dango() = "🍡"
     # Prioritize exported/local names if they exactly match
     lines = helplines("dango")
     @test startswith(lines[1], "search: dango TestSuggestPublic.dango dingo")
+end
+
+@testset "readme of a module loaded from a bare file" begin
+    mktempdir() do dir
+        write(joinpath(dir, "BareReadmeMod.jl"), "__precompile__(false); module BareReadmeMod end")
+        write(joinpath(dir, "README.md"), "Bare readme")
+        pushfirst!(LOAD_PATH, dir)
+        try
+            m = Base.require(Base.PkgId("BareReadmeMod"))
+            @test REPL.find_readme(m) == joinpath(dir, "README.md")
+        finally
+            popfirst!(LOAD_PATH)
+        end
+    end
 end

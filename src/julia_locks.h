@@ -20,19 +20,19 @@ extern "C" {
 // while the jl_mutex_* functions are always locking and unlocking the locks.
 
 JL_DLLEXPORT void _jl_mutex_init(jl_mutex_t *lock, const char *name) JL_NOTSAFEPOINT;
-JL_DLLEXPORT void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint);
-JL_DLLEXPORT void _jl_mutex_lock(jl_task_t *self, jl_mutex_t *lock);
-JL_DLLEXPORT int _jl_mutex_trylock_nogc(jl_task_t *self, jl_mutex_t *lock) JL_NOTSAFEPOINT;
-JL_DLLEXPORT int _jl_mutex_trylock(jl_task_t *self, jl_mutex_t *lock);
-JL_DLLEXPORT void _jl_mutex_unlock(jl_task_t *self, jl_mutex_t *lock);
-JL_DLLEXPORT void _jl_mutex_unlock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT;
+JL_DLLEXPORT void _jl_mutex_lock(jl_task_t *self, jl_mutex_t *lock) JL_CANSAFEPOINT;
+JL_DLLEXPORT int _jl_mutex_trylock_nogc(jl_task_t *self, jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
+JL_DLLEXPORT int _jl_mutex_trylock(jl_task_t *self, jl_mutex_t *lock) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void _jl_mutex_unlock(jl_task_t *self, jl_mutex_t *lock) JL_CANSAFEPOINT;
+JL_DLLEXPORT void _jl_mutex_unlock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 
-static inline void jl_mutex_wait(jl_mutex_t *lock, int safepoint)
+static inline void jl_mutex_wait(jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT
 {
     _jl_mutex_wait(jl_current_task, lock, safepoint);
 }
 
-static inline void jl_mutex_lock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
+static inline void jl_mutex_lock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER JL_NO_SAFEPOINT_ANALYSIS
 {
 #ifndef __clang_gcanalyzer__
     // Hide this body from the analyzer, otherwise it complains that we're calling
@@ -70,22 +70,22 @@ static inline void jl_mutex_lock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSA
         }                                       \
     } while (0)
 
-static inline void jl_mutex_lock(jl_mutex_t *lock)
+static inline void jl_mutex_lock(jl_mutex_t *lock) JL_CANSAFEPOINT
 {
     _jl_mutex_lock(jl_current_task, lock);
 }
 
-static inline int jl_mutex_trylock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
+static inline int jl_mutex_trylock_nogc(jl_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1)
 {
     return _jl_mutex_trylock_nogc(jl_current_task, lock);
 }
 
-static inline int jl_mutex_trylock(jl_mutex_t *lock)
+static inline int jl_mutex_trylock(jl_mutex_t *lock) JL_NOTSAFEPOINT
 {
     return _jl_mutex_trylock(jl_current_task, lock);
 }
 
-static inline void jl_mutex_unlock(jl_mutex_t *lock)
+static inline void jl_mutex_unlock(jl_mutex_t *lock) JL_CANSAFEPOINT
 {
     _jl_mutex_unlock(jl_current_task, lock);
 }
@@ -106,41 +106,119 @@ static inline void jl_mutex_init(jl_mutex_t *lock, const char *name) JL_NOTSAFEP
 #define JL_LOCK_NOGC(m) jl_mutex_lock_nogc(m)
 #define JL_UNLOCK_NOGC(m) jl_mutex_unlock_nogc(m)
 
-JL_DLLEXPORT void jl_lock_value(jl_mutex_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT void jl_unlock_value(jl_mutex_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT void jl_lock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT void jl_unlock_field(jl_mutex_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_lock_value(jl_mutex_t *v) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+JL_DLLEXPORT void jl_unlock_value(jl_mutex_t *v) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+JL_DLLEXPORT void jl_lock_field(jl_mutex_t *v) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+JL_DLLEXPORT void jl_unlock_field(jl_mutex_t *v) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+
+// Redeclare platform locks with NOTSAFEPOINT enter/leave annotations
+// n.b. we should add mutex_lock_safe aliases, which assert !jl_gcunsaferegion instead of enter/leave
+#ifdef JL_LIBRARY_EXPORTS
+UV_EXTERN void uv_mutex_lock(uv_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+UV_EXTERN void uv_mutex_unlock(uv_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+#ifndef _OS_WINDOWS_
+int pthread_mutex_lock(pthread_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+int pthread_mutex_trylock(pthread_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(0);
+int pthread_mutex_unlock(pthread_mutex_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+int pthread_rwlock_rdlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(0);
+int pthread_rwlock_wrlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+int pthread_rwlock_trywrlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(0);
+int pthread_rwlock_unlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+#endif
+#endif
 
 #ifdef __cplusplus
 }
 
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
+
+// n.b. we should add mutex_lock_safe aliases, which assert !jl_gcunsaferegion instead of enter/leave
+#ifdef __clang_safetyanalysis__
+#define JL_TSA_ANNOTATE_SCOPED_LOCK(Template, Name, Mutex) \
+    template JL_NOTSAFEPOINT_ENTER Template<Mutex>::Name(Mutex&); \
+    template JL_NOTSAFEPOINT_LEAVE Template<Mutex>::~Name()
+#define JL_TSA_ANNOTATE_LOCK(Template, Name, Mutex) \
+    JL_TSA_ANNOTATE_SCOPED_LOCK(Template, Name, Mutex); \
+    template JL_NOTSAFEPOINT_ENTER void Template<Mutex>::lock(); \
+    template JL_NOTSAFEPOINT_LEAVE void Template<Mutex>::unlock()
+
+// The qualified destructor name (e.g. std::lock_guard<std::mutex>::~lock_guard)
+// draws a pedantic -Wdtor-name because the name after `::~` is not visible at
+// this scope; that is expected for these explicit instantiations, so silence it.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdtor-name"
+#ifdef _LIBCPP_SCOPED_LOCKABLE
+// libc++ marks lock_guard scoped_lockable, so its destructor already releases
+// everything the constructor acquired, jl_notsafepoint included.
+template JL_NOTSAFEPOINT_ENTER std::lock_guard<std::mutex>::lock_guard(std::mutex&);
+#else
+JL_TSA_ANNOTATE_SCOPED_LOCK(std::lock_guard, lock_guard, std::mutex);
+#endif
+JL_TSA_ANNOTATE_LOCK(std::unique_lock, unique_lock, std::mutex);
+JL_TSA_ANNOTATE_LOCK(std::unique_lock, unique_lock, std::shared_mutex);
+JL_TSA_ANNOTATE_LOCK(std::shared_lock, shared_lock, std::shared_mutex);
+#pragma clang diagnostic pop
+
+#undef JL_TSA_ANNOTATE_SCOPED_LOCK
+#undef JL_TSA_ANNOTATE_LOCK
+#endif
+
+// simple C++ shim around a gc-safe region: the thread is gc-safe from construction to
+// destruction, unless the region is moved into a jl_unique_gcsafe_lock, which then ends it
+class jl_gcsafe_region {
+    jl_ptls_t ptls; // null once moved from
+    int8_t gc_state;
+public:
+    jl_gcsafe_region() JL_CANSAFEPOINT_LEAVE
+    {
+        ptls = jl_current_task->ptls;
+        gc_state = jl_gc_safe_enter(ptls); // contains jl_gc_safepoint after enter
+    }
+    jl_gcsafe_region(jl_gcsafe_region &&other) JL_NOTSAFEPOINT
+        : ptls(other.ptls), gc_state(other.gc_state)
+    {
+        other.ptls = nullptr;
+    }
+    jl_gcsafe_region(const jl_gcsafe_region &) = delete;
+    jl_gcsafe_region &operator=(jl_gcsafe_region &&) = delete;
+    jl_gcsafe_region &operator=(const jl_gcsafe_region &) = delete;
+    ~jl_gcsafe_region() JL_CANSAFEPOINT_ENTER
+    {
+        if (ptls)
+            jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint after leave
+    }
+};
+
 // simple C++ shim around a std::unique_lock + gc-safe + disabled finalizers region
 // since we nearly always want that combination together
 class jl_unique_gcsafe_lock {
+    jl_gcsafe_region gcsafe;
 public:
-    int8_t gc_state;
     std::unique_lock<std::mutex> native;
-    explicit jl_unique_gcsafe_lock(std::mutex &native) JL_NOTSAFEPOINT_ENTER
+    explicit jl_unique_gcsafe_lock(std::mutex &native) JL_CANSAFEPOINT_LEAVE
+        : jl_unique_gcsafe_lock(native, jl_gcsafe_region()) {}
+    // takes over a gc-safe region the thread is already in
+    jl_unique_gcsafe_lock(std::mutex &native, jl_gcsafe_region &&gcsafe) JL_NOTSAFEPOINT
+        : gcsafe(std::move(gcsafe))
     {
-        jl_task_t *ct = jl_current_task;
-        gc_state = jl_gc_safe_enter(ct->ptls); // contains jl_gc_safepoint after enter
         this->native = std::unique_lock<std::mutex>(native);
-        ct->ptls->engine_nqueued++; // disables finalizers until inference is finished on this method graph
+        jl_current_task->ptls->engine_nqueued++; // disables finalizers until inference is finished on this method graph
     }
     jl_unique_gcsafe_lock(jl_unique_gcsafe_lock &&native) = delete;
     jl_unique_gcsafe_lock(jl_unique_gcsafe_lock &native) = delete;
-    ~jl_unique_gcsafe_lock() JL_NOTSAFEPOINT_LEAVE {
-        jl_task_t *ct = jl_current_task;
+    ~jl_unique_gcsafe_lock() JL_CANSAFEPOINT_ENTER
+    {
         native.unlock();
-        jl_gc_safe_leave(ct->ptls, gc_state); // contains jl_gc_safepoint after leave
-        ct->ptls->engine_nqueued--; // enable finalizers (but don't run them until the next gc)
-    }
+        jl_current_task->ptls->engine_nqueued--; // enable finalizers (but don't run them until the next gc)
+    } // ~gcsafe then leaves the gc-safe region
     void wait(std::condition_variable& cond) JL_NOTSAFEPOINT {
         cond.wait(native);
     }
 };
+
 #endif
 
 #endif

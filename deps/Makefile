@@ -23,10 +23,10 @@ BUILDDIR := $(BUILDDIR)$(MAYBE_HOST)
 # if you are adding a new target, it can help to copy an similar, existing target
 #
 # autoconf configure-driven scripts: pcre unwind gmp mpfr patchelf libuv curl openssl
-# custom Makefile rules: openlibm dsfmt libsuitesparse lapack blastrampoline openblas utf8proc objconv libwhich
+# custom Makefile rules: dsfmt libsuitesparse lapack blastrampoline openblas utf8proc objconv libwhich
 # CMake libs: llvm llvmunwind libgit2 libssh2 libtracyclient
 #
-# downloadable via git: llvm-svn, libuv, libopenlibm, utf8proc, libgit2, libssh2, libtracyclient, mmtk_julia
+# downloadable via git: llvm-svn, libuv, utf8proc, libgit2, libssh2, libtracyclient
 #
 # to debug 'define' rules, replace eval at the usage site with info or error
 
@@ -85,15 +85,11 @@ PATCHELF_BIN := $(CUSTOM_LD_LIBRARY_PATH) $(PATCHELF)
 
 ## USE_SYSTEM_LIBS options
 
-ifeq ($(USE_SYSTEM_OPENLIBM), 0)
-ifeq ($(USE_SYSTEM_LIBM), 0)
-DEP_LIBS += openlibm
-endif
-endif
-
 ifeq ($(USE_SYSTEM_DSFMT), 0)
 DEP_LIBS += dsfmt
 endif
+
+DEP_LIBS += cpufeatures
 
 ifeq ($(USE_SYSTEM_LLVM), 0)
 DEP_LIBS += llvm
@@ -140,6 +136,10 @@ ifeq ($(USE_SYSTEM_LIBGIT2), 0)
 DEP_LIBS += libgit2
 endif
 
+ifeq ($(USE_SYSTEM_LIBPICOSAT), 0)
+DEP_LIBS += libpicosat
+endif
+
 ifeq ($(USE_SYSTEM_MPFR), 0)
 DEP_LIBS += mpfr
 endif
@@ -160,6 +160,10 @@ endif
 
 ifeq ($(USE_SYSTEM_ZSTD), 0)
 DEP_LIBS += zstd
+endif
+
+ifeq ($(USE_SYSTEM_LMDB), 0)
+DEP_LIBS += lmdb
 endif
 
 ifeq ($(USE_SYSTEM_P7ZIP), 0)
@@ -184,6 +188,10 @@ ifneq ($(WITH_TERMINFO),0)
 DEP_LIBS += terminfo
 endif
 
+ifeq ($(WITH_MIMALLOC), 1)
+DEP_LIBS += mimalloc
+endif
+
 # Only compile standalone LAPACK if we are not using OpenBLAS.
 # OpenBLAS otherwise compiles LAPACK as part of its build.
 # This is useful where one wants to use the vendor BLAS, but
@@ -200,18 +208,14 @@ DEP_LIBS += libwhich
 endif
 endif
 
-ifeq (${USE_THIRD_PARTY_GC},mmtk)
-DEP_LIBS += mmtk_julia
-endif
-
 DEP_LIBS_STAGED := $(DEP_LIBS)
 
 # list all targets
 DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
-	openlibm dsfmt blastrampoline openblas lapack gmp mpfr patchelf utf8proc \
-	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd p7zip csl \
+	dsfmt blastrampoline openblas lapack gmp mpfr patchelf utf8proc \
+	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
-	terminfo mmtk_julia
+	terminfo cpufeatures mimalloc
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
@@ -269,7 +273,6 @@ include $(SRCDIR)/nvtx.mk
 include $(SRCDIR)/llvm.mk
 include $(SRCDIR)/libuv.mk
 include $(SRCDIR)/pcre.mk
-include $(SRCDIR)/openlibm.mk
 include $(SRCDIR)/dsfmt.mk
 include $(SRCDIR)/objconv.mk
 include $(SRCDIR)/blastrampoline.mk
@@ -278,21 +281,22 @@ include $(SRCDIR)/utf8proc.mk
 include $(SRCDIR)/libsuitesparse.mk
 include $(SRCDIR)/zlib.mk
 include $(SRCDIR)/zstd.mk
+include $(SRCDIR)/lmdb.mk
 include $(SRCDIR)/unwind.mk
 include $(SRCDIR)/gmp.mk
 include $(SRCDIR)/mpfr.mk
 include $(SRCDIR)/patchelf.mk
+include $(SRCDIR)/cpufeatures.mk
 include $(SRCDIR)/openssl.mk
 include $(SRCDIR)/libssh2.mk
 include $(SRCDIR)/nghttp2.mk
 include $(SRCDIR)/curl.mk
 include $(SRCDIR)/libgit2.mk
+include $(SRCDIR)/libpicosat.mk
 include $(SRCDIR)/libwhich.mk
 include $(SRCDIR)/p7zip.mk
 include $(SRCDIR)/libtracyclient.mk
 include $(SRCDIR)/terminfo.mk
-
-# MMTk
-include $(SRCDIR)/mmtk_julia.mk
+include $(SRCDIR)/mimalloc.mk
 
 include $(SRCDIR)/tools/uninstallers.mk

@@ -22,7 +22,7 @@ end
 # The tests below assume a certain format and safepoint_on_entry=true breaks that.
 function get_llvm(@nospecialize(f), @nospecialize(t), raw=true, dump_module=false, optimize=true)
     params = Base.CodegenParams(safepoint_on_entry=false, gcstack_arg = false, debug_info_level=Cint(2))
-    d = InteractiveUtils._dump_function(InteractiveUtils.ArgInfo(f, t), false, false, raw, dump_module, :att, optimize, :none, false, params)
+    d = InteractiveUtils._dump_function(InteractiveUtils.ArgInfo(f, t), false, false, raw, dump_module, :att, optimize, :none, false, "", params)
     sprint(print, d)
 end
 
@@ -30,6 +30,75 @@ end
 # so strip out the calls to debug intrinsics that
 # are not actually materialized as call instructions.
 strip_debug_calls(ir) = replace(ir, r"call void @llvm\.dbg\.declare.*\n" => "", r"call void @llvm\.dbg\.value.*\n" => "")
+
+# Inline debug scopes follow CodegenParams, whose default retains them even
+# when Julia's internal codegen parameters disable them for image generation.
+@inline inner_scope(x) = x + 1
+outer_scope(x) = inner_scope(x)
+@testset "Inline debug scopes" begin
+    @test Base.CodegenParams().debug_info_inline_scopes == 1
+    for scopes in (false, true)
+        params = Base.CodegenParams(debug_info_level=Cint(1), debug_info_inline_scopes=scopes)
+        ir = sprint(io -> code_llvm(io, outer_scope, (Int,); raw=true,
+                                   dump_module=true, optimize=false, params))
+        @test occursin("inlinedAt:", ir) == scopes
+    end
+
+    # the JIT's own code keeps them only in assert builds or for a debugger
+    let cmd = `$(Base.julia_cmd()) --startup-file=no -e 'print(unsafe_load(
+                  cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes)'`
+        asserts = ccall(:jl_is_assertsbuild, Int8, ()) != 0
+        no_listener = ("ENABLE_GDBLISTENER" => "0", "ENABLE_JITPROFILING" => "0")
+        @test readchomp(addenv(cmd, no_listener...)) == string(Int(asserts))
+        @test readchomp(addenv(cmd, "ENABLE_GDBLISTENER" => "1")) == "1"
+    end
+
+    # IR consumers retain inline scopes during precompilation, independently of
+    # Julia's internal parameters for generating the package image.
+    mktempdir() do dir
+        write(joinpath(dir, "InlineScopesDefault.jl"), """
+            module InlineScopesDefault
+            using InteractiveUtils
+            const scopes = Base.CodegenParams().debug_info_inline_scopes
+            const internal_scopes = unsafe_load(
+                cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes
+            @inline inner_scope(x) = x + 1
+            outer_scope(x) = inner_scope(x)
+            const has_inline_scopes = occursin("inlinedAt:", sprint(io ->
+                code_llvm(io, outer_scope, (Int,); raw=true, dump_module=true, optimize=false,
+                          params=Base.CodegenParams(debug_info_level=Cint(1)))))
+            end
+            """)
+        cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --pkgimages=yes
+               -e 'using InlineScopesDefault; print((InlineScopesDefault.scopes,
+                   InlineScopesDefault.internal_scopes, InlineScopesDefault.has_inline_scopes))'`
+        sep = Sys.iswindows() ? ";" : ":"
+        env = ("JULIA_DEPOT_PATH" => dir * sep, "JULIA_LOAD_PATH" => dir * sep * "@stdlib")
+        asserts = ccall(:jl_is_assertsbuild, Int8, ()) != 0
+        @test readchomp(addenv(cmd, env...)) == string((1, Int(asserts), true))
+    end
+end
+
+# Regression tests for #51658 and #48801.
+@testset "ReinterpretArray vectorization" begin
+    zigzag_bytes(n) = (n >> one(n)) ⊻ -(n & one(n))
+    function zigzag_reinterpret!(a)
+        @simd for i in eachindex(a)
+            a[i] = zigzag_bytes(a[i])
+        end
+        nothing
+    end
+    increment_reinterpret!(a) = (a .+= Int32(1); nothing)
+    if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :i686, :aarch64)
+        for (f, T) in ((zigzag_reinterpret!, Int16), (increment_reinterpret!, Int32))
+            ir = get_llvm(f, Tuple{typeof(reinterpret(T, UInt8[]))})
+            @test occursin(r"load <[0-9]+ x i(16|32)>", ir)
+            @test occursin(r"store <[0-9]+ x i(16|32)>", ir)
+        end
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(Int16, UInt8[])), Int16}))
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(UInt8, UInt16[])), UInt8}))
+    end
+end
 
 if !is_debug_build && opt_level > 0
     # Make sure getptls call is removed at IR level with optimization on
@@ -388,6 +457,40 @@ str = String(take!(io))
 @test occursin("aliasscope", str)
 @test occursin("noalias", str)
 
+# Issue #63129: inside `@aliasscope`, only loads of `Const` arrays may be assumed not to
+# alias the stores in the scope. A recurrence carried through a plain array must be exact.
+function fwd63129!(B, a, n)
+    for l in axes(B, 1)
+        @Base.Experimental.aliasscope begin
+            @inbounds for i in 2:n
+                B[l, i] -= a[i] * B[l, i-1]
+            end
+        end
+    end
+    return B
+end
+function acc63129!(output, input, n)
+    for I in CartesianIndices(output)
+        i, j = I.I
+        @Base.Experimental.aliasscope begin
+            for k in j:n
+                output[I] += input[i, k]
+            end
+        end
+    end
+    return output
+end
+let n = 16, B = rand(4, n), a = rand(n)
+    Bref = copy(B)
+    for l in axes(Bref, 1), i in 2:n
+        Bref[l, i] -= a[i] * Bref[l, i-1]
+    end
+    @test fwd63129!(copy(B), a, n) == Bref
+    input = rand(n, n)
+    ref = [sum(@view input[i, j:n]) for i in 1:n, j in 1:n]
+    @test acc63129!(zeros(n, n), input, n) ≈ ref
+end
+
 # Issue #10208 - Unnecessary boxing for calling objectid
 struct FooDictHash{T}
     x::T
@@ -410,7 +513,10 @@ function g_dict_hash_alloc()
 end
 # Warm up
 f_dict_hash_alloc(); g_dict_hash_alloc();
-@test abs((@allocated f_dict_hash_alloc()) / (@allocated g_dict_hash_alloc()) - 1) < 0.3
+# Take the minimum of several runs so that a one-time allocation inside the
+# measured call (e.g. lazy compilation of a call target) does not skew the ratio
+min_dict_hash_alloc(f) = minimum(@allocated(f()) for _ in 1:3)
+@test abs(min_dict_hash_alloc(f_dict_hash_alloc) / min_dict_hash_alloc(g_dict_hash_alloc) - 1) < 0.3
 
 # returning an argument shouldn't alloc a new box
 @noinline f33829(x) = (global called33829 = true; x)
@@ -452,6 +558,34 @@ function f33590(b, x)
 end
 @test f33590(true, (3,)) == (3,)
 @test f33590(false, (3,)) == (4,)
+
+# ifelse on two values of the same isbits union, with a wider result type.
+# Assigning y in a closure keeps its inferred type wider than its value's.
+function ifelse_union_narrow(c, v)
+    y::Union{Int,Float64,Nothing} = nothing
+    (() -> y = v[1])()
+    return Core.ifelse(c, v[2], y)
+end
+function ifelse_union_any(c, v)
+    y = nothing
+    (() -> y = v[1])()
+    return Core.ifelse(c, v[2], y)
+end
+function ifelse_union_large(c, v)
+    y::Union{eltype(v),Nothing} = nothing
+    (() -> y = v[1])()
+    return ifelse(c, v[2], y)
+end
+let v = Union{Int,Float64}[1, 2.5]
+    @test ifelse_union_narrow(true, v) === 2.5
+    @test ifelse_union_narrow(false, v) === 1
+    @test ifelse_union_any(true, v) === 2.5
+    @test ifelse_union_any(false, v) === 1
+end
+let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
+    @test ifelse_union_large(true, v) === 2.5
+    @test ifelse_union_large(false, v) === Int8(1)
+end
 
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
@@ -544,8 +678,8 @@ let a = Core.Intrinsics.trunc_int(UInt24, 3),
     @test f((a, true)) === true
     @test f((a, false)) === false
     @test sizeof(Tuple{UInt24,Bool}) == 8
-    @test sizeof(UInt24) == 3
-    @test sizeof(Union{UInt8,UInt24}) == 3
+    @test sizeof(UInt24) == 4 # 3 value bytes rounded up to the 4-byte alignment
+    @test sizeof(Union{UInt8,UInt24}) == 4
     @test sizeof(Base.RefValue{Union{UInt8,UInt24}}) == 8
 end
 
@@ -590,7 +724,71 @@ end
         return cond
     end
     @test occursin("llvm.julia.gc_preserve_begin", get_llvm(f4, Tuple{Bool}, true, false, false))
+
+    # unions of ghosts have nothing to preserve, from a PhiNode or a return value (#63482)
+    function f5(cond)
+        val = cond ? nothing : missing
+        GC.@preserve val begin end
+        return cond
+    end
+    @test f5(true)
+    @test !occursin("llvm.julia.gc_preserve_begin", get_llvm(f5, Tuple{Bool}, true, false, false))
+    @noinline f6_ghosts(cond) = cond ? nothing : missing
+    function f6(cond)
+        val = f6_ghosts(cond)
+        GC.@preserve val begin end
+        return cond
+    end
+    @test f6(true)
+    @test !occursin("llvm.julia.gc_preserve_begin", get_llvm(f6, Tuple{Bool}, true, false, false))
+
+    # nor do pointer-free values, whether in a stack slot or passed by reference
+    function f7(r)
+        val = r[]
+        GC.@preserve val begin end
+        return val
+    end
+    @test f7(Ref(1+2im)) == 1+2im
+    @test !occursin("llvm.julia.gc_preserve_begin", get_llvm(f7, Tuple{Base.RefValue{Complex{Int}}}, true, false, false))
+    function f8(val)
+        GC.@preserve val begin end
+        return val
+    end
+    @test !occursin("llvm.julia.gc_preserve_begin", get_llvm(f8, Tuple{Some{Int}}, true, false, false))
+    # nor the stack slot of a split union whose unboxed members are pointer-free: only its box
+    function f9(i, s)
+        val = i == 0 ? s : i
+        GC.@preserve val begin end
+        return i
+    end
+    @test f9(1, "s") == 1
+    @test occursin(r"gc_preserve_begin\(ptr addrspace\(10\) %[^,()]+\)", get_llvm(f9, Tuple{Int, String}, true, false, false))
 end
+
+# GC.@preserve of a split union roots the references of its unboxed form,
+# whose box pointer is NULL at runtime
+mutable struct PreservedObj
+    x::Int
+end
+struct PreservedFields
+    o::PreservedObj
+    k::Int
+end
+const preserved_weakref = Ref{WeakRef}()
+@noinline function preserved_obj(i)
+    o = PreservedObj(i)
+    preserved_weakref[] = WeakRef(o)
+    return o
+end
+@noinline function preserve_union_phi(i, s)
+    u = i == 0 ? s : PreservedFields(preserved_obj(i), i) # ::Union{String, PreservedFields}
+    GC.@preserve u begin
+        GC.gc()
+        freed = preserved_weakref[].value === nothing
+    end
+    return freed
+end
+@test !preserve_union_phi(Base.inferencebarrier(1)::Int, "s")
 
 # issue #32843
 function f32843(vals0, v)
@@ -786,6 +984,10 @@ f_isdefined_nospecialize(@nospecialize(x)) = isdefined(x, 1)
 f_isa_type(@nospecialize(x)) = isa(x, Type)
 @test !occursin("jl_isa", get_llvm(f_isa_type, Tuple{Any}, true, false, false))
 
+# Test codegen for isa(::Any, AnyType)
+f_isa_anytype(@nospecialize(x)) = isa(x, Core.AnyType)
+@test !occursin("jl_subtype", get_llvm(f_isa_anytype, Tuple{Any}, true, false, false))
+
 # Issue #47247
 f47247(a::Ref{Int}, b::Nothing) = setfield!(a, :x, b)
 @test_throws TypeError f47247(Ref(5), nothing)
@@ -802,7 +1004,22 @@ function f34459(args...)
     Base.pointerset(args[1], 1, 1, 1)
     return
 end
-@test !occursin("jl_f_tuple", get_llvm(f34459, Tuple{Ptr{Int}, Type{Int}}, true, false, false))
+# only the egality type `TypeEgal{Int}` is a ghost that codegen can elide (#61323)
+@test !occursin("jl_f_tuple", get_llvm(f34459, Tuple{Ptr{Int}, Core.TypeEgal{Int}}, true, false, false))
+
+# splatting varargs next to other arguments costs the same however many arguments are splatted
+const splat_count = Ref(0)
+@noinline splat_set(args...) = (splat_count[] = length(args); nothing)
+splat_lead(V...) = splat_set(0, V...)
+splat_trail(V...) = splat_set(V..., 0)
+splat_middle(V...) = splat_set(0, V..., 0)
+splat_twice(V...) = splat_set(V..., V...)
+splat_req(x, V...) = splat_set(x, V..., x)
+splat_call(f, xs) = f(xs...)
+splat_allocs(f, xs) = (splat_call(f, xs); @allocated splat_call(f, xs))
+@testset "splat varargs next to other arguments: $f" for f in (splat_lead, splat_trail, splat_middle, splat_twice, splat_req)
+    @test splat_allocs(f, fill([1], 10)) == splat_allocs(f, fill([1], 200))
+end
 
 # issue #48394: incorrectly-inferred getproperty shouldn't introduce invalid cgval_t
 #               when dealing with unions of ghost values
@@ -883,7 +1100,7 @@ let io = IOBuffer()
     code_llvm(io,foo54166, (Vector{Union{Missing,Int}}, Int, Int), dump_module=true, raw=true)
     str = String(take!(io))
     @test !occursin("jtbaa_unionselbyte", str)
-    @test occursin("jtbaa_arrayselbyte", str)
+    @test occursin("jtbaa_memoryselbyte", str)
 end
 
 ex54166 = Union{Missing, Int64}[missing -2; missing -2];
@@ -1070,10 +1287,149 @@ let io = IOBuffer()
     @test !occursin("jtbaa_unionselbyte", str)
 end
 
+# JIT-compiled code refers to the installed Base sources in its debug info,
+# while relative file names of user code are left alone
+let ir = replace(sprint(io -> code_llvm(io, sum, Tuple{Vector{Int}}, dump_module=true, raw=true)), "\\5C" => "\\")
+    m = match(r"!DIFile\(filename: \"reduce\.jl\", directory: \"([^\"]*)\"", ir)
+    @test m !== nothing && samefile(joinpath(m[1], "reduce.jl"),
+                                    joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "reduce.jl"))
+end
+let f = include_string(@__MODULE__, "difile_user_code(x) = x + 1", "int.jl")
+    ir = sprint(io -> code_llvm(io, f, Tuple{Int}, dump_module=true, raw=true))
+    @test occursin("!DIFile(filename: \"int.jl\", directory: \".\")", ir)
+end
+# ... and keep the recorded file names, which is what `code_llvm` and `code_native` print
+let str = sprint(io -> code_llvm(io, findnext, Tuple{Base.Fix2{typeof(==),UInt8}, Vector{UInt8}, Int}; debuginfo=:source))
+    @test occursin(r"@ strings[/\\]search\.jl:\d+", str)
+end
+let str = sprint(io -> code_llvm(io, Base.Compiler.widenconst, Tuple{Base.Compiler.Const}; debuginfo=:source))
+    @test occursin(r"@ Compiler[/\\]src[/\\]typelattice\.jl:\d+", str)
+end
+mktempdir() do dir
+    file = joinpath(dir, "difile_abspath.jl")
+    write(file, "difile_abspath(x) = x + 1")
+    f = Base.include(@__MODULE__, file)
+    @test occursin("@ $file:1", sprint(io -> code_llvm(io, f, Tuple{Int}; debuginfo=:source)))
+    @test occursin("@ $file:1", sprint(io -> code_native(io, f, Tuple{Int}; debuginfo=:source)))
+end
+# The first matching rewrite applies, whether or not the file exists
+let difiles(f, sig, map) = try
+        ccall(:jl_set_debuginfo_source_paths, Cvoid, (Any,), Core.svec(map...))
+        ir = sprint(io -> code_llvm(io, f, sig; dump_module=true, raw=true))
+        # the IR escapes a backslash as `\\` or `\5C`
+        unescape(s) = replace(s, "\\\\" => "/", "\\5C" => "/", "\\" => "/")
+        Dict(unescape(m[1]) => unescape(m[2])
+             for m in eachmatch(r"!DIFile\(filename: \"([^\"]*)\", directory: \"([^\"]*)\"", ir))
+    finally
+        Base.init_debuginfo_source_paths()
+    end
+    sig = Tuple{Base.Fix2{typeof(==),UInt8}, Vector{UInt8}, Int}
+    d = difiles(findnext, sig, ("strings/", "/nonexistent/strings", "", "/nonexistent/base"))
+    @test endswith(d["search.jl"], "/nonexistent/strings")
+    @test endswith(d["int.jl"], "/nonexistent/base")
+    d = difiles(findnext, sig, ("strings/", "/nonexistent/strings"))
+    @test endswith(d["search.jl"], "/nonexistent/strings")
+    @test d["int.jl"] == "."
+    mktempdir() do dir
+        file = joinpath(dir, "difile_rewrite.jl")
+        write(file, "difile_rewrite(x) = x + 1")
+        f = Base.include(@__MODULE__, file)
+        d = difiles(f, Tuple{Int}, (joinpath(dir, ""), "/nonexistent/abs"))
+        name = only(k for k in keys(d) if endswith(k, "difile_rewrite.jl"))
+        @test endswith(name, "/nonexistent/abs/difile_rewrite.jl")
+        @test endswith(d[name], "/nonexistent/abs")
+    end
+end
+
 let io = IOBuffer()
     code_llvm(io, (x, y) -> (@atomic x[1] = y; nothing), (AtomicMemory{Pair{Any,Any}}, Pair{Any,Any},), raw=true, optimize=false)
     str = String(take!(io))
-    @test occursin("julia.write_barrier", str)
+    @test occursin("julia.field_write_barrier", str)
+end
+
+# No write barrier on an object allocated since the last safepoint
+mutable struct FreshBarrierBox
+    x::Any
+end
+fresh_barrier(y) = (b = FreshBarrierBox(nothing); b.x = y; b)
+aged_barrier(y) = (b = FreshBarrierBox(nothing); GC.safepoint(); b.x = y; b)
+if opt_level > 0
+    @test !occursin("queue_root", get_llvm(fresh_barrier, Tuple{Any}))
+    # MMTk lowers write barriers without `jl_gc_queue_root`
+    @static if Base.USING_STOCK_GC
+        @test occursin("queue_root", get_llvm(aged_barrier, Tuple{Any}))
+    end
+end
+
+# Aggregate barriers identify the stored payload's references, including locked elements.
+struct FieldBarrierElement
+    tag::Int
+    a::Any
+    b::Any
+    c::Any
+end
+unset_field_barrier(r, ::Val{order}) where {order} = Core.memoryrefunset!(r, order, false)
+set_field_barrier(r, x, ::Val{order}) where {order} = (Core.memoryrefset!(r, x, order, false); nothing)
+swap_field_barrier(r, x, ::Val{order}) where {order} = Core.memoryrefswap!(r, x, order, false)
+set_object_field_barrier(r, x) = (r[] = x; nothing)
+
+@testset "aggregate field barriers" begin
+    T = FieldBarrierElement
+    function check_slots(ir, slot_as; clear=false)
+        lines = split(ir, '\n')
+        barriers = filter(line -> occursin("call void", line) && occursin("@julia.field_write_barrier", line), lines)
+        @test length(barriers) == 1
+        isempty(barriers) && return
+        slots = [m.captures[1] for m in eachmatch(r"ptr addrspace\((?:11|13)\) (%[^ ,]+), ptr addrspace\(10\)", only(barriers))]
+        @test length(slots) == 3
+        @test occursin("@julia.field_write_barrier.p$slot_as", only(barriers))
+        if clear
+            @test length(collect(eachmatch(r"ptr addrspace\(10\) null", only(barriers)))) == 3
+        end
+        geps = Dict(m.captures[1] => (m.captures[2], parse(Int, m.captures[3]))
+                    for m in eachmatch(r"(%[^ ,]+) = getelementptr(?: inbounds)? i8, ptr addrspace\((?:11|13)\) (%[^ ,]+), i(?:32|64) ([0-9]+)", ir))
+        payloads = String[]
+        offsets = Int[]
+        for slot in slots
+            @test haskey(geps, slot)
+            haskey(geps, slot) || continue
+            payload, offset = geps[slot]
+            push!(payloads, payload)
+            push!(offsets, offset)
+        end
+        @test offsets == [fieldoffset(T, i) for i in 2:4]
+        @test length(unique(payloads)) == 1
+        if clear && !isempty(payloads)
+            @test any(line -> occursin("store ", line) && occursin("zeroinitializer, ptr addrspace(13) $(first(payloads)),", line), lines)
+        end
+    end
+    for (M, order) in ((Memory{T}, :not_atomic), (AtomicMemory{T}, :sequentially_consistent))
+        R = typeof(GenericMemoryRef(M(undef, 0)))
+        check_slots(get_llvm(unset_field_barrier, Tuple{R,Val{order}}, true, false, false), 13; clear=true)
+        for f in (set_field_barrier, swap_field_barrier)
+            check_slots(get_llvm(f, Tuple{R,T,Val{order}}, true, false, false), 13)
+        end
+    end
+    check_slots(get_llvm(set_object_field_barrier, Tuple{Base.RefValue{T},T}, true, false, false), 11)
+end
+
+# Cancellation-token clears and rebinds must barrier the slot before storing it.
+cancellation_binding_barrier(src) = Core.cancellation_point!(src)
+@testset "cancellation binding barriers" begin
+    ir = get_llvm(cancellation_binding_barrier, Tuple{Union{Nothing,Core.CancellationTokenSource}}, true, false, false)
+    lines = split(ir, '\n')
+    barriers = findall(line -> occursin("call void", line) && occursin("@julia.field_write_barrier.p11", line), lines)
+    @test length(barriers) == 2
+    casts = Dict(m.captures[1] => m.captures[2]
+                 for m in eachmatch(r"(%[^ ,]+) = addrspacecast ptr (%[^ ,]+) to ptr addrspace\(11\)", ir))
+    for i in barriers
+        operands = match(r"@julia.field_write_barrier.p11\(ptr addrspace\(10\) [^,]+, ptr addrspace\(11\) ([^,]+), ptr addrspace\(10\) (.*)\)", lines[i])
+        @test operands !== nothing
+        operands === nothing && continue
+        slot, child = operands.captures
+        destination = haskey(casts, slot) ? "ptr $(casts[slot])" : "ptr addrspace(11) $slot"
+        @test occursin("store atomic ptr addrspace(10) $child, $destination", lines[i + 1])
+    end
 end
 
 # Test phi node codegen for union types with inline roots
@@ -1085,3 +1441,383 @@ function union_phi_inline_roots(x::Bool)
     end
 end
 @test union_phi_inline_roots(true) === ("Q8", 1)
+
+# issue #64090
+function filter_singleton_types(t)
+    out = Any[]
+    for x in Iterators.filter(x -> x isa Val, t)
+        push!(out, typeof(x))
+    end
+    out
+end
+function narrow_union_with_bits_member(t, i, j, k::Int, c::Bool)
+    x = c ? t[i] : t[j]
+    y = x isa Tuple ? k : x
+    typeof(y)
+end
+function narrow_union_in_try_slot(t, i)
+    local x
+    try
+        x = t[i]
+        error("jump")
+    catch
+    end
+    y = x isa Val ? x : Val(:c)
+    typeof(y)
+end
+struct NumberSetting
+    value::Number
+end
+lookup_setting(s::NumberSetting, key::Symbol) =
+    key === :value ? s.value : key === :none ? nothing : (key, :alias)
+function last_int_setting(s, keys)
+    last = nothing
+    try
+        for key in keys
+            key === :stop && error("stop")
+            v = lookup_setting(s, key)
+            v isa Union{Nothing,Int} || continue
+            last = v
+        end
+    catch
+    end
+    last
+end
+function last_simple_setting(s, key)
+    result = 0
+    try
+        v = lookup_setting(s, key)
+        if v isa Union{Nothing,Int,Tuple{Symbol,Symbol}}
+            result = v
+        end
+        error("jump")
+    catch
+    end
+    result
+end
+@testset "#64090" begin
+    @test filter_singleton_types((Val(:b), Val(:a), (:x, :y))) == [Val{:b}, Val{:a}]
+    @test collect(Iterators.filter(x -> x isa Val, (Val(:b), Val(:a), (:x, :y)))) == [Val(:b), Val(:a)]
+
+    t = (nothing, missing, (:x, :y))
+    @test narrow_union_with_bits_member(t, 1, 1, 5, true) === Nothing
+    @test narrow_union_with_bits_member(t, 2, 2, 5, false) === Missing
+    @test narrow_union_with_bits_member(t, 3, 3, 5, true) === Int
+
+    t = (Val(:b), Val(:a), (:x, :y))
+    @test narrow_union_in_try_slot(t, 1) === Val{:b}
+    @test narrow_union_in_try_slot(t, 2) === Val{:a}
+    @test narrow_union_in_try_slot(t, 3) === Val{:c}
+
+    s = NumberSetting(12345)
+    @test last_int_setting(s, (:value, :pair, :stop)) === 12345
+    @test last_int_setting(s, (:none, :stop)) === nothing
+    @test last_simple_setting(s, :value) === 12345
+    @test last_simple_setting(s, :none) === nothing
+    @test last_simple_setting(s, :pair) === (:pair, :alias)
+end
+
+mutable struct AnyBoxEA val::Any end
+function preserve_any_ea(x)
+    b = AnyBoxEA(x)
+    GC.@preserve b begin
+        return b.val
+    end
+end
+function loop_preserve_any_ea(n)
+    s = "v"
+    for _ in 1:n
+        s = preserve_any_ea(s)::String
+    end
+    s
+end
+loop_preserve_any_ea(10)
+@test (@allocated loop_preserve_any_ea(10)) == 0
+
+# blackbox compiles to zero-cost inline asm, not a runtime call
+@testset "blackbox codegen" begin
+    # Scalar blackbox: should produce inline asm, no call
+    blackbox_int(x::Int) = Base.blackbox(x)
+    ir_int = get_llvm(blackbox_int, Tuple{Int})
+    @test !occursin("call ", strip_debug_calls(ir_int)) || occursin("asm", ir_int)
+    @test !occursin("jl_", ir_int)
+
+    # Pointer/boxed blackbox: should produce julia.blackbox intrinsic (lowered to asm after GC)
+    blackbox_str(x::String) = Base.blackbox(x)
+    ir_str = get_llvm(blackbox_str, Tuple{String}, true, false, false)
+    @test occursin("julia.blackbox", ir_str)
+
+    # blackbox preserves value identity at runtime
+    @test Base.blackbox(42) == 42
+    @test Base.blackbox([1,2,3]) == [1,2,3]
+
+    # blackbox does not allocate for isbits types
+    @test (@allocated Base.blackbox(42)) == 0
+
+    # No gc frame needed for scalar blackbox
+    @test !occursin("%gcframe", get_llvm(blackbox_int, Tuple{Int}))
+
+    # Struct blackbox: uses memory clobber for unboxed aggregates
+    struct BlackboxTestStruct
+        a::Float64
+        b::Float64
+    end
+    blackbox_struct(x::BlackboxTestStruct) = Base.blackbox(x)
+    @test blackbox_struct(BlackboxTestStruct(1.0, 2.0)) == BlackboxTestStruct(1.0, 2.0)
+    ir_struct = get_llvm(blackbox_struct, Tuple{BlackboxTestStruct})
+    @test occursin("~{memory}", ir_struct)
+    @test !occursin("jl_", strip_debug_calls(ir_struct))
+
+    # blackbox barriers Julia-level constprop: return type must be Int, not Const(42)
+    @test Base.return_types() do; Base.blackbox(42); end |> only === Int
+end
+
+# sret parameters must have an alignment attribute (required by LLVM LangRef).
+@testset "sret alignment attribute" begin
+    struct SretAlignTest
+        a::Float32
+        b::Float32
+        c::Float32
+    end
+    @noinline f_srettest(x::Float32) = SretAlignTest(x, x+1, x+2)
+    ir = get_llvm(f_srettest, Tuple{Float32}, true, true, true)
+    @test occursin(r"sret\([^)]+\) align \d+", ir)
+end
+
+# Indexing a SimpleVector is a load, not a call to the `_svec_ref` builtin
+const const_svec_ref = Core.svec(1, "a", :b)
+@testset "inline _svec_ref" begin
+    svec_ref_test(v::Core.SimpleVector, i::Int) = v[i]
+    ir = get_llvm(svec_ref_test, Tuple{Core.SimpleVector, Int})
+    @test !occursin("jl_f__svec_ref", ir)
+    @test !occursin(r"box_int(?:32|64)", ir)
+    v = Core.svec(1, "a", :b)
+    @test svec_ref_test(v, 1) === 1
+    @test svec_ref_test(v, 3) === :b
+    @test_throws BoundsError(v, 0) svec_ref_test(v, 0)
+    @test_throws BoundsError(v, 4) svec_ref_test(v, 4)
+    @test_throws BoundsError(Core.svec(), 1) svec_ref_test(Core.svec(), 1)
+
+    # a constant svec has a constant length
+    const_svec_ref_test(i::Int) = const_svec_ref[i]
+    ir = get_llvm(const_svec_ref_test, Tuple{Int})
+    @test !occursin("jl_f__svec_ref", ir)
+    @test occursin(Regex("icmp ult $Iptr %\\S+, 3\\b"), ir)
+    @test const_svec_ref_test(1) === 1
+    @test const_svec_ref_test(3) === :b
+    @test_throws BoundsError(const_svec_ref, 0) const_svec_ref_test(0)
+    @test_throws BoundsError(const_svec_ref, 4) const_svec_ref_test(4)
+end
+
+# LLVM can merge allocations of arrays whose element types differ in whether they need zeroing
+memory_zeroinit_merge(row, names) = collect(getfield(row, nm) for nm in names)
+@testset "merged Memory allocations" begin
+    row = (a=1, b=4.0, c="7")
+    @test memory_zeroinit_merge(row, (:c, :a, :b)) == ["7", 1, 4.0]
+    @test memory_zeroinit_merge(row, (:a, :b, :c)) == [1, 4.0, "7"]
+    @test memory_zeroinit_merge(row, (:b, :b, :b)) == [4.0, 4.0, 4.0]
+end
+
+function missing_edge_union_tag(c::Bool, d::Bool, e::Bool)
+    local x
+    if c
+        x = e ? nothing : missing
+    end
+    if d
+        x = 1
+    end
+    return (c | d) ? x : 0
+end
+let llvm = get_llvm(missing_edge_union_tag, Tuple{Bool, Bool, Bool}, true, false, false)
+    @test occursin(r"%tindex_phi\d* = phi i8", llvm)
+    @test !occursin(r"%tindex_phi\d* = phi i8 [^\n]*poison", llvm)
+end
+@test missing_edge_union_tag(false, false, true) === 0
+@test missing_edge_union_tag(false, true, false) === 1
+@test missing_edge_union_tag(true, false, false) === missing
+@test missing_edge_union_tag(true, false, true) === nothing
+
+# Bounds checks of a 2-d index left inside a loop (a wrapper that forwards indexing without
+# `@propagate_inbounds`) must not keep the loop from vectorizing: `checkbounds_indices`
+# evaluates all dimensions eagerly, so their sizes are loaded up front and can be hoisted
+struct ForwardingMatrix <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+end
+Base.size(a::ForwardingMatrix) = size(a.data)
+Base.getindex(a::ForwardingMatrix, i::Int, j::Int) = a.data[i, j]
+Base.setindex!(a::ForwardingMatrix, v, i::Int, j::Int) = (a.data[i, j] = v)
+scale_forwarding!(b::ForwardingMatrix, a::ForwardingMatrix) = (b .= 2.0 .* a)
+@testset "forwarded 2-d indexing vectorizes" begin
+    a = ForwardingMatrix(rand(4, 3))
+    b = ForwardingMatrix(zeros(4, 3))
+    @test scale_forwarding!(b, a).data == 2 .* a.data
+    if Sys.ARCH in (:x86_64, :aarch64)
+        @test occursin(r"<\d+ x double>", get_llvm(scale_forwarding!, Tuple{ForwardingMatrix, ForwardingMatrix}))
+    end
+end
+
+# A union phi whose incoming value is a singleton constant that the union stores unboxed
+# must not carry a box pointer (regression from #55045)
+struct UnionPhiStart end
+function union_phi_singleton(x::Vector{Int})
+    acc = UnionPhiStart()
+    for v in x
+        if isodd(v)
+            acc = acc isa UnionPhiStart ? v : acc + v
+        end
+    end
+    return acc
+end
+function union_phi_nothing(x::Vector{Int})
+    acc = nothing
+    for v in x
+        if isodd(v)
+            acc = acc === nothing ? v : acc + v
+        end
+    end
+    return acc
+end
+@testset "union phi with an unboxed singleton constant" begin
+    for f in (union_phi_singleton, union_phi_nothing)
+        @test !occursin("= phi ptr", get_llvm(f, Tuple{Vector{Int}}))
+    end
+    @test union_phi_singleton([2, 4]) === UnionPhiStart()
+    @test union_phi_singleton([1, 2, 3]) === 4
+    @test union_phi_nothing(Int[]) === nothing
+    @test union_phi_nothing([1, 2, 3]) === 4
+    # `Union{}` (typed `Type{Union{}}`) is an unboxed ghost of `TypeofBottom`
+    @test isequal(Base.mapany(identity, (Union{}, 'a')), Any[Union{}, 'a'])
+    @test isequal(Any[x for x in (Union{}, 1.0)], Any[Union{}, 1.0])
+end
+
+# a value split out of a union keeps its box when it is boxed again, and gets a
+# new box when it arrived unboxed
+@noinline getu_union(v, i) = i == 0 ? v[1]::Union{Int, String} : i
+function recopy_union!(w, v, i)
+    y = getu_union(v, i)
+    if y isa Int
+        w[1] = y
+    end
+    nothing
+end
+let v = Any[typemax(Int)], w = Any[nothing]
+    recopy_union!(w, v, 0)
+    @test w[1] === typemax(Int)
+    @test (@allocated recopy_union!(w, v, 0)) == 0
+    recopy_union!(w, v, 1000)
+    @test w[1] === 1000
+end
+
+# Reading a field at a runtime index from a homogeneous struct whose bits and GC roots
+# are split on the stack must not box the struct to look the field up (#64822)
+struct HomogeneousSplit
+    a::Tuple{Int,Vector{Int}}
+    b::Tuple{Int,Vector{Int}}
+    c::Tuple{Int,Vector{Int}}
+end
+@noinline getfield_runtime(x, i) = getfield(x, i)
+function allocated_getfield_runtime(x, i)
+    getfield_runtime(x, i)
+    return @allocated getfield_runtime(x, i)
+end
+@noinline new_split_boxed(a, b, c, i) = (a, b, c)[i]
+@noinline new_split_inline(x, a, b, c, i) = (p=(x, a), q=(x + 1, b), r=(x + 2, c))[i]
+@noinline new_split_allptr(a, b, c, i) = (p=(a, b), q=(b, c), r=(c, a))[i]
+@testset "runtime getfield of a split value" begin
+    vs = [[i] for i in 1:3]
+    elts = ntuple(i -> (i, vs[i]), 3)
+    for x in (elts, NamedTuple{(:a, :b, :c)}(elts), HomogeneousSplit(elts...))
+        for i in 1:3
+            @test getfield_runtime(x, i) === elts[i]
+            @test allocated_getfield_runtime(x, i) == 0
+            x isa Tuple && continue
+            @test getfield_runtime(x, (:a, :b, :c)[i]) === elts[i]
+            @test allocated_getfield_runtime(x, (:a, :b, :c)[i]) == 0
+        end
+        @test_throws BoundsError getfield_runtime(x, 0)
+        @test_throws BoundsError getfield_runtime(x, 4)
+        for I in (x isa Tuple ? (Int,) : (Int, Symbol))
+            @test !occursin("jl_get_nth_field_checked", get_llvm(getfield_runtime, Tuple{typeof(x), I}))
+        end
+    end
+    # the same for a value built in the function, whose roots are not in memory yet
+    for i in 1:3
+        @test new_split_boxed(vs[1], "2", :c, i) === (vs[1], "2", :c)[i]
+        @test new_split_inline(1, vs..., i) === elts[i]
+        @test new_split_allptr(vs..., i) === (vs[i], vs[mod1(i + 1, 3)])
+    end
+    @test_throws BoundsError new_split_boxed(vs[1], "2", :c, 4)
+    @test_throws BoundsError new_split_inline(1, vs..., 4)
+    @test_throws BoundsError new_split_allptr(vs..., 0)
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_boxed, Tuple{Vector{Int}, String, Symbol, Int}))
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_inline, Tuple{Int, Vector{Int}, Vector{Int}, Vector{Int}, Int}))
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_allptr, Tuple{Vector{Int}, Vector{Int}, Vector{Int}, Int}))
+end
+
+# `rem` only guards the overflowing `typemin % -1`, so a numerator that can't be `typemin`
+# leaves a plain `srem`, which can be CSE'd and paired with a division
+srem_index(i::UInt16, n::Int) = rem(i % Int, n)
+@noinline srem_dynamic(x, y) = rem(x, y)
+@testset "checked srem" begin
+    ir = get_llvm(srem_index, Tuple{UInt16, Int}, false)
+    @test occursin(" = srem $Iptr ", ir)
+    @test !occursin("phi", ir)
+    for T in Base.BitSigned_types
+        x, y = Base.inferencebarrier(typemin(T)), Base.inferencebarrier(T(-1))
+        @test srem_dynamic(x, y) === T(0)
+        @test srem_dynamic(x + T(1), y) === T(0)
+        @test srem_dynamic(x, T(7)) === T(rem(big(typemin(T)), 7))
+        @test_throws DivideError srem_dynamic(x, zero(T))
+    end
+end
+
+# AllocOpt moves an object whose fields are all references, read at a runtime index, to the
+# stack as a whole; the fields that `new` left undefined must still read as undefined
+mutable struct UndefRefFields
+    a
+    b
+    UndefRefFields() = new()
+end
+undef_ref_fields_getfield(i) = getfield(UndefRefFields(), i, false)
+function undef_ref_fields_loop(i)
+    r = 0
+    for k in 1:2
+        s = UndefRefFields()
+        k == 1 && (s.a = k)
+        r += getfield(s, i)::Int
+    end
+    return r
+end
+@testset "undefined fields of an object moved to the stack" begin
+    @test_throws UndefRefError undef_ref_fields_getfield(1)
+    @test_throws UndefRefError undef_ref_fields_loop(1)
+end
+
+# SimplifyCFG can sink calls that pass different constants into one call and turn the
+# switch over the constants into a lookup table of derived pointers
+@noinline function switch_table_consume!(A::Vector{Int}, t::NTuple{9,Int})
+    for i in 1:9; A[i] = t[i]; end
+    A
+end
+function switch_table_tuples(d::Int)
+    A = Vector{Int}(undef, 9)
+    if d == -1
+        switch_table_consume!(A, (0, 1, 0, -1, 0, 0, 0, 0, 1))
+    elseif d == 1
+        switch_table_consume!(A, (0, 0, 1, 1, 0, 0, 0, 1, 0))
+    elseif d == -2
+        switch_table_consume!(A, (0, 0, 1, 0, -1, 0, 1, 0, 0))
+    elseif d == -3
+        switch_table_consume!(A, (1, 0, 0, 0, 0, -1, 0, 1, 0))
+    elseif d == 3
+        switch_table_consume!(A, (0, 1, 0, 0, 0, 1, 1, 0, 0))
+    else
+        switch_table_consume!(A, (1, 0, 0, 0, 1, 0, 0, 0, 1))
+    end
+    return A
+end
+@testset "switch lookup table of constant tuples" begin
+    @test switch_table_tuples(3) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
+    @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
+    @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
+end

@@ -21,7 +21,7 @@ user must be a member of a special access group to read `path`).
 """
 function GitRepoExt(path::AbstractString, flags::Cuint = Cuint(Consts.REPOSITORY_OPEN_DEFAULT))
     ensure_initialized()
-    separator = @static Sys.iswindows() ? ";" : ":"
+    separator = string(Base.Filesystem.path_list_separator)
     repo_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
     @check ccall((:git_repository_open_ext, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Cstring, Cuint, Cstring),
@@ -39,7 +39,7 @@ end
 """
     LibGit2.init(path::AbstractString, bare::Bool=false)::GitRepo
 
-Open a new git repository at `path`. If `bare` is `false`,
+Initialize a new git repository at `path`. If `bare` is `false`,
 the working tree will be created in `path/.git`. If `bare`
 is `true`, no working directory will be created.
 """
@@ -103,7 +103,7 @@ end
 """
     isattached(repo::GitRepo)::Bool
 
-Determine if `repo` is detached - that is, whether its HEAD points to a commit
+Determine if `repo` is attached - that is, whether its HEAD points to a commit
 (detached) or whether HEAD points to a branch tip (attached).
 """
 function isattached(repo::GitRepo)

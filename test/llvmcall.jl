@@ -70,7 +70,7 @@ end
        ret i32 %3""", Int32, Tuple{Int32, Int32},
         Int32(1), Int32(2))) # llvmcall must be compiled to be called
 
-#Since LLVM 18, LLVM does a best effort to automatically include the intrinsics
+#Since LLVM 18, LLVM makes a best effort to automatically include the intrinsics
 function undeclared_ceil(x::Float64)
     llvmcall("""%2 = call double @llvm.ceil.f64(double %0)
         ret double %2""", Float64, Tuple{Float64}, x)
@@ -172,6 +172,30 @@ function kernel()
 end
 @test kernel() == 0x00
 
+# Local definitions in the IR module may be unnamed, or dropped when linking because
+# nothing references them
+function llvmcall_unreferenced_local(x::Int32)
+    Base.llvmcall(("""
+        define internal i32 @unused() {
+            ret i32 1
+        }
+        define i32 @entry(i32 %x) {
+            ret i32 %x
+        }""", "entry"), Int32, Tuple{Int32}, x)
+end
+@test llvmcall_unreferenced_local(Int32(7)) === Int32(7)
+function llvmcall_unnamed_local(x::Int32)
+    Base.llvmcall(("""
+        define internal i32 @0(i32 %x) {
+            ret i32 %x
+        }
+        define i32 @entry(i32 %x) {
+            %r = call i32 @0(i32 %x)
+            ret i32 %r
+        }""", "entry"), Int32, Tuple{Int32}, x)
+end
+@test llvmcall_unnamed_local(Int32(7)) === Int32(7)
+
 # If this test breaks, you've probably broken Cxx.jl - please check
 module LLVMCallFunctionTest
     using Base: llvmcall
@@ -218,3 +242,260 @@ s = MyStruct()
 @test eltype(supertype(Core.LLVMPtr{UInt8,1})) <: UInt8
 @test s.kern == 0
 @test reinterpret(Int, s.ptr) == 0
+
+function too_few_args(x::Int32, y::Int32)
+    llvmcall("""%3 = add i32 %1, %0
+                ret i32 %3""",
+        Int32,
+        Tuple{Int32, Int32},
+        x)
+end
+@test_throws ErrorException too_few_args(Int32(1), Int32(1))
+
+function too_many_args(x::Int32, y::Int32)
+    llvmcall("""%3 = add i32 %1, %0
+                ret i32 %3""",
+        Int32,
+        Tuple{Int32, Int32},
+        x,y,x)
+end
+@test_throws ErrorException too_many_args(Int32(1), Int32(1))
+
+llvmcall_nothing_arg() = Core.Intrinsics.llvmcall("ret i8 0", Int8, Tuple{Nothing}, nothing)
+@test_throws ErrorException llvmcall_nothing_arg()
+
+# Intrinsics that belong to a different target cannot be selected by the host back-end.
+# LLVM reports that as a fatal error (`LLVM ERROR: Cannot select: intrinsic ...`) and
+# aborts the process, so such code must be rejected during codegen instead. This matters
+# for ahead-of-time compilation (`--output-o`, PackageCompiler.jl, juliac), which compiles
+# every concretely-typed method whether or not it is ever called: GPU packages define
+# methods whose bodies are only valid on the device (JuliaGPU/GPUCompiler.jl#611).
+@testset "intrinsics of another target" begin
+    script = """
+        f_nvvm() = ccall("llvm.nvvm.membar.cta", llvmcall, Cvoid, ())
+        g_nvvm() = Base.llvmcall((\"""
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+            define i32 @entry() {
+                %r = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+                ret i32 %r
+            }\""", "entry"), Int32, Tuple{})
+        h_amdgcn() = ccall("llvm.amdgcn.s.barrier", llvmcall, Cvoid, ())
+        for f in (f_nvvm, g_nvvm, h_amdgcn)
+            try
+                f()
+                exit(1)  # ran to completion
+            catch err
+                err isa ErrorException || exit(2)
+                occursin("not available", err.msg) || exit(3)
+            end
+        end
+        exit(0)
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $script`
+    @test success(pipeline(cmd; stderr=devnull))
+end
+
+# The opposite direction: intrinsics of the host target must still be accepted, both as
+# `ccall(..., llvmcall, ...)` and declared in a `Base.llvmcall` module. Only intrinsics
+# that do not require an ISA extension are used, so that this holds on any CPU of the target.
+@testset "intrinsics of the host target" begin
+    @static if Sys.ARCH === :x86_64 || Sys.ARCH === :i686
+        host_ccall() = ccall("llvm.x86.sse2.pause", llvmcall, Cvoid, ())
+        host_ir() = Base.llvmcall(("""
+            declare void @llvm.x86.sse2.pause()
+            define void @entry() {
+                call void @llvm.x86.sse2.pause()
+                ret void
+            }""", "entry"), Cvoid, Tuple{})
+    elseif Sys.ARCH === :aarch64
+        host_ccall() = ccall("llvm.aarch64.isb", llvmcall, Cvoid, (Int32,), Int32(15))
+        host_ir() = Base.llvmcall(("""
+            declare void @llvm.aarch64.isb(i32)
+            define void @entry() {
+                call void @llvm.aarch64.isb(i32 15)
+                ret void
+            }""", "entry"), Cvoid, Tuple{})
+    elseif Sys.ARCH === :armv7l || Sys.ARCH === :armv6l
+        host_ccall() = ccall("llvm.arm.hint", llvmcall, Cvoid, (Int32,), Int32(0))
+        host_ir() = Base.llvmcall(("""
+            declare void @llvm.arm.hint(i32)
+            define void @entry() {
+                call void @llvm.arm.hint(i32 0)
+                ret void
+            }""", "entry"), Cvoid, Tuple{})
+    elseif Sys.ARCH === :powerpc64le
+        host_ccall() = ccall("llvm.ppc.lwsync", llvmcall, Cvoid, ())
+        host_ir() = Base.llvmcall(("""
+            declare void @llvm.ppc.lwsync()
+            define void @entry() {
+                call void @llvm.ppc.lwsync()
+                ret void
+            }""", "entry"), Cvoid, Tuple{})
+    else
+        # riscv64: every `llvm.riscv.*` intrinsic requires an ISA extension (e.g.
+        # `llvm.riscv.pause` needs Zihintpause, which `generic-rv64` lacks).
+        host_ccall() = nothing
+        host_ir() = nothing
+    end
+    @test host_ccall() === nothing
+    @test host_ir() === nothing
+end
+
+# Windows unwinds a JIT function with a frame only through its function table entry, and entries
+# are registered per function symbol. Private functions can lack a symbol, so a fault below one
+# (e.g. a lazy `ccall` thunk resolving its symbol) could not be dispatched and killed the process.
+# `@0` is unnamed so that llvmcall's own name-based linkage fixup does not reach it, and
+# `@__unnamed_1` takes the name LLVM would otherwise give it.
+@static if Sys.iswindows() && Sys.ARCH === :x86_64
+@testset "private JIT functions have unwind entries" begin
+    private_helper(c) = Base.llvmcall(("""
+        define private i64 @0(i64 %x) noinline "frame-pointer"="all" {
+            %y = add i64 %x, 1
+            ret i64 %y
+        }
+
+        define internal i64 @__unnamed_1(i64 %x) noinline "frame-pointer"="all" {
+            %y = add i64 %x, 2
+            ret i64 %y
+        }
+
+        define ptr @entry(i8 %c) {
+            %b = trunc i8 %c to i1
+            %p = select i1 %b, ptr @0, ptr @__unnamed_1
+            ret ptr %p
+        }""", "entry"), Ptr{Cvoid}, Tuple{Bool}, c)
+    fptr = private_helper(true)
+    @test fptr != private_helper(false)
+    base = Ref{UInt64}(0)
+    entry = ccall((:RtlLookupFunctionEntry, "kernel32"), Ptr{UInt32},
+                  (Ptr{Cvoid}, Ref{UInt64}, Ptr{Cvoid}), fptr, base, C_NULL)
+    @test entry != C_NULL
+    if entry != C_NULL
+        # RUNTIME_FUNCTION.BeginAddress
+        @test base[] + unsafe_load(entry, 1) == UInt64(fptr)
+    end
+end
+end
+
+# Check that the JIT resolves libm calls and preserves their rounding semantics on all
+# platforms, including the Windows aliases. `nobuiltin` prevents replacement by instructions.
+@testset "JIT libm libcalls" begin
+    unary = Dict{String, Function}()
+    unary_cases = (("rint", Float64, "double", 2.0), ("rintf", Float32, "float", 2f0),
+                   ("trunc", Float64, "double", 2.0), ("truncf", Float32, "float", 2f0),
+                   ("floor", Float64, "double", 2.0), ("floorf", Float32, "float", 2f0),
+                   ("ceil", Float64, "double", 3.0), ("ceilf", Float32, "float", 3f0))
+    for (name, T, llt, _) in unary_cases
+        unary[name] = @eval (x::$T) -> Base.llvmcall(($"""
+            declare $llt @$name($llt)
+            define $llt @entry($llt %x) {
+                %y = call $llt @$name($llt %x) nobuiltin
+                ret $llt %y
+            }""", "entry"), $T, Tuple{$T}, x)
+    end
+    binary = Dict{String, Function}()
+    for (name, llt) in (("fmodf", "float"), ("powf", "float"))
+        binary[name] = @eval (x::Float32, y::Float32) -> Base.llvmcall(($"""
+            declare $llt @$name($llt, $llt)
+            define $llt @entry($llt %x, $llt %y) {
+                %r = call $llt @$name($llt %x, $llt %y) nobuiltin
+                ret $llt %r
+            }""", "entry"), Float32, Tuple{Float32, Float32}, x, y)
+    end
+    ternary = Dict{String, Function}()
+    for (name, T, llt) in (("fma", Float64, "double"), ("fmaf", Float32, "float"))
+        ternary[name] = @eval (x::$T, y::$T, z::$T) -> Base.llvmcall(($"""
+            declare $llt @$name($llt, $llt, $llt)
+            define $llt @entry($llt %x, $llt %y, $llt %z) {
+                %r = call $llt @$name($llt %x, $llt %y, $llt %z) nobuiltin
+                ret $llt %r
+            }""", "entry"), $T, Tuple{$T, $T, $T}, x, y, z)
+    end
+
+    function call_libm(f, args, mode)
+        if mode === nothing
+            return Base.invokelatest(f, args...)
+        end
+        # Restore the mode before asserting; keep inputs opaque to inference.
+        Base.Rounding.setrounding_raw(typeof(first(args)), Base.Rounding.to_fenv(mode)) do
+            Base.invokelatest(f, map(Base.inferencebarrier, args)...)
+        end
+    end
+
+    function test_libcall(func_name, f, args, expected; mode=nothing)
+        @test call_libm(f, args, mode) === expected context=(; func_name, args, mode)
+    end
+
+    @testset "symbol resolution" begin
+        for (name, T, _, expected) in unary_cases
+            test_libcall(name, unary[name], (T(2.25),), expected)
+        end
+        for (name, args, expected) in (("fmodf", (7f0, 3f0), 1f0), ("powf", (7f0, 2f0), 49f0))
+            test_libcall(name, binary[name], args, expected)
+        end
+        for (name, T) in (("fma", Float64), ("fmaf", Float32))
+            test_libcall(name, ternary[name], (T(2), T(3), T(1)), T(7))
+        end
+    end
+
+    @testset "rounding semantics" begin
+        modes = (RoundUp, RoundDown, RoundToZero, RoundNearest)
+        @testset "rint/rintf" begin
+            expectations = ((RoundUp, 3, -2), (RoundDown, 2, -3),
+                            (RoundToZero, 2, -2), (RoundNearest, 2, -2))
+            # 2.5 also exercises ties-to-even.
+            for (name, T) in (("rint", Float64), ("rintf", Float32)),
+                (mode, positive, negative) in expectations, x in (T(2.25), T(2.5))
+                test_libcall(name, unary[name], (x,), T(positive); mode)
+                test_libcall(name, unary[name], (-x,), T(negative); mode)
+            end
+        end
+
+        @testset "trunc/truncf/floor/floorf/ceil/ceilf" begin
+            cases = (("trunc", Float64, -2, 2), ("truncf", Float32, -2, 2),
+                     ("floor", Float64, -3, 2), ("floorf", Float32, -3, 2),
+                     ("ceil", Float64, -2, 3), ("ceilf", Float32, -2, 3))
+            for (name, T, negative, positive) in cases, mode in modes
+                test_libcall(name, unary[name], (T(-2.25),), T(negative); mode)
+                test_libcall(name, unary[name], (T(2.25),), T(positive); mode)
+            end
+        end
+
+        @testset "fmodf/powf" begin
+            cases = (("fmodf", (-7f0, 3f0), -1f0), ("fmodf", (7f0, 3f0), 1f0),
+                     ("powf", (2f0, 10f0), 1024f0))
+            for mode in modes, (name, args, expected) in cases
+                test_libcall(name, binary[name], args, expected; mode)
+            end
+        end
+
+        @testset "fma/fmaf" begin
+            for (name, T) in (("fma", Float64), ("fmaf", Float32))
+                f = ternary[name]
+                e = eps(T)
+                test_libcall(name, f, (T(1) + e, T(1) - e, T(-1)), -e^2;
+                             mode=RoundNearest)
+                test_libcall(name, f, (floatmax(T), T(2), -floatmax(T)), floatmax(T);
+                             mode=RoundNearest)
+                # (1+e)^2 - 1 == 2e + e^2, exactly between 2e and nextfloat(2e)
+                two_e = 2 * e
+                for (mode, want) in ((RoundUp, nextfloat(two_e)), (RoundDown, two_e),
+                                     (RoundToZero, two_e), (RoundNearest, two_e))
+                    test_libcall(name, f, (T(1) + e, T(1) + e, T(-1)), want; mode)
+                end
+                # (1+3e)*(1+e) - 1 == 4e + 3e^2, three quarters of an ulp above 4e
+                four_e = 4 * e
+                for (mode, want) in ((RoundUp, nextfloat(four_e)), (RoundDown, four_e),
+                                     (RoundToZero, four_e), (RoundNearest, nextfloat(four_e)))
+                    test_libcall(name, f, (T(1) + 3 * e, T(1) + e, T(-1)), want; mode)
+                end
+            end
+        end
+    end
+end
+
+# Julia's own libraries must not load openlibm.
+@testset "openlibm is not loaded" begin
+    script = "using Libdl; print(any(contains(\"openlibm\"), Libdl.dllist()))"
+    @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "false"
+end

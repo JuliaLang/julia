@@ -1,8 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 """
-The `Unicode` module provides essential functionality for managing Unicode characters and strings.
-It includes validation, category determination, normalization, case transformation, and grapheme segmentation,
-enabling effective Unicode data handling.
+    Unicode
+
+Unicode text handling beyond what `Base` provides: normalization with
+[`Unicode.normalize`](@ref), comparison with [`Unicode.isequal_normalized`](@ref), and
+splitting text into graphemes with [`Unicode.graphemes`](@ref).
 """
 module Unicode
 
@@ -212,7 +214,7 @@ function graphemes(s::AbstractString, r::AbstractUnitRange{<:Integer})
     return @view s[start:iprev]
 end
 
-using Base.Unicode: utf8proc_error, UTF8PROC_DECOMPOSE, UTF8PROC_CASEFOLD, UTF8PROC_STRIPMARK
+using Base.Unicode: UTF8PROC_CASEFOLD, UTF8PROC_DECOMPOSE, UTF8PROC_STRIPMARK, utf8proc_error
 
 function _decompose_char!(codepoint::Union{Integer,Char}, dest::Vector{UInt32}, offset::Integer, options::Integer)
     ret = GC.@preserve dest @ccall utf8proc_decompose_char(codepoint::UInt32, pointer(dest, 1+offset)::Ptr{UInt32}, (length(dest)-offset)::Int, options::Cint, C_NULL::Ptr{Cint})::Int
@@ -225,7 +227,7 @@ end
 # because of the bitfields.
 combining_class(uc::Integer) =
     0x000301 ≤ uc ≤ 0x10ffff ? unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt16}, (UInt32,), uc), 2) : 0x0000
-combining_class(c::AbstractChar) = ismalformed(c) ? 0x0000 : combining_class(UInt32(c))
+combining_class(c::AbstractChar) = Base.ismalformed(c) ? 0x0000 : combining_class(UInt32(c))
 
 """
     isequal_normalized(s1::AbstractString, s2::AbstractString; casefold=false, stripmark=false, chartransform=identity)

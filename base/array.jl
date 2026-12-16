@@ -168,8 +168,8 @@ end
 """
     vect(X...)
 
-Create a [`Vector`](@ref) with element type computed from the `promote_typeof` of the argument,
-containing the argument list.
+Create a [`Vector`](@ref) containing the argument list, with element type given by
+[`promote_type`](@ref) of the argument types, i.e. `promote_type(map(typeof, X)...)`.
 
 # Examples
 ```jldoctest
@@ -184,8 +184,6 @@ function vect(X...)
     T = promote_typeof(X...)
     return T[X...]
 end
-
-asize_from(a::Array, n) = n > ndims(a) ? () : (size(a,n), asize_from(a, n+1)...)
 
 allocatedinline(@nospecialize T::Type) = (@_total_meta; ccall(:jl_stored_inline, Cint, (Any,), T) != Cint(0))
 
@@ -205,10 +203,11 @@ false
 """
 isbitsunion(u::Type) = u isa Union && allocatedinline(u)
 
-function _unsetindex!(A::Array, i::Int)
+unsetindex!(A::Array, i::Integer) = unsetindex!(A, to_index(i))
+function unsetindex!(A::Array, i::Int)
     @inline
     @boundscheck checkbounds(A, i)
-    @inbounds _unsetindex!(memoryref(A.ref, i))
+    @inbounds unsetindex!(memoryref(A.ref, i))
     return A
 end
 
@@ -222,7 +221,8 @@ function elsize(::Type{Ptr{T}}) where T
     T isa DataType || sizeof(Any) # throws
     return LLT_ALIGN(Core.sizeof(T), datatype_alignment(T))
 end
-elsize(::Type{Union{}}, slurp...) = 0
+elsize(::Type{Union{}}) = 0
+elsize(::Type{Union{}}, slurp...) = throw(MethodError(elsize, (Union{}, slurp...)))
 
 sizeof(a::Array) = length(a) * elsize(typeof(a)) # n.b. this ignores bitsunion bytes, as a historical fact
 
@@ -283,18 +283,28 @@ end
 Copy `n` elements from collection `src` starting at the linear index `soffs`, to array `dest` starting at
 the index `doffs`. Return `dest`.
 """
-copyto!(dest::Array, doffs::Integer, src::Array, soffs::Integer, n::Integer) = _copyto_impl!(dest, doffs, src, soffs, n)
-copyto!(dest::Array, doffs::Integer, src::Memory, soffs::Integer, n::Integer) = _copyto_impl!(dest, doffs, src, soffs, n)
-copyto!(dest::Memory, doffs::Integer, src::Array, soffs::Integer, n::Integer) = _copyto_impl!(dest, doffs, src, soffs, n)
+copyto!(dest::Array, doffs::Integer, src::Array, soffs::Integer, n::Integer) =
+    (@_propagate_inbounds_meta; _copyto_impl!(dest, doffs, src, soffs, n))
+copyto!(dest::Array, doffs::Integer, src::Memory, soffs::Integer, n::Integer) =
+    (@_propagate_inbounds_meta; _copyto_impl!(dest, doffs, src, soffs, n))
+copyto!(dest::Memory, doffs::Integer, src::Array, soffs::Integer, n::Integer) =
+    (@_propagate_inbounds_meta; _copyto_impl!(dest, doffs, src, soffs, n))
 
 # this is only needed to avoid possible ambiguities with methods added in some packages
-copyto!(dest::Array{T}, doffs::Integer, src::Array{T}, soffs::Integer, n::Integer) where {T} = _copyto_impl!(dest, doffs, src, soffs, n)
+copyto!(dest::Array{T}, doffs::Integer, src::Array{T}, soffs::Integer, n::Integer) where {T} =
+    (@_propagate_inbounds_meta; _copyto_impl!(dest, doffs, src, soffs, n))
 
 function _copyto_impl!(dest::Union{Array,Memory}, doffs::Integer, src::Union{Array,Memory}, soffs::Integer, n::Integer)
+    @inline
     n == 0 && return dest
     n > 0 || _throw_argerror("Number of elements to copy must be non-negative.")
-    @boundscheck checkbounds(dest, doffs:doffs+n-1)
-    @boundscheck checkbounds(src, soffs:soffs+n-1)
+    @boundscheck checkbounds(dest, doffs)
+    @boundscheck n <= length(dest) - doffs + 1 || throw_boundserror(dest, length(dest) + 1)
+    @boundscheck checkbounds(src, soffs)
+    @boundscheck n <= length(src) - soffs + 1 || throw_boundserror(src, length(src) + 1)
+    doffs = Int(doffs)
+    soffs = Int(soffs)
+    n = Int(n)
     @inbounds let dest = memoryref(dest isa Array ? getfield(dest, :ref) : dest, doffs),
                   src = memoryref(src isa Array ? getfield(src, :ref) : src, soffs)
         unsafe_copyto!(dest, src, n)
@@ -308,16 +318,16 @@ end
 # It is also mitigated by using a constant string.
 _throw_argerror(s) = (@noinline; throw(ArgumentError(s)))
 
-_copyto2arg!(dest, src) = copyto!(dest, firstindex(dest), src, firstindex(src), length(src))
+_copyto2arg!(dest, src) = (@_propagate_inbounds_meta; copyto!(dest, firstindex(dest), src, firstindex(src), length(src)))
 
-copyto!(dest::Array, src::Array) = _copyto2arg!(dest, src)
-copyto!(dest::Array, src::Memory) = _copyto2arg!(dest, src)
-copyto!(dest::Memory, src::Array) = _copyto2arg!(dest, src)
+copyto!(dest::Array, src::Array) = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
+copyto!(dest::Array, src::Memory) = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
+copyto!(dest::Memory, src::Array) = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
 
 # also to avoid ambiguities in packages
-copyto!(dest::Array{T}, src::Array{T}) where {T} = _copyto2arg!(dest, src)
-copyto!(dest::Array{T}, src::Memory{T}) where {T} = _copyto2arg!(dest, src)
-copyto!(dest::Memory{T}, src::Array{T}) where {T} = _copyto2arg!(dest, src)
+copyto!(dest::Array{T}, src::Array{T}) where {T} = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
+copyto!(dest::Array{T}, src::Memory{T}) where {T} = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
+copyto!(dest::Memory{T}, src::Array{T}) where {T} = (@_propagate_inbounds_meta; _copyto2arg!(dest, src))
 
 # N.B: This generic definition in for multidimensional arrays is here instead of
 # `multidimensional.jl` for bootstrapping purposes.
@@ -834,7 +844,8 @@ function collect(itr::Generator)
         # The typeassert gives inference a helping hand on the element type and dimensionality
         # (work-around for #28382)
         et′ = et <: Type ? Type : et
-        RT = dest isa AbstractArray ? AbstractArray{<:et′, ndims(dest)} : Any
+        RT = !(dest isa AbstractArray) ? Any :
+             isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
         collect_to_with_first!(dest, v1, itr, st)::RT
     end
 end
@@ -854,7 +865,8 @@ function _collect(c, itr, ::EltypeUnknown, isz::Union{HasLength,HasShape})
     # The typeassert gives inference a helping hand on the element type and dimensionality
     # (work-around for #28382)
     et′ = et <: Type ? Type : et
-    RT = dest isa AbstractArray ? AbstractArray{<:et′, ndims(dest)} : Any
+    RT = !(dest isa AbstractArray) ? Any :
+         isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
     collect_to_with_first!(dest, v1, itr, st)::RT
 end
 
@@ -1021,7 +1033,7 @@ function setindex!(A::Array{T}, x, i::Int) where {T}
 end
 function _setindex!(A::Array{T}, x::T, i::Int) where {T}
     @_noub_if_noinbounds_meta
-    @boundscheck checkbounds(Bool, A, i) || throw_boundserror(A, (i,))
+    @boundscheck checkbounds(A, i)
     memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false)
     return A
 end
@@ -1048,15 +1060,14 @@ __safe_setindex!(A::Vector{T}, x,    i::Int) where {T} = (@inline;
 # This is redundant with the abstract fallbacks but needed and helpful for bootstrap
 function setindex!(A::Array, X::AbstractArray, I::AbstractVector{Int})
     @_propagate_inbounds_meta
-    @boundscheck setindex_shape_check(X, length(I))
+    setindex_shape_check(X, length(I))
     @boundscheck checkbounds(A, I)
-    require_one_based_indexing(X)
     X′ = unalias(A, X)
     I′ = unalias(A, I)
-    count = 1
-    for i in I′
-        @inbounds A[i] = X′[count]
-        count += 1
+    k = firstindex(I′)
+    for j in eachindex(X′)
+        @inbounds A[I′[k]] = X′[j]
+        k += 1
     end
     return A
 end
@@ -1066,16 +1077,16 @@ function setindex!(A::Array{T}, X::Array{T}, I::AbstractUnitRange{Int}) where T
     @inline
     @boundscheck checkbounds(A, I)
     lI = length(I)
-    @boundscheck setindex_shape_check(X, lI)
+    setindex_shape_check(X, lI)
     if lI > 0
-        unsafe_copyto!(A, first(I), X, 1, lI)
+        @inbounds copyto!(A, first(I), X, 1, lI)
     end
     return A
 end
 function setindex!(A::Array{T}, X::Array{T}, c::Colon) where T
     @inline
     lI = length(A)
-    @boundscheck setindex_shape_check(X, lI)
+    setindex_shape_check(X, lI)
     if lI > 0
         unsafe_copyto!(A, 1, X, 1, lI)
     end
@@ -1086,7 +1097,7 @@ end
 # TODO: This should know about the size of our GC pools
 # Specifically we are wasting ~10% of memory for small arrays
 # by not picking memory sizes that max out a GC pool
-function overallocation(maxsize)
+function overallocation(maxsize::Int)
     # compute maxsize = maxsize + 3*maxsize^(7/8) + maxsize/8
     # for small n, we grow faster than O(n)
     # for large n, we grow at O(n/8)
@@ -1094,8 +1105,8 @@ function overallocation(maxsize)
     # this means we end by adding about 10% of memory each time
     # most commonly, this will take steps of 0-3-9-34 or 1-4-16-66 or 2-8-33
     exp2 = sizeof(maxsize) * 8 - Core.Intrinsics.ctlz_int(maxsize)
-    maxsize += (1 << div(exp2 * 7, 8)) * 3 + div(maxsize, 8)
-    return maxsize
+    extra = (1 << div(exp2 * 7, 8)) * 3 + div(maxsize, 8)
+    return maxsize > typemax(Int) - extra ? typemax(Int) : maxsize + extra
 end
 
 array_new_memory(mem::Memory, newlen::Int) = typeof(mem)(undef, newlen) # when implemented, this should attempt to first expand mem
@@ -1105,25 +1116,25 @@ function _growbeg_internal!(a::Vector, delta::Int, len::Int)
     ref = a.ref
     mem = ref.mem
     offset = memoryrefoffset(ref)
-    newlen = len + delta
+    newlen = checked_add(len, delta)
     memlen = length(mem)
-    if offset + len - 1 > memlen || offset < 1
+    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
         throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
     end
     # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
     # the +1 is because I didn't want to have an off by 1 error.
-    newmemlen = max(overallocation(len), len + 2 * delta + 1)
+    newmemlen = max(overallocation(len), checked_add(len, checked_mul(2, delta), 1))
     newoffset = div(newmemlen - newlen, 2) + 1
     # If there is extra data after the end of the array we can use that space so long as there is enough
     # space at the end that there won't be quadratic behavior with a mix of growth from both ends.
     # Specifically, we want to ensure that we will only do this operation once before
     # increasing the size of the array, and that we leave enough space at both the beginning and the end.
-    if newoffset + newlen < memlen
+    if newlen < memlen && newoffset < memlen - newlen
         newoffset = div(memlen - newlen, 2) + 1
         newmem = mem
         unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
-        for j in offset:newoffset+delta-1
-            @inbounds _unsetindex!(mem, j)
+        for j in offset:min(newoffset + delta, offset + len)-1
+            @inbounds unsetindex!(mem, j)
         end
     else
         newmem = array_new_memory(mem, newmemlen)
@@ -1143,7 +1154,7 @@ function _growbeg!(a::Vector, delta::Integer)
     ref = a.ref
     len = length(a)
     offset = memoryrefoffset(ref)
-    newlen = len + delta
+    newlen = checked_add(len, delta)
     # if offset is far enough advanced to fit data in existing memory without copying
     if delta <= offset - 1
         setfield!(a, :ref, @inbounds memoryref(ref, 1 - delta))
@@ -1156,17 +1167,18 @@ function _growbeg!(a::Vector, delta::Integer)
 end
 
 function _growend_internal!(a::Vector, delta::Int, len::Int)
+    @_terminates_locally_meta
     ref = a.ref
     mem = ref.mem
     memlen = length(mem)
-    newlen = len + delta
+    newlen = checked_add(len, delta)
     offset = memoryrefoffset(ref)
-    newmemlen = offset + newlen - 1
-    if offset + len - 1 > memlen || offset < 1
+    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
         throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
     end
+    newmemlen = checked_add(offset - 1, newlen)
 
-    if offset - 1 > div(5 * newlen, 4)
+    if offset - 1 > newlen && offset - 1 - newlen > div(newlen, 4)
         # If the offset is far enough that we can copy without resizing
         # while maintaining proportional spacing on both ends of the array
         # note that this branch prevents infinite growth when doing combinations
@@ -1183,6 +1195,11 @@ function _growend_internal!(a::Vector, delta::Int, len::Int)
     end
     newref = @inbounds memoryref(newmem, newoffset)
     unsafe_copyto!(newref, ref, len)
+    if newmem === mem
+        for j in max(offset, newoffset + len):offset+len-1
+            @inbounds unsetindex!(mem, j)
+        end
+    end
     if ref !== a.ref
         @noinline throw(ConcurrencyViolationError("Vector can not be resized concurrently"))
     end
@@ -1195,16 +1212,11 @@ function _growend!(a::Vector, delta::Integer)
     delta = Int(delta)
     delta >= 0 || throw(ArgumentError("grow requires delta >= 0"))
     ref = a.ref
-    mem = ref.mem
-    memlen = length(mem)
     len = length(a)
-    newlen = len + delta
-    offset = memoryrefoffset(ref)
-    newmemlen = offset + newlen - 1
-    if memlen < newmemlen
+    if length(ref.mem) - (memoryrefoffset(ref) - 1) - len < delta
         @noinline _growend_internal!(a, delta, len)
     end
-    setfield!(a, :size, (newlen,))
+    setfield!(a, :size, (len + delta,))
     return
 end
 
@@ -1214,15 +1226,15 @@ function _growat!(a::Vector, i::Integer, delta::Integer)
     i = Int(i)
     i == 1 && return _growbeg!(a, delta)
     len = length(a)
-    i == len + 1 && return _growend!(a, delta)
+    len < typemax(Int) && i == len + 1 && return _growend!(a, delta)
     delta >= 0 || throw(ArgumentError("grow requires delta >= 0"))
     1 < i <= len || throw(BoundsError(a, i))
     ref = a.ref
     mem = ref.mem
     memlen = length(mem)
-    newlen = len + delta
+    newlen = checked_add(len, delta)
     offset = memoryrefoffset(ref)
-    newmemlen = offset + newlen - 1
+    newmemlen = checked_add(offset - 1, newlen)
 
     # which side would we rather grow into?
     prefer_start = i <= div(len, 2)
@@ -1233,18 +1245,18 @@ function _growat!(a::Vector, i::Integer, delta::Integer)
         setfield!(a, :ref, newref)
         setfield!(a, :size, (newlen,))
         for j in i:i+delta-1
-            @inbounds _unsetindex!(a, j)
+            @inbounds unsetindex!(a, j)
         end
     elseif !prefer_start && memlen >= newmemlen
         unsafe_copyto!(mem, offset - 1 + delta + i, mem, offset - 1 + i, len - i + 1)
         setfield!(a, :size, (newlen,))
         for j in i:i+delta-1
-            @inbounds _unsetindex!(a, j)
+            @inbounds unsetindex!(a, j)
         end
     else
         # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
         # the +1 is because I didn't want to have an off by 1 error.
-        newmemlen = max(overallocation(memlen), len+2*delta+1)
+        newmemlen = max(overallocation(memlen), checked_add(len, checked_mul(2, delta), 1))
         newoffset = (newmemlen - newlen) ÷ 2 + 1
         newmem = array_new_memory(mem, newmemlen)
         newref = @inbounds memoryref(newmem, newoffset)
@@ -1264,7 +1276,7 @@ function _deletebeg!(a::Vector, delta::Integer)
         throw(ArgumentError("_deletebeg! requires delta in 0:length(a)"))
     end
     for i in 1:delta
-        @inbounds _unsetindex!(a, i)
+        @inbounds unsetindex!(a, i)
     end
     newlen = len - delta
     setfield!(a, :size, (newlen,))
@@ -1285,7 +1297,7 @@ function _deleteend!(a::Vector, delta::Integer)
     end
     newlen = len - delta
     for i in newlen+1:len
-        @inbounds _unsetindex!(a, i)
+        @inbounds unsetindex!(a, i)
     end
     setfield!(a, :size, (newlen,))
     return
@@ -1295,7 +1307,7 @@ function _deleteat!(a::Vector, i::Integer, delta::Integer)
     len = length(a)
     0 <= delta || throw(ArgumentError("_deleteat! requires delta >= 0"))
     1 <= i <= len || throw(BoundsError(a, i))
-    i + delta <= len + 1 || throw(BoundsError(a, i + delta - 1))
+    delta <= len + 1 - i || throw(BoundsError(a, i + delta - 1))
     newa = a
     if 2*i + delta <= len
         unsafe_copyto!(newa, 1 + delta, a, 1, i - 1)
@@ -1339,7 +1351,7 @@ function push! end
 function push!(a::Vector{T}, item) where T
     @inline
     # convert first so we don't grow the array if the assignment won't work
-    # and also to avoid a dynamic dynamic dispatch in the common case that
+    # and also to avoid a dynamic dispatch in the common case that
     # `item` is poorly-typed and `a` is well-typed
     item = item isa T ? item : convert(T, item)::T
     return _push!(a, item)
@@ -1413,6 +1425,19 @@ function append!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
     return a
 end
 
+function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
+    # take every length before growing `a`, since a collection may share memory with `a`
+    items = (x, y, items...)
+    ns = map(length, items)
+    pos = length(a) + 1
+    _growend!(a, sum(ns))
+    for (v, n) in zip(items, ns)
+        copyto!(a, pos, v, firstindex(v), n)
+        pos += n
+    end
+    return a
+end
+
 append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
 push!(a::AbstractVector, iter...) = append!(a, iter)
 append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
@@ -1464,12 +1489,30 @@ julia> prepend!([6], [1, 2], [3, 4, 5])
 function prepend! end
 
 function prepend!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
-    items isa Tuple && (items = map(x -> convert(T, x), items))
+    if items isa Tuple
+        items = map(x -> convert(T, x), items)
+    elseif items !== a
+        # growing at the front moves the data of `a`, which a view of `a` would then misread
+        items = unalias(a, items)
+    end
     n = length(items)
     _growbeg!(a, n)
     # in case of aliasing, the _growbeg might have shifted our data, so copy
     # just the last n elements instead of all of them from the first
     copyto!(a, 1, items, lastindex(items)-n+1, n)
+    return a
+end
+
+function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
+    # growing at the front moves the data of `a`, so copy any collection that shares it first
+    items = map(v -> unalias(a, v), (x, y, items...))
+    ns = map(length, items)
+    _growbeg!(a, sum(ns))
+    pos = 1
+    for (v, n) in zip(items, ns)
+        copyto!(a, pos, v, firstindex(v), n)
+        pos += n
+    end
     return a
 end
 
@@ -1501,11 +1544,18 @@ function _prepend!(a::Vector, ::IteratorSize, iter)
 end
 
 """
-    resize!(a::Vector, n::Integer) -> a
+    resize!(a::Vector, n::Integer; first::Bool=false) -> a
 
 Resize `a` to contain `n` elements. If `n` is smaller than the current collection
 length, the first `n` elements will be retained. If `n` is larger, the new elements are not
 guaranteed to be initialized.
+
+If `first` is true, then the new elements are inserted at the start of the collection. In
+this case, if `n` is smaller than the current collection length, the last `n` elements will
+be retained.
+
+!!! compat "Julia 1.14"
+    The `first` argument was added in Julia 1.14.
 
 # Examples
 ```jldoctest
@@ -1530,20 +1580,66 @@ julia> a[1:6]
  1
 ```
 """
-function resize!(a::Vector, nl_::Integer)
+function resize!(a::Vector, nl_::Integer; first::Bool=false)
     nl = Int(nl_)::Int
     l = length(a)
     if nl > l
         # Since l is positive, if nl > l, both are positive, and so nl-l is also
         # positive. But the compiler does not know that, so we mask out top bit.
         # This allows the compiler to skip the check
-        _growend!(a, (nl-l) & typemax(Int))
+        first ? _growbeg!(a, (nl-l) & typemax(Int)) : _growend!(a, (nl-l) & typemax(Int))
     elseif nl != l
         if nl < 0
             _throw_argerror("new length must be ≥ 0")
         end
-        _deleteend!(a, l-nl)
+        first ? _deletebeg!(a, l-nl) : _deleteend!(a, l-nl)
     end
+    return a
+end
+
+"""
+    growat!(a::Vector, i::Integer, delta::Integer) -> a
+
+Grow `a` by `delta` elements inserted at index `i`, so that the new elements occupy
+`i:i+delta-1` and the elements previously at `i:end` move to `i+delta:end`. `i` must be
+between `1` and `length(a) + 1`, and `delta` must be non-negative. As with
+[`resize!`](@ref), the new elements are not guaranteed to be initialized.
+
+If `a` has spare capacity at the end nearer to `i`, only the elements between `i` and that
+end are moved, so growing near either end of `a` is cheap.
+
+`growat!(a, i, delta)` is undone by `deleteat!(a, i:i+delta-1)`.
+
+See also [`resize!`](@ref), [`insert!`](@ref), [`deleteat!`](@ref).
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> a = Any[1, 2, 3];
+
+julia> growat!(a, 2, 2)
+5-element Vector{Any}:
+   1
+ #undef
+ #undef
+   2
+   3
+
+julia> a[2:3] = ["x", "y"];
+
+julia> a
+5-element Vector{Any}:
+ 1
+  "x"
+  "y"
+ 2
+ 3
+```
+"""
+function growat!(a::Vector, i::Integer, delta::Integer)
+    _growat!(a, i, delta)
     return a
 end
 
@@ -1596,7 +1692,7 @@ function sizehint!(a::Vector, sz::Integer; first::Bool=false, shrink::Bool=true)
             return a
         end
         newmem = array_new_memory(mem, sz)
-        if first
+        if first && len != 0
             newref = memoryref(newmem, inc + 1)
         else
             newref = memoryref(newmem)
@@ -1617,7 +1713,7 @@ function sizehint!(a::Vector, sz::Integer; first::Bool=false, shrink::Bool=true)
 end
 
 # Fall-back implementation for non-shrinkable collections
-# avoid defining this the normal way to avoid avoid infinite recursion
+# avoid defining this the normal way to avoid infinite recursion
 function Core.kwcall(kwargs::NamedTuple{names}, ::typeof(sizehint!), a, sz) where names
     get(kwargs, :first, false)::Bool
     get(kwargs, :shrink, true)::Bool
@@ -1932,7 +2028,7 @@ function _copy_item!(a::Vector, p, q)
     if isassigned(a, q)
         a[p] = a[q]
     else
-        _unsetindex!(a, p)
+        unsetindex!(a, p)
     end
 end
 
@@ -2254,7 +2350,7 @@ end
 
 # This implementation of `midpoint` is performance-optimized but safe
 # only if `lo <= hi`.
-midpoint(lo::T, hi::T) where T<:Integer = lo + ((hi - lo) >>> 0x01)
+midpoint(lo::T, hi::T) where T<:Integer = lo +% ((hi -% lo) >>> 0x01)
 midpoint(lo::Integer, hi::Integer) = midpoint(promote(lo, hi)...)
 
 """
@@ -2307,32 +2403,18 @@ vcat() = Vector{Any}()
 hcat() = Vector{Any}()
 
 function hcat(V::Vector{T}...) where T
+    isconcretetype(T) && return @inline _typed_hcat(T, V)
     height = length(V[1])
     for j = 2:length(V)
         if length(V[j]) != height
             throw(DimensionMismatch("vectors must have same lengths"))
         end
     end
-    return [ V[j][i]::T for i=1:length(V[1]), j=1:length(V) ]
+    return [ v[i]::T for i=1:height, v in V ]
 end
-hcat(A::Vector...) = cat(A...; dims=Val(2)) # more special than SparseArrays's hcat
+hcat(A::Vector...) = _typed_hcat(promote_eltype(A...), A) # more special than SparseArrays's hcat
 
-function vcat(arrays::Vector{T}...) where T
-    n = 0
-    for a in arrays
-        n += length(a)
-    end
-    arr = Vector{T}(undef, n)
-    nd = 1
-    for a in arrays
-        na = length(a)
-        @assert nd + na <= 1 + length(arr) # Concurrent modification of arrays?
-        unsafe_copyto!(arr, nd, a, 1, na)
-        nd += na
-    end
-    return arr
-end
-vcat(A::Vector...) = cat(A...; dims=Val(1)) # more special than SparseArrays's vcat
+vcat(A::Vector...) = @inline _typed_vcat(promote_eltype(A...), A) # more special than SparseArrays's vcat
 
 _cat(n::Integer, x::Integer...) = reshape([x...], (ntuple(Returns(1), n-1)..., length(x)))
 
@@ -2463,6 +2545,8 @@ Return `nothing` if there is no such element.
 Indices or keys are of the same type as those returned by [`keys(A)`](@ref)
 and [`pairs(A)`](@ref).
 
+See also [`filterfirst`](@ref) to get the element instead of its index.
+
 # Examples
 ```jldoctest
 julia> A = [1, 4, 2, 2]
@@ -2509,15 +2593,17 @@ findfirst(::typeof(isone), r::OneTo) = isempty(r) ? nothing : oneunit(keytype(r)
 function findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::AbstractUnitRange{<:Integer}) where {T<:Integer}
     first(r) <= p.x <= last(r) || return nothing
     i1 = first(keys(r))
-    return i1 + oftype(i1, p.x - first(r))
+    return checked_add(i1, convert(typeof(i1), maybe_unsigned(p.x - first(r))))
 end
 
 function findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::StepRange{T,S}) where {T,S}
     isempty(r) && return nothing
     minimum(r) <= p.x <= maximum(r) || return nothing
-    d = p.x - first(r)
-    iszero(d % step(r)) || return nothing
-    return convert(keytype(r), d ÷ step(r) + 1)
+    f, h = first(r), step(r)
+    d = maybe_unsigned(h > zero(h) ? p.x - f : f - p.x)
+    n, m = divrem(d, uabs(h))
+    iszero(m) || return nothing
+    return checked_add(oneunit(keytype(r)), convert(keytype(r), n))
 end
 
 findfirst(::typeof(iszero), r::AbstractRange) = findfirst(==(zero(first(r))), r)
@@ -2999,7 +3085,7 @@ function filter(f, a::Array{T, N}) where {T, N}
 end
 
 function filter(f, a::AbstractArray)
-    (IndexStyle(a) != IndexLinear()) && return a[map(f, a)::AbstractArray{Bool}]
+    (IndexStyle(a) != IndexLinear()) && return a[map!(x -> f(x)::Bool, similar(a, Bool), a)]
 
     j = 1
     idxs = Vector{Int}(undef, length(a))
@@ -3047,6 +3133,37 @@ function filter!(f, a::AbstractVector)
     end
     return a
 end
+
+"""
+    filterfirst(f, itr)
+
+Get the first element of an iterable collection `itr` for which the
+predicate `f` returns `true`. Throw an `ArgumentError` if there is no such
+element, like [`first`](@ref) does for an empty collection; returning
+`nothing` would be ambiguous, since the element itself may be `nothing`.
+
+See also [`findfirst`](@ref) for the index of that element,
+[`Iterators.filter`](@ref).
+
+!!! compat "Julia 1.15"
+    This method requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> filterfirst(>=(5), 2:2:10)
+6
+
+julia> filterfirst(iseven, [1; 2; 3; 4])
+2
+
+julia> filterfirst(isuppercase, "hello World")
+'W': ASCII/Unicode U+0057 (category Lu: Letter, uppercase)
+
+julia> filterfirst(isodd, 2:2:10)
+ERROR: ArgumentError: collection must be non-empty
+```
+"""
+filterfirst(f, itr) = first(Iterators.filter(f, itr))
 
 """
     filter(f)
@@ -3238,7 +3355,7 @@ end
 end
 @eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}, l::Integer) where {T}
     dims = (Int(l),)
-    ref = _wrap(memoryref(m), (l,))
+    ref = _wrap(memoryref(m), dims)
     $(Expr(:new, :(Array{T, 1}), :ref, :dims))
 end
 @eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}) where {T}

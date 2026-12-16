@@ -1,9 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, unsafe_load, cglobal, generating_output, has_image_globalref,
+using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generating_output, has_image_globalref,
     PARTITION_MASK_KIND, PARTITION_KIND_GUARD, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
     BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction, is_some_imported,
-    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, abstract_eval_partition_load, userefs
+    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, binding_access_key, userefs,
+    MaybeCompressed
 using .Core: SimpleVector, CodeInfo
 
 function foreachgr(visit, src::CodeInfo)
@@ -56,7 +57,7 @@ end
 function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalidated_bpart::Core.BindingPartition, new_max_world::UInt)
     invalidate_all = false
     binding = convert(Core.Binding, gr)
-    if isdefined(method, :source)
+    if isdefined(method, :source) && isa(method.source, MaybeCompressed)
         src = _uncompressed_ir(method)
         invalidate_all = should_invalidate_code_for_globalref(gr, src)
     end
@@ -90,15 +91,13 @@ export_affecting_partition_flags(bpart::Core.BindingPartition) =
 function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt)
     gr = b.globalref
 
-    (_, (ib, ibpart)) = walk_binding_partition(b, invalidated_bpart, new_max_world)
-    (_, (nb, nbpart)) = walk_binding_partition(b, new_bpart, new_max_world+1)
+    (_, ileaf) = walk_binding_partition(b, invalidated_bpart, new_max_world, false)
+    (_, nleaf) = walk_binding_partition(b, new_bpart, new_max_world+1, false)
 
-    # `abstract_eval_partition_load` is the maximum amount of information that inference
-    # reads from a binding partition. If this information does not change - we do not need to
-    # invalidate any code that inference created, because we know that the result will not change.
-    need_to_invalidate_code =
-        abstract_eval_partition_load(nothing, ib, ibpart) !==
-        abstract_eval_partition_load(nothing, nb, nbpart)
+    # `binding_access_key` captures everything inference/codegen accesses about a binding partition.
+    # If this information does not change, we do not need to invalidate any code that inference created
+    # because we know that the result will not change.
+    need_to_invalidate_code = binding_access_key(ileaf) !== binding_access_key(nleaf)
 
     need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart) !==
                                 export_affecting_partition_flags(new_bpart)
@@ -106,6 +105,7 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     invalidated_any = false
     queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
     if need_to_invalidate_code
+        scan_pending_images!(b)
         if (b.flags & BINDING_FLAG_ANY_IMPLICIT_EDGES) != 0
             nmethods = ccall(:jl_module_scanned_methods_length, Csize_t, (Any,), gr.mod)
             for i = 1:nmethods
@@ -146,6 +146,12 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 latest_bpart = user_binding.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
                 is_some_implicit(binding_kind(latest_bpart)) || continue
+                # A partition starting past `new_max_world` was created during this invalidation:
+                # either this binding was already re-resolved (it reaches `b` through more than one
+                # `using`) and queued then with its partitions on both sides of the change, or a
+                # resolution materialized it just now and nothing compiled depends on it yet. Either
+                # way there is nothing left to do here, and `latest_bpart` is not the old partition.
+                latest_bpart.min_world > new_max_world && continue
                 new_bpart = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), user_binding, new_max_world)
                 if need_to_invalidate_code || new_bpart !== latest_bpart
                     push!(queued_bindings, (convert(Core.Binding, user_binding), latest_bpart, new_bpart))
@@ -162,23 +168,138 @@ end
 invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt) =
     invalidate_code_for_globalref!(convert(Core.Binding, gr), invalidated_bpart, new_bpart, new_max_world)
 
-function binding_was_invalidated(b::Core.Binding)
-    # At least one partition is required for invalidation
-    !isdefined(b, :partitions) && return false
-    b.partitions.min_world > unsafe_load(cglobal(:jl_require_world, UInt))
-end
-
-function scan_new_method!(method::Method, image_backedges_only::Bool)
+# Reconstruct, for a method whose source this process has not scanned yet, the invalidation
+# that a binding change would have triggered had this code been present when it happened.
+# Not every access records an edge (one inference left on the runtime path does not), so this
+# source scan is what covers them, and it must ask the same question the edge check asks:
+# `binding_changed_since_require_world`, not just "was this binding repartitioned".
+function scan_new_method!(method::Method, world::UInt, image_backedges_only::Bool)
     isdefined(method, :source) || return
+    isa(method.source, MaybeCompressed) || return
     if image_backedges_only && !has_image_globalref(method)
         return
     end
+    _scan_method_source!(method, world, image_backedges_only)
+end
+
+# Methods awaiting image binding backedges. While `image_deps_unreplaced` holds,
+# these backedges are unused. `scan_pending_images!` installs them when a binding
+# in a dependency image is replaced.
+mutable struct PendingImageScan
+    const image::UInt # linkage blob
+    const world::UInt
+    const methods::Vector{Method}
+    next::Union{PendingImageScan,Nothing}
+end
+mutable struct PendingImageScans
+    @atomic head::Union{PendingImageScan,Nothing}
+end
+const PENDING_IMAGE_SCANS = PendingImageScans(nothing)
+
+image_depends_on(image::UInt, blob::UInt) =
+    ccall(:jl_linkage_blob_dep_world, Csize_t, (Csize_t, Csize_t), image, blob) != 0
+
+# All images depend on `Main`. Scan methods that reference it at load time,
+# since changes to its bindings do not trigger image scans.
+names_main(method::Method) = method.module === Core.Main || !isa(method.source, String) ||
+    ccall(:jl_method_has_root, Cint, (Any, Any), method, Core.Main) != 0
+
+# Return whether the scan can be deferred, scanning methods that reference `Main` now.
+function defers_image_scan(method::Method, world::UInt)
+    isdefined(method, :source) || return false
+    isa(method.source, MaybeCompressed) || return false
+    has_image_globalref(method) || return false
+    names_main(method) || return true
+    _scan_method_source!(method, world, true)
+    return false
+end
+
+# Defer scans for this image's methods and methods from earlier images with code in this image.
+# Publish the pending scans before validating code or marking methods as scanned,
+# so binding replacement finds them. Recheck for replacements after publishing;
+# if a replacement already occurred, scan in full.
+function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::UInt)
+    deferred = Method[]
+    for item in internal_methods
+        if item isa Method && defers_image_scan(item, world)
+            push!(deferred, item)
+        end
+    end
+    earlier = nothing
+    for item in internal_methods
+        item isa CodeInstance || continue
+        method = get_ci_mi(item).def
+        method isa Method || continue
+        (method.did_scan_source & 0x1) == 0x0 || continue
+        external_blob_index(method) == image && continue
+        defers_image_scan(method, world) || continue
+        earlier === nothing && (earlier = IdSet{Method}())
+        method in earlier && continue
+        push!(earlier, method)
+        push!(deferred, method)
+    end
+    isempty(deferred) && return
+    push_pending_image_scan!(PendingImageScan(image, world, deferred, nothing))
+    for method in deferred
+        @atomic method.did_scan_source |= 0x1
+    end
+    ccall(:jl_linkage_blob_deps_replaced_locked, Cint, (Csize_t,), image) == 0 && return
+    world = get_world_counter()
+    for method in deferred
+        _scan_method_source!(method, world, false)
+    end
+    scan_new_methods!(internal_methods, world, false)
+    nothing
+end
+
+function push_pending_image_scan!(pending::PendingImageScan)
+    old = @atomic PENDING_IMAGE_SCANS.head
+    while true
+        pending.next = old
+        old, ok = @atomicreplace PENDING_IMAGE_SCANS.head old => pending
+        ok && break
+    end
+    nothing
+end
+
+# Install backedges for images that depend on the image containing `b`.
+# Called only by `invalidate_code_for_globalref!` under `world_counter_lock`.
+# Concurrent loads may enqueue scans after the drain; these remain pending until
+# the next invalidation.
+function scan_pending_images!(b::Core.Binding)
+    (@atomic PENDING_IMAGE_SCANS.head) === nothing && return
+    mod = b.globalref.mod
+    mod === Core.Main && return
+    blob = external_blob_index(mod)
+    blob == typemax(UInt) && return # no image was built against this module
+    pending = @atomicswap PENDING_IMAGE_SCANS.head = nothing
+    unrelated = nothing
+    while pending !== nothing
+        next = pending.next
+        if image_depends_on(pending.image, blob)
+            for method in pending.methods
+                _scan_method_source!(method, pending.world, true)
+            end
+        else
+            pending.next = unrelated
+            unrelated = pending
+        end
+        pending = next
+    end
+    while unrelated !== nothing
+        next = unrelated.next
+        push_pending_image_scan!(unrelated)
+        unrelated = next
+    end
+    nothing
+end
+
+function _scan_method_source!(method::Method, world::UInt, image_backedges_only::Bool)
     src = _uncompressed_ir(method)
-    mod = method.module
     foreachgr(src) do gr::GlobalRef
         b = convert(Core.Binding, gr)
-        if binding_was_invalidated(b)
-            # TODO: We could turn this into an addition if condition. For now, use it as a reasonably cheap
+        if binding_changed_since_require_world(b, world)
+            # TODO: We could turn this into an additional if condition. For now, use it as a reasonably cheap
             # additional consistency check
             @assert !image_backedges_only
             @atomic method.did_scan_source |= 0x4
@@ -188,14 +309,14 @@ function scan_new_method!(method::Method, image_backedges_only::Bool)
     @atomic method.did_scan_source |= 0x1
 end
 
-function scan_new_methods!(internal_methods::Vector{Any}, image_backedges_only::Bool)
+function scan_new_methods!(internal_methods::Vector{Any}, world::UInt, image_backedges_only::Bool)
     if image_backedges_only && generating_output(true)
         # Replacing image bindings is forbidden during incremental precompilation - skip backedge insertion
         return
     end
     for method in internal_methods
         if isa(method, Method)
-           scan_new_method!(method, image_backedges_only)
+            scan_new_method!(method, world, image_backedges_only)
         end
     end
 end

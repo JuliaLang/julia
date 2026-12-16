@@ -7,15 +7,15 @@ const STDLIBS = filter!(x -> isfile(joinpath(STDLIB_DIR, x, "src", "$(x).jl")), 
 
 const TESTNAMES = [
         "subarray", "core", "compiler", "compiler_extras", "worlds", "atomics",
-        "keywordargs", "numbers", "subtype",
-        "char", "strings", "triplequote", "unicode", "intrinsics",
+        "keywordargs", "numbers", "subtype", "typegroup",
+        "char", "strings", "triplequote", "unicode", "intrinsics", "apint",
         "dict", "hashing", "iobuffer", "staged", "offsetarray",
         "arrayops", "tuple", "reduce", "reducedim", "abstractarray",
         "intfuncs", "simdloop", "vecelement", "rational",
         "bitarray", "copy", "math", "fastmath", "functional", "iterators",
         "operators", "ordering", "path", "ccall", "parse", "loading", "gmp",
         "sorting", "spawn", "backtrace", "exceptions",
-        "file", "read", "version", "namedtuple",
+        "file", "read", "version", "namedtuple", "buildkitetestjson_tests",
         "mpfr", "broadcast", "complex",
         "floatapprox", "stdlib", "reflection", "regex", "float16",
         "combinatorics", "sysinfo", "env", "rounding", "ranges", "mod2pi",
@@ -24,18 +24,21 @@ const TESTNAMES = [
         "some", "meta", "stacktraces", "docs", "gc",
         "misc", "threads", "stress", "binaryplatforms","stdlib_dependencies", "atexit",
         "enums", "cmdlineargs", "int", "interpreter",
-        "checked", "bitset", "floatfuncs", "precompile", "relocatedepot",
+        "checked", "bitset", "floatfuncs", "precompile", "precompile_distributed",
+        "relocatedepot",
         "boundscheck", "error", "ambiguous", "cartesian", "osutils",
-        "channels", "iostream", "secretbuffer", "specificity",
+        "channels", "cancellation", "iostream", "secretbuffer", "specificity",
         "reinterpretarray", "syntax", "corelogging", "missing", "asyncmap",
         "smallarrayshrink", "opaque_closure", "filesystem", "download",
         "scopedvalues", "compileall", "rebinding",
         "faulty_constructor_method_should_not_cause_stack_overflows",
-        "JuliaSyntax", "JuliaLowering", "JuliaLowering_stdlibs",
+        "JuliaSyntax", "JuliaLowering", "jit",
+        "cgmemmgr",
 ]
 
 const INTERNET_REQUIRED_LIST = [
     "Artifacts",
+    "Compiler/extras/CompilerDevTools/testpkg", # resolves `Compiler` from the General registry
     "Downloads",
     "LazyArtifacts",
     "LibCURL",
@@ -80,7 +83,7 @@ function test_path(test)
 end
 
 """
-`(; tests, net_on, exit_on_error, seed) = choosetests(choices)` selects a set of tests to be
+`(; tests, net_on, exit_on_error, use_revise, buildroot, seed) = choosetests(choices)` selects a set of tests to be
 run. `choices` should be a vector of test names; if empty or set to
 `["all"]`, all tests are selected.
 
@@ -153,6 +156,7 @@ function choosetests(choices = [])
                       net_on = false,
                       exit_on_error = false,
                       use_revise = false,
+                      buildroot,
                       seed = UInt128(0))
         elseif startswith(t, "--")
             error("unknown option: $t")
@@ -189,7 +193,7 @@ function choosetests(choices = [])
 
     filtertests!(tests, "unicode", ["unicode/utf8"])
     filtertests!(tests, "strings", ["strings/basic", "strings/search", "strings/util",
-                   "strings/io", "strings/types", "strings/annotated"])
+                   "strings/io", "strings/types", "strings/annotated", "strings/stringview"])
     # do subarray before sparse but after linalg
     filtertests!(tests, "subarray")
     filtertests!(tests, "compiler", ["Compiler"])
@@ -204,6 +208,18 @@ function choosetests(choices = [])
         # Allow explicitly adding it for testing
         @warn "Skipping Profile tests because the architecture is ARM"
         filter!(x -> (x != "Profile"), tests)
+    end
+
+    # Avoid swapping during a full suite on small machines. Explicitly requested
+    # tests still run; measured x86-64 peaks are about 13 GiB and 9 GiB respectively.
+    # The other workers keep running beside them, so 16 GiB is too little for compileall.
+    memory_hungry = ("compileall" => 20, "jit" => 12) # minimum total memory, in GiB
+    total_gib = Sys.total_memory() / 2^30
+    too_hungry = [t for (t, gib) in memory_hungry if t in tests && !(t in choices) && total_gib < gib]
+    if !isempty(too_hungry)
+        @warn "Skipping tests [" * join(too_hungry, ", ") * "] because the host has only " *
+              "$(round(total_gib; digits=1)) GiB of memory (pass them by name to run them anyway)"
+        filter!(!in(too_hungry), tests)
     end
 
     if ccall(:jl_running_on_valgrind,Cint,()) != 0 && "rounding" in tests

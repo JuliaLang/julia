@@ -1,10 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Simple unit testing functionality:
+    Test
 
-* `@test`
-* `@test_throws`
+Unit testing. [`@test`](@ref) and [`@test_throws`](@ref) check results, and
+[`@testset`](@ref) groups tests and summarizes their results.
 
 All tests belong to a *test set*. There is a default, task-level
 test set that throws on the first failure. Users can choose to wrap
@@ -20,23 +20,21 @@ Environment variables:
 """
 module Test
 
-export @test, @test_throws, @test_broken, @test_skip,
-    @test_warn, @test_nowarn,
-    @test_logs, @test_deprecated
+export @inferred, @test, @test_broken, @test_deprecated, @test_logs, @test_nowarn,
+    @test_skip, @test_throws, @test_warn, @testset
 
-export @testset
-export @inferred
-export detect_ambiguities, detect_unbound_args, detect_closure_boxes, detect_closure_boxes_all_modules
-export GenericString, GenericSet, GenericDict, GenericArray, GenericOrder
+export detect_ambiguities, detect_closure_boxes, detect_closure_boxes_all_modules,
+    detect_unbound_args
+export GenericArray, GenericDict, GenericOrder, GenericSet, GenericString
 export TestSetException
-export TestLogger, LogRecord
+export LogRecord, TestLogger
 
 using Random
 using Random: AbstractRNG, default_rng
 using InteractiveUtils: gen_call_with_extracted_types
-using Base: typesplit, remove_linenums!
+using Base: mapany, quoted, remove_linenums!, typesplit
 using Serialization: Serialization
-using Base.ScopedValues: LazyScopedValue, ScopedValue, @with
+using Base.ScopedValues: @with, LazyScopedValue, ScopedValue
 
 const global_fail_fast = OncePerProcess{Bool}() do
     return Base.get_bool_env("JULIA_TEST_FAILFAST", false)
@@ -45,12 +43,14 @@ end
 #-----------------------------------------------------------------------
 
 # Backtrace utility functions
+const BacktraceVector = AbstractVector{<:Union{Ptr{Nothing},Base.InterpreterIP}}
+
 function ip_has_file_and_func(ip, file, funcs)
     return any(fr -> (in_file(fr, file) && fr.func in funcs), StackTraces.lookup(ip))
 end
 in_file(frame, file) = string(frame.file) == file
 
-function test_location(bt, file_ts, file_t)
+function test_location(bt::BacktraceVector, file_ts, file_t)
     if (isnothing(file_ts) || isnothing(file_t))
         return macrocall_location(bt, something(file_ts, @__FILE__))
     else
@@ -58,14 +58,14 @@ function test_location(bt, file_ts, file_t)
     end
 end
 
-function test_callsite(bt, file_ts, file_t)
+function test_callsite(bt::BacktraceVector, file_ts, file_t)
     # We avoid duplicate calls to `StackTraces.lookup`, as it is an expensive call.
     # For that, we retrieve locations from lower to higher stack elements
     # and only traverse parts of the backtrace which we haven't traversed before.
     # The order will always be <internal functions> -> `@test` -> `@testset`.
     internal = @something(macrocall_location(bt, @__FILE__), return nothing)
-    test = internal - 1 + @something(findfirst(ip -> any(frame -> in_file(frame, file_t), StackTraces.lookup(ip)), @view bt[internal:end]), return nothing)
-    testset = test - 1 + @something(macrocall_location(@view(bt[test:end]), file_ts), return nothing)
+    test = @something(findnext(ip -> any(frame -> in_file(frame, file_t), StackTraces.lookup(ip)), bt, internal), return nothing)
+    testset = test - 1 + @something(testset_location(@view(bt[test:end]), file_ts), return nothing)
 
     # If stacktrace locations differ, include frames until the `@testset` appears.
     test != testset && return testset
@@ -74,23 +74,32 @@ function test_callsite(bt, file_ts, file_t)
     # or if `@test` occurred in a function that has been inlined in the testset.
     frames = StackTraces.lookup(bt[testset])
     outer_frame = findfirst(frame -> in_file(frame, file_ts) && frame.func == Symbol("macro expansion"), frames)
-    isnothing(outer_frame) && return nothing
     # The `@test` call occurred directly in scope of a `@testset`.
     # The __source__ from `@test` will be printed in the test message upon failure.
     # There is no need to include more frames, but always include at least the internal macrocall location in the stacktrace.
-    in_file(frames[outer_frame], file_t) && return internal
-    # The `@test` call was inlined, so we still need to include the callsite.
+    !isnothing(outer_frame) && in_file(frames[outer_frame], file_t) && return internal
+    # The `@test` call was inlined (or the `@testset` has no macro expansion frame),
+    # so we still need to include the callsite.
     return testset
 end
 
-macrocall_location(bt, file) = findfirst(ip -> ip_has_file_and_func(ip, file, (Symbol("macro expansion"),)), bt)
+macrocall_location(bt::BacktraceVector, file) = findfirst(ip -> ip_has_file_and_func(ip, file, (Symbol("macro expansion"),)), bt)
 
-function scrub_backtrace(bt, file_ts, file_t)
+testset_location(bt::BacktraceVector, file_ts) =
+    @something(macrocall_location(bt, file_ts),
+               findfirst(ip -> any(frame -> in_file(frame, file_ts), StackTraces.lookup(ip)), bt),
+               return nothing)
+
+function scrub_backtrace(bt::BacktraceVector, file_ts, file_t)
     do_test_ind = findfirst(ip -> ip_has_file_and_func(ip, @__FILE__, (:do_test, :do_test_throws)), bt)
     if do_test_ind !== nothing && length(bt) > do_test_ind
         bt = bt[do_test_ind + 1:end]
     end
     stop_at = test_location(bt, file_ts, file_t)
+    if isnothing(stop_at)
+        driver = findlast(ip -> any(Base.is_driver_entry, StackTraces.lookup(ip)), bt)
+        isnothing(driver) || (stop_at = driver - 1)
+    end
     !isnothing(stop_at) && !isempty(bt) && return bt[1:stop_at]
     return bt
 end
@@ -123,8 +132,12 @@ struct Pass <: Result
     value
     source::Union{Nothing,LineNumberNode}
     message_only::Bool
-    function Pass(test_type::Symbol, orig_expr, data, thrown, source::Union{Nothing,LineNumberNode}=nothing, message_only::Bool=false)
-        return new(test_type, orig_expr, data, thrown, source, message_only)
+    function Pass(
+            test_type::Symbol, orig_expr, data, value,
+            source::Union{Nothing,LineNumberNode}=nothing, message_only::Bool=false
+        )
+        @nospecialize orig_expr data value
+        return new(test_type, orig_expr, data, value, source, message_only)
     end
 end
 
@@ -174,7 +187,7 @@ Fail(test_type::Symbol, orig_expr, data, value, source::LineNumberNode, message_
 function Base.show(io::IO, t::Fail)
     printstyled(io, "Test Failed"; bold=true, color=Base.error_color())
     print(io, " at ")
-    printstyled(io, something(t.source.file, :none), ":", t.source.line, "\n"; bold=true, color=:default)
+    printstyled(io, something(extract_file(t.source), "none"), ":", t.source.line, "\n"; bold=true, color=:default)
     print(io, "  Expression: ", t.orig_expr)
     value, data = t.value, t.data
     if t.test_type === :test_throws_wrong
@@ -236,7 +249,7 @@ struct Error <: Result
         @nospecialize orig_expr value
         bt_str = ""
         if !isnothing(excs)
-            if test_type === :test_error
+            if test_type === :test_error || test_type === :nontest_error
                 excs = scrub_exc_stack(excs, nothing, extract_file(source))
             end
             if test_type === :test_error || test_type === :nontest_error
@@ -285,7 +298,7 @@ function Base.show(io::IO, t::Error)
     end
     printstyled(io, "Error During Test"; bold=true, color=Base.error_color())
     print(io, " at ")
-    printstyled(io, something(t.source.file, :none), ":", t.source.line, "\n"; bold=true, color=:default)
+    printstyled(io, something(extract_file(t.source), "none"), ":", t.source.line, "\n"; bold=true, color=:default)
     if t.test_type === :test_nonbool
         println(io, "  Expression evaluated to non-Boolean")
         println(io, "  Expression: ", t.orig_expr)
@@ -299,6 +312,9 @@ function Base.show(io::IO, t::Error)
         # A test that was expected to fail did not
         println(io, " Unexpected Pass")
         println(io, " Expression: ", t.orig_expr)
+        if t.context !== nothing
+            println(io, "    Context: ", t.context)
+        end
         print(io, " Got correct result, please change to @test if no longer broken.")
     elseif t.test_type === :nontest_error
         # we had an error outside of a @test
@@ -306,7 +322,7 @@ function Base.show(io::IO, t::Error)
         # Capture error message and indent to match
         join(io, ("  " * line for line in filter!(!isempty, split(t.backtrace, "\n"))), "\n")
     end
-    if t.context !== nothing
+    if t.context !== nothing && t.test_type !== :test_unbroken
         print(io, "\n     Context: ", t.context)
     end
 end
@@ -368,33 +384,35 @@ struct Threw <: ExecutionResult
     source::LineNumberNode
 end
 
-function eval_test_comparison(comparison::Expr, quoted::Expr, source::LineNumberNode, negate::Bool=false)
+function eval_test_comparison(comparison::Expr, ops::Vector{Any}, source::LineNumberNode, negate::Bool=false)
     comparison.head === :comparison || throw(ArgumentError("$comparison is not a comparison expression"))
     comparison_args = comparison.args
-    quoted_args = quoted.args
     n = length(comparison_args)
     kw_suffix = ""
 
     res = true
-    i = 1
-    while i < n
+    for i = 1:2:n - 2
         a, op, b = comparison_args[i], comparison_args[i+1], comparison_args[i+2]
         if res
+            # chained comparisons stop running at the first `false`
             res = op(a, b)
         end
-        quoted_args[i] = a
-        quoted_args[i+2] = b
-        i += 2
     end
 
+    for i = 1:2:n
+        comparison_args[i] = quoted(comparison_args[i])
+    end
+    for i = 2:2:n
+        comparison_args[i] = ops[i]
+    end
     if negate
         res = !res
-        quoted = Expr(:call, :!, quoted)
+        comparison = Expr(:call, :!, comparison)
     end
 
     Returned(res,
              # stringify arguments in case of failure, for easy remote printing
-             res === true ? quoted : sprint(print, quoted, context=(:limit => true)) * kw_suffix,
+             res === true ? comparison : sprint(print, comparison, context=(:limit => true)) * kw_suffix,
              source)
 end
 
@@ -404,18 +422,16 @@ function eval_test_function(func, args, kwargs, quoted_func::Union{Expr,Symbol},
     # Create "Evaluated" expression which looks like the original call but has all of
     # the arguments evaluated
     kw_suffix = ""
+    quoted_args = mapany(quoted, args)
     if quoted_func === :≈ && !res
         kw_suffix = " ($(join(["$k=$v" for (k, v) in kwargs], ", ")))"
-        quoted_args = args
-    elseif isempty(kwargs)
-        quoted_args = args
-    else
-        kwargs_expr = Expr(:parameters, [Expr(:kw, k, v) for (k, v) in kwargs]...)
-        quoted_args = [kwargs_expr, args...]
+    elseif !isempty(kwargs)
+        kwargs_expr = Expr(:parameters, Any[Expr(:kw, k, quoted(v)) for (k, v) in kwargs]...)
+        pushfirst!(quoted_args, kwargs_expr)
     end
 
     # Properly render broadcast function call syntax, e.g. `(==).(1, 2)` or `Base.:(==).(1, 2)`.
-    quoted = if isa(quoted_func, Expr) && quoted_func.head === :. && length(quoted_func.args) == 1
+    callexpr = if isa(quoted_func, Expr) && quoted_func.head === :. && length(quoted_func.args) == 1
         Expr(:., quoted_func.args[1], Expr(:tuple, quoted_args...))
     else
         Expr(:call, quoted_func, quoted_args...)
@@ -423,12 +439,12 @@ function eval_test_function(func, args, kwargs, quoted_func::Union{Expr,Symbol},
 
     if negate
         res = !res
-        quoted = Expr(:call, :!, quoted)
+        callexpr = Expr(:call, :!, callexpr)
     end
 
     Returned(res,
              # stringify arguments in case of failure, for easy remote printing
-             res === true ? quoted : sprint(print, quoted, context=(:limit => true)) * kw_suffix,
+             res === true ? callexpr : sprint(print, callexpr, context=(:limit => true)) * kw_suffix,
              source)
 end
 
@@ -440,9 +456,9 @@ const comparison_prec = Base.operator_precedence(:(==))
 Preprocess test expressions of function calls with trailing keyword arguments
 so that e.g. `@test a ≈ b atol=ε` means `@test ≈(a, b, atol=ε)`.
 """
-test_expr!(m, ex) = ex
+test_expr!(_m, @nospecialize(ex)) = ex
 
-function test_expr!(m, ex, kws...)
+function test_expr!(m, @nospecialize(ex), kws...)
     @label fail begin
         ex isa Expr && ex.head === :call || break fail
         for kw in kws
@@ -532,10 +548,11 @@ Test Passed
 """
 macro test(ex, kws...)
     # Collect the broken/skip/context keywords and remove them from the rest of keywords
-    broken = [kw.args[2] for kw in kws if kw.args[1] === :broken]
-    skip = [kw.args[2] for kw in kws if kw.args[1] === :skip]
-    context = [kw.args[2] for kw in kws if kw.args[1] === :context]
-    kws = filter(kw -> kw.args[1] ∉ (:skip, :broken, :context), kws)
+    iskw(kw, name) = Meta.isexpr(kw, :(=)) && kw.args[1] === name
+    broken = [kw.args[2] for kw in kws if iskw(kw, :broken)]
+    skip = [kw.args[2] for kw in kws if iskw(kw, :skip)]
+    context = [kw.args[2] for kw in kws if iskw(kw, :context)]
+    kws = filter(kw -> !any(name -> iskw(kw, name), (:skip, :broken, :context)), kws)
     # Validation of broken/skip/context keywords
     for (kw, name) in ((broken, :broken), (skip, :skip), (context, :context))
         if length(kw) > 1
@@ -653,6 +670,10 @@ function _should_escape_call(@nospecialize ex)
     return length(args) > 0
 end
 
+# Convert any splattable keyword argument group into an iterator over Pairs.
+# We can't use `pairs(kw)` because that fails for e.g. `kw = [(:atol, 0.1)]`
+_to_pair_iterator(; kw...) = (k => v for (k, v) in kw)
+
 # Escapes all of the positional arguments and keywords of a function such that we can call
 # the function at runtime.
 function _escape_call(@nospecialize ex)
@@ -707,7 +728,8 @@ function _escape_call(@nospecialize ex)
             if isa(kw, Expr) && kw.head === :kw
                 push!(escaped_kwargs, Expr(:call, :(=>), QuoteNode(kw.args[1]), esc(kw.args[2])))
             elseif isa(kw, Expr) && kw.head === :...
-                push!(escaped_kwargs, Expr(:..., esc(kw.args[1])))
+                kw_splatted = Expr(:..., esc(kw.args[1]))
+                push!(escaped_kwargs, Expr(:..., Expr(:call, _to_pair_iterator, Expr(:parameters, kw_splatted))))
             elseif isa(kw, Expr) && kw.head === :.
                 push!(escaped_kwargs, Expr(:call, :(=>), QuoteNode(kw.args[2].value), esc(Expr(:., kw.args[1], QuoteNode(kw.args[2].value)))))
             elseif isa(kw, Symbol)
@@ -730,11 +752,11 @@ end
 # evaluate each term in the comparison individually so the results
 # can be displayed nicely.
 function get_test_result(ex, source)
-    negate = QuoteNode(false)
+    negate = false
     orig_ex = ex
     # Evaluate `not` wrapped functions separately for pretty-printing failures
     if isa(ex, Expr) && ex.head === :call && length(ex.args) == 2 && ex.args[1] === :!
-        negate = QuoteNode(true)
+        negate = true
         ex = ex.args[2]
     end
     # Normalize non-dot comparison operator calls to :comparison expressions
@@ -751,12 +773,11 @@ function get_test_result(ex, source)
         ex = Expr(:comparison, ex.args[1], ex.head, ex.args[2])
     end
     if isa(ex, Expr) && ex.head === :comparison
-        # pass all terms of the comparison to `eval_test_comparison`, as a tuple
-        escaped_terms = [esc(arg) for arg in ex.args]
-        quoted_terms = [QuoteNode(arg) for arg in ex.args]
+        # pass all terms of the comparison to `eval_test_comparison`, as a list
+        escaped_terms = Any[esc(arg) for arg in ex.args]
         testret = :(eval_test_comparison(
             Expr(:comparison, $(escaped_terms...)),
-            Expr(:comparison, $(quoted_terms...)),
+            $(ex.args),
             $(QuoteNode(source)),
             $negate,
         ))
@@ -904,7 +925,7 @@ a matching function, or a value.
     The ability to specify anything other than a type or a value as `exception` requires Julia v1.8 or later.
 
 !!! compat "Julia 1.13"
-    The three-argument form `@test_throws extype pattern expr` requires Julia v1.12 or later.
+    The three-argument form `@test_throws extype pattern expr` requires Julia v1.13 or later.
 
 !!! compat "Julia 1.14"
     The `context` keyword argument requires at least Julia 1.14.
@@ -1345,10 +1366,10 @@ end
 # Format the expected warning pattern for display
 # For literals (String, Regex), show the value with matching method
 # For expressions (Function, etc.), show the original expression
-_format_warn_msg(expr, s::AbstractString) = repr(s) * " (occursin)"
-_format_warn_msg(expr, s::Regex) = repr(s) * " (occursin)"
-_format_warn_msg(expr, s::Function) = string(_remove_linenums(expr))
-_format_warn_msg(expr, S::Union{AbstractArray,Tuple}) = string(_remove_linenums(expr)) * " (all, occursin)"
+_format_warn_msg(_expr, s::AbstractString) = repr(s) * " (occursin)"
+_format_warn_msg(_expr, s::Regex) = repr(s) * " (occursin)"
+_format_warn_msg(expr, ::Function) = string(_remove_linenums(expr))
+_format_warn_msg(expr, ::Union{AbstractArray,Tuple}) = string(_remove_linenums(expr)) * " (all, occursin)"
 
 _remove_linenums(x) = x
 function _remove_linenums(ex::Expr)
@@ -1357,9 +1378,9 @@ function _remove_linenums(ex::Expr)
         if length(args) == 1
             return _remove_linenums(args[1])
         end
-        return Expr(ex.head, map(_remove_linenums, args)...)
+        return Expr(ex.head, mapany(_remove_linenums, args)...)
     end
-    return Expr(ex.head, map(_remove_linenums, ex.args)...)
+    return Expr(ex.head, mapany(_remove_linenums, ex.args)...)
 end
 
 #-----------------------------------------------------------------------
@@ -1446,8 +1467,8 @@ end
 
 # Records nothing, and throws an error immediately whenever a Fail or
 # Error occurs. Takes no action in the event of a Pass or Broken result
-record(ts::FallbackTestSet, t::Union{Pass, Broken}) = t
-function record(ts::FallbackTestSet, t::Union{Fail, Error})
+record(::FallbackTestSet, t::Union{Pass, Broken}) = t
+function record(::FallbackTestSet, t::Union{Fail, Error})
     println(t)
     throw(FallbackTestSetException("There was an error during testing"))
 end
@@ -1540,7 +1561,7 @@ function DefaultTestSet(desc::AbstractString;
         time_start, rng, 0, 0., 0x00, ReentrantLock(), Any[])
 end
 extract_file(source::LineNumberNode) = extract_file(source.file)
-extract_file(file::Symbol) = string(file)
+extract_file(file::Symbol) = file === Symbol("") ? nothing : string(file)
 extract_file(::Nothing) = nothing
 
 struct FailFastError <: Exception end
@@ -1867,7 +1888,7 @@ function get_alignment(ts::DefaultTestSet, depth::Int)
     child_widths = map(t->get_alignment(t, depth+1), ts.results)
     return max(ts_width, maximum(child_widths))
 end
-get_alignment(ts, depth::Int) = 0
+get_alignment(@nospecialize(_ts), _depth::Int) = 0
 
 """
     format_duration(::AbstractTestSet)
@@ -2087,12 +2108,13 @@ parent test set (with the context object appended to any failing tests.)
 !!! compat "Julia 1.13"
     Context is shown when a test errors since Julia 1.13.
 
-# Special implicit world age increment for `@testset begin`
+# Special implicit world age increment for `@testset begin` and `@testset for`
 
-World age inside `@testset begin` increments implicitly after every statement.
-This matches the behavior of ordinary toplevel code, but not that of ordinary
-`begin/end` blocks, i.e. with respect to world age, `@testset begin` behaves
-as if the body of the `begin/end` block was written at toplevel.
+World age inside `@testset begin` and inside the loop body of `@testset for`
+increments implicitly after every statement. This matches the behavior of
+ordinary toplevel code, but not that of ordinary `begin/end` blocks or `for`
+loops, i.e. with respect to world age, `@testset begin` and `@testset for`
+behave as if their bodies were written at toplevel.
 
 ## Examples
 ```jldoctest
@@ -2132,7 +2154,7 @@ macro testset(args...)
     if tests.head === :for
         return testset_forloop(args, tests, __source__)
     elseif tests.head === :let
-        return testset_context(args, tests, __source__)
+        return testset_context(args, tests)
     else
         return testset_beginend_call(args, tests, __source__)
     end
@@ -2141,14 +2163,14 @@ end
 trigger_test_failure_break(@nospecialize(err)) =
     ccall(:jl_test_failure_breakpoint, Cvoid, (Any,), err)
 
-is_failfast_error(err::FailFastError) = true
+is_failfast_error(::FailFastError) = true
 is_failfast_error(err::LoadError) = is_failfast_error(err.error) # handle `include` barrier
-is_failfast_error(err) = false
+is_failfast_error(@nospecialize _) = false
 
 """
 Generate the code for an `@testset` with a `let` argument.
 """
-function testset_context(args, ex, source)
+function testset_context(args, ex)
     desc, testsettype, options = parse_testset_args(args[1:end-1])
     if desc !== nothing || testsettype !== nothing
         # Reserve this syntax if we ever want to allow this, but for now,
@@ -2310,7 +2332,7 @@ function testset_forloop(args, testloop, source)
 
     # Uses a similar block as for `@testset`, except that it is
     # wrapped in the outer loop provided by the user
-    tests = testloop.args[2]
+    tests = insert_toplevel_latestworld(testloop.args[2])
     blk = quote
         _check_testset($testsettype, $(QuoteNode(testsettype.args[1])))
         ts = if ($testsettype === $DefaultTestSet) && $(isa(source, LineNumberNode))
@@ -2571,8 +2593,12 @@ function _inferred(ex, mod, allow = :(Union{}))
                         inftype = Base.infer_return_type($(esc(ex.args[1])), Base.typesof(args...))
                     end
                 end)
-                rettype = result isa Type ? Type{result} : typeof(result)
-                rettype <: allow || rettype == typesplit(inftype, allow) || error("return type $rettype does not match inferred return type $inftype")
+                rettype = Core.Typeof(result)
+                infsplit = typesplit(inftype, allow)
+                # a type-valued result also matches an inference of its `==`-class `Type{result}`
+                rettype <: allow || rettype == infsplit ||
+                    (result isa Type && Type{result} == infsplit) ||
+                    error("return type $rettype does not match inferred return type $inftype")
                 result
             end
         end
@@ -2591,9 +2617,7 @@ function is_in_mods(m::Module, recursive::Bool, mods)
 end
 
 """
-    detect_ambiguities(mod1, mod2...; recursive=false,
-                                      ambiguous_bottom=false,
-                                      allowed_undefineds=nothing)
+    detect_ambiguities(mod1, mod2...; recursive=false, ambiguous_bottom=false)
 
 Return a vector of `(Method,Method)` pairs of ambiguous methods
 defined in the specified modules.
@@ -2603,11 +2627,8 @@ Use `recursive=true` to test in all submodules.
 `Union{}` type parameters are included; in most cases you probably
 want to set this to `false`. See [`Base.isambiguous`](@ref).
 
-See [`Test.detect_unbound_args`](@ref) for an explanation of
-`allowed_undefineds`.
-
-!!! compat "Julia 1.8"
-    `allowed_undefineds` requires at least Julia 1.8.
+The keyword argument `allowed_undefineds` is accepted for compatibility
+but ignored; see [`Test.detect_unbound_args`](@ref).
 """
 function detect_ambiguities(mods::Module...;
                             recursive::Bool = false,
@@ -2654,6 +2675,9 @@ code, paired with the boxed variable names. Variable names are `:unknown` when a
 slot name cannot be resolved.
 
 See also [`detect_closure_boxes_all_modules`](@ref) to check all loaded modules.
+
+!!! compat "Julia 1.14"
+    This method requires Julia 1.14 or later.
 """
 function detect_closure_boxes(mods::Module...)
     @nospecialize
@@ -2689,7 +2713,7 @@ function detect_closure_boxes(mods::Module...)
     world = Base.get_world_counter()
     matches = Any[]
     function is_active_method(m::Method)
-        minworld, maxworld = Core.Compiler.ReinferUtils.verify_invokesig(m.sig, m, world, matches)
+        minworld, maxworld = Core.Compiler.ReinferUtils.verify_invokesig(m.sig, m, world, matches, #=image=#typemax(UInt))
         return minworld <= world <= maxworld
     end
 
@@ -2724,56 +2748,129 @@ function detect_closure_boxes(mods::Module...)
 end
 
 """
-    ()
+    detect_closure_boxes_all_modules()
 
 Return a sorted `Vector{Pair{Method, Vector{Symbol}}}` of all methods in currently
 loaded modules that allocate `Core.Box` in their lowered code.
 
 See also [`detect_closure_boxes`](@ref) to check specific modules.
+
+!!! compat "Julia 1.14"
+    This method requires Julia 1.14 or later.
 """
 detect_closure_boxes_all_modules() = detect_closure_boxes(Base.loaded_modules_array()...)
 
 """
-    detect_unbound_args(mod1, mod2...; recursive=false, allowed_undefineds=nothing)
+    detect_unbound_args(mod1, mod2...; recursive=false, ambiguous_bottom=false)
 
-Return a vector of `Method`s which may have unbound type parameters.
+Return a vector of `Method`s which may have unbound type parameters: some
+call matching the method's signature does not pin every static parameter to
+a definite value, so reading such a parameter in the method body may throw an
+`UndefVarError`.
 Use `recursive=true` to test in all submodules.
 
-By default, any undefined symbols trigger a warning. This warning can
-be suppressed by supplying a collection of `GlobalRef`s for which
-the warning can be skipped. For example, setting
+`ambiguous_bottom` controls whether parameters left unbound only by calls
+with `Union{}` type parameters are included, such as `T` in
+`f(::Type{<:T}) where {T}` for the call `f(Union{})`, or in
+`f(::Vector{<:T}) where {T}` for a `Vector{Union{}}` argument; in most cases
+you probably want to leave this `false`. See [`Test.detect_ambiguities`](@ref).
 
-```
-allowed_undefineds = Set([GlobalRef(Base, :active_repl),
-                          GlobalRef(Base, :active_repl_backend)])
-```
+The check is a conservative static approximation of how subtyping assigns
+static parameters, so a reported method may in practice never see the calls
+that leave the parameter unbound. A parameter that some matching call can
+pin only as `T == Union{}`, by absorbing a `Union` arm (such as
+`f(::Vector{Union{Nothing, T}}) where {T<:Real}` called with a
+`Vector{Nothing}`), is deliberately reported as well. Methods are not reported when those calls
+are provably shadowed by a more specific method: a definition like
+`f(::Type{Union{}})` covers the `Union{}` argument that would leave `T`
+unbound in `f(::Type{<:T}) where {T}`, and a zero-argument fallback covers
+the empty call that would leave `T` unbound in `f(x::T...) where {T}`.
+Methods are also not reported when none of the possibly-unbound parameters
+is read in the method's lowered body (querying a parameter with
+`@isdefined` does not count as a read, since it cannot throw).
 
-would suppress warnings about `Base.active_repl` and
-`Base.active_repl_backend`.
+The keyword argument `allowed_undefineds` is accepted for compatibility
+but ignored.
 
-!!! compat "Julia 1.8"
-    `allowed_undefineds` requires at least Julia 1.8.
+!!! compat "Julia 1.12"
+    Before Julia 1.12, these functions printed a message for each undefined
+    name found while scanning the given modules, and `allowed_undefineds`
+    (a collection of `GlobalRef`s, added in Julia 1.8) suppressed it for the
+    listed names. Since Julia 1.12 they no longer scan module bindings, so
+    `allowed_undefineds` has no effect.
+
+!!! compat "Julia 1.14"
+    `ambiguous_bottom` requires at least Julia 1.14.
 """
 function detect_unbound_args(mods...;
                              recursive::Bool = false,
+                             ambiguous_bottom::Bool = false,
                              allowed_undefineds=nothing)
     @nospecialize mods
+    inhabited_params = !ambiguous_bottom
     ambs = Set{Method}()
     mods = Module[mods...]
+    world = Base.get_world_counter()
     function examine(mt::Core.MethodTable)
         for m in Base.MethodList(mt)
             is_in_mods(parentmodule(m), recursive, mods) || continue
-            has_unbound_vars(m.sig) || continue
+            idxs = unbound_sparams(m.sig, inhabited_params)
+            isempty(idxs) && continue
             tuple_sig = Base.unwrap_unionall(m.sig)::DataType
+            params = tuple_sig.parameters
+            # The calls that leave a parameter unbound may all dispatch to
+            # more specific methods, making the unboundness unreachable.
+            # Verify which of the two shadowable call classes are covered,
+            # then re-check unboundness under those assumptions.
+            nonempty_vararg = false
             if Base.isvatuple(tuple_sig)
-                params = tuple_sig.parameters[1:(end - 1)]
-                tuple_sig = Base.rewrap_unionall(Tuple{params...}, m.sig)
-                world = Base.get_world_counter()
-                mf = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tuple_sig, nothing, world)
-                if mf !== nothing && mf !== m && mf.sig <: tuple_sig
-                    continue
+                # a trailing Vararg leaves its element variables unbound only
+                # for zero-length matches; remove Vararg and compute dispatch.
+                # compute type-intersect of sig with `NTuple{Any, nparams - 1}`:
+                short_sig = Base.rewrap_unionall(Tuple{params[1:(end - 1)]...}, m.sig)
+                mf = Base._which(short_sig; world, raise=false)
+                if mf !== nothing && mf.method !== m && Base.morespecific(mf.method, m)
+                    nonempty_vararg = true
                 end
             end
+            # the where-chain binders, aligned with the `static_parameter` numbering used in `idxs`
+            sig_vars = TypeVar[]
+            let body = m.sig
+                while body isa UnionAll
+                    push!(sig_vars, body.var)
+                    body = body.body
+                end
+            end
+            shadowed_slots = Int[]
+            for i in eachindex(params)
+                # a `Type{S}` argument (with type `S`) may bind `S = Union{}` — which does not constrain
+                # TypeVar internal to `S`, unless we later identify a covering method for that dispatch
+                v = type_slot_var(params[i])
+                v === nothing && continue
+                # the re-check consumes a shadowed slot only through a
+                # `MATCH_INHABITED` `constrains_var` on the slot variable's bound, so a
+                # slot that cannot pin any possibly-unbound parameter that
+                # way needs no method-table probe (`idxs` is a superset of
+                # the parameters still unbound under `nonempty_vararg`)
+                any(idx -> (var = sig_vars[idx];
+                            v !== var && Base.Compiler.constrains_var(var, v.ub, Core.Compiler.MATCH_INHABITED, false, inhabited_params)),
+                    idxs) || continue
+                bot_params = Any[params...]
+                bot_params[i] = Type{Union{}}
+                bot_sig = Base.rewrap_unionall(Tuple{bot_params...}, m.sig)
+                mf = Base._which(bot_sig; world, raise=false)
+                if mf !== nothing && mf.method !== m && Base.morespecific(mf.method, m)
+                    push!(shadowed_slots, i)
+                end
+            end
+            # re-check unboundness under the verified assumptions
+            if nonempty_vararg || !isempty(shadowed_slots)
+                idxs = unbound_sparams(m.sig, inhabited_params, nonempty_vararg, shadowed_slots)
+                isempty(idxs) && continue
+            end
+            # unboundness only matters if the body actually reads one of the
+            # possibly-unbound parameters
+            reads_sparams(m, idxs) || continue
             push!(ambs, m)
         end
     end
@@ -2781,12 +2878,64 @@ function detect_unbound_args(mods...;
     return collect(ambs)
 end
 
-function has_unbound_vars(@nospecialize sig)
-    while sig isa UnionAll
-        var = sig.var
-        sig = sig.body
-        if !Core.Compiler.constrains_param(var, sig, #=covariant=#true, #=type_constrains=#true)
-            return true
+# The `Type{S}`-valued argument slots recognized by the `Union{}`-shadowing
+# rescue in `detect_unbound_args`: either a slot-local range
+# (`Type{S} where S<:UB`) or a plain method parameter (`Type{S}` with `S`
+# bound in the signature's `where` chain). Returns `S`, or `nothing`.
+function type_slot_var(@nospecialize(p))
+    if p isa UnionAll && Base.isTypeEq(p.body) && Base.type_parameter(p.body) === p.var
+        return p.var
+    elseif Base.isTypeEq(p)
+        q = Base.type_parameter(p)
+        q isa TypeVar && return q
+    end
+    return nothing
+end
+
+# The 1-based positions in the signature's `where` chain of parameters that
+# some matching call may leave unbound.
+# - `inhabited_params` assumes no invariant type parameter of the arguments is `Union{}`;
+# - `nonempty_vararg` assumes the signature's trailing `Vararg` matches at least one argument;
+# - `shadowed_slots` lists `Type{S}` argument positions whose `Union{}` member never reaches this method.
+function unbound_sparams(@nospecialize(sig), inhabited_params::Bool, nonempty_vararg::Bool=false,
+                         shadowed_slots::Vector{Int}=Int[])
+    idxs = Int[]
+    params = isempty(shadowed_slots) ? Core.svec() :
+        (Base.unwrap_unionall(sig)::DataType).parameters
+    body = sig
+    i = 0
+    while body isa UnionAll
+        i += 1
+        var = body.var
+        body = body.body
+        Base.Compiler.constrains_var(var, body, Core.Compiler.MATCH_TYPEOF, nonempty_vararg, inhabited_params) && continue
+        pinned = false
+        for j in shadowed_slots
+            # any non-`Union{}` value of this slot's `Type` parameter pins
+            # `var` if it occurs invariantly below a constructor of its bound
+            v = type_slot_var(params[j])::TypeVar
+            if v !== var && Base.Compiler.constrains_var(var, v.ub, Core.Compiler.MATCH_INHABITED, false, inhabited_params)
+                pinned = true
+                break
+            end
+        end
+        pinned || push!(idxs, i)
+    end
+    return idxs
+end
+
+# Whether the lowered body of `m` reads any of the static parameters whose
+# indices are in `idxs`.
+function reads_sparams(m::Method, idxs::Vector{Int})
+    isdefined(m, :source) || return true
+    src = Base.uncompressed_ir(m)
+    maybeundef = BitSet(idxs)
+    for stmt in src.code
+        if Meta.isexpr(stmt, :static_parameter)
+            read = stmt.args[1]::Int
+            if read in maybeundef
+                return true
+            end
         end
     end
     return false
@@ -2864,7 +3013,6 @@ struct GenericOrder{T}
 end
 Base.isless(x::GenericOrder, y::GenericOrder) = isless(x.val,y.val)
 
-Base.keys(a::GenericArray) = keys(a.a)
 Base.axes(a::GenericArray) = axes(a.a)
 Base.length(a::GenericArray) = length(a.a)
 Base.size(a::GenericArray) = size(a.a)

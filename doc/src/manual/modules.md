@@ -72,9 +72,9 @@ If a name is qualified, then it is always *accessible*, and in case of a functio
 methods added to it by using the qualified name as the function name.
 
 Within a module, a variable name can be “reserved” without assigning to it by declaring it as
-`global x`. This prevents name conflicts for globals initialized after load time. The syntax
-`M.x = y` does not work to assign a global in another module; global assignment is always
-module-local.
+`global x`. This prevents name conflicts for globals initialized after load time. A global in
+another module can be assigned using its qualified name, as in `M.x = y`, but only if `x` has
+already been declared or assigned in `M`; new globals cannot be created this way.
 
 ### Export lists
 
@@ -119,6 +119,10 @@ syntactic top level within a file or module. This limitation exists for compatib
 as `public` was introduced as a new keyword in Julia 1.11 while `export` has existed since Julia
 1.0. However, this restriction on `public` may be lifted in future releases, so do not use `public`
 as an identifier.
+
+Tools can use these declarations to tell the public API apart from internals. For example,
+[tab completion](@ref "Tab completion") in the REPL lists a module's public names before its other
+names.
 
 ### Standalone `using` and `import`
 
@@ -391,7 +395,7 @@ WARNING: import of M1.x into Main conflicts with an existing identifier; ignored
 ```
 
 The resolution of an implicit binding depends on the set of all `using`'d modules visible
-in the current world age. See [the manual chapter on world age](@ref man-worldage) for more
+in the current world age. See [the manual chapter on world age](@ref man-world-age) for more
 details.
 
 ### Default top-level definitions and bare modules
@@ -662,7 +666,9 @@ code to help the user avoid other wrong-behavior situations:
    emitted when the incremental precompile flag is set.
 2. `global const` statements from local scope after `__init__()` has been started (see issue #12010
    for plans to add an error for this)
-3. Replacing a module is a runtime error while doing an incremental precompile.
+3. Redefining a constant, module or type with a different value (e.g. by `include`ing a file twice) is
+   an error while doing an incremental precompile, as is overwriting a method. The package is then
+   loaded without being precompiled, as with `__precompile__(false)`.
 
 A few other points to be aware of:
 

@@ -18,7 +18,7 @@ The garbage collector automatically reclaims memory used by objects that are no 
 Julia uses a two-tier allocation strategy:
 
 * **Small objects** (currently ≤ 2032 bytes but may change): Allocated using a fast per-thread pool allocator
-* **Large objects** : Allocated directly through the system's `malloc`
+* **Large objects** : Allocated with [mimalloc](https://github.com/microsoft/mimalloc) on Linux and Windows, and with the system's `malloc` on other platforms
 
 This hybrid approach optimizes for both allocation speed and memory efficiency, with the pool allocator providing fast allocation for the many small objects typical in Julia programs.
 
@@ -38,6 +38,8 @@ You can provide a hint to Julia about the maximum amount of memory to use:
 julia --heap-size-hint=4G  # To set the hint to ~4GB
 julia --heap-size-hint=50% # or to 50% of physical memory
 ```
+
+If a cgroup memory limit (e.g. of a container) is lower than physical memory, a `%` hint is a percentage of that limit instead. When no hint is given, Julia on 64-bit systems uses such a limit as the hint.
 
 The `--heap-size-hint` option tells the garbage collector to trigger collection more aggressively when approaching the specified limit. This is particularly useful in:
 
@@ -142,7 +144,7 @@ The best way to minimize GC impact is to reduce unnecessary allocations:
 
 ### Profiling Memory Usage
 
-For detailed guidance on profiling memory allocations and identifying performance bottlenecks, see the [Profiling](@ref man-profiling) section.
+For detailed guidance on profiling memory allocations and identifying performance bottlenecks, see the [Profiling](@ref lib-profiling) section.
 
 ## [Advanced Configuration](@id man-gc-advanced)
 

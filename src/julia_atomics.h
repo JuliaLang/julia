@@ -68,7 +68,7 @@ enum jl_memory_order {
 /**
  * Thread synchronization primitives:
  *
- * These roughly follows the c11/c++11 memory model and the act as memory
+ * These roughly follow the c11/c++11 memory model and act as memory
  * barriers at both the compiler level and the hardware level.
  * The only exception is the GC safepoint and GC state transitions for which
  * we use only a compiler (signal) barrier and use the signal handler to do the
@@ -137,6 +137,7 @@ T jl_atomic_fetch_add_explicit(std::atomic<T> *ptr, S val, std::memory_order ord
      return std::atomic_fetch_add_explicit<T>(ptr, val, order);
 }
 #define jl_atomic_fetch_add_relaxed(ptr, val) jl_atomic_fetch_add_explicit(ptr, val, memory_order_relaxed)
+#define jl_atomic_fetch_add_acquire(ptr, val) jl_atomic_fetch_add_explicit(ptr, val, memory_order_acquire)
 template<class T, class S>
 T jl_atomic_fetch_and(std::atomic<T> *ptr, S val)
 {
@@ -198,6 +199,8 @@ extern "C" {
 
 #  define jl_atomic_fetch_add_relaxed(obj, arg)         \
     atomic_fetch_add_explicit(obj, arg, memory_order_relaxed)
+#  define jl_atomic_fetch_add_acquire(obj, arg)         \
+    atomic_fetch_add_explicit(obj, arg, memory_order_acquire)
 #  define jl_atomic_fetch_add(obj, arg)                 \
     atomic_fetch_add(obj, arg)
 #  define jl_atomic_fetch_and_relaxed(obj, arg)         \
@@ -274,8 +277,8 @@ extern "C" {
 #undef jl_atomic_exchange_relaxed
 #define jl_atomic_exchange(obj, desired) \
     (__extension__({ \
-            __typeof__((obj)) p__analyzer__ = (obj); \
-            __typeof__(*p__analyzer__) temp__analyzer__ = *p__analyzer__; \
+            __auto_type p__analyzer__ = (obj); \
+            __auto_type temp__analyzer__ = *p__analyzer__; \
             *p__analyzer__ = (desired); \
             temp__analyzer__; \
         }))
@@ -289,9 +292,9 @@ extern "C" {
 #undef jl_atomic_cmpswap_relaxed
 #define jl_atomic_cmpswap(obj, expected, desired) \
     (__extension__({ \
-            __typeof__((obj)) p__analyzer__ = (obj); \
-            __typeof__(*p__analyzer__) temp__analyzer__ = *p__analyzer__; \
-            __typeof__((expected)) x__analyzer__ = (expected); \
+            __auto_type p__analyzer__ = (obj); \
+            __auto_type temp__analyzer__ = *p__analyzer__; \
+            __auto_type x__analyzer__ = (expected); \
             int eq__analyzer__ = memcmp(&temp__analyzer__, x__analyzer__, sizeof(temp__analyzer__)) == 0; \
             if (eq__analyzer__) \
                 *p__analyzer__ = (desired); \
@@ -321,30 +324,32 @@ extern "C" {
 #undef jl_atomic_fetch_and
 #undef jl_atomic_fetch_or
 #undef jl_atomic_fetch_add_relaxed
+#undef jl_atomic_fetch_add_acquire
 #undef jl_atomic_fetch_and_relaxed
 #undef jl_atomic_fetch_or_relaxed
 #define jl_atomic_fetch_add(obj, val) \
     (__extension__({ \
-            __typeof__((obj)) p__analyzer__ = (obj); \
-            __typeof__(*p__analyzer__) temp__analyzer__ = *p__analyzer__; \
+            __auto_type p__analyzer__ = (obj); \
+            __auto_type temp__analyzer__ = *p__analyzer__; \
             *(p__analyzer__) = temp__analyzer__ + (val); \
             temp__analyzer__; \
         }))
 #define jl_atomic_fetch_and(obj, val) \
     (__extension__({ \
-            __typeof__((obj)) p__analyzer__ = (obj); \
-            __typeof__(*p__analyzer__) temp__analyzer__ = *p__analyzer__; \
+            __auto_type p__analyzer__ = (obj); \
+            __auto_type temp__analyzer__ = *p__analyzer__; \
             *(p__analyzer__) = temp__analyzer__ & (val); \
             temp__analyzer__; \
         }))
 #define jl_atomic_fetch_or(obj, val) \
     (__extension__({ \
-            __typeof__((obj)) p__analyzer__ = (obj); \
-            __typeof__(*p__analyzer__) temp__analyzer__ = *p__analyzer__; \
+            __auto_type p__analyzer__ = (obj); \
+            __auto_type temp__analyzer__ = *p__analyzer__; \
             *(p__analyzer__) = temp__analyzer__ | (val); \
             temp__analyzer__; \
         }))
 #define jl_atomic_fetch_add_relaxed jl_atomic_fetch_add
+#define jl_atomic_fetch_add_acquire jl_atomic_fetch_add
 #define jl_atomic_fetch_and_relaxed jl_atomic_fetch_and
 #define jl_atomic_fetch_or_relaxed jl_atomic_fetch_or
 

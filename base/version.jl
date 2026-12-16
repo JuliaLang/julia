@@ -88,7 +88,7 @@ VersionNumber(major::Integer, minor::Integer = 0, patch::Integer = 0,
         map(x->x isa Integer ? UInt64(x) : String(x), pre),
         map(x->x isa Integer ? UInt64(x) : String(x), bld))
 
-VersionNumber(v::Tuple) = VersionNumber(v...)
+VersionNumber(v::Tuple) = VersionNumber(v...)::VersionNumber
 VersionNumber(v::VersionNumber) = v
 
 function print(io::IO, v::VersionNumber)
@@ -100,11 +100,12 @@ function print(io::IO, v::VersionNumber)
     print(io, v.patch)
     if !isempty(v.prerelease)
         print(io, '-')
-        join(io, v.prerelease,'.')
+        # inline join to make call resolvable for --trim
+        @inline join(io, v.prerelease,'.')
     end
     if !isempty(v.build)
         print(io, '+')
-        join(io, v.build,'.')
+        @inline join(io, v.build,'.')
     end
 end
 show(io::IO, v::VersionNumber) = print(io, "v\"", v, "\"")
@@ -126,6 +127,9 @@ $"ix
 function split_idents(s::AbstractString)
     idents = eachsplit(s, '.')
     pidents = Union{UInt64,String}[occursin(r"^\d+$", ident) ? parse(UInt64, ident) : String(ident) for ident in idents]
+    n = length(pidents)
+    n == 1 && return (pidents[1],)
+    n == 2 && return (pidents[1], pidents[2])
     return tuple(pidents...)::VerTuple
 end
 
@@ -225,8 +229,17 @@ function hash(v::VersionNumber, h::UInt)
     h = hash(v.major, h)
     h = hash(v.minor, h)
     h = hash(v.patch, h)
-    h = hash(v.prerelease, ~h)
-    h = hash(v.build, ~h)
+    h = hash_idents(v.prerelease, ~h)
+    h = hash_idents(v.build, ~h)
+end
+
+# `hash(t, h)` for a `VerTuple`, without dispatching on its type
+function hash_idents(@nospecialize(t::VerTuple), h::UInt)
+    h ⊻= tuplehash_seed
+    for i in length(t):-1:1
+        h = hash(t[i]::Union{UInt64,String}, h)
+    end
+    return h
 end
 
 lowerbound(v::VersionNumber) = VersionNumber(v.major, v.minor, v.patch, ("",), ())
@@ -264,6 +277,21 @@ const VERSION = try
 catch e
     println("while creating Base.VERSION, ignoring error $e")
     VersionNumber(0)
+end
+
+# `VERSION` with build metadata for builds that behave differently from a regular one,
+# e.g. `v"1.14.0-alpha1+opt"` or `v"1.14.0-alpha1+assert"`. It is only for display (the
+# banner and `versioninfo()`): `VERSION` itself stays the same so comparisons with it work.
+function version_with_build_variant()
+    tags = String[]
+    isempty(BUILD_VARIANT) || push!(tags, BUILD_VARIANT)
+    if isdebugbuild()
+        push!(tags, "debug")
+    elseif ccall(:jl_is_assertsbuild, Int8, ()) != 0
+        push!(tags, "assert")
+    end
+    isempty(tags) && return VERSION
+    return VersionNumber(VERSION.major, VERSION.minor, VERSION.patch, VERSION.prerelease, (VERSION.build..., tags...))
 end
 
 const libllvm_version = if endswith(libllvm_version_string, "jl")
@@ -362,7 +390,9 @@ end
 Base.hash(r::VersionBound, h::UInt) = hash(r.t, hash(r.n, h))
 
 # Hot code
-function VersionBound(s::AbstractString)
+VersionBound(s::AbstractString) = parse_version_bound(Int64, s)
+
+function parse_version_bound(::Type{T}, s::AbstractString) where {T<:Integer}
     s = strip(s)
     s == "*" && return VersionBound()
     first(s) == 'v' && (s = SubString(s, 2))
@@ -370,19 +400,19 @@ function VersionBound(s::AbstractString)
 
     p = findnext('.', s, 1)
     b = p === nothing ? l : (p - 1)
-    i = parse(Int64, SubString(s, 1, b))
+    i = parse(T, SubString(s, 1, b))
     p === nothing && return VersionBound(i)
 
     a = p + 1
     p = findnext('.', s, a)
     b = p === nothing ? l : (p - 1)
-    j = parse(Int64, SubString(s, a, b))
+    j = parse(T, SubString(s, a, b))
     p === nothing && return VersionBound(i, j)
 
     a = p + 1
     p = findnext('.', s, a)
     b = p === nothing ? l : (p - 1)
-    k = parse(Int64, SubString(s, a, b))
+    k = parse(T, SubString(s, a, b))
     p === nothing && return VersionBound(i, j, k)
 
     error("invalid VersionBound string $(repr(s))")
@@ -434,10 +464,10 @@ function Base.print(io::IO, r::VersionRange)
     return if (m, n) == (0, 0)
         print(io, '*')
     elseif m == 0
-        print(io, "0 -")
-        join(io, r.upper.t, '.')
+        print(io, "0 - ")
+        join(io, r.upper.t[1:n], '.')
     elseif n == 0
-        join(io, r.lower.t, '.')
+        join(io, r.lower.t[1:m], '.')
         print(io, " - *")
     else
         join(io, r.lower.t[1:m], '.')
@@ -459,7 +489,6 @@ function Base.union!(ranges::Vector{<:VersionRange})
 
     sort!(ranges, lt = (a, b) -> (isless_ll(a.lower, b.lower) || (a.lower == b.lower && isless_uu(a.upper, b.upper))))
 
-    k0 = 1
     ks = findfirst(!isempty, ranges)
     ks === nothing && return empty!(ranges)
 
@@ -472,7 +501,7 @@ function Base.union!(ranges::Vector{<:VersionRange})
             continue
         end
         vr = VersionRange(lo, up)
-        @assert !isempty(vr)
+        @assert !isempty(vr) "empty VersionRange"
         ranges[k0] = vr
         k0 += 1
         lo, up = lo1, up1
@@ -517,8 +546,8 @@ end
 # Optimized for sorted version lists (but works correctly even if unsorted)
 # Note: Only fills indices 1:n, leaves rest of dest unchanged
 function matches_spec_range!(dest::BitVector, versions::AbstractVector{VersionNumber}, spec::VersionSpec, n::Int)
-    @assert length(versions) == n
-    @assert length(dest) >= n
+    @assert length(versions) == n "invalid version list"
+    @assert length(dest) >= n "invalid dest length"
 
     # Initialize to false
     dest[1:n] .= false
@@ -574,7 +603,7 @@ function Base.union(A::VersionSpec, B::VersionSpec)
 end
 
 Base.:(==)(A::VersionSpec, B::VersionSpec) = A.ranges == B.ranges
-Base.hash(s::VersionSpec, h::UInt) = hash(s.ranges, h + (0x2fd2ca6efa023f44 % UInt))
+Base.hash(s::VersionSpec, h::UInt) = hash(s.ranges, h +% (0x2fd2ca6efa023f44 % UInt))
 
 function Base.print(io::IO, s::VersionSpec)
     isempty(s) && return print(io, _empty_symbol)
@@ -610,77 +639,82 @@ Base.minimum(v::VersionSpec) = minimum(v.ranges[1])
 
 function semver_spec(s::String; throw = true)
     ranges = VersionRange[]
-    for ver in strip.(split(strip(s), ','))
-        range = nothing
-        found_match = false
-        for (ver_reg, f) in ver_regs
-            if occursin(ver_reg, ver)
-                range = f(match(ver_reg, ver))
-                found_match = true
-                break
-            end
-        end
-        if !found_match
-            if throw
-                error("invalid version specifier: \"$s\"")
-            else
-                return nothing
-            end
+    for ver in eachsplit(strip(s), ',')
+        range = semver_interval(strip(ver))
+        if range === nothing
+            throw && error("invalid version specifier: \"$s\"")
+            return nothing
         end
         push!(ranges, range)
     end
     return VersionSpec(ranges)
 end
 
-function semver_interval(m::RegexMatch)
-    @assert length(m.captures) == 4
-    n_significant = count(x -> x !== nothing, m.captures) - 1
-    typ, _major, _minor, _patch = m.captures
-    major = parse(Int, _major)
-    minor = (n_significant < 2) ? 0 : parse(Int, _minor)
-    patch = (n_significant < 3) ? 0 : parse(Int, _patch)
-    if n_significant == 3 && major == 0 && minor == 0 && patch == 0
+function valid_semver_bound(s::AbstractString)
+    components = 1
+    digit = false
+    for char in chopprefix(s, "v")
+        if isdigit(char)
+            digit = true
+        elseif char == '.' && digit && components < 3
+            components += 1
+            digit = false
+        else
+            return false
+        end
+    end
+    return digit
+end
+
+function semver_interval(ver::AbstractString)
+    dash = findfirst('-', ver)
+    if dash !== nothing
+        lower = SubString(ver, 1, prevind(ver, dash))
+        upper = SubString(ver, dash + 1)
+        !isempty(lower) && !isempty(upper) || return nothing
+        isspace(last(lower)) && isspace(first(upper)) || return nothing
+        lower, upper = rstrip(lower), lstrip(upper)
+        valid_semver_bound(lower) && valid_semver_bound(upper) || return nothing
+        return VersionRange(parse_version_bound(Int, lower), parse_version_bound(Int, upper))
+    end
+
+    for op in ("<", "=", ">=", "≥")
+        if startswith(ver, op)
+            value = lstrip(chopprefix(ver, op))
+            value = chopprefix(value, "v")
+            valid_semver_bound(value) || return nothing
+            return inequality_interval(op, parse_version_bound(Int, value))
+        end
+    end
+
+    tilde = startswith(ver, '~')
+    value = tilde || startswith(ver, '^') ? SubString(ver, 2) : ver
+    valid_semver_bound(value) || return nothing
+    bound = parse_version_bound(Int, value)
+    major, minor, _ = bound.t
+    if bound.n == 3 && bound.t == (0, 0, 0)
         error("invalid version: \"0.0.0\"")
     end
-    # Default type is :caret
-    vertyp = (typ == "" || typ == "^") ? :caret : :tilde
-    v0 = VersionBound((major, minor, patch))
-    return if vertyp === :caret
-        if major != 0
-            return VersionRange(v0, VersionBound((v0[1],)))
-        elseif minor != 0
-            return VersionRange(v0, VersionBound((v0[1], v0[2])))
-        else
-            if n_significant == 1
-                return VersionRange(v0, VersionBound((0,)))
-            elseif n_significant == 2
-                return VersionRange(v0, VersionBound((0, 0)))
-            else
-                return VersionRange(v0, VersionBound((0, 0, v0[3])))
-            end
-        end
+    lower = VersionBound(bound.t)
+    upper = if tilde
+        bound.n == 1 ? VersionBound(major) : VersionBound(major, minor)
+    elseif major != 0
+        VersionBound(major)
+    elseif minor != 0
+        VersionBound(major, minor)
     else
-        if n_significant == 3 || n_significant == 2
-            return VersionRange(v0, VersionBound((v0[1], v0[2])))
-        else
-            return VersionRange(v0, VersionBound((v0[1],)))
-        end
+        bound
     end
+    return VersionRange(lower, upper)
 end
 
 const _inf = VersionBound("*")
-function inequality_interval(m::RegexMatch)
-    @assert length(m.captures) == 4
-    typ, _major, _minor, _patch = m.captures
-    n_significant = count(x -> x !== nothing, m.captures) - 1
-    major = parse(Int, _major)
-    minor = (n_significant < 2) ? 0 : parse(Int, _minor)
-    patch = (n_significant < 3) ? 0 : parse(Int, _patch)
-    if n_significant == 3 && major == 0 && minor == 0 && patch == 0
+function inequality_interval(op::String, bound::VersionBound)
+    if bound.n == 3 && bound.t == (0, 0, 0)
         error("invalid version: 0.0.0")
     end
-    v = VersionBound(major, minor, patch)
-    if occursin(r"^<\s*$", typ)
+    v = VersionBound(bound.t)
+    if op == "<"
         nil = VersionBound(0, 0, 0)
         if v[3] == 0
             if v[2] == 0
@@ -692,53 +726,20 @@ function inequality_interval(m::RegexMatch)
             v1 = VersionBound(v[1], v[2], v[3] - 1)
         end
         return VersionRange(nil, v1)
-    elseif occursin(r"^=\s*$", typ)
+    elseif op == "="
         return VersionRange(v)
-    elseif occursin(r"^>=\s*$", typ) || occursin(r"^≥\s*$", typ)
+    else
         return VersionRange(v, _inf)
-    else
-        error("invalid prefix $typ")
     end
 end
 
-function hyphen_interval(m::RegexMatch)
-    @assert length(m.captures) == 6
-    _lower_major, _lower_minor, _lower_patch, _upper_major, _upper_minor, _upper_patch = m.captures
-    if isnothing(_lower_minor)
-        lower_bound = VersionBound(parse(Int, _lower_major))
-    elseif isnothing(_lower_patch)
-        lower_bound = VersionBound(
-            parse(Int, _lower_major),
-            parse(Int, _lower_minor)
-        )
-    else
-        lower_bound = VersionBound(
-            parse(Int, _lower_major),
-            parse(Int, _lower_minor),
-            parse(Int, _lower_patch)
-        )
-    end
-    if isnothing(_upper_minor)
-        upper_bound = VersionBound(parse(Int, _upper_major))
-    elseif isnothing(_upper_patch)
-        upper_bound = VersionBound(
-            parse(Int, _upper_major),
-            parse(Int, _upper_minor)
-        )
-    else
-        upper_bound = VersionBound(
-            parse(Int, _upper_major),
-            parse(Int, _upper_minor),
-            parse(Int, _upper_patch)
-        )
-    end
-    return VersionRange(lower_bound, upper_bound)
-end
+# Interaction with language edition: there is at most one edition per minor
+# version, and any version corresponds to some edition.  All editions correspond
+# to a julia release (the first release supporting them) except for
+# EXPERIMENTAL_EDITION.
+normalized_edition(v::VersionNumber) = normalized_edition((Int(v.major), Int(v.minor)))
+VersionedParse(v::VersionNumber) = VersionedParse(normalized_edition(v))
 
-const version = "v?([0-9]+?)(?:\\.([0-9]+?))?(?:\\.([0-9]+?))?"
-const ver_regs =
-    Pair{Regex, Any}[
-    Regex("^([~^]?)?$version\$") => semver_interval, # 0.5 ^0.4 ~0.3.2
-    Regex("^((?:≥\\s*)|(?:>=\\s*)|(?:=\\s*)|(?:<\\s*)|(?:=\\s*))v?$version\$") => inequality_interval, # < 0.2 >= 0.5,2
-    Regex("^[\\s]*$version[\\s]*?\\s-\\s[\\s]*?$version[\\s]*\$") => hyphen_interval, # 0.7 - 1.3
-]
+const set_syntax_version = Core.set_edition # todo: deprecate
+Core.set_edition(mod::Module, v::VersionNumber) =
+    Core.set_edition(mod, normalized_edition(v))

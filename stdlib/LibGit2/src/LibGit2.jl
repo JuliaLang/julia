@@ -1,7 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Interface to [libgit2](https://libgit2.org/).
+    LibGit2
+
+Bindings to [libgit2](https://libgit2.org/), a library for working with git repositories,
+such as [`LibGit2.clone`](@ref) and [`LibGit2.GitRepo`](@ref).
 """
 module LibGit2
 
@@ -9,9 +12,8 @@ import Base: ==
 using Base: something
 using NetworkOptions
 using Printf: @printf
-using SHA: sha1, sha256
 
-export with, GitRepo, GitConfig
+export GitConfig, GitRepo, with
 
 using LibGit2_jll
 
@@ -70,8 +72,8 @@ end
 """
     need_update(repo::GitRepo)
 
-Equivalent to `git update-index`. Return `true`
-if `repo` needs updating.
+Reload the index of `repo` from the filesystem, discarding any changes to it that
+have not been written. Does nothing if `repo` is bare. Return `nothing`.
 """
 function need_update(repo::GitRepo)
     if !isbare(repo)
@@ -206,19 +208,18 @@ function diff_files(repo::GitRepo, branch1::AbstractString, branch2::AbstractStr
     tree1 = GitTree(repo, b1_id)
     tree2 = GitTree(repo, b2_id)
     files = AbstractString[]
-    try
-        diff = diff_tree(repo, tree1, tree2)
-        for i in 1:count(diff)
-            delta = diff[i]
-            delta === nothing && break
-            if Consts.DELTA_STATUS(delta.status) in filter
-                Base.push!(files, unsafe_string(delta.new_file.path))
+    with(tree1) do tree1
+        with(tree2) do tree2
+            with(diff_tree(repo, tree1, tree2)) do diff
+                for i in 1:count(diff)
+                    delta = diff[i]
+                    delta === nothing && break
+                    if Consts.DELTA_STATUS(delta.status) in filter
+                        Base.push!(files, unsafe_string(delta.new_file.path))
+                    end
+                end
             end
         end
-        close(diff)
-    finally
-        close(tree1)
-        close(tree2)
     end
     return files
 end
@@ -376,8 +377,9 @@ end
 """
     branch(repo::GitRepo)
 
-Equivalent to `git branch`.
-Create a new branch from the current HEAD.
+Equivalent to `git branch --show-current`.
+Return the name of the current branch (HEAD reference).
+Throw if no branch is checked out.
 """
 function branch(repo::GitRepo)
     head_ref = head(repo)
@@ -442,19 +444,21 @@ function branch!(repo::GitRepo, branch_name::AbstractString,
         end
         iszero(commit_id) && return
         cmt =  GitCommit(repo, commit_id)
-        new_branch_ref = nothing
+        local new_branch_ref
         try
             new_branch_ref = create_branch(repo, branch_name, cmt, force=force)
         finally
             close(cmt)
-            new_branch_ref === nothing && throw(GitError(Error.Object, Error.ERROR, "cannot create branch `$branch_name` with `$commit_id`"))
-            branch_ref = new_branch_ref
         end
+        if new_branch_ref === nothing
+            throw(GitError(Error.Object, Error.ERROR, "cannot create branch `$branch_name` with `$commit_id`"))
+        end
+        branch_ref = new_branch_ref
     end
 
     branch_ref′ = branch_ref # Avoids boxing `branch_ref`
     try
-        #TODO: what if branch tracks other then "origin" remote
+        #TODO: what if branch tracks other than "origin" remote
         if !isempty(track) # setup tracking
             try
                 with(GitConfig, repo) do cfg
@@ -524,15 +528,17 @@ function checkout!(repo::GitRepo, commit::AbstractString = "";
     end
 
     # search for commit to get a commit object
-    obj = GitObject(repo, GitHash(commit))
-    peeled = peel(GitCommit, obj)
-    obj_oid = GitHash(peeled)
+    with(GitObject(repo, GitHash(commit))) do obj
+        with(peel(GitCommit, obj)) do peeled
+            obj_oid = GitHash(peeled)
 
-    # checkout commit
-    checkout_tree(repo, peeled, options = force ? CheckoutOptions(checkout_strategy = Consts.CHECKOUT_FORCE) : CheckoutOptions())
+            # checkout commit
+            checkout_tree(repo, peeled, options = force ? CheckoutOptions(checkout_strategy = Consts.CHECKOUT_FORCE) : CheckoutOptions())
 
-    GitReference(repo, obj_oid, force=force,
-                 msg="libgit2.checkout: moving from $(head_name[]) to $(obj_oid))")
+            with(GitReference(repo, obj_oid, force=force,
+                         msg="libgit2.checkout: moving from $(head_name[]) to $(obj_oid)")) do _ end
+        end
+    end
 
     return nothing
 end
@@ -659,7 +665,9 @@ function connect(rmt::GitRemote, direction::Consts.GIT_DIRECTION;
     return rmt
 end
 
-""" git reset [<committish>] [--] <pathspecs>... """
+"""
+Equivalent to `git reset [<committish>] [--] <pathspecs>...`.
+"""
 function reset!(repo::GitRepo, committish::AbstractString, pathspecs::AbstractString...)
     obj = GitObject(repo, isempty(committish) ? Consts.HEAD_FILE : committish)
     # do not remove entries in the index matching the provided pathspecs with empty target commit tree
@@ -744,10 +752,10 @@ function revcount(repo::GitRepo, commit1::AbstractString, commit2::AbstractStrin
     commit2_id = revparseid(repo, commit2)
     base_id = merge_base(repo, string(commit1_id), string(commit2_id))
     fc = with(GitRevWalker(repo)) do walker
-        count((i,r)->i!=base_id, walker, oid=commit1_id, by=Consts.SORT_TOPOLOGICAL)
+        count((i,_r)->i!=base_id, walker, oid=commit1_id, by=Consts.SORT_TOPOLOGICAL)
     end
     sc = with(GitRevWalker(repo)) do walker
-        count((i,r)->i!=base_id, walker, oid=commit2_id, by=Consts.SORT_TOPOLOGICAL)
+        count((i,_r)->i!=base_id, walker, oid=commit2_id, by=Consts.SORT_TOPOLOGICAL)
     end
     return (fc-1, sc-1)
 end
@@ -821,7 +829,7 @@ function merge!(repo::GitRepo;
                     throw(GitError(Error.Merge, Error.ERROR,
                                    "Unable to determine name of orphan branch."))
                 end
-                branchname = m.captures[1]
+                branchname = something(m.captures[1])
                 remotename = with(GitConfig, repo) do cfg
                     LibGit2.get(String, cfg, "branch.$branchname.remote")
                 end
@@ -897,7 +905,7 @@ function rebase!(repo::GitRepo, upstream::AbstractString="", newbase::AbstractSt
             try
                 rbs = GitRebase(repo, head_ann, upst_ann, onto=onto_ann)
                 try
-                    for rbs_op in rbs
+                    for _ in rbs
                         commit(rbs, sig)
                     end
                     finish(rbs, sig)
@@ -993,7 +1001,7 @@ example the HEAD of a branch before a merge attempt. `s`
 can be generated using the [`snapshot`](@ref) function.
 """
 function restore(s::State, repo::GitRepo)
-    head = reset!(repo, Consts.HEAD_FILE, "*")  # unstage everything
+    reset!(repo, Consts.HEAD_FILE, "*")  # unstage everything
     with(GitIndex, repo) do idx
         read_tree!(idx, s.work)            # move work tree to index
         opts = CheckoutOptions(

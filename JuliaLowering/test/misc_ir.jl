@@ -1,6 +1,7 @@
 module JuxtuposeTest
+    using ..JuliaLowering
     macro emit_juxtupose()
-        :(10x)
+        JuliaLowering.@legacy_quote_to_syntax :(10x)
     end
 end
 
@@ -18,7 +19,7 @@ x.a
 x."b"
 #---------------------
 1   TestMod.x
-2   (call top.getproperty %₁ "b")
+2   (call top.getproperty %₁ (inert "b"))
 3   (return %₂)
 
 ########################################
@@ -31,18 +32,20 @@ x."b"
 
 ########################################
 # Error: Wrong number of children in `.`
-@ast_ [K"." "x"::K"Identifier" "a"::K"Identifier" 3::K"Integer"]
+@ast_ [:. "x"::identifier "a"::identifier 3::value]
 #---------------------
-LoweringError:
-#= line 1 =# - invalid syntax: unknown form `.` or number of arguments 3
+syntax: invalid syntax: unknown form `.` or number of arguments 3
+@ :1
+└───Expression: ::tombstone
 
 ########################################
 # Error: Placeholder value used
 _ + 1
 #---------------------
-LoweringError:
+syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :1
 _ + 1
-╙ ── all-underscore identifiers are write-only and their values cannot be used in expressions
+⊔
 
 ########################################
 # Named tuple
@@ -138,50 +141,56 @@ _ + 1
 # Error: Named tuple with repeated fields
 (; a=1, bs..., c=3, a=2)
 #---------------------
-LoweringError:
+syntax: repeated named tuple field name
+@ :1
 (; a=1, bs..., c=3, a=2)
-#                   ╙ ── Repeated named tuple field name
+#                   ⊔
 
 ########################################
 # Error: Named tuple frankentuple
 (a=1; b=2, c=3)
 #---------------------
-LoweringError:
+syntax: cannot mix tuple `(a,b,c)` and named tuple `(;a,b,c)` syntax
+@ :1
 (a=1; b=2, c=3)
-#   └────────┘ ── cannot mix tuple `(a,b,c)` and named tuple `(;a,b,c)` syntax
+#   └────────┘
 
 ########################################
 # Error: Named tuple field dots in rhs
 (; a=xs...)
 #---------------------
-LoweringError:
-(; a=xs...)
-#    └───┘ ── unexpected `...`
+syntax: unexpected `...`
 splatting can only be done into a `call`, `tuple`, `curly`, or array-like expression
+@ :1
+(; a=xs...)
+#    └───┘
 
 ########################################
 # Error: Named tuple field invalid lhs
 (; a[]=1)
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 (; a[]=1)
-#  └─┘ ── expected identifier
+#  └─┘
 
 ########################################
 # Error: Named tuple element with weird dot syntax
 (; a."b")
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 (; a."b")
-#     ╙ ── expected identifier
+#    └─┘
 
 ########################################
 # Error: Named tuple element without valid name
 (; a=1, f())
 #---------------------
-LoweringError:
+syntax: expected identifier, `=`, or `...` after semicolon
+@ :1
 (; a=1, f())
-#       └─┘ ── expected identifier, `=`, or, `...` after semicolon
+#       └─┘
 
 ########################################
 # Error: Modules not allowed inside blocks
@@ -190,12 +199,13 @@ begin
     end
 end
 #---------------------
-LoweringError:
+syntax: `module` is only allowed at top level
+@ :2
 begin
 #   ┌───────
     module C
     end
-#─────┘ ── `module` is only allowed at top level
+#─────┘
 end
 
 ########################################
@@ -205,12 +215,13 @@ function f()
     end
 end
 #---------------------
-LoweringError:
+syntax: this syntax is only allowed at top level
+@ :2
 function f()
 #   ┌───────
     module C
     end
-#─────┘ ── this syntax is only allowed at top level
+#─────┘
 end
 
 ########################################
@@ -226,33 +237,37 @@ x::T
 # Error: Invalid :: syntax outside function arg list
 ::T
 #---------------------
-LoweringError:
+syntax: `::` must be written `value::type` outside function argument lists
+@ :1
 ::T
-└─┘ ── `::` must be written `value::type` outside function argument lists
+└─┘
 
 ########################################
 # Error: braces vector syntax
 {x, y}
 #---------------------
-LoweringError:
+syntax: `{ }` outside of `where` is reserved for future use
+@ :1
 {x, y}
-└────┘ ── `{ }` outside of `where` is reserved for future use
+└────┘
 
 ########################################
 # Error: braces matrix syntax
 {x y; y z}
 #---------------------
-LoweringError:
+syntax: `{ }` outside of `where` is reserved for future use
+@ :1
 {x y; y z}
-└────────┘ ── `{ }` outside of `where` is reserved for future use
+└────────┘
 
 ########################################
 # Error: Test AST which has no source form and thus must have been constructed
 # programmatically (eg, a malformed if)
-@ast_ [K"if"]
+@ast_ [:if]
 #---------------------
-LoweringError:
-#= line 1 =# - expected (if cond body) or (if cond body else)
+syntax: expected (if cond body) or (if cond body else)
+@ :1
+└───Expression: ::tombstone
 
 ########################################
 # Error: @atomic in wrong position
@@ -260,8 +275,9 @@ let
     @atomic x
 end
 #---------------------
-LoweringError:
-#= none:2 =# - unimplemented or unsupported `atomic` declaration
+syntax: unimplemented or unsupported `atomic` declaration
+@ :2
+└───Expression: (atomic x)
 
 ########################################
 # GC.@preserve support
@@ -271,14 +287,13 @@ end
 #---------------------
 1   TestMod.a
 2   TestMod.b
-3   (= slot₂/s (gc_preserve_begin %₁ %₂))
+3   (gc_preserve_begin %₁ %₂)
 4   TestMod.f
 5   TestMod.a
 6   TestMod.b
-7   (= slot₁/r (call %₄ %₅ %₆))
-8   (gc_preserve_end slot₂/s)
-9   slot₁/r
-10  (return %₉)
+7   (call %₄ %₅ %₆)
+8   (gc_preserve_end %₃)
+9   (return %₇)
 
 ########################################
 # Error: GC.@preserve bad args
@@ -287,8 +302,15 @@ GC.@preserve a b g() begin
 end
 #---------------------
 MacroExpansionError while expanding GC.@preserve in module Main.TestMod:
+┌─────────────────────────
 GC.@preserve a b g() begin
-#                └─┘ ── Preserved variable must be a symbol
+    body
+end
+#─┘ ── Error expanding macro
+Caused by: syntax: preserved variable must be a symbol
+@ :1
+GC.@preserve a b g() begin
+#                └─┘
     body
 end
 
@@ -296,36 +318,30 @@ end
 # @eval without module
 @eval $f(x, y)
 #---------------------
-1   JuliaLowering.eval
-2   (call core.tuple :expr_compat_mode)
-3   (call core.apply_type core.NamedTuple %₂)
-4   (call core.tuple false)
-5   (call %₃ %₄)
-6   TestMod.f
-7   (call core.tuple %₆)
-8   (call JuliaLowering.interpolate_ast SyntaxTree (inert_syntaxtree (call ($ f) x y)) %₇)
-9   (= slot₁/eval_result (call core.kwcall %₅ %₁ TestMod %₈))
-10  latestworld
-11  slot₁/eval_result
-12  (return %₁₁)
+1   TestMod.f
+2   (call core.svec %₁)
+3   (call core.svec %₂)
+4   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₃)
+5   (call Base.JuliaLowering._eval_fill_context %₄ SyntaxContext(#=omitted=#))
+6   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook TestMod %₅))
+7   latestworld
+8   slot₁/eval_result
+9   (return %₈)
 
 ########################################
 # @eval with module
 @eval mod $f(x, y)
 #---------------------
-1   JuliaLowering.eval
-2   (call core.tuple :expr_compat_mode)
-3   (call core.apply_type core.NamedTuple %₂)
-4   (call core.tuple false)
-5   (call %₃ %₄)
-6   TestMod.mod
-7   TestMod.f
-8   (call core.tuple %₇)
-9   (call JuliaLowering.interpolate_ast SyntaxTree (inert_syntaxtree (call ($ f) x y)) %₈)
-10  (= slot₁/eval_result (call core.kwcall %₅ %₁ %₆ %₉))
-11  latestworld
-12  slot₁/eval_result
-13  (return %₁₂)
+1   TestMod.mod
+2   TestMod.f
+3   (call core.svec %₂)
+4   (call core.svec %₃)
+5   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₄)
+6   (call Base.JuliaLowering._eval_fill_context %₅ SyntaxContext(#=omitted=#))
+7   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook %₁ %₆))
+8   latestworld
+9   slot₁/eval_result
+10  (return %₉)
 
 ########################################
 # Juxtaposition
@@ -337,14 +353,7 @@ end
 4   (return %₃)
 
 ########################################
-# Juxtaposition - check the juxtapose multiply is resolved to `JuxtuposeTest.*` when
-# emitted by the macro in the JuxtuposeTest module.
-#
-# This is consistent with Julia's existing system but it's not entirely clear
-# this is good - perhaps we should resolve to Base.* instead? Resolving to the
-# module-local version makes it exactly equivalent to `*`. But one might argue
-# this is confusing because the symbol `*` appears nowhere in the user's source
-# code.
+# Juxtaposition - resolve to macro's mod's `JuxtuposeTest.*`
 JuxtuposeTest.@emit_juxtupose
 #---------------------
 1   TestMod.JuxtuposeTest.*
@@ -356,7 +365,7 @@ JuxtuposeTest.@emit_juxtupose
 # @cfunction expansion with global generic function as function argument
 @cfunction(callable, Int, (Int, Float64))
 #---------------------
-1   (cfunction Ptr{Nothing} :callable (static_eval TestMod.Int) (static_eval (call core.svec TestMod.Int TestMod.Float64)) :ccall)
+1   (cfunction Ptr{Nothing} (static_eval TestMod.callable) (static_eval TestMod.Int) (static_eval (call core.svec TestMod.Int TestMod.Float64)) :ccall)
 2   (return %₁)
 
 ########################################
@@ -373,7 +382,11 @@ JuxtuposeTest.@emit_juxtupose
 #---------------------
 MacroExpansionError while expanding @cfunction in module Main.TestMod:
 @cfunction(f, Int, NotATuple)
-#                  └───────┘ ── @cfunction argument types must be a literal tuple
+└───────────────────────────┘ ── Error expanding macro
+Caused by: syntax: @cfunction argument types must be a literal tuple
+@ :1
+@cfunction(f, Int, NotATuple)
+#                  └───────┘
 
 ########################################
 # Error: Locals used in @cfunction return type
@@ -381,10 +394,11 @@ let T=Float64
     @cfunction(f, T, (Float64,))
 end
 #---------------------
-LoweringError:
+syntax: cfunction return type cannot reference local variable
+@ :2
 let T=Float64
     @cfunction(f, T, (Float64,))
-#                 ╙ ── cfunction return type cannot reference local variable
+#                 ⊔
 end
 
 ########################################
@@ -393,10 +407,11 @@ let T=Float64
     @cfunction(f, Float64, (Float64,T))
 end
 #---------------------
-LoweringError:
+syntax: cfunction argument type cannot reference local variable
+@ :2
 let T=Float64
     @cfunction(f, Float64, (Float64,T))
-#                                   ╙ ── cfunction argument type cannot reference local variable
+#                                   ⊔
 end
 
 ########################################
@@ -411,7 +426,7 @@ end
 6   (call top.cconvert %₂ %₅)
 7   (call top.unsafe_convert %₁ %₄)
 8   (call top.unsafe_convert %₂ %₆)
-9   (foreigncall (static_eval (tuple :foo)) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 0 (inert (:ccall, 0x0000, false)) %₇ %₈ %₄ %₆)
+9   (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 0 (inert (:ccall, 0x0000, false)) %₇ %₈ %₄ %₆)
 10  (return %₉)
 
 ########################################
@@ -426,7 +441,7 @@ end
 6   (call top.cconvert %₂ %₅)
 7   (call top.unsafe_convert %₁ %₄)
 8   (call top.unsafe_convert %₂ %₆)
-9   (foreigncall (static_eval (tuple :foo)) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 1 (inert (:ccall, 0x0000, true)) %₇ %₈ %₄ %₆)
+9   (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 1 (inert (:ccall, 0x0000, true)) %₇ %₈ %₄ %₆)
 10  (return %₉)
 
 ########################################
@@ -450,7 +465,11 @@ ccall(:fcntl, Cint, (RawFD, Cint, Cint...), s, F_GETFL)
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall strlen("foo"::Cstring)
-#                            └ ── expected a return type annotation `::SomeType`
+└───────────────────────────┘ ── Error expanding macro
+Caused by: syntax: expected a return type annotation `::SomeType`
+@ :1
+@ccall strlen("foo"::Cstring)
+#      └────────────────────┘
 
 ########################################
 # Error: No argument type on @ccall
@@ -458,15 +477,23 @@ MacroExpansionError while expanding @ccall in module Main.TestMod:
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall foo("blah"::Cstring, "bad")::Int
-#                            └─┘ ── argument needs a type annotation
+└─────────────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: argument needs a type annotation
+@ :1
+@ccall foo("blah"::Cstring, "bad")::Int
+#                           └───┘
 
 ########################################
-# Error: @ccall varags without one fixed argument
+# Error: @ccall varargs without one fixed argument
 @ccall foo(; x::Int)::Int
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall foo(; x::Int)::Int
-#          └──────┘ ── C ABI prohibits varargs without one required argument
+└───────────────────────┘ ── Error expanding macro
+Caused by: syntax: C ABI prohibits varargs without one required argument
+@ :1
+@ccall foo(; x::Int)::Int
+#          └──────┘
 
 ########################################
 # Error: Multiple varargs blocks
@@ -474,7 +501,23 @@ MacroExpansionError while expanding @ccall in module Main.TestMod:
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall foo(; x::Int; y::Float64)::Int
-#          └──────┘ ── C ABI prohibits varargs without one required argument
+└───────────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: C ABI prohibits varargs without one required argument
+@ :1
+@ccall foo(; x::Int; y::Float64)::Int
+#          └──────┘
+
+########################################
+# Error: Bad @ccall first arg
+@ccall $(:(foo))(1::Cint)::Cint
+#---------------------
+MacroExpansionError while expanding @ccall in module Main.TestMod:
+@ccall $(:(foo))(1::Cint)::Cint
+└─────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: interpolated value should be a variable or expression, not a literal name or tuple
+@ :1
+@ccall $(:(foo))(1::Cint)::Cint
+#      └───────┘
 
 ########################################
 # Error: Bad @ccall option
@@ -482,7 +525,11 @@ MacroExpansionError while expanding @ccall in module Main.TestMod:
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall bad_opt foo(x::Int)::Int
-#      └─────┘ ── bad option to ccall
+└─────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: bad option to ccall
+@ :1
+@ccall bad_opt foo(x::Int)::Int
+#      └─────┘
 
 ########################################
 # Error: Unknown @ccall option name
@@ -490,7 +537,11 @@ MacroExpansionError while expanding @ccall in module Main.TestMod:
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall bad_opt=true foo(x::Int)::Int
-#      └─────┘ ── unknown option name for ccall
+└──────────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: unknown option name for ccall
+@ :1
+@ccall bad_opt=true foo(x::Int)::Int
+#      └─────┘
 
 ########################################
 # Error: Unknown option type
@@ -498,32 +549,39 @@ MacroExpansionError while expanding @ccall in module Main.TestMod:
 #---------------------
 MacroExpansionError while expanding @ccall in module Main.TestMod:
 @ccall gc_safe="hi" foo(x::Int)::Int
-#               └┘ ── gc_safe must be true or false
+└──────────────────────────────────┘ ── Error expanding macro
+Caused by: syntax: gc_safe must be true or false
+@ :1
+@ccall gc_safe="hi" foo(x::Int)::Int
+#              └──┘
 
 ########################################
 # Error: unary & syntax
 &x
 #---------------------
-LoweringError:
+syntax: invalid syntax: unknown form `&` or number of arguments 1
+@ :1
 &x
-└┘ ── invalid syntax: unknown form `&` or number of arguments 1
+└┘
 
 ########################################
 # Error: $ outside quote/string
 $x
 #---------------------
-LoweringError:
+syntax: `$` expression outside string or quote
+@ :1
 $x
-└┘ ── `$` expression outside string or quote
+└┘
 
 ########################################
 # Error: splat outside call
 x...
 #---------------------
-LoweringError:
-x...
-└──┘ ── unexpected `...`
+syntax: unexpected `...`
 splatting can only be done into a `call`, `tuple`, `curly`, or array-like expression
+@ :1
+x...
+└──┘
 
 ########################################
 # `include` should increment world age
@@ -538,27 +596,56 @@ include("hi.jl")
 # Const function assignment syntax (legacy)
 const f(x::Int)::Int = x+1
 #---------------------
-1   TestMod.f
-2   TestMod.x
-3   TestMod.Int
-4   (call core.typeassert %₂ %₃)
-5   (call %₁ %₄)
-6   TestMod.Int
-7   (call core.typeassert %₅ %₆)
-8   (return %₇)
+1   (call core.define_method TestMod :f)
+2   latestworld
+3   TestMod.f
+4   (call core.TypeEqOf %₃)
+5   TestMod.Int
+6   (call core.svec %₄ %₅)
+7   (call core.svec)
+8   SourceLocation:1
+9   (call core.svec %₆ %₇ %₈)
+10  (call core.define_method TestMod TestMod.f %₉
+    --- code_info
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp(!read)]
+    1   TestMod.Int
+    2   TestMod.+
+    3   (= slot₃/tmp (call %₂ slot₂/x 1))
+    4   (call core.isa slot₃/tmp %₁)
+    5   (gotoifnot %₄ label₇)
+    6   (goto label₉)
+    7   (call top.convert %₁ slot₃/tmp)
+    8   (= slot₃/tmp (call core.typeassert %₇ %₁))
+    9   slot₃/tmp
+    10  (return %₉)
+11  latestworld
+12  TestMod.f
+13  (return %₁₂)
 
 ########################################
 # Error: Destructuring assignment method definitions (broken, legacy)
 f(x)::Int, g() = [1.0, 2.0]
 #---------------------
-LoweringError:
+syntax: invalid assignment location
+@ :1
 f(x)::Int, g() = [1.0, 2.0]
-└──┘ ── invalid assignment location
+└──┘
 
 ########################################
 # Error: Destructuring assignment typedef, variable, and function (broken, legacy)
 T{U}, (x::Float64, g()) = [Bool, (1, 2)]
 #---------------------
-LoweringError:
+syntax: invalid assignment location
+@ :1
 T{U}, (x::Float64, g()) = [Bool, (1, 2)]
-#                  └─┘ ── invalid assignment location
+#                  └─┘
+
+########################################
+# aliasscope form: should be passed through unless implementation changes
+Base.Experimental.@aliasscope 1
+#---------------------
+1   (aliasscope)
+2   (= slot₁/aliasscope_result 1)
+3   (popaliasscope)
+4   slot₁/aliasscope_result
+5   (return %₄)

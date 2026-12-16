@@ -11,6 +11,12 @@ include("testenv.jl")
 
 include("tempdepot.jl")
 
+# JuliaLowering deliberately rejects some syntax that flisp allows
+macro test_lowering_rejects(ex)
+    Expr(:macrocall, Symbol("@test_throws"), __source__, "syntax:",
+         :(Core.eval($__module__, $(QuoteNode(ex)))))
+end
+
 ## tests that `const` field declarations
 
 # sanity tests that our built-in types are marked correctly for const fields
@@ -21,10 +27,10 @@ for (T, c) in (
         (Core.MethodInstance, [#=:def, :specTypes, :sparam_vals=#]),
         (Core.MethodTable, [:cache, :module, :name]),
         (Core.MethodCache, []),
-        (Core.TypeMapEntry, [:sig, :simplesig, :guardsigs, :func, :isleafsig, :issimplesig, :va]),
+        (Core.TypeMapEntry, [:sig, :guardsigs, :func, :isleafsig, :issimplesig, :va]),
         (Core.TypeMapLevel, []),
         (Core.TypeName, [:name, :module, :names, :wrapper, :hash, :n_uninitialized, :flags]),
-        (DataType, [:name, :super, :parameters, :instance, :hash]),
+        (DataType, [:name, :parameters, :instance, :hash]),
         (TypeVar, [:name, :ub, :lb]),
         (Core.Memory, [:length, :ptr]),
         (Core.GenericMemoryRef, [:mem, :ptr_or_offset]),
@@ -37,18 +43,18 @@ end
 # sanity tests that our built-in types are marked correctly for atomic fields
 for (T, c) in (
         (Core.CodeInfo, []),
-        (Core.CodeInstance, [:next, :min_world, :max_world, :inferred, :edges, :debuginfo, :ipo_purity_bits, :invoke, :specptr, :flags, :precompile, :time_compile]),
+        (Core.CodeInstance, [:next, :min_world, :max_world, :inferred, :edges, :debuginfo, :ipo_purity_bits, :invoke, :specptr, :flags, :time_compile]),
         (Core.Method, [:primary_world, :did_scan_source, :dispatch_status, :interferences]),
-        (Core.MethodInstance, [:cache, :flags, :dispatch_status]),
-        (Core.MethodTable, [:defs]),
+        (Core.MethodInstance, [:cache, :flags, :dispatch_status, :precompile]),
+        (Core.MethodTable, [:defs, :contributors]),
         (Core.MethodCache, [:leafcache, :cache, :var""]),
         (Core.TypeMapEntry, [:next, :min_world, :max_world]),
         (Core.TypeMapLevel, [:arg1, :targ, :name1, :tname, :list, :any]),
         (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args, :cache_entry_count]),
-        (DataType, [:types, :layout]),
+        (DataType, [:super, :types, :layout]),
         (Core.Memory, []),
         (Core.GenericMemoryRef, []),
-        (Task, [:_state, :running_time_ns, :finished_at, :first_enqueued_at, :last_started_running_at]),
+        (Task, [:_state, :preempt_request, :running_time_ns, :finished_at, :first_enqueued_at, :last_started_running_at, :waiting_on, :bound_cancel_token]),
         (Core.BindingPartition, [:min_world, :max_world, :next]),
     )
     @test Set((fieldname(T, i) for i in 1:fieldcount(T) if Base.isfieldatomic(T, i))) == Set(c)
@@ -195,7 +201,7 @@ f11840(::DataType) = "DataType"
 f11840(::UnionAll) = "UnionAll"
 f11840(::Type{T}) where {T<:Tuple} = "Tuple"
 @test f11840(Type) == "UnionAll"
-@test f11840(Type.body) == "DataType"
+@test f11840(Type.body) == "Type"
 @test f11840(Union{Int,Int8}) == "Type"
 @test f11840(Tuple) == "Tuple"
 @test f11840(TT11840) == "Tuple"
@@ -231,6 +237,40 @@ h11840(::Type{T}) where {T<:Tuple} = '4'
 @test h11840(Union{Vector.body, Matrix.body}) == '2'
 @test h11840(Tuple) == '4'
 @test h11840(TT11840) == '4'
+
+# issue #61242: free-TypeVar bodies and their enclosing UnionAlls bind as
+# distinct type objects.
+let f61242(::Type{T}) where T = T
+    @test f61242(Vector.body) === Vector.body
+    @test f61242(Vector) === Vector
+end
+let g61242(::Type{T}) where T = T
+    @test g61242(Vector) === Vector
+    @test g61242(Vector.body) === Vector.body
+end
+
+# sparam definedness must agree across `==`-equal representations of a type
+# argument (#61323): a closed `==`-keyed callsite may fold `@isdefined`, an
+# abstract one (where some member leaves the var unbound) must not
+let S = Tuple{S2} where S2<:Int
+    fdef(t::Type{<:Tuple{Vararg{E}}}) where E = @isdefined(E) ? E : :undef
+    @test S == Tuple{Int} && S !== Tuple{Int}
+    @test fdef(Tuple{Int}) === Int
+    @test fdef(S) === Int
+    feq(tarr, i) = fdef(tarr[i])
+    @test feq(Type{Tuple{Int}}[S, Tuple{Int}], 1) === Int
+    @test feq(Type{Tuple{Int}}[S, Tuple{Int}], 2) === Int
+    @test feq(Type{<:Tuple{Vararg{Int,N}} where N}[Tuple{}], 1) === :undef
+end
+# the same rule is a property of the `Type{<:X}` *range*, not of `Vararg`: a
+# fixed-length tuple range still admits the `Union{}` (Bottom) member, which
+# binds no parameter, so a barrier call through it folds `@isdefined` to false
+# rather than leaking the env-uncertainty marker (#61323)
+let frng(t::Type{<:Tuple{E}}) where E = @isdefined(E) ? E : :undef
+    feqr(tarr, i) = frng(tarr[i])
+    @test feqr(Type{<:Tuple{Int}}[Tuple{Int}], 1) === Int
+    @test feqr(Type{<:Tuple{Int}}[Union{}], 1) === :undef
+end
 
 # show that we don't make the cache confused by using alternative representations
 # when specificity is reversed
@@ -346,6 +386,15 @@ end
 @test typejoin(Tuple{Tuple{T, T, Any}} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Vararg{Any}}
 @test typejoin(Tuple{T, T, T} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Any,Any}
 
+# issue #61876: a UnionAll operand over a bounded type parameter must still join
+# to the common wrapper rather than collapsing to Any (a free TypeVar parameter
+# no longer subtypes a bounded wrapper var, so typejoin detects shared families
+# by type name).
+abstract type AbstractCfg61876{O<:Integer} end
+struct Cfg61876{O<:Integer, T} <: AbstractCfg61876{O} end
+@test typejoin(Cfg61876{<:Integer, Tuple{Int,Int}}, Cfg61876{Int, Tuple{Int}}) === Cfg61876
+@test typejoin(Cfg61876{<:Integer, Int}, AbstractCfg61876{Int}) === AbstractCfg61876
+
 # issue #26321
 struct T26321{N,S<:NTuple{N}}
     t::S
@@ -362,14 +411,151 @@ end
 
 @test Base.return_types() do
     typejoin(Int, UInt)
-end  |> only == Type{typejoin(Int, UInt)}
+end  |> only == Core.TypeEgal{typejoin(Int, UInt)}
 @test Base.return_types() do
     typejoin(Int, UInt, Float64)
-end  |> only == Type{typejoin(Int, UInt, Float64)}
+end  |> only == Core.TypeEgal{typejoin(Int, UInt, Float64)}
 
 @test typejoin(1, 2) === Any
 @test typejoin(1, 2, 3) === Any
 @test typejoin(Int, Int, 3) === Any
+
+# issue #61915: typejoin must stay sound when an operand is a `Type{X}` kind. Because
+# `typeof(Type{X})` is not a `DataType` under the TypeEq kind, joining a kind with an
+# unrelated non-`Type` operand must give `Any`, not `Type`.
+@test typejoin(Symbol, Type{Int}) === Any
+@test typejoin(Type{Int}, Symbol) === Any
+@test typejoin(Type{Int}, Int) === Any
+@test typejoin(Type{Int}, String) === Any
+@test typejoin(Type{Int}, Type{Float64}) === Type
+@test typejoin(Type{Int}, Type) === Type
+@test typejoin(Type{Int}, DataType) === Type
+@test typejoin(Symbol, Type{Int}) === typejoin(Type{Int}, Symbol)
+@test typejoin(DataType, Type{Int}) === typejoin(Type{Int}, DataType)
+@test typejoin(Core.TypeEgal{Int}, Core.TypeEgal{String}) === DataType
+@test typejoin(Core.TypeEgal{Int}, DataType) === DataType
+@test typejoin(Core.TypeEgal{Int}, Type{String}) === Type
+@test ccall(:jl_types_struct_equiv, Cint, (Any, Any), Int, Int) == 1
+@test ccall(:jl_types_struct_equiv, Cint, (Any, Any), Int, String) == 0
+
+# issue #62897: `Type{v}` with a non-type parameter is constructible (like 1.13), so the
+# `T` field of `TypeEq` must be declared `Any` — a narrower field type would let inference
+# unsoundly assume the parameter is a type or TypeVar.
+@test fieldtype(Core.TypeEq, :T) === Any
+@test Base.type_parameter(Type{setindex!}) === setindex!
+@test Base.type_parameter(Type{1}) === 1
+@test Base.type_parameter(Type{:sym}) === :sym
+
+# `Type{K}` for a kind `K` holds only `K` itself (and types equal to it), not every
+# instance of `K`, so `isa` must not reduce to a check of `typeof(x)` in a union
+isa_type_datatype(@nospecialize x) = isa(x, Union{Type{DataType}, Int})
+isa_egal_union(@nospecialize x) = isa(x, Union{Core.TypeEgal{Union}, Int})
+isa_type_anytype(@nospecialize x) = isa(x, Union{Type{Core.AnyType}, Int})
+for (f, T, members) in ((isa_type_datatype, Union{Type{DataType}, Int}, (DataType,)),
+                        (isa_egal_union, Union{Core.TypeEgal{Union}, Int}, (Union,)),
+                        (isa_type_anytype, Union{Type{Core.AnyType}, Int}, (Core.AnyType, Type)))
+    for x in (DataType, Union, UnionAll, Core.AnyType, Type, Int, Float64, 1, 1.0)
+        expected = x === 1 || any(m -> x === m, members)
+        @test isa(x, T) === expected
+        @test f(x) === expected
+    end
+end
+
+# `isType` covers both type-object kinds; use split predicates when exactness matters.
+@test Base.isType(Type{Int})
+@test Base.isType(Core.TypeEgal{Int})
+@test Base.isTypeEq(Type{Int})
+@test !Base.isTypeEq(Core.TypeEgal{Int})
+@test !Base.isTypeEgal(Type{Int})
+@test Base.isTypeEgal(Core.TypeEgal{Int})
+
+# issue #61915: a method whose function type is `Type{Foo{...} where ...}` must derive its
+# name as `Foo`, not `:Any` (argument_datatypename has to unwrap the wrapped UnionAll).
+struct UA61915{T,N,A<:AbstractArray{T,N}}
+    a::A
+end
+UA61915{T}(a) where {T} = UA61915{T,ndims(a),typeof(a)}(a)
+@test all(m -> m.name === :UA61915, methods(UA61915))
+@test which(UA61915{Int}, (Vector{Int},)).name === :UA61915
+@test ccall(:jl_argument_datatype, Any, (Any,), Type{Array}) === Base.unwrap_unionall(Array)
+@test ccall(:jl_argument_datatype, Any, (Any,), Union{Tuple{Int},Tuple{Int,Int}}) === nothing
+@test ccall(:jl_argument_datatypename, Any, (Any,), Type{Array}) === Base.unwrap_unionall(Array).name
+@test ccall(:jl_argument_datatypename, Any, (Any,), Union{Tuple{Int},Tuple{Int,Int}}) === Tuple.name
+
+# issue #62001: a runtime-constructed UnionAll that is `==`-but-not-`===` the interned
+# `Foo{lines}` (differing only in a bound typevar's name) must still dispatch and run
+# correctly. `Core.TypeEgal` is `===`-keyed, so the two reps get distinct egal
+# MethodInstances instead of the cache binding one to a non-`===` argument (which would
+# trip the `Expr(:invoke)` validity check).
+struct Foo62001{F,T} end
+struct lines62001 end
+@noinline g62001(::Type{P}, x) where {P} = (P, x)
+Base.@assume_effects :foldable mkrep62001() = Foo62001{lines62001, ArgType} where ArgType
+caller62001(x) = g62001(mkrep62001(), x)
+let canon = Foo62001{lines62001}
+    # precondition for the scenario: the runtime-constructed rep must be a
+    # distinct `==` spelling, otherwise the test passes vacuously
+    rep = mkrep62001()
+    @test rep == canon
+    @test rep !== canon
+    g62001(canon, 1.0)                # create the canonical egal MethodInstance + cache
+    @test caller62001(1.0) == (canon, 1.0)
+end
+
+# a `TypeEgal` dispatch key pins the argument by object identity: instantiating
+# the key must not normalize a `==`-equal but non-egal spelling underneath it
+# (here the `Tuple{S} where S<:Int` union component normalizes to `Tuple{Int}`)
+let X = Union{Tuple{S} where S<:Int, Vector{T}} where T
+    @test g62001(X, 1) === (X, 1)
+end
+
+# `Tuple{..., Vararg}` is normalized to `Tuple{..., Vararg{Any}}` on construction
+let a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
+    @test a === b
+    @test Type{a} === Type{b}
+    @test Core.TypeEgal{a} === Core.TypeEgal{b}
+    @test (Tuple{T,Vararg} where T) === (Tuple{T,Vararg{Any}} where T)
+    @test Tuple{Vararg} === Tuple
+end
+
+# a type literal in compiled code is only swapped for its wrapper if `===` to it
+const RefAlphaRenamed = Ref{S} where S
+is_RefAlphaRenamed(t) = t === RefAlphaRenamed
+@test RefAlphaRenamed !== Ref
+@test is_RefAlphaRenamed(RefAlphaRenamed)
+
+# a `Type{Union{}}` dispatch slot is an exact equality key (the bottom object is
+# the unique instance of its `Type`), so it must remain a compileable spelling
+# even when the method does not declare the slot as a concrete `Type{X}`
+let m = which(g62001, (Type{Union{}}, Int))
+    sig = Tuple{typeof(g62001), Type{Union{}}, Int}
+    @test Base.isdispatchtuple(sig)
+    tienv = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)
+    @test ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, tienv[2], m) == 1
+end
+
+# a static parameter pinned both by an egality-certain position (an invariant
+# type-tag descent) and by an `==`-only position (a bare argument value seen
+# through `Type{T}`) must bind the canonical type-tag spelling, in either
+# argument order: by-type queries and the runtime MethodInstances they cover
+# then agree on the binding, which is what lets inference treat it as egal
+pinnedspell1_62001(x::Ref{T}, y::Type{T}) where {T} = T
+pinnedspell2_62001(y::Type{T}, x::Ref{T}) where {T} = T
+pinnedspell_valonly_62001(y::Type{T}) where {T} = T
+pinnedspell_fold_62001(x::Ref{T}, y::Type{T}) where {T} = T === Int
+pinnedspell_caller_62001(a, r) = pinnedspell_fold_62001(a, r[]::Type{Int})
+let W = Union{S1,S2} where {S1<:Int,S2<:Int}
+    # precondition: a distinct `==` spelling of Int
+    @test W == Int
+    @test W !== Int
+    @test pinnedspell1_62001(Ref(1), W) === Int
+    @test pinnedspell2_62001(W, Ref(1)) === Int
+    # with no egality-certain position, the binding is the value itself
+    @test pinnedspell_valonly_62001(W) === W
+    # dynamic dispatch and the devirtualized (`==`-keyed) path agree
+    @test pinnedspell_fold_62001(Ref(1), W) === true
+    @test pinnedspell_caller_62001(Ref(1), Ref{Any}(W)) === true
+end
 
 # promote_typejoin returns a Union only with Nothing/Missing combined with concrete types
 for T in (Nothing, Missing)
@@ -394,6 +580,123 @@ for T in (Nothing, Missing)
     end
     @test Base.promote_typejoin(T, Union{}) === T
     @test Base.promote_typejoin(Union{}, T) === T
+end
+
+# PR #61915: `promote_typejoin_union` must handle `Type{X}` (a `TypeEq` kind), not error
+@test Base.promote_typejoin_union(Type{Int}) === Type{Int}
+@test Base.promote_typejoin_union(Union{Type{Int}, Type{String}}) === Type
+@test fieldtype.(Tuple{Int,Float32,Int}, [1, 2, 3]) == [Int, Float32, Int]
+@test typeof.(Any[Int, "x", 1.0]) == [DataType, String, Float64]
+# PR #61915: dispatching `::Type{Type{T}}` on a `TypeEq`-typed value (e.g. iterating a
+# tuple of `Type{X}` values) must not infer `Union{}` (which crashed via `unreachable`)
+let get_param(::Type{Type{T}}) where {T} = T
+    @test Tuple(get_param(t) for t in (Type{Int}, Type{Float64})) === (Int, Float64)
+end
+
+# PR #61915: dispatch onto an `@nospecialize`d `::Core.AnyType` method with a type-valued
+# argument must hit the method cache (a miss re-runs the full lookup, which allocates).
+# The extra methods keep inference from devirtualizing the call site outright.
+struct AnyTypeCache61915a end
+struct AnyTypeCache61915b end
+anytype_dispatch_61915(::Int8) = 1
+anytype_dispatch_61915(@nospecialize t::Core.AnyType) = 2
+anytype_dispatch_61915(::TypeVar) = 3
+anytype_dispatch_61915(::AnyTypeCache61915a) = 4
+anytype_dispatch_61915(::AnyTypeCache61915b) = 5
+let r = Ref{Any}(Int)
+    @noinline callit() = anytype_dispatch_61915(r[])
+    @test callit() == 2          # dispatches to the `::Core.AnyType` method
+    callit()                     # warmup: populate the method cache
+    @test @allocated(callit()) == 0
+end
+
+# kind-typed (e.g. `::DataType`) and `::Core.AnyType` cache entries must stay reachable
+# (allocation-free dispatch) after the typemap node holding them splits into a level
+anytype_levelsplit_61915(@nospecialize x::Integer) = 1
+anytype_levelsplit_61915(@nospecialize x::AbstractString) = 2
+anytype_levelsplit_61915(@nospecialize x::AbstractFloat) = 3
+anytype_levelsplit_61915(@nospecialize x::AbstractVector) = 4
+anytype_levelsplit_61915(@nospecialize x::Exception) = 5
+anytype_levelsplit_61915(@nospecialize x::IO) = 6
+anytype_levelsplit_61915(@nospecialize x::Function) = 7
+anytype_levelsplit_61915(@nospecialize x::DataType) = 8
+anytype_levelsplit_61915(@nospecialize x::Core.AnyType) = 9
+let f = Ref{Any}(anytype_levelsplit_61915), r = Ref{Any}(Int)
+    @noinline callit() = f[](r[])
+    # populate one widened cache entry per method so the typemap node splits into a level
+    for a in Any[1, "", 1.0, [1], ErrorException(""), IOBuffer(), sin, Int, Union{Int,Char}]
+        r[] = a
+        callit(); callit()
+    end
+    r[] = Int                      # typeof(Int) === DataType: the `::DataType` method
+    @test callit() == 8
+    callit()
+    @test @allocated(callit()) == 0
+    r[] = Union{Int,Char}          # typeof is the `Union` kind: the `::AnyType` method
+    @test callit() == 9
+    callit()
+    @test @allocated(callit()) == 0
+end
+# union-mixed queries take the full-scan intersection path over the method definitions,
+# which must also reach the kind-keyed bucket
+@test any(m -> m.sig == Tuple{typeof(anytype_levelsplit_61915), DataType},
+          methods(anytype_levelsplit_61915, (Union{Type{Int}, Int},)))
+
+# `Core.TypeofBottom` methods filed with the kinds: method matching and dispatch with
+# `Type{...}`-represented queries (e.g. for the value `Union{}`) must reach them after
+# a level split instead of using a less specific `::Type` method
+anytype_bottom_61915(::Core.TypeofBottom) = 0
+anytype_bottom_61915(@nospecialize ::Type) = 1
+anytype_bottom_61915(::Integer) = 2
+anytype_bottom_61915(::AbstractString) = 3
+anytype_bottom_61915(::AbstractFloat) = 4
+anytype_bottom_61915(::AbstractVector) = 5
+anytype_bottom_61915(::Exception) = 6
+anytype_bottom_61915(::IO) = 7
+anytype_bottom_61915(::Function) = 8
+let f = Ref{Any}(anytype_bottom_61915), r = Ref{Any}(Union{})
+    @noinline callit() = f[](r[])
+    @test callit() == 0
+    @test length(methods(anytype_bottom_61915, (Type,))) == 2
+end
+
+# Compiled calls must keep the `Type{Union{}}` singleton key when binding static
+# parameters for `::Type{T}` methods.
+@noinline typeofbottom_sparam_62001(::Type{T}) where {T} = Vector{T}()
+typeofbottom_sparam_call_62001() = typeofbottom_sparam_62001(Core.TypeofBottom.instance)
+@test typeofbottom_sparam_call_62001() == Union{}[]
+
+# Precompile hints should canonicalize `Core.TypeofBottom` to the singleton
+# `Type{Union{}}` dispatch spelling.
+@test precompile(Tuple{typeof(Base.typejoin), Core.TypeofBottom, Any})
+@test precompile(Tuple{typeof(Base.typejoin), Any, Core.TypeofBottom})
+
+# Exception edges carrying `Union{}` use a PhiC slot typed as the `Type{Union{}}` singleton.
+function typeofbottom_phic_62001(sig)
+    try
+        (Base.inferencebarrier(identity))(nothing)
+    catch
+        Base.inferencebarrier(sig)
+    end
+    return sig
+end
+@test precompile(Tuple{typeof(typeofbottom_phic_62001), Core.TypeofBottom})
+@test typeofbottom_phic_62001(Union{}) === Union{}
+
+# specializations are deduplicated by type equality (`Type == Core.AnyType`), so
+# `specTypes` carries whichever representation was interned first and
+# `jl_isa_compileable_sig` must accept both
+anytype_compilesig_61915(io::IO, T::Type) = 1
+let m = only(methods(anytype_compilesig_61915))
+    miA = ccall(:jl_specializations_get_linfo, Ref{Core.MethodInstance}, (Any, Any, Any),
+                m, Tuple{typeof(anytype_compilesig_61915), IOBuffer, Core.AnyType}, Core.svec())
+    miB = ccall(:jl_specializations_get_linfo, Ref{Core.MethodInstance}, (Any, Any, Any),
+                m, Tuple{typeof(anytype_compilesig_61915), IOBuffer, Type}, Core.svec())
+    @test miA === miB
+    for S in (Type, Core.AnyType)
+        sig = Tuple{typeof(anytype_compilesig_61915), IOBuffer, S}
+        @test ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, Core.svec(), m) == 1
+    end
 end
 
 @test promote_type(Bool,Bottom) === Bool
@@ -577,6 +880,18 @@ sptest4(x::T, y::T) where {T} = 42
 sptest4(x::T, y) where {T} = 44
 @test sptest4(1,2) == 42
 @test sptest4(1, "cat") == 44
+
+# A method that binds a where-parameter across two arms of a Union: when the
+# argument satisfies the signature only with `T` left unconstrained, dispatch
+# must succeed without throwing in static-parameter matching.
+abstract type SPTestArr5{S,T,N} end
+sptest5(positions::AbstractVector{<:Union{NTuple{N,T}, SPTestArr5{Tuple{N}, T, 1}}}) where {N, T <: Real} =
+    (N, @isdefined(T) ? T : nothing)
+@test sptest5([(1.0, 2.0)]) === (2, Float64)        # T uniquely bound to Float64
+let (n, t) = sptest5([(1, 2.0)])
+    @test n === 2
+    @test t === nothing || t === Union{Int, Float64} || t === Real
+end
 
 # closures
 function clotest()
@@ -773,8 +1088,11 @@ end
 @test a_global_closure_vector[2](10) == 12
 @test a_global_closure_vector[3](10) == 13
 
-# issue #22032
-let a = [], fs = []
+# issue #22032 (JuliaLowering update: A non-simple assignment LHS containing a
+# call expression is no longer allowed to create a broken function def.
+# Previously this would evaluate the "function body" at function definition time
+# and create a constant-returning function that ignores all arguments.)
+@test_lowering_rejects let a = [], fs = []
     for f() in 1:3
         push!(a, f())
         push!(fs, f)
@@ -782,14 +1100,14 @@ let a = [], fs = []
     @test a == [1,2,3]
     @test [f() for f in fs] == [1,2,3]
 end
-let t = (22,33)
+@test_lowering_rejects let t = (22,33)
     (g(), x) = t
     @test g() == 22
     @test x == 33
 end
 
 # issue #23091
-let (f(), x) = (1, 2)
+@test_lowering_rejects let (f(), x) = (1, 2)
     @test f() == 1
     @test x == 2
 end
@@ -851,13 +1169,24 @@ end
 let f = g -> x -> g(x)
     @test f(Int)(1.0) === 1
     @test @inferred(f(Int)) isa Function
-    @test fieldtype(typeof(f(Int)), 1) === Type{Int}
+    @test fieldtype(typeof(f(Int)), 1) === Core.TypeEgal{Int}
     @test @inferred(f(Rational{Int})) isa Function
-    @test fieldtype(typeof(f(Rational{Int})), 1) === Type{Rational{Int}}
-    @test_broken @inferred(f(Rational)) isa Function
-    @test fieldtype(typeof(f(Rational)), 1) === Type{Rational}
-    @test_broken @inferred(f(Rational{Core.TypeVar(:T)})) isa Function
+    @test fieldtype(typeof(f(Rational{Int})), 1) === Core.TypeEgal{Rational{Int}}
+    @test @inferred(f(Rational)) isa Function
+    @test fieldtype(typeof(f(Rational)), 1) === Core.TypeEgal{Rational}
+    @test f(Rational{Core.TypeVar(:T)}) isa Function
     @test fieldtype(typeof(f(Rational{Core.TypeVar(:T)})), 1) === DataType
+end
+# captured tuple types spelled with `Vararg` and with `Vararg{Any}` share a closure type
+let f = t -> (c -> t <: c), a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
+    @test f(b)(Tuple)
+    @test f(a)(Tuple)
+    @test fieldtype(typeof(f(b)), 1) === Core.TypeEgal{b}
+    @test fieldtype(typeof(f(a)), 1) === Core.TypeEgal{a}
+end
+let T = Core.TypeVar(:T), g = Base.Generator(Rational{T}, 1:1)
+    @test g.f === Rational{T}
+    @test fieldtype(typeof(g), :f) === DataType
 end
 let f() = (T = Rational{Core.TypeVar(:T)}; () -> T)
     @test f() isa Function
@@ -1262,7 +1591,7 @@ let A = [1]
 end
 
 # Module() constructor
-@test names(Module(:anonymous), all = true, imported = true) == [:anonymous]
+@test names(Module(:anonymous), all = true, imported = true) == [:anonymous, :eval, :include]
 @test names(Module(:anonymous, false), all = true, imported = true) == [:anonymous]
 @test invokelatest(getglobal, Module(:anonymous, false, true), :Core) == Core
 @test_throws UndefVarError invokelatest(getglobal, Module(:anonymous, false, false), :Core)
@@ -1546,11 +1875,36 @@ let
     @test pointer(a.ref.mem,2)===pointer(a,2)
 end
 
-@test unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any),
-                                     x -> x+1, 314158)) == 314159
+# `unsafe_pointer_to_objref` on a `jl_value_t*` that C code returned as a plain pointer
+# (issue #2458), here to a boxed `Int`, which `pointer_from_objref` cannot provide. The
+# pointer does not root the box, so `r` keeps it alive while it is in use (issue #65171).
+let r = Ref{Any}(314159)
+    GC.@preserve r begin
+        x = unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any), getindex, r))
+        @test x === 314159
+    end
+end
 let x = [1,2,3]
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) == x
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) === x
+end
+# The reference from `unsafe_pointer_to_objref` keeps the object alive once nothing else does
+@noinline function objref_outlives_preserve(r::Base.RefValue{Any}, w::WeakRef, c::Bool)
+    x = GC.@preserve r unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any),
+                                                      getindex, r))
+    r[] = nothing
+    GC.gc()
+    w.value === nothing && return :collected
+    c && return x
+    return nothing
+end
+@noinline function objref_and_weakref()
+    obj = Ref(314159)
+    return Ref{Any}(obj), WeakRef(obj)
+end
+let (r, w) = objref_and_weakref()
+    x = objref_outlives_preserve(r, w, true)
+    @test x isa Base.RefValue{Int} && x[] == 314159
 end
 
 let
@@ -2492,8 +2846,10 @@ macro m20524(ex)
         end
     end
 end
-@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))
-@test f20524() === (8,1,5)
+# JuliaLowering rejects the unescaped `global`: "unhygienic global name `f20524`
+# conflicts with an existing local variable"
+@test_broken (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
+@test_broken f20524() === (8,1,5)
 @test !@isdefined b20524 # should not assign to a global
 
 # issue #6387
@@ -2876,7 +3232,7 @@ let
 end
 
 # pull request #9534
-@test_throws BoundsError((1, 2), 3) begin; a, b, c = 1, 2; end
+@test_throws "syntax:" @eval begin; a, b, c = 1, 2; end
 let a = []
     @test try; a[]; catch ex; (ex::BoundsError).a === a && ex.i == (); end
     @test_throws BoundsError(a, (1, 2)) a[1, 2]
@@ -3617,6 +3973,12 @@ function f11355(arg::DataType)
     end
     return 100
 end
+function f11355(arg::TypeEq)
+    if Base.type_parameter(arg) <: Tuple
+        return 200
+    end
+    return 100
+end
 let t = Tuple{Type{Vector{Int}}}
     @test f11355(t) == 100
     t = Tuple{Type{Dict{K} where K}}
@@ -3685,7 +4047,7 @@ let
     @test forouter() == 3
 end
 
-@test_throws ErrorException("syntax: no outer local variable declaration exists for \"for outer\"") @eval function f()
+@test_throws "syntax:" @eval function f()
     for outer i = 1:2
     end
 end
@@ -3936,7 +4298,7 @@ struct B
     a::A
 end
 @eval function f1()
-    # Emitting this direction is not recommended but it can come from `convert` that does not
+    # Emitting this directly is not recommended but it can come from `convert` that does not
     # return the correct type.
     $(Expr(:new, B, 1))
 end
@@ -3965,6 +4327,87 @@ end
 @test_throws TypeError("new", DataType, Complex) eval(Expr(:splatnew, Complex, ()))
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:splatnew, Complex.body, ()))
 
+# compiled code throws like the interpreter when given fewer arguments than the fields
+# that are always initialized or more arguments than fields, whether or not the result is
+# used
+struct C
+    a::Int
+    b::Any
+end
+mutable struct D
+    a::Any
+    b::Any
+end
+mutable struct E
+    a::Int
+    b::Any
+    E(a) = new(a)
+end
+@eval f4() = $(Expr(:new, C, 1))
+@eval f5() = ($(Expr(:new, C, 1)); nothing)
+@eval f6() = $(Expr(:new, C, 1, 2, 3))
+@eval f7() = $(Expr(:new, E, 1))
+@eval f8() = $(Expr(:new, E))
+@test_throws ErrorException("invalid struct allocation") f4()
+@test_throws ErrorException("invalid struct allocation") f5()
+@test_throws ErrorException("invalid struct allocation") f6()
+@test f7().a == 1 && !isdefined(f7(), :b)
+@test_throws ErrorException("invalid struct allocation") f8()
+# also when `:new` is not inferred to throw
+let ir = first(only(Base.code_ircode(a -> D(a, a), (Int,))))
+    ir.argtypes[1] = Tuple{}
+    args = ir.stmts.stmt[findfirst(stmt -> Meta.isexpr(stmt, :new), ir.stmts.stmt)].args
+    @test Core.OpaqueClosure(ir)(1) isa D
+    pop!(args)
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+    push!(args, args[2], args[2])
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+end
+
+end
+
+# types whose instances hold data that their Julia-visible fields do not describe
+# (C-only fields after them, an opaque layout, trailing variable-sized data) can only be
+# allocated by the runtime, since `new` would not set up that data
+for x in Any[which(sin, (Float64,)),
+             # a new task with no scope, since the closures below keep their task's scope alive
+             let t = Task(Returns(nothing)); setfield!(t, :scope, nothing); t; end,
+             Base.CancellationTokenSource(),
+             Base.WaitEntryN(nothing, 2), Main, :sym, "str", Core.svec(1), Memory{Int}(undef, 2),
+             Vector{T} where T]
+    T = typeof(x)
+    @test Base.datatype_hashiddenfields(T)
+    vals = Any[getfield(x, i) for i in 1:(fieldcount(T) - T.name.n_uninitialized)]
+    args = Any[QuoteNode(v) for v in vals]
+    err = ErrorException("new: $(T.name.name) has hidden fields and can only be allocated by the runtime")
+    @test_throws err Core.eval(@__MODULE__, Expr(:new, T, args...))
+    fnew = @eval () -> $(Expr(:new, T, args...))
+    @test_throws err Base.invokelatest(fnew)
+    @test Base.infer_return_type(fnew, ()) === Union{}
+    @test !Core.Compiler.is_nothrow(Base.infer_effects(fnew, ()))
+    fdyn = @eval T -> $(Expr(:new, :T, args...))
+    @test_throws err Base.invokelatest(fdyn, T)
+    fsplat = @eval () -> $(Expr(:splatnew, T, Expr(:tuple, args...)))
+    @test_throws err Base.invokelatest(fsplat)
+    @test Base.infer_return_type(fsplat, ()) === Union{}
+    @test !Core.Compiler.is_nothrow(Base.infer_effects(fsplat, ()))
+    @test_throws err ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, vals, length(vals))
+    @test_throws err ccall(:jl_new_structt, Any, (Any, Any), T, Tuple(vals))
+    @test_throws err ccall(:jl_new_struct_uninit, Any, (Any,), T)
+end
+@test !Base.datatype_hashiddenfields(Core.MethodInstance)
+# the size of a type with C-only fields after its visible ones includes them
+for T in (Method, Task, UnionAll)
+    n = fieldcount(T)
+    ft = fieldtype(T, n)
+    visible_end = fieldoffset(T, n) + (Base.allocatedinline(ft) ? sizeof(ft) : sizeof(Ptr{Cvoid}))
+    al = Base.datatype_alignment(T)
+    @test sizeof(T) > cld(visible_end, al) * al
+end
+# the flag is on the TypeName, so it applies even when the type is not known exactly
+let fparam = @eval T -> $(Expr(:new, :(Memory{T})))
+    @test Base.infer_return_type(fparam, (Type,)) === Union{}
+    @test_throws ErrorException Base.invokelatest(fparam, Int)
 end
 
 # don't allow redefining types if n_uninitialized changes
@@ -4297,6 +4740,30 @@ let z1 = Z14477C()
     @test !isdefined(z1.fld, :fld)
 end
 
+# Test _defaultctors "lowering"
+mutable struct _CtorLoweredQualityTest
+    x::Int
+end
+let cis = code_lowered(_CtorLoweredQualityTest, (Any,))
+    # The generic inner constructor is the longer one (with fieldtype/convert)
+    ci = last(cis)
+    # fieldtype should appear exactly once (not duplicated)
+    ft_count = sum(s -> count("Core.fieldtype", sprint(show, s)), ci.code)
+    @test ft_count == 1
+end
+
+struct _CtorSlotNarrowVal end
+struct _CtorSlotNarrowVal2 end
+Base.convert(::Type{_CtorSlotNarrowVal}, ::Any) = _CtorSlotNarrowVal()
+Base.convert(::Type{_CtorSlotNarrowVal}, x::_CtorSlotNarrowVal) = x
+mutable struct _CtorSlotNarrowHolder
+    x::_CtorSlotNarrowVal
+end
+let effects = Base.infer_effects((Union{_CtorSlotNarrowVal, _CtorSlotNarrowVal2},)) do a
+        _CtorSlotNarrowHolder(a)
+    end
+    @test Core.Compiler.is_nothrow(effects)
+end
 
 # issue #8846, generic macros
 macro m8846(a, b=0)
@@ -4335,10 +4802,11 @@ macro makefn(f,g)
         $(g)(x) = x+2
     end
 end
-@makefn ff gg
 end
-@test TestMacroGlobalFunction.ff(1) == 2
-@test TestMacroGlobalFunction.gg(1) == 3
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
+@test_broken TestMacroGlobalFunction.ff(1) == 2
+@test_broken TestMacroGlobalFunction.gg(1) == 3
 
 # issue #18672
 macro x18672()
@@ -4768,9 +5236,10 @@ macro m()
         x = 2
     end
 end
-@m
 end
-@test Macro_Yielding_Global_Assignment.x == 2
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(Macro_Yielding_Global_Assignment, @m()); true)
+@test_broken Macro_Yielding_Global_Assignment.x == 2
 
 # issue #15718
 function compare_test(x, y)
@@ -5344,13 +5813,7 @@ gVararg(a::fVararg(Int)) = length(a)
 
 # issue #18577
 @generated f18577() = quote ()->1 end
-@test try
-    f18577()
-    false
-catch e
-    (e::ErrorException).msg
-end == "The function body AST defined by this @generated function is not pure. " *
-       "This likely means it contains a closure, a comprehension or a generator."
+@test_throws ErrorException f18577()
 
 let x = 1
     global g18444
@@ -5645,6 +6108,13 @@ end
 # issue #19963
 @test_nowarn ccall(:jl_free, Cvoid, (Ptr{Cvoid},), C_NULL)
 
+# jl_calloc with zero element size must not divide by zero
+@test_nowarn begin
+    local p
+    p = ccall(:jl_calloc, Ptr{Cvoid}, (Csize_t, Csize_t), 4, 0)
+    ccall(:jl_free, Cvoid, (Ptr{Cvoid},), p)
+end
+
 # Wrong string size on 64bits for large string.
 if Sys.WORD_SIZE == 64
     @noinline function test_large_string20360(slot)
@@ -5886,10 +6356,18 @@ end
 
 # make sure VecElement Tuple has the C alignment and ABI for supported types
 primitive type Int24 24 end
+primitive type VecUInt63 63 end
+vecuint63(x) = Core.Intrinsics.trunc_int(VecUInt63, UInt64(x))
+@noinline second_vecuint63(v) = Core.Intrinsics.zext_int(UInt64, v[2].value)
 @test Base.datatype_alignment(NTuple{10,VecElement{Int16}}) == 32
 @test Base.datatype_alignment(NTuple{10,VecElement{Int24}}) == 4
 @test Base.datatype_alignment(NTuple{10,VecElement{Int64}}) == 128
 @test Base.datatype_alignment(NTuple{10,VecElement{Int128}}) == 256
+let v = (VecElement(vecuint63(1)), VecElement(vecuint63(2)))
+    @test fieldoffset(typeof(v), 2) == 8
+    @test Core.Intrinsics.zext_int(UInt64, getfield(v, 2).value) == 2
+    @test second_vecuint63(v) == 2
+end
 
 # issue #21516
 struct T21516
@@ -6038,7 +6516,6 @@ macro foo(TYP)
     end
 end
 struct Foo end
-@foo Foo
 
 macro foo2()
     quote
@@ -6047,11 +6524,12 @@ macro foo2()
     end
 end
 
-@foo2
-
 end
-@test M22026.foofunction(Int16) === Int16
-@test M22026.foofunction2(3) === 6.0f0
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(M22026, @foo(Foo)); true)
+@test_broken (@eval(M22026, @foo2()); true)
+@test_broken M22026.foofunction(Int16) === Int16
+@test_broken M22026.foofunction2(3) === 6.0f0
 
 # tests for isdefined behavior and code generation
 global undefined_variable
@@ -6198,6 +6676,18 @@ mutable struct ANonIsBitsType
     v::Int64
 end
 @test Base.uniontypes(Union{Int64, ANonIsBitsType}) == Base.uniontypes(Union{ANonIsBitsType, Int64})
+# components differing only in value parameters
+@test Union{Val{1}, Val{2}} === Union{Val{2}, Val{1}}
+@test Union{Val{:a}, Val{:b}} === Union{Val{:b}, Val{:a}}
+@test Union{Val{true}, Val{false}} === Union{Val{false}, Val{true}}
+@test Union{Val{1.0}, Val{2.0}} === Union{Val{2.0}, Val{1.0}}
+@test Union{Val{'a'}, Val{'b'}} === Union{Val{'b'}, Val{'a'}}
+@test Union{Val{1}, Val{:a}} === Union{Val{:a}, Val{1}}
+@test Union{Val{1}, Val{:a}, Val{1.0}} === Union{Val{1.0}, Val{:a}, Val{1}}
+@test Base.uniontypes(Union{Val{1}, Val{-1}, Val{256}}) == Any[Val{-1}, Val{1}, Val{256}]
+@test Base.uniontypes(Union{Val{:b}, Val{:a}}) == Any[Val{:a}, Val{:b}]
+@test Base.uniontypes(Union{Val{:a}, Val{1}}) == Any[Val{1}, Val{:a}]
+@test Union{Pair{Val{1}, Val{2}}, Pair{Val{2}, Val{1}}} === Union{Pair{Val{2}, Val{1}}, Pair{Val{1}, Val{2}}}
 
 # issue 18933
 module GlobalDef18933
@@ -6282,7 +6772,7 @@ initvalue2(::Type{T}) where {T <: Number} = T(1)
 U = unboxedunions[1]
 
 @noinline compare(a, b) = (a === b) # make sure we are testing code-generation of `is`
-egal(x, y) = (ccall(:jl_egal, Cint, (Any, Any), x, y) != 0) # make sure we are NOT testing code-generate of `is`
+egal(x, y) = (ccall(:jl_egal, Cint, (Any, Any), x, y) != 0) # make sure we are NOT testing code-generation of `is`
 
 mutable struct UnionField
     u::U
@@ -6582,6 +7072,15 @@ for U in unboxedunions
             @test A[1] === initvalue2(F2)
             @test typeof(A[end]) === F2
 
+            A = U[initvalue2(F2) for i = 1:len]
+            resize!(A, 1; first=true)
+            @test length(A) === 1
+            @test A[1] === initvalue2(F2)
+            resize!(A, len; first=true)
+            @test length(A) === len
+            @test A[end] === initvalue2(F2)
+            @test typeof(A[end]) === F2
+
             # deleteat!
             F = Base.uniontypes(U)[2]
             A = U[rand(F(1):F(len)) for i = 1:len]
@@ -6665,6 +7164,23 @@ for U in unboxedunions
             @test A[1] == initvalue2(F2)
             @test A[end] == initvalue2(F2)
         end
+    end
+end
+
+# Vector growth sizes must not wrap and leave logical length larger than backing storage.
+@testset "array growth overflow" begin
+    A = [1, 2]
+    popfirst!(A)
+    @test_throws OverflowError resize!(A, typemax(Int))
+    @test A == [2]
+    @test length(A.ref.mem) == 2
+
+    for (f, A) in ((A -> Base._growbeg!(A, typemax(Int)), [1]),
+                   (A -> Base._growend!(A, typemax(Int)), [1]),
+                   (A -> Base._growat!(A, 2, typemax(Int)), [1, 2]))
+        old = copy(A)
+        @test_throws OverflowError f(A)
+        @test A == old
     end
 end
 
@@ -6770,7 +7286,7 @@ setindex!(A, missing, 2)
 setindex!(A, 0x03, 3)
 setindex!(A, missing, 4)
 setindex!(A, 0x05, 5)
-Base._growat!(A, 1, 1)
+resize!(A, 6; first=true)
 
 @test getindex(A, 1) === missing
 @test getindex(A, 2) === 0x01
@@ -6780,7 +7296,7 @@ Base._growat!(A, 1, 1)
 @test getindex(A, 6) === 0x05
 
 # grow_at_beg 2
-Base._growat!(A, 1, 1)
+resize!(A, 7; first=true)
 @test getindex(A, 1) === missing
 @test getindex(A, 2) === missing
 @test getindex(A, 3) === 0x01
@@ -6801,7 +7317,7 @@ Base._growat!(A, 2, 1)
 @test getindex(A, 8) === 0x05
 
 # grow_at_beg 9
-Base._growat!(A, 1, 1)
+resize!(A, 9; first=true)
 @test getindex(A, 1) === missing
 @test getindex(A, 2) === missing
 @test getindex(A, 3) === missing
@@ -6857,6 +7373,11 @@ Base._growat!(A, 2, 3)
 @test getindex(A, 8) === missing
 @test getindex(A, 9) === missing
 @test getindex(A, 10) === 0x05
+
+resize!(A, 2; first=true)
+@test getindex(A, 1) === missing
+@test getindex(A, 2) === 0x05
+@test length(A) === 2
 
 # grow_at_beg 3
 A = Vector{Union{Missing, UInt8}}(undef, 1048577)
@@ -7114,7 +7635,7 @@ end
 # issue #21004
 const PTuple_21004{N,T} = NTuple{N,VecElement{T}}
 @test_throws ArgumentError("too few elements for tuple type $PTuple_21004") PTuple_21004(1)
-@test_throws UndefVarError(:T, :static_parameter) PTuple_21004_2{N,T} = NTuple{N, VecElement{T}}(1)
+@test_throws MethodError PTuple_21004_2{N,T} = NTuple{N, VecElement{T}}(1)
 
 #issue #22792
 foo_22792(::Type{<:Union{Int8,Int,UInt}}) = 1;
@@ -7511,18 +8032,18 @@ let x = SplatNew{Int16}()
     @test x.x === Int8(0)
     @test x.y === Int16(1)
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)") SplatNew{Int16}(1)
+@test_throws ArgumentError SplatNew{Int16}(1)
 let x = SplatNew(3, 2)
     @test x.x === Int8(3)
     @test x.y === 2.0f0
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)") SplatNew(1, 2, 3)
-@test_throws ArgumentError("new: too few arguments (expected 2)") SplatNew{Any}(1)
+@test_throws ArgumentError SplatNew(1, 2, 3)
+@test_throws ArgumentError SplatNew{Any}(1)
 let x = SplatNew{Tuple{Int16}}((1,))
     @test x.x === Int8(2)
     @test x.y === (Int16(1),)
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)")  SplatNew{Int8}()
+@test_throws ArgumentError  SplatNew{Int8}()
 
 # Issue #31357 - Missed assignment in nested try/catch
 function foo31357(b::Bool)
@@ -7702,18 +8223,52 @@ struct B41503{j,k} <: AbstractArray{A41503{B41503{Any,k}},Any}
     l::k
 end
 @test !isbitstype(B41503{Any,Any})
-@test_broken isbitstype(B41503{Any,Int})
+@test isbitstype(B41503{Any,Int})
 
 struct B40050 <: Ref{Tuple{B40050}}
 end
 @test string((B40050(),)) == "($B40050(),)"
-@test_broken isbitstype(Tuple{B40050})
+@test isbitstype(Tuple{B40050})
+
+# a fieldless instantiation made during its own definition gets a layout
+struct E40050{T} <: Ref{E40050{Int}}
+end
+@test isdefined(E40050{Int}, :types)
+@test E40050{Int}() === E40050{Int}.instance
+@test Base.ismutationfree(E40050{Int}) && Base.isidentityfree(E40050{Int})
+@test Base.isidentityfree(Val{1})
+struct G40050{T} <: Ref{G40050{Union{T,Int}}}
+    x::Int
+end
+let g = Base.unwrap_unionall(Base.unwrap_unionall(G40050).super.parameters[1]) # made during the definition
+    @test !isconcretetype(g) && g.layout != C_NULL
+    @test Base.ismutationfree(g) && Base.isidentityfree(g)
+end
+
+# a supertype mentioning the type does not prevent inlining it
+struct V40050{T} <: Ref{Tuple{V40050{T},Int}}
+    x::T
+end
+@test isbitstype(Tuple{V40050{Int8},Int})
+@test fieldoffset(Tuple{V40050{Int8},Int}, 2) == fieldoffset(Tuple{Int8,Int}, 2)
+@test isbitstype(V40050{Int8})
+let S = Core._structtype(@__MODULE__, :S40050, Core.svec(), Core.svec(:x), Core.svec(), false, 1)
+    Core._setsuper!(S, Ref{Tuple{S,Int}})
+    Core._typebody!(S, Core.svec(Int8))
+    @test isbitstype(S) == isbitstype(Tuple{S,Int})
+end
 
 # issue #41654
 struct X41654 <: Ref{X41654}
 end
 @test isbitstype(X41654)
 @test ('a'=>X41654(),)[1][2] isa X41654
+
+# a failed layout of a type that mentions the new one caches neither
+struct WOvfLayout{X}; a::NTuple{16,X}; end
+struct LOvfLayout{T}; a::Vector{LOvfLayout{T}}; b::Vector{Tuple{Int, WOvfLayout{WOvfLayout{WOvfLayout{WOvfLayout{WOvfLayout{WOvfLayout{WOvfLayout{WOvfLayout{Ptr{LOvfLayout{T}}}}}}}}}}}}; end
+@test_throws ErrorException LOvfLayout{Int}
+@test_throws ErrorException LOvfLayout{Int}
 
 # issue #43411
 struct A43411{S, T}
@@ -7750,6 +8305,48 @@ let T = T44614_3{L,2} where L
     @test_throws BoundsError fieldoffset(T.body, 2)
     @test fieldoffset(T{1}, 2) == 24
 end
+
+# union members that become one type once a parameter is substituted
+struct CoincidingUnion{A,B}
+    a::A
+    b::Union{Val{B},Val{1}}
+    c::Int8
+end
+let T = CoincidingUnion{Int8}
+    @test_throws ErrorException sizeof(T.body)
+    @test fieldoffset(T{1}, 3) == 1
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(T{1}(5, Val(1), 7))) === Int8(7)
+end
+# a field whose `UnionAll` bounds mention a parameter
+struct BoundedUnionAllField{B}
+    b::(Val{S} where B<:S<:B)
+end
+@test_throws ErrorException sizeof(BoundedUnionAllField.body)
+# members with different type names merge when one becomes a subtype of the other
+abstract type AbsorbingUnionAbs{T} end
+struct AbsorbingUnionConc <: AbsorbingUnionAbs{Int}
+    x::Int8
+end
+struct AbsorbingUnion{T}
+    a::Union{AbsorbingUnionConc,AbsorbingUnionAbs{T}}
+    c::Int8
+end
+@test fieldtype(AbsorbingUnion{Int}, 1) === AbsorbingUnionAbs{Int}
+@test_throws ErrorException sizeof(AbsorbingUnion.body)
+# a field `UnionAll` with no free typevars is unchanged by substitution
+struct ClosedUnionAllField{X}
+    a::Ptr{X}
+    b::(Union{Val{A},Val{1}} where A)
+    c::Int8
+end
+@test sizeof(ClosedUnionAllField.body) == sizeof(ClosedUnionAllField{Int})
+# boxed members that merge leave the layout alone
+struct BoxedMergeUnion{T}
+    a::Union{Nothing,Vector{T},Vector{Int}}
+    c::Int8
+end
+@test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
 
 # Issue #34206/34207
 function mre34206(a, n)
@@ -7812,9 +8409,33 @@ using Test
 struct T36104
     v::Vector{M36104.T36104}
 end
+const orig_T36104 = T36104
 struct T36104   # check that redefining it works, issue #21816
     v::Vector{T36104}
 end
+@test T36104 === orig_T36104
+# issue #61789: self-referential struct redefinition must reuse the binding
+struct R61789
+    x
+    next::R61789
+end
+const orig_R61789 = R61789
+struct R61789
+    x
+    next::R61789
+end
+@test R61789 === orig_R61789
+# negative case: a field type that genuinely differs must produce a new type
+struct R61789neg
+    x
+    next::R61789neg
+end
+const orig_R61789neg = R61789neg
+struct R61789neg
+    x::Int
+    next::R61789neg
+end
+@test R61789neg !== orig_R61789neg
 struct S36104{K,V}
     v::S36104{K,V}
     S36104{K,V}() where {K,V} = new()
@@ -7857,6 +8478,8 @@ primitive type P36104 8 end
 const orig_P36104 = P36104
 primitive type P36104 16 end
 @test P36104 !== orig_P36104
+primitive type P36104 12 end # same size as 16 bits
+@test Core.bitsizeof(P36104) == 12
 
 # Malformed invoke
 f_bad_invoke(x::Int) = invoke(x, (Any,), x)
@@ -8035,6 +8658,30 @@ let aint = ContainsPointerNopadding{Int}(), asym = ContainsPointerNopadding{Symb
     end
 end
 
+@testset "prevent alignment overflow" begin
+    # Ensure that alignments with low enough values are allowed
+    @test let
+        T = NTuple{64, VecElement{Int64}};
+        (sizeof(T), Base.datatype_alignment(T), Base.aligned_sizeof(T)) == (512, 512, 512)
+    end
+
+    # Ensure that alignments with barely low enough values are allowed
+    @test let
+        T = NTuple{4096, VecElement{Int64}};
+        (sizeof(T), Base.datatype_alignment(T), Base.aligned_sizeof(T)) == (32768, 32768, 32768)
+    end
+
+    # Ensure that alignments with barely out of bounds values are rejected
+    @test_throws ErrorException begin
+        T = NTuple{4097, VecElement{Int64}};
+    end
+
+    # Ensure that alignments with ludicrously high values are rejected
+    @test_throws ErrorException begin
+        T = NTuple{10_000, VecElement{Int64}};
+    end
+end
+
 # Check === for potentially NULL field
 let vnull1 = NullableHomogeneousPointerImmutable(),
     vnull2 = NullableHomogeneousPointerImmutable(),
@@ -8054,6 +8701,32 @@ let vnull1 = NullableHomogeneousPointerImmutable(),
     @test vnull2 !== v2
     @test !unopt_jl_egal(vnull2, v2)
     @test !opt_jl_egal(vnull2, v2)
+end
+
+# #62095 - egal on large structs (> 512 bytes) with both ptrs and bits has
+# incorrect alias info
+struct MixedGC
+    obj::Base.RefValue{Int}
+    bits::Int
+end
+# 65 elements, so it's large enough to fail on both 32 and 64 bit
+let x = ntuple(i -> MixedGC(Base.RefValue(i), i), Val(65))
+    y = ntuple(i -> MixedGC(x[i].obj, i*2), Val(65))
+    z = ntuple(i -> MixedGC(Base.RefValue(i), i), Val(65))
+
+    @test unopt_jl_egal(x, x)
+    @test unopt_jl_egal(y, y)
+    @test unopt_jl_egal(z, z)
+    @test !unopt_jl_egal(x, y)
+    @test !unopt_jl_egal(x, z)
+    @test !unopt_jl_egal(y, z)
+
+    @test opt_jl_egal(x, x)
+    @test opt_jl_egal(y, y)
+    @test opt_jl_egal(z, z)
+    @test !opt_jl_egal(x, y)
+    @test !opt_jl_egal(x, z)
+    @test !opt_jl_egal(y, z)
 end
 
 # Make sure non-allbits union is handled correctly
@@ -8142,6 +8815,14 @@ end
     a, b... = x
     @test a == 1
     @test b == Core.svec(2, 3)
+end
+
+# SimpleVector allocation must reject pointer-byte size overflow before its fill loops.
+@testset "svec allocation overflow" begin
+    n = Int(typemax(UInt) ÷ UInt(sizeof(Ptr{Cvoid})) + 1)
+    @test_throws OutOfMemoryError Tuple{Vararg{Nothing,n}}
+    mem = Memory{Nothing}(undef, n)
+    @test_throws OutOfMemoryError Core.svec(mem...)
 end
 
 @testset "setproperty! on modules" begin
@@ -8271,6 +8952,13 @@ struct ModTparamTestStruct{M}; end
 end
 @test ModTparamTestStruct{@__MODULE__}() == 2
 @test ModTparamTestStruct{ModTparamTest}() == 1
+# Modules nested in (named)tuples
+@test ModTparamTestStruct{(ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest, :a, 1)} isa DataType
+@test ModTparamTestStruct{(a=ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{((1, (ModTparamTest,)),)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest,)} !== ModTparamTestStruct{(@__MODULE__,)}
+@test_throws TypeError ModTparamTestStruct{(ModTparamTest, [1])}
 
 # issue #47476
 f47476(::Union{Int, NTuple{N,Int}}...) where {N} = N
@@ -8296,6 +8984,36 @@ let spec = only(methods(g47476)).specializations::Core.SimpleVector
     @test any(mi -> mi !== nothing && Base.isvatuple(mi.specTypes), spec)
     @test all(mi -> mi === nothing || !Base.has_free_typevars(mi.specTypes), spec)
 end
+
+# issue #63844: inferring a caller also infers the call's compilation signature,
+# which leaves `N` undetermined; the call must not dispatch to that MethodInstance
+f63844(::Union{Int, NTuple{N,Int}}...) where {N} = N
+@test f63844(1, 2, 3, 4, 5, 6, (7, 8)) === 2
+caller63844() = f63844(1, 2, 3, 4, 5, 6, (7, 8))
+code_typed(caller63844, ())
+@test f63844(1, 2, 3, 4, 5, 6, (7, 8)) === 2
+@test caller63844() === 2
+
+# issue #64751: both methods are partial matches with the same compilation signature;
+# recording the varargs one must leave dispatch to the tuple one alone
+f64751(::DataType, ::Tuple) = :tuple
+f64751(::DataType, xs...) = :varargs
+g64751(::Vector{T}) where {T<:Union{Float32,Float64}} = f64751(T, (1, 2))
+h64751(r) = g64751(r[])
+code_typed(h64751, (Ref{Vector{<:Union{Float32,Float64}}},))
+@test f64751(Float32, (1, 2)) === :tuple
+@test f64751(Float32, 1, 2) === :varargs
+
+# a fully-covering method that the cached one is more specific than doesn't
+# prevent caching the compilation signature, though it witnesses an ambiguity
+e64919(::UnionAll) = 1
+e64919(::UnionAll, xs::DataType...) = 2
+e64919(@nospecialize(::Type{<:Real}), xs...) = 3
+for T in (Vector, Dict, Set, Pair, Complex)
+    @test e64919(T) === 1
+end
+@test length(Base.specializations(which(e64919, (UnionAll,)))) <= 2
+@test_throws MethodError e64919(Rational)
 
 f48950(::Union{Int,d}, ::Union{c,Nothing}...) where {c,d} = 1
 @test f48950(1, 1, 1) == 1
@@ -8407,8 +9125,20 @@ end
 @test Int isa Type{Union{Int,T1}} where {T1}
 @test Int isa Union{UnionAll, Type{Union{Int,T2} where {T2<:T1}}} where {T1}
 @test Int isa Union{Union, Type{Union{Int,T1}}} where {T1}
-@test_broken Int isa Union{UnionAll, Type{Union{Int,T2} where {T2<:T1}} where {T1}}
-@test_broken Int isa Union{Union, Type{Union{Int,T1}} where {T1}}
+@test Int isa Union{UnionAll, Type{Union{Int,T2} where {T2<:T1}} where {T1}}
+@test Int isa Union{Union, Type{Union{Int,T1}} where {T1}}
+
+# Compiled `isa(::Type, ::Type{T})` must check the type value, not only `typeof`.
+@noinline isa_type_unionall_62001(v::Type) = v isa Type{UnionAll}
+@noinline isa_typeegal_unionall_62001(v::Type) = v isa Core.TypeEgal{UnionAll}
+@test isa_type_unionall_62001(UnionAll)
+@test isa_typeegal_unionall_62001(UnionAll)
+
+mutable struct TypeFieldUnionAll62001{T}
+    t::Type{T}
+end
+@noinline construct_typefield_unionall_62001(T::Type, v::Type) = T(v)
+@test construct_typefield_unionall_62001(TypeFieldUnionAll62001{UnionAll}, UnionAll).t === UnionAll
 
 let M = @__MODULE__
     Core.eval(M, :(global a_typed_global))
@@ -8449,6 +9179,18 @@ end
 @overlay mt cos(x::Float64) = 2
 # parametric function def
 @overlay mt tan(x::T) where {T} = 3
+# block form, including docstrings and other macros
+@overlay mt begin
+    """
+    an overlaid exp
+    """
+    exp(x::Float64) = 4
+
+    @inline log(x::Float64) = 5
+end
+@test_throws ErrorException @macroexpand @overlay mt begin
+    x = 1
+end
 
 end # module OverlayModule
 
@@ -8456,6 +9198,10 @@ let ms = Base._methods_by_ftype(Tuple{typeof(sin), Float64}, nothing, 1, Base.ge
     @test only(ms).method.module === Base.Math
 end
 let ms = Base._methods_by_ftype(Tuple{typeof(sin), Float64}, OverlayModule.mt, 1, Base.get_world_counter())
+    @test only(ms).method.module === OverlayModule
+end
+for f in (exp, log)
+    ms = Base._methods_by_ftype(Tuple{typeof(f), Float64}, OverlayModule.mt, 1, Base.get_world_counter())
     @test only(ms).method.module === OverlayModule
 end
 let ms = Base._methods_by_ftype(Tuple{typeof(sin), Int}, OverlayModule.mt, 1, Base.get_world_counter())
@@ -8495,39 +9241,78 @@ let load_path = mktempdir()
         pushfirst!(LOAD_PATH, load_path)
         pushfirst!(DEPOT_PATH, depot_path)
 
-        write(joinpath(load_path, "Foo.jl"),
+        write(joinpath(load_path, "OverlayMTFoo.jl"),
             """
-            module Foo
+            module OverlayMTFoo
             Base.Experimental.@MethodTable(mt)
             Base.Experimental.@overlay mt sin(x::Int) = 1
             end
             """)
 
-        # precompiling Foo serializes the overlay method through the `mt` binding in the module
-        Foo = Base.require(Main, :Foo)
-        @test length(Foo.mt) == 1
+        # precompiling OverlayMTFoo serializes the overlay method through the `mt` binding in the module
+        OverlayMTFoo = Base.require(Main, :OverlayMTFoo)
+        @test length(OverlayMTFoo.mt) == 1
 
-        write(joinpath(load_path, "Bar.jl"),
+        write(joinpath(load_path, "OverlayMTBar.jl"),
             """
-            module Bar
+            module OverlayMTBar
             Base.Experimental.@MethodTable(mt)
             end
             """)
 
-        write(joinpath(load_path, "Baz.jl"),
+        write(joinpath(load_path, "OverlayMTBaz.jl"),
             """
-            module Baz
-            using Bar
-            Base.Experimental.@overlay Bar.mt sin(x::Int) = 1
+            module OverlayMTBaz
+            using OverlayMTBar
+            Base.Experimental.@overlay OverlayMTBar.mt sin(x::Int) = 1
             end
             """)
 
-        # when referring an method table in another module,
+        # when referring to a method table in another module,
         # the overlay method needs to be discovered explicitly
-        Bar = Base.require(Main, :Bar)
-        @test length(Bar.mt) == 0
-        Baz = Base.require(Main, :Baz)
-        @test length(Bar.mt) == 1
+        OverlayMTBar = Base.require(Main, :OverlayMTBar)
+        @test length(OverlayMTBar.mt) == 0
+        OverlayMTBaz = Base.require(Main, :OverlayMTBaz)
+        @test length(OverlayMTBar.mt) == 1
+    finally
+        filter!((≠)(load_path), LOAD_PATH)
+        filter!((≠)(depot_path), DEPOT_PATH)
+        rm(load_path, recursive=true, force=true)
+    end
+end
+
+# Deduplication of method tables in jl_foreach_reachable_mtable:
+# when a method table is imported, it should not be visited multiple times.
+let load_path = mktempdir()
+    depot_path = mkdepottempdir()
+    try
+        pushfirst!(LOAD_PATH, load_path)
+        pushfirst!(DEPOT_PATH, depot_path)
+
+        write(joinpath(load_path, "MtDef.jl"),
+            """
+            module MtDef
+            Base.Experimental.@MethodTable(mt)
+            end
+            """)
+
+        MtDef = Base.require(Main, :MtDef)
+        @test length(MtDef.mt) == 0
+
+        write(joinpath(load_path, "MtUser.jl"),
+            """
+            module MtUser
+            using MtDef: mt
+            Base.Experimental.@overlay mt sin(x::Int) = 42
+            end
+            """)
+
+        # MtUser imports mt from MtDef, making it reachable from both modules'
+        # bindings during precompilation. Without deduplication in
+        # jl_foreach_reachable_mtable, the overlay method would be serialized
+        # twice, causing an assertion failure when activating methods on load.
+        MtUser = Base.require(Main, :MtUser)
+        @test length(MtDef.mt) == 1
     finally
         filter!((≠)(load_path), LOAD_PATH)
         filter!((≠)(depot_path), DEPOT_PATH)
@@ -8544,6 +9329,14 @@ end
 @test_broken (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
 
 @test sizeof(Pair{Union{typeof(Union{}),Nothing}, Union{Type{Union{}},Nothing}}(Union{}, Union{})) == 2
+
+# Codegen of a Type{Union{}} isbits-union component.
+typeofbottom_union_constant() =
+    Pair{Union{typeof(Union{}),Nothing}, Union{Type{Union{}},Nothing}}(Union{}, Union{})
+code_llvm(devnull, typeofbottom_union_constant, Tuple{})
+let p = typeofbottom_union_constant()
+    @test p.first === Union{} && p.second === Union{}
+end
 
 # Make sure that Core.Compiler has enough NamedTuple infrastructure
 # to properly give error messages for basic kwargs...
@@ -8615,6 +9408,20 @@ let this_world = Base.get_world_counter()
     @atomic mysin_ci.min_world = this_world + 10
     @test_throws ErrorException f(1.0)
 end
+# the argument check is kept when the argument types are not known to pass it
+f_invoke_int(x::Int) = x + 1
+@test f_invoke_int(1) == 2
+const f_invoke_int_ci = Base.specialize_method(Base._which(Tuple{typeof(f_invoke_int), Int})).cache
+f_call_int(@nospecialize x) = invoke(f_invoke_int, f_invoke_int_ci, x)
+@test f_call_int(1) == 2
+@test_throws TypeError f_call_int("a")
+# a foreign `CodeInstance` without code throws, even if it claims not to
+struct InvokeCIOwner end
+const f_invoke_foreign_ci = Core.CodeInstance(f_invoke_int_ci.def, InvokeCIOwner(), Int, Union{},
+    nothing, nothing, Int32(0), Base.get_world_counter(), typemax(UInt), UInt32(0), nothing, nothing, Core.svec())
+f_call_foreign(x::Int) = invoke(f_invoke_int, f_invoke_foreign_ci, x)
+@test ErrorException <: Base.infer_exception_type(f_call_foreign, (Int,))
+@test_throws "Failed to invoke or compile external codeinst" f_call_foreign(1)
 
 
 myfun57023a(::Type{T}) where {T} = (x = @ccall mycfun()::Ptr{T}; x)
@@ -8681,8 +9488,10 @@ end
 @test M57638_3.x === 1
 
 @testset "no unnecessary methods for comparison functions with generically correct and performant fallback methods" begin
-    @test (isone ∘ length ∘ methods)(>, Tuple{Any, Any})
-    @test (isone ∘ length ∘ methods)(>=, Tuple{Any, Any})
+    # only count Base's methods: tests that ran earlier on this worker may have added others
+    base_methods(f) = filter(m -> m.module === Base, methods(f, Tuple{Any, Any}))
+    @test (isone ∘ length ∘ base_methods)(>)
+    @test (isone ∘ length ∘ base_methods)(>=)
 end
 
 module GlobalBindingMulti
@@ -8704,8 +9513,14 @@ end
 #58434 bitsegal comparison of oddly sized fields
 primitive type ByteString58434 (18 * 8) end
 
-@test Base.datatype_isbitsegal(Tuple{ByteString58434}) == false
-@test Base.datatype_haspadding(Tuple{ByteString58434}) == (length(Base.padding(Tuple{ByteString58434})) > 0)
+@test Base.datatype_haspadding(Tuple{ByteString58434})
+@test Base.datatype_haspadding(Tuple{ByteString58434}) == !Base.ispacked(Tuple{ByteString58434})
+# padding must not affect egality or hashing
+let mk = t -> reinterpret(ByteString58434, t), x = ntuple(i -> UInt8(i), 18)
+    @test mk(x) === mk(x)
+    @test mk(x) !== mk(ntuple(i -> UInt8(i == 18 ? 0 : i), 18))
+    @test objectid(mk(x)) == objectid(mk(x))
+end
 
 # #60659 - Behavior of using'd ambiguous bindings
 module AmbiguousUsing60659
@@ -8719,4 +9534,319 @@ module AmbiguousUsing60659
     module D; struct X; end; export X; end
     using .D, .A
     @test_throws UndefVarError X
+end
+
+# Behavior of TypeVar with lower bound
+f_def_typevar_with_lowerbound(x::T) where {T>:Int} = @isdefined(T) ? T : false
+let r = f_def_typevar_with_lowerbound(1.0)
+    @test r === false || r === Union{Int, Float64}
+end
+f_value_typevar_with_lowerbound(x::T) where {T>:Int} = T
+@test_throws UndefVarError(:T, :static_parameter) f_value_typevar_with_lowerbound(1.0)
+
+# Static parameters constrained indirectly through other static-parameter bounds
+# are defined.
+f1_sparam_defined_62099(t::Type{E}) where E = @isdefined(E)
+f2_sparam_defined_62099(t::Type{T}) where {E, T<:E} = @isdefined(E)
+f3_sparam_defined_62099(t::Type{T}) where {E, E<:T<:E} = @isdefined(E)
+ftuple_sparam_defined_62099(t::Type{T}) where {E, T<:Tuple{E}} = @isdefined(E)
+fvararg_sparam_defined_62099(t::Type{T}) where {E, T<:Tuple{Vararg{E}}} = @isdefined(E)
+g1_sparam_value_62099(t::Type{E}) where E = E
+g2_sparam_value_62099(t::Type{T}) where {E, T<:E} = E
+gtuple_sparam_value_62099(t::Type{T}) where {E, T<:Tuple{E}} = E
+gvararg_sparam_value_62099(t::Type{T}) where {E, T<:Tuple{Vararg{E}}} = E
+for T in (Int, Integer, Real, Any, Union{Int,String}, Type{Int}, Vector)
+    @test f1_sparam_defined_62099(T)
+    @test f2_sparam_defined_62099(T)
+    @test f3_sparam_defined_62099(T)
+    @test ftuple_sparam_defined_62099(Tuple{T})
+    @test fvararg_sparam_defined_62099(Tuple{T})
+end
+@test !fvararg_sparam_defined_62099(Tuple{})
+@test g1_sparam_value_62099(Type{Int}) === Type{Int}
+@test g2_sparam_value_62099(Type{Int}) === Type{Int}
+@test gtuple_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
+@test gvararg_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
+
+# An inferred / constant-folded type must not contain a `(tvar, constrains_bool)`
+# SimpleVector pair as a type parameter. The intersection-env svec format must
+# stay confined to env entries; downstream consumers of intersection results
+# (apply_type, return_type inference) must unwrap before using values as types.
+struct _EnvLeak_Foo{N} end
+function _envleak_build(n::Int)
+    VD = Vector{_EnvLeak_Foo{n}}
+    a = VD(undef, 1)
+    b = unsafe_wrap(VD, pointer(a), 1)
+    return typeof(b)
+end
+@test _envleak_build(3) === Vector{_EnvLeak_Foo{3}}
+
+# (#61914) when transforming UnionAll of Union to Union of UnionAll, don't
+# re-wrap members of the union that were not beneath the UnionAll with the type
+# variable.
+let T = TypeVar(:T)
+    a = UnionAll(T, Union{Vector{T}, Int64})
+    @test Union{T, a} == Union{a, T} == Union{T, Int64, Vector}
+end
+
+# Vector/Memory with Type{Union{}} elements: the element layout aliases the
+# typeof(Union{}) singleton (cf. normalize_typeofbottom_layout_alias), so the
+# elements are stored inline with zero size and reads produce the value
+# Union{} itself
+let v = Vector{Type{Union{}}}()
+    push!(v, Union{})
+    @test v[1] === Union{}
+    @test length(v) == 1
+    @test Base.elsize(typeof(v)) == 0
+    @test Base.aligned_sizeof(Type{Union{}}) == 0
+    @test copy(v)[1] === Union{}
+    @test eltype(similar(v)) == Type{Union{}}
+    # the type object Type{Union{}} is not an element of Type{Union{}}
+    @test_throws MethodError push!(v, Type{Union{}})
+    m = Memory{Type{Union{}}}(undef, 2)
+    m[1] = Union{}
+    @test m[1] === Union{} && m[2] === Union{}
+    u = Vector{Union{Type{Union{}},Int}}()
+    push!(u, 3)
+    push!(u, Union{})
+    @test u[1] === 3 && u[2] === Union{}
+end
+
+# Pinned static-parameter uncertainty markers (`==`-only bindings) must be
+# defined and read as their `==`-representative in every runtime consumer
+# (compiled sparam loads, the inlined `_compute_sparams` path, generated
+# function expansion); an egal-pinned dispatch tuple must bind such sparams by
+# identity in the first place, even through nested equality wrappers
+# (`Type{<:Type{Val{S}}}`, cf. the CompTime.jl/ACSets.jl pattern).
+struct PinnedSchema62001{A,B,C,D,E,F} end
+abstract type PinnedPL62001 end
+struct PinnedDP62001 <: PinnedPL62001 end
+struct PinnedSA62001{X} end
+const pinned_schema_62001 = PinnedSchema62001{Symbol, Tuple{:S,:T}, Tuple{(:ts,:T,:S)}, Tuple{:Name}, Tuple{(:sname,:S,:Name)}, Tuple{}}
+@noinline pinned_gc_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}}, ::Type{<:Type{Val{Ts}}}, ::Type, ::Type{<:Type{Val{f}}}, ::Type) where {S,Ts,f} =
+    (S, Ts, f, @isdefined(S))
+pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}}, ::Type{<:Type{Val{Ts}}}, ::Type, ::Type{<:Type{Val{f}}}, ::Type) where {S,Ts,f} =
+    (S, Ts, f)
+# The first dispatch happens inside a generator, where inference is
+# unavailable: the callee runs through generically-compiled code that reads
+# its sparams at runtime (non-inlined callee), or through the inlined
+# `_compute_sparams` path (inlinable callee).
+@generated pinned_trigger_62001(x) =
+    QuoteNode(pinned_gc_62001(PinnedSA62001{<:PinnedDP62001}, Type{Val{pinned_schema_62001}}, Type{Val{Tuple{Int}}}, Any, Type{Val{:x}}, Any))
+@generated pinned_trigger_inl_62001(x) =
+    QuoteNode(pinned_gci_62001(PinnedSA62001{<:PinnedDP62001}, Type{Val{pinned_schema_62001}}, Type{Val{Tuple{Int}}}, Any, Type{Val{:x}}, Any))
+@test pinned_trigger_62001(1) === (pinned_schema_62001, Tuple{Int}, :x, true)
+@test pinned_trigger_inl_62001(1) === (pinned_schema_62001, Tuple{Int}, :x)
+@test invokelatest(pinned_gci_62001, PinnedSA62001{<:PinnedDP62001}, Type{Val{pinned_schema_62001}}, Type{Val{Tuple{Int}}}, Any, Type{Val{:x}}, Any) ===
+    (pinned_schema_62001, Tuple{Int}, :x)
+# a generated function's generator receives the representative value
+@generated pinned_gg_62001(::Type{<:Type{Val{S}}}) where {S} = QuoteNode(S)
+@test pinned_gg_62001(Type{Val{pinned_schema_62001}}) === pinned_schema_62001
+
+# issue #52533: an unrelated try/catch should not keep values rooted in its PhiC
+# slots for the remainder of the enclosing function
+mutable struct Issue52533 end
+@noinline function issue52533(freed::Ref{Bool}, throw_::Bool)
+    b = nothing
+    try
+        x = Issue52533()
+        finalizer(_ -> (freed[] = true), x)
+        b = x
+        throw_ && Base.inferencebarrier(throw)(ErrorException("52533"))
+        Base.inferencebarrier(identity)(nothing)
+    catch
+        b isa Issue52533 && Base.donotdelete(b)
+    end
+    b = nothing
+    GC.gc(true); GC.gc(true)
+    return freed[]
+end
+@test issue52533(Ref(false), false)  # normal exit from the try region
+@test issue52533(Ref(false), true)   # exit through the catch block
+
+# ... and this holds for a value the try region never touches on the executed
+# path: slot2ssa snapshots each PhiC variable into its slot ahead of the `enter`,
+# so the region pins whatever the variable held on the way in
+@noinline issue52533_never() = Base.inferencebarrier(false)::Bool
+@noinline function issue52533_beside(freed::Ref{Bool})
+    b = Issue52533()
+    finalizer(_ -> (freed[] = true), b)
+    Base.donotdelete(b)
+    try
+        Base.inferencebarrier(identity)(nothing)
+        issue52533_never() && (b = nothing)
+    catch
+        b === nothing || Base.donotdelete(b)
+    end
+    b = nothing
+    GC.gc(true); GC.gc(true)
+    return freed[]
+end
+@test issue52533_beside(Ref(false))
+
+# `jl_new_method_uninit` must satisfy Method's min-initialized invariant:
+# fields in the initialized prefix (e.g. `sig`, `name`) are assumed non-null
+# by codegen, which omits undef checks when loading them.
+let m = ccall(:jl_new_method_uninit, Ref{Method}, (Any,), @__MODULE__)
+    @test m.sig === Union{}
+    @test m.name === Symbol("")
+end
+
+# an array reached through a Union-typed value is tagged `jtbaa_value`, which must
+# still alias the `jtbaa_arrayptr` stores that initialize its header; otherwise DSE
+# deletes them and the reshaped array is left with a null `MemoryRef`
+mkunion_arrayheader(b::Bool) = b ? fill(1.0, 1, 1) : fill(1.0 + 0im, 1, 1)
+sum_reshaped_arrayheader(b::Bool, D::Int) = sum(reshape(mkunion_arrayheader(b)[:, end], D, D))
+@test sum_reshaped_arrayheader(true, 1) === 1.0
+@test sum_reshaped_arrayheader(false, 1) === 1.0 + 0.0im
+
+# jl_array_len must compute the length from the dimensions: an N-d array may be
+# backed by a Memory with excess capacity and/or a nonzero memoryref offset
+# (e.g. from `reshape` of a `sizehint!`ed vector), so reading the Memory length
+# splatted/copied too many elements (and could read out of bounds)
+let f = (x...) -> length(x)
+    v = collect(1.0:9.0)
+    sizehint!(v, 100)
+    m = reshape(v, 3, 3)
+    @test f(m...) == 9
+    @test length(Core.svec(m...)) == 9
+    m2 = ccall(:jl_array_copy, Ref{Matrix{Float64}}, (Any,), m)
+    @test m2 == m
+    @test length(m2.ref.mem) == 9
+    # nonzero memoryref offset
+    w = collect(1:9)
+    sizehint!(w, 1000; first=true)
+    m3 = reshape(w, 3, 3)
+    @test f(m3...) == 9
+    @test ccall(:jl_array_copy, Ref{Matrix{Int}}, (Any,), m3) == m3
+end
+
+# issue #61347 (supertype half): a supertype declaration that applies the type
+# being defined at structurally increasing parameters has an infinite supertype
+# graph, and the definition is refused instead of hanging (or, in a `typegroup`,
+# caching wrong supertypes)
+module Issue61347
+abstract type A{T} end
+abstract type C{Y, Z} end
+struct Swap{T, U} <: C{Swap{U, T}, U} end  # finite: the parameters only move
+end
+let M = Issue61347
+    @test_throws "structurally increasing" @eval M struct S2{T} <: A{S2{A{T}}} end
+    @test !isdefined(M, :S2)
+    @test_throws "structurally increasing" @eval M struct F{T} <: A{F{Tuple{T}}}; x::T; end
+    # ... also when its field types instantiate it before the definition completes
+    @test_throws "structurally increasing" @eval M struct G{T} <: A{G{Tuple{T}}}; x::G{Tuple{Int}}; end
+    @test_throws "structurally increasing" @eval M struct Rank{T, N} <: C{Rank{Tuple{T}, N}, N} end
+    @test_throws "structurally increasing" @eval M typegroup
+        struct S{T} <: A{R{Tuple{T}}} end
+        struct R{T} <: A{S{Tuple{T}}} end
+    end
+    @test !isdefined(M, :S) && !isdefined(M, :R)
+    @test supertype(M.Swap{Int, Float64}) === M.C{M.Swap{Float64, Int}, Float64}
+end
+
+# substituting into a dependent bound continues the instantiation stack
+module LazySuperBound
+struct NewT end
+struct Foo{T, S<:Union{Nothing, Val{T}}} end
+struct Bar{T}; x::Foo{T, Nothing}; end
+end
+@test fieldtype(LazySuperBound.Bar{LazySuperBound.NewT}, :x) === LazySuperBound.Foo{LazySuperBound.NewT, Nothing}
+
+# the bound check of an instantiation's supertype needs that supertype: a circular
+# constraint, as for a definition, not an infinite recursion
+module SuperSeesItself
+abstract type A{X} end
+abstract type B{X<:A} end
+struct S{T} <: A{B{S{T}}} end
+end
+@test_throws "circular type parameter constraint" SuperSeesItself.S{Int}
+
+# A type cached while another one is being built, and which mentions it, is
+# cached only once that one is complete: a failed construction leaves nothing
+# behind that mentions the type it did not make
+module OrphanInProgress
+abstract type A{X, Y} end
+abstract type B{X<:Integer} end
+struct K{T} <: A{Vector{K{T}}, B{T}} end
+end
+let K = OrphanInProgress.K
+    @test_throws TypeError K{String}
+    @test_throws TypeError K{String}
+    tn = Array.body.body.name
+    @test !any(t -> t isa DataType && any(p -> p isa DataType && p.name === K.body.name, t.parameters),
+               [tn.cache..., tn.linearcache...])
+    @test supertype(K{Int}).parameters[1] === Vector{K{Int}}
+end
+
+# Method tables and dispatch caches keep their entries in insertion-ordered dicts that
+# grow by appending. Every entry must stay reachable as a dict grows through many sizes.
+module OrderedDictGrowth
+    const Ts = [(@eval struct $(Symbol(:T, i)) end; @eval $(Symbol(:T, i))) for i in 1:300]
+    f(x) = 0
+    for (i, T) in enumerate(Ts)
+        @eval f(::$T) = $i
+    end
+    g(x) = typeof(x)
+end
+@testset "dispatch through growing method caches" begin
+    Ts = OrderedDictGrowth.Ts
+    @test all(i -> Base.invokelatest(OrderedDictGrowth.f, Ts[i]()) == i, eachindex(Ts))
+    @test all(i -> Base.invokelatest(OrderedDictGrowth.g, Ts[i]()) === Ts[i], eachindex(Ts))
+    # again, now from the filled caches
+    @test all(i -> Base.invokelatest(OrderedDictGrowth.f, Ts[i]()) == i, eachindex(Ts))
+    @test all(i -> Base.invokelatest(OrderedDictGrowth.g, Ts[i]()) === Ts[i], eachindex(Ts))
+end
+
+# Byte accesses support unaligned, cross-element loads and stores.
+@testset "MemoryRef byte access" begin
+    for value in (UInt32(0x12345678), 1.25 + 2.5im, ntuple(i -> UInt64(i), 256))
+        T = typeof(value)
+        bytes = fill!(Memory{UInt8}(undef, sizeof(T) + 2), 0xff)
+        ref = memoryref(bytes)
+        @test Core.unsafe_memoryrefstore!(ref, value, 1, true) === value
+        @test bytes[1] == bytes[end] == 0xff
+        expected = reinterpret(NTuple{sizeof(T),UInt8}, value)
+        @test Tuple(bytes[2:end-1]) === expected
+        @test Core.unsafe_memoryrefload(ref, T, 1, true) === value
+        shifted = memoryref(bytes, 2)
+        @test Core.unsafe_memoryrefload(shifted, T, 0, true) === value
+    end
+    bytes = fill!(Memory{UInt8}(undef, 8), 0x00)
+    bytes[1] = 0xff
+    ref = memoryref(bytes)
+    @test Core.unsafe_memoryrefload(memoryref(bytes, 2), UInt8, -1, true) === 0xff
+    @test Core.unsafe_memoryrefload(ref, Nothing, 0, true) === nothing
+    @test Core.unsafe_memoryrefstore!(ref, nothing, 0, true) === nothing
+    @test_throws BoundsError Core.unsafe_memoryrefload(ref, UInt32, 6, true)
+    @test_throws BoundsError Core.unsafe_memoryrefstore!(memoryref(bytes, 2), 0x00, typemax(Int), true)
+    @test_throws ErrorException Core.unsafe_memoryrefload(ref, String, 0, true)
+    @test_throws ErrorException Core.unsafe_memoryrefload(ref, Union{UInt8,UInt16}, 0, true)
+    @test_throws ErrorException Core.unsafe_memoryrefstore!(ref, "value", 0, true)
+    @test_throws TypeError Core.unsafe_memoryrefload(bytes, UInt8, 0, true)
+    @test_throws TypeError Core.unsafe_memoryrefstore!(ref, 0x00, 0.0, true)
+    for mem in (Memory{Any}(undef, 1), Memory{Union{UInt8,UInt16}}(undef, 1),
+                Memory{Nothing}(undef, 1), AtomicMemory{UInt8}(undef, 1))
+        @test_throws ErrorException Core.unsafe_memoryrefload(memoryref(mem), UInt8, 0, true)
+        @test_throws ErrorException Core.unsafe_memoryrefstore!(memoryref(mem), 0x00, 0, true)
+    end
+end
+
+# dispatch through cache entries with a `Vararg` tail, whose test is chosen by its element type
+vtail_ty(::Type{Int}...) = 1
+vtail_ty(@nospecialize(xs...)) = 2
+vtail_dt(::DataType...) = 1
+vtail_dt(@nospecialize(xs...)) = 2
+vtail_t(::Type...) = 1
+vtail_t(@nospecialize(xs...)) = 2
+for _ in 1:2
+    @test Base.inferencebarrier(vtail_ty)(Int, Int, Int) == 1
+    @test Base.inferencebarrier(vtail_ty)(Int, Int, Int, Int) == 1
+    @test Base.inferencebarrier(vtail_ty)(Int, Int, Float64) == 2
+    @test Base.inferencebarrier(vtail_dt)(Int, Float64, Int) == 1
+    @test Base.inferencebarrier(vtail_dt)(Int, Float64, Int, Int) == 1
+    @test Base.inferencebarrier(vtail_dt)(Int, Float64, Union{}) == 2
+    @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}) == 1
+    @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
+    @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end

@@ -5,7 +5,7 @@
 Function sets `+refs/*:refs/*` refspecs and `mirror` flag for remote reference.
 """
 function mirror_callback(remote::Ptr{Ptr{Cvoid}}, repo_ptr::Ptr{Cvoid},
-                         name::Cstring, url::Cstring, payload::Ptr{Cvoid})
+                         name::Cstring, url::Cstring, _payload::Ptr{Cvoid})
     ensure_initialized()
     # Create the remote with a mirroring url
     fetch_spec = "+refs/*:refs/*"
@@ -197,7 +197,8 @@ function authenticate_userpass(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPay
 
          # Use `copy` to ensure shredding the `git_cred` does not shred the `cred`s copy
         cred.user = something(git_cred.username, "")
-        cred.pass = git_cred.password !== nothing ? copy(git_cred.password) : ""
+        password = git_cred.password
+        cred.pass = password !== nothing ? copy(password) : ""
         Base.shred!(git_cred)
         revised = true
 
@@ -242,7 +243,7 @@ end
 
 
 """
-    credential_callback(...)::Cint
+    credentials_callback(...)::Cint
 
 A LibGit2 credential callback function which provides different credential acquisition
 functionality w.r.t. a connection protocol. The `payload_ptr` is required to contain a
@@ -264,7 +265,7 @@ authentication fails, this function is called again without any indication wheth
 authentication was successful or not. To avoid an infinite loop from repeatedly
 using the same faulty credentials, we will keep track of state using the payload.
 
-For addition details see the LibGit2 guide on
+For additional details see the LibGit2 guide on
 [authenticating against a server](https://libgit2.org/docs/guides/authentication/).
 """
 function credentials_callback(libgit2credptr::Ptr{Ptr{Cvoid}}, url_ptr::Cstring,
@@ -379,10 +380,10 @@ function verify_host_error(message::AbstractString)
 end
 
 function certificate_callback(
-    cert_p :: Ptr{CertHostKey},
-    valid  :: Cint,
-    host_p :: Ptr{Cchar},
-    data_p :: Ptr{Cvoid},
+    cert_p  :: Ptr{CertHostKey},
+    valid   :: Cint,
+    host_p  :: Ptr{Cchar},
+    _data_p :: Ptr{Cvoid},
 )::Cint
     valid != 0 && return Consts.CERT_ACCEPT
     host = unsafe_string(host_p)

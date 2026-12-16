@@ -1,7 +1,11 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Utilities for monitoring files and file descriptors for events.
+    FileWatching
+
+Waiting for changes to files, folders and file descriptors, with [`watch_file`](@ref),
+[`watch_folder`](@ref), [`poll_file`](@ref) and [`poll_fd`](@ref). Also lock files that
+hold the process ID of their owner, with [`mkpidlock`](@ref).
 """
 module FileWatching
 
@@ -21,13 +25,13 @@ export
     mkpidlock,
     trymkpidlock
 
-import Base: @handle_as, wait, close, eventloop, notify_error, IOError,
-    uv_req_data, uv_req_set_data, associate_julia_struct, disassociate_julia_struct,
-    _sizeof_uv_poll, _sizeof_uv_fs, _sizeof_uv_fs_event, _uv_hook_close, uv_error, _UVError,
-    iolock_begin, iolock_end, preserve_handle, unpreserve_handle,
-    isreadable, iswritable, isopen, |, getproperty, propertynames
+import Base: @handle_as, _UVError, _sizeof_uv_fs, _sizeof_uv_fs_event, _sizeof_uv_poll,
+    _uv_hook_close, associate_julia_struct, close, disassociate_julia_struct, eventloop,
+    getproperty, iolock_begin, iolock_end, isopen, isreadable, iswritable, notify_error,
+    preserve_handle, propertynames, unpreserve_handle, uv_error, uv_req_data, uv_req_set_data,
+    wait, |
 import Base.Filesystem: StatStruct, uv_fs_req_cleanup
-if Sys.iswindows()
+@static if Sys.iswindows()
     import Base.WindowsRawSocket
 end
 
@@ -60,7 +64,7 @@ struct FDEvent
     FDEvent(flags::Integer=0) = new(flags)
 end
 
-FDEvent(r::Bool, w::Bool, d::Bool, t::Bool) = FDEvent((UV_READABLE * r) | (UV_WRITABLE * w) | (UV_DISCONNECT * d)) # deprecated method
+FDEvent(r::Bool, w::Bool, d::Bool, ::Bool) = FDEvent((UV_READABLE * r) | (UV_WRITABLE * w) | (UV_DISCONNECT * d)) # deprecated method
 
 function getproperty(f::FDEvent, field::Symbol)
     events = getfield(f, :events)
@@ -72,7 +76,7 @@ function getproperty(f::FDEvent, field::Symbol)
     field === :events && return Int(events)
     getfield(f, field)::Union{}
 end
-propertynames(f::FDEvent) = (:readable, :writable, :disconnect, :prioritized, :timedout, :events)
+propertynames(::FDEvent) = (:readable, :writable, :disconnect, :prioritized, :timedout, :events)
 
 isreadable(f::FDEvent) = f.readable
 iswritable(f::FDEvent) = f.writable
@@ -80,7 +84,7 @@ iswritable(f::FDEvent) = f.writable
 
 # Callback functions
 
-function uv_fseventscb_file(handle::Ptr{Cvoid}, filename::Ptr, events::Int32, status::Int32)
+function uv_fseventscb_file(handle::Ptr{Cvoid}, ::Ptr, events::Int32, status::Int32)
     t = @handle_as handle FileMonitor
     lock(t.notify)
     try
@@ -171,8 +175,12 @@ function uv_fspollcb(req::Ptr{Cvoid})
                             uv_jl_fspollcb = @cfunction(uv_fspollcb, Cvoid, (Ptr{Cvoid},))
                             err = ccall(:uv_fs_stat, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}),
                                 eventloop(), pfw.stat_req, pfw.file, uv_jl_fspollcb::Ptr{Cvoid})
-                            err == 0 || notify(pfw.notify, _UVError("PollingFileWatcher (start)", err), error=true) # likely just ENOMEM
-                            pfw.active = true
+                            if err == 0
+                                pfw.active = true
+                            else
+                                unpreserve_handle(pfw)
+                                notify(pfw.notify, _UVError("PollingFileWatcher (start)", err), error=true) # likely just ENOMEM
+                            end
                         end
                     end
                 finally
@@ -254,11 +262,11 @@ mutable struct FolderMonitor
     @atomic handle::Ptr{Cvoid}
     # notify::Channel{Any} # eltype = Union{Pair{String, FileEvent}, IOError}
     const notify::Base.ThreadSynchronizer
-    const channel::Vector{Any} # eltype = Pair{String, FileEvent}
+    const channel::Vector{Pair{String, FileEvent}}
     FolderMonitor(folder::AbstractString) = FolderMonitor(String(folder))
     function FolderMonitor(folder::String)
         handle = Libc.malloc(_sizeof_uv_fs_event)
-        this = new(handle, Base.ThreadSynchronizer(), [])
+        this = new(handle, Base.ThreadSynchronizer(), Pair{String, FileEvent}[])
         associate_julia_struct(handle, this)
         iolock_begin()
         err = ccall(:uv_fs_event_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), eventloop(), handle)
@@ -310,12 +318,16 @@ mutable struct PollingFileWatcher
     closed::Bool # whether the user has explicitly destroyed this
     ioerrno::Int32 # the stat errno as of the last result
     prev_stat::StatStruct # the stat as of the last successful result
-    PollingFileWatcher(file::AbstractString, interval::Float64=5.007) = PollingFileWatcher(String(file), interval)
-    function PollingFileWatcher(file::String, interval::Float64=5.007) # same default as nodejs
+    PollingFileWatcher(file::AbstractString, interval::Float64=5.007; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL) =
+        PollingFileWatcher(String(file), interval; cancel)
+    function PollingFileWatcher(file::String, interval::Float64=5.007;
+                                cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL) # same default as nodejs
         stat_req = Memory{UInt8}(undef, Int(_sizeof_uv_fs))
         this = new(file, interval, Base.ThreadSynchronizer(), nothing, stat_req, false, false, 0, StatStruct())
         uv_req_set_data(stat_req, this)
-        wait(this) # initialize with the current stat before return
+        # the construction-time wait is governed by the caller's token (or
+        # explicit shield) - poll_file threads its resolved token here
+        wait(this; cancel) # initialize with the current stat before return
         return this
     end
 end
@@ -526,15 +538,15 @@ end
 
 function close(t::Union{FileMonitor, FolderMonitor})
     iolock_begin()
-    handle = t.handle
-    if handle != C_NULL
+    handle = @atomic :monotonic t.handle
+    if handle != C_NULL && ccall(:uv_is_closing, Cint, (Ptr{Cvoid},), handle) == 0
         ccall(:jl_close_uv, Cvoid, (Ptr{Cvoid},), handle)
     end
     iolock_end()
 end
 
 function close(pfw::PollingFileWatcher)
-    timer = nothing
+    local timer
     lock(pfw.notify)
     try
         pfw.closed = true
@@ -577,19 +589,20 @@ function _uv_hook_close(uv::FolderMonitor)
     nothing
 end
 
-isopen(fm::FileMonitor) = fm.handle != C_NULL
-isopen(fm::FolderMonitor) = fm.handle != C_NULL
+isopen(fm::FileMonitor) = (@atomic :monotonic fm.handle) != C_NULL
+isopen(fm::FolderMonitor) = (@atomic :monotonic fm.handle) != C_NULL
 isopen(pfw::PollingFileWatcher) = !pfw.closed
 isopen(pfw::_FDWatcher) = pfw.refcount != (0, 0)
 isopen(pfw::FDWatcher) = !pfw.mask.timedout
 
-Base.stat(pfw::PollingFileWatcher) = Base.checkstat(@lock pfw.notify pfw.prev_stat)
+Base.stat(pfw::PollingFileWatcher) = Base.Filesystem.checkstat(@lock pfw.notify pfw.prev_stat)
 
 # n.b. this _wait may return spuriously early with a timedout event
-function _wait(fdw::_FDWatcher, mask::FDEvent)
+function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
     iolock_begin()
     preserve_handle(fdw)
     lock(fdw.notify)
+    locked = true
     try
         events = FDEvent(fdw.events & mask.events)
         if !isopen(fdw) # !open
@@ -610,24 +623,28 @@ function _wait(fdw::_FDWatcher, mask::FDEvent)
                 fdw.active = (readable, writable)
             end
             iolock_end()
-            return FDEvent(wait(fdw.notify)::Int32)
+            locked = false
+            evt = wait(fdw.notify, tok)::Int32
+            locked = true
+            return FDEvent(evt)
         else
             iolock_end()
             return events
         end
     finally
-        unlock(fdw.notify)
+        locked && unlock(fdw.notify)
         unpreserve_handle(fdw)
     end
 end
 
-function wait(fdw::_FDWatcher; readable=true, writable=true)
-    return wait(fdw, FDEvent(readable, writable, false, false))
+function wait(fdw::_FDWatcher; readable=true, writable=true, cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+    return wait(fdw, FDEvent(readable, writable, false, false), tok)
 end
-function wait(fdw::_FDWatcher, mask::FDEvent)
+function wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
     while true
         mask.timedout && return mask
-        events = _wait(fdw, mask)
+        events = _wait(fdw, mask, tok)
         if !events.timedout
             @lock fdw.notify fdw.events &= ~events.events
             return events
@@ -635,10 +652,11 @@ function wait(fdw::_FDWatcher, mask::FDEvent)
     end
 end
 
-function wait(fdw::FDWatcher)
+function wait(fdw::FDWatcher; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     isopen(fdw) || throw(EOFError())
     while true
-        events = GC.@preserve fdw _wait(fdw.watcher, fdw.mask)
+        events = GC.@preserve fdw _wait(fdw.watcher, fdw.mask, tok)
         isopen(fdw) || throw(EOFError())
         if !events.timedout
             @lock fdw.watcher.notify fdw.watcher.events &= ~events.events
@@ -647,38 +665,43 @@ function wait(fdw::FDWatcher)
     end
 end
 
-function wait(socket::RawFD; readable=false, writable=false)
-    return wait(socket, FDEvent(readable, writable, false, false))
+function wait(socket::RawFD; readable=false, writable=false, cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+    return wait(socket, FDEvent(readable, writable, false, false), tok)
 end
-function wait(fd::RawFD, mask::FDEvent)
+function wait(fd::RawFD, mask::FDEvent, tok::Base.MaybeToken=Base.default_cancel_token())
     fdw = _FDWatcher(fd, mask)
     try
-        return wait(fdw, mask)
+        return wait(fdw, mask, tok)
     finally
         close(fdw, mask)
     end
 end
 
 
-if Sys.iswindows()
-    function wait(socket::WindowsRawSocket; readable=false, writable=false)
-        return wait(socket, FDEvent(readable, writable, false, false))
+@static if Sys.iswindows()
+    function wait(socket::WindowsRawSocket; readable=false, writable=false, cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+        tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+        return wait(socket, FDEvent(readable, writable, false, false), tok)
     end
-    function wait(socket::WindowsRawSocket, mask::FDEvent)
+    function wait(socket::WindowsRawSocket, mask::FDEvent, tok::Base.MaybeToken=Base.default_cancel_token())
         fdw = _FDWatcher(socket, mask)
         try
-            return wait(fdw, mask)
+            return wait(fdw, mask, tok)
         finally
             close(fdw, mask)
         end
     end
 end
 
-function wait(pfw::PollingFileWatcher)
+function wait(pfw::PollingFileWatcher; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     iolock_begin()
     lock(pfw.notify)
+    locked = true
+    iolocked = true
     prevstat = pfw.prev_stat
-    havechange = false
+    local havechange
     timer = nothing
     try
         # we aren't too strict about the first interval after `wait`, but rather always
@@ -697,13 +720,21 @@ function wait(pfw::PollingFileWatcher)
             pfw.active = true
         end
         iolock_end()
-        havechange = wait(pfw.notify)::Bool
+        iolocked = false
+        locked = false
+        havechange = wait(pfw.notify, tok)::Bool
+        locked = true
         unlock(pfw.notify)
+        locked = false
         iolock_begin()
+        iolocked = true
     catch
         # stop_watching: cleanup any timers from before or after starting this wait before it failed, if there are no other watchers
+        # (reacquire what the cleanup reads - the wait-throw released both)
+        iolocked || iolock_begin()
         latetimer = nothing
         try
+            locked || lock(pfw.notify)
             if isempty(pfw.notify)
                 latetimer = pfw.timer
                 pfw.timer = nothing
@@ -717,6 +748,11 @@ function wait(pfw::PollingFileWatcher)
             latetimer === nothing || close(latetimer)
             iolock_begin()
         end
+        # rethrow WITHOUT the iolock: the normal path's trailing
+        # iolock_end is skipped on the exceptional exit, so the hold
+        # taken for this cleanup must be released here (leaking it
+        # starves the event loop process-wide)
+        iolock_end()
         rethrow()
     end
     iolock_end()
@@ -740,41 +776,49 @@ function wait(pfw::PollingFileWatcher)
     end
 end
 
-function wait(m::FileMonitor)
-    m.handle == C_NULL && throw(EOFError())
+function wait(m::FileMonitor; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+    (@atomic :monotonic m.handle) == C_NULL && throw(EOFError())
     preserve_handle(m)
     lock(m.notify)
+    locked = true
     try
         while true
-            m.handle == C_NULL && throw(EOFError())
+            (@atomic :monotonic m.handle) == C_NULL && throw(EOFError())
             events = @atomicswap :not_atomic m.events = 0
             events == 0 || return FileEvent(events)
             if m.ioerrno != 0
                 uv_error("FileMonitor", m.ioerrno)
             end
-            wait(m.notify)
+            locked = false
+            wait(m.notify, tok)
+            locked = true
         end
     finally
-        unlock(m.notify)
+        locked && unlock(m.notify)
         unpreserve_handle(m)
     end
 end
 
-function wait(m::FolderMonitor)
-    m.handle == C_NULL && throw(EOFError())
+function wait(m::FolderMonitor; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+    (@atomic :monotonic m.handle) == C_NULL && throw(EOFError())
     preserve_handle(m)
     lock(m.notify)
+    locked = true
     evt = try
-            m.handle == C_NULL && throw(EOFError())
+            (@atomic :monotonic m.handle) == C_NULL && throw(EOFError())
             while isempty(m.channel)
-                wait(m.notify)
+                locked = false
+                wait(m.notify, tok)
+                locked = true
             end
             popfirst!(m.channel)
         finally
-            unlock(m.notify)
+            locked && unlock(m.notify)
             unpreserve_handle(m)
         end
-    return evt::Pair{String, FileEvent}
+    return evt
 end
 Base.take!(m::FolderMonitor) = wait(m) # Channel-like API
 
@@ -795,24 +839,25 @@ This is a thin wrapper over calling `wait` on a [`FDWatcher`](@ref), which imple
 functionality but requires the user to call `close` manually when finished with it, or risk
 serious crashes.
 """
-function poll_fd(s::Union{RawFD, Sys.iswindows() ? WindowsRawSocket : Union{}}, timeout_s::Real=-1; readable=false, writable=false)
+function poll_fd(s::Union{RawFD, @static Sys.iswindows() ? WindowsRawSocket : Union{}}, timeout_s::Real=-1; readable=false, writable=false, cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     mask = FDEvent(readable, writable, false, false)
     mask.timedout && return mask
     fdw = _FDWatcher(s, mask)
     local timer
     # we need this flag to explicitly track whether we call `close` already, to update the internal refcount correctly
-    timedout = Ref(false) # TODO: make this atomic
+    timedout = Threads.Atomic{Bool}(false)
     try
         if timeout_s >= 0
             # delay creating the timer until shortly before we start the poll wait
-            timer = Timer(timeout_s) do t
+            timer = Timer(timeout_s) do _
                 timedout[] && return
-                timedout[] = true
+                @atomic timedout[] = true
                 close(fdw, mask)
             end
             try
                 while true
-                    events = _wait(fdw, mask)
+                    events = _wait(fdw, mask, tok)
                     if timedout[] || !events.timedout
                         @lock fdw.notify fdw.events &= ~events.events
                         return events
@@ -823,12 +868,12 @@ function poll_fd(s::Union{RawFD, Sys.iswindows() ? WindowsRawSocket : Union{}}, 
                 return FDEvent()
             end
         else
-            return wait(fdw, mask)
+            return wait(fdw, mask, tok)
         end
     finally
         if @isdefined(timer)
             if !timedout[]
-                timedout[] = true
+                @atomic timedout[] = true
                 close(timer)
                 close(fdw, mask)
             end
@@ -861,17 +906,18 @@ without being detected. To avoid this race, use
 
 directly, re-using the same `fm` each time you `wait`.
 """
-function watch_file(s::String, timeout_s::Float64=-1.0)
+function watch_file(s::String, timeout_s::Float64=-1.0; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     fm = FileMonitor(s)
     local timer
     try
         if timeout_s >= 0
-            timer = Timer(timeout_s) do t
+            timer = Timer(timeout_s) do _
                 close(fm)
             end
         end
         try
-            return wait(fm)
+            return wait(fm; cancel=tok)
         catch ex
             ex isa EOFError && return FileEvent()
             rethrow()
@@ -881,7 +927,8 @@ function watch_file(s::String, timeout_s::Float64=-1.0)
         @isdefined(timer) && close(timer)
     end
 end
-watch_file(s::AbstractString, timeout_s::Real=-1) = watch_file(String(s), Float64(timeout_s))
+watch_file(s::AbstractString, timeout_s::Real=-1; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL) =
+    watch_file(String(s), Float64(timeout_s); cancel)
 
 """
     watch_folder(path::AbstractString, timeout_s::Real=-1)
@@ -903,8 +950,10 @@ This behavior of this function varies slightly across platforms. See
 
 This function is a thin wrapper over calling `wait` on a [`FolderMonitor`](@ref), with added timeout support.
 """
-watch_folder(s::AbstractString, timeout_s::Real=-1) = watch_folder(String(s), timeout_s)
-function watch_folder(s::String, timeout_s::Real=-1)
+watch_folder(s::AbstractString, timeout_s::Real=-1; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL) =
+    watch_folder(String(s), timeout_s; cancel)
+function watch_folder(s::String, timeout_s::Real=-1; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     fm = @lock watched_folders get!(watched_folders[], s) do
         return FolderMonitor(s)
     end
@@ -913,34 +962,37 @@ function watch_folder(s::String, timeout_s::Real=-1)
         @lock fm.notify isempty(fm.channel) || return popfirst!(fm.channel)
         if timeout_s <= 0.010
             # for very small timeouts, we can just sleep for the whole timeout-interval
-            (timeout_s == 0) ? yield() : sleep(timeout_s)
+            (timeout_s == 0) ? yield() : sleep(timeout_s; cancel=tok)
             @lock fm.notify isempty(fm.channel) || return popfirst!(fm.channel)
             return "" => FileEvent() # timeout
         else
-            timer = Timer(timeout_s) do t
+            timer = Timer(timeout_s) do _
                 @lock fm.notify notify(fm.notify)
             end
         end
     end
     # inline a copy of `wait` with added support for checking timer
-    fm.handle == C_NULL && throw(EOFError())
+    (@atomic :monotonic fm.handle) == C_NULL && throw(EOFError())
     preserve_handle(fm)
     lock(fm.notify)
+    locked = true
     evt = try
-            fm.handle == C_NULL && throw(EOFError())
+            (@atomic :monotonic fm.handle) == C_NULL && throw(EOFError())
             while isempty(fm.channel)
                 if @isdefined(timer)
                     isopen(timer) || return "" => FileEvent() # timeout
                 end
-                wait(fm.notify)
+                locked = false
+                wait(fm.notify, tok)
+                locked = true
             end
             popfirst!(fm.channel)
         finally
-            unlock(fm.notify)
+            locked && unlock(fm.notify)
             unpreserve_handle(fm)
             @isdefined(timer) && close(timer)
         end
-    return evt::Pair{String, FileEvent}
+    return evt
 end
 
 """
@@ -981,16 +1033,19 @@ This is a thin wrapper over calling `wait` on a [`PollingFileWatcher`](@ref), wh
 the functionality, but this function has a small race window between consecutive calls to
 `poll_file` where the file might change without being detected.
 """
-function poll_file(s::AbstractString, interval_seconds::Real=5.007, timeout_s::Real=-1)
-    pfw = PollingFileWatcher(s, Float64(interval_seconds))
+function poll_file(s::AbstractString, interval_seconds::Real=5.007, timeout_s::Real=-1; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
+    tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
+    # the watcher constructor performs an initial wait: it must run under
+    # this operation's resolved token, not the ambient scope
+    pfw = PollingFileWatcher(s, Float64(interval_seconds); cancel=tok)
     local timer
     try
         if timeout_s >= 0
-            timer = Timer(timeout_s) do t
+            timer = Timer(timeout_s) do _
                 close(pfw)
             end
         end
-        return wait(pfw)
+        return wait(pfw; cancel=tok)
     finally
         close(pfw)
         @isdefined(timer) && close(timer)

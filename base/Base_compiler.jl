@@ -6,6 +6,7 @@ Core._import(Base, Core, :_eval_import, :_eval_import, true)
 Core._import(Base, Core, :_eval_using, :_eval_using, true)
 
 using .Core.Intrinsics, .Core.IR
+import .Core: JULIA_EDITIONS, OLDEST_EDITION, FLISP_EDITION, EXPERIMENTAL_EDITION
 
 # to start, we're going to use a very simple definition of `include`
 # that doesn't require any function (except what we can get from the `Core` top-module)
@@ -30,6 +31,7 @@ include(path::String) = include(Base, path)
 
 struct IncludeInto <: Function
     m::Module
+    IncludeInto(m::Module) = new(m)
 end
 (this::IncludeInto)(fname::AbstractString) = include(this.m, fname)
 
@@ -41,6 +43,7 @@ ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Base, is_primary_base_module)
 # until after array.jl, and so we will mark them within a function body instead.
 macro inline()   Expr(:meta, :inline)   end
 macro noinline() Expr(:meta, :noinline) end
+macro nospecializeinfer() Expr(:meta, :nospecializeinfer) end
 
 macro _boundscheck() Expr(:boundscheck) end
 
@@ -61,7 +64,7 @@ function setproperty!(x, f::Symbol, v)
     return setfield!(x, f, val)
 end
 
-typeof(function getproperty end).name.constprop_heuristic = Core.FORCE_CONST_PROP
+typeof(function getproperty end).name.constprop_heuristic = or_int(Core.FORCE_CONST_PROP, Core.DISABLE_SEMI_CONCRETE_EVAL)
 typeof(function setproperty! end).name.constprop_heuristic = Core.FORCE_CONST_PROP
 
 dotgetproperty(x, f) = getproperty(x, f)
@@ -141,19 +144,7 @@ import Core: @doc, @__doc__, WrappedException, @int128_str, @uint128_str, @big_s
 # Export list
 include("exports.jl")
 
-function set_syntax_version end
 _topmod(m::Module) = ccall(:jl_base_relative_to, Any, (Any,), m)::Module
-function _setup_module!(mod::Module, Core.@nospecialize syntax_ver)
-    # using Base
-    Core._using(mod, _topmod(mod), UInt8(0))
-    Core.declare_const(mod, :include, IncludeInto(mod))
-    Core.declare_const(mod, :eval, Core.EvalInto(mod))
-    if syntax_ver === nothing
-        return nothing
-    end
-    set_syntax_version(mod, syntax_ver)
-    return nothing
-end
 
 # core docsystem
 include("docs/core.jl")
@@ -165,9 +156,9 @@ eval(m::Module, x) = Core.eval(m, x)
 include("public.jl")
 
 if false
-    # simple print definitions for debugging. enable these if something
+    # Simple print definitions for debugging. Enable these if something
     # goes wrong during bootstrap before printing code is available.
-    # otherwise, they just just eventually get (noisily) overwritten later
+    # otherwise, they eventually get (noisily) overwritten later
     global show, print, println
     show(io::IO, x) = Core.show(io, x)
     print(io::IO, a...) = Core.print(io, a...)
@@ -227,7 +218,7 @@ include("options.jl")
 # to forward to invoke
 function Core.kwcall(kwargs::NamedTuple, ::typeof(invoke), f, T, args...)
     @inline
-    # prepend kwargs and f to the invoked from the user
+    # prepend kwargs and f to the invoke from the user
     T = rewrap_unionall(Tuple{Core.Typeof(kwargs), Core.Typeof(f), (unwrap_unionall(T)::DataType).parameters...}, T)
     return invoke(Core.kwcall, T, kwargs, f, args...)
 end
@@ -241,6 +232,8 @@ function Core.kwcall(kwargs::NamedTuple, ::typeof(applicable), @nospecialize(arg
     return applicable(Core.kwcall, kwargs, args...)
 end
 function Core._hasmethod(@nospecialize(f), @nospecialize(t)) # this function has a special tfunc (TODO: make this a Builtin instead like applicable)
+    Core.@nospecializeinfer
+    @noinline
     tt = rewrap_unionall(Tuple{Core.Typeof(f), (unwrap_unionall(t)::DataType).parameters...}, t)
     return Core._hasmethod(tt)
 end
@@ -302,6 +295,20 @@ function Core.kwcall(kwargs::NamedTuple, ::typeof(invoke_in_world), world::UInt,
 end
 setfield!(typeof(invoke_in_world).name, :max_args, Int32(3), :monotonic) # invoke_in_world, world, f, args...
 
+struct VersionedParse
+    edition::Tuple{Int, Int}
+end
+
+function (vp::VersionedParse)(code, filename::String, lineno::Int, offset::Int, options::Symbol)
+    pm = parentmodule(typeof(Core._parse))
+    # hack to support old copies of JuliaSyntax
+    if !isdefined(pm, :_has_v1_14_version_hooks) && isdefined(pm, :_has_v1_10_hooks)
+        invokelatest(Core._parse, code, filename, lineno, offset, options)
+    else
+        invokelatest(Core._parse, code, filename, lineno, offset, options, vp.edition)
+    end
+end
+
 # core operations & types
 include("promotion.jl")
 include("tuple.jl")
@@ -338,16 +345,16 @@ using .Checked
 include("indices.jl")
 include("genericmemory.jl")
 include("array.jl")
+include("abstractset.jl")
+include("abstractdict.jl")
+include("iddict.jl")
+include("idset.jl")
 include("abstractarray.jl")
 include("baseext.jl")
 
 include("c.jl")
-include("abstractset.jl")
 include("bitarray.jl")
 include("bitset.jl")
-include("abstractdict.jl")
-include("iddict.jl")
-include("idset.jl")
 include("ntuple.jl")
 include("iterators.jl")
 using .Iterators: zip, enumerate, only
@@ -362,6 +369,16 @@ using .Order
 
 include("coreir.jl")
 include("module.jl")
+
+function normalized_edition(v::Tuple{Int, Int})
+    for ed in Iterators.reverse(JULIA_EDITIONS)
+        ed::Tuple{Int,Int} === EXPERIMENTAL_EDITION && continue
+        ed <= v && return ed
+    end
+    return OLDEST_EDITION
+end
+const LATEST_EDITION = normalized_edition(
+    (Int(ccall(:jl_ver_major, Int32, ())), Int(ccall(:jl_ver_minor, Int32, ()))))
 
 BUILDROOT::String = ""
 DATAROOT::String = ""

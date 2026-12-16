@@ -1,73 +1,11 @@
-// inverse of backedges graph (caller=>callees hash)
-jl_array_t *internal_methods JL_GLOBALLY_ROOTED = NULL; // rooted for the duration of our uses of this
+
+// Forward declarations for private staticdata.c methods
+static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT;
+static size_t external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 
 static void write_float64(ios_t *s, double x) JL_NOTSAFEPOINT
 {
     write_uint64(s, *((uint64_t*)&x));
-}
-
-// Decide if `t` must be new, because it points to something new.
-// If it is new, the object (in particular, the super field) might not be entirely
-// valid for the cache, so we want to finish transforming it before attempting
-// to look in the cache for it
-int must_be_new_dt(jl_value_t *t, htable_t *news, char *image_base, size_t sizeof_sysimg)
-{
-    //if (jl_object_in_image(t))
-    //    return 0; // fast-path for rejection
-    assert(ptrhash_get(news, (void*)t) != (void*)t);
-    if (ptrhash_has(news, (void*)t) || ptrhash_has(news, (void*)jl_typeof(t)))
-        return 1;
-    if (!(image_base < (char*)t && (char*)t <= image_base + sizeof_sysimg))
-        return 0; // fast-path for rejection
-    if (jl_is_uniontype(t)) {
-        jl_uniontype_t *u = (jl_uniontype_t*)t;
-        return must_be_new_dt(u->a, news, image_base, sizeof_sysimg) ||
-               must_be_new_dt(u->b, news, image_base, sizeof_sysimg);
-    }
-    else if (jl_is_unionall(t)) {
-        jl_unionall_t *ua = (jl_unionall_t*)t;
-        return must_be_new_dt((jl_value_t*)ua->var, news, image_base, sizeof_sysimg) ||
-               must_be_new_dt(ua->body, news, image_base, sizeof_sysimg);
-    }
-    else if (jl_is_typevar(t)) {
-        jl_tvar_t *tv = (jl_tvar_t*)t;
-        return must_be_new_dt(tv->lb, news, image_base, sizeof_sysimg) ||
-               must_be_new_dt(tv->ub, news, image_base, sizeof_sysimg);
-    }
-    else if (jl_is_vararg(t)) {
-        jl_vararg_t *tv = (jl_vararg_t*)t;
-        if (tv->T && must_be_new_dt(tv->T, news, image_base, sizeof_sysimg))
-            return 1;
-        if (tv->N && must_be_new_dt(tv->N, news, image_base, sizeof_sysimg))
-            return 1;
-    }
-    else if (jl_is_datatype(t)) {
-        jl_datatype_t *dt = (jl_datatype_t*)t;
-        assert(jl_object_in_image((jl_value_t*)dt->name) && "type_in_worklist mistake?");
-        jl_datatype_t *super = dt->super;
-        // fast-path: check if super is in news, since then we must be new also
-        // (it is also possible that super is indeterminate or NULL right now,
-        // waiting for `t` to be resolved, then will be determined later as
-        // soon as possible afterwards).
-        while (super != NULL && super != jl_any_type) {
-            if (ptrhash_has(news, (void*)super))
-                return 1;
-            if (!(image_base < (char*)super && (char*)super <= image_base + sizeof_sysimg))
-               break; // the rest must all be non-new
-            // otherwise super might be something that was not cached even though a later supertype might be
-            // for example while handling `Type{Mask{4, U} where U}`, if we have `Mask{4, U} <: AbstractSIMDVector{4}`
-            super = super->super;
-        }
-        jl_svec_t *tt = dt->parameters;
-        size_t i, l = jl_svec_len(tt);
-        for (i = 0; i < l; i++)
-            if (must_be_new_dt(jl_tparam(dt, i), news, image_base, sizeof_sysimg))
-                return 1;
-    }
-    else {
-        return must_be_new_dt(jl_typeof(t), news, image_base, sizeof_sysimg);
-    }
-    return 0;
 }
 
 static uint64_t jl_worklist_key(jl_array_t *worklist) JL_NOTSAFEPOINT
@@ -80,6 +18,18 @@ static uint64_t jl_worklist_key(jl_array_t *worklist) JL_NOTSAFEPOINT
         return topmod->build_id.lo;
     }
     return 0;
+}
+
+// the package image being made stores no code (see `Compiler.write_compiler_output`)
+static int suppress_precompile = 0;
+JL_DLLEXPORT void jl_suppress_precompile(int suppress)
+{
+    suppress_precompile = suppress;
+}
+
+JL_DLLEXPORT int jl_precompile_suppressed(void)
+{
+    return suppress_precompile;
 }
 
 static jl_array_t *newly_inferred JL_GLOBALLY_ROOTED /*FIXME*/;
@@ -108,39 +58,50 @@ JL_DLLEXPORT void jl_tag_newly_inferred_disable(void)
 // This gets called as the first step of Base.include_package_for_output
 JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t* _newly_inferred)
 {
-    assert(_newly_inferred == NULL || _newly_inferred == jl_nothing || jl_is_array(_newly_inferred));
     if (_newly_inferred == jl_nothing)
         _newly_inferred = NULL;
+    // The runtime also stores MethodInstances here, so a narrower element type is unsafe.
+    if (_newly_inferred != NULL)
+        JL_TYPECHK(jl_set_newly_inferred, array_any, _newly_inferred);
+    JL_LOCK(&newly_inferred_mutex);
     newly_inferred = (jl_array_t*) _newly_inferred;
+    JL_UNLOCK(&newly_inferred_mutex);
 }
 
-static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_cache);
+static jl_array_t *queue_used(jl_array_t *list, jl_query_cache *query_cache) JL_CANSAFEPOINT;
 
-JL_DLLEXPORT jl_array_t* jl_compute_new_ext_cis(void)
+JL_DLLEXPORT jl_array_t* jl_compute_new_used_ci(void) JL_CANSAFEPOINT
 {
     if (newly_inferred == NULL)
         return jl_alloc_vec_any(0);
     jl_query_cache query_cache;
     init_query_cache(&query_cache);
-    jl_array_t *new_ext_cis = queue_external_cis(newly_inferred, &query_cache);
+    jl_array_t *new_used = queue_used(newly_inferred, &query_cache);
     destroy_query_cache(&query_cache);
-    return new_ext_cis;
+    return new_used;
 }
 
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
 {
     if (!newly_inferred)
         return;
-    uint8_t tag_newly_inferred = jl_atomic_load_relaxed(&jl_tag_newly_inferred_enabled);
-    if (tag_newly_inferred) {
-        jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)ci);
-        uint8_t miflags = jl_atomic_load_relaxed(&mi->flags);
-        jl_atomic_store_relaxed(&mi->flags, miflags | JL_MI_FLAGS_MASK_PRECOMPILED);
+    if (jl_is_code_instance(ci)) {
+        uint8_t tag_newly_inferred = jl_atomic_load_relaxed(&jl_tag_newly_inferred_enabled);
+        if (tag_newly_inferred) {
+            jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)ci);
+            uint8_t miflags = jl_atomic_load_relaxed(&mi->flags);
+            jl_atomic_store_relaxed(&mi->flags, miflags | JL_MI_FLAGS_MASK_PRECOMPILED);
+        }
     }
     JL_LOCK(&newly_inferred_mutex);
-    size_t end = jl_array_nrows(newly_inferred);
-    jl_array_grow_end(newly_inferred, 1);
-    jl_array_ptr_set(newly_inferred, end, ci);
+    // re-check under the lock: a concurrent jl_set_newly_inferred may have
+    // cleared or replaced the array since the unlocked fast-path check above
+    jl_array_t *arr = newly_inferred;
+    if (arr != NULL) {
+        size_t end = jl_array_nrows(arr);
+        jl_array_grow_end(arr, 1);
+        jl_array_ptr_set(arr, end, ci);
+    }
     JL_UNLOCK(&newly_inferred_mutex);
 }
 
@@ -169,10 +130,12 @@ JL_DLLEXPORT void jl_push_inference_entrance_backtraces(jl_value_t* ci)
         return;
     }
     jl_value_t* backtrace = jl_backtrace_from_here(0, 1);
+    JL_GC_PUSH1(&backtrace);
     size_t end = jl_array_nrows(inference_entrance_backtraces);
     jl_array_grow_end(inference_entrance_backtraces, 2);
     jl_array_ptr_set(inference_entrance_backtraces, end, ci);
     jl_array_ptr_set(inference_entrance_backtraces, end + 1, backtrace);
+    JL_GC_POP();
     JL_UNLOCK(&inference_entrance_backtraces_mutex);
 }
 
@@ -212,6 +175,9 @@ static int type_in_worklist(jl_value_t *v, jl_query_cache *cache) JL_NOTSAFEPOIN
         jl_vararg_t *tv = (jl_vararg_t*)v;
         result = ((tv->T && type_in_worklist(tv->T, cache)) ||
                   (tv->N && type_in_worklist(tv->N, cache)));
+    }
+    else if (jl_is_some_Type(v)) {
+        result = type_in_worklist(jl_some_Type_T(v), cache);
     }
     else if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
@@ -377,8 +343,6 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                     current->edge_index = get_next_edge(current->backedges, current->edge_index, NULL, &be);
                     if (!be)
                         continue;
-                    JL_GC_PROMISE_ROOTED(be); // get_next_edge propagates the edge for us here
-
                     jl_method_instance_t *child_mi = jl_get_ci_mi(be);
 
                     // Check if we need to recurse (push new frame) or handle result
@@ -400,8 +364,8 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                         continue;
                     }
 
-                    void **child_bp = ptrhash_bp(visited, child_mi);
-                    int child_found = (char*)*child_bp - (char*)HT_NOTFOUND;
+                    void *child_bpval = ptrhash_get(visited, child_mi);
+                    int child_found = (char*)child_bpval - (char*)HT_NOTFOUND;
                     if (child_found) {
                         int child_result = child_found - 1;
                         if (child_result == 1 || child_result == 2) {
@@ -446,7 +410,7 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
                 // If we are the top of the current cycle, now mark all other parts of
                 // our cycle with what we found.
                 // Or if we found a backedge, also mark all of the other parts of the
-                // cycle as also having an backedge.
+                // cycle as also having a backedge.
                 while (stack->len >= current->depth) {
                     void *mi_ptr = arraylist_pop(stack);
                     void **bp = ptrhash_bp(visited, mi_ptr);
@@ -476,12 +440,11 @@ static int has_backedge_to_worklist(jl_method_instance_t *mi, htable_t *visited,
     return final_result;
 }
 
-// Given the list of CodeInstances that were inferred during the build, select
-// those that are (1) external, (2) still valid, (3) are inferred to be called
-// from the worklist or explicitly added by a `precompile` statement, and
-// (4) are the most recently computed result for that method.
-// These will be preserved in the image.
-static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_cache)
+// Given the list of CodeInstances or MethodInstances that were inferred during
+// the build, select those that are (1) internal or are inferred to be called
+// from the worklist or explicitly added by a `precompile` statement. This will
+// be used as roots for exploring what to include in the final image.
+static jl_array_t *queue_used(jl_array_t *list, jl_query_cache *query_cache)
 {
     if (list == NULL)
         return NULL;
@@ -492,68 +455,97 @@ static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_ca
     size_t n0 = jl_array_nrows(list);
     htable_new(&visited, n0);
     arraylist_new(&stack, 0);
-    jl_array_t *new_ext_cis = jl_alloc_vec_any(0);
-    JL_GC_PUSH1(&new_ext_cis);
+    jl_array_t *new_used = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&new_used);
     for (i = n0; i-- > 0; ) {
-        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(list, i);
-        assert(jl_is_code_instance(ci));
-        jl_method_instance_t *mi = jl_get_ci_mi(ci);
-        jl_method_t *m = mi->def.method;
-        int dispatch_status = jl_atomic_load_relaxed(&m->dispatch_status);
-        if (!(dispatch_status & METHOD_SIG_LATEST_WHICH))
-            continue; // ignore replaced methods
-        if (ci->owner == jl_nothing && jl_atomic_load_relaxed(&ci->inferred) && jl_is_method(m) && jl_object_in_image((jl_value_t*)m->module)) {
-            int found = has_backedge_to_worklist(mi, &visited, &stack, query_cache);
-            assert(found == 0 || found == 1 || found == 2);
-            assert(stack.len == 0);
-            if (found == 1) {
-                jl_array_ptr_1d_push(new_ext_cis, (jl_value_t*)ci);
+        jl_value_t *v = jl_array_ptr_ref(list, i);
+        if (jl_is_code_instance(v)) {
+            jl_code_instance_t *ci = (jl_code_instance_t*)v;
+            jl_method_instance_t *mi = jl_get_ci_mi(ci);
+            jl_method_t *m = mi->def.method;
+            int dispatch_status = jl_atomic_load_relaxed(&m->dispatch_status);
+            if (!(dispatch_status & METHOD_SIG_LATEST_WHICH))
+                continue; // ignore replaced methods
+            if (jl_atomic_load_relaxed(&ci->inferred) && jl_is_method(m)) {
+                int found = jl_object_in_image((jl_value_t*)m->module) ? has_backedge_to_worklist(mi, &visited, &stack, query_cache) : 1;
+                assert(found == 0 || found == 1 || found == 2);
+                assert(stack.len == 0);
+                if (found == 1) {
+                    jl_array_ptr_1d_push(new_used, (jl_value_t*)ci);
+                }
             }
+        }
+        else if (jl_is_method_instance(v)) {
+            jl_array_ptr_1d_push(new_used, v);
         }
     }
     htable_free(&visited);
     arraylist_free(&stack);
     JL_GC_POP();
-    // reverse new_ext_cis
-    n0 = jl_array_nrows(new_ext_cis);
-    jl_value_t **news = jl_array_data(new_ext_cis, jl_value_t*);
-    for (i = 0; i < n0; i++) {
+    // reverse new_used
+    n0 = jl_array_nrows(new_used);
+    jl_value_t **news = jl_array_data(new_used, jl_value_t*);
+    for (i = 0; i < n0 / 2; i++) {
         jl_value_t *temp = news[i];
         news[i] = news[n0 - i - 1];
         news[n0 - i - 1] = temp;
     }
-    return new_ext_cis;
+    return new_used;
 }
+
+// The extext methods being collected, and in parallel their ext_backinterferences
+// (or `nothing`), which name only objects of images and so can be saved.
+struct extext_collection {
+    jl_array_t *methods;
+    jl_array_t *records;
+};
 
 // For every method:
 // - if the method is owned by a worklist module, add it to the list of things to be
 //   verified on reloading
 // - if the method is extext, record that it needs to be reinserted later in the method table
-static int jl_collect_methcache_from_mod(jl_typemap_entry_t *ml, void *closure)
+static int jl_collect_methcache_from_mod(jl_typemap_entry_t *ml, void *closure) JL_CANSAFEPOINT
 {
-    jl_array_t *s = (jl_array_t*)closure;
+    struct extext_collection *s = (struct extext_collection*)closure;
     jl_method_t *m = ml->func.method;
     if (!jl_object_in_image((jl_value_t*)m->module)) {
-        if (s)
-            jl_array_ptr_1d_push(s, (jl_value_t*)m); // extext
+        jl_array_ptr_1d_push(s->methods, (jl_value_t*)m); // extext
+        jl_array_ptr_1d_push(s->records, jl_get_ext_backinterferences(m));
     }
     return 1;
 }
 
-static int jl_collect_methtable_from_mod(jl_methtable_t *mt, void *env)
+// Collect every currently-valid method of a worklist-owned method table, whose
+// contents are dropped from the image (see jl_prune_internal_mtable)
+static int jl_collect_methcache_internal(jl_typemap_entry_t *ml, void *closure) JL_CANSAFEPOINT
 {
-    if (!jl_object_in_image((jl_value_t*)mt))
-        env = NULL; // mark internal, not extext
-    jl_typemap_visitor(jl_atomic_load_relaxed(&mt->defs), jl_collect_methcache_from_mod, env);
+    struct extext_collection *s = (struct extext_collection*)closure;
+    if (jl_atomic_load_relaxed(&ml->max_world) == ~(size_t)0) {
+        jl_array_ptr_1d_push(s->methods, (jl_value_t*)ml->func.method); // extext
+        jl_array_ptr_1d_push(s->records, jl_nothing); // no record
+    }
+    return 1;
+}
+
+static int jl_collect_methtable_from_mod(jl_methtable_t *mt, void *env) JL_CANSAFEPOINT
+{
+    // Custom method tables owned by the worklist are serialized without their
+    // contents (jl_prune_internal_mtable), so all of their methods are treated
+    // as extending an "external" table, to be re-added and re-activated on load.
+    jl_typemap_visitor(jl_atomic_load_relaxed(&mt->defs),
+                       jl_object_in_image((jl_value_t*)mt) ? jl_collect_methcache_from_mod
+                                                           : jl_collect_methcache_internal,
+                       env);
     return 1;
 }
 
 // Collect methods of external functions defined by modules in the worklist
 // "extext" = "extending external"
 // Also collect relevant backedges
-static void jl_collect_extext_methods(jl_array_t *s, jl_array_t *mod_array)
+static void jl_collect_extext_methods(jl_array_t *methods, jl_array_t *records, jl_array_t *mod_array) JL_CANSAFEPOINT
 {
-    jl_foreach_reachable_mtable(jl_collect_methtable_from_mod, mod_array, s);
+    struct extext_collection s = {methods, records};
+    jl_foreach_reachable_mtable(jl_collect_methtable_from_mod, mod_array, &s);
 }
 
 // Headers
@@ -625,54 +617,76 @@ JL_DLLEXPORT uint8_t jl_match_cache_flags_current(uint8_t flags)
     return jl_match_cache_flags(jl_cache_flags(), flags);
 }
 
-// return char* from String field in Base.GIT_VERSION_INFO
-static const char *git_info_string(const char *fld)
-{
-    static jl_value_t *GIT_VERSION_INFO = NULL;
-    if (!GIT_VERSION_INFO)
-        GIT_VERSION_INFO = jl_get_global(jl_base_module, jl_symbol("GIT_VERSION_INFO"));
-    jl_value_t *f = jl_get_field(GIT_VERSION_INFO, fld);
-    assert(jl_is_string(f));
-    return jl_string_data(f);
-}
+static const char *jl_git_commit = NULL;
 
-static const char *jl_git_branch(void)
+static void jl_init_git_commit(void) JL_CANSAFEPOINT
 {
-    static const char *branch = NULL;
-    if (!branch) branch = git_info_string("branch");
-    return branch;
-}
-
-static const char *jl_git_commit(void)
-{
-    static const char *commit = NULL;
-    if (!commit) commit = git_info_string("commit");
-    return commit;
+    jl_value_t *info = jl_base_module ? jl_get_global(jl_base_module, jl_symbol("GIT_VERSION_INFO")) : NULL;
+    if (info)
+        jl_git_commit = jl_string_data(jl_get_field(info, "commit"));
 }
 
 
 // "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 13;
+static const int JI_FORMAT_VERSION = 19;
 static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
 static const uint16_t BOM = 0xFEFF; // byte-order marker
-static int64_t write_header(ios_t *s, uint8_t pkgimage)
+
+typedef struct {
+    uint64_t offset, size;
+} jl_image_section_t;
+
+#define JI_COMPAT_SIZE 128
+
+// NOTE: This struct must be kept in sync with JIHeader in base/loading.jl
+typedef struct _jl_ji_header_t {
+    char magic[8];
+    uint16_t format_version;
+    uint16_t bom;
+    uint8_t pointer_size;
+    uint8_t reserved;
+    uint16_t header_size;
+    uint32_t flags;
+    uint32_t checksum;
+    char compat[JI_COMPAT_SIZE];
+    uint64_t preferred_base;
+    uint64_t payload_start;
+    uint64_t payload_size;
+    uint64_t heap_size;
+    uint64_t pointer_free_offset;
+    uint64_t gvar_objects;
+    uint64_t world, typeinf_world, gensym_counter;
+    jl_image_section_t imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types, fixup_objs, fptrs;
+} jl_ji_header_t;
+
+// This .ji is for an incremental image and not a system image.
+static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
+// This .ji must be loaded from the associated native image (.so/.dylib/.dll).
+static const uint32_t JI_FLAG_SPLIT = 1 << 1;
+
+static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {
-    ios_write(s, JI_MAGIC, strlen(JI_MAGIC));
-    write_uint16(s, JI_FORMAT_VERSION);
-    ios_write(s, (char *) &BOM, 2);
-    write_uint8(s, sizeof(void*));
-    ios_write(s, JL_BUILD_UNAME, strlen(JL_BUILD_UNAME)+1);
-    ios_write(s, JL_BUILD_ARCH, strlen(JL_BUILD_ARCH)+1);
-    ios_write(s, JULIA_VERSION_STRING, strlen(JULIA_VERSION_STRING)+1);
-    const char *branch = jl_git_branch(), *commit = jl_git_commit();
-    ios_write(s, branch, strlen(branch)+1);
-    ios_write(s, commit, strlen(commit)+1);
-    write_uint8(s, pkgimage);
-    int64_t checksumpos = ios_pos(s);
-    write_uint64(s, 0); // eventually will hold checksum for the content portion of this (build_id.hi)
-    write_uint64(s, 0); // eventually will hold dataendpos
-    write_uint64(s, 0); // eventually will hold datastartpos
-    return checksumpos;
+    assert(!(flags & JI_FLAG_INCREMENTAL) || jl_git_commit);
+    memset(compat, 0, JI_COMPAT_SIZE);
+    int n = snprintf(compat, JI_COMPAT_SIZE, "%s;%s;%s;%s%s%s", JL_BUILD_UNAME, JL_BUILD_ARCH,
+                     JULIA_VERSION_STRING, jl_gc_image_abi(),
+                     (flags & JI_FLAG_INCREMENTAL) ? ";" : "",
+                     (flags & JI_FLAG_INCREMENTAL) ? jl_git_commit : "");
+    assert(n >= 0 && n < JI_COMPAT_SIZE);
+    (void)n;
+}
+
+static jl_ji_header_t ji_header_init(uint32_t flags) JL_CANSAFEPOINT
+{
+    jl_ji_header_t h = {0};
+    jl_image_compat(h.compat, flags);
+    memcpy(h.magic, JI_MAGIC, sizeof(h.magic));
+    h.format_version = JI_FORMAT_VERSION;
+    h.bom = BOM;
+    h.pointer_size = sizeof(void*);
+    h.header_size = sizeof(jl_ji_header_t);
+    h.flags = flags;
+    return h;
 }
 
 static int is_serialization_root_module(jl_module_t *mod) JL_NOTSAFEPOINT
@@ -711,23 +725,19 @@ static void write_module_path(ios_t *s, jl_module_t *depmod) JL_NOTSAFEPOINT
 
 // Cache file header
 // Serialize the global Base._require_dependencies array of pathnames that
-// are include dependencies. Also write Preferences and return
-// the location of the srctext "pointer" in the header index.
-static int64_t write_dependency_list(ios_t *s, jl_array_t* worklist, jl_array_t **udepsp)
+// are include dependencies. Also write Preferences.
+static void write_dependency_list(ios_t *s, jl_array_t* worklist, jl_array_t **udepsp) JL_CANSAFEPOINT
 {
     int64_t initial_pos = 0;
     int64_t pos = 0;
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *depots = NULL, *prefs_hash = NULL, *prefs_list = NULL;
+    jl_value_t *depots = NULL, *prefs_blob = NULL;
     jl_value_t *unique_func = NULL;
     jl_value_t *replace_depot_func = NULL;
     jl_value_t *normalize_depots_func = NULL;
-    jl_value_t *toplevel = NULL;
-    jl_value_t *prefs_hash_func = NULL;
-    jl_value_t *get_compiletime_prefs_func = NULL;
-    JL_GC_PUSH8(&depots, &prefs_list, &unique_func, &replace_depot_func, &normalize_depots_func, &toplevel, &prefs_hash_func, &get_compiletime_prefs_func);
+    JL_GC_PUSH5(&depots, &prefs_blob, &unique_func, &replace_depot_func, &normalize_depots_func);
 
     jl_array_t *udeps = (jl_array_t*)jl_get_global_value(jl_base_module, jl_symbol("_require_dependencies"), ct->world_age);
     *udepsp = udeps;
@@ -798,83 +808,39 @@ static int64_t write_dependency_list(ios_t *s, jl_array_t* worklist, jl_array_t 
     }
     write_int32(s, 0); // terminator, for ease of reading
 
-    // Calculate Preferences hash for current package.
-    if (jl_base_module) {
-        // Toplevel module is the module we're currently compiling, use it to get our preferences hash
-        toplevel = jl_get_global_value(jl_base_module, jl_symbol("__toplevel__"), ct->world_age);
-        prefs_hash_func = jl_eval_global_var(jl_base_module, jl_symbol("get_preferences_hash"), ct->world_age);
-        get_compiletime_prefs_func = jl_eval_global_var(jl_base_module, jl_symbol("get_compiletime_preferences"), ct->world_age);
-
-        if (toplevel) {
-            // call get_compiletime_prefs(__toplevel__)
-            jl_value_t *args[3] = {get_compiletime_prefs_func, (jl_value_t*)toplevel, NULL};
-            prefs_list = (jl_value_t*)jl_apply(args, 2);
-            JL_TYPECHK(write_dependency_list, array, prefs_list);
-
-            // Call get_preferences_hash(__toplevel__, prefs_list)
-            args[0] = prefs_hash_func;
-            args[2] = prefs_list;
-            prefs_hash = (jl_value_t*)jl_apply(args, 3);
-            JL_TYPECHK(write_dependency_list, uint64, prefs_hash);
-        }
-    }
+    // Serialize any compile-time dependencies on preferences.
+    assert(jl_base_module);
+    jl_value_t *get_preferences_blob = jl_eval_global_var(
+        jl_base_module, jl_symbol("get_preferences_blob"), ct->world_age);
+    assert(get_preferences_blob);
+    jl_value_t *args[1] = { get_preferences_blob };
+    prefs_blob = jl_apply(args, 1);
+    JL_TYPECHK(write_dependency_list, string, prefs_blob);
     ct->world_age = last_age;
 
-    // If we successfully got the preferences, write it out, otherwise write `0` for this `.ji` file.
-    if (prefs_hash != NULL && prefs_list != NULL) {
-        size_t i, l = jl_array_nrows(prefs_list);
-        for (i = 0; i < l; i++) {
-            jl_value_t *pref_name = jl_array_ptr_ref(prefs_list, i);
-            JL_TYPECHK(write_dependency_list, string, pref_name);
-            size_t slen = jl_string_len(pref_name);
-            write_int32(s, slen);
-            ios_write(s, jl_string_data(pref_name), slen);
-        }
-        write_int32(s, 0); // terminator
-        write_uint64(s, jl_unbox_uint64(prefs_hash));
-    }
-    else {
-        // This is an error path, but let's at least generate a valid `.ji` file.
-        // We declare an empty list of preference names, followed by a zero-hash.
-        // The zero-hash is not what would be generated for an empty set of preferences,
-        // and so this `.ji` file will be invalidated by a future non-erroring pass
-        // through this function.
-        write_int32(s, 0);
-        write_uint64(s, 0);
-    }
-    JL_GC_POP(); // for depots, prefs_list
+    // Write out the serialized preferences "blob"
+    size_t slen = jl_string_len(prefs_blob);
+    write_int32(s, slen);
+    ios_write(s, jl_string_data(prefs_blob), slen);
+
+    JL_GC_POP(); // for depots, prefs_blob
 #undef jl_is_deptuple
 
-    // write a dummy file position to indicate the beginning of the source-text
     pos = ios_pos(s);
     ios_seek(s, initial_pos);
     write_uint64(s, pos - initial_pos);
     ios_seek(s, pos);
-    write_uint64(s, 0);
-    return pos;
 }
 
 
 // Deserialization
 
-// Add methods to external (non-worklist-owned) functions
-// mutating external to point at the new methodtable entry instead of the new method
-static void jl_add_methods(jl_array_t *external)
-{
-    size_t i, l = jl_array_nrows(external);
-    for (i = 0; i < l; i++) {
-        jl_method_t *meth = (jl_method_t*)jl_array_ptr_ref(external, i);
-        assert(jl_is_method(meth));
-        assert(!meth->is_for_opaque_closure);
-        jl_methtable_t *mt = jl_method_get_table(meth);
-        assert((jl_value_t*)mt != jl_nothing);
-        jl_typemap_entry_t *entry = jl_method_table_add(mt, meth, NULL);
-        jl_array_ptr_set(external, i, entry);
-    }
-}
-
 extern _Atomic(int) allow_new_worlds;
-static void jl_activate_methods(jl_array_t *external, jl_array_t *internal, size_t world, const char *pkgname)
+
+// Add the methods in `external` to their tables. `records` holds, in parallel with
+// `external`, each method's activation record (or `nothing`); `image` is the linkage blob of
+// the loading image
+static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_array_t *internal, size_t world, const char *pkgname, size_t image) JL_CANSAFEPOINT
 {
     size_t i, l = jl_array_nrows(internal);
     for (i = 0; i < l; i++) {
@@ -909,18 +875,29 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *internal, size
             jl_printf(JL_STDERR, "WARNING: Method changes for %s have been disabled via a call to disable_new_worlds.\n", pkgname);
             return;
         }
+        assert(jl_array_nrows(records) == l);
+        // These methods all activate in the same world, so their dispatch cache invalidations
+        // can be applied together afterwards. The invalidation log wants them per method.
+        jl_array_t *deferred = _jl_debug_method_invalidation ? NULL : jl_alloc_vec_any(0);
+        JL_GC_PUSH1(&deferred);
         for (i = 0; i < l; i++) {
-            jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_array_ptr_ref(external, i);
+            jl_method_t *meth = (jl_method_t*)jl_array_ptr_ref(external, i);
+            assert(jl_is_method(meth));
+            assert(!meth->is_for_opaque_closure);
+            jl_value_t *record = jl_array_ptr_ref(records, i);
             //uint64_t t0 = uv_hrtime();
-            jl_method_table_activate(entry);
+            jl_method_table_activate_with_record(meth, record == jl_nothing ? NULL : (jl_array_t*)record, image, deferred);
             //jl_printf(JL_STDERR, "%f ", (double)(uv_hrtime() - t0) / 1e6);
-            //jl_static_show(JL_STDERR, entry->func.value);
+            //jl_static_show(JL_STDERR, (jl_value_t*)meth);
             //jl_printf(JL_STDERR, "\n");
         }
+        if (deferred)
+            jl_method_table_invalidate_deferred(deferred, world - 1);
+        JL_GC_POP();
     }
 }
 
-static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key)
+static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key) JL_CANSAFEPOINT
 {
     size_t i, l = jl_array_nrows(method_roots_list);
     int failed = 0;
@@ -947,19 +924,28 @@ static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key)
     return failed;
 }
 
-static jl_value_t *read_verify_mod_list(ios_t *s, jl_array_t *depmods)
+static void JL_NORETURN jl_image_fatal(const char *fmt, ...) JL_NOTSAFEPOINT
 {
-    if (!jl_main_module->build_id.lo) {
-        return jl_get_exceptionf(jl_errorexception_type,
-                "Main module uuid state is invalid for module deserialization.");
-    }
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    jl_safe_printf("ERROR: %s\n", msg);
+    abort();
+}
+
+static void verify_mod_list(ios_t *s, jl_array_t *depmods, const char *pkgname) JL_CANSAFEPOINT
+{
+    if (!jl_main_module->build_id.lo)
+        jl_image_fatal("Main module uuid state is invalid for module deserialization.");
     size_t i, l = jl_array_nrows(depmods);
     for (i = 0; ; i++) {
         size_t len = read_int32(s);
         if (len == 0 && i == l)
-            return NULL; // success
+            return;
         if (len == 0 || i == l)
-            return jl_get_exceptionf(jl_errorexception_type, "Wrong number of entries in module list.");
+            jl_image_fatal("Wrong number of entries in the module list of the cache file for %s.", pkgname);
         char *name = (char*)alloca(len + 1);
         ios_readall(s, name, len);
         name[len] = '\0';
@@ -972,46 +958,40 @@ static jl_value_t *read_verify_mod_list(ios_t *s, jl_array_t *depmods)
         jl_sym_t *sym = _jl_symbol(name, len);
         jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(depmods, i);
         if (!m || !jl_is_module(m) || m->uuid.hi != uuid.hi || m->uuid.lo != uuid.lo || m->name != sym ||
-                m->build_id.hi != build_id.hi || m->build_id.lo != build_id.lo) {
-            return jl_get_exceptionf(jl_errorexception_type,
-                "Invalid input in module list: expected %s.", name);
-        }
+                m->build_id.hi != build_id.hi || m->build_id.lo != build_id.lo)
+            jl_image_fatal("Invalid input in the module list of the cache file for %s: expected %s.", pkgname, name);
     }
 }
 
-static int readstr_verify(ios_t *s, const char *str, int include_null)
+static int jl_verify_header(const jl_ji_header_t *h) JL_NOTSAFEPOINT
 {
-    size_t i, len = strlen(str) + include_null;
-    for (i = 0; i < len; ++i)
-        if ((char)read_uint8(s) != str[i])
-            return 0;
+    if (memcmp(h->magic, JI_MAGIC, sizeof(h->magic)) != 0 ||
+        h->format_version != JI_FORMAT_VERSION || h->bom != BOM ||
+        h->pointer_size != sizeof(void *) || h->header_size != sizeof(jl_ji_header_t))
+        return 0; // not this format, so `flags` means nothing
+    if ((h->flags & JI_FLAG_INCREMENTAL) && !jl_git_commit)
+        return 0; // an incremental image can't match before the system image sets the commit
+    char compat[JI_COMPAT_SIZE];
+    jl_image_compat(compat, h->flags);
+    return memcmp(h->compat, compat, JI_COMPAT_SIZE) == 0;
+}
+
+static int jl_read_verify_header(ios_t *s, jl_ji_header_t *h) JL_NOTSAFEPOINT
+{
+    return ios_readall(s, (char*)h, sizeof(*h)) == sizeof(*h) && jl_verify_header(h);
+}
+
+JL_DLLEXPORT int jl_read_verify_incremental_header(ios_t *s, jl_ji_header_t *header) JL_NOTSAFEPOINT
+{
+    jl_ji_header_t h;
+    if (!jl_read_verify_header(s, &h) || !(h.flags & JI_FLAG_INCREMENTAL))
+        return 0;
+    *header = h;
     return 1;
 }
 
-JL_DLLEXPORT uint64_t jl_read_verify_header(ios_t *s, uint8_t *pkgimage, int64_t *dataendpos, int64_t *datastartpos)
-{
-    uint16_t bom;
-    uint64_t checksum = 0;
-    if (readstr_verify(s, JI_MAGIC, 0) &&
-        read_uint16(s) == JI_FORMAT_VERSION &&
-        ios_read(s, (char *) &bom, 2) == 2 && bom == BOM &&
-        read_uint8(s) == sizeof(void*) &&
-        readstr_verify(s, JL_BUILD_UNAME, 1) &&
-        readstr_verify(s, JL_BUILD_ARCH, 1) &&
-        readstr_verify(s, JULIA_VERSION_STRING, 1) &&
-        readstr_verify(s, jl_git_branch(), 1) &&
-        readstr_verify(s, jl_git_commit(), 1))
-    {
-        *pkgimage = read_uint8(s);
-        checksum = read_uint64(s);
-        *datastartpos = (int64_t)read_uint64(s);
-        *dataendpos = (int64_t)read_uint64(s);
-    }
-    return checksum;
-}
-
 // Returns `depmodidxs` where `j = depmodidxs[i]` corresponds to the blob `depmods[j]` in `write_mod_list`
-static jl_array_t *image_to_depmodidx(jl_array_t *depmods)
+static jl_array_t *image_to_depmodidx(jl_array_t *depmods) JL_CANSAFEPOINT
 {
     if (!depmods)
         return NULL;
@@ -1032,22 +1012,4 @@ static jl_array_t *image_to_depmodidx(jl_array_t *depmods)
         }
     }
     return depmodidxs;
-}
-
-// Returns `imageidxs` where `j = imageidxs[i]` is the blob corresponding to `depmods[j]`
-static jl_array_t *depmod_to_imageidx(jl_array_t *depmods)
-{
-    if (!depmods)
-        return NULL;
-    size_t ldeps = jl_array_nrows(depmods);
-    jl_array_t *imageidxs = jl_alloc_array_1d(jl_array_int32_type, ldeps + 1);
-    int32_t *imgidxs = jl_array_data(imageidxs, int32_t);
-    imgidxs[0] = 0;
-    for (size_t i = 0; i < ldeps; i++) {
-        jl_value_t *depmod = jl_array_ptr_ref(depmods, i);
-        size_t j = external_blob_index(depmod);
-        assert(j < INT32_MAX);
-        imgidxs[i + 1] = (int32_t)j;
-    }
-    return imageidxs;
 }

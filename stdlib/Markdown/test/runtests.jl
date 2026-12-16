@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Markdown, StyledStrings
-import Markdown: MD, Paragraph, Header, Italic, Bold, Strikethrough, LineBreak, Table, Code, LaTeX, Footnote
+using Markdown, StyledStrings, Test
+import Markdown: Bold, Code, Footnote, Header, Italic, LaTeX, LineBreak, MD, Paragraph,
+    Strikethrough, Table
 import Base: show
 
 @test isempty(Test.detect_closure_boxes(Markdown))
@@ -40,6 +41,46 @@ import Base: show
 
     @test md"**foo *bar* baz**" == MD(Paragraph(Bold(["foo ", Italic("bar"), " baz"])))
     @test md"*foo **bar** baz*" == MD(Paragraph(Italic(["foo ", Bold("bar"), " baz"])))
+
+    @test MD(Header("x")) == md"# x"
+    @test MD(Markdown.BlockQuote()) == md"> "
+    let l = Markdown.List("a", "b")
+        @test l.items == ["a", "b"]
+        @test l.ordered == -1
+    end
+    mktemp() do path, io
+        write(io, "# title")
+        close(io)
+        @test Markdown.parse_file(path) == md"# title"
+    end
+end
+
+@testset "intraword emphasis" begin
+    # `_` may not open or close emphasis from inside a word, so `snake_case`
+    # names written in prose survive intact (CommonMark rules 2 and 6).
+    @test md"call deliver_result and connect_to_peer here" ==
+        MD(Paragraph("call deliver_result and connect_to_peer here"))
+    @test md"foo_bar_" == MD(Paragraph("foo_bar_"))
+    @test md"_foo_bar" == MD(Paragraph("_foo_bar"))
+    @test md"5_6_78" == MD(Paragraph("5_6_78"))
+    @test md"foo__bar__" == MD(Paragraph("foo__bar__"))
+    @test md"__foo__bar" == MD(Paragraph("__foo__bar"))
+    @test Markdown.parse("a_\"foo\"_") == MD(Paragraph("a_\"foo\"_"))
+    # the character before the delimiter may be multi-byte
+    @test md"пристаням_стремятся_" == MD(Paragraph("пристаням_стремятся_"))
+    @test md"пристаням__стремятся__" == MD(Paragraph("пристаням__стремятся__"))
+
+    # a run that cannot close is skipped rather than abandoning the scan
+    @test md"_foo_bar_baz_" == MD(Paragraph(Italic("foo_bar_baz")))
+    @test md"__foo__bar__baz__" == MD(Paragraph(Bold("foo__bar__baz")))
+
+    # `*` has no such restriction
+    @test md"foo*bar*" == MD(Paragraph(["foo", Italic("bar")]))
+    @test md"foo**bar**" == MD(Paragraph(["foo", Bold("bar")]))
+
+    # and the delimiters still pair when they aren't inside a word
+    @test md"a _foo_ b" == MD(Paragraph(["a ", Italic("foo"), " b"]))
+    @test md"a __foo__ b" == MD(Paragraph(["a ", Bold("foo"), " b"]))
 end
 
 @testset "fenced code blocks" begin
@@ -69,6 +110,10 @@ end
     md = Markdown.parse(text)
     @test text == Markdown.plain(md)
 
+    md = Markdown.parse("a ` ` b")
+    @test md == MD(Paragraph(["a ", Code(""), " b"]))
+    @test Markdown.parse(Markdown.plain(md)) == md
+
     @test md"""
     ````julia
     foo()
@@ -82,6 +127,8 @@ end
     @test isempty(Markdown.parse("\r"))
     @test Markdown.parse("hello\r") == MD(Paragraph(["hello"]))
     @test Markdown.parse("hello\r*julia*") == MD(Paragraph(Any["hello\n", Italic(Any["julia"])]))
+    @test Markdown.parse("hello\r", flavor = :github) == MD(Paragraph(["hello"]))
+    @test Markdown.parse("#\r") == MD(Header{1}(""))
 end
 
 @testset "footnotes" begin
@@ -216,6 +263,8 @@ end
     @test length(doc[2].items[2][2].items) === 2
     @test doc[2].items[2][2].items[1][1].content[1] == "three"
     @test doc[2].items[2][2].items[2][1].content[1] == "four"
+
+    @test Markdown.parse("12345678901234567890. item")[1] isa Markdown.Paragraph
 end
 
 @testset "Links" begin
@@ -235,6 +284,7 @@ end
     ---
     World""" |> Markdown.plain == "Hello\n\n---\n\nWorld\n"
     @test md"[*a*](b)" |> Markdown.plain == "[*a*](b)\n"
+    @test md"~~a~~" |> Markdown.plain == "~~a~~\n"
     @test md"""
     > foo
     >
@@ -294,6 +344,28 @@ end
         |---|
         | L |
     """) == "  │ Tables in admonitions\n  │\n  │  R\n  │  –\n  │  L"
+
+    for (input, output) in (
+        "<div>\na\n</div>"                    => "<div>\na\n</div>",
+        "a[^1]\n\n[^1]: note text\n"          => "  a[^1]\n\n  │ [^1]\n  │\n  │  note\n  │  text",
+        "a\n\n---\n\nb"                       => "  a\n\n  ────────────────\n\n  b",
+        "a ``x^2`` b"                         => "  a x^2 b",
+        "a <span>x</span> b"                  => "  a <span>x</span> b",
+        "```styled\n{red:hi}\n```"            => "  hi",
+        "# aaaa bbbb cccc dddd eeee ffff"     => "  aaaa bbbb\n  cccc dddd\n  eeee ffff\n  ≡≡≡≡≡≡≡≡≡",
+        )
+        @test sprint(Markdown.term, Markdown.parse(input), 20) == output
+    end
+    @test sprint(Markdown.term, MD(Paragraph([Code("styled", "{red:hi}")]))) == "  hi"
+    @test sprint(Markdown.terminline, "a", "b") == "ab"
+    # each admonition category has its own colour, apart from info and note
+    categories = ("danger", "info", "warning", "tip", "compat", "todo", "other")
+    outs = map(categories) do c
+        out = sprint(Markdown.term, Markdown.parse("!!! $c\n    body\n"); context = :color => true)
+        @test endswith(replace(out, r"\e\[[0-9;]*m" => ""), "│ $(titlecase(c))\n  │\n  │  body")
+        out
+    end
+    @test allunique(outs)
 end
 
 @testset "Issue #38275" begin
@@ -403,6 +475,34 @@ end
     <p>not
     == =</p>
     """
+
+    @test html(Markdown.parse("```styled\n{red:hi}\n```")) == "<pre><code>hi\n</code></pre>\n"
+    @test html(Markdown.MD(Markdown.Paragraph([Markdown.Code("styled", "{red:hi}")]))) ==
+        "<p><code>hi</code></p>\n"
+    @test Markdown.htmlesc(:a_b) == "a_b"
+    @test sprint(Markdown.htmlesc, "<", :b) == "&lt;b"
+    @test Markdown.encode_uri_component(:a) == "a"
+    # existing percent escapes in URLs are kept, other unsafe characters are encoded
+    @test md"[a](https://example.com/a%20b)" |> html ==
+        "<p><a href=\"https://example.com/a%20b\">a</a></p>\n"
+    @test md"![chart](plot%201.png)" |> html ==
+        "<p><img src=\"plot%201.png\" alt=\"chart\" /></p>\n"
+    @test md"<https://example.com/a%20b>" |> html ==
+        "<p><a href=\"https://example.com/a%20b\">https://example.com/a%20b</a></p>\n"
+    @test md"[a](https://example.com/ä)" |> html ==
+        "<p><a href=\"https://example.com/%C3%A4\">a</a></p>\n"
+    @test html(MD(Paragraph([Markdown.Link(["a"], "my url")]))) ==
+        "<p><a href=\"my%20url\">a</a></p>\n"
+    # line endings are normalised
+    @test html(Markdown.parse("a\r\nb\rc")) == "<p>a\nb\nc</p>\n"
+    # unterminated HTML comments, processing instructions, declarations and CDATA are text
+    for s in ("<!-- b", "<? b", "<!X b", "<![CDATA[ b")
+        @test html(Markdown.parse("a $s")) == "<p>a &lt;$(replace(s[2:end], "--" => "–"))</p>\n"
+    end
+    # objects that only show as PNG are inlined as data URIs
+    struct PNGOnly end
+    Base.show(io::IO, ::MIME"image/png", ::PNGOnly) = write(io, "png")
+    @test html(Markdown.MD([PNGOnly()])) == "<img src=\"data:image/png;base64,cG5n\" />\n"
 end
 
 @testset "the 'book' example input" begin
@@ -429,7 +529,17 @@ end
      1 | 2
     """
     @test latex(table) ==
-        "\\begin{tabular}\n{r | r}\na & b \\\\\n\\hline\n1 & 2 \\\\\n\\end{tabular}\n"
+        "\\begin{tabular}\n{l | l}\na & b \\\\\n\\hline\n1 & 2 \\\\\n\\end{tabular}\n"
+    @test latex(md"### Title") == "\\subsubsection{Title}\n"
+    @test latex(md"#### Title") == "\\paragraph{Title}\n"
+    @test latex(md"###### Title") == "\\subparagraph{Title}\n"
+    @test latex(md"`a_b`") == "\\texttt{a\\_b}\n\n"
+    @test latex(md"~~a_b~~") == "\\sout{a\\_b}\n\n"
+    @test latex(md"[a_b](https://julialang.org/a_b)") == "\\href{https://julialang.org/a_b}{a\\_b}\n\n"
+    @test latex(md"![a_b](c_d.png)") ==
+        "\\begin{figure}\n\\centering\n\\includegraphics{c_d.png}\n\\caption{a\\_b}\n\\end{figure}\n\n\n"
+    @test latex(Markdown.parse("```styled\n{red:hi}\n```")) == "\\begin{verbatim}\nhi\n\\end{verbatim}\n"
+    @test Markdown.latexinline(Bold("a_b")) == "\\textbf{a\\_b}"
 
     # mime output
     @test sprint(show, "text/plain", book) ==
@@ -554,6 +664,25 @@ end
         )
         @test Markdown.rst(input) == output
     end
+    # RST transitions must use ASCII punctuation
+    @test Markdown.rst(Markdown.parse("a\n\n---\n\nb")) == "a\n\n-----\n\nb\n"
+    for (input, output) in (
+        "```jldoctest\njulia> 1\n1\n```" => ".. doctest::\n\n    julia> 1\n    1\n",
+        "```rst\n.. note:: hi\n```"      => "    .. note:: hi\n",
+        "```styled\n{red:hi}\n```"       => "::\n\n    hi\n",
+        "```python\nx\n```"              => "::\n\n    x\n",
+        "a\\\nb"                         => "a\nb\n",
+        "| a | b |\n|---|--:|\n| 1 | 22 |\n| x | y |\n" =>
+            "+-----+-----+\n| a   |   b |\n+=====+=====+\n| 1   |  22 |\n+-----+-----+\n| x   |   y |\n+-----+-----+\n",
+        )
+        @test Markdown.rst(Markdown.parse(input)) == output
+    end
+    @test Markdown.rstinline(md"*x*") == "*x*\n"
+    # other objects are shown as text/rst
+    struct RSTOnly end
+    Base.show(io::IO, ::MIME"text/rst", ::RSTOnly) = print(io, "rst!")
+    @test Markdown.rst(Markdown.MD([RSTOnly()])) == "rst!"
+    @test Markdown.rst(Markdown.MD(Markdown.Paragraph(["a ", RSTOnly()]))) == "a rst!\n"
 end
 
 @testset "Interpolation / Custom types" begin
@@ -561,7 +690,7 @@ end
         ref
     end
 
-    Base.show(io::IO, m::MIME"text/plain", r::Reference1) =
+    Base.show(io::IO, ::MIME"text/plain", r::Reference1) =
         print(io, "$(r.ref) (see Julia docs)")
 
     sum_ref = md"Behaves like $(Reference1(sum))"
@@ -602,9 +731,9 @@ end
     end
 
     sum_ref = md"Behaves like $(Reference2(sum))"
-    Base.show(io::IO, m::MIME"text/plain", r::Reference2) =
+    Base.show(io::IO, ::MIME"text/plain", r::Reference2) =
         print(io, "$(r.ref) (see Julia docs)")
-    Base.show(io::IO, m::MIME"text/html", r::Reference2) =
+    Base.show(io::IO, ::MIME"text/html", r::Reference2) =
         Markdown.withtag(io, :a, :href=>"test") do
             Markdown.htmlesc(io, sprint(Markdown.plaininline, r))
         end
@@ -616,7 +745,7 @@ end
     a  | b
     ---|---
     1  | 2""" == MD(Table(Any[["a","b"],
-                              ["1","2"]], [:r, :r]))
+                              ["1","2"]], [:l, :l]))
 
     @test md"""
     | a  |  b | c |
@@ -625,7 +754,7 @@ end
                                                       Any[["d",Code("gh"),"hg"],
                                                           ["hgh",Bold("jhj"),"ge"],
                                                           "f"]],
-                                                  [:l, :r, :r]))
+                                                  [:l, :r, :l]))
     @test md"""
     |   | b |
     |:--|--:|
@@ -672,6 +801,13 @@ end
     table = Markdown.parse(text)
     @test text == Markdown.plain(table)
     @test Markdown.html(table) == """<table><tr><th align="left">a</th><th align="right">b</th></tr><tr><td align="left"><code>x | y</code></td><td align="right">2</td></tr></table>\n"""
+
+    # a delimiter cell with no colon means no alignment, which GFM renders left-aligned
+    table = Markdown.parse("|a|b|c|d|\n|---|:--|--:|:-:|\n|1|2|3|4|").content[1]
+    @test table.align == [:l, :l, :r, :c]
+    @test Markdown.parse(Markdown.plain(table)).content[1].align == table.align
+    @test Markdown.html(Markdown.parse("|a|\n|---|\n|1|")) ==
+        """<table><tr><th align="left">a</th></tr><tr><td align="left">1</td></tr></table>\n"""
 end
 
 @testset "LaTeX extension" begin
@@ -795,6 +931,25 @@ end
     ]))
 end
 
+@testset "code spans bind more tightly than emphasis" begin
+    # a delimiter inside a code span can't close emphasis (CommonMark 6.4, rule 17)
+    @test md"*a `*`*" == MD(Paragraph(Italic(["a ", Code("*")])))
+    @test md"*a `abc*` b*" == MD(Paragraph(Italic(["a ", Code("abc*"), " b"])))
+    @test md"**x `**` y**" == MD(Paragraph(Bold(["x ", Code("**"), " y"])))
+    @test md"_a `_` b_" == MD(Paragraph(Italic(["a ", Code("_"), " b"])))
+    @test md"~~a `~~` b~~" == MD(Paragraph(Strikethrough(["a ", Code("~~"), " b"])))
+    @test md"*a ``b*`` c*" == MD(Paragraph(Italic(["a ", LaTeX("b*"), " c"])))
+    @test md"*foo`*`" == MD(Paragraph(["*foo", Code("*")]))
+    # an unclosed backtick run is literal text and doesn't hide a delimiter
+    @test md"*a `b* c*" == MD(Paragraph([Italic("a `b"), " c*"]))
+    # nor does an escaped backtick, but an escaped backslash leaves it unescaped
+    @test Markdown.parse("*a\\`b* c`*") == MD(Paragraph([Italic("a`b"), " c`*"]))
+    @test Markdown.parse("*a \\\\`b* c`*") == MD(Paragraph(Italic(["a ", "\\", Code("b* c")])))
+    # code spans and emphasis on their own are unchanged
+    @test md"`*a*`" == MD(Paragraph(Code("*a*")))
+    @test md"*a* `b` *c*" == MD(Paragraph([Italic("a"), " ", Code("b"), " ", Italic("c")]))
+end
+
 @testset "Admonitions" begin
     t_1 =
         """
@@ -911,6 +1066,9 @@ end
             !!!
             """
     @test actual == expected
+
+    @test Markdown.latex(Markdown.parse("!!! note \"a_b & c\"\n    Body")) ==
+        "\\begin{quote}\n\\textbf{note}\n\na\\_b \\& c\n\nBody\n\n\\end{quote}\n"
 
     actual = Markdown.latex(m_1)
     expected =
@@ -1108,9 +1266,7 @@ end
             </li>
             </ol>
             <ul>
-            <li>
-            <p>one</p>
-            </li>
+            <li>one</li>
             </ul>
             <p>two</p>
             <ul>
@@ -1123,10 +1279,8 @@ end
             </li>
             </ul>
             <ul>
-            <li>
-            <pre><code>foo
-            </code></pre>
-            </li>
+            <li><pre><code>foo
+            </code></pre></li>
             </ul>
             <ol>
             <li>foo</li>
@@ -1236,6 +1390,12 @@ end
     @test expected == Markdown.latex(md)
 end
 
+@testset "non-ASCII digits are not list markers" begin
+    for s in ("۱. item", "１. item", "۱) item")
+        @test typeof.(Markdown.parse(s)) == [Markdown.Paragraph]
+    end
+end
+
 @testset "issue 20225, check this can print" begin
     @test typeof(sprint(Markdown.term, Markdown.parse(" "))) == String
 
@@ -1281,6 +1441,30 @@ end
     """)
     lines = split(String(take!(buf)), '\n')
     @test !occursin(Base.text_colors[:underline], lines[end])
+end
+
+@testset "code blocks are faced as code #61456" begin
+    function codefaces(md)
+        buf = Base.AnnotatedIOBuffer()
+        show(buf, MIME("text/plain"), md)
+        str = read(seekstart(buf), Base.AnnotatedString)
+        [(String(str[a.region]), a.value) for a in Base.annotations(str) if a.label === :face]
+    end
+    # Syntax highlighting is conservative, so a lone identifier picks up no
+    # highlighting of its own; it must still be faced as code.
+    for lang in ("", "julia", "julia-repl", "jldoctest", "text")
+        @test codefaces(Markdown.MD(Markdown.Code(lang, "VERSION"))) ==
+            [("VERSION", :markdown_code)]
+    end
+    # Highlighting is layered over the code face rather than replacing it.
+    let faces = codefaces(Markdown.MD(Markdown.Code("julia", "f() = 1 # c")))
+        @test ("f() = 1 # c", :markdown_code) ∈ faces
+        @test ("# c", :julia_comment) ∈ faces
+    end
+    @test ("julia>", :markdown_julia_prompt) ∈
+        codefaces(Markdown.MD(Markdown.Code("julia-repl", "julia> x")))
+    @test ("ERROR:", :error) ∈
+        codefaces(Markdown.MD(Markdown.Code("julia-repl", "julia> error(1)\nERROR: 1")))
 end
 
 @testset "table rendering with term #25213" begin
@@ -1338,6 +1522,9 @@ end
     @test md[2].loose
     @test md[4].loose
     @test !md[6].loose
+    md = Markdown.parse("- a\n- b\n\nText")
+    @test !md[1].loose
+    @test Markdown.html(md) == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>Text</p>\n"
 end
 
 @testset "issue #29995" begin
@@ -1738,6 +1925,57 @@ end
     @test str == "  abc\n   | def"
     # non-breaking version: four leading spaces got preserved
     @test str_nbsp == "  abc\n  $nbsp| def"
+end
+
+@testset "Hack for handling <br>" begin
+    md = Markdown.parse("""
+    1<br>
+    2<br >
+    3<br/>
+    4<br />
+    5<BR>
+    6<BR >
+    7<BR/>
+    8<BR />
+    """)
+
+    @test length(md[1].content) == 16
+    @test all(i -> md[1].content[i] isa LineBreak, 2:2:16)
+    @test all(i -> md[1].content[i] isa String, 1:2:15)
+
+end
+
+@testset "only spaces and tabs separate thematic breaks and end HTML blocks" begin
+    # other Unicode whitespace is ordinary text in block structure, unlike `Base.isspace`
+    for sp in (" ", "\t")
+        @test only(Markdown.parse("*$(sp)*$(sp)*", flavor=:common).content) isa Markdown.HorizontalRule
+    end
+    for sp in ("\u00a0", "　", "\v")
+        @test only(Markdown.parse("*$(sp)*$(sp)*", flavor=:common).content) isa Markdown.Paragraph
+    end
+    for tag in ("div", "custom")
+        for sp in ("", " \t", "\r")
+            md = Markdown.parse("<$tag>\nfoo\n$sp\n*bar*\n</$tag>", flavor=:common)
+            @test length(md.content) == 2
+        end
+        for sp in ("\u00a0", "　")
+            md = Markdown.parse("<$tag>\nfoo\n$sp\n*bar*\n</$tag>", flavor=:common)
+            @test only(md.content) isa Markdown.HTMLBlock
+        end
+    end
+end
+
+# a package adding a broad `similar` method must not invalidate showing a list
+let script = """
+        using Markdown
+        sprint(show, MIME"text/plain"(), md"- a\\n- b\\n\\n  c\\n\\n1. x\\n2. y")
+        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        struct Num <: Real end
+        Base.similar(::Array, ::Type{Num}, ::NTuple{N,Int}) where {N} = error()
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        print(any(x -> x isa Core.MethodInstance && x.def isa Method && x.def.name === :term, log))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "false"
 end
 
 include("test_spec_roundtrip_common.jl")

@@ -5,6 +5,7 @@
 
 #include <stdalign.h>
 
+#include "dtypes.h"
 #include "julia_atomics.h"
 #include "assert.h"
 
@@ -70,7 +71,7 @@ static inline ws_array_t *ws_queue_push(ws_queue_t *q, void *elt, int32_t eltsz)
     return old_ary;
 }
 
-static inline void ws_queue_pop(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
+FORCE_INLINE void ws_queue_pop(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
 {
     int64_t b = jl_atomic_load_relaxed(&q->bottom) - 1;
     ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
@@ -88,6 +89,20 @@ static inline void ws_queue_pop(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOT
     else {
         memset(dest, 0, eltsz);
         jl_atomic_store_relaxed(&q->bottom, b + 1);
+    }
+}
+
+// Pop for a queue that no other thread can steal from
+FORCE_INLINE void ws_queue_pop_nosteal(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
+{
+    int64_t b = jl_atomic_load_relaxed(&q->bottom) - 1;
+    if (__likely(jl_atomic_load_relaxed(&q->top) <= b)) {
+        ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
+        jl_atomic_store_relaxed(&q->bottom, b);
+        memcpy(dest, ary->buffer + (b & ary->mask) * eltsz, eltsz);
+    }
+    else {
+        memset(dest, 0, eltsz);
     }
 }
 

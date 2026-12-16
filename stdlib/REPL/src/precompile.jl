@@ -5,13 +5,15 @@ module Precompile
 import ..REPL
 
 # Ugly hack for our cache file to not have a dependency edge on the FakePTYs file.
-Base._track_dependencies[] = false
-try
-    Base.include(@__MODULE__, joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test", "testhelpers", "FakePTYs.jl"))
-    @Core.latestworld
-    import .FakePTYs: open_fake_pty
-finally
-    Base._track_dependencies[] = true
+let track_dependencies = Base._track_dependencies[]
+    Base._track_dependencies[] = false
+    try
+        Base.include(@__MODULE__, joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test", "testhelpers", "FakePTYs.jl"))
+        @Core.latestworld
+        import .FakePTYs: open_fake_pty
+    finally
+        Base._track_dependencies[] = track_dependencies
+    end
 end
 
 function repl_workload()
@@ -90,7 +92,6 @@ function repl_workload()
     f(x) = x03
     f(1,2)
     [][1]
-    Base.Iterators.minimum
     cd("complete_path\t\t$CTRL_C
     \x12?\x7f\e[A\e[B\t history\r
     println("done")
@@ -203,11 +204,9 @@ let
         ccall(:jl_tag_newly_inferred_enable, Cvoid, ())
         try
             repl_workload()
-            precompile(Tuple{typeof(Base.HashArrayMappedTries.next), Base.HashArrayMappedTries.HashState{Base.ScopedValues.ScopedValue{Any}}})
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Char})
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Int})
             precompile(Tuple{typeof(Base.delete!), Base.Set{Any}, String})
-            precompile(Tuple{typeof(Base.:(==)), Char, String})
         finally
             ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
         end

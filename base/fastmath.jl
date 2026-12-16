@@ -144,6 +144,12 @@ This sets the [LLVM Fast-Math flags](https://llvm.org/docs/LangRef.html#fast-mat
 and corresponds to the `-ffast-math` option in clang. See [the notes on performance
 annotations](@ref man-performance-annotations) for more details.
 
+The transformation is purely syntactic: calls to supported functions and operators
+such as `+` or `sin` in `expr` are replaced with calls to their counterparts in
+`Base.FastMath` (e.g. `Base.FastMath.sin_fast`), regardless of what these names
+refer to in the current scope. For arguments without a fast-math implementation,
+these fall back to the `Base` functions (e.g. `Base.sin`).
+
 # Examples
 ```jldoctest
 julia> @fastmath 1+2
@@ -151,6 +157,9 @@ julia> @fastmath 1+2
 
 julia> @fastmath(sin(3))
 0.1411200080598672
+
+julia> @macroexpand @fastmath sin(x) + y
+:(Base.FastMath.add_fast(Base.FastMath.sin_fast(x), y))
 ```
 """
 macro fastmath(expr)
@@ -324,7 +333,8 @@ function rem_fast(x::T, y::T) where {T<:FloatTypes}
 end
 
 @fastmath begin
-    hypot_fast(x::T, y::T) where {T<:FloatTypes} = sqrt(x*x + y*y)
+    hypot_fast(x::T, y::T, xs::T...) where {T<:FloatTypes} =
+        sqrt(+(map(v -> v*v, (x, y, xs...))...))
 
     # complex numbers
 
@@ -378,7 +388,7 @@ for f in (:acos, :acosh, :angle, :asin, :asinh, :atan, :atanh, :cbrt,
     end
 end
 
-for f in (:^, :atan, :hypot, :log)
+for f in (:^, :atan, :log)
     f_fast = fast_op[f]
     @eval begin
         # fall-back implementation for non-numeric types
@@ -393,6 +403,12 @@ for f in (:^, :atan, :hypot, :log)
         @eval $f_fast(x::Number, y::Integer) = $f(x, y)
     end
 end
+
+# `hypot` accepts any number of arguments
+hypot_fast(x) = hypot(x)
+hypot_fast(x, y, xs...) = hypot(x, y, xs...)
+hypot_fast(x::Number, y::Number, xs::Number...) = hypot_fast(promote(x, y, xs...)...)
+hypot_fast(x::T, y::T, xs::T...) where {T<:Number} = hypot(x, y, xs...)
 
 # Reductions
 

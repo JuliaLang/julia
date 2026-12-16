@@ -127,9 +127,13 @@ julia> x, ___ = size([2 2; 1 1])
 
 julia> y = ___
 ERROR: syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :0
+└───Expression: ___
 
 julia> println(___)
 ERROR: syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :0
+└───Expression: ___
 ```
 
 The only explicitly disallowed names for variables are the names of the built-in [Keywords](@ref Keywords):
@@ -150,7 +154,7 @@ try = "No"
 
 Some Unicode characters are considered to be equivalent in identifiers.
 Different ways of entering Unicode combining characters (e.g., accents)
-are treated as equivalent (specifically, Julia identifiers are [NFC](https://en.wikipedia.org/wiki/Unicode_equivalence).
+are treated as equivalent (specifically, Julia identifiers are [NFC-normalized](https://en.wikipedia.org/wiki/Unicode_equivalence)).
 Julia also includes a few non-standard equivalences for characters that are
 visually similar and are easily entered by some input methods. The Unicode
 characters `ɛ` (U+025B: Latin small letter open e) and `µ` (U+00B5: micro sign)

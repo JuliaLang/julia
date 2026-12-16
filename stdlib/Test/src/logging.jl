@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Logging: Logging, AbstractLogger, LogLevel, Info, with_logger
+using Logging: AbstractLogger, Info, LogLevel, Logging, with_logger
 import Base: occursin
 using Base: @lock
 
@@ -167,7 +167,8 @@ function record(ts::DefaultTestSet, t::LogTestFailure)
         println()
     end
     # Hack: convert to `Fail` so that test summarization works correctly
-    push!(ts.results, Fail(:test, t.orig_expr, t.logs, nothing, nothing, t.source, false))
+    @lock ts.results_lock push!(ts.results, Fail(:test, t.orig_expr, t.logs, nothing, nothing, t.source, false))
+    ts.failfast && throw(FailFastError())
     return t
 end
 
@@ -304,14 +305,16 @@ macro test_logs(exs...)
 end
 
 function match_logs(f, patterns...; match_mode::Symbol=:all, kwargs...)
-    logs,value = collect_test_logs(f; kwargs...)
+    match_mode === :all || match_mode === :any ||
+        throw(ArgumentError("`match_mode` must be `:all` or `:any`, got $(repr(match_mode))"))
+    logs, value = collect_test_logs(f; kwargs...)
     if match_mode === :all
         didmatch = length(logs) == length(patterns) &&
             all(occursin(p, l) for (p,l) in zip(patterns, logs))
-    elseif match_mode === :any
+    else # match_mode === :any
         didmatch = all(any(occursin(p, l) for l in logs) for p in patterns)
     end
-    didmatch,logs,value
+    return didmatch, logs, value
 end
 
 # TODO: Use a version of parse_level from stdlib/Logging, when it exists.
@@ -331,7 +334,7 @@ logfield_contains(a, b) = a == b
 logfield_contains(a, r::Regex) = occursin(r, a)
 logfield_contains(a::Symbol, r::Regex) = occursin(r, String(a))
 logfield_contains(a::LogLevel, b::Symbol) = a == parse_level(b)
-logfield_contains(a, b::Ignored) = true
+logfield_contains(_, ::Ignored) = true
 
 function occursin(pattern::Tuple, r::LogRecord)
     stdfields = (r.level, r.message, r._module, r.group, r.id, r.file, r.line)
@@ -374,50 +377,19 @@ macro test_deprecated(exs...)
     # Parse arguments: [pattern] expression [broken=...] [skip=...]
     length(exs) >= 1 || throw(ArgumentError("""`@test_deprecated` expects at least one argument.
                                Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
-    pattern = r"deprecated"i
-    expression = nothing
-    kws = Any[]
+    # Only `broken=`/`skip=` are keywords; any other argument, whatever its
+    # syntax, is positional so that e.g. `begin ... end` or `x = f()` is the
+    # expression to run.
+    is_kw(e) = e isa Expr && e.head === :(=) && e.args[1] in (:broken, :skip)
+    kws = Any[e for e in exs if is_kw(e)]
+    positional = Any[e for e in exs if !is_kw(e)]
 
-    # Helper to check if an expression is a string macro (like r"..." or s"...")
-    is_string_macro(e) = e isa Expr && e.head === :macrocall &&
-                         length(e.args) >= 1 && e.args[1] isa Symbol &&
-                         endswith(String(e.args[1]), "_str")
-
-    for (i, e) in enumerate(exs)
-        if e isa Expr && e.head === :(=)
-            if e.args[1] in (:broken, :skip)
-                push!(kws, e)
-            else
-                # This is the expression (like `f(x=1)`)
-                expression !== nothing && throw(ArgumentError("""`@test_deprecated` expects at most one expression.
+    length(positional) >= 1 || throw(ArgumentError("""`@test_deprecated` needs an expression to run.
                                Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
-                expression = e
-            end
-        elseif e isa Expr && e.head === :call
-            # This is the expression (function call)
-            expression !== nothing && throw(ArgumentError("""`@test_deprecated` expects at most one expression.
+    length(positional) <= 2 || throw(ArgumentError("""`@test_deprecated` expects at most one expression.
                                Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
-            expression = e
-        elseif e isa Expr && e.head === :macrocall && !is_string_macro(e)
-            # This is the expression (macro call, but not a string macro like r"...")
-            expression !== nothing && throw(ArgumentError("""`@test_deprecated` expects at most one expression.
-                               Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
-            expression = e
-        elseif i == 1 && (e isa Union{Regex, String, Symbol} || is_string_macro(e) ||
-                         (e isa Expr && e.head ∉ (:call, :macrocall)))
-            # First non-keyword argument that's a Regex, String, Symbol (variable), string macro,
-            # or non-call expression is the pattern
-            pattern = e
-        else
-            # Assume it's the expression
-            expression !== nothing && throw(ArgumentError("""`@test_deprecated` expects at most one expression.
-                               Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
-            expression = e
-        end
-    end
-
-    expression === nothing && throw(ArgumentError("""`@test_deprecated` needs an expression to run.
-                               Usage: `@test_deprecated [pattern] expr_to_run [broken=cond] [skip=cond]`"""))
+    pattern = length(positional) == 1 ? r"deprecated"i : positional[1]
+    expression = positional[end]
 
     broken, skip, _ = extract_broken_skip_kws(kws, "@test_deprecated")
 

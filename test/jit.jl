@@ -1,0 +1,711 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+using Core: CodeInstance, MethodInstance
+using Test
+
+struct TestOwner end
+const owner = TestOwner()
+
+function compile_no_deps(f, argtypes)
+    @nospecialize
+    mi = Base.method_instance(f, argtypes)
+    source, _ = only(code_typed(f, argtypes))
+    ci = CodeInstance(
+        mi, owner, source.rettype, #=exctype=#Any, #=inferred_const=#nothing,
+        #=inferred=#nothing, #=const_flags=#Int32(0), source.min_world,
+        #=max_world=#typemax(UInt), #=effects=#UInt32(0),
+        #=analysis_results=#nothing, source.debuginfo, source.edges
+    )
+    # Insert the CI into the global cache (necessary before adding to JIT)
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[ci], Any[source])
+    ci
+end
+
+function check_edges_not_compiled(ci::CodeInstance, target)
+    @nospecialize
+    for e in ci.edges
+        e isa CodeInstance || continue
+        e.def isa MethodInstance || continue
+        e.def.def isa Method || continue
+        if e.def.def.sig <: Tuple{typeof(target), Vararg}
+            e.invoke == Ptr{Nothing}(0) || return false
+            e.specptr == Ptr{Nothing}(0) || return false
+        end
+    end
+    true
+end
+
+# Test fptr1 -> tojlinvoke trampoline
+module M1
+    @noinline foo(xs...) = xs[2]
+    bar(x) = 2*foo(x, x, x, x, x, x)
+end
+ci = compile_no_deps(M1.bar, (Int,))
+@test check_edges_not_compiled(ci, M1.foo)
+@test invoke(M1.bar, ci, 100) == 200
+
+# Test specsig -> tojlinvoke trampoline
+module M2
+    @noinline foo(x) = x+100
+    bar(x) = 2*foo(x)
+end
+ci = compile_no_deps(M2.bar, (Int,))
+@test check_edges_not_compiled(ci, M2.foo)
+@test invoke(M2.bar, ci, 5) == 210
+
+# Compilation batches must stay closed under invoke edges whose CodeInstance is
+# globally cached but whose source is only visible to another interpreter:
+# `return_types` infers `bar` (and its edge `foo`) into the global cache without
+# compiling anything, so the subsequent `precompile` batch sees `foo` as a
+# sourceless cached edge. It must compile `foo` alongside `bar` rather than
+# linking the call as a permanently-boxing `tojlinvoke` trampoline.
+module M3
+    @noinline foo(x) = x+1
+    bar(x) = foo(x)
+end
+Base.return_types(M3.bar, (Int,))
+let mi = Base.method_instance(M3.foo, (Int,))
+    ci = mi.cache
+    # Precondition for the scenario: inference cached foo's CodeInstance without
+    # compiling it. If this fails, the setup no longer produces a sourceless
+    # cached edge and the test needs a new way to construct one.
+    @test ci isa CodeInstance
+    @test ci.invoke == Ptr{Nothing}(0)
+    @test precompile(M3.bar, (Int,))
+    @test ci.invoke != Ptr{Nothing}(0)
+    @test ci.specptr != Ptr{Nothing}(0)
+end
+
+# A call to a foreign CodeInstance without code must not run the native method
+# instead, and must use the code once its owner adds it to the JIT.
+module M4
+    @noinline foo(x) = x+1
+    bar(x) = foo(x)
+    baz(x) = x+100
+    @noinline sp(@nospecialize(x::Vector{T})) where {T} = T
+end
+function foreign_ci(f, argtypes, source_f)
+    @nospecialize
+    # `method_instance` requires a dispatch tuple, which `(Vector,)` is not
+    mi = only(Base.method_instances(f, argtypes, Base.get_world_counter()))
+    source, _ = only(code_typed(source_f, argtypes))
+    ci = CodeInstance(
+        mi, owner, source.rettype, #=exctype=#Any, #=inferred_const=#nothing,
+        #=inferred=#nothing, #=const_flags=#Int32(0), source.min_world,
+        #=max_world=#typemax(UInt), #=effects=#UInt32(0),
+        #=analysis_results=#nothing, source.debuginfo, source.edges
+    )
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
+    ci, source
+end
+# an opaque closure that calls `f` through an `:invoke` of `ci`
+function invoke_oc(ci, f, argtypes)
+    @nospecialize
+    ir, _ = only(Base.code_ircode(M4.bar, argtypes))
+    ir.stmts.stmt[findfirst(s -> Meta.isexpr(s, (:invoke, :call)), ir.stmts.stmt)] =
+        Expr(:invoke, ci, f, Core.Argument(2))
+    ir.argtypes[1] = Tuple{}
+    Core.OpaqueClosure(ir)
+end
+let (ci, source) = foreign_ci(M4.foo, (Int,), M4.baz)
+    oc = invoke_oc(ci, M4.foo, (Int,))
+    @test_throws "Failed to invoke or compile external codeinst" oc(1)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[ci], Any[source])
+    @test oc(1) == 101
+end
+# same for a callee that needs its static parameters at run time
+let (ci, _) = foreign_ci(M4.sp, (Vector,), M4.sp)
+    oc = invoke_oc(ci, M4.sp, (Vector,))
+    @test_throws "Failed to invoke or compile external codeinst" oc([1])
+end
+
+# When runtime dispatch caches compiled code onto an exact-signature
+# MethodInstance by copying it from the widened compileable MethodInstance
+# (`copy_to_mi_cache`), a specsig specptr must not be adopted: it is ABI'd to
+# the widened signature, and the copy would advertise
+# JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR without JL_CI_FLAGS_SPECPTR_SPECIALIZED,
+# tripping the flag-consistency assert in `JuliaOJIT::linkCISymbol` when a
+# batch later links a call target to it. Only the boxed-ABI invoke wrapper may
+# be copied.
+@noinline copyspecsig(@nospecialize(x)) = x === nothing ? 0 : 1
+let m = only(methods(copyspecsig))
+    # the exact (non-normalized) specialization runtime dispatch would mint
+    mi = ccall(:jl_specializations_get_linfo, Ref{MethodInstance},
+               (Any, Any, Any), m, Tuple{typeof(copyspecsig), Int}, Core.svec())
+    args = Any[1]
+    # TRIGGER_FOREIGN forces the copy onto `mi` even for matching sparams
+    @test ccall(:jl_invoke, Any, (Any, Ptr{Any}, UInt32, Any),
+                copyspecsig, args, length(args), mi) === 1
+    known_invokes = Ptr{Cvoid}[
+        unsafe_load(cglobal(:jl_fptr_args_addr, Ptr{Cvoid})),
+        unsafe_load(cglobal(:jl_fptr_const_return_addr, Ptr{Cvoid})),
+        unsafe_load(cglobal(:jl_fptr_sparam_addr, Ptr{Cvoid})),
+        unsafe_load(cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid})),
+        unsafe_load(cglobal(:jl_fptr_wait_for_compiled_addr, Ptr{Cvoid})),
+    ]
+    for spec in Base.specializations(m)
+        ci = isdefined(spec, :cache, :acquire) ? (@atomic :acquire spec.cache) : nothing
+        while ci isa CodeInstance
+            flags = @atomic :acquire ci.flags
+            invoke = @atomic :acquire ci.invoke
+            specptr = @atomic :acquire ci.specptr
+            if !iszero(flags & 0x02) && invoke != C_NULL && specptr != C_NULL
+                # INVOKE_MATCHES_SPECPTR requires SPECPTR_SPECIALIZED to agree
+                # with the invoke pointer's api
+                @test (invoke ∉ known_invokes) == !iszero(flags & 0x01)
+            end
+            ci = isdefined(ci, :next, :acquire) ? (@atomic :acquire ci.next) : nothing
+        end
+    end
+end
+
+# External symbol renames must keep JITLink's external symbol map consistent.
+@testset "JITLink external symbol rename" begin
+    jitlink_rename_resolve(chunks, i, x) =
+        jitlink_rename_resolve(Base.tail(chunks), i,
+            map(tuple, x, i[1] === Colon() ? (1, (), 1) : (1, 1, ())))
+    jitlink_rename_resolve(::Tuple{}, i, x) = x
+    function jitlink_rename_reproducer(i)
+        x = jitlink_rename_resolve(Base.inferencebarrier(true) ? (1,) :
+            map(+, Tuple([]), (1, 1)), i, ((), (), ()))
+        y = Base.inferencebarrier(true) ? :a : :b
+        if y === :a; elseif y === :b
+            jitlink_rename_reproducer(x[3])
+        else
+            0[x[2]]
+        end
+    end
+    @test precompile(jitlink_rename_reproducer, (Tuple{Colon},))
+end
+
+# Each `eval` must compile (because of the ccall) a top-level thunk.  The
+# CodeInstance for this thunk becomes garbage-collectable after being invoked,
+# but before returning, because of wait().  If the invoke must return for the
+# CodeInstance address to be unregistered from the JIT, this will crash.  Credit
+# to @vtjnash for this example.
+function test_gc_codeinst()
+    for i=1:10000
+        @async eval(:(ccall(:sqrt, Float64, (Float64,), $i); wait()))
+        i % 100 == 0 && GC.gc()
+    end
+    true
+end
+@test test_gc_codeinst()
+
+# A small cache must evict in bounded transactions and still exit with writes pending.
+@testset "object-cache bounded eviction and shutdown" begin
+    mktempdir() do dir
+        logfile = joinpath(dir, "objcache.log")
+        script = """
+            function compile(range)
+                for i in range
+                    f = Symbol(:objcache_eviction_, i)
+                    @eval \$f(x) = x + \$i
+                    @eval \$f(1)
+                end
+            end
+            compile(1:600)
+            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            if enabled
+                # The writer works through its queue in order, so once this entry is stored
+                # the evictions above are done, however far the writer had fallen behind.
+                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                      "eviction-test", "key", 3, "value", 5)
+                for _ in 1:1200
+                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                          "eviction-test", "key", 3) === nothing || break
+                    sleep(0.1)
+                end
+            end
+            # exit with these writes still pending
+            compile(601:700)
+            print(enabled ? "enabled" : "disabled")
+        """
+        cmd = addenv(
+            `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`,
+            "JULIA_OBJCACHE" => "1",
+            "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+            "JULIA_OBJCACHE_CAPACITY" => string(512 << 10),
+            "JULIA_OBJCACHE_LOG" => logfile,
+        )
+        outpath = joinpath(dir, "stdout")
+        errpath = joinpath(dir, "stderr")
+        completed = ok = false
+        open(outpath, "w") do stdout
+            open(errpath, "w") do stderr
+                proc = run(pipeline(cmd; stdout, stderr), wait=false)
+                completed = timedwait(() -> process_exited(proc), 180; pollint=0.05) === :ok
+                process_running(proc) && kill(proc, Base.SIGKILL)
+                wait(proc)
+                ok = completed && success(proc)
+            end
+        end
+        if !ok
+            @info "object-cache child failed" stdout=read(outpath, String) stderr=read(errpath, String)
+        end
+        @test completed
+        @test ok
+        status = read(outpath, String)
+        @test status in ("enabled", "disabled")
+        lines = isfile(logfile) ? readlines(logfile) : String[]
+        nevicted = count(startswith("evict,"), lines)
+        if status == "disabled"
+            @test_skip false
+        else
+            @test nevicted > 0
+            batches = [parse(Int, split(line, ',')[2]) for line in lines
+                       if startswith(line, "evict_batch,")]
+            @test length(batches) > 1
+            @test all(n -> 1 <= n <= 64, batches)
+        end
+    end
+end
+
+# The default database belongs to one target; an explicit path is used verbatim.
+@testset "object-cache per-target directory" begin
+    mktempdir() do depot
+        script = "print(ccall(:jl_objcache_kv_enabled, Cint, ()) != 0)"
+        cmd = addenv(
+            `$(Base.julia_cmd()) --startup-file=no -e $script`,
+            "JULIA_DEPOT_PATH" => depot,
+            "JULIA_OBJCACHE" => "1",
+            "JULIA_OBJCACHE_PATH" => nothing,
+        )
+        enabled = read(cmd, String)
+        @test enabled in ("true", "false")
+        if enabled == "false"
+            @test_skip false
+        else
+            cachedir = joinpath(depot, "cache", "v$(VERSION.major).$(VERSION.minor)", "objcache-lmdb1")
+            entries = readdir(cachedir)
+            @test length(entries) == 1
+            targetdir = joinpath(cachedir, only(entries))
+            @test isfile(joinpath(targetdir, "data.mdb"))
+            @test isfile(joinpath(targetdir, "lock.mdb"))
+            @test !isfile(joinpath(cachedir, "data.mdb"))
+
+            explicit = joinpath(depot, "explicit")
+            @test read(addenv(cmd, "JULIA_OBJCACHE_PATH" => explicit), String) == "true"
+            @test isfile(joinpath(explicit, "data.mdb"))
+            @test isfile(joinpath(explicit, "lock.mdb"))
+        end
+    end
+end
+
+# A system crash can leave the cache's meta page pointing to pages that a lost commit
+# overwrote, or past the end of the file. Julia must then disable the cache and name its
+# directory, instead of hanging, crashing or loading the wrong object code.
+@testset "object-cache damaged by a crash" begin
+    # the offsets below are for LMDB 1.0's 64-bit on-disk format
+    Sys.WORD_SIZE == 64 && mktempdir() do dir
+        kv = """
+            enabled() = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            get(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                             "corruption-test", key, sizeof(key))
+            function put(key, value)
+                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                      "corruption-test", key, sizeof(key), value, sizeof(value))
+                # wait until the writer stored the entry
+                for _ in 1:600
+                    get(key) === nothing || return get(key) == value
+                    sleep(0.05)
+                end
+                return false
+            end
+            value = repeat(b"objcache-corruption-test", 4096) # several overflow pages
+        """
+        # prints "disabled" if caching is unavailable here
+        put_script = kv * """
+            print(!enabled() ? "disabled" : put("key", b"value") && put("big", value))
+        """
+        get_script = kv * """
+            missed = get("big") === nothing
+            print(enabled(), " ", missed)
+        """
+        function run_julia(cache, script)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => cache)
+            out, err = Pipe(), Pipe()
+            proc = run(pipeline(cmd; stdout=out, stderr=err), wait=false)
+            close(out.in); close(err.in)
+            outt = @async read(out, String)
+            errt = @async read(err, String)
+            completed = timedwait(() -> process_exited(proc), 120; pollint=0.05) === :ok
+            process_running(proc) && kill(proc, Base.SIGKILL)
+            wait(proc)
+            return completed && success(proc), fetch(outt), fetch(errt)
+        end
+        function with_page(f, path, page)
+            open(path, "r+") do io
+                ps = Int(psize(io))
+                seek(io, page)
+                buf = read(io, ps)
+                f(buf)
+                seek(io, page)
+                write(io, buf)
+            end
+        end
+        function psize(io)
+            seek(io, 0x30)
+            return read(io, UInt32)
+        end
+        # a root page according to the newest meta page: of the main database, or of
+        # the free-page database, which only write transactions read
+        function meta_root(path, off)
+            open(path) do io
+                rd(off, T) = (seek(io, off); read(io, T))
+                ps = Int(psize(io))
+                _, meta = maximum((rd(m + 0x98, UInt64), m) for m in (0, ps))
+                return Int(rd(meta + off, UInt64)) * ps
+            end
+        end
+        main_root(path) = meta_root(path, 0x88)
+        free_root(path) = meta_root(path, 0x58)
+        # the root page of the "objcache" database, from its record in the main database
+        function objcache_root(path)
+            open(path) do io
+                ps = Int(psize(io))
+                seek(io, main_root(path))
+                page = read(io, ps)
+                # the record (an MDB_db, with md_root last) follows the name, with its
+                # terminating NUL, padded to an even length (10 bytes)
+                rec = first(findfirst(b"objcache\0", page)) + 10
+                return Int(reinterpret(UInt64, page[rec+40:rec+47])[1]) * ps
+            end
+        end
+        # give the page the txnid of a lost commit, far ahead of any snapshot
+        stamp!(buf) = (buf[9:16] .= reinterpret(UInt8, [typemax(UInt64) >> 2]); buf)
+        cases = [
+            # LMDB reports this one as MDB_BAD_TXN
+            "database root reused" => path -> with_page(stamp!, path, objcache_root(path)),
+            # With a database's name hidden, the cache creates it in a write transaction
+            # while holding its lock; LMDB used to modify the root in place there,
+            # through its read-only map.
+            "root reused, databases missing" => path -> with_page(path, main_root(path)) do buf
+                stamp!(buf)
+                buf[last(findfirst(b"objcache", buf))] = UInt8('X')
+            end,
+            # LMDB modifies a sub-page in place whatever its txnid
+            "root marked as a sub-page, databases missing" => path -> with_page(path, main_root(path)) do buf
+                flags = reinterpret(UInt16, view(buf, 0x13:0x14))
+                flags[1] |= 0x40 # P_SUBP
+                buf[last(findfirst(b"objcache", buf))] = UInt8('X')
+            end,
+            # a lookup used to accept the reused pages as the entry's value
+            "value reused" => function (path)
+                ps = Int(open(psize, path))
+                offset = first(findfirst(b"objcache-corruption-test", read(path))) - 1
+                with_page(stamp!, path, offset ÷ ps * ps)
+            end,
+            # pages missing past the end of the file make mdb_env_open fail
+            "truncated" => path -> open(io -> truncate(io, 2 * psize(io)), path, "r+"),
+        ]
+        # Only the writer reads the free-page database, so it must report that damage
+        # itself: the script queues one write and then only polls the notice.
+        writer_script = kv * """
+            ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                  "corruption-test", "new", 3, "new", 3)
+            disabled() = ccall(:jl_objcache_disabled_notice, Ptr{UInt8}, ()) != C_NULL
+            for _ in 1:600
+                disabled() && break
+                sleep(0.05)
+            end
+            print(disabled())
+        """
+        @testset "free pages reused, found by the writer" begin
+            cache = joinpath(dir, "writer")
+            ok, stored, err = run_julia(cache, put_script)
+            @test ok
+            if stored == "disabled"
+                @test_skip false
+            else
+                @test stored == "true"
+                path = joinpath(cache, "data.mdb")
+                with_page(stamp!, path, free_root(path))
+                ok, out, err = run_julia(cache, writer_script)
+                @test ok
+                @test out == "true"
+                @test count("appears to be corrupted", err) == 1
+                @test occursin(cache, err)
+                @test occursin("MDB_CORRUPTED", err)
+            end
+        end
+        for (name, damage!) in cases
+            @testset "$name" begin
+                cache = joinpath(dir, replace(name, r"\W+" => "-"))
+                ok, stored, err = run_julia(cache, put_script)
+                @test ok
+                if stored == "disabled"
+                    @test_skip false
+                else
+                    @test stored == "true"
+                    damage!(joinpath(cache, "data.mdb"))
+                    ok, out, err = run_julia(cache, get_script)
+                    @test ok
+                    @test out == "false true"
+                    @test occursin("appears to be corrupted", err)
+                    @test occursin(cache, err)
+                    name == "database root reused" && @test occursin("MDB_BAD_TXN", err)
+                end
+            end
+        end
+    end
+end
+
+# `Base.Experimental.prune_objcache` removes the entries not used recently and writes a
+# smaller copy of the cache.
+@testset "object-cache pruning" begin
+    mktempdir() do dir
+        cache = joinpath(dir, "cache")
+        julia(args...; path=cache) = addenv(`$(Base.julia_cmd()) --startup-file=no $args`,
+                                            "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => path)
+        kv_get = """ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "prune-test", "key", 3)"""
+        # a large entry, so that removing it clearly shrinks the file
+        put_script = """
+            value = fill(0x2a, 4 << 20)
+            ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                  "prune-test", "key", 3, value, length(value))
+            # the write is queued, so wait until it is stored
+            for _ in 1:600
+                $kv_get === nothing || break
+                sleep(0.1)
+            end
+            print($kv_get !== nothing)
+        """
+        has_entry(path=cache) = read(julia("-e", "print($kv_get !== nothing)"; path), String) == "true"
+        prune(out, age) = read(julia("-e", "print(Base.Experimental.prune_objcache($(repr(out)); age=$age))"), String)
+
+        if read(julia("-e", put_script), String) != "true"
+            @test_skip false # the cache is disabled here
+            return
+        end
+        full_size = filesize(joinpath(cache, "data.mdb"))
+
+        # nothing is older than an hour, so the copy keeps every entry
+        kept = joinpath(dir, "kept")
+        @test prune(kept, 3600) == "0"
+        @test has_entry()
+        @test has_entry(kept)
+
+        # entries cannot age during a test, so remove them all with a cutoff in the future
+        pruned = joinpath(dir, "pruned")
+        @test parse(Int, prune(pruned, -10^6)) > 0
+        @test !has_entry()
+        # removing entries does not shrink the cache itself, only the copy
+        @test filesize(joinpath(cache, "data.mdb")) >= full_size
+        @test filesize(joinpath(pruned, "data.mdb")) < full_size ÷ 2
+        # the copy works as a cache
+        @test !has_entry(pruned)
+        @test read(julia("-e", put_script; path=pruned), String) == "true"
+
+        # an existing copy is not overwritten
+        out = IOBuffer()
+        cmd = julia("-e", "print(Base.Experimental.prune_objcache($(repr(pruned))))")
+        p = run(pipeline(ignorestatus(cmd); stdout=out, stderr=out))
+        msg = String(take!(out))
+        @test !success(p)
+        @test occursin("already exists", msg)
+    end
+
+    @test read(addenv(`$(Base.julia_cmd()) --startup-file=no -e "print(Base.Experimental.prune_objcache(mktempdir()))"`,
+                      "JULIA_OBJCACHE" => "0"), String) == "nothing"
+end
+
+# Processes that open a cache at the same time all get to use it, and exit together.
+@testset "object-cache shared by processes" begin
+    mktempdir() do dir
+        script = "print(ccall(:jl_objcache_kv_enabled, Cint, ()) != 0 ? 'y' : 'n'); readline()"
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir)
+        procs = [open(cmd, "r+") for _ in 1:4]
+        enabled = all(p -> read(p, Char) == 'y', procs)
+        foreach(p -> close(p.in), procs)
+        foreach(wait, procs)
+        @test all(success, procs)
+        if !enabled
+            @test_skip false # the cache is disabled here
+            return
+        end
+        # the files LMDB's flock() lock backend locks, which Apple and the BSDs use
+        if Sys.isbsd()
+            @test isfile(joinpath(dir, "lock.mdb-rlock"))
+            @test isfile(joinpath(dir, "lock.mdb-wlock"))
+        end
+    end
+end
+
+# Callees called only where they might not run are compiled when first called (see
+# `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
+# before the tests below.
+@noinline deferred_neg(x) = throw(ArgumentError(string("negative: ", x)))
+@noinline deferred_double(x) = 2x
+@noinline deferred_step(x) = x + 1
+@noinline deferred_pair(x) = (x, string(x)) # returned through return roots
+@noinline deferred_errno() = throw(SystemError("close", Libc.errno()))
+function deferred_caller(x::Int)
+    x < 0 && deferred_neg(x)
+    y = deferred_double(x)
+    for i in 1:x
+        y += deferred_step(i)
+    end
+    return y
+end
+deferred_branch(x::Int) = x > 0 ? deferred_double(x) : deferred_step(x)
+deferred_throws(x::Int) = deferred_neg(deferred_double(x))
+deferred_maybe_pair(x::Int) = x > 100 ? deferred_pair(x) : (x, "")
+@noinline deferred_six(x) = ntuple(i -> (x + i) % UInt8, 6) # returned in memory
+deferred_maybe_six(x::Int) = x > 0 ? deferred_six(x) : nothing
+@noinline deferred_forced(r) = (r[] += 1; nothing)
+deferred_maybe_forced(r::Ref{Int}) = r[] > 0 ? deferred_forced(r) : nothing
+function deferred_close(fd::Cint)
+    ret = ccall(:close, Cint, (Cint,), fd)
+    ret == -1 && deferred_errno()
+    return ret
+end
+# only for `likely_to_run_invokes`, which does not run them
+function deferred_loop_branch(c::Bool, n::Int)
+    y = 0
+    while y < n
+        c && (y += deferred_step(y))
+        y += deferred_double(y)
+    end
+    return y
+end
+@noinline deferred_bump(r) = (r[] += 1; nothing)
+function deferred_forever_branch(c::Bool, r::Ref{Int})
+    while true
+        c && deferred_bump(r)
+    end
+end
+deferred_once_branch(c::Bool, r::Ref{Int}) = (c && deferred_bump(r); nothing)
+function deferred_loop_in_branch(c::Bool, n::Int)
+    y = 0
+    if c
+        for i in 1:n
+            y += deferred_step(i)
+        end
+    end
+    return y
+end
+function deferred_loop_break(c::Bool, n::Int)
+    y = 0
+    for i in 1:n
+        c && break
+        y += deferred_step(i)
+    end
+    return y
+end
+
+function is_compiled(f, argtypes)
+    @nospecialize
+    mi = Base.method_instance(f, argtypes)
+    return isdefined(mi, :cache) && mi.cache.invoke != C_NULL
+end
+
+# whether each `:invoke` in the optimized code of `f` is likely to run, by callee name
+function likely_to_run_invokes(f, argtypes)
+    @nospecialize
+    src = only(code_typed(f, argtypes))[1]
+    likely = Base.Compiler.stmts_likely_to_run(src.code)
+    calls = Dict{Symbol,Bool}()
+    for (i, stmt) in enumerate(src.code)
+        Meta.isexpr(stmt, :invoke) || continue
+        target = stmt.args[1]
+        mi = target isa CodeInstance ? target.def : target
+        calls[mi.def.name] = likely[i]
+    end
+    return calls
+end
+
+@testset "statements likely to run" begin
+    # error paths and branches that may not be taken are not; loop bodies are
+    @test likely_to_run_invokes(deferred_caller, (Int,)) ==
+        Dict(:deferred_neg => false, :deferred_double => true, :deferred_step => true)
+    @test likely_to_run_invokes(deferred_branch, (Int,)) ==
+        Dict(:deferred_double => false, :deferred_step => false)
+    # code that always throws runs up to the throw
+    @test likely_to_run_invokes(deferred_throws, (Int,)) ==
+        Dict(:deferred_double => true, :deferred_neg => true)
+    # a loop is assumed to complete an iteration, but not to take a branch in its body
+    @test likely_to_run_invokes(deferred_loop_branch, (Bool, Int)) ==
+        Dict(:deferred_step => false, :deferred_double => true)
+    @test likely_to_run_invokes(deferred_forever_branch, (Bool, Base.RefValue{Int})) ==
+        Dict(:deferred_bump => false)
+    @test likely_to_run_invokes(deferred_once_branch, (Bool, Base.RefValue{Int})) ==
+        Dict(:deferred_bump => false)
+    @test likely_to_run_invokes(deferred_loop_in_branch, (Bool, Int)) ==
+        Dict(:deferred_step => false)
+    # nor to leave it early
+    @test likely_to_run_invokes(deferred_loop_break, (Bool, Int)) ==
+        Dict(:deferred_step => true)
+end
+
+@testset "callees that might not run are compiled when first called" begin
+    @test deferred_caller(3) == 6 + 2 + 3 + 4
+    @test is_compiled(deferred_double, (Int,))
+    @test is_compiled(deferred_step, (Int,))
+    @test !is_compiled(deferred_neg, (Int,))
+    @test_throws ArgumentError("negative: -1") deferred_caller(-1)
+    @test is_compiled(deferred_neg, (Int,))
+    # the second call goes through the trampoline's GOT entry to the compiled code
+    @test_throws ArgumentError("negative: -2") deferred_caller(-2)
+
+    @test deferred_maybe_pair(1) == (1, "")
+    @test !is_compiled(deferred_pair, (Int,))
+    @test deferred_maybe_pair(101) == (101, "101")
+    @test deferred_maybe_pair(102) == (102, "102")
+    GC.gc()
+    @test deferred_maybe_pair(103) == (103, "103")
+
+    @test deferred_maybe_six(0) === nothing
+    @test deferred_maybe_six(1) == (0x02, 0x03, 0x04, 0x05, 0x06, 0x07)
+    @test deferred_maybe_six(2) == (0x03, 0x04, 0x05, 0x06, 0x07, 0x08)
+
+    # `@allocated` compiles everything before measuring, deferred callees included
+    counter = Ref(1)
+    @test (@allocated deferred_maybe_forced(counter)) == 0
+    @test counter[] == 2
+    @test is_compiled(deferred_forced, (Base.RefValue{Int},))
+
+    # compiling the callee must not change errno before it reads it
+    if !Sys.iswindows()
+        err = try
+            deferred_close(Cint(-1))
+        catch e
+            e
+        end
+        @test err isa SystemError
+        @test err.errnum == Libc.EBADF
+    end
+end
+
+@noinline kept_inner(x) = x * 3
+@noinline kept_outer(x) = kept_inner(x) + 1
+kept_caller(x::Int) = x > 0 ? kept_outer(x) : 0
+@noinline kept_dep() = Base.inferencebarrier(1)::Int
+@noinline kept_uses_dep(x) = x + kept_dep()
+kept_dep_caller(x::Int) = x > 0 ? kept_uses_dep(x) : 0
+code_instance(f, argtypes) = (@nospecialize; Base.method_instance(f, argtypes).cache)
+
+@testset "callees that might not run keep their source until compiled" begin
+    @test kept_caller(0) == 0
+    # inferred along with their caller, and not compiled yet
+    outer, inner = code_instance(kept_outer, (Int,)), code_instance(kept_inner, (Int,))
+    @test !is_compiled(kept_outer, (Int,)) && !is_compiled(kept_inner, (Int,))
+    @test outer.inferred isa String && inner.inferred isa String
+    # compiled from that source rather than inferred again, which then goes
+    @test kept_caller(2) == 7
+    @test code_instance(kept_outer, (Int,)) === outer && code_instance(kept_inner, (Int,)) === inner
+    @test outer.inferred === nothing && inner.inferred === nothing
+
+    # a callee invalidated before it is called no longer needs it
+    @test kept_dep_caller(0) == 0
+    uses = code_instance(kept_uses_dep, (Int,))
+    @test uses.inferred isa String
+    @eval kept_dep() = Base.inferencebarrier(2)::Int
+    @test uses.inferred === nothing
+    @test kept_dep_caller(1) == 3
+end
+
+sleep(5)  # Avoids problems where we don't respond to Distributed.jl fast enough
