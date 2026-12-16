@@ -1648,15 +1648,10 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->__x[11] = ((uint64_t*)mctx)[11];
     mc->__x[12] = ((uint64_t*)mctx)[12];
     // 13 is reserved/unused
-    double *mcfp = (double*)&mc[1];
-    mcfp[7] = ((uint64_t*)mctx)[14]; // aka d8
-    mcfp[8] = ((uint64_t*)mctx)[15]; // aka d9
-    mcfp[9] = ((uint64_t*)mctx)[16]; // aka d10
-    mcfp[10] = ((uint64_t*)mctx)[17]; // aka d11
-    mcfp[11] = ((uint64_t*)mctx)[18]; // aka d12
-    mcfp[12] = ((uint64_t*)mctx)[19]; // aka d13
-    mcfp[13] = ((uint64_t*)mctx)[20]; // aka d14
-    mcfp[14] = ((uint64_t*)mctx)[21]; // aka d15
+    // 14-21 are d8-d15. What follows `mc` in memory depends on the caller
+    // (NEON state in a signal context, libunwind's FP registers in an
+    // unw_context_t, nothing in a Mach exception reply), so they are
+    // restored separately, by jl_simulate_longjmp_neon.
     mc->__fp = _OS_PTR_UNMUNGE(mc->__x[10]);
     mc->__lr = _OS_PTR_UNMUNGE(mc->__x[11]);
     mc->__x[12] = _OS_PTR_UNMUNGE(mc->__x[12]);
@@ -1733,6 +1728,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
 return 0;
 #endif
 }
+
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT
+{
+    // words 14-21 of the jmp_buf (see jl_simulate_longjmp); writing d_k
+    // zeroes the upper half of v_k, as longjmp's `ldp d8, d9` does
+    for (int i = 0; i < 8; i++)
+        fp->__v[8 + i] = ((uint64_t*)mctx)[14 + i];
+}
+#endif
 
 JL_DLLEXPORT size_t jl_try_record_thread_backtrace(jl_ptls_t ptls2, jl_bt_element_t *bt_data, size_t max_bt_size)
 {
