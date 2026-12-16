@@ -49,6 +49,15 @@
 #define HIDDEN(name)
 #endif
 
+// Read-only data, including code that is only copied (see plt_JIT_stubs.S)
+#if defined(__APPLE__)
+#define RODATA_SECTION      .section __TEXT,__const
+#elif defined(_WIN32) || defined(_WIN64)
+#define RODATA_SECTION      .section .rdata,"dr"
+#else
+#define RODATA_SECTION      .section .rodata
+#endif
+
 // Windows 64-bit uses SEH
 #if defined(_WIN64)
 #define SEH_START1(name)    .seh_proc CNAME(name)
