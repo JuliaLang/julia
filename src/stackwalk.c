@@ -276,10 +276,12 @@ static size_t jl_unw_backtrace(jl_unw_here_t *context, jl_bt_element_t *bt_data,
     bt_cursor_t cursor;
     if (!jl_unw_init_here(&cursor, context, may_alloc))
         return 0;
-    jl_gcframe_t *pgcstack = jl_pgcstack;
     size_t bt_size = 0;
-    if (maxsize > 0)
+    // there is no task yet in the call from jl_init_, which records nothing
+    if (maxsize > 0) {
+        jl_gcframe_t *pgcstack = jl_pgcstack;
         jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip, &pgcstack, 0);
+    }
     jl_unw_fini(&cursor);
     return bt_size;
 }
