@@ -194,10 +194,6 @@ endif # OS
 CG_LLVMLINK += -lz -lzstd
 endif # USE_LLVM_SHLIB
 endif # USE_SYSTEM_LLVM
-
-ifeq ($(USE_LLVM_SHLIB),1)
-FLAGS_COMMON += -DLLVM_SHLIB
-endif # USE_LLVM_SHLIB == 1
 endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
