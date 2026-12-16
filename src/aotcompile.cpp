@@ -848,11 +848,19 @@ static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPA
     return ci;
 }
 
-// Emit the stubs of the foreign symbols (see emit_ccall_stub)
+// Emit the stubs of the foreign symbols, and the slots called through directly (see
+// emit_ccall_stub)
 static void aot_emit_ccall_stubs(jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
     for (auto &[Spec, StubFn] : out.ccall_targets)
         emit_ccall_stub(out, csymbol_data_fields(out, Spec.func, Spec.lib, Spec.target), StubFn);
+    for (auto &[Spec, Decl] : out.ccall_slots) {
+        GlobalVariable *Slot = emit_ccall_stub(
+            out, csymbol_data_fields(out, Spec.func, Spec.lib, Spec.target), nullptr);
+        Decl->replaceAllUsesWith(Slot);
+        Decl->eraseFromParent();
+    }
+    out.ccall_slots.clear();
 }
 
 // Static version of JuliaOJIT::linkOutput

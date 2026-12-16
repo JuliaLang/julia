@@ -3019,7 +3019,8 @@ typedef struct {
     int safepoint_on_entry; // Emit a safepoint on entry to each function
     int gcstack_arg; // Pass the ptls value as an argument with swiftself
 
-    int use_jlplt; // Whether to use the Julia PLT mechanism or emit symbols directly
+    int use_jlplt; // Whether to use the Julia PLT mechanism (1, or 2 to call through the slots
+                   // directly, as with -fno-plt) or emit symbols directly (0)
     int force_emit_all; // Force emission of code for const return functions
 
     // These options control the sanitizer passes and are used to AOT compile instrumented sysimages

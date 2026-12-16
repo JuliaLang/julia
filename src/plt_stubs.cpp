@@ -116,10 +116,11 @@ static void define_slot_jump_thunk(jl_codegen_output_t &out, Function *F, Global
     F->addFnAttr(Attribute::NoInline);
 }
 
-// Define `StubFn` as a lazily bound stub (see src/plt.h), with its slot,
-// trampoline and entry. The entry is {`Resolve`, slot, `Data`...}.
-void emit_plt_stub(jl_codegen_output_t &out, Function *StubFn, StringRef Resolve,
-                   ArrayRef<Constant *> Data) JL_NOTSAFEPOINT
+// Emit the slot, trampoline and entry of a lazily bound call (see src/plt.h), and define
+// `StubFn`, unless NULL, as the stub that jumps through the slot. The entry is {`Resolve`,
+// slot, `Data`...}. Returns the slot, which calls may also go through directly.
+GlobalVariable *emit_plt_stub(jl_codegen_output_t &out, Function *StubFn, StringRef Resolve,
+                              ArrayRef<Constant *> Data) JL_NOTSAFEPOINT
 {
     auto &M = out.get_module();
     auto &Ctx = out.get_context();
@@ -165,5 +166,7 @@ void emit_plt_stub(jl_codegen_output_t &out, Function *StubFn, StringRef Resolve
     Slot->setInitializer(TrampFn);
 
     // The call sites use their own signatures, not that of `StubFn` (`void()`)
-    define_slot_jump_thunk(out, StubFn, Slot, Asm);
+    if (StubFn)
+        define_slot_jump_thunk(out, StubFn, Slot, Asm);
+    return Slot;
 }

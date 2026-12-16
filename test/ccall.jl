@@ -2596,3 +2596,26 @@ Base.@ccallable ccallable_default_name()::Cint = Cint(7)
 @test_throws Base.Compiler.CCallableConflict Base.Compiler.enqueue_specializations!(
     false, Any[only(methods(l)), only(methods(ccallable_default_name))], Any[])
 end
+
+# With use_jlplt = 2, ccall loads its target directly from the slot.
+let ir = sprint(io -> code_llvm(io, ccall_test_func, (Int,); debuginfo=:none,
+                                params=Base.CodegenParams(use_jlplt=2)))
+    @test occursin(r"load atomic ptr, ptr @\"[^\"]*\$slot_", ir)
+    @test !occursin(r"call i32 @", ir)
+end
+let script = """
+    params = cglobal(:jl_default_cgparams) +
+        fieldoffset(Base.CodegenParams, findfirst(==(:use_jlplt), fieldnames(Base.CodegenParams)))
+    unsafe_store!(Ptr{Cint}(params), 2)
+    f(x) = ccall((:testUcharX, "$libccalltest"), Int32, (UInt8,), x % UInt8)
+    g(s) = ccall(:strlen, Csize_t, (Cstring,), s)
+    h() = ccall((:no_such_symbol, "$libccalltest"), Cvoid, ())
+    @assert f(3) == 1 && f(259) == 1
+    @assert g("hello") == 5
+    for _ in 1:2
+        @assert try h(); false catch e; occursin("no_such_symbol", e.msg) end
+    end
+    print("ok")
+    """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "ok"
+end

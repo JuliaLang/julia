@@ -156,11 +156,12 @@ struct CodegenParams
     gcstack_arg::Cint
 
     """
-    If enabled, use the Julia PLT mechanism to support lazy-resolution of `ccall`
-    targets. The option may be disabled for use in environments where the julia
-    runtime is unavailable, but is otherwise recommended to be enabled, even if
-    lazy resolution is not required, as the Julia PLT mechanism may have superior
-    performance compared to the native platform mechanism. The option is enabled by default.
+    Control how Julia resolves `ccall` targets. By default (`true` or `1`), calls
+    go through a stub that jumps through a lazily bound slot. With `2`, calls
+    load the target directly from the slot, as with `-fno-plt`.
+
+    Use `false` or `0` to disable Julia's PLT when the Julia runtime is unavailable.
+    Julia's PLT may be faster than the platform's even when lazy binding is optional.
     """
     use_jlplt::Cint
 
@@ -202,7 +203,7 @@ struct CodegenParams
                    prefer_specsig::Bool=false,
                    gnu_pubnames::Bool=true, debug_info_kind::Cint = default_debug_info_kind(),
                    debug_info_level::Cint = Cint(JLOptions().debug_level), safepoint_on_entry::Bool=true,
-                   gcstack_arg::Bool=true, use_jlplt::Bool=true, force_emit_all::Bool=false,
+                   gcstack_arg::Bool=true, use_jlplt::Integer=true, force_emit_all::Bool=false,
                    sanitize_memory::Bool=false, sanitize_thread::Bool=false, sanitize_address::Bool=false,
                    unique_names::Bool=false,
                    debug_info_inline_scopes::Bool=true)
