@@ -4332,13 +4332,11 @@ compiler types the statements left to it, optimizes the IR, and publishes it as 
 `CodeInstance` owned by `Compiler.cache_owner(interp)` on that specialization, with the
 return type and effects it finds, as it publishes inferred code; the body `invoke`s it
 with the method's own arguments, so the generated method need not take the function to
-call first. A method may also build and publish the `CodeInstance` itself and return the
-body, and returns `Compiler.ForwardedCall()` for a specialization it leaves to the
-default. The code is stored on the generated method's own specialization and nowhere else
-because inference takes all code stored for one `MethodInstance` and owner to be the same
-function. Callers trust the types and flags of the IR, and the return type, exception
-type and effects of a `CodeInstance` built by hand. See the documentation of that function
-for what such a method must ensure.
+call first. For a specialization it leaves to the default, the method returns
+`Compiler.ForwardedCall()`. The code is stored on the generated method's own
+specialization and nowhere else because inference takes all code stored for one
+`MethodInstance` and owner to be the same function. Callers trust the types and flags of
+the IR. See the documentation of that function for what such a method must ensure.
 
 Inference caches the code of `ci` independently of the body that invokes it. It can
 request the body again without deriving the code again. Invalidating `ci`, for example

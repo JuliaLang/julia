@@ -115,28 +115,8 @@ function maybe_stage_gft(interp::AbstractInterpreter, mi::MethodInstance)
     return body
 end
 
-# Whether `x`, a statement of untyped code or a part of one, refers to a CodeInstance that
-# is not among `edges`.
-function has_unlisted_codeinstance(@nospecialize(x), @nospecialize(edges))
-    if x isa CodeInstance
-        if edges isa Union{SimpleVector,Vector{Any}}
-            for i in 1:length(edges)
-                edges[i] === x && return false
-            end
-        end
-        return true
-    elseif x isa Expr
-        for arg in x.args
-            has_unlisted_codeinstance(arg, edges) && return true
-        end
-    elseif x isa QuoteNode
-        return has_unlisted_codeinstance(x.value, edges)
-    end
-    return false
-end
-
 # The generator proper: check what every interpreter and every generated method must
-# satisfy, then ask `generate_transformed_body` for the body, and check that. The checks
+# satisfy, then make the body from what `generate_transformed_body` returns. The checks
 # are made here, around the call of the function an interpreter may add a method to, so
 # that they hold for such a method as well.
 function generated_function_transform_body(interp::AbstractInterpreter, world::UInt, source::Method,
@@ -190,34 +170,9 @@ function generated_function_transform_body(interp::AbstractInterpreter, world::U
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body generated for ", source,
             " is not valid in world ", world)))
     end
-    # Only its edges invalidate the body: it may not outlive code among them, and code it
-    # invokes that is not among them would be invoked when no longer valid.
-    edges = src.edges
-    if edges isa Union{SimpleVector,Vector{Any}}
-        for i in 1:length(edges)
-            edge = edges[i]
-            edge isa CodeInstance || continue
-            if !(edge.min_world <= src.min_world && src.max_world <= edge.max_world)
-                throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body generated for ", source,
-                    " is valid in worlds in which the code for ", get_ci_mi(edge).specTypes, ", an edge of it, is not")))
-            end
-        end
-    end
-    for stmt in src.code
-        if has_unlisted_codeinstance(stmt, edges)
-            throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body generated for ", source,
-                " refers to a `CodeInstance` that is not in its `edges`")))
-        end
-    end
     # The edges say nothing about which version of the tool ran. Don't use a new
     # body in an older world, or extend a historical lookup past the requested world.
-    # An edgeless body with an open upper bound would have to hold in every world.
-    max_world = world < get_world_counter() || edges === nothing || isempty(edges) ? world : src.max_world
-    if src.min_world != world || src.max_world != max_world
-        src = copy(src) # the tool may keep the original
-        src.min_world = world
-        src.max_world = max_world
-    end
+    world < get_world_counter() && (src.max_world = world)
     return src
 end
 
@@ -342,12 +297,9 @@ discarded_for_output(ci::CodeInstance) = ccall(:jl_generating_output, Cint, ()) 
 # invoked as it is, and `generate_transformed_body` is not called: the body made then is
 # gone or was never kept, as after loading a package image.
 #
-# No other code that the cache of `interp` holds for `mi` stands in for the body. When
-# `interp` meets a call of the generated method it infers the body it is given, and a
-# body that is ordinary source then has its calls resolved by the rules of `interp`.
-# That code is what the body means to `interp`. Invoking it from a caller compiled by
-# other rules would give that caller the dispatch of `interp`, and only once `interp`
-# had happened to compile the call.
+# No other code that the cache of `interp` holds for `mi` stands in for the body: what
+# `interp` inferred for `mi` from a forwarded call is not marked as published from IR,
+# and `generate_transformed_body` is asked again.
 function transformed_body(interp::AbstractInterpreter, world::UInt, source::Method, @nospecialize(genargs::Tuple),
                           mi::MethodInstance, @nospecialize(requester))
     valid_worlds = WorldRange(world, typemax(UInt))
@@ -356,7 +308,6 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
     if ci === nothing || discarded_for_output(ci) || !is_derived_gft(ci, mi, owner, world)
         validation_world = get_world_counter()
         result = generate_transformed_body(interp, world, source, genargs)
-        result isa CodeInfo && return result
         if result isa ForwardedCall
             requester === owner && return forwarded_call_body(interp, world, source, genargs)
             # Inference with the owner that meets this specialization while the call is
@@ -370,7 +321,7 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
         end
         if !(result isa Tuple{IRCode,Any})
             throw(ArgumentError(LazyString("GeneratedFunctionTransform: `generate_transformed_body` for `",
-                typeof(interp), "` must return a `CodeInfo`, a `ForwardedCall`, or an `IRCode` and its edges")))
+                typeof(interp), "` must return a `ForwardedCall`, or an `IRCode` and its edges")))
         end
         ir, edges = result
         valid_worlds = ir.valid_worlds
@@ -553,9 +504,9 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         # another thread published first
         is_derived_gft(code, mi, cache_owner(interp), world) && return code
         # Inference with this owner takes all code of `mi` for one function, so this IR
-        # cannot be published next to code inferred from a body returned earlier.
+        # cannot be published next to code inferred from a call forwarded earlier.
         throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` already holds code for ",
-            mi, " that was not published from IR, so `generate_transformed_body` returned a body for it before")))
+            mi, " that was not published from IR, so `generate_transformed_body` returned `ForwardedCall()` for it before")))
     end
     publish_codeinst!(interp, mi, ci, src, rettype, exctype, inferred, encode_effects(effects),
         result.analysis_results, edges, validation_world)
@@ -566,10 +517,10 @@ end
     generate_transformed_body(interp::AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
 
 Produce the body of a specialization of `method`, whose generator is
-`Core.GeneratedFunctionTransform(gen)`, for `interp = gen(world)`: either the body itself, a
-`CodeInfo`, or typed IR of the specialization with its edges, `(ir::IRCode, edges)`, which
-the compiler publishes as code of `interp` and invokes, or [`ForwardedCall`](@ref)`()`,
-for a body that forwards the call to what `interp` compiles for it.
+`Core.GeneratedFunctionTransform(gen)`, for `interp = gen(world)`: either typed IR of the
+specialization with its edges, `(ir::IRCode, edges)`, which the compiler publishes as code
+of `interp` and invokes, or [`ForwardedCall`](@ref)`()`, for a body that forwards the call
+to what `interp` compiles for it.
 
 This is called when inference or the runtime needs that body in a world in which none is
 cached, which includes each time the code the previous body depended on has been
@@ -655,66 +606,15 @@ arguments, the format of `edges` and the well-formedness of the IR (`verify_ir`)
 - `edges` are complete, as described.
 - The result depends on nothing but `cache_owner(interp)`, the specialization and `world`.
 
-# Returning a body
-
-A method may instead build the `CodeInstance` itself and return the body, or return a
-body that invokes nothing. Of what follows, the generator checks only that the result is
-a `CodeInfo` with a world range as described whose `edges` hold every `CodeInstance` it
-refers to.
-
-A body is source for whichever compiler asks for it. `interp` infers it too when it meets
-a call of the generated method, and an ordinary call in the body is then dispatched by
-the rules of the compiler that infers it: by the method table of `interp` there, and
-natively in a native caller. To give every caller the code of `interp`, invoke a
-`CodeInstance` or return IR. Code that `interp` infers from the body is never invoked in
-place of the body, so this is called for each request that finds no body, and a method
-that publishes its own `CodeInstance` looks for the one it published before it builds
-another.
-
-A method that publishes its own `CodeInstance` must:
-
-- Store the code on the `MethodInstance` of the specialization being generated, and on no
-  other. Inference uses whatever code it finds for a `MethodInstance` and an owner in place
-  of any other code for them, so all code stored for one such pair must be the same
-  function with the same calling convention. The body, which `interp` infers when it
-  meets a call of the generated method, and the code that body invokes are the same
-  function; code stored for `cache_owner(interp)` on the `MethodInstance` of another
-  method, such as the one the code was derived from, is taken for that method's code
-  as soon as `interp` infers a call of it.
-- Return a `CodeInfo` for `method` (see `Core.GeneratedFunctionStub`) whose body calls
-  `invoke(self, ci, args...)` with the arguments of the specialization.
-- Set `edges` of the `CodeInfo` to hold `ci`, and its `min_world` and `max_world` to a
-  range that contains `world` and lies within the range of `ci` and of every other
-  `CodeInstance` in `edges`, and within the range in which any method lookup it made holds
-  (as returned by `findsup`). The compiler narrows this range to start at `world` and,
-  for a request in an old world or a body without edges, to end there too.
-- Publish `ci` so that it can be invoked: `ci` must be in the cache of its `MethodInstance`
-  (`code_cache(interp)`), valid in `world`, and compiled or compilable from
-  `codegen_cache(interp)` (see `add_codeinsts_to_jit!`). A package image can only carry
-  `ci` with its source in `inferred`.
-- Give `ci` a return type, an exception type and effects that hold for its code. Callers
-  are compiled against them without checking them: a return type the code does not keep
-  to makes callers read a value as something it is not, which is memory-unsafe.
-- Record in the `edges` of `ci` everything in the world that `ci` depends on: the
-  `CodeInstance`s it was derived from or invokes, and every method lookup that decided
-  what it was derived from. Nothing else invalidates `ci`, and so the body. Inference does
-  this for the code it produces; a method that builds `ci` by other means must do it
-  itself, and must register the backedges (`store_backedges`) before `ci` is made valid
-  for later worlds (`jl_promote_ci_to_current`, with the world counter read before the
-  dependencies were), as `finish!` does.
-- Depend on nothing but `cache_owner(interp)`, the specialization and `world`: within the
-  range of the `CodeInfo`, another call with these must be free to use the same body.
-
 # Notes
 
 The code of a specialization that is invoked without calling this is code the compiler
 published from IR an earlier call returned, whose body is gone or was not kept (as for a
 new caller after a package image was loaded). It is the function this would produce
-again. Code `interp` inferred for the generated method when it met a call of it is not
-used that way: it is the body as `interp` resolves it, which for a body of ordinary calls
-is not what another compiler makes of the same body. All code stored for the
-specialization and `cache_owner(interp)` must still be one function, so returning IR for
-a specialization whose body `interp` has already inferred throws.
+again. Inference takes all code stored for one `MethodInstance` and owner to be the same
+function, so the answer for a specialization must not change between `ForwardedCall()`
+and IR while code made for the earlier answer is valid: returning IR for a specialization
+whose forwarded call `interp` has already inferred throws.
 
 While this runs, the thread holds a reservation of the specialization for
 `cache_owner(interp)`. A request for the same body on that thread meanwhile throws instead

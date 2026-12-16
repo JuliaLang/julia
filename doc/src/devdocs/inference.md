@@ -137,7 +137,7 @@ The pieces involved:
   interpreter and the method, reserves the specialization in the inference engine under
   a key of its own, so that a request for the same body on the same thread throws
   instead of recurring and other threads wait, calls `generate_transformed_body`, and
-  checks the world range and the edges of the body it returns.
+  makes the body from what it returns.
 - `generate_transformed_body` is the extension point. Its default method returns
   `ForwardedCall()`, for which `forwarded_invoke_body` runs `typeinf_ext_toplevel` on the
   looked-up `MethodInstance` and makes the stub with the resulting `CodeInstance` as its
@@ -157,8 +157,7 @@ The pieces involved:
   and publishes the result with `publish_codeinst!` (`Compiler/src/typeinfer.jl`), the
   tail of `finish!` for code that did not come out of an `InferenceState`. Code already
   published this way for that `MethodInstance` and owner is invoked without generating
-  anything. Code the interpreter inferred from a returned body is not: an ordinary call
-  in a body is resolved by whichever compiler infers it.
+  anything. Code the interpreter inferred for a forwarded call is not.
 - `maybe_stage_gft` lets a non-native interpreter stage a miss before it reserves the
   specialization for inference. `jl_code_for_staged_with_owner` passes the requesting
   owner to the generator, which can return the derived `CodeInstance` directly even

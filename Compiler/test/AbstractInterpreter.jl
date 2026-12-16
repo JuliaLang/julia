@@ -1322,9 +1322,11 @@ gft_new_first(x::Int) = x + 1
 gft_history_caller(f, x) = gft_history(f, x)
 const gft_old_world = Base.get_world_counter()
 @test gft_history_caller(gft_early, 2) == 3
-function Compiler.generate_transformed_body(::GFTHistoryInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
-    stub = Core.GeneratedFunctionStub(identity, Core.svec(Symbol("#self#"), :f, :x), Core.svec())
-    return stub(world, method, :(100 + x))
+gft_history_derived(f, x) = 100 + x
+function Compiler.generate_transformed_body(interp::GFTHistoryInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
+    ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_history_derived),genargs[2:end]...})
+    ir.argtypes[1] = genargs[1]
+    return ir, edges
 end
 @test gft_history_caller(gft_early, 2) == 3
 @test Base.invoke_in_world(gft_old_world, gft_history_caller, gft_old_first, 2) == 3
@@ -1368,57 +1370,14 @@ gft_race_armed[] = true
 @test gft_race_overdub(gft_race_target, 2) == 14
 
 # An interpreter that needs other code than a compilation of the call adds a method to
-# `generate_transformed_body` for its own type. That method publishes a CodeInstance of
-# the interpreter's own on the specialization of the generated method itself, with its
-# dependencies as edges, and returns a body that invokes it. Callers infer the return type
-# of that CodeInstance and `:invoke` exactly it, and redefining a dependency regenerates
-# the body. Other calls fall through to the default.
+# `generate_transformed_body` for its own type, which returns IR for the calls it
+# transforms and `ForwardedCall()` for the rest, as the default does.
 @newinterp GFTExtInterp
 const gft_ext_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::GFTExtInterp) = gft_ext_codegen
 const gft_ext_calls = Ref(0)
 const gft_ext_derivations = Ref(0)
-const gft_ext_published = Ref{CodeInstance}()
-# Optimized code of the call `sig`, as a stand-in for code a tool derives, with what it
-# depends on: its native CodeInstance, the edges of the code, and the lookup that found it.
-function gft_ext_derive(world::UInt, @nospecialize(sig::Type))
-    native = Compiler.NativeInterpreter(world)
-    match, valid_worlds = Compiler.findsup(sig, Compiler.InternalMethodTable(world))
-    mi = Compiler.specialize_method(match::Core.MethodMatch)
-    dep = Compiler.typeinf_ext(native, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
-    src = Compiler.typeinf_code(native, mi, true)::CodeInfo
-    return src, Core.svec(dep, sig, Core.methodtable, src.edges...), valid_worlds
-end
-# Code written for the arguments of `mi`, inferred and optimized with `interp`, which
-# records the calls it resolved as edges.
-function gft_ext_infer(interp::GFTExtInterp, mi::MethodInstance, src::CodeInfo)
-    result = Compiler.InferenceResult(mi, Compiler.typeinf_lattice(interp))
-    frame = Compiler.InferenceState(result, src, #=cache_mode=#:no, interp)
-    Compiler.typeinf(interp, frame)
-    @assert Compiler.is_inferred(frame)
-    opt = Compiler.OptimizationState(frame, interp)
-    Compiler.optimize(interp, opt, result)
-    return Compiler.ir_to_codeinf!(opt, frame, Compiler.materialize_inference_edges(opt.inlining.edges))
-end
-gft_ext_stub(world::UInt, method::Method, argnames, body) =
-    Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())(world, method, body)::CodeInfo
-function gft_ext_body(world::UInt, method::Method, argnames, ci::CodeInstance, valid_worlds::Compiler.WorldRange)
-    src = gft_ext_stub(world, method, argnames, Expr(:call, GlobalRef(Core, :invoke), argnames[1], ci, argnames[2:end]...))
-    src.edges = Core.svec(ci)
-    src.min_world = max(ci.min_world, first(valid_worlds))
-    src.max_world = min(ci.max_world, last(valid_worlds))
-    return src
-end
-gft_ext_leaf(x::Float64) = 2x
-
-# the rule takes the arguments of its code, and there is no function to call first
-struct GFTExtRule end
-@eval function (rule::GFTExtRule)(x::Float64)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
-end
-struct GFTExtRuleImpl end
-(::GFTExtRuleImpl)(x::Float64) = (gft_ext_leaf(x), x)
+gft_ext_leaf(x::Float64) = 3x
 
 # the code derived for a recursive function calls the generated method for that function
 @eval function gft_ext_rec(f, x::Float64)
@@ -1426,10 +1385,11 @@ struct GFTExtRuleImpl end
     $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
 end
 gft_ext_rec_target(x::Float64) = x <= 0.0 ? 0.0 : gft_ext_rec_target(x - 1.0) + 1.0
-
-@eval function gft_chain(n, x)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
+# stands for the code a tool derives from `gft_ext_rec_target`
+function gft_ext_rec_derived(f, x::Float64)
+    x <= 0.0 && return (0.0, 0.0)
+    r = gft_ext_rec(f, x - 1.0)
+    return (r[1] + 1.0, r[2])
 end
 
 # every other call is left to the default
@@ -1440,36 +1400,13 @@ end
 
 function Compiler.generate_transformed_body(interp::GFTExtInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     gft_ext_calls[] += 1
-    if genargs[1] === typeof(gft_chain)
-        n = genargs[2].parameters[1]
-        body = n == 0 ? :x : :(gft_chain($(Val(n - 1)), x) + 1)
-        return gft_ext_stub(world, method, (Symbol("#self#"), :n, :x), body)
-    elseif genargs === (GFTExtRule, Float64)
-        impl, deps, valid_worlds = gft_ext_derive(world, Tuple{GFTExtRuleImpl,Float64})
-        mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
-        ci = publish_generated_code!(interp, mi) do
-            gft_ext_derivations[] += 1
-            impl.slottypes[1] = GFTExtRule
-            impl, deps
-        end
-        gft_ext_published[] = ci
-        return gft_ext_body(world, method, (:rule, :x), ci, valid_worlds)
-    elseif genargs === (typeof(gft_ext_rec), typeof(gft_ext_rec_target), Float64)
-        argnames = (Symbol("#self#"), :f, :x)
-        mi = Compiler.specialize_method(method, Tuple{genargs...}, Core.svec())
-        ci = publish_generated_code!(interp, mi) do
-            gft_ext_derivations[] += 1
-            code = gft_ext_infer(interp, mi, gft_ext_stub(world, method, argnames, quote
-                x <= 0.0 && return (0.0, 0.0)
-                r = $gft_ext_rec(f, x - 1.0)
-                return (r[1] + 1.0, r[2])
-            end))
-            code, code.edges::Core.SimpleVector
-        end
-        gft_ext_published[] = ci
-        return gft_ext_body(world, method, argnames, ci, Compiler.WorldRange(world, typemax(UInt)))
+    if genargs === (typeof(gft_ext_rec), typeof(gft_ext_rec_target), Float64)
+        gft_ext_derivations[] += 1
+        ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_ext_rec_derived),genargs[2:end]...})
+        ir.argtypes[1] = genargs[1]
+        return ir, edges
     end
-    return @invoke Compiler.generate_transformed_body(interp::Compiler.AbstractInterpreter, world::UInt, method::Method, genargs::Tuple)
+    return Compiler.ForwardedCall()
 end
 gft_ext_owned(mi::MethodInstance) = let n = 0, ci = mi.cache
     while true
@@ -1479,28 +1416,6 @@ gft_ext_owned(mi::MethodInstance) = let n = 0, ci = mi.cache
     end
     n
 end
-
-gft_ext_rule_caller(x::Float64) = GFTExtRule()(x)[1] + 0.5
-@test GFTExtRule()(3.0) === (6.0, 3.0)
-@test gft_ext_derivations[] == 1
-let ci = gft_ext_published[]
-    @test ci.owner === GFTExtInterp
-    @test ci.def === Base.method_instance(GFTExtRule(), (Float64,))
-    @test ci.max_world == typemax(UInt)
-    @test Base.return_types(GFTExtRule(), (Float64,)) == Any[Tuple{Float64,Float64}]
-    @test Base.return_types(gft_ext_rule_caller, (Float64,)) == Any[Float64]
-    @test count(code_typed1(gft_ext_rule_caller, (Float64,)).code) do @nospecialize stmt
-        isexpr(stmt, :invoke) && stmt.args[1] === ci
-    end == 1
-end
-@test gft_ext_rule_caller(3.0) === 6.5
-@test gft_ext_derivations[] == 1
-gft_ext_leaf(x::Float64) = 3x
-@test gft_ext_rule_caller(3.0) === 9.5
-@test gft_ext_derivations[] == 2
-(::GFTExtRuleImpl)(x::Float64) = (gft_ext_leaf(x), -x)
-@test GFTExtRule()(3.0) === (9.0, -3.0)
-@test gft_ext_derivations[] == 3
 
 # The request for the body that its own derivation makes is refused, so the code is
 # derived once; the call that made the request is dispatched at run time.
@@ -1528,20 +1443,23 @@ gft_ext_pong(n::Int) = n <= 0 ? 0 : gft_ext_overdub(gft_ext_ping, n - 1) + 1
 gft_ext_pong(n::Int) = n <= 0 ? 10 : gft_ext_overdub(gft_ext_ping, n - 1) + 1
 @test gft_ext_overdub(gft_ext_ping, 3) == 13
 
-# The recursion heuristic must not generate the uncached body a second time.
-let mi = Base.method_instance(gft_chain, (Val{4}, Int))
+# The recursion heuristic must not generate a body a second time: each link of a chain
+# of forwarded calls is generated once.
+gft_ext_link0(x::Int) = x
+for i in 1:4
+    @eval $(Symbol(:gft_ext_link, i))(x::Int) = gft_ext_overdub($(Symbol(:gft_ext_link, i - 1)), x) + 1
+end
+let mi = Base.method_instance(gft_ext_overdub, (typeof(gft_ext_link4), Int))
     gft_ext_calls[] = 0
-    @test Compiler.typeinf_ircode(Compiler.NativeInterpreter(), mi, nothing)[2] === Int
+    @test Compiler.typeinf_ircode(GFTExtInterp(), mi, nothing)[2] === Int
     @test gft_ext_calls[] == 5
     @test !haskey(Compiler.InternalCodeCache(:uninferred, Base.get_world_counter()), mi)
-    @test gft_chain(Val(4), 3) == 7
+    @test gft_ext_overdub(gft_ext_link4, 3) == 7
 end
 
 # What the generator requires of the interpreter and of the method is checked before
 # `generate_transformed_body` is called, so a method added to it cannot skip the checks.
-# What it returns is checked as well: the body may refer to no CodeInstance that is not
-# among its edges, since nothing else would regenerate it once that code is invalid, and
-# may not be valid where one of them is not. It need not invoke anything.
+# What it returns is `ForwardedCall()` or IR with its edges: a body is not accepted.
 @newinterp GFTExtBadInterp
 @newinterp GFTExtBadOwnerInterp
 const gft_ext_bad_calls = Ref(0)
@@ -1549,30 +1467,15 @@ Compiler.codegen_cache(interp::Union{GFTExtBadInterp,GFTExtBadOwnerInterp}) = in
 Compiler.cache_owner(::GFTExtBadOwnerInterp) = nothing
 function Compiler.generate_transformed_body(interp::Union{GFTExtBadInterp,GFTExtBadOwnerInterp}, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     gft_ext_bad_calls[] += 1
-    interp.meta === :notcode && return :(f(x))
-    if interp.meta === :plain
-        src = gft_ext_stub(world, method, (Symbol("#self#"), :f, :x), :(f(x)))
-        src.edges = Core.svec(Tuple{genargs[2:end]...}, Core.methodtable)
-        src.min_world = world
-        return src
-    end
-    src = Compiler.forwarded_invoke_body(GFTExtInterp(; world), world, method, genargs)
-    if interp.meta === :worlds
-        src.max_world = typemax(UInt)
-        src.edges = Core.svec(src.edges..., gft_ext_stale)
-    elseif interp.meta === :unlisted
-        src.edges = Core.svec(gft_ext_listed)
-        src.min_world = max(src.min_world, gft_ext_listed.min_world)
-    end
-    return src
+    interp.meta === :expr && return :(f(x))
+    stub = Core.GeneratedFunctionStub(identity, Core.svec(Symbol("#self#"), :f, :x), Core.svec())
+    return stub(world, method, :(f(x)))
 end
 for (name, gen) in ((:gft_ext_bad_codegen, (world::UInt) -> GFTExtBadInterp(:nocodegen; world)),
                     (:gft_ext_bad_owner, (world::UInt) -> GFTExtBadOwnerInterp(; world)),
                     (:gft_ext_bad_world, (world::UInt) -> GFTExtBadInterp(; world = world - 1)),
-                    (:gft_ext_bad_result, (world::UInt) -> GFTExtBadInterp(:notcode; world)),
-                    (:gft_ext_bad_edge, (world::UInt) -> GFTExtBadInterp(:unlisted; world)),
-                    (:gft_ext_bad_range, (world::UInt) -> GFTExtBadInterp(:worlds; world)),
-                    (:gft_ext_plain, (world::UInt) -> GFTExtBadInterp(:plain; world)))
+                    (:gft_ext_bad_expr, (world::UInt) -> GFTExtBadInterp(:expr; world)),
+                    (:gft_ext_bad_body, (world::UInt) -> GFTExtBadInterp(; world)))
     @eval function $name(f, x)
         $(Expr(:meta, :generated_only))
         $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
@@ -1587,68 +1490,38 @@ end
 @test_throws "returned an interpreter for world" gft_ext_bad_world(gft_ext_target, 3.0)
 @test_throws "keyword arguments are not supported" gft_ext_bad_kw(gft_ext_target, 3.0)
 @test gft_ext_bad_calls[] == 0
-@test_throws "must return a `CodeInfo`" gft_ext_bad_result(gft_ext_target, 3.0)
-gft_ext_stale_leaf(x::Float64) = x
-@noinline gft_ext_stale_target(x::Float64) = gft_ext_stale_leaf(x)
-@noinline gft_ext_listed_target(x::Float64) = x
-gft_ext_stale, gft_ext_listed = let world = Base.get_world_counter()
-    map((gft_ext_stale_target, gft_ext_listed_target)) do f
-        Compiler.typeinf_ext_toplevel(GFTExtBadInterp(; world), Base.method_instance(f, (Float64,); world), Compiler.SOURCE_MODE_ABI)::CodeInstance
-    end
-end
-# the body invokes one CodeInstance and has another as its edge
-@test_throws "refers to a `CodeInstance` that is not in its `edges`" gft_ext_bad_edge(gft_ext_target, 3.0)
-# the body is valid in worlds in which code it depends on is not
-gft_ext_stale_leaf(x::Float64) = -x
-@test gft_ext_stale.max_world < Base.get_world_counter()
-@test_throws "an edge of it, is not" gft_ext_bad_range(gft_ext_target, 3.0)
+@test_throws "must return a `ForwardedCall`" gft_ext_bad_expr(gft_ext_target, 3.0)
+@test_throws "must return a `ForwardedCall`" gft_ext_bad_body(gft_ext_target, 3.0)
 @test gft_ext_bad_calls[] > 0
-# a body that is an ordinary call, with the lookup as its edge
-@test gft_ext_plain(gft_ext_target, 3.0) === 14.0
-gft_ext_target(x::Float64) = gft_ext_leaf(x) - 2.0
-@test gft_ext_plain(gft_ext_target, 3.0) === 13.0
 
-# A body of ordinary calls is source: each compiler that infers it resolves the calls by
-# its own rules. What the interpreter infers for the generated method through its overlay
-# table is its own code of the body, and a native caller is not given it in place of the
-# body, whether or not the interpreter compiled the call first.
+# Inference takes all code stored for one MethodInstance and owner to be the same
+# function. Once the interpreter has inferred a specialization as a forwarded call, IR
+# returned for it would be a second function, and is refused.
 @newinterp GFTSourceInterp
-@MethodTable GFT_SOURCE_MT
-Compiler.method_table(interp::GFTSourceInterp) = Compiler.OverlayMethodTable(Compiler.get_inference_world(interp), GFT_SOURCE_MT)
 Compiler.codegen_cache(::GFTSourceInterp) = gft_ext_codegen
+const gft_source_mode = Ref(:forward)
 gft_source_leaf(x::Int) = x + 1
-@overlay GFT_SOURCE_MT gft_source_leaf(x::Int) = x + 100
-const gft_source_mode = Ref(:body)
-struct GFTSourceRule end
-@eval function (rule::GFTSourceRule)(x::Int)
+gft_source_derived(f, x::Int) = f(x) + 100
+@eval function gft_source(f, x)
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTSourceInterp(gft_source_mode[]; world))))
 end
 function Compiler.generate_transformed_body(interp::GFTSourceInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
-    sig = Tuple{typeof(gft_source_leaf),Int}
-    if interp.meta === :ir
-        ir, edges = Compiler.get_transform_input(interp, sig)
-        ir.argtypes[1] = genargs[1]
-        return ir, edges
-    end
-    src = gft_ext_stub(world, method, (Symbol("#self#"), :x), Expr(:call, gft_source_leaf, :x))
-    src.edges = Core.svec(sig, Core.methodtable)
-    src.min_world = world
-    return src
+    interp.meta === :ir || return Compiler.ForwardedCall()
+    ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_source_derived),genargs[2:end]...})
+    ir.argtypes[1] = genargs[1]
+    return ir, edges
 end
-let world = Base.get_world_counter(), mi = Base.method_instance(GFTSourceRule(), (Int,); world)
+let world = Base.get_world_counter(), mi = Base.method_instance(gft_source, (typeof(gft_source_leaf), Int); world)
     ci = Compiler.typeinf_ext_toplevel(GFTSourceInterp(; world), mi, Compiler.SOURCE_MODE_ABI)::CodeInstance
     @test ci.owner === GFTSourceInterp && ci.def === mi
-    @test invoke(GFTSourceRule(), ci, 3) === 103
-    @test GFTSourceRule()(3) === 4
-    @test invoke(GFTSourceRule(), ci, 3) === 103
+    @test gft_source(gft_source_leaf, 3) === 4
 end
-# IR returned for the specialization now would be a second function for that interpreter
 gft_source_mode[] = :ir
-@test_throws "was not published from IR" code_lowered(GFTSourceRule(), (Int,))
+@test_throws "was not published from IR" code_lowered(gft_source, (typeof(gft_source_leaf), Int))
 
-# A method of `generate_transformed_body` may instead return typed IR for the
-# specialization, with the edges only it knows. The compiler types the statements left to
+# A method of `generate_transformed_body` returns typed IR for the specialization, with
+# the edges only it knows. The compiler types the statements left to
 # it, optimizes the IR, and publishes it as the interpreter's code of the specialization
 # with the return type and effects it finds, the edges it recorded and the declared ones;
 # the body invokes that code. Code published before that is still valid is used without
@@ -1760,7 +1633,7 @@ for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; wor
     end
 end
 @test_throws "takes 2 arguments" gft_ir_bad_arity(3.0, 1.0)
-@test_throws "must return a `CodeInfo`" gft_ir_bad_result(3.0, 1.0)
+@test_throws "must return a `ForwardedCall`" gft_ir_bad_result(3.0, 1.0)
 @test_throws "must be a `SimpleVector` or a `Vector{Any}`" gft_ir_bad_vector(3.0, 1.0)
 @test_throws "is a signature without a `MethodTable` or callee after it" gft_ir_bad_trailing(3.0, 1.0)
 @test_throws "is not an edge" gft_ir_bad_notedge(3.0, 1.0)
