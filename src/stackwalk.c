@@ -1617,7 +1617,13 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // https://github.com/bminor/glibc/blame/master/sysdeps/aarch64/jmpbuf-offsets.h
     // https://github.com/bminor/musl/blame/master/src/setjmp/aarch64/longjmp.s
     // https://github.com/libunwind/libunwind/blob/ec171c9ba7ea3abb2a1383cee2988a7abd483a1f/src/aarch64/unwind_i.h#L62
-    unw_fpsimd_context_t *mcfp = (unw_fpsimd_context_t*)&mc->__reserved;
+    // The first record of __reserved holds the 128-bit V registers; d_k is the low
+    // half of v_k, at vregs[2*k] when they are read as pairs. Only d8-d15 are callee-saved.
+    #ifdef JL_USE_FRAMEHOP
+    uint64_t *vregs = (uint64_t*)((struct fpsimd_context*)&mc->__reserved)->vregs;
+    #else
+    uint64_t *vregs = ((unw_fpsimd_context_t*)&mc->__reserved)->vregs;
+    #endif
     mc->regs[19] = (*_ctx)[0];
     mc->regs[20] = (*_ctx)[1];
     mc->regs[21] = (*_ctx)[2];
@@ -1632,16 +1638,14 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
-    // vregs is uint64_t[64] holding the 128-bit V registers as pairs, so the
-    // low half of v_k (aka d_k) is at vregs[2*k]. Only d8-d15 are callee-saved.
-    mcfp->vregs[2*8] = (*_ctx)[14]; // aka d8
-    mcfp->vregs[2*9] = (*_ctx)[15]; // aka d9
-    mcfp->vregs[2*10] = (*_ctx)[16]; // aka d10
-    mcfp->vregs[2*11] = (*_ctx)[17]; // aka d11
-    mcfp->vregs[2*12] = (*_ctx)[18]; // aka d12
-    mcfp->vregs[2*13] = (*_ctx)[19]; // aka d13
-    mcfp->vregs[2*14] = (*_ctx)[20]; // aka d14
-    mcfp->vregs[2*15] = (*_ctx)[21]; // aka d15
+    vregs[2*8] = (*_ctx)[14]; // aka d8
+    vregs[2*9] = (*_ctx)[15]; // aka d9
+    vregs[2*10] = (*_ctx)[16]; // aka d10
+    vregs[2*11] = (*_ctx)[17]; // aka d11
+    vregs[2*12] = (*_ctx)[18]; // aka d12
+    vregs[2*13] = (*_ctx)[19]; // aka d13
+    vregs[2*14] = (*_ctx)[20]; // aka d14
+    vregs[2*15] = (*_ctx)[21]; // aka d15
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);
