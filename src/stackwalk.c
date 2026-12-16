@@ -68,6 +68,24 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 }
 
 
+// Whether `sp` is on the signal stack of a thread and `nextsp` is not on that stack.
+static int jl_unw_left_signal_stack(uintptr_t sp, uintptr_t nextsp) JL_NOTSAFEPOINT
+{
+#ifndef _OS_WINDOWS_
+    jl_ptls_t *allstates = jl_atomic_load_relaxed(&jl_all_tls_states);
+    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+    for (int i = 0; i < nthreads; i++) {
+        jl_ptls_t ptls2 = allstates[i];
+        if (ptls2 == NULL || ptls2->signal_stack == NULL)
+            continue;
+        uintptr_t lo = (uintptr_t)ptls2->signal_stack;
+        if (sp - lo < ptls2->signal_stack_size)
+            return nextsp - lo >= ptls2->signal_stack_size;
+    }
+#endif
+    return 0;
+}
+
 // Record backtrace entries into bt_data by stepping cursor with jl_unw_step
 // until the outermost frame is encountered or the buffer bt_data is (close to)
 // full. Returned instruction pointers are adjusted to point to the address of
@@ -94,6 +112,9 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
     volatile int need_more_space = 0;
     uintptr_t return_ip = 0;
     uintptr_t thesp = 0;
+    uintptr_t prevsp = 0;
+    int left_signal_stack = 0;
+    int left_interrupted_frame = 0;
 #if defined(_OS_WINDOWS_)
 #if !defined(_CPU_X86_64_)
     if (!from_signal_handler) {
@@ -129,8 +150,17 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
                 // (on x86, the platform first pushes the new stack frame, then does the
                 // call, on almost all other platforms, the platform first does the call,
                 // then the user pushes the link register to the frame).
-                have_more_frames = 0;
+                // Except also, once each, for the step from a signal stack to the frame
+                // that the signal interrupted, which may be on a lower stack, and for
+                // the step after it, as for n==1.
+                if (oldsp > thesp && !left_signal_stack && jl_unw_left_signal_stack(oldsp, thesp))
+                    left_signal_stack = 1;
+                else if (oldsp == thesp && !left_interrupted_frame && jl_unw_left_signal_stack(prevsp, oldsp))
+                    left_interrupted_frame = 1;
+                else
+                    have_more_frames = 0;
             }
+            prevsp = oldsp;
             if (return_ip == 0) {
                 // The return address is clearly wrong, and while the unwinder
                 // might try to continue (by popping another stack frame), that
