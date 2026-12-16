@@ -160,6 +160,7 @@ static void allocate_mach_handler(void)
 #if defined(_CPU_X86_64_)
 typedef x86_thread_state64_t host_thread_state_t;
 typedef x86_exception_state64_t host_exception_state_t;
+typedef x86_float_state64_t host_float_state_t;
 #define MACH_THREAD_STATE x86_THREAD_STATE64
 #define MACH_THREAD_STATE_COUNT x86_THREAD_STATE64_COUNT
 #define HOST_EXCEPTION_STATE x86_EXCEPTION_STATE64
@@ -168,6 +169,7 @@ typedef x86_exception_state64_t host_exception_state_t;
 #elif defined(_CPU_AARCH64_)
 typedef arm_thread_state64_t host_thread_state_t;
 typedef arm_exception_state64_t host_exception_state_t;
+typedef arm_neon_state64_t host_float_state_t;
 #define MACH_THREAD_STATE ARM_THREAD_STATE64
 #define MACH_THREAD_STATE_COUNT ARM_THREAD_STATE64_COUNT
 #define HOST_EXCEPTION_STATE ARM_EXCEPTION_STATE64
@@ -234,13 +236,54 @@ static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(v
 #endif
 }
 
-static void jl_longjmp_in_state(host_thread_state_t *state, jl_jmp_buf jmpbuf, int val)
+// Rewrite `state` (and `fpstate`) to resume as if by `longjmp(jmpbuf, val)`.
+// Returns 0 if `fpstate` was left unchanged and need not be written back.
+static int jl_longjmp_in_state(host_thread_state_t *state, host_float_state_t *fpstate, jl_jmp_buf jmpbuf, int val)
 {
     if (!jl_simulate_longjmp(jmpbuf, (bt_context_t*)state, val)) {
         // for sanitizer builds, fallback to calling longjmp on the original stack
         // (this will fail for stack overflow, but that is hardly sanitizer-legal anyways)
         jl_noreturn_call_in_state(state, (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
+        return 0;
     }
+#if defined(_CPU_AARCH64_)
+    jl_simulate_longjmp_neon(jmpbuf, fpstate);
+    return 1;
+#else
+    // no callee-saved vector registers in the SysV x86-64 ABI
+    (void)fpstate;
+    return 0;
+#endif
+}
+
+// For a thread stopped in a Mach exception: the reply carries only the
+// MACH_THREAD_STATE flavor, so the FP state has to be set separately.
+static void jl_longjmp_in_thread(thread_port_t thread, host_thread_state_t *state, jl_jmp_buf jmpbuf, int val)
+{
+    host_float_state_t fpstate;
+#if defined(_CPU_AARCH64_)
+    mach_msg_type_number_t count = ARM_NEON_STATE64_COUNT;
+    kern_return_t ret = thread_get_state(thread, ARM_NEON_STATE64, (thread_state_t)&fpstate, &count);
+    HANDLE_MACH_ERROR("thread_get_state", ret);
+    if (jl_longjmp_in_state(state, &fpstate, jmpbuf, val)) {
+        ret = thread_set_state(thread, ARM_NEON_STATE64, (thread_state_t)&fpstate, count);
+        HANDLE_MACH_ERROR("thread_set_state", ret);
+    }
+#else
+    (void)thread;
+    jl_longjmp_in_state(state, &fpstate, jmpbuf, val);
+#endif
+}
+
+// The FP state that the kernel restores on return from a signal handler.
+static host_float_state_t *jl_to_float_state(void *sigctx) JL_NOTSAFEPOINT
+{
+#if defined(_CPU_AARCH64_)
+    return &((ucontext64_t*)sigctx)->uc_mcontext64->__ns;
+#else
+    (void)sigctx;
+    return NULL; // unused
+#endif
 }
 
 #ifdef _CPU_X86_64_
@@ -258,10 +301,10 @@ int is_write_fault(host_exception_state_t exc_state) {
 }
 #endif
 
-static void jl_throw_in_state(jl_ptls_t ptls2, host_thread_state_t *state, jl_value_t *exception)
+static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread_state_t *state, jl_value_t *exception)
 {
     if (ptls2->safe_restore) {
-        jl_longjmp_in_state(state, *ptls2->safe_restore, 1);
+        jl_longjmp_in_thread(thread, state, *ptls2->safe_restore, 1);
     }
     else {
         assert(exception);
@@ -282,7 +325,7 @@ static void jl_throw_in_state(jl_ptls_t ptls2, host_thread_state_t *state, jl_va
         jl_handler_t *eh = ct->eh;
         if (eh != NULL) {
             asan_unpoison_task_stack(ct, &eh->eh_ctx);
-            jl_longjmp_in_state(state, eh->eh_ctx, 1);
+            jl_longjmp_in_thread(thread, state, eh->eh_ctx, 1);
         }
         else {
             jl_no_exc_handler(exception, ct);
@@ -357,7 +400,7 @@ static void segv_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOIN
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or jl_unwind_stepn
-        jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), *saferestore, 1);
+        jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), jl_to_float_state(context), *saferestore, 1);
         return;
     }
     jl_task_t *ct = jl_get_current_task();
@@ -433,13 +476,13 @@ kern_return_t catch_mach_exception_raise_state_identity(
         return KERN_INVALID_ARGUMENT;
     }
     if (ptls2->safe_restore) {
-        jl_throw_in_state(ptls2, state, NULL);
+        jl_throw_in_state(ptls2, thread, state, NULL);
         return KERN_SUCCESS;
     }
     if (jl_atomic_load_acquire(&ptls2->gc_state) == JL_GC_STATE_WAITING)
         return KERN_FAILURE;
     if (exception == EXC_ARITHMETIC) {
-        jl_throw_in_state(ptls2, state, jl_diverror_exception);
+        jl_throw_in_state(ptls2, thread, state, jl_diverror_exception);
         return KERN_SUCCESS;
     }
     assert(exception == EXC_BAD_ACCESS); // SIGSEGV or SIGBUS
@@ -494,7 +537,7 @@ kern_return_t catch_mach_exception_raise_state_identity(
         excpt = jl_readonlymemory_exception;
     else
         return KERN_FAILURE;
-    jl_throw_in_state(ptls2, state, excpt);
+    jl_throw_in_state(ptls2, thread, state, excpt);
     return KERN_SUCCESS;
 }
 
