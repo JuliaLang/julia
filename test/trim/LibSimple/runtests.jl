@@ -19,6 +19,13 @@ outdir = ARGS[1]
     @test lines[1] == "Sum of copied values: 6.000000"
     @test lines[2] == "Count of same vectors: 1"
 
+    if !Sys.iswindows()
+        # Each process starts a fresh runtime, with all host threads released together.
+        for n in (2, 4, 8), _ in 1:20
+            @test success(`$capplication_exe $libpath $n`)
+        end
+    end
+
     # The log of entrypoints and types should parse as valid JSON
     str = read(joinpath(outdir, "bindinginfo_libsimple.json"), String)
     abi = JSON.parse(str)
