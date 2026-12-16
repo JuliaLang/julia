@@ -1232,11 +1232,17 @@ function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
         StepRange{T}(first(r), +step(s), first(r)-step(s))
     else
         sta, ste, sto = first_step_last_ascending(s)
-        lo = first(r)
-        hi = last(r)
-        i0 = max(sta, lo + mod(sta - lo, ste))
-        i1 = min(sto, hi - mod(hi - sta, ste))
-        StepRange{T}(i0, ste, i1)
+        # Find the values of `s` within `r` by their position in `s`, since the
+        # differences between the endpoints can overflow, or wrap around when
+        # mixing signed and unsigned types.
+        sa = StepRange(sta, ste, sto)
+        i0 = searchsortedfirst(sa, first(r))
+        i1 = searchsortedlast(sa, last(r))
+        if i0 > i1
+            StepRange{T}(oneunit(T), ste, zero(T))
+        else
+            StepRange{T}(sa[i0], ste, sa[i1])
+        end
     end
 end
 

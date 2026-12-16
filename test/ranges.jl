@@ -591,6 +591,19 @@ end
         @test intersect(typemin(Int):2:typemax(Int),1:10) === 2:2:10
         @test intersect(1:10, typemin(Int):2:typemax(Int)) === 2:2:10
 
+        # no overflow or wraparound in the endpoint differences (#64123, #64131)
+        @test intersect(Int8(-100):Int8(100), Int8(-120):Int8(7):Int8(125)) === Int8(-99):Int8(7):Int8(97)
+        @test intersect(UInt8(0):UInt8(255), Int8(-100):Int8(7):Int8(117)) === UInt8(5):Int8(7):UInt8(117)
+        @test intersect(UInt8(0):UInt8(255), Int8(117):Int8(-7):Int8(-100)) === UInt8(5):Int8(7):UInt8(117)
+        @test isempty(intersect(UInt8(200):UInt8(255), Int8(-100):Int8(7):Int8(117)))
+        @test intersect(typemin(Int):typemax(Int), typemax(Int):-3:typemin(Int)) == reverse(typemax(Int):-3:typemin(Int))
+        for (r, s) in ((UInt8(3):UInt8(250), Int8(-128):Int8(5):Int8(127)),
+                       (Int8(-128):Int8(127), UInt8(1):UInt8(9):UInt8(255)),
+                       (Int16(-300):Int16(300), Int8(127):Int8(-11):Int8(-128)),
+                       (Int8(50):Int8(127), Int8(-128):Int8(13):Int8(120)))
+            @test collect(intersect(r, s)) == sort!(filter(in(r), collect(s)))
+        end
+
         @test intersect(reverse(typemin(Int):2:typemax(Int)),typemin(Int):2:typemax(Int)) == reverse(typemin(Int):2:typemax(Int))
         @test intersect(typemin(Int):2:typemax(Int),reverse(typemin(Int):2:typemax(Int))) == typemin(Int):2:typemax(Int)
 
