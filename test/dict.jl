@@ -1794,3 +1794,32 @@ end
         @test                    valtype(D{K,    V}) == V
     end
 end
+
+@testset "issue #64237" begin
+    ks = [k for k in 1:100_000 if objectid(k) & 15 == 0][1:3]
+    f, x, y = ks
+
+    function make_iddict()
+        d = IdDict{Int,Int}(f => 0, x => 1, y => 2)
+        delete!(d, f)
+        for j in 1:23
+            d[-j] = 0
+            delete!(d, -j)
+        end
+        return d
+    end
+
+    d1 = make_iddict()
+    map!(v -> v + 10, values(d1))
+    @test d1[x] == 11
+    @test d1[y] == 12
+
+    d2 = make_iddict()
+    mergewith!(+, d2, d2)
+    @test d2[x] == 2
+    @test d2[y] == 4
+
+    d3 = IdDict{Int,Float64}(1 => 1.0)
+    map!(v -> 2, values(d3))
+    @test d3[1] === 2.0
+end

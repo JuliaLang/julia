@@ -187,3 +187,26 @@ in(@nospecialize(k), v::KeySet{<:Any,<:IdDict}) = get(v.dict, k, secret_table_to
 # For some AbstractDict types, it is safe to implement filter!
 # by deleting keys during iteration.
 filter!(f, d::IdDict) = filter_in_one_pass!(f, d)
+
+function map!(f, iter::ValueIterator{<:IdDict{K,V}}) where {K, V}
+    dict = iter.dict
+    ht = dict.ht
+    idx = _oidd_nextind(ht, UInt(0))
+    while idx != -1
+        val = f(ht[idx + 2]::V)
+        ht[idx + 2] = isa(val, V) ? val : convert(V, val)::V
+        idx = _oidd_nextind(ht, (idx + 2)%UInt)
+    end
+    return iter
+end
+
+function mergewith!(combine, d1::IdDict, d2::IdDict)
+    if d1 === d2
+        map!(v -> combine(v, v), values(d1))
+        return d1
+    end
+    for (k, v) in d2
+        d1[k] = haskey(d1, k) ? combine(d1[k], v) : v
+    end
+    return d1
+end
