@@ -666,8 +666,8 @@ end
 typeofbottom_sparam_call_62001() = typeofbottom_sparam_62001(Core.TypeofBottom.instance)
 @test typeofbottom_sparam_call_62001() == Union{}[]
 
-# Precompile hints should canonicalize `Core.TypeofBottom` to the singleton
-# `Type{Union{}}` dispatch spelling.
+# Precompiling with the `Core.TypeofBottom` spelling of `Union{}` succeeds
+# without rewriting it to `Type{Union{}}`.
 @test precompile(Tuple{typeof(Base.typejoin), Core.TypeofBottom, Any})
 @test precompile(Tuple{typeof(Base.typejoin), Any, Core.TypeofBottom})
 

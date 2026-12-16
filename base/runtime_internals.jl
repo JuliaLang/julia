@@ -1570,7 +1570,9 @@ function hint_call_signature(@nospecialize(sig::Type))
     newparams = nothing
     for i = 1:length(params)
         p = params[i]
-        if isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
+        if p === Core.TypeofBottom
+            q = Type{Union{}}
+        elseif isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
             q = Core.TypeEgal{type_parameter(p)}
         else
             continue
