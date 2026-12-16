@@ -78,11 +78,11 @@ version = "1.8.0"
 
 [[deps.JuliaC]]
 deps = ["LIEF_Patchelf_jll", "LazyArtifacts", "Libdl", "Mmap", "ObjectFile", "PackageCompiler", "Pkg", "Preferences", "RelocatableFolders", "SHA", "StructIO", "TOML"]
-git-tree-sha1 = "a2b9fee7ef8d870d8c763aa0ccf6ff45740f4c54"
+git-tree-sha1 = "40a8b0502082c441613fc798c351217470f5700e"
 repo-rev = "main"
 repo-url = "https://github.com/JuliaLang/JuliaC.jl.git"
 uuid = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
-version = "0.3.12"
+version = "0.3.14"
 
     [deps.JuliaC.syntax]
     julia_version = "1.10.0"
