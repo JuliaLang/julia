@@ -1341,11 +1341,11 @@ ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
 LIBUNWIND:=
+else ifeq ($(USE_FRAMEHOP), 1)
+LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
-ifeq ($(USE_FRAMEHOP), 1)
-# only used to capture registers: framehop unwinds
-else ifneq ($(findstring $(OS),Darwin OpenBSD),)
+ifneq ($(findstring $(OS),Darwin OpenBSD),)
 JCPPFLAGS_COMMON+=-DLLVMLIBUNWIND
 else ifeq ($(USE_SYSTEM_LIBUNWIND), 1)
 # Only for linux and freebsd since we want to use not yet released gnu libunwind features
