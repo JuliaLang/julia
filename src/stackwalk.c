@@ -18,6 +18,8 @@
 uv_mutex_t jl_in_stackwalk;
 uv_mutex_t jl_dll_notify_lock;
 #define jl_unw_get(context) (RtlCaptureContext(context), 0)
+#elif defined(JL_USE_FRAMEHOP)
+#define jl_unw_get(context) (fh_capture_context(context), 0)
 #elif !defined(JL_DISABLE_LIBUNWIND)
 #define jl_unw_get(context) unw_getcontext(context)
 #else
@@ -33,10 +35,11 @@ int jl_unw_get(void *context) { return -1; }
 
 // What jl_unw_get fills. A walk from it starts with jl_unw_init_here, which is told
 // whether the walk may allocate, as it may not in a signal handler.
-typedef bt_context_t jl_unw_here_t;
 #ifdef JL_USE_FRAMEHOP
+typedef fh_context jl_unw_here_t;
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc) JL_NOTSAFEPOINT;
 #else
+typedef bt_context_t jl_unw_here_t;
 #define jl_unw_init_here(cursor, context, may_alloc) jl_unw_init(cursor, context, 0)
 #endif
 
@@ -940,23 +943,23 @@ void jl_unw_init_framehop(void)
 
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc)
 {
-    fh_context c;
-#ifdef _OS_DARWIN_
-    fh_context_from_thread_state(&c, (const void*)context);
-#else
-    fh_context_from_ucontext(&c, (const void*)context);
-#endif
     // no stack bounds, as with libunwind: jl_unw_stepn recovers from bad reads
     if (may_alloc)
-        return fh_cursor_init(cursor, &c, 0, UINT64_MAX, 0, 0) == 0;
-    return fh_cursor_init_no_alloc(cursor, &c, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
+        return fh_cursor_init(cursor, context, 0, UINT64_MAX, 0, 0) == 0;
+    return fh_cursor_init_no_alloc(cursor, context, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
 }
 
 // The walk did not capture this context: it is in a signal handler, or of a suspended thread.
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
     (void)from_signal_handler;
-    return jl_unw_init_here(cursor, context, 0);
+    fh_context c;
+#ifdef _OS_DARWIN_
+    fh_context_from_thread_state(&c, (const void*)context);
+#else
+    fh_context_from_ucontext(&c, (const void*)context);
+#endif
+    return jl_unw_init_here(cursor, &c, 0);
 }
 
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
@@ -1530,7 +1533,7 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     if (!jl_ptr_demangle_available())
         return 0;
     __jmp_buf *_ctx = &mctx->__jmpbuf;
-    #if defined(_CPU_AARCH64_)
+    #if defined(_CPU_AARCH64_) && !defined(JL_USE_FRAMEHOP)
     // Only on aarch64-linux libunwind uses a different struct than system's one:
     // <https://github.com/libunwind/libunwind/blob/e63e024b72d35d4404018fde1a546fde976da5c5/include/libunwind-aarch64.h#L193-L205>.
     struct unw_sigcontext *mc = &c->uc_mcontext;

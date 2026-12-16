@@ -611,7 +611,7 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
     if (!jl_thread_suspend_and_get_state2(tid, &state)) {
         return 0;
     }
-    *ctx = *(unw_context_t*)&state;
+    *ctx = *(bt_context_t*)&state;
     return 1;
 }
 
@@ -1001,7 +1001,7 @@ void jl_profile_thread_mach(int tid)
         _dyld_atfork_prepare(); // briefly acquire the dlsym lock
     host_thread_state_t state;
     int valid_thread = jl_thread_suspend_and_get_state2(tid, &state);
-    unw_context_t *uc = (unw_context_t*)&state;
+    bt_context_t *uc = (bt_context_t*)&state;
     if (_dyld_atfork_prepare != NULL && _dyld_atfork_parent != NULL)
         _dyld_atfork_parent(); // quickly release the dlsym lock
     if (_dyld_dlopen_atfork_prepare != NULL && _dyld_dlopen_atfork_parent != NULL)
