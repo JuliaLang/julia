@@ -510,6 +510,12 @@ end
     @test X == Xv
     X2 = get(A, Vector{Int}[[2:4;], [9:-2:-13;]], 0)
     @test X == X2
+    # a tuple of index vectors, or of vectors and ranges (#64281)
+    @test get(A, ([2:4;], [9:-2:-13;]), 0) == X
+    @test get(A, (2:4, [9:-2:-13;]), 0) == X
+    @test get(A, ([2:4;], 9:-2:-13), 0) == X
+    @test get(A, (view([1, 3, 5], 1:3), [8]), 0) == reshape([22, 24, 0], 3, 1)
+    @test get(A, (Int[], [1]), 0) == zeros(Int, 0, 1)
 end
 @testset "arrays as dequeues" begin
     l = Any[1]

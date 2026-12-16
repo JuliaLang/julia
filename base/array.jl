@@ -3045,6 +3045,19 @@ function indcopy(sz::Dims, I::Tuple{Vararg{RangeIndex}})
     dst, src
 end
 
+# a tuple that also has index vectors, e.g. from `get(A, ([1, 2], [2, 3]), default)`
+function indcopy(sz::Dims, I::Tuple{Vararg{Union{RangeIndex, AbstractVector{Int}}}})
+    n = length(I)
+    _s = sz[n]
+    for i = n+1:length(sz)
+        _s *= sz[i]
+    end
+    s = _s
+    dst = ntuple(i-> _findin(I[i], i < n ? (1:sz[i]) : (1:s)), n)
+    src = ntuple(i-> I[i][dst[i]], n)
+    dst, src
+end
+
 ## Filter ##
 
 """
