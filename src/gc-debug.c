@@ -512,13 +512,13 @@ void jl_gc_debug_print(void)
 
 // a list of tasks for conservative stack scan during gc_scrub
 static arraylist_t jl_gc_debug_tasks;
-static pthread_mutex_t gc_debug_tasks_lock = PTHREAD_MUTEX_INITIALIZER;
+static jl_mutex_t gc_debug_tasks_lock;
 
 void gc_scrub_record_task(jl_task_t *t)
 {
-    pthread_mutex_lock(&gc_debug_tasks_lock);
+    JL_LOCK_NOGC(&gc_debug_tasks_lock);
     arraylist_push(&jl_gc_debug_tasks, t);
-    pthread_mutex_unlock(&gc_debug_tasks_lock);
+    JL_UNLOCK_NOGC(&gc_debug_tasks_lock);
 }
 
 JL_NO_ASAN static void gc_scrub_range(char *low, char *high)
@@ -589,11 +589,10 @@ static void gc_scrub_task(jl_task_t *ta)
 
 void gc_scrub(void)
 {
-    pthread_mutex_lock(&gc_debug_tasks_lock);
+    // Parallel marking has finished, so no threads can append to the list.
     for (size_t i = 0; i < jl_gc_debug_tasks.len; i++)
         gc_scrub_task((jl_task_t*)jl_gc_debug_tasks.items[i]);
     jl_gc_debug_tasks.len = 0;
-    pthread_mutex_unlock(&gc_debug_tasks_lock);
 }
 // GC_TIME || GC_FINAL_STATS
 
@@ -887,6 +886,7 @@ void jl_gc_debug_init(void)
         gc_debug_alloc_init(&jl_gc_debug_env.pool, "POOL");
         gc_debug_alloc_init(&jl_gc_debug_env.other, "OTHER");
         gc_debug_alloc_init(&jl_gc_debug_env.print, "PRINT");
+        JL_MUTEX_INIT(&gc_debug_tasks_lock, "gc_debug_tasks_lock");
         arraylist_new(&jl_gc_debug_tasks, 0);
     }
 

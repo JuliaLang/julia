@@ -114,10 +114,8 @@ static inline uintptr_t RoundDownTo(uintptr_t x, uintptr_t boundary) {
   return x & ~(boundary - 1);
 }
 void ForEachMappedRegion(struct link_map *map, void (*cb)(const volatile void *, uintptr_t)) {
-#if !defined(_OS_FREEBSD_)
   typedef ElfW(Phdr) Elf_Phdr;
   typedef ElfW(Ehdr) Elf_Ehdr;
-#endif
   char *base = (char *)map->l_addr;
   Elf_Ehdr *ehdr = (Elf_Ehdr *)base;
   char *phdrs = base + ehdr->e_phoff;

@@ -44,7 +44,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#ifdef _OS_LINUX_
+#if defined(_OS_LINUX_) || defined(_OS_DARWIN_)
 JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t p) JL_NOTSAFEPOINT;
 #endif
@@ -55,25 +55,15 @@ static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
 {
     return jl_ptr_demangle((uintptr_t)(*buf)[0].__jmpbuf[JB_RSP]);
 }
-#elif defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
-/*
- * jmpbuf layout:    see libplatform/src/setjmp/arm64/setjmp.s
- * pointer mangling: see xnu/libsyscall/os/tsd.h
- */
-static inline uintptr_t demangle_ptr(uintptr_t var)
-{
-    uintptr_t token, out;
-    asm ("mrs %0, TPIDRRO_EL0\n\t"
-         "bic %0, %0, #7\n\t"
-         "ldr %0, [%0, #56]\n\t"
-         "eor %1, %2, %0"
-         : "=&r"(token), "=r"(out)
-         : "r"(var));
-    return out;
-}
+#elif defined(_OS_DARWIN_) && (defined(_CPU_AARCH64_) || defined(_CPU_X86_64_))
 static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
 {
-    return demangle_ptr(((uintptr_t*)buf)[12]);
+    // See the Darwin setjmp layouts in stackwalk.c.
+#ifdef _CPU_AARCH64_
+    return jl_ptr_demangle(((uintptr_t*)buf)[12]);
+#else
+    return jl_ptr_demangle(((uintptr_t*)buf)[2]);
+#endif
 }
 #else
 #error Need to implement jmpbuf_sp for this architecture

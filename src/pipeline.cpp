@@ -163,10 +163,9 @@ namespace {
                 // Opts.UseAfterScope = CodeGenOpts.SanitizeAddressUseAfterScope;
                 // Opts.UseAfterReturn = CodeGenOpts.getSanitizeAddressUseAfterReturn();
                 // MPM.addPass(RequireAnalysisPass<ASanGlobalsMetadataAnalysis, Module>());
-#if defined(_CPU_AARCH64_)
-                // Disable ASAN module ctor/dtor which register globals - not compatible
-                // with JITLink on ARM64 due to Page21 relocation range limits.
-                // Stack/heap/use-after-free detection still works.
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+                // ASAN global registration can exceed JITLink's PAGE21 relocation
+                // range on Darwin ARM64. Keep stack and heap instrumentation.
                 MPM.addPass(AddressSanitizerPass(AddressSanitizerOptions(), true, false,
                                                  AsanDtorKind::None, AsanCtorKind::None));
 #else

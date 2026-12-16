@@ -163,8 +163,6 @@ else
     "-shared"
 end
 
-isasanbuild() = ccall(:jl_is_asanbuild, Cint, ()) == 1
-
 libdir() = abspath(Sys.BINDIR, Base.LIBDIR)
 private_libdir() = abspath(Sys.BINDIR, Base.PRIVATE_LIBDIR)
 if Sys.iswindows()
@@ -244,12 +242,12 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         append!(crtend,   String[_find_static("crtendS.o"), _find_static("crtn.o")])
     end
 
-    # When built with ASAN on macOS, link against the ASAN runtime
-    # (On Linux, ASAN symbols resolve from the Julia binary or standard paths)
-    # The ASAN runtime is installed to Julia's lib directory by deps/sanitizers.mk
+    # Images instrumented for ASAN must link the Darwin runtime dylib, which
+    # deps/sanitizers.mk installs into the lib directory. On Linux, the main
+    # executable provides the runtime callbacks.
     @static if Sys.isapple()
-        if isasanbuild()
-            LIBS = (LIBS..., "-lclang_rt.asan_osx_dynamic")
+        if Base.JLOptions().target_sanitize_address != 0
+            push!(LIBS, "-lclang_rt.asan_osx_dynamic")
         end
     end
 

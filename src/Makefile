@@ -443,7 +443,7 @@ $(build_shlibdir)/libccalltest.$(SHLIB_EXT): $(SRCDIR)/ccalltest.c
 	@$(call PRINT_LINK, $(call link-dll,$@.tmp, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared, \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared, \
 		$@.tmp.o))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalltest.$(SHLIB_EXT) $@.tmp
@@ -466,7 +466,7 @@ $(build_shlibdir)/libccalllazyfoo.$(SHLIB_EXT): $(SRCDIR)/ccalllazyfoo.c
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazyfoo.$(SHLIB_EXT)), \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazyfoo.$(SHLIB_EXT)), \
 		$@.tmp.o))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalllazyfoo.$(SHLIB_EXT) $@
@@ -476,7 +476,7 @@ $(build_shlibdir)/libccalllazybar.$(SHLIB_EXT): $(SRCDIR)/ccalllazybar.c $(build
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) -lccalllazyfoo $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazybar.$(SHLIB_EXT)), \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazybar.$(SHLIB_EXT)), \
 		$@.tmp.o -lccalllazyfoo))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalllazybar.$(SHLIB_EXT) $@
@@ -486,7 +486,7 @@ $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvmcalltest.cpp $(LLV
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) $(CG_LLVMLINK) $(WIN_LD_STDCXX) $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CXX) $(LDFLAGS) -shared $(COMMON_LIBPATHS), \
+		$(CXX) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS), \
 		$@.tmp.o $(CG_LLVMLINK) -lpthread))
 	@rm -f $@.tmp.o
 
