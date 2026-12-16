@@ -863,13 +863,11 @@ const owner_swap_ci = let interp = OwnerSwapInterp()
 end
 @test owner_swap_ci.owner === OwnerSwapInterp
 @test invoke(owner_swap_target, owner_swap_ci, 2) == 10
+# how many `:invoke`s of a `CodeInstance` that satisfies `pred` the optimized code of a call has
+count_invokes(pred, f, types) = count(stmt -> isexpr(stmt, :invoke) && pred(stmt.args[1]), code_typed1(f, types).code)
 owner_swap_wrapper(x::Int) = invoke(owner_swap_target, owner_swap_ci, x)
 @test Base.return_types(owner_swap_wrapper, (Int,)) == Any[Int]
-let src = code_typed1(owner_swap_wrapper, (Int,))
-    @test count(src.code) do @nospecialize stmt
-        isexpr(stmt, :invoke) && stmt.args[1] === owner_swap_ci
-    end == 1
-end
+@test count_invokes(ci -> ci === owner_swap_ci, owner_swap_wrapper, (Int,)) == 1
 @test owner_swap_wrapper(2) == 10
 # Whether the runtime can run a foreign-owned `CodeInstance` depends on its owner having
 # given it code, not on the arguments: unlike a native one the call is neither nothrow
@@ -879,11 +877,7 @@ end
 @test !Compiler.is_consistent(Base.infer_effects(owner_swap_wrapper, (Int,)))
 owner_swap_offset(x::Int, y::Int) = invoke(owner_swap_target, owner_swap_ci, x) + y
 owner_swap_const(y::Int) = owner_swap_offset(2, y)
-let src = code_typed1(owner_swap_const, (Int,))
-    @test count(src.code) do @nospecialize stmt
-        isexpr(stmt, :invoke) && stmt.args[1] === owner_swap_ci
-    end == 1
-end
+@test count_invokes(ci -> ci === owner_swap_ci, owner_swap_const, (Int,)) == 1
 @test owner_swap_const(0) == 10
 
 # A foldable wrapper can trigger semi-concrete evaluation of the `:invoke` even
@@ -1025,6 +1019,10 @@ end
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
 end
+# Define `sig` as such a method, written out above: one without a body of its own, which
+# `Core.GeneratedFunctionTransform(gen)` generates.
+gft_method(gen, sig::Expr) = @eval $(Expr(:function, sig, Expr(:block,
+    Expr(:meta, :generated_only), Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))))
 gft_target(x::Int) = owner_swap_leaf(x) * 10
 @test gft_target(2) == 30
 @test gft_overdub(gft_target, 2) == 10
@@ -1034,11 +1032,7 @@ gft_folded(y::Int) = gft_offset(2, y)
 @test gft_folded(-8) == 2
 gft_caller(x::Int) = gft_overdub(gft_target, x) + 1
 @test Base.return_types(gft_caller, (Int,)) == Any[Int]
-let src = code_typed1(gft_caller, (Int,))
-    @test count(src.code) do @nospecialize stmt
-        isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance && stmt.args[1].owner === OwnerSwapInterp
-    end == 1
-end
+@test count_invokes(ci -> ci isa CodeInstance && ci.owner === OwnerSwapInterp, gft_caller, (Int,)) == 1
 @test gft_caller(2) == 11
 gft_target(x::Int) = owner_swap_leaf(x) * 100
 @test gft_overdub(gft_target, 2) == 100
@@ -1071,36 +1065,21 @@ let src = code_typed1(gft_va_caller, (Int,))
     end
 end
 # a fixed-arity generated method works the same way
-@eval function gft_overdub_fixed(f, x)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_overdub_fixed(f, x)))
 @test gft_overdub_fixed(gft_target, 2) == 100
 # an anonymous argument has no slot name to reuse; the others keep theirs
-@eval function gft_overdub_anon(f, ::Int)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_overdub_anon(f, ::Int)))
 @test gft_overdub_anon(gft_target, 2) == 100
 @test only(code_lowered(gft_overdub_anon, (typeof(gft_target), Int))).slotnames == [Symbol("#self#"), :f, Symbol("#unused2")]
 @test only(code_lowered(gft_overdub, (typeof(gft_target), Int))).slotnames == [Symbol("#self#"), :f, :args]
-@eval function gft_overdub_clash(f, var"#unused3", ::Int)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_overdub_clash(f, var"#unused3", ::Int)))
 @test_throws "is reserved" gft_overdub_clash(gft_va, 2, 3)
 # static parameters and a `Type` callee
-@eval function gft_overdub_sp(f, x::T) where {T<:Integer}
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_overdub_sp(f, x::T) where {T<:Integer}))
 @test gft_overdub_sp(gft_target, 2) == 100
 @test gft_overdub_sp(Float64, 2) === 2.0
 # when the varargs are the only argument, the callee is the first of them
-@eval function gft_va_only(args...)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_va_only(args...)))
 @test gft_va_only(gft_target, 2) == 100
 @test gft_va_only(gft_va) == -1
 @test gft_va_only(gft_va, 5, 2, 3) == 10
@@ -1126,10 +1105,7 @@ for (name, gen) in ((:gft_bad_type, (world::UInt) -> world),
                     (:gft_bad_codegen, (world::UInt) -> GFTNoCodegenInterp(; world)),
                     (:gft_bad_owner, (world::UInt) -> GFTNativeOwnerInterp(; world)),
                     (:gft_bad_world, (world::UInt) -> OwnerSwapInterp(; world = world - 1)))
-    @eval function $name(f, args...)
-        $(Expr(:meta, :generated_only))
-        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
-    end
+    gft_method(gen, :($name(f, args...)))
 end
 @test_throws "Expected AbstractInterpreter" gft_bad_type(gft_target, 2)
 @test_throws "must define a `Compiler.codegen_cache`" gft_bad_codegen(gft_target, 2)
@@ -1139,10 +1115,7 @@ gft_owner_target(x::Int) = owner_swap_leaf(x) * 10
 @test_throws "must define a `Compiler.cache_owner`" gft_bad_owner(gft_owner_target, 2)
 @test gft_owner_target(2) == 30
 # keyword arguments are refused: the method holding the body receives them first
-@eval function gft_overdub_kw(f, args...; k = 1)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> OwnerSwapInterp(; world))))
-end
+gft_method((world::UInt) -> OwnerSwapInterp(; world), :(gft_overdub_kw(f, args...; k = 1)))
 @test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2)
 @test_throws "keyword arguments are not supported" gft_overdub_kw(gft_target, 2; k = 3)
 # recursion through the generated method: the code of one callee reaches the generated
@@ -1246,10 +1219,7 @@ function gft_yield_factory(world::UInt)
     end
     return GFTYieldInterp(; world)
 end
-@eval function gft_yield_overdub(f, args...)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gft_yield_factory)))
-end
+gft_method(gft_yield_factory, :(gft_yield_overdub(f, args...)))
 gft_yield_t1(x::Int) = 7x + 1
 gft_yield_t2(x::Int) = 5x + 2
 gft_yield_caller1(x) = gft_yield_overdub(gft_yield_t1, x)
@@ -1269,10 +1239,7 @@ const gft_shared_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::KeyedOwnerInterp) = gft_shared_codegen
 gft_shared_owner(world::UInt) = KeyedOwnerInterp(gft_shared_owner; world)
 for (name, gen) in ((:gft_named, gft_shared_owner), (:gft_wrapped, world -> gft_shared_owner(world)))
-    @eval function $name(f, x)
-        $(Expr(:meta, :generated_only))
-        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
-    end
+    gft_method(gen, :($name(f, x)))
 end
 let types = (typeof(keyed_owner_target), Int)
     ci = only(only(code_lowered(gft_named, types)).edges)
@@ -1312,10 +1279,7 @@ gft_factory_define()
 @newinterp GFTHistoryInterp
 const gft_history_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::GFTHistoryInterp) = gft_history_codegen
-@eval function gft_history(f, x)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTHistoryInterp(; world))))
-end
+gft_method((world::UInt) -> GFTHistoryInterp(; world), :(gft_history(f, x)))
 gft_early(x::Int) = x + 1
 gft_old_first(x::Int) = x + 1
 gft_new_first(x::Int) = x + 1
@@ -1358,10 +1322,7 @@ function Compiler.codegen_cache(::GFTRaceInterp)
     end
     return gft_race_codegen
 end
-@eval function gft_race_overdub(f, args...)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTRaceInterp(; world))))
-end
+gft_method((world::UInt) -> GFTRaceInterp(; world), :(gft_race_overdub(f, args...)))
 gft_race_target(x::Int) = x * 3
 gft_race_armed[] = true
 @test gft_race_overdub(gft_race_target, 2) == 6 # in the world it was called in
@@ -1380,10 +1341,7 @@ const gft_ext_derivations = Ref(0)
 gft_ext_leaf(x::Float64) = 3x
 
 # the code derived for a recursive function calls the generated method for that function
-@eval function gft_ext_rec(f, x::Float64)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
-end
+gft_method((world::UInt) -> GFTExtInterp(; world), :(gft_ext_rec(f, x::Float64)))
 gft_ext_rec_target(x::Float64) = x <= 0.0 ? 0.0 : gft_ext_rec_target(x - 1.0) + 1.0
 # stands for the code a tool derives from `gft_ext_rec_target`
 function gft_ext_rec_derived(f, x::Float64)
@@ -1393,10 +1351,7 @@ function gft_ext_rec_derived(f, x::Float64)
 end
 
 # every other call is left to the default
-@eval function gft_ext_overdub(f, args...)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtInterp(; world))))
-end
+gft_method((world::UInt) -> GFTExtInterp(; world), :(gft_ext_overdub(f, args...)))
 
 function Compiler.generate_transformed_body(interp::GFTExtInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     gft_ext_calls[] += 1
@@ -1476,15 +1431,9 @@ for (name, gen) in ((:gft_ext_bad_codegen, (world::UInt) -> GFTExtBadInterp(:noc
                     (:gft_ext_bad_world, (world::UInt) -> GFTExtBadInterp(; world = world - 1)),
                     (:gft_ext_bad_expr, (world::UInt) -> GFTExtBadInterp(:expr; world)),
                     (:gft_ext_bad_body, (world::UInt) -> GFTExtBadInterp(; world)))
-    @eval function $name(f, x)
-        $(Expr(:meta, :generated_only))
-        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
-    end
+    gft_method(gen, :($name(f, x)))
 end
-@eval function gft_ext_bad_kw(f, x; k = 1)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtBadInterp(; world))))
-end
+gft_method((world::UInt) -> GFTExtBadInterp(; world), :(gft_ext_bad_kw(f, x; k = 1)))
 @test_throws "must define a `Compiler.codegen_cache`" gft_ext_bad_codegen(gft_ext_target, 3.0)
 @test_throws "must define a `Compiler.cache_owner`" gft_ext_bad_owner(gft_ext_target, 3.0)
 @test_throws "returned an interpreter for world" gft_ext_bad_world(gft_ext_target, 3.0)
@@ -1502,10 +1451,7 @@ Compiler.codegen_cache(::GFTSourceInterp) = gft_ext_codegen
 const gft_source_mode = Ref(:forward)
 gft_source_leaf(x::Int) = x + 1
 gft_source_derived(f, x::Int) = f(x) + 100
-@eval function gft_source(f, x)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTSourceInterp(gft_source_mode[]; world))))
-end
+gft_method((world::UInt) -> GFTSourceInterp(gft_source_mode[]; world), :(gft_source(f, x)))
 function Compiler.generate_transformed_body(interp::GFTSourceInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     interp.meta === :ir || return Compiler.ForwardedCall()
     ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_source_derived),genargs[2:end]...})
@@ -1534,10 +1480,7 @@ const gft_ir_codegen = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::Union{GFTIRInterp,GFTPrivateIRInterp}) = gft_ir_codegen
 const gft_ir_derivations = Ref(0)
 struct GFTIRRule end
-@eval function (rule::GFTIRRule)(x::Float64, y::Float64)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTIRInterp(; world))))
-end
+gft_method((world::UInt) -> GFTIRInterp(; world), :((rule::GFTIRRule)(x::Float64, y::Float64)))
 gft_ir_leaf(x::Float64) = 2x
 @noinline gft_ir_callee(x::Float64) = x + 1.0
 gft_ir_source(x::Float64, y::Float64) = gft_ir_leaf(x) + y
@@ -1627,10 +1570,7 @@ for (name, gen) in ((:gft_ir_bad_arity, (world::UInt) -> GFTIRInterp(:arity; wor
                     (:gft_ir_bad_vector, (world::UInt) -> GFTIRInterp(:vector; world)),
                     (:gft_ir_bad_trailing, (world::UInt) -> GFTIRInterp(:trailing; world)),
                     (:gft_ir_bad_notedge, (world::UInt) -> GFTIRInterp(:notedge; world)))
-    @eval function $name(x::Float64, y::Float64)
-        $(Expr(:meta, :generated_only))
-        $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(gen)))
-    end
+    gft_method(gen, :($name(x::Float64, y::Float64)))
 end
 @test_throws "takes 2 arguments" gft_ir_bad_arity(3.0, 1.0)
 @test_throws "must return a `ForwardedCall`" gft_ir_bad_result(3.0, 1.0)
@@ -1646,10 +1586,7 @@ function gft_private_factory(world::UInt)
     return GFTPrivateIRInterp(; world)
 end
 Compiler.cache_owner(::GFTPrivateIRInterp) = gft_private_factory
-@eval function gft_private(x::Float64, y::Float64)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> gft_private_factory(world))))
-end
+gft_method(world -> gft_private_factory(world), :(gft_private(x::Float64, y::Float64)))
 let mi = Base.method_instance(gft_private, (Float64, Float64)), interp = GFTPrivateIRInterp()
     ir, rt = Compiler.typeinf_ircode(interp, mi, nothing)
     @test rt === Tuple{Float64,Float64}
@@ -1704,10 +1641,7 @@ Compiler.codegen_cache(::GFTStaleInterp) = gft_ir_codegen
 gft_stale_source(x::Int) = gft_stale_good(x)
 @noinline gft_stale_throw(x::Int) = x > 0 ? error("boom") : x
 struct GFTStaleRule end
-@eval function (rule::GFTStaleRule)(x::Int)
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> GFTStaleInterp(; world))))
-end
+gft_method(world -> GFTStaleInterp(; world), :((rule::GFTStaleRule)(x::Int)))
 function Compiler.generate_transformed_body(interp::GFTStaleInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     ir, edges = Compiler.get_transform_input(interp, Tuple{typeof(gft_stale_source),Int})
     ir.argtypes[1] = genargs[1]
@@ -1731,10 +1665,7 @@ end
 Compiler.method_table(interp::GFTOptInterp) = Compiler.OverlayMethodTable(interp.world, GFT_IR_MT)
 Compiler.codegen_cache(::GFTOptInterp) = gft_ir_codegen
 struct GFTOptRule{F} end
-@eval function (rule::GFTOptRule{F})(x, flag) where F
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> GFTOptInterp(; world))))
-end
+gft_method(world -> GFTOptInterp(; world), :((rule::GFTOptRule{F})(x, flag) where F))
 function Compiler.generate_transformed_body(interp::GFTOptInterp, world::UInt, method::Method, @nospecialize(args::Tuple))
     F, R, X, B = args
     ir, edges = Compiler.get_transform_input(interp, Tuple{F,X,B})

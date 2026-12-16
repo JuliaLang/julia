@@ -2465,75 +2465,70 @@ precompile_test_harness("GeneratedFunctionTransform extension") do load_path
     # the precompiled caller inlines its IR, a new caller after load uses it without
     # deriving the code again, and invalidating one of its edges regenerates the body.
     newinterp_path = abspath(joinpath(@__DIR__, "../Compiler/test/newinterp.jl"))
-    returns_ir = """
-        ir, edges = Compiler.get_transform_input(interp, sig)
-        DERIVED[] += 1
-        ir.argtypes[1] = Rule
-        return ir, edges
+    pkg = "GFTExtensionIR"
+    write(joinpath(load_path, "$pkg.jl"),
         """
-    let pkg = "GFTExtensionIR"
-        write(joinpath(load_path, "$pkg.jl"),
-            """
-            module $pkg
-            import Base.Compiler: Compiler
-            using Core: CodeInstance, CodeInfo
-            include($(repr(newinterp_path)))
-            @newinterp GFTExtensionInterp
-            const CODEGEN = IdDict{CodeInstance,CodeInfo}()
-            Compiler.codegen_cache(::GFTExtensionInterp) = CODEGEN
-            const GEN_CALLS = Ref(0)
-            const DERIVED = Ref(0)
-            leaf(x::Float64) = 2x
-            struct Rule end
-            struct RuleImpl end # stands for the code a tool derives
-            (::RuleImpl)(x::Float64) = (leaf(x) + 1.0, 100.0 * x)
-            function Compiler.generate_transformed_body(interp::GFTExtensionInterp, world::UInt, method::Method,
-                                                        @nospecialize(genargs::Tuple))
-                GEN_CALLS[] += 1
-                sig = Tuple{RuleImpl,Float64}
-                $returns_ir
-            end
-            @eval function (rule::Rule)(x::Float64)
-                \$(Expr(:meta, :generated_only))
-                \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtensionInterp(; world))))
-            end
-            caller(x::Float64) = Rule()(x)[1] + 0.5
-            precompile(caller, (Float64,))
-            end
-            """)
-        Base.compilecache(Base.PkgId(pkg))
-        @eval using $(Symbol(pkg))
-        M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
-        invokelatest() do
-            @test M.GEN_CALLS[] == 1 # generated once while precompiling
-            mi = only(Base.specializations(only(methods(M.Rule()))))
-            ci = check_presence(mi, M.GFTExtensionInterp)
-            @test ci !== nothing
-            callerci = check_presence(only(Base.specializations(only(methods(M.caller)))), nothing)
-            @test callerci !== nothing
-            src = callerci.inferred
-            src isa String && (src = Base._uncompressed_ir(callerci, src))
-            @test src isa Core.CodeInfo
-            # With no remaining invoke the image need only carry the IR.
-            @test ci.inferred !== nothing
-            @test !any(stmt -> Meta.isexpr(stmt, :invoke), src.code)
-            @test invokelatest(M.caller, 3.0) === 7.5
-            @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated
-            # The owner can still read the derived IR from the image, without the stub.
-            ir, rt = Base.Compiler.typeinf_ircode(M.GFTExtensionInterp(), mi, nothing)
-            @test rt === Tuple{Float64,Float64}
-            @test any(stmt -> Meta.isexpr(stmt, :call) && 100.0 in stmt.args, ir.stmts.stmt)
-            @test M.GEN_CALLS[] == 1
-            # a new caller needs a body again; it uses the code the image carries
-            caller2 = Core.eval(M, :(caller2(x::Float64) = Rule()(x)[2]))
-            @test invokelatest(caller2, 3.0) === 300.0
-            @test M.DERIVED[] == 1
-            gen_calls = M.GEN_CALLS[]
-            Core.eval(M, :(leaf(x::Float64) = 3x))
-            @test invokelatest(M.caller, 3.0) === 10.5
-            @test M.GEN_CALLS[] == gen_calls + 1
-            @test M.DERIVED[] == 2
+        module $pkg
+        import Base.Compiler: Compiler
+        using Core: CodeInstance, CodeInfo
+        include($(repr(newinterp_path)))
+        @newinterp GFTExtensionInterp
+        const CODEGEN = IdDict{CodeInstance,CodeInfo}()
+        Compiler.codegen_cache(::GFTExtensionInterp) = CODEGEN
+        const GEN_CALLS = Ref(0)
+        const DERIVED = Ref(0)
+        leaf(x::Float64) = 2x
+        struct Rule end
+        struct RuleImpl end # stands for the code a tool derives
+        (::RuleImpl)(x::Float64) = (leaf(x) + 1.0, 100.0 * x)
+        function Compiler.generate_transformed_body(interp::GFTExtensionInterp, world::UInt, method::Method,
+                                                    @nospecialize(genargs::Tuple))
+            GEN_CALLS[] += 1
+            ir, edges = Compiler.get_transform_input(interp, Tuple{RuleImpl,Float64})
+            DERIVED[] += 1
+            ir.argtypes[1] = Rule
+            return ir, edges
         end
+        @eval function (rule::Rule)(x::Float64)
+            \$(Expr(:meta, :generated_only))
+            \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> GFTExtensionInterp(; world))))
+        end
+        caller(x::Float64) = Rule()(x)[1] + 0.5
+        precompile(caller, (Float64,))
+        end
+        """)
+    Base.compilecache(Base.PkgId(pkg))
+    @eval using $(Symbol(pkg))
+    M = invokelatest(getglobal, @__MODULE__, Symbol(pkg))
+    invokelatest() do
+        @test M.GEN_CALLS[] == 1 # generated once while precompiling
+        mi = only(Base.specializations(only(methods(M.Rule()))))
+        ci = check_presence(mi, M.GFTExtensionInterp)
+        @test ci !== nothing
+        callerci = check_presence(only(Base.specializations(only(methods(M.caller)))), nothing)
+        @test callerci !== nothing
+        src = callerci.inferred
+        src isa String && (src = Base._uncompressed_ir(callerci, src))
+        @test src isa Core.CodeInfo
+        # With no remaining invoke the image need only carry the IR.
+        @test ci.inferred !== nothing
+        @test !any(stmt -> Meta.isexpr(stmt, :invoke), src.code)
+        @test invokelatest(M.caller, 3.0) === 7.5
+        @test M.GEN_CALLS[] == 1 # the precompiled body was used, not regenerated
+        # The owner can still read the derived IR from the image, without the stub.
+        ir, rt = Base.Compiler.typeinf_ircode(M.GFTExtensionInterp(), mi, nothing)
+        @test rt === Tuple{Float64,Float64}
+        @test any(stmt -> Meta.isexpr(stmt, :call) && 100.0 in stmt.args, ir.stmts.stmt)
+        @test M.GEN_CALLS[] == 1
+        # a new caller needs a body again; it uses the code the image carries
+        caller2 = Core.eval(M, :(caller2(x::Float64) = Rule()(x)[2]))
+        @test invokelatest(caller2, 3.0) === 300.0
+        @test M.DERIVED[] == 1
+        gen_calls = M.GEN_CALLS[]
+        Core.eval(M, :(leaf(x::Float64) = 3x))
+        @test invokelatest(M.caller, 3.0) === 10.5
+        @test M.GEN_CALLS[] == gen_calls + 1
+        @test M.DERIVED[] == 2
     end
 end
 
