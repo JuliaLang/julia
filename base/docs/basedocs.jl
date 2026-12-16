@@ -4327,16 +4327,12 @@ The body is produced by `Compiler.generate_transformed_body(interp, world, metho
 An interpreter that needs code the default cannot produce, for example code derived from
 `f` that takes other arguments or returns more than `f` does, adds a method to that
 function for its own type. Such a method returns typed IR (`Compiler.IRCode`) of the
-specialization of the generated method itself, together with the edges only it knows. The
-compiler types the statements left to it, optimizes the IR, and publishes it as a
-`CodeInstance` owned by `Compiler.cache_owner(interp)` on that specialization, with the
-return type and effects it finds, as it publishes inferred code; the body `invoke`s it
-with the method's own arguments, so the generated method need not take the function to
-call first. For a specialization it leaves to the default, the method returns
-`Compiler.ForwardedCall()`. The code is stored on the generated method's own
-specialization and nowhere else because inference takes all code stored for one
-`MethodInstance` and owner to be the same function. Callers trust the types and flags of
-the IR. See the documentation of that function for what such a method must ensure.
+specialization of the generated method itself with its edges, or
+`Compiler.ForwardedCall()` for a specialization it leaves to the default. The compiler
+optimizes the IR and publishes it as a `CodeInstance` owned by
+`Compiler.cache_owner(interp)` on that specialization, and the body `invoke`s it with the
+method's own arguments, so the generated method need not take the function to call
+first. See the documentation of that function for what such a method must ensure.
 
 Inference caches the code of `ci` independently of the body that invokes it. It can
 request the body again without deriving the code again. Invalidating `ci`, for example
@@ -4371,13 +4367,10 @@ compiles. A generated body depends on `ci` and on nothing else, so:
   get the new one, whether or not `cache_owner` changed with it. To apply a changed
   transformation everywhere, redefine the generated method: that invalidates all of its
   specializations.
-- While the body of a specialization is generated, the thread holds a reservation of
-  that specialization, and a request for the same body on that thread throws instead of
-  generating it again. A reservation belongs to a thread, not to a task: if a method of
-  the interpreter switches tasks, for example by waiting for a lock, another task that
-  runs on that thread meanwhile and needs the same body gets that error. A tool must not
-  let two of its tasks transform on one thread at once. `gen` runs before the reservation
-  is taken and may switch tasks.
+- While the body of a specialization is generated, the thread, not the task, holds a
+  reservation of that specialization (see `Compiler.generate_transformed_body`). A tool
+  must not let two of its tasks transform on one thread at once. `gen` runs before the
+  reservation is taken and may switch tasks.
 
 Generating a body may lead back to a request for the same body: with a method added to
 `Compiler.generate_transformed_body`, the code derived for a recursive function may
@@ -4391,12 +4384,6 @@ A forwarded call makes no such cycle, with the default or when a method returns
 method, it is given the call `f(args...)` as the body and infers it in its own run, where
 a call that leads back to a function being inferred, as with mutually recursive
 functions, is typed as any recursive call is.
-
-Each specialization is generated independently, in the world of the request that finds
-no valid body for it. A tool that derives several functions from one, such as a forward
-and a reverse pass, must carry whatever they have to agree on in the types of the values
-passed between them, so that a value made by code derived earlier never meets code
-derived again in a later world.
 
 # Limitations
 

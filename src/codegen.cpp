@@ -2269,8 +2269,7 @@ public:
     jl_noaliascache_t aliasscope_cache;
     jl_aliascache_t alias_cache;
     jl_method_instance_t *linfo = NULL;
-    jl_code_instance_t *codeinst = NULL; // being emitted, if known
-    jl_value_t *owner = jl_nothing; // of the CodeInstance being emitted
+    jl_code_instance_t *codeinst = NULL; // being emitted, if known (native otherwise)
     jl_value_t *rettype = NULL;
     jl_code_info_t *source = NULL;
     jl_array_t *code = NULL;
@@ -6516,7 +6515,7 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
             // another owner are not, not even with each other, so only the CodeInstance
             // being emitted is this function.
             jl_value_t *owner = ((jl_code_instance_t*)ci)->owner;
-            self = jl_is_native_ci_owner(owner) ? jl_is_native_ci_owner(ctx.owner) : ci == (jl_value_t*)ctx.codeinst;
+            self = jl_is_native_ci_owner(owner) ? !ctx.codeinst || jl_is_native_ci_owner(ctx.codeinst->owner) : ci == (jl_value_t*)ctx.codeinst;
         }
         if (self) {
             // handle self-recursion specially (TODO: assuming ci is a valid invoke for mi?)
@@ -9512,10 +9511,7 @@ static jl_llvm_functions_t
 
     ctx.module = jl_is_method(lam->def.method) ? lam->def.method->module : lam->def.module;
     ctx.linfo = lam;
-    if (codeinst) {
-        ctx.codeinst = codeinst;
-        ctx.owner = codeinst->owner;
-    }
+    ctx.codeinst = codeinst;
     ctx.name = name_from_method_instance(lam);
     size_t nreq = src->nargs;
     int va = src->isva;

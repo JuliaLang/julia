@@ -781,21 +781,6 @@ static void set_staged_worlds(jl_code_info_t *src, size_t min_world, size_t max_
     src->max_world = has_edges && max_world > validated_world ? validated_world : max_world;
 }
 
-// A caller can refer to the method of an opaque closure in a PartialOpaque
-// lattice element. Keep that method's identity fixed for a given world.
-static int staged_needs_cache(jl_code_info_t *src) JL_NOTSAFEPOINT
-{
-    for (size_t i = 0; i < jl_array_nrows(src->code); ++i) {
-        jl_value_t *stmt = jl_array_ptr_ref(src->code, i);
-        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_new_opaque_closure_sym) {
-            if (jl_expr_nargs(stmt) >= 4 && jl_is_bool(jl_exprarg(stmt, 3)) && !jl_unbox_bool(jl_exprarg(stmt, 3)))
-                continue; // prohibited from sourcing PartialOpaque
-            return 1;
-        }
-    }
-    return 0;
-}
-
 // A GeneratedFunctionTransform may return the code it published directly to its
 // owner. All other requests, including ordinary reflection, get the lowered body.
 static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world,
@@ -808,11 +793,9 @@ static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, 
     // is read before the cache, so that a cached body capped before this world is seen capped.
     size_t validated_world = jl_atomic_load_acquire(&jl_world_counter);
     jl_code_instance_t *cache_ci = jl_atomic_load_relaxed(&mi->cache);
-    jl_code_instance_t *uninferred_ci = jl_cached_uninferred(cache_ci, world);
     // A stub cached by the runtime interpreter cannot answer an owner's request
-    // for the derived code on a private cache miss. Only reuse it if required.
-    if (owner && uninferred_ci && !staged_needs_cache((jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred)))
-        uninferred_ci = NULL;
+    // for the derived code on a private cache miss.
+    jl_code_instance_t *uninferred_ci = owner ? NULL : jl_cached_uninferred(cache_ci, world);
     if (uninferred_ci) {
         // The uninferred code is in `inferred`, but that is a bit of a misnomer here.
         // This is the cached output the generated function (or top-level thunk).
@@ -893,9 +876,26 @@ static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, 
         jl_resolve_definition_effects_in_ir((jl_array_t*)func->code, def->module, mi->sparam_vals, NULL, 1);
         ex = NULL;
 
-        needs_cache_for_correctness = staged_needs_cache(func);
-        if (needs_cache_for_correctness && jl_options.incremental && jl_generating_output())
-            jl_error("Impossible to correctly handle OpaqueClosure inside @generated returned during precompile process.");
+        // If this generated function has an opaque closure, cache it for
+        // correctness of method identity. In particular, other methods that call
+        // this method may end up referencing it in a PartialOpaque lattice element
+        // type. If the method identity were to change (for the same world age)
+        // in between invocations of this method, that return type inference would
+        // no longer be correct.
+        for (int i = 0; i < jl_array_nrows(func->code); ++i) {
+            jl_value_t *stmt = jl_array_ptr_ref(func->code, i);
+            if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_new_opaque_closure_sym) {
+                if (jl_expr_nargs(stmt) >= 4 && jl_is_bool(jl_exprarg(stmt, 3)) && !jl_unbox_bool(jl_exprarg(stmt, 3))) {
+                    // If this new_opaque_closure is prohibited from sourcing PartialOpaque,
+                    // there is no problem
+                    continue;
+                }
+                if (jl_options.incremental && jl_generating_output())
+                    jl_error("Impossible to correctly handle OpaqueClosure inside @generated returned during precompile process.");
+                needs_cache_for_correctness = 1;
+                break;
+            }
+        }
 
         edge_array = jl_is_array(func->edges) ? (jl_array_t*)func->edges : NULL;
         if (func->edges != jl_nothing && !jl_is_svec(func->edges) &&

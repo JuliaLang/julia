@@ -3,6 +3,8 @@
 # Implementation of `Core.GeneratedFunctionTransform`, reached from its call method in
 # Base through the `Compiler` module the interpreter belongs to.
 
+@noinline gft_error(args...) = throw(ArgumentError(LazyString("GeneratedFunctionTransform: ", args...)))
+
 # The signature of the generated method's specialization, `Tuple{typeof(self), argtypes...}`,
 # from what the runtime hands a generator: the values of the static parameters, then the
 # argument types, a trailing varargs packed in a tuple.
@@ -95,7 +97,7 @@ end
 # the lowered body we got, including when the factory chose a different owner.
 function maybe_stage_gft(interp::AbstractInterpreter, mi::MethodInstance)
     def = mi.def
-    def isa Method && hasgenerator(def) && def.generator isa Core.GeneratedFunctionTransform || return nothing
+    def isa Method && is_transform_generated(def) || return nothing
     owner = cache_owner(interp)
     is_native_owner(owner) && return nothing
     world = get_inference_world(interp)
@@ -123,23 +125,21 @@ function generated_function_transform_body(interp::AbstractInterpreter, world::U
                                            @nospecialize(genargs::Tuple), @nospecialize(requester=nothing))
     owner = cache_owner(interp)
     if codegen_cache(interp) === nothing
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the interpreter `", typeof(interp),
-            "` must define a `Compiler.codegen_cache`, so that the code it produces can be invoked")))
+        gft_error("the interpreter `", typeof(interp),
+            "` must define a `Compiler.codegen_cache`, so that the code it produces can be invoked")
     end
     if is_native_owner(owner)
         # its code would be cached as the native compiler's, and ordinary calls would run it
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the interpreter `", typeof(interp),
-            "` must define a `Compiler.cache_owner` other than the native compiler's")))
+        gft_error("the interpreter `", typeof(interp),
+            "` must define a `Compiler.cache_owner` other than the native compiler's")
     end
     if get_inference_world(interp) != world
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `gen(", world,
-            ")` returned an interpreter for world ", get_inference_world(interp))))
+        gft_error("`gen(", world, ")` returned an interpreter for world ", get_inference_world(interp))
     end
     if source.nkw != 0
         # the method holding the body of a method with keyword arguments receives their
         # values before the callee
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: keyword arguments are not supported (in ",
-            source, ")")))
+        gft_error("keyword arguments are not supported (in ", source, ")")
     end
     # Generating the body may request the same body again, for example when the code an
     # interpreter derives for a recursive function calls the generated method for that
@@ -163,13 +163,9 @@ function generated_function_transform_body(interp::AbstractInterpreter, world::U
         # is the call, which closes the cycle as a recursive call does.
         src = forwarded_call_body(interp, world, source, genargs)
     else
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body of ", mi,
-            " is requested while this thread is generating it")))
+        gft_error("the body of ", mi, " is requested while this thread is generating it")
     end
-    if !(src.min_world <= world <= src.max_world)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the body generated for ", source,
-            " is not valid in world ", world)))
-    end
+    src.min_world <= world <= src.max_world || gft_error("the body generated for ", source, " is not valid in world ", world)
     # The edges say nothing about which version of the tool ran. Don't use a new
     # body in an older world, or extend a historical lookup past the requested world.
     world < get_world_counter() && (src.max_world = world)
@@ -184,15 +180,17 @@ function generated_argnames(source::Method)
     for i in 1:length(argnames)
         argnames[i] === Symbol("#unused#") || continue
         name = Symbol("#unused", i - 1)
-        name in argnames && throw(ArgumentError(LazyString("GeneratedFunctionTransform: the argument name ", name, " is reserved")))
+        name in argnames && gft_error("the argument name ", name, " is reserved")
         argnames[i] = name
     end
     return argnames
 end
 
-# The arguments of a specialization of `source` from the one at `from` on, as expressions
-# over `argnames`.
-function generated_args(source::Method, @nospecialize(genargs::Tuple), argnames::Vector{Symbol}, from::Int)
+# The body of a specialization of `source` over its arguments from the one at `from` on,
+# `f, args...`: the call `f(args...)`, or `invoke(f, ci, args...)` of a given `ci`.
+function stub_body(world::UInt, source::Method, @nospecialize(genargs::Tuple), from::Int,
+                   ci::Union{CodeInstance,Nothing}, edges::SimpleVector, max_world::UInt)
+    argnames = generated_argnames(source)
     # the number of varargs is known, so each is spread out with `getfield`
     args = Any[argnames[from:end]...]
     if source.isva
@@ -201,21 +199,12 @@ function generated_args(source::Method, @nospecialize(genargs::Tuple), argnames:
             push!(args, Expr(:call, GlobalRef(Core, :getfield), vaslot, i))
         end
     end
-    return args
-end
-
-# The body `invoke(f, ci, args...)` of a specialization of `source`, where `f, args...` are
-# its arguments from the one at `from` on.
-function invoke_body(world::UInt, source::Method, @nospecialize(genargs::Tuple), ci::CodeInstance,
-                     valid_worlds::WorldRange, from::Int, edges::SimpleVector=Core.svec(ci))
-    argnames = generated_argnames(source)
-    args = generated_args(source, genargs, argnames, from)
-    body = Expr(:call, GlobalRef(Core, :invoke), args[1], ci, args[2:end]...)
+    ci === nothing || (args = Any[GlobalRef(Core, :invoke), args[1], ci, args[2:end]...])
     stub = Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())
-    src = stub(world, source, body)::CodeInfo
+    src = stub(world, source, Expr(:call, args...))::CodeInfo
     src.edges = edges
     src.min_world = world
-    src.max_world = min(ci.max_world, valid_worlds.max_world)
+    src.max_world = max_world
     return src
 end
 
@@ -225,10 +214,7 @@ function forwarded_callsig(source::Method, @nospecialize(genargs::Tuple))
     generated_argnames(source) # refuses a reserved argument name before anything is inferred
     sig = generated_signature(source, genargs)
     callsig = Tuple{sig.parameters[2:end]...}
-    if callsig === Tuple{}
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: ", source,
-            " must be called with the function to call as its first argument")))
-    end
+    callsig === Tuple{} && gft_error(source, " must be called with the function to call as its first argument")
     return callsig
 end
 
@@ -236,10 +222,7 @@ end
 # that lookup.
 function lookup_transform_method(interp::AbstractInterpreter, @nospecialize(callsig::Type))
     match, valid_worlds = findsup(callsig, method_table(interp))
-    if match === nothing
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: no unique method of the interpreter's method table matches ",
-            callsig)))
-    end
+    match === nothing && gft_error("no unique method of the interpreter's method table matches ", callsig)
     return match, valid_worlds
 end
 
@@ -247,7 +230,7 @@ end
 # `interp`: the call `f(args...)` itself.
 #
 # For every other requester the body invokes what an interpreter of this owner compiles
-# for `f(args...)` (see `forwarded_invoke_body`). To the owner's own inference that is the
+# for `f(args...)` (see `transformed_body`). To the owner's own inference that is the
 # call, and as source it is inferred in the frame of the caller's run, not in a run nested
 # in the generator. A call that closes a cycle then meets the frame it started from, and
 # a chain of such calls does not nest on the native stack.
@@ -257,38 +240,22 @@ end
 function forwarded_call_body(interp::AbstractInterpreter, world::UInt, source::Method, @nospecialize(genargs::Tuple))
     callsig = forwarded_callsig(source, genargs)
     _, valid_worlds = lookup_transform_method(interp, callsig)
-    if !(world in valid_worlds)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the code for ", callsig,
-            " is not valid in world ", world)))
-    end
-    argnames = generated_argnames(source)
-    stub = Core.GeneratedFunctionStub(identity, Core.svec(argnames...), Core.svec())
-    src = stub(world, source, Expr(:call, generated_args(source, genargs, argnames, 2)...))::CodeInfo
-    src.edges = Core.svec(callsig, Core.methodtable)
-    src.min_world = world
-    src.max_world = valid_worlds.max_world
-    return src
-end
-
-# A forwarding body of a specialization of `source` for a requester other than inference
-# with the owner of `interp`: look the call `f(args...)` up in the method table of
-# `interp`, infer and compile the matching method with `interp`, and invoke the result.
-function forwarded_invoke_body(interp::AbstractInterpreter, world::UInt, source::Method, @nospecialize(genargs::Tuple))
-    callsig = forwarded_callsig(source, genargs)
-    ci, valid_worlds, edges = lookup_transform_code(interp, callsig, SOURCE_MODE_ABI)
-    if discarded_for_output(ci)
-        # a caller compiled without this body dispatches to the generated method at run
-        # time and regenerates it then
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` discarded the code of ",
-            callsig, ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")))
-    end
-    return invoke_body(world, source, genargs, ci, valid_worlds, 2, edges)
+    world in valid_worlds || gft_error("the code for ", callsig, " is not valid in world ", world)
+    return stub_body(world, source, genargs, 2, nothing, Core.svec(callsig, Core.methodtable), valid_worlds.max_world)
 end
 
 # Whether a package image being generated could not carry `ci`: it can only carry it with
 # its code.
 discarded_for_output(ci::CodeInstance) = ccall(:jl_generating_output, Cint, ()) != 0 && !use_const_api(ci) &&
     (@atomic :monotonic ci.inferred) === nothing
+
+# A caller compiled without the body dispatches to the generated method at run time and
+# regenerates it then.
+function check_retained_for_output(interp::AbstractInterpreter, ci::CodeInstance, @nospecialize(what))
+    discarded_for_output(ci) && gft_error("`", typeof(interp), "` discarded the code of ", what,
+        ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")
+    return nothing
+end
 
 # What `generated_function_transform_body` returns, before it is checked, for the
 # specialization `mi` of `source`.
@@ -310,30 +277,31 @@ function transformed_body(interp::AbstractInterpreter, world::UInt, source::Meth
         result = generate_transformed_body(interp, world, source, genargs)
         if result isa ForwardedCall
             requester === owner && return forwarded_call_body(interp, world, source, genargs)
-            # Inference with the owner that meets this specialization while the call is
-            # compiled is given the call, not refused (see `ForwardingBody`).
+            # Every other requester invokes what `interp` compiles for the method of its
+            # table that covers the call. Inference with the owner that meets this
+            # specialization meanwhile is given the call, not refused (see `ForwardingBody`).
+            callsig = forwarded_callsig(source, genargs)
             forwarding = engine_reserve(mi, ForwardingBody(owner, world))
             try
-                return forwarded_invoke_body(interp, world, source, genargs)
+                code, code_worlds, code_edges = lookup_transform_code(interp, callsig, SOURCE_MODE_ABI)
+                check_retained_for_output(interp, code, callsig)
+                return stub_body(world, source, genargs, 2, code, code_edges, min(code.max_world, code_worlds.max_world))
             finally
                 engine_reject(interp, forwarding)
             end
         end
         if !(result isa Tuple{IRCode,Any})
-            throw(ArgumentError(LazyString("GeneratedFunctionTransform: `generate_transformed_body` for `",
-                typeof(interp), "` must return a `ForwardedCall`, or an `IRCode` and its edges")))
+            gft_error("`generate_transformed_body` for `",
+                typeof(interp), "` must return a `ForwardedCall`, or an `IRCode` and its edges")
         end
         ir, edges = result
         valid_worlds = ir.valid_worlds
         ci = publish_transformed_ir!(interp, mi, ir, edges, validation_world)
     end
     ci = add_codeinsts_to_jit!(interp, ci, SOURCE_MODE_ABI)::CodeInstance
-    if discarded_for_output(ci)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` discarded the code of ",
-            mi.specTypes, ", which a package image needs to carry it (see `Compiler.may_discard_trees`)")))
-    end
+    check_retained_for_output(interp, ci, mi.specTypes)
     is_derived_gft(ci, mi, requester, world) && return ci
-    return invoke_body(world, source, genargs, ci, valid_worlds, 1)
+    return stub_body(world, source, genargs, 1, ci, Core.svec(ci), min(ci.max_world, valid_worlds.max_world))
 end
 
 # Check that `edges`, returned with IR for `mi`, are in the format of `CodeInstance.edges`
@@ -342,11 +310,10 @@ end
 # backedge it stands for, and nothing reports it.
 function check_declared_edges(mi::MethodInstance, @nospecialize(edges))
     if !(edges isa Union{SimpleVector,Vector{Any}})
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the edges returned with the IR for ", mi,
-            " must be a `SimpleVector` or a `Vector{Any}`, not a `", typeof(edges), "`")))
+        gft_error("the edges returned with the IR for ", mi,
+            " must be a `SimpleVector` or a `Vector{Any}`, not a `", typeof(edges), "`")
     end
-    bad(i, what) = throw(ArgumentError(LazyString("GeneratedFunctionTransform: edge ", i, " of the edges returned with the IR for ",
-        mi, ", `", edges[i], "`, ", what)))
+    bad(i, what) = gft_error("edge ", i, " of the edges returned with the IR for ", mi, ", `", edges[i], "`, ", what)
     n = length(edges)
     i = 1
     while i <= n
@@ -405,8 +372,7 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
     def = mi.def::Method
     nargs = Int(def.nargs)
     if length(ir.argtypes) != nargs
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " takes ", length(ir.argtypes),
-            " arguments, but its method takes ", nargs)))
+        gft_error("the IR for ", mi, " takes ", length(ir.argtypes), " arguments, but its method takes ", nargs)
     end
     spec = unwrap_unionall(mi.specTypes)::DataType
     if def.isva
@@ -416,11 +382,9 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         spec = mi.specTypes
     end
     if !(spec <: Tuple{Any[widenconst(t) for t in ir.argtypes]...})
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " does not accept its arguments")))
+        gft_error("the IR for ", mi, " does not accept its arguments")
     end
-    if !(world in ir.valid_worlds)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " is not valid in world ", world)))
-    end
+    world in ir.valid_worlds || gft_error("the IR for ", mi, " is not valid in world ", world)
     isempty(ir.new_nodes) || (ir = compact!(ir))
 
     # Typing a statement adds the flags of the effects it finds and clears none, as when
@@ -440,9 +404,6 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
     spec_info = SpecInfo(nargs, def.isva, #=propagate_inbounds=#false, nothing)
     irsv = IRInterpretationState(interp, spec_info, ir, mi, copy(ir.argtypes), world, world)
     ir_abstract_constant_propagation(interp, irsv)
-    if !(world in irsv.valid_worlds)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " is not valid in world ", world)))
-    end
     # The passes the optimizer runs on IR, so that calls are inlined or resolved to the
     # code they invoke.
     inlining = InliningState(irsv.edges, interp, IdDict{MethodInstance,CodeInstance}())
@@ -457,8 +418,7 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         for use in (stmt isa Argument ? (stmt,) : (u[] for u in userefs(stmt)))
             if use isa Argument && slotnames[use.n] === Symbol("#unused#")
                 # codegen keeps no value for an anonymous argument
-                throw(ArgumentError(LazyString("GeneratedFunctionTransform: the IR for ", mi, " reads argument ",
-                    use.n, ", which has no name")))
+                gft_error("the IR for ", mi, " reads argument ", use.n, ", which has no name")
             end
         end
     end
@@ -505,8 +465,8 @@ function publish_transformed_ir!(interp::AbstractInterpreter, mi::MethodInstance
         is_derived_gft(code, mi, cache_owner(interp), world) && return code
         # Inference with this owner takes all code of `mi` for one function, so this IR
         # cannot be published next to code inferred from a call forwarded earlier.
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: `", typeof(interp), "` already holds code for ",
-            mi, " that was not published from IR, so `generate_transformed_body` returned `ForwardedCall()` for it before")))
+        gft_error("`", typeof(interp), "` already holds code for ",
+            mi, " that was not published from IR, so `generate_transformed_body` returned `ForwardedCall()` for it before")
     end
     publish_codeinst!(interp, mi, ci, src, rettype, exctype, inferred, encode_effects(effects),
         result.analysis_results, edges, validation_world)
@@ -531,14 +491,9 @@ its arguments, the types of trailing varargs as one tuple. When this is called, 
 is known to infer in exactly `world`, to have a `cache_owner` other than the native
 compiler's and a `codegen_cache`, and `method` to have no keyword arguments.
 
-The default method returns [`ForwardedCall`](@ref)`()`, for which the compiler makes a
-body that forwards. It takes the first argument as a function `f` and the rest as its
-arguments, looks the call `f(args...)` up in `method_table(interp)`, which must hold one
-method that covers it, infers and compiles that method with `interp`, and makes the body
-`invoke(f, ci, args...)` of the resulting `CodeInstance` `ci`. Inference with the owner of
-`interp` is given the call `f(args...)` as the body instead. To that owner the two are
-the same function, and it infers the call in its own run, so a call that leads back to a
-function it is inferring is typed as any recursive call is. A method added for an
+The default method returns [`ForwardedCall`](@ref)`()`, for which the compiler makes the
+forwarding body that `Core.GeneratedFunctionTransform` describes: `method_table(interp)`
+must hold one method that covers the call `f(args...)`. A method added for an
 interpreter gets the same for the specializations it does not transform by returning
 `ForwardedCall()`, or what the default method returns.
 
@@ -618,13 +573,11 @@ whose forwarded call `interp` has already inferred throws.
 
 While this runs, the thread holds a reservation of the specialization for
 `cache_owner(interp)`. A request for the same body on that thread meanwhile throws instead
-of running this again, as when the derived code of a recursive function calls the
-generated method for that function: inference, which makes that request, then infers the
-call as `Any` and leaves it to be dispatched at run time, when the body exists. Another
-thread that needs the body waits for it, unless the two threads wait for each other's,
-in which case one proceeds and both may generate it. A reservation belongs to a thread,
-not to a task: if this switches tasks, another task on the thread that requests the same
-body meanwhile gets that error too.
+of running this again (`Core.GeneratedFunctionTransform` says what inference makes of
+that for a recursive function). Another thread that needs the body waits for it, unless
+the two threads wait for each other's, in which case one proceeds and both may generate
+it. A reservation belongs to a thread, not to a task: if this switches tasks, another
+task on the thread that requests the same body meanwhile gets that error too.
 
 Each specialization is generated on its own, in the world of the request that finds no
 valid body for it. When several generated specializations are derived from the same code,
@@ -669,16 +622,10 @@ function lookup_transform_code(interp::AbstractInterpreter, @nospecialize(callsi
     # Only a forwarding body needs a compilable signature and executable code.
     ci = source_mode == SOURCE_MODE_ABI ? typeinf_ext_toplevel(interp, mi, source_mode) :
          typeinf_ext(interp, mi, source_mode)
-    if !(ci isa CodeInstance)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: inference of ", callsig, " with `",
-            typeof(interp), "` produced no code")))
-    end
+    ci isa CodeInstance || gft_error("inference of ", callsig, " with `", typeof(interp), "` produced no code")
     world = get_inference_world(interp)
     code_worlds = proof_worlds(ci)
-    if !(world in valid_worlds && world in code_worlds)
-        throw(ArgumentError(LazyString("GeneratedFunctionTransform: the code for ", callsig,
-            " is not valid in world ", world)))
-    end
+    world in valid_worlds && world in code_worlds || gft_error("the code for ", callsig, " is not valid in world ", world)
     # A replaced method's own instances are not capped, so also bound the result by
     # the lookup. The backedge on `ci` only sees methods added to its own table.
     # An overlay lookup can fall through to the native table, so record it separately.

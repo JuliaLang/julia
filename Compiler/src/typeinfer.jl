@@ -194,10 +194,13 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         time_self_ns = caller.time_self_ns + (time_now - time_before)
         time_before = time_now
         time_total = (time_now - caller.time_start - caller.time_paused) * 1e-9
-        fill_codeinst!(ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
+        ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
+            ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
             const_flags, min_world, max_world,
-            ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges,
-            unique_backedges)
+            ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges)
+        if unique_backedges
+            @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+        end
     elseif caller.cache_mode === CACHE_MODE_LOCAL
         result.src = transform_result_for_local_cache(interp, result)
     end
@@ -277,22 +280,6 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
     nothing
 end
 
-# Fill `ci`, the placeholder of a reservation, with a finished result whose backedges have
-# been stored (`unique_backedges` is what `store_backedges` returned, or `false`).
-function fill_codeinst!(ci::CodeInstance, @nospecialize(rettype), @nospecialize(exctype), @nospecialize(rettype_const),
-                        @nospecialize(inferred), const_flags::UInt8, min_world::UInt, max_world::UInt, ipo_effects::UInt32,
-                        @nospecialize(analysis_results), time_total::Float64, time_caches::Float64, time_self::Float64,
-                        debuginfo::DebugInfo, edges::SimpleVector, unique_backedges::Bool)
-    ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
-        ci, rettype, exctype, rettype_const, inferred,
-        const_flags, min_world, max_world,
-        ipo_effects, analysis_results, time_total, time_caches, time_self, debuginfo, edges)
-    if unique_backedges
-        @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
-    end
-    return nothing
-end
-
 # Publish `src`, code that did not come out of an `InferenceState`, as the result `ci`
 # that this thread reserved for `mi`: fill it, put it in the cache and the codegen cache of
 # `interp`, and release the reservation. The result is valid in the worlds of `src` up to
@@ -309,8 +296,12 @@ function publish_codeinst!(interp::AbstractInterpreter, mi::MethodInstance, ci::
     if max_world == validation_world
         unique_backedges = store_backedges(ci, edges)
     end
-    fill_codeinst!(ci, rettype, exctype, nothing, inferred, 0x0, min_world, max_world, ipo_effects,
-        analysis_results, 0.0, 0.0, 0.0, src.debuginfo, edges, unique_backedges)
+    ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
+        ci, rettype, exctype, nothing, inferred, 0x0, min_world, max_world, ipo_effects,
+        analysis_results, 0.0, 0.0, 0.0, src.debuginfo, edges)
+    if unique_backedges
+        @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+    end
     code_cache(interp)[mi] = ci
     ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
     codegen = codegen_cache(interp)
@@ -2737,10 +2728,6 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 # emit it from its own source, or leave its `:invoke` edges to the
                 # runtime (under `--trim`, the verifier reports them as unresolved)
                 src = ci_get_source(interp, callee)
-                if !isa(src, CodeInfo)
-                    markinspected!(workqueue, callee)
-                    continue
-                end
             else
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
