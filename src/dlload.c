@@ -589,6 +589,48 @@ JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
     // will throw the appropriate error.
 }
 
+// If `*f_name` is a runtime `jl_` function, set `*f_lib` to libjulia-internal and `*f_name`
+// to the interned name of its `i` copy there, and return 1. Otherwise return 0 and leave
+// both unchanged.
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name)
+{
+    // Only the runtime's exported jl_ functions have an i-prefixed name (see
+    // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+    // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+    // its message reading the environment, which another thread may be changing.
+    if (strncmp(*f_name, "jl_", 3) != 0)
+        return 0;
+    char iname[128];
+    size_t len = strlen(*f_name);
+    if (len + 2 > sizeof(iname))
+        return 0; // too long for a runtime function
+    iname[0] = 'i';
+    memcpy(iname + 1, *f_name, len + 1);
+    void *dummy;
+    if (!jl_dlsym(jl_libjulia_internal_handle, iname, &dummy, 0, 0))
+        return 0;
+    *f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
+    *f_name = jl_symbol_name(jl_symbol(iname));
+    return 1;
+}
+
+// Classify an unqualified reference for Compiler.JuliaRuntimeLibrary without
+// exposing the runtime's special library handles to Julia.
+JL_DLLEXPORT jl_sym_t *jl_foreignsymbol_library(jl_sym_t *name)
+{
+    const char *f_name = jl_symbol_name(name);
+    const char *lib = NULL;
+    if (!jl_dlfind_internal(&lib, &f_name))
+        lib = jl_dlfind(f_name);
+    if (lib == JL_EXE_LIBNAME)
+        return jl_symbol("executable");
+    if (lib == JL_LIBJULIA_DL_LIBNAME)
+        return jl_symbol("libjulia");
+    if (lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME)
+        return jl_symbol("libjulia_internal");
+    return jl_symbol("default");
+}
+
 #ifdef __cplusplus
 }
 #endif

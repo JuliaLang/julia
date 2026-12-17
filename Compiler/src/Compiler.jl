@@ -78,7 +78,7 @@ using Base
 using Base.Order
 
 import Base: ==, _topmod, append!, convert, copy, copy!, findall, first, get, get!,
-    getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world,
+    getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world, merge,
     min_world, popfirst!, push!, resize!, setindex!, size, intersect
 
 # Needs to match UUID defined in Project.toml
@@ -192,6 +192,7 @@ include("typeinfer.jl")
 include("optimize.jl")
 
 include("bootstrap.jl")
+include("linkpolicy.jl")
 include("precompile.jl")
 include("reflection_interface.jl")
 include("opaque_closure.jl")
