@@ -99,7 +99,7 @@ void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 
 typedef void* (*dlopen_prototype)(const char* filename, int flags) JL_CANCALLBACK;
 
-#if defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)
+#if (defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)) && defined(__GLIBC__)
 struct link_map;
 
 /* This function is copied from the memory sanitizer runtime.
@@ -114,10 +114,8 @@ static inline uintptr_t RoundDownTo(uintptr_t x, uintptr_t boundary) {
   return x & ~(boundary - 1);
 }
 void ForEachMappedRegion(struct link_map *map, void (*cb)(const volatile void *, uintptr_t)) {
-#if !defined(_OS_FREEBSD_)
   typedef ElfW(Phdr) Elf_Phdr;
   typedef ElfW(Ehdr) Elf_Ehdr;
-#endif
   char *base = (char *)map->l_addr;
   Elf_Ehdr *ehdr = (Elf_Ehdr *)base;
   char *phdrs = base + ehdr->e_phoff;

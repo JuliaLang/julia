@@ -1302,7 +1302,8 @@ _os_tsd_get_direct(unsigned long slot)
 // Unconditionally defined ptrauth_strip (instead of using the ptrauth.h header)
 // since libsystem will likely be compiled with -mbranch-protection, and we currently are not.
 // code from https://github.com/llvm/llvm-project/blob/7714e0317520207572168388f22012dd9e152e9e/compiler-rt/lib/sanitizer_common/sanitizer_ptrauth.h
-static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
+// Unused when sanitizers disable jl_simulate_longjmp.
+JL_UNUSED static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
   // On the stack the link register is protected with Pointer
   // Authentication Code when compiled with -mbranch-protection.
   // Let's strip the PAC unconditionally because xpaclri is in the NOP space,
@@ -1355,13 +1356,15 @@ _os_ptr_munge_token(void) JL_NOTSAFEPOINT
     return (uintptr_t)_os_tsd_get_direct(__TSD_PTR_MUNGE);
 }
 
-__attribute__((always_inline, pure))
-JL_UNUSED static __inline__ uintptr_t
-_os_ptr_munge(uintptr_t ptr) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT
+{
+    return 1;
+}
+
+JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t ptr) JL_NOTSAFEPOINT
 {
     return ptr ^ _os_ptr_munge_token();
 }
-#define _OS_PTR_UNMUNGE(_ptr) _os_ptr_munge((uintptr_t)(_ptr))
 #endif
 
 
@@ -1621,9 +1624,9 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // added in libsystem_platform 177.200.16 (macOS Mojave 10.14.3)
     // prior to that _os_ptr_munge_token was (hopefully) typically 0,
     // so x ^ 0 == x and this is a no-op
-    mc->__rbp = _OS_PTR_UNMUNGE(mc->__rbp);
-    mc->__rsp = _OS_PTR_UNMUNGE(mc->__rsp);
-    mc->__rip = _OS_PTR_UNMUNGE(mc->__rip);
+    mc->__rbp = jl_ptr_demangle(mc->__rbp);
+    mc->__rsp = jl_ptr_demangle(mc->__rsp);
+    mc->__rip = jl_ptr_demangle(mc->__rip);
     mc->__rax = val;
     // the interrupted code may have set the direction flag, which C code expects clear
     mc->__rflags &= ~0x400;
@@ -1652,9 +1655,9 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // (NEON state in a signal context, libunwind's FP registers in an
     // unw_context_t, nothing in a Mach exception reply), so they are
     // restored separately, by jl_simulate_longjmp_neon.
-    mc->__fp = _OS_PTR_UNMUNGE(mc->__x[10]);
-    mc->__lr = _OS_PTR_UNMUNGE(mc->__x[11]);
-    mc->__x[12] = _OS_PTR_UNMUNGE(mc->__x[12]);
+    mc->__fp = jl_ptr_demangle(mc->__x[10]);
+    mc->__lr = jl_ptr_demangle(mc->__x[11]);
+    mc->__x[12] = jl_ptr_demangle(mc->__x[12]);
     mc->__sp = mc->__x[12];
     // libunwind is broken for signed-pointers, but perhaps best not to leave the signed pointer lying around either
     mc->__pc = ptrauth_strip(mc->__lr, 0);
