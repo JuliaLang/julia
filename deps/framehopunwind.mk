@@ -9,6 +9,8 @@ $(eval $(call git-external,framehopunwind,FRAMEHOPUNWIND,,,$(BUILDDIR)))
 
 FRAMEHOPUNWIND_BUILDDIR := $(BUILDDIR)/$(FRAMEHOPUNWIND_SRC_DIR)
 CARGO ?= cargo
+# cargo finds rustc on PATH unless RUSTC is set (contrib/download_rust.sh sets both).
+FRAMEHOPUNWIND_CARGO := $(if $(RUSTC),RUSTC=$(RUSTC) )$(CARGO)
 
 ifeq ($(USE_FRAMEHOP), 1)
 ifneq ($(XC_HOST),)
@@ -18,7 +20,7 @@ endif
 
 # The `+` hands make's jobserver to cargo.
 $(FRAMEHOPUNWIND_BUILDDIR)/build-compiled: $(FRAMEHOPUNWIND_BUILDDIR)/source-extracted
-	+cd $(dir $<) && $(CARGO) build --release --locked $(FRAMEHOPUNWIND_CARGO_FLAGS)
+	+cd $(dir $<) && $(FRAMEHOPUNWIND_CARGO) build --release --locked $(FRAMEHOPUNWIND_CARGO_FLAGS)
 	echo 1 > $@
 
 ifeq (,$(filter framehopunwind 1,$(DEPS_GIT)))
