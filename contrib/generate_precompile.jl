@@ -44,6 +44,13 @@ precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:short,), Tuple{Bool}}, typeof
 precompile(Tuple{typeof(Base.unsafe_write), Base.TTY, Ptr{UInt8}, UInt})
 precompile(Tuple{typeof(Base.unsafe_write), Base.GenericIOBuffer{Memory{UInt8}}, Ptr{UInt8}, UInt})
 
+# code cache, so that using it compiles nothing
+precompile(Tuple{typeof(Base.CodeCache.start)})
+precompile(Tuple{typeof(Base.CodeCache.load_ready)})
+precompile(Tuple{typeof(Base.CodeCache.on_load), Base.PkgId})
+precompile(Tuple{typeof(Base.CodeCache.save), Int32})
+precompile(Tuple{typeof(Base.CodeCache.save_session), Module})
+
 # loading.jl - without these each precompile worker would precompile these because they're hit before pkgimages are loaded
 precompile(Base.__require, (Module, Symbol))
 precompile(Base.__require, (Base.PkgId,))

@@ -391,6 +391,8 @@ function exec_options(opts)
     interactiveinput = (repl || is_interactive::Bool) && isa(stdin, TTY)
     is_interactive::Bool |= interactiveinput
 
+    CodeCache.enabled() && CodeCache.start()
+
     # load ~/.julia/config/startup.jl file
     if startup
         try

@@ -390,6 +390,13 @@
     XX(jl_resolve_typegroup) \
     XX(jl_restore_excstack) \
     XX(jl_restore_incremental) \
+    XX(jl_restore_live_image) \
+    XX(jl_save_live_images) \
+    XX(jl_saving_live_image) \
+    XX(jl_start_live_image) \
+    XX(jl_live_image_uses) \
+    XX(jl_live_image_close) \
+    XX(jl_live_image_nimages) \
     XX(jl_restore_package_image_from_file) \
     XX(jl_restore_system_image) \
     XX(jl_rethrow) \
@@ -553,6 +560,7 @@
     YY(jl_objcache_disabled_notice) \
     YY(jl_objcache_kv_get) \
     YY(jl_objcache_kv_put) \
+    YY(jl_objcache_kv_put_sync) \
     YY(jl_objcache_kv_enabled) \
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \

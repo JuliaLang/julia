@@ -1226,6 +1226,10 @@ JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t
 extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
+// The module that will own the code this session saves to the code cache, or NULL
+extern jl_module_t *jl_live_image_module JL_GLOBALLY_ROOTED;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v) JL_NOTSAFEPOINT;
+int jl_safepoint_try_suspend_all_threads(uint64_t timeout) JL_CANSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT extern size_t jl_require_world;
@@ -1871,6 +1875,7 @@ extern uintptr_t jl_pkgimage_range_start;
 extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_worker_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;

@@ -617,6 +617,34 @@ int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
     return enqueue(Hash, std::move(Buf));
 }
 
+int ObjCache::kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                        const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled())
+        return 0;
+
+    auto Hash = hashKVKey(Ns, Key, KeyLen);
+    auto ObjKey = toObjKey(Hash);
+    MDBTxn Txn{Env};
+    if (!Txn.Txn || !maybeEvictLRU(Txn, ValLen))
+        return 0;
+    MDB_val MKey = mdbVal(ObjKey);
+    MDB_val Data{ValLen, (void *)Val};
+    if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &MKey, &Data, 0)) {
+        if (Err != MDB_MAP_FULL)
+            checkMDB(Err);
+        return 0;
+    }
+    uv_timeval_t Tv;
+    uv_gettimeofday(&Tv);
+    if (!updateATime(Txn, Hash, Tv.tv_sec, true))
+        return 0;
+    NWrite.fetch_add(ValLen, memory_order_relaxed);
+    return checkMDB(Txn.commit()) == 0;
+}
+
 int ObjCache::kvEnabled() JL_CANSAFEPOINT_ENTER_LEAVE
 {
     if (!Initialized.load(memory_order_acquire))
@@ -933,10 +961,10 @@ bool ObjCache::updateATime(MDBTxn &Txn, const Hash &Hash, int64_t Time, bool Fre
 bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
 {
     RoomFor = LLT_ALIGN(RoomFor, PageSize);
-    auto Used = [&]() {
+    auto Used = [&]() JL_NOTSAFEPOINT {
         return dbiSize(Txn, ObjCacheDbi) + dbiSize(Txn, ObjMetaDbi) + RoomFor;
     };
-    auto ShouldEvict = [&]() {
+    auto ShouldEvict = [&]() JL_NOTSAFEPOINT {
         size_t Threshold = OBJCACHE_CAPACITY * 3 / 4;
         return Used() > Threshold;
     };

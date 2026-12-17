@@ -50,6 +50,9 @@ public:
                       size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // Like kvPut, but the entry is written on return, and may replace an older value.
+    int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
+                  size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Whether the cache is operational (initializes it if needed).  Lets KV
     // consumers fall back to their own storage when the objcache is disabled
     // (JULIA_OBJCACHE=0, network filesystem, ...).
@@ -72,9 +75,9 @@ public:
 protected:
     void writerThread();
     void initDB() JL_CANSAFEPOINT_ENTER_LEAVE;
-    bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh);
-    bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor);
-    size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi);
+    bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh) JL_NOTSAFEPOINT;
+    bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor) JL_NOTSAFEPOINT;
+    size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi) JL_NOTSAFEPOINT;
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
     // Finds the value of an entry. Returns MDB_NOTFOUND if it does not match its
     // checksum, so that the caller writes the entry again.
