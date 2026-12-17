@@ -1797,6 +1797,9 @@ end
     nocodegen = Base.Linking.runtime_libraries(; optional_components=())
     @test issubset(nocodegen, libs)
     @test !any(p -> startswith(basename(p), "libLLVM") || startswith(basename(p), "libjulia-codegen"), nocodegen)
+    libgfortran = Base.Linking.library_files("libgfortran")
+    @test issubset(libgfortran, libs)
+    @test isdisjoint(libgfortran, nocodegen)
     # unknown components are rejected
     @test_throws ArgumentError Base.Linking.runtime_libraries(; optional_components=(:codgen,))
 
