@@ -1024,7 +1024,7 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
         end)(once, tid)
         xs = @atomic :monotonic once.xs
     end
-    return xs[tid]
+    return @inbounds xs[tid] # checked above
 end
 
 """
