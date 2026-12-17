@@ -338,6 +338,55 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     return expr;
 }
 
+// Give each foreign call without an ID the ID (owner, k), counting k from 1
+static void assign_foreign_ids(jl_array_t *stmts, jl_value_t *owner) JL_CANSAFEPOINT
+{
+    jl_value_t **vals; // the elements of the calling convention or ID, then the ID
+    JL_GC_PUSHARGS(vals, 7);
+    long k = 0;
+    size_t i, n = jl_array_nrows(stmts);
+    for (i = 0; i < n; i++) {
+        jl_value_t *st = jl_array_ptr_ref(stmts, i);
+        if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_assign_sym)
+            st = jl_exprarg(st, 1);
+        if (!jl_is_expr(st))
+            continue;
+        if (((jl_expr_t*)st)->head == jl_foreigncall_sym) {
+            // (cconv, effects, gc_safe[, cancel_guard]) -> (cconv, effects, gc_safe[, cancel_guard], owner, k)
+            jl_value_t *cc = jl_quotenode_value(jl_exprarg(st, 4));
+            size_t nf;
+            if (jl_is_symbol(cc)) {
+                vals[0] = cc;
+                vals[1] = jl_box_uint16(0);
+                vals[2] = jl_false;
+                nf = 3;
+            }
+            else {
+                nf = jl_nfields(cc);
+                if (nf > 4)
+                    continue; // already has an ID
+                for (size_t j = 0; j < nf; j++)
+                    vals[j] = jl_get_nth_field(cc, j);
+            }
+            vals[nf] = owner;
+            vals[nf + 1] = jl_box_long(++k);
+            vals[6] = jl_f_tuple(NULL, vals, nf + 2);
+            vals[6] = jl_new_struct(jl_quotenode_type, vals[6]);
+            jl_exprargset(st, 4, vals[6]);
+        }
+        else if (((jl_expr_t*)st)->head == jl_foreignglobal_sym) {
+            if (jl_expr_nargs(st) > 1)
+                continue; // already has an ID
+            vals[0] = owner;
+            vals[1] = jl_box_long(++k);
+            vals[6] = jl_f_tuple(NULL, vals, 2);
+            vals[6] = jl_new_struct(jl_quotenode_type, vals[6]);
+            jl_array_ptr_1d_push(((jl_expr_t*)st)->args, vals[6]);
+        }
+    }
+    JL_GC_POP();
+}
+
 JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
                               int binding_effects)
 {
@@ -845,6 +894,8 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         func = (jl_code_info_t*)ex;
         jl_array_t *stmts = (jl_array_t*)func->code;
         jl_resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, NULL, 1);
+        // generated code is owned by its MethodInstance
+        assign_foreign_ids(stmts, (jl_value_t*)mi);
         ex = NULL;
 
         // If this generated function has an opaque closure, cache it for
@@ -1060,6 +1111,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
         }
         jl_array_ptr_set(copy, i, st);
     }
+    assign_foreign_ids(copy, (jl_value_t*)m);
     src = jl_copy_code_info(src);
     src->isva = m->isva; // TODO: It would be nice to reverse this
     // If nargs hasn't been set yet, do it now. This can happen if an old CodeInfo is deserialized.

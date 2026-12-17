@@ -2358,6 +2358,58 @@ const total_meta = only(x for x in only(code_lowered(total_objectid)).code if Me
     @test_throws ErrorException @eval $(id_cglobal_expr((id_owner, 1, 2)))
 end
 
+# Each foreign call in a method has the ID (method, k), in every copy of the code
+function foreign_ids(code)
+    ids = Any[]
+    for stmt in code
+        Meta.isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        if Meta.isexpr(stmt, :foreigncall)
+            cc = stmt.args[5].value
+            push!(ids, cc isa Tuple && length(cc) > 4 ? cc[end-1:end] : nothing)
+        elseif Meta.isexpr(stmt, :foreignglobal)
+            push!(ids, length(stmt.args) > 1 ? stmt.args[2].value : nothing)
+        end
+    end
+    return ids
+end
+foreign_cc(code) = [stmt.args[5].value for stmt in code if Meta.isexpr(stmt, :foreigncall)]
+typed_foreign_ids(@nospecialize(f), @nospecialize(types)) = foreign_ids(only(code_typed(f, types))[1].code)
+@inline two_foreign_calls() = (ccall(:jl_object_id, UInt, (Any,), 1), cglobal((:global_var, libccalltest)))
+calls_two_foreign_calls() = two_foreign_calls()
+spec_foreign_call(x) = ccall(:jl_object_id, UInt, (Any,), x)
+fptr_foreign_call(p) = ccall(p, Cvoid, ())
+llvm_foreign_call(x) = ccall("llvm.sqrt.f64", llvmcall, Float64, (Float64,), x)
+gc_safe_foreign_call() = @ccall gc_safe=true jl_object_id(1::Any)::UInt
+noop_cancel_handler(::Ptr{Cvoid}, ::UInt8) = nothing
+cancel_foreign_call() = @ccall cancel_handler=(@cfunction(noop_cancel_handler, Cvoid, (Ptr{Cvoid}, UInt8)), C_NULL) jl_object_id(1::Any)::UInt
+@generated generated_foreign_call(x) = :(ccall(:jl_object_id, UInt, (Any,), x))
+@testset "foreign call IDs" begin
+    m = only(methods(two_foreign_calls))
+    @test foreign_ids(only(code_lowered(two_foreign_calls)).code) == [(m, 1), (m, 2)]
+    @test typed_foreign_ids(calls_two_foreign_calls, ()) == [(m, 1), (m, 2)] # inlined
+    m = only(methods(spec_foreign_call))
+    @test typed_foreign_ids(spec_foreign_call, (Int,)) == typed_foreign_ids(spec_foreign_call, (Float64,)) == [(m, 1)]
+    @test foreign_ids(only(code_lowered(fptr_foreign_call)).code) == [(only(methods(fptr_foreign_call)), 1)]
+    @test foreign_ids(only(code_lowered(id_ccall)).code) == [(id_owner, 1)] # kept
+    # the calling convention is kept
+    m = only(methods(llvm_foreign_call))
+    @test foreign_cc(only(code_lowered(llvm_foreign_call)).code) == [(:llvmcall, 0x0000, false, m, 1)]
+    @test llvm_foreign_call(4.0) === 2.0
+    m = only(methods(gc_safe_foreign_call))
+    @test foreign_cc(only(code_lowered(gc_safe_foreign_call)).code) == [(:ccall, 0x0000, true, m, 1)]
+    @test gc_safe_foreign_call() == objectid(1)
+    m = only(methods(cancel_foreign_call))
+    @test foreign_cc(only(code_lowered(cancel_foreign_call)).code) == [(:ccall, 0x0000, false, true, m, 1)]
+    @test cancel_foreign_call() == objectid(1)
+    @test length(only(foreign_cc(only(code_lowered(total_objectid)).code))) == 5
+    @test Base.infer_effects(total_objectid, ()) == Base.infer_effects(id_total_ccall, ())
+    # generated code is owned by its MethodInstance
+    @test generated_foreign_call(1) == objectid(1)
+    ((owner, k),) = foreign_ids(only(code_lowered(generated_foreign_call, (Int,))).code)
+    @test owner isa Core.MethodInstance && owner.def === only(methods(generated_foreign_call))
+    @test k == 1
+end
+
 @testset "ccall_effects" begin
     ctest_total(x) = Base.@assume_effects :total @ccall libccalltest.ctest(x::Complex{Int})::Complex{Int}
     ctest_total_const() = Val{ctest_total(1 + 2im)}()
