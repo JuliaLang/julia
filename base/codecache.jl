@@ -144,16 +144,26 @@ const Uses = Vector{UInt8}
 # Whether other sessions can find or rebuild `x`. Adds the images it refers to to `uses`.
 can_save(@nospecialize(x), uses::Uses) = ccall(:jl_live_image_uses, Cint, (Any, Ptr{UInt8}), x, uses) != 0
 
-function can_save_debuginfo(x::DebugInfo, uses::Uses, seen::IdSet{Any})
-    x in seen && return true
-    push!(seen, x)
+# The images that debug info refers to, or `nothing` if it can't be saved, by its address.
+# Functions share most of their debug info, and comparing it by value is slow.
+const DebugInfoUses = Dict{Ptr{Cvoid},Union{Nothing,Uses}}
+
+function can_save_debuginfo(x::DebugInfo, uses::Uses, known::DebugInfoUses)
     in_image(x) && return can_save(x, uses)
-    can_save(x.def, uses) || return false
-    lt = x.linetable
-    lt isa DebugInfo && !can_save_debuginfo(lt, uses, seen) && return false
-    for e in x.edges
-        e isa DebugInfo && !can_save_debuginfo(e, uses, seen) && return false
+    addr = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
+    if !haskey(known, addr)
+        u = zeros(UInt8, length(uses))
+        ok = can_save(x.def, u)
+        lt = x.linetable
+        ok = ok && !(lt isa DebugInfo && !can_save_debuginfo(lt, u, known))
+        for e in x.edges
+            ok = ok && !(e isa DebugInfo && !can_save_debuginfo(e, u, known))
+        end
+        known[addr] = ok ? u : nothing
     end
+    u = known[addr]
+    u === nothing && return false
+    uses .|= u
     return true
 end
 
@@ -184,7 +194,7 @@ end
 
 # Whether `ci` refers to nothing that other sessions don't have, apart from the
 # `CodeInstance`s among its edges.
-function can_save_alone(ci::CodeInstance, uses::Uses)
+function can_save_alone(ci::CodeInstance, uses::Uses, debuginfos::DebugInfoUses)
     ci.owner === nothing && ci.max_world == typemax(UInt) && !in_image(ci) && isdefined(ci, :inferred) || return false
     mi = ci.def
     mi isa MethodInstance && can_save(mi, uses) && can_save(ci.rettype, uses) && can_save(ci.exctype, uses) || return false
@@ -201,7 +211,7 @@ function can_save_alone(ci::CodeInstance, uses::Uses)
         can_save(e, uses) || return false
         e isa Core.Binding && !can_save_binding(e, uses) && return false
     end
-    return can_save_roots(mi.def::Method, uses) && can_save_debuginfo(ci.debuginfo, uses, IdSet{Any}())
+    return can_save_roots(mi.def::Method, uses) && can_save_debuginfo(ci.debuginfo, uses, debuginfos)
 end
 
 new_callees(ci::CodeInstance) = (e::CodeInstance for e in ci.edges if e isa CodeInstance && !in_image(e))
@@ -210,11 +220,12 @@ new_callees(ci::CodeInstance) = (e::CodeInstance for e in ci.edges if e isa Code
 # can use it.
 function select()
     uses = IdDict{CodeInstance,Uses}()
+    debuginfos = DebugInfoUses()
     nimages = ccall(:jl_live_image_nimages, Csize_t, ())
     for ci in inferred
         ci isa CodeInstance && !haskey(uses, ci) || continue
         u = zeros(UInt8, nimages)
-        can_save_alone(ci, u) && (uses[ci] = u)
+        can_save_alone(ci, u, debuginfos) && (uses[ci] = u)
     end
     # code refers to whatever its callees do, and can't be saved without them
     changed = true
