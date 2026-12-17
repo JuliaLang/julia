@@ -76,6 +76,9 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     # hack: if `thisfunction` appears in a lambda's body, generate a local `f`,
     # store it here, and assign `f = slot1` in lambda body resolution
     const thisfunction_var::Dict{ScopeId, IdTag}
+    # True if the code may end up in any scope (it is resolved in a neutral
+    # one), so it's too early to demand global scope of it
+    const fragment::Bool
 end
 
 function contains_softscope_marker(ex)
@@ -586,7 +589,7 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                 end
             end
         elseif etype == "global_toplevel_only"
-            if !is_top_scope(scope)
+            if !is_top_scope(scope) && !ctx.fragment
                 e = ex[2][1]
                 throw(LoweringError(e, "$(head(e)) is only allowed in global scope"))
             end
@@ -628,7 +631,7 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         resolved = mapchildren(e->_resolve_scopes(ctx, e, scope), ex)
         if head(resolved[1]) !== :placeholder
             @jl_assert head(resolved[1]) === :bindingid resolved
-            if get_binding(ctx, syntax_id(resolved[1])).kind === :local
+            if get_binding(ctx, syntax_id(resolved[1])).kind === :local && !ctx.fragment
                 throw(LoweringError(ex, "unsupported `const` declaration on local variable"))
             end
         end
@@ -948,7 +951,8 @@ enclosing lambda form and information about variables captured by closures.
 """
 @fzone "JL: resolve_scopes" function resolve_scopes(ctx::DesugaringContext, ex,
                                                     warn::Bool, softscope::Bool;
-                                                    world::UInt=ctx.world)
+                                                    world::UInt=ctx.world,
+                                                    fragment::Bool=false)
     enable_soft_scopes = softscope || contains_softscope_marker(ex)
     ctx2 = ScopeResolutionContext(ctx.layer, ctx.bindings,
                                   Dict{ScopeLayer, Int}(),
@@ -956,8 +960,10 @@ enclosing lambda form and information about variables captured by closures.
                                   Dict(), Dict{IdTag, IdTag}(),
                                   Dict{IdTag, Vector{IdTag}}(),
                                   enable_soft_scopes,
-                                  world, Dict{ScopeId, IdTag}())
+                                  world, Dict{ScopeId, IdTag}(), fragment)
     ex2 = resolve_scopes(ctx2, ex)
+    # Variable analysis is for complete code
+    fragment && return ctx2, ex2
     warn && !enable_soft_scopes && (Base.JLOptions().warn_scope == 1) &&
         for b in ctx2.bindings.info
             b.is_ambiguous_local && warn_ambiguous_local(ctx2, b)

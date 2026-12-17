@@ -2174,3 +2174,94 @@ end
         gx_inline_nt((1, 2))
     end"""; edition) == (2, 3)
 end
+
+@testset "macroexpand_legacyscope_hygiene" begin
+    macro_mod = @newmod(legacyscope_macros, Main, JL_NEW_EDITION)
+    fl_eval(macro_mod, raw"""
+    begin
+        g = 1000
+        macro cap(ex) quote x = 10; $(esc(ex)) + x + g end end
+        macro nest(ex) quote x = 100; @cap($(esc(ex)) + x) end end
+        macro kws(ex) quote f(a, b=2; c=3, d...) = a + b + c + $(esc(ex)); f(1; c=10) end end
+        macro nt() quote a = 1; t = (; a, b=2); (; a, b) = t; a + b + t.a end end
+        macro kwglobal() quote ((; kws...) -> kws[:g])(; g) end end
+        macro wh() quote f(x::T) where {T} = (x, T); f(1) end end
+        macro clo() quote n = 0; inc() = (n += 1); inc(); inc(); n end end
+        macro lbl() quote i = 0; @label top; i += 1; i < 3 && @goto top; i end end
+        macro brk() quote r = 0; for i in 1:5; i == 2 && continue; i == 4 && break; r += i end; r end end
+        macro esc2(ex) quote y = 1; $(esc(esc(ex))) end end
+        macro st() quote struct LegacyScopeS; a; end; global legacyscope_g = 1 end end
+    end
+    """)
+    JuliaLowering.include_string(macro_mod, raw"""
+    macro new_cap(ex)
+        @legacy_quote_to_syntax quote x = 10; $ex + x + g end
+    end
+    """)
+    function legacyscope(mod, src; kws...)
+        st = JuliaSyntax.parsestmt(SyntaxTree, src)
+        JuliaLowering.macroexpand_legacyscope_hygiene(
+            JuliaLowering.macroexpand(mod, st; kws...), Base.get_world_counter())
+    end
+    function caller_mod()
+        mod = @newmod(legacyscope_caller, Main, JL_NEW_EDITION)
+        Core.eval(mod, :(const M = $macro_mod))
+        mod
+    end
+    sexpr(st) = sprint(show, MIME"text/x.sexpression"(), st)
+    # Only forms left for later may be outside the base layer, and only
+    # `escape` is left of the hygiene forms
+    resolved(st) = JuliaLowering._legacyscope_opaque(head(st)) ||
+        (Base.is_base_layer(st.context) && head(st) !== Symbol("hygienic-scope") &&
+        all(resolved, children(st)))
+
+    # The renamed expansion means what the macrocall did, as `Syntax` or `Expr`
+    @testset "$src" for (src, val) in [
+        "let x = 1; M.@cap(x) end" => 1011,
+        "let x = 1; M.@nest(x) end" => 1111,
+        "let x = 1; M.@new_cap(x) end" => 1011,
+        "let x = 1; M.@cap(M.@new_cap(x)) end" => 2021,
+        "let x = 1; M.@new_cap(M.@cap(x)) end" => 2021,
+        "let x = 1; M.@kws(x) end" => 14,
+        "let; M.@nt() end" => 4,
+        "let; M.@kwglobal() end" => 1000,
+        "let; M.@wh() end" => (1, Int),
+        "let; M.@clo() end" => 2,
+        "let; M.@lbl() end" => 3,
+        "let; M.@brk() end" => 4,
+    ]
+        mod = caller_mod()
+        @test jl_eval(mod, src) == val
+        st = legacyscope(mod, src)
+        @test resolved(st)
+        @test JuliaLowering.eval(mod, st) == val
+        @test jl_eval(mod, Base.syntax_to_expr(st, nothing)) == val
+    end
+
+    mod = caller_mod()
+    # Locals get a name per layer, globals a module
+    @test occursin(r"^\(let \(= x 1\) \(block \(block \(= #(\d+)#x 100\) \(block \(= #(\d+)#x 10\) \(call \+ \(call \+ x #\1#x\) #\2#x g\)\)\)\)\)$",
+                   sexpr(legacyscope(mod, "let x = 1; M.@nest(x) end")))
+    @test Base.syntax_to_expr(legacyscope(mod, "M.@cap(1)"), nothing).args[end].args[end] ==
+        GlobalRef(macro_mod, :g)
+    # A keyword argument can't be renamed
+    @test occursin(r"\(call #(\d+)#f \(parameters \(kw c 3\) \(\.\.\. #\1#d\)\) #\1#a \(kw #\1#b 2\)\)",
+                   sexpr(legacyscope(mod, "M.@kws(1)")))
+    # `escape` beyond the base layer stays
+    @test occursin(r"^\(block \(= #\d+#y 1\) \(escape q\)\)$",
+                   sexpr(legacyscope(mod, "M.@esc2(q)")))
+    # A macrocall left by a non-recursive expansion is not touched
+    let st = legacyscope(mod, "M.@nest(1)"; recursive=false)
+        @test resolved(st)
+        @test head(st[2]) === :macrocall
+        @test !Base.is_base_layer(st[2].context)
+    end
+    # Names that flisp-compatible hygiene leaves alone
+    let st = legacyscope(mod, "M.@st()")
+        @test occursin("(struct false LegacyScopeS (block a))", sexpr(st))
+        @test occursin("(global (= legacyscope_g 1))", sexpr(st))
+        JuliaLowering.eval(mod, st)
+        @test invokelatest(isdefined, mod, :LegacyScopeS)
+        @test invokelatest(isdefined, mod, :legacyscope_g)
+    end
+end
