@@ -3249,6 +3249,18 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
         if (y == (jl_value_t*)jl_anytype_type || y == (jl_value_t*)jl_any_type)
             return 1;
         jl_value_t *tp0 = typeeq_unpin_tvar(jl_typeeq_T(x));
+        // A bound existential may already denote bottom even though the
+        // TypeVar's declared bounds are unconstrained. Match the bottom kind
+        // using the current environment, as in the reverse TypeEq comparison.
+        if (y == (jl_value_t*)jl_typeofbottom_type && jl_is_typevar(tp0)) {
+            jl_varbinding_t *vb = lookup(e, (jl_tvar_t*)tp0);
+            if (vb && vb->existential) {
+                e->invdepth++;
+                int ans = forall_exists_equal(tp0, jl_bottom_type, e);
+                e->invdepth--;
+                return ans;
+            }
+        }
         if (!jl_is_typevar(tp0)) {
             // a dispatch key for one specific open type object (dangling free
             // typevars, see `typeeq_vars_bound_in_env`) is pinned to that

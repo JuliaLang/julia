@@ -3610,6 +3610,28 @@ _typeegal_id(::Type{T}) where {T} = T
     end
 end
 
+# Issue #65731: nested Type parameters must match the bottom type in both spellings.
+@testset "nested bottom subtyping" begin
+    A = Type{Type{T}} where T
+    for x in (Type{Union{}}, Core.TypeofBottom)
+        @test x isa A
+        @test Type{x} <: A
+        @test Type{x} <: (Type{Type{T}} where T<:Real)
+        @test !(Type{x} <: (Type{Type{T}} where T>:Int))
+        @test typeintersect(Type{x}, A) == Type{x}
+    end
+    @test !(DataType <: A)
+    @test !(Type{Int} <: Core.TypeofBottom)
+    let T = TypeVar(:T)
+        @test !(Core.TypeEq <: Type{Type{T}})
+        @test !(Type{T} <: Core.TypeofBottom)
+    end
+    @test !(Core.TypeEgal{Type{Union{}}} <: Core.TypeEgal{Core.TypeofBottom})
+    nested_bottom_65731(::Type{Type{T}}) where T = T
+    @test nested_bottom_65731(Type{Union{}}) === Union{}
+    @test nested_bottom_65731(Core.TypeofBottom) === Union{}
+end
+
 # issues #33136 / #62141: `Type{T} <: S` iff every `U == T` satisfies `isa(U, S)`.
 # The members of `Type{T}` straddle several kinds (`Tuple{S} where S<:Int` is a
 # `UnionAll` spelling of `Tuple{Int}`), so a `Type{T}` never lies in a single
