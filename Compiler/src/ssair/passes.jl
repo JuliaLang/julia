@@ -1732,8 +1732,10 @@ function _update_finalizer_insert!(ir::IRCode, lazypostdomtree::LazyPostDomtree,
     defuse_bb = block_for_inst(ir, defuse_idx)
     new_insert_bb = nearest_common_dominator(get!(lazypostdomtree),
         insert_bb, defuse_bb)
-    if new_insert_bb == insert_bb && insert_idx !== nothing
-        insert_idx = max(insert_idx::Int, defuse_idx)
+    if new_insert_bb == insert_bb
+        if new_insert_bb == defuse_bb
+            insert_idx = insert_idx === nothing ? defuse_idx : max(insert_idx::Int, defuse_idx)
+        end
     elseif new_insert_bb == defuse_bb
         insert_idx = defuse_idx
     else
