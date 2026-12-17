@@ -59,4 +59,10 @@ outdir = ARGS[1]
     @test lines[38] == "mpfr: 1.4142135623730951 2.718281828459045 33333333333333333333"
     @test lines[39] == "regex: 12 beta one,two,three a#b#c# true"
     @test lines[40] == "sigint: 3"
+
+    # an uncaught error is printed, and then the program exits without crashing
+    err = IOBuffer()
+    p = run(pipeline(ignorestatus(`$trimmability_exe throw`); stderr=err))
+    @test p.exitcode == 1 && p.termsignal == 0
+    @test contains(String(take!(err)), "ErrorException(\"uncaught\")")
 end

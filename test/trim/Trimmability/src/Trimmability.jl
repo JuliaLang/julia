@@ -279,6 +279,7 @@ end
 end
 
 function @main(args::Vector{String})::Cint
+    args == ["throw"] && error("uncaught")
     println(Core.stdout, str())
     println(Core.stdout, PROGRAM_FILE)
     foreach(x->println(Core.stdout, x), args)
