@@ -368,6 +368,17 @@ MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
 
 static std::atomic<size_t> NWrite = 0, NRead = 0, NMiss = 0, NHit = 0, NEvicted = 0;
 
+// what the code generated from any IR depends on
+static void hashCodegen(llvm::SHA1 &Hasher) JL_NOTSAFEPOINT
+{
+    Hasher.update(LLVM_VERSION_STRING);
+    Hasher.update(JL_CODEGEN_SRC_HASH);
+    Hasher.update(jl_gc_image_abi());
+    // Compiled code needs to have the same jl_tls_offset value as the running
+    // process (see LowerPTLSPass).
+    Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+}
+
 static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
 {
     llvm::raw_null_ostream OS;
@@ -381,12 +392,7 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
     BW.writeStrtab();
 
     Hasher.update(OBJCACHE_VALUE_FORMAT);
-    Hasher.update(LLVM_VERSION_STRING);
-    Hasher.update(JL_CODEGEN_SRC_HASH);
-    Hasher.update(jl_gc_image_abi());
-    // Compiled code needs to have the same jl_tls_offset value as the running
-    // process (see LowerPTLSPass).
-    Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+    hashCodegen(Hasher);
     Hasher.update({(uint8_t *)&ModHash[0], sizeof ModHash});
     return Hasher.final();
 }
@@ -465,7 +471,49 @@ int ObjCache::lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT
     return llvm::xxh3_64bits(Value) == Sum ? 0 : MDB_NOTFOUND;
 }
 
-std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE
+ObjCache::Hash ObjCache::envDigest(llvm::StringRef CPU, llvm::StringRef Features)
+{
+    llvm::SHA1 Hasher;
+    hashCodegen(Hasher);
+    // the options that change the IR of the same code (CPU and features are module flags)
+    int8_t Opts[] = {jl_options.opt_level, jl_options.opt_level_min, jl_options.debug_level,
+                     jl_options.check_bounds, jl_options.can_inline, jl_options.fast_math,
+                     jl_options.polly, jl_options.depwarn, (int8_t)jl_is_debugbuild()};
+    Hasher.update({(uint8_t *)Opts, sizeof Opts});
+    Hasher.update({(uint8_t *)&jl_default_cgparams, sizeof jl_default_cgparams});
+    uint64_t Len = CPU.size();
+    Hasher.update({(uint8_t *)&Len, sizeof Len});
+    Hasher.update(CPU);
+    Hasher.update(Features);
+    return Hasher.final();
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::getByKey(const Hash &Key)
+{
+    if (!Initialized.load(memory_order_acquire) || !isEnabled())
+        return nullptr;
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
+    if (!Txn.Txn)
+        return nullptr;
+    MDB_val Data;
+    if (int Err = lookup(Txn, Key, Data)) {
+        if (Err != MDB_NOTFOUND)
+            checkMDB(Err);
+        return nullptr;
+    }
+    // copied: the code may be linked much later, and an open read transaction keeps the
+    // writer from reusing pages
+    auto Buf = llvm::MemoryBuffer::getMemBufferCopy(
+        llvm::StringRef{(const char *)Data.mv_data, Data.mv_size});
+    Txn.abort();
+    enqueue(Key, nullptr);
+    NHit.fetch_add(1, memory_order_relaxed);
+    NRead.fetch_add(Buf->getBufferSize(), memory_order_relaxed);
+    return Buf;
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile,
+                                                  std::optional<Hash> *KeyOut) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     auto doCompile = [&]() JL_CANSAFEPOINT_ENTER_LEAVE
         -> std::unique_ptr<llvm::MemoryBuffer> {
@@ -492,6 +540,8 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     uint64_t LookupStart = jl_hrtime();
 
     auto Hash = hashModule(M);
+    if (KeyOut)
+        *KeyOut = Hash;
 
     MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)

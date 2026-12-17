@@ -5014,10 +5014,17 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
     return code;
 }
 
-// Save each of `groups`, a `svec(cis, mods)`, as an image that `mod` holds. Returns the bytes
-// or the failure of each, or `nothing` if the other threads could not be suspended within
-// `timeout` ns.
-JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, uint64_t timeout)
+static void set_stash(jl_array_t *stash, jl_array_t *records) JL_CANSAFEPOINT
+{
+    jl_array_del_end(stash, jl_array_nrows(stash));
+    jl_array_ptr_1d_append(stash, records);
+}
+
+// Save each of `groups`, a `svec(cis, mods, records)`, as an image, with its records in
+// `stash`, which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the
+// other threads could not be suspended within `timeout` ns. A group that can only be saved
+// without its records has them emptied.
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout)
 {
     jl_array_t *saved = NULL;
     jl_value_t *image = NULL;
@@ -5033,9 +5040,17 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
         jl_svec_t *group = (jl_svec_t*)jl_array_ptr_ref(groups, i);
         jl_array_t *cis = (jl_array_t*)jl_svecref(group, 0);
         jl_array_t *mods = (jl_array_t*)jl_svecref(group, 1);
+        jl_array_t *records = (jl_array_t*)jl_svecref(group, 2);
+        set_stash(stash, records);
         image = save_live_image(mod, cis, mods);
+        if (jl_is_svec(image) && jl_array_nrows(records)) {
+            jl_array_del_end(records, jl_array_nrows(records));
+            set_stash(stash, records);
+            image = save_live_image(mod, cis, mods);
+        }
         jl_array_ptr_set(saved, i, image);
     }
+    jl_array_del_end(stash, jl_array_nrows(stash));
     jl_safepoint_resume_all_threads(jl_current_task);
     JL_GC_POP();
     return (jl_value_t*)saved;
