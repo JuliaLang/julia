@@ -719,11 +719,10 @@ function _should_instrument(info::DebugInfo, macros::Bool)
     return false
 end
 
-function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::AbstractInterpreter)
+function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::AbstractInterpreter, staged=nothing)
     # prepare an InferenceState object for inferring lambda
-    world = get_inference_world(interp)
     mi = result.linfo
-    src = retrieve_code_info(mi, world)
+    src = staged isa CodeInfo ? staged : retrieve_code_info(interp, mi)
     src === nothing && return nothing
     maybe_validate_code(mi, src, "lowered")
     return InferenceState(result, src, cache_mode, interp)

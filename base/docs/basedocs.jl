@@ -4293,6 +4293,120 @@ The current differences are:
 Core.finalizer
 
 """
+    Core.GeneratedFunctionTransform(gen)
+
+A generator for a [`@generated`](@ref) method whose body is compiled by a custom
+`Compiler.AbstractInterpreter`, instead of being an expression returned by user code.
+
+The generated method takes the function to call as its first argument, followed by its
+arguments:
+
+```julia
+Base.Experimental.@MethodTable MT
+Base.Experimental.@overlay MT Base.sin(x::Float64) = 42.0
+
+struct MyInterp <: Compiler.AbstractInterpreter ... end  # with `MT` as its method table
+@eval function overdub(f, args...)
+    \$(Expr(:meta, :generated_only))
+    \$(Expr(:meta, :generated, Core.GeneratedFunctionTransform(world -> MyInterp(; world))))
+end
+overdub(sin, 1.0) # 42.0
+```
+
+When a specialization `overdub(f, args...)` is needed in a world `world`:
+
+1. `interp = gen(world)` must return an interpreter that infers in `world`, defines
+   `Compiler.codegen_cache`, so that the code it produces can be invoked, and has a
+   `Compiler.cache_owner` of its own, so that its code is not taken for native code.
+2. By default, `f(args...)` is looked up in the method table of `interp`, then inferred
+   and optimized with `interp`, giving a `CodeInstance` `ci` owned by
+   `Compiler.cache_owner(interp)`.
+3. The body of the specialization is `invoke(f, ci, args...)`.
+
+The body is produced by `Compiler.generate_transformed_body(interp, world, method, genargs)`.
+An interpreter that needs code the default cannot produce, for example code derived from
+`f` that takes other arguments or returns more than `f` does, adds a method to that
+function for its own type. Such a method returns typed IR (`Compiler.IRCode`) of the
+specialization of the generated method itself with its edges, or calls the default method
+(`@invoke` with `interp::Compiler.AbstractInterpreter`) for a specialization it leaves to
+the default. The compiler
+optimizes the IR and publishes it as a `CodeInstance` owned by
+`Compiler.cache_owner(interp)` on that specialization, and the body `invoke`s it with the
+method's own arguments, so the generated method need not take the function to call
+first. See the documentation of that function for what such a method must ensure.
+
+Inference caches the code of `ci` independently of the body that invokes it. It can
+request the body again without deriving the code again. Invalidating `ci`, for example
+by redefining `f` or a method it calls, invalidates its callers. A caller of an
+`invoke` body that forwards a call sees the return type and effects of `ci`, except that
+the call is never `nothrow` or `:consistent`. When the hook returns typed IR, other
+callers can use the effects of the published code and inline it, once it is ready to
+invoke and its calls are resolved. Inference with the same owner does not go through the
+`invoke`: it infers the call `f(args...)` itself or, for typed IR, uses that code
+directly. `Compiler.typeinf_ircode` with that owner can retrieve a copy of the optimized
+IR.
+
+Unlike other generators, which run in the world their method was defined in, this one
+runs in `world`, so `gen`, the interpreter's methods and the lookup see every method
+defined by then. Each generation calls `gen(world)`, even when another interpreter
+requested the body. The requesting interpreter supplies the world, not its own state
+or method table.
+
+The identity of the compiler is `Compiler.cache_owner(interp)`. It can be `gen` itself,
+but different factories may share an owner. For a given specialization and world, all
+interpreters with the same owner must produce the same function and calling convention.
+To reuse code from a package image, the owner must compare `===` to the saved owner.
+
+`gen` and the methods of the interpreter are part of the compiler, not of the program it
+compiles. A generated body depends on `ci` and on nothing else, so:
+- `gen(world)` and what the interpreter does with a call must depend on `world` and that
+  call only. What the result depends on in `world`, such as the methods a call resolves
+  to, must be recorded as edges of `ci`, as inference records them.
+- Redefining `gen` or a method of the interpreter does not invalidate bodies generated
+  before, as redefining a method of the native compiler does not invalidate native code.
+  Callers compiled before keep the old transformation and specializations generated later
+  get the new one, whether or not `cache_owner` changed with it. To apply a changed
+  transformation everywhere, redefine the generated method: that invalidates all of its
+  specializations.
+- While the body of a specialization is generated, the thread, not the task, holds a
+  reservation of that specialization (see `Compiler.generate_transformed_body`). A tool
+  must not let two of its tasks transform on one thread at once. `gen` runs before the
+  reservation is taken and may switch tasks.
+
+Generating a body may lead back to a request for the same body: with a method added to
+`Compiler.generate_transformed_body`, the code derived for a recursive function may
+call the generated method for that function. The call that would close such a cycle is
+not transformed at compile time. It is inferred as returning `Any` and dispatched at run
+time, where it uses the completed body. In a long chain of distinct specializations,
+inference also defers a nested call to run time if the task is low on stack space.
+
+A forwarded call makes no such cycle, with the default or when a method calls the
+default one. When inference with the owner meets a call of the generated
+method, it is given the call `f(args...)` as the body and infers it in its own run, where
+a call that leads back to a function being inferred, as with mutually recursive
+functions, is typed as any recursive call is.
+
+# Limitations
+
+- As for every generator, the arguments' types must be concrete; a caller that does not
+  know them infers `Any`.
+- Methods with keyword arguments are not supported.
+- A body generated with an overlay method table is regenerated when a method is added to
+  that table that its lookup would find. Loading a package image does not check this, so
+  a body the image carries is kept if such a method was added before the image is loaded.
+- A package image can only carry `ci` with its code. Inference keeps the code of a
+  compileable signature while generating output; if the interpreter has discarded it
+  nonetheless, the body is regenerated at run time.
+
+!!! compat "Julia 1.15"
+    This type was added in Julia 1.15.
+
+!!! warning
+    This interface is experimental and subject to change or removal without notice.
+"""
+Core.GeneratedFunctionTransform
+
+"""
     Core._task(f, size) -> Task
     Core._task(f, size, invoked) -> Task
 

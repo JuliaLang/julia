@@ -113,3 +113,68 @@ map(f, t::Tuple{Any}) @ Base tuple.jl:358
 ```
 
 The line costs are in the left column. This includes the consequences of inlining and other forms of optimization.
+
+## Generated functions driven by a custom interpreter
+
+A `@generated` method normally obtains its body from a `Core.GeneratedFunctionStub`, i.e.
+from user code that returns an expression. A method whose generator is a
+`Core.GeneratedFunctionTransform` obtains it from a custom `AbstractInterpreter` instead:
+
+```@docs
+Core.GeneratedFunctionTransform
+```
+
+The pieces involved:
+
+- `jl_code_for_staged` (`src/method.c`) runs this generator kind in the requested world
+  with `in_pure_callback` cleared. Other generators run in their method's
+  `primary_world` as pure callbacks, which would keep the inner inference from seeing
+  the world counter it must cap its results at.
+- The call method in `base/reflection.jl` constructs `interp = gen(world)` and forwards
+  to `generated_function_transform_body` (`Compiler/src/generated_function_transform.jl`)
+  of the `Compiler` module `interp` belongs to, so an interpreter written against a
+  separately loaded `Compiler` is served by that module. That function checks the
+  interpreter and the method, reserves the specialization in the inference engine under
+  a key of its own, so that a request for the same body on the same thread throws
+  instead of recurring and other threads wait, calls `generate_transformed_body`, and
+  makes the body from what it returns.
+- `generate_transformed_body` is the extension point. For what its default method returns,
+  `transformed_body` runs `typeinf_ext_toplevel` on the looked-up `MethodInstance` and
+  makes the stub with the resulting `CodeInstance` as its edge, its world range bounded
+  by that instance and by the lookup.
+- A request for a forwarding body from inference with the same owner is answered by
+  `forwarded_call_body` with the call `f(args...)` as source, which is inferred as a
+  frame of the requesting run. While the call is compiled for another requester, the
+  thread holds a second reservation of the specialization (`ForwardingBody`), so that the
+  owner's inference in that run is answered with the call as well instead of being
+  refused.
+- For IR, `publish_transformed_ir!` types it with `ir_abstract_constant_propagation`,
+  runs the optimizer's IR passes, computes the effects with `ipo_dataflow_analysis!`,
+  and publishes the result with `publish_codeinst!` (`Compiler/src/typeinfer.jl`), the
+  tail of `finish!` for code that did not come out of an `InferenceState`. Code already
+  published this way for that `MethodInstance` and owner is invoked without generating
+  anything. Code the interpreter inferred for a forwarded call is not.
+- `maybe_stage_gft` lets a non-native interpreter stage a miss before it reserves the
+  specialization for inference. `jl_code_for_staged_with_owner` passes the requesting
+  owner to the generator, which can return the derived `CodeInstance` directly even
+  when the two interpreters have separate caches. `DerivedGFT` in `analysis_results`
+  distinguishes this code from an inferred stub. Its source is kept for reflection.
+- Inference does not request caching of the unoptimized stub. The expensive part, the
+  derived code, is already cached. `method_for_inference_heuristics` skips this generator
+  so that checking for recursion does not generate the body a second time.
+- In a caller, inference resolves `invoke` with a constant `CodeInstance` to
+  `InvokeCICallInfo` (`abstract_invoke`). When the generated stub invokes its own
+  published `DerivedGFT` code and the JIT has that code, inference uses its effects.
+  `handle_invoke_call!` can inline the retained IR if its calls are resolved. Otherwise
+  it emits an `:invoke` of exactly that `CodeInstance`, never another compilation of
+  its `MethodInstance`.
+- `typeinf_ext` does not recur on a `MethodInstance` this thread is already inferring
+  (`jl_engine_hasreserved`, as `jl_type_infer` does), which bounds recursion through the
+  generated method.
+
+The contract of the extension point:
+
+```@docs
+Base.Compiler.generate_transformed_body
+Base.Compiler.get_transform_input
+```

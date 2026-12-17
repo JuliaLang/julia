@@ -82,6 +82,7 @@
     XX(jl_clear_implicit_imports) \
     XX(jl_close_uv) \
     XX(jl_code_for_staged) \
+    XX(jl_code_for_staged_with_owner) \
     XX(jl_compile_hint) \
     XX(jl_compile_method_instance) \
     XX(jl_compress_argnames) \

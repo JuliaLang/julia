@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include "julia.h"
 #include "julia_internal.h"
+#include "julia_gcext.h"
 #include "julia_assert.h"
 #include "builtin_proto.h"
 
@@ -717,12 +718,16 @@ JL_DLLEXPORT jl_code_info_t *jl_new_code_info_uninit(void)
 
 // invoke (compiling if necessary) the jlcall function pointer for a method template
 static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
-        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
+        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs, jl_value_t *owner) JL_CANSAFEPOINT
 {
     size_t n_sparams = jl_svec_len(sparam_vals);
-    jl_value_t **gargs;
+    jl_value_t **argv;
+    size_t offset = owner != NULL;
     size_t totargs = 2 + n_sparams + def->nargs;
-    JL_GC_PUSHARGS(gargs, totargs);
+    JL_GC_PUSHARGS(argv, totargs + offset);
+    if (owner)
+        argv[0] = owner;
+    jl_value_t **gargs = argv + offset;
     gargs[0] = jl_box_ulong(world);
     gargs[1] = (jl_value_t*)def;
     memcpy(&gargs[2], jl_svec_data(sparam_vals), n_sparams * sizeof(void*));
@@ -737,7 +742,7 @@ static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
     memcpy(&gargs[2 + n_sparams], args, (def->nargs - def->isva) * sizeof(void*));
     if (def->isva)
         gargs[totargs - 1] = jl_f_tuple(NULL, &args[def->nargs - 1], nargs - def->nargs + 1);
-    jl_value_t *code = jl_apply_generic(generator, gargs, totargs);
+    jl_value_t *code = jl_apply_generic(generator, argv, totargs + offset);
     JL_GC_POP();
     return code;
 }
@@ -768,12 +773,29 @@ JL_DLLEXPORT jl_code_instance_t *jl_cache_uninferred(jl_method_instance_t *mi JL
     return newci;
 }
 
-// Return a newly allocated CodeInfo for the function signature
-// effectively described by the tuple (specTypes, env, Method) inside linfo
-JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
+// Set the worlds of `src`, a copy owned by the caller of `jl_code_for_staged`. As long as
+// it has edges, it is valid at most up to `validated_world` (see there).
+static void set_staged_worlds(jl_code_info_t *src, size_t min_world, size_t max_world, int has_edges, size_t validated_world) JL_NOTSAFEPOINT
 {
+    src->min_world = min_world;
+    src->max_world = has_edges && max_world > validated_world ? validated_world : max_world;
+}
+
+// A GeneratedFunctionTransform may return the code it published directly to its
+// owner. All other requests, including ordinary reflection, get the lowered body.
+static jl_value_t *code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world,
+        jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0), jl_value_t *owner) JL_CANSAFEPOINT
+{
+    // Code with edges, as returned from here, is provisional, like an inference result before
+    // `finish!`: a method defined after this point may invalidate before the caller has
+    // registered the backedges of what it makes from this code. So it is returned valid up to
+    // this world at most, and the caller widens its own result once it has validated it. This
+    // is read before the cache, so that a cached body capped before this world is seen capped.
+    size_t validated_world = jl_atomic_load_acquire(&jl_world_counter);
     jl_code_instance_t *cache_ci = jl_atomic_load_relaxed(&mi->cache);
-    jl_code_instance_t *uninferred_ci = jl_cached_uninferred(cache_ci, world);
+    // A stub cached by the runtime interpreter cannot answer an owner's request
+    // for the derived code on a private cache miss.
+    jl_code_instance_t *uninferred_ci = owner ? NULL : jl_cached_uninferred(cache_ci, world);
     if (uninferred_ci) {
         // The uninferred code is in `inferred`, but that is a bit of a misnomer here.
         // This is the cached output the generated function (or top-level thunk).
@@ -781,11 +803,15 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // so it doesn't get confused for inference results.
         jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
         assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+        src = (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
+        set_staged_worlds(src, jl_atomic_load_relaxed(&uninferred_ci->min_world),
+                          jl_atomic_load_relaxed(&uninferred_ci->max_world),
+                          jl_svec_len(jl_atomic_load_relaxed(&uninferred_ci->edges)) > 0, validated_world);
         // A caller that checked the cache itself may get here because another thread
         // filled it since, and still expects `*cache` set.
         if (cache)
             *cache = uninferred_ci;
-        return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
+        return (jl_value_t*)src;
     }
 
     JL_TIMING(STAGED_FUNCTION, STAGED_FUNCTION);
@@ -804,26 +830,50 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
     jl_task_t *ct = jl_current_task;
     int last_lineno = jl_atomic_load_relaxed(&jl_lineno);
     int last_in = ct->ptls->in_pure_callback;
+    uint8_t last_reentrant = ct->reentrant_timing;
     size_t last_age = ct->world_age;
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     JL_TRY {
-        ct->ptls->in_pure_callback = 1;
-        ct->world_age = jl_atomic_load_relaxed(&def->primary_world);
+        if (jl_typetagis(generator, jl_generated_function_transform_type)) {
+            // Each distinct specialization can start another round of inference
+            // without closing a cycle. Leave room to finish the outer compilation;
+            // inference will defer this call to runtime, where it can start fresh.
+            if (last_reentrant & 0b10000) {
+                char *sp, *end, *lo, *hi;
+                jl_active_task_stack(ct, &sp, &end, &lo, &hi);
+                if ((uintptr_t)sp - (uintptr_t)lo < JL_STACK_SIZE / 4)
+                    jl_error("GeneratedFunctionTransform: not enough stack for nested generation");
+            }
+            ct->reentrant_timing |= 0b10000;
+            // this generator enters the compiler rather than running user code: run it in
+            // the requested world, and not as a pure callback, so that the inner inference
+            // sees the world counter it must cap its results at
+            ct->ptls->in_pure_callback = 0;
+            ct->world_age = world;
+        }
+        else {
+            assert(owner == NULL);
+            ct->ptls->in_pure_callback = 1;
+            ct->world_age = jl_atomic_load_relaxed(&def->primary_world);
+        }
         if (ct->world_age > jl_atomic_load_acquire(&jl_world_counter))
             jl_error("The generator method cannot run until it is added to a method table.");
 
         // invoke code generator
         jl_tupletype_t *ttdt = (jl_tupletype_t*)jl_unwrap_unionall(tt);
-        ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt));
+        ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt), owner);
+        int needs_cache_for_correctness = 0;
+        jl_array_t *edge_array;
+        if (owner && jl_is_code_instance(ex))
+            goto done;
 
         // do some post-processing
         if (!jl_is_code_info(ex)) {
             jl_error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.");
         }
         func = (jl_code_info_t*)ex;
-        jl_array_t *stmts = (jl_array_t*)func->code;
-        jl_resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, NULL, 1);
+        jl_resolve_definition_effects_in_ir((jl_array_t*)func->code, def->module, mi->sparam_vals, NULL, 1);
         ex = NULL;
 
         // If this generated function has an opaque closure, cache it for
@@ -832,7 +882,6 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // type. If the method identity were to change (for the same world age)
         // in between invocations of this method, that return type inference would
         // no longer be correct.
-        int needs_cache_for_correctness = 0;
         for (int i = 0; i < jl_array_nrows(func->code); ++i) {
             jl_value_t *stmt = jl_array_ptr_ref(func->code, i);
             if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_new_opaque_closure_sym) {
@@ -848,6 +897,12 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             }
         }
 
+        edge_array = jl_is_array(func->edges) ? (jl_array_t*)func->edges : NULL;
+        if (func->edges != jl_nothing && !jl_is_svec(func->edges) &&
+            !(edge_array && jl_array_ndims(edge_array) == 1 &&
+              ((jl_datatype_t*)jl_typetagof(edge_array->ref.mem))->layout->flags.arrayelem_isboxed)) {
+            jl_error("Generated function result `edges` must be `nothing`, a `SimpleVector` or a vector of boxed values");
+        }
         if ((func->edges == jl_nothing || func->edges == (jl_value_t*)jl_emptysvec) && func->max_world == ~(size_t)0) {
             if (func->min_world != 1) {
                 jl_error("Generated function result with `edges == nothing` and `max_world == typemax(UInt)` must have `min_world == 1`");
@@ -859,59 +914,92 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             // since enabling `needs_cache_for_correctness` is unsound in the presence of cache files
             uninferred = (jl_code_info_t*)jl_copy_ast((jl_value_t*)func);
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
+            // As `finish!` does on the julia side: a body with edges is published only
+            // after its backedges are registered, and only as valid for every world once
+            // the world counter is known not to have moved since before the generator ran.
+            // N.B.: The decoding needs to match `ForwardToBackedgeIterator` on the julia side.
+            jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+            size_t l = jl_svec_len(edges);
+            int provisional = l > 0 && jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0;
+            if (provisional)
+                jl_atomic_store_relaxed(&ci->max_world, validated_world);
+            for (size_t i = 0; i < l; ) {
+                ex = jl_svecref(edges, i++);
+                if (jl_typetagis(ex, jl_possibly_ambiguous_type))
+                    continue; // marks the edge that follows
+                if (jl_is_long(ex)) {
+                    i++; // `nmatches, atype`: the matches follow as plain edges
+                    continue;
+                }
+                kind = jl_nothing; // the invokesig of an `invokesig, callee` pair
+                if (!jl_is_method(ex) && !jl_is_method_instance(ex) && !jl_is_code_instance(ex) && !jl_is_binding(ex)) {
+                    kind = ex;
+                    if (i == l)
+                        jl_error("Generated function result has an invoke signature without a callee in `edges`");
+                    ex = jl_svecref(edges, i++);
+                }
+                if (jl_is_code_instance(ex))
+                    ex = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)ex);
+                if (jl_is_method_instance(ex))
+                    jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
+                else if (jl_is_binding(ex))
+                    jl_add_binding_backedge((jl_binding_t*)ex, (jl_value_t*)ci);
+                else if (jl_is_mtable(ex))
+                    jl_method_table_add_backedge(kind, ci);
+                // else a `Method` (e.g. from a failed `abstract_call_method`): not a backedge
+            }
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
                 func = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&cached_ci->inferred));
                 assert(jl_is_code_info(func));
             }
-            else if (uninferred->edges != jl_nothing) {
-                // N.B.: This needs to match `store_backedges` on the julia side
-                jl_value_t *edges = uninferred->edges;
-                size_t l;
-                jl_value_t **data;
-                if (jl_is_svec(edges)) {
-                    l = jl_svec_len(edges);
-                    data = jl_svec_data(edges);
-                }
-                else {
-                    l = jl_array_dim0(edges);
-                    data = jl_array_data(edges, jl_value_t*);
-                }
-                for (size_t i = 0; i < l; ) {
-                    kind = data[i++];
-                    if (jl_is_method_instance(kind)) {
-                        jl_method_instance_add_backedge((jl_method_instance_t*)kind, jl_nothing, ci);
-                    }
-                    else if (jl_is_binding(kind)) {
-                        jl_add_binding_backedge((jl_binding_t*)kind, (jl_value_t*)ci);
-                    }
-                    else {
-                        assert(i < l);
-                        ex = data[i++];
-                        if (jl_is_mtable(ex)) // abstract dispatch (`invokesig, mt`)
-                            jl_method_table_add_backedge(kind, ci);
-                        else
-                            jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
-                    }
-                }
+            else {
+                if (provisional)
+                    jl_promote_ci_to_current(ci, validated_world);
+                func = jl_copy_code_info(func); // the generator may hold on to what it returned
             }
+            set_staged_worlds(func, jl_atomic_load_relaxed(&cached_ci->min_world),
+                              jl_atomic_load_relaxed(&cached_ci->max_world),
+                              jl_svec_len(jl_atomic_load_relaxed(&cached_ci->edges)) > 0, validated_world);
             if (cache)
                 *cache = cached_ci;
         }
+        else {
+            int has_edges = jl_is_svec(func->edges) ? jl_svec_len(func->edges) > 0 :
+                            jl_is_array(func->edges) && jl_array_nrows((jl_array_t*)func->edges) > 0;
+            if (has_edges && func->max_world > validated_world) {
+                func = jl_copy_code_info(func); // the generator may hold on to what it returned
+                func->max_world = validated_world;
+            }
+        }
+        ex = (jl_value_t*)func;
 
+    done:
+        ct->reentrant_timing = last_reentrant;
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
         jl_fpctrl_restore(last_fpctrl);
     }
     JL_CATCH {
+        ct->reentrant_timing = last_reentrant;
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         jl_fpctrl_restore(last_fpctrl);
         jl_rethrow();
     }
     JL_GC_POP();
-    return func;
+    return ex;
+}
+
+JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
+{
+    return (jl_code_info_t*)code_for_staged(mi, world, cache, NULL);
+}
+
+JL_DLLEXPORT jl_value_t *jl_code_for_staged_with_owner(jl_method_instance_t *mi, size_t world, jl_value_t *owner)
+{
+    return code_for_staged(mi, world, NULL, owner);
 }
 
 JL_DLLEXPORT jl_code_info_t *jl_copy_code_info(jl_code_info_t *src)

@@ -1183,6 +1183,19 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
     # which must not be replaced with the one for its compilation signature (or by the native one)
     if info isa InvokeCICallInfo
         invoke_ci_argtypes_valid(argtypes_to_type(invoke_rewrite(sig.argtypes)), info.edge) || return nothing
+        if info.derived && OptimizationParams(state.interp).inlining && !is_stmt_noinline(flag)
+            ci = info.edge
+            mi = get_ci_mi(ci)
+            src = @atomic :monotonic ci.inferred
+            if src isa MaybeCompressed && src_inlining_policy(state.interp, mi, src, info, flag)
+                body, spec_info, di = retrieve_ir_for_inlining(ci, src)
+                if can_inline_derived_ir(body)
+                    item = InliningTodo(mi, body, spec_info, di, ipo_effects(ci))
+                    handle_single_case!(todo, ir, idx, stmt, item, true)
+                    return nothing
+                end
+            end
+        end
         stmt.head = :invoke
         stmt.args = [info.edge, stmt.args[2], stmt.args[4:end]...]
         return nothing
@@ -1652,6 +1665,8 @@ end
 function handle_invoke_expr!(todo::Vector{Pair{Int,Any}}, ir::IRCode,
     idx::Int, stmt::Expr, @nospecialize(info::CallInfo), flag::UInt32, sig::Signature, state::InliningState)
     edge = stmt.args[1]
+    # A second inlining pass must not resolve an inlined foreign call in our cache.
+    edge isa CodeInstance && is_foreign_owned(state.interp, edge) && return nothing
     mi = isa(edge, MethodInstance) ? edge : get_ci_mi(edge::CodeInstance)
     call_result = nothing
     let info = info
