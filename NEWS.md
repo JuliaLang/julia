@@ -99,6 +99,9 @@ New library functions
 New library features
 --------------------
 
+* The new macro `@llvmcall` calls an LLVM intrinsic with the syntax of `@ccall`, like `ccall`
+  with the `llvmcall` calling convention. The overload suffix of the intrinsic name may be
+  omitted, as in `@llvmcall llvm.sqrt(x::Float64)::Float64`.
 * An unquoted `*`, `?` or `[` in a command literal makes a glob, which expands to the matching
   paths when the command is created. Julia calls a `glob` function provided by a package,
   such as Glob.jl, to match the pattern, so globbing works after `using Glob` ([#20401]).

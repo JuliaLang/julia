@@ -523,3 +523,49 @@ end
 macro ccall_effects(effects::UInt16, exprs...)
     return ccall_macro_lower((:ccall, effects), ccall_macro_parse(exprs)...)
 end
+
+# The intrinsic name for `llvm.a.b`, otherwise `nothing`
+function llvm_intrinsic_name(f)
+    parts = Symbol[]
+    while isexpr(f, :.) && length(f.args) == 2 && f.args[2] isa QuoteNode && f.args[2].value isa Symbol
+        pushfirst!(parts, f.args[2].value)
+        f = f.args[1]
+    end
+    (f === :llvm && !isempty(parts)) || return nothing
+    return join((:llvm, parts...), '.')
+end
+
+"""
+    @llvmcall llvm.intrinsic_name(argvalue1::argtype1, ...)::returntype
+
+Call the LLVM intrinsic `llvm.intrinsic_name`. This is equivalent to
+`ccall("llvm.intrinsic_name", llvmcall, returntype, (argtype1, ...), argvalue1, ...)`,
+and arguments are converted as for [`@ccall`](@ref).
+
+The overload suffix of the name (e.g. `.f64` in `llvm.sqrt.f64`) may be omitted, in which case
+it is chosen from the argument and return types. Name segments that are not valid identifiers
+can be written as `var"..."`, e.g. `llvm.amdgcn.mfma.f32.var"32x32x1f32"`.
+
+As with any `ccall`, the signature must match the intrinsic exactly. See also
+[`Base.llvmcall`](@ref) for calling arbitrary LLVM IR.
+
+# Examples
+```jldoctest
+julia> mysqrt(x::Float64) = @llvmcall llvm.sqrt(x::Float64)::Float64;
+
+julia> mysqrt(x::Float32) = @llvmcall llvm.sqrt(x::Float32)::Float32;
+
+julia> mysqrt(4.0), mysqrt(9f0)
+(2.0, 3.0f0)
+```
+
+!!! compat "Julia 1.15"
+    This macro requires Julia 1.15 or higher.
+"""
+macro llvmcall(expr)
+    _, rettype, types, args, _, _, nreq = ccall_macro_parse(expr)
+    name = llvm_intrinsic_name(expr.args[1].args[1])
+    name === nothing && throw(ArgumentError("@llvmcall needs an LLVM intrinsic name, such as `llvm.sqrt`"))
+    nreq == 0 || throw(ArgumentError("@llvmcall does not take varargs"))
+    return ccall_macro_lower(:llvmcall, name, rettype, types, args, false, nothing, 0)
+end
