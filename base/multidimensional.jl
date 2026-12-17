@@ -1690,6 +1690,7 @@ function permutedims(B::StridedArray, perm)
     (ndimsB == length(perm) && isperm(perm)) || throw(ArgumentError("no valid permutation of dimensions"))
     dimsP = ntuple(i->dimsB[perm[i]], ndimsB)::typeof(dimsB)
     P = similar(B, dimsP)
+    has_offset_axes(B) && return copyto!(P, PermutedDimsArray(B, perm))
     permutedims!(P, B, perm)
 end
 

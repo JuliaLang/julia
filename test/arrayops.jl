@@ -875,6 +875,11 @@ end
     zd = fill(0)
     @test permutedims(zd, ()) == zd
 
+    A = reshape(collect(1:12), 4, 3)
+    V = view(A, Base.IdentityUnitRange(2:3), :)
+    @test permutedims(V, (2, 1)) == [2 3; 6 7; 10 11]
+    @test permutedims(V) == [2 3; 6 7; 10 11]
+
     x = PermutedDimsArray([1 2; 3 4], (2, 1))
     @test size(x) == (2, 2)
     @test copy(x) == [1 3; 2 4]
