@@ -1226,6 +1226,9 @@ JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t
 extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
+// The module that will own the code this session saves to the code cache, or NULL
+extern jl_module_t *jl_live_image_module JL_GLOBALLY_ROOTED;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v) JL_NOTSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT extern size_t jl_require_world;

@@ -1,0 +1,334 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+# A cache, shared by every session, of what inference found for Base and package code.
+# At exit, a session saves the code it inferred as images in the database of the native code
+# cache, grouped by the packages the code refers to. A later session loads a group once its
+# packages are loaded, or for code that needs no package, once that code is first needed.
+# Its code then needs no inference, and its native code comes from the native code cache.
+module CodeCache
+
+using ..Base: PkgId, loaded_modules_order, package_callbacks, module_build_id, moduleroot
+using Core: CodeInstance, MethodInstance, DebugInfo, SimpleVector
+
+struct Segment
+    id::UInt128                # build id of its module
+    requires::Vector{UInt128}  # build ids of the modules to have loaded first, in order
+end
+
+# owns what this session saves
+const session = Ref{Union{Nothing,Module}}(nothing)
+const inferred = Any[]
+# what the database holds that this session has not loaded
+const pending = Segment[]
+# the segments this session loaded; later ones can refer to them
+const loaded = Module[]
+# the ids of the segments this session could not load
+const failed = Set{UInt128}()
+
+const NAMESPACE = "julia-codecache"
+const MAX_SEGMENTS = 64
+# not worth an image
+const MIN_INFERENCE_SECONDS = 0.02
+
+# how long the other threads get to stop when saving
+const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
+
+enabled() = Base.get_bool_env("JULIA_CODE_CACHE", true) === true && !Base.generating_output() &&
+    Base.JLOptions().code_coverage == 0 && Base.JLOptions().malloc_log == 0 &&
+    ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+
+# Each value ends with its checksum, so that a damaged one is ignored
+function kvget(key::Vector{UInt8})
+    val = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+        NAMESPACE, key, length(key))::Union{Nothing,Vector{UInt8}}
+    (val === nothing || length(val) < 4) && return nothing
+    crc = reinterpret(UInt32, splice!(val, length(val)-3:length(val)))[1]
+    return Base._crc32c(val) == crc ? val : nothing
+end
+function kvput(key::Vector{UInt8}, val::Vector{UInt8})
+    val = append!(copy(val), reinterpret(UInt8, [Base._crc32c(val)]))
+    return ccall(:jl_objcache_kv_put_sync, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+        NAMESPACE, key, length(key), val, length(val)) != 0
+end
+
+bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
+# everything that all the sessions that can share images have in common
+index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
+
+function read_index()
+    segments = Segment[]
+    data = kvget(index_key())
+    data === nothing && return segments
+    words = reinterpret(UInt128, data)
+    i = 1
+    while i < length(words)
+        n = Int(words[i+1])
+        push!(segments, Segment(words[i], words[i+2:i+1+n]))
+        i += 2 + n
+    end
+    return segments
+end
+
+function write_index(segments::Vector{Segment})
+    words = UInt128[]
+    for s in segments
+        push!(words, s.id, length(s.requires))
+        append!(words, s.requires)
+    end
+    return kvput(index_key(), bytes(words))
+end
+
+function start()
+    append!(pending, read_index())
+    m = Module(:CodeCacheSegment, false, false)
+    session[] = m
+    ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
+    ccall(:jl_start_live_image, Cvoid, (Any,), m)
+    load_ready()
+    push!(package_callbacks, on_load)
+    atexit(save)
+    nothing
+end
+
+function on_load(::PkgId)
+    isempty(pending) && return
+    # in the loading world, so that loaded packages can't invalidate this code
+    world = Base._require_world_age[]
+    world == typemax(UInt) && (world = Base.get_world_counter())
+    Base.invoke_in_world(world, load_ready)
+    nothing
+end
+
+available() = Module[loaded_modules_order; loaded]
+
+function load_ready()
+    @lock Base.require_lock begin
+        isempty(pending) && return
+        have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
+        i = 1
+        while i <= length(pending)
+            s = pending[i]
+            if all(id -> haskey(have, id), s.requires)
+                deleteat!(pending, i)
+                m = load(s, Any[have[id] for id in s.requires])
+                m === nothing ? push!(failed, s.id) : (have[s.id] = m)
+            else
+                i += 1
+            end
+        end
+    end
+    nothing
+end
+
+function load(s::Segment, deps::Vector{Any})
+    data = kvget(bytes(UInt128[s.id]))
+    data === nothing && return nothing # evicted
+    sv = GC.@preserve data ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring),
+        data, length(data), deps, "the code cache")
+    if sv isa Exception
+        @debug "code cache: image not loaded" exception = sv
+        return nothing
+    end
+    sv = sv::SimpleVector
+    Base.ReinferUtils.insert_backedges_typeinf(sv[3]::Vector{Any})
+    m = (sv[1]::Vector{Any})[end]::Module
+    push!(loaded, m)
+    return m
+end
+
+in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0
+
+# Which images some code refers to: a byte for each loaded image
+const Uses = Vector{UInt8}
+
+# Whether other sessions can find or rebuild `x`. Adds the images it refers to to `uses`.
+can_save(@nospecialize(x), uses::Uses) = ccall(:jl_live_image_uses, Cint, (Any, Ptr{UInt8}), x, uses) != 0
+
+function can_save_debuginfo(x::DebugInfo, uses::Uses, seen::IdSet{Any})
+    x in seen && return true
+    push!(seen, x)
+    in_image(x) && return can_save(x, uses)
+    can_save(x.def, uses) || return false
+    lt = x.linetable
+    lt isa DebugInfo && !can_save_debuginfo(lt, uses, seen) && return false
+    for e in x.edges
+        e isa DebugInfo && !can_save_debuginfo(e, uses, seen) && return false
+    end
+    return true
+end
+
+# Not a binding that this session gave a value, such as in an `__init__`. An implicit import
+# is only resolved on first use, so it is not in an image either.
+function can_save_binding(b::Core.Binding, uses::Uses)
+    isdefined(b, :partitions) || return true
+    p = b.partitions
+    kind = Base.binding_kind(p)
+    return in_image(p) || ((kind == Base.PARTITION_KIND_IMPLICIT_CONST || kind == Base.PARTITION_KIND_IMPLICIT_GLOBAL) &&
+        (!isdefined(p, :restriction) || can_save(p.restriction, uses)))
+end
+
+# The roots this session added to a method are saved with any code of the method
+function can_save_roots(m::Method, uses::Uses)
+    isdefined(m, :roots) && isdefined(m, :root_blocks) || return true
+    roots, blocks = m.roots, m.root_blocks
+    key = module_build_id(session[]::Module) % UInt64
+    for b in 1:2:length(blocks)
+        blocks[b] == key || continue
+        last = b + 2 < length(blocks) ? Int(blocks[b+3]) : length(roots)
+        for r in Int(blocks[b+1])+1:last
+            can_save(roots[r], uses) || return false
+        end
+    end
+    return true
+end
+
+# Whether `ci` refers to nothing that other sessions don't have, apart from the
+# `CodeInstance`s among its edges.
+function can_save_alone(ci::CodeInstance, uses::Uses)
+    ci.owner === nothing && ci.max_world == typemax(UInt) && !in_image(ci) && isdefined(ci, :inferred) || return false
+    mi = ci.def
+    mi isa MethodInstance && can_save(mi, uses) && can_save(ci.rettype, uses) && can_save(ci.exctype, uses) || return false
+    if isdefined(ci, :rettype_const)
+        c = ci.rettype_const
+        if c isa Tuple{Any,Vector{Any}} # the fields of a `PartialStruct`
+            all(x -> can_save(x, uses), c[2]) || return false
+        else
+            can_save(c, uses) || return false
+        end
+    end
+    for e in ci.edges
+        e isa CodeInstance && !in_image(e) && continue
+        can_save(e, uses) || return false
+        e isa Core.Binding && !can_save_binding(e, uses) && return false
+    end
+    return can_save_roots(mi.def::Method, uses) && can_save_debuginfo(ci.debuginfo, uses, IdSet{Any}())
+end
+
+new_callees(ci::CodeInstance) = (e::CodeInstance for e in ci.edges if e isa CodeInstance && !in_image(e))
+
+# The code to save, grouped by the images it refers to, so that any session that loads those
+# can use it.
+function select()
+    uses = IdDict{CodeInstance,Uses}()
+    nimages = ccall(:jl_live_image_nimages, Csize_t, ())
+    for ci in inferred
+        ci isa CodeInstance && !haskey(uses, ci) || continue
+        u = zeros(UInt8, nimages)
+        can_save_alone(ci, u) && (uses[ci] = u)
+    end
+    # code refers to whatever its callees do, and can't be saved without them
+    changed = true
+    while changed
+        changed = false
+        for ci in collect(keys(uses))
+            u = uses[ci]
+            for e in new_callees(ci)
+                ue = get(uses, e, nothing)
+                if ue === nothing
+                    delete!(uses, ci)
+                    changed = true
+                    break
+                elseif any(i -> ue[i] > u[i], eachindex(u))
+                    u .|= ue
+                    changed = true
+                end
+            end
+        end
+    end
+    groups = Dict{Uses,Vector{Any}}()
+    for ci in inferred # in this order
+        ci isa CodeInstance || continue
+        u = pop!(uses, ci, nothing)
+        u === nothing && continue
+        ccall(:jl_live_image_close, Cvoid, (Ptr{UInt8}, Csize_t), u, length(u))
+        push!(get!(Vector{Any}, groups, u), ci)
+    end
+    return groups
+end
+
+# the runtime stores the bits of a `Float16`
+inference_seconds(cis::Vector{Any}) =
+    sum(ci -> Float64(reinterpret(Float16, (ci::CodeInstance).time_infer_self)), cis; init = 0.0)
+
+# Add each group that isn't worth an image to the next one that refers to all it does
+function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}})
+    sort!(groups; by = g -> sum(Int, g[1]))
+    i = 1
+    while i <= length(groups)
+        uses, cis = groups[i]
+        if inference_seconds(cis) >= MIN_INFERENCE_SECONDS
+            i += 1
+            continue
+        end
+        j = findnext(g -> all(k -> uses[k] <= g[1][k], eachindex(uses)), groups, i + 1)
+        j === nothing || append!(groups[j][2], cis)
+        deleteat!(groups, i)
+    end
+    return groups
+end
+
+image_index(m::Module) = ccall(:jl_external_blob_index, Csize_t, (Any,), m) + 1
+
+function save(code::Integer)
+    m = session[]
+    m === nothing && return
+    # what the saving itself compiles is not part of the session
+    ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+    ccall(:jl_start_live_image, Cvoid, (Ptr{Cvoid},), C_NULL)
+    (code == 0 && !isempty(inferred)) || return
+    save_session(m)
+end
+
+# Serialize the code in groups. Other threads must not change what it refers to meanwhile, nor
+# hold a lock that this needs.
+function serialize(m::Module)
+    images = Tuple{Vector{UInt8},Vector{Any}}[]
+    ccall(:jl_safepoint_try_suspend_all_threads, Cint, (UInt64,), SUSPEND_TIMEOUT_NS) == 0 && return images
+    try
+        islocked(Base.require_lock) && return images
+        for (uses, cis) in merge_small!(collect(select()))
+            mods = Any[x for x in available() if in_image(x) && uses[image_index(x)] != 0]
+            data = ccall(:jl_save_live_image, Any, (Any, Any, Any), m, cis, mods)::Union{Nothing,Vector{UInt8}}
+            data === nothing || push!(images, (data, mods))
+        end
+    finally
+        ccall(:jl_safepoint_resume_all_threads, Cvoid, (Any,), current_task())
+    end
+    return images
+end
+
+# Drop the segments that could not be loaded and those that need them. Then, while there are
+# too many, drop the oldest that no other segment needs.
+function prune!(segments::Vector{Segment})
+    gone = copy(failed)
+    # a segment comes after those it needs
+    filter!(segments) do s
+        s.id in gone || any(in(gone), s.requires) || return true
+        push!(gone, s.id)
+        return false
+    end
+    while length(segments) > MAX_SEGMENTS
+        needed = Set{UInt128}(id for s in segments for id in s.requires)
+        deleteat!(segments, findfirst(s -> !(s.id in needed), segments)::Int)
+    end
+    return segments
+end
+
+function save_session(m::Module)
+    try
+        new = Segment[]
+        for (data, mods) in serialize(m)
+            checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
+            id = (UInt128(checksum) << 64) | (module_build_id(m) % UInt64)
+            kvput(bytes(UInt128[id]), data) || continue
+            push!(new, Segment(id, UInt128[module_build_id(x) for x in mods]))
+        end
+        isempty(new) && return
+        write_index(prune!(append!(read_index(), new)))
+    catch err
+        @debug "code cache: not saved" exception = err
+    end
+    nothing
+end
+
+end # module CodeCache

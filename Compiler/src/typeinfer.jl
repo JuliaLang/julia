@@ -685,8 +685,10 @@ end
 # collecting the code for the image does not infer it again. A cache without native
 # code stores it, or loading it means inferring them all again. Caches with native
 # code drop it on save (see should_store_source in staticdata.c).
+# A session that saves its code to the code cache keeps it for the same reason.
 keep_source_for_output(mi::MethodInstance) =
-    ccall(:jl_generating_output, Cint, ()) != 0 && isa_compileable_sig(mi)
+    (ccall(:jl_generating_output, Cint, ()) != 0 || ccall(:jl_saving_live_image, Cint, ()) != 0) &&
+    isa_compileable_sig(mi)
 
 function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInfo,
                                  ipo_effects::Effects)

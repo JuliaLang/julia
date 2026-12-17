@@ -210,6 +210,14 @@ start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file kee
 after entries are removed; `Base.Experimental.prune_objcache` removes the entries not used
 recently and writes a smaller copy of the file, for example to save between CI jobs.
 
+### [`JULIA_CODE_CACHE`](@id JULIA_CODE_CACHE)
+
+When a session exits, Julia saves what type inference found for the code of Base and of the
+loaded packages in the database of [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE). Later sessions that load
+the same packages use it instead of inferring that code again. Code that refers to anything
+defined in `Main` is not saved. Setting `JULIA_CODE_CACHE` to `0` disables this, as does disabling
+the native code cache.
+
 ### [`JULIA_VERBOSE_LINKING`](@id JULIA_VERBOSE_LINKING)
 
 If set to true, linker commands will be displayed during precompilation.

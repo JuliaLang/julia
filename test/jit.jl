@@ -535,6 +535,109 @@ end
     end
 end
 
+# Later sessions use what earlier ones inferred for the packages they load.
+@testset "code cache" begin
+    mktempdir() do dir
+        write(joinpath(dir, "CodeCachePkg.jl"), """
+            module CodeCachePkg
+            struct Item; name::String; x::Float64; end
+            scale(i::Item) = 2 * i.x
+            function report(n)
+                items = [Item(string('a' + k % 5), k / 3) for k in 1:n]
+                groups = Dict{String,Vector{Item}}()
+                for i in items
+                    push!(get!(Vector{Item}, groups, i.name), i)
+                end
+                rows = [(; name, total = sum(scale, v), top = maximum(i -> i.x, v)) for (name, v) in groups]
+                sort!(rows; by = r -> (-r.total, r.name))
+                return join(map(r -> string(r.name, '=', round(r.total; digits = 2), '/', round(r.top; digits = 1)), rows), ' ')
+            end
+            end
+            """)
+        function session(code; flags = ``, env...)
+            script = """
+                $code
+                println(stderr, "stats ", length(Base.CodeCache.loaded), " ", length(Base.CodeCache.inferred))
+                """
+            cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no --code-coverage=none -e $script`,
+                "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * (Sys.iswindows() ? ";" : ":"),
+                "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                (string(k) => v for (k, v) in env)...)
+            out, err = IOBuffer(), IOBuffer()
+            ok = success(pipeline(ignorestatus(cmd); stdout = out, stderr = err))
+            err = String(take!(err))
+            stats = match(r"^stats (\d+) (\d+)$"m, err)
+            ok && stats !== nothing || @info "code cache session failed" err
+            @test ok
+            stats === nothing && return String(take!(out)), 0, 0
+            return String(take!(out)), parse(Int, stats[1]), parse(Int, stats[2])
+        end
+        use = "using CodeCachePkg; print(CodeCachePkg.report(50))"
+        if session("print(Base.CodeCache.enabled())")[1] == "false"
+            @test_skip false # the native code cache is disabled here
+            return
+        end
+        rm(joinpath(dir, "cache"); force = true, recursive = true) # what that session saved
+        expected, _, _ = session(use; JULIA_CODE_CACHE = "0")
+
+        out, nloaded, ninferred = session(use)
+        @test out == expected
+        @test nloaded == 0
+        out, nloaded, ninferred2 = session(use)
+        @test out == expected
+        @test nloaded > 0
+        @test ninferred2 < ninferred / 2
+
+        # methods that replace what the saved code used
+        pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"
+        out, _, _ = session(pirate)
+        @test out == session(pirate; JULIA_CODE_CACHE = "0")[1] != expected
+        redefine = "using CodeCachePkg; CodeCachePkg.scale(i::CodeCachePkg.Item) = 1.0; print(CodeCachePkg.report(50))"
+        out, _, _ = session(redefine)
+        @test out == session(redefine; JULIA_CODE_CACHE = "0")[1] != expected
+        @test session(use)[1] == expected
+
+        # after a package changes, the code saved for its old version is not used
+        pkgfile = joinpath(dir, "CodeCachePkg.jl")
+        write(pkgfile, replace(read(pkgfile, String), "2 * i.x" => "2.5 * i.x"))
+        changed = session(use; JULIA_CODE_CACHE = "0")[1]
+        @test changed != expected
+        @test session(use)[1] == changed
+        uses_new = """
+            $use
+            used = Set(Base.module_build_id(m) for m in Base.CodeCache.loaded)
+            id = Base.module_build_id(CodeCachePkg)
+            print(" ", any(s -> s.id in used && id in s.requires, Base.CodeCache.read_index()))
+            """
+        @test session(uses_new)[1] == changed * " true"
+        expected = changed
+
+        # a module a session defines, and its methods, stay in that session
+        @test session("module Defined; Base.convert(::Type{Int}, x::String) = 7; end; $use")[1] == expected
+        @test session("print(applicable(convert, Int, \"\"), isdefined(Main, :Defined))")[1] == "falsefalse"
+
+        # damaged entries are ignored
+        damage = """
+            index = Base.CodeCache.read_index()
+            put(key, val) = ccall(:jl_objcache_kv_put_sync, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                Base.CodeCache.NAMESPACE, key, length(key), val, length(val))
+            for s in index
+                key = Base.CodeCache.bytes(UInt128[s.id])
+                val = Base.CodeCache.kvget(key)
+                val[end÷2] ⊻= 0x01
+                put(key, val)
+            end
+            print(join((s.id for s in index), " "))
+            """
+        damaged = session(damage)[1]
+        @test !isempty(damaged)
+        # the damaging session may save a group of its own when it exits
+        check = "print(count(m -> string(Base.module_build_id(m)) in split(\"$damaged\"), Base.CodeCache.loaded))"
+        out, _ = session("$use; $check")
+        @test out == expected * "0"
+    end
+end
+
 # Callees called only where they might not run are compiled when first called (see
 # `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.
