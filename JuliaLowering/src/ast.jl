@@ -445,6 +445,8 @@ function Base.getproperty(ctx::StatementListCtx, field::Symbol)
         getproperty(getfield(ctx, :ctx), field)
     end
 end
+Base.hasproperty(ctx::StatementListCtx, field::Symbol) =
+    field === :ctx || field === :stmts || hasproperty(getfield(ctx, :ctx), field)
 
 function emit(ctx::StatementListCtx, ex)
     push!(ctx.stmts, ex)

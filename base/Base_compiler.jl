@@ -69,6 +69,15 @@ typeof(function setproperty! end).name.constprop_heuristic = Core.FORCE_CONST_PR
 
 dotgetproperty(x, f) = getproperty(x, f)
 
+# `x.f(args...)` lowers to `dotresolve(x, :f, mod)(args...)`, where `mod` is the module whose
+# global `f` is called as `f(x, args...)` when `x` has no property `f`. A module never falls back.
+# The untyped method is only reached during bootstrap, before the method that implements the
+# fallback is defined in runtime_internals.jl.
+import Core: dotdo
+dotresolve(x::Module, name::Symbol, mod::Module) = (@inline; getproperty(x, name))
+dotresolve(x, name, mod) = (@inline; getproperty(x, name))
+typeof(function dotresolve end).name.constprop_heuristic = Core.FORCE_CONST_PROP
+
 getproperty(x::Module, f::Symbol, order::Symbol) = (@inline; getglobal(x, f, order))
 function setproperty!(x::Module, f::Symbol, v, order::Symbol=:monotonic)
     @inline

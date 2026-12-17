@@ -372,6 +372,8 @@ end
     f === :aux && return _slot_aux(getfield(s, :entry), getfield(s, :i))
     return getfield(s, f)
 end
+hasproperty(s::WaitSlotRef, f::Symbol) =
+    f === :owner || f === :next || f === :aux || hasfield(typeof(s), f)
 @inline function setproperty!(s::WaitSlotRef, f::Symbol, @nospecialize(v))
     if f === :owner
         _set_slot_owner!(getfield(s, :entry), getfield(s, :i), v)

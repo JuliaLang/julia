@@ -186,6 +186,8 @@ const task_state_abandoned = UInt8(3)
         return getfield(t, field)
     end
 end
+hasproperty(t::Task, field::Symbol) =
+    field === :state || field === :backtrace || field === :exception || hasfield(Task, field)
 
 @inline function setproperty!(t::Task, field::Symbol, @nospecialize(v))
     if field === :scope

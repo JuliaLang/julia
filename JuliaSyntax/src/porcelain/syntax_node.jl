@@ -43,6 +43,9 @@ function Base.getproperty(node::TreeNode, name::Symbol)
     name === :data && return d
     return getproperty(d, name)
 end
+Base.hasproperty(node::TreeNode, name::Symbol) =
+    name === :parent || name === :children || name === :data ||
+    hasproperty(getfield(node, :data), name)
 
 function Base.setproperty!(node::TreeNode, name::Symbol, x)
     name === :parent && return setfield!(node, :parent, x)
@@ -70,6 +73,7 @@ function Base.getproperty(data::SyntaxData, name::Symbol)
     end
     return getfield(data, name)
 end
+Base.hasproperty(data::SyntaxData, name::Symbol) = name === :position || hasfield(SyntaxData, name)
 
 Base.hash(data::SyntaxData, h::UInt) =
     hash(data.source, hash(data.raw, hash(data.byte_end,

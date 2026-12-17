@@ -324,6 +324,9 @@ include("timing.jl")
 include("client.jl")
 include("asyncmap.jl")
 
+# method call syntax for functions that take a function first
+include("dotfix.jl")
+
 # deprecated functions
 include("deprecated.jl")
 #

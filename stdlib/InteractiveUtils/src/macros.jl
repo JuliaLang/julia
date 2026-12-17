@@ -368,6 +368,10 @@ to the type constructor.
 To remove the ambiguity, `code_typed` must support an implementation that directly accepts a function type. This implementation
 is assumed to be the method for `fcn(sigt::Type{<:Tuple})`.
 """
+# `x.f` as the callee of a call, where `x` may turn out to have no property `f`
+is_dotcall_callee(@nospecialize(ex)) = isexpr(ex, :., 2) && !isexpr(ex.args[1], :(::)) &&
+    ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+
 function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_source_reflection = !is_code_macro(fcn), supports_binding_reflection = false, use_signature_tuple = false)
     # Ignore assignments (e.g. `@edit a = f(x)` gets turned into `@edit f(x)`)
     if isa(ex0, Expr) && ex0.head === :(=) && isa(ex0.args[1], Symbol)
@@ -382,6 +386,7 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
     end
     where_params = _where_params
     if isa(ex0, Expr)
+        isdo = false
         if ex0.head === :do && isexpr(get(ex0.args, 1, nothing), :call)
             # Normalize `f(args...) do ... end` calls to `f(do_anonymous_function, args...)`
             if length(ex0.args) != 2
@@ -390,6 +395,46 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
             args = copy(ex0.args[1].args)
             insert!(args, isexpr(get(args, 2, nothing), :parameters) ? 3 : 2, ex0.args[2])
             ex0 = Expr(:call, args...)
+            isdo = true
+        end
+        if ex0.head === :call && is_dotcall_callee(ex0.args[1])
+            # `x.f(args...)` calls the property `f` of `x`, or else the function `f(x, args...)`.
+            # Which of the two is only known from the value of `x`.
+            dotreceiver, name = ex0.args[1].args
+            dotcallee = gensym("callee")
+            dotargs = ex0.args[2:end]
+            dotnparams = isexpr(get(dotargs, 1, nothing), :parameters) ? 1 : 0
+            dotnpos = length(dotargs) - dotnparams
+            dotx = Expr(:call, GlobalRef(Core, :getfield), dotcallee, QuoteNode(:x))
+            dotf = Expr(:call, GlobalRef(Core, :getfield), dotcallee, QuoteNode(:f))
+            dotresolved = Expr(:call, GlobalRef(Base, :dotresolve), dotreceiver, name, __module__)
+            dotrecur(ex) = gen_call_with_extracted_types(__module__, fcn, ex, kws; is_source_reflection, supports_binding_reflection, use_signature_tuple)
+            # the call with the receiver as argument `at` of the function
+            dotdirect(at) = dotrecur(Expr(:call, dotf, insert!(copy(dotargs), dotnparams + at, dotx)...))
+            # With a `do` block, the block stays the first argument. Otherwise the receiver is
+            # first, except for the functions that take a function first (`xs.map(g)`).
+            dotbody = isdo ? dotdirect(2) : quote
+                let at = Base._dotfix_position($(esc(dotf)))
+                    if at == 1
+                        $(dotdirect(1))
+                    elseif at == 2 && $(dotnpos >= 1)
+                        $(dotnpos >= 1 ? dotdirect(2) : nothing)
+                    elseif at == 3 && $(dotnpos >= 2)
+                        $(dotnpos >= 2 ? dotdirect(3) : nothing)
+                    else
+                        $(dotrecur(Expr(:call, dotcallee, dotargs...)))
+                    end
+                end
+            end
+            return quote
+                let $(esc(Expr(:(=), dotcallee, dotresolved)))
+                    if $(esc(dotcallee)) isa Base.DotFix
+                        $dotbody
+                    else
+                        $(dotrecur(Expr(:call, dotcallee, dotargs...)))
+                    end
+                end
+            end
         end
         if is_broadcasting_expr(ex0) && !is_source_reflection
             # Manually wrap top-level broadcasts in a function.

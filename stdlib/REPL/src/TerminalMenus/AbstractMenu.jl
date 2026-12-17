@@ -59,6 +59,7 @@ function getproperty(m::AbstractMenu, name::Symbol)
     end
     return getfield(m, name)
 end
+Base.hasproperty(m::AbstractMenu, name::Symbol) = hasfield(typeof(m), name)
 
 
 # TODO Julia2.0: get rid of parametric intermediate, making it just
