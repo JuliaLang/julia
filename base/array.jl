@@ -293,7 +293,8 @@ end
 function _unsafe_copyto!(dest, doffs, src, soffs, n)
     destp = pointer(dest, doffs)
     srcp = pointer(src, soffs)
-    @inbounds if destp < srcp || destp > srcp + n
+    endp = pointer(src, soffs + n - 1)
+    @inbounds if destp < srcp || destp > endp
         for i = 1:n
             if isassigned(src, soffs + i - 1)
                 dest[doffs + i - 1] = src[soffs + i - 1]
