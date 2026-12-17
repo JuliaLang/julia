@@ -302,9 +302,8 @@ big(::Type{<:AbstractIrrational}) = BigFloat
 
 # align along = for nice Array printing
 function alignment(io::IO, x::AbstractIrrational)
-    m = match(r"^(.*?)(=.*)$", sprint(show, x, context=io, sizehint=0))
-    m === nothing ? (length(sprint(show, x, context=io, sizehint=0)), 0) :
-    (length(something(m.captures[1])), length(something(m.captures[2])))
+    s = sprint(show, x, context=io, sizehint=0)
+    return _alignment_at(s, findfirst('=', s), length)
 end
 
 # inv
