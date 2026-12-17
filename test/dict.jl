@@ -811,6 +811,10 @@ end
     d = Dict('a'=>1, 'b'=>1, 'c'=> 3)
     @test [d[k] for k in keys(d)] == [d[k] for k in eachindex(d)] ==
           [v for (k, v) in d] == [d[x[1]] for (i, x) in enumerate(d)]
+
+    # the element of `values` is a value, not a key, even when the dict's type is not concrete
+    @test Base.infer_return_type(d -> first(values(d)), (Dict{Symbol,Vector{T}} where T,)) == Vector
+    @test Base.infer_return_type(d -> first(keys(d)), (Dict{Vector{T},Symbol} where T,)) == Vector
 end
 
 @testset "consistency of dict iteration order (issue #56841)" begin
