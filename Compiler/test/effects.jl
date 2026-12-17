@@ -16,6 +16,26 @@ end
     nothing
 end
 
+# Splatting an `Array` or `Memory` reads its elements: an `#undef` element throws
+# `UndefRefError`, and the result depends on the current contents
+splat_any(xs...) = xs
+splat_one(x) = x
+for T in (Vector{Any}, Memory{Any}, Vector{Vector{Float64}}, Vector{Union{}},
+          Vector{Some{Any}}, # stored inline, but with a pointer that can be `#undef`
+          AtomicMemory{Union{Int,Nothing}}, GenericMemory{K,Union{Int,Nothing}} where K)
+    @test !Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+for T in (Vector{Int}, Memory{Int}, AtomicMemory{Int}, Vector{Union{Int,Nothing}})
+    @test Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+    @test !Compiler.is_consistent(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+@test UndefRefError <: Base.infer_exception_type(a -> splat_one(a...), (Vector{Vector{Float64}},))
+splat_undef_unused() = (splat_any(Vector{Any}(undef, 1)...); nothing)
+@test !fully_eliminated(splat_undef_unused, ())
+@test_throws UndefRefError splat_undef_unused()
+const SPLAT_GLOBAL = Any[1]
+@test !Compiler.is_consistent(Base.infer_effects(() -> splat_one(SPLAT_GLOBAL...), ()))
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()
@@ -1659,10 +1679,10 @@ global v53613 = nothing
 @test h53613() === nothing
 
 # tuple/svec effects
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.tuple(xs...)
 end |> Compiler.is_nothrow
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.svec(xs...)
 end |> Compiler.is_nothrow
 
