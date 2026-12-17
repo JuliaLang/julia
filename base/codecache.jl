@@ -24,6 +24,9 @@ const pending = Segment[]
 const loaded = Module[]
 # the ids of the segments this session could not load
 const failed = Set{UInt128}()
+# How each batch of code this session compiled was linked, so that a later session can link
+# its object without emitting it. A segment keeps those of its code in `shortcuts`.
+const records = Any[]
 
 const NAMESPACE = "julia-codecache"
 const MAX_SEGMENTS = 64
@@ -84,6 +87,7 @@ function start()
     session[] = m
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
     ccall(:jl_start_live_image, Cvoid, (Any,), m)
+    ccall(:jl_codecache_record, Cvoid, (Any,), records)
     load_ready()
     push!(package_callbacks, on_load)
     atexit(save)
@@ -132,6 +136,7 @@ function load(s::Segment, deps::Vector{Any})
     sv = sv::SimpleVector
     Base.ReinferUtils.insert_backedges_typeinf(sv[3]::Vector{Any})
     m = (sv[1]::Vector{Any})[end]::Module
+    isdefined(m, :shortcuts) && ccall(:jl_codecache_add_shortcuts, Cvoid, (Any,), getglobal(m, :shortcuts))
     push!(loaded, m)
     return m
 end
@@ -280,26 +285,77 @@ end
 
 image_index(m::Module) = ccall(:jl_external_blob_index, Csize_t, (Any,), m) + 1
 
+# The records to save with each group. A record goes with the group that holds the new code it
+# refers to, if that group's image can refer to the rest. If it refers to no new code, it goes
+# with the smallest group that can refer to all of it.
+function attach_records(groups::Vector{Pair{Uses,Vector{Any}}})
+    group_of = IdDict{CodeInstance,Int}()
+    for (i, (_, cis)) in enumerate(groups), ci in cis
+        group_of[ci::CodeInstance] = i
+    end
+    attached = Vector{Any}[Any[] for _ in groups]
+    isempty(groups) && return attached
+    nimages = length(groups[1][1])
+    for r in records
+        r = r::SimpleVector
+        i = 0
+        u = zeros(UInt8, nimages)
+        ok = true
+        for (list, step) in ((r[2], 4), (r[3], 3), (r[4], 2), (r[5], 3))
+            for j in 1:step:length(list::Vector{Any})
+                x = list[j]
+                if x isa CodeInstance && !in_image(x)
+                    g = get(group_of, x, 0)
+                    ok = g != 0 && (i == 0 || g == i)
+                    i = g
+                else
+                    ok = can_save(x, u) && !(x isa Core.Binding && !can_save_binding(x, u))
+                end
+                ok || break
+            end
+            ok || break
+        end
+        ok || continue
+        covers(g) = all(k -> u[k] <= groups[g][1][k], eachindex(u))
+        if i == 0
+            # groups are sorted by the number of images they refer to
+            i = something(findfirst(covers, eachindex(groups)), 0)
+        end
+        i != 0 && covers(i) && push!(attached[i], r)
+    end
+    return attached
+end
+
 function save(code::Integer)
     m = session[]
     m === nothing && return
     # what the saving itself compiles is not part of the session
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
     ccall(:jl_start_live_image, Cvoid, (Ptr{Cvoid},), C_NULL)
+    ccall(:jl_codecache_record, Cvoid, (Any,), nothing)
     (code == 0 && !isempty(inferred)) || return
     save_session(m)
 end
 
 # Serialize the code in groups. Other threads must not change what it refers to meanwhile, nor
 # hold a lock that this needs.
-function serialize(m::Module)
+function serialize(m::Module, stash::Vector{Any})
     images = Tuple{Vector{UInt8},Vector{Any}}[]
+    digest = ccall(:jl_codecache_env_digest, Any, ())
     ccall(:jl_safepoint_try_suspend_all_threads, Cint, (UInt64,), SUSPEND_TIMEOUT_NS) == 0 && return images
     try
         islocked(Base.require_lock) && return images
-        for (uses, cis) in merge_small!(collect(select()))
+        groups = merge_small!(collect(select()))
+        attached = attach_records(groups)
+        for (i, (uses, cis)) in enumerate(groups)
             mods = Any[x for x in available() if in_image(x) && uses[image_index(x)] != 0]
+            empty!(stash)
+            isempty(attached[i]) || push!(stash, digest, attached[i]...)
             data = ccall(:jl_save_live_image, Any, (Any, Any, Any), m, cis, mods)::Union{Nothing,Vector{UInt8}}
+            if data === nothing && !isempty(stash)
+                empty!(stash)
+                data = ccall(:jl_save_live_image, Any, (Any, Any, Any), m, cis, mods)::Union{Nothing,Vector{UInt8}}
+            end
             data === nothing || push!(images, (data, mods))
         end
     finally
@@ -327,8 +383,10 @@ end
 
 function save_session(m::Module)
     try
+        stash = Any[]
+        Core.declare_const(m, :shortcuts, stash)
         new = Segment[]
-        for (data, mods) in serialize(m)
+        for (data, mods) in serialize(m, stash)
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(m) % UInt64)
             kvput(bytes(UInt128[id]), data) || continue

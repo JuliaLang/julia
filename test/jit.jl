@@ -557,7 +557,7 @@ end
         function session(code; flags = ``, env...)
             script = """
                 $code
-                println(stderr, "stats ", length(Base.CodeCache.loaded), " ", length(Base.CodeCache.inferred))
+                println(stderr, "stats ", length(Base.CodeCache.loaded), " ", length(Base.CodeCache.inferred), " ", length(Base.CodeCache.records))
                 """
             cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no --code-coverage=none -e $script`,
                 "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * (Sys.iswindows() ? ";" : ":"),
@@ -566,11 +566,11 @@ end
             out, err = IOBuffer(), IOBuffer()
             ok = success(pipeline(ignorestatus(cmd); stdout = out, stderr = err))
             err = String(take!(err))
-            stats = match(r"^stats (\d+) (\d+)$"m, err)
+            stats = match(r"^stats (\d+) (\d+) (\d+)$"m, err)
             ok && stats !== nothing || @info "code cache session failed" err
             @test ok
-            stats === nothing && return String(take!(out)), 0, 0
-            return String(take!(out)), parse(Int, stats[1]), parse(Int, stats[2])
+            stats === nothing && return String(take!(out)), 0, 0, 0
+            return String(take!(out)), parse(Int, stats[1]), parse(Int, stats[2]), parse(Int, stats[3])
         end
         use = "using CodeCachePkg; print(CodeCachePkg.report(50))"
         if session("print(Base.CodeCache.enabled())")[1] == "false"
@@ -580,13 +580,15 @@ end
         rm(joinpath(dir, "cache"); force = true, recursive = true) # what that session saved
         expected, _, _ = session(use; JULIA_CODE_CACHE = "0")
 
-        out, nloaded, ninferred = session(use)
+        out, nloaded, ninferred, ncompiled = session(use)
         @test out == expected
         @test nloaded == 0
-        out, nloaded, ninferred2 = session(use)
+        out, nloaded, ninferred2, ncompiled2 = session(use)
         @test out == expected
         @test nloaded > 0
         @test ninferred2 < ninferred / 2
+        # some of the code is linked from the objects the first session compiled
+        @test ncompiled2 < ncompiled
 
         # methods that replace what the saved code used
         pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"

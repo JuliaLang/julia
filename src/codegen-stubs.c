@@ -129,6 +129,24 @@ JL_DLLEXPORT int jl_objcache_kv_enabled_fallback(void)
     return 0;
 }
 
+JL_DLLEXPORT void jl_codecache_record_fallback(jl_value_t *records)
+{
+}
+
+JL_DLLEXPORT jl_value_t *jl_codecache_env_digest_fallback(void)
+{
+    return jl_nothing;
+}
+
+JL_DLLEXPORT void jl_codecache_add_shortcuts_fallback(jl_array_t *stash)
+{
+}
+
+JL_DLLEXPORT jl_value_t *jl_add_codeinst_from_cache_fallback(jl_code_instance_t *ci)
+{
+    return jl_nothing;
+}
+
 JL_DLLEXPORT int64_t jl_objcache_prune_fallback(int64_t cutoff)
 {
     return 0;

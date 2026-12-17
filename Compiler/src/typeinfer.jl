@@ -2549,6 +2549,16 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
                 continue
             end
         end
+        # an earlier session may have left its object in the code cache
+        let calls = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
+            if calls !== nothing
+                markinspected!(workqueue, callee)
+                for i = 1:3:length(calls::Vector{Any})
+                    push!(workqueue, calls[i]::CodeInstance)
+                end
+                continue
+            end
+        end
         src = ci_get_source(interp, callee)
         if !isa(src, CodeInfo)
             newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI

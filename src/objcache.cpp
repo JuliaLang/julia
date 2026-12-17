@@ -444,7 +444,52 @@ static std::pair<int64_t, ObjCache::Hash> fromMetaKey(const char *Key) JL_NOTSAF
     return {Time, Hash};
 }
 
-std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE
+ObjCache::Hash ObjCache::envDigest(llvm::StringRef CPU, llvm::StringRef Features)
+{
+    llvm::SHA1 Hasher;
+    Hasher.update(LLVM_VERSION_STRING);
+    Hasher.update(JL_CODEGEN_SRC_HASH);
+    Hasher.update(jl_gc_image_abi());
+    Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+    // the options that change the IR of the same code (CPU and features are module flags)
+    int8_t Opts[] = {jl_options.opt_level, jl_options.opt_level_min, jl_options.debug_level,
+                     jl_options.check_bounds, jl_options.can_inline, jl_options.fast_math};
+    Hasher.update({(uint8_t *)Opts, sizeof Opts});
+    uint64_t Len = CPU.size();
+    Hasher.update({(uint8_t *)&Len, sizeof Len});
+    Hasher.update(CPU);
+    Hasher.update(Features);
+    return Hasher.final();
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::getByKey(const Hash &Key)
+{
+    if (!Initialized.load(memory_order_acquire) || !isEnabled())
+        return nullptr;
+    auto ObjKey = toObjKey(Key);
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
+    if (!Txn.Txn)
+        return nullptr;
+    MDB_val Data;
+    MDB_val MKey = mdbVal(ObjKey);
+    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &MKey, &Data)) {
+        if (Err != MDB_NOTFOUND)
+            checkMDB(Err);
+        return nullptr;
+    }
+    // copied: the code may be linked much later, and an open read transaction keeps the
+    // writer from reusing pages
+    auto Buf = llvm::MemoryBuffer::getMemBufferCopy(
+        llvm::StringRef{(const char *)Data.mv_data, Data.mv_size});
+    Txn.abort();
+    enqueue(Key, nullptr);
+    NHit.fetch_add(1, memory_order_relaxed);
+    NRead.fetch_add(Buf->getBufferSize(), memory_order_relaxed);
+    return Buf;
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile,
+                                                  std::optional<Hash> *KeyOut) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     auto doCompile = [&]() JL_CANSAFEPOINT_ENTER_LEAVE
         -> std::unique_ptr<llvm::MemoryBuffer> {
@@ -472,6 +517,8 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
 
     auto Hash = hashModule(M);
     auto ObjKey = toObjKey(Hash);
+    if (KeyOut)
+        *KeyOut = Hash;
 
     MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)
