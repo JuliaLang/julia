@@ -225,6 +225,9 @@ RT_LIBS := $(call whole_archive,$(LIBUV)) $(call whole_archive,$(LIBUTF8PROC)) $
 CG_LIBS := $(LIBUNWIND) $(CG_LLVMLINK) $(OSLIBS) $(LIBTRACYCLIENT) $(LIBITTAPI) $(LIBLMDB)
 endif
 
+RT_LIBS += $(FRAMEHOPUNWIND)
+CG_LIBS += $(FRAMEHOPUNWIND)
+
 ifeq ($(USEGCC),1)
 ifeq ($(USE_RT_STATIC_LIBGCC),1)
 RT_LIBS += -static-libgcc
@@ -817,6 +820,9 @@ else ifeq ($(OS),OpenBSD)
 ANALYSIS_DEPS += llvmunwind
 else ifneq ($(OS),WINNT)
 ANALYSIS_DEPS += unwind
+endif
+ifeq ($(USE_FRAMEHOP),1)
+ANALYSIS_DEPS += framehopunwind
 endif
 .PHONY: install-analysis-deps
 install-analysis-deps:
