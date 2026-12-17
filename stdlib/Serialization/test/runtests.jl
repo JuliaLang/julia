@@ -881,6 +881,22 @@ end
     @test isequal(serialize_roundtrip(NaN32), NaN32)
 end
 
+primitive type CustomPrimitive32 32 end
+primitive type CustomPrimitive24 24 end
+
+@testset "custom primitive types" begin
+    for x in (reinterpret(CustomPrimitive32, 0x01020304),
+              reinterpret(CustomPrimitive32, 0x00000000),
+              reinterpret(CustomPrimitive32, 0xffffffff))
+        @test serialize_roundtrip(x) === x
+    end
+    bytes = UInt8[0x03, 0x02, 0x01]
+    x = GC.@preserve bytes unsafe_load(reinterpret(Ptr{CustomPrimitive24}, pointer(bytes)))
+    y = serialize_roundtrip(x)
+    @test typeof(y) === CustomPrimitive24
+    @test isequal(y, x)
+end
+
 @testset "back references past 65535 objects" begin
     # objects past this count are referenced with a 32-bit offset
     v = Any[Ref(i) for i in 1:70_000]

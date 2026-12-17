@@ -870,7 +870,7 @@ function serialize_any(s::AbstractSerializer, @nospecialize(x))
     t = typeof(x)::DataType
     if isprimitivetype(t)
         serialize_type(s, t)
-        write(s.io, x)
+        unsafe_write(s.io, Ref(x), Core.sizeof(t))
     else
         if ismutable(x)
             serialize_cycle(s, x) && return
@@ -1886,7 +1886,9 @@ end
 function deserialize(s::AbstractSerializer, t::DataType)
     nf = fieldcount(t)
     if isprimitivetype(t)
-        return read(s.io, t)
+        r = Ref{t}()
+        unsafe_read(s.io, r, Core.sizeof(t))
+        return r[]
     elseif ismutabletype(t)
         x = ccall(:jl_new_struct_uninit, Any, (Any,), t)
         deserialize_cycle(s, x)
