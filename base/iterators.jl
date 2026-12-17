@@ -22,7 +22,7 @@ using Core: @doc
 
 using Base:
     cld, resize!, IndexCartesian, Checked
-using .Checked: checked_mul
+using .Checked: checked_add, checked_mul
 
 import Base:
     first, last,
@@ -875,7 +875,10 @@ julia> collect(Iterators.drop(a,4))
 """
 drop(xs, n::Integer) = Drop(xs, Int(n))
 drop(xs::Take, n::Integer) = Take(drop(xs.xs, Int(n)), max(0, xs.n - Int(n)))
-drop(xs::Drop, n::Integer) = Drop(xs.xs, Int(n) + xs.n)
+function drop(xs::Drop, n::Integer)
+    n < 0 && throw(ArgumentError("Drop length must be non-negative"))
+    return Drop(xs.xs, checked_add(Int(n), xs.n))
+end
 
 eltype(::Type{Drop{I}}) where {I} = eltype(I)
 IteratorEltype(::Type{Drop{I}}) where {I} = IteratorEltype(I)

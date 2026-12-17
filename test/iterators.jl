@@ -219,6 +219,8 @@ for xs in Any["abc", [1, 2, 3]]
     @test drop(take(drop(xs, 1), 2), 1) === take(drop(xs, 2), 1)
     @test take(drop(take(xs, 3), 1), 1) === take(drop(xs, 1), 1)
 end
+@test_throws ArgumentError drop(drop(1:5, 3), -1)
+@test_throws OverflowError drop(drop(1:5, 3), typemax(Int))
 
 # takewhile
 # --------
