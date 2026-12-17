@@ -57,6 +57,7 @@ ret:                                              ; preds = %false, %true
 
 declare swiftcc void @sret_call_gc(ptr noalias nocapture noundef sret({ ptr addrspace(10), i64, i64 }), ptr noalias nocapture noundef "julia.return_roots"="1", ptr nonnull swiftself)
 
+; LocalScan visits %3 before %2, so %3 gets slot 0 and %2 gets slot 1 (#65816).
 define hidden swiftcc void @sret_gc_root_phi(ptr nonnull swiftself "gcstack" %0, i1 %unpredictable) {
 top:
   ; CHECK-LABEL: @sret_gc_root_phi
@@ -75,13 +76,13 @@ top:
 
 true:                                             ; preds = %top
   ; CHECK: true:
-  ; CHECK-NEXT: [[ROOT_PHI_TRUE:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+  ; CHECK-NEXT: [[ROOT_PHI_TRUE:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 1)
   ; CHECK-NEXT: br label %ret
   br label %ret
 
 false:                                            ; preds = %top
   ; CHECK: false:
-  ; CHECK-NEXT: [[ROOT_PHI_FALSE:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+  ; CHECK-NEXT: [[ROOT_PHI_FALSE:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
   ; CHECK-NEXT: br label %ret
   br label %ret
 
