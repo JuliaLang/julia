@@ -1,11 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// Maps the dylib of a package image without dyld.
-//
-// dyld rebuilds its description of every loaded image on each `dlopen`, so the cost of
-// loading a library grows with the number of libraries already loaded. A package image
-// needs little from dyld: its segments mapped, its chained fixups applied and its unwind
-// tables findable.
+// Load Mach-O package images without dyld. Each dlopen rebuilds dyld's
+// list of loaded images, so successive calls get more expensive.
 
 #include <fcntl.h>
 #include <dlfcn.h>
@@ -49,10 +45,9 @@ typedef struct {
     uint32_t strsize;
 } macho_image_t;
 
-// Read without `macho_lock` from signal handlers and by the unwinder of a suspended thread.
-// Fields read without the lock do not change once published, except that `base` goes back to 0 when
-// the image is closed. Entries and the tables listing them are never reused, moved or
-// freed: a full table is copied into one twice its size, and the old one is left in place.
+// A signal handler or the unwinder may need this table while the thread
+// holding macho_lock is suspended. Keep old tables and entries alive for
+// lock-free readers. The only mutable field they access is base.
 typedef struct {
     size_t capacity;
     _Atomic(macho_image_t*) images[];
@@ -61,8 +56,8 @@ static _Atomic(macho_table_t*) macho_table;
 static _Atomic(size_t) macho_nimages;
 static pthread_mutex_t macho_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// The image mapped over `addr`, and in `*pbase` where it is mapped. `img->base` may be 0 by
-// the time the caller reads it again.
+// Return the image containing addr and save its base in *pbase. A concurrent
+// close can clear img->base before the caller reads it again.
 static macho_image_t *macho_find(uintptr_t addr, uintptr_t *pbase) JL_NOTSAFEPOINT
 {
     size_t n = jl_atomic_load_acquire(&macho_nimages);
@@ -78,8 +73,7 @@ static macho_image_t *macho_find(uintptr_t addr, uintptr_t *pbase) JL_NOTSAFEPOI
     return NULL;
 }
 
-// An entry to describe a newly mapped image with, which is visible to `macho_find` once
-// its `base` is set. Called with `macho_lock` held.
+// Append an entry under macho_lock. macho_find skips it until the caller sets base.
 static macho_image_t *macho_new_entry(void) JL_NOTSAFEPOINT
 {
     size_t n = jl_atomic_load_relaxed(&macho_nimages);
@@ -127,7 +121,7 @@ static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_
 static void macho_register_unwinder(void) JL_NOTSAFEPOINT
 {
     __unw_add_find_dynamic_unwind_sections(macho_find_unwind_sections);
-    // C++ exceptions unwind with the copy in libSystem
+    // C++ exceptions use the system copy of libunwind.
     void *sys = dlopen("/usr/lib/system/libunwind.dylib", RTLD_NOLOAD | RTLD_LAZY);
     unw_add_find_dynamic_unwind_sections add = NULL;
     if (sys)
@@ -136,7 +130,7 @@ static void macho_register_unwinder(void) JL_NOTSAFEPOINT
         add(macho_find_unwind_sections);
 }
 
-// The image that `handle`, the address of its Mach-O header, was returned for by jl_macho_dlopen
+// A handle is the address of the Mach-O header at the start of the mapping.
 static macho_image_t *macho_from_handle(void *handle) JL_NOTSAFEPOINT
 {
     uintptr_t base;
@@ -149,7 +143,7 @@ int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT
     return macho_from_handle(handle) != NULL;
 }
 
-// Only names the image: its symbols are looked up in the object file (see debuginfo.cpp)
+// debuginfo.cpp looks up symbols in the object file. Only fill in the image name and base.
 JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT
 {
     uintptr_t base;
@@ -163,8 +157,7 @@ JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOIN
     return 1;
 }
 
-// Reads the symbol table in the mapping of the image, so `macho_lock` is held to keep
-// jl_macho_dlclose from unmapping it.
+// Hold macho_lock to keep the symbol table mapped during lookup.
 static void *macho_export(macho_image_t *img, uintptr_t base, const char *symbol) JL_NOTSAFEPOINT
 {
     for (uint32_t i = 0; i < img->nexports; i++) {
@@ -242,7 +235,7 @@ static int starts_with(const char *name, const char *prefix) JL_NOTSAFEPOINT
     return strncmp(name, prefix, strlen(prefix)) == 0;
 }
 
-// The libraries `link_image_cmd` links package images with
+// Keep this list in sync with link_image_cmd in base/linking.jl.
 static void *macho_lib_handle(const char *install_name) JL_NOTSAFEPOINT
 {
     static void *libsystem = NULL;
@@ -268,8 +261,7 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
         fh->starts_offset > fhsize - sizeof(struct dyld_chained_starts_in_image) ||
         fh->imports_offset > fhsize || fh->symbols_offset >= fhsize)
         return "unsupported chained fixups header";
-    // the linker picks the smallest import that fits the largest addend, library ordinal
-    // and symbol name offset of the image
+    // The linker chooses one import format for the entire image.
     size_t import_size;
     switch (fh->imports_format) {
     case DYLD_CHAINED_IMPORT: import_size = sizeof(struct dyld_chained_import); break;
@@ -299,7 +291,7 @@ static const char *macho_apply_fixups(char *base, size_t size, const struct dyld
             addend = imp.addend;
         }
         else {
-            // starts with a dyld_chained_import
+            // DYLD_CHAINED_IMPORT omits the addend, so leave it zero.
             struct dyld_chained_import_addend imp = {0};
             memcpy(&imp, imports + i * import_size, import_size);
             ordinal = imp.lib_ordinal > 0xf0 ? (int8_t)imp.lib_ordinal : (int)imp.lib_ordinal;
@@ -492,7 +484,7 @@ void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_
             const char *name = (const char*)dl + dl->dylib.name.offset;
             libs[nlibs] = macho_lib_handle(name);
             if (libs[nlibs] == NULL) {
-                snprintf(err, errlen, "links \"%s\", which is not a library package images are linked with", name);
+                snprintf(err, errlen, "unsupported package image dependency \"%s\"", name);
                 why = NULL;
                 goto fail;
             }
@@ -500,8 +492,8 @@ void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_
             break;
         }
         case LC_LOAD_WEAK_DYLIB: case LC_REEXPORT_DYLIB: case LC_LOAD_UPWARD_DYLIB:
-            // these count as libraries that imports name by ordinal
-            FAIL("links a library in a way package images are not linked");
+            // Skipping these commands would shift the library ordinals used by imports.
+            FAIL("unsupported weak, re-exported or upward dylib dependency");
         case LC_DYLD_CHAINED_FIXUPS:
             fixups = (const struct linkedit_data_command*)lc;
             break;
@@ -531,7 +523,7 @@ void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_
         FAIL("malformed __LINKEDIT");
 
     if (signature) {
-        // attach the code signature, without which the kernel refuses to run the pages
+        // The kernel requires a code signature before it will execute these pages.
         fsignatures_t sig = {0, (void*)(uintptr_t)signature->dataoff, signature->datasize};
         if (fcntl(fd, F_ADDFILESIGS_RETURN, &sig) == -1)
             FAIL_ERRNO("attaching the code signature");

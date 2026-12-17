@@ -2357,8 +2357,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no`
     end
 end
 
-# A native image whose .ji was written by another build is unloaded, and the package is
-# then recompiled and loaded at the same path.
+# A checksum mismatch must unload the stale native image so Julia can load
+# the recompiled image at the same path.
 precompile_test_harness("mismatched native image") do load_path
     name = "MismatchedNativeImage"
     source = joinpath(load_path, "$name.jl")
@@ -2371,7 +2371,6 @@ precompile_test_harness("mismatched native image") do load_path
     ji, ofile = Base.compilecache(Base.PkgId(name))
     cp(old_image, ofile; force=true)
 
-    # whether dyld lists a native image of the package
     listed = """
         using Libdl
         insert!(LOAD_PATH, 1, $(repr(load_path)))

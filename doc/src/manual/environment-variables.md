@@ -585,19 +585,17 @@ A few special features are supported:
 
 ### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
 
-On macOS, set `JULIA_PKGIMAGE_DLOPEN=1` before starting Julia to load package images
-through the system dynamic loader (`dlopen`). This makes their native code visible to
-external tools such as LLDB and Instruments, and to macOS crash reports, at the cost of
-slower package loading. For example:
+On macOS, Julia maps package images directly to speed up package loading.
+Julia's backtraces and profiler can still identify package code, but LLDB,
+Instruments and macOS crash reports rely on the system dynamic loader.
+To make package code visible to these tools, start Julia with
 
 ```sh
 JULIA_PKGIMAGE_DLOPEN=1 julia
 ```
 
-By default, Julia maps package images directly for faster loading. Julia's own
-backtraces and profiler support these images without setting this variable.
-Any nonempty value other than `0` enables `dlopen`; an unset or empty variable, or `0`,
-keeps the default behavior. This variable has no effect on other operating systems.
+Any nonempty value other than `0` makes Julia load package images with `dlopen`.
+This variable has no effect on other operating systems.
 
 !!! compat "Julia 1.15"
     This environment variable requires Julia 1.15 or later.
