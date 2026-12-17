@@ -1005,7 +1005,7 @@ JL_DLLEXPORT jl_value_t *jl_prepend_cwd(jl_value_t *str) JL_CANSAFEPOINT
     }
     path[sz] = '/';  // fix later with normpath if Windows
     const char *fstr = (const char*)jl_string_data(str);
-    if (strlen(fstr) + sz >= 1024) {
+    if (strlen(fstr) >= sizeof(path) - sz - 1) {
         jl_errorf("use a bigger buffer for jl_fullpath");
     }
     strcpy(path + sz + 1, fstr);
