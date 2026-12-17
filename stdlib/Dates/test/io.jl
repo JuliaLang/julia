@@ -691,4 +691,27 @@ end
     @test Date("-2013") == Date(-2013, 01, 01)
 end
 
+@testset "string format matches DateFormat" begin
+    dt = DateTime(2020, 10, 15, 13, 45, 59, 40)
+    t = Time(13, 45, 59, 123, 456, 789)
+    d = Date(2020, 10, 15)
+    ts = Dates.Timestamp{Nanosecond}(2020, 10, 15, 13, 45, 59, 123, 456, 789)
+    for fmt in (
+        "yy_yyyy_YY_m_mm_u_U_e_E_d_dd_HH_II_MM_SS_s_sss_n_nnn_p",
+        "\\y\\a\\\\y\\\\yy\\yy\\\\\\yy\\",
+        "nS", "nnS", "nnnS", "n\\SS", "sS", "ssS",
+        "yyyy年mm月dd日 HH:MM:SS.n",
+    )
+        @test Dates.format(dt, fmt) == Dates.format(dt, DateFormat(fmt))
+        @test Dates.format(ts, fmt) == Dates.format(ts, DateFormat(fmt))
+        @test Dates.format(dt, SubString(fmt)) == Dates.format(dt, DateFormat(fmt))
+    end
+    for fmt in ("yyyy-mm-dd", "yy/u/d E", "e, dd U YYYY")
+        @test Dates.format(d, fmt) == Dates.format(d, DateFormat(fmt))
+    end
+    for fmt in ("HH:MM:SS.n", "II:MM:SS.sss p", "nnSS", "nnnnnnnnnSS")
+        @test Dates.format(t, fmt) == Dates.format(t, DateFormat(fmt))
+    end
+end
+
 end
