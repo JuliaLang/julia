@@ -222,6 +222,26 @@ windowserror(p, code::UInt32=Libc.GetLastError(); extrainfo=nothing) = throw(Mai
 
 ## assertion macro ##
 
+# assert_expr! is modeled after test_expr!
+"""
+    assert_expr!(ex, kws...)
+
+Preprocess assert expressions of function calls with trailing keyword arguments
+so that e.g. `@assert a ≈ b atol=ε` means `@assert ≈(a, b, atol=ε)`.
+"""
+assert_expr!(m, ex) = ex
+
+function assert_expr!(m, ex, kws...)
+    ex isa Expr && ex.head === :call || @goto fail
+    for kw in kws
+        kw isa Expr && kw.head === :(=) || @goto fail
+        kw.head = :kw
+        push!(ex.args, kw)
+    end
+    return ex
+    @label fail
+    error("invalid assert macro call: $m $ex $(join(kws, " "))")
+end
 
 """
     @assert cond [text]
@@ -246,11 +266,16 @@ ERROR: AssertionError: 3 is an odd number!
 julia> @assert isodd(3) "What even are numbers?"
 ```
 """
-macro assert(ex, msgs...)
-    msg = isempty(msgs) ? ex : msgs[1]
+macro assert(ex, args...)
+
+    args_filtered = filter(e -> !isexpr(e, :(=)), args)
+    kwargs_filtered = filter(e -> isexpr(e, :(=)), args)
+
+    msg = isempty(args_filtered) ? ex : first(args_filtered)
+
     if isa(msg, AbstractString)
         msg = msg # pass-through
-    elseif !isempty(msgs) && (isa(msg, Expr) || isa(msg, Symbol))
+    elseif !isempty(args_filtered) && (isa(msg, Expr) || isa(msg, Symbol))
         # message is an expression needing evaluating
         msg = :($_assert_tostring($(esc(msg))))
     elseif isdefined(Main, :Base) && isdefined(Main.Base, :string) && applicable(Main.Base.string, msg)
@@ -259,6 +284,7 @@ macro assert(ex, msgs...)
         # string() might not be defined during bootstrap
         msg = :($_assert_tostring($(Expr(:quote,msg))))
     end
+    ex = assert_expr!("@assert", ex, kwargs_filtered...)
     return :($(esc(ex)) ? $(nothing) : throw(AssertionError($msg)))
 end
 
