@@ -756,7 +756,7 @@ static jl_cgval_t emit_runtime_call(jl_codectx_t &ctx, JL_I::intrinsic f, ArrayR
 static jl_cgval_t emit_cglobal(jl_codectx_t &ctx, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
     ++EmittedCGlobals;
-    assert(nargs == 1);
+    assert(nargs == 1 || nargs == 2); // (target[, id])
     jl_value_t *arg = args[0];
     if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_tuple_sym) {
         // Name lookup form
@@ -1540,7 +1540,7 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
 const int fc_args_start = 6;
 
 // Expr(:foreigncall, pointer, rettype, (argtypes...), nreq,
-//      [cconv | (cconv, effects, gc_safe[, cancel_guard])], args..., roots...)
+//      convention or svec(owner, k, convention), args..., roots...)
 // With cancel_guard set, the first two args are (handler_fn::Ptr{Cvoid},
 // state::Ptr{Cvoid}) - the cancellation guard published around the call -
 // and are not passed to the C function (see `@ccall cancel_handler=`).
@@ -1554,6 +1554,8 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     size_t nreqargs = jl_unbox_long(args[4]); // if vararg
     assert(jl_is_quotenode(args[5]));
     jl_value_t *jlcc = jl_quotenode_value(args[5]);
+    if (jl_is_svec(jlcc))
+        jlcc = jl_svecref(jlcc, 2);
     jl_sym_t *cc_sym = NULL;
     bool gc_safe = false;
     bool cancel_guard = false;
