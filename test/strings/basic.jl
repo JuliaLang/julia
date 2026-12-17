@@ -199,6 +199,13 @@ end
             @test startswith(io, prefix) == startswith(s, prefix)
         end
     end
+    #65803 startswith(::IO, ::Base.Chars) at EOF
+    let io = IOBuffer("")
+        for prefix in ("", "a", 'a', ('a', 'b'))
+            @test startswith(io, prefix) == startswith("", prefix)
+            @test !ismarked(io)
+        end
+    end
 end
 
 @testset "SubStrings and Views" begin
