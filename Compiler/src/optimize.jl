@@ -1414,6 +1414,35 @@ function resolve_read(g::GlobalRef, binding::Core.Binding, world::UInt)
     return (leaf, leaf_binding, depwarn, kind === PARTITION_KIND_GLOBAL && leaf_binding !== binding)
 end
 
+# Resolve the reads of a `ccall`/`cglobal` name or library element: a `GlobalRef`, or a
+# module path `Expr(:., parent, QuoteNode(name))` that reads `name` from the module `parent`
+# evaluates to. A path whose `parent` resolves to a constant `Module` collapses to the read
+# of `name` in that module, so a path of constants ends up as a single `BindingPartition`.
+# Returns the replacement for `use`, or `nothing` to leave it as it is.
+function reformulate_foreignsymbol_path(@nospecialize(use), sv::OptimizationState, world::UInt, edges::Vector{Any},
+                                        cache::IdDict{Core.Binding,Union{ResolvedRead,Nothing}})
+    if isa(use, GlobalRef)
+        rr = reformulate_read(use, sv, world, edges, cache)
+        rr === nothing && return nothing
+        # skip optimizing a deprecated binding since we don't have a good place to put the depwarn
+        # node -- this should end up on a cold branch in codegen anyways
+        return rr[3] ? nothing : rr[1]
+    elseif isexpr(use, :., 2)
+        parent = reformulate_foreignsymbol_path(use.args[1], sv, world, edges, cache)
+        parent === nothing && return nothing
+        if isa(parent, Core.BindingPartition) && is_defined_const_binding(binding_kind(parent))
+            M = partition_restriction(parent)
+            if M isa Module
+                g = GlobalRef(M, (use.args[2]::QuoteNode).value::Symbol)
+                p = reformulate_foreignsymbol_path(g, sv, world, edges, cache)
+                return p === nothing ? g : p
+            end
+        end
+        return Expr(:., parent, use.args[2])
+    end
+    return nothing
+end
+
 # The store counterpart of `reformulate_read`.
 # `PARTITION_KIND_DECLARED` (an untyped `global x`) is notably omitted here per the comment in `binding_access_key`.
 function reformulate_write(g::GlobalRef, sv::OptimizationState, world::UInt, edges::Vector{Any},
@@ -1499,12 +1528,8 @@ function _reformulate_globals!(ir::IRCode, opt::OptimizationState)
             if isexpr(target, :tuple)
                 newargs = nothing
                 for i = 1:length(target.args)
-                    use = target.args[i]
-                    isa(use, GlobalRef) || continue
-                    rr = reformulate_read(use, opt, world, edges, read_cache)
-                    rr === nothing && continue
-                    (p, _, depwarn, _) = rr
-                    depwarn && continue # skip optimizing since we don't have a good place to put the depwarn node -- this should end up on a cold branch in codegen anyways
+                    p = reformulate_foreignsymbol_path(target.args[i], opt, world, edges, read_cache)
+                    p === nothing && continue
                     if newargs === nothing
                         newargs = copy(target.args)
                     end
