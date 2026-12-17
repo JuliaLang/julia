@@ -22,6 +22,11 @@ function fl_parse(text::AbstractString, filename::AbstractString, lineno,
     fl_parse(String(text), String(filename), lineno, offset, options, edition)
 end
 
+function fl_macroexpand(mod::Module, @nospecialize(x), world::UInt, recursive::Bool)
+    ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+          x, mod, world, Cint(recursive), Cint(false), Cint(false))
+end
+
 function fl_lower(mod::Module, @nospecialize(ex), world::UInt, warn::Bool,
                   loc::LineNumberNode)
     ccall(:jl_fl_lower, Any, (Any, Any, Csize_t, Cint, Any),
