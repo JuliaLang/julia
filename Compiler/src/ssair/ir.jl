@@ -1026,7 +1026,7 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
         if x′.id == y′.id
             if xinfo !== nothing && yinfo !== nothing
                 if xinfo.attach_after == yinfo.attach_after
-                    return x.id < y.id
+                    return -x.id < -y.id
                 end
                 return yinfo.attach_after
             elseif xinfo !== nothing
