@@ -12,11 +12,15 @@ function lower(mod::Module, ex_in::SyntaxTree, softscope::Bool=false)
     ex5
 end
 
-function macroexpand(mod::Module, ex_in::SyntaxTree; recursive::Bool=true)
+function _macroexpand(mod::Module, st::SyntaxTree, world::UInt, recursive::Bool)
+    st0 = rebase_layers(st, mod)
+    expand_forms_1(st0, world, recursive)
+end
+
+function macroexpand(mod::Module, st::SyntaxTree; recursive::Bool=true)
     # TODO: prevent this from being called in macro bodies
-    ex0 = rebase_layers(ex_in, mod)
     __script_exit_invoke_in_lowering_world(
-        expand_forms_1, ex0, Base.get_world_counter(), recursive)::Syntax
+        _macroexpand, mod, st, Base.get_world_counter(), recursive)::Syntax
 end
 
 "May be used in macros or from any module"
@@ -830,7 +834,7 @@ function to_compatible_exception(@nospecialize(exc))
     if exc isa LoweringError && !exc.internal
         ErrorException(sprint(showerror, exc))
     elseif exc isa MacroExpansionError
-        lnn = first_linenode(exc.context.macrocall)
+        lnn = first_linenode(exc.macrocall)
         file = lnn.file isa Symbol && lnn.file !== :var"" ? String(lnn.file) : "<macrocall>"
         LoadError(file, lnn.line, to_compatible_exception(exc.err))
     else

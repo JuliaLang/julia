@@ -37,6 +37,17 @@ function _core_lowering_hook(mod::Module, @nospecialize(code), world, warn, loc)
     end
 end
 
+function core_macroexpand_hook(mod::Module, st::Syntax, world::UInt, recursive::Bool)
+    __script_exit_invoke_in_lowering_world(
+        _macroexpand, mod, st, world, recursive)::Syntax
+end
+function core_macroexpand_hook(mod::Module, ex, world::UInt, recursive::Bool)
+    @nospecialize ex
+    out = core_macroexpand_hook(mod, expr_to_syntax(ex), world, recursive)
+    sc = is_base_layer(out.context) ? out.context : escape_layer(out.context, true)
+    syntax_to_expr(expand_expr_hygiene(out, sc))
+end
+
 @fzone "JL: eval" function __script_exit_eval(mod::Module, @nospecialize(st))
     if st isa Expr && st.head === :thunk
         return ccall(:jl_toplevel_eval, Any, (Any, Any), mod, st)
@@ -63,9 +74,12 @@ function activate!(enable=true; freeze_world_age=true)
 
     _lowering_world[] = (enable && freeze_world_age) ? Base.get_world_counter() : UInt(0)
     if enable
+        # TODO: @doc
+        # Core._set_macroexpand!(core_macroexpand_hook)
         Core._setlowerer!(core_lowering_hook)
         Core._set_toplevel_eval!(__script_exit_eval)
     else
+        Core._set_macroexpand!(Base.fl_macroexpand)
         Core._setlowerer!(Base.fl_lower)
         Core._set_toplevel_eval!(Base.fl_toplevel_eval)
     end

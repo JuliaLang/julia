@@ -248,6 +248,7 @@ macro newmod(name="newmod_$(string(__source__))", parentmod=__module__,
 end
 
 function with_lowering(f, enable::Bool)
+    expander = Core._macroexpand
     lowerer = Core._lower
     toplevel_eval = Core._toplevel_eval
     world = JuliaLowering._lowering_world[]
@@ -255,6 +256,7 @@ function with_lowering(f, enable::Bool)
         JuliaLowering.activate!(enable)
         f()
     finally
+        Core._set_macroexpand!(expander)
         Core._setlowerer!(lowerer)
         Core._set_toplevel_eval!(toplevel_eval)
         JuliaLowering._lowering_world[] = world
