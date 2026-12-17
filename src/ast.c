@@ -1128,13 +1128,13 @@ static jl_value_t *jl_expand_macros(jl_value_t *expr, jl_module_t *inmodule, str
     return expr;
 }
 
-JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule, int recursive, int inplace, int expand_scope) JL_CANSAFEPOINT
+JL_DLLEXPORT jl_value_t *jl_fl_macroexpand(jl_value_t *expr, jl_module_t *inmodule, size_t world, int recursive, int inplace, int expand_scope) JL_CANSAFEPOINT
 {
     JL_TIMING(LOWERING, LOWERING);
     JL_GC_PUSH1(&expr);
     if (!inplace)
         expr = jl_copy_ast(expr);
-    expr = jl_expand_macros(expr, inmodule, NULL, !recursive, jl_atomic_load_acquire(&jl_world_counter), 0);
+    expr = jl_expand_macros(expr, inmodule, NULL, !recursive, world, 0);
     if (expand_scope)
         expr = jl_call_scm_on_ast("jl-expand-macroscope", expr, inmodule);
     JL_GC_POP();
@@ -1190,6 +1190,32 @@ JL_DLLEXPORT jl_value_t *jl_fl_lower(jl_module_t *inmodule, jl_value_t *expr, si
         JL_GC_POP();
     }
     jl_value_t *result = (jl_value_t *)jl_svec1(expr);
+    JL_GC_POP();
+    return result;
+}
+
+JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_module_t *inmodule, jl_value_t *expr, size_t world,
+                                        bool_t recursive)
+{
+    jl_value_t *julia_macroexpand = NULL;
+    jl_task_t *ct = jl_current_task;
+    if (jl_core_module)
+        julia_macroexpand = jl_get_global_value(
+            jl_core_module, jl_symbol("_macroexpand"), ct->world_age);
+    if (!julia_macroexpand || julia_macroexpand == jl_nothing) {
+        return jl_fl_macroexpand(expr, inmodule, world, recursive, 0, 0);
+    }
+    jl_value_t **args;
+    JL_GC_PUSHARGS(args, 5);
+    args[0] = julia_macroexpand;
+    args[1] = (jl_value_t*)inmodule;
+    args[2] = expr;
+    args[3] = jl_box_ulong(world);
+    args[4] = recursive ? jl_true : jl_false;
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    jl_value_t *result = jl_apply(args, 5);
+    ct->world_age = last_age;
     JL_GC_POP();
     return result;
 }

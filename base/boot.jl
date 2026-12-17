@@ -1291,10 +1291,12 @@ _parse = nothing
 # JuliaLowering (TBD).
 _lower = nothing
 _toplevel_eval = nothing
+_macroexpand = nothing
 
 _setparser!(parser) = setglobal!(Core, :_parse, parser)
 _setlowerer!(lowerer) = setglobal!(Core, :_lower, lowerer)
 _set_toplevel_eval!(f) = setglobal!(Core, :_toplevel_eval, f)
+_set_macroexpand!(f) = setglobal!(Core, :_macroexpand, f)
 
 # support for deprecated uses of builtin functions
 _apply(x...) = _apply_iterate(Main.Base.iterate, x...)
