@@ -1012,6 +1012,9 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     int n = jl_getFunctionInfo(&frames, ip, 0, 0);
     int i;
 
+    if (n == 0)
+        return; // always so without codegen
+
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
     // frame, rebuild the inlined frames from the CodeInstance debuginfo, since image
     // code may have no DWARF inline scopes.
