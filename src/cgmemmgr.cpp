@@ -399,13 +399,20 @@ static int get_self_mem_fd() JL_NOTSAFEPOINT
 
 static void write_self_mem(void *dest, void *ptr, size_t size) JL_NOTSAFEPOINT
 {
+    int fd = get_self_mem_fd();
     while (size > 0) {
-        ssize_t ret = pwrite_addr(get_self_mem_fd(), ptr, size, (uintptr_t)dest);
+        ssize_t ret = pwrite_addr(fd, ptr, size, (uintptr_t)dest);
+        if (ret == -1) {
+            if (errno == EAGAIN || errno == EINTR)
+                continue;
+            perror(__func__);
+            abort();
+        }
+        if (ret == 0 || (size_t)ret > size) {
+            abort();
+        }
         if ((size_t)ret == size)
             return;
-        if (ret == -1 && (errno == EAGAIN || errno == EINTR))
-            continue;
-        assert((size_t)ret < size);
         size -= ret;
         ptr = (char*)ptr + ret;
         dest = (char*)dest + ret;
