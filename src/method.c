@@ -155,6 +155,15 @@ static void normalize_foreignsymbol(jl_expr_t *e, jl_module_t *module, const cha
 
 // Resolve references to non-locally-defined variables to become references to global
 // variables in `module` (unless the rvalue is one of the type parameters in `sparam_vals`).
+// Check that the elements of `t` at `i` and `i + 1` are a foreign call ID (owner, k)
+static void check_foreign_id(jl_value_t *t, size_t i)
+{
+    jl_value_t *owner = jl_get_nth_field(t, i);
+    if (!jl_is_method(owner) && !jl_is_method_instance(owner))
+        jl_type_error("ccall/cglobal ID owner", (jl_value_t*)jl_method_type, owner);
+    JL_TYPECHK(ccall/cglobal ID, long, jl_get_nth_field(t, i + 1));
+}
+
 static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *module, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
                                               int binding_effects) JL_CANSAFEPOINT
 {
@@ -273,19 +282,31 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         jl_value_t *cc = jl_quotenode_value(jl_exprarg(e, 4));
         if (!jl_is_symbol(cc)) {
             JL_TYPECHK(ccall method definition, tuple, cc);
-            if (jl_nfields(cc) < 3 || jl_nfields(cc) > 4) {
+            size_t n = jl_nfields(cc);
+            if (n < 3 || n > 6) {
                 jl_error("In ccall calling convention, expected a symbol or a "
-                         "(cconv, effects, gc_safe[, cancel_handler]) tuple.");
+                         "(cconv, effects, gc_safe[, cancel_handler][, owner, k]) tuple.");
             }
             JL_TYPECHK(ccall method definition, symbol, jl_get_nth_field(cc, 0));
             JL_TYPECHK(ccall method definition, uint16, jl_get_nth_field(cc, 1));
-            for (size_t i = 2; i < (size_t)jl_nfields(cc); i++)
+            size_t nflags = n > 4 ? n - 2 : n; // the ID (owner, k) is the last two elements
+            for (size_t i = 2; i < nflags; i++)
                 JL_TYPECHK(ccall method definition, bool, jl_get_nth_field(cc, i));
+            if (n > 4)
+                check_foreign_id(cc, nflags);
         }
     }
     if (e->head == jl_foreignglobal_sym) {
-        JL_NARGS(cglobal method definition, 1, 1); // (target)
+        JL_NARGS(cglobal method definition, 1, 2); // (target[, id])
         normalize_foreignsymbol(e, module, "cglobal");
+        if (nargs == 2) {
+            JL_TYPECHK(cglobal method definition, quotenode, jl_exprarg(e, 1));
+            jl_value_t *id = jl_quotenode_value(jl_exprarg(e, 1));
+            JL_TYPECHK(cglobal method definition, tuple, id);
+            if (jl_nfields(id) != 2)
+                jl_error("In cglobal ID, expected an (owner, k) tuple.");
+            check_foreign_id(id, 0);
+        }
     }
     if (e->head == jl_call_sym && nargs > 0 &&
             jl_is_globalref(jl_exprarg(e, 0))) {

@@ -2334,6 +2334,30 @@ end
     @test_throws TypeError compiled_ptr_arg(name_tup)  # compiler
 end
 
+# An ID does not change what a call does
+const id_owner = only(methods(objectid))
+id_ccall_expr(meta) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:jl_object_id)), UInt, Core.svec(Any), 0, QuoteNode(meta), 1)
+id_cglobal_expr(id) = Expr(:foreignglobal, Expr(:tuple, QuoteNode(:jl_n_threads)), QuoteNode(id))
+total_objectid() = Base.@assume_effects :total ccall(:jl_object_id, UInt, (Any,), 1)
+const total_meta = only(x for x in only(code_lowered(total_objectid)).code if Meta.isexpr(x, :foreigncall)).args[5].value[1:3]
+@eval id_ccall() = $(id_ccall_expr((:ccall, 0x0000, false, id_owner, 1)))
+@eval id_total_ccall() = $(id_ccall_expr((total_meta..., id_owner, 1)))
+@eval id_cglobal() = $(id_cglobal_expr((id_owner, 1)))
+@testset "foreign calls with an ID" begin
+    @test id_ccall() == objectid(1)
+    @test id_cglobal() === cglobal(:jl_n_threads)
+    @test @eval($(id_cglobal_expr((id_owner, 1)))) === cglobal(:jl_n_threads) # interpreter
+    # effects are still read from the calling convention
+    @test Base.infer_effects(id_total_ccall, ()) == Base.infer_effects(total_objectid, ())
+    @test Base.infer_effects(id_total_ccall, ()) != Base.infer_effects(id_ccall, ())
+    # an ID is (owner, k)
+    @test_throws TypeError @eval $(Expr(:function, :(bad_id_ccall()), id_ccall_expr((:ccall, 0x0000, false, nothing, 1))))
+    @test_throws TypeError @eval $(Expr(:function, :(bad_id_ccall()), id_ccall_expr((:ccall, 0x0000, false, id_owner, 1.0))))
+    @test_throws TypeError @eval $(id_cglobal_expr((nothing, 1)))
+    @test_throws TypeError @eval $(id_cglobal_expr((id_owner, 1.0)))
+    @test_throws ErrorException @eval $(id_cglobal_expr((id_owner, 1, 2)))
+end
+
 @testset "ccall_effects" begin
     ctest_total(x) = Base.@assume_effects :total @ccall libccalltest.ctest(x::Complex{Int})::Complex{Int}
     ctest_total_const() = Val{ctest_total(1 + 2im)}()

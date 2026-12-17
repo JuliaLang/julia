@@ -4010,8 +4010,7 @@ function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate:
         abstract_eval_value(interp, x, sstate, sv)
     end
     cconv = e.args[5]
-    if isa(cconv, QuoteNode) && (v = cconv.value;
-        isa(v, Union{Tuple{Symbol, UInt16, Bool}, Tuple{Symbol, UInt16, Bool, Bool}}))
+    if isa(cconv, QuoteNode) && (v = cconv.value; isa(v, Tuple) && length(v) >= 3 && isa(v[2], UInt16))
         override = decode_effects_override(v[2])
         effects = override_effects(effects, override)
     end

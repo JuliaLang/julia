@@ -533,6 +533,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
       * `:inline` and `:noinline`: Inlining hints.
 
+  * `foreignglobal`
+
+    Takes the address of a global for `cglobal`. Its arguments are the name of the global, as
+    for `foreigncall`, and optionally a `QuoteNode` of its [ID](@ref foreign-call-id)
+    `(owner, k)`.
+
   * `foreigncall`
 
     Statically-computed container for `ccall` information. The fields are:
@@ -557,9 +563,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
         The number of required arguments for a varargs function definition.
 
-      * `args[5]::QuoteNode{<:Union{Symbol,Tuple{Symbol,UInt16}, Tuple{Symbol,UInt16,Bool}}`: calling convention
+      * `args[5]::QuoteNode` : calling convention
 
-        The calling convention for the call, optionally with effects, and `gc_safe` (safe to execute concurrently to GC.).
+        The calling convention for the call, as a `Symbol` or as a tuple
+        `(cconv, effects, gc_safe[, cancel_guard][, owner, k])` that adds its effects, whether it is
+        safe to execute concurrently to GC, whether its first two arguments are a cancellation
+        handler, and an [ID](@ref foreign-call-id).
 
       * `args[6:5+length(args[3])]` : arguments
 
@@ -605,6 +614,14 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     !!! compat "Julia 1.7"
         Opaque closures were added in Julia 1.7
 
+
+### [Foreign call IDs](@id foreign-call-id)
+
+The `foreigncall` of a `ccall` and the `foreignglobal` of a `cglobal` may carry an ID
+`(owner, k)`: at the end of the calling convention tuple of a `foreigncall`, and as the optional
+second argument of a `foreignglobal`. `(owner, k)` is a unique ID of the call, where `owner` is
+a `Method` or, for code returned by a generator, a `MethodInstance`, and `k` is an `Int`. The
+ID identifies the call wherever its code is used, for example to choose how it is linked.
 
 ### [Method](@id ast-lowered-method)
 
