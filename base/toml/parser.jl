@@ -596,6 +596,24 @@ function parse(l::Parser)::TOMLDict
     return v
 end
 
+# The line and column (in characters, both counted from 1) of the character that ends at
+# byte `pos` of `str`, the position an error is reported at. The parser's own line and
+# column counters cannot be used: they include the character of lookahead, which moves
+# them to the next line when that character is a newline.
+function error_line_column(str::String, pos::Int)
+    pos < 1 && return 1, 1
+    pos = thisind(str, min(pos, ncodeunits(str)))
+    line_start = something(findprev('\n', str, prevind(str, pos)), 0) + 1
+    line = 1
+    for i in 1:line_start-1
+        codeunit(str, i) == UInt8('\n') && (line += 1)
+    end
+    column = length(str, line_start, pos)
+    # A leading byte order mark is skipped, and is not counted as a column
+    line == 1 && startswith(str, '\ufeff') && (column -= 1)
+    return line, column
+end
+
 function tryparse(l::Parser)::Err{TOMLDict}
     while true
         skip_ws_nl_toplevel(l)
@@ -606,8 +624,7 @@ function tryparse(l::Parser)::Err{TOMLDict}
             v.pos      = l.prevpos-1
             v.table    = l.root
             v.filepath = l.filepath
-            v.line     = l.line
-            v.column   = l.column-1
+            v.line, v.column = error_line_column(l.str, v.pos)
             return v
         end
     end
