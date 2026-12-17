@@ -112,6 +112,9 @@ endif
 	@printf "%s\n" "const CODEGEN_LIBRARY_NAMES = String[" >> $@
 	@$(foreach lib,$(JL_RUNTIME_CODEGEN_LIBS),printf "%s\n" "    \"$(lib)\"," >> $@;)
 	@printf "%s\n" "]" >> $@
+	@printf "%s\n" "const COMPILER_SUPPORT_LIBRARY_NAMES = String[" >> $@
+	@$(foreach lib,$(JL_COMPILER_SUPPORT_LIBS),printf "%s\n" "    \"$(lib)\"," >> $@;)
+	@printf "%s\n" "]" >> $@
 
 	@# This to ensure that we always rebuild this file, but only when it is modified do we touch build_h.jl,
 	@# ensuring we rebuild the system image as infrequently as possible

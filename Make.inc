@@ -2110,7 +2110,7 @@ ifneq ($(OS),WINNT)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
 endif
 # compiler support libraries
-JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgfortran libquadmath libstdc++ libgomp libssp libatomic
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libatomic
 ifeq ($(OS),WINNT)
 # Windows names `libgcc_s` by architecture, like `LIBGCC_NAME`
 ifeq ($(BINARY),32)
@@ -2118,7 +2118,8 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s_sjlj
 else
 JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s_seh
 endif
-JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libwinpthread
+# libssp is for debug builds and generated code
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libwinpthread libssp
 else
 JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s
 endif
@@ -2135,12 +2136,23 @@ endif
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 JL_RUNTIME_LIBS-0 += libmmtk_julia
 endif
+ifneq (,$(filter $(OS),Linux WINNT))
+# GCC builds link it statically, except with Tracy or the sanitizers
+ifneq ($(USEGCC)$(USE_RT_STATIC_LIBSTDCXX)$(filter 1,$(WITH_TRACY) $(SANITIZE)),11)
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libstdc++
+endif
+endif
 JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
+
+# Compiler support libraries that the runtime doesn't need, but other libraries do
+JL_COMPILER_SUPPORT_LIBS-$(USE_SYSTEM_CSL) += libgfortran libquadmath libstdc++ libgomp libssp
+JL_COMPILER_SUPPORT_LIBS = $(JL_COMPILER_SUPPORT_LIBS-0) $(JL_COMPILER_SUPPORT_LIBS-1)
 
 # Libraries needed only to generate code at run time
 ifeq ($(USE_LLVM_SHLIB),1)
 JL_RUNTIME_CODEGEN_LIBS-$(USE_SYSTEM_LLVM) += libLLVM $(LLVM_SHARED_LIB_NAME)
 endif
+JL_RUNTIME_CODEGEN_LIBS-$(USE_SYSTEM_CSL) += libstdc++
 JL_RUNTIME_CODEGEN_LIBS = $(JL_RUNTIME_CODEGEN_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-1)
 
 # Colors for make

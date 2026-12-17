@@ -313,8 +313,8 @@ endif
 endif
 
 # the runtime's libraries, listed in Make.inc
-JL_PRIVATE_LIBS-0 += $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-0)
-JL_PRIVATE_LIBS-1 += $(JL_RUNTIME_LIBS-1) $(JL_RUNTIME_CODEGEN_LIBS-1)
+JL_PRIVATE_LIBS-0 += $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-0) $(JL_COMPILER_SUPPORT_LIBS-0)
+JL_PRIVATE_LIBS-1 += $(JL_RUNTIME_LIBS-1) $(JL_RUNTIME_CODEGEN_LIBS-1) $(JL_COMPILER_SUPPORT_LIBS-1)
 
 # Note that we disable MSYS2's path munging here, as otherwise
 # it replaces our `:`-separated list as a `;`-separated one.
@@ -401,14 +401,14 @@ endif
 		done \
 	done
 
-	for suffix in $(JL_PRIVATE_LIBS-0) ; do \
+	for suffix in $(sort $(JL_PRIVATE_LIBS-0)) ; do \
 		for lib in $(build_libdir)/$${suffix}.*$(SHLIB_EXT)*; do \
 			if [ "$${lib##*.}" != "dSYM" ]; then \
 				$(INSTALL_M) $$lib $(DESTDIR)$(private_libdir) || exit 1; \
 			fi \
 		done \
 	done
-	for suffix in $(JL_PRIVATE_LIBS-1) ; do \
+	for suffix in $(sort $(JL_PRIVATE_LIBS-1)) ; do \
 		for lib in $(build_private_libdir)/$${suffix}.$(SHLIB_EXT)*; do \
 			if [ "$${lib##*.}" != "dSYM" ]; then \
 				$(INSTALL_M) $$lib $(DESTDIR)$(private_libdir) || exit 1; \
