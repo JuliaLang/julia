@@ -45,6 +45,27 @@ Julia has a command-line flag to record all of the methods that are compiled by 
 
 `jl_create_system_image` saves all of the Julia-specific metadata necessary to later restore the state of the runtime. This includes data such as code instances, method instances, method tables, and type information. This function also sets up the data structures necessary to serialize the native code to a file. The code to store is collected and inferred by `Compiler.collect_and_infer_code`, whether or not native code is emitted for it. When it is, `jl_create_native` creates one or more LLVM modules containing the native code for the inferred code passed to it.
 
+### Linking foreign symbols
+
+A build script can inspect the foreign calls of the inferred code before codegen and
+choose which `ccall`s and `cglobal`s the system linker should resolve. For example,
+given `code` from `Compiler.collect_and_infer_code`, this script selects the calls
+to `libfoo` whose names are known at build time.
+
+```julia
+link_policy = Pair{Compiler.ForeignCallID,Compiler.LinkPolicy}[]
+for (id, info) in Compiler.foreign_calls(code)
+    if info.library === Core.Const("libfoo") && info.symbol !== nothing
+        push!(link_policy, id => Compiler.LinkPolicy(:dynamic))
+    end
+end
+native = Compiler.create_native(code; link_policy)
+```
+
+Codegen applies the policy of a `ForeignCallID` to every function of the image whose code
+contains a statement with that [ID](@ref foreign-call-id): it emits a direct call or takes
+the address of a global, instead of looking up the symbol when it is first used.
+
 ### `jl_dump_native`
 
 `jl_dump_native` is responsible for serializing the LLVM module containing the native code to a file. In addition to the module, the system image data produced by `jl_create_system_image` is compiled as a global variable. The output of this method is bitcode, object, and/or assembly archives containing the code and system image data.
