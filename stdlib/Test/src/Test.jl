@@ -37,7 +37,7 @@ using Serialization: Serialization
 using Base.ScopedValues: @with, LazyScopedValue, ScopedValue
 
 const global_fail_fast = OncePerProcess{Bool}() do
-    return Base.get_bool_env("JULIA_TEST_FAILFAST", false)
+    return Base.get_bool_env("JULIA_TEST_FAILFAST", false; throw=true)
 end
 
 #-----------------------------------------------------------------------
@@ -2422,10 +2422,10 @@ const CURRENT_TESTSET = ScopedValue{AbstractTestSet}(FallbackTestSet())
 const TESTSET_DEPTH = ScopedValue{Int}(0)
 const TESTSET_PRINT_ENABLE = ScopedValue{Bool}(true)
 const TEST_RECORD_PASSES = LazyScopedValue{Bool}(OncePerProcess{Bool}() do
-    return Base.get_bool_env("JULIA_TEST_RECORD_PASSES", false)
+    return Base.get_bool_env("JULIA_TEST_RECORD_PASSES", false; throw=true)
 end)
 const VERBOSE_TESTSETS = LazyScopedValue{Bool}(OncePerProcess{Bool}() do
-    return Base.get_bool_env("JULIA_TEST_VERBOSE", false)
+    return Base.get_bool_env("JULIA_TEST_VERBOSE", false; throw=true)
 end)
 
 macro with_testset(ts, expr)
