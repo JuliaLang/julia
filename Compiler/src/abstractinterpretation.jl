@@ -4047,6 +4047,20 @@ function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, 
     return effects
 end
 
+# Resolve a callee's `:noub_if_noinbounds` against the `@inbounds` state of the call at `pc`.
+@inline function adjust_noub_for_inbounds(effects::Effects, sv::InferenceState, pc::Int)
+    if effects.noub === NOUB_IF_NOINBOUNDS
+        if has_flag(sv.ssaflags[pc], IR_FLAG_INBOUNDS)
+            return Effects(effects; noub=ALWAYS_FALSE)
+        elseif !propagate_inbounds(sv)
+            # The callee read our inbounds flag, but unless we propagate inbounds,
+            # we ourselves don't read our parent's inbounds.
+            return Effects(effects; noub=ALWAYS_TRUE)
+        end
+    end
+    return effects
+end
+
 function override_effects(effects::Effects, override::EffectsOverride)
     return Effects(effects;
         consistent = override.consistent ? ALWAYS_TRUE : effects.consistent,
@@ -4432,15 +4446,7 @@ end
                 end
                 result = result[]
                 (; rt, exct, effects, refinements) = result
-                if effects.noub === NOUB_IF_NOINBOUNDS
-                    if has_curr_ssaflag(frame, IR_FLAG_INBOUNDS)
-                        effects = Effects(effects; noub=ALWAYS_FALSE)
-                    elseif !propagate_inbounds(frame)
-                        # The callee read our inbounds flag, but unless we propagate inbounds,
-                        # we ourselves don't read our parent's inbounds.
-                        effects = Effects(effects; noub=ALWAYS_TRUE)
-                    end
-                end
+                effects = adjust_noub_for_inbounds(effects, frame, frame.currpc)
                 @assert !isa(rt, TypeVar) "unhandled TypeVar"
                 rt = maybe_singleton_const(rt)
                 if !isempty(frame.pclimitations)

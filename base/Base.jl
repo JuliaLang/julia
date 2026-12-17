@@ -394,7 +394,9 @@ end
 function start_profile_listener()
     cond = AsyncCondition()
     uv_unref(cond.handle)
-    t = errormonitor(Threads.@spawn(profile_printing_listener(cond)))
+    # on the interactive pool, so that exit() is not held up by a busy default pool
+    # (e.g. a REPL hint task inferring a slow call)
+    t = errormonitor(Threads.@spawn :interactive profile_printing_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_peek_cond, Cvoid, (Ptr{Cvoid},), C_NULL)

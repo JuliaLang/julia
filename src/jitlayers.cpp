@@ -1193,7 +1193,6 @@ private:
     jl_invoke_api_t API;
 };
 
-#if defined(LLVM_SHLIB)
 namespace JLEHFrames {
 static Error registerEHFrames(orc::ExecutorAddrRange EHFrameSection) {
     register_eh_frames(EHFrameSection.Start.toPtr<uint8_t *>(), static_cast<size_t>(EHFrameSection.size()));
@@ -1222,7 +1221,6 @@ namespace JLEHFrames {
             .release();
     }
 }
-#endif
 
 // A simple forwarding class, since OrcJIT v2 needs a unique_ptr, while we have a shared_ptr
 namespace {
@@ -1901,15 +1899,10 @@ JuliaOJIT::JuliaOJIT()
     OptimizeLayer(ES, JITPointersLayer, IRTransformRef(*Optimizers)),
     DebuginfoPlugin(std::make_shared<JLDebuginfoPlugin>())
 {
-    // LLVM 21+ removed EHFrameRegistrar. Use our own plugin for custom registration
-    // when dynamically linking, plus the built-in plugin for standard registration.
-# if defined(LLVM_SHLIB)
+    // register JIT unwind info through register_eh_frames
     ObjectLayer.addPlugin(std::make_unique<EHFrameRegistrationPlugin>(
         ExecutorAddr::fromPtr(JLEHFrames::registerEHFrameSectionAllocAction),
         ExecutorAddr::fromPtr(JLEHFrames::deregisterEHFrameSectionAllocAction)));
-# else
-    ObjectLayer.addPlugin(cantFail(EHFrameRegistrationPlugin::Create(ES)));
-# endif
 
     ObjectLayer.addPlugin(DebuginfoPlugin);
     ObjectLayer.addPlugin(std::make_unique<JLMemoryUsagePlugin>(&jit_bytes_size));

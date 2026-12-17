@@ -538,6 +538,23 @@ exit:
   ret void
 }
 
+; An object used only by an identity comparison must stay rooted across the
+; safepoint, or its address can be reused by the next allocation (#65412).
+define i1 @root_icmp_use(i64 %a) {
+top:
+; CHECK-LABEL: @root_icmp_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %x = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %x, ptr [[SLOT]]
+; CHECK-NEXT: %y = call ptr addrspace(10) @jl_box_int64
+  %y = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: %cmp = icmp eq ptr addrspace(10) %x, %y
+  %cmp = icmp eq ptr addrspace(10) %x, %y
+  ret i1 %cmp
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }

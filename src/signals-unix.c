@@ -1562,7 +1562,7 @@ static void fpe_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
 static void jl_longjmp_in_ctx(int sig, void *_ctx, jl_jmp_buf jmpbuf)
 {
 #if defined(_OS_DARWIN_)
-    jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(_ctx), jmpbuf);
+    jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(_ctx), jl_to_float_state(_ctx), jmpbuf);
 #else
     if (jl_simulate_longjmp(jmpbuf, jl_to_bt_context(_ctx)))
         return;
