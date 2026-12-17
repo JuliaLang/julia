@@ -68,9 +68,9 @@ static void *load_library(const char * rel_path, const char * src_dir, int allow
     }
 
     char path[2*JL_PATH_MAX + 1] = {0};
-    strncat(path, src_dir, sizeof(path) - 1);
-    strncat(path, PATHSEPSTRING, sizeof(path) - 1);
-    strncat(path, rel_path, sizeof(path) - 1);
+    strncat(path, src_dir, sizeof(path) - strlen(path) - 1);
+    strncat(path, PATHSEPSTRING, sizeof(path) - strlen(path) - 1);
+    strncat(path, rel_path, sizeof(path) - strlen(path) - 1);
 
 #if defined(_OS_WINDOWS_)
 #define PATH_EXISTS() win_file_exists(wpath)

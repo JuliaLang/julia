@@ -297,11 +297,13 @@ size_t JL_HIDDEN wcslen(const wchar_t * x) {
 }
 
 char JL_HIDDEN *strncat(char * base, const char * tail, size_t maxlen) {
-    int base_len = strlen(base);
-    int tail_len = strlen(tail);
-    for (int idx=base_len; idx<min(maxlen, base_len + tail_len); ++idx) {
-        base[idx] = tail[idx - base_len];
+    size_t base_len = strlen(base);
+    size_t i = 0;
+    while (i < maxlen && tail[i] != '\0') {
+        base[base_len + i] = tail[i];
+        i++;
     }
+    base[base_len + i] = '\0';
     return base;
 }
 
