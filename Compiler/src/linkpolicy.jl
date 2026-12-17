@@ -47,7 +47,7 @@ end
     Compiler.ForeignCallInfo(kind, pointer, symbol, library)
 
 What is known at build time about the symbol of a foreign call(s) matching a given ID,
-before any override / redirect.
+before any override / redirect by a [`Compiler.LinkPolicy`](@ref).
 
 - `kind`: `:ccall`, `:cglobal` or `:llvmcall`.
 - `pointer`: true if a function pointer (non-symbol) `ccall` / `cglobal` form
@@ -122,4 +122,64 @@ function foreign_call_info(src::CodeInfo, x::Expr)
         end
     end
     return ForeignCallInfo(kind, false, symbol, library)
+end
+
+"""
+    Compiler.LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+
+Choose how to resolve the symbol of a [`Compiler.ForeignCallID`](@ref). Use `:lazy` for
+lookup on first use, `:dynamic` to link against a shared library, or `:static` to link
+against a static library. For `:dynamic` and `:static`, pass `symbol` to redirect the
+foreign call to another symbol.
+"""
+struct LinkPolicy
+    mode::Symbol
+    symbol::Union{Symbol,Nothing}
+    function LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+        if !(mode === :lazy || mode === :dynamic || mode === :static)
+            throw(ArgumentError("link mode must be `:lazy`, `:dynamic` or `:static`, not $(Base.repr(mode))"))
+        end
+        if mode === :lazy && symbol !== nothing
+            throw(ArgumentError("a `:lazy` link cannot redirect the symbol, to `$symbol`"))
+        end
+        return new(mode, symbol)
+    end
+end
+
+function link_symbol(info::ForeignCallInfo, policy::LinkPolicy)
+    policy.mode === :lazy && return nothing
+    policy.symbol !== nothing && return policy.symbol # override
+    return info.symbol
+end
+
+# Throw an `ArgumentError` if `link_policy` is invalid for the provided foreign calls
+function validate_link_policy(calls::IdDict{ForeignCallID,ForeignCallInfo},
+                              link_policy::Vector{Pair{ForeignCallID,LinkPolicy}})
+    seen = IdSet{ForeignCallID}()
+    modes = IdDict{Symbol,Symbol}()
+    for (id, policy) in link_policy
+        # Count explicit `:lazy` policies when checking for duplicates.
+        if in!(id, seen)
+            throw(ArgumentError("`link_policy` has the same foreign call twice: $(Base.repr(id))"))
+        end
+        info = get(calls, id, nothing)
+        info === nothing && throw(ArgumentError("not a foreign call of the code: $(Base.repr(id))"))
+        if info.kind === :llvmcall
+            throw(ArgumentError("`link_policy` cannot link $(Base.repr(id)): an `llvmcall` is linked by LLVM"))
+        end
+        if info.pointer
+            throw(ArgumentError("`link_policy` cannot link $(Base.repr(id)): it calls through a pointer"))
+        end
+        policy.mode === :lazy && continue
+        symbol = link_symbol(info, policy)
+        if symbol === nothing
+            throw(ArgumentError("`link_policy` requires a redirect for $(Base.repr(id)) because its symbol is only known at runtime"))
+        end
+        # Check the mode after redirects: two names may redirect to the same symbol.
+        mode = get!(modes, symbol, policy.mode)
+        if mode !== policy.mode
+            throw(ArgumentError("`link_policy` links `$symbol` both `:$mode` and `:$(policy.mode)`"))
+        end
+    end
+    return nothing
 end

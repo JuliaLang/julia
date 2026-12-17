@@ -364,4 +364,29 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled
     @test info(record_extern) === Compiler.ForeignCallInfo(:llvmcall, false, :trim_record_e, nothing)
     # a call through a pointer is listed, with no symbol or library
     @test info(record_pointer) === Compiler.ForeignCallInfo(:ccall, true, nothing, nothing)
+    invalid = Compiler.ForeignCallID(f[1].owner, 10^6)
+
+    # Check link policies before emitting any native code.
+    LinkPolicy = Compiler.LinkPolicy
+    validate(policy) = Compiler.validate_link_policy(Compiler.foreign_calls(code), policy)
+    dynamic = LinkPolicy(:dynamic)
+    v = only(ids_of(:trim_record_v))
+    redirect = LinkPolicy(:static, :trim_record_f)
+    runtime_name = only(ids_in(trim_ccall_loose_name))
+    lazy = LinkPolicy(:lazy)
+    @test validate([runtime_name => lazy]) === nothing
+    for policy in (lazy, redirect, dynamic)
+        @test_throws ArgumentError "not a foreign call" validate([invalid => policy])
+    end
+    @test_throws ArgumentError "same foreign call twice" validate([f[1] => dynamic, f[1] => LinkPolicy(:static)])
+    for g in (record_llvmcall, record_extern), policy in (lazy, dynamic)
+        @test_throws ArgumentError "linked by LLVM" validate([only(ids_in(g)) => policy])
+    end
+    for policy in (lazy, dynamic)
+        @test_throws ArgumentError "through a pointer" validate([only(ids_in(record_pointer)) => policy])
+    end
+    @test_throws ArgumentError "both `:dynamic` and `:static`" validate([f[1] => dynamic, v => redirect])
+    @test_throws ArgumentError "symbol is only known at runtime" validate([runtime_name => dynamic])
+    @test_throws ArgumentError "link mode must be" LinkPolicy(:eager)
+    @test_throws ArgumentError "cannot redirect" LinkPolicy(:lazy, :trim_record_g)
 end
