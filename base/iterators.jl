@@ -1473,15 +1473,20 @@ function length(itr::PartitionIterator)
     return cld(l, itr.n)
 end
 
+@inline function _partition_end(state::Integer, n::Int, last::Integer)
+    r, ov = Base.Checked.add_with_overflow(state, oftype(state, n - 1))
+    return ov ? last : min(r, last)
+end
+
 function iterate(itr::PartitionIterator{<:AbstractRange}, state = firstindex(itr.c))
     state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    r = _partition_end(state, itr.n, lastindex(itr.c))
     return @inbounds itr.c[state:r], r + 1
 end
 
 function iterate(itr::PartitionIterator{<:AbstractArray}, state = firstindex(itr.c))
     state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    r = _partition_end(state, itr.n, lastindex(itr.c))
     return @inbounds Base.view(itr.c, state:r), r + 1
 end
 

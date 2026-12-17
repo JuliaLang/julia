@@ -688,6 +688,13 @@ end
     @test_throws ArgumentError partition(1:0, -1)
     @test @inferred isempty(partition(1:0, 1))
     @test @inferred isempty(partition(CartesianIndices((0,1)), 1))
+    #65807: overflow in partition end index when n is near typemax(Int) and state > 1
+    let p_range = partition(1:5, typemax(Int))
+        @test iterate(p_range, 2) == (2:5, 6)
+    end
+    let p_arr = partition([1, 2, 3, 4, 5], typemax(Int))
+        @test iterate(p_arr, 2) == (view([1, 2, 3, 4, 5], 2:5), 6)
+    end
 end
 @testset "exact partition eltypes" for a in (Base.OneTo(24), 1:24, 1:1:24, LinRange(1,10,24), .1:.1:2.4, Vector(1:24),
                                              CartesianIndices((4, 6)), Dict((1:24) .=> (1:24)))
