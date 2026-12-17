@@ -2410,6 +2410,20 @@ cancel_foreign_call() = @ccall cancel_handler=(@cfunction(noop_cancel_handler, C
     @test k == 1
 end
 
+# Compressed IR keeps every form of ID
+@eval many_foreign_calls() = ($((:(cglobal(:jl_n_threads)) for _ in 1:300)...),)
+@testset "foreign call IDs in compressed IR" begin
+    for f in (two_foreign_calls, llvm_foreign_call, gc_safe_foreign_call, cancel_foreign_call, total_objectid, id_ccall, id_cglobal, many_foreign_calls)
+        m = only(methods(f))
+        @test m.source isa String # compressed
+        ids = foreign_ids(Base.uncompressed_ast(m).code)
+        owner = f === id_ccall || f === id_cglobal ? id_owner : m # written with an ID
+        @test ids == [(owner, k) for k in 1:length(ids)]
+    end
+    @test length(foreign_ids(Base.uncompressed_ast(only(methods(many_foreign_calls))).code)) == 300
+    @test foreign_cc(Base.uncompressed_ast(only(methods(cancel_foreign_call))).code) == [(:ccall, 0x0000, false, true, only(methods(cancel_foreign_call)), 1)]
+end
+
 @testset "ccall_effects" begin
     ctest_total(x) = Base.@assume_effects :total @ccall libccalltest.ctest(x::Complex{Int})::Complex{Int}
     ctest_total_const() = Val{ctest_total(1 + 2im)}()

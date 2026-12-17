@@ -35,7 +35,7 @@ extern "C" {
 #define TAG_EDGE               18
 #define TAG_STRING             19
 #define TAG_SHORT_INT64        20
-//#define TAG_UNUSED           21
+#define TAG_FOREIGN_ID         21
 #define TAG_CNULL              22
 #define TAG_ARRAY1D            23
 #define TAG_SINGLETON          24
@@ -241,6 +241,68 @@ static void jl_encode_memory_slice(jl_ircode_state *s, jl_genericmemory_t *mem, 
     }
 }
 
+// The number of elements before the ID of `v`, if it is a foreign call ID (owner, k) or a
+// calling convention with one, (cconv, effects, gc_safe[, cancel_guard], owner, k), or -1
+static int foreign_id_prefix_len(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (!jl_is_tuple(v))
+        return -1;
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    size_t n = jl_nparams(t);
+    if (n != 2 && n != 5 && n != 6)
+        return -1;
+    jl_value_t *owner = jl_tparam(t, n - 2);
+    if (jl_tparam(t, n - 1) != (jl_value_t*)jl_long_type ||
+        (owner != (jl_value_t*)jl_method_type && owner != (jl_value_t*)jl_method_instance_type))
+        return -1;
+    if (n == 2)
+        return 0;
+    if (jl_tparam(t, 0) != (jl_value_t*)jl_symbol_type || jl_tparam(t, 1) != (jl_value_t*)jl_uint16_type)
+        return -1;
+    for (size_t i = 2; i < n - 2; i++) {
+        if (jl_tparam(t, i) != (jl_value_t*)jl_bool_type)
+            return -1;
+    }
+    return n - 2;
+}
+
+// Encode `QuoteNode(v)` for a `v` with an ID as TAG_FOREIGN_ID, then k (inline if it fits a
+// byte, else 0 and the value), then what precedes the ID (nothing, only cconv if the rest is
+// the default, or a tuple that the calls of a method share as one root), then the owner
+static void jl_encode_foreign_id(jl_ircode_state *s, jl_value_t *v, int nprefix) JL_CANSAFEPOINT
+{
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    write_uint8(s->s, TAG_FOREIGN_ID);
+    intptr_t k = *(intptr_t*)((char*)v + jl_field_offset(t, nprefix + 1)); // an Int
+    if (k >= 1 && k <= UINT8_MAX) {
+        write_uint8(s->s, (uint8_t)k);
+    }
+    else {
+        write_uint8(s->s, 0);
+        jl_value_t *kbox = jl_box_long(k);
+        JL_GC_PUSH1(&kbox);
+        jl_encode_value(s, kbox);
+        JL_GC_POP();
+    }
+    jl_value_t **vals;
+    JL_GC_PUSHARGS(vals, 5);
+    if (nprefix == 0) {
+        vals[4] = jl_nothing;
+    }
+    else if (nprefix == 3 && *(uint16_t*)((char*)v + jl_field_offset(t, 1)) == 0 &&
+             !*(uint8_t*)((char*)v + jl_field_offset(t, 2))) {
+        vals[4] = jl_get_nth_field_noalloc(v, 0); // the default (cconv, 0x0000, false)
+    }
+    else {
+        for (int i = 0; i < nprefix; i++)
+            vals[i] = jl_get_nth_field(v, i);
+        vals[4] = jl_f_tuple(NULL, vals, nprefix);
+    }
+    jl_encode_value(s, vals[4]);
+    jl_encode_value(s, jl_get_nth_field_noalloc(v, nprefix));
+    JL_GC_POP();
+}
+
 static void jl_encode_value_(jl_ircode_state *s, jl_value_t *v, int as_literal)
 {
     size_t i;
@@ -434,6 +496,10 @@ static void jl_encode_value_(jl_ircode_state *s, jl_value_t *v, int as_literal)
     else if (jl_is_returnnode(v)) {
         write_uint8(s->s, TAG_RETURNNODE);
         jl_encode_value(s, jl_returnnode_value(v));
+    }
+    else if (jl_is_quotenode(v) && foreign_id_prefix_len(jl_quotenode_value(v)) >= 0) {
+        jl_value_t *inner = jl_quotenode_value(v);
+        jl_encode_foreign_id(s, inner, foreign_id_prefix_len(inner));
     }
     else if (jl_is_quotenode(v)) {
         write_uint8(s->s, TAG_QUOTENODE);
@@ -838,6 +904,34 @@ static jl_value_t *jl_decode_value(jl_ircode_state *s)
         return jl_decode_value_phi(s, tag);
     case TAG_PHICNODE: JL_FALLTHROUGH; case TAG_LONG_PHICNODE:
         return jl_decode_value_phic(s, tag);
+    case TAG_FOREIGN_ID:
+    {
+        // see jl_encode_foreign_id
+        jl_value_t **vals;
+        JL_GC_PUSHARGS(vals, 7);
+        intptr_t k = read_uint8(s->s);
+        if (k == 0)
+            k = jl_unbox_long(jl_decode_value(s));
+        vals[6] = jl_decode_value(s);
+        size_t n = 0;
+        if (jl_is_symbol(vals[6])) {
+            vals[0] = vals[6];
+            vals[1] = jl_box_uint16(0);
+            vals[2] = jl_false;
+            n = 3;
+        }
+        else if (jl_is_tuple(vals[6])) {
+            n = jl_nfields(vals[6]);
+            for (size_t i = 0; i < n; i++)
+                vals[i] = jl_get_nth_field(vals[6], i);
+        }
+        vals[n] = jl_decode_value(s);
+        vals[n + 1] = jl_box_long(k);
+        vals[6] = jl_f_tuple(NULL, vals, n + 2);
+        v = jl_new_struct(jl_quotenode_type, vals[6]);
+        JL_GC_POP();
+        return v;
+    }
     case TAG_GOTONODE: JL_FALLTHROUGH; case TAG_QUOTENODE:
     {
         v = jl_new_struct_uninit(tag == TAG_GOTONODE ? jl_gotonode_type : jl_quotenode_type);
