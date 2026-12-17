@@ -207,6 +207,12 @@ end
         end
         @test has_all_escape(result.state[Argument(2)])
     end
+    let # :foreignglobal, with an ID
+        result = code_escapes((Any,)) do p
+            cglobal(p) # may throw for a non-pointer
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+    end
 end
 
 @testset "builtins" begin

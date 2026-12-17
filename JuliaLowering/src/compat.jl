@@ -440,8 +440,8 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         # tuple arg should not be converted or desugared
         [:foreigncall [:tuple _...] args...] ->
             @ast _ st [:foreigncall [:foreignsymbol st[1]] args...]
-        [:foreignglobal [:tuple _...]] ->
-            @ast _ st [:foreignglobal [:foreignsymbol st[1]]]
+        [:foreignglobal [:tuple _...] args...] ->
+            @ast _ st [:foreignglobal [:foreignsymbol st[1]] args...]
         ([:call [:identifier] sym args...],
          when=(syntax_name(st[1]) === "ccall" ||
                syntax_name(st[1]) === "cglobal")) -> if head(sym) === :tuple

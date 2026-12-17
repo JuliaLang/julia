@@ -1041,7 +1041,7 @@ end
 # bitcast of its one (pointer) argument, but be conservative anyway
 function escape_foreignglobal!(astate::AnalysisState, pc::Int, args::Vector{Any})
     nargs = length(args)
-    if nargs != 1
+    if !(1 ≤ nargs ≤ 2) # (target[, id])
         # invalid foreignglobal, no escape
         return
     end

@@ -527,6 +527,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
       * `:inline` and `:noinline`: Inlining hints.
 
+  * `foreignglobal`
+
+    Takes the address of a global for `cglobal`. Its arguments are the name of the global, as
+    for `foreigncall`, and optionally a `QuoteNode` of its [ID](@ref foreign-call-id)
+    `Core.svec(owner, k)`.
+
   * `foreigncall`
 
     Statically-computed container for `ccall` information. The fields are:
@@ -551,9 +557,11 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
         The number of required arguments for a varargs function definition.
 
-      * `args[5]::QuoteNode{<:Union{Symbol,Tuple{Symbol,UInt16}, Tuple{Symbol,UInt16,Bool}}`: calling convention
+      * `args[5]::QuoteNode` : calling convention
 
-        The calling convention for the call, optionally with effects, and `gc_safe` (safe to execute concurrently to GC.).
+        The quoted value is either the convention itself or `Core.svec(owner, k, convention)`
+        when the call has an [ID](@ref foreign-call-id). The convention is a `Symbol` or
+        a tuple `(cconv, effects, gc_safe)`.
 
       * `args[6:5+length(args[3])]` : arguments
 
@@ -599,6 +607,14 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     !!! compat "Julia 1.7"
         Opaque closures were added in Julia 1.7
 
+
+### [Foreign call IDs](@id foreign-call-id)
+
+At method definition, each `foreigncall` and `foreignglobal` without an ID receives an
+`(owner, k)` pair, including calls through pointers. The owner is the defining `Method`
+or, for code returned by a generator, the `MethodInstance`. The index `k::Int` counts
+the expressions given an ID, from one in statement order. Copies of such an expression
+keep its ID across inlining and specialization, even when its target varies at runtime.
 
 ### [Method](@id ast-lowered-method)
 
