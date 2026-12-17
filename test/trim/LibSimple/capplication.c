@@ -61,6 +61,7 @@ static int ready = 0, start = 0;
 static countsame_t concurrent_countsame;
 
 static void *first_call(void *unused) {
+    (void)unused;
     pthread_mutex_lock(&start_lock);
     ready++;
     pthread_cond_broadcast(&start_cond);

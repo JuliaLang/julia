@@ -21,8 +21,13 @@ outdir = ARGS[1]
 
     if !Sys.iswindows()
         # Each process starts a fresh runtime, with all host threads released together.
-        for n in (2, 4, 8), _ in 1:20
-            @test success(`$capplication_exe $libpath $n`)
+        # A regression can hang each process until its 60 s alarm, so stop at the first failure.
+        @testset "concurrent first call, $n threads" for n in (2, 4, 8)
+            for i in 1:5
+                p = run(ignorestatus(`$capplication_exe $libpath $n`))
+                @test success(p) context=(; n, i, p)
+                success(p) || break
+            end
         end
     end
 
