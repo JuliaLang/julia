@@ -232,6 +232,18 @@ function _test_threads()
     println(Core.stdout, "threads: ", sum(v), " ", sum(w))
 end
 
+# Accumulating along a dimension, whether `dims` is a constant or known only at run time,
+# must resolve statically.
+function _test_accumulate(dims::Int)
+    A = Float64[i + 2j + 4k for i in 1:2, j in 1:3, k in 1:2]
+    V = view(A, 2:-1:1, :, :)
+    sums = cumsum(A; dims=1)
+    prods = cumprod(A; dims)
+    maxes = accumulate!(max, similar(V), V; dims, init=9.0)
+    into = cumsum!(similar(A), A; dims=3)
+    println(Core.stdout, "accumulate: ", sum(sums), " ", sum(prods), " ", sum(maxes), " ", sum(into))
+end
+
 function @main(args::Vector{String})::Cint
     println(Core.stdout, str())
     println(Core.stdout, PROGRAM_FILE)
@@ -291,6 +303,7 @@ function @main(args::Vector{String})::Cint
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))
     _test_dates()
+    _test_accumulate(length(args))
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 
