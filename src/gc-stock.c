@@ -222,6 +222,10 @@ static int64_t promoted_bytes = 0;
 // Doubled (up to MAX_FULL_SWEEP_BACKOFF) each time an automatic full sweep turns out to
 // reclaim almost no old memory, and reset once any full sweep does.
 static int full_sweep_backoff = 1;
+
+// Utilization after the most recent full sweep. A value of 1 disables
+// fragmentation-based pacing until a full sweep has measured the pools.
+static double last_full_pool_utilization = 1.0;
 #define MAX_FULL_SWEEP_BACKOFF 4
 // Marked bytes that the last full sweep kept, all of which it left as `GC_OLD`, and the
 // old bytes the mark after it found still live. Both count object sizes as marking does.
@@ -3888,6 +3892,17 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         gc_num.last_incremental_sweep = gc_end_time;
     }
 
+    if (sweep_full) {
+        // Weight by page capacity so a rarely used size class cannot dominate.
+        double capacity = 0, free_bytes = 0;
+        for (int i = 0; i < JL_GC_N_POOLS; i++) {
+            gc_fragmentation_stat_t *stats = &jl_gc_page_fragmentation_stats[i];
+            capacity += (double)jl_atomic_load_relaxed(&stats->n_pages_allocd) * GC_PAGE_SZ;
+            free_bytes += (double)jl_atomic_load_relaxed(&stats->n_freed_objs) * jl_gc_sizeclasses[i];
+        }
+        last_full_pool_utilization = capacity > 0 ? 1.0 - free_bytes / capacity : 1.0;
+    }
+
     size_t heap_size = jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, -(int64_t)freed_in_runtime) - freed_in_runtime;
     freed_in_runtime = 0;
     uint64_t user_max = max_total_memory * 0.8;
@@ -3930,6 +3945,18 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
         else if (thrashing == 1 && thrash_counter <= 2) {
             thrashing = 0; // maybe we should report this to the user or error out?
+        }
+
+        // Sparse pools can accumulate scattered survivors between collections.
+        // Shorten the interval cautiously while GC overhead is low. Explicit
+        // heap controls and the existing thrashing safeguards take precedence.
+        if (last_full_pool_utilization < 0.5 && !thrashing && mutator_time > 0 &&
+                (double)pause <= 0.25 * (double)mutator_time &&
+                jl_options.heap_size_hint == 0 && getenv(HEAP_SIZE_HINT) == NULL &&
+                jl_options.heap_target_increment == 0) {
+            // Use 45% of the usual interval; existing bounds are applied below.
+            target_allocs = (target_allocs / 20) * 9;
+            reason = " sparse pools";
         }
 
         target_heap = target_allocs + heap_size;

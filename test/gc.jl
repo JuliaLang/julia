@@ -277,9 +277,37 @@ function weakref_generations_test()
     @test weakrefs_cleared(wrs)
 end
 
+# Check that live objects survive collections interleaved with sparse pool allocations.
+function sparse_pool_survivors_test()
+    held = Ref{Int}[]
+    ring = Vector{Any}(undef, 256)
+    for i in 1:200_000
+        cell = Ref(i)
+        if i % 8 == 0
+            push!(held, cell)
+        else
+            ring[(i & 255) + 1] = cell
+        end
+    end
+    GC.gc(true)
+    for _ in 1:3
+        for i in 1:100_000
+            ring[(i & 255) + 1] = Ref(i)
+        end
+        GC.gc(false)
+    end
+    GC.gc(true)
+    @test all(held[i][] == 8i for i in eachindex(held))
+    @test all(x -> x[] isa Int, ring)
+end
+
 #FIXME: Issue #57103 disabling tests for MMTk, since
 # they rely on information that is specific to the stock GC.
 @static if Base.USING_STOCK_GC
+@testset "Sparse pool survivors" begin
+    sparse_pool_survivors_test()
+end
+
 @testset "GC page metrics" begin
     run_nonzero_page_utilization_test()
     run_pg_size_test()
