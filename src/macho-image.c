@@ -222,6 +222,9 @@ int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT
         ret = 0;
         if (--img->refcount == 0 && !img->nodelete) {
             jl_atomic_store_release(&img->base, 0);
+#ifdef JL_USE_FRAMEHOP
+            fh_deregister_macho_image(handle, (uintptr_t)handle);
+#endif
             // TODO: libunwind and debuginfo.cpp may still cache what they read from the image.
             ret = munmap(handle, img->size);
         }
@@ -586,6 +589,9 @@ void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_
     img->strtab = strtab;
     img->strsize = symtab->strsize;
     jl_atomic_store_release(&img->base, (uintptr_t)base);
+#ifdef JL_USE_FRAMEHOP
+    fh_register_macho_image(base, (uintptr_t)base);
+#endif
     if (!unwinder_registered) {
         unwinder_registered = 1;
         macho_register_unwinder();
