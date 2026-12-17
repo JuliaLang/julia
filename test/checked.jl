@@ -370,6 +370,32 @@ end
 
 end
 
+# Mixed signed and unsigned remainders follow the ordinary operations (#54485).
+@testset "mixed signed and unsigned remainders" begin
+    @test @inferred(checked_rem(Int8(-128), UInt8(1))) === Int8(0)
+    @test @inferred(checked_mod(UInt8(17), Int8(-5))) === Int8(-3)
+    for S in (Int8, Int16, Int32, Int64, Int128), U in (UInt8, UInt16, UInt32, UInt64, UInt128)
+        for x in (typemin(S), S(-1), S(0), S(1), typemax(S)), y in (U(1), U(2), typemax(U))
+            @test checked_rem(x, y) === rem(x, y)
+            @test checked_mod(x, y) === mod(x, y)
+        end
+        for x in (U(0), U(1), typemax(U)), y in (typemin(S), S(-1), S(1), typemax(S))
+            @test checked_rem(x, y) === rem(x, y)
+            @test checked_mod(x, y) === mod(x, y)
+        end
+        for (x, y) in ((S(1), U(0)), (U(1), S(0)))
+            @test_throws DivideError checked_rem(x, y)
+            @test_throws DivideError checked_mod(x, y)
+        end
+    end
+    for (x, y) in ((big(-9), UInt8(4)), (UInt8(9), big(-4)))
+        @test checked_rem(x, y) == rem(x, y)
+        @test checked_mod(x, y) == mod(x, y)
+        @test checked_rem(x, y) isa BigInt
+        @test checked_mod(x, y) isa BigInt
+    end
+end
+
 @testset "Multiple arguments for add, mul" begin
     @test checked_add(1, 2, 3) === 6
     @test checked_add(1, 2, 3, 4) === 10

@@ -111,6 +111,9 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+* `Base.checked_rem` and `Base.checked_mod` now follow the corresponding ordinary operation's
+  result type for mixed built-in signed and unsigned integers. These calls no longer fail when
+  promotion would reject an operand even though the remainder is representable ([#54485]).
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
