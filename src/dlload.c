@@ -276,6 +276,10 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
     if (filename && map)
       ForEachMappedRegion(map, __msan_unpoison);
 #endif
+#ifdef JL_USE_FRAMEHOP
+    if (hnd && !(flags & JL_RTLD_NOLOAD))
+        fh_modules_refresh();
+#endif
     return hnd;
 }
 #endif
@@ -314,7 +318,12 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
-    return dlclose(handle);
+    int rc = dlclose(handle);
+#ifdef JL_USE_FRAMEHOP
+    if (rc == 0)
+        fh_modules_refresh();
+#endif
+    return rc;
 #endif
 }
 
