@@ -323,8 +323,6 @@ function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
             throw(LoweringError(st, "`syntaxquote` requires one argument"))
         end
         expand_forms_1(ctx, expand_syntaxquote(ctx, st[1]))
-    elseif k === :escape && !is_base_layer(st.context) || k === :var"hygienic-scope"
-        expand_forms_1(ctx, collapse_expr_hygiene(st))
     else
         mapchildren(c->expand_forms_1(ctx, c), st)
     end

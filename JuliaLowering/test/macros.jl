@@ -734,7 +734,7 @@ M.@recursive 3
 """) == (3, (2, (1, 0)))
 
 ex = JuliaLowering.parsestmt(SyntaxTree, "M.@outer()", filename="foo.jl")
-expanded = JuliaLowering.macroexpand(test_mod, ex)
+expanded = jl_macroexpand(test_mod, ex)
 @test sourcetext.(flattened_provenance(expanded[2])) == [
     "M.@outer()"
     "@inner"
