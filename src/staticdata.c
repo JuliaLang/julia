@@ -4315,6 +4315,9 @@ static int all_usings_unchanged_implicit(jl_module_t *mod)
     for (size_t i = 0; unchanged_implicit && i < module_usings_length(mod); i++) {
         jl_module_t *usee = module_usings_getmod(mod, i);
         unchanged_implicit &= !jl_atomic_load_acquire(&usee->export_set_changed_since_require_world);
+        if (unchanged_implicit) {
+            unchanged_implicit &= !jl_linkage_blob_deps_replaced(external_blob_index((jl_value_t*)usee));
+        }
     }
     return unchanged_implicit;
 }
