@@ -44,7 +44,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#ifdef _OS_LINUX_
+#if defined(_OS_LINUX_) || defined(_OS_DARWIN_)
 JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t p) JL_NOTSAFEPOINT;
 #endif
@@ -54,6 +54,16 @@ JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t p) JL_NOTSAFEPOINT;
 static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
 {
     return jl_ptr_demangle((uintptr_t)(*buf)[0].__jmpbuf[JB_RSP]);
+}
+#elif defined(_OS_DARWIN_) && (defined(_CPU_AARCH64_) || defined(_CPU_X86_64_))
+static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
+{
+    // See the Darwin setjmp layouts in stackwalk.c.
+#ifdef _CPU_AARCH64_
+    return jl_ptr_demangle(((uintptr_t*)buf)[12]);
+#else
+    return jl_ptr_demangle(((uintptr_t*)buf)[2]);
+#endif
 }
 #else
 #error Need to implement jmpbuf_sp for this architecture
@@ -2066,7 +2076,15 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include <libunwind.h>
 #pragma GCC visibility pop
 typedef unw_context_t bt_context_t;
+#  ifdef JL_USE_FRAMEHOP
+#    pragma GCC visibility push(default)
+#    include "framehopunwind.h"
+#    pragma GCC visibility pop
+void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
+typedef fh_cursor bt_cursor_t;
+#  else
 typedef unw_cursor_t bt_cursor_t;
+#  endif
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
@@ -2229,6 +2247,7 @@ JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_cod
 #define JL_LIBJULIA_DL_LIBNAME          ((const char*)2)
 #define JL_LIBJULIA_INTERNAL_DL_LIBNAME ((const char*)3)
 JL_DLLEXPORT const char *jl_dlfind(const char *name);
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name);
 
 // -- Runtime intrinsics -- //
 JL_DLLEXPORT const char *jl_intrinsic_name(int f) JL_NOTSAFEPOINT;
@@ -2834,7 +2853,8 @@ typedef struct {
 } jl_image_options_t;
 ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t *mod_array, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;
 uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t *worklist, const jl_image_options_t *opts, ios_t *f, jl_array_t *mod_array, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
+                                    jl_array_t *foreign_link_policy) JL_CANSAFEPOINT;
 JL_DLLIMPORT void *jl_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_dump_native(void *native_code,
         const char *bc_fname, const char *unopt_bc_fname, const char *obj_fname, const char *asm_fname,

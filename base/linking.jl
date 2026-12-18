@@ -242,6 +242,15 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         append!(crtend,   String[_find_static("crtendS.o"), _find_static("crtn.o")])
     end
 
+    # Images instrumented for ASAN must link the Darwin runtime dylib, which
+    # deps/sanitizers.mk installs into the lib directory. On Linux, the main
+    # executable provides the runtime callbacks.
+    @static if Sys.isapple()
+        if Base.JLOptions().target_sanitize_address != 0
+            push!(LIBS, "-lclang_rt.asan_osx_dynamic")
+        end
+    end
+
     V = verbose_linking() ? "--verbose" : ""
     `$(ld(; strict_definitions = is_sysimage)) $V $SHARED -o $out $crtbegin $(whole_archive(path)) $PRIVATE_LIBDIR $LIBDIR $SHLIBDIR $LIBS $crtend`
 end

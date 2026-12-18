@@ -24,6 +24,22 @@ uv_mutex_t jl_dll_notify_lock;
 int jl_unw_get(void *context) { return -1; }
 #endif
 
+// Release what the cursor holds, once stepping is done.
+#ifdef JL_USE_FRAMEHOP
+#define jl_unw_fini(cursor) fh_cursor_fini(cursor)
+#else
+#define jl_unw_fini(cursor) ((void)0)
+#endif
+
+// What jl_unw_get fills. A walk from it starts with jl_unw_init_here, which is told
+// whether the walk may allocate, as it may not in a signal handler.
+typedef bt_context_t jl_unw_here_t;
+#ifdef JL_USE_FRAMEHOP
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc) JL_NOTSAFEPOINT;
+#else
+#define jl_unw_init_here(cursor, context, may_alloc) jl_unw_init(cursor, context, 0)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -237,6 +253,7 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 #endif
     size_t bt_size = 0;
     jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, 0, &pgcstack, 1);
+    jl_unw_fini(&cursor);
 #if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
     // This needs a new cursor: setting the IP does not clear libunwind's
     // missing-info state.
@@ -250,6 +267,25 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
     return bt_size;
 }
 
+// Records a backtrace from `context`. Call it from the same frame that called
+// jl_unw_get(context). Pass may_alloc = 0 if this can run in a signal handler.
+static size_t jl_unw_backtrace(jl_unw_here_t *context, jl_bt_element_t *bt_data,
+                               size_t maxsize, int skip, int may_alloc) JL_NOTSAFEPOINT
+{
+    // set up the unwinder even if there is nothing to record
+    bt_cursor_t cursor;
+    if (!jl_unw_init_here(&cursor, context, may_alloc))
+        return 0;
+    size_t bt_size = 0;
+    // there is no task yet in the call from jl_init_, which records nothing
+    if (maxsize > 0) {
+        jl_gcframe_t *pgcstack = jl_pgcstack;
+        jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip, &pgcstack, 0);
+    }
+    jl_unw_fini(&cursor);
+    return bt_size;
+}
+
 // Record backtrace into buffer `bt_data`, using a maximum of `maxsize`
 // elements, and returning the number of elements written.
 //
@@ -257,18 +293,11 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 // `rec_backtrace` itself.
 NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
-    bt_context_t context;
+    jl_unw_here_t context;
     memset(&context, 0, sizeof(context));
-    int r = jl_unw_get(&context);
-    if (r < 0)
+    if (jl_unw_get(&context) < 0)
         return 0;
-    bt_cursor_t cursor;
-    if (!jl_unw_init(&cursor, &context, 0) || maxsize == 0)
-        return 0;
-    jl_gcframe_t *pgcstack = jl_pgcstack;
-    size_t bt_size = 0;
-    jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip + 1, &pgcstack, 0);
-    return bt_size;
+    return jl_unw_backtrace(&context, bt_data, maxsize, skip + 1, 1);
 }
 
 JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
@@ -320,29 +349,36 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     sp = returnsp ? jl_alloc_array_1d(array_ptr_void_type, 0) : NULL;
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
-    bt_context_t context;
+    jl_unw_here_t context;
     bt_cursor_t cursor;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
     jl_gcframe_t *pgcstack = jl_pgcstack;
-    if (r == 0 && jl_unw_init(&cursor, &context, 0)) {
+    if (r == 0 && jl_unw_init_here(&cursor, &context, 1)) {
         // Skip frame for jl_backtrace_from_here itself
         skip += 1;
         size_t offset = 0;
-        int have_more_frames = 1;
-        while (have_more_frames) {
-            jl_array_grow_end(ip, maxincr);
-            uintptr_t *sp_ptr = NULL;
-            if (returnsp) {
-                jl_array_grow_end(sp, maxincr);
-                sp_ptr = jl_array_data(sp, uintptr_t) + offset;
+        JL_TRY {
+            int have_more_frames = 1;
+            while (have_more_frames) {
+                jl_array_grow_end(ip, maxincr);
+                uintptr_t *sp_ptr = NULL;
+                if (returnsp) {
+                    jl_array_grow_end(sp, maxincr);
+                    sp_ptr = jl_array_data(sp, uintptr_t) + offset;
+                }
+                size_t size_incr = 0;
+                have_more_frames = jl_unw_stepn(&cursor, jl_array_data(ip, jl_bt_element_t) + offset,
+                                                &size_incr, sp_ptr, maxincr, skip, &pgcstack, 0);
+                skip = 0;
+                offset += size_incr;
             }
-            size_t size_incr = 0;
-            have_more_frames = jl_unw_stepn(&cursor, jl_array_data(ip, jl_bt_element_t) + offset,
-                                            &size_incr, sp_ptr, maxincr, skip, &pgcstack, 0);
-            skip = 0;
-            offset += size_incr;
         }
+        JL_CATCH {
+            jl_unw_fini(&cursor);
+            jl_rethrow();
+        }
+        jl_unw_fini(&cursor);
         jl_array_del_end(ip, jl_array_nrows(ip) - offset);
         if (returnsp)
             jl_array_del_end(sp, jl_array_nrows(sp) - offset);
@@ -892,6 +928,49 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
 #endif
 }
 
+#elif defined(JL_USE_FRAMEHOP)
+// stacktrace using framehop
+
+// For walks that cannot allocate: in a signal handler, or of a suspended thread.
+static int jl_unw_nonalloc_pool = -1;
+
+void jl_unw_init_framehop(void)
+{
+    fh_init(8);
+    jl_unw_nonalloc_pool = fh_slot_pool_create(8);
+}
+
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc)
+{
+    fh_context c;
+#ifdef _OS_DARWIN_
+    fh_context_from_thread_state(&c, (const void*)context);
+#else
+    fh_context_from_ucontext(&c, (const void*)context);
+#endif
+    // no stack bounds, as with libunwind: jl_unw_stepn recovers from bad reads
+    if (may_alloc)
+        return fh_cursor_init(cursor, &c, 0, UINT64_MAX, 0, 0) == 0;
+    return fh_cursor_init_no_alloc(cursor, &c, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
+}
+
+// The walk did not capture this context: it is in a signal handler, or of a suspended thread.
+static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
+{
+    (void)from_signal_handler;
+    return jl_unw_init_here(cursor, context, 0);
+}
+
+static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
+{
+    (void)from_signal_handler;
+    uint64_t i = 0, s = 0;
+    int r = fh_step(cursor, &i, &s);
+    *ip = (uintptr_t)i;
+    *sp = (uintptr_t)s;
+    return r > 0;
+}
+
 #elif !defined(JL_DISABLE_LIBUNWIND)
 // stacktrace using libunwind
 
@@ -1302,7 +1381,8 @@ _os_tsd_get_direct(unsigned long slot)
 // Unconditionally defined ptrauth_strip (instead of using the ptrauth.h header)
 // since libsystem will likely be compiled with -mbranch-protection, and we currently are not.
 // code from https://github.com/llvm/llvm-project/blob/7714e0317520207572168388f22012dd9e152e9e/compiler-rt/lib/sanitizer_common/sanitizer_ptrauth.h
-static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
+// Unused when sanitizers disable jl_simulate_longjmp.
+JL_UNUSED static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
   // On the stack the link register is protected with Pointer
   // Authentication Code when compiled with -mbranch-protection.
   // Let's strip the PAC unconditionally because xpaclri is in the NOP space,
@@ -1355,13 +1435,15 @@ _os_ptr_munge_token(void) JL_NOTSAFEPOINT
     return (uintptr_t)_os_tsd_get_direct(__TSD_PTR_MUNGE);
 }
 
-__attribute__((always_inline, pure))
-JL_UNUSED static __inline__ uintptr_t
-_os_ptr_munge(uintptr_t ptr) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT
+{
+    return 1;
+}
+
+JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t ptr) JL_NOTSAFEPOINT
 {
     return ptr ^ _os_ptr_munge_token();
 }
-#define _OS_PTR_UNMUNGE(_ptr) _os_ptr_munge((uintptr_t)(_ptr))
 #endif
 
 
@@ -1621,9 +1703,9 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // added in libsystem_platform 177.200.16 (macOS Mojave 10.14.3)
     // prior to that _os_ptr_munge_token was (hopefully) typically 0,
     // so x ^ 0 == x and this is a no-op
-    mc->__rbp = _OS_PTR_UNMUNGE(mc->__rbp);
-    mc->__rsp = _OS_PTR_UNMUNGE(mc->__rsp);
-    mc->__rip = _OS_PTR_UNMUNGE(mc->__rip);
+    mc->__rbp = jl_ptr_demangle(mc->__rbp);
+    mc->__rsp = jl_ptr_demangle(mc->__rsp);
+    mc->__rip = jl_ptr_demangle(mc->__rip);
     mc->__rax = val;
     // the interrupted code may have set the direction flag, which C code expects clear
     mc->__rflags &= ~0x400;
@@ -1652,9 +1734,9 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // (NEON state in a signal context, libunwind's FP registers in an
     // unw_context_t, nothing in a Mach exception reply), so they are
     // restored separately, by jl_simulate_longjmp_neon.
-    mc->__fp = _OS_PTR_UNMUNGE(mc->__x[10]);
-    mc->__lr = _OS_PTR_UNMUNGE(mc->__x[11]);
-    mc->__x[12] = _OS_PTR_UNMUNGE(mc->__x[12]);
+    mc->__fp = jl_ptr_demangle(mc->__x[10]);
+    mc->__lr = jl_ptr_demangle(mc->__x[11]);
+    mc->__x[12] = jl_ptr_demangle(mc->__x[12]);
     mc->__sp = mc->__x[12];
     // libunwind is broken for signed-pointers, but perhaps best not to leave the signed pointer lying around either
     mc->__pc = ptrauth_strip(mc->__lr, 0);
@@ -1786,7 +1868,11 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_b
         if (ct) {
             tid = ct->ptls->tid;
             if (t == ct) {
-                result.bt_size = rec_backtrace(bt_data, max_bt_size, 0);
+                // may be in a signal handler, as for the task dump of a fatal signal
+                jl_unw_here_t context;
+                memset(&context, 0, sizeof(context));
+                if (jl_unw_get(&context) == 0)
+                    result.bt_size = jl_unw_backtrace(&context, bt_data, max_bt_size, 0, 0);
                 result.tid = tid;
                 return result;
             }

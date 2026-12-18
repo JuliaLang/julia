@@ -163,10 +163,14 @@ namespace {
                 // Opts.UseAfterScope = CodeGenOpts.SanitizeAddressUseAfterScope;
                 // Opts.UseAfterReturn = CodeGenOpts.getSanitizeAddressUseAfterReturn();
                 // MPM.addPass(RequireAnalysisPass<ASanGlobalsMetadataAnalysis, Module>());
-                //Let's assume the defaults are actually fine for our purposes
-                // MPM.addPass(AddressSanitizerPass(
-                //     Opts, UseGlobalGC, UseOdrIndicator, DestructorKind));
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+                // ASAN global registration can exceed JITLink's PAGE21 relocation
+                // range on Darwin ARM64. Keep stack and heap instrumentation.
+                MPM.addPass(AddressSanitizerPass(AddressSanitizerOptions(), true, false,
+                                                 AsanDtorKind::None, AsanCtorKind::None));
+#else
                 MPM.addPass(AddressSanitizerPass(AddressSanitizerOptions(), true, false));
+#endif
                 //   }
             };
             ASanPass(/*SanitizerKind::Address, */false);

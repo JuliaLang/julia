@@ -522,15 +522,32 @@ function free_native(native::NativeCode)
 end
 
 """
-    Compiler.create_native(code::ImageCode; use_method_roots = true) -> NativeCode
+    Compiler.create_native(code::ImageCode; use_method_roots = true,
+                           link_policy = Pair{ForeignCallID,LinkPolicy}[]) -> NativeCode
 
 Generate the native code for `code`. With `use_method_roots=false`, the code will not embed
 references to any existing objects in the method roots tables. This allows the tables to be
 safely dropped / stripped downstream (by `strip_ir`).
+
+`link_policy` pairs IDs from [`Compiler.foreign_calls(code)`](@ref Compiler.foreign_calls)
+with a [`Compiler.LinkPolicy`](@ref). Each ID may appear at most once. Unlisted foreign
+calls default to `:lazy`.
 """
-function create_native(code::ImageCode; use_method_roots::Bool = true)
-    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint), code.codeinfos, code.package_image,
-                use_method_roots)
+function create_native(code::ImageCode; use_method_roots::Bool = true,
+                       link_policy::Vector{Pair{ForeignCallID,LinkPolicy}} =
+                           Pair{ForeignCallID,LinkPolicy}[])
+    # Translate the link policy to the right format for codegen
+    links = Any[]
+    if !isempty(link_policy)
+        calls = foreign_calls(code)
+        validate_link_policy(calls, link_policy)
+        for (id, policy) in link_policy
+            symbol = link_symbol(calls[id], policy)
+            symbol === nothing || push!(links, Core.svec(id.owner, id.k, symbol, policy.mode))
+        end
+    end
+    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
+                use_method_roots, links)
     return NativeCode(ptr, use_method_roots)
 end
 

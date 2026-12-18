@@ -653,6 +653,7 @@ static bool isHelper(const Function &F)
 namespace {
 struct jl_aot_params_t {
     int reuse_method_roots;
+    jl_array_t *foreign_link_policy; // svec(owner, k, symbol, mode) per foreign call linked natively, or NULL
 };
 } // namespace
 
@@ -662,11 +663,15 @@ static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef l
 
 // this builds the object file portion of the sysimage files for fast startup
 // `external_linkage` create linkages between pkgimages.
+// `foreign_link_policy` lists the foreign calls to link natively, as svec(owner, k, symbol, mode)
+// with mode `:dynamic` or `:static`. Other foreign calls are looked up at runtime.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots)
+void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
+                            jl_array_t *foreign_link_policy)
 {
     uint64_t start = jl_typeinf_timing_begin();
-    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0, {reuse_method_roots});
+    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0,
+                                                         {reuse_method_roots, foreign_link_policy});
 
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
@@ -911,6 +916,18 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     out.params = &target_cgparams;
     assert(out.imaging_mode); // `_imaging_mode` controls if broken features like code-coverage are disabled
     out.external_linkage = external_linkage;
+    if (params.foreign_link_policy != nullptr) {
+        jl_sym_t *static_sym = jl_symbol("static");
+        for (size_t i = 0; i < jl_array_nrows(params.foreign_link_policy); i++) {
+            jl_svec_t *link = (jl_svec_t*)jl_array_ptr_ref(params.foreign_link_policy, i);
+            size_t k = jl_unbox_long(jl_svecref(link, 1));
+            jl_sym_t *mode_sym = (jl_sym_t*)jl_svecref(link, 3);
+            assert(mode_sym == static_sym || mode_sym == jl_symbol("dynamic"));
+            auto mode = mode_sym == static_sym ? jl_codegen_output_t::foreign_link_policy_t::Static
+                                               : jl_codegen_output_t::foreign_link_policy_t::Dynamic;
+            out.foreign_link_policy[{jl_svecref(link, 0), k}] = {mode, jl_symbol_name((jl_sym_t*)jl_svecref(link, 2))};
+        }
+    }
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
@@ -963,6 +980,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots, params.reuse_method_roots);
     out.temporary_roots = nullptr;
+    out.foreign_link_policy.clear();
     out.temporary_roots_set.clear();
     ci_infos.clear();
     JL_GC_POP();
@@ -1018,7 +1036,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 extern "C" JL_DLLEXPORT_CODEGEN
 void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
 {
-    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1});
+    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1, nullptr});
 }
 
 static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,

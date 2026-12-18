@@ -116,8 +116,12 @@ static void jl_prep_sanitizers(void) JL_NOTSAFEPOINT
 
     result = getrlimit(RLIMIT_STACK, &rl);
     if (result == 0) {
-        if (rl.rlim_cur < kStackSize) {
-            rl.rlim_cur = kStackSize;
+        // macOS caps the hard limit slightly below 64MiB.
+        rlim_t target = kStackSize;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target)
+            target = rl.rlim_max;
+        if (rl.rlim_cur < target) {
+            rl.rlim_cur = target;
             result = setrlimit(RLIMIT_STACK, &rl);
             if (result != 0) {
                 fprintf(stderr, "setrlimit returned result = %d\n", result);
@@ -793,6 +797,9 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
     jl_init_engine();
     jl_init_threading();
     jl_init_threadinginfra();
+#ifdef JL_USE_FRAMEHOP
+    jl_unw_init_framehop();
+#endif
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON)
         jl_install_default_signal_handlers();
 

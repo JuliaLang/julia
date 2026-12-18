@@ -2334,6 +2334,66 @@ end
     @test_throws TypeError compiled_ptr_arg(name_tup)  # compiler
 end
 
+# The IDs of `ccall` and `cglobal` survive compression, specialization and inlining without changing the target or convention.
+function foreign_metadata(code)
+    metadata = Any[]
+    for stmt in code
+        Meta.isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        if Meta.isexpr(stmt, :foreigncall)
+            push!(metadata, stmt.args[5].value)
+        elseif Meta.isexpr(stmt, :foreignglobal)
+            push!(metadata, stmt.args[2].value)
+        end
+    end
+    return metadata
+end
+foreign_ids(code) = [(meta[1], meta[2]) for meta in foreign_metadata(code)]
+typed_foreign_ids(@nospecialize(f), @nospecialize(types)) = foreign_ids(only(code_typed(f, types))[1].code)
+@inline two_foreign_calls() = (ccall(:jl_object_id, UInt, (Any,), 1), cglobal((:global_var, libccalltest)))
+calls_two_foreign_calls() = two_foreign_calls()
+spec_foreign_call(x) = ccall(:jl_object_id, UInt, (Any,), x)
+pointer_foreign_calls(p) = (ccall(p, Cvoid, ()), cglobal(p))
+@generated generated_foreign_call(x) = :(ccall(:jl_object_id, UInt, (Any,), x))
+llvm_foreign_call(x) = ccall("llvm.sqrt.f64", llvmcall, Float64, (Float64,), x)
+for T in (Int8, Int16) # both methods are defined from the same lowered `CodeInfo`
+    global loop_foreign_calls(::T) = (ccall(:jl_object_id, UInt, (Any,), 1), cglobal(:jl_n_threads))
+end
+@testset "foreign call IDs" begin
+    m = only(methods(two_foreign_calls))
+    @test foreign_ids(Base.uncompressed_ir(m).code) == [(m, 1), (m, 2)]
+    @test typed_foreign_ids(calls_two_foreign_calls, ()) == [(m, 1), (m, 2)]
+    m = only(methods(spec_foreign_call))
+    @test typed_foreign_ids(spec_foreign_call, (Int,)) == typed_foreign_ids(spec_foreign_call, (Float64,)) == [(m, 1)]
+    m = only(methods(pointer_foreign_calls))
+    @test foreign_ids(only(code_lowered(pointer_foreign_calls)).code) == [(m, 1), (m, 2)]
+    @test generated_foreign_call(1) == objectid(1)
+    ((owner, k),) = foreign_ids(only(code_lowered(generated_foreign_call, (Int,))).code)
+    @test owner isa Core.MethodInstance && owner.def === only(methods(generated_foreign_call))
+    @test k == 1
+    @test only(foreign_metadata(only(code_lowered(llvm_foreign_call)).code))[3] === :llvmcall
+    @test llvm_foreign_call(4.0) === 2.0
+    @test all(m -> foreign_ids(Base.uncompressed_ir(m).code) == [(m, 1), (m, 2)], methods(loop_foreign_calls))
+end
+
+# Explicit IDs from copied IR are preserved and validated at method definition.
+id_ccall_expr(meta) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:jl_object_id)), UInt, Core.svec(Any), 0, QuoteNode(meta), 1)
+id_cglobal_expr(id) = Expr(:foreignglobal, Expr(:tuple, QuoteNode(:jl_n_threads)), QuoteNode(id))
+@testset "explicit foreign call IDs" begin
+    m = only(methods(two_foreign_calls))
+    @eval id_ccall() = $(id_ccall_expr(Core.svec(m, 1, :ccall)))
+    @eval id_cglobal() = $(id_cglobal_expr(Core.svec(m, 2)))
+    @test foreign_ids(only(code_lowered(id_ccall)).code) == [(m, 1)]
+    @test foreign_ids(only(code_lowered(id_cglobal)).code) == [(m, 2)]
+    @test id_ccall() == objectid(1)
+    @test id_cglobal() === cglobal(:jl_n_threads)
+    @test @eval($(id_cglobal_expr(Core.svec(m, 2)))) === cglobal(:jl_n_threads)
+    @test_throws TypeError @eval bad_id_ccall() = $(id_ccall_expr(Core.svec(nothing, 1, :ccall)))
+    @test_throws TypeError @eval bad_cc() = $(id_ccall_expr(Core.svec(m, 1, false)))
+    @test_throws ErrorException @eval short_cc() = $(id_ccall_expr(Core.svec(m, 1)))
+    @test_throws TypeError @eval $(id_cglobal_expr(Core.svec(m, 1.0)))
+    @test_throws ErrorException @eval $(id_cglobal_expr(Core.svec(m, 1, 2)))
+end
+
 @testset "ccall_effects" begin
     ctest_total(x) = Base.@assume_effects :total @ccall libccalltest.ctest(x::Complex{Int})::Complex{Int}
     ctest_total_const() = Val{ctest_total(1 + 2im)}()
@@ -2412,6 +2472,8 @@ function gc_safe_ccall()
 end
 
 let llvm = sprint(code_llvm, gc_safe_ccall, ())
+    cc = only(foreign_metadata(only(code_lowered(gc_safe_ccall)).code))[3]
+    @test cc isa Tuple{Symbol, UInt16, Bool} && cc[3]
     # check that the call works
     @test gc_safe_ccall() isa UInt64
     # check for the gc_safe store
