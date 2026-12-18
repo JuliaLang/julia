@@ -102,7 +102,9 @@ struct unw_dynamic_unwind_sections {
 };
 typedef int (*unw_find_dynamic_unwind_sections)(uintptr_t addr, struct unw_dynamic_unwind_sections *info);
 typedef int (*unw_add_find_dynamic_unwind_sections)(unw_find_dynamic_unwind_sections find) JL_NOTSAFEPOINT;
+#ifdef LLVMLIBUNWIND
 extern int __unw_add_find_dynamic_unwind_sections(unw_find_dynamic_unwind_sections find) JL_NOTSAFEPOINT;
+#endif
 
 static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_sections *info) JL_NOTSAFEPOINT
 {
@@ -120,13 +122,19 @@ static int macho_find_unwind_sections(uintptr_t addr, struct unw_dynamic_unwind_
 
 static void macho_register_unwinder(void) JL_NOTSAFEPOINT
 {
+#ifdef LLVMLIBUNWIND
     __unw_add_find_dynamic_unwind_sections(macho_find_unwind_sections);
+#endif
     // C++ exceptions use the system copy of libunwind.
     void *sys = dlopen("/usr/lib/system/libunwind.dylib", RTLD_NOLOAD | RTLD_LAZY);
     unw_add_find_dynamic_unwind_sections add = NULL;
     if (sys)
         add = (unw_add_find_dynamic_unwind_sections)dlsym(sys, "__unw_add_find_dynamic_unwind_sections");
-    if (add && add != &__unw_add_find_dynamic_unwind_sections)
+#ifdef LLVMLIBUNWIND
+    if (add == &__unw_add_find_dynamic_unwind_sections)
+        add = NULL;
+#endif
+    if (add)
         add(macho_find_unwind_sections);
 }
 

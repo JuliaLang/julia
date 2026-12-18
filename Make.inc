@@ -2130,7 +2130,7 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_GMP) += libgmp
 JL_RUNTIME_LIBS-$(USE_SYSTEM_MPFR) += libmpfr
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
-ifneq ($(OS),WINNT)
+ifneq ($(LIBUNWIND),)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
 endif
 # compiler support libraries
