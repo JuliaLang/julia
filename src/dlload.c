@@ -161,7 +161,9 @@ void *jl_dlopen(const char *filename, unsigned flags)
         lib = GetModuleHandleW(wfilename);
     }
     else {
-        lib = LoadLibraryExW(wfilename, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        // LOAD_WITH_ALTERED_SEARCH_PATH behavior is unspecified for relative paths
+        // packaged UWP apps will reject the flag if we pass it when we should not
+        lib = LoadLibraryExW(wfilename, NULL, jl_isabspath(filename) ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     }
     return lib;
 }
