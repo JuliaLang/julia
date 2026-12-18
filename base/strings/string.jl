@@ -487,14 +487,6 @@ is_valid_continuation(c) = c & 0xc0 == 0x80
 
 ## required core functionality ##
 
-@inline function iterate(s::Union{String, StringView}, i::Int=firstindex(s))
-    (i % UInt) - 1 < ncodeunits(s) || return nothing
-    b = @inbounds codeunit(s, i)
-    u = UInt32(b) << 24
-    between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
-    return @noinline iterate_continued(s, i, u)
-end
-
 # duck-type s so that external UTF-8 string packages like StringViews can hook in
 function iterate_continued(s, i::Int, u::UInt32)
     @label begin
