@@ -14,6 +14,12 @@ Base.Sys.loadavg()
 @test length(ccall(:jl_get_cpu_features, String, ())) >= 0
 foo_fma() = Core.Intrinsics.have_fma(Int64)
 @test ccall(:jl_cpu_has_fma, Bool, (Cint,), 64) == foo_fma()
+# The runtime fallback must agree with the codegen lowering of `have_fma`
+for (T, f) in ((Float16, () -> Core.Intrinsics.have_fma(Float16)),
+               (Float32, () -> Core.Intrinsics.have_fma(Float32)),
+               (Float64, () -> Core.Intrinsics.have_fma(Float64)))
+    @test Core.Intrinsics.have_fma(T) == f()
+end
 
 if Sys.isunix()
     mktempdir() do tempdir

@@ -30,6 +30,7 @@ const __internal_changes_list = (
     :syntacticccall, #59165
     :svectvar, #61645
     :syntacticcglobal, #61709
+    :foreigncall_id, #65780
     # Add new change names above this line
 )
 
@@ -211,7 +212,7 @@ macro deprecate(old, new, export_old=true)
         end
         ex = :($(esc(old)) = begin
             $meta
-            depwarn($"`$oldcall` is deprecated, use `$newcall` instead.", Core.Typeof($(esc(fnexpr))).name.singletonname)
+            depwarn($"`$oldcall` is deprecated, use `$newcall` instead.", depwarn_funcsym($(esc(fnexpr))))
             $(esc(new))
         end)
         Expr(:toplevel, maybe_export, replace_linenums!(ex, __source__))
@@ -221,7 +222,7 @@ macro deprecate(old, new, export_old=true)
         end
         ex = :(function $(esc(old))(args...; kwargs...)
             $meta
-            depwarn($"`$old` is deprecated, use `$new` instead.", Core.Typeof($(esc(old))).name.singletonname)
+            depwarn($"`$old` is deprecated, use `$new` instead.", depwarn_funcsym($(esc(old))))
             $(esc(new))(args...; kwargs...)
         end)
         Expr(:toplevel,
@@ -314,6 +315,16 @@ function firstcaller(bt::Vector, funcsyms)
         end
     end
     return C_NULL, StackTraces.UNKNOWN
+end
+
+# The `funcsym` by which `firstcaller` finds the methods of the callable `f`, i.e. the name
+# that `jl_method_def` gives them. For a type, that is the name of the type itself (whose
+# constructor is being deprecated), not the name of the type of the type.
+function depwarn_funcsym(@nospecialize(f))
+    tn = argument_datatypename(Core.Typeof(f))
+    # `jl_method_def` names methods `Any` if their callee has no type name (e.g. a `Union`)
+    tn === nothing && (tn = Any.name)
+    return tn.singletonname
 end
 
 deprecate(m::Module, s::Symbol, flag=1) = ccall(:jl_deprecate_binding, Cvoid, (Any, Any, Cint), m, s, flag)
@@ -604,13 +615,21 @@ to_power_type(x) = oftype(x*x, x)
 # These operators are new in 1.14, but these fallback methods are added for
 # compatibility while packages adjust to defining both operators, to allow
 # Base and other packages to start using these.
-*%(a::T, b::T) where {T} = *(a, b)
-+%(a::T, b::T) where {T} = +(a, b)
--%(a::T, b::T) where {T} = -(a, b)
+for (wop, op) in ((:*%, :*), (:+%, :+), (:-%, :-))
+    @eval $wop(a) = $op(a)
+    # The promoting `Number` and `Integer` methods are more specific than the
+    # `Any` fallback, so numbers of the same type need fallbacks of their own.
+    for S in (:Any, :Number, :Integer)
+        @eval $wop(a::T, b::T) where {T<:$S} = $op(a, b)
+    end
+end
 
-*%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(*%, (a, b)))
-+%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(+%, (a, b)))
--%(a::T, b::T) where {T<:IEEEFloat} = throw(MethodError(-%, (a, b)))
+# The wrapping operators are not defined for floats.
+for wop in (:*%, :+%, :-%)
+    @eval $wop(a::Union{AbstractFloat,AbstractIrrational}) = throw(MethodError($wop, (a,)))
+    @eval $wop(a::T, b::T) where {T<:Union{AbstractFloat,AbstractIrrational}} =
+        throw(MethodError($wop, (a, b)))
+end
 
 # Revise calls this
 function explicit_manifest_entry_path(args...)
@@ -748,3 +767,11 @@ end
 end
 
 # END 1.14 deprecations
+
+# BEGIN 1.15 deprecations
+
+# Packages carrying copies of contrib/julia-config.jl (PackageCompiler, JuliaC,
+# GAP) can still read this.
+const DARWIN_FRAMEWORK = false
+
+# END 1.15 deprecations

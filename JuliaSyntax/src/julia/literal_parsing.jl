@@ -332,8 +332,7 @@ end
 # stdlib under the name `Unicode.julia_chartransform`. See
 # https://github.com/JuliaLang/julia/pull/42561
 #
-# To allow use on older Julia versions and to workaround the bug
-# https://github.com/JuliaLang/julia/issues/45716
+# To work around the bug https://github.com/JuliaLang/julia/issues/45716
 # we reproduce a specialized version of that logic here.
 
 # static wrapper around user callback function
@@ -407,9 +406,6 @@ function parse_julia_literal(txtbuf::Vector{UInt8}, head::SyntaxHead, srcrange)
         return had_error ? ErrorVal() : String(take!(io))
     elseif k == K"Bool"
         return txtbuf[first(srcrange)] == u8"t"
-    elseif k == K"VERSION"
-        nv = numeric_flags(head)
-        return VersionNumber(1, nv ÷ 10, nv % 10)
     end
 
     # TODO: Avoid allocating temporary String here

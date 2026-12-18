@@ -249,7 +249,7 @@ let r = Base.VersionRange("*-2")
     @test v"2.5.0" in Base.VersionRange(string(r))
 end
 
-# Semver compat specs, as used for `[compat]` entries and syntax versions
+# Semver compat specs, as used for `[compat]` entries and editions
 @testset "VersionSpec and semver_spec" begin
     using Base: VersionBound, VersionRange, VersionSpec, semver_spec, isjoinable,
         matches_spec_range!
@@ -279,7 +279,11 @@ end
     @test_throws ErrorException semver_spec("0.0.0")
     @test_throws ErrorException semver_spec(">=0.0.0")
     @test_throws ErrorException semver_spec("1.2.3.4")
-    @test semver_spec("1.2.3.4"; throw = false) === nothing
+    for invalid in ("1.2.3.4", "1..2", "1.", "1-2", "1 -2", "1- 2", "1,", "~ v1", ">=+1", "*")
+        @test semver_spec(invalid; throw = false) === nothing
+    end
+    @test semver_spec("v1.2\t-\tv2") == VersionSpec("1.2 - 2")
+    @test semver_spec("~v1.2, ≥ v2") == VersionSpec(["1.2", "2.0.0-*"])
 
     @test v"1.5.2" in semver_spec("1.2.3")
     @test !(v"2.0.0" in semver_spec("1.2.3"))

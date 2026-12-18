@@ -106,20 +106,6 @@ function feature_names(arch::String, isa::ISA)
 end
 
 """
-    _lookup_cpu(name::String) -> ISA
-
-Look up hardware features for the named CPU on the host architecture.
-Returns an empty ISA if the CPU name is not found.
-"""
-function _lookup_cpu(name::String)
-    nbytes = ccall(:jl_cpufeatures_nbytes, Csize_t, ())
-    buf = Vector{UInt8}(undef, nbytes)
-    ret = ccall(:jl_cpufeatures_lookup, Cint, (Cstring, Ptr{UInt8}, Csize_t), name, buf, nbytes)
-    ret != 0 && return ISA(Set{UInt32}())
-    return _featurebytes_to_isa(buf)
-end
-
-"""
     _host_isa() -> ISA
 
 Get the hardware features of the host CPU from the cpufeatures library.
@@ -176,7 +162,7 @@ const ISAs_by_family = Dict(
 )
 
 # Test a CPU feature exists on the currently-running host
-test_cpu_feature(feature::UInt32) = ccall(:jl_test_cpu_feature, Bool, (UInt32,), feature)
+test_cpu_feature(feature::UInt32) = !iszero(ccall(:jl_test_cpu_feature, Cint, (UInt32,), feature))
 
 # Architectures accepted as the first argument of `@cpu_supports`.
 const _CPU_SUPPORTS_ARCHES = (:x86_64, :aarch64, :riscv64)

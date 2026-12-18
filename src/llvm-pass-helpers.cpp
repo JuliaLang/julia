@@ -28,7 +28,8 @@ JuliaPassContext::JuliaPassContext()
 
         pgcstack_getter(nullptr), adoptthread_func(nullptr), gcroot_flush_func(nullptr),
         gc_preserve_begin_func(nullptr), gc_preserve_end_func(nullptr),
-        pointer_from_objref_func(nullptr), gc_loaded_func(nullptr), alloc_obj_func(nullptr),
+        pointer_from_objref_func(nullptr), pointer_to_objref_func(nullptr),
+        gc_loaded_func(nullptr), alloc_obj_func(nullptr),
         alloc_memory_func(nullptr),
         typeof_func(nullptr), blackbox_func(nullptr), object_write_barrier_func(nullptr),
         field_write_barrier_p11_func(nullptr), field_write_barrier_p13_func(nullptr),
@@ -54,6 +55,7 @@ void JuliaPassContext::initFunctions(Module &M)
     gc_preserve_begin_func = M.getFunction("llvm.julia.gc_preserve_begin");
     gc_preserve_end_func = M.getFunction("llvm.julia.gc_preserve_end");
     pointer_from_objref_func = M.getFunction("julia.pointer_from_objref");
+    pointer_to_objref_func = M.getFunction("julia.pointer_to_objref");
     gc_loaded_func = M.getFunction("julia.gc_loaded");
     typeof_func = M.getFunction("julia.typeof");
     blackbox_func = M.getFunction("julia.blackbox");
@@ -153,6 +155,8 @@ namespace jl_intrinsics {
 
     // Annotates a function with attributes suitable for GC allocation
     // functions. Specifically, the return value is marked noalias and nonnull.
+    // N.B.: `allocsize` is illegal here because the returned pointer has an offset
+    // past the type tag.
     static Function *addGCAllocAttributes(Function *target)
     {
         auto FnAttrs = AttrBuilder(target->getContext());
@@ -194,7 +198,6 @@ namespace jl_intrinsics {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_BYTES_NAME);
-            intrinsic->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(intrinsic);
         });
 
@@ -298,6 +301,10 @@ namespace jl_well_known {
 
     using jl_intrinsics::addGCAllocAttributes;
 
+    // None of the allocators can use `allocsize` (see `addGCAllocAttributes`). The
+    // small and big allocators also take a size that includes the hidden GC header,
+    // which is not the size of what follows the pointer that they return.
+
     const WellKnownFunctionDescription GCBigAlloc(
         GC_BIG_ALLOC_NAME,
         [](Type *T_size) {
@@ -310,7 +317,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_BIG_ALLOC_NAME);
-            bigAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(bigAllocFunc);
         });
 
@@ -326,7 +332,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_SMALL_ALLOC_NAME);
-            smallAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 2, std::nullopt));
             return addGCAllocAttributes(smallAllocFunc);
         });
 
@@ -360,7 +365,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_TYPED_NAME);
-            allocTypedFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(allocTypedFunc);
         });
 
@@ -409,7 +413,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_BIG_ALLOC_RESET_SAFE_NAME);
-            bigAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addResetSafeGCAllocAttributes(bigAllocFunc);
         });
 
@@ -425,7 +428,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_SMALL_ALLOC_RESET_SAFE_NAME);
-            smallAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 2, std::nullopt));
             return addResetSafeGCAllocAttributes(smallAllocFunc);
         });
 
@@ -458,7 +460,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_TYPED_RESET_SAFE_NAME);
-            allocTypedFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addResetSafeGCAllocAttributes(allocTypedFunc);
         });
 }

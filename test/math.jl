@@ -235,6 +235,27 @@ end
             @test ldexp(prevfloat(T(1)), -p-1) === zero(T)
         end
     end
+    @testset "exponent(::Rational)" begin
+        # exact near powers of two, where converting to a float rounds across the boundary
+        @test exponent((Int64(2)^60 - 1) // Int64(2)^60) == -1
+        @test exponent(Int64(2)^60 // (Int64(2)^60 - 1)) == 0
+        @test exponent(-1//4) == exponent(1//4) == -2
+        @test exponent(-3//4) == -1
+        @test exponent(typemax(Int64) // Int64(1)) == 62
+        @test exponent(typemin(Int64) // Int64(1)) == 63
+        @test exponent(Int64(1) // typemax(Int64)) == -63
+        @test exponent(typemin(Int8) // Int8(1)) == 7
+        @test exponent(0xff // 0x01) == 7
+        @test exponent(big(2)^200 // (big(2)^300 + 1)) == -101
+        for T in (Int8, UInt8, Int64), n in T(1):T(100), d in T(1):T(100)
+            q = n // d
+            e = exponent(q)
+            @test (big(2)//1)^e <= q < (big(2)//1)^(e + 1)
+        end
+        @test_throws DomainError exponent(0//1)
+        @test_throws DomainError exponent(1//0)
+        @test_throws DomainError exponent(-1//0)
+    end
 end
 
 # We compare to BigFloat instead of hard-coding
@@ -1680,6 +1701,15 @@ end
     # two cases where we have observed > 1 ULP in the past
     @test 0.0013653274095082324^-97.60372292227069 == 4.088393948750035e279
     @test 8.758520413376658e-5^70.55863059215994 == 5.052076767078296e-287
+
+    # exponents 1 and 2 give the same result as a literal exponent
+    for x in (2.2375022193600617e-154, -2.1095373229726e-154, 1.7900017754880494e-153,
+              0.1, -3.0, floatmin(), floatmax(), 5.0e-324, 0.0, -0.0, Inf, -Inf),
+        I in (Int8, Int64, UInt, BigInt)
+        @test x^I(1) === x
+        @test x^I(2) === x * x
+    end
+    @test isnan(NaN^Int(1)) && isnan(NaN^Int(2))
 
     # issue #53881
     c53881 = 2.2844135865398217e222 # check correctness within 2 ULPs

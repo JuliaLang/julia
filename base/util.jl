@@ -227,6 +227,8 @@ function julia_cmd(julia=joinpath(Sys.BINDIR, julia_exename()); cpu_target::Unio
                 push!(addflags, "--code-coverage=@$(unsafe_string(opts.tracked_path))")
             end
             isempty(coverage_file) || push!(addflags, "--code-coverage=$coverage_file")
+            opts.coverage_exclude == C_NULL ||
+                push!(addflags, "--code-coverage=-$(unsafe_string(opts.coverage_exclude))")
         end
     end
     opts.code_coverage_mode == 1 && push!(addflags, "--code-coverage-mode=count")
@@ -370,16 +372,21 @@ function getpass(input::TTY, output::IO, prompt::AbstractString; with_suffix::Bo
         flush(output)
 
         s = SecretBuffer()
-        plen = 0
         while true
             c = _getch()
             if c == 0xff || c == UInt8('\n') || c == UInt8('\r') || c == 0x04
                 break # EOF or return
-            elseif c == 0x00 || c == 0xe0
+            elseif Sys.iswindows() && (c == 0x00 || c == 0xe0)
                 _getch() # ignore function/arrow keys
-            elseif c == UInt8('\b') && plen > 0
-                plen -= 1 # delete last character on backspace
-            elseif !iscntrl(Char(c)) && plen < 128
+            elseif c == UInt8('\b') || c == 0x7f
+                while s.size > 0
+                    b = s.data[s.size]
+                    s.data[s.size] = 0x00
+                    s.size -= 1
+                    !Sys.iswindows() && is_valid_continuation(b) || break
+                end
+                seekend(s)
+            elseif c >= 0x20
                 write(s, c)
             end
         end
@@ -447,14 +454,14 @@ if Sys.iswindows()
         #         the default username (in theory could also provide a default password)
         credbuf = Vector{UInt8}(undef, 1024)
         credbufsize = Ref{UInt32}(sizeof(credbuf))
-        succeeded = ccall((:CredPackAuthenticationBufferW, "credui.dll"), stdcall, Bool,
+        succeeded = !iszero(ccall((:CredPackAuthenticationBufferW, "credui.dll"), stdcall, Cint,
             (UInt32, Cwstring, Cwstring, Ptr{UInt8}, Ptr{UInt32}),
-             CRED_PACK_GENERIC_CREDENTIALS, default_username, "", credbuf, credbufsize)
+             CRED_PACK_GENERIC_CREDENTIALS, default_username, "", credbuf, credbufsize))
         if !succeeded
             credbuf = resize!(credbuf, credbufsize[])
-            succeeded = ccall((:CredPackAuthenticationBufferW, "credui.dll"), stdcall, Bool,
+            succeeded = !iszero(ccall((:CredPackAuthenticationBufferW, "credui.dll"), stdcall, Cint,
                 (UInt32, Cwstring, Cwstring, Ptr{UInt8}, Ptr{UInt32}),
-                 CRED_PACK_GENERIC_CREDENTIALS, default_username, "", credbuf, credbufsize)
+                 CRED_PACK_GENERIC_CREDENTIALS, default_username, "", credbuf, credbufsize))
             @assert succeeded
         end
 
@@ -462,7 +469,7 @@ if Sys.iswindows()
         #      2.1: Set up the window
         messageArr = Base.cwstring(message)
         captionArr = Base.cwstring(caption)
-        pfSave = Ref{Bool}(false)
+        pfSave = Ref{Cint}(false)
         cred = Ref{CREDUI_INFO}(CREDUI_INFO(sizeof(CREDUI_INFO), C_NULL, pointer(messageArr), pointer(captionArr), C_NULL))
         dwflags = CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_CURRENT_USER
         if !prompt_username
@@ -475,7 +482,7 @@ if Sys.iswindows()
 
         #      2.2: Do the actual request
         code = ccall((:CredUIPromptForWindowsCredentialsW, "credui.dll"), stdcall, UInt32, (Ptr{CREDUI_INFO}, UInt32, Ptr{Culong},
-            Ptr{Cvoid}, Culong, Ptr{Ptr{Cvoid}}, Ptr{Culong}, Ptr{Bool}, UInt32), cred, 0, authPackage, credbuf, credbufsize[],
+            Ptr{Cvoid}, Culong, Ptr{Ptr{Cvoid}}, Ptr{Culong}, Ptr{Cint}, UInt32), cred, 0, authPackage, credbuf, credbufsize[],
             outbuf_data, outbuf_size, pfSave, dwflags)
 
         #      2.3: If that failed for any reason other than the user canceling, error out.
@@ -490,15 +497,15 @@ if Sys.iswindows()
         usernamelen = Ref{UInt32}(length(usernamebuf))
         # Need valid buffers for domain, even though we don't care
         dummybuf = Vector{UInt16}(undef, 1024)
-        succeeded = ccall((:CredUnPackAuthenticationBufferW, "credui.dll"), Bool,
+        succeeded = !iszero(ccall((:CredUnPackAuthenticationBufferW, "credui.dll"), stdcall, Cint,
             (UInt32, Ptr{Cvoid}, UInt32, Ptr{UInt16}, Ptr{UInt32}, Ptr{UInt16}, Ptr{UInt32}, Ptr{UInt16}, Ptr{UInt32}),
-            0, outbuf_data[], outbuf_size[], usernamebuf, usernamelen, dummybuf, Ref{UInt32}(1024), passbuf, passlen)
+            0, outbuf_data[], outbuf_size[], usernamebuf, usernamelen, dummybuf, Ref{UInt32}(1024), passbuf, passlen))
         windowserror(:winprompt, !succeeded)
 
         # Step 4: Free the encrypted buffer
         # ccall(:SecureZeroMemory, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), outbuf_data[], outbuf_size[]) - not an actual function
         unsafe_securezero!(outbuf_data[], outbuf_size[])
-        ccall((:CoTaskMemFree, "ole32.dll"), Cvoid, (Ptr{Cvoid},), outbuf_data[])
+        ccall((:CoTaskMemFree, "ole32.dll"), stdcall, Cvoid, (Ptr{Cvoid},), outbuf_data[])
 
         # Done.
         passbuf_ = passbuf[1:passlen[]-1]
@@ -538,7 +545,6 @@ function _crc32c(io::IO, nb::Integer, crc::UInt32=0x00000000)
     return unsafe_crc32c(buf, readbytes!(io, buf, min(nb, length(buf))), crc)
 end
 _crc32c(io::IO, crc::UInt32=0x00000000) = _crc32c(io, typemax(Int64), crc)
-_crc32c(io::IOStream, crc::UInt32=0x00000000) = _crc32c(io, filesize(io)-position(io), crc)
 _crc32c(x::UInt128, crc::UInt32=0x00000000) =
     ccall(:jl_crc32c, UInt32, (UInt32, Ref{UInt128}, Csize_t), crc, x, 16)
 _crc32c(x::UInt64, crc::UInt32=0x00000000) =
@@ -588,7 +594,8 @@ Stacktrace:
 ```
 """
 macro kwdef(expr)
-    expr = macroexpand(__module__, expr) # to expand @static
+    expr_orig = macroexpand(__module__, expr; legacyscope=false) # to expand @static
+    expr = Meta.unescape(expr_orig)
     isexpr(expr, :struct) || error("Invalid usage of @kwdef")
     _, T, fieldsblock = expr.args
     if T isa Expr && T.head === :<:
@@ -613,7 +620,7 @@ macro kwdef(expr)
         if T_no_esc isa Symbol
             sig = Expr(:call, T, Expr(:parameters, parameters...))
             body = Expr(:block, __source__, Expr(:call, T, fieldnames...))
-            kwdefs = esc(Expr(:function, sig, body))
+            kwdefs = Expr(:function, sig, body)
         elseif isexpr(T_no_esc, :curly)
             # if T == S{A<:AA,B<:BB}, define two methods
             #   S(...) = ...
@@ -628,17 +635,18 @@ macro kwdef(expr)
             body2 = Expr(:block, __source__, Expr(:call, SQ, fieldnames...))
             sig2 = :($(Expr(:call, SQ, Expr(:parameters, parameters...))) where {$(P...)})
             def2 = Expr(:function, sig2, body2)
-            kwdefs = esc(Expr(:block, def1, def2))
+            kwdefs = Expr(:block, def1, def2)
         else
             error("Invalid usage of @kwdef")
         end
     else
         kwdefs = nothing
     end
-    return quote
-        $(esc(:($Base.@__doc__ $expr)))
-        $kwdefs
-    end
+    def = Expr(:struct, expr.args...)
+    expr.head = :block
+    # place the constructors in the right escape/hygienic-scope layer
+    expr.args = Any[:($Base.@__doc__ $def), kwdefs]
+    return esc(expr_orig)
 end
 
 # @kwdef helper function
@@ -652,7 +660,7 @@ function extract_names_and_defvals_from_kwdef_fieldblock!(block, names, defvals)
             extract_names_and_defvals_from_kwdef_fieldblock!(item, names, defvals)
             for j in n+1:length(defvals)
                 if !isnothing(defvals[j])
-                    defvals[j] = Expr(item.head, defvals[j])
+                    defvals[j] = Expr(item.head, defvals[j], item.args[2:end]...)
                 end
             end
         else
@@ -679,7 +687,9 @@ function def_name_defval_from_kwdef_fielddef(kwdef)
         return Expr(kwdef.head, def), name, defval
     elseif kwdef isa Expr && kwdef.head in (:escape, :var"hygienic-scope")
         def, name, defval = @something(def_name_defval_from_kwdef_fielddef(kwdef.args[1]), return nothing)
-        return Expr(kwdef.head, def), name, isnothing(defval) ? defval : Expr(kwdef.head, defval)
+        return (Expr(kwdef.head, def, kwdef.args[2:end]...),
+                name,
+                isnothing(defval) ? defval : Expr(kwdef.head, defval, kwdef.args[2:end]...))
     end
 end
 
@@ -714,7 +724,7 @@ function runtests(tests = ["all"]; ncores::Int = ceil(Int, Sys.EFFECTIVE_CPU_THR
     seed !== nothing && push!(tests, "--seed=0x$(string(seed % UInt128, base=16))") # cast to UInt128 to avoid a minus sign
     ENV2 = copy(ENV)
     ENV2["JULIA_CPU_THREADS"] = "$ncores"
-    pathsep = Sys.iswindows() ? ";" : ":"
+    pathsep = Filesystem.path_list_separator
     ENV2["JULIA_DEPOT_PATH"] = string(mktempdir(; cleanup = true), pathsep) # make sure the default depots can be loaded
     ENV2["JULIA_LOAD_PATH"] = string("@", pathsep, "@stdlib")
     ENV2["JULIA_TESTS"] = "true"

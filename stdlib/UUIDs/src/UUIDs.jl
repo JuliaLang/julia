@@ -1,8 +1,11 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-This module provides universally unique identifiers (UUIDs),
-along with functions for creating the different variants.
+    UUIDs
+
+Universally unique identifiers (UUIDs). Make them with [`uuid1`](@ref), [`uuid4`](@ref),
+[`uuid5`](@ref) or [`uuid7`](@ref), and find which version of UUID one is with
+[`uuid_version`](@ref).
 """
 module UUIDs
 
@@ -22,6 +25,8 @@ Inspects the given UUID and returns its version
 
 # Examples
 ```jldoctest
+julia> using UUIDs
+
 julia> uuid_version(uuid4())
 4
 ```
@@ -53,12 +58,12 @@ detail that may change in the future.
 
 # Examples
 ```jldoctest; filter = r"[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}"
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = MersenneTwister(1234);
 
 julia> uuid1(rng)
-UUID("cfc395e8-590f-11e8-1f13-43a2532b2fa8")
+UUID("7721f454-f79e-11f1-baad-a3ebf6911431")
 ```
 """
 function uuid1(rng::AbstractRNG=Random.RandomDevice())
@@ -105,7 +110,7 @@ detail that may change in the future.
 
 # Examples
 ```jldoctest
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = Xoshiro(123);
 
@@ -131,7 +136,7 @@ as specified by [RFC 4122](https://tools.ietf.org/html/rfc4122).
 
 # Examples
 ```jldoctest
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = Xoshiro(123);
 

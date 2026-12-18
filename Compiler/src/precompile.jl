@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-compile_hint(@nospecialize(argt::Type)) = ccall(:jl_compile_hint, Int32, (Any,), argt) != 0
+compile_hint(@nospecialize(argt::Type)) = ccall(:jl_compile_hint, Int32, (Any,), hint_call_signature(argt)) != 0
 
 # Utility functions for type manipulation
 function count_union_components(t::Union)
@@ -181,13 +181,21 @@ function compile_all_union(sig)
 end
 
 # Complete method collection implementation
-function collect_all_method_defs(newmodules, mod_array)
+function collect_all_method_defs(newmodules)
     allmeths = Any[]
+    worklist = newmodules === nothing ? nothing : newmodules::Vector{Any}
 
-    function method_visitor(method)
+    function method_visitor(@nospecialize(method))
         method = method::Method
-        if newmodules !== nothing
-            method.module in newmodules || return true
+        if worklist !== nothing
+            found = false
+            for mod in worklist
+                if mod === method.module
+                    found = true
+                    break
+                end
+            end
+            found || return true
         end
         if isdefined(method, :external_mt)
             return true  # Continue iteration
@@ -199,40 +207,6 @@ function collect_all_method_defs(newmodules, mod_array)
     # Always visit the global method table first
     visit(method_visitor, Core.methodtable)
 
-    # If mod_array is provided, iterate through modules looking for MethodTable objects
-    #if mod_array !== nothing
-    #    function visit_methodtable(mt::Core.MethodTable)
-    #        if mt !== Core.methodtable  # Skip global method table since we already visited it
-    #            visit(method_visitor, mt)
-    #        end
-    #    end
-
-    #    function foreach_mtable_in_module(mod::Module)
-    #        # Get all bindings in the module and look for MethodTable objects
-    #        for name in names(mod, all=true, imported=true)
-    #            if isdefined(mod, name)
-    #                val = getglobal(mod, name)
-    #                if isa(val, Module) && val !== mod && parentmodule(val) === mod
-    #                    # Recursively visit submodules
-    #                    foreach_mtable_in_module(val)
-    #                elseif isa(val, Core.MethodTable)
-    #                    # Visit this method table
-    #                    visit_methodtable(val)
-    #                end
-    #            end
-    #        end
-    #    end
-
-    #    # Iterate through provided modules
-    #    for mod in mod_array
-    #        if isa(mod, Module)
-    #            # Only visit toplevel modules (where parent == mod)
-    #            if parentmodule(mod) === mod
-    #                foreach_mtable_in_module(mod)
-    #            end
-    #        end
-    #    end
-    #end
     return allmeths
 end
 
@@ -255,7 +229,7 @@ function infer_all_method_defs!(all::Bool, allmeths, world::UInt, worklist)
             # Method has a single compilable specialization, e.g. its definition
             # signature is concrete. in this case we can just hint it.
             ccall(:jl_compile_method_sig, Cvoid, (Any, Any, Any, Csize_t),
-                  m, m.sig, Core.svec(), world)
+                  m, hint_call_signature(m.sig), Core.svec(), world)
         else
             # Try to create leaf signatures using union expansion from the signature declaration and compile those
             compile_all_union(m.sig)
@@ -272,7 +246,33 @@ function infer_all_method_defs!(all::Bool, allmeths, world::UInt, worklist)
     end
 end
 
+struct CCallableConflict <: Exception
+    msg::String
+end
+
+# Add the C entry point requested for `method` with `@ccallable` to `worklist`, unless the
+# method has been deleted or replaced since. The output can only define each C symbol once,
+# so it is an error for two methods to request the same name.
+function enqueue_ccallable!(worklist, names::IdDict{Symbol,Method}, method::Method)
+    isdefined(method, :ccallable) || return
+    ccallable = method.ccallable
+    ccallable === nothing && return
+    ReinferUtils.method_is_latest_which(method) || return
+    ft = unwrap_unionall(ccallable[2]).parameters[1]::DataType
+    name = length(ccallable) > 2 ? Symbol(ccallable[3]::String) : ft.name.singletonname
+    prev = get(names, name, method)
+    if prev !== method
+        throw(CCallableConflict(string("@ccallable: the C symbol \"", name, "\" is defined by both `",
+            prev.module, ".", prev.name, "` at ", prev.file, ":", prev.line, " and `",
+            method.module, ".", method.name, "` at ", method.file, ":", method.line)))
+    end
+    names[name] = method
+    push!(worklist, ccallable)
+    return
+end
+
 function enqueue_specializations!(all::Bool, newmethods, worklist)
+    ccallable_names = IdDict{Symbol,Method}()
     for method in newmethods
         method = method::Method
 
@@ -302,9 +302,7 @@ function enqueue_specializations!(all::Bool, newmethods, worklist)
         end
 
         # Handle ccallable methods
-        if isdefined(method, :ccallable)
-            push!(worklist, method.ccallable)
-        end
+        enqueue_ccallable!(worklist, ccallable_names, method)
     end
 end
 
@@ -341,42 +339,52 @@ function enqueue_specialization!(all::Bool, worklist, mi::MethodInstance)
     return true
 end
 
-# Main unified compilation and emission function
-function compile_and_emit_native(worlds::Vector{UInt},
-                                 trim_mode::UInt8,
-                                 external_linkage::Bool,
-                                 newmodules, # Vector{Module} or Nothing
-                                 mod_array, # Vector{Module} or Nothing
-                                 all::Bool,
-                                 module_init_order::Vector{Any}, # Vector{Module}
-                                 ext_foreign_cis::Vector{Any}) # Vector{CodeInstance}
-    @nospecialize
+# TODO: take the image kind as an argument instead of reading the `--output-*` options
+generating_package_image() = JLOptions().incremental != 0
+
+function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool)
+    isempty(worlds) && throw(ArgumentError("no world to infer the code in"))
+    worlds = sort!(copy(worlds)) # oldest first
     latestworld = worlds[end]
 
+    # TODO: Downstream method collection behavior still depends implicitly on whether
+    # this is for pkgimage versus sysimage generation (e.g. collect "newly-inferred",
+    # infer_all_method_defs!, etc). We should fix this to expose these policy differences
+    # as explicit knobs and use package versus system image only to determine the output
+    # format / serialization (not policy).
+    package_image = generating_package_image()
+    modules = ccall(:jl_image_worklist, Any, ())::Vector{Any}
+    init_order = ccall(:jl_image_init_order, Any, (Any,), modules)::Vector{Any}
+    worklist = package_image ? modules : nothing
+
+    package_image && (trim || compile_all) &&
+        throw(ArgumentError("only a system image can be trimmed or compile all methods"))
+
     # Step 1: Precompile all __init__ methods that will be required
-    for mod in module_init_order
+    for mod in init_order
         if Core.invoke_in_world(latestworld, isdefined, mod, :__init__)
             f = Core.invoke_in_world(latestworld, getglobal, mod, :__init__)
             # Get module compile setting
             setting = ccall(:jl_get_module_compile, Cint, (Any,), mod)
             # When trimming, the entrypoint list is the only thing that keeps `__init__`
             # alive so keep them regardless of compile option
-            if setting != JL_OPTIONS_COMPILE_OFF && (trim_mode != TRIM_NO || setting != JL_OPTIONS_COMPILE_MIN)
+            if setting != JL_OPTIONS_COMPILE_OFF && (trim || setting != JL_OPTIONS_COMPILE_MIN)
                 tt = Tuple{Core.Typeof(f)}
                 compile_hint(tt)
-                trim_mode == 0x00 || add_entrypoint(tt)
+                trim && add_entrypoint(tt)
             end
         end
     end
 
     # Step 2: Collect all method definitions, filtered by worklist if provided
-    newmethods = collect_all_method_defs(newmodules, mod_array)
+    newmethods = collect_all_method_defs(worklist)
 
     # Step 3: Collect set of method instances that seem worth compiling
+    ext_foreign_cis = []
     specialization_worklist = []
-    if trim_mode == 0x00
-        if newmodules === nothing
-            infer_all_method_defs!(all, newmethods, latestworld, specialization_worklist)
+    if !trim
+        if worklist === nothing
+            infer_all_method_defs!(compile_all, newmethods, latestworld, specialization_worklist)
         else
             # Compute new_used using queue_used with global newly_inferred
             new_used = ccall(:jl_compute_new_used_ci, Any, ())
@@ -393,13 +401,13 @@ function compile_and_emit_native(worlds::Vector{UInt},
                                 push!(ext_foreign_cis, ci)
                             end
                         else
-                            enqueue_specialization!(all, specialization_worklist, get_ci_mi(ci))
+                            enqueue_specialization!(compile_all, specialization_worklist, get_ci_mi(ci))
                         end
                     end
                 end
             end
         end
-        enqueue_specializations!(all, newmethods, specialization_worklist)
+        enqueue_specializations!(compile_all, newmethods, specialization_worklist)
 
         # Process the specialization worklist and prepare final tocompile worklist
         tocompile = []
@@ -417,6 +425,7 @@ function compile_and_emit_native(worlds::Vector{UInt},
     else # trimming mode
         # array of MethodInstances and ccallable aliases to include in the output
         tocompile = []
+        ccallable_names = IdDict{Symbol,Method}()
 
         # Process entrypoint method instances
         for mi in _entrypoint_mis
@@ -424,9 +433,7 @@ function compile_and_emit_native(worlds::Vector{UInt},
             push!(tocompile, mi)
 
             # Check if this method has a ccallable annotation
-            if isdefined(mi.def, :ccallable) && mi.def.ccallable !== nothing
-                push!(tocompile, mi.def.ccallable)
-            end
+            enqueue_ccallable!(tocompile, ccallable_names, mi.def::Method)
         end
 
         # Similar to `__init__()` any (::LazyLibraryCallback)() methods are special and
@@ -441,21 +448,279 @@ function compile_and_emit_native(worlds::Vector{UInt},
     end
 
     # Step 4: Perform type inference on tocompile to create codeinfos
-    # Returns svec(codeinfos, cis): the interleaved CodeInstance/CodeInfo work
-    # list for codegen, plus the ordered CodeInstances to place in the method
-    # caches of the output image.
-    result = try
-        typeinf_ext_toplevel(tocompile, worlds, trim_mode, external_linkage)
-    catch exc
-        # Handle trimming failures
-        isa(exc, Core.TrimFailure) || rethrow()
-        # The verification check failed. The error message should already have
-        # been printed, so give up here and exit (w/o a stack trace).
-        invokelatest(invokelatest(getglobal, Base, :exit), 1)
+    # and the ordered CodeInstances to place in the method caches of
+    # the output image.
+    codeinfos, ci_order = typeinf_ext_toplevel(tocompile, worlds, trim, package_image)
+    return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image)
+
+end
+
+struct ImageCode
+    codeinfos::Vector{Any}
+    ci_order::Vector{Any}        # CIs to store in the method caches, in order
+    ext_foreign_cis::Vector{Any} # CIs of foreign interpreters to add to a package image
+    package_image::Bool # whether this code links other images' code
+end
+
+# empty code (used e.g. for images with no native code)
+ImageCode() = ImageCode(Any[], Any[], Any[], generating_package_image())
+
+image_code_as_svec(code::ImageCode) = Core.svec(code.codeinfos, code.ci_order, code.ext_foreign_cis)
+
+"""
+    Compiler.wait_for_other_tasks()
+
+Wait for all other tasks, pending I/O and timers to finish. Must run on the first thread.
+"""
+wait_for_other_tasks() = ccall(:jl_task_wait_empty, Cvoid, ())
+
+"""
+    Compiler.collect_and_infer_code(worlds; trim, compile_all) -> ImageCode
+
+Collect and infer the code to store in the image being written, in each of `worlds`.
+Throws `CCallableConflict` if names collide between `@ccallable`s.
+
+Collection policy is semi-configurable, although it differs implicitly for pkgimages vs.
+sysimages. For a sysimage, `trim` keeps only the code reachable from `entrypoint`s and
+`compile_all` adds every method with a "compileable" signature (see `isa_compileable_sig`)
+"""
+function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool)
+    typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
+    start = ccall(:jl_typeinf_timing_begin, UInt64, ())
+    try
+        return Base.invoke_in_world(typeinf_world, _collect_and_infer_code, worlds; trim,
+                                    compile_all)
+    finally
+        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start, 0)
+    end
+end
+
+"""
+    Compiler.NativeCode
+
+The native code of an image, from [`Compiler.create_native`](@ref).
+
+`NativeCode()` can be used to create a dummy object (no native code) if emitting
+a heap-only image.
+"""
+mutable struct NativeCode
+    ptr::Ptr{Cvoid}
+    const use_method_roots::Bool
+    consumed::Bool # `write_image!` destroys the Module in ptr
+    function NativeCode(ptr::Ptr{Cvoid}, use_method_roots::Bool)
+        native = new(ptr, use_method_roots, false)
+        ptr == C_NULL || Base.finalizer(free_native, native)
+        return native
+    end
+end
+NativeCode() = NativeCode(C_NULL, false)
+
+function free_native(native::NativeCode)
+    native.ptr == C_NULL || ccall(:jl_free_native, Cvoid, (Ptr{Cvoid},), native.ptr)
+    native.ptr = C_NULL
+    return nothing
+end
+
+"""
+    Compiler.create_native(code::ImageCode; use_method_roots = true,
+                           link_policy = Pair{ForeignCallID,LinkPolicy}[]) -> NativeCode
+
+Generate the native code for `code`. With `use_method_roots=false`, the code will not embed
+references to any existing objects in the method roots tables. This allows the tables to be
+safely dropped / stripped downstream (by `strip_ir`).
+
+`link_policy` pairs IDs from [`Compiler.foreign_calls(code)`](@ref Compiler.foreign_calls)
+with a [`Compiler.LinkPolicy`](@ref). Each ID may appear at most once. Unlisted foreign
+calls default to `:lazy`.
+"""
+function create_native(code::ImageCode; use_method_roots::Bool = true,
+                       link_policy::Vector{Pair{ForeignCallID,LinkPolicy}} =
+                           Pair{ForeignCallID,LinkPolicy}[])
+    # Translate the link policy to the right format for codegen
+    links = Any[]
+    if !isempty(link_policy)
+        calls = foreign_calls(code)
+        validate_link_policy(calls, link_policy)
+        for (id, policy) in link_policy
+            symbol = link_symbol(calls[id], policy)
+            symbol === nothing || push!(links, Core.svec(id.owner, id.k, symbol, policy.mode))
+        end
+    end
+    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
+                use_method_roots, links)
+    return NativeCode(ptr, use_method_roots)
+end
+
+"""
+    Compiler.SerializedHeap
+
+The serialized heap of an image, from [`Compiler.serialize_heap`](@ref).
+"""
+mutable struct SerializedHeap
+    ptr::Ptr{Cvoid} # C_NULL once it is written
+    const udeps::Any
+    const split::Bool
+    const native::NativeCode
+    function SerializedHeap(ptr::Ptr{Cvoid}, @nospecialize(udeps), split::Bool, native::NativeCode)
+        heap = new(ptr, udeps, split, native)
+        Base.finalizer(free_serialized_heap, heap)
+        return heap
+    end
+end
+
+function free_serialized_heap(heap::SerializedHeap)
+    heap.ptr == C_NULL || ccall(:jl_free_serialized_heap, Cvoid, (Ptr{Cvoid},), heap.ptr)
+    heap.ptr = C_NULL
+    return nothing
+end
+
+"""
+    Compiler.serialize_heap(code, native = NativeCode(); split = false,
+                            trim = false, strip_ir = false, strip_metadata = false,
+                            compress = false,
+                            preserve_method_caches = false) -> SerializedHeap
+
+Serialize the heap of an image, based on the provided CIs and (optional) native code.
+
+Must run on the first thread, and waits for other tasks (see
+[`Compiler.wait_for_other_tasks`](@ref)).
+
+The method caches of the image are rebuilt to hold the CIs in `code`. With
+`preserve_method_caches`, they are saved as they are in this process instead (system images
+without native code only, and `code` must be empty).
+
+Precompilation semantics typically require `atexit` side effects have run before
+serialization, so most builds expect `Base.__finish_build()` to run before calling this
+function (although the serializer does not care).
+
+The `split` argument is used to choose between a combined image file (heap embedded in
+shared library) or split to its own `ji` file. `compress` is only supported for a
+`split` image. The `trim` argument enables assorted pruning behavior in the serializer
+(for bindings + method cache pruning), dropping heap objects considered "unreachable"
+from the provided `code`. More work is still needed to make this operation entirely sound.
+"""
+function serialize_heap(code::ImageCode, native::NativeCode = NativeCode();
+                        split::Bool = false, trim::Bool = false, strip_ir::Bool = false,
+                        strip_metadata::Bool = false, compress::Bool = false,
+                        preserve_method_caches::Bool = false)
+    preserve_method_caches &&
+        !(isempty(code.codeinfos) && isempty(code.ci_order) && isempty(code.ext_foreign_cis)) &&
+        error("`preserve_method_caches` needs empty `code`")
+    native.consumed && error("the native code was written already")
+    native.ptr != C_NULL && strip_ir && native.use_method_roots &&
+        error("stripping the IR of an image needs its native code generated with `use_method_roots = false`")
+    data = ccall(:jl_serialize_heap, Any, (Any, Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Cint),
+                 image_code_as_svec(code), native.ptr, trim, split, strip_ir,
+                 strip_metadata, compress, preserve_method_caches)::SimpleVector
+    return SerializedHeap(data[1]::Ptr{Cvoid}, data[2], split, native)
+end
+
+"""
+    Compiler.write_image!(heap, native = NativeCode(); ji, o, bc, unopt_bc, asm)
+
+Write `heap`, and the `native` code it was serialized with, to the given files.
+
+The provided heap and native code are freed during this process (to minimize peak RSS).
+They cannot be serialized twice.
+"""
+function write_image!(heap::SerializedHeap, native::NativeCode = NativeCode();
+                      ji::Union{String,Nothing} = nothing, o::Union{String,Nothing} = nothing,
+                      bc::Union{String,Nothing} = nothing,
+                      unopt_bc::Union{String,Nothing} = nothing,
+                      asm::Union{String,Nothing} = nothing)
+    heap.ptr == C_NULL && error("the heap was written already")
+    native.consumed && error("the native code was written already")
+    has_native = native.ptr != C_NULL
+    heap.native === native || (heap.native.ptr == C_NULL && !has_native) ||
+        error("the heap must be written with the native code it was serialized with")
+    if o !== nothing || bc !== nothing || unopt_bc !== nothing || asm !== nothing
+        has_native || error("an `o`, `bc`, `unopt_bc` or `asm` file needs native code")
+    else
+        has_native && error("native code needs an `o`, `bc`, `unopt_bc` or `asm` file")
+    end
+    if heap.split || !has_native
+        ji === nothing && error("a split image, or one without native code, needs a `ji` file")
+    else
+        ji === nothing || error("only the heap of a split image is written to a `ji` file")
+    end
+    function path(p::Union{String,Nothing})
+        p === nothing && return Ptr{UInt8}(C_NULL)
+        Base.containsnul(p) && throw(ArgumentError("a path must not contain NUL characters"))
+        return p
+    end
+    ji, o, bc, unopt_bc, asm = path(ji), path(o), path(bc), path(unopt_bc), path(asm)
+    # both belong to the callee from here, also if it throws
+    heap_ptr, native_ptr = heap.ptr, native.ptr
+    heap.ptr = native.ptr = C_NULL
+    native.consumed = has_native
+    ccall(:jl_write_image, Cvoid,
+          (Ptr{Cvoid}, Any, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}),
+          heap_ptr, heap.udeps, native_ptr, ji, o, bc, unopt_bc, asm)
+    return nothing
+end
+
+enable_finalizers(b::Bool) =
+    ccall(:jl_gc_enable_finalizers, Cvoid, (Ptr{Cvoid}, Cint), C_NULL, b ? 1 : 0)
+
+function wait_and_disable_finalizers()
+    wait_for_other_tasks() # wait for most work to finish (except possibly finalizers)
+    ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
+    ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
+    enable_finalizers(false) # disable finalizers, which could otherwise schedule new tasks
+    wait_for_other_tasks()   # then make sure we have finished all existing work
+    return nothing
+end
+
+# Write the image requested by the `--output-*` options, once the program returns (see
+# `jl_write_compiler_output`)
+function write_compiler_output()
+    opts = JLOptions()
+    path(p::Ptr{UInt8}) = p == C_NULL ? nothing : unsafe_string(p)
+    ji, o, bc = path(opts.outputji), path(opts.outputo), path(opts.outputbc)
+    unopt_bc, asm = path(opts.outputunoptbc), path(opts.outputasm)
+    incremental = opts.incremental != 0
+    emit_native = o !== nothing || bc !== nothing || unopt_bc !== nothing || asm !== nothing
+    # run atexit hooks before waiting, since they may close handles that keep the event loop alive
+    isdefined(Base, :__finish_build) && invokelatest(Base.__finish_build)
+    wait_and_disable_finalizers()
+    # a system image without native code saves its method caches as they are
+    preserve_method_caches = !incremental && !emit_native &&
+        ccall(:jl_precompile_suppressed, Cint, ()) == 0
+    code = if preserve_method_caches
+        ImageCode()
+    elseif ccall(:jl_precompile_suppressed, Cint, ()) != 0
+        ImageCode() # the package asked for its image to store no code
+    else
+        compile_all = !incremental && opts.compile_enabled == Base.JL_OPTIONS_COMPILE_ALL
+        latest = get_world_counter()
+        typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
+        # A system image also keeps the code of the compiler, for its own world
+        worlds = !incremental && typeinf_world ∉ (0, latest) ?
+            UInt[typeinf_world, latest] : UInt[latest]
+        try
+            collect_and_infer_code(worlds; trim = false, compile_all)
+        catch exc
+            exc isa CCallableConflict || rethrow()
+            # Report the conflict without the backtrace of the compiler
+            Core.println(Core.stderr, "ERROR: ", exc.msg)
+            invokelatest(invokelatest(getglobal, Base, :exit), 1)
+        end
     end
 
-    return result
+    strip_ir = opts.strip_ir != 0
+    native = emit_native ? create_native(code; use_method_roots = !strip_ir) : NativeCode()
 
+    # Emit a split image (heap in the .ji) if both are requested
+    split = ji !== nothing && emit_native
+    heap = serialize_heap(code, native; split, strip_ir,
+                          strip_metadata = opts.strip_metadata != 0,
+                          compress = split && opts.compress_sysimage != 0,
+                          preserve_method_caches)
+    write_image!(heap, native; ji, o, bc, unopt_bc, asm)
+
+    enable_finalizers(true)
+
+    return nothing
 end
 
 # Helper function to process method instances for compilation
@@ -488,8 +753,6 @@ function add_entrypoint(types::Type)
 end
 
 function add_ccallable_entrypoints!()
-    # Collect all methods with ccallable annotations
-    ccallable_methods = Any[]
     visit(Core.methodtable) do method
         method = method::Method
         if isdefined(method, :ccallable)

@@ -47,6 +47,75 @@ end
     end
 end
 
+@testset "Assignments sunk into blocks are located at their last expressions" begin
+    function frames_to(f, name)
+        frames = try
+            Base.invokelatest(f, 1)
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        return frames[1:findfirst(x->x.func===name, frames)]
+    end
+
+    let f = JuliaLowering.include_string(test_mod, """
+        function f_assign_block_value(x)
+            v = begin
+                y = x
+                sin(y, "a")
+            end
+            return v
+        end
+        """)
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_value)))
+        @test (fl.line, fl.col) == (4, 9)
+    end
+    let f = JuliaLowering.include_string(test_mod, raw"""
+        macro assign_block(ex)
+            quote
+                v = $(esc(ex))
+                v
+            end
+        end
+        function f_assign_block(x)
+            @assign_block begin
+                y = x
+                sin(y, "a")
+            end
+        end
+        """)
+        frames = frames_to(f, :f_assign_block)
+        @test frames[end-1].func === Symbol("macro expansion")
+        @test Base.StackTraces.frame_location(frames[end-1]).line == 10
+    end
+    let f = JuliaLowering.eval(test_mod, Meta.parse("""
+        function f_assign_block_parsed(x)
+            @assign_block begin
+                y = x
+                sin(y, "a")
+            end
+        end
+        """))
+        frames = frames_to(f, :f_assign_block_parsed)
+        @test frames[end-1].func === Symbol("macro expansion")
+        @test Base.StackTraces.frame_location(frames[end-1]).line == 4
+    end
+    let f = JuliaLowering.eval(
+            test_mod,
+            Expr(:function, Expr(:call, :f_assign_block_expr, :x),
+                 Expr(:block,
+                      LineNumberNode(100, :myfile),
+                      Expr(:(=), :v, Expr(:block,
+                                          LineNumberNode(200, :myfile),
+                                          :(y = x),
+                                          LineNumberNode(300, :myfile),
+                                          :(sin(y, "a")))),
+                      :v)))
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_expr)))
+        @test fl.line == 300
+    end
+end
+
 @testset "Stack traces can read our debuginfo" begin
     f_errors = JuliaLowering.eval(
         test_mod,

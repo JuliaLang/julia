@@ -114,11 +114,61 @@ end
         end
         @test sort!(seenD) == sort!(readdir(dir))
 
+        # isempty answers correctly and does not consume an entry
+        it3 = eachentry(dir)
+        @test !isempty(it3)
+        @test !Base.isdone(it3)
+        @test sort!(collect(it3)) == sort!(readdir(dir))
+        @test Base.isdone(it3)
+        @test isempty(it3)
+        mktempdir() do empty_dir
+            it4 = eachentry(empty_dir)
+            @test isempty(it4)
+            @test isempty(it4)
+            @test collect(it4) == String[]
+            @test isempty(collect(zip(eachentry(empty_dir), 1:2)))
+        end
+        @test_throws Base.IOError isempty(eachentry("does/not/exist"))
+
         # Accepts a DirEntry as input
         sub = only(e for e in readdir(dir, DirEntry) if isdir(e))
         @test sort!(collect(eachentry(sub))) == ["bfile.txt"]
         @test sort!(basename.(collect(eachentry(sub, DirEntry)))) == ["bfile.txt"]
         @test sort!(collect(eachentry(sub; join=true))) == [joinpath(dir, "adir", "bfile.txt")]
+    end
+end
+
+@testset "DirEntry" begin
+    F = Base.Filesystem
+    a = DirEntry("d", "n", F.UV_DIRENT_FILE)
+    @test a == DirEntry("d", "n", F.UV_DIRENT_FILE)
+    @test hash(a) == hash(DirEntry("d", "n", F.UV_DIRENT_FILE))
+    @test a != DirEntry("d2", "n", F.UV_DIRENT_FILE)
+    @test a != DirEntry("d", "n2", F.UV_DIRENT_FILE)
+    @test a != DirEntry("d", "n", F.UV_DIRENT_DIR)
+    @test length(Set([a, DirEntry("d", "n", F.UV_DIRENT_FILE), DirEntry("d", "n2", F.UV_DIRENT_FILE)])) == 2
+
+    predicates = (isfile => F.UV_DIRENT_FILE, isdir => F.UV_DIRENT_DIR, islink => F.UV_DIRENT_LINK,
+                  isfifo => F.UV_DIRENT_FIFO, issocket => F.UV_DIRENT_SOCKET,
+                  ischardev => F.UV_DIRENT_CHAR, isblockdev => F.UV_DIRENT_BLOCK)
+    for (_, rawtype) in predicates, (predicate, expected) in predicates
+        @test predicate(DirEntry("does/not", "exist", rawtype)) == (rawtype == expected)
+    end
+
+    # Symlinks and unknown types fall through to the filesystem.
+    if !Sys.iswindows()
+        mktempdir() do dir
+            Libc.mkfifo(joinpath(dir, "fifo"))
+            symlink("fifo", joinpath(dir, "fifolink"))
+            symlink("/dev/null", joinpath(dir, "nulllink"))
+            entries = Dict(basename(e) => e for e in readdir(dir, DirEntry))
+            fifo = entries["fifo"]
+            @test isfifo(fifo) && !isfile(fifo) && !ischardev(fifo)
+            @test isfifo(DirEntry(dir, "fifo", F.UV_DIRENT_UNKNOWN))
+            @test islink(entries["fifolink"]) && isfifo(entries["fifolink"])
+            @test islink(entries["nulllink"]) && ischardev(entries["nulllink"])
+            @test !isblockdev(entries["nulllink"]) && !issocket(entries["nulllink"])
+        end
     end
 end
 
@@ -203,6 +253,12 @@ using Random
     @test allunique(temps)
     foreach(temps) do path
         rm(path, force=true)
+    end
+end
+
+@testset "mktemp in a missing directory" begin
+    mktempdir() do d
+        @test_throws Union{Base.IOError,SystemError} mktemp(joinpath(d, "missing"))
     end
 end
 
@@ -345,6 +401,21 @@ end
         @test length(TEMP_CLEANUP) == n′′
         @test TEMP_CLEANUP_MAX[] == n
     end
+end
+
+@testset "mktemp/dir cleanup at exit" begin
+    # Only Windows needs a GC before deleting, to close files that are still open.
+    # Count explicit collections in a fresh process: other collections can happen anytime.
+    script = """
+        const collections = Ref(0)
+        GC.gc(full::Bool=true) = (collections[] += 1; nothing)
+        path, io = mktemp()
+        close(io)
+        Base.Filesystem.temp_cleanup_purge_all()
+        print(ispath(path), " ", collections[])
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) ==
+          "false $(Int(Sys.iswindows()))"
 end
 
 no_error_logging(f::Function) =
@@ -1696,6 +1767,8 @@ let f = open(file, "w")
     test_LibcFILE(Libc.FILE(f, Libc.modestr(true, false)))
 end
 
+@test_throws SystemError Libc.dup(RawFD(-1))
+
 # issue #10994: pathnames cannot contain embedded NUL chars
 for f in (mkdir, cd, Base.Filesystem.unlink, readlink, rm, touch, readdir, mkpath,
         stat, lstat, ctime, mtime, filemode, filesize, uperm, gperm, operm, touch,
@@ -1874,6 +1947,8 @@ rm(dirwalk, recursive=true)
             @test basename.(readdir(DirEntry)) == readdir()
             @test joinpath.(readdir(DirEntry)) == readdir(join=true)
             @test count(isfile, readdir(join=true)) == count(isfile, readdir(DirEntry))
+            @test sort!(collect(eachentry())) == readdir()
+            @test sort!(collect(eachentry(DirEntry))) == readdir(DirEntry)
         end
     end
 end
@@ -1992,6 +2067,16 @@ end
             out = joinpath(q, "link", "..", "out")
             @test cp(q, out) == out
             @test isfile(joinpath(dir, "elsewhere", "out", "f"))
+        end
+        if Sys.islinux()
+            # a source that exists but cannot be resolved (#64807)
+            p = Pipe()
+            Base.link_pipe!(p)
+            close(p.in)
+            out = joinpath(dir, "frompipe")
+            @test cp("/proc/self/fd/$(reinterpret(Cint, Base._fd(p.out)))", out; follow_symlinks=true) == out
+            @test isfile(out)
+            close(p)
         end
     end
 end

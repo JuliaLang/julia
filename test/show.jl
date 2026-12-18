@@ -93,8 +93,8 @@ function test_repr(x::String, remove_linenums::Bool = false)
     end
 
     x4 = Base.remove_linenums!(Meta.parse(x))
-    x5 = eval(Base.remove_linenums!(Meta.parse(repr(x4))))
-    x6 = eval(Base.remove_linenums!(Meta.parse(repr(x5))))
+    x5 = Base.remove_linenums!(eval(Meta.parse(repr(x4))))
+    x6 = Base.remove_linenums!(eval(Meta.parse(repr(x5))))
     if ! (x4 == x5 == x6)
         error(string(
             "\nrepr test (Rule 2) without line numbers failed:",
@@ -161,6 +161,10 @@ end
 @test_repr ":(:(:(x)))"
 @test_repr "-\"\""
 @test_repr "-(<=)"
+@test_repr "-(1)"
+@test_repr "-(-1)"
+@test_repr "+(1)"
+@test_repr "-(1.5)"
 @test_repr "\$x"
 @test_repr "\$(\"x\")"
 
@@ -201,6 +205,10 @@ end
 @test_repr "(!x)↑!a"
 @test_repr "(!x).a"
 @test_repr "(!x)::a"
+@test_repr ".-x"
+@test_repr "f(.+x, .~y)"
+@test_repr "(.-x)^a"
+@test_repr ".-(-1)"
 
 # invalid UTF-8 strings
 @test_repr "\"\\ud800\""
@@ -248,8 +256,15 @@ end
 @test repr(:((a=1,3;x=2))) == ":((a = 1, 3; x = 2))"
 @test repr(:(g(a,; b))) == ":(g(a; b))"
 @test repr(:(;)) == ":((;))"
-@test repr(:(-(;x))) == ":(-(; x))"
-@test repr(:(+(1, 2;x))) == ":(+(1, 2; x))"
+@test repr(:(-(;x))) == ":((-)(; x))"
+@test repr(:(+(1, 2;x))) == ":((+)(1, 2; x))"
+@test repr(:((+)(b; a = 1))) == ":((+)(b; a = 1))"
+@test_repr "(!)(b; a = 1)"
+@test_repr "(+)(a = 1)"
+@test_repr "(<:)(; a = 1)"
+@test_repr "(>:)(b, c; a = 1)"
+@test_repr "(&)(b, c; a = 1)"
+@test_repr "==(1, 2, atol = 0.1)"
 @test repr(:(1:2...)) == ":(1:2...)"
 
 @test repr(:(1 := 2)) == ":(1 := 2)"
@@ -304,6 +319,27 @@ end
 # range syntax
 @test_repr "1:2"
 @test_repr "3:4:5"
+@test_repr "a : :b"
+@test_repr "a : b : :c"
+@test_repr "x : :end"
+@test_repr "a : (:b).c"
+@test_repr "x : :(x + 1)"
+@test_repr "a : :b + 1"
+@test_repr "a : :b'ᵀ"
+@test string(Meta.parse("a : :b")) == "a : :b"
+@test string(Meta.parse("a:(:b)[1]")) == "a:(:b)[1]"
+struct RangeEndpointShowCounter
+    calls::Ref{Int}
+end
+Base.show(io::IO, x::RangeEndpointShowCounter) = (x.calls[] += 1; print(io, 1))
+let calls = Ref(0)
+    ex = RangeEndpointShowCounter(calls)
+    for _ in 1:12
+        ex = Expr(:call, :(:), 0, ex)
+    end
+    string(ex)
+    @test calls[] == 1
+end
 let ex4 = Expr(:call, :(:), 1, 2, 3, 4),
     ex1 = Expr(:call, :(:), 1)
     @test eval(Meta.parse(repr(ex4))) == ex4
@@ -519,6 +555,22 @@ end
 @test Meta.isidentifier(Symbol("x1"))
 @test !Meta.isidentifier(Symbol("x.1"))
 @test !Meta.isidentifier(Symbol("1x"))
+@test !Meta.isidentifier("\x80")
+@test !Meta.isidentifier("a\xffb")
+@test !Meta.isoperator("'\x80")
+@test sprint(show, Symbol("\x80")) == "Symbol(\"\\x80\")"
+
+# issue #52641: A symbol's identifier spelling must survive parsing unchanged.
+@testset "Identifier normalization" begin
+    for (spelling, normalized) in (("e\u0301", "\u00e9"), ("\u00b5", "\u03bc"))
+        sym = Symbol(spelling)
+        @test Meta.isidentifier(spelling)
+        @test !Meta.isidentifier(sym)
+        @test Meta.isidentifier(Symbol(normalized))
+        @test Meta.parse(spelling) === Symbol(normalized)
+        @test repr(sym) == "Symbol($(repr(spelling)))"
+    end
+end
 
 # issue #32408: Printing of names which are invalid identifiers
 # Invalid identifiers which need `var` quoting:
@@ -663,6 +715,12 @@ test_repr("let @m(x), y=z; end", true)
 @test_repr "1 => 2 => 3"
 @test_repr "1 => (2 => 3)"
 @test_repr "(1 => 2) => 3"
+
+for s in ("::(-1)", "::(!a)", "::(a + b)", "&(-1)", "\$(-1)",
+          "::(-0.0)", "&(-0.0)", "\$(-0.0)", "::(x::T)",
+          "-(-1)", "-(-0.0)", "(-1)'", "(-0.0)'")
+    @test string(Meta.parse(s)) == s
+end
 
 # pr 12008
 @test_repr "primitive type A B end"
@@ -1060,7 +1118,7 @@ end
             end
             lower = textwidth("\"\" ⋯ $(ncodeunits(str)) bytes ⋯ \"\"")
             limit = max(limit, lower)
-            if textwidth(str) + 2 ≤ limit+1 && !contains(out, '⋯')
+            if textwidth(str) + 2 ≤ limit && !contains(out, '⋯')
                 @test eval(Meta.parse(out)) == str
             else
                 @test limit-2 <= textwidth(out) <= limit
@@ -1077,6 +1135,19 @@ end
         end
     end
 
+    @testset "escaped characters" begin
+        for chunk in ("\0", "\"", "\\", "\$", "\xff", "\x01\n", "\0" * "7", "\u0085a", "\U0001FFFEF")
+            str = chunk^1000
+            out = sprint(io -> show(io, MIME"text/plain"(), str; limit=80))
+            @test occursin(r" ⋯ \d+ bytes ⋯ ", out) && textwidth(out) <= 80
+            @test sprint(io -> show(io, MIME"text/plain"(), chunk; limit=80)) == repr(chunk)
+        end
+        @test textwidth(sprint(io -> show(io, MIME"text/plain"(), "\""^82; limit=20))) <= 20
+        str = "\x01"^15
+        out = sprint(io -> show(io, MIME"text/plain"(), str; limit=25))
+        @test occursin(r" ⋯ \d+ bytes ⋯ ", out) && textwidth(out) <= 25
+    end
+
     @testset "default elision limit" begin
         r = replstr("x"^1000)
         @test length(r) == 7*80-1
@@ -1089,6 +1160,10 @@ end
 
 # Issue 14121
 @test_repr "(A'x)'"
+@test_repr "(-1)'"
+@test_repr "(-1.5)'ᵀ"
+@test_repr "-(-1)"
+@test_repr "-(-0.0)"
 
 
 # issue #14481
@@ -1198,6 +1273,13 @@ test_mt(show_f5, "show_f5(A::AbstractArray{T, N}, indices::Vararg{$Int, N})")
 @test_repr "Expr(:quote, Expr(:typed_hcat, Expr(:\$, :a), 1))"
 @test_repr repr(Expr(:quote, Expr(:typed_vcat, Expr(:$, :a), 1)))
 @test_repr repr(Expr(:quote, Expr(:typed_hcat, Expr(:$, :a), 1)))
+@test_repr "(a + b)[1 2]"
+@test_repr "(-a)[1;]"
+@test_repr "(a + b)[1;; 2]"
+@test string(Meta.parse("(a + b)[1 2]")) == "(a + b)[1 2]"
+@test_repr "(a + b)[x for x = xs]"
+@test_repr "(-a)[x for x = xs]"
+@test_repr "T[x for x = xs]"
 
 # Printing of :(function f end)
 @test sprint(show, :(function f end)) == ":(function f end)"
@@ -1368,6 +1450,7 @@ z856739 = [:a, :b]
                         LineNumberNode(0, :none), "a b c")) == ":(#= none:0 =# (Core).@cmd \"a b c\")"
 @test_repr "`a b c`"
 @test sprint(show, Meta.parse("`a b c`")) == ":(`a b c`)"
+@test_repr "`echo \\`x\\` \\\\\\``"
 # a"b" and a"b"c
 @test_repr "a\"b\""
 @test_repr "a\"b\"c"
@@ -1570,6 +1653,10 @@ test_repr("(:).a")
 @test repr(NTuple) == "NTuple{N, T} where {N, T}"
 @test repr(Tuple{NTuple{N}, Vararg{NTuple{N}, 4}} where N) == "NTuple{5, NTuple{N, T} where T} where N"
 @test repr(Tuple{Float64, NTuple{N}, Vararg{NTuple{N}, 4}} where N) == "Tuple{Float64, Vararg{NTuple{N, T} where T, 5}} where N"
+@test repr(Tuple{String, Vararg}) == "Tuple{String, Vararg}"
+@test repr(Tuple{String, Vararg{Any}}) == "Tuple{String, Vararg}"
+@test repr(Tuple{String, Vararg{Any, N}} where N) == "Tuple{String, Vararg{Any, N}} where N"
+@test repr(Vararg{Any}) == "Vararg{Any}"
 
 # Test printing of NamedTuples using the macro syntax
 @test repr(@NamedTuple{kw::Int64}) == "@NamedTuple{kw::Int64}"
@@ -1578,6 +1665,7 @@ test_repr("(:).a")
 @test repr(@NamedTuple{kw::NTuple{7, Int64}}) == "@NamedTuple{kw::NTuple{7, Int64}}"
 @test repr(@NamedTuple{a::Float64, b}) == "@NamedTuple{a::Float64, b}"
 @test repr(@NamedTuple{var"#"::Int64}) == "@NamedTuple{var\"#\"::Int64}"
+@test repr(@NamedTuple{var"+"::Int64, var"end"::Int64, in::Int64}) == "@NamedTuple{var\"+\"::Int64, var\"end\"::Int64, in::Int64}"
 # issue #60252. some abstract namedtuples cannot use this format
 @test repr(NamedTuple{(:a, :b), NTuple{N, Int64}} where N) == "NamedTuple{(:a, :b), NTuple{N, Int64}} where N"
 
@@ -1615,6 +1703,108 @@ let d = TextDisplay(IOBuffer())
     catch e
         @test e.f == show
     end
+end
+
+struct RecordingDisplay <: AbstractDisplay
+    log::Vector{Any}
+end
+RecordingDisplay() = RecordingDisplay(Any[])
+Base.display(d::RecordingDisplay, x::Int) = (push!(d.log, x); :plain)
+Base.display(d::RecordingDisplay, ::MIME"text/foo", x) = (push!(d.log, x); :foo)
+# Fails the way a display does when it can't handle a value, so lower displays get a turn.
+struct RejectingDisplay <: AbstractDisplay end
+Base.display(::RejectingDisplay, x) = show(devnull, MIME("image/x-none"), x)
+Base.display(::RejectingDisplay, m::MIME, x) = throw(MethodError(display, (m, x)))
+struct BrokenDisplay <: AbstractDisplay end
+Base.display(::BrokenDisplay, x) = error("broken display")
+Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
+
+# Which display in the stack handles each way of displaying and redisplaying a value
+@testset "display stack" begin
+    saved = copy(Base.Multimedia.displays)
+    empty!(Base.Multimedia.displays)
+    try
+        @test !displayable("text/foo")
+        @test_throws MethodError display(1)
+        @test_throws MethodError redisplay(1)
+
+        lower, upper = RecordingDisplay(), RecordingDisplay()
+        pushdisplay(lower)
+        pushdisplay(upper)
+        @test displayable("text/foo") && displayable(MIME("text/foo"))
+        @test displayable(upper, "text/foo") && !displayable(upper, "text/bar")
+        @test !displayable("text/bar")
+
+        forms = (display => :plain, redisplay => :plain,
+                 ((x -> f("text/foo", x)) => :foo for f in (display, redisplay))...,
+                 ((x -> f(MIME("text/foo"), x)) => :foo for f in (display, redisplay))...)
+        for (f, result) in forms
+            empty!(upper.log)
+            @test f(1) === result
+            @test upper.log == [1]
+            @test isempty(lower.log)
+        end
+        @test redisplay(lower, 2) === :plain
+        @test redisplay(lower, "text/foo", 3) === :foo
+        @test redisplay(lower, MIME("text/foo"), 4) === :foo
+        @test lower.log == [2, 3, 4]
+
+        # No display in the stack takes the value or the MIME type.
+        for f in (display, redisplay)
+            @test_throws MethodError f(1.5)
+            @test_throws MethodError f("text/bar", 1)
+            @test_throws MethodError f(MIME("text/bar"), 1)
+        end
+
+        # A display that can't handle the value passes it down, other errors are not hidden.
+        pushdisplay(RejectingDisplay())
+        for (f, result) in forms
+            empty!(upper.log)
+            @test f(1) === result
+            @test upper.log == [1]
+        end
+        popdisplay()
+        pushdisplay(BrokenDisplay())
+        for f in (display, redisplay)
+            @test_throws "broken display" f(1)
+            @test_throws "broken display" f("text/foo", 1)
+        end
+        @test popdisplay() === BrokenDisplay()
+
+        # The topmost copy is the one removed, and displays not in the stack are an error.
+        pushdisplay(lower)
+        @test popdisplay(lower) === lower
+        @test Base.Multimedia.displays == [lower, upper]
+        @test_throws KeyError popdisplay(RecordingDisplay())
+        @test popdisplay(lower) === lower
+        @test Base.Multimedia.displays == [upper]
+    finally
+        empty!(Base.Multimedia.displays)
+        append!(Base.Multimedia.displays, saved)
+    end
+
+    # A file stream holds output back until flushed, so this shows the flush reaches it.
+    mktemp() do path, io
+        d = TextDisplay(io)
+        display(d, 1)
+        flush(d)
+        @test read(path, String) == "1\n"
+        close(d)
+        @test !isopen(io)
+    end
+end
+
+struct BinaryShow end
+Base.show(io::IO, ::MIME"image/png", ::BinaryShow) = write(io, 0x01, 0x02)
+@testset "binary and text MIME types" begin
+    @test istextmime("text/anything")
+    @test istextmime("image/svg+xml")
+    @test istextmime(MIME("application/json"))
+    @test !istextmime("image/png")
+    @test repr("image/png", BinaryShow()) == [0x01, 0x02]
+    bytes = [0x03]
+    @test repr("image/png", bytes) === bytes
+    @test repr("application/json", "{}") == "{}"
 end
 
 struct TypeWith4Params{a,b,c,d}
@@ -1676,28 +1866,29 @@ end
 
 # PR #22160
 @test static_shown(:aa) == ":aa"
-@test static_shown(:+) == ":+"
-@test static_shown(://) == "://"
-@test static_shown(://=) == "://="
+# (a name that is not an identifier is shown as `var"..."`, operators too)
+@test static_shown(:+) == ":var\"+\""
+@test static_shown(://) == ":var\"//\""
+@test static_shown(://=) == ":var\"//=\""
 @test static_shown(Symbol("")) == ":var\"\""
 @test static_shown(Symbol("a/b")) == ":var\"a/b\""
 @test static_shown(Symbol("a-b")) == ":var\"a-b\""
 @test static_shown(UnionAll) == "UnionAll"
 @test static_shown(QuoteNode(:x)) == ":(:x)"
-@test static_shown(:!) == ":!"
+@test static_shown(:!) == ":var\"!\""
 @test static_shown("\"") == "\"\\\"\""
 @test static_shown("\$") == "\"\\\$\""
 @test static_shown("\\") == "\"\\\\\""
 @test static_shown("a\x80b") == "\"a\\x80b\""
 @test static_shown("a\x80\$\\b") == "\"a\\x80\\\$\\\\b\""
 @test static_shown(GlobalRef(Main, :var"a#b")) == "Main.var\"a#b\""
-@test static_shown(GlobalRef(Main, :+)) == "Main.:(+)"
-@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, (!)=4, var\"a b\"=5)"
+@test static_shown(GlobalRef(Main, :+)) == "Main.var\"+\""
+@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, var\"!\"=4, var\"a b\"=5)"
 
 # PR #38049
 @test static_shown(sum) == "Base.sum"
-@test static_shown(+) == "Base.:(+)"
-@test static_shown(typeof(+)) == "typeof(Base.:(+))"
+@test static_shown(+) == "Base.var\"+\""
+@test static_shown(typeof(+)) == "typeof(Base.var\"+\")"
 
 struct var"#X#" end
 var"#f#"() = 2
@@ -1760,12 +1951,13 @@ struct var"%X%" end  # Invalid name without '#'
             :var"a\"b",
             :var"a\"",
             :var"\\\"",
-            :+, :var"+-",
+            :+, :var"+-", ://, :!,
             :(=), :(:), :(::),  # Requires quoting
             Symbol("a\nb"),
 
             Val(Float16(1.0)), Val(1f0),      Val(1.0),
             Val(:abc),         Val(:(=)),     Val(:var"a\b"),
+            Val(:+),           (a = 3, ! = 4),
 
             Val(1),       Val(Int8(1)),  Val(Int16(1)),  Val(Int32(1)),  Val(Int64(1)),  Val(Int128(1)),
             Val(UInt(1)), Val(UInt8(1)), Val(UInt16(1)), Val(UInt32(1)), Val(UInt64(1)), Val(UInt128(1)),
@@ -2876,6 +3068,12 @@ Base.show(io::IO, ces::⛵) = Base.print(io, '⛵')
 @test Base.alignment(IOContext(IOBuffer(), :color=>true), ColoredLetter()) == (0, 1)
 @test Base.alignment(IOContext(IOBuffer(), :color=>false), ColoredLetter()) == (0, 1)
 
+@test Base.alignment(stdout, Inf) == (3, 0)
+@test Base.alignment(stdout, -Inf) == (4, 0)
+@test Base.alignment(stdout, Inf32) == (5, 0)
+@test Base.alignment(stdout, 1.5f0) == (1, 4)
+@test Base.alignment(stdout, 1.5f10) == (1, 5)
+
 # spacing around dots in Diagonal, etc:
 redminusthree = sprint((io, x) -> printstyled(io, x, color=:red), "-3", context=stdout)
 @test Base.replace_with_centered_mark(redminusthree) == Base.replace_with_centered_mark("-3")
@@ -2908,6 +3106,15 @@ end
         close(io)
         @test isempty(read(f, String)) # make sure we don't unnecessarily lean anything into `stdout`
     end
+end
+
+@testset "issue #52772: drop uninformative `::Any` on unused SSA values" begin
+    @noinline f_52772() = (println(); true)
+    caller_52772(x) = (f_52772(); return x + 1)
+    src = code_typed(caller_52772, (Int,))[1][1]
+    output = sprint(io -> show(io, src))
+    @test !occursin("::Any", output)
+    @test occursin("f_52772", output)
 end
 
 @testset "IRCode: fix coloring of invalid SSA values" begin
@@ -3106,12 +3313,11 @@ using .Issue49382
 @test sprint(show, methods(Issue49382.Type49382)) isa String
 
 # Showing of bad SlotNumber in Expr(:toplevel)
-let lowered = Meta.lower(Main, Expr(:let, Expr(:block), Expr(:block, Expr(:toplevel, :(x = 1)), :(y = 1))))
+let lowered = Meta.lower(Main, :(let y = 1; end))
     ci = lowered.args[1]
     @assert isa(ci, Core.CodeInfo)
     @test !isempty(ci.slotnames)
-    @assert ci.code[1].head === :toplevel
-    ci.code[1].args[1] = :($(Core.SlotNumber(1)) = 1)
+    ci.code[1] = Expr(:toplevel, Expr(:block, :($(Core.SlotNumber(1)) = 1)))
     # Check that this gets printed as `_1 = 1` not `y = 1`
     @test contains(sprint(show, ci), "_1 = 1")
 end

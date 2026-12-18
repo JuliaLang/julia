@@ -15,7 +15,7 @@ const TESTNAMES = [
         "bitarray", "copy", "math", "fastmath", "functional", "iterators",
         "operators", "ordering", "path", "ccall", "parse", "loading", "gmp",
         "sorting", "spawn", "backtrace", "exceptions",
-        "file", "read", "version", "namedtuple",
+        "file", "read", "version", "namedtuple", "buildkitetestjson_tests",
         "mpfr", "broadcast", "complex",
         "floatapprox", "stdlib", "reflection", "regex", "float16",
         "combinatorics", "sysinfo", "env", "rounding", "ranges", "mod2pi",
@@ -32,11 +32,13 @@ const TESTNAMES = [
         "smallarrayshrink", "opaque_closure", "filesystem", "download",
         "scopedvalues", "compileall", "rebinding",
         "faulty_constructor_method_should_not_cause_stack_overflows",
-        "JuliaSyntax", "JuliaLowering", "JuliaLowering_stdlibs", "jit",
+        "JuliaSyntax", "JuliaLowering", "jit",
+        "cgmemmgr",
 ]
 
 const INTERNET_REQUIRED_LIST = [
     "Artifacts",
+    "Compiler/extras/CompilerDevTools/testpkg", # resolves `Compiler` from the General registry
     "Downloads",
     "LazyArtifacts",
     "LibCURL",
@@ -154,6 +156,7 @@ function choosetests(choices = [])
                       net_on = false,
                       exit_on_error = false,
                       use_revise = false,
+                      buildroot,
                       seed = UInt128(0))
         elseif startswith(t, "--")
             error("unknown option: $t")
@@ -209,7 +212,8 @@ function choosetests(choices = [])
 
     # Avoid swapping during a full suite on small machines. Explicitly requested
     # tests still run; measured x86-64 peaks are about 13 GiB and 9 GiB respectively.
-    memory_hungry = ("compileall" => 16, "jit" => 12) # minimum total memory, in GiB
+    # The other workers keep running beside them, so 16 GiB is too little for compileall.
+    memory_hungry = ("compileall" => 20, "jit" => 12) # minimum total memory, in GiB
     total_gib = Sys.total_memory() / 2^30
     too_hungry = [t for (t, gib) in memory_hungry if t in tests && !(t in choices) && total_gib < gib]
     if !isempty(too_hungry)

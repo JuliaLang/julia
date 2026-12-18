@@ -580,6 +580,39 @@ end
     @test JuliaLowering.include_string(test_mod, raw"""
     let x = 1; @esc_in_unquote(); end
     """) == 1
+
+    # Each `$` keeps the scope of the code it holds, which may differ from the
+    # scope of the quote body and of the other `$`s (macro module, caller,
+    # another module, and a mix within one `$`)
+    jl_eval(test_mod, raw"""
+    v = "global"
+    module HS; v = "HS"; end
+    macro unquote_scopes()
+        Expr(:quote, Expr(:tuple,
+            Expr(:$, :v),
+            Expr(:$, Expr(:escape, :v)),
+            Expr(:$, Expr(Symbol("hygienic-scope"), :v, HS)),
+            Expr(:$, Expr(:tuple, :v, Expr(:escape, :v)))))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(test_mod, raw"""
+    let v = "local"; @unquote_scopes(); end
+    """; edition=JL_OLD_EDITION) ==
+        Expr(:tuple, "global", "local", "HS", ("global", "local"))
+
+    # Under a second `quote`, `$(esc(v))` is still data; only `$$(esc(v))` is
+    # unquoted and has its escape resolved
+    jl_eval(test_mod, raw"""
+    macro unquote_depth()
+        Expr(:quote, Expr(:quote, Expr(:tuple,
+            Expr(:$, Expr(:escape, :v)),
+            Expr(:$, Expr(:$, Expr(:escape, :v))))))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test jl_eval(test_mod, raw"""
+    let v = "local"; @unquote_depth(); end
+    """; edition=JL_OLD_EDITION) ==
+        Expr(:quote, Expr(:tuple, Expr(:$, Expr(:escape, :v)), Expr(:$, "local")))
 end
 
 JuliaLowering.include_string(test_mod, raw"""
@@ -590,15 +623,15 @@ module M
 
     # Introspection
     macro __MODULE__()
-        syntax_module(__context__.macrocall)
+        @legacy_quote_to_syntax :($(syntax_module(__context__.macrocall)))
     end
 
     macro __FILE__()
-        JuliaLowering.filename(__context__.macrocall) |> string
+        @legacy_quote_to_syntax :($(JuliaLowering.filename(__context__.macrocall) |> string))
     end
 
     macro __LINE__()
-        JuliaLowering.source_location(__context__.macrocall)[1]
+        @legacy_quote_to_syntax :($(JuliaLowering.source_location(__context__.macrocall)[1]))
     end
 
     someglobal = "global in module M"
@@ -728,29 +761,16 @@ expanded = JuliaLowering.macroexpand(test_mod, ex)
     """; edition) == 3
 end
 
-@test JuliaLowering.include_string(test_mod, raw"""
-v"1.14"
-""") isa VersionNumber
-@test jl_eval(test_mod, raw"""
-v"1.14"
-""";edition=JL_OLD_EDITION) isa VersionNumber
-@test JuliaLowering.include_string(test_mod, raw"""
-Base.Experimental.@VERSION
-""") isa NamedTuple
-@test jl_eval(test_mod, raw"""
-Base.Experimental.@VERSION
-""";edition=JL_OLD_EDITION) isa NamedTuple
-
 # World age support for macro expansion
 JuliaLowering.include_string(test_mod, raw"""
 macro world_age_test()
-    1
+    @legacy_quote_to_syntax :(1)
 end
 """)
 world1 = Base.get_world_counter()
 JuliaLowering.include_string(test_mod, raw"""
 macro world_age_test()
-    2
+    @legacy_quote_to_syntax :(2)
 end
 """)
 world2 = Base.get_world_counter()
@@ -924,17 +944,28 @@ end
 ))
 @test JuliaLowering.include_string(test_mod, """
 let x = "x in outer scope"
-    @call_oldstyle_macro x
+    @oldstyle x x
 end
-""") == ("x in call_oldstyle_macro",
-         "x in call_oldstyle_macro",
+""") == ("x in outer scope",
+         "x in outer scope",
          "x in @oldstyle",
          "x in @newstyle3")
-# #  would be ideal, but we can't get hygiene through oldstyle
+
+# It's unsound to change `x`'s context in any way that would make it refer to
+# anything other than "x in outer scope", since `@call_oldstyle_macro` may be
+# upgraded to a new macro without our knowledge.  See macros_ir.jl for the error.
+@test_throws JuliaLowering.LoweringError JuliaLowering.include_string(test_mod, """
+let x = "x in outer scope"
+    @call_oldstyle_macro x
+end
+""")
+
+# The correct answer if Expr held hygiene:
 # ("x in outer scope",
 #  "x in call_oldstyle_macro",
 #  "x in @oldstyle",
 #  "x in @newstyle3")
+
 
 # Old style unhygienic escaping with esc()
 fl_eval(test_mod, :(
@@ -964,8 +995,7 @@ end == """
 MacroExpansionError while expanding @oldstyle_error in module Main.macro_test:
 @oldstyle_error
 └─────────────┘ ── Error expanding macro
-Caused by:
-Some error in old style macro"""
+Caused by: Some error in old style macro"""
 
 # Old-style macros returning non-Expr values
 fl_eval(test_mod, :(
@@ -1017,8 +1047,7 @@ end
     MacroExpansionError while expanding @sig_mismatch in module Main.macro_test:
     @sig_mismatch(1, 2, 3, 4)
     └───────────────────────┘ ── Error expanding macro
-    Caused by:
-    MethodError: no method matching var"@sig_mismatch"(""")
+    Caused by: MethodError: no method matching var"@sig_mismatch"(""")
 end
 
 @testset "old macros producing exotic expr heads (or are otherwise complex)" for edition in [JL_OLD_EDITION, JL_NEW_EDITION]
@@ -1476,7 +1505,6 @@ end
         @legacy_quote_to_syntax :(module $x end)
     end
     """) ≈ @ast_ [:module
-        VersionNumber(JL_NEW_EDITION)::value
         true::value
         "AA"::identifier
         [:block]
@@ -1972,8 +2000,7 @@ end
             @test occursin("Cols", result)
         end
 
-        # Should not access arg-map for local variables
-        # TODO: worth the special case?
+        # reassigning a named self argument should not change `@__FUNCTION__`
         jl_eval(test_mod, raw"""
             function f_thisfunction_argmap end
             function (f_thisfunction_argmap::typeof(f_thisfunction_argmap))()
@@ -1981,7 +2008,7 @@ end
                 @__FUNCTION__
             end
         """; edition=JL_OLD_EDITION)
-        @test_broken test_mod.f_thisfunction_argmap() ===
+        @test test_mod.f_thisfunction_argmap() ===
             test_mod.f_thisfunction_argmap
     end
 
@@ -2002,10 +2029,18 @@ end
 
     @test JuliaLowering.eval(test_mod, mac_st) === "goodfile"
 
-    # tolerate nothing
+    # tolerate nothing, falling back to the enclosing location
     mac_ex = Expr(:macrocall, Symbol("@srcfile"), nothing)
     mac_st = JuliaLowering.expr_to_est(mac_ex, LineNumberNode(1, "badfile"))
-    @test JuliaLowering.eval(test_mod, mac_st) == ""
+    @test JuliaLowering.eval(test_mod, mac_st) == "badfile"
+
+    # generator output is spliced in with Syntax provenance
+    jl_eval(test_mod, raw"""
+    @generated function gen_srcfile()
+        Expr(:macrocall, Symbol("@srcfile"), LineNumberNode(1, "goodfile"))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test JuliaLowering.include_string(test_mod, "gen_srcfile()") == "goodfile"
 end
 
 @testset "macro QuoteNode + inert behavior" begin
@@ -2031,15 +2066,6 @@ end
     # the following test needs to define this to be effective
     @test_throws UndefVarError JuliaLowering.include_string(test_mod, "invokelatest_target(1,2)")
     @test JuliaLowering.include_string(test_mod, "test_invokelatest()") === 3
-
-    for edition in (OLDEST_EDITION, JL_OLD_EDITION)
-        _version = jl_eval(test_mod,
-            "Base.Experimental.@VERSION";
-            edition
-        )
-        @test _version isa NamedTuple
-        @test _version.syntax == VersionNumber(edition)
-    end
 end
 
 # produces import/using in module that is `@eval`ed.
@@ -2116,7 +2142,7 @@ end
 @testset "@generated with several macros MWE" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
     @test jl_eval(test_mod, """begin
         @generated function gx_nt(x::NTuple{N}) where N
-            quote
+            @legacy_quote_to_syntax quote
                 s = 0
                 @inbounds begin
                     Base.Cartesian.@ntuple(\$N, i -> g_i) = x
@@ -2129,7 +2155,7 @@ end
     end"""; edition) == 3
     @test jl_eval(test_mod, """begin
         @generated function gx_nt(x::NTuple{N}) where N
-            quote
+            @legacy_quote_to_syntax quote
                 s = 0
                 @simd for j in 1:1
                     Base.Cartesian.@ntuple(\$N, i -> g_i) = x
@@ -2140,4 +2166,12 @@ end
         end
         gx_nt((1, 2))
     end"""; edition) == 3
+    @test jl_eval(test_mod, """begin
+        @generated function gx_inline_nt(x::NTuple{N}) where N
+            @legacy_quote_to_syntax quote
+                @inline Base.Cartesian.@ntuple(\$N, i -> x[i] + 1)
+            end
+        end
+        gx_inline_nt((1, 2))
+    end"""; edition) == (2, 3)
 end

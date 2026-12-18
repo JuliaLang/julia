@@ -33,7 +33,7 @@ end
 
 function scan_slot_def_use(nargs::Int, ci::CodeInfo, code::Vector{Any})
     nslots = length(ci.slotflags)
-    result = SlotInfo[SlotInfo() for i = 1:nslots]
+    result = SlotInfo[SlotInfo() for _ = 1:nslots]
     # Set defs for arguments
     for var in result[1:nargs]
         push!(var.defs, 0)
@@ -119,7 +119,7 @@ function fixemup!(@specialize(slot_filter), @specialize(rename_slot), ir::IRCode
     if isexpr(stmt, :isdefined)
         val = stmt.args[1]
         if isa(val, SlotNumber)
-            ssa, undef_ssa = rename_slot(val)
+            _ssa, undef_ssa = rename_slot(val)
             return undef_ssa
         end
         return stmt
@@ -636,6 +636,11 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
         end
         phiblocks = iterated_dominance_frontier(cfg, live, domtree)
         for block in phiblocks
+            # a catch block can also be a loop header; its φᶜ then merges every incoming value
+            if haskey(new_phic_nodes, block) &&
+               any(phic::NewPhiCNode2 -> slot_id(phic.slot) == idx, new_phic_nodes[block])
+                continue
+            end
             push!(phi_slots[block], idx)
             node = PhiNode()
             bbstate = sv.bb_states[block]
@@ -704,6 +709,24 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             end
 
             incoming_vals[slot] = Pair{Any, Any}(ssaval, undef_ssaval)
+        end
+        # an ordinary edge into a catch block (a loop back edge) feeds its φᶜ nodes through ϒ nodes
+        if haskey(new_phic_nodes, item) && pred != 0 && TryCatchRegion(pred, item) ∉ catch_entry_blocks
+            last_stmt = last(cfg.blocks[pred].stmts)
+            attach_after = !isterminator(code[last_stmt])
+            for (; slot, insert) in new_phic_nodes[item]
+                (; node, undef_node) = insert
+                (ival, idef) = incoming_vals[slot_id(slot)]
+                ivalundef = ival === UNDEF_TOKEN
+                Υ = NewInstruction(ivalundef ? UpsilonNode() : UpsilonNode(ival),
+                                   ivalundef ? Union{} : typ_for_val(ival, ci, ir, -1, sv.slottypes))
+                push!(node.values, NewSSAValue(insert_node!(ir, last_stmt, Υ, attach_after).id - length(ir.stmts)))
+                if undef_node !== nothing
+                    Υundef = NewInstruction(UpsilonNode(idef), Bool)
+                    push!(undef_node.values,
+                          NewSSAValue(insert_node!(ir, last_stmt, Υundef, attach_after).id - length(ir.stmts)))
+                end
+            end
         end
         (item in visited) && continue
         # Record phi_C nodes if necessary

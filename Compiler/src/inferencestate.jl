@@ -229,6 +229,7 @@ end
 const CACHE_MODE_NULL     = 0x00      # not cached, optimization optional
 const CACHE_MODE_GLOBAL   = 0x01 << 0 # cached globally, optimization required
 const CACHE_MODE_LOCAL    = 0x01 << 1 # cached locally, optimization required
+const CACHE_MODE_ROOT     = 0x01 << 2 # cached globally under the owner of `result.ci`, optimization required
 
 abstract type Handler end
 get_enter_idx(handler::Handler) = get_enter_idx_impl(handler)::Int
@@ -293,6 +294,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     ip::BitSet#=TODO BoundedMinPrioritySet=# # current active instruction pointers
     handler_info::Union{Nothing,HandlerInfo{TryCatchFrame}}
     ssavalue_uses::SSAUses # ssavalue sparsity and restart info
+    slot_defs::SSAUses # the statements that assign each slot (see `find_slot_defs`)
     # Per-basic-block entry state. `nothing` if the BB has not been analyzed yet.
     # Populated lazily during the main inference loop by `update_bbstate!`, which merges
     # the current exit state into each successor. Both the variable-type table and the
@@ -320,6 +322,8 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     pclimitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on currpc ssavalue
     limitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on return
     cycle_backedges::Vector{Tuple{InferenceState{I}, Int}} # call-graph backedges connecting from callee to caller
+    # limited results of callees, reusable for later calls made by this frame
+    limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
@@ -378,6 +382,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         stmt_info = CallInfo[ NoCallInfo() for _ = 1:nstmts ]
 
         nslots = length(src.slotflags)
+        slot_defs = find_slot_defs(code, nslots)
         slottypes = Vector{Any}(undef, nslots)
         bb_saw_latestworld = Bool[false for _ = 1:length(cfg.blocks)]
         bb_vartable1 = VarTable(undef, nslots)
@@ -403,6 +408,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
         cycle_backedges = Tuple{InferenceState{I},Int}[]
+        limited_results = nothing
         callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
         tasks = WorkThunk[]
 
@@ -429,8 +435,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
-            currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
-            tasks, pclimitations, limitations, cycle_backedges, callstack, parentid, frameid, cycleid,
+            currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
+            tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
+            parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,
             restrict_abstract_call_sites, cache_mode, insert_coverage,
@@ -663,15 +670,33 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
 end
 
 # check if coverage mode is enabled
-should_insert_coverage(mod::Module, debuginfo::DebugInfo) = should_instrument(mod, debuginfo, true)
+should_insert_coverage(mod::Module, debuginfo::DebugInfo) =
+    should_instrument(mod, debuginfo, true) && !is_coverage_excluded(debuginfo)
+
+# Images are instrumented for every path, so exclusions do not apply while generating one.
+# Allocation tracking relies on the same markers, so they stay while it is on.
+function is_coverage_excluded(debuginfo::DebugInfo)
+    (generating_output() || JLOptions().coverage_exclude == C_NULL || JLOptions().malloc_log != 0) && return false
+    file = debuginfo_file(debuginfo)
+    return file isa Symbol && ccall(:jl_is_file_coverage_excluded, Cint, (Any,), file) != 0
+end
+
+debuginfo_file(info::DebugInfo) = debuginfo_file(info.def)
+debuginfo_file(file::Symbol) = file
+debuginfo_file(m::Method) = m.file
+debuginfo_file(mi::MethodInstance) = debuginfo_file(mi.def)
+debuginfo_file(::Any) = nothing
 
 function should_instrument(mod::Module, debuginfo::DebugInfo, only_if_affects_optimizer::Bool=false)
     instrumentation_enabled(mod, only_if_affects_optimizer) && return true
     # an instrumented image covers every path (see instrumentation_enabled)
     generating_output() && return false
-    JLOptions().malloc_log == 3 || return false
-    # Path-specific allocation tracking: instrument methods with a matching source file.
-    return _should_instrument(debuginfo)
+    # Path-specific tracking: instrument methods with a matching source file.
+    if JLOptions().code_coverage == 3
+        is_user_module(mod) && _should_instrument(debuginfo, true) && return true
+    end
+    # allocations are only tracked in the outer method's file, so macro expansions do not count
+    return JLOptions().malloc_log == 3 && _should_instrument(debuginfo, false)
 end
 
 _should_instrument(loc::Symbol) = is_file_tracked(loc)
@@ -679,12 +704,18 @@ _should_instrument(loc::Method) = _should_instrument(loc.file)
 _should_instrument(loc::MethodInstance) = _should_instrument(loc.def)
 _should_instrument(::Module) = false
 _should_instrument(::Nothing) = false
-function _should_instrument(info::DebugInfo)
+function _should_instrument(info::DebugInfo, macros::Bool)
     linetable = info.linetable
     # a byte-precise linetable is a compressed `String` that carries no file
     # information of its own; only recurse into nested `DebugInfo`
-    linetable isa DebugInfo && _should_instrument(linetable) && return true
+    linetable isa DebugInfo && _should_instrument(linetable, macros) && return true
     _should_instrument(info.def) && return true
+    macros || return false
+    # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
+    for edge in info.edges
+        edge = edge::DebugInfo
+        edge.def isa Symbol && _should_instrument(edge, macros) && return true
+    end
     return false
 end
 
@@ -978,8 +1009,10 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
     end
     if output_tvar.lb === output_tvar.ub
         lb = output_tvar.lb
-        # `TypeVar` bounds are declared `Union{TypeVar, Type}`, so a pinned
-        # plain value (which would be egal-keyed and `Const`-able) cannot occur.
+        # `TypeVar` bounds are declared `Union{TypeVar, Type, TypeApp}`, where
+        # a `TypeApp` only occurs while a typegroup is defined (never in method
+        # signatures), so a pinned plain value (which would be egal-keyed and
+        # `Const`-able) cannot occur.
         @assert isa(lb, Union{Type, TypeVar})
         # A pinned TypeVar compares by identity (`==` is `===` for TypeVars),
         # but denotes a stable object only when it is free in `specTypes` (part
@@ -1072,7 +1105,6 @@ function sptypes_from_meth_instance(mi::MethodInstance)
     temp = sig
     for i = 1:nvals
         v = spvals[i]
-        undef = true
         # An `svec(inner, constrained)` marker from subtyping/intersection
         # means the sparam value is uncertain; `inner` is either the env
         # TypeVar (carrying identity and bounds) or a DataType with free
@@ -1401,9 +1433,6 @@ end
 
 add_curr_ssaflag!(sv::InferenceState, flag::UInt32) = sv.ssaflags[sv.currpc] |= flag
 add_curr_ssaflag!(sv::IRInterpretationState, flag::UInt32) = add_flag!(sv.ir.stmts[sv.curridx], flag)
-
-sub_curr_ssaflag!(sv::InferenceState, flag::UInt32) = sv.ssaflags[sv.currpc] &= ~flag
-sub_curr_ssaflag!(sv::IRInterpretationState, flag::UInt32) = sub_flag!(sv.ir.stmts[sv.curridx], flag)
 
 function merge_effects!(::AbstractInterpreter, caller::InferenceState, effects::Effects)
     if effects.effect_free === EFFECT_FREE_GLOBALLY

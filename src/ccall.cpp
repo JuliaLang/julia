@@ -45,6 +45,7 @@ extern "C" JL_DLLEXPORT jl_value_t *ijl_genericmemory_owner(jl_genericmemory_t *
 STATISTIC(EmittedCCalls, "Number of ccalls emitted");
 STATISTIC(DeferredCCallLookups, "Number of ccalls looked up at runtime");
 STATISTIC(LiteralCCalls, "Number of ccalls directly emitted through a pointer");
+STATISTIC(NativeCCalls, "Number of ccalls linked natively");
 STATISTIC(RetBoxedCCalls, "Number of ccalls that were retboxed");
 STATISTIC(SRetCCalls, "Number of ccalls that were marked sret");
 
@@ -56,6 +57,8 @@ GlobalVariable *jl_emit_RTLD_DEFAULT_var(Module *M)
 
 typedef struct {
     jl_value_t *gcroot[2];     // GC roots for strings [f_name, f_lib]
+
+    const jl_codegen_output_t::foreign_link_policy_t *link; // set if linked natively
 
     // Static name resolution (compile-time known)
     const char *f_name;        // static function name
@@ -377,6 +380,13 @@ public:
     virtual bool use_sret(jl_datatype_t *ty, LLVMContext &ctx) JL_CANSAFEPOINT = 0;
     virtual bool needPassByRef(jl_datatype_t *ty, AttrBuilder&, LLVMContext &ctx, Type* llvm_t) JL_CANSAFEPOINT = 0;
     virtual Type *preferred_llvm_type(jl_datatype_t *ty, bool isret, LLVMContext &ctx) const JL_CANSAFEPOINT = 0;
+    // Whether the caller must extend an integer argument of `nbits` to fill its
+    // register. Where it need not, the high bits are unspecified: a definition
+    // marked `zeroext` or `signext` would read them all the same.
+    virtual bool caller_extends_param(unsigned nbits, const Triple &TT) const { return false; }
+    // Likewise, whether the callee must extend an integer result of `nbits`.
+    // Where it must, the caller reads the high bits without extending again.
+    virtual bool callee_extends_return(unsigned nbits, const Triple &TT) const { return nbits <= 32; }
 };
 
 // Determine if object of bitstype ty maps to a native x86 SIMD type (__m128, __m256, or __m512) in C
@@ -535,6 +545,16 @@ static const std::string make_errmsg(const char *fname, int n, const char *err)
     return msg.str();
 }
 
+// How the ABI extends an integer of primitive type `t` to fill its register.
+static Attribute::AttrKind int_ext_attr(jl_value_t *t, const Triple &TT) JL_CANSAFEPOINT
+{
+    // RISC-V sign-extends anything stored in 4 bytes, the unsigned included.
+    if (TT.isRISCV64() && jl_datatype_size(t) == 4)
+        return Attribute::SExt;
+    bool issigned = jl_signed_type && jl_subtype(t, (jl_value_t*)jl_signed_type);
+    return issigned ? Attribute::SExt : Attribute::ZExt;
+}
+
 // Drop any inline_roots from a value before unboxing a single pointerfree
 // primitive out of it. If the value's compile-time type was a union, it may
 // carry inline_roots for a (pointerful) alternative even though the member being
@@ -640,7 +660,31 @@ static Value *julia_to_native(
     return slot;
 }
 
-static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl_value_t *arg) JL_CANSAFEPOINT
+// The native link of the foreign call with ID `id` (svec(owner, k[, convention]) or NULL),
+// or NULL if it is looked up at runtime
+// TODO: bind these in a link step instead, as for call_targets (see aot_link_output)
+static const jl_codegen_output_t::foreign_link_policy_t *native_link(jl_codectx_t &ctx, jl_value_t *id) JL_NOTSAFEPOINT
+{
+    auto &links = ctx.emission_context.foreign_link_policy;
+    if (links.empty() || id == nullptr)
+        return nullptr;
+    auto it = links.find({jl_svecref(id, 0), (size_t)jl_unbox_long(jl_svecref(id, 1))});
+    return it == links.end() ? nullptr : &it->second;
+}
+
+// Import a DLL symbol through its import address table entry (`__imp_<name>`). Data symbols
+// need this, and functions skip the import library's thunk.
+static void set_native_link_storage(jl_codectx_t &ctx, GlobalValue *GV,
+                                    const jl_codegen_output_t::foreign_link_policy_t &link) JL_NOTSAFEPOINT
+{
+    if (link.mode == jl_codegen_output_t::foreign_link_policy_t::Dynamic &&
+        ctx.emission_context.TargetTriple.isOSWindows() && GV->isDeclaration())
+        GV->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
+}
+
+// `id` is the ID of the `ccall` or `cglobal` (svec(owner, k[, convention])), or NULL
+static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl_value_t *arg,
+                                    jl_value_t *id) JL_CANSAFEPOINT
 {
     // Initialize all fields to safe defaults
     out.f_name = nullptr;
@@ -653,6 +697,13 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
 
     // Check if this is a tuple (normalized by julia-syntax.scm)
     if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_tuple_sym) {
+        // A native link gives the linker symbol, so skip the name and library lookup.
+        out.link = native_link(ctx, id);
+        if (out.link) {
+            out.f_name = out.link->symbol;
+            return;
+        }
+
         size_t nargs = jl_expr_nargs(arg);
         jl_array_t *tuple_args = ((jl_expr_t*)arg)->args;
 
@@ -714,16 +765,8 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
 
     // Handle Julia internal symbol lookup for static function names
     if (out.f_name != nullptr && out.f_lib_expr == nullptr) {
-        void *symaddr;
-        std::string iname("i");
-        iname += out.f_name;
-        if (jl_dlsym(jl_libjulia_internal_handle, iname.c_str(), &symaddr, 0, 0)) {
-            out.f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
-            out.f_name = jl_symbol_name(jl_symbol(iname.c_str()));
-        }
-        else {
+        if (!jl_dlfind_internal(&out.f_lib, &out.f_name))
             out.f_lib = jl_dlfind(out.f_name);
-        }
     }
 }
 
@@ -734,14 +777,28 @@ static jl_cgval_t emit_runtime_call(jl_codectx_t &ctx, JL_I::intrinsic f, ArrayR
 static jl_cgval_t emit_cglobal(jl_codectx_t &ctx, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
     ++EmittedCGlobals;
-    assert(nargs == 1);
+    assert(nargs == 1 || nargs == 2); // (target[, id])
     jl_value_t *arg = args[0];
     if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_tuple_sym) {
         // Name lookup form
         native_sym_arg_t sym = {};
         JL_GC_PUSH2(&sym.gcroot[0], &sym.gcroot[1]);
-        interpret_foreignsymbol(ctx, sym, arg);
-        Value *res = runtime_sym_lookup(ctx, sym, ctx.f);
+        interpret_foreignsymbol(ctx, sym, arg, nargs == 2 ? jl_quotenode_value(args[1]) : NULL);
+        Value *res;
+        if (auto *link = sym.link) {
+            // the symbol itself, for the system linker to resolve
+            assert(sym.f_name != nullptr); // set from `link` by interpret_foreignsymbol
+            GlobalValue *GV = jl_Module->getNamedValue(sym.f_name);
+            if (GV == nullptr)
+                GV = new GlobalVariable(*jl_Module, getInt8Ty(ctx.builder.getContext()),
+                                        /*isConstant=*/false, GlobalVariable::ExternalLinkage,
+                                        nullptr, sym.f_name);
+            set_native_link_storage(ctx, GV, *link);
+            res = GV;
+        }
+        else {
+            res = runtime_sym_lookup(ctx, sym, ctx.f);
+        }
         JL_GC_POP();
         return mark_julia_type(ctx, res, false, (jl_value_t*)jl_voidpointer_type);
     } else {
@@ -1134,8 +1191,14 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     // copy module properties that should always match
     Mod->setTargetTriple(jl_Module->getTargetTriple());
     Mod->setDataLayout(jl_Module->getDataLayout());
-    Mod->setStackProtectorGuard(jl_Module->getStackProtectorGuard());
-    Mod->setOverrideStackAlignment(jl_Module->getOverrideStackAlignment());
+    // `Module::setStackProtectorGuard` and `Module::setOverrideStackAlignment` add the flag
+    // even when it's already set, replace it instead
+    Mod->setModuleFlag(Module::Error, "stack-protector-guard",
+                       MDString::get(Mod->getContext(), jl_Module->getStackProtectorGuard()));
+    Mod->setModuleFlag(Module::Error, "override-stack-alignment",
+                       ConstantAsMetadata::get(ConstantInt::get(
+                           Type::getInt32Ty(Mod->getContext()),
+                           jl_Module->getOverrideStackAlignment())));
 
     // verify the definition
     Function *def = Mod->getFunction(ir_name);
@@ -1148,6 +1211,8 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
         return jl_cgval_t();
     }
     def->setLinkage(GlobalVariable::LinkOnceODRLinkage);
+    // Mark the llvmcall body so image generation can recognize it as a helper.
+    def->addFnAttr("julia.llvmcall");
 
     // generate a call
     FunctionType *decl_typ = FunctionType::get(rettype, argtypes, def->isVarArg());
@@ -1211,7 +1276,7 @@ public:
     SmallVector<Type*, 0> fargt_sig; // vector of ABI coercion types for call signature
     SmallVector<bool, 0> fargt_isboxed; // vector of whether the llvm output type is a Julia-box for each argument
     SmallVector<bool, 0> byRefList; // vector of "byref" parameters
-    AttributeList attributes; // vector of function call site attributes
+    AttributeList attributes; // vector of function call site (or cfunction definition) attributes
     Type *lrt; // input parameter of the llvm return type (from julia_struct_to_llvm)
     bool retboxed; // input parameter indicating whether lrt is jl_value_t*
     bool gc_safe; // input parameter indicating whether the call is safe to execute concurrently to GC
@@ -1220,6 +1285,7 @@ public:
     std::string err_msg;
     CallingConv::ID cc; // calling convention ABI
     bool llvmcall;
+    bool cfunction; // whether this describes a definition, rather than a call site
     jl_svec_t *at; // svec of julia argument types
     jl_value_t *rt; // julia return type
     jl_unionall_t *unionall_env; // UnionAll environment for `at` and `rt`
@@ -1227,14 +1293,14 @@ public:
     size_t nreqargs; // number of required arguments in ccall function definition
     jl_codegen_output_t *ctx;
 
-    function_sig_t(const char *fname, Type *lrt, jl_value_t *rt, bool retboxed, bool gc_safe, jl_svec_t *at, jl_unionall_t *unionall_env, size_t nreqargs, CallingConv::ID cc, bool llvmcall, jl_codegen_output_t *ctx) JL_CANSAFEPOINT
+    function_sig_t(Type *lrt, jl_value_t *rt, bool retboxed, bool gc_safe, jl_svec_t *at, jl_unionall_t *unionall_env, size_t nreqargs, CallingConv::ID cc, bool llvmcall, bool cfunction, jl_codegen_output_t *ctx) JL_CANSAFEPOINT
       : lrt(lrt), retboxed(retboxed), gc_safe(gc_safe),
-        prt(NULL), sret(0), cc(cc), llvmcall(llvmcall),
+        prt(NULL), sret(0), cc(cc), llvmcall(llvmcall), cfunction(cfunction),
         at(at), rt(rt), unionall_env(unionall_env),
         nccallargs(jl_svec_len(at)), nreqargs(nreqargs),
         ctx(ctx)
     {
-        err_msg = generate_func_sig(fname);
+        err_msg = generate_func_sig();
     }
 
     FunctionType *functype(LLVMContext &ctxt) const {
@@ -1254,7 +1320,7 @@ public:
             const jl_cgval_t *cancel_guard) const JL_CANSAFEPOINT; // NULL, or (fn, state)
 
 private:
-std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
+std::string generate_func_sig() JL_CANSAFEPOINT
 {
     assert(rt && !jl_is_abstract_ref_type(rt));
 
@@ -1313,24 +1379,7 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
         else {
             t = _julia_struct_to_llvm(ctx, LLVMCtx, tti, &isboxed, llvmcall);
             if (t == getVoidTy(LLVMCtx)) {
-                return make_errmsg(fname, i + 1, " type doesn't correspond to a C type");
-            }
-            if (jl_is_primitivetype(tti) && t->isIntegerTy()) {
-                // see pull req #978. need to annotate signext/zeroext for
-                // small integer arguments. Small means narrower than 32 bits,
-                // as for `_BitInt(N)` in C, although `sizeof` rounds up to 4.
-                jl_datatype_t *bt = (jl_datatype_t*)tti;
-                if (jl_datatype_size(bt) == 4 && ctx->TargetTriple.isRISCV64()) {
-                    // RISC-V sign-extends all 32-bit arguments to XLEN, and clang
-                    // counts any type stored in 4 bytes as 32-bit here.
-                    ab.addAttribute(Attribute::SExt);
-                }
-                else if (jl_datatype_nbits(bt) < 32) {
-                    if (jl_signed_type && jl_subtype(tti, (jl_value_t*)jl_signed_type))
-                        ab.addAttribute(Attribute::SExt);
-                    else
-                        ab.addAttribute(Attribute::ZExt);
-                }
+                return make_errmsg(cfunction ? "cfunction" : "ccall", i + 1, " type doesn't correspond to a C type");
             }
         }
 
@@ -1358,24 +1407,35 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
                 pat = t;
         }
 
+        bool promoted = false;
         if (!byRef && nreqargs > 0 && i >= nreqargs) { // TODO: handle byRef case too?
             // The C vararg ABI says that small types must get widened,
             // but we don't really want to expect the user to know that,
             // so attempt to do that coercion here
             if (!llvmcall && cc == CallingConv::C) {
-                if (pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8)
+                if (pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8) {
                     pat = getInt32Ty(lrt->getContext());
+                    promoted = true;
+                }
                 // Default argument promotion does not widen `_Float16` or `__bf16`.
                 if (pat->isFloatTy())
                     pat = getDoubleTy(lrt->getContext());
-                ab.removeAttribute(Attribute::SExt);
-                ab.removeAttribute(Attribute::ZExt);
-                if (ctx->TargetTriple.isRISCV64() && pat->isIntegerTy() &&
-                        pat->getPrimitiveSizeInBits() <= 32) {
-                    // RISC-V applies the same XLEN extension to variadic integers.
-                    ab.addAttribute(Attribute::SExt);
-                }
             }
+        }
+
+        if (promoted) {
+            // The promoted value is an `int`, which some ABIs extend in turn.
+            if (abi->caller_extends_param(32, ctx->TargetTriple))
+                ab.addAttribute(Attribute::SExt);
+        }
+        else if (jl_is_primitivetype(tti) && t->isIntegerTy()) {
+            // see pull req #978. A call site may always extend an integer
+            // narrower than 32 bits (as for `_BitInt(N)` in C, although `sizeof`
+            // rounds up to 4), and must where the ABI says so, but a definition
+            // may rely only on what the ABI requires of its callers.
+            unsigned nbits = jl_datatype_nbits((jl_datatype_t*)tti);
+            if (abi->caller_extends_param(nbits, ctx->TargetTriple) || (!cfunction && nbits < 32))
+                ab.addAttribute(int_ext_attr(tti, ctx->TargetTriple));
         }
 
         byRefList.push_back(byRef);
@@ -1390,17 +1450,9 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
     // If return value is boxed it must be non-null.
     if (retboxed)
         RetAttrs = RetAttrs.addAttribute(LLVMCtx, Attribute::NonNull);
-    else if (ctx->TargetTriple.isRISCV64() && rt != jl_bottom_type &&
-             jl_is_primitivetype(rt) && lrt->isIntegerTy()) {
-        // RISC-V returns integers as if passed as the first named argument.
-        size_t sz = jl_datatype_size(rt);
-        if (sz < 4) {
-            bool issigned = jl_signed_type && jl_subtype(rt, (jl_value_t*)jl_signed_type);
-            RetAttrs = RetAttrs.addAttribute(LLVMCtx, issigned ? Attribute::SExt : Attribute::ZExt);
-        }
-        else if (sz == 4) {
-            RetAttrs = RetAttrs.addAttribute(LLVMCtx, Attribute::SExt);
-        }
+    else if (!llvmcall && !sret && jl_is_primitivetype(rt) && prt->isIntegerTy() &&
+             abi->callee_extends_return(jl_datatype_nbits((jl_datatype_t*)rt), ctx->TargetTriple)) {
+        RetAttrs = RetAttrs.addAttribute(LLVMCtx, int_ext_attr(rt, ctx->TargetTriple));
     }
     if (rt == jl_bottom_type)
         FnAttrs = FnAttrs.addAttribute(LLVMCtx, Attribute::NoReturn);
@@ -1523,7 +1575,7 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
 const int fc_args_start = 6;
 
 // Expr(:foreigncall, pointer, rettype, (argtypes...), nreq,
-//      [cconv | (cconv, effects, gc_safe[, cancel_guard])], args..., roots...)
+//      convention or svec(owner, k, convention), args..., roots...)
 // With cancel_guard set, the first two args are (handler_fn::Ptr{Cvoid},
 // state::Ptr{Cvoid}) - the cancellation guard published around the call -
 // and are not passed to the C function (see `@ccall cancel_handler=`).
@@ -1537,6 +1589,11 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     size_t nreqargs = jl_unbox_long(args[4]); // if vararg
     assert(jl_is_quotenode(args[5]));
     jl_value_t *jlcc = jl_quotenode_value(args[5]);
+    jl_value_t *id = NULL;
+    if (jl_is_svec(jlcc)) {
+        id = jlcc;
+        jlcc = jl_svecref(jlcc, 2);
+    }
     jl_sym_t *cc_sym = NULL;
     bool gc_safe = false;
     bool cancel_guard = false;
@@ -1557,11 +1614,13 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     bool llvmcall = false;
     std::tie(cc, llvmcall) = convert_cconv(cc_sym);
 
-    interpret_foreignsymbol(ctx, symarg, args[1]);
+    interpret_foreignsymbol(ctx, symarg, args[1], id);
     const char *&f_name = symarg.f_name;
     const char *&f_lib = symarg.f_lib;
 
-    auto _is_libjulia_func = [&f_lib, &f_name] (StringRef name) {
+    auto _is_libjulia_func = [&f_lib, &f_name, &symarg] (StringRef name) {
+        if (symarg.link)
+            return false; // emit the requested call even for names like memcpy
         if (f_lib) {
             if ((f_lib == JL_EXE_LIBNAME) || // preventing invalid pointer access
                 (f_lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME) ||
@@ -1676,9 +1735,9 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     }
     if (rt != args[2] && rt != (jl_value_t*)jl_any_type)
         jl_temporary_root(ctx, rt);
-    function_sig_t sig("ccall", lrt, rt, retboxed, gc_safe,
+    function_sig_t sig(lrt, rt, retboxed, gc_safe,
                        (jl_svec_t*)at, unionall, nreqargs,
-                       cc, llvmcall, &ctx.emission_context);
+                       cc, llvmcall, /*cfunction*/false, &ctx.emission_context);
     for (size_t i = 0; i < nccallargs; i++) {
         jl_value_t *tti = jl_svecref(at, i);
         if (jl_is_abstract_ref_type(tti)) {
@@ -1710,18 +1769,22 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         Value *retval;
         if (isboxed) {
             retval = boxed(ctx, argv[0]);
-            retval = emit_pointer_from_objref(ctx, retval /*T_prjlvalue*/);
-        }
-        else if (tti == (jl_value_t*)jl_voidpointer_type) {
-            retval = emit_unbox(ctx, largty, voidpointer_update(ctx, argv[0], make_errmsg("ccall", 1, "")));
+            if (!retboxed)
+                retval = emit_pointer_from_objref(ctx, retval /*T_prjlvalue*/);
         }
         else {
-            retval = emit_unbox(ctx, largty, update_julia_type(ctx, argv[0], tti));
+            if (tti == (jl_value_t*)jl_voidpointer_type)
+                retval = emit_unbox(ctx, largty, voidpointer_update(ctx, argv[0], make_errmsg("ccall", 1, "")));
+            else
+                retval = emit_unbox(ctx, largty, update_julia_type(ctx, argv[0], tti));
+            // retval is now an untracked jl_value_t*
+            if (retboxed) {
+                if (retval->getType()->isIntegerTy()) // the argument was declared as an integer
+                    retval = emit_inttoptr(ctx, retval, ctx.types().T_ptr);
+                // the object has to be alive here, and is rooted through the result from here on
+                retval = emit_pointer_to_objref(ctx, retval);
+            }
         }
-        // retval is now an untracked jl_value_t*
-        if (retboxed)
-            // WARNING: this addrspace cast necessarily implies that the value is rooted elsewhere!
-            retval = ctx.builder.CreateAddrSpaceCast(retval, ctx.types().T_prjlvalue);
         JL_GC_POP();
         return mark_or_box_ccall_result(ctx, retval, retboxed, rt, unionall, static_rt);
     }
@@ -1873,7 +1936,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
             ConstantInt::get(in_pure_callback->getType(), 0));
 
         Value *world_counter = emit_world_counter_load(ctx);
-        Value *ret = ctx.builder.CreateSelect(cond, world_counter, ConstantInt::get(ctx.types().T_size, ~(size_t)0));
+        Value *ret = ctx.builder.CreateSelect(cond, world_counter, Constant::getAllOnesValue(ctx.types().T_size));
         return mark_or_box_ccall_result(ctx, ret, retboxed, rt, unionall, static_rt);
     }
     else if (is_libjulia_func(jl_gc_disable_finalizers_internal)
@@ -2201,6 +2264,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // keep this close to the function call, so that the compiler can
     // optimize the global pointer load in the common case
     Value *llvmf;
+    bool native = false;
     if (llvmcall) {
         ++EmittedLLVMCalls;
         if (symarg.f_name == NULL) {
@@ -2271,6 +2335,16 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         if (symarg.f_name == nullptr)
             emit_error(ctx, "ccall: Had name expression, but symbol lookup was disabled");
         llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
+    }
+    else if (auto *link = symarg.link) {
+        // a direct call, for the system linker to resolve
+        ++NativeCCalls;
+        llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
+        if (auto *F = dyn_cast<Function>(llvmf); F && F->isDeclaration()) {
+            F->setCallingConv(cc);
+            set_native_link_storage(ctx, F, *link);
+        }
+        native = true;
     }
     else {
         ++DeferredCCallLookups;
@@ -2345,6 +2419,9 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             argvals,
             bundles);
     ((CallInst*)ret)->setAttributes(attributes);
+    // opaque to LLVM, like a call through a looked-up pointer
+    if (native)
+        ret->addFnAttr(Attribute::NoBuiltin);
 
     if (cancel_guard) {
         // Unpublish the handler slot. (The cancellation LLVM pass does not
@@ -2410,7 +2487,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
                 auto resultTy = result->getType();
                 size_t rtsz = jl_datatype_size(rt);
-                if (DL.getTypeStoreSize(resultTy) > rtsz) {
+                if (rtsz == 0) {
+                    // a field-less type returns `void`, so there is nothing to copy
+                }
+                else if (DL.getTypeStoreSize(resultTy) > rtsz) {
                     // ARM and AArch64 can use a LLVM type larger than the julia type.
                     // When this happens, cast through memory.
                     auto slot = emit_static_alloca(ctx, resultTy, boxalign);

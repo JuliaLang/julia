@@ -169,7 +169,6 @@ typedef struct {
     // ordered list of CodeInstances emitted for this image, in the order they
     // were presented in `codeinfos`; consumed by staticdata.c to rewrite each
     // MethodInstance's `cache` field into a `next`-linked list
-    SmallVector<jl_code_instance_t*, 0> jl_ci_order;
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
@@ -205,24 +204,6 @@ jl_get_llvm_cis_impl(void *native_code, size_t *num_elements, jl_code_instance_t
     for (auto &ci : map) {
         data[i++] = ci.first;
     }
-}
-
-// get the ordered list of CodeInstances that were emitted for this image, in
-// the order they appeared in `codeinfos`. staticdata.c uses this to rewrite the
-// `cache` field of each MethodInstance into a `next`-linked list.
-extern "C" JL_DLLEXPORT_CODEGEN void
-jl_get_llvm_mi_cache_order_impl(void *native_code, size_t *num_elements, jl_code_instance_t **data)
-{
-    jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
-    auto &order = desc->jl_ci_order;
-
-    if (data == NULL) {
-        *num_elements = order.size();
-        return;
-    }
-
-    assert(*num_elements == order.size());
-    memcpy(data, order.data(), *num_elements * sizeof(jl_code_instance_t *));
 }
 
 // get the list of global variables managed by the compiler
@@ -273,6 +254,25 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_get_llvm_external_fns_impl(void *native_
     assert(*num_elements == external_map.size());
     memcpy((void *)data, (const void *)external_map.data(),
            *num_elements * sizeof(jl_code_instance_t *));
+}
+
+// true if there is no code to put in a native image
+extern "C" JL_DLLEXPORT_CODEGEN int jl_native_code_is_empty_impl(void *native_code)
+{
+    jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
+    if (!desc->jl_fvar_map.empty() || !desc->jl_sysimg_gvars.empty() ||
+        !desc->jl_external_to_llvm.empty() || !desc->jl_coverage_entries.empty())
+        return 0;
+    bool empty = true;
+    desc->TSM_ref->withModuleDo([&](Module &M) {
+        for (auto &F : M.functions()) {
+            if (!F.isDeclaration()) {
+                empty = false;
+                break;
+            }
+        }
+    });
+    return empty;
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -499,20 +499,17 @@ static void record_method_roots(egal_set &method_roots, jl_method_instance_t *mi
     JL_UNLOCK(&m->writelock);
 }
 
-static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots) JL_CANSAFEPOINT
+static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots, int reuse_method_roots) JL_CANSAFEPOINT
 {
     for (size_t i = 0; i < jl_array_dim0(out.temporary_roots); i++) {
         jl_value_t *val = jl_array_ptr_ref(out.temporary_roots, i);
         auto ref = out.global_targets.find((void*)val);
         if (ref == out.global_targets.end())
             continue;
-        auto get_global_root = [val, &method_roots]() JL_CANSAFEPOINT {
+        auto get_global_root = [val, &method_roots, reuse_method_roots]() JL_CANSAFEPOINT {
             if (jl_is_globally_rooted(val))
                 return val;
-            // `--trim` / `--strip-ir` drop all method roots in the serializer
-            // under the assumption that they root only objects for compressed
-            // IR so any roots for codegen must be stored separately
-            if (!(jl_options.trim || jl_options.strip_ir)) {
+            if (reuse_method_roots) {
                 jl_value_t *mval = method_roots.get(val);
                 if (mval)
                     return mval;
@@ -645,64 +642,36 @@ static bool canPartition(const Function &F)
            !F.hasFnAttribute(Attribute::InlineHint);
 }
 
+// Each shard can keep its own copy of a call-only helper unless the image
+// needs a shared address for a relocation slot or a function-table entry.
+static bool isHelper(const Function &F)
+{
+    return isCallOnlyHelper(F) &&
+           !F.hasFnAttribute("julia.mv.reloc") && !F.hasFnAttribute("julia.mv.fvar");
+}
+
+namespace {
+struct jl_aot_params_t {
+    int reuse_method_roots;
+    jl_array_t *foreign_link_policy; // svec(owner, k, symbol, mode) per foreign call linked natively, or NULL
+};
+} // namespace
+
+static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
+                             const jl_cgparams_t *cgparams, int external_linkage,
+                             const jl_aot_params_t &params) JL_CANSAFEPOINT;
+
 // this builds the object file portion of the sysimage files for fast startup
 // `external_linkage` create linkages between pkgimages.
+// `foreign_link_policy` lists the foreign calls to link natively, as svec(owner, k, symbol, mode)
+// with mode `:dynamic` or `:static`. Other foreign calls are looked up at runtime.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_create_native_impl(LLVMOrcThreadSafeModuleRef llvmmod, int trim, int external_linkage, size_t world,
-                           jl_array_t *mod_array, jl_array_t *worklist, int all, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis)
+void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
+                            jl_array_t *foreign_link_policy)
 {
-    JL_TIMING(INFERENCE, INFERENCE);
-    auto ct = jl_current_task;
-    if (!jl_compile_and_emit_func) {
-        jl_error("inference not available for generating compiled output");
-    }
-    bool timed = (ct->reentrant_timing & 1) == 0;
-    if (timed)
-        ct->reentrant_timing |= 1;
-    uint64_t compiler_start_time = 0;
-    uint8_t measure_compile_time_enabled = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled);
-    if (measure_compile_time_enabled)
-        compiler_start_time = jl_hrtime();
-
-    jl_value_t **fargs;
-    JL_GC_PUSHARGS(fargs, 9);
-#ifdef _P64
-    jl_value_t *jl_array_ulong_type = jl_array_uint64_type;
-#else
-    jl_value_t *jl_array_ulong_type = jl_array_uint32_type;
-#endif
-    jl_array_t *worlds = jl_alloc_array_1d(jl_array_ulong_type, 2);
-    fargs[0] = jl_compile_and_emit_func;
-    fargs[1] = (jl_value_t*)worlds;
-    jl_array_data(worlds, size_t)[0] = jl_typeinf_world;
-    int compiler_world = 1;
-    if (trim || jl_array_data(worlds, size_t)[0] == 0 || jl_array_data(worlds, size_t)[0] == world || external_linkage)
-        compiler_world = 0;
-    jl_array_data(worlds, size_t)[compiler_world] = world; // might overwrite previous
-    worlds->dimsize[0] = 1 + compiler_world;
-    fargs[2] = jl_box_uint8(trim);
-    fargs[3] = jl_box_bool(external_linkage);
-    fargs[4] = worklist ? (jl_value_t*)worklist : jl_nothing; // worklist (or nothing)
-    fargs[5] = mod_array ? (jl_value_t*)mod_array : jl_nothing; // mod_array (or nothing)
-    fargs[6] = jl_box_bool(all);
-    fargs[7] = (jl_value_t*)module_init_order; // module_init_order
-    fargs[8] = ext_foreign_cis ? (jl_value_t*)ext_foreign_cis : jl_nothing; // ext_foreign_cis (or nothing)
-    size_t last_age = ct->world_age;
-    ct->world_age = jl_typeinf_world;
-    fargs[0] = jl_apply(fargs, 9);
-    fargs[1] = fargs[2] = fargs[3] = fargs[4] = fargs[5] = fargs[6] = fargs[7] = fargs[8] = NULL;
-    ct->world_age = last_age;
-    // the bridge returns svec(codeinfos, ci_order): the interleaved
-    // CodeInstance/CodeInfo work list to emit, and the ordered CodeInstances to
-    // store in the method caches of the output image
-    jl_value_t *result = fargs[0];
-    assert(jl_is_svec(result) && jl_svec_len(result) == 2);
-    jl_value_t *codeinfos = jl_svecref(result, 0);
-    jl_value_t *ci_order = jl_svecref(result, 1);
-    JL_TYPECHK(jl_create_native, array_any, codeinfos);
-    JL_TYPECHK(jl_create_native, array_any, ci_order);
-    auto data = (jl_native_code_desc_t *)jl_emit_native((jl_array_t*)codeinfos, (jl_array_t*)ci_order, llvmmod, NULL, external_linkage ? 1 : 0);
-    JL_GC_POP();
+    uint64_t start = jl_typeinf_timing_begin();
+    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0,
+                                                         {reuse_method_roots, foreign_link_policy});
 
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
@@ -741,13 +710,7 @@ void *jl_create_native_impl(LLVMOrcThreadSafeModuleRef llvmmod, int trim, int ex
         }
     });
 
-    if (timed) {
-        if (measure_compile_time_enabled) {
-            auto end = jl_hrtime();
-            jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, end - compiler_start_time);
-        }
-        ct->reentrant_timing &= ~1ull;
-    }
+    jl_typeinf_timing_end(start, 0);
     return data;
 }
 
@@ -939,31 +902,32 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 }
 
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
-                                      jl_array_t *ci_order, const jl_cgparams_t *cgparams,
-                                      int external_linkage) JL_CANSAFEPOINT
+                                      const jl_cgparams_t *cgparams,
+                                      int external_linkage, const jl_aot_params_t &params) JL_CANSAFEPOINT
 {
     jl_cgparams_t target_cgparams = *cgparams;
     target_cgparams.sanitize_memory = jl_options.target_sanitize_memory;
     target_cgparams.sanitize_thread = jl_options.target_sanitize_thread;
     target_cgparams.sanitize_address = jl_options.target_sanitize_address;
     auto &out = *data->out;
-    // record the caller-provided ordering of CodeInstances to store in the
-    // image's method caches (see jl_get_llvm_mi_cache_order / jl_rewrite_mi_caches)
-    if (ci_order) {
-        size_t nci = jl_array_nrows(ci_order);
-        data->jl_ci_order.reserve(nci);
-        for (size_t k = 0; k < nci; k++) {
-            jl_value_t *ci = jl_array_ptr_ref(ci_order, k);
-            assert(jl_is_code_instance(ci));
-            data->jl_ci_order.push_back((jl_code_instance_t*)ci);
-        }
-    }
     // compile all methods for the current world and type-inference world
     DenseMap<jl_code_instance_t *, jl_code_info_t *> ci_infos;
     egal_set method_roots;
     out.params = &target_cgparams;
     assert(out.imaging_mode); // `_imaging_mode` controls if broken features like code-coverage are disabled
     out.external_linkage = external_linkage;
+    if (params.foreign_link_policy != nullptr) {
+        jl_sym_t *static_sym = jl_symbol("static");
+        for (size_t i = 0; i < jl_array_nrows(params.foreign_link_policy); i++) {
+            jl_svec_t *link = (jl_svec_t*)jl_array_ptr_ref(params.foreign_link_policy, i);
+            size_t k = jl_unbox_long(jl_svecref(link, 1));
+            jl_sym_t *mode_sym = (jl_sym_t*)jl_svecref(link, 3);
+            assert(mode_sym == static_sym || mode_sym == jl_symbol("dynamic"));
+            auto mode = mode_sym == static_sym ? jl_codegen_output_t::foreign_link_policy_t::Static
+                                               : jl_codegen_output_t::foreign_link_policy_t::Dynamic;
+            out.foreign_link_policy[{jl_svecref(link, 0), k}] = {mode, jl_symbol_name((jl_sym_t*)jl_svecref(link, 2))};
+        }
+    }
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
@@ -1014,8 +978,9 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     aot_link_output(out);
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
-    aot_optimize_roots(out, method_roots);
+    aot_optimize_roots(out, method_roots, params.reuse_method_roots);
     out.temporary_roots = nullptr;
+    out.foreign_link_policy.clear();
     out.temporary_roots_set.clear();
     ci_infos.clear();
     JL_GC_POP();
@@ -1069,7 +1034,14 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 // also be used by extern consumers like GPUCompiler.jl to obtain a module containing
 // all reachable & inferrrable functions.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_emit_native_impl(jl_array_t *codeinfos, jl_array_t *ci_order, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
+void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
+{
+    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1, nullptr});
+}
+
+static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
+                             const jl_cgparams_t *cgparams, int external_linkage,
+                             const jl_aot_params_t &params) JL_CANSAFEPOINT
 {
     JL_TIMING(NATIVE_AOT, NATIVE_Create);
     ++CreateNativeCalls;
@@ -1091,7 +1063,7 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, jl_array_t *ci_order, LLVMOrcTh
 
     data->TSM_ref->withModuleDo([&](Module &M) JL_CANSAFEPOINT {
         data->out = std::make_unique<jl_codegen_output_t>(M);
-        jl_emit_native_to_output(data, codeinfos, ci_order, cgparams, external_linkage);
+        jl_emit_native_to_output(data, codeinfos, cgparams, external_linkage, params);
     });
 
     return (void *)data;
@@ -1113,6 +1085,11 @@ static void reportWriterError(const ErrorInfoBase &E)
 
 static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT)
 {
+    // Leave an existing `name` alone: it was referenced on purpose, and creating
+    // another would give a dead `name.1` instead.
+    if (M.getFunction(name))
+        return;
+
     Function *target = M.getFunction(alias);
     if (!target) {
         target = Function::Create(FT, Function::ExternalLinkage, alias, M);
@@ -1356,12 +1333,16 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
             }
         } else {
             // Local global values are not partitioned
+            if (GV.hasLocalLinkage())
+                continue;
             if (!GVNames.count(GV.getName())) {
                 bad = true;
                 dbgs() << "Global " << GV << " not in any partition\n";
             }
             for (ConstantUses<GlobalValue> uses(const_cast<GlobalValue*>(&GV), const_cast<Module&>(M)); !uses.done(); uses.next()) {
                 auto val = uses.get_info().val;
+                if (val->hasLocalLinkage())
+                    continue;
                 if (!GVNames.count(val->getName())) {
                     bad = true;
                     dbgs() << "Global " << val->getName() << " used by " << GV.getName() << ", which is not in any partition\n";
@@ -1453,6 +1434,10 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
         // assigned round-robin once the code partitions are settled.
         if (isCoverageCounter(G))
             continue;
+        if (auto F = dyn_cast<Function>(&G)) {
+            if (isHelper(*F) && !fvars.count(F))
+                continue;
+        }
         // Currently ccallable global aliases have extern linkage, we only want to make the
         // internally linked functions/global variables extern+hidden
         if (G.hasLocalLinkage()) {
@@ -1473,10 +1458,9 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
             auto val = uses.get_info().val;
             auto idx = partitioner.node_map.find(val);
             if (idx == partitioner.node_map.end()) {
-                // only coverage counters are deliberately left out of the
-                // partitioning above; anything else is a global that
-                // partitionModule failed to account for
-                assert(isCoverageCounter(*val) && "unpartitioned global that is not a coverage counter");
+                // Coverage counters get a partition later. Call-only helpers stay
+                // local to each shard.
+                assert((isCoverageCounter(*val) || val->hasLocalLinkage()) && "unpartitioned global that is not a coverage counter");
                 continue;
             }
             partitioner.merge(i, idx->second);
@@ -1663,6 +1647,7 @@ static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
 
 static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_)
 {
+    jl_fpctrl_default_scope fpctrl_scope;
     raw_svector_ostream OS(buf);
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
@@ -1767,6 +1752,19 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                     FunctionType::get(Type::getBFloatTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
             injectCRTAlias(M, "__truncdfbf2", "julia__truncdfbf2",
                     FunctionType::get(Type::getBFloatTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+
+#ifdef _OS_WINDOWS_
+            // `llvm.fma` lowers to a libcall to fma/fmaf without hardware FMA, and the
+            // mingw copies the linker would otherwise find are not correctly rounded.
+            // Bind those libcalls to the local definitions, which forward to
+            // libjulia-internal, as the JIT does with its aliases in jitlayers.cpp.
+            Type *DoubleTy = Type::getDoubleTy(M.getContext());
+            Type *FloatTy = Type::getFloatTy(M.getContext());
+            injectCRTAlias(M, "fma", "julia_fma",
+                    FunctionType::get(DoubleTy, {DoubleTy, DoubleTy, DoubleTy}, false));
+            injectCRTAlias(M, "fmaf", "julia_fmaf",
+                    FunctionType::get(FloatTy, {FloatTy, FloatTy, FloatTy}, false));
+#endif // _OS_WINDOWS_
         }
         timers.optimize.stopTimer();
     }
@@ -2769,7 +2767,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                 jl_value_t *mi = jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
                 if (mi == jl_nothing)
                     continue;
-                jl_code_instance_t *codeinst = jl_type_infer((jl_method_instance_t*)mi, latestworld, SOURCE_MODE_NOT_REQUIRED, jl_options.trim);
+                jl_code_instance_t *codeinst = jl_type_infer((jl_method_instance_t*)mi, latestworld, SOURCE_MODE_NOT_REQUIRED);
                 if (codeinst == nullptr || output.ci_funcs.count(codeinst))
                     continue;
                 jl_emit_codedecls(output, codeinst);

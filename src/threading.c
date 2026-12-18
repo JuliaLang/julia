@@ -83,7 +83,6 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
-#ifdef _OS_DARWIN_
     jl_task_t *ct = jl_get_current_task();
     if (ct != NULL && ct->ptls) {
         if (sr == NULL)
@@ -92,7 +91,6 @@ JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
         if (sr == NULL)
             return;
     }
-#endif
     pthread_setspecific(jl_safe_restore_key, (void*)sr);
 }
 #endif
@@ -187,6 +185,9 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
     SAVE_ERRNO;
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct->ptls)
+        ct->ptls->safe_restore = sr;
     TlsSetValue(jl_safe_restore_key, (void*)sr);
     LOAD_ERRNO;
 }
@@ -1237,6 +1238,11 @@ int _jl_mutex_trylock(jl_task_t *self, jl_mutex_t *lock) JL_NO_SAFEPOINT_ANALYSI
         jl_lock_frame_push(self, lock);
     }
     return got;
+}
+
+int jl_mutex_held(jl_mutex_t *lock)
+{
+    return jl_mutex_owner(jl_atomic_load_relaxed(&lock->owner)) == jl_current_task;
 }
 
 void _jl_mutex_unlock_nogc(jl_mutex_t *lock) JL_NO_SAFEPOINT_ANALYSIS

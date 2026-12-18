@@ -24,6 +24,22 @@ uv_mutex_t jl_dll_notify_lock;
 int jl_unw_get(void *context) { return -1; }
 #endif
 
+// Release what the cursor holds, once stepping is done.
+#ifdef JL_USE_FRAMEHOP
+#define jl_unw_fini(cursor) fh_cursor_fini(cursor)
+#else
+#define jl_unw_fini(cursor) ((void)0)
+#endif
+
+// What jl_unw_get fills. A walk from it starts with jl_unw_init_here, which is told
+// whether the walk may allocate, as it may not in a signal handler.
+typedef bt_context_t jl_unw_here_t;
+#ifdef JL_USE_FRAMEHOP
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc) JL_NOTSAFEPOINT;
+#else
+#define jl_unw_init_here(cursor, context, may_alloc) jl_unw_init(cursor, context, 0)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -86,7 +102,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         skip--;
     }
 #endif
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return 0;
 #endif
 // Windows guards RtlVirtualUnwind in jl_unw_step so recovery cannot bypass
@@ -203,7 +219,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
     return need_more_space;
 }
 
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
 // Some libsystem_kernel syscall stubs have no unwind info but leave SP and
 // callee-saved registers unchanged. Try LR once when unwinding stops at the
 // first frame. Missing unwind info does not prove this assumption.
@@ -231,13 +247,14 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
     bt_cursor_t cursor;
     if (!jl_unw_init(&cursor, context, 1))
         return 0;
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
     bt_context_t caller;
     int try_lr = jl_unw_lr_context(&cursor, context, &caller);
 #endif
     size_t bt_size = 0;
     jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, 0, &pgcstack, 1);
-#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+    jl_unw_fini(&cursor);
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_) && defined(LLVMLIBUNWIND)
     // This needs a new cursor: setting the IP does not clear libunwind's
     // missing-info state.
     if (try_lr && bt_size == 1 && bt_data[0].uintptr != 0 &&
@@ -250,6 +267,25 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
     return bt_size;
 }
 
+// Records a backtrace from `context`. Call it from the same frame that called
+// jl_unw_get(context). Pass may_alloc = 0 if this can run in a signal handler.
+static size_t jl_unw_backtrace(jl_unw_here_t *context, jl_bt_element_t *bt_data,
+                               size_t maxsize, int skip, int may_alloc) JL_NOTSAFEPOINT
+{
+    // set up the unwinder even if there is nothing to record
+    bt_cursor_t cursor;
+    if (!jl_unw_init_here(&cursor, context, may_alloc))
+        return 0;
+    size_t bt_size = 0;
+    // there is no task yet in the call from jl_init_, which records nothing
+    if (maxsize > 0) {
+        jl_gcframe_t *pgcstack = jl_pgcstack;
+        jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip, &pgcstack, 0);
+    }
+    jl_unw_fini(&cursor);
+    return bt_size;
+}
+
 // Record backtrace into buffer `bt_data`, using a maximum of `maxsize`
 // elements, and returning the number of elements written.
 //
@@ -257,18 +293,11 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 // `rec_backtrace` itself.
 NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
-    bt_context_t context;
+    jl_unw_here_t context;
     memset(&context, 0, sizeof(context));
-    int r = jl_unw_get(&context);
-    if (r < 0)
+    if (jl_unw_get(&context) < 0)
         return 0;
-    bt_cursor_t cursor;
-    if (!jl_unw_init(&cursor, &context, 0) || maxsize == 0)
-        return 0;
-    jl_gcframe_t *pgcstack = jl_pgcstack;
-    size_t bt_size = 0;
-    jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip + 1, &pgcstack, 0);
-    return bt_size;
+    return jl_unw_backtrace(&context, bt_data, maxsize, skip + 1, 1);
 }
 
 JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
@@ -320,29 +349,36 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     sp = returnsp ? jl_alloc_array_1d(array_ptr_void_type, 0) : NULL;
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
-    bt_context_t context;
+    jl_unw_here_t context;
     bt_cursor_t cursor;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
     jl_gcframe_t *pgcstack = jl_pgcstack;
-    if (r == 0 && jl_unw_init(&cursor, &context, 0)) {
+    if (r == 0 && jl_unw_init_here(&cursor, &context, 1)) {
         // Skip frame for jl_backtrace_from_here itself
         skip += 1;
         size_t offset = 0;
-        int have_more_frames = 1;
-        while (have_more_frames) {
-            jl_array_grow_end(ip, maxincr);
-            uintptr_t *sp_ptr = NULL;
-            if (returnsp) {
-                jl_array_grow_end(sp, maxincr);
-                sp_ptr = jl_array_data(sp, uintptr_t) + offset;
+        JL_TRY {
+            int have_more_frames = 1;
+            while (have_more_frames) {
+                jl_array_grow_end(ip, maxincr);
+                uintptr_t *sp_ptr = NULL;
+                if (returnsp) {
+                    jl_array_grow_end(sp, maxincr);
+                    sp_ptr = jl_array_data(sp, uintptr_t) + offset;
+                }
+                size_t size_incr = 0;
+                have_more_frames = jl_unw_stepn(&cursor, jl_array_data(ip, jl_bt_element_t) + offset,
+                                                &size_incr, sp_ptr, maxincr, skip, &pgcstack, 0);
+                skip = 0;
+                offset += size_incr;
             }
-            size_t size_incr = 0;
-            have_more_frames = jl_unw_stepn(&cursor, jl_array_data(ip, jl_bt_element_t) + offset,
-                                            &size_incr, sp_ptr, maxincr, skip, &pgcstack, 0);
-            skip = 0;
-            offset += size_incr;
         }
+        JL_CATCH {
+            jl_unw_fini(&cursor);
+            jl_rethrow();
+        }
+        jl_unw_fini(&cursor);
         jl_array_del_end(ip, jl_array_nrows(ip) - offset);
         if (returnsp)
             jl_array_del_end(sp, jl_array_nrows(sp) - offset);
@@ -512,6 +548,16 @@ static DWORD64 WINAPI JuliaGetModuleBase64(
     }
     return SymGetModuleBase64(hProcess, dwAddr);
 }
+
+// StackWalkEx (dbghelp 6.3, Windows 8.1) is not declared by the mingw-w64 headers
+typedef BOOL (WINAPI *jl_StackWalkEx_t)(DWORD, HANDLE, HANDLE, LPSTACKFRAME_EX, PVOID,
+                                        PREAD_PROCESS_MEMORY_ROUTINE64,
+                                        PFUNCTION_TABLE_ACCESS_ROUTINE64,
+                                        PGET_MODULE_BASE_ROUTINE64,
+                                        PTRANSLATE_ADDRESS_ROUTINE64, DWORD);
+#define JL_SYM_STKWALK_DEFAULT 0x00000000
+#define JL_SYM_STKWALK_FORCE_FRAMEPTR 0x00000001
+static jl_StackWalkEx_t pStackWalkEx;
 #endif
 
 // Might be called from unmanaged thread.
@@ -655,6 +701,9 @@ void jl_init_stackwalk(void)
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_IGNORE_CVREC);
     if (!SymInitialize(GetCurrentProcess(), "", 1))
         jl_safe_printf("WARNING: failed to initialize stack walk info\n");
+#if !defined(_CPU_X86_64_)
+    pStackWalkEx = (jl_StackWalkEx_t)GetProcAddress(GetModuleHandleW(L"dbghelp.dll"), "StackWalkEx");
+#endif
     LdrRegisterDllNotification(0, dll_notification_callback, NULL, &dll_notification_cookie);
 }
 
@@ -713,6 +762,41 @@ STATIC_INLINE int profile_abort_window_close(_Atomic(int) *abort_ptr) JL_NOTSAFE
     return 1;
 }
 
+#if !defined(_CPU_X86_64_)
+// Without FPO data, which dbghelp has for none of our code, StackWalk64 follows the
+// EBP chain but also searches the stack for return addresses. That search sometimes
+// reports a stack slot as a return address and drops real frames (#55900), even
+// though all Julia code keeps frame pointers. So we ask StackWalkEx to follow the
+// frame pointer, and only redo a step with the default heuristics when that gives an
+// implausible frame, as with foreign code that uses EBP as a general register (the
+// libuv in libjulia-internal does). The caller holds jl_in_stackwalk.
+static BOOL jl_stackwalk_x86(bt_cursor_t *cursor, int force_frameptr) JL_NOTSAFEPOINT
+{
+    HANDLE hProcess = GetCurrentProcess();
+    if (!pStackWalkEx)
+        return StackWalk64(IMAGE_FILE_MACHINE_I386, hProcess, hMainThread,
+                           (LPSTACKFRAME64)&cursor->stackframe, &cursor->context, NULL,
+                           JuliaFunctionTableAccess64, JuliaGetModuleBase64, NULL);
+    if (force_frameptr) {
+        STACKFRAME_EX frame = cursor->stackframe;
+        CONTEXT context = cursor->context;
+        if (pStackWalkEx(IMAGE_FILE_MACHINE_I386, hProcess, hMainThread, &cursor->stackframe,
+                         &cursor->context, NULL, JuliaFunctionTableAccess64,
+                         JuliaGetModuleBase64, NULL, JL_SYM_STKWALK_FORCE_FRAMEPTR)) {
+            DWORD64 pc = cursor->stackframe.AddrPC.Offset;
+            if (pc != 0 && cursor->stackframe.AddrStack.Offset > frame.AddrStack.Offset &&
+                JuliaGetModuleBase64(hProcess, pc - 1) != 0)
+                return TRUE;
+        }
+        cursor->stackframe = frame;
+        cursor->context = context;
+    }
+    return pStackWalkEx(IMAGE_FILE_MACHINE_I386, hProcess, hMainThread, &cursor->stackframe,
+                        &cursor->context, NULL, JuliaFunctionTableAccess64,
+                        JuliaGetModuleBase64, NULL, JL_SYM_STKWALK_DEFAULT);
+}
+#endif
+
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *Context, int from_signal_handler)
 {
     int result;
@@ -726,15 +810,21 @@ static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *Context, int from_sign
     cursor->stackframe.AddrPC.Mode = AddrModeFlat;
     cursor->stackframe.AddrStack.Mode = AddrModeFlat;
     cursor->stackframe.AddrFrame.Mode = AddrModeFlat;
+    cursor->stackframe.StackFrameSize = sizeof(cursor->stackframe);
+    cursor->stackframe.InlineFrameContext = INLINE_FRAME_CONTEXT_IGNORE;
     cursor->context = *Context;
     _Atomic(int) *abort_ptr;
     if (!profile_abort_window_open(&abort_ptr))
         return 0;
+    // Fails only if this thread holds the write lock; jl_unw_stepn would fail too.
+    if (!jl_lock_profile_rd()) {
+        profile_abort_window_close(abort_ptr);
+        return 0;
+    }
     uv_mutex_lock(&jl_in_stackwalk);
-    result = StackWalk64(IMAGE_FILE_MACHINE_I386, GetCurrentProcess(), hMainThread,
-            &cursor->stackframe, &cursor->context, NULL, JuliaFunctionTableAccess64,
-            JuliaGetModuleBase64, NULL);
+    result = jl_stackwalk_x86(cursor, 0);
     uv_mutex_unlock(&jl_in_stackwalk);
+    jl_unlock_profile();
     if (!profile_abort_window_close(abort_ptr))
         return 0;
 #else
@@ -776,8 +866,8 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     if (!profile_abort_window_open(&abort_ptr))
         return 0;
     uv_mutex_lock(&jl_in_stackwalk);
-    BOOL result = StackWalk64(IMAGE_FILE_MACHINE_I386, GetCurrentProcess(), hMainThread,
-        &cursor->stackframe, &cursor->context, NULL, JuliaFunctionTableAccess64, JuliaGetModuleBase64, NULL);
+    // A sample can land in a prologue, where EBP is still the caller's.
+    BOOL result = jl_stackwalk_x86(cursor, !from_signal_handler);
     uv_mutex_unlock(&jl_in_stackwalk);
     if (!profile_abort_window_close(abort_ptr))
         return 0;
@@ -836,6 +926,49 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     }
     return cursor->Rip != 0;
 #endif
+}
+
+#elif defined(JL_USE_FRAMEHOP)
+// stacktrace using framehop
+
+// For walks that cannot allocate: in a signal handler, or of a suspended thread.
+static int jl_unw_nonalloc_pool = -1;
+
+void jl_unw_init_framehop(void)
+{
+    fh_init(8);
+    jl_unw_nonalloc_pool = fh_slot_pool_create(8);
+}
+
+static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc)
+{
+    fh_context c;
+#ifdef _OS_DARWIN_
+    fh_context_from_thread_state(&c, (const void*)context);
+#else
+    fh_context_from_ucontext(&c, (const void*)context);
+#endif
+    // no stack bounds, as with libunwind: jl_unw_stepn recovers from bad reads
+    if (may_alloc)
+        return fh_cursor_init(cursor, &c, 0, UINT64_MAX, 0, 0) == 0;
+    return fh_cursor_init_no_alloc(cursor, &c, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
+}
+
+// The walk did not capture this context: it is in a signal handler, or of a suspended thread.
+static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
+{
+    (void)from_signal_handler;
+    return jl_unw_init_here(cursor, context, 0);
+}
+
+static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
+{
+    (void)from_signal_handler;
+    uint64_t i = 0, s = 0;
+    int r = fh_step(cursor, &i, &s);
+    *ip = (uintptr_t)i;
+    *sp = (uintptr_t)s;
+    return r > 0;
 }
 
 #elif !defined(JL_DISABLE_LIBUNWIND)
@@ -1126,13 +1259,25 @@ static uintptr_t rotate_left(uintptr_t p, unsigned n) JL_NOTSAFEPOINT
 static NOINLINE uintptr_t probe_mangled_sp(uintptr_t *sp) JL_NOTSAFEPOINT
 {
     jmp_buf env;
+#if defined(_CPU_X86_)
+    // _setjmp saves the stack pointer as it is when the call returns. On i686
+    // its argument is on the stack until the caller pops it, so read the stack
+    // pointer before that.
+    int (*setjmp_fn)(struct __jmp_buf_tag*) = _setjmp;
+    asm volatile ("pushl %1\n\t"
+                  "call *%2\n\t"
+                  "movl %%esp, %0\n\t"
+                  "addl $4, %%esp"
+                  : "=r" (*sp)
+                  : "r" (env), "r" (setjmp_fn)
+                  : "eax", "ecx", "edx", "memory", "cc");
+#else
     _setjmp(env);
 #if defined(_CPU_AARCH64_) || defined(_CPU_ARM_)
     asm volatile ("mov %0, sp" : "=r" (*sp));
-#elif defined(_CPU_X86_64_)
-    asm volatile ("movq %%rsp, %0" : "=r" (*sp));
 #else
-    asm volatile ("movl %%esp, %0" : "=r" (*sp));
+    asm volatile ("movq %%rsp, %0" : "=r" (*sp));
+#endif
 #endif
     return ((uintptr_t*)&env)[LONG_JMP_SP_ENV_SLOT];
 }
@@ -1236,7 +1381,8 @@ _os_tsd_get_direct(unsigned long slot)
 // Unconditionally defined ptrauth_strip (instead of using the ptrauth.h header)
 // since libsystem will likely be compiled with -mbranch-protection, and we currently are not.
 // code from https://github.com/llvm/llvm-project/blob/7714e0317520207572168388f22012dd9e152e9e/compiler-rt/lib/sanitizer_common/sanitizer_ptrauth.h
-static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
+// Unused when sanitizers disable jl_simulate_longjmp.
+JL_UNUSED static inline uint64_t ptrauth_strip(uint64_t __value, unsigned int __key) JL_NOTSAFEPOINT {
   // On the stack the link register is protected with Pointer
   // Authentication Code when compiled with -mbranch-protection.
   // Let's strip the PAC unconditionally because xpaclri is in the NOP space,
@@ -1289,13 +1435,15 @@ _os_ptr_munge_token(void) JL_NOTSAFEPOINT
     return (uintptr_t)_os_tsd_get_direct(__TSD_PTR_MUNGE);
 }
 
-__attribute__((always_inline, pure))
-JL_UNUSED static __inline__ uintptr_t
-_os_ptr_munge(uintptr_t ptr) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT
+{
+    return 1;
+}
+
+JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t ptr) JL_NOTSAFEPOINT
 {
     return ptr ^ _os_ptr_munge_token();
 }
-#define _OS_PTR_UNMUNGE(_ptr) _os_ptr_munge((uintptr_t)(_ptr))
 #endif
 
 
@@ -1481,14 +1629,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
-    mcfp->vregs[7] = (*_ctx)[14]; // aka d8
-    mcfp->vregs[8] = (*_ctx)[15]; // aka d9
-    mcfp->vregs[9] = (*_ctx)[16]; // aka d10
-    mcfp->vregs[10] = (*_ctx)[17]; // aka d11
-    mcfp->vregs[11] = (*_ctx)[18]; // aka d12
-    mcfp->vregs[12] = (*_ctx)[19]; // aka d13
-    mcfp->vregs[13] = (*_ctx)[20]; // aka d14
-    mcfp->vregs[14] = (*_ctx)[21]; // aka d15
+    // vregs is uint64_t[64] holding the 128-bit V registers as pairs, so the
+    // low half of v_k (aka d_k) is at vregs[2*k]. Only d8-d15 are callee-saved.
+    mcfp->vregs[2*8] = (*_ctx)[14]; // aka d8
+    mcfp->vregs[2*9] = (*_ctx)[15]; // aka d9
+    mcfp->vregs[2*10] = (*_ctx)[16]; // aka d10
+    mcfp->vregs[2*11] = (*_ctx)[17]; // aka d11
+    mcfp->vregs[2*12] = (*_ctx)[18]; // aka d12
+    mcfp->vregs[2*13] = (*_ctx)[19]; // aka d13
+    mcfp->vregs[2*14] = (*_ctx)[20]; // aka d14
+    mcfp->vregs[2*15] = (*_ctx)[21]; // aka d15
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);
@@ -1553,9 +1703,9 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // added in libsystem_platform 177.200.16 (macOS Mojave 10.14.3)
     // prior to that _os_ptr_munge_token was (hopefully) typically 0,
     // so x ^ 0 == x and this is a no-op
-    mc->__rbp = _OS_PTR_UNMUNGE(mc->__rbp);
-    mc->__rsp = _OS_PTR_UNMUNGE(mc->__rsp);
-    mc->__rip = _OS_PTR_UNMUNGE(mc->__rip);
+    mc->__rbp = jl_ptr_demangle(mc->__rbp);
+    mc->__rsp = jl_ptr_demangle(mc->__rsp);
+    mc->__rip = jl_ptr_demangle(mc->__rip);
     mc->__rax = val;
     // the interrupted code may have set the direction flag, which C code expects clear
     mc->__rflags &= ~0x400;
@@ -1580,18 +1730,13 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->__x[11] = ((uint64_t*)mctx)[11];
     mc->__x[12] = ((uint64_t*)mctx)[12];
     // 13 is reserved/unused
-    double *mcfp = (double*)&mc[1];
-    mcfp[7] = ((uint64_t*)mctx)[14]; // aka d8
-    mcfp[8] = ((uint64_t*)mctx)[15]; // aka d9
-    mcfp[9] = ((uint64_t*)mctx)[16]; // aka d10
-    mcfp[10] = ((uint64_t*)mctx)[17]; // aka d11
-    mcfp[11] = ((uint64_t*)mctx)[18]; // aka d12
-    mcfp[12] = ((uint64_t*)mctx)[19]; // aka d13
-    mcfp[13] = ((uint64_t*)mctx)[20]; // aka d14
-    mcfp[14] = ((uint64_t*)mctx)[21]; // aka d15
-    mc->__fp = _OS_PTR_UNMUNGE(mc->__x[10]);
-    mc->__lr = _OS_PTR_UNMUNGE(mc->__x[11]);
-    mc->__x[12] = _OS_PTR_UNMUNGE(mc->__x[12]);
+    // 14-21 are d8-d15. What follows `mc` in memory depends on the caller
+    // (NEON state in a signal context, libunwind's FP registers in an
+    // unw_context_t, nothing in a Mach exception reply), so they are
+    // restored separately, by jl_simulate_longjmp_neon.
+    mc->__fp = jl_ptr_demangle(mc->__x[10]);
+    mc->__lr = jl_ptr_demangle(mc->__x[11]);
+    mc->__x[12] = jl_ptr_demangle(mc->__x[12]);
     mc->__sp = mc->__x[12];
     // libunwind is broken for signed-pointers, but perhaps best not to leave the signed pointer lying around either
     mc->__pc = ptrauth_strip(mc->__lr, 0);
@@ -1620,13 +1765,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->mc_rsp += sizeof(void*);
     // the interrupted code may have set the direction flag, which C code expects clear
     mc->mc_rflags &= ~0x400;
-    assert(mc->mc_rsp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_rsp, mc->mc_rip);
     #elif defined(_CPU_AARCH64_)
     // https://github.com/freebsd/freebsd-src/blob/main/lib/libc/aarch64/gen/_setjmp.S
     // The jump buffer is a packed array of 8-byte words (the __int128_t element
     // type in <machine/setjmp.h> only forces alignment/size, it is not the stride):
     //   [0] magic, [1] sp, [2..13] x19..x30, [14..21] d8..d15
+    uint64_t magic = ((uint64_t*)mctx)[0];
+    if (magic != 0xfb5d25837d7ff700 /* _JB_MAGIC__SETJMP */ &&
+        magic != 0xfb5d25837d7ff701 /* _JB_MAGIC_SETJMP */)
+        return 0;
     mc->mc_gpregs.gp_sp = ((long*)mctx)[1];
     mc->mc_gpregs.gp_x[19] = ((long*)mctx)[2];
     mc->mc_gpregs.gp_x[20] = ((long*)mctx)[3];
@@ -1640,22 +1788,15 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->mc_gpregs.gp_x[28] = ((long*)mctx)[11];
     mc->mc_gpregs.gp_x[29] = ((long*)mctx)[12]; // aka fp
     mc->mc_gpregs.gp_lr = ((long*)mctx)[13]; // aka x30
-    // d8-d15 are the low halves of q8-q15. Zero-extending is fine here: AAPCS64
-    // only requires the bottom 64 bits of v8-v15 to be preserved across a call.
-    mc->mc_fpregs.fp_q[8] = ((long*)mctx)[14]; // aka d8
-    mc->mc_fpregs.fp_q[9] = ((long*)mctx)[15]; // aka d9
-    mc->mc_fpregs.fp_q[10] = ((long*)mctx)[16]; // aka d10
-    mc->mc_fpregs.fp_q[11] = ((long*)mctx)[17]; // aka d11
-    mc->mc_fpregs.fp_q[12] = ((long*)mctx)[18]; // aka d12
-    mc->mc_fpregs.fp_q[13] = ((long*)mctx)[19]; // aka d13
-    mc->mc_fpregs.fp_q[14] = ((long*)mctx)[20]; // aka d14
-    mc->mc_fpregs.fp_q[15] = ((long*)mctx)[21]; // aka d15
+    // d8-d15 are the low halves of q8-q15
+    for (int i = 0; i < 8; i++)
+        mc->mc_fpregs.fp_q[8 + i] = ((uint64_t*)mctx)[14 + i];
+    mc->mc_flags |= _MC_FP_VALID;
     // AArch64 resumes from a signal at ELR, not LR, so the restored return
     // address has to be installed as the pc as well.
     mc->mc_gpregs.gp_elr = mc->mc_gpregs.gp_lr;
     mc->mc_gpregs.gp_x[0] = val;
-    assert(mc->mc_gpregs.gp_sp % 16 == 0);
-    return 1;
+    return valid_longjmp_target(mc->mc_gpregs.gp_sp, mc->mc_gpregs.gp_elr);
     #else
     #pragma message("jl_record_backtrace not defined for ASM/SETJMP on unknown freebsd")
     (void)mctx;
@@ -1665,6 +1806,16 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
 return 0;
 #endif
 }
+
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT
+{
+    // words 14-21 of the jmp_buf (see jl_simulate_longjmp); writing d_k
+    // zeroes the upper half of v_k, as longjmp's `ldp d8, d9` does
+    for (int i = 0; i < 8; i++)
+        fp->__v[8 + i] = ((uint64_t*)mctx)[14 + i];
+}
+#endif
 
 JL_DLLEXPORT size_t jl_try_record_thread_backtrace(jl_ptls_t ptls2, jl_bt_element_t *bt_data, size_t max_bt_size)
 {
@@ -1717,7 +1868,11 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_b
         if (ct) {
             tid = ct->ptls->tid;
             if (t == ct) {
-                result.bt_size = rec_backtrace(bt_data, max_bt_size, 0);
+                // may be in a signal handler, as for the task dump of a fatal signal
+                jl_unw_here_t context;
+                memset(&context, 0, sizeof(context));
+                if (jl_unw_get(&context) == 0)
+                    result.bt_size = jl_unw_backtrace(&context, bt_data, max_bt_size, 0, 0);
                 result.tid = tid;
                 return result;
             }

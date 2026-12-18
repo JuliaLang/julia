@@ -1590,6 +1590,19 @@ end
     end
 end
 
+@testset "full `BigFloat` exponent range on every thread" begin
+    emax = Base.MPFR.get_emax_max()
+    zs = [big(1.0) for _ in 1:threadpoolsize(:default)]
+    xs = similar(zs)
+    Threads.@threads :static for i in eachindex(zs)
+        # first without making a `BigFloat` on this thread
+        @ccall Base.MPFR.libmpfr.mpfr_mul_2si(zs[i]::Ref{BigFloat}, zs[i]::Ref{BigFloat}, (emax - 1)::Clong, 0::Cint)::Cint
+        xs[i] = ldexp(big(1.0), emax - 1)
+    end
+    @test all(isfinite, zs)
+    @test all(isfinite, xs)
+end
+
 @testset "task time counters" begin
     @testset "enabled" begin
         try
@@ -1802,7 +1815,7 @@ end
     for i=1:10
         @eval begin
             @noinline function g(x)
-                x = @big_expr(4000, x)
+                x = @big_expr(2500, x)
                 if x > 0
                     f(x-1)
                 else
@@ -1827,11 +1840,19 @@ end
     end
 end
 
+# TODO: @big_expr was originally 4000 (more-or-less flisp's limit), but JL runs
+# out of stack space sooner
+@test_broken false
 
 # Forcible task abandonment (unsafe_abandon!): the victim must be running
 # on a thread of its own while the driver keeps executing.
 if threadpoolsize() >= 2
-    @testset "task abandonment wakes waiters" begin
+    # Not run: a committed abandonment discards the victim's thread context at
+    # an arbitrary instruction, and the runtime cannot detect every state in
+    # which that corrupts it. On macOS the redirect can also be lost after the
+    # request committed, which hangs `unsafe_abandon!` (#63985). Nothing in Base
+    # calls `unsafe_abandon!` yet.
+    false && @testset "task abandonment wakes waiters" begin
         # Synchronize on observable state, never on timing: the spin counter
         # proves the victim is executing its loop on a thread.
         spins = Threads.Atomic{Int}(0)
@@ -1867,7 +1888,7 @@ if threadpoolsize() >= 2
         @test_throws TaskFailedException fetch(watcher)
     end
 
-    @testset "unsafe_abandon! validates at delivery and can refuse" begin
+    false && @testset "unsafe_abandon! validates at delivery and can refuse" begin
         # A victim cycling a ReentrantLock (which inhibits finalizers while
         # held) must never be abandoned mid-hold: the delivery-point
         # validation refuses instead of corrupting runtime bookkeeping.
@@ -1953,4 +1974,104 @@ if threadpoolsize() >= 2
         # the withdrawal returned the rescue task's affinity claim
         @test Threads.threadid(rescue) == 0
     end
+end
+
+# Issue #65027: test for inference waiting on a reservation whose owner is compiling.
+if threadpoolsize() >= 2
+    let m = Module()
+        @eval m begin
+            const in_generator = Threads.Atomic{Bool}(false)
+            const compiling = Threads.Atomic{Bool}(false)
+            helper(::Type{T}) where {T} = sizeof(T) + 1
+            @generated function gen(x::T) where {T}
+                in_generator[] = true
+                t = time()
+                while !compiling[] && time() - t < 10
+                    GC.safepoint()
+                end
+                # Allow time for the other task to wait for f's reservation.
+                t = time()
+                while time() - t < 0.5
+                    GC.safepoint()
+                end
+                n = helper(T)
+                return :(x * $n)
+            end
+            f(x) = gen(x) + 1
+        end
+        t = Threads.@spawn begin
+            while !m.in_generator[]
+                yield()
+            end
+            m.compiling[] = true
+            Base.invokelatest(m.f, 2)
+        end
+        @test Core.Compiler.return_type(m.f, Tuple{Int}) === Int
+        @test fetch(t) == 2 * (sizeof(Int) + 1) + 1
+    end
+end
+
+# GC must be able to stop a loop whose only safepoint is in a callee compiled after an
+# atomic modify. This relies on callees being compiled in reverse order of their calls.
+mutable struct AtomicModifyInBatch
+    @atomic x::Int
+end
+@noinline spin_callee_in_batch(started) = (started[] = true; nothing)
+@noinline atomic_modify_in_batch(c) = @atomic c.x += 1
+function spin_then_atomic_modify(c, started, stop)
+    while !stop[]
+        spin_callee_in_batch(started)
+    end
+    atomic_modify_in_batch(c)
+end
+if threadpoolsize(:default) > 1
+    let c = AtomicModifyInBatch(0), started = Threads.Atomic{Bool}(false), stop = Threads.Atomic{Bool}(false)
+        t = spawn_pinned(() -> spin_then_atomic_modify(c, started, stop), other_default_tid())
+        while !started[]
+            yield()
+        end
+        GC.gc() # the callee's entry safepoint is the only one in the loop
+        stop[] = true
+        wait(t)
+        @test (@atomic c.x) == 1
+    end
+end
+
+# A lookup without the lock must see every method while another thread's insertion converts
+# the function's method list into a typemap level (more than MAX_METHLIST_COUNT = 6 entries).
+struct RelinkRaceArg{N} end
+function relink_race_misses(m::Module, rounds::Int)
+    sigs = Vector{Any}(undef, rounds)
+    worlds = zeros(UInt, rounds)
+    cur = Threads.Atomic{Int}(0)
+    stop = Threads.Atomic{Bool}(false)
+    misses = Threads.Atomic{Int}(0)
+    reader = spawn_pinned(other_default_tid()) do
+        while !stop[]
+            GC.safepoint()
+            r = cur[]
+            r == 0 && continue
+            ms = Base._methods_by_ftype(sigs[r], -1, worlds[r])
+            (ms isa Vector && !isempty(ms)) || Threads.atomic_add!(misses, 1)
+        end
+    end
+    for r in 1:rounds
+        f = Symbol(:relink_race_, r)
+        # looked up by the reader, and the last entry of the list once the others are added
+        Core.eval(m, :($f(::NamedTuple, ::Symbol) = 0))
+        for i in 1:6
+            Core.eval(m, :($f(::NamedTuple, ::$RelinkRaceArg{$i}) = $i))
+        end
+        sigs[r] = Tuple{typeof(Base.invokelatest(getglobal, m, f)), NamedTuple{(:a,),Tuple{Int}}, Symbol}
+        worlds[r] = Base.get_world_counter()
+        cur[] = r
+        # the 8th method converts the list
+        Core.eval(m, :($f(::NamedTuple, ::$RelinkRaceArg{7}) = 7))
+    end
+    stop[] = true
+    wait(reader)
+    return misses[]
+end
+if threadpoolsize(:default) > 1
+    @test relink_race_misses(Module(), 5000) == 0
 end

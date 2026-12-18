@@ -146,15 +146,6 @@ function is_valid_ir_rvalue(ctx, lhs, rhs)
                           :foreignglobal, :gc_preserve_begin, :new_opaque_closure))
 end
 
-function check_no_local_bindings(ctx, ex, msg)
-    contains_nonglobal_binding = contains_unquoted(ex) do e
-        head(e) == :bindingid && get_binding(ctx, e).kind !== :global
-    end
-    if contains_nonglobal_binding
-        throw(LoweringError(ex, msg))
-    end
-end
-
 # evaluate the arguments of a call, creating temporary locations as needed
 function compile_args(ctx, args)
     # First check if all the arguments are simple (and therefore side-effect free).
@@ -195,7 +186,7 @@ function compile_pop_exception(ctx, srcref, src_tokens, dest_tokens)
     # It's enough to check the token on the top of the dest stack.
     n = length(dest_tokens)
     jump_ok = n == 0 || (n <= length(src_tokens) && syntax_id(dest_tokens[n]) == syntax_id(src_tokens[n]))
-    jump_ok || throw(LoweringError(srcref, "Attempt to jump into catch block"))
+    jump_ok || throw(LoweringError(srcref, "attempt to jump into catch block"))
     if n < length(src_tokens)
         @ast ctx srcref [:pop_exception src_tokens[n+1]]
     else
@@ -206,7 +197,7 @@ end
 function compile_leave_handler(ctx, srcref, src_tokens, dest_tokens)
     n = length(dest_tokens)
     jump_ok = n == 0 || (n <= length(src_tokens) && syntax_id(dest_tokens[n]) == syntax_id(src_tokens[n]))
-    jump_ok || throw(LoweringError(srcref, "Attempt to jump into try block"))
+    jump_ok || throw(LoweringError(srcref, "attempt to jump into try block"))
     if n < length(src_tokens)
         @ast ctx srcref [:leave reverse(src_tokens[n+1:end])...]
     else
@@ -277,7 +268,7 @@ function emit_return(ctx, srcref, ex)
         # todo: Why does flisp lowering create a mutable variable here even
         # though we don't mutate it?
         # tmp = ssavar(ctx, srcref, "returnval_via_finally") # <- can we use this?
-        tmp = new_local_binding(ctx, srcref, "returnval_via_finally")
+        tmp = new_local_binding(ctx, srcref, "")
         emit(ctx, @ast ctx srcref [:(=) tmp ex])
         tmp
     else
@@ -419,6 +410,14 @@ function compile_condition_term(ctx, ex)
     return cond
 end
 
+# note (&& 1 (&&)) becomes (&& 1), like in flisp.  Is that what we want?
+function flatten_ex(ex, terms=SyntaxList())
+    for e in children(ex)
+        head(e) === head(ex) ? flatten_ex(e, terms) : push!(terms, e)
+    end
+    @mknode(ex; children=terms)
+end
+
 # flisp: emit-cond
 function compile_conditional(ctx, ex, false_label)
     if head(ex) == :block && numchildren(ex) >= 1
@@ -433,25 +432,22 @@ function compile_conditional(ctx, ex, false_label)
     if k == :||
         true_label = make_label(ctx, test)
         for (i,e) in enumerate(children(test))
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
             if i < numchildren(test)
                 next_term_label = make_label(ctx, test)
                 # Jump over short circuit
-                emit(ctx, @ast ctx e [:gotoifnot c next_term_label])
+                compile_conditional(ctx, e, next_term_label)
                 # Short circuit to true
                 emit(ctx, @ast ctx e [:goto true_label])
                 emit(ctx, next_term_label)
             else
-                emit(ctx, @ast ctx e [:gotoifnot c false_label])
+                compile_conditional(ctx, e, false_label)
             end
         end
+        isempty(children(test)) && emit(ctx, @ast ctx test [:goto false_label])
         emit(ctx, true_label)
     elseif k == :&&
         for e in children(test)
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            emit(ctx, @ast ctx e [:gotoifnot c false_label])
+            compile_conditional(ctx, e, false_label)
         end
     else
         c = compile_condition_term(ctx, test)
@@ -582,7 +578,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
 
     has_finally_block = !isnothing(finally_block)
     end_label = !in_tail_pos || has_finally_block ? make_label(ctx, ex) : nothing
-    try_result = needs_value && !in_tail_pos ? new_local_binding(ctx, ex, "try_result") : nothing
+    try_result = needs_value && !in_tail_pos ? new_local_binding(ctx, ex, "") : nothing
 
     enter_scope_arg = SyntaxList()
     if scope !== nothing
@@ -598,7 +594,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     ])
     push!(ctx.handler_token_stack, handler_token)
     if has_finally_block
-        finally_handler = FinallyHandler(new_local_binding(ctx, finally_block, "finally_tag"),
+        finally_handler = FinallyHandler(new_local_binding(ctx, finally_block, ""),
                                          JumpTarget(end_label, ctx))
         push!(ctx.finally_handlers, finally_handler)
         emit(ctx, @ast ctx finally_block [:(=) finally_handler.tagvar (-1)::value])
@@ -806,13 +802,13 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         # Skip duplicate check for default-scope labels (loop-exit, loop-cont) which allow nesting
         if nk.name != "loop-exit" && nk.name != "loop-cont"
             if haskey(ctx.symbolic_jump_targets, nk) || nk in ctx.symbolic_block_labels
-                throw(LoweringError(ex, "Label `$(nk.name)` defined multiple times"))
+                throw(LoweringError(ex, "label `$(nk.name)` defined multiple times"))
             end
             push!(ctx.symbolic_block_labels, nk)
         end
         end_label = make_label(ctx, ex)
         need_value = needs_value || in_tail_pos
-        result_var = need_value ? new_local_binding(ctx, ex, "$(nk.name)_result") : nothing
+        result_var = need_value ? new_local_binding(ctx, ex, "") : nothing
         outer_target = get(ctx.break_targets, nk, nothing)
         ctx.break_targets[nk] = JumpTarget(end_label, ctx, result_var)
         push!(ctx.break_label_stack, nk)
@@ -852,7 +848,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         label = emit_label(ctx, ex)
         nk = NameKey(ex)
         if haskey(ctx.symbolic_jump_targets, nk) || nk in ctx.symbolic_block_labels
-            throw(LoweringError(ex, "Label `$(nk.name)` defined multiple times"))
+            throw(LoweringError(ex, "label `$(nk.name)` defined multiple times"))
         end
         push!(ctx.symbolic_jump_targets, nk=>JumpTarget(label, ctx))
         if in_tail_pos
@@ -875,6 +871,22 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         else
             nothing
         end
+    elseif k === :&& || k === :||
+        v = @stm flatten_ex(ex) begin
+            [:&&] -> @ast ctx ex true::value
+            [:||] -> @ast ctx ex false::value
+            [:&& x] -> x
+            [:|| x] -> x
+            [:&& xs... x] -> @ast ctx ex [:if [:&& xs...] x false::value]
+            [:|| x1 xs...] -> if needs_value
+                c = compile_condition_term(ctx, x1)
+                rest = @mknode(ex; head=k, children=xs)
+                isnothing(c) ? rest : @ast ctx ex [:if c c rest]
+            else
+                @ast ctx ex [:if x1 true::value [:|| xs...]]
+            end
+        end
+        compile(ctx, v, needs_value, in_tail_pos)
     elseif k == :if || k == :elseif
         @jl_assert numchildren(ex) <= 3 ex
         has_else = numchildren(ex) > 2
@@ -1096,7 +1108,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             compile(ctx, ex[1], needs_value, in_tail_pos)
         end
     else
-        throw(LoweringError(ex, "Invalid syntax; $(repr(k))"))
+        throw(LoweringError(ex, "invalid syntax; $(repr(k))"))
     end
 end
 
@@ -1284,7 +1296,6 @@ struct Slot
     is_specialize::Bool
     is_read::Bool
     is_single_assign::Bool
-    is_maybe_undef::Bool
     is_called::Bool
 end
 
@@ -1322,7 +1333,7 @@ function compile_lambda(outer_ctx, ex)
             # Unused functions arguments like: `_` or `::T`
             push!(slots, Slot(UNUSED, :argument,
                               getmeta(arg, :nospecialize, false)::Bool,
-                              false, false, false, false, false))
+                              false, false, false, false))
         else
             @jl_assert head(arg) == :bindingid ex arg
             id = syntax_id(arg)
@@ -1331,7 +1342,7 @@ function compile_lambda(outer_ctx, ex)
             push!(slots, Slot(binfo.name, :argument, binfo.is_nospecialize,
                               binfo.is_specialize,
                               binfo.is_read, binfo.is_assigned_once,
-                              binfo.is_used_undef, binfo.is_called))
+                              binfo.is_called))
             slot_rewrites[id] = length(slots)
         end
     end
@@ -1342,7 +1353,7 @@ function compile_lambda(outer_ctx, ex)
             if binfo.kind == :local
                 push!(slots, Slot(binfo.name, :local, false, false,
                                   binfo.is_read, binfo.is_assigned_once,
-                                  binfo.is_used_undef, binfo.is_called))
+                                  binfo.is_called))
                 slot_rewrites[id] = length(slots)
             end
         end

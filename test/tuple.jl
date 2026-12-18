@@ -385,6 +385,12 @@ end
     @test filter(x -> x<2, (longtuple..., 1.5)) === (1, 1.5)
 end
 
+# A type whose `==` returns neither a `Bool` nor `missing`, like
+# elementwise comparisons of SIMD vectors
+struct NonBoolEq end
+Base.:(==)(::NonBoolEq, ::NonBoolEq) = NonBoolEq()
+Base.:!(::NonBoolEq) = NonBoolEq()
+
 @testset "comparison and hash" begin
     @test isequal((), ())
     @test isequal((1,2,3), (1,2,3))
@@ -409,6 +415,23 @@ end
     @test hash(()) === Base.tuplehash_seed ⊻ Base.HASH_SEED
     @test hash((1,)) === hash(1, Base.tuplehash_seed ⊻ Base.HASH_SEED)
     @test hash((1,2)) === hash(1, hash(2, Base.tuplehash_seed ⊻ Base.HASH_SEED))
+
+    # `missing` elements
+    @test ((1, missing) == (1, 2)) === missing
+    @test ((missing, 1) == (2, 1)) === missing
+    @test ((missing, 1) == (2, 3)) === false
+    @test ((missing, missing) == (1, 2)) === missing
+
+    # An element whose `==` returns neither a `Bool` nor `missing` throws a
+    # `TypeError`, as for longer tuples and for arrays
+    x = NonBoolEq()
+    @test_throws TypeError (x,) == (x,)
+    @test_throws TypeError (1, x) == (1, x)
+    @test_throws TypeError (x, 1) == (x, 2)
+    @test_throws TypeError (missing, x) == (1, x)
+    @test_throws TypeError (ntuple(identity, 40)..., x) == (ntuple(identity, 40)..., x)
+    @test_throws TypeError [x] == [x]
+    @test ((1, x) == (2, x)) === false
 
     # Test Any32 methods
     t = ntuple(identity, 32)
@@ -881,6 +904,16 @@ end
     end
 end
 
+@testset "`Base.split_rest` only splits the rest after the iteration state" begin
+    @test Base.split_rest((1, 2, 3), 1, 2) === ((2,), (3,))
+    @test_throws ArgumentError Base.split_rest((1, 2, 3), 2, 3)
+    @test_throws ArgumentError Base.split_rest((x = 1, y = 2, z = 3), 2, 3)
+    mid(t) = ((a, b..., c) = t; (a, b, c))
+    @test mid((1, 2)) === (1, (), 2)
+    @test_throws ArgumentError mid((1,))
+    @test_throws ArgumentError mid((x = 1,))
+end
+
 # Make sure that tuple iteration is foldable
 @test Core.Compiler.is_foldable(Base.infer_effects(iterate, Tuple{NTuple{4, Float64}, Int}))
 @test Core.Compiler.is_foldable(Base.infer_effects(eltype, Tuple{Tuple}))
@@ -892,6 +925,8 @@ end
 @test_throws ErrorException("Tuple field type cannot be Union{}") Tuple{Vararg{Union{},1}}
 @test Tuple{} <: Tuple{Vararg{Union{},N}} where N
 @test !(Tuple{} >: Tuple{Vararg{Union{},N}} where N)
+@test (() -> () isa (NTuple{N,Union{}} where N))()
+@test (x -> x isa Tuple{Int,Vararg{1}})((1,))
 
 @test Val{Tuple{T,T,T} where T} === Val{Tuple{Vararg{T,3}} where T}
 @test Val{Tuple{Vararg{T,4}} where T} === Val{Tuple{T,T,T,T} where T}

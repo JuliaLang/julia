@@ -4,7 +4,7 @@
 // that Julia code can dispatch on CPU features at compile time.
 //
 // Intrinsics:
-// - julia.cpu.have_fma.$typ:  hardware FMA support for $typ (f32/f64).
+// - julia.cpu.have_fma.$typ:  hardware FMA support for $typ (f16/f32/f64).
 // - julia.cpu.supports.$feats: all LLVM target features in the comma-separated
 //   list $feats (Base.@cpu_supports).
 //
@@ -42,16 +42,24 @@ std::optional<bool> always_have_fma(Function &intr, const Triple &TT) JL_NOTSAFE
 {
     if (TT.isAArch64()) {
         StringRef typ = intr.getName().substr(strlen("julia.cpu.have_fma."));
-        return typ == "f32" || typ == "f64";
+        if (typ == "f32" || typ == "f64")
+            return true;
+        // Half-precision FMA depends on the fullfp16 extension
     }
     return std::nullopt;
 }
 
 static bool have_fma(StringRef typ, const MCSubtargetInfo &STI, const Triple &TT) JL_NOTSAFEPOINT
 {
-    if (TT.isAArch64())
+    if (TT.isAArch64()) {
+        if (typ == "f16")
+            return STI.checkFeatures("+fullfp16");
         return typ == "f32" || typ == "f64";
+    }
     if (TT.isARM()) {
+        // ARMv8.2-A half-precision extension provides vfma.f16
+        if (typ == "f16")
+            return STI.checkFeatures("+fullfp16");
         // ARM (32-bit): VFPv4 provides FMA on supported types
         if (STI.checkFeatures("+vfp4"))
             return typ == "f32" || typ == "f64";
@@ -60,6 +68,8 @@ static bool have_fma(StringRef typ, const MCSubtargetInfo &STI, const Triple &TT
         return false;
     }
     if (TT.isX86()) {
+        if (typ == "f16")
+            return STI.checkFeatures("+avx512fp16");
         if (STI.checkFeatures("+fma") || STI.checkFeatures("+fma4"))
             return typ == "f32" || typ == "f64";
         return false;
@@ -69,6 +79,8 @@ static bool have_fma(StringRef typ, const MCSubtargetInfo &STI, const Triple &TT
             return STI.checkFeatures("+f");
         if (typ == "f64")
             return STI.checkFeatures("+d");
+        if (typ == "f16")
+            return STI.checkFeatures("+zfh");
         return false;
     }
     return false;

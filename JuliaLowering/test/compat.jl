@@ -52,8 +52,6 @@ function expr_equal_forgiving(e1, e2; ignore_linenums=true)
     elseif e1 isa LineNumberNode && !ignore_linenums
         e1.file === nothing && (e1 = LineNumberNode(e1.line, :var""))
         e2.file === nothing && (e2 = LineNumberNode(e2.line, :var""))
-    elseif e1 isa Core.MacroSource
-        return true # todo: remove this case
     end
     !(e1 isa Expr) && return e1 == e2
     if ignore_linenums
@@ -75,7 +73,7 @@ end
     end
     function roundtrip_eq(str)
         e_ref = try
-            JuliaSyntax.parseall(Expr, str)
+            JuliaSyntax.parseall(Expr, str; filename="filename")
         catch _
             nothing
         end
@@ -280,6 +278,14 @@ end
         @test jl_eval(test_mod, Expr(:block, QuoteNode(Core.SlotNumber(1)))) ==
             fl_eval(test_mod, Expr(:block, QuoteNode(Core.SlotNumber(1))))
     end
+
+    @testset "macrocall" begin
+        local e
+        e = Expr(:macrocall, Symbol("@foo"), LineNumberNode(1, :file))
+        @test e == roundtrip(e)
+        e = Expr(:macrocall, var"@test", LineNumberNode(1, :file), :(1 === 1))
+        @test e == roundtrip(e)
+    end
 end
 
 # taken from JuliaSyntax expr.jl
@@ -452,12 +458,12 @@ test_toplevel_programs = [
     function test_est(str; rule=:all, test_validator=true)
         parse = rule === :all ? JS.parseall : JS.parsestmt
         e_ref = try
-            parse(Expr, str)
+            parse(Expr, str; filename="filename")
         catch _
             nothing
         end
         isnothing(e_ref) && return 0
-        est_test = parse(SyntaxTree, str)
+        est_test = parse(SyntaxTree, str; filename="filename")
         e_test = JL.est_to_expr(est_test)
         pass = expr_equal_forgiving(e_test, e_ref)
         @test pass
@@ -492,8 +498,8 @@ test_toplevel_programs = [
         @testset "Parse Julia stdlib at $(Sys.STDLIB)" begin
             for stdlib in readdir(Sys.STDLIB)
                 fulldir = joinpath(Sys.STDLIB, stdlib)
-                if isdir(fulldir)
-                    test_each_in_path(test_est, joinpath(Sys.STDLIB, fulldir))
+                if isfile(joinpath(fulldir, "Project.toml"))
+                    test_each_in_path(test_est, fulldir)
                 end
             end
         end
@@ -553,12 +559,10 @@ end
         Expr(:ssavalue, 5)
 
     # ssavalue references inside a lambda body should lower successfully
-    lambda = Expr(:lambda, Any[:x],
+    @test jl_eval(test_mod, Expr(:lambda, Any[:x],
         Expr(:block,
             Expr(:(=), Expr(:ssavalue, 0), Expr(:call, GlobalRef(Core, :typeof), :x)),
-            Expr(:return, Expr(:ssavalue, 0))))
-    out = JL.core_lowering_hook(lambda, test_mod)
-    @test out isa Core.SimpleVector && out[1] isa Core.CodeInfo
+            Expr(:return, Expr(:ssavalue, 0))))) isa Core.CodeInfo
 end
 
 @testset "expr compat: #self# becomes `thisfunction`" begin
@@ -728,4 +732,9 @@ end
         test_mod, Expr(Symbol("hygienic-scope"), :x); edition=JL_NEW_EDITION)
     @test_throws LoweringError jl_eval(
         test_mod, Expr(Symbol("hygienic-scope"), :x, :y, :z); edition=JL_NEW_EDITION)
+
+    @test_throws "macrocall Expr requires a name and location" jl_eval(
+        test_mod, Expr(:macrocall); edition=JL_NEW_EDITION)
+    @test_throws "macrocall Expr requires a name and location" jl_eval(
+        test_mod, Expr(:macrocall, :foo); edition=JL_NEW_EDITION)
 end

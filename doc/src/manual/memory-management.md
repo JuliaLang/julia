@@ -18,7 +18,7 @@ The garbage collector automatically reclaims memory used by objects that are no 
 Julia uses a two-tier allocation strategy:
 
 * **Small objects** (currently ≤ 2032 bytes but may change): Allocated using a fast per-thread pool allocator
-* **Large objects** : Allocated directly through the system's `malloc`
+* **Large objects** : Allocated with [mimalloc](https://github.com/microsoft/mimalloc) on Linux and Windows, and with the system's `malloc` on other platforms
 
 This hybrid approach optimizes for both allocation speed and memory efficiency, with the pool allocator providing fast allocation for the many small objects typical in Julia programs.
 

@@ -38,20 +38,37 @@ jl_mutex_t jl_modules_mutex;
 // During incremental compilation, the following gets set
 jl_module_t *jl_precompile_toplevel_module = NULL;   // the first toplevel module being defined
 
-jl_module_t *jl_add_standard_imports(jl_module_t *m)
+jl_module_t *jl_add_standard_imports(jl_module_t *m) JL_CANSAFEPOINT
 {
-    jl_module_t *base_module = jl_base_relative_to(m);
-    assert(base_module != NULL);
+    jl_module_t *base = jl_base_relative_to(m);
+    jl_value_t *into =  NULL;
+    assert(base != NULL);
     // using Base
-    jl_module_initial_using(m, base_module);
-    return base_module;
+    JL_GC_PUSH1(&into);
+    jl_module_initial_using(m, base);
+    jl_datatype_t *include_into =
+        (jl_datatype_t *)jl_get_global(base, jl_symbol("IncludeInto"));
+    if (include_into) {
+        into = jl_new_struct(include_into, m);
+        jl_set_initial_const(m, jl_symbol("include"), into, 0);
+    }
+    jl_datatype_t *eval_into =
+        (jl_datatype_t *)jl_get_global(jl_core_module, jl_symbol("EvalInto"));
+    if (eval_into) {
+        into = jl_new_struct(eval_into, m);
+        jl_set_initial_const(m, jl_symbol("eval"), into, 0);
+    }
+    JL_GC_POP();
+    return base;
 }
 
 // create a new top-level module
 void jl_init_main_module(void)
 {
     assert(jl_main_module == NULL);
-    jl_main_module = jl_new_module_(jl_symbol("Main"), NULL, 0, 1); // baremodule Main; end
+    // baremodule Main; end
+    jl_main_module = jl_new_module_(
+        jl_symbol("Main"), NULL, BOOTSTRAP_EDITION, 0, 1);
     jl_set_initial_const(jl_core_module, jl_symbol("Main"), (jl_value_t*)jl_main_module, 0); // const Main.Core = Core
     jl_set_initial_const(jl_main_module, jl_symbol("Core"), (jl_value_t*)jl_core_module, 0); // const Core.Main = Main
 }
@@ -115,25 +132,7 @@ static int jl_is__toplevel__mod(jl_module_t *mod, jl_task_t *ct) JL_CANSAFEPOINT
         (jl_value_t*)mod == jl_get_global_value(jl_base_module, jl_symbol("__toplevel__"), ct->world_age);
 }
 
-JL_DLLEXPORT void jl_setup_new_module(jl_module_t *m, jl_value_t *syntax_version) JL_CANSAFEPOINT
-{
-    jl_task_t *ct = jl_current_task;
-    size_t last_age = ct->world_age;
-    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *f = jl_get_global_value(jl_base_module, jl_symbol("_setup_module!"), ct->world_age);
-    if (f != NULL) {
-        jl_value_t **fargs;
-        JL_GC_PUSHARGS(fargs, 3);
-        fargs[0] = f;
-        fargs[1] = (jl_value_t*)m;
-        fargs[2] = syntax_version;
-        jl_apply(fargs, 3);
-        JL_GC_POP();
-    }
-    ct->world_age = last_age;
-}
-
-JL_DLLEXPORT jl_module_t *jl_begin_new_module(jl_module_t *parent_module, jl_sym_t *name, jl_value_t *syntax_version,
+JL_DLLEXPORT jl_module_t *jl_begin_new_module(jl_module_t *parent_module, jl_sym_t *name,
                                               int std_imports, const char *filename, int lineno) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
@@ -141,7 +140,14 @@ JL_DLLEXPORT jl_module_t *jl_begin_new_module(jl_module_t *parent_module, jl_sym
     // If we have `Base`, don't also try to import `Core` - the `Base` exports are a superset.
     // While we allow multiple imports of the same binding from different modules, various error printing
     // performs reflection on which module a binding came from and we'd prefer users see "Base" here.
-    jl_module_t *newm = jl_new_module_(name, is_parent__toplevel__ ? NULL : parent_module, std_imports && jl_base_module != NULL ? 0 : 1, 1);
+    jl_module_t *newm = jl_new_module_(
+        name,
+        is_parent__toplevel__ ? NULL : parent_module,
+        /* TODO: should track the expression edition (requires Syntax) */
+        jl_get_module_edition(parent_module),
+        std_imports && jl_base_module != NULL ? 0 : 1,
+        1
+    );
     jl_value_t *form = (jl_value_t*)newm;
     JL_GC_PUSH1(&form);
     JL_LOCK(&jl_modules_mutex);
@@ -154,7 +160,7 @@ JL_DLLEXPORT jl_module_t *jl_begin_new_module(jl_module_t *parent_module, jl_sym
 
     // add standard imports unless baremodule
     if (std_imports && jl_base_module != NULL) {
-        jl_setup_new_module(newm, syntax_version);
+        jl_add_standard_imports(newm);
     }
 
     if (parent_module == jl_main_module && name == jl_symbol("Base") && jl_base_module == NULL) {
@@ -227,27 +233,20 @@ JL_DLLEXPORT void jl_end_new_module(jl_module_t *newm) JL_CANSAFEPOINT {
 static jl_value_t *jl_eval_module_expr(jl_module_t *parent_module, jl_expr_t *ex, const char **toplevel_filename, int *toplevel_lineno) JL_CANSAFEPOINT
 {
     assert(ex->head == jl_module_sym);
-
-    jl_value_t *syntax_version = jl_nothing;
-    int idx = 0;
-    if (!jl_is_bool(jl_exprarg(ex, idx))) {
-        syntax_version = jl_exprarg(ex, idx++);
-    }
-
-    if (jl_array_nrows(ex->args) != idx+3 || !jl_is_expr(jl_exprarg(ex, idx+2))) {
+    if (jl_array_nrows(ex->args) != 3 || !jl_is_expr(jl_exprarg(ex, 2))) {
         jl_error("syntax: malformed module expression");
     }
 
-    int std_imports = (jl_exprarg(ex, idx++) == jl_true);
-    jl_sym_t *name = (jl_sym_t*)jl_exprarg(ex, idx++);
+    if (((jl_expr_t *)(jl_exprarg(ex, 2)))->head != jl_symbol("block")) {
+        jl_error("syntax: module expression third argument must be a block");
+    }
+    jl_array_t *stmts = ((jl_expr_t*)jl_exprarg(ex, 2))->args;
+
+    int std_imports = (jl_exprarg(ex, 0) == jl_true);
+    jl_sym_t *name = (jl_sym_t*)jl_exprarg(ex, 1);
     if (!jl_is_symbol(name)) {
         jl_type_error("module", (jl_value_t*)jl_symbol_type, (jl_value_t*)name);
     }
-
-    if (((jl_expr_t *)(jl_exprarg(ex, idx)))->head != jl_symbol("block")) {
-        jl_error("syntax: module expression third argument must be a block");
-    }
-    jl_array_t *stmts = ((jl_expr_t*)jl_exprarg(ex, idx))->args;
 
     int lineno = 0;
     const char *filename = "none";
@@ -261,7 +260,7 @@ static jl_value_t *jl_eval_module_expr(jl_module_t *parent_module, jl_expr_t *ex
         }
     }
 
-    jl_module_t *newm = jl_begin_new_module(parent_module, name, syntax_version, std_imports, filename, lineno);
+    jl_module_t *newm = jl_begin_new_module(parent_module, name, std_imports, filename, lineno);
     JL_GC_PROMISE_ROOTED(newm); // Rooted in jl_current_modules
     jl_eval_toplevel_stmts(newm, stmts, 1, 0, toplevel_filename, toplevel_lineno);
     jl_end_new_module(newm);
@@ -512,6 +511,15 @@ static int jl_needs_lowering(jl_value_t *e) JL_NOTSAFEPOINT
     return 1;
 }
 
+static jl_value_t *make_linenumbernode(const char *filename, int lineno) JL_CANSAFEPOINT
+{
+    jl_value_t *line = jl_box_long(lineno);
+    JL_GC_PUSH1(&line);
+    jl_value_t *loc = jl_new_struct(jl_linenumbernode_type, line, jl_symbol(filename));
+    JL_GC_POP();
+    return loc;
+}
+
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_for_uninferred(jl_method_instance_t *mi, jl_code_info_t *src)
 {
     jl_svec_t *edges = jl_emptysvec;
@@ -589,15 +597,15 @@ static jl_value_t *jl_eval_toplevel_stmts(jl_module_t *JL_NONNULL m, jl_array_t 
 {
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
-    jl_value_t *root = NULL;
-    JL_GC_PUSH1(&root);
+    jl_value_t *root = NULL, *loc = NULL;
+    JL_GC_PUSH2(&root, &loc);
     jl_value_t *res = jl_nothing;
     int i;
     for (i = 0; i < jl_array_nrows(stmts); i++) {
         root = jl_array_ptr_ref(stmts, i);
         if (jl_needs_lowering(root)) {
-            root = jl_svecref(jl_lower(root, m, *toplevel_filename, *toplevel_lineno, ~(size_t)0,
-                                       need_value), 0);
+            loc = make_linenumbernode(*toplevel_filename, *toplevel_lineno);
+            root = jl_svecref(jl_lower(m, root, ~(size_t)0, need_value, loc), 0);
         }
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         res = jl_toplevel_eval_flex(m, root, fast, 1, toplevel_filename, toplevel_lineno);
@@ -663,7 +671,8 @@ JL_DLLEXPORT jl_value_t *jl_toplevel_eval_flex(jl_module_t *JL_NONNULL m, jl_val
     JL_GC_PUSH3(&thk, &ex, &root);
 
     if (!expanded && (jl_needs_lowering(e))) {
-        ex = (jl_expr_t*)jl_svecref(jl_lower(e, m, *toplevel_filename, *toplevel_lineno, ~(size_t)0, 1), 0);
+        root = make_linenumbernode(*toplevel_filename, *toplevel_lineno);
+        ex = (jl_expr_t*)jl_svecref(jl_lower(m, e, ~(size_t)0, 1, root), 0);
     }
     jl_sym_t *head = jl_is_expr(ex) ? ex->head : NULL;
 
@@ -761,7 +770,7 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
         // Don't infer blocks containing e.g. method definitions, since it's probably
         // not worthwhile.
         if (!has_defs && jl_get_module_infer(m) != 0) {
-            (void)jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
+            (void)jl_type_infer(mfunc, world, SOURCE_MODE_ABI);
         }
         result = jl_invoke_oneshot(/*func*/ NULL, /*args*/ NULL, /*nargs*/ 0, mfunc);
     }
@@ -874,7 +883,8 @@ static jl_value_t *jl_parse_eval_all(jl_module_t *module, jl_value_t *text,
     jl_value_t *result = jl_nothing;
     jl_value_t *ast = NULL;
     jl_value_t *expression = NULL;
-    JL_GC_PUSH3(&ast, &result, &expression);
+    jl_value_t *loc = NULL;
+    JL_GC_PUSH4(&ast, &result, &expression, &loc);
 
     ast = jl_svecref(jl_parse(jl_string_data(text), jl_string_len(text),
                               filename, module), 0);
@@ -901,7 +911,8 @@ static jl_value_t *jl_parse_eval_all(jl_module_t *module, jl_value_t *text,
                 jl_atomic_store_relaxed(&jl_lineno, lineno);
                 continue;
             }
-            expression = jl_svecref(jl_lower(expression, module, jl_string_data(filename), lineno, ~(size_t)0, 1), 0);
+            loc = make_linenumbernode(filename_str, lineno);
+            expression = jl_svecref(jl_lower(module, expression, ~(size_t)0, 1, loc), 0);
             ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
             result = jl_toplevel_eval_flex(module, expression, 1, 1, &filename_str, &lineno);
         }

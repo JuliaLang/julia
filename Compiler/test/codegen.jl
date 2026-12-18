@@ -44,6 +44,15 @@ outer_scope(x) = inner_scope(x)
         @test occursin("inlinedAt:", ir) == scopes
     end
 
+    # the JIT's own code keeps them only in assert builds or for a debugger
+    let cmd = `$(Base.julia_cmd()) --startup-file=no -e 'print(unsafe_load(
+                  cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes)'`
+        asserts = ccall(:jl_is_assertsbuild, Int8, ()) != 0
+        no_listener = ("ENABLE_GDBLISTENER" => "0", "ENABLE_JITPROFILING" => "0")
+        @test readchomp(addenv(cmd, no_listener...)) == string(Int(asserts))
+        @test readchomp(addenv(cmd, "ENABLE_GDBLISTENER" => "1")) == "1"
+    end
+
     # IR consumers retain inline scopes during precompilation, independently of
     # Julia's internal parameters for generating the package image.
     mktempdir() do dir
@@ -67,6 +76,27 @@ outer_scope(x) = inner_scope(x)
         env = ("JULIA_DEPOT_PATH" => dir * sep, "JULIA_LOAD_PATH" => dir * sep * "@stdlib")
         asserts = ccall(:jl_is_assertsbuild, Int8, ()) != 0
         @test readchomp(addenv(cmd, env...)) == string((1, Int(asserts), true))
+    end
+end
+
+# Regression tests for #51658 and #48801.
+@testset "ReinterpretArray vectorization" begin
+    zigzag_bytes(n) = (n >> one(n)) ⊻ -(n & one(n))
+    function zigzag_reinterpret!(a)
+        @simd for i in eachindex(a)
+            a[i] = zigzag_bytes(a[i])
+        end
+        nothing
+    end
+    increment_reinterpret!(a) = (a .+= Int32(1); nothing)
+    if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :i686, :aarch64)
+        for (f, T) in ((zigzag_reinterpret!, Int16), (increment_reinterpret!, Int32))
+            ir = get_llvm(f, Tuple{typeof(reinterpret(T, UInt8[]))})
+            @test occursin(r"load <[0-9]+ x i(16|32)>", ir)
+            @test occursin(r"store <[0-9]+ x i(16|32)>", ir)
+        end
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(Int16, UInt8[])), Int16}))
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(UInt8, UInt16[])), UInt8}))
     end
 end
 
@@ -725,7 +755,40 @@ end
         return val
     end
     @test !occursin("llvm.julia.gc_preserve_begin", get_llvm(f8, Tuple{Some{Int}}, true, false, false))
+    # nor the stack slot of a split union whose unboxed members are pointer-free: only its box
+    function f9(i, s)
+        val = i == 0 ? s : i
+        GC.@preserve val begin end
+        return i
+    end
+    @test f9(1, "s") == 1
+    @test occursin(r"gc_preserve_begin\(ptr addrspace\(10\) %[^,()]+\)", get_llvm(f9, Tuple{Int, String}, true, false, false))
 end
+
+# GC.@preserve of a split union roots the references of its unboxed form,
+# whose box pointer is NULL at runtime
+mutable struct PreservedObj
+    x::Int
+end
+struct PreservedFields
+    o::PreservedObj
+    k::Int
+end
+const preserved_weakref = Ref{WeakRef}()
+@noinline function preserved_obj(i)
+    o = PreservedObj(i)
+    preserved_weakref[] = WeakRef(o)
+    return o
+end
+@noinline function preserve_union_phi(i, s)
+    u = i == 0 ? s : PreservedFields(preserved_obj(i), i) # ::Union{String, PreservedFields}
+    GC.@preserve u begin
+        GC.gc()
+        freed = preserved_weakref[].value === nothing
+    end
+    return freed
+end
+@test !preserve_union_phi(Base.inferencebarrier(1)::Int, "s")
 
 # issue #32843
 function f32843(vals0, v)
@@ -921,6 +984,10 @@ f_isdefined_nospecialize(@nospecialize(x)) = isdefined(x, 1)
 f_isa_type(@nospecialize(x)) = isa(x, Type)
 @test !occursin("jl_isa", get_llvm(f_isa_type, Tuple{Any}, true, false, false))
 
+# Test codegen for isa(::Any, AnyType)
+f_isa_anytype(@nospecialize(x)) = isa(x, Core.AnyType)
+@test !occursin("jl_subtype", get_llvm(f_isa_anytype, Tuple{Any}, true, false, false))
+
 # Issue #47247
 f47247(a::Ref{Int}, b::Nothing) = setfield!(a, :x, b)
 @test_throws TypeError f47247(Ref(5), nothing)
@@ -939,6 +1006,20 @@ function f34459(args...)
 end
 # only the egality type `TypeEgal{Int}` is a ghost that codegen can elide (#61323)
 @test !occursin("jl_f_tuple", get_llvm(f34459, Tuple{Ptr{Int}, Core.TypeEgal{Int}}, true, false, false))
+
+# splatting varargs next to other arguments costs the same however many arguments are splatted
+const splat_count = Ref(0)
+@noinline splat_set(args...) = (splat_count[] = length(args); nothing)
+splat_lead(V...) = splat_set(0, V...)
+splat_trail(V...) = splat_set(V..., 0)
+splat_middle(V...) = splat_set(0, V..., 0)
+splat_twice(V...) = splat_set(V..., V...)
+splat_req(x, V...) = splat_set(x, V..., x)
+splat_call(f, xs) = f(xs...)
+splat_allocs(f, xs) = (splat_call(f, xs); @allocated splat_call(f, xs))
+@testset "splat varargs next to other arguments: $f" for f in (splat_lead, splat_trail, splat_middle, splat_twice, splat_req)
+    @test splat_allocs(f, fill([1], 10)) == splat_allocs(f, fill([1], 200))
+end
 
 # issue #48394: incorrectly-inferred getproperty shouldn't introduce invalid cgval_t
 #               when dealing with unions of ghost values
@@ -1607,4 +1688,136 @@ end
     # `Union{}` (typed `Type{Union{}}`) is an unboxed ghost of `TypeofBottom`
     @test isequal(Base.mapany(identity, (Union{}, 'a')), Any[Union{}, 'a'])
     @test isequal(Any[x for x in (Union{}, 1.0)], Any[Union{}, 1.0])
+end
+
+# a value split out of a union keeps its box when it is boxed again, and gets a
+# new box when it arrived unboxed
+@noinline getu_union(v, i) = i == 0 ? v[1]::Union{Int, String} : i
+function recopy_union!(w, v, i)
+    y = getu_union(v, i)
+    if y isa Int
+        w[1] = y
+    end
+    nothing
+end
+let v = Any[typemax(Int)], w = Any[nothing]
+    recopy_union!(w, v, 0)
+    @test w[1] === typemax(Int)
+    @test (@allocated recopy_union!(w, v, 0)) == 0
+    recopy_union!(w, v, 1000)
+    @test w[1] === 1000
+end
+
+# Reading a field at a runtime index from a homogeneous struct whose bits and GC roots
+# are split on the stack must not box the struct to look the field up (#64822)
+struct HomogeneousSplit
+    a::Tuple{Int,Vector{Int}}
+    b::Tuple{Int,Vector{Int}}
+    c::Tuple{Int,Vector{Int}}
+end
+@noinline getfield_runtime(x, i) = getfield(x, i)
+function allocated_getfield_runtime(x, i)
+    getfield_runtime(x, i)
+    return @allocated getfield_runtime(x, i)
+end
+@noinline new_split_boxed(a, b, c, i) = (a, b, c)[i]
+@noinline new_split_inline(x, a, b, c, i) = (p=(x, a), q=(x + 1, b), r=(x + 2, c))[i]
+@noinline new_split_allptr(a, b, c, i) = (p=(a, b), q=(b, c), r=(c, a))[i]
+@testset "runtime getfield of a split value" begin
+    vs = [[i] for i in 1:3]
+    elts = ntuple(i -> (i, vs[i]), 3)
+    for x in (elts, NamedTuple{(:a, :b, :c)}(elts), HomogeneousSplit(elts...))
+        for i in 1:3
+            @test getfield_runtime(x, i) === elts[i]
+            @test allocated_getfield_runtime(x, i) == 0
+            x isa Tuple && continue
+            @test getfield_runtime(x, (:a, :b, :c)[i]) === elts[i]
+            @test allocated_getfield_runtime(x, (:a, :b, :c)[i]) == 0
+        end
+        @test_throws BoundsError getfield_runtime(x, 0)
+        @test_throws BoundsError getfield_runtime(x, 4)
+        for I in (x isa Tuple ? (Int,) : (Int, Symbol))
+            @test !occursin("jl_get_nth_field_checked", get_llvm(getfield_runtime, Tuple{typeof(x), I}))
+        end
+    end
+    # the same for a value built in the function, whose roots are not in memory yet
+    for i in 1:3
+        @test new_split_boxed(vs[1], "2", :c, i) === (vs[1], "2", :c)[i]
+        @test new_split_inline(1, vs..., i) === elts[i]
+        @test new_split_allptr(vs..., i) === (vs[i], vs[mod1(i + 1, 3)])
+    end
+    @test_throws BoundsError new_split_boxed(vs[1], "2", :c, 4)
+    @test_throws BoundsError new_split_inline(1, vs..., 4)
+    @test_throws BoundsError new_split_allptr(vs..., 0)
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_boxed, Tuple{Vector{Int}, String, Symbol, Int}))
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_inline, Tuple{Int, Vector{Int}, Vector{Int}, Vector{Int}, Int}))
+    @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_allptr, Tuple{Vector{Int}, Vector{Int}, Vector{Int}, Int}))
+end
+
+# `rem` only guards the overflowing `typemin % -1`, so a numerator that can't be `typemin`
+# leaves a plain `srem`, which can be CSE'd and paired with a division
+srem_index(i::UInt16, n::Int) = rem(i % Int, n)
+@noinline srem_dynamic(x, y) = rem(x, y)
+@testset "checked srem" begin
+    ir = get_llvm(srem_index, Tuple{UInt16, Int}, false)
+    @test occursin(" = srem $Iptr ", ir)
+    @test !occursin("phi", ir)
+    for T in Base.BitSigned_types
+        x, y = Base.inferencebarrier(typemin(T)), Base.inferencebarrier(T(-1))
+        @test srem_dynamic(x, y) === T(0)
+        @test srem_dynamic(x + T(1), y) === T(0)
+        @test srem_dynamic(x, T(7)) === T(rem(big(typemin(T)), 7))
+        @test_throws DivideError srem_dynamic(x, zero(T))
+    end
+end
+
+# AllocOpt moves an object whose fields are all references, read at a runtime index, to the
+# stack as a whole; the fields that `new` left undefined must still read as undefined
+mutable struct UndefRefFields
+    a
+    b
+    UndefRefFields() = new()
+end
+undef_ref_fields_getfield(i) = getfield(UndefRefFields(), i, false)
+function undef_ref_fields_loop(i)
+    r = 0
+    for k in 1:2
+        s = UndefRefFields()
+        k == 1 && (s.a = k)
+        r += getfield(s, i)::Int
+    end
+    return r
+end
+@testset "undefined fields of an object moved to the stack" begin
+    @test_throws UndefRefError undef_ref_fields_getfield(1)
+    @test_throws UndefRefError undef_ref_fields_loop(1)
+end
+
+# SimplifyCFG can sink calls that pass different constants into one call and turn the
+# switch over the constants into a lookup table of derived pointers
+@noinline function switch_table_consume!(A::Vector{Int}, t::NTuple{9,Int})
+    for i in 1:9; A[i] = t[i]; end
+    A
+end
+function switch_table_tuples(d::Int)
+    A = Vector{Int}(undef, 9)
+    if d == -1
+        switch_table_consume!(A, (0, 1, 0, -1, 0, 0, 0, 0, 1))
+    elseif d == 1
+        switch_table_consume!(A, (0, 0, 1, 1, 0, 0, 0, 1, 0))
+    elseif d == -2
+        switch_table_consume!(A, (0, 0, 1, 0, -1, 0, 1, 0, 0))
+    elseif d == -3
+        switch_table_consume!(A, (1, 0, 0, 0, 0, -1, 0, 1, 0))
+    elseif d == 3
+        switch_table_consume!(A, (0, 1, 0, 0, 0, 1, 1, 0, 0))
+    else
+        switch_table_consume!(A, (1, 0, 0, 0, 1, 0, 0, 0, 1))
+    end
+    return A
+end
+@testset "switch lookup table of constant tuples" begin
+    @test switch_table_tuples(3) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
+    @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
+    @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end

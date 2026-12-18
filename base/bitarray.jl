@@ -303,12 +303,12 @@ function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::Array{Bool}
     nc8 = (nc >>> 3) << 3
     if nc8 > 0
         ind8 = 1
-        P8 = Ptr{UInt64}(pointer(C, ind)) # unaligned i64 pointer
+        ref = C.ref
         @inbounds for _ = 1:nc8
             c = UInt64(0)
             for j = 0:7
-                # unaligned load
-                c |= (pack8bools(unsafe_load(P8, ind8)) << (j<<3))
+                word = Core.unsafe_memoryrefload(ref, UInt64, ind - 1 + (ind8 - 1) * sizeof(UInt64), true)
+                c |= (pack8bools(word) << (j<<3))
                 ind8 += 1
             end
             Bc[bind] = c
@@ -458,8 +458,8 @@ function _copyto_int!(dest::BitArray, doffs::Int, src::Union{BitArray,Array}, so
     n < 0 && throw(ArgumentError("Number of elements to copy must be non-negative."))
     soffs < 1 && throw(BoundsError(src, soffs))
     doffs < 1 && throw(BoundsError(dest, doffs))
-    n > length(src) - soffs + 1 && throw(BoundsError(src, length(src)+1))
-    n > length(dest) - doffs + 1 && throw(BoundsError(dest, length(dest)+1))
+    n > length(src) - soffs + 1 && throw_boundserror(src, length(src)+1)
+    n > length(dest) - doffs + 1 && throw_boundserror(dest, length(dest)+1)
     return unsafe_copyto!(dest, doffs, src, soffs, n)
 end
 
@@ -467,6 +467,11 @@ function copyto!(dest::BitArray, src::Array)
     length(src) > length(dest) && throw(BoundsError(dest, length(dest)+1))
     length(src) == 0 && return dest
     return unsafe_copyto!(dest, 1, src, 1, length(src))
+end
+
+function _copyto_loops!(dest::BitArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
+    copy_to_bitarray_chunks!(dest.chunks, first(Rdest), src, first(Rsrc), length(Rsrc))
+    return dest
 end
 
 function reshape(B::BitArray{N}, dims::NTuple{N,Int}) where N
@@ -507,7 +512,6 @@ end
 function _copyto_bitarray!(B::BitArray, A::AbstractArray)
     l = length(A)
     l == 0 && return B
-    l > length(B) && throw(BoundsError(B, length(B)+1))
     Bc = B.chunks
     nc = num_bit_chunks(l)
     Ai = first(eachindex(A))
@@ -796,7 +800,7 @@ prepend!(B::BitVector, items) = prepend!(B, BitArray(items))
 prepend!(A::Vector{Bool}, items::BitVector) = prepend!(A, Array(items))
 
 function sizehint!(B::BitVector, sz::Integer)
-    sizehint!(B.chunks, num_bit_chunks(sz))
+    sizehint!(B.chunks, num_bit_chunks(Int(sz)))
     return B
 end
 
@@ -953,6 +957,7 @@ function deleteat!(B::BitVector, i::Integer)
 end
 
 function deleteat!(B::BitVector, r::AbstractUnitRange{Int})
+    isempty(r) && return B
     n = length(B)
     i_f = first(r)
     i_l = last(r)
@@ -1086,6 +1091,7 @@ function splice!(B::BitVector, r::Union{AbstractUnitRange{Int}, Integer}, ins::A
 end
 
 function _splice_int!(B::BitVector, r, ins)
+    isempty(r) && isempty(ins) && return BitVector()
     n = length(B)
     i_f, i_l = first(r), last(r)
     1 <= i_f <= n+1 || throw(BoundsError(B, i_f))
@@ -1228,7 +1234,7 @@ function _reverse(A::BitArray, d::Int)
     nd = ndims(A)
     1 ≤ d ≤ nd || throw(ArgumentError("dimension $d is not 1 ≤ $d ≤ $nd"))
     sd = size(A, d)
-    sd == 1 && return copy(A)
+    (sd == 1 || isempty(A)) && return copy(A)
 
     B = similar(A)
 

@@ -271,7 +271,9 @@ void Optimizer::optimizeAll()
             removeAlloc(orig);
             continue;
         }
-        bool has_unboxed = use_info.has_unknown_unboxed;
+        // The header of a Memory (its length and data pointer) is unboxed, and `moveToStack`
+        // writes it even when nothing here accesses it.
+        bool has_unboxed = use_info.has_unknown_unboxed || is_memory;
         bool has_ref = use_info.has_unknown_objref;
         bool has_refaggr = use_info.has_unknown_objrefaggr;
         for (auto memop: use_info.memops) {
@@ -358,6 +360,7 @@ bool Optimizer::isSafepoint(Instruction *inst)
     if (auto callee = call->getCalledFunction()) {
         // Known functions emitted in codegen that are not safepoints
         if (callee == pass.pointer_from_objref_func
+            || callee == pass.pointer_to_objref_func
             || callee == pass.gc_loaded_func
             || callee->getName() == "memcmp") {
             return false;
@@ -684,10 +687,8 @@ void Optimizer::initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, 
 {
     if ((allockind & AllocFnKind::Uninitialized) != AllocFnKind::Unknown)
         return;
-    assert(!buff->isArrayAllocation());
-    Type *T = buff->getAllocatedType();
     const DataLayout &DL = F.getParent()->getDataLayout();
-    prolog_builder.CreateMemSet(buff, ConstantInt::get(Type::getInt8Ty(prolog_builder.getContext()), 0), DL.getTypeAllocSize(T), buff->getAlign());
+    prolog_builder.CreateMemSet(buff, ConstantInt::get(Type::getInt8Ty(prolog_builder.getContext()), 0), *buff->getAllocationSize(DL), buff->getAlign());
 
 }
 
@@ -751,7 +752,7 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
             }
             else if (auto call = dyn_cast<CallInst>(user)) {
                 auto callee = call->getCalledOperand();
-                if (callee == pass.pointer_from_objref_func) {
+                if (callee == pass.pointer_from_objref_func || callee == pass.pointer_to_objref_func) {
                     worklist.push_back({call, offset});
                 }
                 else if (callee == pass.gc_loaded_func) {
@@ -849,7 +850,9 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
         ptr = cast<Instruction>(buff);
     }
     insertLifetime(ptr, orig_inst);
-    if (sz != 0 && !has_ref) { // TODO: fix has_ref case too
+    // With references, this also clears the fields that `new` left undefined, which the GC
+    // lowering of a heap allocation would have cleared.
+    if (sz != 0) {
         IRBuilder<> builder(orig_inst);
         initializeAlloca(builder, buff, allockind);
     }

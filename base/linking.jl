@@ -11,16 +11,14 @@ const dsymutil_exe = Sys.iswindows() ? "dsymutil.exe" : "dsymutil"
 if Sys.iswindows()
     const LIBPATH_env = "PATH"
     const LIBPATH_default = ""
-    const pathsep = ';'
 elseif Sys.isapple()
     const LIBPATH_env = "DYLD_FALLBACK_LIBRARY_PATH"
     const LIBPATH_default = "~/lib:/usr/local/lib:/lib:/usr/lib"
-    const pathsep = ':'
 else
     const LIBPATH_env = "LD_LIBRARY_PATH"
     const LIBPATH_default = ""
-    const pathsep = ':'
 end
+const pathsep = Base.Filesystem.path_list_separator
 
 function adjust_ENV!(env::Dict, PATH::String, LIBPATH::String, adjust_PATH::Bool, adjust_LIBPATH::Bool)
     if adjust_LIBPATH
@@ -112,13 +110,22 @@ function ld(; strict_definitions::Bool = false)
         default_args = `$default_args -syslibroot $(private_libdir())`
     else
         flavor = "gnu"
-        # From `gcc -shared -Wl,--verbose`; `-z defs` added to enforce that all symbols
-        # the pkgimage references are resolvable at link time (catches regressions early
-        # instead of deferring to first-call crashes at runtime).
+        # From `gcc -shared -Wl,--verbose`
         # `--discard-locals` drops assembler-local `.L` labels, which RISC-V objects carry
         # in their symbol tables (every `auipc` pair has one) and which profilers would
         # otherwise report instead of the enclosing function.
-        default_args = `--build-id --eh-frame-hdr --hash-style=gnu --as-needed -z relro -z defs --discard-locals`
+        default_args = `--build-id --eh-frame-hdr --hash-style=gnu --as-needed -z relro --discard-locals`
+        # Sanitizer runtimes are provided by the main executable, so instrumented
+        # images must leave their runtime callbacks undefined until load time.
+        # Otherwise, enforce that all symbols an image references are resolvable at link
+        # time (catches regressions early instead of deferring to first-call crashes at runtime).
+        opts = Base.JLOptions()
+        target_sanitized = opts.target_sanitize_memory != 0 ||
+                           opts.target_sanitize_thread != 0 ||
+                           opts.target_sanitize_address != 0
+        if !target_sanitized
+            default_args = `$default_args -z defs`
+        end
         if !isempty(Base.COMPRESS_PKGIMAGE_DEBUG_SECTIONS)
             default_args = `$default_args --compress-debug-sections=$(Base.COMPRESS_PKGIMAGE_DEBUG_SECTIONS)`
         end
@@ -174,19 +181,27 @@ function _find_static(lib)
     end
 end
 
-function _find_loaded(re::Regex)
+function _find_loaded_or_nothing(re::Regex)
     for p in Libdl.dllist()
         occursin(re, p) && return p
     end
-    error("no loaded shared object matching $re")
+    return nothing
 end
 
-function link_image_cmd(path, out; is_sysimage::Bool = false)
+function _find_loaded(re::Regex)
+    p = _find_loaded_or_nothing(re)
+    p === nothing && error(lazy"no loaded shared object matching $re")
+    return p
+end
+
+function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Bool = isdebugbuild())
     PRIVATE_LIBDIR = "-L$(private_libdir())"
     LIBDIR = "-L$(libdir())"
     SHLIBDIR = "-L$(shlibdir())"
     LIBS = String[]
-    if isdebugbuild()
+    # `debug_runtime` describes the runtime the produced image will be loaded
+    # by, which may differ from this process when cross-bootstrapping.
+    if debug_runtime
         push!(LIBS, "-ljulia-debug")
         push!(LIBS, "-ljulia-internal-debug")
     else
@@ -197,14 +212,14 @@ function link_image_cmd(path, out; is_sysimage::Bool = false)
     crtend = String[]
     @static if Sys.iswindows()
         # From `x86_64-w64-mingw32-gcc -shared -Wl,--verbose`.
-        append!(LIBS,     String["-lopenlibm"])
+        append!(LIBS,     String["-latomic"])
         # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
         # libmingw32.a/libmingwex.a; keep the selected CRT last.
         append!(LIBS,     String["-lmingw32", "-lgcc_s", "-lgcc", "-lmoldname", "-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os", "-lkernel32"])
         append!(LIBS,     String["-lpthread", "-ladvapi32", "-lshell32", "-luser32"])
         append!(crtbegin, String[_find_static("dllcrt2.o"), _find_static("crtbegin.o")])
         append!(crtend,   String[_find_static("crtend.o")])
-        isdebugbuild() && push!(LIBS, "-lssp")
+        debug_runtime && push!(LIBS, "-lssp")
         append!(LIBS,     String["-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os"])
     elseif Sys.isapple()
         # From `clang -dynamiclib -Wl,-v`
@@ -216,11 +231,24 @@ function link_image_cmd(path, out; is_sysimage::Bool = false)
         libc           = _find_loaded(r"/(?:libc|ld-musl-[^/]+)\.so\.\d+$")     # system libc
         ld_linux       = _find_loaded(r"/ld-(?:linux|musl|elf)[^/]*\.so\.\d+$") # system ld
         libc_nonshared = _find_static("libc_nonshared.a")
-        append!(LIBS,     String["-lgcc", "--as-needed", "-lgcc_s", "-latomic", "-lopenlibm", "--no-as-needed", libc])
+        append!(LIBS,     String["-lgcc", "--as-needed", "-lgcc_s", "-latomic", "--no-as-needed"])
+        # musl has no separate libm: its math functions are part of libc
+        libm = _find_loaded_or_nothing(r"/libm\.so\.\d+$")               # system libm
+        libm === nothing || append!(LIBS, String["--as-needed", libm, "--no-as-needed"])
+        push!(LIBS, libc)
         isfile(libc_nonshared) && push!(LIBS, libc_nonshared)
         append!(LIBS,     String["--as-needed", ld_linux, "--no-as-needed"])
         append!(crtbegin, String[_find_static("crti.o"), _find_static("crtbeginS.o")])
         append!(crtend,   String[_find_static("crtendS.o"), _find_static("crtn.o")])
+    end
+
+    # Images instrumented for ASAN must link the Darwin runtime dylib, which
+    # deps/sanitizers.mk installs into the lib directory. On Linux, the main
+    # executable provides the runtime callbacks.
+    @static if Sys.isapple()
+        if Base.JLOptions().target_sanitize_address != 0
+            push!(LIBS, "-lclang_rt.asan_osx_dynamic")
+        end
     end
 
     V = verbose_linking() ? "--verbose" : ""
@@ -228,8 +256,8 @@ function link_image_cmd(path, out; is_sysimage::Bool = false)
 end
 
 function link_image(path, out, internal_stderr::IO=stderr, internal_stdout::IO=stdout;
-                    is_sysimage::Bool = false)
-    run(link_image_cmd(path, out; is_sysimage), Base.DevNull(), internal_stderr, internal_stdout)
+                    is_sysimage::Bool = false, debug_runtime::Bool = isdebugbuild())
+    run(link_image_cmd(path, out; is_sysimage, debug_runtime), Base.DevNull(), internal_stderr, internal_stdout)
 end
 
 
@@ -310,10 +338,8 @@ function runtime_library_names(optional_components)
             join(map(repr, COMPONENTS), ", ")))
     end
     debug = isdebugbuild() ? "-debug" : ""
-    # Julia's own libraries are required (a framework's `libjulia` is its `Julia` binary)
-    required = String[]
-    Base.DARWIN_FRAMEWORK || push!(required, "libjulia$debug")
-    push!(required, "libjulia-internal$debug")
+    # Julia's own libraries are required
+    required = String["libjulia$debug", "libjulia-internal$debug"]
     # The rest come from `JL_RUNTIME_LIBS` in Make.inc and are optional: a build may use a
     # system copy (`USE_SYSTEM_LIBUV`) or turn off a feature (MMTk, Tracy, sanitizers).
     optional = copy(Base.RUNTIME_LIBRARY_NAMES)

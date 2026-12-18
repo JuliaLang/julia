@@ -785,6 +785,7 @@ global state or mutable memory pointed to by its arguments.
     - a global reference or `getglobal` call to access a mutable global variable
     - a global assignment or `setglobal!` call to perform assignment to a non-constant global variable
     - `setfield!` call that changes a field of a global mutable variable
+    - returning a reference to a global mutable object, even without accessing it
 
 !!! note
     This `:inaccessiblememonly` assertion covers any other methods called by the annotated method.
@@ -1038,10 +1039,18 @@ end
         @nospecialize ...
         ...
     end
+
     Base.@nospecializeinfer f(@nospecialize args...) = ...
+
+    function f(@nospecialize args...)
+        Base.@nospecializeinfer
+        ...
+    end
 
 Tells the compiler to infer `f` using the declared types of `@nospecialize`d arguments.
 This can be used to limit the number of compiler-generated specializations during inference.
+
+`@nospecializeinfer` can be applied immediately before a function definition or within a function body.
 
 # Examples
 
@@ -1069,6 +1078,9 @@ specialized code generation.
 
 !!! compat "Julia 1.10"
     Using `Base.@nospecializeinfer` requires Julia version 1.10.
+
+!!! compat "Julia 1.15"
+    The usage within a function body requires at least Julia 1.15.
 """
 macro nospecializeinfer(ex)
     esc(isa(ex, Expr) ? pushmeta!(ex, :nospecializeinfer) : ex)
@@ -1135,12 +1147,20 @@ function unwrap_macrocalls(ex::Expr)
     return inner
 end
 
+# Preserves push order, although this likely isn't necessary
 function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
     inner = unwrap_macrocalls(ex)
     idx, exargs = findmeta(inner)
     if idx != 0
-        metastmt = exargs[idx]::Expr
-        push!(metastmt.args, tag)
+        for i in idx+1:length(exargs)
+            a = exargs[i]
+            if isexpr(a, :meta)
+                idx = i
+            elseif !isa(a, LineNumberNode)
+                break
+            end
+        end
+        insert!(exargs, idx + 1, Expr(:meta, tag))
     else
         body = inner.args[2]::Expr
         pushfirst!(body.args, Expr(:meta, tag))
@@ -1149,7 +1169,6 @@ function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
 end
 
 popmeta!(body, sym) = _getmeta(body, sym, true)
-peekmeta(body, sym) = _getmeta(body, sym, false)
 
 function _getmeta(body::Expr, sym::Symbol, delete::Bool)
     body.head === :block || return false, []
@@ -1845,9 +1864,13 @@ types of AST object inside, and even may sometimes evaluate and interpolate any
 quoted(@nospecialize(x)) = isa_ast_node(x) ? QuoteNode(x) : x
 
 # Implementation of generated functions
-function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool, loc::LineNumberNode)
-    ci = ccall(:jl_fl_lower, Any, (Any, Any, Ptr{UInt8}, Csize_t, Csize_t, Cint),
-               ex, defmod, loc.file, loc.line, typemax(Csize_t), 0)[1]
+function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
+                                    loc::LineNumberNode, world::UInt)
+    # TODO: This is the wrong world to pass to lowering (we actually want the
+    # TLS/@generated age) but historically we've exposed "when" the generator
+    # runs by allowing it to use macros defined in later worlds.  See #65558.
+    ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
+               defmod, ex, world, 0, loc)[1]
     if !isa(ci, CodeInfo)
         if isa(ci, Expr) && ci.head === :error
             msg = ci.args[1]
@@ -1878,18 +1901,17 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
     body = g.gen(args...)
     file = source.file
     file isa Symbol || (file = :none)
-    loc = LineNumberNode(Int(source.line), source.file)
+    loc = LineNumberNode(Int(source.line), file)
     lam = Expr(:lambda, Expr(:argnames, g.argnames...).args,
                Expr(:var"scope-block",
-                    Expr(:block,
-                         loc,
-                         Expr(:meta, :push_loc, file, :var"@generated body"),
-                         Expr(:return, Expr(:toplevel_pure, body)),
-                         Expr(:meta, :pop_loc))))
-    spnames = g.spnames
+                    Expr(:block, loc, Expr(:return, body))))
+    if g.spnames !== Core.svec()
+        lam = Expr(Symbol("with-static-parameters"), lam, g.spnames...)
+    end
     return generated_body_to_codeinfo(
-        spnames === Core.svec() ? lam : Expr(Symbol("with-static-parameters"), lam, spnames...),
+        Expr(:toplevel_pure, lam),
         source.module,
         source.isva,
-        loc)
+        loc,
+        world)
 end

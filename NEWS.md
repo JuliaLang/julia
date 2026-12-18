@@ -7,7 +7,23 @@ New language features
 Language changes
 ----------------
 
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
+* Redefining a constant (including a module or a type) with a different value during incremental
+  precompilation is an error, as is overwriting a method; the package is then not precompiled. Such
+  a redefinition is usually caused by `include`ing a file twice. Explicitly deleting the binding
+  with `Base.delete_binding` before defining it again remains permitted ([#65562]).
+* The classification of operators that printing uses (`Base.isoperator`, `Base.operator_precedence`
+  etc.) comes from JuliaSyntax, and `Base.operator_precedence` returns its precedence levels, which
+  are those of before for all operators except `.`, whose precedence is now `18` rather than `17`.
+* `==` for tuples throws a `TypeError` if comparing two elements returns neither a `Bool` nor
+  `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
+  with fewer elements used to treat any such result as `true`, so that, for example, two tuples
+  of SIMD vectors compared as equal when their elements differed ([#65678]).
 
 Compiler/Runtime improvements
 -----------------------------
@@ -16,9 +32,23 @@ Compiler/Runtime improvements
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
   keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* `@code_typed` (and IR printing in general) no longer prints the `::Any` annotation on SSA
+  values whose call result is unused. Inference deliberately widens the return type of unused
+  calls to `Any` to avoid committing a backedge, so the annotation carried no real information
+  ([#52772]).
+* Julia now starts much faster when loading a system image, even when it is very large, and many
+  pages of the image can be shared between processes, reducing memory consumption on machines
+  running many instances of Julia ([#64840]).
 
 Command-line option changes
 ---------------------------
+
+* `--code-coverage=-<paths>` records no coverage for files under the given paths, and
+  optimizes their code as if coverage were off, so that instrumenting a test suite does not change
+  how its own functions are compiled.
+* `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* The experimental `--trim` option has been removed. Existing trim support is still available
+  via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 
 Multi-threading changes
 -----------------------
@@ -28,9 +58,34 @@ Multi-threading changes
 * With `JULIA_EXCLUSIVE=1`, default-pool threads are pinned to the CPUs of the inherited affinity
   mask, in order, instead of to CPUs `0` to `N-1`. Their number is limited by that mask rather
   than by `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
+* The floating-point control state (the rounding mode set by `setrounding`, together with the
+  exception masks and flush-to-zero bits) is now saved and restored on every task switch, so it
+  behaves as task-local state: a new task inherits the state of the task that created it, and a
+  task resumes with the state it had when it last yielded, regardless of which thread runs it.
+  Type inference, code generation, generated-function generators and finalizers always run under
+  the default control state, so for example unmasking floating-point exceptions with
+  `feenableexcept` no longer makes compilation fail. The sticky exception status flags are not
+  preserved across task switches, nor across any of those runtime entries ([#51277], [#63570]).
 
 Build system changes
 --------------------
+
+* `make install` now makes standard library files read-only, like the sources of `Base`
+  and the files of installed packages.
+* `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
+  system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
+  system image with `julia --sysimage <image> --output-o <file> <script>`.
+
+* Julia no longer builds or ships openlibm, and links against the system libm instead. The
+  `USE_SYSTEM_LIBM` and `USE_SYSTEM_OPENLIBM` build options are gone, and `OpenLibm_jll` is no longer
+  a standard library. Packages that need it can depend on it as a regular package. Math functions
+  that used to resolve to openlibm across the process, including those called with `ccall` or by
+  binary dependencies, now come from the system libm, so their results can differ slightly.
+  `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
+* The build system now produces a split image (introduced in [#61649]) by default.  Binary
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  the old behavior ([#64840]).
 
 New library functions
 ---------------------
@@ -38,6 +93,8 @@ New library functions
 * `bitsizeof(x)` returns the declared width in bits of a primitive type, or of the primitive type
   of `x`, excluding the padding that `sizeof` includes. It throws for any other type or value ([#61359]).
 * `filterfirst(f, itr)` returns the first element of `itr` for which `f` returns `true` ([#60913]).
+* `growat!(a::Vector, i, delta)` grows `a` by `delta` uninitialized elements inserted at index `i` ([#63573]).
+* `pkgrevision(m::Module)` returns the git revision a package was added at, as recorded in the manifest, without going through `Pkg.dependencies()` ([#64100]).
 
 New library features
 --------------------
@@ -45,9 +102,25 @@ New library features
 * Unary `+` on an `AbstractArray` now applies `+` elementwise, like unary `-`
   does, so `+view(Bool[1, 0], :)` returns an `Int` array rather than the same
   object ([#58295]).
+* An unquoted `*`, `?` or `[` in a command literal makes a glob, which expands to the matching
+  paths when the command is created. Julia calls a `glob` function provided by a package,
+  such as Glob.jl, to match the pattern, so globbing works after `using Glob` ([#20401]).
+* `unescape_string` accepts a `hex_as_char` keyword argument that decodes a `\x` escape
+  sequence as the Unicode code point U+0000 to U+00FF instead of as a raw byte ([#65023]).
+* A command literal can copy one of a command's standard streams to another with `N>&M`, as in
+  a shell, so that, for example, ``` `cmd >log 2>&1` ``` sends both streams of `cmd` to `log`.
+  The redirections of a command are applied in the order they are written ([#20401]).
+* `pipeline(cmd; stdout=x, stderr=x)`, with the same object or path string for both, now opens `x`
+  once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
+  could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
+* `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+
+* In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
+  including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
 
 Standard library changes
 ------------------------
+
 
 #### Dates
 
@@ -69,6 +142,15 @@ Standard library changes
 
 #### REPL
 
+* In shell mode, commands can be joined with `&&`, `||` and `;`, which run them as in a shell,
+  so that, for example, `cd build && make` works. In command literals these operators still
+  have to be quoted. Shell mode now also requires the characters that command literals reject
+  unquoted to be quoted, such as `(`, `)`, `#` and a single `&`.
+* Shell mode now runs every command directly, as Julia's command literals do, instead of running
+  commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
+  longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
+  commands in shell mode set and remove environment variables for later commands ([#20401]).
+
 #### SharedArrays
 
 #### Sockets
@@ -86,10 +168,18 @@ Standard library changes
 External dependencies
 ---------------------
 
+* On Linux and Windows, the garbage collector now allocates large objects with mimalloc instead of
+  the system allocator. Tools that intercept `malloc` no longer see these allocations; build with
+  `WITH_MIMALLOC=0` to use the system allocator ([#60568]).
+
 Tooling Improvements
 --------------------
 
 Deprecated or removed
 ---------------------
+
+* The C functions `jl_is_operator`, `jl_is_unary_operator`, `jl_is_unary_and_binary_operator`,
+  `jl_is_syntactic_operator` and `jl_operator_precedence` have been removed; use `Base.isoperator`,
+  `Base.isunaryoperator`, `Base.isbinaryoperator` and `Base.operator_precedence` instead.
 
 <!--- generated by NEWS-update.jl: -->

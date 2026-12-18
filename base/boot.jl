@@ -300,7 +300,7 @@ ccall(:jl_toplevel_eval_in, Any, (Any, Any),
       (f::typeof(Typeof))(x) = begin
           $(_expr(:meta,:nospecialize,:x))
           if isa(x,Type)
-              has_free_typevars(x) ? Type{x} : TypeEgal{x}
+              TypeEgal{x}
           else
               typeof(x)
           end
@@ -323,6 +323,52 @@ function iterate end
 
 macro nospecialize(x)
     _expr(:escape, _expr(:meta, :nospecialize, x))
+end
+
+# Create and declare the type of a closure, with a type parameter for each
+# captured static parameter (`capt_sp`, their names) and for each field that is
+# neither boxed nor `@nospecialize`d (see jl_eval_closure_type)
+eval_closure_type(mod::Module, name::Symbol, capt_sp::SimpleVector, field_names::SimpleVector,
+                  field_is_box::SimpleVector, field_is_nospec=nothing) =
+    ccall(:jl_eval_closure_type, Any, (Any, Any, Any, Any, Any, Any),
+          mod, name, capt_sp, field_names, field_is_box, field_is_nospec)
+
+function replace_captured_locals(ci::CodeInfo, locals::SimpleVector)
+    ci = ccall(:jl_copy_ast, Any, (Any,), ci)::CodeInfo
+    _replace_captured_locals!(getfield(ci, :code), locals)
+    return ci
+end
+# `stmts` (and the expressions in it) are fresh copies, so they can be updated in place
+function _replace_captured_locals!(stmts::Array{Any,1}, locals::SimpleVector)
+    n = getfield(getfield(stmts, :size), 1)
+    i = 1
+    while Intrinsics.sle_int(i, n)
+        ref = memoryrefnew(getfield(stmts, :ref), i, false)
+        e = _replace_captured_local(memoryrefget(ref, :not_atomic, false), locals)
+        memoryrefset!(ref, e, :not_atomic, false)
+        i = Intrinsics.add_int(i, 1)
+    end
+end
+function _replace_captured_local(@nospecialize(e), locals::SimpleVector)
+    if isa(e, Expr)
+        args = getfield(e, :args)
+        if getfield(e, :head) === :captured_local
+            idx = memoryrefget(memoryrefnew(getfield(args, :ref), 1, false), :not_atomic, false)
+            v = _svec_ref(locals, idx::Int)
+            # as `isa_lowering_ast_node`: values which would otherwise be read as syntax
+            if isa(v, Symbol) || isa(v, QuoteNode) || isa(v, Expr) || isa(v, GlobalRef)
+                return QuoteNode(v)
+            end
+            return v
+        end
+        # could possibly limit to foreigncall
+        _replace_captured_locals!(args, locals)
+    elseif isa(e, QuoteNode)
+        # `jl_copy_ast` does not copy what a QuoteNode holds
+        v = ccall(:jl_copy_ast, Any, (Any,), getfield(e, :value))
+        return QuoteNode(_replace_captured_local(v, locals))
+    end
+    return e
 end
 Expr(@nospecialize args...) = _expr(args...)
 
@@ -1024,15 +1070,12 @@ NamedTuple() = NamedTuple{(),Tuple{}}(())
 eval(Core, :(NamedTuple{names}(args::Tuple) where {names} =
              $(Expr(:splatnew, :(NamedTuple{names,typeof(args)}), :args))))
 
-using .Intrinsics: sle_int, add_int
+using .Intrinsics: sle_int, add_int, eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int, or_int, slt_int, xor_int
 
 eval(Core, :((NT::Type{NamedTuple{names,T}})(args::T) where {names, T <: Tuple} =
              $(Expr(:splatnew, :NT, :args))))
 
 # constructors for built-in types
-
-import .Intrinsics: eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int,
-    slt_int, xor_int
 
 function is_top_bit_set(x)
     @inline
@@ -1241,7 +1284,7 @@ end
 # the new offset as an `Int`.
 _parse = nothing
 
-#    Core._lower(code, module, filename="none", linenum=0, world=0xfff..., warn=false)
+#    Core._lower(module, code, world, warn, loc)
 #
 # Lower `code` (usually Expr), returning `svec(e::Any xs::Any...)` where `e` is
 # the lowered code, and `xs` is possible additional information from
@@ -1324,21 +1367,28 @@ typename(union::UnionAll) = typename(union.body)
 
 include(Core, "optimized_generics.jl")
 
-"The first julia edition.  For compatibility, most julia code is assumed to be
-OLDEST_EDITION if an edition isn't known at parse time."
+const JULIA_EDITIONS = svec(
+    (1, 13),
+    (1, 14),
+    (1, 15),
+    (65535, 65535)
+)
 const OLDEST_EDITION = (1, 13)
+const FLISP_EDITION = (1, 14)
+const EXPERIMENTAL_EDITION = _svec_ref(JULIA_EDITIONS, _svec_len(JULIA_EDITIONS))
+# const LATEST_EDITION, defined later, is the last entry <= VERSION
 
-"LATEST_STABLE_EDITION is used in the few situations (e.g. the REPL, Meta.parse)
-where the default edition is the latest.  LATEST_STABLE_EDITION may lag behind
-VERSION if VERSION corresponds to an in-development edition, or no new edition
-at all."
-const LATEST_STABLE_EDITION = (1, 14)
-
-# Used only by the magic @VERSION macro
-struct MacroSource
-    lno::Any # ::LineNumberNode, but needs to be a pointer
-    syntax_ver::Any # ::VersionNumber =#
-    MacroSource(@nospecialize(lno), @nospecialize(syntax_ver)) = new(lno, syntax_ver)
+function set_edition(mod::Module, ed::Tuple{Int, Int})
+    maj = shl_int(UInt32(getfield(ed, 1)), 16)
+    min = UInt32(getfield(ed, 2))
+    n = or_int(maj, min)
+    ccall(:jl_set_module_edition, Nothing, (Any, UInt32), mod, n)
+end
+function get_edition(mod::Module)
+    n = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
+    maj = Int(lshr_int(n, 16))
+    min = Int(trunc_int(UInt16, n))
+    (maj, min)
 end
 
 ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Core, true)

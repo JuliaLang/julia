@@ -39,8 +39,6 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
 {
     JL_TIMING(LOAD_IMAGE, LOAD_Processor);
     jl_image_t res{};
-    res.is_split = image.is_split;
-    res.heap_checksum = image.heap_checksum;
     res.coverage = image.coverage;
 
     if (image.kind != JL_IMAGE_KIND_SO)
@@ -306,6 +304,19 @@ static std::string get_host_feature_string()
 static std::vector<tp::LLVMTargetSpec> jit_targets;
 // The sysimage clone selected at load time (unset until a sysimage is loaded).
 static int32_t sysimage_matched_target_index = -1;
+// Vector features removed from the JIT target to match the sysimage clone's vector ABI.
+// Package images are built without them too, or they could not be loaded.
+static tp::FeatureBits jit_vector_clamp{};
+
+static void disable_features(tp::LLVMTargetSpec &spec, const tp::FeatureBits &to_disable) JL_NOTSAFEPOINT
+{
+    // Features that imply the cleared ones (e.g. avxvnni implies avx2) are
+    // cleared with them; otherwise LLVM would enable the cleared ones again.
+    tp::apply_feature_delta(&spec.en_features, tp::FeatureBits{}, to_disable);
+    for (int w = 0; w < TARGET_FEATURE_WORDS; w++)
+        spec.dis_features.bits[w] = tp::llvm_feature_mask.bits[w] & ~spec.en_features.bits[w];
+    spec.cpu_features = tp::build_llvm_feature_string(spec.en_features, spec.dis_features);
+}
 
 // If cpu_target starts with "sysimage", replace it with the target string
 // stored in the loaded sysimage. Otherwise return as-is.
@@ -579,8 +590,6 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     // (only FixedVectorType/NEON), so SVE clamping is not needed for ABI
     // correctness. RISC-V V is similar. Revisit if Julia adds scalable vector
     // support.
-    // Features that imply the cleared ones (e.g. avxvnni implies avx2) are
-    // cleared with them; otherwise LLVM would enable the cleared ones again.
     int matched_vreg = match_result.second;
     int host_vreg = tp::max_vector_size(target.en_features);
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
@@ -608,10 +617,9 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
                 if (fe) tp::feature_set(&to_disable, fe->bit);
             }
         }
-        tp::apply_feature_delta(&target.en_features, tp::FeatureBits{}, to_disable);
-        for (int w = 0; w < TARGET_FEATURE_WORDS; w++)
-            target.dis_features.bits[w] = tp::llvm_feature_mask.bits[w] & ~target.en_features.bits[w];
-        target.cpu_features = tp::build_llvm_feature_string(target.en_features, target.dis_features);
+        CF_DEBUG("[cpufeatures]   clamping JIT vector width %d -> %d\n", host_vreg, matched_vreg);
+        disable_features(target, to_disable);
+        jit_vector_clamp = to_disable;
     }
 #else
     (void)matched_vreg;
@@ -716,8 +724,14 @@ jl_value_t *jl_cpu_has_fma(int bits)
         if (tp::has_feature(feats, "fma") || tp::has_feature(feats, "fma4"))
             return jl_true;
     }
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "avx512fp16"))
+        return jl_true;
 #elif defined(_CPU_AARCH64_)
     if (bits == 32 || bits == 64)
+        return jl_true;
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "fullfp16"))
         return jl_true;
 #elif defined(_CPU_RISCV64_)
     if (!jit_targets.empty()) {
@@ -731,6 +745,24 @@ jl_value_t *jl_cpu_has_fma(int bits)
     }
 #endif
     return jl_false;
+}
+
+// Each target after target 0 must name an earlier target as its base.
+// A partial target uses its base's copy of each function it skips.
+// Only target 0 and `clone_all` targets have a complete set of functions.
+static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
+{
+    for (size_t i = 1; i < specs.size(); i++) {
+        int base = specs[i].base;
+        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
+        if (base < 0 || (size_t)base >= i ||
+            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
+            jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
+                      (int)i, specs[i].cpu_name.c_str(),
+                      clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
+            exit(1);
+        }
+    }
 }
 
 // Validate cpu_target string before any processing.
@@ -759,6 +791,8 @@ extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
             exit(1);
         }
     }
+
+    check_target_bases(specs);
 
     if (!imaging) {
         if (specs.size() > 1) {
@@ -826,6 +860,18 @@ extern "C" jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target)
 
     if (specs.empty())
         jl_error("No targets specified");
+    // Recheck the bases after expanding `sysimage`.
+    // The startup check may have seen only `native`.
+    check_target_bases(specs);
+
+    // A package image runs against the loaded sysimage and the JIT, so it must
+    // not use the vector features that were removed from the JIT target.
+    if (jl_options.incremental && tp::feature_popcount(&jit_vector_clamp) != 0) {
+        for (auto &s : specs) {
+            disable_features(s, jit_vector_clamp);
+            finalize_codegen_target(s);
+        }
+    }
 
     jl_clone_targets_t result;
 

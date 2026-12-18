@@ -234,6 +234,20 @@ let
     @test any(edge -> edge === binding, ci.edges)
 end
 
+let
+    interp = Compiler.NativeInterpreter(Base.get_world_counter())
+    mi = Base.method_instance(LimitedSrcTombstoneProof62338.entry, ())
+    frame = Compiler.InferenceState(
+        Compiler.InferenceResult(mi, Compiler.typeinf_lattice(interp)), Compiler.CACHE_MODE_LOCAL, interp)
+    out = mktemp() do path, io
+        redirect_stdout(() -> Compiler.print_callstack(frame), io)
+        close(io)
+        read(path, String)
+    end
+    @test startswith(out, "=================== Callstack: ==================\n*[0] MethodInstance entry() from entry()")
+    @test endswith(out, "================= End callstack ==================\n")
+end
+
 # Local constant inference keeps its dependency proof separate from the executable target.
 module LocalProofConstpropCache
     const SINK = Ref{Any}()
@@ -1592,6 +1606,24 @@ shift_tri(::Type{ShiftTri{A,B,C}}, n::Int) where {A,B,C} = n == 0 ? Val(A) : shi
 @test only(Base.return_types(n -> shift_tri(ShiftTri{Int8,Int16,Vector{Int}}, n), (Int,))) ==
     Union{Val{Int8}, Val{Int16}, Val{Vector{Int}}}
 
+abstract type RootSelfSuper{T} end
+abstract type SelfSuper{T} <: RootSelfSuper{SelfSuper{T}} end
+grow_self_super(::Type{SelfSuper{T}}) where {T} = grow_self_super(SelfSuper{supertype(SelfSuper{T})})
+@test only(Base.return_types(() -> grow_self_super(SelfSuper{Int}), ())) === Union{}
+
+grow_vector_super(::Type{Vector{T}}) where {T} = grow_vector_super(Vector{supertype(Vector{T})})
+@test only(Base.return_types(() -> grow_vector_super(Vector{Int}), ())) === Union{}
+
+walk_super_chain(::Type{AbstractArray{T,N}}, n::Int) where {T,N} = Val(N)
+walk_super_chain(::Type{T}, n::Int) where {T} = n == 0 ? Val(:fallback) : walk_super_chain(supertype(T), n - 1)
+@test only(Base.return_types(n -> walk_super_chain(UnitRange{Int}, n), (Int,))) == Union{Val{1}, Val{:fallback}}
+
+abstract type RootCycleSuper{T} end
+abstract type MidCycleSuper{T} <: RootCycleSuper{Int} end
+struct LeafCycleSuper{T} <: MidCycleSuper{RootCycleSuper{T}} end
+@test Compiler.limit_type_size(Tuple{RootCycleSuper{Int}}, Tuple{LeafCycleSuper{Int}}, Tuple{LeafCycleSuper{Int}}, 100, 100) ==
+    Tuple{RootCycleSuper{Int}}
+
 @testset "type inference error #19322" begin
     Y_19322 = reshape(round.(Int, abs.(randn(5*1000))) .+ 1, 1000, 5)
 
@@ -2158,7 +2190,7 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Type{<:Array}, Const(AbstractArray)) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray}) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray{Int}}) == Bool
-    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Const(false)
+    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Bool # Union{} <: AbstractArray{Int}
     @test subtype_tfunc(Type{<:Array{Real, 2}}, Const(AbstractArray{Real, 2})) === Const(true)
     @test subtype_tfunc(Type{Array{Real, 2}}, Const(AbstractArray{Int, 2})) === Const(false)
     @test subtype_tfunc(DataType, Int) === Bool
@@ -2202,6 +2234,8 @@ let subtype_tfunc(@nospecialize xs...) =
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{Real}) === Const(true)
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{Integer}) === Bool
     @test subtype_tfunc(Union{Type{Int64}, Type{Float64}}, Type{AbstractArray}) === Const(false)
+    @test subtype_tfunc(Type{<:Integer}, Type{String}) === Bool # Union{} <: String
+    @test subtype_tfunc(Union{Type{Int}, typeof(Union{})}, Type{String}) === Bool # Union{} <: String
 end
 
 let egal_tfunc
@@ -2444,6 +2478,32 @@ let memoryref_tfunc(@nospecialize xs...) = Compiler.memoryref_tfunc(Compiler.fal
     @test builtin_tfunction(Core.memoryrefoffset, Any[Vararg{Memory}]) == Union{}
 end
 
+# Byte access types come from the requested type/value, rather than the storage element type.
+@testset "MemoryRef byte access inference" begin
+    loadbytes(args...) = Compiler.unsafe_memoryrefload_tfunc(Compiler.fallback_lattice, args...)
+    storebytes(args...) = Compiler.unsafe_memoryrefstore!_tfunc(Compiler.fallback_lattice, args...)
+    @test loadbytes(MemoryRef{UInt8}, Const(Int32), Int, Bool) === Int32
+    @test loadbytes(MemoryRef{UInt8}, Type{ComplexF64}, Const(1), Bool) === ComplexF64
+    @test loadbytes(MemoryRef{UInt8}, Const(String), Int, Bool) === Union{}
+    W = Union{T,U} where {T<:Int32,U<:Int32}
+    @test loadbytes(MemoryRef{UInt8}, Type{W}, Int, Bool) == Int32
+    @test loadbytes(MemoryRef{UInt8}, Core.TypeEgal{W}, Int, Bool) === Union{}
+    @test storebytes(MemoryRef{UInt8}, Int32, Int, Bool) === Int32
+    @test storebytes(MemoryRef{UInt8}, Const(Int32(7)), Int, Bool) === Const(Int32(7))
+    @test storebytes(MemoryRef{UInt8}, String, Int, Bool) === Union{}
+    for f in (Core.unsafe_memoryrefload, Core.unsafe_memoryrefstore!)
+        value = f === Core.unsafe_memoryrefload ? Const(Int32) : Int32
+        @test Compiler.builtin_nothrow(Compiler.fallback_lattice, f,
+                                      Any[MemoryRef{UInt8}, value, Int, Const(false)], Int32)
+        @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, f,
+                                       Any[MemoryRef{Any}, value, Int, Const(false)], Int32)
+    end
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.unsafe_memoryrefload,
+                                  Any[MemoryRef{UInt8}, Core.TypeEgal{Int32}, Int, Const(false)], Int32)
+    @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.unsafe_memoryrefload,
+                                   Any[MemoryRef{UInt8}, Type{Int32}, Int, Const(false)], Int32)
+end
+
 let tuple_tfunc(@nospecialize xs...) =
         Compiler.tuple_tfunc(Compiler.fallback_lattice, Any[xs...])
     # only the egality kind `TypeEgal{X}` pins the element's `typeof` (#61323)
@@ -2453,7 +2513,18 @@ let tuple_tfunc(@nospecialize xs...) =
     @test tuple_tfunc(Union{Type{Int32},Type{Int64}}) === Tuple{Type}
     @test tuple_tfunc(DataType) === Tuple{DataType}
     @test tuple_tfunc(UnionAll) === Tuple{UnionAll}
+    # the element type of a trailing `Vararg` gets the same rewrite
+    @test tuple_tfunc(Vararg{Type{Int}}) === Tuple{Vararg{Type}}
+    @test tuple_tfunc(Vararg{Core.TypeEgal{Int}}) === Tuple{Vararg{DataType}}
+    @test tuple_tfunc(Int, Vararg{Union{Int,Type{Int}}, 2}) === Tuple{Int, Vararg{Union{Int,Type}, 2}}
+    # and a `PartialStruct` keeps its trailing `Vararg` field in sync with its type
+    let a = tuple_tfunc(Const(1), Vararg{Type{Vector}}), b = tuple_tfunc(Const(1), Vararg{Type})
+        @test a isa Core.PartialStruct && a.fields[end] === Vararg{Type}
+        @test Compiler.is_lattice_equal(Compiler.fallback_lattice, a, b)
+    end
 end
+tuple_splat_isa(v::Vector{Type{Int}}) = tuple(v...) isa Tuple{Vararg{Type{Int}}}
+@test !tuple_splat_isa(Type{Int}[Int, Int])
 
 function f23024(::Type{T}, ::Int) where T
     1 + 1
@@ -2579,6 +2650,10 @@ mutable struct ABCDconst
     c
     const d::Union{Int,Nothing}
 end
+mutable struct UndefConstField
+    const x
+    UndefConstField() = new()
+end
 let setfield!_tfunc(@nospecialize xs...) =
         Compiler.setfield!_tfunc(Compiler.fallback_lattice, xs...)
     @test setfield!_tfunc(Base.RefValue{Int}, Const(:x), Int) === Int
@@ -2639,7 +2714,68 @@ let setfield!_tfunc(@nospecialize xs...) =
     @test setfield!_tfunc(ABCDconst, Const(1), Any) === Union{}
     @test setfield!_tfunc(ABCDconst, Const(2), Any) === Union{}
     @test setfield!_tfunc(ABCDconst, Const(4), Any) === Union{}
+    # a `const` field of a constant object can't be written either, although its value is
+    # known, and a write to another field is checked against its declared type only
+    let obj = ABCDconst(1, 2, 3, 4)
+        @test setfield!_tfunc(Const(obj), Const(:a), Any) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:b), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:d), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(1), Any) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(2), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(4), Int) === Union{}
+        @test setfield!_tfunc(Const(obj), Const(:c), Any) === Any
+        @test setfield!_tfunc(Const(obj), Const(:c), String) === String
+        @test setfield!_tfunc(Const(obj), Const(3), Any) === Any
+        @test setfield!_tfunc(Const(obj), Symbol, Any) === Any
+        @test setfield!_tfunc(Const(obj), Int, Any) === Any
+    end
+    @test setfield!_tfunc(Const(UndefConstField()), Const(:x), Any) === Union{}
+    @test setfield!_tfunc(Const(Memory{Int}(undef, 1)), Const(:length), Int) === Union{}
+    @test setfield!_tfunc(Const(Int.name), Const(:name), Symbol) === Union{}
+    # of all kinds of type objects, only `DataType` can be written, and a write to one of
+    # its fields is checked against the declared type of the field only
+    @test setfield!_tfunc(Const(Int), Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Core.TypeEgal{Int}, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Int}, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Int}, Const(1), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Type{Vector{T}} where T, Const(:name), Core.TypeName) === Union{}
+    @test setfield!_tfunc(Union{Core.TypeEgal{Int},Base.RefValue{Any}}, Const(:name), Any) === Union{}
+    @test setfield!_tfunc(Type{Int}, Symbol, Core.TypeName) === Union{}
+    @test setfield!_tfunc(Const(Vector), Const(:var), TypeVar) === Union{}
+    @test setfield!_tfunc(Type{Vector{T}} where T, Const(:body), Any) === Union{}
+    @test setfield!_tfunc(Const(Vector), Const(:super), DataType) === Union{}
+    @test setfield!_tfunc(Const(Vector), Symbol, Any) === Union{}
+    @test setfield!_tfunc(Core.TypeEgal{Vector}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Const(Union{Int,Float64}), Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Type{Union{}}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Type{Type{Int}}, Const(:flags), UInt16) === Union{}
+    @test setfield!_tfunc(Const(Int), Const(:super), Type{Any}, Const(:release)) === Type{Any}
+    @test setfield!_tfunc(Type{Int}, Const(2), Type{Any}, Const(:release)) === Type{Any}
+    @test setfield!_tfunc(Type{Some{T}} where T, Const(:super), Type{Integer}, Const(:release)) === Type{Integer}
+    @test setfield!_tfunc(Type{Tuple{Int}}, Const(:super), Type{Integer}, Const(:release)) === Type{Integer}
+    @test setfield!_tfunc(Type{Int}, Const(:super), String, Const(:release)) === Union{}
+    @test setfield!_tfunc(Type{Tuple{Int}}, Const(:super), String, Const(:release)) === Union{}
 end
+mutable struct ConstFieldWrite
+    const x::Int
+    y::Int
+end
+const CONST_FIELD_WRITE = ConstFieldWrite(1, 2)
+@test Base.infer_return_type(() -> (CONST_FIELD_WRITE.x = 2)) === Union{}
+@test Base.infer_return_type(() -> (CONST_FIELD_WRITE.y = 2)) === Int
+@test Base.infer_return_type(() -> (obj = ConstFieldWrite(1, 2); obj.x = 2)) === Union{}
+@test Base.infer_return_type(() -> (obj = ConstFieldWrite(1, 2); obj.y = 2)) === Int
+@test Base.infer_return_type((obj::ConstFieldWrite) -> (obj.x = 2), (ConstFieldWrite,)) === Union{}
+@test Base.infer_return_type(() -> swapfield!(CONST_FIELD_WRITE, :x, 2)) === Union{}
+@test Base.infer_return_type(() -> replacefield!(CONST_FIELD_WRITE, :x, 1, 2)) === Union{}
+@test Base.infer_return_type(() -> modifyfield!(CONST_FIELD_WRITE, :x, +, 1)) === Union{}
+@test Base.infer_return_type(() -> setfieldonce!(CONST_FIELD_WRITE, :x, 2)) === Union{}
+@test Base.infer_return_type(() -> swapfield!(CONST_FIELD_WRITE, :y, 2)) === Int
+@test Base.infer_return_type(() -> replacefield!(CONST_FIELD_WRITE, :y, 1, 2)) ===
+    ccall(:jl_apply_cmpswap_type, Any, (Any,), Int)
+@test Base.infer_return_type(() -> modifyfield!(CONST_FIELD_WRITE, :y, +, 1)) === Pair{Int,Int}
+@test Base.infer_return_type(() -> setfieldonce!(CONST_FIELD_WRITE, :y, 2)) === Bool
+@test Base.infer_return_type(() -> setfield!(Vector, :flags, 0x0000)) === Union{}
 let setfield!_nothrow(@nospecialize xs...) =
         Compiler.setfield!_nothrow(Compiler.SimpleInferenceLattice.instance, xs...)
     @test setfield!_nothrow(Base.RefValue{Int}, Const(:x), Int)
@@ -4748,6 +4884,17 @@ const DenseIdx = Union{IntRange,Integer}
 
 # Non uniformity in expressions with PartialTypeVar
 @test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), TypeVar)
+@test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), Union{Nothing, TypeVar})
+@test Compiler.:⊑(Compiler.optimizer_lattice(Compiler.NativeInterpreter()),
+                  Compiler.PartialTypeVar(TypeVar(:N), true, true), Any)
+# a `TypeVar` assigned in two merge blocks of a loop
+function partialtypevar_merge_loop(q)
+    h = nothing
+    q && @goto a
+    @label b; h = TypeVar(:T)
+    @label a; h = TypeVar(:T); @goto b
+end
+@test Base.infer_return_type(partialtypevar_merge_loop, (Bool,)) === Union{}
 let N = TypeVar(:N)
     𝕃 = Compiler.SimpleInferenceLattice.instance
     argtypes = Any[Compiler.Const(NTuple),
@@ -4886,6 +5033,10 @@ end
 @test Compiler.typesubtract(Tuple{String,Vararg{Int}}, Tuple{String,Int}, 0) == Tuple{String,Vararg{Int}}
 @test Compiler.typesubtract(NTuple{3, Real}, NTuple{3, Char}, 0) == NTuple{3, Real}
 @test Compiler.typesubtract(NTuple{3, Union{Real, Char}}, NTuple{2, Char}, 0) == NTuple{3, Union{Real, Char}}
+# `T` is diagonal in the first member alone but not in the whole union
+abstract type TypeSubtractAbstract end
+abstract type TypeSubtractParam{T} <: TypeSubtractAbstract end
+@test (Int8(1), 2) isa Compiler.typesubtract(Union{Tuple{T,T}, TypeSubtractParam{T}} where T, TypeSubtractAbstract, 4)
 
 @test Compiler.compatible_vatuple(Tuple{String,Vararg{Int}}, Tuple{String,Vararg{Int}})
 @test !Compiler.compatible_vatuple(Tuple{String,Int}, Tuple{String,Vararg{Int}})
@@ -5220,6 +5371,40 @@ end
     end
     x
 end == [Int]
+# ... also when the `||` chain is nested in a `&&` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x === nothing || x < 0) && return 0
+    x
+end == Int
+@test Base.infer_return_type((Vector{Union{Int,Nothing}},)) do xs
+    for x in xs
+        (x === nothing || x < 0) && continue
+        return x
+    end
+    return 0
+end == Int
+# ... and when the `&&` chain is nested in a `||` chain
+@test Base.infer_return_type((Union{Int,Nothing},)) do x
+    (x !== nothing && x >= 0) || return 0
+    x
+end == Int
+# issue #43224
+@test Base.infer_return_type((Any,)) do nv
+    if !(isa(nv, Symbol) || isa(nv, Int))
+        return 0
+    end
+    return nv
+end == Union{Int,Symbol}
+# issue #43130
+@test Base.infer_return_type((Any,Type)) do uw, ti
+    (uw isa DataType && ti <: uw.name.wrapper) || return nothing
+    uw
+end == Union{Nothing,DataType}
+# issue #63976
+@test Base.infer_return_type((Any,Any)) do a, b
+    (a isa DataType && b isa DataType) || return 0
+    length(a.parameters) + length(b.parameters)
+end == Int
 
 # issue #29100
 let f() = Val(fieldnames(Complex{Int}))
@@ -6636,6 +6821,18 @@ end |> Compiler.is_foldable
     @invoke invoke_concretized2(42::Integer)
 end === :integer
 
+# Semi-concrete evaluation must fold the target of `:invoke`, not the ordinary dispatch target (#65302).
+function irinterp_invoke_pair(value::Int, other)
+    tag = @noinline invoke(invoke_concretized2, Tuple{Integer}, value)
+    return tag, other
+end
+for owner in (nothing, Ref(nothing))
+    interp = Compiler.NativeInterpreter(; inf_params=Compiler.InferenceParams(; cache_owner=owner))
+    @test fully_eliminated((Int,); interp, retval=:integer) do other
+        first(irinterp_invoke_pair(42, other))
+    end
+end
+
 # Test that abstract_apply doesn't fail to fully infer if the result is unused
 struct FiniteIteration
     n::Int
@@ -6724,6 +6921,26 @@ Base.@constprop :aggressive type_level_recurse2(x...) = type_level_recurse1(x...
 type_level_recurse_entry() = Val{type_level_recurse1(1)}()
 @test Base.infer_return_type(type_level_recurse_entry, (); interp=RecurseInterpreter()) == Val{1}
 
+# No method instance is inferred twice here: a frame reuses the limited results of its
+# callees while it is in progress, rather than inferring a limited callee (and its whole
+# limited subtree) again for each call.
+module LimitedResultReuse
+    c(x, b::Bool) = b ? x : (t((x,), b), t((x,), b))
+    t(x, b::Bool) = c(x, b)
+end
+@newinterp LimitedResultReuseInterp
+function Compiler.finish!(interp::LimitedResultReuseInterp, caller::Compiler.InferenceState,
+                          validation_world::UInt, time_before::UInt64)
+    Compiler.is_constproped(caller) || push!(interp.meta, caller.linfo)
+    return @invoke Compiler.finish!(interp::Compiler.AbstractInterpreter,
+        caller::Compiler.InferenceState, validation_world::UInt, time_before::UInt64)
+end
+let inferred = Core.MethodInstance[]
+    Base.infer_return_type(LimitedResultReuse.c, (Int, Bool);
+        interp=LimitedResultReuseInterp(inferred))
+    @test allunique(inferred)
+end
+
 # Test that inference doesn't give up if it can potentially refine effects,
 # even if the return type is Any.
 f_no_bail_effects_any(x::Any) = x
@@ -6776,7 +6993,7 @@ end
 applysparam62001(::Type{Vector{T}}) where T = Vector{T}
 let v = Base.unwrap_unionall(Vector)
     @test applysparam62001(v) === v
-    @test only(Base.return_types(applysparam62001, (Type{v},))) == Type{v}
+    @test only(Base.return_types(applysparam62001, (Type{v},))) == Core.TypeEgal{v}
 end
 # Identityless TypeVar values as type parameters widen to the top kind forms.
 applytypevar62001(tv::TypeVar) = Vector{tv}
@@ -6784,7 +7001,8 @@ applytypevar62001b(tv::TypeVar) = isa(Vector{tv}, Type{Vector{_A}} where _A)
 applytypevar62001c(tv::TypeVar) = Vararg{tv}
 let x = TypeVar(:x)
     @test applytypevar62001(x).parameters[1] === x
-    @test applytypevar62001b(x) === false
+    # `isa` of an open type answers what dispatch on its `TypeEgal` key would
+    @test applytypevar62001b(x) === true
     @test applytypevar62001c(x) isa Core.TypeofVararg
     @test only(Base.return_types(applytypevar62001, (TypeVar,))) == Type
     @test only(Base.return_types(applytypevar62001c, (TypeVar,))) == Core.TypeofVararg
@@ -6845,6 +7063,8 @@ fapplicable(; x) = x
 @test only(Base.return_types(gapplicable, (Int,))) === Val{true}
 @test only(Base.return_types(()) do; applicable(); end) === Union{}
 @test only(Base.return_types((Any,)) do x; Val(applicable(x...)); end) == Val
+# an argument type that no object has forms no signature
+@test only(Base.return_types((Some{Union{}},)) do x; applicable(sin, x); end) === Union{}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(+, 1, 2, x...)); end) == Val # could be improved to Val{true}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(+, 1, 2, 3, x...)); end) === Val{true}
 @test only(Base.return_types((Int,)) do x; Val(applicable(+, 1, x)); end) === Val{true}
@@ -7097,6 +7317,11 @@ indirect31485(arr) = f31485(arr)
 f31485(arr::AbstractArray{T, N}) where {T, N} = indirect31485(view(arr, 1, ntuple(i -> :, Val(N-1))...))
 @test @inferred(f31485(zeros(3,3,3,3,3),)) == fill(0.0)
 
+props_walk_names(x::NamedTuple) = x
+props_walk_names(x::String) = (;)
+walk_names(x) = map(walk_names, props_walk_names(x))
+@test only(Base.return_types(walk_names, (@NamedTuple{d::String},))) === @NamedTuple{d::@NamedTuple{}}
+
 # override const-prop' return type with the concrete-eval result
 # if concrete-eval returns non-inlineable constant
 Base.@assume_effects :foldable function continue_const_prop(i, j)
@@ -7144,7 +7369,7 @@ end |> only == Val{true}
 
 # https://github.com/JuliaLang/julia/issues/51310
 @test code_typed() do
-    b{c} = d...
+    b = UnionAll(TypeVar(:c), d...)
 end |> only |> first isa Core.CodeInfo
 
 abstract_call_unionall_vararg(some::Some{Any}) = UnionAll(some.value...)
@@ -7444,11 +7669,42 @@ end |> only === Float64
 @test Base.infer_exception_type(c::Any -> c ? 1 : 2) == TypeError
 
 # exception type inference for `:new`
-struct NewExctInference
+@eval struct NewExctInference
     a::Int
-    @eval NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
+    NewExctInference(a) = $(Expr(:new, :NewExctInference, :a))
 end
 @test Base.infer_exception_type(NewExctInference, (Float64,)) == TypeError
+
+# `:new` throws `ErrorException` when it is given fewer arguments than the fields that are
+# always initialized or more arguments than fields, before it checks their types
+struct NewArgCount
+    x::Int
+    y::Int
+end
+@eval new_too_few_args() = $(Expr(:new, NewArgCount, 1))
+@eval new_too_few_args_badarg() = $(Expr(:new, NewArgCount, 1.0))
+@eval new_too_many_args() = $(Expr(:new, NewArgCount, 1, 2, 3))
+@test Base.infer_return_type(new_too_few_args, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(new_too_few_args, ()))
+@test Base.infer_exception_type(new_too_few_args_badarg, ()) == ErrorException
+@test Base.infer_return_type(new_too_many_args, ()) === Union{}
+@test Base.infer_exception_type(new_too_many_args, ()) == ErrorException
+mutable struct NewArgCountPartial
+    x::Int
+    y::Any
+    NewArgCountPartial(x) = new(x)
+end
+@eval new_min_args() = $(Expr(:new, NewArgCountPartial, 1))
+@eval new_below_min_args() = $(Expr(:new, NewArgCountPartial))
+@test Base.infer_return_type(new_min_args, ()) === NewArgCountPartial
+@test Compiler.is_nothrow(Base.infer_effects(new_min_args, ()))
+@test Base.infer_return_type(new_below_min_args, ()) === Union{}
+@test Base.infer_exception_type(new_below_min_args, ()) == ErrorException
+# with an inexact type, `:new` may also throw a `TypeError` for the type itself
+@eval new_too_few_args_inexact(T) = $(Expr(:new, :T, 1))
+@test Base.infer_return_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) === Union{}
+@test Base.infer_exception_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) ==
+    Union{ErrorException,TypeError}
 
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})
@@ -7626,6 +7882,20 @@ let interp = CachedConditionalInterp();
     @test count(interp.inf_cache) do entry
         result = entry isa Compiler.LocalInferenceResult ? entry.result : entry
         result.linfo.def.name === :func_cached_conditional
+    end == 1
+end
+
+# inference local cache lookup with argument types that end in `Vararg`
+@newinterp CachedVarargInterp
+const CACHED_VARARG_SIDE_EFFECT = Ref(0)
+# the side effect forces constprop rather than semi-concrete evaluation
+func_cached_vararg(a, b...) = (CACHED_VARARG_SIDE_EFFECT[] = 1; a == 1 ? length(b) : "s")
+test_func_cached_vararg(v) = (func_cached_vararg(1, v...), func_cached_vararg(1, v...))
+let interp = CachedVarargInterp()
+    @test Base.infer_return_type(test_func_cached_vararg, (Vector{Int},); interp) == Tuple{Int, Int}
+    @test count(interp.inf_cache) do entry
+        result = entry isa Compiler.LocalInferenceResult ? entry.result : entry
+        result.linfo.def.name === :func_cached_vararg && result.overridden_by_const !== nothing
     end == 1
 end
 
@@ -7874,6 +8144,13 @@ end === Union{}
 @test Base.infer_return_type() do
     TypeVar(:Issue56248, Any, 1)
 end === Union{}
+# a `TypeVar` call with a wrong number of arguments throws a `MethodError`
+@test Base.infer_return_type() do
+    TypeVar()
+end === Union{}
+@test Base.infer_return_type((Symbol,Any,Any,Any)) do name, lb, ub, x
+    TypeVar(name, lb, ub, x)
+end === Union{}
 
 @test Base.infer_return_type((Nothing,)) do x
     @atomic x.count += 1
@@ -8028,6 +8305,10 @@ f57292(xs::Union{Tuple{String}, Int}...) = getfield(xs...)
 g57292(xs::String...) = getfield(("abc",), 1, :not_atomic, xs...)
 @test Base.infer_return_type(f57292) == String
 @test Base.infer_return_type(g57292) == String
+# a `Vararg` that may be empty, after fewer arguments than the most `getfield` takes
+getfield_maybe_empty_vararg(x, b::Bool...) = (getfield(x, 1, false, b...); :reached)
+@test Base.infer_return_type(getfield_maybe_empty_vararg, (Tuple{Int}, Vararg{Bool})) === Symbol
+@test getfield_maybe_empty_vararg((1,)) === :reached
 
 mutable struct Issue57673{C<:Union{Int,Float64}}
     c::C
@@ -8382,7 +8663,7 @@ function tt57873(a::Vector{String}, pref)
     end
     return ret
 end
-let code = Compiler.typeinf_ext_toplevel(Any[Core.svec(Any,Tuple{typeof(tt57873),Vector{String},Tuple{String}})], [Base.get_world_counter()], Base.Compiler.TRIM_NO, false)[1]
+let code = Compiler.typeinf_ext_toplevel(Any[Core.svec(Any,Tuple{typeof(tt57873),Vector{String},Tuple{String}})], [Base.get_world_counter()], false, false)[1]
     @test !isempty(code)
     ## If we were to run trim here, we should fail with:
     #    Verifier error #1: unresolved invoke from statement tt57873(::Vector{String}, ::Tuple{String, String})::Vector{String}
@@ -8446,6 +8727,148 @@ stale_cond3(n) = _stale_cond_pair(n === nothing, (n = 1; n))[1] ? 1 : ""
 stale_cond4(n, m) = (h = n isa Int; n = m; Core.ifelse(h, n, 0))
 @test Base.infer_return_type(stale_cond4, (Union{Nothing,Int}, Union{Nothing,Int})) == Union{Nothing, Int}
 @test stale_cond4(1, nothing) === nothing
+
+# JuliaLang/julia#64183: a slot wrapper must not apply to a later value of its slot
+# when control flow returns to the definition that the wrapper was formed for
+struct C64183 end
+struct Box64183
+    x::Any
+end
+function issue64183(a, b)
+    was_c = false
+    result = false
+    for element in (a, b)
+        result = was_c && element isa String
+        was_c = element isa C64183
+    end
+    return result
+end
+@test issue64183(C64183(), "y")
+function stale_alias64183(bs, n)
+    local v
+    i = 1
+    for b in bs
+        if i > 1 && v === n
+            return b.x
+        end
+        v = b.x
+        i += 1
+    end
+    return nothing
+end
+@test Base.infer_return_type(stale_alias64183, (Vector{Box64183}, Int)) == Any
+function stale_merge64183(xs, flag)
+    was_c = false
+    i = 1
+    if flag
+        x = xs[1]
+    else
+        x = xs[2]
+    end
+    while i < length(xs)
+        was_c && return x
+        was_c = x isa C64183
+        i += 1
+        x = xs[i]
+    end
+    return nothing
+end
+@test Base.infer_return_type(stale_merge64183, (Vector{Any}, Bool)) == Any
+function stale_try64183(xs)
+    was_c = false
+    for x in xs
+        try
+            was_c && return x
+            was_c = x isa C64183
+            length(xs) > 1 && error()
+        catch
+        end
+    end
+    return nothing
+end
+@test Base.infer_return_type(stale_try64183, (Vector{Any},)) == Any
+function stale_assign64183(a::Union{C64183,String}, b::Union{C64183,String}, c::Union{C64183,String})
+    was_c = false
+    result = false
+    element = a
+    for i in 1:3
+        v = Core.ifelse(was_c, element, C64183())
+        result = v isa String
+        if i == 1
+            element = b
+            was_c = false
+        else
+            element, was_c = c, element isa C64183
+        end
+    end
+    return result
+end
+@test stale_assign64183("a", C64183(), "s")
+function stale_entry64183(a, b, flag)
+    if flag
+        x = a
+        c = x isa Int
+        x = b
+    else
+        x = b
+        c = false
+    end
+    return c ? x : 0
+end
+@test Base.infer_return_type(stale_entry64183, (Union{Nothing,Int}, Union{Nothing,Int}, Bool)) == Union{Nothing,Int}
+function flag_loop64183(xs)
+    x = xs[1]
+    flag = x isa Int
+    i = 1
+    s = 0
+    while i < length(xs)
+        if flag
+            s += x
+        end
+        i += 1
+        x = xs[i]
+        flag = x isa Int
+    end
+    return s
+end
+@test Base.infer_return_type(flag_loop64183, (Vector{Any},)) == Int
+function flag_branches64183(cond, a, b)
+    if cond
+        x = a
+        flag = x isa Int
+    else
+        x = b
+        flag = x isa Int
+    end
+    return flag ? x : 0
+end
+@test Base.infer_return_type(flag_branches64183, (Bool, Union{Nothing,Int}, Union{Nothing,Int})) == Int
+function flag_branch64183(cond, a)
+    x = nothing
+    flag = false
+    if cond
+        x = a
+        flag = x isa Int
+    end
+    return flag ? x : 0
+end
+@test Base.infer_return_type(flag_branch64183, (Bool, Union{Nothing,Int})) == Int
+function alias_branches64183(b1::AliasableField{Union{Int,String}}, b2::AliasableField{Union{Int,String}}, c::Bool)
+    if c
+        y = b1
+        x = getfield(y, :f)
+    else
+        y = b2
+        x = getfield(y, :f)
+    end
+    if (x::Union{Int,String}) isa Int
+        return getfield(y, :f)
+    end
+    return 0
+end
+let T = AliasableField{Union{Int,String}}
+    @test Base.infer_return_type(alias_branches64183, (T, T, Bool)) == Int
+end
 
 # issue #60883: conditional propagation through wrapper functions
 mutable struct A60883
@@ -8566,6 +8989,27 @@ readbox(box::UntypedBoxWithParam) = box.x.value
     readbox(UntypedBoxWithParam{T}(x))
 end == Int
 
+# issue #65408: `PartialStruct` of a `NamedTuple` whose names are not known
+# must not treat a `Symbol` field access as an access to a nonexistent field
+@noinline unknown_names65408() = Base.inferencebarrier((:a, :b))::Tuple{Symbol,Symbol}
+function getfield65408()
+    nt = NamedTuple{unknown_names65408()}((rand(), 1.0))
+    return nt.a
+end
+@test Base.infer_return_type(getfield65408, ()) == Float64
+let 𝕃 = Compiler.fallback_lattice
+    nt = Compiler.PartialStruct(𝕃, NamedTuple{N,Tuple{Float64,Float64}} where N,
+        Union{Nothing,Bool}[false, false], Any[Float64, Const(1.0)])
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:a)) == Float64
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(2)) == Const(1.0)
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(3)) === Union{}
+    nt = Compiler.PartialStruct(𝕃, NamedTuple{(:a,:b),T} where T<:Tuple{Int,Float64},
+        Union{Nothing,Bool}[false, false], Any[Int, Const(1.0)])
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(1)) == Int
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:b)) == Const(1.0)
+    @test Compiler.getfield_tfunc(𝕃, nt, Const(:c)) === Union{}
+end
+
 # A constructor call where one argument is `Any`-typed forces the corresponding
 # sparam (M) to be unresolved. Inference must still tighten the *other* sparam
 # (B) from its declared `<:Tuple` to `<:Tuple{Vector}`.
@@ -8614,6 +9058,8 @@ end == Type
 @test Base.infer_return_type() do
     Compiler.return_type(Tuple)
 end == Type
+
+@test Compiler._return_type(Compiler.NativeInterpreter(), Tuple{typeof(Core.current_scope)}) === Any
 
 @test Base.infer_return_type(Core.task_result_type, (Task,)) === Type
 task_returner() = Task(() -> "hello")
@@ -8697,5 +9143,126 @@ const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)
 @inline splat_svec_outer(names, vals::Tuple) = splat_svec_inner(names, vals...)
 splat_svec_caller(vals) = splat_svec_outer(SPLAT_SVEC_NAMES, vals)
 @test Base.infer_return_type(splat_svec_caller, (NTuple{33,Int},)) === NamedTuple{SPLAT_SVEC_NAMES, NTuple{33,Int}}
+
+# a reference at a non-constant index of a constant `MemoryRef` is not that constant
+const memoryref_at_const = Core.memoryrefnew(Memory{Int}(undef, 4))
+memoryref_at_offset(i::Int) = Core.memoryrefoffset(Core.memoryrefnew(memoryref_at_const, i, true))
+@test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), Core.memoryrefnew,
+    Any[Core.Const(memoryref_at_const), Int, Core.Const(true)], nothing) === MemoryRef{Int}
+@test memoryref_at_offset(3) == 3
+
+# Nested splatting over a `Vararg` of empty containers
+apply_empty_vararg_callee(xs...) = length(xs)
+apply_empty_vararg(t) = apply_empty_vararg_callee((t...)...)
+@test Base.infer_return_type(apply_empty_vararg, (Tuple{Vararg{Tuple{}}},)) == Int
+
+# a slot reassigned on a path that jumps back between the load and the check is not narrowed
+function reassigned_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    x = y
+    @goto check
+end
+function reassigned_in_try_before_typeassert(x, y, b::Bool, c::Bool)
+    Core.typeassert(x, begin
+        b && @goto replace
+        @label check
+        Int
+    end)
+    c && return x
+    return x
+    @label replace
+    try
+        x = y
+        error("fail")
+    catch
+        @goto check
+    end
+end
+@test Base.infer_return_type(reassigned_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+@test Base.infer_return_type(reassigned_in_try_before_typeassert, (Int, Float64, Bool, Bool)) == Union{Int, Float64}
+function reassigned_after_typeassert_in_loop(x::Int, y::Float64)
+    n = 0
+    Core.typeassert(x, begin
+        @label again
+        Int
+    end)
+    z = x
+    x = y
+    n += 1
+    n < 2 && @goto again
+    return z
+end
+@test Base.infer_return_type(reassigned_after_typeassert_in_loop, (Int, Float64)) == Union{Int, Float64}
+# ... while a check that spans blocks still narrows the slot
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, c ? Int : Int)
+    x
+end == Int
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    x = x
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function reassigned_after_assigning_typeassert(x::Int, y::Float64, n::Int)
+    Core.typeassert(begin
+        x = identity(x)
+    end, begin
+        @label check
+        Int
+    end)
+    n <= 0 && return x
+    x = y
+    n -= 1
+    @goto check
+end
+@test Base.infer_return_type(reassigned_after_assigning_typeassert, (Int, Float64, Int)) == Union{Int, Float64}
+# an assignment in an earlier `try` or in dead code does not stop the narrowing
+@test Base.infer_return_type((Union{Int,Nothing}, Bool)) do x, c
+    try
+        x = identity(x)
+    catch
+        return 0
+    end
+    Core.typeassert(x, try
+        c || error("fail")
+        Int
+    catch
+        Int
+    end)
+    x
+end == Int
+function assigned_in_dead_code_before_typeassert(x, c::Bool)
+    x = x
+    Core.typeassert(x, begin
+        @label check
+        c ? Int : Int
+    end)
+    return x
+    x = nothing
+    @goto check
+end
+@test Base.infer_return_type(assigned_in_dead_code_before_typeassert, (Union{Int,Nothing}, Bool)) == Int
+# a slot assigned from a value still narrows when the slot the value was loaded from does not
+function reassigned_load_assigned_copy(x)
+    if isa(begin y = x end, begin x = nothing; Int end)
+        return y
+    end
+    return 0
+end
+@test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
+@test reassigned_load_assigned_copy(1.5) === 0
 
 end # module inference

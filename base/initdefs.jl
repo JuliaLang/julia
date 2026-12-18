@@ -18,6 +18,12 @@ An array of the command line arguments passed to Julia, as strings.
 """
 const ARGS = String[]
 
+function uninit_args()
+    empty!(Core.ARGS)
+    empty!(ARGS)
+    nothing
+end
+
 """
     exit(code=0)
 
@@ -148,7 +154,7 @@ function init_depot_path()
         # otherwise, populate the depot path with the entries in JULIA_DEPOT_PATH,
         # expanding empty strings to the bundled depot
         pushfirst_default = true
-        for (i, path) in enumerate(eachsplit(str, Sys.iswindows() ? ';' : ':'))
+        for (i, path) in enumerate(eachsplit(str, Filesystem.path_list_separator))
             if isempty(path)
                 append_bundled_depot_path!(DEPOT_PATH)
             else
@@ -170,6 +176,11 @@ function init_depot_path()
         push!(DEPOT_PATH, joinpath(homedir(), ".julia"))
         append_bundled_depot_path!(DEPOT_PATH)
     end
+    nothing
+end
+
+function uninit_depot_path()
+    empty!(DEPOT_PATH)
     nothing
 end
 
@@ -261,7 +272,7 @@ end
 function parse_load_path(str::String)
     envs = String[]
     isempty(str) && return envs
-    for env in eachsplit(str, Sys.iswindows() ? ';' : ':')
+    for env in eachsplit(str, Filesystem.path_list_separator)
         if isempty(env)
             for env′ in DEFAULT_LOAD_PATH
                 env′ in envs || push!(envs, env′)
@@ -294,6 +305,11 @@ function init_load_path()
     append!(empty!(LOAD_PATH), paths)
 end
 
+function uninit_load_path()
+    empty!(LOAD_PATH)
+    nothing
+end
+
 function init_active_project()
     project = (JLOptions().project != C_NULL ?
         unsafe_string(JLOptions().project) :
@@ -305,12 +321,17 @@ function init_active_project()
     )
 end
 
+function uninit_active_project()
+    ACTIVE_PROJECT[] = nothing
+    nothing
+end
+
 function init_named_env!(path)
     try
         mkpath(dirname(path))
         io = open(path, "w")
         try
-            print(io, "syntax.julia_version = \"",VERSION,"\"")
+            print(io, "julia.edition = \"", edition_string(LATEST_EDITION), "\"\n")
         finally
             close(io)
         end
@@ -458,7 +479,7 @@ packages.
     returned vector.
 """
 function load_path()
-    cache = LOADING_CACHE[]
+    cache = loading_cache()
     cache !== nothing && return cache.load_path
     paths = String[]
     for env in LOAD_PATH
@@ -564,6 +585,65 @@ function _run_atexit_hooks(exitcode::Cint)
             println(stderr)
         end
     end
+end
+
+## system image setup ##
+
+# Seeds the current task's RNG with a fixed seed, in place of `Random.__init__` (an all-zero
+# state makes `rand(::UnitRange{Int})` hang)
+function init_build_rng()
+    task = current_task()
+    task.rngState0 = 0x5156087469e170ab
+    task.rngState1 = 0x7431eaead385992c
+    task.rngState2 = 0x503e1d32781c2608
+    task.rngState3 = 0x3a77f7189200c20b
+    task.rngState4 = 0x5502376d099035ae
+    ccall(:jl_gc_init_finalizer_rng_state, Cvoid, ())
+    nothing
+end
+
+# set while the runtime is set up by `__init_build`
+global _build_initialized::Bool = false
+
+# Limited equivalent to `__init__` that sets up enough of the runtime to run top-level
+# code "normally".
+function __init_build()
+    global _build_initialized = true
+    global _atexit_hooks_finished = false
+    init_build_rng()
+    Sys.__init_build()
+    reinit_stdio()
+    init_depot_path()
+    init_load_path()
+    init_active_project()
+    init_debuginfo_source_paths()
+    init_frontend()
+    nothing
+end
+
+# Modifications to the global heap from __init_build() are (mostly) reversed
+# here, to avoid polluting the image. This does nothing if they are reversed already.
+function __uninit_build()
+    _build_initialized || return nothing
+    global _build_initialized = false
+    uninit_toml_cache()
+    uninit_exec_options()
+    uninit_args()
+    uninit_frontend()
+    uninit_debuginfo_source_paths()
+    uninit_active_project()
+    uninit_load_path()
+    uninit_depot_path()
+    uninit_stdio()
+    Sys.__uninit_build()
+    nothing
+end
+
+# Runs the `atexit` hooks, then undoes `__init_build()`, before an image is written
+function __finish_build()
+    ScopedValues.@with(CANCEL_TOKEN => nothing, _run_atexit_hooks(Cint(0)))
+    __uninit_build()
+    nothing
 end
 
 ## postoutput: register post output hooks ##

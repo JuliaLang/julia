@@ -14,9 +14,7 @@ declare noalias nonnull {} addrspace(10)** @julia.new_gc_frame(i32)
 declare void @julia.push_gc_frame({} addrspace(10)**, i32)
 declare {} addrspace(10)** @julia.get_gc_frame_slot({} addrspace(10)**, i32)
 declare void @julia.pop_gc_frame({} addrspace(10)**)
-declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_bytes(i8*, i64, i64) #0
-
-attributes #0 = { allocsize(1) }
+declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_bytes(i8*, i64, i64)
 
 define void @gc_frame_lowering(i64 %a, i64 %b) {
 top:
@@ -34,11 +32,11 @@ top:
 ; OPAQUE-NEXT: store ptr %gcframe, ptr [[GCFRAME_SLOT]], align 8
   call void @julia.push_gc_frame({} addrspace(10)** %gcframe, i32 2)
   %aboxed = call {} addrspace(10)* @ijl_box_int64(i64 signext %a)
-; OPAQUE: %frame_slot_1 = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 3
+; OPAQUE: %frame_slot_1 = getelementptr inbounds nuw i8, ptr %gcframe, i64 24
   %frame_slot_1 = call {} addrspace(10)** @julia.get_gc_frame_slot({} addrspace(10)** %gcframe, i32 1)
   store {} addrspace(10)* %aboxed, {} addrspace(10)** %frame_slot_1, align 8
   %bboxed = call {} addrspace(10)* @ijl_box_int64(i64 signext %b)
-; OPAQUE: %frame_slot_2 = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 2
+; OPAQUE: %frame_slot_2 = getelementptr inbounds nuw i8, ptr %gcframe, i64 16
   %frame_slot_2 = call {} addrspace(10)** @julia.get_gc_frame_slot({} addrspace(10)** %gcframe, i32 0)
   store {} addrspace(10)* %bboxed, {} addrspace(10)** %frame_slot_2, align 8
 ; OPAQUE: call void @boxed_simple(ptr addrspace(10) %aboxed, ptr addrspace(10) %bboxed)
@@ -95,6 +93,25 @@ top:
   %1 = getelementptr {} addrspace(10)*, {} addrspace(10)* addrspace(10)* %0, i64 -1
   store {} addrspace(10)* @tag, {} addrspace(10)* addrspace(10)* %1, align 8, !tbaa !0
   ret {} addrspace(10)* %v
+}
+
+; A barrier with several children compares the AND of their tags, the lowest child level,
+; with the parent's threshold (`jl_gc_wb_must_remember` is the reference).
+declare void @julia.object_write_barrier({} addrspace(10)*, ...)
+
+define void @write_barrier_children({} addrspace(10)* %parent, {} addrspace(10)* %a, {} addrspace(10)* %b) {
+top:
+; CHECK-LABEL: @write_barrier_children
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  call void ({} addrspace(10)*, ...) @julia.object_write_barrier({} addrspace(10)* %parent, {} addrspace(10)* %a, {} addrspace(10)* %b)
+; CHECK: may_trigger_wb:
+; CHECK-NEXT: %parent_threshold = and i64 %{{.*}}, 4
+; CHECK: %child_tags = and i64
+; CHECK-NEXT: %child_level = and i64 %child_tags, 9
+; CHECK-NEXT: %should_trigger_wb = icmp ule i64 %child_level, %parent_threshold
+; CHECK: trigger_wb:
+; CHECK-NEXT: call void @ijl_gc_queue_root(ptr addrspace(10) %parent)
+  ret void
 }
 
 !0 = !{!1, !1, i64 0}

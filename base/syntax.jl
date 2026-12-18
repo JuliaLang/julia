@@ -71,9 +71,6 @@ function SyntaxContext(mod::Module, edition::Tuple{Int, Int})
     SyntaxContext(ScopeLayer(mod, nothing), nothing, edition, false)
 end
 
-const JL_NEW_EDITION = (1, 15)
-const JL_OLD_EDITION = (1, 14)
-
 function Syntax(head::Symbol, children, @nospecialize(value), source, context)
     Syntax(head, children, value, source, context,
                nothing, nothing, nothing, UInt16(0))
@@ -188,7 +185,6 @@ function _assert_syntax_node(st::Syntax)
             h === :cmdmacroname ? (true, String) :
             h === :lambdabindings ? (true, Any) : # JL.LambdaBindings
             h === :slots ? (true, Vector) : # Vector{JL.Slot}
-            h === :version ? (true, VersionNumber) :
             # too lenient, but the green tree includes unspecified leaf nodes.
             # we hit this when JuliaSyntax.is_trivia(node) with some operators.
             st.source isa SourceRef ? (false, Any) :
@@ -349,7 +345,7 @@ end
 syntax_name(s::Syntax) = s.value::String
 
 edition(st::Syntax) = st.context.edition
-edition(@nospecialize(st)) = JL_OLD_EDITION
+edition(@nospecialize(st)) = FLISP_EDITION
 
 _with_context(st, sc) =
     @mknode(st; context=sc, source=st.source, jl_source=st.jl_source)
@@ -449,11 +445,10 @@ end
 Base.show(io::IO, sl::ScopeLayer) = Base.show(io::IO, MIME"text/plain"(), sl)
 
 function Base.show(io::IO, ::MIME"text/plain", sc::SyntaxContext)
-    color = sc.internal ? :light_black :
-        sc.edition == JL_NEW_EDITION ? :normal : :blue
+    color = sc.internal ? :light_black : :normal
     printstyled(io, "["; color)
-    if sc.edition != JL_NEW_EDITION
-        printstyled(io, "old,"; color)
+    if sc.edition != EXPERIMENTAL_EDITION
+        printstyled(io, "$(sc.edition[1]).$(sc.edition[2]),"; color)
     end
     if sc.internal
         printstyled(io, "internal,"; color)
@@ -587,12 +582,14 @@ first_linenode(lnn::LineNumberNode) = lnn
 # Expr <-> Syntax
 #
 # Adding more cases to these functions is almost certainly wrong, since these
-# operates on arbitrary heads and arguments throughout macro expansion, not
-# well-formed syntax after expansion is done.  Most of the complexity here is
-# LineNumberNode absorption logic: linenodes are always considered provenance if
-# unquoted, then removed in certain forms.  If `src` is not an linenode, it is
-# assumed to be a better provenance source, so linenodes in `e` are not used for
-# provenance (but still removed).
+# operate on arbitrary heads and arguments throughout macro expansion, not
+# well-formed syntax after expansion is done.
+#
+# Most of the complexity here is LineNumberNode absorption logic: linenodes are
+# always considered provenance if unquoted, then removed in certain forms.  If
+# `src` is not a linenode, it is assumed to be a better provenance source, so
+# linenodes in `e` are not used for provenance, but still removed (exception:
+# macrocall's linenode takes priority).
 
 function _first_linenode(e::Expr)
     if e.head === :macrocall
@@ -645,7 +642,7 @@ isa_lowering_ast_node(@nospecialize(e)) =
 
 function expr_to_syntax(@nospecialize(e),
                         src::Union{LineNumberNode, SourceRef}=LineNumberNode(0, :var""),
-                        context=SyntaxContext(nothing, nothing, JL_OLD_EDITION, false))
+                        context=SyntaxContext(nothing, nothing, FLISP_EDITION, false))
     if e isa Expr && src isa LineNumberNode && (src.line == 0 || src.file === :none)
         src = something(_first_linenode(e), src)
     end
@@ -682,7 +679,13 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
                 push!(cs, cid)
             end
         end
-        @mknode(;head=h, source=old_src, children=cs, context)
+        if h === :macrocall
+            length(cs) >= 2 || error("macrocall Expr requires a name and location around $(_first_linenode(e))")
+            @mknode(;head=h, source=something(_first_linenode(e), old_src),
+                    children=deleteat!(cs, 2), context)
+        else
+            @mknode(;head=h, source=old_src, children=cs, context)
+        end
     elseif (e isa Core.SSAValue || e isa Core.SlotNumber) && !quoted
         error("SSAValue and SlotNumber objects should not occur in an AST")
     elseif e isa GlobalRef
@@ -704,31 +707,32 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
     return s, src
 end
 
-# @__doc__ is brittle
-function _is_meta_doc_block(s::Syntax)
-    head(s) === :block && numchildren(s) == 2 && let s1 = s[1]
-        head(s1) === :meta && numchildren(s1) == 1 && let s11 = s1[1]
-            head(s11) === :identifier && s11.value === "doc"
-        end
-    end
-end
-
 function is_eventually_call(e)
     return e isa Expr && (e.head === :call ||
         e.head in (:escape, :where, :(::)) && is_eventually_call(e.args[1]))
 end
 
+# TODO: replace with SyntaxError
+struct SyntaxDowngradeError <: Exception
+    syntax::Syntax
+    context::SyntaxContext
+end
+
+# `sc` is the assumed syntax context of the resulting Expr.
 # `suppress_linenodes` is true if `st`'s parent knows `st` is an exception to
 # normal linenode rules.  It only applies to `st`, and not transitively to its
 # children.
-function syntax_to_expr(s::Syntax, suppress_linenodes=false)
+syntax_to_expr(s::Syntax, sc::Union{SyntaxContext, Nothing}=s.context) =
+    _syntax_to_expr(s, sc, false)
+
+function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
     push_lno!(ex::Expr, lno::LineNumberNode, first::Bool=false) =
         if lno.file !== :var"" || lno.line != 0
             first ? pushfirst!(ex.args, lno) : push!(ex.args, lno)
         end
+    sc === nothing || s.context === sc || throw(SyntaxDowngradeError(s, sc))
     h = head(s)
     if h === :identifier
-        # @assert scope layer is base
         n = Symbol(s.value::String)
         mod = s.mod
         !isnothing(mod) ? GlobalRef(mod, n) : n
@@ -742,7 +746,7 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
         # Expr(s.value).
         isa_lowering_ast_node(v) ? QuoteNode(v) : v
     elseif h === :inert
-        QuoteNode(syntax_to_expr(s[1]))
+        QuoteNode(_syntax_to_expr(s[1], sc, false))
     else
         # TODO: should handle post-lowering forms as well
         @assert !is_leaf(s) (s, "syntax_to_expr should only be used pre-desugaring")
@@ -756,12 +760,11 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
         # Macro authors are responsible for handling any linenodes that follow
         # the rules above (but the presence of optional linenodes can't be
         # counted upon).
-        need_lnns = h in (:block, :toplevel) && !suppress_linenodes &&
-            !_is_meta_doc_block(s)
+        need_lnns = h in (:block, :toplevel) && !suppress_linenodes
         for (i, c) in enumerate(children(s))
             need_lnns && push_lno!(out, first_linenode(c))
             let suppress_c = i == 1 && (h == :for || h == :let) || i == 2 && h == :do
-                push!(out.args, syntax_to_expr(c, suppress_c))
+                push!(out.args, _syntax_to_expr(c, sc, suppress_c))
             end
         end
         # Add extra linenodes to some blocks for better provenance
@@ -776,8 +779,9 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
             (h === :(=) && is_eventually_call(out.args[1])))
             let b = out.args[end]
                 b isa Expr && b.head === :block && !isempty(b.args) &&
-                    b.args[1] isa LineNumberNode && first_linenode(s) != b.args[1] &&
-                    push_lno!(b, first_linenode(s), true)
+                    let b1 = b.args[1]
+                        b1 isa LineNumberNode && first_linenode(s) != b1
+                    end && push_lno!(b, first_linenode(s), true)
             end
         elseif h in (:for, :while) && length(out.args) > 0
             let b = out.args[end]
@@ -788,6 +792,8 @@ function syntax_to_expr(s::Syntax, suppress_linenodes=false)
                     push_lno!(b, last_lno)
                 end
             end
+        elseif h === :macrocall && length(out.args) > 0
+            insert!(out.args, 2, first_linenode(s))
         end
         out
     end
@@ -904,4 +910,20 @@ end
 function Base.show(io::IO, node::Syntax)
     assert_syntax(node)
     _show_syntax_tree_sexpr(io, node)
+end
+
+#-------------------------------------------------------------------------------
+# generated functions produced by JuliaLowering.  TODO: consolidate with
+# GeneratedFunctionStub
+
+struct SyntaxGeneratedFunctionStub
+    syntax_context::SyntaxContext
+    gen::Function
+    srcref::Union{LineNumberNode,SourceRef}
+    argnames::Core.SimpleVector
+    spnames::Core.SimpleVector
+end
+
+function (g::SyntaxGeneratedFunctionStub)(world::UInt, source::Method, @nospecialize args...)
+    Base.JuliaLowering.lower_generated_code(g, world, source, args...)
 end

@@ -65,12 +65,14 @@ function showerror(io::IO, exc::StringIndexError)
     if firstindex(s) <= exc.index <= ncodeunits(s)
         iprev = thisind(s, exc.index)
         inext = nextind(s, iprev)
-        escprev = escape_string(s[iprev:iprev])
-        if inext <= ncodeunits(s)
-            escnext = escape_string(s[inext:inext])
-            print(io, ", valid nearby indices [$iprev]=>'$escprev', [$inext]=>'$escnext'")
-        else
-            print(io, ", valid nearby index [$iprev]=>'$escprev'")
+        if isvalid(s, iprev)
+            escprev = escape_string(s[iprev:iprev])
+            if inext <= ncodeunits(s) && isvalid(s, inext)
+                escnext = escape_string(s[inext:inext])
+                print(io, ", valid nearby indices [$iprev]=>'$escprev', [$inext]=>'$escnext'")
+            else
+                print(io, ", valid nearby index [$iprev]=>'$escprev'")
+            end
         end
     end
 end
@@ -157,26 +159,6 @@ true
     This function requires at least Julia 1.13.
 """
 takestring!(v::Vector{UInt8}) = String(v)
-
-"""
-    unsafe_string(p::Ptr{UInt8}, [length::Integer])
-    unsafe_string(p::Cstring)
-
-Copy a string from the address of a C-style (NUL-terminated) string encoded as UTF-8.
-(The pointer can be safely freed afterwards.) If `length` is specified
-(the length of the data in bytes), the string does not have to be NUL-terminated.
-
-This function is labeled "unsafe" because it will crash if `p` is not
-a valid memory address to data of the requested length.
-"""
-function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}}, len::Integer)
-    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_pchar_to_string, Ref{String}, (Ptr{UInt8}, Int), p, len)
-end
-function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}})
-    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), p)
-end
 
 # This is `@assume_effects :total !:consistent @ccall jl_alloc_string(n::Csize_t)::Ref{String}`,
 # but the macro is not available at this time in bootstrap, so we write it manually.

@@ -76,8 +76,6 @@ show(io::IO, ::MIME"text/plain", c::ComposedFunction) = show(io, c)
 show(io::IO, ::MIME"text/plain", c::Returns) = show(io, c)
 show(io::IO, ::MIME"text/plain", s::Splat) = show(io, s)
 
-const ansi_regex = r"(?s)(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]))|."
-
 # Pseudo-character representing an ANSI delimiter
 struct ANSIDelimiter
     del::SubString{String}
@@ -86,18 +84,41 @@ ncodeunits(c::ANSIDelimiter) = ncodeunits(c.del)
 textwidth(::ANSIDelimiter) = 0
 
 # An iterator similar to `pairs(::String)` but whose values are Char or ANSIDelimiter
-struct ANSIIterator{S}
-    captures::RegexMatchIterator{S}
+struct ANSIIterator{S<:Union{String,SubString{String}}}
+    str::S
 end
-ANSIIterator(s::AbstractString) = ANSIIterator(eachmatch(ansi_regex, s))
+ANSIIterator(s::AbstractString) = ANSIIterator(String(s))
+
+function _ansi_escape_end(str, start)
+    start > ncodeunits(str) && return nothing
+    byte = codeunit(str, start)
+    UInt8('@') <= byte <= UInt8('_') || return nothing
+    byte == UInt8('[') || return start
+    idx = start + 1
+    while idx <= ncodeunits(str) && UInt8('0') <= codeunit(str, idx) <= UInt8('?')
+        idx += 1
+    end
+    while idx <= ncodeunits(str) && UInt8(' ') <= codeunit(str, idx) <= UInt8('/')
+        idx += 1
+    end
+    idx <= ncodeunits(str) && UInt8('@') <= codeunit(str, idx) <= UInt8('~') || return nothing
+    return idx
+end
 
 IteratorSize(::Type{<:ANSIIterator}) = SizeUnknown()
 eltype(::Type{<:ANSIIterator}) = Pair{Int, Union{Char,ANSIDelimiter}}
-function iterate(I::ANSIIterator, (i, m_st)=(1, iterate(I.captures)))
-    m_st === nothing && return nothing
-    m, (j, new_m_st) = m_st
-    c = lastindex(m.match) == 1 ? only(m.match) : ANSIDelimiter(m.match)
-    return (i => c, (j, iterate(I.captures, (j, new_m_st))))
+function iterate(iter::ANSIIterator, idx=1)
+    str = iter.str
+    item = iterate(str, idx)
+    item === nothing && return nothing
+    char, next = item
+    if char == '\e'
+        stop = _ansi_escape_end(str, next)
+        if stop !== nothing
+            return (idx => ANSIDelimiter(SubString(str, idx, stop)), stop + 1)
+        end
+    end
+    return (idx => char, next)
 end
 textwidth(I::ANSIIterator) = mapreduce(textwidth∘last, +, I; init=0)
 
@@ -111,7 +132,7 @@ function _truncate_at_width_or_chars(ignore_ANSI::Bool, str::AbstractString, wid
     I = ignore_ANSI ? ANSIIterator(str) : pairs(str)
     for (i, c) in I
         if c isa ANSIDelimiter
-            truncidx == 0 && (needANSIend = c != "\033[0m")
+            truncidx == 0 && (needANSIend = c.del != "\033[0m")
             lastidx = i + ncodeunits(c) - 1
         else
             stop && break
@@ -631,6 +652,7 @@ end
 io_has_tvar_name(io::IO, name::Symbol, @nospecialize(x)) = false
 
 modulesof!(s::Set{Module}, x::TypeVar) = modulesof!(s, x.ub)
+modulesof!(s::Set{Module}, ::Core.TypeApp) = s
 function modulesof!(s::Set{Module}, x::TypeEq)
     p = type_parameter(x)
     # the parameter may be a non-type value, e.g. `Type{1}` (#62897)
@@ -1328,7 +1350,11 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
             headlen = (taillen > max_n ? fulln - taillen : fulln)
             for i = 1:headlen
                 i > 1 && print(io, ", ")
-                show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                if vakind === :unbound && i == n && pn === Any
+                    print(io, "Vararg") # `Tuple{..., Vararg}` is stored as `Vararg{Any}`
+                else
+                    show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                end
             end
             if headlen < fulln
                 headlen > 0 && print(io, ", ")
@@ -1366,7 +1392,12 @@ function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
         if !first
             print(io, ", ")
         end
-        show_sym(io, syms[i])
+        sym = syms[i]::Symbol
+        if isidentifier(sym)
+            show_sym(io, sym)
+        else
+            print(io, "var\"", escape_raw_string(string(sym)), '"')
+        end
         typ = types.parameters[i]
         if typ !== Any
             print(io, "::")
@@ -1423,10 +1454,50 @@ end
 nonnothing_nonmissing_typeinfo(io::IO) = nonmissingtype(nonnothingtype(get(io, :typeinfo, Any)))
 show(io::IO, b::Bool) = print(io, nonnothing_nonmissing_typeinfo(io) === Bool ? (b ? "1" : "0") : (b ? "true" : "false"))
 show(io::IO, ::Nothing) = print(io, "nothing")
-show(io::IO, n::Signed) = (write(io, string(n)); nothing)
+# Machine integers are written into an `IOBuffer` in place, without a temporary `String`.
+print_dec(io::IO, n::Signed) = (write(io, string(n)); nothing)
+print_dec(io::IO, n::Unsigned) = print(io, string(n))
+print_dec(io::Union{IOBuffer,IOContext{IOBuffer}}, n::BitSigned) = print_dec(io, unsigned(abs(n)), n < 0)
+print_dec(io::Union{IOBuffer,IOContext{IOBuffer}}, n::BitUnsigned) = print_dec(io, n, false)
+print_dec(io::IOContext{IOBuffer}, x::BitUnsigned, neg::Bool) = print_dec(io.io, x, neg)
+function print_dec(io::IOBuffer, x::BitUnsigned, neg::Bool)
+    nd = ndigits(x)
+    pos = reserve_end!(io, neg + nd)
+    if pos == 0
+        write(io, dec(x, 1, neg))
+        return nothing
+    end
+    data = io.data
+    neg && (@inbounds data[pos] = UInt8('-'))
+    append_c_digits_fast(nd, x, data, pos + neg)
+    commit_reserved!(io, pos + neg + nd)
+    return nothing
+end
+show_hex(io::IO, n::Unsigned) = print(io, "0x", string(n, pad = cld(Core.bitsizeof(n), 4), base = 16))
+show_hex(io::IOContext{IOBuffer}, x::BitUnsigned) = show_hex(io.io, x)
+function show_hex(io::IOBuffer, x::BitUnsigned)
+    nd = cld(Core.bitsizeof(x), 4)
+    pos = reserve_end!(io, 2 + nd)
+    pos == 0 && return @invoke show_hex(io::IO, x::Unsigned)
+    data = io.data
+    @inbounds data[pos] = UInt8('0')
+    @inbounds data[pos + 1] = UInt8('x')
+    i = pos + 1 + nd
+    @inbounds while i > pos + 1 # a byte, two digits, at a time from the end
+        d1, d2 = (x % UInt8) >> 0x4, (x % UInt8) & 0xf
+        data[i - 1] = d1 + ifelse(d1 > 0x9, 0x57, 0x30)
+        data[i] = d2 + ifelse(d2 > 0x9, 0x57, 0x30)
+        x >>= 0x8
+        i -= 2
+    end
+    commit_reserved!(io, pos + 2 + nd)
+    return nothing
+end
+
+show(io::IO, n::Signed) = print_dec(io, n)
 function show(io::IO, n::Unsigned)
     if get(io, :hexunsigned, true)::Bool
-        print(io, "0x", string(n, pad = cld(Core.bitsizeof(n), 4), base = 16))
+        show_hex(io, n)
     else
         if get(io, :typeinfo, Nothing)::Type == typeof(n)
             print(io, n)
@@ -1435,7 +1506,7 @@ function show(io::IO, n::Unsigned)
         end
     end
 end
-print(io::IO, n::Unsigned) = print(io, string(n))
+print(io::IO, n::Unsigned) = print_dec(io, n)
 
 has_tight_type(p::Pair) =
     typeof(p.first)  == typeof(p).parameters[1] &&
@@ -1676,7 +1747,8 @@ show_unquoted(io::IO, ex, indent::Int, prec::Int, ::Int) = show_unquoted(io, ex,
 const indent_width = 4
 const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>)])
 const uni_syms = Set{Symbol}([:(::), :(<:), :(>:)])
-const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(<:), :(>:), :(√), :(∛), :(∜), :(∓), :(±)])
+const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(<:), :(>:), :(√), :(∛), :(∜), :(∓), :(±),
+                             :.+, :.-, :.~, :.∓, :.±])
 const expr_infix_wide = Set{Symbol}([
     :(=), :(+=), :(-=), :(*=), :(/=), :(\=), :(^=), :(&=), :(|=), :(÷=), :(%=), :(>>>=), :(>>=), :(<<=),
     :(.=), :(.+=), :(.-=), :(.*=), :(./=), :(.\=), :(.^=), :(.&=), :(.|=), :(.÷=), :(.%=), :(.>>>=), :(.>>=), :(.<<=),
@@ -1692,6 +1764,9 @@ const expr_parens = Dict(:tuple=>('(',')'), :vcat=>('[',']'),
                          :braces=>('{','}'), :bracescat=>('{','}'))
 
 
+# (This asks the runtime's frontend, for bootstrapping: once Base has loaded
+# JuliaSyntax, Base.jl replaces it with one that asks that, as it does
+# Meta.isoperator etc.)
 """
     operator_precedence(s::Symbol)
 
@@ -1705,13 +1780,13 @@ where an operator can be either unary or binary.)
 # Examples
 ```jldoctest
 julia> Base.operator_precedence(:+), Base.operator_precedence(:*), Base.operator_precedence(:.)
-(11, 12, 17)
+(11, 12, 18)
 
 julia> Base.operator_precedence(:sin), Base.operator_precedence(:+=), Base.operator_precedence(:(=))  # (Note the necessary parens on `:(=)`)
 (0, 1, 1)
 ```
 """
-operator_precedence(s::Symbol) = Int(ccall(:jl_operator_precedence, Cint, (Cstring,), s))
+operator_precedence(s::Symbol) = Int(ccall(:jl_frontend_operator_precedence, Cint, (Cstring,), s))
 operator_precedence(x::Any) = 0 # fallback for generic expression nodes
 const prec_assignment = operator_precedence(:(=))
 const prec_pair = operator_precedence(:(=>))
@@ -1833,11 +1908,9 @@ function show_enclosed_list(io::IO, op, items, sep, cl, indent, prec=0, quote_le
 end
 
 
-# show a normal (non-operator) function call, e.g. f(x, y) or A[z]
-# kw: `=` expressions are parsed with head `kw` in this context
-function show_call(io::IO, head, func, func_args, indent, quote_level, kw::Bool)
-    op, cl = expr_calls[head]
-    if (isa(func, Symbol) && func !== :(:) && !(head === :. && isoperator(func))) ||
+function show_callee(io::IO, head, func, indent, quote_level, func_args=())
+    if (isa(func, Symbol) && func !== :(:) &&
+            !(isoperator(func) && (head === :. || (func in uni_ops || func === :&) && any(a -> is_expr(a, :parameters) || is_expr(a, :kw), func_args)))) ||
             (isa(func, Symbol) && !is_valid_identifier(func)) ||
             (isa(func, Expr) && (func.head === :. || func.head === :curly || func.head === :macroname)) ||
             isa(func, GlobalRef) ||
@@ -1848,6 +1921,13 @@ function show_call(io::IO, head, func, func_args, indent, quote_level, kw::Bool)
         show_unquoted(io, func, indent, 0, quote_level)
         print(io, ')')
     end
+end
+
+# show a normal (non-operator) function call, e.g. f(x, y) or A[z]
+# kw: `=` expressions are parsed with head `kw` in this context
+function show_call(io::IO, head, func, func_args, indent, quote_level, kw::Bool)
+    op, cl = expr_calls[head]
+    show_callee(io, head, func, indent, quote_level, func_args)
     if head === :(.)
         print(io, '.')
     end
@@ -2123,7 +2203,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
         # print the type and defer to the untyped case
         if head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
-            show_unquoted(io, args[1], indent, prec, quote_level)
+            show_callee(io, head, args[1], indent, quote_level)
             if head === :typed_vcat
                 head = :vcat
             elseif head === :typed_hcat
@@ -2160,8 +2240,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         ispostfixoperator(args[1]::Symbol) && args[1]::Symbol !== Symbol("'")
     )
         op, arg1 = head === Symbol("'") ? (head, args[1]) : (args[1], args[2])
-        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol))
-            show_enclosed_list(io, '(', [arg1::Union{Expr, Symbol}], ", ", ')', indent, 0)
+        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol)) || (isa(arg1, Real) && signbit(arg1))
+            show_enclosed_list(io, '(', Any[arg1], ", ", ')', indent, 0)
         else
             show_unquoted(io, arg1, indent, 0, quote_level)
         end
@@ -2198,7 +2278,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         elseif isa(func,Symbol) && length(func_args) == 1 && func in uni_ops
             show_unquoted(io, func, indent, 0, quote_level)
             arg1 = func_args[1]
-            if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1) && is_valid_identifier(arg1))
+            if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1) && is_valid_identifier(arg1)) ||
+                    (isa(arg1, Real) && signbit(arg1)) || (isa(arg1, Number) && func in (:+, :-))
                 show_enclosed_list(io, '(', func_args, ", ", ')', indent, func_prec)
             else
                 show_unquoted(io, arg1, indent, func_prec, quote_level)
@@ -2210,12 +2291,20 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             na = length(func_args)
             if (na == 2 || (na > 2 && func in (:+, :++, :*)) || (na == 3 && func === :(:))) &&
                     all(a -> !isa(a, Expr) || a.head !== :..., func_args)
-                sep = func === :(:) ? "$func" : " $func "
-
-                if func_prec <= prec
-                    show_enclosed_list(io, '(', func_args, sep, ')', indent, func_prec, quote_level, true)
+                if func === :(:)
+                    # `:` and an operand printed with a leading `:` would lex as `::`
+                    parts = String[]
+                    for a in func_args
+                        push!(parts, sprint(show_list, Any[a], "", indent, func_prec, quote_level, true; context=io))
+                    end
+                    sep = any(startswith(':'), @view parts[2:end]) ? " : " : ":"
+                    func_prec <= prec && print(io, '(')
+                    join(io, parts, sep)
+                    func_prec <= prec && print(io, ')')
+                elseif func_prec <= prec
+                    show_enclosed_list(io, '(', func_args, " $func ", ')', indent, func_prec, quote_level, true)
                 else
-                    show_list(io, func_args, sep, indent, func_prec, quote_level, true)
+                    show_list(io, func_args, " $func ", indent, func_prec, quote_level, true)
                 end
             elseif na == 1
                 # 1-argument call to normally-binary operator
@@ -2244,7 +2333,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
 
     # comprehensions
     elseif head === :typed_comprehension && nargs == 2
-        show_unquoted(io, args[1], indent, 0, quote_level)
+        show_callee(io, head, args[1], indent, quote_level)
         print(io, '[')
         show_generator(io, args[2], indent, quote_level)
         print(io, ']')
@@ -2326,12 +2415,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             print(io, "end")
         end
 
-    elseif head === :module && nargs==4 && isa(args[1],VersionNumber) && isa(args[2],Bool)
-        # New 4-argument form: (version, baremodule_flag, name, body)
-        show_block(IOContext(io, beginsym=>false), args[2] ? :module : :baremodule, args[3], args[4], indent, quote_level)
-        print(io, "end")
     elseif head === :module && nargs==3 && isa(args[1],Bool)
-        # Old 3-argument form: (baremodule_flag, name, body)
         show_block(IOContext(io, beginsym=>false), args[1] ? :module : :baremodule, args[2], args[3], indent, quote_level)
         print(io, "end")
 
@@ -2357,7 +2441,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     # type annotation (i.e. "::Int")
     elseif head in uni_syms && nargs == 1
         print(io, head)
-        show_unquoted(io, args[1], indent, 0, quote_level)
+        show_list(io, args, "", indent, prec_decl, quote_level)
 
     # var-arg declaration or expansion
     # (i.e. "function f(L...) end" or "f(B...)")
@@ -2385,7 +2469,9 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         # handle some special syntaxes
         # `a b c`
         if is_core_macro(args[1], :var"@cmd")
-            print(io, "`", args[3], "`")
+            print(io, "`")
+            escape_raw_string(io, args[3], '`')
+            print(io, "`")
         # 11111111111111111111, 0xfffffffffffffffff, 1111...many digits...
         elseif is_core_macro(args[1], :var"@int128_str") ||
                is_core_macro(args[1], :var"@uint128_str") ||
@@ -2547,7 +2633,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             print(io, head)
             a1 = args[1]
             parens = (isa(a1,Expr) && !in(a1.head, (:tuple, :$, :vect, :braces))) ||
-                     (isa(a1,Symbol) && isoperator(a1))
+                     (isa(a1,Symbol) && isoperator(a1)) || (isa(a1,Real) && signbit(a1))
             parens && print(io, "(")
             show_unquoted(io, a1, 0, 0, quote_level)
             parens && print(io, ")")
@@ -2841,30 +2927,16 @@ function print_type_bicolor(io, str::String; color=:normal, inner_color=:light_b
     end
 end
 
-resolvebinding(@nospecialize(ex)) = ex
-resolvebinding(ex::QuoteNode) = ex.value
-resolvebinding(ex::Symbol) = resolvebinding(GlobalRef(Main, ex))
-function resolvebinding(ex::Expr)
-    if ex.head === :. && isa(ex.args[2], Symbol)
-        parent = resolvebinding(ex.args[1])
-        if isa(parent, Module)
-            return resolvebinding(GlobalRef(parent, ex.args[2]))
-        end
-    end
-    return nothing
-end
-function resolvebinding(ex::GlobalRef)
-    isdefined(ex.mod, ex.name) || return nothing
-    isconst(ex.mod, ex.name) || return nothing
-    m = getfield(ex.mod, ex.name)
-    isa(m, Module) || return nothing
-    return m
-end
-
-function ismodulecall(ex::Expr)
-    return ex.head === :call && (ex.args[1] === GlobalRef(Base,:getfield) ||
-                                ex.args[1] === GlobalRef(Core,:getfield)) &&
-           isa(resolvebinding(ex.args[2]), Module)
+# A type application deferred while a typegroup is defined. This can be a TypeVar
+# bound, so it is printed without `show_default`, which would otherwise be inferred
+# along with every `show` of a TypeVar's bounds.
+function show(io::IO, x::Core.TypeApp)
+    show(io, Core.TypeApp)
+    print(io, "(")
+    show(io, x.head)
+    print(io, ", ")
+    show(io, x.param)
+    print(io, ")")
 end
 
 function show(io::IO, tv::TypeVar)
@@ -2874,10 +2946,11 @@ function show(io::IO, tv::TypeVar)
     # Otherwise, the lower bound should be printed if it is not `Bottom`
     # and the upper bound should be printed if it is not `Any`.
     in_env = (:unionall_env => tv) in io
-    function show_bound(io::IO, @nospecialize(b)) # b::Union{Core.AnyType,TypeVar}
+    function show_bound(io::IO, @nospecialize(b)) # b::Union{Core.AnyType,TypeVar,Core.TypeApp}
         parens = isa(b,UnionAll) && !print_without_params(b)
         parens && print(io, "(")
-        b isa TypeVar ? show(io, b) : show(io, b::Core.AnyType)
+        # a TypeApp bound is deferred while a typegroup is defined
+        b isa Union{TypeVar,Core.TypeApp} ? show(io, b) : show(io, b::Core.AnyType)
         parens && print(io, ")")
         nothing
     end
@@ -3197,7 +3270,7 @@ alignment(io::IO, x::Number) = (alignment_from_show(io, x), 0)
 alignment(io::IO, x::Integer) = (alignment_from_show(io, x), 0)
 function alignment(io::IO, x::Real)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
-    m = match(r"^(.*?)((?:[\.eEfF].*)?)$", s)
+    m = match(r"^(.*?)((?:(?:[\.eE]|(?<=\d)[fF]).*)?)$", s)
     m === nothing ? (textwidth(s), 0) :
                     (textwidth(m.captures[1]), textwidth(m.captures[2]))
 end
@@ -3439,7 +3512,6 @@ function bitshow(io::IO, B::BitArray)
     l = _mod64(length(B)-1) + 1
     print_bit_chunk(io, Bc[end], l)
 end
-bitshow(B::BitArray) = bitshow(stdout, B)
 
 bitstring(B::BitArray) = sprint(bitshow, B)
 

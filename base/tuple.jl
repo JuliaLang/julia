@@ -265,7 +265,11 @@ end
 
 @eval _split_tuple(t::Tuple, n::Int, i::Int=1) = ($(Expr(:meta, :aggressive_constprop)); (t[i:n], t[n+1:end]))
 
-@eval split_rest(t::Tuple, n::Int, i=1) = ($(Expr(:meta, :aggressive_constprop)); _split_tuple(t, length(t)-n, Int(i)))
+@eval function split_rest(t::Tuple, n::Int, i=1)
+    $(Expr(:meta, :aggressive_constprop))
+    _check_length_split_rest(length(t) - Int(i) + 1, n)
+    return _split_tuple(t, length(t)-n, Int(i))
+end
 
 # Use dispatch to avoid a branch in first
 first(::Tuple{}) = throw(ArgumentError("tuple must be non-empty"))
@@ -575,6 +579,7 @@ function _eq(t1::Tuple, t2::Tuple)
     elseif ismissing(eq)
         return _eq_missing(tail(t1), tail(t2))
     else
+        eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq(tail(t1), tail(t2))
     end
 end
@@ -583,6 +588,7 @@ function _eq_missing(t1::Tuple, t2::Tuple)
     if eq === false
         return false
     else
+        ismissing(eq) || eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq_missing(tail(t1), tail(t2))
     end
 end

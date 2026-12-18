@@ -63,7 +63,7 @@ end
 function get_box_contents(ctx::ClosureConversionCtx, var, box_ex)
     b = get_binding(ctx, var)
     box = ssavar(ctx, box_ex)
-    undef_var = new_local_binding(ctx, var, b.name; is_used_undef=true)
+    undef_var = new_local_binding(ctx, var, b.name)
     box_access =
         @ast ctx var [:call "getfield"::core box "contents"::symbol]
     if !isnothing(b.type)
@@ -346,7 +346,7 @@ function convert_local_function_decl(ctx, ex)
     nospec_arg = !any(field_is_nospec) ? nothing :
         @ast ctx ex [:call "svec"::core [f::value for f in field_is_nospec]...]
     define_clstruct = type_ex = @ast ctx ex [:call
-        eval_closure_type::value
+        "eval_closure_type"::core
         ctx.mod::value
         name_str::symbol
         [:call "svec"::core sp_syms...]
@@ -684,7 +684,7 @@ function closure_convert_lambda(ctx, ex, sps)
     lam = @mknode(ex; children=lambda_children)
     if !isnothing(interpolations) && !isempty(interpolations)
         @ast ctx ex [:call
-            replace_captured_locals::value
+            "replace_captured_locals"::core
             lam
             [:call
                 "svec"::core
@@ -727,7 +727,7 @@ Invariants:
                                    Dict{ClosureKey,SyntaxTree}())
     ex_out = closure_convert_lambda(ctx_out, ex, children(ex[3]))
     if !isempty(ctx_out.toplevel_stmts)
-        throw(LoweringError(first(ctx_out.toplevel_stmts), "Top level code was found outside any top level context. `@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))
+        throw(LoweringError(first(ctx_out.toplevel_stmts), "top level code was found outside any top level context. `@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))
     end
     ctx_out, flatten_blocks(ex_out)
 end

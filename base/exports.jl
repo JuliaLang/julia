@@ -547,6 +547,7 @@ export
 
 # dequeues
     append!,
+    growat!,
     insert!,
     pop!,
     popat!,
@@ -861,6 +862,7 @@ export
     parentmodule,
     pathof,
     pkgdir,
+    pkgrevision,
     pkgversion,
     names,
     which,

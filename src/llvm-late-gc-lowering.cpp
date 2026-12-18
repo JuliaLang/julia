@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include "llvm-gc-interface-passes.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/Casting.h"
@@ -493,6 +494,10 @@ int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
         // Externally rooted somehow hopefully (otherwise there's a bug in the
         // input IR)
         Number = -1;
+    } else if (isa<LoadInst>(CurrentV) &&
+            isDerivedLoadFromConstMemory(cast<LoadInst>(CurrentV))) {
+        // Perm rooted
+        Number = -2;
     } else if (isa<SelectInst>(CurrentV) && !isTrackedValue(CurrentV)) {
         LiftSelect(S, cast<SelectInst>(CurrentV));
         Number = S.AllPtrNumbering[CurrentV];
@@ -1291,7 +1296,8 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                             continue;
                         }
                         // Known functions emitted in codegen that are not safepoints
-                        if (callee == pointer_from_objref_func || callee == gc_preserve_begin_func ||
+                        if (callee == pointer_from_objref_func || callee == pointer_to_objref_func ||
+                            callee == gc_preserve_begin_func ||
                             callee == gc_preserve_end_func || callee == typeof_func ||
                             callee == blackbox_func ||
                             callee == pgcstack_getter || callee->getName() == XSTR(jl_egal__unboxed) ||
@@ -1364,7 +1370,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     RefinedPtr.push_back(task_local ? -1 : -2);
                     refined_globally = true;
                 }
-                if (!hasLoadedTy(Ty))
+                if (!hasLoadedTy(Ty) && !isDerivedLoadFromConstMemory(LI))
                     if (MaybeNoteDef(S, BBS, LI, std::move(RefinedPtr)))
                         if (!refined_globally)
                             BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
@@ -1432,7 +1438,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                 NoteOperandUses(S, BBS, I);
                 if (MaybeTrackStore(S, SI))
                     BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
-            } else if (isa<ReturnInst>(&I)) {
+            } else if (isa<ReturnInst>(&I) || isa<ICmpInst>(&I)) {
                 NoteOperandUses(S, BBS, I);
             } else if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
                 if (isTrackedValue(ASCI)) {
@@ -2014,7 +2020,7 @@ CallInst *LateLowerGCFrame::EmitGCAllocBytes(IRBuilder<> &builder, CallInst *CI,
     }
 
     // Unlike `julia.gc_alloc_obj`, `julia.gc_alloc_bytes` lets FinalLowerGC pick the pool for
-    // a constant size, and doesn't set the tag.
+    // a constant size.
     auto allocBytesIntrinsic = getOrDeclare(jl_intrinsics::GCAllocBytes);
     auto ptls = get_current_ptls_from_task(builder, CI->getArgOperand(0), tbaa_gcframe);
     auto newI = builder.CreateCall(
@@ -2035,15 +2041,9 @@ CallInst *LateLowerGCFrame::EmitGCAllocBytes(IRBuilder<> &builder, CallInst *CI,
     if (auto *MD = CI->getMetadata("julia.reset_region"))
         newI->setMetadata("julia.reset_region", MD);
     newI->takeName(CI);
-    // Setting the tag in IR was meant to let LLVM see that a fresh object has clear GC bits,
-    // and fold away write barriers on it. Since #59559, write barriers load the tag as volatile,
-    // because a safepoint between the allocation and the barrier can age the object (#59547).
-    // Eliding these write barriers is allowed when no safepoint intervenes.
-    auto &M = *builder.GetInsertBlock()->getModule();
-    StoreInst *store = builder.CreateAlignedStore(
-        tag, EmitTagPtr(builder, tag_type, T_size, newI), M.getDataLayout().getPointerABIAlignment(0));
-    store->setOrdering(AtomicOrdering::Unordered);
-    store->setMetadata(LLVMContext::MD_tbaa, tbaa_tag);
+    // The allocator that FinalLowerGC lowers this to sets the tag. A store emitted here
+    // would write before the pointer that the call returns, outside of what LLVM takes
+    // to be the allocated object, so LLVM may delete it when the object is not captured.
     return newI;
 }
 
@@ -2167,6 +2167,13 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
             } else if (pointer_from_objref_func != nullptr && callee == pointer_from_objref_func) {
                 auto *obj = CI->getOperand(0);
                 auto *ASCI = new AddrSpaceCastInst(obj, CI->getType(), "", CI->getIterator());
+                ASCI->takeName(CI);
+                CI->replaceAllUsesWith(ASCI);
+                UpdatePtrNumbering(CI, ASCI, S);
+            } else if (pointer_to_objref_func != nullptr && callee == pointer_to_objref_func) {
+                // The roots are placed, so the definition no longer has to be kept in place
+                auto *ptr = CI->getOperand(0);
+                auto *ASCI = new AddrSpaceCastInst(ptr, CI->getType(), "", CI->getIterator());
                 ASCI->takeName(CI);
                 CI->replaceAllUsesWith(ASCI);
                 UpdatePtrNumbering(CI, ASCI, S);
@@ -2486,17 +2493,22 @@ void LateLowerGCFrame::PlaceGCFrameStore(State &S, unsigned R, unsigned MinColor
     new StoreInst(Val, slotAddress, InsertBefore->getIterator());
 }
 
-void LateLowerGCFrame::PlaceGCFrameReset(State &S, unsigned R, unsigned MinColorRoot,
-                                         ArrayRef<int> Colors, Value *GCFrame,
+// Reset `Count` adjacent slots to NULL, starting at `Slot`.
+void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *GCFrame,
                                          Instruction *InsertBefore) {
-    // Get the slot address.
-    auto slotAddress = CallInst::Create(
-        getOrDeclare(jl_intrinsics::getGCFrameSlot),
-        {GCFrame, ConstantInt::get(Type::getInt32Ty(InsertBefore->getContext()), Colors[R] + MinColorRoot)},
-        "gc_slot_addr_" + StringRef(std::to_string(Colors[R] + MinColorRoot)), InsertBefore->getIterator());
-    // Reset the slot to NULL.
-    Value *Val = ConstantPointerNull::get(T_prjlvalue);
-    new StoreInst(Val, slotAddress, InsertBefore->getIterator());
+    IRBuilder<> builder(InsertBefore);
+    auto slotAddress = [&](unsigned CurSlot) {
+        return builder.CreateCall(getOrDeclare(jl_intrinsics::getGCFrameSlot),
+                                  {GCFrame, builder.getInt32(CurSlot)},
+                                  "gc_slot_addr_" + StringRef(std::to_string(CurSlot)));
+    };
+    if (Count >= 4) {
+        unsigned PtrSize = InsertBefore->getDataLayout().getPointerSize();
+        builder.CreateMemSet(slotAddress(Slot), builder.getInt8(0), Count * PtrSize, Align(PtrSize));
+        return;
+    }
+    for (unsigned i = 0; i < Count; i++)
+        builder.CreateStore(ConstantPointerNull::get(T_prjlvalue), slotAddress(Slot + i));
 }
 
 void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
@@ -2511,12 +2523,17 @@ void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
         const LargeSparseBitVector *LastLive = &LiveIn;
         for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
             const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];
-            // reset slots which are no longer alive
+            // reset slots which are no longer alive, as runs of adjacent slots
+            SmallVector<int, 8> Dead;
             for (int Idx : *LastLive) {
-                if (Colors[Idx] >= PreAssignedColors && !HasBitSet(NowLive, Idx)) {
-                    PlaceGCFrameReset(S, Idx, MinColorRoot, Colors, GCFrame,
-                        S.SafepointNumbering[Safepoint]);
-                }
+                if (Colors[Idx] >= PreAssignedColors && !HasBitSet(NowLive, Idx))
+                    Dead.push_back(Colors[Idx]);
+            }
+            llvm::sort(Dead);
+            for (size_t i = 0, j; i < Dead.size(); i = j) {
+                for (j = i + 1; j < Dead.size() && Dead[j] == Dead[j - 1] + 1; j++) {}
+                PlaceGCFrameReset(Dead[i] + MinColorRoot, j - i, GCFrame,
+                                  S.SafepointNumbering[Safepoint]);
             }
             // store values which are alive in this safepoint but
             // haven't been stored in the GC frame before
@@ -2605,9 +2622,9 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
                 AllocaSlot = LLT_ALIGN(AllocaSlot, align);
             Instruction *slotAddress = CallInst::Create(
                 getOrDeclare(jl_intrinsics::getGCFrameSlot),
-                {gcframe, ConstantInt::get(T_int32, AllocaSlot - 2)}, "gc_slot_addr" + StringRef(std::to_string(AllocaSlot - 2)));
+                {gcframe, ConstantInt::get(T_int32, AllocaSlot - 2)});
             slotAddress->insertAfter(gcframe);
-            slotAddress->takeName(AI);
+            SmallString<16> Name(AI->getName());
 
             // Check for lifetime intrinsics on this alloca, we can't keep them
             // because we're changing the semantics
@@ -2626,6 +2643,29 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
             AI->replaceAllUsesWith(slotAddress);
             AI->eraseFromParent();
             AI = NULL;
+            // Recompute the address in each block that uses it, like a frame index.
+            // Keeping all slot GEPs in the entry block leaves O(N) values live across
+            // blocks (CodeGenPrepare does not sink GEPs used as call arguments), which
+            // triggers quadratic compile time in LLVM's MachineSinking pass.
+            DenseMap<BasicBlock *, Instruction *> SlotInBB;
+            for (Use &U : make_early_inc_range(slotAddress->uses())) {
+                auto *UI = cast<Instruction>(U.getUser());
+                auto *PN = dyn_cast<PHINode>(UI);
+                BasicBlock *BB = PN ? PN->getIncomingBlock(U) : UI->getParent();
+                if (BB == slotAddress->getParent())
+                    continue;
+                Instruction *&Local = SlotInBB[BB];
+                if (!Local) {
+                    Local = slotAddress->clone();
+                    Local->setName(Name);
+                    Local->insertBefore(BB->getFirstInsertionPt());
+                }
+                U.set(Local);
+            }
+            if (slotAddress->use_empty() && !slotAddress->isUsedByMetadata())
+                slotAddress->eraseFromParent();
+            else
+                slotAddress->setName(Name);
         };
         for (auto AI : S.ArrayAllocas) {
             replace_alloca(AI.first);
@@ -2639,7 +2679,7 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
                 auto slotAddress = CallInst::Create(
                     getOrDeclare(jl_intrinsics::getGCFrameSlot),
                     {gcframe, ConstantInt::get(T_int32, AllocaSlot - 2)}, "gc_slot_addr" + StringRef(std::to_string(AllocaSlot - 2)));
-                slotAddress->insertAfter(gcframe);
+                slotAddress->insertBefore(SI->getIterator());
                 auto ValExpr = std::make_pair(Base, isa<PointerType>(Base->getType()) ? -1 : i);
                 auto Elem = MaybeExtractScalar(S, ValExpr, SI);
                 assert(Elem->getType() == T_prjlvalue);

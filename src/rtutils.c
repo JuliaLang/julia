@@ -625,13 +625,10 @@ struct recur_list {
 // this is safe if the user doesn't pass libuv objects here
 #ifdef __clang_safetyanalysis__
 #undef jl_printf
-#undef jl_is_operator
 #define jl_printf jl_printf_nosafepoint
 JL_DLLEXPORT int jl_printf(struct uv_stream_s *s, const char *format, ...) JL_NOTSAFEPOINT;
 #define jl_uv_puts jl_uv_puts_nosafepoint
 JL_DLLEXPORT void jl_uv_puts(struct uv_stream_s *stream, const char *str, size_t n) JL_NOTSAFEPOINT;
-#define jl_is_operator jl_is_operator_unsound
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_NOTSAFEPOINT;
 #endif
 
 static size_t jl_static_show_x(JL_STREAM *out, jl_value_t *v, struct recur_list *depth, jl_static_show_config_t ctx) JL_NOTSAFEPOINT;
@@ -866,23 +863,18 @@ static size_t jl_static_show_string(JL_STREAM *out, const char *str, size_t len,
     return n;
 }
 
-static int jl_is_quoted_sym(const char *sn)
-{
-    static const char *const quoted_syms[] = {":", "::", ":=", "=", "==", "===", "=>", "`"};
-    for (int i = 0; i < sizeof quoted_syms / sizeof *quoted_syms; i++)
-        if (!strcmp(sn, quoted_syms[i]))
-            return 1;
-    return 0;
-}
-
 // TODO: in theory, we need a separate function for showing symbols in an
 // expression context (where `Symbol("foo\x01bar")` is ok) and a syntactic
 // context (where var"" must be used).
+// A name that is not an identifier, including an operator, is shown as
+// `var"..."`: which names are operators is for the frontend to say, which
+// cannot be asked from where this may be called (while the GC is running, on a
+// thread that the runtime does not know, while reporting an error).
 static size_t jl_static_show_symbol(JL_STREAM *out, jl_sym_t *name) JL_NOTSAFEPOINT
 {
     size_t n = 0;
     const char *sn = jl_symbol_name(name);
-    if (jl_is_identifier(sn) || (jl_is_operator(sn) && !jl_is_quoted_sym(sn))) {
+    if (jl_is_identifier(sn)) {
         n += jl_printf(out, "%s", sn);
     }
     else {
@@ -910,7 +902,8 @@ static int jl_static_is_function_(jl_datatype_t *vt) JL_NOTSAFEPOINT {
         } else if (vt == jl_function_type) {
             return 1;
         }
-        vt = vt->super;
+        jl_datatype_t *super = jl_atomic_load_relaxed(&vt->super);
+        vt = super ? super : jl_typename_super(vt->name);
         _iter_count += 1;
     }
     return 0;
@@ -980,9 +973,6 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     }
     else if (vt == (jl_datatype_t*)jl_buff_tag) {
         n += jl_printf(out, "<?#%p::jl_buff_tag marked memory>", (void*)v);
-    }
-    else if (vt == (jl_datatype_t*)(uintptr_t)(0xbabababababababaull & ~15)) {
-        n += jl_printf(out, "<?#%p::baaaaaad>", (void*)v);
     }
     // These need to be special cased because they
     // exist only by pointer identity in early startup
@@ -1148,26 +1138,16 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         jl_sym_t *globname;
         int globfunc = is_globname_binding(v, dv) && is_globfunction(v, dv, &globname);
         jl_sym_t *sym = globfunc ? globname : dv->name->name;
-        char *sn = jl_symbol_name(sym);
-        size_t quote = 0;
         if (globfunc) {
             n += jl_printf(out, "typeof(");
         }
         if (jl_core_module && (dv->name->module != jl_core_module || !jl_module_exports_p(jl_core_module, sym))) {
             n += jl_static_show_x(out, (jl_value_t*)dv->name->module, depth, ctx);
             n += jl_printf(out, ".");
-            size_t i = 0;
-            if (globfunc && !jl_id_start_char(u8_nextchar(sn, &i))) {
-                n += jl_printf(out, ":(");
-                quote = 1;
-            }
         }
         n += jl_static_show_symbol(out, sym);
         if (globfunc) {
             n += jl_printf(out, ")");
-            if (quote) {
-                n += jl_printf(out, ")");
-            }
         }
         if (dv->parameters && (jl_value_t*)dv != dv->name->wrapper) {
             size_t j, tlen = jl_nparams(dv);
@@ -1337,10 +1317,7 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         n += jl_static_show_x(out, (jl_value_t*)jl_globalref_mod(v), depth, ctx);
         jl_sym_t *name = jl_globalref_name(v);
         n += jl_printf(out, ".");
-        if (jl_is_operator(jl_symbol_name(name)))
-            n += jl_printf(out, ":(%s)", jl_symbol_name(name));
-        else
-            n += jl_static_show_symbol(out, name);
+        n += jl_static_show_symbol(out, name);
     }
     else if (vt == jl_gotonode_type) {
         n += jl_printf(out, "goto %" PRIuPTR, jl_gotonode_label(v));
@@ -1498,28 +1475,12 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     else if (jl_static_is_function_(vt) && is_globname_binding(v, (jl_datatype_t*)vt)) {
         // v is function instance (an instance of a Function type).
         jl_datatype_t *dv = (jl_datatype_t*)vt;
-        jl_sym_t *sym;
-        int globfunc = is_globfunction(v, dv, &sym);
-        int quote = 0;
+        jl_sym_t *sym = dv->name->singletonname;
         if (jl_core_module && (dv->name->module != jl_core_module || !jl_module_exports_p(jl_core_module, sym))) {
             n += jl_static_show_x(out, (jl_value_t*)dv->name->module, depth, ctx);
             n += jl_printf(out, ".");
-
-            size_t i = 0;
-            char *sn = jl_symbol_name(sym);
-            if (globfunc && !jl_id_start_char(u8_nextchar(sn, &i))) {
-                n += jl_printf(out, ":(");
-                quote = 1;
-            }
         }
-
         n += jl_static_show_symbol(out, sym);
-
-        if (globfunc) {
-            if (quote) {
-                n += jl_printf(out, ")");
-            }
-        }
     }
     else if (jl_datatype_type && jl_is_datatype(vt)) {
         // typeof(v) isa DataType, so v is an *instance of* a type that is a Datatype,
@@ -1560,8 +1521,6 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
                     jl_sym_t *fname = (jl_sym_t*)(isnamedtuple ? jl_fieldref_noalloc(names, i) : jl_svecref(names, i));
                     if (fname == NULL || !jl_is_symbol(fname))
                         n += jl_static_show_x(out, (jl_value_t*)fname, depth, ctx);
-                    else if (jl_is_operator(jl_symbol_name(fname)))
-                        n += jl_printf(out, "(%s)", jl_symbol_name(fname));
                     else
                         n += jl_static_show_symbol(out, fname);
                     n += jl_printf(out, "=");
@@ -1697,7 +1656,7 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
         return n;
     }
     if ((jl_nparams(ftype) == 0 || ftype == ((jl_datatype_t*)ftype)->name->wrapper) &&
-            !jl_is_some_Type(ftype) && !jl_is_some_Type((jl_value_t*)((jl_datatype_t*)ftype)->super)) { // aka !iskind
+            !jl_is_some_Type(ftype) && !jl_is_some_Type((jl_value_t*)jl_atomic_load_relaxed(&((jl_datatype_t*)ftype)->super))) { // aka !iskind
         n += jl_static_show_symbol(s, ((jl_datatype_t*)ftype)->name->singletonname);
     }
     else {
@@ -1787,9 +1746,7 @@ JL_DLLEXPORT void jl__(void *jl_value) JL_NOTSAFEPOINT
 #ifdef __clang_safetyanalysis__
 #undef jl_printf
 #undef jl_uv_puts
-#undef jl_is_operator
 #define jl_printf ijl_printf
-#define jl_is_operator ijl_is_operator
 #endif
 
 JL_DLLEXPORT void jl_breakpoint(jl_value_t *v)

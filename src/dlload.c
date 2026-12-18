@@ -71,23 +71,23 @@ const char *jl_crtdll_name = CRTDLL_BASENAME ".dll";
 #ifdef _OS_WINDOWS_
 void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 {
-    DWORD res;
-    LPWSTR errmsg;
-    res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                         FORMAT_MESSAGE_FROM_SYSTEM |
-                         FORMAT_MESSAGE_IGNORE_INSERTS |
-                         FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                         NULL, code,
-                         MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                         (LPWSTR)&errmsg, 0, NULL);
-    if (!res && (GetLastError() == ERROR_MUI_FILE_NOT_FOUND ||
-                 GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND)) {
-      res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                           FORMAT_MESSAGE_FROM_SYSTEM |
-                           FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                           NULL, code,
-                           0, (LPWSTR)&errmsg, 0, NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS |
+                        FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    LPWSTR errmsg = NULL;
+    // Prefer the English message, but if that is not available (e.g. on a
+    // non-English system without the English language pack, where this fails
+    // with ERROR_RESOURCE_LANG_NOT_FOUND, ERROR_MUI_FILE_NOT_FOUND, ...),
+    // fall back to the default language search order.
+    DWORD res = FormatMessageW(flags, NULL, code,
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               (LPWSTR)&errmsg, 0, NULL);
+    if (!res)
+        res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
+    if (!res) {
+        snprintf(reason, len, "Windows error code %lu", (unsigned long)code);
+        return;
     }
     char *buf = reason;
     size_t buflen = len - 1;
@@ -99,7 +99,7 @@ void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 
 typedef void* (*dlopen_prototype)(const char* filename, int flags) JL_CANCALLBACK;
 
-#if defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)
+#if (defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)) && defined(__GLIBC__)
 struct link_map;
 
 /* This function is copied from the memory sanitizer runtime.
@@ -114,10 +114,8 @@ static inline uintptr_t RoundDownTo(uintptr_t x, uintptr_t boundary) {
   return x & ~(boundary - 1);
 }
 void ForEachMappedRegion(struct link_map *map, void (*cb)(const volatile void *, uintptr_t)) {
-#if !defined(_OS_FREEBSD_)
   typedef ElfW(Phdr) Elf_Phdr;
   typedef ElfW(Ehdr) Elf_Ehdr;
-#endif
   char *base = (char *)map->l_addr;
   Elf_Ehdr *ehdr = (Elf_Ehdr *)base;
   char *phdrs = base + ehdr->e_phoff;
@@ -274,6 +272,10 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
     if (filename && map)
       ForEachMappedRegion(map, __msan_unpoison);
 #endif
+#ifdef JL_USE_FRAMEHOP
+    if (hnd && !(flags & JL_RTLD_NOLOAD))
+        fh_modules_refresh();
+#endif
     return hnd;
 }
 #endif
@@ -312,7 +314,12 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
-    return dlclose(handle);
+    int rc = dlclose(handle);
+#ifdef JL_USE_FRAMEHOP
+    if (rc == 0)
+        fh_modules_refresh();
+#endif
+    return rc;
 #endif
 }
 
@@ -587,6 +594,48 @@ JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
     // oops, we didn't find it. NULL defaults to searching jl_RTLD_DEFAULT_handle,
     // which defaults to jl_libjulia_internal_handle, where we won't find it, and
     // will throw the appropriate error.
+}
+
+// If `*f_name` is a runtime `jl_` function, set `*f_lib` to libjulia-internal and `*f_name`
+// to the interned name of its `i` copy there, and return 1. Otherwise return 0 and leave
+// both unchanged.
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name)
+{
+    // Only the runtime's exported jl_ functions have an i-prefixed name (see
+    // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+    // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+    // its message reading the environment, which another thread may be changing.
+    if (strncmp(*f_name, "jl_", 3) != 0)
+        return 0;
+    char iname[128];
+    size_t len = strlen(*f_name);
+    if (len + 2 > sizeof(iname))
+        return 0; // too long for a runtime function
+    iname[0] = 'i';
+    memcpy(iname + 1, *f_name, len + 1);
+    void *dummy;
+    if (!jl_dlsym(jl_libjulia_internal_handle, iname, &dummy, 0, 0))
+        return 0;
+    *f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
+    *f_name = jl_symbol_name(jl_symbol(iname));
+    return 1;
+}
+
+// Classify an unqualified reference for Compiler.JuliaRuntimeLibrary without
+// exposing the runtime's special library handles to Julia.
+JL_DLLEXPORT jl_sym_t *jl_foreignsymbol_library(jl_sym_t *name)
+{
+    const char *f_name = jl_symbol_name(name);
+    const char *lib = NULL;
+    if (!jl_dlfind_internal(&lib, &f_name))
+        lib = jl_dlfind(f_name);
+    if (lib == JL_EXE_LIBNAME)
+        return jl_symbol("executable");
+    if (lib == JL_LIBJULIA_DL_LIBNAME)
+        return jl_symbol("libjulia");
+    if (lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME)
+        return jl_symbol("libjulia_internal");
+    return jl_symbol("default");
 }
 
 #ifdef __cplusplus

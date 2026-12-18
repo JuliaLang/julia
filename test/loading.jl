@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")
@@ -820,6 +871,15 @@ end
             # Base.active_manifest() should never return a file that doesn't exist:
             @test isfile(Base.active_manifest(proj))
 
+            # A `manifest` entry in the project takes priority, if that file exists:
+            custom = joinpath(dir, "custom", "M.toml")
+            write(proj, "manifest = \"custom/M.toml\"\n")
+            @test Base.active_manifest(proj) == manif
+            mkpath(dirname(custom))
+            touch(custom)
+            @test Base.active_manifest(proj) == custom
+            rm(custom)
+
             # If the manifest file exists but the project file does not, active_manifest(proj) should return `nothing`:
             rm(proj)
             @test Base.active_manifest(proj) === nothing
@@ -930,6 +990,63 @@ Base.set_active_project(saved_active_project)
     end
 end
 
+@testset "pkgrevision" begin
+    mktempdir() do tmp
+        rev_uuid = Base.UUID("6a1b0a7c-3d64-4c64-9a8e-1f0bd2a5a001")
+        path_uuid = Base.UUID("6a1b0a7c-3d64-4c64-9a8e-1f0bd2a5a002")
+        tree_hash = Base.SHA1("0123456789abcdef0123456789abcdef01234567")
+        for (name, uuid, dir) in (
+                ("RevPkg", rev_uuid, joinpath(tmp, "depot", "packages", "RevPkg", Base.version_slug(rev_uuid, tree_hash))),
+                ("PathPkg", path_uuid, joinpath(tmp, "env", "PathPkg")))
+            mkpath(joinpath(dir, "src"))
+            write(joinpath(dir, "Project.toml"), """
+                name = "$name"
+                uuid = "$uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath(dir, "src", "$name.jl"), "__precompile__(false); module $name end")
+        end
+        write(joinpath(tmp, "env", "Project.toml"), """
+            [deps]
+            PathPkg = "$path_uuid"
+            RevPkg = "$rev_uuid"
+            """)
+        write(joinpath(tmp, "env", "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.PathPkg]]
+            path = "PathPkg"
+            uuid = "$path_uuid"
+            version = "0.1.0"
+
+            [[deps.RevPkg]]
+            git-tree-sha1 = "$tree_hash"
+            repo-rev = "main"
+            repo-url = "https://example.com/RevPkg.jl.git"
+            uuid = "$rev_uuid"
+            version = "0.1.0"
+            """)
+        pushfirst!(LOAD_PATH, joinpath(tmp, "env"))
+        pushfirst!(DEPOT_PATH, joinpath(tmp, "depot"))
+        try
+            revpkg = Base.require(Base.PkgId(rev_uuid, "RevPkg"))
+            pathpkg = Base.require(Base.PkgId(path_uuid, "PathPkg"))
+            @test pkgrevision(revpkg) == "main"
+            manifest = joinpath(tmp, "env", "Manifest.toml")
+            write(manifest, replace(read(manifest, String), "repo-rev = \"main\"" => "repo-rev = \"dev\""))
+            @test pkgrevision(revpkg) == "main"
+            Base.pkgorigins[Base.PkgId(rev_uuid, "RevPkg")].revision = "other"
+            @test pkgrevision(revpkg) == "other"
+            @test pkgrevision(pathpkg) === nothing
+            @test pkgrevision(Base) === nothing
+            @test pkgrevision(@__MODULE__) === nothing
+        finally
+            popfirst!(LOAD_PATH)
+            popfirst!(DEPOT_PATH)
+        end
+    end
+end
+
 # issue #28190
 module Foo28190; import Libdl; end
 import .Foo28190.Libdl; import Libdl
@@ -966,6 +1083,17 @@ end
             @test !hasmethod(i, Tuple{Nothing})
             @test !hasmethod(i, Tuple{Function,Nothing})
         end
+    end
+end
+
+@testset "evalfile passes ARGS to the file" begin
+    mktempdir() do dir
+        file = joinpath(dir, "args.jl")
+        write(file, "ARGS")
+        @test evalfile(file) == String[]
+        @test evalfile(file, ["a"]) == ["a"]
+        args = evalfile(file, Any["a", SubString("bc", 1, 1)])
+        @test args == ["a", "b"] && args isa Vector{String}
     end
 end
 
@@ -1062,6 +1190,40 @@ end
             copy!(LOAD_PATH, old_load_path)
             copy!(DEPOT_PATH, old_depot_path)
         end
+    end
+end
+
+@testset "Manifest with two entries for a dependency listed by name" begin
+    mktempdir() do dir
+        parent_uuid = "e2000000-0000-0000-0000-000000000001"
+        project = joinpath(dir, "Project.toml")
+        write(project, """
+            [deps]
+            Parent = "$parent_uuid"
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.Parent]]
+            deps = ["Dep"]
+            path = "Parent"
+            uuid = "$parent_uuid"
+
+                [deps.Parent.extensions]
+                ParentExt = "Dep"
+
+            [[deps.Dep]]
+            path = "Dep1"
+            uuid = "e2000000-0000-0000-0000-000000000002"
+
+            [[deps.Dep]]
+            path = "Dep2"
+            uuid = "e2000000-0000-0000-0000-000000000003"
+            """)
+        parent = Base.PkgId(Base.UUID(parent_uuid), "Parent")
+        msg = "expected a single entry for \"Dep\" in $(repr(project))"
+        @test_throws msg Base.explicit_manifest_deps_get(project, parent, "Dep")
+        @test_throws msg @lock Base.require_lock Base.insert_extension_triggers(project, parent)
     end
 end
 
@@ -1371,12 +1533,70 @@ end
                 end
                 copy!(LOAD_PATH, [joinpath(dir, "Project.toml")])
             end
+
+            # Array and Dict preferences are compared by value, whatever the table order
+            function use_prefs(prefs)
+                project = joinpath(mktempdir(), "Project.toml")
+                write(project, """
+                [deps]
+                PkgA = "$(pkg_uuid)"
+
+                [preferences.PkgA]
+                $prefs
+                """)
+                copy!(LOAD_PATH, [project])
+            end
+            arr = "arr = [1, 2.0, \"x\"]"
+            tbl = "tbl = {a = 1, b = [true, {c = 1.5}]}"
+            use_prefs("$arr\n$tbl")
+            empty!(Base.COMPILETIME_PREFERENCES)
+            Base.record_compiletime_preference(pkg_uuid, "arr")
+            Base.record_compiletime_preference(pkg_uuid, "tbl")
+            blob = Base.get_preferences_blob()
+            @test !Base.stale_prefs(blob)
+            use_prefs("$tbl\n$arr")
+            @test !Base.stale_prefs(blob)
+            use_prefs("$arr\ntbl = {b = [true, {c = 1.5}], a = 1}")
+            @test !Base.stale_prefs(blob)
+            for changed in ("arr = [1, 2.0]\n$tbl",
+                            "arr = [1, 2.0, \"x\", 3]\n$tbl",
+                            "arr = [1, 2, \"x\"]\n$tbl",
+                            "arr = {a = 1}\n$tbl",
+                            "$arr\ntbl = [1]",
+                            "$arr\ntbl = {a = 1}",
+                            "$arr\ntbl = {a = 1, z = [true, {c = 1.5}]}",
+                            "$arr\ntbl = {a = 1, b = [1, {c = 1.5}]}",
+                            "$arr\ntbl = {a = 1, b = [true, {c = 2.5}]}",
+                            "$arr\ntbl = {a = 1, b = [true, {c = 1.5}], d = 0}")
+                use_prefs(changed)
+                @test Base.stale_prefs(blob)
+            end
+            @test !Base.toml_egal(Dict("a" => 1), IdDict("a" => 1))
+
+            # integers too large for Int128 parse to a new BigInt each time
+            use_prefs("big = 170141183460469231731687303715884105728")
+            empty!(Base.COMPILETIME_PREFERENCES)
+            Base.record_compiletime_preference(pkg_uuid, "big")
+            blob = Base.get_preferences_blob()
+            @test !Base.stale_prefs(blob)
+            use_prefs("big = 170141183460469231731687303715884105729")
+            @test Base.stale_prefs(blob)
         finally
             copy!(LOAD_PATH, old_load_path)
             empty!(Base.COMPILETIME_PREFERENCES)
             merge!(Base.COMPILETIME_PREFERENCES, old_compiletime_prefs)
         end
     end
+
+    # a package adding a broad `!=` method must not invalidate the loading code
+    script = """
+        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        struct NotEq end
+        Base.:(!=)(::NotEq, ::Any) = true
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        print(any(x -> x isa Core.MethodInstance && x.def isa Method && x.def.name === :stale_prefs, log))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "false"
 end
 
 @testset "Loading with incomplete manifest/depot #45977" begin
@@ -1813,6 +2033,80 @@ end
     end
 end
 
+@testset "retrying a failed extension load" begin
+    mktempdir() do dir
+        parent_uuid = "e3000000-0000-0000-0000-000000000001"
+        dep_uuid = "e3000000-0000-0000-0000-000000000002"
+        mkpath(joinpath(dir, "RetryParent", "src"))
+        mkpath(joinpath(dir, "RetryParent", "ext"))
+        mkpath(joinpath(dir, "RetryDep", "src"))
+        write(joinpath(dir, "RetryParent", "Project.toml"), """
+            name = "RetryParent"
+            uuid = "$parent_uuid"
+            [weakdeps]
+            RetryDep = "$dep_uuid"
+            [extensions]
+            RetryExt = "RetryDep"
+            RetryBodyExt = "RetryDep"
+            """)
+        write(joinpath(dir, "RetryParent", "src", "RetryParent.jl"), "module RetryParent end\n")
+        extfile = joinpath(dir, "RetryParent", "ext", "RetryExt.jl")
+        # fail before the module is created, so the retry reads the file again
+        write(extfile, "error(\"broken extension\")\nmodule RetryExt end\n")
+        bodyextfile = joinpath(dir, "RetryParent", "ext", "RetryBodyExt.jl")
+        write(bodyextfile, "module RetryBodyExt\nerror(\"broken extension body\")\nend\n")
+        write(joinpath(dir, "RetryDep", "Project.toml"), """
+            name = "RetryDep"
+            uuid = "$dep_uuid"
+            """)
+        write(joinpath(dir, "RetryDep", "src", "RetryDep.jl"), "module RetryDep end\n")
+        write(joinpath(dir, "RetryBroken.jl"), "module RetryBroken\nerror(\"broken package\")\nend\n")
+        script = """
+            loads_broken() = try Base.require(Main, :RetryBroken); true; catch; false; end
+            loads_broken() && error("broken package loaded")
+            # a second load finds the partly defined module
+            loads_broken() || error("the partly defined module was dropped")
+            using RetryParent, RetryDep
+            isext() = Base.get_extension(RetryParent, :RetryExt) isa Module
+            isext() && error("extension loaded")
+            write($(repr(bodyextfile)), "module RetryBodyExt\nfixed() = true\nend\n")
+            Base.retry_load_extensions()
+            isext() && error("extension loaded on retry")
+            length(Base.EXT_DORMITORY_FAILED) == 1 || error("the failed extension was forgotten")
+            write($(repr(extfile)), "module RetryExt end")
+            Base.retry_load_extensions()
+            isext() || error("extension did not load on retry")
+            isempty(Base.EXT_DORMITORY_FAILED) || error("the extension is still listed as failed")
+            ext = Base.get_extension(RetryParent, :RetryExt)
+            bodyext = Base.get_extension(RetryParent, :RetryBodyExt)
+            println(stderr, "body extension reread: ", bodyext isa Module && isdefined(bodyext, :fixed))
+            ms = UInt64(1_000_000)
+            Base.print_time_imports_report(ext, 2ms, 1ms, ms ÷ 200)
+            Base.print_time_imports_report(RetryDep, 2ms, UInt64(0), UInt64(0))
+            Base.print_time_imports_report_init(RetryDep, 1, 2ms, 1ms, ms ÷ 2)
+            Base.print_time_imports_report_init(RetryDep, 2, 2ms, UInt64(0), UInt64(0))
+            """
+        # without caches, so that these modules load from source
+        cmd = addenv(`$(Base.julia_cmd()) --compiled-modules=no --startup-file=no --color=no -e $script`,
+                     "JULIA_LOAD_PATH" => dir)
+        out, err = IOBuffer(), IOBuffer()
+        ok = success(pipeline(cmd; stdout=out, stderr=err))
+        errtext = String(take!(err))
+        ok || println(errtext)
+        @test ok
+        @test count("Error during loading of extension RetryExt of RetryParent, use `Base.retry_load_extensions()` to retry", errtext) == 2
+        @test occursin("broken extension", errtext)
+        # the retry returns the partly defined module without reading the fixed file (#25720)
+        @test_broken occursin("body extension reread: true", errtext)
+        lines = split(String(take!(out)), '\n'; keepempty=false)
+        @test strip.(lines) == [
+            "2.0 ms  RetryParent → RetryExt 50.00% compilation time (<1% recompilation)",
+            "2.0 ms  RetryDep",
+            "┌ 2.0 ms RetryDep.__init__() 50.00% compilation time (50% recompilation)",
+            "├ 2.0 ms RetryDep.__init__()"]
+    end
+end
+
 pkgimage(val) = val == 1 ? `--pkgimages=yes` : `--pkgimages=no`
 opt_level(val) = `-O$val`
 debug_level(val) = `-g$val`
@@ -2002,10 +2296,11 @@ end
             "JULIA_DEPOT_PATH" => depot,
         ))
 
-        # Ensure that there is still only one `.ji` file (it got replaced
-        # and the file size changed).
-        @test length(filter(endswith(".ji"), readdir(foo_compiled_path))) == 1
-        @test filesize(cache_path) != cache_size
+        # Ensure that the new build took the old one's place: there is still only one `.ji`
+        # file, and its size changed.
+        new_cache_path = joinpath(foo_compiled_path, only(filter(endswith(".ji"), readdir(foo_compiled_path))))
+        @test !isfile(cache_path)
+        @test filesize(new_cache_path) != cache_size
     end
 end
 
@@ -2192,6 +2487,91 @@ end
     @test Base.CacheFlags(cf; opt_level=0).coverage_path == cf.coverage_path
     # the path is no part of the cache's identity
     @test Base.compilecache_path(Base.PkgId("Foo"), ""; flags=cf) == Base.compilecache_path(Base.PkgId("Foo"), ""; flags=plain)
+    for malformed in ("CacheFlags", "CacheFlags(1)", "Flags(; opt_level=1)", "CacheFlags(; coverage_path=1)", "CacheFlags(; opt_level)")
+        @test_throws "Malformed CacheFlags string" parse(Base.CacheFlags, malformed)
+    end
+end
+
+@testset "path coverage helpers" begin
+    # a tracked path selects whole path components
+    tracked = abspath("cov", "pkg")
+    @test Base.path_is_tracked(tracked, tracked)
+    @test Base.path_is_tracked(joinpath(tracked, "src", "a.jl"), tracked)
+    @test Base.path_is_tracked(joinpath(tracked, "a.jl"), tracked * "/")
+    @test !Base.path_is_tracked(tracked * "2", tracked)
+    @test !Base.path_is_tracked(dirname(tracked), tracked)
+    @test Base.path_is_tracked(tracked, "/")
+    @test !Base.path_is_tracked(joinpath("rel", "a.jl"), "/")
+
+    # plain caches can inline system image code, so tracking any of it rules them out
+    sources = Base.sysimage_sources()
+    basedir = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base")
+    untracked = mktempdir()
+    @test Base.tracked_path_overlaps_sysimage(basedir)
+    @test Base.tracked_path_overlaps_sysimage(joinpath(basedir, "loading.jl"))
+    @test Base.tracked_path_overlaps_sysimage(dirname(basedir))
+    @test Base.tracked_path_overlaps_sysimage(untracked) == (sources === nothing)
+    sources === nothing || for pkg in Base._sysimage_modules
+        pkg.uuid === nothing && continue
+        @test Base.tracked_path_overlaps_sysimage(Base.pkgorigins[pkg].path)
+    end
+
+    requested = Base.CacheFlags(Base.CacheFlags(); coverage=1, coverage_path=untracked)
+    plain = Base.CacheFlags(requested; coverage=0)
+    plain_sysimage = @ccall(jl_sysimage_coverage_config()::UInt8) == 0
+    @test Base.can_use_plain_coverage_cache(requested, plain) == (plain_sysimage && sources !== nothing)
+    @test !Base.can_use_plain_coverage_cache(requested, requested)
+    @test !Base.can_use_plain_coverage_cache(plain, plain)
+    @test !Base.can_use_plain_coverage_cache(Base.CacheFlags(requested; coverage_path=basedir), plain)
+    @test !Base.can_use_plain_coverage_cache(Base.CacheFlags(requested; coverage_path=nothing), plain)
+
+    build_id = rand(UInt128)
+    @test !Base.plain_coverage_cache_accepted(build_id)
+    Base.accept_plain_coverage_cache(build_id)
+    @test Base.plain_coverage_cache_accepted(build_id)
+    @test !Base.plain_coverage_cache_accepted(build_id ⊻ 1)
+    @test !Base.plain_coverage_cache_accepted(build_id ⊻ (UInt128(1) << 64))
+end
+
+@testset "show(::ImageTarget)" begin
+    @test sprint(show, Base.ImageTarget("generic", Int32(0), Int32(-1), "", "", "")) == "generic; flags=0"
+    @test sprint(show, Base.ImageTarget("cpu", Int32(3), Int32(0), "-a", "+b", "+c")) ==
+        "cpu,-a; base=0; flags=3; features_en=(+b); features_dis=(+c)"
+    current = first(Base.current_image_targets())
+    @test startswith(sprint(show, current), current.name)
+end
+
+@testset "isprecompilable and inactive precompile statements" begin
+    identity_any(x) = x
+    only_int(x::Int) = x
+    @test Base.isprecompilable(identity_any, (Int,))
+    @test Base.isprecompilable(Tuple{typeof(identity_any), Int})
+    @test !Base.isprecompilable(identity_any, (Any,)) # would specialize, so not compilable as written
+    @test Base.isprecompilable(only_int, (Any,)) # narrows to the only method
+    @test !Base.isprecompilable(only_int, (String,))
+    @test !Base.isprecompilable(identity_any, (Int, Int))
+
+    @test Base.ENABLE_PRECOMPILE_WARNINGS[] == false
+    Base.ENABLE_PRECOMPILE_WARNINGS[] = true
+    try
+        @test !(@test_logs (:warn, "Inactive precompile statement") precompile(only_int, (String,)))
+        @test (@test_logs precompile(only_int, (Int,)))
+    finally
+        Base.ENABLE_PRECOMPILE_WARNINGS[] = false
+    end
+end
+
+@testset "registering a different module under a loaded name warns" begin
+    key = Base.PkgId("ReplacedRootModule")
+    m1, m2 = Module(:ReplacedRootModule), Module(:ReplacedRootModule)
+    try
+        Base.register_root_module(m1)
+        @test_logs Base.register_root_module(m1)
+        @test_logs (:warn, "Replacing module `ReplacedRootModule`") Base.register_root_module(m2)
+        @test Base.root_module(key) === m2
+    finally
+        Base.unreference_module(key)
+    end
 end
 
 # with an instrumented system image, path coverage cannot use plain caches
@@ -2243,22 +2623,11 @@ end
 
         @test success(covcmd(`--code-coverage=none`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
-        # restoring a plain cache directly, bypassing the loader's checks, needs its approval
-        plaindep = only(filter(endswith(".ji"), readdir(joinpath(compiled, "CovDep"), join=true)))
-        restore = """
-            pkg = Base.identify_package("CovDep")
-            path = $(repr(plaindep))
-            r = @lock Base.require_lock Base._tryrequire_from_serialized(pkg, path, Base.ocachefile_from_cachefile(path))
-            exit(r isa Module ? 0 : occursin("coverage", sprint(showerror, r)) ? 2 : 1)
-            """
-        @test success(covcmd(`--code-coverage=none`, restore))
-        p = run(ignorestatus(covcmd(`--code-coverage=@$depdir`, restore)))
-        @test p.exitcode == 2
         # tracking another path keeps using the plain caches
         @test success(covcmd(`--code-coverage=@$(joinpath(depot, "elsewhere"))`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
         # a precompilation driver without coverage judges the caches for the requested
-        # path, as `Pkg.test(coverage=true)` does; the manifest's syntax versions match
+        # path, as `Pkg.test(coverage=true)` does; the manifest's editions match
         # those of the load path above, so the caches are shared
         envdir = joinpath(depot, "env")
         mkpath(envdir)
@@ -2272,14 +2641,14 @@ end
             [[deps.CovDep]]
             deps = ["Printf"]
             path = $(repr(depdir))
-            syntax.julia_version = "$(join(Base.LATEST_STABLE_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "7d5e6c1a-3f0b-4e8e-9d6c-1a2b3c4d5e6f"
             version = "0.1.0"
 
             [[deps.CovTop]]
             deps = ["CovDep"]
             path = $(repr(topdir))
-            syntax.julia_version = "$(join(Base.LATEST_STABLE_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "0b9d4d0e-6a43-4c86-9d2b-3c8e1f7a5b42"
             version = "0.1.0"
 
@@ -2323,12 +2692,16 @@ end
         open(joinpath(dir, "Child.jl"), "w") do io
             println(io, """
                 module Child
+                f() = 1
+                precompile(f, ())
                 end""")
         end
         open(joinpath(dir, "Parent.jl"), "w") do io
             println(io, """
                 module Parent
                 using Child
+                g() = Child.f()
+                precompile(g, ())
                 end""")
         end
 
@@ -2397,6 +2770,21 @@ end
         @test occursin(r"Loading object cache file .+ for Child", log)
         @test occursin(r"Generating object cache file for Parent", log)
         @test occursin(r"Loading object cache file .+ for Parent", log)
+
+        # a process with pkgimages on can make caches for a configuration without them
+        mkdepottempdir() do depot2
+            code = """
+                flags = `--pkgimages=no`
+                cacheflags = Base.CacheFlags(; use_pkgimages=false)
+                for name in ("Child", "Parent")
+                    _, ocachefile = Base.compilecache(Base.identify_package(name); flags, cacheflags)
+                    ocachefile === nothing || error("unexpected object cache file for ", name)
+                end
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes -e $code`,
+                         "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => depot2)
+            @test success(pipeline(cmd; stdout, stderr))
+        end
     end end
 end
 
@@ -2619,6 +3007,21 @@ end
     end
 end
 
+@testset "extension of a stdlib that is not in the environment" begin
+    # Pkg mode loads Pkg's REPLExt in an environment that has REPL but not Pkg (#65221)
+    depot_path = mkdepottempdir()
+    dir = mktempdir()
+    write(joinpath(dir, "Project.toml"), "[deps]\nREPL = \"3fa0cd96-eef1-5676-8a61-b3b8758bbffb\"\n")
+    script = """
+    using REPL
+    REPL.load_pkg() isa Module || exit(1)
+    """
+    sep = Sys.iswindows() ? ';' : ':'
+    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
+                 "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => dir)
+    @test success(pipeline(cmd; stdout, stderr))
+end
+
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
     # A manifest from before JuliaSyntaxHighlighting changed its UUID (#59365).
     depot_path = mkdepottempdir()
@@ -2686,19 +3089,37 @@ module M58272_to end
     try
         # Test implicit environments (packages loaded from directories)
         push!(LOAD_PATH, joinpath(@__DIR__, "project", "SyntaxVersioning", "implicit"))
-        # Explicit syntax.julia_version = "1.13"
+        # Explicit julia.edition = "1.13"
         @test invokelatest(getglobal, (@eval (using Versioned1; Versioned1)), :ver) == v"1.13"
-        # Explicit syntax.julia_version = "1.14"
+        # Explicit julia.edition = "1.14"
         @test invokelatest(getglobal, (@eval (using Versioned2; Versioned2)), :ver) == v"1.14"
         # Inherited from compat.julia = "1.13-2"
         @test invokelatest(getglobal, (@eval (using Versioned3; Versioned3)), :ver) == v"1.13"
-        # No syntax.julia_version, falls back to LATEST_STABLE_EDITION
-        @test invokelatest(getglobal, (@eval (using Versioned4; Versioned4)), :ver) == VersionNumber(Base.LATEST_STABLE_EDITION...)
+        # No julia.edition or compat.julia, falls back to OLDEST_EDITION
+        @test invokelatest(getglobal, (@eval (using Versioned4; Versioned4)), :ver) == VersionNumber(Base.OLDEST_EDITION...)
         # Inherited from compat.julia = "1.14-2"
         @test invokelatest(getglobal, (@eval (using Versioned5; Versioned5)), :ver) == v"1.14"
+        # syntax.julia_version = "1.14", the old name of julia.edition
+        @test invokelatest(getglobal, (@eval (using Versioned6; Versioned6)), :ver) == v"1.14"
+        # julia.edition = "1.14" takes precedence over syntax.julia_version = "1.13"
+        @test invokelatest(getglobal, (@eval (using Versioned7; Versioned7)), :ver) == v"1.14"
     finally
         copy!(LOAD_PATH, old_load_path)
     end
+    # julia.edition must specify a normalized edition
+    edition_of(keys, v) = Base.project_get_edition(foldr((k, x) -> Dict{String, Any}(k => x), keys; init = v))
+    @test edition_of(("julia", "edition"), "1.14") == Base.parse_edition("1.14") == (1, 14)
+    @test Base.edition_string((1, 14)) == "1.14"
+    @test_throws ArgumentError Base.edition_string((1, 0))
+    @test_throws ArgumentError Base.edition_string((Base.LATEST_EDITION[1], Base.LATEST_EDITION[2] + 1))
+    # no project selects an edition newer than this Julia's
+    next = string(Base.LATEST_EDITION[1], '.', Base.LATEST_EDITION[2] + 1)
+    for v in ("1.14.0", "1.14-DEV", "1.0", "1.99", next, "abc")
+        @test_throws ArgumentError edition_of(("julia", "edition"), v)
+    end
+    @test edition_of(("syntax", "julia_version"), "1.0") == Base.OLDEST_EDITION
+    @test edition_of(("syntax", "julia_version"), next) == Base.LATEST_EDITION
+    @test edition_of(("compat", "julia"), next) == Base.LATEST_EDITION
 
     # Test explicit environments (packages loaded from Manifest.toml)
     old_load_path = copy(LOAD_PATH)
@@ -2708,9 +3129,9 @@ module M58272_to end
         Base.ACTIVE_PROJECT[] = joinpath(explicit_env, "Project.toml")
         empty!(LOAD_PATH)
         push!(LOAD_PATH, "@")
-        # syntax.julia_version from Manifest = "1.13"
+        # julia.edition from Manifest = "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep1; VersionedDep1)), :ver) == v"1.13"
-        # syntax.julia_version from Manifest = "1.14"
+        # julia.edition from Manifest = "1.14"
         @test invokelatest(getglobal, (@eval (using VersionedDep2; VersionedDep2)), :ver) == v"1.14"
         # syntax.julia_version from Manifest = "1.0" should be clamped to "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep3; VersionedDep3)), :ver) == v"1.13"
@@ -2720,8 +3141,8 @@ module M58272_to end
     end
 
     # Test that the selected project affects code evaluation in `Main` for both `-e` and scripts
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.13"
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.14"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.13"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.14"
 
     syntax_version_script = joinpath(@__DIR__, "testhelpers", "print_syntax_version.jl")
     @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) $syntax_version_script`, String)) == v"1.13"
@@ -2729,10 +3150,10 @@ module M58272_to end
 
     function include_world_age()
        m = @eval(module IncludeWorldAgeTest end)
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == (Base.Experimental.@VERSION).syntax
-       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == (Base.Experimental.@VERSION).syntax
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == VersionNumber(Core.get_edition(@__MODULE__)...)
+       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == VersionNumber(Core.get_edition(@__MODULE__)...)
        Base.set_syntax_version(m, v"1.13")
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == v"1.13"
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
        @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == v"1.13"
     end
     include_world_age()
@@ -2742,7 +3163,7 @@ module M58272_to end
         Base.set_syntax_version(m, v"1.13")
         include_string(m, "module NoSlot end")
         noslot = invokelatest(getglobal, m, :NoSlot)
-        @test invokelatest(include_string, noslot, "Base.Experimental.@VERSION").syntax == v"1.13"
+        @test invokelatest(include_string, noslot, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
     end
 end
 
@@ -2861,5 +3282,36 @@ end
             @assert Base.maybe_fetch_cache(Base.PkgId("Fake"), $(repr(joinpath(pkgdir, "src", "CacheHookPkg.jl")))) === false
             @assert inner[] === false  # the nested call was refused by the guard
             """))
+    end
+end
+
+@testset "import from a submodule of a package loaded from source (#64555)" begin
+    mkdepottempdir() do depot
+        dir = mktempdir()
+        # One package per statement, so that each statement's `require` defines the
+        # modules (and bindings) that the rest of that same statement imports from.
+        for i in 1:5
+            write(joinpath(dir, "Outer64555_$i.jl"), """
+                module Outer64555_$i
+                module Inside
+                    export x$i
+                    x$i = $i
+                end
+                end
+                """)
+        end
+        code = """
+            using Outer64555_1.Inside: x1
+            import Outer64555_2.Inside: x2
+            import Outer64555_3.Inside.x3
+            using Outer64555_4.Inside
+            import Outer64555_5.Inside
+            print((x1, x2, x3, x4, Inside.x5))
+            """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=no --depwarn=error -e $code`
+        cmd = addenv(cmd, "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => depot)
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr=err)) == "(1, 2, 3, 4, 5)"
+        @test !occursin("WARNING", String(take!(err)))
     end
 end

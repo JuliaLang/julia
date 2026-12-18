@@ -38,10 +38,27 @@ has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isTy
 isnotbrokensubtype(@nospecialize(a), @nospecialize(b)) = (!iskindtype(b) || !isType(a) || b <: a)
 
 function argtypes_to_type(argtypes::Vector{Any})
-    argtypes = anymap(@nospecialize(a) -> isvarargtype(a) ? a : widenconst_split(a), argtypes)
-    filter!(@nospecialize(x) -> !isvarargtype(x) || valid_as_lattice(unwrapva(x), true), argtypes)
-    all(@nospecialize(x) -> isvarargtype(x) || valid_as_lattice(x, true), argtypes) || return Bottom
-    return Tuple{argtypes...}
+    n = length(argtypes)
+    types = Vector{Any}(undef, n)
+    nt = 0
+    vararg_at = 0 # where the first `Vararg` is in `types`
+    for i = 1:n
+        a = argtypes[i]
+        if isvarargtype(a)
+            valid_as_lattice(unwrapva(a), true) || continue
+            vararg_at == 0 && (vararg_at = nt + 1)
+        else
+            a = widenconst_split(a)
+            valid_as_lattice(a, true) || return Bottom
+        end
+        types[nt += 1] = a
+    end
+    if vararg_at != 0 && vararg_at != nt
+        # a `Vararg` that is not last is an error, which `apply_type` throws
+        return Tuple{resize!(types, nt)...}
+    end
+    # every parameter was checked above, so skip the checks and the splat of `apply_type`
+    return ccall(:jl_apply_tuple_type_v, Any, (Ptr{Any}, Csize_t), types, nt)
 end
 
 function isknownlength(t::DataType)
@@ -57,7 +74,7 @@ has_concrete_subtype(d::DataType) = d.flags & 0x0020 == 0x0020 # n.b. often comp
 # Accepts TypeVars and has_free_typevar also, since it assumes the user will rewrap it correctly
 # If astag is true, then also requires that it be a possible type tag for a valid object
 function valid_as_lattice(@nospecialize(x), astag::Bool=false)
-    x === Bottom && false
+    x === Bottom && return false
     x isa TypeVar && return valid_as_lattice(x.ub, astag)
     x isa UnionAll && (x = unwrap_unionall(x))
     if x isa Union
@@ -122,8 +139,11 @@ function typesubtract(@nospecialize(a), @nospecialize(b), max_union_splitting::I
     if isa(ua, Union)
         uua = typesubtract(rewrap_unionall(ua.a, a), b, max_union_splitting)
         uub = typesubtract(rewrap_unionall(ua.b, a), b, max_union_splitting)
-        return Union{valid_as_lattice(uua, true) ? uua : Union{},
-                     valid_as_lattice(uub, true) ? uub : Union{}}
+        ret = Union{valid_as_lattice(uua, true) ? uua : Union{},
+                    valid_as_lattice(uub, true) ? uub : Union{}}
+        # wrapping each member on its own can make a variable diagonal and lose values
+        ua !== a && !(a <: Union{ret, b}) && return a
+        return ret
     elseif a isa DataType
         ub = unwrap_unionall(b)
         if ub isa DataType
@@ -428,12 +448,6 @@ function unwraptv_ub(@nospecialize t)
     end
     return t
 end
-function unwraptv_lb(@nospecialize t)
-    while isa(t, TypeVar)
-        t = t.lb
-    end
-    return t
-end
 const unwraptv = unwraptv_ub
 
 """
@@ -464,6 +478,7 @@ function _is_immutable_type(@nospecialize ty)
     if isa(ty, Union)
         return _is_immutable_type(ty.a) && _is_immutable_type(ty.b)
     end
+    isa(ty, TypeVar) && return is_immutable_type(ty.ub)
     isType(ty) && return false
     return !isabstracttype(ty) && !ismutabletype(ty)
 end

@@ -69,7 +69,7 @@ end
 1   (call core.svec)
 2   (call core.svec)
 3   (call core.svec)
-4   (call JuliaLowering.eval_closure_type TestMod :#f#f##0 %₁ %₂ %₃)
+4   (call core.eval_closure_type TestMod :#f#f##0 %₁ %₂ %₃)
 5   latestworld
 6   TestMod.#f#f##0
 7   (new %₆)
@@ -92,9 +92,10 @@ end
 let f[]::T = rhs
 end
 #---------------------
-LoweringError:
+syntax: invalid assignment location in let syntax
+@ :1
 let f[]::T = rhs
-#   └─┘ ── Invalid assignment location in let syntax
+#   └─┘
 end
 
 ########################################
@@ -102,9 +103,10 @@ end
 let f[] = rhs
 end
 #---------------------
-LoweringError:
+syntax: invalid assignment location in let syntax
+@ :1
 let f[] = rhs
-#   └─┘ ── Invalid assignment location in let syntax
+#   └─┘
 end
 
 ########################################
@@ -112,9 +114,10 @@ end
 let (obj::Callable)() = rhs
 end
 #---------------------
-LoweringError:
+syntax: function signature does not define a local function name
+@ :1
 let (obj::Callable)() = rhs
-#   └───────────────┘ ── Function signature does not define a local function name
+#   └───────────────┘
 end
 
 ########################################
@@ -223,9 +226,10 @@ end
 function f(x, x)
 end
 #---------------------
-LoweringError:
+syntax: function argument name not unique
+@ :1
 function f(x, x)
-#             ╙ ── function argument name not unique
+#             ⊔
 end
 
 ########################################
@@ -233,9 +237,10 @@ end
 function f(x, (x,))
 end
 #---------------------
-LoweringError:
+syntax: destructured argument name `x` conflicts with an existing argument from the same scope
+@ :1
 function f(x, (x,))
-#              ╙ ── destructured argument name `x` conflicts with an existing argument from the same scope
+#              ⊔
 end
 
 ########################################
@@ -243,9 +248,10 @@ end
 function f(::T) where T where T
 end
 #---------------------
-LoweringError:
+syntax: function static parameter name not unique
+@ :1
 function f(::T) where T where T
-#                     ╙ ── function static parameter name not unique
+#                     ⊔
 end
 
 ########################################
@@ -253,9 +259,10 @@ end
 function f(x::x) where x
 end
 #---------------------
-LoweringError:
+syntax: static parameter name `x` conflicts with an existing argument from the same scope
+@ :1
 function f(x::x) where x
-#                      ╙ ── static parameter name `x` conflicts with an existing argument from the same scope
+#                      ⊔
 end
 
 ########################################
@@ -263,9 +270,10 @@ end
 function f((x,), (x,))
 end
 #---------------------
-LoweringError:
+syntax: destructured argument name `x` conflicts with an existing local variable from the same scope
+@ :1
 function f((x,), (x,))
-#                 ╙ ── destructured argument name `x` conflicts with an existing local variable from the same scope
+#                 ⊔
 end
 
 ########################################
@@ -275,11 +283,12 @@ let
     global x
 end
 #---------------------
-LoweringError:
+syntax: global variable name `x` conflicts with an existing local variable from the same scope
+@ :3
 let
     local x
     global x
-#          ╙ ── global variable name `x` conflicts with an existing local variable from the same scope
+#          ⊔
 end
 
 ########################################
@@ -288,10 +297,11 @@ function f(x)
     local x
 end
 #---------------------
-LoweringError:
+syntax: local variable name `x` conflicts with an existing argument from the same scope
+@ :2
 function f(x)
     local x
-#         ╙ ── local variable name `x` conflicts with an existing argument from the same scope
+#         ⊔
 end
 
 ########################################
@@ -300,10 +310,11 @@ function f(x)
     global x
 end
 #---------------------
-LoweringError:
+syntax: global variable name `x` conflicts with an existing argument from the same scope
+@ :2
 function f(x)
     global x
-#          ╙ ── global variable name `x` conflicts with an existing argument from the same scope
+#          ⊔
 end
 
 ########################################
@@ -313,10 +324,11 @@ function f((x,))
     global x
 end
 #---------------------
-LoweringError:
+syntax: global variable name `x` conflicts with an existing local variable from the same scope
+@ :2
 function f((x,))
     global x
-#          ╙ ── global variable name `x` conflicts with an existing local variable from the same scope
+#          ⊔
 end
 
 ########################################
@@ -325,10 +337,11 @@ function f(::T) where T
     local T
 end
 #---------------------
-LoweringError:
+syntax: local variable name `T` conflicts with an existing static parameter from the same scope
+@ :2
 function f(::T) where T
     local T
-#         ╙ ── local variable name `T` conflicts with an existing static parameter from the same scope
+#         ⊔
 end
 
 ########################################
@@ -337,10 +350,11 @@ function f(::T) where T
     global T
 end
 #---------------------
-LoweringError:
+syntax: global variable name `T` conflicts with an existing static parameter from the same scope
+@ :2
 function f(::T) where T
     global T
-#          ╙ ── global variable name `T` conflicts with an existing static parameter from the same scope
+#          ⊔
 end
 
 ########################################
@@ -351,11 +365,12 @@ function f(::T) where T
     end
 end
 #---------------------
-LoweringError:
+syntax: cannot overwrite a static parameter
+@ :3
 function f(::T) where T
     let
         T = rhs
-#       ╙ ── cannot overwrite a static parameter
+#       ⊔
     end
 end
 
@@ -366,10 +381,11 @@ function f(g)
     end
 end
 #---------------------
-LoweringError:
+syntax: cannot add method to a function argument
+@ :2
 function f(g)
     function g()
-#            ╙ ── Cannot add method to a function argument
+#            ⊔
     end
 end
 
@@ -381,11 +397,12 @@ function f()
     end
 end
 #---------------------
-LoweringError:
+syntax: global method definition needs to be placed at the top level, or use `eval()`
+@ :3
 function f()
     global global_method
     function global_method()
-#            └───────────┘ ── Global method definition needs to be placed at the top level, or use `eval()`
+#            └───────────┘
     end
 end
 
@@ -429,7 +446,7 @@ end
     3   (call core.setfield! %₂ :contents %₁)
     4   (return %₁)
 15  (call core.svec slot₁/x)
-16  (call JuliaLowering.replace_captured_locals %₁₄ %₁₅)
+16  (call core.replace_captured_locals %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₃ %₁₆)
 18  latestworld
 19  (call core.declare_global TestMod :g false)
@@ -443,7 +460,7 @@ end
 27  SourceLocation:3
 28  (call core.svec %₂₅ %₂₆ %₂₇)
 29  --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read,maybe_undef)]
+    slots: [slot₁/#self#(!read) slot₂/x(!read)]
     1   (captured_local 1)
     2   (call core.isdefined %₁ :contents)
     3   (gotoifnot %₂ label₅)
@@ -453,7 +470,7 @@ end
     7   (call core.getfield %₁ :contents)
     8   (return %₇)
 30  (call core.svec slot₁/x)
-31  (call JuliaLowering.replace_captured_locals %₂₉ %₃₀)
+31  (call core.replace_captured_locals %₂₉ %₃₀)
 32  (call core.define_method TestMod TestMod.g %₂₈ %₃₁)
 33  latestworld
 34  TestMod.g
@@ -479,7 +496,7 @@ end
 12  SourceLocation:2
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read,maybe_undef)]
+    slots: [slot₁/#self#(!read) slot₂/x(!read)]
     1   TestMod.+
     2   (captured_local 1)
     3   (call core.isdefined %₂ :contents)
@@ -493,7 +510,7 @@ end
     11  (call core.setfield! %₁₀ :contents %₉)
     12  (return %₉)
 15  (call core.svec slot₁/x)
-16  (call JuliaLowering.replace_captured_locals %₁₄ %₁₅)
+16  (call core.replace_captured_locals %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₃ %₁₆)
 18  latestworld
 19  TestMod.f

@@ -577,6 +577,30 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# `isa` must not be lifted when its second argument may not be a type, since it throws then
+lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+let src = code_typed1(lift_isa_nontype, (Bool, Bool))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test lift_isa_nontype(true, true)
+@test !lift_isa_nontype(false, true)
+@test_throws TypeError lift_isa_nontype(true, false)
+@test_throws TypeError lift_isa_nontype(false, false)
+# nor must the call be removed when inference already knows its result if it returns
+isa_maybe_nontype(b::Bool) = isa(1, b ? Int : 1)
+let src = code_typed1(isa_maybe_nontype, (Bool,))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test isa_maybe_nontype(true)
+@test_throws TypeError isa_maybe_nontype(false)
+# while `Union{}` is a valid second argument
+struct IsaBottomField
+    t::Type
+end
+isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Union{})).t
+@test isa_bottom_field(true)
+@test !isa_bottom_field(false)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
@@ -935,6 +959,38 @@ let ir = Base.code_ircode(; optimize_until="CC: SLOT2REG") do
     @test na < nb
 end
 
+# `cfg_simplify!` must keep the `PhiCNode` operand of an upsilon in a block that it merges
+# into its successor (here the join block of `x > 0 && ...`, which holds only the
+# upsilon of `done = false`)
+@noinline upsilon_merged_g(x) = x == 1 ? error("boom") : nothing
+@inline function upsilon_merged(x, flag::Bool, r)
+    done = true
+    try
+        x > 0 && upsilon_merged_g(x + 1)
+        done = false
+        @goto next
+        @label next
+        upsilon_merged_g(x)
+        done = true
+    finally
+        r[] = done
+    end
+    return flag
+end
+let ir = only(Base.code_ircode(upsilon_merged, (Int, Bool, Base.RefValue{Bool})))[1]
+    nupsilon_false(ir) = count(s -> s isa UpsilonNode && s.val === false, ir.stmts.stmt)
+    @test nupsilon_false(ir) == 1
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test nupsilon_false(ir) == 1
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@noinline upsilon_merged_caller(x, r) = upsilon_merged(x, true, r)
+let r = Ref(true)
+    @test_throws ErrorException upsilon_merged_caller(1, r)
+    @test !r[]
+end
+
 # Issue #29213
 function f_29213()
     while true
@@ -1118,6 +1174,32 @@ end
     end
 end
 
+# a dead `:new` with fewer arguments than the fields that are always initialized throws,
+# so DCE must keep it
+struct NewTooFewArgsDCE
+    x::Int
+    y::Int
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewTooFewArgsDCE, 1), NewTooFewArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 1
+end
+# but it may still remove a dead `:new` that initializes only the fields that every inner
+# constructor initializes
+mutable struct NewMinArgsDCE
+    x::Int
+    y::Any
+    NewMinArgsDCE(x) = new(x)
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewMinArgsDCE, 1), NewMinArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 0
+end
+
 # allow branch folding to look at type information
 let ci = code_typed1(optimize=false) do
         cond = 1 + 1 == 2
@@ -1293,17 +1375,17 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
 end
 
 # Test that we can eliminate new{typeof(x)}(x)
-struct TParamTypeofTest1{T}
+@eval struct TParamTypeofTest1{T}
     x::T
-    @eval TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
+    TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
 end
 tparam_typeof_test_elim1(x) = TParamTypeofTest1(x).x
 @test fully_eliminated(tparam_typeof_test_elim1, Tuple{Any})
 
-struct TParamTypeofTest2{S,T}
+@eval struct TParamTypeofTest2{S,T}
     x::S
     y::T
-    @eval TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
+    TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
 end
 tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 @test fully_eliminated(tparam_typeof_test_elim2, Tuple{Any,Any})
@@ -1311,8 +1393,8 @@ tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 # Test that sroa doesn't get confused by free type parameters in struct types
 struct Wrap1{T}
     x::T
-    @eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 end
+@eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 Wrap1(x) = Wrap1{typeof(x)}(x)
 
 function wrap1_wrap1_ifelse(b, x, w1)
@@ -1538,6 +1620,29 @@ let code = Any[
     ir = Compiler.compact!(ir)
 
     Compiler.verify_ir(ir)
+end
+
+# The result slot of a value-position `while` with a conditional `break` is
+# unassigned on the break path; lowering guards the read with `isdefined` and
+# backfills `nothing`. Driving the optimizer directly from lowered
+# (uninferred) code must treat every non-argument slot as maybe-undef —
+# slotflags carry no used-undef information — or the guard is folded away.
+f_breakblock_undef(c) = (v = while true; c && break; end; v)
+@test f_breakblock_undef(true) === nothing
+let m = only(methods(f_breakblock_undef))
+    mi = Compiler.specialize_method(m, Tuple{typeof(f_breakblock_undef),Bool}, Core.svec())
+    ci = Base.uncompressed_ir(m)
+    ci.slottypes = Any[Any for _ = 1:length(ci.slotflags)]
+    ci.ssavaluetypes = Any[Any for _ = 1:(ci.ssavaluetypes::Int)]
+    sv = Compiler.OptimizationState(mi, ci, Compiler.NativeInterpreter())
+    ir = Compiler.convert_to_ircode!(ci, sv)
+    ir = Compiler.slot2reg(ir, ci, sv)
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    Compiler.replace_code_newstyle!(ci, ir)
+    ci.ssavaluetypes = length(ci.ssavaluetypes::Vector{Any})
+    oc = Core.OpaqueClosure(ci; sig=Tuple{Bool}, rettype=Any, nargs=1)
+    @test oc(true) === nothing
 end
 
 function f_with_merge_to_entry_block()
@@ -2087,7 +2192,7 @@ let code = Any[
         # block 1
         GotoNode(4), # skip
         # block 2
-        Expr(:leave, SSAValue(1)), # not domsorted - make sure we move it correctly
+        Expr(:leave, SSAValue(4)), # not domsorted - make sure we move it correctly
         # block 3
         ReturnNode(2),
         # block 4
@@ -2095,7 +2200,7 @@ let code = Any[
         # block 5
         GotoIfNot(Argument(1), 2),
         # block 6
-        Expr(:leave, SSAValue(1)),
+        Expr(:leave, SSAValue(4)),
         # block 7
         ReturnNode(1),
         # block 8
@@ -2281,4 +2386,99 @@ end
     @test inserted_phi_goto(15) == 16
     @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
     @test inserted_phi_collatz(6, Val(true)) == 8
+end
+
+# JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
+# the type inference narrowed the read to, even if the stored value has a wider type
+getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt
+    !iscall((src, getfield), stmt) || argextype(stmt.args[2], src) === Some{Int8}
+end
+
+struct NarrowedRead65450
+    x::Union{Some{Int8}, Nothing}
+end
+@inline function narrowed_read_wrap65450(x::Float32)
+    return x > 0 ? NarrowedRead65450(Some(Int8(1))) :
+           x < 0 ? NarrowedRead65450(Some(Int8(-1))) : NarrowedRead65450(nothing)
+end
+function narrowed_read65450(x::Float32)
+    found = narrowed_read_wrap65450(x)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+# the stored value and the narrowed read have overlapping types, neither containing the other
+@noinline narrowed_overlap_val65450(v::Float32) = v > 0 ? Some(Int8(1)) : nothing
+struct NarrowedOverlapRead65450
+    x::Any
+end
+function narrowed_overlap_read65450(v::Float32)
+    found = NarrowedOverlapRead65450(narrowed_overlap_val65450(v))
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableRead65450
+    const x::Union{Some{Int8}, Nothing}
+    NarrowedMutableRead65450(b::Bool) = new(b ? Some(Int8(1)) : nothing)
+end
+function narrowed_mutable_read65450(b::Bool)
+    found = NarrowedMutableRead65450(b)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableOverlapRead65450
+    const x::Any
+    NarrowedMutableOverlapRead65450(v::Float32) = new(narrowed_overlap_val65450(v))
+end
+function narrowed_mutable_overlap_read65450(v::Float32)
+    found = NarrowedMutableOverlapRead65450(v)
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedAnyRead65450
+    const x::Any
+    NarrowedAnyRead65450(b::Bool) = new(b ? 1.0 : "a")
+end
+function narrowed_any_read65450(b::Bool)
+    found = NarrowedAnyRead65450(b)
+    found.x isa Real || return 0
+    return found.x isa Int ? 1 : 2
+end
+
+@testset "#65450: SROA keeps the type inference narrowed a field read to" begin
+    # immutable structs
+    @test is_load_forwarded(code_typed1(narrowed_read65450, (Float32,)))
+    @test narrowed_read65450.(Float32[2, -1, 0]) == Int8[1, -1, 0]
+
+    @test getfield_objects_narrowed65450(code_typed1(narrowed_overlap_read65450, (Float32,)))
+    @test narrowed_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_overlap_read65450(-1f0) === Int8(0)
+
+    # mutable structs
+    let src = code_typed1(narrowed_mutable_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_read65450(true) === Int8(1)
+    @test narrowed_mutable_read65450(false) === Int8(0)
+
+    let src = code_typed1(narrowed_mutable_overlap_read65450, (Float32,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_mutable_overlap_read65450(-1f0) === Int8(0)
+
+    # the narrowed type must not be taken for more than inference proved
+    let src = code_typed1(narrowed_any_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test !any(src.code) do @nospecialize stmt
+            isa(stmt, ReturnNode) && isdefined(stmt, :val) && stmt.val === 1
+        end
+    end
+    @test narrowed_any_read65450(true) == 2
+    @test narrowed_any_read65450(false) == 0
 end

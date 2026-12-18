@@ -19,8 +19,8 @@ const VALID_EXPR_HEADS = IdDict{Symbol,UnitRange{Int}}(
     :boundscheck => 0:1,
     :copyast => 1:1,
     :meta => 0:typemax(Int),
-    :foreigncall => 5:typemax(Int), # name, RT, AT, nreq, (cconv, effects, gc_safe), args..., roots...
-    :foreignglobal => 1:1, # name
+    :foreigncall => 5:typemax(Int), # name, RT, AT, nreq, calling convention metadata, args..., roots...
+    :foreignglobal => 1:2, # name[, QuoteNode(svec(owner, k))]
     :cfunction => 5:5,
     :isdefined => 1:2,
     :code_coverage_effect => 0:0,
@@ -208,9 +208,7 @@ a `CodeInfo` instance associated with `mi`.
 """
 function validate_code!(errors::Vector{InvalidCodeError}, mi::Core.MethodInstance, c::Union{Nothing,CodeInfo})
     is_top_level = mi.def isa Module
-    if is_top_level
-        mnargs = 0
-    else
+    if !is_top_level
         m = mi.def::Method
         mnargs = Int(m.nargs)
         n_sig_params = length((unwrap_unionall(m.sig)::DataType).parameters)

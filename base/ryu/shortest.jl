@@ -56,7 +56,7 @@ integer. If a `maxsignif` argument is provided, then `b < maxsignif`.
                 end
             end
             if q <= qinvbound(T)
-                if ((v % UInt32) -% 5 *% div(v, 5)) == 0
+                if ((v % UInt32) -% UInt32(5) *% (div(v, 5) % UInt32)) == 0
                     b_allzero = pow5(v, q)
                 elseif mf_iseven
                     a_allzero = pow5(u, q)
@@ -114,7 +114,7 @@ integer. If a `maxsignif` argument is provided, then `b < maxsignif`.
                 while true
                     a_div10 = div(a, 10)
                     a_mod10 = (a % UInt32) -% UInt32(10) *% (a_div10 % UInt32)
-                    if a_mod10 != 0 && (maxsignif === nothing || b < maxsignif)
+                    if a_mod10 != 0
                         break
                     end
                     c_div10 = div(c, 10)
@@ -163,6 +163,7 @@ integer. If a `maxsignif` argument is provided, then `b < maxsignif`.
             roundup = (b == a || roundup)
         end
         if maxsignif !== nothing && b > maxsignif
+            b_allzero &= b_lastdigit == 0
             # reduce to max significant digits
             while true
                 b_div10 = div(b, 10)
