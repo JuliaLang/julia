@@ -34,8 +34,7 @@ import .Base.Libc.Libdl: LazyLibrary, LazyLibraryCallback, BundledLazyLibraryPat
 struct GMPOnLoad <: LazyLibraryCallback end
 
 # Needed by GMP and MPFR on Windows
-const libgcc_s = LazyLibrary(
-    BundledLazyLibraryPath(Sys.ARCH === :x86_64 ? "libgcc_s_seh-1.dll" : "libgcc_s_sjlj-1.dll"))
+import .Base.Math: libgcc_s
 
 const libgmp = LazyLibrary(
     if Sys.iswindows()

@@ -17,20 +17,25 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libopenlibm_path::String = ""
-const libopenlibm = LazyLibrary(
-    if Sys.iswindows()
-        BundledLazyLibraryPath("libopenlibm.dll")
-    elseif Sys.isapple()
-        BundledLazyLibraryPath("libopenlibm.4.dylib")
-    else
-        BundledLazyLibraryPath("libopenlibm.so.4")
-    end,
-    dependencies = if Sys.iswindows()
-        LazyLibrary[libgcc_s]
-    else
-        LazyLibrary[]
-    end
-)
+# Base's library, unless Julia uses a system libm
+const libopenlibm = if Base.Math.libm isa LazyLibrary
+    Base.Math.libm
+else
+    LazyLibrary(
+        if Sys.iswindows()
+            BundledLazyLibraryPath("libopenlibm.dll")
+        elseif Sys.isapple()
+            BundledLazyLibraryPath("libopenlibm.4.dylib")
+        else
+            BundledLazyLibraryPath("libopenlibm.so.4")
+        end,
+        dependencies = if Sys.iswindows()
+            LazyLibrary[libgcc_s]
+        else
+            LazyLibrary[]
+        end
+    )
+end
 
 function eager_mode()
     dlopen(libopenlibm)

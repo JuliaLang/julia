@@ -303,7 +303,27 @@ Stacktrace:
 """
 log(b::Number, x::Number) = log(promote(b,x)...)
 
-const libm = Base.libm_name
+import .Base.Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
+
+# Needed by OpenLibm, GMP and MPFR on Windows
+const libgcc_s = LazyLibrary(
+    BundledLazyLibraryPath(Sys.ARCH === :x86_64 ? "libgcc_s_seh-1.dll" : "libgcc_s_sjlj-1.dll"))
+
+# The bundled OpenLibm, or a system libm by name
+const libm = if Base.libm_name == "libopenlibm"
+    LazyLibrary(
+        if Sys.iswindows()
+            BundledLazyLibraryPath("libopenlibm.dll")
+        elseif Sys.isapple()
+            BundledLazyLibraryPath("libopenlibm.4.dylib")
+        else
+            BundledLazyLibraryPath("libopenlibm.so.4")
+        end;
+        dependencies = Sys.iswindows() ? LazyLibrary[libgcc_s] : LazyLibrary[]
+    )
+else
+    Base.libm_name
+end
 # functions with no domain error
 """
     sinh(x)
