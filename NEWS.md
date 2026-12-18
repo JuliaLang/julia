@@ -126,6 +126,10 @@ Compiler/Runtime improvements
   `Core.isdefinedglobal_partition` or `Core.depwarn_binding` builtin function. This does not change the
   meaning of the program, but packages that inspect optimized IR (e.g. from `code_typed`) will encounter
   these new forms. See the "Lowered form" section of the developer documentation for their semantics ([#62452]).
+* On macOS, Julia now maps package images directly to speed up package loading.
+  Julia's backtraces and profiler still work by default. To see package code in
+  LLDB, Instruments or macOS crash reports, set `JULIA_PKGIMAGE_DLOPEN=1` before
+  starting Julia ([#65219]).
 * After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and

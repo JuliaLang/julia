@@ -1999,6 +1999,17 @@ JL_DLLEXPORT void jl_srand(uint64_t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
+#ifdef _OS_DARWIN_
+#include <dlfcn.h>
+// jl_macho_dlopen takes native RTLD_* flags. Its handles also work with
+// the runtime's library lookup and close functions.
+void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT;
+void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
+int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
+int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT;
+#endif
+
 JL_DLLEXPORT extern void *jl_libjulia_handle;
 JL_DLLEXPORT extern void *jl_libjulia_internal_handle;
 JL_DLLEXPORT extern void *jl_RTLD_DEFAULT_handle;
