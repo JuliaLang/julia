@@ -220,6 +220,38 @@ end
     return s
 end
 
+# `BigInt` uses GMP
+function _test_gmp()
+    x = parse(BigInt, "123456789012345678901234567890")
+    y = div(big(3)^100 + 1, big(7))
+    product = x * y
+    divisor = gcd(x, big(10)^20)
+    power = powermod(x, 65537, big(1000003))
+    hex = string(x; base = 16)
+    println(Core.stdout, "gmp: ", product, " ", divisor, " ", power, " ", hex)
+end
+
+# `BigFloat` uses MPFR
+function _test_mpfr()
+    root = sqrt(big(2.0))
+    e = exp(big(1.0))
+    third = round(BigInt, big(10.0)^20 / 3)
+    println(Core.stdout, "mpfr: ", Float64(root), " ", Float64(e), " ", third)
+end
+
+# `Regex` uses PCRE2
+function _test_regex()
+    m = match(r"(?<num>\d+)-(?<tag>\w+)", "version 12-beta")
+    words = String[]
+    for w in eachmatch(r"[a-z]+", "one two3three")
+        push!(words, w.match)
+    end
+    replaced = replace("a1b22c333", r"\d+" => "#")
+    found = occursin(r"^v\d", "v1.2")
+    print(Core.stdout, "regex: ", m[:num], " ", m[:tag], " ")
+    println(Core.stdout, join(words, ","), " ", replaced, " ", found)
+end
+
 function _test_threads()
     v = zeros(Int, 64)
     Threads.@threads for i in eachindex(v)
@@ -291,6 +323,9 @@ function @main(args::Vector{String})::Cint
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))
     _test_dates()
+    _test_gmp()
+    _test_mpfr()
+    _test_regex()
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 
