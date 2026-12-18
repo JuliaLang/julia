@@ -3360,37 +3360,65 @@ void jl_codecache_add_shortcuts_impl(jl_array_t *stash) JL_NOTSAFEPOINT
     }
 }
 
-// The CodeInstance in the cache with the ABI of `ci`, which may be a copy from another image.
-// Null if there is none.
-static jl_code_instance_t *resolveRecordedCI(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+// Whether `c` has the ABI and the edges of `ci`, so that the code compiled for one is valid for the other
+static bool sameABI(jl_code_instance_t *c, jl_code_instance_t *ci) JL_NOTSAFEPOINT
 {
+    jl_value_t *edges = (jl_value_t *)jl_atomic_load_relaxed(&c->edges);
+    jl_value_t *edges2 = (jl_value_t *)jl_atomic_load_relaxed(&ci->edges);
+    return jl_egal(c->def, ci->def) && jl_egal(c->owner, ci->owner) && jl_egal(c->rettype, ci->rettype) &&
+        (c->rettype_const == NULL) == (ci->rettype_const == NULL) &&
+        (c->rettype_const == NULL || jl_egal(c->rettype_const, ci->rettype_const)) &&
+        edges && edges2 && jl_egal(edges, edges2);
+}
+
+// Whether `c` is saved code that is still valid
+static bool validSavedCI(jl_code_instance_t *c) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&c->max_world) == ~(size_t)0 && jl_object_in_image((jl_value_t *)c);
+}
+
+// The valid saved CodeInstance in the cache with the ABI of `ci`, which may be a copy from another
+// image. That is `target` if it is for the same method instance. Null if there is none, since
+// code inferred in this session may differ from what the record was compiled from.
+static jl_code_instance_t *resolveRecordedCI(jl_code_instance_t *ci, jl_code_instance_t *target) JL_NOTSAFEPOINT
+{
+    if (!validSavedCI(ci))
+        return NULL;
     jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    if (mi == jl_get_ci_mi(target))
+        return validSavedCI(target) && sameABI(target, ci) ? target : NULL;
     jl_code_instance_t *found = NULL;
     for (jl_code_instance_t *c = jl_atomic_load_relaxed(&mi->cache); c; c = jl_atomic_load_relaxed(&c->next)) {
         if (c == ci)
             return ci;
-        if (!found && jl_atomic_load_relaxed(&c->max_world) == ~(size_t)0 &&
-            jl_egal(c->owner, ci->owner) && jl_egal(c->rettype, ci->rettype) &&
-            (c->rettype_const == NULL) == (ci->rettype_const == NULL) &&
-            (c->rettype_const == NULL || jl_egal(c->rettype_const, ci->rettype_const)))
+        if (!found && validSavedCI(c) && sameABI(c, ci))
             found = c;
     }
     return found;
 }
 
 // Replace the CodeInstances in every `stride`th element of `a` by those in the cache
-static bool resolveRecordedCIs(jl_array_t *a, size_t stride) JL_NOTSAFEPOINT
+static bool resolveRecordedCIs(jl_array_t *a, size_t stride, jl_code_instance_t *target) JL_NOTSAFEPOINT
 {
     for (size_t i = 0; i < jl_array_nrows(a); i += stride) {
         jl_value_t *x = jl_array_ptr_ref(a, i);
         if (!jl_is_code_instance(x))
             continue;
-        jl_code_instance_t *c = resolveRecordedCI((jl_code_instance_t *)x);
+        jl_code_instance_t *c = resolveRecordedCI((jl_code_instance_t *)x, target);
         if (!c)
             return false;
         jl_array_ptr_set(a, i, (jl_value_t *)c);
     }
     return true;
+}
+
+// How a session compiled `ci`, if it recorded that, or `nothing`
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_codecache_shortcut_impl(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    std::lock_guard Lock{ShortcutsMutex};
+    auto It = Shortcuts.find(jl_get_ci_mi(ci));
+    return It == Shortcuts.end() ? jl_nothing : (jl_value_t *)It->second;
 }
 
 // If a session recorded how it compiled `ci`, add that code to the JIT, from the object cache,
@@ -3415,9 +3443,9 @@ jl_value_t *jl_add_codeinst_from_cache_impl(jl_code_instance_t *ci) JL_NOTSAFEPO
         }
     }
     // the record may refer to copies of code that another image holds
-    if (!resolveRecordedCIs(cis, 4) || !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 2), 3) ||
-        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 3), 2) ||
-        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 4), 3))
+    if (!resolveRecordedCIs(cis, 4, ci) || !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 2), 3, ci) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 3), 2, ci) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 4), 3, ci))
         return jl_nothing;
     bool Found = false;
     for (size_t i = 0; i < jl_array_nrows(cis); i += 4)

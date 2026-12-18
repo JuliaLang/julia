@@ -2550,6 +2550,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             end
         end
         # an earlier session may have left its object in the code cache
+        load_shortcut_code!(interp, callee)
         let calls = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
             if calls !== nothing
                 markinspected!(workqueue, callee)
@@ -2642,6 +2643,32 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
             isexpr(stmt, :invoke) && push!(deferred, stmt.args[1])
         end
     end
+end
+
+# The lists in the record the JIT keeps of how it linked a batch, as their index and the length
+# of their entries. An entry starts with what the code refers to. The first list has the code
+# that the record is for.
+const SHORTCUT_LISTS = ((2, 4), (3, 3), (4, 2), (5, 3))
+
+# Load the saved code that a recorded way of compiling `ci` links to, if it isn't loaded yet
+function load_shortcut_code!(interp::AbstractInterpreter, ci::CodeInstance)
+    f = cache_miss[]
+    f === nothing && return
+    r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
+    if !(r isa SimpleVector)
+        ci.owner === nothing && f(get_ci_mi(ci), true)::Bool || return
+        r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
+        r isa SimpleVector || return
+    end
+    cache = code_cache(interp)
+    for (k, step) in SHORTCUT_LISTS
+        list = r[k]::Vector{Any}
+        for i = 1:step:length(list)
+            x = list[i]
+            x isa CodeInstance && get(cache, get_ci_mi(x), nothing)
+        end
+    end
+    nothing
 end
 
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)

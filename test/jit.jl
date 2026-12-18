@@ -687,6 +687,24 @@ end
         check = "print(count(m -> string(Base.module_build_id(m)) in split(\"$damaged\"), Base.CodeCache.loaded))"
         out, _ = session("$use; $check")
         @test out == expected * "0"
+        # what that session saved in their place is used
+        out, nloaded, ninferred3, _ = session(use)
+        @test out == expected
+        @test nloaded > 0
+        @test ninferred3 < ninferred / 2
+
+        # a session that stops keeping what it infers still saves what it kept
+        stopped_cache = joinpath(dir, "cache-stopped")
+        stopped = """
+            using CodeCachePkg
+            CodeCachePkg.report(50)
+            Base.CodeCache.stop()
+            n = length(Base.CodeCache.inferred)
+            CodeCachePkg.report(Int8(50))
+            print(n > 0 && length(Base.CodeCache.inferred) == n)
+            """
+        @test session(stopped; JULIA_OBJCACHE_PATH = stopped_cache)[1] == "true"
+        @test session(use; JULIA_OBJCACHE_PATH = stopped_cache)[2] > 0
     end
 end
 

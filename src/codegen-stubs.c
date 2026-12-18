@@ -155,6 +155,11 @@ JL_DLLEXPORT jl_value_t *jl_add_codeinst_from_cache_fallback(jl_code_instance_t 
     return jl_nothing;
 }
 
+JL_DLLEXPORT jl_value_t *jl_codecache_shortcut_fallback(jl_code_instance_t *ci)
+{
+    return jl_nothing;
+}
+
 JL_DLLEXPORT int64_t jl_objcache_prune_fallback(int64_t cutoff)
 {
     return 0;

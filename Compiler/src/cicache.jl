@@ -51,12 +51,23 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     return cache
 end
 
+# Loads code that other sessions saved for a method instance, if any, and returns whether it did
+const cache_miss = RefValue{Any}(nothing)
+
+function load_saved(wvc::InternalCodeCache, mi::MethodInstance)
+    f = cache_miss[]
+    return f !== nothing && wvc.owner === nothing && f(mi, false)::Bool
+end
+
 function haskey(wvc::InternalCodeCache, mi::MethodInstance)
-    return ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds)) !== nothing
+    return get(wvc, mi, nothing) !== nothing
 end
 
 function get(wvc::InternalCodeCache, mi::MethodInstance, default)
     r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    if r === nothing && load_saved(wvc, mi)
+        r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    end
     if r === nothing
         return default
     end
