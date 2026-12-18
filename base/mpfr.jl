@@ -29,7 +29,7 @@ import ..Rounding: Rounding,
     rounding_raw, setrounding_raw, rounds_to_nearest, rounds_away_from_zero,
     tie_breaker_is_to_even, correct_rounding_requires_increment
 
-import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, BigInt
+import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, libgcc_s, BigInt
 
 import ..FastMath.sincos_fast
 
@@ -43,7 +43,7 @@ const libmpfr = LazyLibrary(
     else
         BundledLazyLibraryPath("libmpfr.so.6")
     end;
-    dependencies = LazyLibrary[libgmp]
+    dependencies = Sys.iswindows() ? LazyLibrary[libgmp, libgcc_s] : LazyLibrary[libgmp]
 )
 
 # Calls that may take time proportional to their operands are `gc_safe`, so that a collection
