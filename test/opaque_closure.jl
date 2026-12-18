@@ -508,4 +508,11 @@ end
         sig, Union{}, Any, ci, 1, false; isinferred=false, do_compile=true)
     @test_throws ErrorException Base.Experimental.generate_opaque_closure(
         Tuple{Int}, Union{}, Vector{tv}, ci, 1, false; isinferred=false, do_compile=true)
+    # codegen must not bypass these checks of `new_opaque_closure` either
+    @eval oc_freetv_va_used() = $(Expr(:opaque_closure, Tuple{Vararg{tv}}, Union{}, Any, true, :((xs...)->1)))
+    @eval oc_freetv_va_unused() = ($(Expr(:opaque_closure, Tuple{Vararg{tv}}, Union{}, Any, true, :((xs...)->1))); nothing)
+    @eval oc_freetv_ub_used() = $(Expr(:opaque_closure, Tuple{}, Union{}, Vector{tv}, true, :(()->1)))
+    @test_throws ErrorException oc_freetv_va_used()
+    @test_throws ErrorException oc_freetv_va_unused()
+    @test_throws ErrorException oc_freetv_ub_used()
 end

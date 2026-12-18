@@ -894,26 +894,30 @@ function has_coverage_effect(ir::IRCode)
     return false
 end
 
-function strip_coverage_effects!(src::CodeInfo)
-    for idx in eachindex(src.code)
-        isexpr(src.code[idx], :code_coverage_effect) && (src.code[idx] = nothing)
-    end
-    return src
+# Whether a frame inlined at statement `pc` of `di`, in this or an earlier optimization step, is instrumented.
+function has_instrumented_frame(di::DebugInfo, pc::Int)
+    prev, prevpc = prev_debuginfo(di, pc)
+    prev !== nothing && prevpc > 0 && has_instrumented_frame(prev, prevpc) && return true
+    _, edge, edgepc = getdebugidx(di, pc)
+    0 < edge <= length(di.edges) || return false
+    edgedi = di.edges[Int(edge)]::DebugInfo
+    def = edgedi.def
+    def isa MethodInstance && (def = def.def)
+    def isa Method && should_insert_coverage(def.module, edgedi) && return true
+    return has_instrumented_frame(edgedi, Int(edgepc))
 end
 
-function strip_coverage_effects!(ir::IRCode)
-    for idx in 1:length(ir.stmts)
-        isexpr(ir.stmts[idx][:stmt], :code_coverage_effect) &&
-            (ir.stmts[idx][:stmt] = nothing)
-    end
-    return ir
-end
-
+# Drop the coverage effects of an uninstrumented inlinee, except for instrumented code inlined into it.
 function strip_untracked_coverage_effects!(mi::MethodInstance, src::Union{CodeInfo,IRCode},
                                          debuginfo::DebugInfo)
     method = mi.def::Method
     should_insert_coverage(method.module, debuginfo) && return src
-    return strip_coverage_effects!(src)
+    stmts = src isa CodeInfo ? src.code : src.stmts.stmt
+    for idx in 1:length(stmts)
+        isexpr(stmts[idx], :code_coverage_effect) || continue
+        has_instrumented_frame(debuginfo, idx) || (stmts[idx] = nothing)
+    end
+    return src
 end
 
 function analyze_method!(
@@ -1223,6 +1227,8 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         ubt = argextype(stmt.args[3], ir)
         ub, exact = instanceof_tfunc(ubt)
         exact || return
+        # the runtime rejects bounds with free type variables, so keep them as is
+        (has_free_typevars(lb) || has_free_typevars(ub)) && return
         # Narrow opaque closure type
         𝕃ₒ = optimizer_lattice(state.interp)
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))
@@ -1416,7 +1422,7 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
                 else
                     handled_all_cases = false
                 end
-            elseif !(match.spec_types <: match.method.sig) # the requirement for correct union-split
+            elseif !(match.fully_covers || match.spec_types <: match.method.sig) # the requirement for correct union-split
                 handled_all_cases = false
             else
                 handled_all_cases &= handle_any_call_result!(cases,

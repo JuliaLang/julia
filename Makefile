@@ -367,6 +367,7 @@ endif
 	$(INSTALL_M) $(build_private_libdir)/libadvapi32.a $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/libshell32.a $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/libuser32.a $(DESTDIR)$(private_libdir)/
+	$(INSTALL_M) $(build_private_libdir)/libatomic.dll.a $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/libpthread.dll.a $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/libssp.dll.a $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/crt2.o $(DESTDIR)$(private_libdir)/
@@ -374,8 +375,6 @@ endif
 	$(INSTALL_M) $(build_private_libdir)/dllcrt2.o $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/crtbegin.o $(DESTDIR)$(private_libdir)/
 	$(INSTALL_M) $(build_private_libdir)/crtend.o $(DESTDIR)$(private_libdir)/
-
-	$(INSTALL_M) $(build_shlibdir)/libopenlibm.dll.a $(DESTDIR)$(private_libdir)/
 else
 
 # Copy over .dSYM directories directly for Darwin
@@ -466,8 +465,10 @@ endif
 	# that `-ljulia-internal` finds, so linkers keep preferring that library.
 ifeq ($(JULIA_BUILD_MODE),release)
 	$(INSTALL_M) $(build_private_libdir)/sys.$(SHLIB_EXT) $(DESTDIR)$(private_libdir)
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys.$(SHLIB_EXT).ji $(DESTDIR)$(private_libdir))
 else ifeq ($(JULIA_BUILD_MODE),debug)
 	$(INSTALL_M) $(build_private_libdir)/sys-debug.$(SHLIB_EXT) $(DESTDIR)$(private_libdir)
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys-debug.$(SHLIB_EXT).ji $(DESTDIR)$(private_libdir))
 endif
 ifeq ($(OS),WINNT)
 	$(INSTALL_F) $(build_libdir)/$(JL_STATIC_RUNTIME) $(DESTDIR)$(libdir)
@@ -501,6 +502,7 @@ endif
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-compiled
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-checked
 	-rm -rf $(DESTDIR)$(datarootdir)/julia/cache
+	find $(DESTDIR)$(datarootdir)/julia/stdlib -type f ! -perm -0111 -exec chmod a-w '{}' +
 	# Copy in beautiful new man page
 	$(INSTALL_F) $(build_man1dir)/julia.1 $(DESTDIR)$(man1dir)/
 	# Copy .desktop file
@@ -772,8 +774,9 @@ test: check-whitespace $(JULIA_BUILD_MODE)
 .PHONY: testall
 testall: check-whitespace $(JULIA_BUILD_MODE)
 	cp $(JULIA_SYSIMG) $(BUILDROOT)/local.$(SHLIB_EXT)
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),cp $(JULIA_SYSIMG).ji $(BUILDROOT)/local.$(SHLIB_EXT).ji)
 	$(call spawn,$(JULIA_EXECUTABLE) -J $(call cygpath_w,$(BUILDROOT)/local.$(SHLIB_EXT)) -e 'true')
-	rm $(BUILDROOT)/local.$(SHLIB_EXT)
+	rm $(BUILDROOT)/local.$(SHLIB_EXT) $(if $(filter 1,$(SPLIT_SYSIMAGE)),$(BUILDROOT)/local.$(SHLIB_EXT).ji)
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/test all JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 .PHONY: testall1
@@ -789,12 +792,13 @@ test-revise-%: .FORCE
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/test revise-$* JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 # download target for some hardcoded windows dependencies
+INNO_SETUP_VER := 6.7.4
 .PHONY: win-extras
 win-extras:
 	@$(MAKE) -C $(BUILDROOT)/deps install-p7zip
 	mkdir -p $(JULIAHOME)/dist-extras
 	cd $(JULIAHOME)/dist-extras && \
-	$(JLDOWNLOAD) https://www.jrsoftware.org/download.php/is.exe && \
+	$(JLDOWNLOAD) is.exe https://github.com/jrsoftware/issrc/releases/download/is-$(subst .,_,$(INNO_SETUP_VER))/innosetup-$(INNO_SETUP_VER).exe && \
 	chmod a+x is.exe && \
 	MSYS2_ARG_CONV_EXCL='*' $(call spawn, $(JULIAHOME)/dist-extras/is.exe /DIR="$(call cygpath_w,$(JULIAHOME)/dist-extras/inno)" /PORTABLE=1 /CURRENTUSER /VERYSILENT)
 

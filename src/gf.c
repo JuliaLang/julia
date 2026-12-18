@@ -444,7 +444,7 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 // returns the inferred source, and may cache the result in mi
 // if successful, also updates the mi argument to describe the validity of this src
 // if inference doesn't occur (or can't finish), returns NULL instead
-jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode, uint8_t trim_mode)
+jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode)
 {
     if (jl_typeinf_func == NULL)
         return NULL;
@@ -464,12 +464,11 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
         return NULL;
     JL_TIMING(INFERENCE, INFERENCE);
     jl_value_t **fargs;
-    JL_GC_PUSHARGS(fargs, 5);
+    JL_GC_PUSHARGS(fargs, 4);
     fargs[0] = (jl_value_t*)jl_typeinf_func;
     fargs[1] = (jl_value_t*)mi;
     fargs[2] = jl_box_ulong(world);
     fargs[3] = jl_box_uint8(source_mode);
-    fargs[4] = jl_box_uint8(trim_mode);
     int last_errno = errno;
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 #ifdef _OS_WINDOWS_
@@ -501,7 +500,7 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
     // abandonment) until inference has finished.
     JL_SIGATOMIC_BEGIN();
     JL_TRY {
-        ci = (jl_code_instance_t*)jl_apply(fargs, 5);
+        ci = (jl_code_instance_t*)jl_apply(fargs, 4);
     }
     JL_CATCH {
         jl_value_t *e = jl_current_exception(ct);
@@ -759,6 +758,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
         jl_atomic_store_relaxed(&codeinst->invoke, jl_fptr_const_return);
     }
     codeinst->time_infer_total = 0;
+    codeinst->time_infer_cache_saved = 0;
     codeinst->time_infer_self = 0;
     jl_atomic_store_relaxed(&codeinst->time_compile, 0);
     jl_atomic_store_relaxed(&codeinst->flags, 0);
@@ -1108,7 +1108,6 @@ cleanup:
 }
 
 jl_value_t *jl_typeinf_func JL_GLOBALLY_ROOTED = NULL;
-jl_value_t *jl_compile_and_emit_func JL_GLOBALLY_ROOTED = NULL;
 JL_DLLEXPORT size_t jl_typeinf_world = 1;
 
 // Force Compiler (and staticdata serialization) not to throw away Julia IR,
@@ -1123,21 +1122,6 @@ JL_DLLEXPORT int8_t jl_get_type_infer_preserve_ir(void)
 JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v)
 {
     jl_atomic_store_relaxed(&jl_type_infer_preserve_ir, v);
-}
-
-// Set by precompile workers around `Base.include` so non-inlineable inferred
-// IR is retained on `CodeInstance.inferred` through the irgen phase instead of
-// being discarded. The image leaves them out (see jl_queue_for_serialization).
-static _Atomic(int8_t) jl_precompile_keep_ir = 0;
-
-JL_DLLEXPORT int8_t jl_get_precompile_keep_ir(void)
-{
-    return jl_atomic_load_relaxed(&jl_precompile_keep_ir);
-}
-
-JL_DLLEXPORT void jl_set_precompile_keep_ir(int8_t v)
-{
-    jl_atomic_store_relaxed(&jl_precompile_keep_ir, v);
 }
 
 static int invalidate_all_entries(jl_typemap_entry_t *entry, void *env)
@@ -1176,14 +1160,230 @@ JL_DLLEXPORT void jl_set_typeinf_func(jl_value_t *f) JL_CANSAFEPOINT
     jl_typeinf_world = jl_get_tls_world_age();
 }
 
-JL_DLLEXPORT void jl_set_compile_and_emit_func(jl_value_t *f)
-{
-    jl_compile_and_emit_func = (jl_value_t*)f;
-}
-
 static int very_general_type(jl_value_t *t) JL_CANSAFEPOINT
 {
     return (t == (jl_value_t*)jl_any_type || jl_types_equal(t, (jl_value_t*)jl_type_type));
+}
+
+// The type value that a signature slot holds an argument to be: exactly, for
+// `TypeEgal{A}`, or up to `==`, for `Type{A}`. `Union{}` has two `==` spellings, the
+// dispatch key `typeof(Union{})` and `Type{Union{}}`, which share its rules. Both are
+// kept: specializations are deduplicated by `==`, so either may be a `specTypes`.
+static jl_value_t *slot_type_value(jl_value_t *elt JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (elt == (jl_value_t*)jl_typeofbottom_type)
+        return jl_bottom_type;
+    if (jl_is_some_Type(elt))
+        return jl_some_Type_T(elt);
+    return NULL;
+}
+
+// Whether `elt` is a nested `Type{Type{...}}` (either spelling of `Union{}` included) that
+// is too deep to specialize on: in a slot with free typevars, which can match one level,
+// only a `Type{Type{Type{...}}}` is
+static int is_nested_Type(jl_value_t *elt, int decl_closed) JL_NOTSAFEPOINT
+{
+    jl_value_t *tval = slot_type_value(elt);
+    tval = tval ? slot_type_value(tval) : NULL;
+    return tval && (decl_closed || slot_type_value(tval));
+}
+
+// What a nested `Type{Type{...}}` argument is widened to, when it is not specialized on:
+// the slot's declared type `type_i` restricted to `Type`, or `Type` if that is a kind so
+// that it lands in the cache ordered as a Type rather than a kind for more efficient lookup
+static jl_value_t *nested_type_widening(jl_value_t *type_i) JL_CANSAFEPOINT
+{
+    jl_value_t *di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
+    assert(di != (jl_value_t*)jl_bottom_type);
+    return jl_is_kind(di) ? (jl_value_t*)jl_type_type : di;
+}
+
+// Whether `elt` is the `nested_type_widening` (other than `Type`) of a slot of declared
+// type `type_i` that some argument `is_nested_Type` can reach. This is a property of the
+// slot, not of the shape of `elt`, which may be `Type{T} where T<:Type` or a `Union`.
+static int is_nested_type_widening(jl_value_t *elt, jl_value_t *type_i, int decl_closed) JL_CANSAFEPOINT
+{
+    jl_value_t *di = NULL, *nested = NULL;
+    JL_GC_PUSH2(&di, &nested);
+    di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
+    int iswidening = !jl_is_kind(di) && jl_types_equal(di, elt);
+    if (iswidening) {
+        // `Type{Type{T}} where T`, or `Type{Type{Type{T}}} where T` in a slot with free typevars
+        jl_unionall_t *typeT = (jl_unionall_t*)jl_type_type;
+        nested = jl_apply_type1((jl_value_t*)jl_type_type, typeT->body);
+        if (!decl_closed)
+            nested = jl_apply_type1((jl_value_t*)jl_type_type, nested);
+        nested = jl_type_unionall(typeT->var, nested);
+        iswidening = !jl_has_empty_intersection(di, nested);
+    }
+    JL_GC_POP();
+    return iswidening;
+}
+
+// The rules of a compilation signature for one slot, in order: the first rule that applies
+// to an element `elt` decides it. The result is what jl_compilation_sig puts in the slot
+// in place of `elt` (NULL keeps `elt`). Only when `compileable` is given, it is also set to
+// whether jl_isa_compileable_sig accepts `elt`: where its rule puts `elt` itself, for an
+// argument that can reach the rule. Lines marked "check:" decide only that.
+// The slot is the `i`th of `definition`, declared as `decl_i` (`type_i` rewrapped in the
+// static parameters it uses); `vararg_elt` is whether `elt` was unwrapped from a `Vararg`.
+static jl_value_t *compile_slot(jl_method_t *definition, size_t i, jl_value_t *decl_i, jl_value_t *type_i,
+                                jl_value_t *elt, int vararg_elt, int *compileable) JL_CANSAFEPOINT
+{
+    // facts about the slot, and about how the method uses the argument in it
+    size_t nargs = definition->nargs;
+    size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
+    int closed = !jl_has_free_typevars(decl_i);
+    int vatail = i >= nargs && definition->isva; // past the first slot of the declared vararg
+    int nospecialize = i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
+                       (definition->nospecialize & (1 << (i_arg - 1)));
+    // `called` records only the first 8 arguments (see jl_method_set_source), and not
+    // the function itself, so neither `called` nor `uncalled` is known for the others
+    int called_known = i_arg > 0 && i_arg <= 8;
+    int called = called_known && (definition->called & (1 << (i_arg - 1)));
+    int uncalled = called_known && !(definition->called & (1 << (i_arg - 1)));
+    jl_value_t *Type = (jl_value_t*)jl_type_type, *Function = (jl_value_t*)jl_function_type;
+    jl_value_t *tval = slot_type_value(elt);
+
+    // a slot declared as a kind: that kind, since the match was against the kind (not a
+    // `Type`). Either spelling of `Union{}` is its kind.
+    if (jl_is_kind(type_i)) {
+        if (compileable)
+            *compileable = tval ? tval == jl_bottom_type && jl_subtype((jl_value_t*)jl_typeofbottom_type, type_i)
+                                : jl_is_kind(elt) && jl_subtype(elt, type_i);
+        return type_i;
+    }
+
+    // a type value in a closed slot that admits it only through its kind (such as
+    // `::Union{DataType,Int}`): the kind, which is simpler to cache than the type, for an
+    // exact type value (one with a single kind)
+    int kind_only = tval && closed && jl_subtype(jl_typeof(tval), type_i) && !jl_subtype(Type, type_i);
+    if (kind_only && (jl_is_typeegal(elt) || tval == jl_bottom_type)) {
+        if (compileable)
+            *compileable = tval == jl_bottom_type;
+        return jl_typeof(tval);
+    }
+
+    // check: the equality key `Type{A}` there also admits `==`-equal values of other kinds,
+    // such as `Union{Tuple{Int},Tuple{String}}` for `Tuple{Union{Int,String}}`, so it is
+    // not compileable
+    if (compileable && kind_only) {
+        *compileable = 0;
+        return NULL;
+    }
+
+    // a kind (not from a dispatch tuple): kept where the slot admits it only as a kind,
+    // with guard entries for the `Type`s, else widened like `Type`
+    if (!tval && jl_is_kind(elt)) {
+        int kept = jl_subtype(elt, type_i) && !jl_subtype(Type, type_i);
+        if (compileable)
+            *compileable = kept;
+        if (kept)
+            return NULL;
+        return nospecialize && closed && !jl_is_kind(decl_i) ? decl_i : Type;
+    }
+
+    // a `@nospecialize` argument in a closed slot that is not a kind: the declared type
+    // (n.b. it is possible that !(elt <: decl_i), if `elt` was something unusual from
+    // intersection, so this may narrow it slightly, still compatibly with the declaration)
+    if (nospecialize && closed && !jl_is_kind(decl_i)) {
+        if (compileable)
+            *compileable = jl_egal(elt, decl_i);
+        return decl_i != elt ? decl_i : NULL;
+    }
+
+    // check: the equality key `Type{A}` admits all `==`-equal argument values, so it is
+    // compileable only where no static parameter can tell them apart (the dispatch key is
+    // the egality key `TypeEgal{A}`). `Type{Union{}}` is the other spelling of the
+    // dispatch key `typeof(Union{})`.
+    if (compileable && jl_is_typeeq(elt) && tval != jl_bottom_type && !closed && !vararg_elt) {
+        *compileable = 0;
+        return NULL;
+    }
+
+    // `Type` itself, in either spelling (specializations are deduplicated by
+    // type-equality): kept. Check: it is the widening of an uncalled type value in a
+    // general slot, or of a nested `Type{Type{...}}` in a slot that admits every type.
+    if (jl_types_equal(elt, Type)) {
+        if (compileable)
+            *compileable = jl_subtype(Type, type_i) || vatail;
+        return NULL;
+    }
+
+    // a non-`DataType` subset of `Type` (not from a dispatch tuple): kept if it is the
+    // widening of a nested `Type{Type{...}}` (below), else widened to `Type`
+    if (!tval && !jl_is_datatype(elt) && jl_subtype(elt, Type)) {
+        int widening = !vatail && !(jl_is_typeeq(decl_i) && closed) &&
+                       is_nested_type_widening(elt, type_i, closed);
+        if (compileable)
+            *compileable = widening;
+        return widening ? NULL : Type;
+    }
+
+    if (tval) {
+        /*
+          Here's a fairly simple heuristic: if this argument slot's
+          declared type is general (Type or Any),
+          then don't specialize for every Type that got passed.
+
+          Since every type x has its own type Type{x}, this would be
+          excessive specialization for an Any slot.
+
+          This may require guard entries due to other potential matches.
+          In particular, TypeConstructors are problematic because they can
+          be alternate representations of any type. Extensionally, TC == TC.body,
+          but typeof(TC) != typeof(TC.body). This creates an ambiguity:
+          Type{TC} is type-equal to Type{TC.body}, yet a slot
+          x::TypeConstructor matches the first but not the second, while
+          also matching all other TypeConstructors. This means neither
+          Type{TC} nor TypeConstructor is more specific.
+
+          But don't apply this heuristic if the argument is called (issue #36783).
+        */
+        if (closed && very_general_type(type_i) && !called) {
+            if (compileable)
+                *compileable = 0;
+            return Type;
+        }
+        // the slot is declared as a concrete `Type{X}`, so only one type matches it, and
+        // the dispatch key `TypeEgal{A}` is kept
+        if (jl_is_typeeq(decl_i) && closed) {
+            if (compileable)
+                *compileable = 1;
+            return NULL;
+        }
+        /*
+          actual argument was Type{...}, we computed its type as
+          Type{Type{...}}. we like to avoid unbounded nesting here, so
+          compile (and hopefully cache) the signature as Type{T},
+          unless something more specific like Type{Type{Int32}} was
+          actually declared. this can be determined using a type
+          intersection.
+        */
+        if (is_nested_Type(elt, closed)) {
+            if (compileable) {
+                *compileable = !vatail && is_nested_type_widening(elt, type_i, closed);
+                return NULL; // avoid computing the widening
+            }
+            return vatail ? Type : nested_type_widening(type_i);
+        }
+        if (compileable)
+            *compileable = 1;
+        return NULL;
+    }
+
+    // a subtype of `Function` that is not called, in a closed slot that admits every
+    // `Function` (Function, Callable, Any, or a Union{Function, T}): `Function`
+    if (uncalled && closed && jl_subtype(elt, Function) && jl_subtype(Function, type_i)) {
+        if (compileable)
+            *compileable = elt == Function;
+        return Function;
+    }
+
+    // otherwise kept. Check: from a dispatch tuple, so it is concrete.
+    if (compileable)
+        *compileable = jl_is_concrete_type(elt);
+    return NULL;
 }
 
 jl_value_t *jl_nth_slot_type(jl_value_t *sig, size_t i) JL_NOTSAFEPOINT
@@ -1320,150 +1520,18 @@ static void jl_compilation_sig(
         break;
     }
 
-    jl_value_t *type_i = NULL;
-    JL_GC_PUSH1(&type_i);
+    jl_value_t *type_i = NULL, *target = NULL;
+    JL_GC_PUSH2(&type_i, &target);
     for (i = 0; i < np; i++) {
         jl_value_t *elt = jl_tparam(tt, i);
-        jl_value_t *decl_i = jl_nth_slot_type(decl, i);
-        type_i = jl_rewrap_unionall(decl_i, decl);
-        size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
-
         if (jl_is_vararg(elt))
             elt = jl_unwrap_vararg(elt);
-
-        if (jl_is_kind(type_i)) {
-            // if we can prove the match was against the kind (not a Type)
-            // we want to put that in the cache instead
+        jl_value_t *decl_i = jl_nth_slot_type(decl, i);
+        type_i = jl_rewrap_unionall(decl_i, decl);
+        target = compile_slot(definition, i, decl_i, type_i, elt, 0, NULL);
+        if (target) {
             if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            elt = type_i;
-            jl_svecset(*newparams, i, elt);
-        }
-        else if (jl_is_some_Type(elt)) {
-            // if the declared type was not Any or Union{Type, ...},
-            // then the match must been with the kind (e.g. UnionAll or DataType)
-            // and the result of matching the type signature
-            // needs to be restricted to the concrete type 'kind'
-            jl_value_t *kind = jl_typeof(jl_some_Type_T(elt));
-            if (!jl_has_free_typevars(decl_i) &&
-                    jl_subtype(kind, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i)) {
-                // if we can prove the match was against the kind (not a Type)
-                // it's simpler (and thus better) to put that cache instead
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                elt = kind;
-                jl_svecset(*newparams, i, elt);
-            }
-        }
-        else if (jl_is_kind(elt)) {
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-            // if we get a kind, where we don't expect to accept one, widen it to something more expected (Type{T})
-            if (elt == (jl_value_t*)jl_typeofbottom_type) {
-                // Preserve the singleton `Type{Union{}}` dispatch key. Widening it to
-                // `Type` loses static parameters for compiled calls to `::Type{T}`.
-            }
-            else if (!(jl_subtype(elt, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i))) {
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                elt = (jl_value_t*)jl_type_type;
-                jl_svecset(*newparams, i, elt);
-            }
-        }
-
-
-        if (jl_is_kind(elt)) {
-            // kind slots always need guard entries (checking for subtypes of Type)
-            continue;
-        }
-
-        if (i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
-                (definition->nospecialize & (1 << (i_arg - 1)))) {
-            if (!jl_has_free_typevars(decl_i) && !jl_is_kind(decl_i)) {
-                if (decl_i != elt) {
-                    if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                    // n.b. it is possible here that !(elt <: decl_i), if elt was something unusual from intersection
-                    // so this might narrow the result slightly, though still being compatible with the declared signature
-                    jl_svecset(*newparams, i, (jl_value_t*)decl_i);
-                }
-                continue;
-            }
-        }
-
-        if (jl_types_equal(elt, (jl_value_t*)jl_type_type)) { // elt == Type{T} where T
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-        }
-        else if (!jl_is_some_Type(elt) && !jl_is_datatype(elt) && jl_subtype(elt, (jl_value_t*)jl_type_type)) { // elt <: Type{T}
-            // not triggered for isdispatchtuple(tt), this attempts to handle
-            // some cases of adapting a random signature into a compilation signature
-            if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            jl_svecset(*newparams, i, jl_type_type);
-        }
-        else if (jl_is_some_Type(elt)) { // elt isa Type{T} / TypeEgal{T}
-            if (!jl_has_free_typevars(decl_i) && very_general_type(type_i)) {
-                /*
-                  Here's a fairly simple heuristic: if this argument slot's
-                  declared type is general (Type or Any),
-                  then don't specialize for every Type that got passed.
-
-                  Since every type x has its own type Type{x}, this would be
-                  excessive specialization for an Any slot.
-
-                  This may require guard entries due to other potential matches.
-                  In particular, TypeConstructors are problematic because they can
-                  be alternate representations of any type. Extensionally, TC == TC.body,
-                  but typeof(TC) != typeof(TC.body). This creates an ambiguity:
-                  Type{TC} is type-equal to Type{TC.body}, yet a slot
-                  x::TypeConstructor matches the first but not the second, while
-                  also matching all other TypeConstructors. This means neither
-                  Type{TC} nor TypeConstructor is more specific.
-
-                  But don't apply this heuristic if the argument is called (issue #36783).
-                */
-                int iscalled = i_arg > 0 && i_arg <= 8 && (definition->called & (1 << (i_arg - 1)));
-                if (!iscalled) {
-                    if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                    jl_svecset(*newparams, i, jl_type_type);
-                }
-            }
-            else if (jl_is_typeeq(decl_i) && !jl_has_free_typevars(decl_i)) {
-                // the slot is declared as a concrete `Type{X}`, so only one type
-                // matches it and the dispatch key `TypeEgal{A}` is kept
-            }
-            else if (jl_is_some_Type(jl_some_Type_T(elt)) &&
-                     // try to give up on specializing type parameters for Type{Type{Type{...}}}
-                     (jl_is_some_Type(jl_some_Type_T(jl_some_Type_T(elt))) || !jl_has_free_typevars(decl_i))) {
-                /*
-                  actual argument was Type{...}, we computed its type as
-                  Type{Type{...}}. we like to avoid unbounded nesting here, so
-                  compile (and hopefully cache) the signature as Type{T},
-                  unless something more specific like Type{Type{Int32}} was
-                  actually declared. this can be determined using a type
-                  intersection.
-                */
-                if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-                if (i < nargs || !definition->isva) {
-                    jl_value_t *di = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
-                    assert(di != (jl_value_t*)jl_bottom_type);
-                    // issue #11355: DataType has a UID and so would take precedence in the cache
-                    if (jl_is_kind(di))
-                        jl_svecset(*newparams, i, (jl_value_t*)jl_type_type);
-                    else
-                        jl_svecset(*newparams, i, di);
-                }
-                else {
-                    jl_svecset(*newparams, i, (jl_value_t*)jl_type_type);
-                }
-            }
-        }
-
-        int notcalled_func = (i_arg > 0 && i_arg <= 8 && !(definition->called & (1 << (i_arg - 1))) &&
-                              !jl_has_free_typevars(decl_i) &&
-                              jl_subtype(elt, (jl_value_t*)jl_function_type));
-        if (notcalled_func && (jl_subtype((jl_value_t*)jl_function_type, type_i))) {
-            // and attempt to despecialize types marked as a supertype of Function (i.e.
-            // Function, Callable, Any, or a Union{Function, T})
-            // when called with a subtype of Function but is not called
-            if (!*newparams) *newparams = jl_svec_copy(tt->parameters);
-            jl_svecset(*newparams, i, (jl_value_t*)jl_function_type);
+            jl_svecset(*newparams, i, target);
         }
     }
 
@@ -1502,7 +1570,7 @@ static void jl_compilation_sig(
         }
         if (all_are_subtypes) {
             // avoid Vararg{Type{Type{...}}}
-            if (jl_is_some_Type(type_i) && jl_is_some_Type(jl_some_Type_T(type_i)))
+            if (is_nested_Type(type_i, 1))
                 type_i = (jl_value_t*)jl_type_type;
             type_i = (jl_value_t*)jl_wrap_vararg(type_i, (jl_value_t*)NULL, 1, 0); // this cannot throw for these inputs
         }
@@ -1575,9 +1643,8 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
     JL_GC_PUSH1(&type_i);
     for (i = 0; i < np; i++) {
         jl_value_t *elt = jl_tparam(type, i);
-        size_t i_arg = (i < nargs - 1 ? i : nargs - 1);
-
-        if (jl_is_vararg(elt)) {
+        int vararg_elt = jl_is_vararg(elt);
+        if (vararg_elt) {
             type_i = inst_varargp_in_env(decl, sparams);
             if (jl_has_free_typevars(type_i)) {
                 JL_GC_POP();
@@ -1586,7 +1653,7 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
             if (jl_egal(elt, type_i))
                 continue; // elt could be chosen by inst_varargp_in_env for these sparams
             elt = jl_unwrap_vararg(elt);
-            if (jl_is_some_Type(elt) && jl_is_some_Type(jl_some_Type_T(elt))) {
+            if (is_nested_Type(elt, 1)) {
                 JL_GC_POP();
                 return 0; // elt would be set equal to jl_type_type instead
             }
@@ -1595,135 +1662,9 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
 
         jl_value_t *decl_i = jl_nth_slot_type(decl, i);
         type_i = jl_rewrap_unionall(decl_i, decl);
-
-        if (i_arg > 0 && i_arg <= sizeof(definition->nospecialize) * 8 &&
-                (definition->nospecialize & (1 << (i_arg - 1)))) {
-            if (!jl_has_free_typevars(decl_i) && !jl_is_kind(decl_i)) {
-                if (jl_egal(elt, decl_i))
-                    continue;
-                JL_GC_POP();
-                return 0;
-            }
-        }
-
-        // a closed type-valued dispatch slot is spelled by egality (`TypeEgal{A}`).
-        // The equality spelling `Type{A}` admits non-egal argument values, so it is
-        // compileable only where the method declares the slot as concrete
-        // `Type{X}` (no static parameter can distinguish those values).
-        // `Type{Union{}}` is exempt: the bottom object is the unique instance of
-        // its `Type` (and `TypeEgal{Union{}}` cannot be spelled; it normalizes to
-        // `typeof(Union{})`).
-        int decl_concrete = jl_is_typeeq(decl_i) && !jl_has_free_typevars(decl_i);
-        if (!jl_is_vararg(jl_tparam(type, i)) && !jl_has_free_typevars(elt)) {
-            if (jl_is_typeeq(elt) && !decl_concrete && jl_typeeq_T(elt) != jl_bottom_type) {
-                JL_GC_POP();
-                return 0;
-            }
-        }
-
-        if (jl_is_kind(elt)) {
-            if (elt == (jl_value_t*)jl_typeofbottom_type && jl_subtype(elt, type_i))
-                continue;
-            // kind slots always get guard entries (checking for subtypes of Type)
-            if (jl_subtype(elt, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i))
-                continue;
-            // jl_compilation_sig keeps a slot declared as a concrete kind (e.g.
-            // `::DataType`) equal to that kind, making it the canonical form
-            if (jl_is_kind(type_i) && jl_egal(elt, type_i))
-                continue;
-            // TODO: other code paths that could reach here?
-            JL_GC_POP();
-            return 0;
-        }
-        else if (jl_is_kind(type_i)) {
-            JL_GC_POP();
-            return 0;
-        }
-
-        // `elt` can be either equal representation of `Type` (specializations are
-        // deduplicated by type-equality): both take the `jl_types_equal(elt,
-        // jl_type_type)` path; an `AnyType` elt must not reach `jl_some_Type_T` below
-        if (jl_is_some_Type(jl_unwrap_unionall(elt)) || elt == (jl_value_t*)jl_anytype_type) {
-            int iscalled = (i_arg > 0 && i_arg <= 8 && (definition->called & (1 << (i_arg - 1)))) ||
-                           jl_has_free_typevars(decl_i);
-            if (jl_types_equal(elt, (jl_value_t*)jl_type_type)) {
-                if (!iscalled && very_general_type(type_i))
-                    continue;
-                if (i >= nargs && definition->isva)
-                    continue;
-                JL_GC_POP();
-                return 0;
-            }
-            if (!iscalled && very_general_type(type_i)) {
-                JL_GC_POP();
-                return 0;
-            }
-            if (!jl_is_datatype(elt) && !jl_is_some_Type(elt)) {
-                JL_GC_POP();
-                return 0;
-            }
-
-            // if the declared type was not Any or Union{Type, ...},
-            // then the match must been with kind, such as UnionAll or DataType,
-            // and the result of matching the type signature
-            // needs to be corrected to the concrete type 'kind' (and not to Type)
-            jl_value_t *kind = jl_typeof(jl_some_Type_T(elt));
-            if (kind == jl_bottom_type) {
-                JL_GC_POP();
-                return 0; // Type{Union{}} gets normalized to typeof(Union{})
-            }
-            if (!jl_has_free_typevars(decl_i) &&
-                    jl_subtype(kind, type_i) && !jl_subtype((jl_value_t*)jl_type_type, type_i)) {
-                JL_GC_POP();
-                return 0; // gets turned into a kind
-            }
-            else if (decl_concrete) {
-                // jl_compilation_sig keeps the dispatch key for these slots
-            }
-            else if (jl_is_some_Type(jl_some_Type_T(elt)) &&
-                     // give up on specializing static parameters for Type{Type{Type{...}}}
-                     (jl_is_some_Type(jl_some_Type_T(jl_some_Type_T(elt))) || !jl_has_free_typevars(decl_i))) {
-                /*
-                  actual argument was Type{...}, we computed its type as
-                  Type{Type{...}}. we must avoid unbounded nesting here, so
-                  cache the signature as Type{T}, unless something more
-                  specific like Type{Type{Int32}} was actually declared.
-                  this can be determined using a type intersection.
-                */
-                if (i < nargs || !definition->isva) {
-                    type_i = jl_type_intersection(type_i, (jl_value_t*)jl_type_type);
-                    assert(type_i != (jl_value_t*)jl_bottom_type);
-                    if (jl_is_kind(type_i)) {
-                        JL_GC_POP();
-                        return 0;
-                    }
-                    else if (!jl_types_equal(type_i, elt)) {
-                        JL_GC_POP();
-                        return 0;
-                    }
-                    continue;
-                }
-                else {
-                    JL_GC_POP();
-                    return 0;
-                }
-            }
-            continue;
-        }
-
-        int notcalled_func = (i_arg > 0 && i_arg <= 8 && !(definition->called & (1 << (i_arg - 1))) &&
-                              !jl_has_free_typevars(decl_i) &&
-                              jl_subtype(elt, (jl_value_t*)jl_function_type));
-        if (notcalled_func && jl_subtype((jl_value_t*)jl_function_type, type_i)) {
-            // and attempt to despecialize types marked as a supertype of Function (i.e.
-            // Function, Callable, Any, or a Union{Function, T})
-            if (elt == (jl_value_t*)jl_function_type)
-                continue;
-            JL_GC_POP();
-            return 0;
-        }
-
-        if (!jl_is_concrete_type(elt)) {
+        int compileable;
+        compile_slot(definition, i, decl_i, type_i, elt, vararg_elt, &compileable);
+        if (!compileable) {
             JL_GC_POP();
             return 0;
         }
@@ -1804,7 +1745,13 @@ static jl_typemap_entry_t *mt_find_cache_entry(_Atomic(jl_typemap_t*) *cache JL_
     }
     struct jl_typemap_assoc search = {(jl_value_t*)tt, world, NULL};
     assert(cache);
-    jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(jl_atomic_load_relaxed(cache), &search, offs, /*subtype*/1);
+    // the lookup can reach a safepoint, and another thread may replace the
+    // cache (via Base.drop_all_caches) when the caller doesn't hold the
+    // method cache's writelock, so keep the root rooted
+    jl_typemap_t *root = jl_atomic_load_relaxed(cache);
+    JL_GC_PUSH1(&root);
+    jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(root, &search, offs, /*subtype*/1);
+    JL_GC_POP();
     return entry;
 }
 
@@ -1830,6 +1777,17 @@ static int has_concrete_type_slot(jl_method_t *definition, jl_tupletype_t *tt) J
         }
     }
     return 0;
+}
+
+// `jl_lookup_generic_slow` reads this count to pick which cache to search first
+static void count_cache_entry(jl_value_t *tt) JL_NOTSAFEPOINT
+{
+    jl_typename_t *tn = jl_nth_argument_datatypename(tt, 1);
+    if (tn) {
+        int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
+        if (cache_entry_count < 31)
+            jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
+    }
 }
 
 static void cache_insert(
@@ -1881,14 +1839,8 @@ static void cache_insert(
     }
     else {
          jl_typemap_insert(cache, parent, newentry, offs);
-         if (mt) {
-             jl_typename_t *tn = jl_nth_argument_datatypename((jl_value_t*)(tt ? tt : cachett), 1);
-             if (tn) {
-                 int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
-                 if (cache_entry_count < 31)
-                     jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
-             }
-         }
+         if (mt)
+             count_cache_entry((jl_value_t*)(tt ? tt : cachett));
     }
     if (mc) {
         jl_method_cache_inserted();
@@ -1943,8 +1895,9 @@ static jl_method_instance_t *cache_result(
     if (!tt_known_absent) {
         jl_typemap_entry_t *entry = mt_find_cache_entry(cache, mc ? &mc->leafcache : NULL, tt, world, offs);
         if (entry) {
+            jl_method_instance_t *mi = typemap_entry_linfo(entry); // `entry` may not outlive the lock
             if (mc) JL_UNLOCK(&mc->writelock);
-            return typemap_entry_linfo(entry);
+            return mi;
         }
     }
 
@@ -1956,6 +1909,8 @@ static jl_method_instance_t *cache_result(
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
         JL_GC_PUSH1(&newentry);
         jl_typemap_insert(cache, parent, newentry, offs);
+        if (mt)
+            count_cache_entry((jl_value_t*)cachett);
         if (mc)
             jl_method_cache_inserted();
         JL_GC_POP();
@@ -2335,6 +2290,16 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
 
 static int method_covered_by_record(jl_method_t *m, size_t image) JL_NOTSAFEPOINT;
 
+// the element type of the vararg tail of the signature `type`, or NULL (for setting `va` of
+// a `typemap_intersection_env` struct)
+static jl_value_t *sig_vararg_type(jl_value_t *type JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    jl_value_t *ttypes = jl_unwrap_unionall(type);
+    size_t l = jl_nparams(ttypes);
+    jl_value_t *va = l > 0 ? jl_tparam(ttypes, l - 1) : NULL;
+    return va && jl_is_vararg(va) ? jl_unwrap_vararg(va) : NULL;
+}
+
 // the entries of images outside the dependencies of `image`
 static int intersect_entry_uncovered(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
 {
@@ -2346,16 +2311,7 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
         jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed) JL_CANSAFEPOINT
 {
     jl_tupletype_t *type = entry->sig;
-    jl_tupletype_t *ttypes = (jl_tupletype_t*)jl_unwrap_unionall((jl_value_t*)type);
-    size_t l = jl_nparams(ttypes);
-    jl_value_t *va = NULL;
-    if (l > 0) {
-        va = jl_tparam(ttypes, l - 1);
-        if (jl_is_vararg(va))
-            va = jl_unwrap_vararg(va);
-        else
-            va = NULL;
-    }
+    jl_value_t *va = sig_vararg_type((jl_value_t*)type);
     struct matches_env env = {{visitor, (jl_value_t*)type, va, /* .search_bottom = */ 0,
             /* .min_valid = */ world, /* .max_valid = */ world,
             /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
@@ -2456,6 +2412,20 @@ JL_DLLEXPORT jl_value_t *jl_debug_method_invalidation(int state) JL_CANSAFEPOINT
 
 static void _invalidate_backedges(jl_method_instance_t *replaced_mi, jl_code_instance_t *replaced_ci, size_t max_world, int depth) JL_CANSAFEPOINT;
 
+// Discard the source a callee left to be compiled when first called kept until then (see
+// `keep_deferred_sources!`). Inference discards the source of what is not inlined, so it
+// is only kept otherwise by code from an image, or when the IR is kept on purpose.
+JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
+    if (src == NULL || !jl_is_string(src) || ci->owner != jl_nothing ||
+            (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE) ||
+            jl_ir_inlining_cost(src) != UINT16_MAX || jl_generating_output() ||
+            jl_atomic_load_relaxed(&jl_type_infer_preserve_ir))
+        return 0;
+    return jl_atomic_cmpswap(&ci->inferred, &src, jl_nothing);
+}
+
 // recursively invalidate cached methods that had an edge to a replaced method
 static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_world, int depth) JL_CANSAFEPOINT
 {
@@ -2477,6 +2447,8 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
     if (replacedmaxworld == ~(size_t)0) {
         assert(jl_atomic_load_relaxed(&replaced->min_world) - 1 <= max_world && "attempting to set illogical world constraints (probable race condition)");
         jl_atomic_store_release(&replaced->max_world, max_world);
+        // it will not be compiled for the worlds it was kept for
+        jl_drop_deferred_source(replaced);
         // recurse to all backedges to update their valid range also
         _invalidate_backedges(replaced_mi, replaced, max_world, depth + 1);
         // TODO: should we visit all forward edges now and delete ourself from all of those lists too?
@@ -3041,62 +3013,71 @@ static void invalidate_missing_backedges(struct _typename_invalidate_backedge *e
 }
 
 struct invalidate_mt_env {
-    jl_value_t *newentry_sig;
-    jl_array_t *shadowed;
+    struct typemap_intersection_env match; // `match.type` is the new signature
+    jl_value_t *const *shadowed; // the shadowed MethodInstances, every `stride`-th of `n`
+    size_t n, stride;
     size_t max_world;
 };
 
-// Whether a new method that shadows the specialization behind a dispatch cache entry can
-// change what that entry returns.
-static int mt_cache_entry_shadowed(jl_typemap_entry_t *oldentry, jl_method_instance_t *mi, jl_value_t *newentry_sig) JL_CANSAFEPOINT
+// Whether a new method that shadows the specialization behind an (intersecting) dispatch
+// cache entry can change what that entry returns.
+static int mt_cache_entry_shadowed(jl_typemap_entry_t *oldentry, jl_value_t *newentry_sig) JL_CANSAFEPOINT
 {
-    if ((jl_value_t*)oldentry->sig != mi->specTypes) {
-        // the entry may point to a widened MethodInstance, in which case it is worthwhile to check if the new method
-        // actually has any meaningful intersection with the old one
-        if (jl_has_empty_intersection((jl_value_t*)oldentry->sig, newentry_sig))
+    // if it already matches an existing guardsigs, this is already safe to keep
+    size_t i, l;
+    for (i = 0, l = jl_svec_len(oldentry->guardsigs); i < l; i++) {
+        // see corresponding code in jl_typemap_entry_assoc_exact
+        if (jl_subtype(newentry_sig, jl_svecref(oldentry->guardsigs, i)))
             return 0;
-    }
-    if (oldentry->guardsigs != jl_emptysvec) {
-        // similarly, if it already matches an existing guardsigs, this is already safe to keep
-        size_t i, l;
-        for (i = 0, l = jl_svec_len(oldentry->guardsigs); i < l; i++) {
-            // see corresponding code in jl_typemap_entry_assoc_exact
-            if (jl_subtype(newentry_sig, jl_svecref(oldentry->guardsigs, i)))
-                return 0;
-        }
     }
     return 1;
 }
 
-static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_CANSAFEPOINT
+static void invalidate_mt_cache_entry(jl_typemap_entry_t *oldentry, size_t max_world) JL_CANSAFEPOINT
 {
-    struct invalidate_mt_env *env = (struct invalidate_mt_env*)closure0;
-    JL_GC_PROMISE_ROOTED(env->newentry_sig);
-    if (jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0) {
-        jl_method_instance_t *mi = oldentry->func.linfo;
-        int intersects = 0;
-        jl_method_instance_t **d = (jl_method_instance_t**)jl_array_ptr_data(env->shadowed);
-        size_t i, n = jl_array_nrows(env->shadowed);
-        for (i = 0; i < n; i++) {
-            if (mi == d[i]) {
-                intersects = 1;
-                break;
-            }
-        }
-        if (intersects)
-            intersects = mt_cache_entry_shadowed(oldentry, mi, env->newentry_sig);
-        if (intersects) {
-            if (_jl_debug_method_invalidation) {
-                jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)mi);
-                jl_value_t *loctag = jl_cstr_to_string("invalidate_mt_cache");
-                JL_GC_PUSH1(&loctag);
-                jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
-                JL_GC_POP();
-            }
-            jl_atomic_store_relaxed(&oldentry->max_world, env->max_world);
-        }
+    if (_jl_debug_method_invalidation) {
+        jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)oldentry->func.linfo);
+        jl_value_t *loctag = jl_cstr_to_string("invalidate_mt_cache");
+        JL_GC_PUSH1(&loctag);
+        jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
+        JL_GC_POP();
     }
+    jl_atomic_store_relaxed(&oldentry->max_world, max_world);
+}
+
+static int invalidate_mt_cache_filter(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
+{
+    struct invalidate_mt_env *env = container_of(closure0, struct invalidate_mt_env, match);
+    jl_value_t *mi = (jl_value_t*)oldentry->func.linfo;
+    for (size_t i = 0; i < env->n; i++) {
+        if (mi == env->shadowed[i * env->stride])
+            return 1;
+    }
+    return 0;
+}
+
+static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0) JL_CANSAFEPOINT
+{
+    struct invalidate_mt_env *env = container_of(closure0, struct invalidate_mt_env, match);
+    if (mt_cache_entry_shadowed(oldentry, closure0->type))
+        invalidate_mt_cache_entry(oldentry, env->max_world);
     return 1;
+}
+
+// End the entries of the dispatch cache (with `mc->writelock` held) for the `n` MethodInstances
+// at each `stride` of `shadowed`, where the new signature `type` intersects them. `stride` is
+// 1 for an array of MethodInstances, or 2 for the (MethodInstance, signature) pairs of `deferred`.
+static void invalidate_mt_cache_shadowed(jl_methcache_t *mc, jl_value_t *type, jl_value_t *const *shadowed, size_t n, size_t stride, size_t max_world) JL_CANSAFEPOINT
+{
+    // only entries still valid in the latest world (`max_world == ~0`) are visited
+    struct invalidate_mt_env env = {{invalidate_mt_cache, type, sig_vararg_type(type), /* .search_bottom = */ 0,
+            /* .min_valid = */ ~(size_t)0, /* .max_valid = */ ~(size_t)0,
+            /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
+            /* .emptiness_only = */ 1, /* .entry_filter = */ invalidate_mt_cache_filter},
+        shadowed, n, stride, max_world};
+    JL_GC_PUSH2(&env.match.env, &env.match.ti);
+    jl_typemap_intersection_visitor(jl_atomic_load_relaxed(&mc->cache), jl_cachearg_offset(), &env.match);
+    JL_GC_POP();
 }
 
 // End the validity of every entry in the leafcache at `max_world`, and empty it.
@@ -3116,58 +3097,26 @@ static void invalidate_leafcache(jl_methcache_t *mc, size_t max_world) JL_NOTSAF
     jl_gc_write_atomic(mc, mc->leafcache, jl_genericmemory_t, (jl_genericmemory_t*)jl_an_empty_memory_any, relaxed);
 }
 
-// The (shadowed MethodInstance, new signature) pairs recorded by methods activated
-// together, with the pairs of each MethodInstance chained for lookup.
-struct invalidate_mt_deferred_env {
-    jl_array_t *pairs;
-    htable_t heads; // MethodInstance => 2 + index of its last pair
-    size_t *prev;   // pair index => 2 + index of the previous pair for the same MethodInstance, or 0
-    size_t max_world;
-};
-
-static int invalidate_mt_cache_deferred(jl_typemap_entry_t *oldentry, void *closure0) JL_CANSAFEPOINT
-{
-    struct invalidate_mt_deferred_env *env = (struct invalidate_mt_deferred_env*)closure0;
-    if (jl_atomic_load_relaxed(&oldentry->max_world) != ~(size_t)0)
-        return 1;
-    jl_method_instance_t *mi = oldentry->func.linfo;
-    void *h = ptrhash_get(&env->heads, mi);
-    if (h == HT_NOTFOUND)
-        return 1;
-    for (size_t k = (size_t)h; k != 0; k = env->prev[k - 2]) {
-        jl_value_t *newentry_sig = jl_array_ptr_ref(env->pairs, 2 * (k - 2) + 1);
-        if (mt_cache_entry_shadowed(oldentry, mi, newentry_sig)) {
-            jl_atomic_store_relaxed(&oldentry->max_world, env->max_world);
-            break;
-        }
-    }
-    return 1;
-}
-
 // Apply the dispatch cache invalidations that methods activated together in one world
-// recorded instead of applying, in a single pass over the cache rather than one per method.
+// recorded instead of applying.
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT
 {
-    size_t i, n = jl_array_nrows(deferred) / 2;
+    // `deferred` holds (shadowed MethodInstance, new signature) pairs, those of each new
+    // method together
+    size_t i, j, n = jl_array_nrows(deferred) / 2;
     if (n == 0)
         return;
-    struct invalidate_mt_deferred_env env;
-    env.pairs = deferred;
-    env.max_world = max_world;
-    env.prev = (size_t*)malloc_s(n * sizeof(size_t));
-    htable_new(&env.heads, n);
-    for (i = 0; i < n; i++) {
-        void **bp = ptrhash_bp(&env.heads, jl_array_ptr_ref(deferred, 2 * i));
-        env.prev[i] = *bp == HT_NOTFOUND ? 0 : (size_t)*bp;
-        *bp = (void*)(i + 2); // offset so that neither 0 nor the not-found marker (1) is a valid index
-    }
+    jl_value_t *const *pairs = jl_array_ptr_data(deferred);
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
-    jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache_deferred, (void*)&env);
+    for (i = 0; i < n; i = j) {
+        jl_value_t *type = pairs[2 * i + 1];
+        for (j = i + 1; j < n && pairs[2 * j + 1] == type; j++)
+            ;
+        invalidate_mt_cache_shadowed(mc, type, &pairs[2 * i], j - i, 2, max_world);
+    }
     invalidate_leafcache(mc, max_world);
     JL_UNLOCK(&mc->writelock);
-    htable_free(&env.heads);
-    free(env.prev);
 }
 
 struct disable_mt_env {
@@ -3205,6 +3154,9 @@ static jl_typemap_entry_t *do_typemap_search(jl_methtable_t *mt JL_PROPAGATES_RO
 static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEPOINT
 {
     // drop this method from mc->cache
+    // Insertions relink the lists of mc->cache in place, under this lock alone. Walk them without
+    // it, and the walk may end early, leaving a deleted method to be called still.
+    JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), disable_mt_cache, env0);
     jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
     size_t i, l = leafcache->length;
@@ -3217,6 +3169,7 @@ static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEP
             }
         }
     }
+    JL_UNLOCK(&mc->writelock);
 }
 
 static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_world) JL_CANSAFEPOINT;
@@ -3322,17 +3275,17 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
     if (jl_options.incremental && jl_generating_output())
         jl_error("Method deletion is not possible during Module precompile.");
     jl_methtable_t *mt = jl_method_get_table(method);
-    jl_typemap_entry_t *methodentry = do_typemap_search(mt, method);
     JL_LOCK(&world_counter_lock);
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
         jl_error("Method changes have been disabled via a call to disable_new_worlds.");
+    // the entry stays in the table while we hold world_counter_lock (see jl_method_table_activate_with_record)
+    jl_typemap_entry_t *methodentry = do_typemap_search(mt, method);
     int enabled = jl_atomic_load_relaxed(&methodentry->max_world) == ~(size_t)0;
     if (enabled) {
         // Narrow the world age on the method to make it uncallable
         size_t world = jl_atomic_load_relaxed(&jl_world_counter);
         assert(method == methodentry->func.method);
         jl_atomic_store_relaxed(&method->dispatch_status, 0);
-        assert(jl_atomic_load_relaxed(&methodentry->max_world) == ~(size_t)0);
         jl_atomic_store_relaxed(&methodentry->max_world, world);
         jl_method_table_invalidate(method, world, methodentry);
         contributor_tag_method(mt, method, -1); // a deletion is a contributor of no image
@@ -3341,28 +3294,6 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
     JL_UNLOCK(&world_counter_lock);
     if (!enabled)
         jl_errorf("Method of %s already disabled", jl_symbol_name(method->name));
-}
-
-jl_typemap_entry_t *jl_method_table_add(jl_methtable_t *mt, jl_method_t *method)
-{
-    JL_TIMING(ADD_METHOD, ADD_METHOD);
-    assert(jl_is_method(method));
-    assert(jl_is_mtable(mt));
-    jl_timing_show_method(method, JL_TIMING_DEFAULT_BLOCK);
-    jl_typemap_entry_t *newentry = NULL;
-    JL_GC_PUSH1(&newentry);
-    // add our new entry
-    assert(jl_atomic_load_relaxed(&method->primary_world) == ~(size_t)0); // min-world
-    assert((jl_atomic_load_relaxed(&method->dispatch_status) & METHOD_SIG_LATEST_WHICH) == 0);
-    JL_LOCK(&mt->cache->writelock);
-    newentry = jl_typemap_alloc((jl_tupletype_t*)method->sig, jl_emptysvec, (jl_value_t*)method, ~(size_t)0, 1);
-    jl_typemap_insert(&mt->defs, (jl_value_t*)mt, newentry, 0);
-
-    if (mt == jl_method_table)
-        update_max_args(method->sig);
-    JL_UNLOCK(&mt->cache->writelock);
-    JL_GC_POP();
-    return newentry;
 }
 
 static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
@@ -3421,6 +3352,8 @@ static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arra
 {
     if (m2 == NULL)
         return 0;
+    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+        return 0; // not strictly morespecific than anything
     int idx = find_method_in_matches(t, m2);
     if (idx < 0)
         return 0;
@@ -3676,15 +3609,19 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
             continue;
         if (!*has_ambiguity) {
             jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(t, idx);
-            region = jl_type_intersection(ti, (jl_value_t*)matc2->spec_types);
             // A match's region can lose a constraint its signature imposes
-            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so keep
-            // re-intersecting with the signatures to try to eliminate the
+            // (the diagonal `T` of `(::Type{T}, ::T) where T`), so intersect
+            // both regions with both signatures to try to eliminate the
             // intersection before setting the (potentially costly) ambiguity flag.
+            // Start with `m2->sig`: intersecting the two regions first can give a
+            // `Union` of variables whose bounds mention many outer variables, and
+            // intersecting that with a signature with dependent bounds is very
+            // slow (#65566).
+            region = jl_type_intersection(ti, (jl_value_t*)m2->sig);
+            if (region != jl_bottom_type)
+                region = jl_type_intersection(region, (jl_value_t*)matc2->spec_types);
             if (region != jl_bottom_type)
                 region = jl_type_intersection(region, (jl_value_t*)m->sig);
-            if (region != jl_bottom_type)
-                region = jl_type_intersection(region, (jl_value_t*)m2->sig);
             if (region == jl_bottom_type) {
                 // The pair is recorded as overlapping, but not anywhere inside
                 // this query, so nothing here can dispatch ambiguously between
@@ -3890,7 +3827,7 @@ static jl_genericmemory_t *activate_against_methods(struct activate_env *env, jl
 static int collect_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0) JL_CANSAFEPOINT
 {
     struct matches_env *closure = container_of(closure0, struct matches_env, match);
-    if (oldentry != closure->newentry) {
+    if (oldentry->func.method != closure->newentry->func.method) {
         if (closure->shadowed == NULL)
             closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
         jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldentry->func.method);
@@ -3919,41 +3856,38 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     return env.invalidated;
 }
 
-void jl_method_table_activate(jl_typemap_entry_t *newentry)
+void jl_method_table_activate(jl_method_t *method)
 {
-    jl_method_table_activate_with_record(newentry, NULL, (size_t)-1, NULL);
+    jl_method_table_activate_with_record(method, NULL, (size_t)-1, NULL);
 }
 
-// Activate `newentry`, a method of the image at linkage blob `image` (or -1),
-// replaying `record` (the ext_backinterferences of its method, or NULL) for the
-// dependencies of that image. With `deferred`, the dispatch cache invalidations are
+// Add `method`, of the image at linkage blob `image` (or -1), to its table and activate
+// it, replaying `record` (its ext_backinterferences, or NULL) for the dependencies of
+// that image. With `deferred`, the dispatch cache invalidations are
 // not applied but recorded in it as (MethodInstance, signature) pairs, to be applied
 // later in one pass for all the methods activated in this world.
-void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT
+void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
-    jl_method_t *method = newentry->func.method;
     jl_methtable_t *mt = jl_method_get_table(method);
     assert(jl_is_mtable(mt));
     assert(jl_is_method(method));
     jl_timing_show_method(method, JL_TIMING_DEFAULT_BLOCK);
-    jl_value_t *type = (jl_value_t*)newentry->sig;
+    jl_value_t *type = method->sig;
+    jl_typemap_entry_t *newentry = NULL;
     jl_value_t *oldvalue = NULL;
     jl_array_t *oldmi = NULL;
     size_t world = jl_atomic_load_relaxed(&method->primary_world);
     assert(world == jl_atomic_load_relaxed(&jl_world_counter) + 1); // min-world
     assert((jl_atomic_load_relaxed(&method->dispatch_status) & METHOD_SIG_LATEST_WHICH) == 0);
-    assert(jl_atomic_load_relaxed(&newentry->min_world) == ~(size_t)0);
-    assert(jl_atomic_load_relaxed(&newentry->max_world) == 1);
-    jl_atomic_store_relaxed(&newentry->min_world, world);
-    jl_atomic_store_relaxed(&method->primary_world, world);
     size_t max_world = world - 1;
     jl_value_t *loctag = NULL;  // debug info for invalidation
     jl_value_t *isect = NULL;
     jl_value_t *isect2 = NULL;
     jl_genericmemory_t *interferences = NULL;
     jl_array_t *newrecord = NULL; // the record being made, when recording
-    JL_GC_PUSH7(&oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord);
+    JL_GC_PUSH8(&newentry, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord);
+    newentry = jl_typemap_alloc((jl_tupletype_t*)type, jl_emptysvec, (jl_value_t*)method, world, ~(size_t)0);
     // only a method of no image can be saved with its record (as an extext method of
     // the image being generated); an image's method is replayed or scanned, not recorded
     int recording = recording_ext_backinterferences() && mt == jl_method_table && !jl_object_in_image((jl_value_t*)method);
@@ -4122,13 +4056,7 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         }
         else {
             // drop leafcache and search mc->cache and drop anything that might overlap with the new method
-            // this is very cheap, so we don't mind being very conservative at over-approximating this
-            struct invalidate_mt_env mt_cache_env;
-            mt_cache_env.max_world = max_world;
-            mt_cache_env.shadowed = oldmi;
-            mt_cache_env.newentry_sig = type;
-
-            jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
+            invalidate_mt_cache_shadowed(mc, type, jl_array_ptr_data(oldmi), jl_array_nrows(oldmi), 1, max_world);
             invalidate_leafcache(mc, max_world);
         }
     }
@@ -4138,7 +4066,15 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         loctag = jl_cstr_to_string("jl_method_table_insert");
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
     }
-    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
+    // published only now, complete: a list conversion copies definitions, so changes made
+    // through `newentry` after this would be lost (see jl_method_convert_list_to_cache).
+    // Live method tables' `defs` change only under world_counter_lock (insertions, and so
+    // conversions, here; narrowing by jl_method_table_disable).
+    JL_LOCK(&mt->cache->writelock);
+    jl_typemap_insert(&mt->defs, (jl_value_t*)mt, newentry, 0);
+    if (mt == jl_method_table)
+        update_max_args(method->sig);
+    JL_UNLOCK(&mt->cache->writelock);
     jl_atomic_store_relaxed(&method->dispatch_status, env.dispatch_bits); // TODO: this should be sequenced fully after the world counter store
     jl_gc_write_atomic(method, method->interferences, jl_genericmemory_t, interferences, release);
     if (newrecord != NULL)
@@ -4148,17 +4084,16 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
 
 JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method)
 {
-    jl_typemap_entry_t *newentry = jl_method_table_add(mt, method);
-    JL_GC_PUSH1(&newentry);
+    assert(mt == jl_method_get_table(method)); (void)mt; // activation inserts it there
+    assert(jl_atomic_load_relaxed(&method->primary_world) == ~(size_t)0); // min-world
     JL_LOCK(&world_counter_lock);
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
         jl_error("Method changes have been disabled via a call to disable_new_worlds.");
     size_t world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
     jl_atomic_store_relaxed(&method->primary_world, world);
-    jl_method_table_activate(newentry);
+    jl_method_table_activate(method);
     jl_atomic_store_release(&jl_world_counter, world);
     JL_UNLOCK(&world_counter_lock);
-    JL_GC_POP();
 }
 
 static void JL_NORETURN jl_method_error_bare(jl_value_t *f, jl_value_t *args, size_t world) JL_CANSAFEPOINT
@@ -4216,6 +4151,8 @@ JL_DLLEXPORT jl_value_t *jl_method_lookup_by_tt(jl_tupletype_t *tt, size_t world
         assert(jl_is_mtable(_mt));
         mt = (jl_methtable_t*) _mt;
     }
+    if (tt == jl_emptytuple_type)
+        return jl_nothing;
     jl_methcache_t *mc = mt->cache;
     jl_method_instance_t *mi = jl_mt_assoc_by_type(mt, mc, tt, world);
     if (!mi)
@@ -4459,7 +4396,8 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
     JL_UNLOCK(&dispatch_statement_out_lock);
 }
 
-static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
+// returns whether it was recorded, and so may have reached a safepoint
+static int record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
         uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
@@ -4468,8 +4406,10 @@ static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mf
             miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
             jl_atomic_store_relaxed(&mfunc->flags, miflags);
             record_dispatch_statement(mfunc);
+            return 1;
         }
     }
+    return 0;
 }
 
 // If waitcompile is 0, this will return NULL if compiling is on-going in the JIT. This is
@@ -4524,8 +4464,6 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
     // since the user just injected new code for mi,
     // drop any currently unspecialized caches for mi,
     // this ensures they can be recomputed on the next dispatch
-    jl_array_t *shadowed = NULL;
-    JL_GC_PUSH1(&shadowed);
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
     for (size_t i = 0; i < ncodeinsts; i++) {
@@ -4537,14 +4475,7 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         jl_method_instance_t *unspecialized = jl_atomic_load_relaxed(&m->unspecialized);
         if (unspecialized == NULL)
             continue;
-        if (!shadowed)
-            shadowed = jl_alloc_vec_any(1);
-        jl_array_ptr_set(shadowed, 0, (jl_value_t*)unspecialized);
-        struct invalidate_mt_env mt_cache_env;
-        mt_cache_env.max_world = 0;
-        mt_cache_env.shadowed = shadowed;
-        mt_cache_env.newentry_sig = mi->specTypes;
-        jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
+        invalidate_mt_cache_shadowed(mc, mi->specTypes, (jl_value_t**)&unspecialized, 1, 1, 0);
         jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
         size_t i, l = leafcache->length;
         for (i = 1; i < l; i++) { // entries are dense from slot 1 (slot 0 is the index)
@@ -4560,7 +4491,6 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         }
     }
     JL_UNLOCK(&mc->writelock);
-    JL_GC_POP();
 }
 
 JL_DLLEXPORT int jl_method_is_macro(jl_method_t *m)
@@ -4766,7 +4696,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
     // to significantly exceed the actual runtime.
     int should_skip_inference = !jl_is_method(mi->def.method) || jl_method_is_macro(mi->def.method);
     if (!should_skip_inference)
-        codeinst = jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
+        codeinst = jl_type_infer(mi, world, SOURCE_MODE_ABI);
 
     if (codeinst) {
         mi2 = jl_get_ci_mi(codeinst);
@@ -5034,37 +4964,6 @@ jl_value_t *jl_get_specialization1(jl_tupletype_t *types, size_t world)
     return mi;
 }
 
-// A compile request like `precompile(f, (Type{A},))` means the runtime calls it
-// denotes, and a closed type-valued argument keys runtime dispatch by egality:
-// narrow such slots to the dispatch spelling `TypeEgal{A}` (#61323). `Type{Union{}}`
-// stays: the bottom object is the unique instance of its `Type`.
-static jl_tupletype_t *egal_normalize_hint_types(jl_tupletype_t *types JL_PROPAGATES_ROOT) JL_CANSAFEPOINT
-{
-    jl_svec_t *newparams = NULL;
-    JL_GC_PUSH1(&newparams);
-    size_t i, np = jl_nparams(types);
-    for (i = 0; i < np; i++) {
-        jl_value_t *elt = jl_tparam(types, i);
-        if (!jl_is_vararg(elt)) {
-            if (elt == (jl_value_t*)jl_typeofbottom_type) {
-                if (!newparams)
-                    newparams = jl_svec_copy(types->parameters);
-                jl_svecset(newparams, i, jl_wrap_Type(jl_bottom_type));
-            }
-            else if (jl_is_typeeq(elt) && !jl_has_free_typevars(elt) &&
-                     jl_typeeq_T(elt) != jl_bottom_type) {
-                if (!newparams)
-                    newparams = jl_svec_copy(types->parameters);
-                jl_svecset(newparams, i, jl_wrap_TypeEgal(jl_typeeq_T(elt)));
-            }
-        }
-    }
-    if (newparams)
-        types = (jl_tupletype_t*)jl_apply_tuple_type(newparams, 1);
-    JL_GC_POP();
-    return types;
-}
-
 // Try to get a MethodInstance for a precompile() call. This uses a special kind of lookup that
 // tries to find a method for which the requested signature is compileable.
 JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *types JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT
@@ -5077,15 +4976,11 @@ JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *type
     size_t min_valid2 = 1;
     size_t max_valid2 = ~(size_t)0;
     int ambig = 0;
-    jl_value_t *matches = NULL;
-    JL_GC_PUSH2(&types, &matches);
-    types = egal_normalize_hint_types(types);
-    matches = jl_matching_methods(types, jl_nothing, -1, 0, world, &min_valid2, &max_valid2, &ambig);
+    jl_value_t *matches = jl_matching_methods(types, jl_nothing, -1, 0, world, &min_valid2, &max_valid2, &ambig);
     size_t i, n = jl_array_nrows(matches);
-    if (n == 0) {
-        JL_GC_POP();
+    if (n == 0)
         return jl_nothing;
-    }
+    JL_GC_PUSH1(&matches);
     jl_method_match_t *match = NULL;
     if (n == 1) {
         match = (jl_method_match_t*)jl_array_ptr_ref(matches, 0);
@@ -5149,12 +5044,8 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
 
 JL_DLLEXPORT void jl_compile_method_sig(jl_method_t *m, jl_value_t *types, jl_svec_t *env, size_t world)
 {
-    JL_GC_PUSH1(&types);
-    if (jl_is_datatype(types))
-        types = (jl_value_t*)egal_normalize_hint_types((jl_tupletype_t*)types);
     jl_method_instance_t *mi = jl_specializations_get_linfo(m, types, env);
     jl_compile_method_instance(mi, NULL, world);
-    JL_GC_POP();
 }
 
 JL_DLLEXPORT int jl_is_compilable(jl_tupletype_t *types) JL_CANSAFEPOINT
@@ -5238,8 +5129,10 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
 }
 
 // Kept out of line so that the frame of every dynamic call (`jl_apply_generic`) stays small
+// `deferred`: if not NULL, the CodeInstance whose trampolines to point at the compiled
+// code before calling it (see jl_invoke_deferred)
 static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
-   enum internal_compilation_triggers cause) JL_CANSAFEPOINT
+   enum internal_compilation_triggers cause, jl_code_instance_t *deferred) JL_CANSAFEPOINT
 {
     int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
     int last_errno = errno;
@@ -5253,6 +5146,8 @@ static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args,
     errno = last_errno;
     if (jl_options.malloc_log)
         jl_gc_sync_total_bytes(last_alloc); // discard allocation count from compilation
+    if (deferred)
+        jl_jit_link_deferred_stubs(deferred);
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
     jl_value_t *res = invoke(F, args, nargs, codeinst);
     return verify_type(res);
@@ -5267,13 +5162,30 @@ STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t 
         jl_value_t *res = invoke(F, args, nargs, codeinst);
         return verify_type(res);
     }
-    return _jl_invoke_compile(F, args, nargs, mfunc, world, cause);
+    return _jl_invoke_compile(F, args, nargs, mfunc, world, cause, NULL);
 }
 
 JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
 {
     size_t world = jl_current_task->world_age;
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_FOREIGN);
+}
+
+// A call from compiled code to `codeinst`, which had no code when its caller was linked, as
+// when it was left out of its caller's batch because the call might not run (see
+// `add_codeinsts_to_jit!`), so is made through a trampoline (see linkCallTarget). Compiles
+// the callee if it has no code yet, and points the trampolines for calls to it at its code,
+// so that from then on they go straight there.
+JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
+{
+    size_t world = jl_current_task->world_age;
+    jl_method_instance_t *mfunc = jl_get_ci_mi(codeinst);
+    jl_code_instance_t *compiled = NULL;
+    jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &compiled);
+    if (!invoke)
+        return _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
+    jl_jit_link_deferred_stubs(codeinst);
+    return verify_type(invoke(F, args, nargs, compiled));
 }
 
 jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target)
@@ -5424,12 +5336,20 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     if (leafcache != (jl_genericmemory_t*)jl_an_empty_memory_any && (cache_entry_count == 0 || cache_entry_count >= 8)) {
         // hashing args is expensive, but so do that only if looking at mc->cache is probably even more expensive
         tt = lookup_arg_type_tuple(F, args, nargs);
-        if (tt != NULL)
+        // lookup_arg_type_tuple can reach a safepoint (via jl_types_equal),
+        // so mc->leafcache may have been replaced and the old one freed
+        if (tt != NULL) {
+            leafcache = jl_atomic_load_relaxed(&mc->leafcache);
             entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
+        }
     }
     if (entry == NULL) {
-        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root required?
+        // the lookup can reach a safepoint, and another thread may replace
+        // mc->cache (via Base.drop_all_caches), so keep the root rooted
+        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+        JL_GC_PUSH1(&cache);
         entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
+        JL_GC_POP();
         if (entry == NULL) {
             last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
             if (tt == NULL) {
@@ -5451,15 +5371,13 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
         jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
         jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
     }
-    if (entry && for_call) {
-        // mfunc was found in slow path, so log --trace-dispatch
-        jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
-        record_dispatch_statement_on_first_dispatch(mfunc);
-    }
 
     jl_method_instance_t *mfunc;
     if (entry) {
         mfunc = typemap_entry_linfo(entry);
+        // mfunc was found in slow path, so log --trace-dispatch
+        if (for_call && record_dispatch_statement_on_first_dispatch(mfunc))
+            entry = NULL; // not rooted
         if (entry_out)
             *entry_out = entry;
     }
@@ -5651,8 +5569,15 @@ JL_DLLEXPORT jl_method_instance_t *jl_method_lookup(jl_value_t **args, size_t na
 {
     assert(nargs > 0 && "expected caller to handle this case");
     jl_methcache_t *mc = jl_method_table->cache;
-    jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root for this?
-    jl_typemap_entry_t *entry = jl_typemap_assoc_exact(cache, args[0], &args[1], nargs, jl_cachearg_offset(), world);
+    // the lookup can reach a safepoint, and another thread may replace
+    // mc->cache (via Base.drop_all_caches), so keep the root rooted
+    jl_typemap_entry_t *entry;
+    {
+        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+        JL_GC_PUSH1(&cache);
+        entry = jl_typemap_assoc_exact(cache, args[0], &args[1], nargs, jl_cachearg_offset(), world);
+        JL_GC_POP();
+    }
     if (entry)
         return typemap_entry_linfo(entry);
     jl_tupletype_t *tt = arg_type_tuple(args[0], &args[1], nargs);
@@ -5667,7 +5592,7 @@ static jl_method_match_t *_gf_invoke_lookup(jl_value_t *types JL_PROPAGATES_ROOT
     jl_value_t *unw = jl_unwrap_unionall((jl_value_t*)types);
     if (!jl_is_tuple_type(unw))
         return NULL;
-    if (jl_tparam0(unw) == jl_bottom_type)
+    if (unw == (jl_value_t*)jl_emptytuple_type || jl_tparam0(unw) == jl_bottom_type)
         return NULL;
     jl_methcache_t *mc = ((jl_methtable_t*)mt)->cache;
     jl_value_t *matches = ml_matches((jl_methtable_t*)mt, mc, (jl_tupletype_t*)types, 1, 0, 0, world, cache_result_recursion, min_valid, max_valid, NULL);
@@ -6018,6 +5943,8 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 
                     if (m2 == NULL)
                         continue;
+                    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+                        continue; // not strictly morespecific than anything
 
                     int childidx = find_method_in_matches(t, m2);
                     if (childidx < 0 || (size_t)childidx == current->idx)
@@ -6388,15 +6315,7 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
     int has_ambiguity = 0;
     jl_value_t *unw = jl_unwrap_unionall((jl_value_t*)type);
     assert(jl_is_datatype(unw));
-    size_t l = jl_svec_len(((jl_datatype_t*)unw)->parameters);
-    jl_value_t *va = NULL;
-    if (l > 0) {
-        va = jl_tparam(unw, l - 1);
-        if (jl_is_vararg(va))
-            va = jl_unwrap_vararg(va);
-        else
-            va = NULL;
-    }
+    jl_value_t *va = sig_vararg_type((jl_value_t*)type);
     struct ml_matches_env env = {
         /* match */ {
             /* inputs */
@@ -6438,7 +6357,10 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
             if (entry) {
                 // leafcache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds
+                // (`entry` is not rooted, and the leafcache may be emptied at any safepoint below)
                 jl_method_instance_t *mi = typemap_entry_linfo(entry);
+                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
+                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 jl_method_t *meth = mi->def.method;
                 if (!jl_is_unionall(meth->sig)) {
                     env.match.env = jl_emptysvec;
@@ -6456,8 +6378,6 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                     env.match.env, meth, 1);
                 env.t = (jl_value_t*)jl_alloc_vec_any(1);
                 jl_array_ptr_set(env.t, 0, env.matc);
-                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 if (*min_valid < min_world)
                     *min_valid = min_world;
                 if (*max_valid > max_world)
@@ -6469,7 +6389,12 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
 
         // then check the full cache if it seems profitable
         if (((jl_datatype_t*)unw)->isdispatchtuple) {
-            jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(jl_atomic_load_relaxed(&mc->cache), &search, jl_cachearg_offset(), /*subtype*/1);
+            // the lookup can reach a safepoint, and another thread may replace
+            // mc->cache (via Base.drop_all_caches), so keep the root rooted
+            jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+            JL_GC_PUSH1(&cache);
+            jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(cache, &search, jl_cachearg_offset(), /*subtype*/1);
+            JL_GC_POP();
             if (entry && (((jl_datatype_t*)unw)->isdispatchtuple || entry->guardsigs == jl_emptysvec)) {
                 // full cache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds

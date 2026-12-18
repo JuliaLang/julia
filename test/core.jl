@@ -666,8 +666,8 @@ end
 typeofbottom_sparam_call_62001() = typeofbottom_sparam_62001(Core.TypeofBottom.instance)
 @test typeofbottom_sparam_call_62001() == Union{}[]
 
-# Precompile hints should canonicalize `Core.TypeofBottom` to the singleton
-# `Type{Union{}}` dispatch spelling.
+# Precompiling with the `Core.TypeofBottom` spelling of `Union{}` succeeds
+# without rewriting it to `Type{Union{}}`.
 @test precompile(Tuple{typeof(Base.typejoin), Core.TypeofBottom, Any})
 @test precompile(Tuple{typeof(Base.typejoin), Any, Core.TypeofBottom})
 
@@ -697,6 +697,51 @@ let m = only(methods(anytype_compilesig_61915))
         sig = Tuple{typeof(anytype_compilesig_61915), IOBuffer, S}
         @test ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, Core.svec(), m) == 1
     end
+end
+
+# the compilation signature of a dispatch tuple is compileable, and all spellings of
+# `Union{}`'s type (`typeof(Union{})` and `Type{Union{}}`) give the same result
+compilesig_any(x) = 1
+compilesig_called(x) = x()
+compilesig_nospec(@nospecialize(x::Union{DataType,Int})) = 1
+compilesig_typeT(::Type{T}) where {T} = 1
+compilesig_typeunion(x::Union{Type,Int}) = 1
+compilesig_typetypeT(::Type{Type{T}}) where {T} = 1
+compilesig_typeTtype(::Type{T}) where {T<:Type} = 1
+compilesig_typetypes(x::Union{Type{Type{Int}},Type{Type{Float64}}}) = 1
+compilesig_kind(x::Union{DataType,Int}) = 1
+let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)[2],
+    compsig(m, sig) = ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint), sig, sparams(m, sig), m, 0),
+    iscompileable(m, sig) = ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, sparams(m, sig), m) == 1
+    for (f, x) in ((compilesig_any, Union{}), (compilesig_called, Type{Int}),
+                   (compilesig_nospec, Int), (compilesig_typeT, Type{Type{Int}}),
+                   (compilesig_typeunion, Type{Int}), (compilesig_typetypeT, Type{Type{Int}}),
+                   (compilesig_typeTtype, Type{Type{Int}}), (compilesig_typetypes, Type{Int}),
+                   (compilesig_kind, Int))
+        m = only(methods(f))
+        S = compsig(m, Tuple{typeof(f), Core.TypeEgal{x}})
+        @test iscompileable(m, S)
+        @test compsig(m, S) == S
+    end
+    m = only(methods(compilesig_any))
+    @test compsig(m, Tuple{typeof(compilesig_any), Core.TypeofBottom}) == Tuple{typeof(compilesig_any), Type}
+    @test compsig(m, Tuple{typeof(compilesig_any), Type{Union{}}}) == Tuple{typeof(compilesig_any), Type}
+    m = only(methods(compilesig_typeT))
+    for x in (Core.TypeofBottom, Type{Union{}})
+        S = Tuple{typeof(compilesig_typeT), x}
+        @test compsig(m, S) === S
+        @test iscompileable(m, S)
+    end
+    # `typeof(Union{})` is `Type{Union{}}` for the nesting of `Type{Type{...}}`
+    @test compsig(m, Tuple{typeof(compilesig_typeT), Core.TypeEgal{Type{Core.TypeofBottom}}}) == Tuple{typeof(compilesig_typeT), Type}
+    m = only(methods(compilesig_typeunion))
+    @test compsig(m, Tuple{typeof(compilesig_typeunion), Core.TypeEgal{Core.TypeofBottom}}) == Tuple{typeof(compilesig_typeunion), Type}
+    # only the egality key narrows to the kind: `Type{A}` also admits the `Union` that is `== A`
+    m = only(methods(compilesig_kind))
+    @test compsig(m, Tuple{typeof(compilesig_kind), Core.TypeEgal{Int}}) == Tuple{typeof(compilesig_kind), DataType}
+    S = Tuple{typeof(compilesig_kind), Type{Tuple{Union{Int,String}}}}
+    @test compsig(m, S) == S
+    @test !iscompileable(m, S)
 end
 
 @test promote_type(Bool,Bottom) === Bool
@@ -1887,6 +1932,24 @@ end
 let x = [1,2,3]
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) == x
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) === x
+end
+# The reference from `unsafe_pointer_to_objref` keeps the object alive once nothing else does
+@noinline function objref_outlives_preserve(r::Base.RefValue{Any}, w::WeakRef, c::Bool)
+    x = GC.@preserve r unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any),
+                                                      getindex, r))
+    r[] = nothing
+    GC.gc()
+    w.value === nothing && return :collected
+    c && return x
+    return nothing
+end
+@noinline function objref_and_weakref()
+    obj = Ref(314159)
+    return Ref{Any}(obj), WeakRef(obj)
+end
+let (r, w) = objref_and_weakref()
+    x = objref_outlives_preserve(r, w, true)
+    @test x isa Base.RefValue{Int} && x[] == 314159
 end
 
 let
@@ -4308,6 +4371,43 @@ end
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:new, Complex.body))
 @test_throws TypeError("new", DataType, Complex) eval(Expr(:splatnew, Complex, ()))
 @test_throws TypeError("new", DataType, Complex.body) eval(Expr(:splatnew, Complex.body, ()))
+
+# compiled code throws like the interpreter when given fewer arguments than the fields
+# that are always initialized or more arguments than fields, whether or not the result is
+# used
+struct C
+    a::Int
+    b::Any
+end
+mutable struct D
+    a::Any
+    b::Any
+end
+mutable struct E
+    a::Int
+    b::Any
+    E(a) = new(a)
+end
+@eval f4() = $(Expr(:new, C, 1))
+@eval f5() = ($(Expr(:new, C, 1)); nothing)
+@eval f6() = $(Expr(:new, C, 1, 2, 3))
+@eval f7() = $(Expr(:new, E, 1))
+@eval f8() = $(Expr(:new, E))
+@test_throws ErrorException("invalid struct allocation") f4()
+@test_throws ErrorException("invalid struct allocation") f5()
+@test_throws ErrorException("invalid struct allocation") f6()
+@test f7().a == 1 && !isdefined(f7(), :b)
+@test_throws ErrorException("invalid struct allocation") f8()
+# also when `:new` is not inferred to throw
+let ir = first(only(Base.code_ircode(a -> D(a, a), (Int,))))
+    ir.argtypes[1] = Tuple{}
+    args = ir.stmts.stmt[findfirst(stmt -> Meta.isexpr(stmt, :new), ir.stmts.stmt)].args
+    @test Core.OpaqueClosure(ir)(1) isa D
+    pop!(args)
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+    push!(args, args[2], args[2])
+    @test_throws ErrorException("invalid struct allocation") Core.OpaqueClosure(ir)(1)
+end
 
 end
 
@@ -8251,6 +8351,48 @@ let T = T44614_3{L,2} where L
     @test fieldoffset(T{1}, 2) == 24
 end
 
+# union members that become one type once a parameter is substituted
+struct CoincidingUnion{A,B}
+    a::A
+    b::Union{Val{B},Val{1}}
+    c::Int8
+end
+let T = CoincidingUnion{Int8}
+    @test_throws ErrorException sizeof(T.body)
+    @test fieldoffset(T{1}, 3) == 1
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(T{1}(5, Val(1), 7))) === Int8(7)
+end
+# a field whose `UnionAll` bounds mention a parameter
+struct BoundedUnionAllField{B}
+    b::(Val{S} where B<:S<:B)
+end
+@test_throws ErrorException sizeof(BoundedUnionAllField.body)
+# members with different type names merge when one becomes a subtype of the other
+abstract type AbsorbingUnionAbs{T} end
+struct AbsorbingUnionConc <: AbsorbingUnionAbs{Int}
+    x::Int8
+end
+struct AbsorbingUnion{T}
+    a::Union{AbsorbingUnionConc,AbsorbingUnionAbs{T}}
+    c::Int8
+end
+@test fieldtype(AbsorbingUnion{Int}, 1) === AbsorbingUnionAbs{Int}
+@test_throws ErrorException sizeof(AbsorbingUnion.body)
+# a field `UnionAll` with no free typevars is unchanged by substitution
+struct ClosedUnionAllField{X}
+    a::Ptr{X}
+    b::(Union{Val{A},Val{1}} where A)
+    c::Int8
+end
+@test sizeof(ClosedUnionAllField.body) == sizeof(ClosedUnionAllField{Int})
+# boxed members that merge leave the layout alone
+struct BoxedMergeUnion{T}
+    a::Union{Nothing,Vector{T},Vector{Int}}
+    c::Int8
+end
+@test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
+
 # Issue #34206/34207
 function mre34206(a, n)
     va = view(a, :)
@@ -8561,6 +8703,30 @@ let aint = ContainsPointerNopadding{Int}(), asym = ContainsPointerNopadding{Symb
     end
 end
 
+@testset "prevent alignment overflow" begin
+    # Ensure that alignments with low enough values are allowed
+    @test let
+        T = NTuple{64, VecElement{Int64}};
+        (sizeof(T), Base.datatype_alignment(T), Base.aligned_sizeof(T)) == (512, 512, 512)
+    end
+
+    # Ensure that alignments with barely low enough values are allowed
+    @test let
+        T = NTuple{4096, VecElement{Int64}};
+        (sizeof(T), Base.datatype_alignment(T), Base.aligned_sizeof(T)) == (32768, 32768, 32768)
+    end
+
+    # Ensure that alignments with barely out of bounds values are rejected
+    @test_throws ErrorException begin
+        T = NTuple{4097, VecElement{Int64}};
+    end
+
+    # Ensure that alignments with ludicrously high values are rejected
+    @test_throws ErrorException begin
+        T = NTuple{10_000, VecElement{Int64}};
+    end
+end
+
 # Check === for potentially NULL field
 let vnull1 = NullableHomogeneousPointerImmutable(),
     vnull2 = NullableHomogeneousPointerImmutable(),
@@ -8831,6 +8997,13 @@ struct ModTparamTestStruct{M}; end
 end
 @test ModTparamTestStruct{@__MODULE__}() == 2
 @test ModTparamTestStruct{ModTparamTest}() == 1
+# Modules nested in (named)tuples
+@test ModTparamTestStruct{(ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest, :a, 1)} isa DataType
+@test ModTparamTestStruct{(a=ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{((1, (ModTparamTest,)),)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest,)} !== ModTparamTestStruct{(@__MODULE__,)}
+@test_throws TypeError ModTparamTestStruct{(ModTparamTest, [1])}
 
 # issue #47476
 f47476(::Union{Int, NTuple{N,Int}}...) where {N} = N

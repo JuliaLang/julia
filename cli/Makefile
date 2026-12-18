@@ -10,6 +10,9 @@ HEADERS := $(addprefix $(SRCDIR)/,jl_exports.h loader.h dl-cache.h) $(addprefix 
 # Clang omits unwind tables with -ffreestanding, leaving only .debug_frame, which
 # `make install` may compress (see COMPRESS_DEBUG_SECTIONS).
 LOADER_CFLAGS = $(JCFLAGS) -I$(BUILDROOT)/src -I$(JULIAHOME)/src -I$(JULIAHOME)/src/support -I$(build_includedir) -ffreestanding -fasynchronous-unwind-tables
+ifeq ($(LLVM_SANITIZE),1)
+LOADER_CFLAGS += -DJL_LLVM_SANITIZE
+endif
 LOADER_LIBPATHS = -L$(build_shlibdir) -L$(build_libdir)
 LOADER_LDFLAGS = $(JLDFLAGS) -ffreestanding $(LOADER_LIBPATHS)
 

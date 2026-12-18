@@ -753,7 +753,7 @@ function run_main_repl(interactive::Bool, quiet::Bool, banner::Symbol, history_f
     else
         undo_early_prompt()
         if !fallback_repl && interactive && !quiet
-            @warn "REPL provider not available: using basic fallback" LOAD_PATH=join(Base.LOAD_PATH, Sys.iswindows() ? ';' : ':')
+            @warn "REPL provider not available: using basic fallback" LOAD_PATH=join(Base.LOAD_PATH, Filesystem.path_list_separator)
         end
         run_fallback_repl(interactive)
     end
@@ -873,9 +873,8 @@ function _start()
     empty!(Base.postoutput_hooks)
     if generating_output(false)
         # `__init__` does not run when writing a system image, so set up enough to run user
-        # code here, and undo it before the image is written
+        # code here, and undo it before the image is written (see `__finish_build`)
         __init_build()
-        atexit(__uninit_build)
     end
     local ret = 0
     # `--project` has been processed, so use its edition if specified

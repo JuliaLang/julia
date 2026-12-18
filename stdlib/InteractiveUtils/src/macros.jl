@@ -387,9 +387,8 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
             if length(ex0.args) != 2
                 return Expr(:call, :error, "ill-formed do call")
             end
-            i = findlast(@nospecialize(a)->(isexpr(a, :kw) || isexpr(a, :parameters)), ex0.args[1].args)
             args = copy(ex0.args[1].args)
-            insert!(args, (isnothing(i) ? 2 : 1+i::Int), ex0.args[2])
+            insert!(args, isexpr(get(args, 2, nothing), :parameters) ? 3 : 2, ex0.args[2])
             ex0 = Expr(:call, args...)
         end
         if is_broadcasting_expr(ex0) && !is_source_reflection

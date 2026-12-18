@@ -417,3 +417,19 @@ let st = try f_wrapped4()() catch; stacktrace(catch_backtrace()) end
     sf = st[findnext(sf -> sf.linfo isa Core.MethodInstance, st, i)]
     @test sf.linfo.def === only(methods(f_wrapped4()))
 end
+
+@testset "first lookups in a library from several threads" begin
+    script = """
+        ips = unique(backtrace())
+        go = Threads.Atomic{Bool}(false)
+        tasks = [Threads.@spawn begin
+                     while !go[]
+                     end
+                     StackTraces.lookup(ip)
+                 end for ip in ips]
+        go[] = true
+        first = fetch.(tasks)
+        print(count(i -> first[i] != StackTraces.lookup(ips[i]), eachindex(ips)))
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`, String) == "0"
+end

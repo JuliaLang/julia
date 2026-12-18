@@ -810,6 +810,22 @@ end
         # Arguments of different Integer types do not lead to computation of
         # generalized binomial coefficient (issue #54296)
         @test @inferred(binomial(Int64(5), T(2))) === Int64(10)
+
+        # negative n where k - 1 - n overflows (issue #64201)
+        @test binomial(typemin(T), one(T)) === typemin(T)
+        @test binomial(-T(2), typemax(T)) === typemin(T)
+        @test_throws OverflowError binomial(typemin(T), T(2))
+        @test_throws OverflowError binomial(typemin(T) + one(T), T(2))
+        @test_throws OverflowError binomial(-T(3), typemax(T))
+    end
+    # exhaustive check against BigInt for Int8
+    for n in typemin(Int8):typemax(Int8), k in Int8(0):typemax(Int8)
+        exact = binomial(big(n), big(k))
+        if typemin(Int8) <= exact <= typemax(Int8)
+            @test binomial(n, k) === Int8(exact)
+        else
+            @test_throws OverflowError binomial(n, k)
+        end
     end
     for x in ((false,false), (false,true), (true,false), (true,true))
         @test binomial(x...) == (x != (false,true))

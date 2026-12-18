@@ -298,6 +298,7 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1(vcx, cconv) &
         allv(vst1, vcx, roots_args)
     [:foreignglobal fname] -> vst1(vcx, fname) # TODO: could be stricter
+    [:foreignglobal fname [:inert _]] -> vst1(vcx, fname)
     [:cfunction [:value] f rt at [:inert [:identifier]]] ->
         vst1(vcx, f) & vst1(vcx, rt) & vst1(vcx, at)
     [:cconv tup nreq] -> (tup.value isa Tuple && nreq.value isa Int) ? pass() :
@@ -384,10 +385,6 @@ end
 
 vst1_toplevel_only(vcx, st) = @stm st begin
     # body will be validated when lowered
-    [:module [:value] [:value] [:identifier] [:block xs...]] ->
-        !(st[1].value isa VersionNumber) ? @fail(st[1], "expected version") :
-        !(st[2].value isa Bool) ? @fail(st[2], "expected boolean bare flag") :
-        pass()
     [:module [:value] [:identifier] [:block xs...]] ->
         !(st[1].value isa Bool) ? @fail(st[1], "expected boolean bare flag") :
         pass()
@@ -1189,11 +1186,9 @@ make sense to check usage for things like @ccall and @doc.
 vst0_macrocall(vcx, st) = @stm st begin
     (_, when=!vcx.unexpanded) ->
         @fail(st, "macrocall not valid in AST after macro expansion")
-    ([:macrocall name [:value] args...],
-     when=(typeof(st[2].value) in (LineNumberNode, MacroSource))) ->
-         pass()
+    [:macrocall name args...] -> pass()
     [:macrocall _...] ->
-        @fail(st, "expected (macrocall name linenode args...)")
+        @fail(st, "expected (macrocall name args...)")
     _ -> @fail(st, "invalid macrocall syntax")
 end
 
@@ -1344,6 +1339,7 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
          vst2(vcx, cconv) &
          allv(vst2, vcx, roots_args)
     [:foreignglobal _] -> pass()
+    [:foreignglobal _ [:inert _]] -> pass()
     [:cfunction [:value] [:static_eval fptr] [:static_eval rt] [:static_eval at] [:symbol]] ->
          vst2(vcx, fptr) & vst2(vcx, rt) & vst2(vcx, at)
     [:cfunction [:value] fptr [:static_eval rt] [:static_eval at] [:symbol]] ->

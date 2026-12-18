@@ -182,7 +182,7 @@ In the project Properties dialog, select `All Configurations` and the platform t
 installation. Go to `C/C++` | `General` and add `$(JULIA_DIR)\include\julia\` to the Additional Include
 Directories property. Then, go to the `Linker` | `General` section and add
 `$(JULIA_DIR)\lib;$(JULIA_DIR)\lib\julia` to the Additional Library Directories property. Finally, under
-`Linker` | `Input`, add `libjulia.dll.a;libopenlibm.dll.a;` to the list of libraries.
+`Linker` | `Input`, add `libjulia.dll.a;` to the list of libraries.
 
 At this point, the project should build and run.
 

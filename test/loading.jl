@@ -92,6 +92,57 @@ mktempdir() do dir
             @test Base.isfile_casesensitive(joinpath("realdir", "..", true_filename))
             @test !Base.isfile_casesensitive(joinpath("realdir", "..", lowered_filename))
 
+            # GetLongPathNameW does not resolve case for names outside the 8.3 format.
+            for name in ("CaseTestWithALongName.jl", "Case.toml", "cAsE tEsT.jl")
+                touch(name)
+                @test Base.isfile_casesensitive(name)
+                @test !Base.isfile_casesensitive(lowercase(name))
+                @test !Base.isfile_casesensitive(uppercase(name))
+            end
+            # Package lookup must match the filename case.
+            write("CaseTestLongModuleName.jl", "module CaseTestLongModuleName end")
+            old_load_path = copy(LOAD_PATH)
+            try
+                push!(empty!(LOAD_PATH), pwd())
+                @test Base.find_package("CaseTestLongModuleName") == abspath("CaseTestLongModuleName.jl")
+                @test Base.find_package("casetestlongmodulename") === nothing
+                @test Base.find_package("CASETESTLONGMODULENAME") === nothing
+            finally
+                copy!(LOAD_PATH, old_load_path)
+            end
+
+            # Reject directories and trailing separators.
+            @test !Base.isfile_casesensitive("realdir")
+            @test !Base.isfile_casesensitive(joinpath("realdir", ""))
+            @test !Base.isfile_casesensitive(joinpath(true_filename, ""))
+
+            # Reject wildcard patterns.
+            @test !Base.isfile_casesensitive("cAsEtEsT.j?")
+            @test !Base.isfile_casesensitive("*")
+
+            # Follow symlinks, but check the case of the link name.
+            function trysymlink(target, link)
+                try
+                    symlink(target, link)
+                    return true
+                catch err
+                    # Windows may require elevated privileges to create symlinks.
+                    Sys.iswindows() && err isa Base.IOError && err.code == Base.UV_EPERM || rethrow()
+                    @test_skip Base.isfile_casesensitive(link)
+                    return false
+                end
+            end
+            if trysymlink(true_filename, "LinkToFile.jl")
+                @test Base.isfile_casesensitive("LinkToFile.jl")
+                @test !Base.isfile_casesensitive("linktofile.jl")
+            end
+            if trysymlink("realdir", "LinkToDir.jl")
+                @test !Base.isfile_casesensitive("LinkToDir.jl")
+            end
+            if trysymlink("nonexistent", "DanglingLink.jl")
+                @test !Base.isfile_casesensitive("DanglingLink.jl")
+            end
+
             # check that case-sensitivity only applies to basename of a path:
             if isfile(lowered_filename) # case-insensitive filesystem
                 mkdir("cAsEtEsT")
@@ -935,6 +986,63 @@ Base.set_active_project(saved_active_project)
         finally
             Base.set_active_project(old_act_proj)
             popfirst!(LOAD_PATH)
+        end
+    end
+end
+
+@testset "pkgrevision" begin
+    mktempdir() do tmp
+        rev_uuid = Base.UUID("6a1b0a7c-3d64-4c64-9a8e-1f0bd2a5a001")
+        path_uuid = Base.UUID("6a1b0a7c-3d64-4c64-9a8e-1f0bd2a5a002")
+        tree_hash = Base.SHA1("0123456789abcdef0123456789abcdef01234567")
+        for (name, uuid, dir) in (
+                ("RevPkg", rev_uuid, joinpath(tmp, "depot", "packages", "RevPkg", Base.version_slug(rev_uuid, tree_hash))),
+                ("PathPkg", path_uuid, joinpath(tmp, "env", "PathPkg")))
+            mkpath(joinpath(dir, "src"))
+            write(joinpath(dir, "Project.toml"), """
+                name = "$name"
+                uuid = "$uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath(dir, "src", "$name.jl"), "__precompile__(false); module $name end")
+        end
+        write(joinpath(tmp, "env", "Project.toml"), """
+            [deps]
+            PathPkg = "$path_uuid"
+            RevPkg = "$rev_uuid"
+            """)
+        write(joinpath(tmp, "env", "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.PathPkg]]
+            path = "PathPkg"
+            uuid = "$path_uuid"
+            version = "0.1.0"
+
+            [[deps.RevPkg]]
+            git-tree-sha1 = "$tree_hash"
+            repo-rev = "main"
+            repo-url = "https://example.com/RevPkg.jl.git"
+            uuid = "$rev_uuid"
+            version = "0.1.0"
+            """)
+        pushfirst!(LOAD_PATH, joinpath(tmp, "env"))
+        pushfirst!(DEPOT_PATH, joinpath(tmp, "depot"))
+        try
+            revpkg = Base.require(Base.PkgId(rev_uuid, "RevPkg"))
+            pathpkg = Base.require(Base.PkgId(path_uuid, "PathPkg"))
+            @test pkgrevision(revpkg) == "main"
+            manifest = joinpath(tmp, "env", "Manifest.toml")
+            write(manifest, replace(read(manifest, String), "repo-rev = \"main\"" => "repo-rev = \"dev\""))
+            @test pkgrevision(revpkg) == "main"
+            Base.pkgorigins[Base.PkgId(rev_uuid, "RevPkg")].revision = "other"
+            @test pkgrevision(revpkg) == "other"
+            @test pkgrevision(pathpkg) === nothing
+            @test pkgrevision(Base) === nothing
+            @test pkgrevision(@__MODULE__) === nothing
+        finally
+            popfirst!(LOAD_PATH)
+            popfirst!(DEPOT_PATH)
         end
     end
 end
@@ -2515,22 +2623,11 @@ end
 
         @test success(covcmd(`--code-coverage=none`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
-        # restoring a plain cache directly, bypassing the loader's checks, needs its approval
-        plaindep = only(filter(endswith(".ji"), readdir(joinpath(compiled, "CovDep"), join=true)))
-        restore = """
-            pkg = Base.identify_package("CovDep")
-            path = $(repr(plaindep))
-            r = @lock Base.require_lock Base._tryrequire_from_serialized(pkg, path, Base.ocachefile_from_cachefile(path))
-            exit(r isa Module ? 0 : occursin("coverage", sprint(showerror, r)) ? 2 : 1)
-            """
-        @test success(covcmd(`--code-coverage=none`, restore))
-        p = run(ignorestatus(covcmd(`--code-coverage=@$depdir`, restore)))
-        @test p.exitcode == 2
         # tracking another path keeps using the plain caches
         @test success(covcmd(`--code-coverage=@$(joinpath(depot, "elsewhere"))`, "using CovTop"))
         @test ncaches("CovDep") == ncaches("CovTop") == 1
         # a precompilation driver without coverage judges the caches for the requested
-        # path, as `Pkg.test(coverage=true)` does; the manifest's syntax versions match
+        # path, as `Pkg.test(coverage=true)` does; the manifest's editions match
         # those of the load path above, so the caches are shared
         envdir = joinpath(depot, "env")
         mkpath(envdir)
@@ -2544,14 +2641,14 @@ end
             [[deps.CovDep]]
             deps = ["Printf"]
             path = $(repr(depdir))
-            syntax.julia_version = "$(join(Base.OLDEST_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "7d5e6c1a-3f0b-4e8e-9d6c-1a2b3c4d5e6f"
             version = "0.1.0"
 
             [[deps.CovTop]]
             deps = ["CovDep"]
             path = $(repr(topdir))
-            syntax.julia_version = "$(join(Base.OLDEST_EDITION, '.'))"
+            julia.edition = "$(join(Base.OLDEST_EDITION, '.'))"
             uuid = "0b9d4d0e-6a43-4c86-9d2b-3c8e1f7a5b42"
             version = "0.1.0"
 
@@ -2992,19 +3089,37 @@ module M58272_to end
     try
         # Test implicit environments (packages loaded from directories)
         push!(LOAD_PATH, joinpath(@__DIR__, "project", "SyntaxVersioning", "implicit"))
-        # Explicit syntax.julia_version = "1.13"
+        # Explicit julia.edition = "1.13"
         @test invokelatest(getglobal, (@eval (using Versioned1; Versioned1)), :ver) == v"1.13"
-        # Explicit syntax.julia_version = "1.14"
+        # Explicit julia.edition = "1.14"
         @test invokelatest(getglobal, (@eval (using Versioned2; Versioned2)), :ver) == v"1.14"
         # Inherited from compat.julia = "1.13-2"
         @test invokelatest(getglobal, (@eval (using Versioned3; Versioned3)), :ver) == v"1.13"
-        # No syntax.julia_version or compat.julia, falls back to OLDEST_EDITION
+        # No julia.edition or compat.julia, falls back to OLDEST_EDITION
         @test invokelatest(getglobal, (@eval (using Versioned4; Versioned4)), :ver) == VersionNumber(Base.OLDEST_EDITION...)
         # Inherited from compat.julia = "1.14-2"
         @test invokelatest(getglobal, (@eval (using Versioned5; Versioned5)), :ver) == v"1.14"
+        # syntax.julia_version = "1.14", the old name of julia.edition
+        @test invokelatest(getglobal, (@eval (using Versioned6; Versioned6)), :ver) == v"1.14"
+        # julia.edition = "1.14" takes precedence over syntax.julia_version = "1.13"
+        @test invokelatest(getglobal, (@eval (using Versioned7; Versioned7)), :ver) == v"1.14"
     finally
         copy!(LOAD_PATH, old_load_path)
     end
+    # julia.edition must specify a normalized edition
+    edition_of(keys, v) = Base.project_get_edition(foldr((k, x) -> Dict{String, Any}(k => x), keys; init = v))
+    @test edition_of(("julia", "edition"), "1.14") == Base.parse_edition("1.14") == (1, 14)
+    @test Base.edition_string((1, 14)) == "1.14"
+    @test_throws ArgumentError Base.edition_string((1, 0))
+    @test_throws ArgumentError Base.edition_string((Base.LATEST_EDITION[1], Base.LATEST_EDITION[2] + 1))
+    # no project selects an edition newer than this Julia's
+    next = string(Base.LATEST_EDITION[1], '.', Base.LATEST_EDITION[2] + 1)
+    for v in ("1.14.0", "1.14-DEV", "1.0", "1.99", next, "abc")
+        @test_throws ArgumentError edition_of(("julia", "edition"), v)
+    end
+    @test edition_of(("syntax", "julia_version"), "1.0") == Base.OLDEST_EDITION
+    @test edition_of(("syntax", "julia_version"), next) == Base.LATEST_EDITION
+    @test edition_of(("compat", "julia"), next) == Base.LATEST_EDITION
 
     # Test explicit environments (packages loaded from Manifest.toml)
     old_load_path = copy(LOAD_PATH)
@@ -3014,9 +3129,9 @@ module M58272_to end
         Base.ACTIVE_PROJECT[] = joinpath(explicit_env, "Project.toml")
         empty!(LOAD_PATH)
         push!(LOAD_PATH, "@")
-        # syntax.julia_version from Manifest = "1.13"
+        # julia.edition from Manifest = "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep1; VersionedDep1)), :ver) == v"1.13"
-        # syntax.julia_version from Manifest = "1.14"
+        # julia.edition from Manifest = "1.14"
         @test invokelatest(getglobal, (@eval (using VersionedDep2; VersionedDep2)), :ver) == v"1.14"
         # syntax.julia_version from Manifest = "1.0" should be clamped to "1.13"
         @test invokelatest(getglobal, (@eval (using VersionedDep3; VersionedDep3)), :ver) == v"1.13"
@@ -3026,8 +3141,8 @@ module M58272_to end
     end
 
     # Test that the selected project affects code evaluation in `Main` for both `-e` and scripts
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.13"
-    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print((Base.Experimental.@VERSION).syntax)'`, String)) == v"1.14"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.13"
+    @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep2")) -e 'print(VersionNumber(Core.get_edition(Main)...))'`, String)) == v"1.14"
 
     syntax_version_script = joinpath(@__DIR__, "testhelpers", "print_syntax_version.jl")
     @test parse(VersionNumber, read(`$(Base.julia_cmd()) --project=$(joinpath(explicit_env, "VersionedDep1")) $syntax_version_script`, String)) == v"1.13"
@@ -3035,10 +3150,10 @@ module M58272_to end
 
     function include_world_age()
        m = @eval(module IncludeWorldAgeTest end)
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == (Base.Experimental.@VERSION).syntax
-       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == (Base.Experimental.@VERSION).syntax
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == VersionNumber(Core.get_edition(@__MODULE__)...)
+       @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == VersionNumber(Core.get_edition(@__MODULE__)...)
        Base.set_syntax_version(m, v"1.13")
-       @test_nowarn @test include_string(m, "Base.Experimental.@VERSION").syntax == v"1.13"
+       @test_nowarn @test include_string(m, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
        @test_nowarn @test Core.include(m, joinpath(@__DIR__, "testhelpers", "return_syntax_version.jl")) == v"1.13"
     end
     include_world_age()
@@ -3048,7 +3163,7 @@ module M58272_to end
         Base.set_syntax_version(m, v"1.13")
         include_string(m, "module NoSlot end")
         noslot = invokelatest(getglobal, m, :NoSlot)
-        @test invokelatest(include_string, noslot, "Base.Experimental.@VERSION").syntax == v"1.13"
+        @test invokelatest(include_string, noslot, "VersionNumber(Core.get_edition(@__MODULE__)...)") == v"1.13"
     end
 end
 

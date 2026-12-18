@@ -22,6 +22,9 @@
 #else
 #include <malloc.h> // for malloc_trim
 #endif
+#ifdef MIMALLOC_ENABLED
+#include <mimalloc.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -86,16 +89,22 @@ extern jl_gc_callback_list_t *gc_cblist_notify_gc_pressure;
 // malloc wrappers, aligned allocation
 // =========================================================================== //
 
-#if defined(_OS_WINDOWS_)
+// These allocate the GC's own large blocks: big objects and `Memory` buffers. With mimalloc
+// (and on Windows) such a block must be freed with `jl_free_aligned`, never with `free`.
+
+#if defined(MIMALLOC_ENABLED)
+STATIC_INLINE void *jl_malloc_aligned(size_t sz, size_t align) JL_NOTSAFEPOINT
+{
+    return mi_malloc_aligned(sz, align);
+}
+STATIC_INLINE void jl_free_aligned(void *p) JL_NOTSAFEPOINT
+{
+    mi_free(p);
+}
+#elif defined(_OS_WINDOWS_)
 STATIC_INLINE void *jl_malloc_aligned(size_t sz, size_t align)
 {
     return _aligned_malloc(sz ? sz : 1, align);
-}
-STATIC_INLINE void *jl_realloc_aligned(void *p, size_t sz, size_t oldsz,
-                                       size_t align)
-{
-    (void)oldsz;
-    return _aligned_realloc(p, sz ? sz : 1, align);
 }
 STATIC_INLINE void jl_free_aligned(void *p) JL_NOTSAFEPOINT
 {
@@ -113,28 +122,34 @@ STATIC_INLINE void *jl_malloc_aligned(size_t sz, size_t align)
         return NULL;
     return ptr;
 }
-STATIC_INLINE void *jl_realloc_aligned(void *d, size_t sz, size_t oldsz,
-                                       size_t align)
-{
-#if defined(_P64) || defined(__APPLE__)
-    if (align <= 16)
-        return realloc(d, sz);
-#endif
-    void *b = jl_malloc_aligned(sz, align);
-    if (b != NULL) {
-        memcpy(b, d, oldsz > sz ? sz : oldsz);
-        free(d);
-    }
-    return b;
-}
 STATIC_INLINE void jl_free_aligned(void *p) JL_NOTSAFEPOINT
 {
     free(p);
 }
 #endif
 #define malloc_cache_align(sz) jl_malloc_aligned(sz, JL_CACHE_BYTE_ALIGNMENT)
-#define realloc_cache_align(p, sz, oldsz) jl_realloc_aligned(p, sz, oldsz, JL_CACHE_BYTE_ALIGNMENT)
 #define malloc_page_align(sz) jl_malloc_aligned(sz, jl_getpagesize())
+
+// Configure the allocator behind `jl_malloc_aligned`, before its first use.
+STATIC_INLINE void jl_gc_init_malloc(void) JL_NOTSAFEPOINT
+{
+#ifdef MIMALLOC_ENABLED
+    // On Linux, mimalloc eagerly commits its arenas and then `madvise(MADV_HUGEPAGE)`s them,
+    // which can triple RSS for multithreaded allocation. Turning this off via `allow_thp=0`
+    // instead would `prctl(PR_SET_THP_DISABLE)` for the whole process and its children.
+    if (getenv("MIMALLOC_ARENA_EAGER_COMMIT") == NULL)
+        mi_option_set(mi_option_arena_eager_commit, 0);
+#endif
+}
+
+// Call on threads that free blocks without ever allocating any, like the GC threads:
+// mimalloc can only make the space they free available again if they have a thread heap.
+STATIC_INLINE void jl_gc_init_thread_malloc(void) JL_NOTSAFEPOINT
+{
+#ifdef MIMALLOC_ENABLED
+    mi_thread_init();
+#endif
+}
 
 // =========================================================================== //
 // Pointer tagging

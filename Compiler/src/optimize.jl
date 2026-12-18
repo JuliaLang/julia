@@ -35,7 +35,6 @@ const IR_FLAG_NOUB        = one(UInt32) << 10
 const IR_FLAG_NORTCALL = one(UInt32) << 13
 # This statement is proven :reset_safe
 const IR_FLAG_RESET_SAFE = one(UInt32) << 14
-# Reserved: one(UInt32) << 15 used for RSIIMO below
 # An optimization pass has updated this statement in a way that may
 # have exposed information that inference did not see. Re-running
 # inference on this statement may be profitable.
@@ -126,7 +125,7 @@ function inline_cost_clamp(x::Int)
     x > MAX_INLINE_COST && return MAX_INLINE_COST
     x < MIN_INLINE_COST && return MIN_INLINE_COST
     x = ccall(:jl_encode_inlining_cost, UInt8, (InlineCostType,), x)
-    x = ccall(:jl_decode_inlining_cost, InlineCostType, (UInt8,), x)
+    x = ccall(:jl_decode_inlining_cost, InlineCostType, (UInt8,), min(x, 0xfe)) # 0xff means never inline
     return x
 end
 
@@ -408,7 +407,8 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     datatype_hashiddenfields(typ) && return (false, false, false) # `new` throws
     fcount = datatype_fieldcount(typ)
     fcount === nothing && return (false, false, false)
-    fcount >= length(args) - 1 || return (false, false, false)
+    # `new` throws on a wrong number of values (see `jl_new_structv`)
+    datatype_min_ninitialized(typ) ≤ length(args) - 1 ≤ fcount || return (false, false, false)
     for fidx in 1:(length(args) - 1)
         farg = args[fidx + 1]
         eT = argextype(farg, src)
@@ -422,6 +422,28 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
         ⊑(𝕃ₒ, eT, fT) || return (false, false, false)
     end
     return (false, true, true)
+end
+
+# `new_opaque_closure` throws unless the value of `argt` is a tuple `DataType`, but a
+# `Type{T}`-typed value may be a `UnionAll` rep that is `==` to `T` (#61323). So we require the
+# type of `argt` to be a subtype of `DataType`, or `argt` to be the result of
+# `Core.apply_type(Tuple, ...)`, which always returns a tuple `DataType` (or throws).
+function is_oc_argt_datatype(@nospecialize(atyp), @nospecialize(argt),
+                             src::Union{IRCode,IncrementalCompact})
+    widenconst(atyp) <: DataType && return true
+    isa(argt, SSAValue) || return false
+    stmt = src[argt][:stmt]
+    is_known_call(stmt, Core.apply_type, src) || return false
+    length(stmt.args) ≥ 2 || return false
+    tc = argextype(stmt.args[2], src)
+    return isa(tc, Const) && tc.val === Tuple
+end
+
+# whether a value of type `t` is known to be a type without free type variables
+function is_closed_type_value(@nospecialize t)
+    isa(t, Const) && return isa(t.val, Type) && !has_free_typevars(t.val)
+    t = widenconst(t)
+    return isType(t) && !has_free_typevars(type_parameter(t))
 end
 
 # Returns a tuple of `(:consistent, :removable, :nothrow)` flags for a given statement.
@@ -484,17 +506,23 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
         elseif head === :foreignglobal
             return (false, false, false)
         elseif head === :new_opaque_closure
-            length(args) < 4 && return (false, false, false)
-            typ = argextype(args[1], src)
-            typ, isexact = instanceof_tfunc(typ, true)
+            length(args) < 5 && return (false, false, false)
+            # match the checks `new_opaque_closure` performs at runtime
+            atyp = argextype(args[1], src)
+            is_oc_argt_datatype(atyp, args[1], src) || return (false, false, false)
+            typ, isexact = instanceof_tfunc(atyp)
             isexact || return (false, false, false)
-            ⊑(𝕃ₒ, typ, Tuple) || return (false, false, false)
+            (isa(typ, DataType) && typ.name === Tuple.name && !has_free_typevars(typ)) ||
+                return (false, false, false)
+            source = argextype(args[5], src)
+            isa(source, Const) || return (false, false, false)
+            source = source.val
+            (isa(source, Method) && isdefined(source, :source)) || return (false, false, false)
+            is_valid_oc_argtype(typ, source) || return (false, false, false)
             rt_lb = argextype(args[2], src)
             rt_ub = argextype(args[3], src)
-            source = argextype(args[5], src)
-            if !(⊑(𝕃ₒ, rt_lb, Type) && ⊑(𝕃ₒ, rt_ub, Type) && ⊑(𝕃ₒ, source, Method))
+            (is_closed_type_value(rt_lb) && is_closed_type_value(rt_ub)) ||
                 return (false, false, false)
-            end
             return (false, true, true)
         elseif head === :inbounds
             return (true, true, true)
@@ -1805,8 +1833,9 @@ end
 
 ## Computing the cost of a function body
 
-# saturating sum (inputs are non-negative), prevents overflow with typemax(Int) below
+# saturating sum and product (inputs are non-negative), prevents overflow with typemax(Int)
 plus_saturate(x::Int, y::Int) = max(x, y, x+y)
+times_saturate(x::Int, y::Int) = x == 0 || y <= typemax(Int) ÷ x ? x * y : typemax(Int)
 
 # known return type
 isknowntype(@nospecialize T) = (T === Union{}) || isa(T, Const) || isconcretetype(widenconst(T))
@@ -1834,7 +1863,7 @@ function statement_cost(ex::Expr, line::Int, src::Union{CodeInfo, IRCode}, sptyp
             if isassigned(T_IFUNC, iidx)
                 minarg, maxarg, = T_IFUNC[iidx]
                 nargs = length(ex.args)
-                if minarg + 1 <= nargs <= maxarg + 1
+                if minarg <= nargs - 1 <= maxarg
                     # With mostly constant arguments, many Intrinsics tend to become very cheap
                     # and are likely to combine with the operations around them,
                     # so reduce their cost by half.
@@ -1879,7 +1908,7 @@ function statement_cost(ex::Expr, line::Int, src::Union{CodeInfo, IRCode}, sptyp
             elseif f === Core.memoryrefunset! && length(ex.args) >= 3
                 atyp = argextype(ex.args[2], src, sptypes)
                 return isknowntype(atyp) ? 5 : params.inline_nonleaf_penalty
-            elseif f === typeassert && isconstType(argextype_widened(ex.args[3], src, sptypes))
+            elseif f === typeassert && length(ex.args) == 3 && isconstType(argextype_widened(ex.args[3], src, sptypes))
                 return 1
             elseif f === Core._apply_iterate && length(ex.args) >= 3
                 fa = singleton_type(argextype(ex.args[3], src, sptypes))

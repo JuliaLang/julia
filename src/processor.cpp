@@ -39,8 +39,6 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
 {
     JL_TIMING(LOAD_IMAGE, LOAD_Processor);
     jl_image_t res{};
-    res.is_split = image.is_split;
-    res.heap_checksum = image.heap_checksum;
     res.coverage = image.coverage;
 
     if (image.kind != JL_IMAGE_KIND_SO)
@@ -726,8 +724,14 @@ jl_value_t *jl_cpu_has_fma(int bits)
         if (tp::has_feature(feats, "fma") || tp::has_feature(feats, "fma4"))
             return jl_true;
     }
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "avx512fp16"))
+        return jl_true;
 #elif defined(_CPU_AARCH64_)
     if (bits == 32 || bits == 64)
+        return jl_true;
+    if (bits == 16 && !jit_targets.empty() &&
+        tp::has_feature(jit_targets.front().en_features, "fullfp16"))
         return jl_true;
 #elif defined(_CPU_RISCV64_)
     if (!jit_targets.empty()) {
@@ -741,6 +745,24 @@ jl_value_t *jl_cpu_has_fma(int bits)
     }
 #endif
     return jl_false;
+}
+
+// Each target after target 0 must name an earlier target as its base.
+// A partial target uses its base's copy of each function it skips.
+// Only target 0 and `clone_all` targets have a complete set of functions.
+static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_NOTSAFEPOINT
+{
+    for (size_t i = 1; i < specs.size(); i++) {
+        int base = specs[i].base;
+        bool clone_all = (specs[i].flags & tp::TF_CLONE_ALL) != 0;
+        if (base < 0 || (size_t)base >= i ||
+            (!clone_all && base > 0 && !(specs[base].flags & tp::TF_CLONE_ALL))) {
+            jl_safe_printf("Invalid base for cpu target %d (\"%s\"): it has to be %s\n",
+                      (int)i, specs[i].cpu_name.c_str(),
+                      clone_all ? "an earlier target" : "target 0 or an earlier `clone_all` target");
+            exit(1);
+        }
+    }
 }
 
 // Validate cpu_target string before any processing.
@@ -769,6 +791,8 @@ extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
             exit(1);
         }
     }
+
+    check_target_bases(specs);
 
     if (!imaging) {
         if (specs.size() > 1) {
@@ -836,6 +860,9 @@ extern "C" jl_clone_targets_t jl_get_llvm_clone_targets(const char *cpu_target)
 
     if (specs.empty())
         jl_error("No targets specified");
+    // Recheck the bases after expanding `sysimage`.
+    // The startup check may have seen only `native`.
+    check_target_bases(specs);
 
     // A package image runs against the loaded sysimage and the JIT, so it must
     // not use the vector features that were removed from the JIT target.

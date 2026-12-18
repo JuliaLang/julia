@@ -76,8 +76,6 @@ show(io::IO, ::MIME"text/plain", c::ComposedFunction) = show(io, c)
 show(io::IO, ::MIME"text/plain", c::Returns) = show(io, c)
 show(io::IO, ::MIME"text/plain", s::Splat) = show(io, s)
 
-const ansi_regex = r"(?s)(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]))|."
-
 # Pseudo-character representing an ANSI delimiter
 struct ANSIDelimiter
     del::SubString{String}
@@ -86,18 +84,41 @@ ncodeunits(c::ANSIDelimiter) = ncodeunits(c.del)
 textwidth(::ANSIDelimiter) = 0
 
 # An iterator similar to `pairs(::String)` but whose values are Char or ANSIDelimiter
-struct ANSIIterator{S}
-    captures::RegexMatchIterator{S}
+struct ANSIIterator{S<:Union{String,SubString{String}}}
+    str::S
 end
-ANSIIterator(s::AbstractString) = ANSIIterator(eachmatch(ansi_regex, s))
+ANSIIterator(s::AbstractString) = ANSIIterator(String(s))
+
+function _ansi_escape_end(str, start)
+    start > ncodeunits(str) && return nothing
+    byte = codeunit(str, start)
+    UInt8('@') <= byte <= UInt8('_') || return nothing
+    byte == UInt8('[') || return start
+    idx = start + 1
+    while idx <= ncodeunits(str) && UInt8('0') <= codeunit(str, idx) <= UInt8('?')
+        idx += 1
+    end
+    while idx <= ncodeunits(str) && UInt8(' ') <= codeunit(str, idx) <= UInt8('/')
+        idx += 1
+    end
+    idx <= ncodeunits(str) && UInt8('@') <= codeunit(str, idx) <= UInt8('~') || return nothing
+    return idx
+end
 
 IteratorSize(::Type{<:ANSIIterator}) = SizeUnknown()
 eltype(::Type{<:ANSIIterator}) = Pair{Int, Union{Char,ANSIDelimiter}}
-function iterate(I::ANSIIterator, (i, m_st)=(1, iterate(I.captures)))
-    m_st === nothing && return nothing
-    m, (j, new_m_st) = m_st
-    c = lastindex(m.match) == 1 ? only(m.match) : ANSIDelimiter(m.match)
-    return (i => c, (j, iterate(I.captures, (j, new_m_st))))
+function iterate(iter::ANSIIterator, idx=1)
+    str = iter.str
+    item = iterate(str, idx)
+    item === nothing && return nothing
+    char, next = item
+    if char == '\e'
+        stop = _ansi_escape_end(str, next)
+        if stop !== nothing
+            return (idx => ANSIDelimiter(SubString(str, idx, stop)), stop + 1)
+        end
+    end
+    return (idx => char, next)
 end
 textwidth(I::ANSIIterator) = mapreduce(textwidth∘last, +, I; init=0)
 
@@ -1433,10 +1454,50 @@ end
 nonnothing_nonmissing_typeinfo(io::IO) = nonmissingtype(nonnothingtype(get(io, :typeinfo, Any)))
 show(io::IO, b::Bool) = print(io, nonnothing_nonmissing_typeinfo(io) === Bool ? (b ? "1" : "0") : (b ? "true" : "false"))
 show(io::IO, ::Nothing) = print(io, "nothing")
-show(io::IO, n::Signed) = (write(io, string(n)); nothing)
+# Machine integers are written into an `IOBuffer` in place, without a temporary `String`.
+print_dec(io::IO, n::Signed) = (write(io, string(n)); nothing)
+print_dec(io::IO, n::Unsigned) = print(io, string(n))
+print_dec(io::Union{IOBuffer,IOContext{IOBuffer}}, n::BitSigned) = print_dec(io, unsigned(abs(n)), n < 0)
+print_dec(io::Union{IOBuffer,IOContext{IOBuffer}}, n::BitUnsigned) = print_dec(io, n, false)
+print_dec(io::IOContext{IOBuffer}, x::BitUnsigned, neg::Bool) = print_dec(io.io, x, neg)
+function print_dec(io::IOBuffer, x::BitUnsigned, neg::Bool)
+    nd = ndigits(x)
+    pos = reserve_end!(io, neg + nd)
+    if pos == 0
+        write(io, dec(x, 1, neg))
+        return nothing
+    end
+    data = io.data
+    neg && (@inbounds data[pos] = UInt8('-'))
+    append_c_digits_fast(nd, x, data, pos + neg)
+    commit_reserved!(io, pos + neg + nd)
+    return nothing
+end
+show_hex(io::IO, n::Unsigned) = print(io, "0x", string(n, pad = cld(Core.bitsizeof(n), 4), base = 16))
+show_hex(io::IOContext{IOBuffer}, x::BitUnsigned) = show_hex(io.io, x)
+function show_hex(io::IOBuffer, x::BitUnsigned)
+    nd = cld(Core.bitsizeof(x), 4)
+    pos = reserve_end!(io, 2 + nd)
+    pos == 0 && return @invoke show_hex(io::IO, x::Unsigned)
+    data = io.data
+    @inbounds data[pos] = UInt8('0')
+    @inbounds data[pos + 1] = UInt8('x')
+    i = pos + 1 + nd
+    @inbounds while i > pos + 1 # a byte, two digits, at a time from the end
+        d1, d2 = (x % UInt8) >> 0x4, (x % UInt8) & 0xf
+        data[i - 1] = d1 + ifelse(d1 > 0x9, 0x57, 0x30)
+        data[i] = d2 + ifelse(d2 > 0x9, 0x57, 0x30)
+        x >>= 0x8
+        i -= 2
+    end
+    commit_reserved!(io, pos + 2 + nd)
+    return nothing
+end
+
+show(io::IO, n::Signed) = print_dec(io, n)
 function show(io::IO, n::Unsigned)
     if get(io, :hexunsigned, true)::Bool
-        print(io, "0x", string(n, pad = cld(Core.bitsizeof(n), 4), base = 16))
+        show_hex(io, n)
     else
         if get(io, :typeinfo, Nothing)::Type == typeof(n)
             print(io, n)
@@ -1445,7 +1506,7 @@ function show(io::IO, n::Unsigned)
         end
     end
 end
-print(io::IO, n::Unsigned) = print(io, string(n))
+print(io::IO, n::Unsigned) = print_dec(io, n)
 
 has_tight_type(p::Pair) =
     typeof(p.first)  == typeof(p).parameters[1] &&
@@ -1703,6 +1764,9 @@ const expr_parens = Dict(:tuple=>('(',')'), :vcat=>('[',']'),
                          :braces=>('{','}'), :bracescat=>('{','}'))
 
 
+# (This asks the runtime's frontend, for bootstrapping: once Base has loaded
+# JuliaSyntax, Base.jl replaces it with one that asks that, as it does
+# Meta.isoperator etc.)
 """
     operator_precedence(s::Symbol)
 
@@ -1716,13 +1780,13 @@ where an operator can be either unary or binary.)
 # Examples
 ```jldoctest
 julia> Base.operator_precedence(:+), Base.operator_precedence(:*), Base.operator_precedence(:.)
-(11, 12, 17)
+(11, 12, 18)
 
 julia> Base.operator_precedence(:sin), Base.operator_precedence(:+=), Base.operator_precedence(:(=))  # (Note the necessary parens on `:(=)`)
 (0, 1, 1)
 ```
 """
-operator_precedence(s::Symbol) = Int(ccall(:jl_operator_precedence, Cint, (Cstring,), s))
+operator_precedence(s::Symbol) = Int(ccall(:jl_frontend_operator_precedence, Cint, (Cstring,), s))
 operator_precedence(x::Any) = 0 # fallback for generic expression nodes
 const prec_assignment = operator_precedence(:(=))
 const prec_pair = operator_precedence(:(=>))
@@ -2351,12 +2415,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             print(io, "end")
         end
 
-    elseif head === :module && nargs==4 && isa(args[1],VersionNumber) && isa(args[2],Bool)
-        # New 4-argument form: (version, baremodule_flag, name, body)
-        show_block(IOContext(io, beginsym=>false), args[2] ? :module : :baremodule, args[3], args[4], indent, quote_level)
-        print(io, "end")
     elseif head === :module && nargs==3 && isa(args[1],Bool)
-        # Old 3-argument form: (baremodule_flag, name, body)
         show_block(IOContext(io, beginsym=>false), args[1] ? :module : :baremodule, args[2], args[3], indent, quote_level)
         print(io, "end")
 

@@ -647,12 +647,15 @@ JL_CALLABLE(jl_f_sizeof)
             else
                 jl_errorf("Argument is an incomplete %s type and does not have a definite size.", jl_symbol_name(dx->name->name));
         }
-        if (jl_is_layout_opaque(dx->layout) || // includes all GenericMemory{kind,T}
+        if (jl_is_genericmemory_type(dx) ||    // non-concrete ones have no layout
+            jl_is_layout_opaque(dx->layout) ||
             dx == jl_cancel_source_type ||     // variable-sized (layout covers only the fixed fields)
             dx == jl_wait_entry_type)          // variable-sized likewise
             jl_errorf("Type %s does not have a definite size.", jl_symbol_name(dx->name->name));
         return jl_box_long(jl_datatype_size(x));
     }
+    if (jl_is_typeeq(x))
+        jl_error("Abstract type Type does not have a definite size.");
     if (x == jl_bottom_type)
         jl_error("The empty type does not have a definite size since it does not have instances.");
     if (jl_is_string(x))
@@ -1050,6 +1053,43 @@ JL_CALLABLE(jl_f__apply_iterate)
 #endif
     }
     jl_value_t *result = jl_apply(newargs, n);
+    JL_GC_POP();
+    return result;
+}
+
+// Every span must be a rooted argument buffer, as for an ordinary call.
+JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ...)
+{
+    va_list ap;
+    uint32_t n = 0;
+    va_start(ap, nspans);
+    for (size_t i = 0; i < nspans; i++) {
+        (void)va_arg(ap, jl_value_t**);
+        if (__builtin_add_overflow(n, va_arg(ap, size_t), &n)) {
+            va_end(ap);
+            jl_throw(jl_memory_exception);
+        }
+    }
+    va_end(ap);
+    int onstack = n < jl_page_size / sizeof(jl_value_t*);
+    jl_value_t **roots;
+    JL_GC_PUSHARGS(roots, onstack ? n : 1);
+    jl_value_t **newargs = roots;
+    if (!onstack) {
+        jl_svec_t *arg_heap = jl_alloc_svec_uninit(n);
+        roots[0] = (jl_value_t*)arg_heap;
+        newargs = jl_svec_data(arg_heap);
+    }
+    size_t k = 0;
+    va_start(ap, nspans);
+    for (size_t i = 0; i < nspans; i++) {
+        jl_value_t **data = va_arg(ap, jl_value_t**);
+        size_t len = va_arg(ap, size_t);
+        for (size_t j = 0; j < len; j++)
+            newargs[k++] = jl_atomic_load_relaxed((_Atomic(jl_value_t*)*)data + j);
+    }
+    va_end(ap);
+    jl_value_t *result = jl_apply_generic(F, newargs, n);
     JL_GC_POP();
     return result;
 }
@@ -2034,8 +2074,8 @@ static int is_nestable_type_param(jl_value_t *t)
         size_t i, l = jl_nparams(t);
         for (i = 0; i < l; i++) {
             jl_value_t *pi = jl_tparam(t, i);
-            if (!(pi == (jl_value_t*)jl_symbol_type || jl_isbits(pi) || is_nestable_type_param(pi) ||
-        jl_is_module(pi)))
+            if (!(pi == (jl_value_t*)jl_symbol_type || pi == (jl_value_t*)jl_module_type ||
+                  jl_isbits(pi) || is_nestable_type_param(pi)))
                 return 0;
         }
         return 1;
@@ -2088,9 +2128,7 @@ JL_CALLABLE(jl_f_apply_type)
     else if (args[0] == (jl_value_t*)jl_typeegal_type) {
         JL_NARGS(apply_type, 2, 2);
         jl_value_t *pi = args[1];
-        if (!jl_is_type(pi) || jl_has_free_typevars(pi))
-            jl_type_error_rt("TypeEgal", "parameter", (jl_value_t*)jl_type_type, pi);
-        return jl_wrap_TypeEgal(pi);
+        return jl_wrap_TypeEgal(pi); // checks that `pi` is a type
     }
     else if (jl_is_vararg(args[0])) {
         jl_vararg_t *vm = (jl_vararg_t*)args[0];
@@ -2885,6 +2923,90 @@ JL_CALLABLE(jl_f__typebody)
         jl_compute_field_offsets(dt);
     jl_finish_inner_types(dt);
     return args[0];
+}
+
+// Create and declare the type of a closure. Written in C because it needs to
+// be available in early bootstrap (so we can't write it in julia) and we'd like
+// to avoid writing it out in AST every time.
+JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, jl_svec_t *capt_sp,
+                                              jl_svec_t *field_names, jl_svec_t *field_is_box,
+                                              jl_value_t *field_is_nospec)
+{
+    JL_TYPECHK(eval_closure_type, module, (jl_value_t*)mod);
+    JL_TYPECHK(eval_closure_type, symbol, (jl_value_t*)name);
+    JL_TYPECHK(eval_closure_type, simplevector, (jl_value_t*)capt_sp);
+    JL_TYPECHK(eval_closure_type, simplevector, (jl_value_t*)field_names);
+    JL_TYPECHK(eval_closure_type, simplevector, (jl_value_t*)field_is_box);
+    size_t nsp = jl_svec_len(capt_sp), nf = jl_svec_len(field_names);
+    jl_svec_t *nospec = NULL;
+    if (field_is_nospec != jl_nothing) {
+        JL_TYPECHK(eval_closure_type, simplevector, field_is_nospec);
+        nospec = (jl_svec_t*)field_is_nospec;
+    }
+    if (jl_svec_len(field_is_box) != nf || (nospec != NULL && jl_svec_len(nospec) != nf))
+        jl_error("eval_closure_type: inconsistent number of fields");
+    jl_value_t *box_type = jl_get_global(jl_core_module, jl_symbol("Box"));
+    if (box_type == NULL)
+        jl_error("eval_closure_type: Core.Box is not defined yet");
+    size_t i, np = nsp;
+    for (i = 0; i < nf; i++) {
+        if (jl_svecref(field_is_box, i) != jl_true && (nospec == NULL || jl_svecref(nospec, i) != jl_true))
+            np++;
+    }
+    jl_value_t **args; // the arguments of the type definition builtins, then the type
+    JL_GC_PUSHARGS(args, 8);
+    jl_svec_t *params = jl_alloc_svec(np);
+    args[2] = (jl_value_t*)params;
+    jl_svec_t *ftypes = jl_alloc_svec(nf);
+    args[7] = (jl_value_t*)ftypes;
+    size_t ip = 0;
+    for (i = 0; i < nsp; i++) {
+        jl_value_t *spname = jl_svecref(capt_sp, i);
+        JL_TYPECHK(eval_closure_type, symbol, spname);
+        jl_svecset(params, ip++, jl_new_typevar((jl_sym_t*)spname, jl_bottom_type, (jl_value_t*)jl_any_type));
+    }
+    for (i = 0; i < nf; i++) {
+        jl_value_t *fname = jl_svecref(field_names, i);
+        JL_TYPECHK(eval_closure_type, symbol, fname);
+        if (jl_svecref(field_is_box, i) == jl_true) {
+            jl_svecset(ftypes, i, box_type);
+        }
+        else if (nospec != NULL && jl_svecref(nospec, i) == jl_true) {
+            jl_svecset(ftypes, i, (jl_value_t*)jl_any_type);
+        }
+        else {
+            const char *fstr = jl_symbol_name((jl_sym_t*)fname);
+            size_t len = strlen(fstr);
+            char *tvname = (char*)malloc_s(len + sizeof("_type"));
+            memcpy(tvname, fstr, len);
+            memcpy(tvname + len, "_type", sizeof("_type"));
+            jl_sym_t *tvsym = jl_symbol(tvname);
+            free(tvname);
+            jl_value_t *tv = (jl_value_t*)jl_new_typevar(tvsym, jl_bottom_type, (jl_value_t*)jl_any_type);
+            jl_svecset(params, ip++, tv);
+            jl_svecset(ftypes, i, tv);
+        }
+    }
+    // _structtype(mod, name, params, field_names, attrs, mutable, ninitialized)
+    args[0] = (jl_value_t*)mod;
+    args[1] = (jl_value_t*)name;
+    args[3] = (jl_value_t*)field_names;
+    args[4] = (jl_value_t*)jl_emptysvec;
+    args[5] = jl_false;
+    args[6] = jl_box_long(nf);
+    jl_value_t *ty = jl_f__structtype(NULL, args, 7);
+    args[6] = ty;
+    // _setsuper!(ty, Function)
+    args[4] = ty;
+    args[5] = (jl_value_t*)jl_function_type;
+    jl_f__setsuper(NULL, &args[4], 2);
+    // declare_const(mod, name, ty)
+    args[2] = ty;
+    jl_f_declare_const(NULL, args, 3);
+    // _typebody!(ty, field types)
+    jl_f__typebody(NULL, &args[6], 2);
+    JL_GC_POP();
+    return ty;
 }
 
 // this is a heuristic for allowing "redefining" a type to something identical

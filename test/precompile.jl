@@ -695,7 +695,8 @@ precompile_test_harness(false) do dir
     @test isfile(joinpath(cachedir, "FooBar.ji"))
     # FooBar has no native code, so it gets no package image file
     @test !isfile(Base.ocachefile_from_cachefile(cachefile))
-    Tsc = Bool(Base.JLOptions().use_pkgimages) ? Tuple{<:Vector, String, UInt128} : Tuple{<:Vector, Nothing, UInt128}
+    # ... and, like FooBar1, is restored from the .ji alone
+    Tsc = Tuple{<:Vector, Nothing, UInt128}
     @test Base.stale_cachefile(FooBar_file, joinpath(cachedir, "FooBar.ji")) isa Tsc
     @test !isdefined(Main, :FooBar)
     @test !isdefined(Main, :FooBar1)
@@ -2027,6 +2028,36 @@ precompile_test_harness("Recursive types") do load_path
     end
 end
 
+@testset "precompile compile hint hack" begin
+    # To support `precompile` statements generated on pre-TypeEgal versions
+    # of julia, we rewrite Type{Int} to TypeEgal{Int}. Test this.
+    hint_type(::Type{T}) where {T} = T
+    m = only(methods(hint_type))
+    callsig = Tuple{typeof(hint_type), Core.TypeEgal{Int}}
+    @test precompile(hint_type, (Type{Int},), m)
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+    @test precompile(hint_type, (Type{Int},))
+    @test Base.isprecompilable(hint_type, (Type{Int},))
+    @test precompile(callsig)
+    @test hint_type(Int) === Int
+    @test [mi.specTypes for mi in Base.specializations(m)] == [callsig]
+
+    @test Base.hint_call_signature(Tuple{typeof(hint_type), Type{Int}, Vararg{Type{Int}}}) ===
+        Tuple{typeof(hint_type), Core.TypeEgal{Int}, Vararg{Type{Int}}}
+    @test Base.hint_call_signature(callsig) === callsig
+
+    # The hack does not apply to UnionAll signatures, which the precompile
+    # printing does not emit on its own (#62692)
+    hint_minus(a::T, b::T) where {T<:Integer} = a - b
+    @test precompile(Tuple{typeof(hint_minus), T, T} where T<:Union{Int64, UInt64}) isa Bool
+    @test precompile(Tuple{typeof(identity), T} where T) isa Bool
+    @test precompile(Union{Tuple{typeof(sin), Float64}, Tuple{typeof(cos), Float64}}) isa Bool
+    @test Base.hint_call_signature(Pair{Type{Some}, Type{Int}}) === Pair{Type{Some}, Type{Int}}
+    @test !precompile(Pair{Type{Some}, Type{Int}})
+    @test !Base.isprecompilable(Pair{Type{Some}, Type{Int}})
+    @test precompile(Tuple{typeof(hint_minus), Int64, Int64})
+end
+
 @testset "issue 46778" begin
     f46778(::Any, ::Type{Int}) = 1
     f46778(::Any, ::DataType) = 2
@@ -2071,6 +2102,34 @@ precompile_test_harness("Module immediate serialization") do load_path
     end
 end
 
+# Issue #65562: a submodule that is no longer bound under its name (here, its binding was
+# deleted and the name defined again) is still in the worklist, so it is saved, but the
+# pre-save walk over the module tree does not visit it, so its bindings may never have been
+# resolved. (`OldSub` only lets the test reach it.)
+precompile_test_harness("Deleted submodule") do load_path
+    write(joinpath(load_path, "DeletedSubmodule.jl"),
+        """
+        module DeletedSubmodule
+            module Sub
+                g() = sin
+            end
+            const OldSub = Sub
+            Base.delete_binding(@__MODULE__, :Sub)
+            module Sub
+                h() = cos
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("DeletedSubmodule")) isa Tuple
+    (@eval (using DeletedSubmodule))
+    invokelatest() do
+        @test DeletedSubmodule.OldSub !== DeletedSubmodule.Sub
+        @test DeletedSubmodule.OldSub.g() === sin
+        @test DeletedSubmodule.Sub.h() === cos
+        @test !isdefined(DeletedSubmodule.Sub, :g)
+    end
+end
+
 precompile_test_harness("PkgCacheInspector") do load_path
     # Test functionality needed by PkgCacheInspector.jl
     write(joinpath(load_path, "PCI.jl"),
@@ -2112,8 +2171,8 @@ precompile_test_harness("PkgCacheInspector") do load_path
     end
 
     if ocachefile !== nothing
-        sv = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Any, Cint, Cstring, Cint),
-            ocachefile, depmods, #=completeinfo=#true, "PCI", false)
+        sv = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Cstring, Any, Cint, Cstring, Cint),
+            ocachefile, cachefile, depmods, #=completeinfo=#true, "PCI", false)
     else
         sv = ccall(:jl_restore_incremental, Any, (Cstring, Any, Cint, Cstring),
             cachefile, depmods, #=completeinfo=#true, "PCI")
@@ -2265,7 +2324,7 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
             """)
 
         ji_2, ofile_2 = Base.compilecache(Base.PkgId(name))
-        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : ji_2)
+        @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : nothing)
     end
 end
 
@@ -2754,6 +2813,31 @@ precompile_test_harness("Issue #52063") do load_path
     end
 end
 
+# a directory dependency whose size changes while its listing does not (ext4 never shrinks a directory)
+precompile_test_harness("directory include_dependency size") do load_path
+    data = joinpath(load_path, "DirDepData")
+    mkpath(data)
+    touch(joinpath(data, "a"))
+    pkgfile = joinpath(load_path, "DirDep.jl")
+    write(pkgfile, """
+        module DirDep
+        include_dependency(joinpath(@__DIR__, "DirDepData"))
+        end
+        """)
+    cachefile, _ = Base.compilecache(Base.PkgId("DirDep"))
+    for i in 1:300
+        touch(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    for i in 1:300
+        rm(joinpath(data, "file_with_a_rather_long_name_$i"))
+    end
+    @test Base.stale_cachefile(pkgfile, cachefile) !== true
+    touch(joinpath(data, "b"))
+    reasons = Dict{Symbol,Int}()
+    @test Base.stale_cachefile(pkgfile, cachefile; reasons) === true
+    @test reasons == Dict(:content_changed => 1)
+end
+
 precompile_test_harness("Binding Unique") do load_path
     write(joinpath(load_path, "UniqueBinding1.jl"),
         """
@@ -3015,6 +3099,53 @@ precompile_test_harness("Invalidation through a cached recursion cycle") do load
     end
 end
 
+# Caches written without native code keep the same inferred code as those with it (#63752)
+precompile_test_harness("inferred code without pkgimages") do load_path
+    write(joinpath(load_path, "InferredCache63752.jl"),
+        """
+        module InferredCache63752
+        struct T; x::Int; end
+        Base.:+(a::T, b::T) = T(a.x + b.x)
+        @noinline own(x) = sum(abs2, [x, x + 1])
+        # runtime-dispatched call into Base
+        findT(x, list) = findfirst(==(Base.inferencebarrier(x)), Base.inferencebarrier(list))
+        findT(T(2), [T(1), T(2)])
+        # explicit directives for an external method and an own method
+        precompile(sum, (Vector{T},))
+        precompile(own, (Int,))
+        end
+        """)
+    testcode = """
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(load_path)))
+        using InferredCache63752
+        const T = InferredCache63752.T
+        function usable(ci)
+            ci.max_world == typemax(UInt) || return false
+            ci.invoke != C_NULL && return true
+            inferred = @atomic :monotonic ci.inferred
+            return inferred isa String || inferred isa Core.CodeInfo
+        end
+        function cached(f, A)
+            for m in methods(f), mi in Base.specializations(m)
+                A in mi.specTypes.parameters || continue
+                isdefined(mi, :cache) || continue
+                ci = mi.cache
+                while true
+                    usable(ci) && return true
+                    isdefined(ci, :next) || break
+                    ci = ci.next
+                end
+            end
+            return false
+        end
+        (cached(findfirst, Vector{T}), cached(sum, Vector{T}), cached(InferredCache63752.own, Int))
+    """
+    for pkgimages in ("yes", "no")
+        @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=$pkgimages -E $(testcode)`) == "(true, true, true)"
+    end
+end
+
 precompile_test_harness("llvmcall validation") do load_path
     write(joinpath(load_path, "LLVMCall.jl"),
         """
@@ -3081,6 +3212,80 @@ precompile_test_harness("BindingReplaceDisallow") do load_path
     invokelatest() do
         @test BindingReplaceDisallow.sinreplace.msg == "Creating a new global in closed module `Base` (`sin`) breaks incremental compilation because the side effects will not be permanent."
     end
+end
+
+# Like method overwriting, redefining a constant is not permitted during precompilation
+# (#65562), but explicitly deleting its binding first is
+precompile_test_harness("ConstRedefineDisallow") do load_path
+    write(joinpath(load_path, "ConstRedefineDisallow.jl"),
+        """
+        module ConstRedefineDisallow
+            macro caught(ex)
+                quote
+                    try
+                        Core.eval(@__MODULE__, \$(QuoteNode(ex)))
+                    catch e
+                        e isa Core.PrecompilableError || rethrow()
+                        e
+                    end
+                end
+            end
+            const x = 1
+            const x_redefined = @caught const x = 2
+            module Sub
+                f() = sin
+            end
+            const Sub_redefined = @caught module Sub end
+            const Sub_replaced = @caught const Sub = 1
+            # Definitions that do not change the value are fine
+            const x = 1
+            Core.declare_const(@__MODULE__, :y)
+            const y = 3
+            export Sub
+            # Deleting the binding explicitly allows defining the name again
+            module Del
+                const x = 1
+            end
+            const OldDel = Del
+            Base.delete_binding(@__MODULE__, :Del)
+            module Del
+                const x = 2
+            end
+        end
+        """)
+    err = IOBuffer()
+    Base.compilecache(Base.PkgId("ConstRedefineDisallow"), err)
+    errs = String(take!(err))
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.x` is not permitted", errs) == 1
+    @test count("ERROR: Redefinition of constant `ConstRedefineDisallow.Sub` is not permitted", errs) == 2
+    @eval using ConstRedefineDisallow
+    invokelatest() do
+        M = ConstRedefineDisallow
+        @test M.x_redefined isa Core.PrecompilableError
+        @test M.Sub_redefined isa Core.PrecompilableError
+        @test M.Sub_replaced isa Core.PrecompilableError
+        @test M.x == 1
+        @test M.y == 3
+        @test M.Sub isa Module && parentmodule(M.Sub) === M
+        @test M.Sub.f() === sin
+        @test Base.isexported(M, :Sub)
+        @test M.OldDel.x == 1
+        @test M.Del.x == 2
+    end
+
+    # Uncaught, the package is not precompiled, as with `__precompile__(false)`
+    write(joinpath(load_path, "ConstRedefineUncaught.jl"),
+        """
+        module ConstRedefineUncaught
+            module Sub
+                g() = sin
+            end
+            module Sub
+            end
+        end
+        """)
+    @test Base.compilecache(Base.PkgId("ConstRedefineUncaught"), err) isa Base.PrecompilableError
+    @test occursin("ERROR: Redefinition of constant `ConstRedefineUncaught.Sub` is not permitted", String(take!(err)))
 end
 
 precompile_test_harness("MainImportDisallow") do load_path
@@ -3511,6 +3716,66 @@ end
     end
 end
 
+@testset "ExplicitEnv takes the project and stdlib extensions from where loading does" begin
+    mktempdir() do dir
+        root, dep1, dep2 = Base.UUID.("e1000000-0000-0000-0000-00000000000" .* ("1", "2", "3"))
+        statistics = Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
+        project_file = joinpath(dir, "Project.toml")
+        # a project that is also in its manifest, as a workspace member is, and that changed since it was resolved
+        write(project_file, """
+            name = "Root"
+            uuid = "$root"
+
+            [deps]
+            Dep = "$dep2"
+
+            [weakdeps]
+            Statistics = "$statistics"
+
+            [extensions]
+            RootExt = "Statistics"
+            """)
+        explicit_env(statistics_source) = (write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.Dep]]
+            path = "Dep1"
+            uuid = "$dep1"
+
+            [[deps.Dep]]
+            path = "Dep2"
+            uuid = "$dep2"
+
+            [[deps.Root]]
+            path = "."
+            uuid = "$root"
+
+                [deps.Root.deps]
+                Dep = "$dep1"
+
+            [[deps.Statistics]]
+            $statistics_source
+            uuid = "$statistics"
+            """); Base.Precompilation.ExplicitEnv(project_file))
+        env = explicit_env("")
+        @test env.deps[root] == [dep2]
+        @test env.extensions[root] == Dict("RootExt" => [statistics])
+        # a stdlib has the extensions of the copy that is loaded
+        has_stdlib_ext(env) = haskey(env.extensions[statistics], "SparseArraysExt")
+        @test has_stdlib_ext(env)
+        @test !has_stdlib_ext(explicit_env("path = \"Statistics\""))
+        tree = "1"^40
+        @test has_stdlib_ext(explicit_env("git-tree-sha1 = \"$tree\"")) # not installed, so the stdlib is loaded
+        mkpath(joinpath(dir, "packages", "Statistics", Base.version_slug(statistics, Base.SHA1(tree))))
+        pushfirst!(DEPOT_PATH, dir)
+        try
+            @test !has_stdlib_ext(explicit_env("git-tree-sha1 = \"$tree\""))
+        finally
+            popfirst!(DEPOT_PATH)
+        end
+    end
+end
+
 # Write dev packages, given as (name, uuid, deps), into the depot, and a project that depends on all of them
 function write_precompile_env(depot, pkgs)
     project = "[deps]\n"
@@ -3618,6 +3883,42 @@ end
             @test length(paths) == 2
         end
     end
+end
+
+# Workers are handed what the driver resolved for their dependencies
+@testset "precompilepkgs hands its resolution to workers" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("PreresA", "b1000000-0000-0000-0000-000000000001", String[]),
+            ("PreresB", "b1000000-0000-0000-0000-000000000002", ["PreresA"]),
+        ])
+        write(joinpath(depot, "dev", "PreresB", "src", "PreresB.jl"), """
+            module PreresB
+            import PreresA
+            let A = Base.PkgId(PreresA), table = Base.preresolved_table()
+                table.names[(Base.PkgId(PreresB), "PreresA")] == A || error("name not handed over")
+                haskey(table.specs, A) && haskey(table.cachefiles, A) || error("location not handed over")
+                isempty(table.exts[A]) || error("extensions not handed over")
+                # the table only describes the load path the worker started with
+                push!(LOAD_PATH, "@stdlib")
+                Base.preresolved_table() === nothing || error("table used on another load path")
+                pop!(LOAD_PATH)
+            end
+            end
+            """)
+        with_precompile_env(depot, project_path) do
+            paths = Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
+            @test length(paths) == 2
+        end
+    end
+
+    a, b = Base.PkgId(Base.UUID(1), "A"), Base.PkgId(Base.UUID(2), "B")
+    entries = [Base.PreresolvedPkg(a, [b, a], Base.PkgLoadSpec("/src/\$A.jl", (1, 14)), "/A.ji", UInt128(0), ["AExt" => [b]]),
+               Base.PreresolvedPkg(b, Base.PkgId[], nothing, nothing, UInt128(7) << 64 | 9, nothing)]
+    roundtrip = Core.eval(Main, Meta.parse(Base._preresolved_str(entries)))
+    @test roundtrip isa Vector{Base.PreresolvedPkg}
+    @test all(e -> all(f -> getfield(e[1], f) == getfield(e[2], f), fieldnames(Base.PreresolvedPkg)), zip(entries, roundtrip))
+    @test isempty(Core.eval(Main, Meta.parse(Base._preresolved_str(Base.PreresolvedPkg[]))))
 end
 
 # Verbose mode prints a per-package breakdown of where the precompile time went
@@ -4463,6 +4764,17 @@ end
         try
             push!(empty!(DEPOT_PATH), depot)
             Base.set_active_project(project_path)
+
+            # a request builds the extensions it triggers only in packages already precompiled
+            parent = Base.PkgId(Base.UUID(parent_uuid), "ParentPkg")
+            exta = Base.PkgId(Base.uuid5(parent.uuid, "ExtA"), "ExtA")
+            extab = Base.PkgId(Base.uuid5(parent.uuid, "ExtAB"), "ExtAB")
+            Base.Precompilation.precompilepkgs(["TrigA"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled([parent, exta]) == [false, false]
+            Base.Precompilation.precompilepkgs(["ParentPkg"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled([exta, extab]) == [true, false]
+            Base.Precompilation.precompilepkgs(["TrigB"]; io=IOBuffer(), fancyprint=false)
+            @test Base.isprecompiled(extab)
 
             # First precompilation: compile everything
             Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
@@ -5370,6 +5682,98 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
         @eval $(Symbol(:unset_super_f, i))(::UnsetSuperDep.V{X}, ::X) where {X} = $i
     end
     @test npartial() == n
+end
+
+precompile_test_harness("pkgimage value parameters of new types") do dir
+    # A lookup hashes a value parameter through its type's field types, so a type that
+    # is new to the process must have them while the imports are resolved.
+    write(joinpath(dir, "NewValueTypesDep.jl"),
+          """
+          module NewValueTypesDep
+              struct P{T}; a::Int8; b::T; end
+          end
+          """)
+    write(joinpath(dir, "NewValueTypesUser.jl"),
+          """
+          module NewValueTypesUser
+              using NewValueTypesDep: P
+              const V = Any[Val{P{Int}(1, 2)}, Val{(:a, P{Float64}(1, 2.0))},
+                            Val{P{P{Int}}(1, P{Int}(3, 4))}]
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewValueTypesDep"))
+    Base.compilecache(Base.PkgId("NewValueTypesUser"))
+    @eval using NewValueTypesDep
+    @eval using NewValueTypesUser
+    invokelatest() do
+        P, V = NewValueTypesDep.P, NewValueTypesUser.V
+        @test V[1] === Val{P{Int}(1, 2)}
+        @test V[2] === Val{(:a, P{Float64}(1, 2.0))}
+        @test V[3] === Val{P{P{Int}}(1, P{Int}(3, 4))}
+    end
+end
+
+precompile_test_harness("pkgimage type lookup that instantiates a supertype") do dir
+    # Looking up `Y` compares it with `X`, which an assertions build does by
+    # renaming a `UnionAll` parameter. That instantiates `Lvl{Info{1},(2,),T}`,
+    # and with it the supertype `Sup{Info{1}}`, new to the process.
+    write(joinpath(dir, "LookupSuperDep.jl"),
+          """
+          module LookupSuperDep
+              abstract type Sup{L} end
+              struct Lvl{L,S,T} <: Sup{L} end
+              struct Info{N} end
+          end
+          """)
+    write(joinpath(dir, "LookupSuperUser.jl"),
+          """
+          module LookupSuperUser
+              using LookupSuperDep: Lvl, Info
+              const X = Pair{Lvl{Info{1}, (1,)}, Int}
+              const Y = Pair{Lvl{Info{1}, (2,)}, Float64}
+          end
+          """)
+    Base.compilecache(Base.PkgId("LookupSuperDep"))
+    Base.compilecache(Base.PkgId("LookupSuperUser"))
+    @eval using LookupSuperDep
+    @eval using LookupSuperUser
+    invokelatest() do
+        Lvl, Info, Sup = LookupSuperDep.Lvl, LookupSuperDep.Info, LookupSuperDep.Sup
+        @test LookupSuperUser.X === Pair{Lvl{Info{1}, (1,)}, Int}
+        @test LookupSuperUser.Y === Pair{Lvl{Info{1}, (2,)}, Float64}
+        @test supertype(Lvl{Info{1}, (2,), Int}) === Sup{Info{1}}
+    end
+end
+
+precompile_test_harness("pkgimage lazy supertype asked for by its own declaration") do dir
+    # `S{Int}` loads with its supertype unset. Instantiating its declaration looks
+    # up `W{Union{S{Int}, Nothing}}`, and comparing that with `W{Union{Z, Nothing}}`
+    # asks `S{Int} <: Z`, which needs the supertype being computed.
+    write(joinpath(dir, "SelfSuperDep.jl"),
+          """
+          module SelfSuperDep
+              abstract type Z end
+              abstract type A{X} end
+              struct W{X} end
+          end
+          """)
+    write(joinpath(dir, "SelfSuperUser.jl"),
+          """
+          module SelfSuperUser
+              using SelfSuperDep: A, W
+              struct S{T} <: A{W{Union{S{T}, Nothing}}} end
+              const X = S{Int}
+          end
+          """)
+    Base.compilecache(Base.PkgId("SelfSuperDep"))
+    Base.compilecache(Base.PkgId("SelfSuperUser"))
+    @eval using SelfSuperDep
+    @eval SelfSuperDep.W{Union{SelfSuperDep.Z, Nothing}}
+    @eval using SelfSuperUser
+    invokelatest() do
+        X = Base.inferencebarrier(SelfSuperUser.X)
+        @test supertype(X) === SelfSuperDep.A{SelfSuperDep.W{Union{X, Nothing}}}
+    end
 end
 
 # Interactive precompile output has to keep its colors: a TTY's implied `:color` must survive
@@ -6379,6 +6783,373 @@ Sys.iswindows() && @testset "precompile jobserver skips a stale pool" begin
         print(ccall(:jl_precompile_jobserver_acquire, Cint, ()))
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "1"
+end
+
+precompile_test_harness("@ccallable name conflicts") do load_path
+    # unrelated packages using the same name
+    for (name, val) in (("CCallableConflictA", 1), ("CCallableConflictD", 4))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        Base.@ccallable ccallable_conflict()::Cint = Cint($val)
+        end
+        """)
+    end
+    # unrelated packages which define the same method, with the same name
+    write(joinpath(load_path, "CCallableConflictE.jl"),
+    """
+    module CCallableConflictE
+    function shared end
+    end
+    """)
+    for (name, val) in (("CCallableConflictF", 6), ("CCallableConflictG", 7))
+        write(joinpath(load_path, "$name.jl"),
+        """
+        module $name
+        using CCallableConflictE
+        Base.@ccallable "ccallable_shared" CCallableConflictE.shared()::Cint = Cint($val)
+        end
+        """)
+    end
+
+    function run_script(script; output_o::Bool)
+        mktempdir() do dir
+            cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
+            if output_o
+                o_file = joinpath(dir, "out.o")
+                cmd = `$cmd --strip-ir --strip-metadata --output-o $o_file`
+                # write a trimmed image, as a build script does
+                script *= """
+                    const Compiler = Base.Compiler
+                    function build()
+                    Compiler.wait_for_other_tasks()
+                    code = try
+                        Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                        compile_all = false)
+                    catch e
+                        e isa Compiler.CCallableConflict || rethrow()
+                        println(stderr, e.msg)
+                        exit(1)
+                    end
+                    native = Compiler.create_native(code; use_method_roots = false)
+                    Base.__finish_build()
+                    heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                                   strip_metadata = true)
+                    Compiler.write_image!(heap, native; o = $(repr(o_file)))
+                    end
+                    var"#__write_compiler_output__#" = build
+                    """
+            end
+            cmd = addenv(`$cmd -e $script`,
+                         "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
+                         "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'))
+            io = IOBuffer()
+            ok = success(pipeline(cmd; stdout=io, stderr=io))
+            return ok, String(take!(io))
+        end
+    end
+    # Packages which do not know about each other can be loaded together, since each
+    # package image exports its own symbols
+    script = "using CCallableConflictA, CCallableConflictD\n"
+    ok, output = run_script(script; output_o=false)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # but they cannot both be put in the same image
+    ok, output = run_script(script * "Base.Compiler.add_ccallable_entrypoints!()\n"; output_o=true)
+    @test !ok
+    @test occursin("@ccallable: the C symbol \"ccallable_conflict\" is defined by both", output)
+    @test occursin("`CCallableConflictA.ccallable_conflict`", output)
+    @test occursin("`CCallableConflictD.ccallable_conflict`", output)
+    # unless only one of them is selected for it
+    ok, output = run_script(script * "Base.Experimental.entrypoint(CCallableConflictA.ccallable_conflict, ())\n"; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which a package replaces when it is loaded is not a conflict
+    script = """
+        using CCallableConflictF, CCallableConflictG
+        Base.Compiler.add_ccallable_entrypoints!()
+        """
+    ok, output = run_script(script; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # A method which was replaced does not conflict with its replacement
+    ok, output = run_script("""
+        Base.@ccallable ccallable_replaced()::Cint = Cint(1)
+        Base.@ccallable ccallable_replaced()::Cint = Cint(2)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+    # ... including if it was registered as an entrypoint before being replaced
+    ok, output = run_script("""
+        Base.@ccallable "ccallable_stale" f()::Cint = Cint(1)
+        Base.Experimental.entrypoint(f, ())
+        f() = Cint(2)
+        Base.@ccallable "ccallable_stale" g()::Cint = Cint(3)
+        Base.Compiler.add_ccallable_entrypoints!()
+        """; output_o=true)
+    @test ok
+    @test !occursin("@ccallable", output)
+end
+
+"Run a package-image subprocess and report its output and command on failure."
+function check_image_process(label::AbstractString, command::Cmd;
+                             target::AbstractString, check_target::Bool=false)
+    output = IOBuffer()
+    process = run(pipeline(ignorestatus(command); stdout=output, stderr=output))
+    diagnostics = String(take!(output))
+    incompatible = occursin("Unable to find compatible target", diagnostics) ||
+                   occursin("Your CPU does not support the CX16", diagnostics)
+    if check_target && process.exitcode != 0 && incompatible
+        @info "Skipping package-image test: incompatible sysimage" label target diagnostics
+        @test_skip process.exitcode == 0
+        return false
+    end
+
+    context = Text("""
+    $label (exit code $(process.exitcode))
+        Target: $target
+        $diagnostics
+        Command: $(Cmd(command.exec))
+    """)
+    @test process.exitcode == 0 context=context
+
+    return process.exitcode == 0
+end
+
+"Write and run a package-image check script without expanding its source in failure reports."
+function check_image_script(dir::AbstractString, name::AbstractString,
+                            command::Cmd, code::AbstractString;
+                            target::AbstractString, label::AbstractString=name)
+    script = joinpath(dir, name * ".jl")
+    write(script, code)
+    return check_image_process(label, `$command $script`; target)
+end
+
+function _libm_write_checks(dir, image, cases)
+    checks = joinpath(dir, "check-libm.jl")
+    write(checks, """
+        using LibmImage, Libdl
+        image = $(repr(image))
+        @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded: " * image
+
+        function check_entry(operation, types)
+            signature = Tuple{typeof(operation), types...}
+            instance = only(mi for mi in Base.specializations(which(operation, types))
+                            if mi.specTypes === signature)
+            pointer = instance.cache.specptr
+            @assert pointer != C_NULL "Missing precompiled native entry point: " * string(signature)
+
+            handle = ccall(:jl_find_dynamic_library_by_addr, Ptr{Cvoid},
+                            (Ptr{Cvoid}, Cint, Cint), pointer, 0, 1)
+            @assert handle != C_NULL "Native entry point is not in a loaded library: " * string(signature)
+
+            owner = Libdl.dlpath(handle)
+            @assert samefile(owner, image) string(signature, ": expected image=", image, "; actual image=", owner)
+        end
+
+        function check_result(case)
+            println("Case: ", case.name)
+            println("Inputs: ", repr(case.args))
+            results = map(case.operations) do name
+                operation = getproperty(LibmImage, name)
+                actual = operation(case.args...)
+                matches = isequal(actual, case.expected)
+                println(operation, ": ", matches ? "PASS" : "FAIL")
+                if !matches
+                    println("  expected: ", repr(case.expected))
+                    println("  actual:   ", repr(actual))
+                end
+                matches
+            end
+            exit(all(results) ? 0 : 1)
+        end
+
+        check_entry(LibmImage.has_fma, ())
+        for operation in (LibmImage.public_fma, LibmImage.intrinsic), T in (Float32, Float64)
+            check_entry(operation, (T, T, T))
+        end
+        features = LibmImage.has_fma()
+        @assert features == (false, false) "Unexpected pkgimage FMA support: " * string(features)
+
+        cases = $(repr(cases))
+        if !isempty(ARGS)
+            check_result(cases[parse(Int, only(ARGS))])
+        end
+        """)
+    return checks
+end
+
+function _libm_test_pkgimage(dir)
+    write(joinpath(dir, "LibmImage.jl"), """
+        module LibmImage
+            @noinline has_fma() = (Core.Intrinsics.have_fma(Float32), Core.Intrinsics.have_fma(Float64))
+            @assert precompile(has_fma, ())
+            @noinline intrinsic(a::T, b::T, c::T) where T = Core.Intrinsics.fma_float(a, b, c)
+            @noinline public_fma(a::T, b::T, c::T) where T = fma(a, b, c)
+            for operation in (intrinsic, public_fma), T in (Float32, Float64)
+                @assert precompile(operation, (T, T, T))
+            end
+        end
+        """)
+    depot = joinpath(dir, "depot")
+    target = Sys.matched_sysimage_target() * ",-fma,-fma4"
+    separator = Sys.iswindows() ? ';' : ':'
+    env = ("JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
+           "JULIA_DEPOT_PATH" => depot,
+           "JULIA_CPU_TARGET" => target)
+    julia = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --pkgimages=yes`, env...)
+
+    compatible = false
+    @testset "target compatibility" begin
+        probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
+        compatible = check_image_process("target compatibility", probe; target, check_target=true)
+    end
+    compatible || return
+
+    built = false
+    images = String[]
+    @testset "image build" begin
+        built = check_image_script(dir, "build-libm", julia, "using LibmImage"; target)
+        if built
+            for (root, dirs, files) in walkdir(depot)
+                # macOS dSYM bundles contain a debug file with the same name as the package image.
+                filter!(dir -> !endswith(dir, ".dSYM"), dirs)
+                append!(images, (joinpath(root, file) for file in files
+                    if endswith(file, "." * Libdl.dlext) && occursin("LibmImage", joinpath(root, file))))
+            end
+            @test length(images) == 1 context=images
+        end
+    end
+    built && length(images) == 1 || return
+
+    operations = (:public_fma, :intrinsic)
+    cases = Tuple(case for T in (Float32, Float64) for case in (
+        (; name="fma / $T / cancellation", operations,
+         args=(one(T) + eps(T), one(T) - eps(T), -one(T)), expected=-eps(T)^2),
+        (; name="fma / $T / intermediate overflow", operations,
+         args=(floatmax(T), T(2), -floatmax(T)), expected=floatmax(T)),
+    ))
+    checks = _libm_write_checks(dir, only(images), cases)
+    julia = `$julia --compiled-modules=strict`
+    loaded = false
+    @testset "image load" begin
+        loaded = check_image_process("load libm image", `$julia $checks`; target)
+    end
+    loaded || return
+
+    @testset "pkgimage results" begin
+        for (index, case) in enumerate(cases)
+            check_image_process(case.name, `$julia $checks $index`; target)
+        end
+    end
+end
+
+# Check single-rounding FMA semantics in x86 package images compiled without FMA instructions.
+# Cover cancellation and intermediate overflow through software libcalls.
+@testset "FMA in package images without hardware FMA" begin
+    if Sys.ARCH in (:x86_64, :i686)
+        mkdepottempdir(_libm_test_pkgimage)
+    else
+        @test_skip Sys.ARCH in (:x86_64, :i686)
+    end
+end
+
+# Check dynamic rounding and signed zero in x86 package images using rint instructions and libcalls.
+@testset "rint in package images" begin
+    if Sys.ARCH in (:x86_64, :i686)
+        mkdepottempdir() do dir
+            write(joinpath(dir, "RintImage.jl"), raw"""
+                module RintImage
+                    for (T, ir, intrinsic, libcall) in ((Float32, "float", "llvm.rint.f32", "rintf"),
+                                                        (Float64, "double", "llvm.rint.f64", "rint"))
+                        for (operation, symbol, attribute) in ((:intrinsic, intrinsic, ""),
+                                                               (:libcall, libcall, "nobuiltin"))
+                            code = "declare $ir @$symbol($ir)\ndefine $ir @entry($ir %x) {\n" *
+                                   "%r = call $ir @$symbol($ir %x) $attribute\nret $ir %r\n}"
+                            @eval @noinline $operation(x::$T) = Base.llvmcall(
+                                ($code, "entry"), $T, Tuple{$T}, x)
+                            @assert precompile(getfield(@__MODULE__, operation), (T,))
+                        end
+                    end
+                end
+                """)
+            target = Sys.matched_sysimage_target() * ",-sse4.1,-avx"
+            probe = `$(Base.julia_cmd(; cpu_target=target)) --startup-file=no -e 'exit()'`
+            if !check_image_process("rint target compatibility", probe; target, check_target=true)
+                return
+            end
+            depot = joinpath(dir, "depot")
+            separator = Sys.iswindows() ? ';' : ':'
+            julia = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --pkgimages=yes`,
+                "JULIA_LOAD_PATH" => string(dir, separator, "@stdlib"),
+                "JULIA_DEPOT_PATH" => depot, "JULIA_CPU_TARGET" => target)
+            built = false
+            images = String[]
+            @testset "image build" begin
+                built = check_image_script(dir, "build-rint", julia, "using RintImage"; target)
+                if built
+                    for (root, dirs, files) in walkdir(depot)
+                        filter!(dir -> !endswith(dir, ".dSYM"), dirs)
+                        append!(images, (joinpath(root, file) for file in files
+                            if endswith(file, "." * Libdl.dlext) && occursin("RintImage", joinpath(root, file))))
+                    end
+                    @test length(images) == 1 context=images
+                end
+            end
+            built && length(images) == 1 || return
+            checks = joinpath(dir, "check-rint.jl")
+            write(checks, "using RintImage, Libdl\nimage = " * repr(only(images)) * "\n" * raw"""
+                @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded"
+                for operation in (RintImage.intrinsic, RintImage.libcall), T in (Float32, Float64)
+                    signature = Tuple{typeof(operation), T}
+                    instance = only(mi for mi in Base.specializations(which(operation, (T,)))
+                                    if mi.specTypes === signature)
+                    pointer = instance.cache.specptr
+                    @assert pointer != C_NULL "Missing native entry: " * string(signature)
+                    handle = ccall(:jl_find_dynamic_library_by_addr, Ptr{Cvoid},
+                                   (Ptr{Cvoid}, Cint, Cint), pointer, 0, 1)
+                    @assert handle != C_NULL "Missing image owner: " * string(signature)
+                    owner = Libdl.dlpath(handle)
+                    @assert samefile(owner, image) string(signature, ": expected image=", image, "; actual image=", owner)
+                end
+                isempty(ARGS) && exit()
+                T = ARGS[1] == "Float32" ? Float32 : Float64
+                column = parse(Int, ARGS[2])
+                mode = (RoundNearest, RoundDown, RoundUp, RoundToZero)[column]
+                rows = ((2.25, (2., 2., 3., 2.)), (-2.25, (-2., -3., -2., -2.)),
+                        (2.5, (2., 2., 3., 2.)), (-2.5, (-2., -3., -2., -2.)),
+                        (0.5, (0., 0., 1., 0.)), (-0.5, (-0., -1., -0., -0.)),
+                        (0., (0., 0., 0., 0.)), (-0., (-0., -0., -0., -0.)))
+                original = Base.Rounding.rounding_raw(Float64)
+                for operation in (RintImage.intrinsic, RintImage.libcall), (input, expected) in rows
+                    x = Base.inferencebarrier(T(input))
+                    actual = try
+                        Base.Rounding.setrounding_raw(Float64, Base.Rounding.to_fenv(mode))
+                        Base.invokelatest(operation, x)
+                    finally
+                        Base.Rounding.setrounding_raw(Float64, original)
+                    end
+                    @assert isequal(actual, T(expected[column])) string(
+                        "operation=", operation, "; type=", T, "; mode=", mode,
+                        "; input=", repr(x), "; expected=", repr(T(expected[column])), "; actual=", repr(actual))
+                end
+                """)
+            julia = `$julia --compiled-modules=strict`
+            loaded = false
+            @testset "image load" begin
+                loaded = check_image_process("load rint image", `$julia $checks`; target)
+            end
+            loaded || return
+            @testset "pkgimage results" begin
+                for T in (Float32, Float64), (column, mode) in enumerate((RoundNearest, RoundDown, RoundUp, RoundToZero))
+                    check_image_process("rint / $T / $mode", `$julia $checks $T $column`; target)
+                end
+            end
+        end
+    else
+        @test_skip Sys.ARCH in (:x86_64, :i686)
+    end
 end
 
 finish_precompile_test!()

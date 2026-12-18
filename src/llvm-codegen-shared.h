@@ -258,9 +258,43 @@ static inline bool isLoadFromRootedRegion(llvm::LoadInst *LI)
     return found;
 }
 
+// A call-only helper is a local llvmcall body or alwaysinline function.
+// Every use must be a direct call. Only llvmcall bodies may have noinline calls.
+static inline bool isCallOnlyHelper(const llvm::Function &F)
+{
+    using namespace llvm;
+    bool llvmcall = F.hasFnAttribute("julia.llvmcall");
+    if (!F.hasLocalLinkage() || !(llvmcall || F.hasFnAttribute(Attribute::AlwaysInline)))
+        return false;
+    for (const Use &U : F.uses()) {
+        auto call = dyn_cast<CallBase>(U.getUser());
+        if (!call || !call->isCallee(&U))
+            return false;
+        if (!llvmcall && call->getAttributes().hasFnAttr(Attribute::NoInline))
+            return false;
+    }
+    return true;
+}
+
 static inline bool isConstGV(llvm::GlobalVariable *gv)
 {
     return gv->isConstant() || gv->getMetadata("julia.constgv");
+}
+
+// Whether `LI` loads a derived pointer from memory marked constant (a constant
+// global or `jtbaa_const`). Codegen never stores derived pointers, so one found
+// there is an LLVM constant, e.g. in a switch lookup table built by SimplifyCFG,
+// and is perm rooted.
+static inline bool isDerivedLoadFromConstMemory(llvm::LoadInst *LI)
+{
+    using namespace llvm;
+    if (!LI->getType()->isPointerTy() ||
+            LI->getType()->getPointerAddressSpace() != AddressSpace::Derived)
+        return false;
+    if (isTBAA(LI->getMetadata(LLVMContext::MD_tbaa), {"jtbaa_const"}))
+        return true;
+    auto *GV = dyn_cast<GlobalVariable>(LI->getPointerOperand()->stripInBoundsOffsets());
+    return GV && GV->isConstant();
 }
 
 // Get PTLS through current task.

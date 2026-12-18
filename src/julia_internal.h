@@ -44,7 +44,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#ifdef _OS_LINUX_
+#if defined(_OS_LINUX_) || defined(_OS_DARWIN_)
 JL_DLLEXPORT int jl_ptr_demangle_available(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t p) JL_NOTSAFEPOINT;
 #endif
@@ -54,6 +54,16 @@ JL_DLLEXPORT uintptr_t jl_ptr_demangle(uintptr_t p) JL_NOTSAFEPOINT;
 static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
 {
     return jl_ptr_demangle((uintptr_t)(*buf)[0].__jmpbuf[JB_RSP]);
+}
+#elif defined(_OS_DARWIN_) && (defined(_CPU_AARCH64_) || defined(_CPU_X86_64_))
+static inline uintptr_t jmpbuf_sp(jl_jmp_buf *buf)
+{
+    // See the Darwin setjmp layouts in stackwalk.c.
+#ifdef _CPU_AARCH64_
+    return jl_ptr_demangle(((uintptr_t*)buf)[12]);
+#else
+    return jl_ptr_demangle(((uintptr_t*)buf)[2]);
+#endif
 }
 #else
 #error Need to implement jmpbuf_sp for this architecture
@@ -235,7 +245,7 @@ JL_DLLEXPORT void jl_set_profile_peek_duration(double);
 
 JL_DLLEXPORT void jl_init_profile_lock(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_lock_profile(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
-JL_DLLEXPORT int jl_trylock_profile(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
+JL_DLLEXPORT int jl_lock_profile_rd(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
 JL_DLLEXPORT void jl_unlock_profile(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 JL_DLLEXPORT int jl_lock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
 JL_DLLEXPORT void jl_unlock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
@@ -455,11 +465,6 @@ typedef enum {
     JL_SYMBOL_SPECPTR_IMG,
 } jl_symbol_prefix_t;
 
-static inline int jl_jlcall_specptr_is_native(jl_invoke_api_t type) JL_NOTSAFEPOINT
-{
-    return type == JL_INVOKE_ARGS || type == JL_INVOKE_SPARAM || type == JL_INVOKE_SPECSIG;
-}
-
 static inline jl_invoke_api_t jl_callptr_invoke_api(jl_callptr_t ptr) JL_NOTSAFEPOINT
 {
     if (ptr == jl_fptr_args_addr)
@@ -497,7 +502,8 @@ extern jl_array_t *_jl_debug_method_invalidation JL_GLOBALLY_ROOTED;
 extern JL_DLLEXPORT size_t jl_page_size;
 extern JL_DLLEXPORT size_t jl_hugepage_size;
 extern JL_DLLEXPORT jl_value_t *jl_typeinf_func JL_GLOBALLY_ROOTED;
-extern JL_DLLEXPORT jl_value_t *jl_compile_and_emit_func JL_GLOBALLY_ROOTED;
+extern JL_DLLEXPORT jl_value_t *jl_write_compiler_output_func JL_GLOBALLY_ROOTED;
+void jl_set_compiler_output_pending(int pending) JL_NOTSAFEPOINT;
 extern JL_DLLEXPORT size_t jl_typeinf_world;
 extern JL_DLLEXPORT jl_value_t *jl_libdl_dlopen_func JL_GLOBALLY_ROOTED;
 extern _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
@@ -651,7 +657,8 @@ STATIC_INLINE uint8_t JL_CONST_FUNC jl_gc_szclass_align8(unsigned sz) JL_NOTSAFE
 static_assert(ARRAY_CACHE_ALIGN_THRESHOLD > GC_MAX_SZCLASS, "");
 
 // A GenericMemory whose data fits a GC pool together with its header is allocated as a single
-// object, with the data at this offset. Larger ones get their data from `jl_gc_managed_malloc`.
+// object, with the data at this offset. Larger ones get their data from
+// `jl_gc_malloc_genericmemory_data`.
 #define JL_GENERICMEMORY_INLINE_DATA_OFFSET LLT_ALIGN(sizeof(jl_genericmemory_t), JL_SMALL_BYTE_ALIGNMENT)
 STATIC_INLINE int jl_genericmemory_data_inline(size_t nbytes) JL_NOTSAFEPOINT
 {
@@ -733,7 +740,11 @@ jl_svec_t *jl_perm_symsvec(size_t n, ...);
 #endif
 #endif
 
-void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT;
+// flags stored in the low bits of a `mallocarrays` entry
+#define GC_MALLOCD_ALIGNED 1 // allocated with `jl_malloc_aligned`
+#define GC_MALLOCD_OFFSET  2 // data starts past the allocation, within its first page
+#define GC_MALLOCD_FLAGS   (GC_MALLOCD_ALIGNED | GC_MALLOCD_OFFSET)
+void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
 size_t jl_genericmemory_nbytes(jl_genericmemory_t *a) JL_NOTSAFEPOINT;
 size_t memory_block_usable_size(void *mem, int isaligned) JL_NOTSAFEPOINT;
 // Counted allocators behind `jl_malloc` and friends; with `usable` set they count the usable
@@ -814,11 +825,10 @@ int jl_engine_hasreserved(jl_method_instance_t *m, jl_value_t *owner) JL_NOTSAFE
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src) JL_CANSAFEPOINT;
 
-JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode, uint8_t trim_mode) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode) JL_CANSAFEPOINT;
 JL_DLLEXPORT int8_t jl_get_type_infer_preserve_ir(void);
 JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v);
-JL_DLLEXPORT int8_t jl_get_precompile_keep_ir(void);
-JL_DLLEXPORT void jl_set_precompile_keep_ir(int8_t v);
+JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects);
 JL_DLLEXPORT jl_code_info_t *jl_gdbcodetyped1(jl_method_instance_t *mi, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_compile_method_internal(jl_method_instance_t *meth JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
@@ -922,6 +932,7 @@ void push_edge(jl_array_t *list, jl_value_t *invokesig, jl_code_instance_t *call
 void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t old_flags);
 
 JL_DLLEXPORT void jl_add_method_root(jl_method_t *m, jl_module_t *mod, jl_value_t* root) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_method_has_root(jl_method_t *m, jl_value_t *root) JL_CANSAFEPOINT;
 void jl_append_method_roots(jl_method_t *m, uint64_t modid, jl_array_t* roots) JL_CANSAFEPOINT;
 int get_root_reference(rle_reference *rr, jl_method_t *m, size_t i) JL_NOTSAFEPOINT;
 jl_value_t *lookup_root(jl_method_t *m, uint64_t key, int index) JL_NOTSAFEPOINT;
@@ -938,6 +949,7 @@ JL_DLLEXPORT void jl_typeassert(jl_value_t *x, jl_value_t *t) JL_CANSAFEPOINT;
     JL_DLLEXPORT jl_value_t *name(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 
 JL_CALLABLE(jl_f_tuple) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ...) JL_CANSAFEPOINT;
 void jl_install_default_signal_handlers(void) JL_NOTSAFEPOINT;
 void restore_signals(void) JL_NOTSAFEPOINT;
 #ifndef _OS_WINDOWS_
@@ -947,6 +959,10 @@ void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
+extern _Atomic(int) jl_exit_thread0_pending;
+#ifndef _OS_WINDOWS_
+void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT;
+#endif
 
 extern uv_loop_t *jl_io_loop;
 JL_DLLEXPORT void jl_uv_flush(uv_stream_t *stream) JL_CANSAFEPOINT;
@@ -972,9 +988,8 @@ JL_DLLEXPORT int jl_has_concrete_subtype(jl_value_t *typ);
 jl_tupletype_t *jl_inst_arg_tuple_type(jl_value_t *arg1, jl_value_t **args, size_t nargs, int leaf) JL_CANSAFEPOINT;
 jl_tupletype_t *jl_lookup_arg_tuple_type(jl_value_t *arg1 JL_PROPAGATES_ROOT, jl_value_t **args, size_t nargs, int leaf) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method) JL_CANSAFEPOINT;
-void jl_method_table_activate(jl_typemap_entry_t *newentry) JL_CANSAFEPOINT;
+void jl_method_table_activate(jl_method_t *method) JL_CANSAFEPOINT;
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT;
-jl_typemap_entry_t *jl_method_table_add(jl_methtable_t *mt, jl_method_t *method) JL_CANSAFEPOINT;
 jl_method_t *jl_mk_builtin_func(jl_datatype_t *dt, jl_sym_t *name, jl_fptr_args_t fptr) JL_CANSAFEPOINT JL_GC_DISABLED;
 int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
 int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT;
@@ -1006,7 +1021,7 @@ jl_datatype_t *jl_new_abstracttype(jl_value_t *name, jl_module_t *module,
 jl_datatype_t *jl_new_uninitialized_datatype(void) JL_CANSAFEPOINT;
 void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable);
 JL_DLLEXPORT jl_typeeq_t *jl_wrap_Type(jl_value_t *t) JL_CANSAFEPOINT;  // x -> Type{x}
-JL_DLLEXPORT jl_value_t *jl_wrap_TypeEgal(jl_value_t *t) JL_CANSAFEPOINT;  // x -> TypeEgal{x} (egality, no free typevars)
+JL_DLLEXPORT jl_value_t *jl_wrap_TypeEgal(jl_value_t *t) JL_CANSAFEPOINT;  // x -> TypeEgal{x} (egality; free typevars allowed, but never bound later)
 jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow) JL_CANSAFEPOINT;
 // The types of an instantiation (or a typegroup resolution, or the uniquing of
 // an image's types) that cannot be published yet, because they depend on a type
@@ -1032,6 +1047,9 @@ void jl_typegroup_region_drop(jl_deferred_typecache_t *region, size_t i) JL_NOTS
 void jl_typecache_region_layouts(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typecache_region_end(jl_deferred_typecache_t *region, int publish) JL_CANSAFEPOINT;
 void jl_reinstantiate_inner_types(jl_datatype_t *t) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, jl_svec_t *capt_sp,
+                                              jl_svec_t *field_names, jl_svec_t *field_is_box,
+                                              jl_value_t *field_is_nospec) JL_CANSAFEPOINT;
 void jl_finish_inner_types(jl_datatype_t *t) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
 // The supertype of `dt`, computed on first use if it was deferred; NULL while the definition is in progress.
@@ -1052,7 +1070,7 @@ STATIC_INLINE jl_datatype_t *jl_typename_super(jl_typename_t *tn JL_PROPAGATES_R
 int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT;
 int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int freevars) JL_NOTSAFEPOINT;
 jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
-jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt, int *isnew) JL_CANSAFEPOINT;
+jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt) JL_CANSAFEPOINT;
 jl_svec_t *jl_publish_fieldtypes(jl_datatype_t *st JL_PROPAGATES_ROOT, jl_svec_t *types) JL_NOTSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 void jl_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
@@ -1076,6 +1094,7 @@ int jl_foreach_reachable_mtable(int (*visit)(jl_methtable_t *mt, void *env) JL_C
 void jl_init_main_module(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_is_submodule(jl_module_t *child, jl_module_t *parent) JL_NOTSAFEPOINT;
 jl_array_t *jl_get_loaded_modules(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_precompile_suppressed(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_datatype_isinlinealloc(jl_datatype_t *ty, int pointerfree) JL_CANSAFEPOINT;
 int jl_type_equality_is_identity(jl_value_t *t1, jl_value_t *t2) JL_NOTSAFEPOINT;
 
@@ -1088,6 +1107,15 @@ STATIC_INLINE int jl_is_generic_new_type(jl_value_t *type) JL_NOTSAFEPOINT
         return 0;
     jl_datatype_t *dt = (jl_datatype_t*)type;
     return dt->isconcretetype && dt->layout != NULL && !dt->name->hiddenfields;
+}
+
+// whether `new` accepts `na` field values for `dt` (which must satisfy
+// `jl_is_generic_new_type`): at least the fields that every inner constructor
+// initializes, and at most all of them
+STATIC_INLINE int jl_is_generic_new_nargs(jl_datatype_t *dt, size_t na) JL_NOTSAFEPOINT
+{
+    size_t nf = jl_datatype_nfields(dt);
+    return nf - dt->name->n_uninitialized <= na && na <= nf;
 }
 
 jl_value_t *jl_check_binding_assign_value(jl_binding_t *b JL_PROPAGATES_ROOT, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs, const char *msg) JL_CANSAFEPOINT;
@@ -1451,6 +1479,7 @@ enum jl_type_walk_pos {
     JL_WALK_TYPEEGAL  = 1 << 3, // under a `TypeEgal{}` parameter
     JL_WALK_UNIONALL  = 1 << 4, // under the bounds or body of a UnionAll met during the walk
     JL_WALK_UB        = 1 << 5, // under the upper bound of a UnionAll met during the walk
+    JL_WALK_LB        = 1 << 6, // under the lower bound of a UnionAll met during the walk
 };
 typedef int (*jl_type_visit_t)(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
 
@@ -1491,7 +1520,7 @@ FORCE_INLINE int jl_type_walk_node(jl_value_t *t, int pos, jl_typeenv_t *binders
             jl_unionall_t *ua = (jl_unionall_t*)t;
             pos |= JL_WALK_UNIONALL;
             if (ua->var->lb != jl_bottom_type) {
-                r = walk(ua->var->lb, pos, binders, ctx);
+                r = walk(ua->var->lb, pos | JL_WALK_LB, binders, ctx);
                 if (r)
                     return r;
             }
@@ -1745,6 +1774,18 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
 void jl_init_box_caches(void) JL_NOTSAFEPOINT;
+int jl_adopt_image_constants(jl_image_buf_t buf) JL_CANSAFEPOINT;
+void jl_set_symtab(jl_sym_t *root) JL_NOTSAFEPOINT;
+// The order of the symbol table's search tree, a strict total order: compares the name `str` of
+// length `len`, whose hash is `h`, with `sym`, by hash, then by name
+STATIC_INLINE int jl_symbol_order(uintptr_t h, const char *str, size_t len, jl_sym_t *sym) JL_NOTSAFEPOINT
+{
+    if (h != sym->hash)
+        return h < sym->hash ? -1 : 1;
+    const char *name = jl_symbol_name(sym);
+    int x = strncmp(str, name, len);
+    return x != 0 ? x : name[len] == 0 ? 0 : -1; // a prefix of `name` comes first
+}
 JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT;
 
 extern JL_DLLEXPORT const int jl_tls_elf_support;
@@ -1822,13 +1863,21 @@ JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t* v) JL_NOTSAFEPOINT;
 // the range is empty until the sysimage is loaded.
 extern uintptr_t jl_sysimage_start;
 extern uintptr_t jl_sysimage_size;
+// Package images whose heap is read from a .ji are mapped in
+// [jl_pkgimage_range_start, jl_pkgimage_range_start + jl_pkgimage_range_size),
+// which holds nothing else. The size is 0 where no range could be reserved.
+extern uintptr_t jl_pkgimage_range_start;
+extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image) JL_CANSAFEPOINT;
+int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
-void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
+void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
 // The ext_backinterferences of a method: It is the back direction of `interferences`, computed for external methods during incremental precompile.
 JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NOTSAFEPOINT;
 extern JL_DLLEXPORT jl_genericmemory_t *jl_ext_backinterferences JL_GLOBALLY_ROOTED;
@@ -1842,6 +1891,7 @@ _Atomic(jl_value_t*) *jl_table_peek_bp(jl_genericmemory_t *a, jl_value_t *key) J
 
 JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t*) JL_CANSAFEPOINT;
 
+// must match Core.set_edition and Core.get_edition
 #define OLDEST_EDITION (((uint32_t)1 << 16) | ((uint32_t)13))
 #define BOOTSTRAP_EDITION (((uint32_t)1 << 16) | ((uint32_t)14))
 
@@ -2026,7 +2076,15 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include <libunwind.h>
 #pragma GCC visibility pop
 typedef unw_context_t bt_context_t;
+#  ifdef JL_USE_FRAMEHOP
+#    pragma GCC visibility push(default)
+#    include "framehopunwind.h"
+#    pragma GCC visibility pop
+void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
+typedef fh_cursor bt_cursor_t;
+#  else
 typedef unw_cursor_t bt_cursor_t;
+#  endif
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
@@ -2189,6 +2247,7 @@ JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_cod
 #define JL_LIBJULIA_DL_LIBNAME          ((const char*)2)
 #define JL_LIBJULIA_INTERNAL_DL_LIBNAME ((const char*)3)
 JL_DLLEXPORT const char *jl_dlfind(const char *name);
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name);
 
 // -- Runtime intrinsics -- //
 JL_DLLEXPORT const char *jl_intrinsic_name(int f) JL_NOTSAFEPOINT;
@@ -2328,6 +2387,16 @@ extern jl_mutex_t world_counter_lock;
 typedef uint_t (*smallintset_hash)(size_t val, jl_value_t *data);
 typedef int (*smallintset_eq)(size_t val, const void *key, jl_value_t *data, uint_t hv);
 ssize_t jl_smallintset_lookup(jl_genericmemory_t *cache, smallintset_eq eq, const void *key, jl_value_t *data, uint_t hv, int pop);
+
+// An insert that probes further than this checks the load and doubles a table that is more
+// than half full. 2 * log2(sz), capped below the max probe (16) of small tables.
+STATIC_INLINE size_t jl_table_long_probe(size_t sz) JL_NOTSAFEPOINT
+{
+    size_t p = 2 * (size_t)__builtin_ctzll(sz);
+    return sz <= 1024 && p > 8 ? 8 : p;
+}
+// the load is estimated from at most 1024 evenly spaced slots
+#define jl_table_sample_stride(sz) ((sz) > 1024 ? (sz) / 1024 : 1)
 
 // probe sequence, shared by lookup and insert
 #define smallintset_max_probe(size) ((size) <= 1024 ? 16 : (size) >> 6)
@@ -2620,6 +2689,7 @@ jl_sym_t *_jl_symbol(const char *str, size_t len) JL_NOTSAFEPOINT;
 // means by destroying some old state before we start destroying that state in atexit hooks.
 void post_boot_hooks(void) JL_CANSAFEPOINT;
 int obviously_disjoint(jl_value_t *a, jl_value_t *b, int specificity) JL_CANSAFEPOINT;
+int tname_intersection(jl_value_t *a, jl_typename_t *bname, int8_t tparam) JL_NOTSAFEPOINT;
 JL_CALLABLE(jl_f_opaque_closure_call) JL_CANSAFEPOINT;
 uint_t bindingkey_hash(size_t idx, jl_value_t *data);
 uint_t speccache_hash(size_t idx, jl_value_t *data);
@@ -2680,6 +2750,11 @@ JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, si
 JL_DLLEXPORT NOINLINE int failed_to_stop_thread_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 JL_DLLEXPORT NOINLINE int failed_to_unwind_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOINT;
+#if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
+#include <mach/thread_status.h>
+// Restores the callee-saved d8-d15 that jl_simulate_longjmp leaves alone.
+void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT;
+#endif
 
 // Values a compiled cancellation reset point's setjmp returns when a
 // shootdown is delivered to it (the longjmp value; see
@@ -2765,8 +2840,22 @@ JL_DLLIMPORT jl_value_t *jl_dump_function_ir(jl_llvmf_dump_t *dump, char strip_i
 JL_DLLIMPORT jl_value_t *jl_dump_function_asm(jl_llvmf_dump_t *dump, char emit_mc, const char* asm_variant, const char *debuginfo, char binary, char raw) JL_CANSAFEPOINT;
 
 typedef jl_value_t *(*jl_codeinstance_lookup_t)(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t min_world, size_t max_world);
-JL_DLLIMPORT void *jl_create_native(LLVMOrcThreadSafeModuleRef llvmmod, int trim, int cache, size_t world, jl_array_t *mod_array, jl_array_t *worklist, int all, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
-JL_DLLIMPORT void *jl_emit_native(jl_array_t *codeinfos, jl_array_t *ci_order, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) JL_CANSAFEPOINT;
+// how `jl_create_system_image` serializes an image
+typedef struct {
+    int8_t trim;            // keep only what the native code and the inferred code reach
+    int8_t strip_ir;        // drop the source and the inferred code of methods
+    int8_t strip_metadata;  // drop file names, line numbers and other debug info
+    int8_t preserve_method_caches; // save the method caches as they are, not rebuilt from the code
+    int8_t emit_split;      // the native code is written to a separate file
+    int8_t no_native;       // a split package image has no native code, so none is written
+    int8_t compress;        // compress the serialized data
+    const char *cpu_target; // the targets of the native code, for a split package image
+} jl_image_options_t;
+ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t *mod_array, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;
+uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t *worklist, const jl_image_options_t *opts, ios_t *f, jl_array_t *mod_array, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
+                                    jl_array_t *foreign_link_policy) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_dump_native(void *native_code,
         const char *bc_fname, const char *unopt_bc_fname, const char *obj_fname, const char *asm_fname,
         ios_t *z, uint32_t checksum, const char *unpack_func, jl_emission_params_t *params);
@@ -2782,8 +2871,6 @@ JL_DLLIMPORT void jl_register_fptrs(uint64_t image_base, const struct _jl_image_
                                     jl_code_instance_t **linfos, size_t n);
 JL_DLLIMPORT void jl_get_llvm_cis(void *native_code, size_t *num_els,
                                   jl_code_instance_t **CIs);
-JL_DLLIMPORT void jl_get_llvm_mi_cache_order(void *native_code, size_t *num_els,
-                                             jl_code_instance_t **CIs);
 JL_DLLIMPORT void jl_init_codegen(void) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_teardown_codegen(void) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void jl_decorate_llvm_module(LLVMModuleRef m) JL_NOTSAFEPOINT;
@@ -2792,6 +2879,9 @@ JL_DLLIMPORT int jl_getFunctionInfo(jl_frame_t **frames, uintptr_t pointer, int 
 JL_DLLIMPORT uint64_t jl_getUnwindInfo(uint64_t dwBase) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void jl_jit_register_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void jl_jit_unregister_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+JL_DLLIMPORT void jl_jit_link_deferred_stubs(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
 
 #ifdef __cplusplus
 }

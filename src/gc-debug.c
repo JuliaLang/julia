@@ -512,10 +512,13 @@ void jl_gc_debug_print(void)
 
 // a list of tasks for conservative stack scan during gc_scrub
 static arraylist_t jl_gc_debug_tasks;
+static jl_mutex_t gc_debug_tasks_lock;
 
 void gc_scrub_record_task(jl_task_t *t)
 {
+    JL_LOCK_NOGC(&gc_debug_tasks_lock);
     arraylist_push(&jl_gc_debug_tasks, t);
+    JL_UNLOCK_NOGC(&gc_debug_tasks_lock);
 }
 
 JL_NO_ASAN static void gc_scrub_range(char *low, char *high)
@@ -586,6 +589,7 @@ static void gc_scrub_task(jl_task_t *ta)
 
 void gc_scrub(void)
 {
+    // Parallel marking has finished, so no threads can append to the list.
     for (size_t i = 0; i < jl_gc_debug_tasks.len; i++)
         gc_scrub_task((jl_task_t*)jl_gc_debug_tasks.items[i]);
     jl_gc_debug_tasks.len = 0;
@@ -882,6 +886,7 @@ void jl_gc_debug_init(void)
         gc_debug_alloc_init(&jl_gc_debug_env.pool, "POOL");
         gc_debug_alloc_init(&jl_gc_debug_env.other, "OTHER");
         gc_debug_alloc_init(&jl_gc_debug_env.print, "PRINT");
+        JL_MUTEX_INIT(&gc_debug_tasks_lock, "gc_debug_tasks_lock");
         arraylist_new(&jl_gc_debug_tasks, 0);
     }
 
@@ -1002,7 +1007,7 @@ void gc_stats_big_obj(void)
 
         void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
         for (size_t i = 0, l = ptls2->gc_tls_common.heap.mallocarrays.len; i < l; i++) {
-            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[i] & ~(uintptr_t)1);
+            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[i] & ~(uintptr_t)GC_MALLOCD_FLAGS);
             uint8_t bits = jl_astaggedvalue(m)->bits.gc;
             if (gc_marked(bits)) {
                 size_t sz = jl_genericmemory_nbytes(m);

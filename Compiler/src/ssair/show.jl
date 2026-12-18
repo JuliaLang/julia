@@ -213,6 +213,7 @@ end
 
 function default_expr_type_printer(io::IO; @nospecialize(type), used::Bool, show_type::Bool=true, _...)
     show_type || return nothing
+    (used || type !== Any) || return nothing
     printstyled(io, "::", type, color=(used ? :cyan : :light_black))
     return nothing
 end
@@ -1232,12 +1233,6 @@ end
 
 @specialize
 
-const __debuginfo = Dict{Symbol, Any}(
-    # :full => src -> statementidx_lineinfo_printer(src), # and add variable slot information
-    :source => src -> statementidx_lineinfo_printer(src),
-    # :oneliner => src -> statementidx_lineinfo_printer(PartialLineInfoPrinter, src),
-    :none => _src -> lineinfo_disabled,
-    )
 const default_debuginfo = Ref{Symbol}(:none)
 debuginfo(sym) = sym === :default ? default_debuginfo[] : sym
 

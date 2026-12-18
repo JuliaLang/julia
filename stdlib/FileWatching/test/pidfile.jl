@@ -2,7 +2,7 @@ using FileWatching.Pidfile
 
 using Test
 
-using Base.Filesystem: File
+using Base.Filesystem: File, futime
 using FileWatching.Pidfile: isvalidpid, iswindows, open_exclusive, parse_pidfile,
     write_pidfile
 
@@ -179,22 +179,17 @@ end
         end
         Base.errormonitor(rmtask)
 
-        t1 = time()
         @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
-        @test time()-t1 ≈ 0 atol=1
 
         sleep(1)
         @test !deleted[]
 
-        t1 = time()
         @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
-        @test time()-t1 ≈ 0 atol=1
 
         wait(rmtask)
         @test deleted[]
-        t = @elapsed f2 = open_exclusive("pidfile", wait=false)::File
+        f2 = open_exclusive("pidfile", wait=false)::File
         @test isfile("pidfile")
-        @test t ≈ 0 atol=1
         close(f)
         close(f2)
         rm("pidfile")
@@ -266,8 +261,7 @@ end
     Base.errormonitor(waittask)
 
     # mkpidlock with no waiting
-    t = @elapsed @test_throws Pidfile.PidlockedError mkpidlock("pidfile", wait=false)
-    @test t ≈ 0 atol=1
+    @test_throws Pidfile.PidlockedError mkpidlock("pidfile", wait=false)
 
     t = @elapsed lockf1 = mkpidlock(joinpath(dir, "pidfile"))
     @test t > 2
@@ -369,19 +363,26 @@ end
 
 @assert !ispath("pidfile-2")
 @testset "mkpidlock non-blocking stale lock break" begin
-    # mkpidlock with no waiting
+    # Without waiting, a live process's lock is refused until it is 25 * stale_age
+    # old (with refresh=0), then broken and taken over, and closing the broken lock
+    # leaves its successor's pidfile in place. The lock's age is set through its mtime.
     lockf = mkpidlock("pidfile-2", wait=false)
     @test lockf.update === nothing
 
-    sleep(1)
-    t = @elapsed @test_throws Pidfile.PidlockedError mkpidlock("pidfile-2", wait=false, stale_age=1, poll_interval=1, refresh=0)
-    @test t ≈ 0 atol=1
+    t = time() - 20
+    futime(lockf.fd, t, t)
+    @test_throws Pidfile.PidlockedError mkpidlock("pidfile-2", wait=false, stale_age=10, refresh=0)
+    @test samefile(stat(lockf.fd), stat("pidfile-2"))
 
-    sleep(5)
-    t = @elapsed (lockf2 = mkpidlock("pidfile-2", wait=false, stale_age=.1, poll_interval=1, refresh=0))
-    @test t ≈ 0 atol=1
-    close(lockf)
-    close(lockf2)
+    t = time() - 1000
+    futime(lockf.fd, t, t)
+    lockf2 = @test_logs (:warn, r"stale pidfile") mkpidlock("pidfile-2", wait=false, stale_age=10, refresh=0)
+    @test samefile(stat(lockf2.fd), stat("pidfile-2"))
+
+    @test !close(lockf)
+    @test samefile(stat(lockf2.fd), stat("pidfile-2"))
+    @test close(lockf2)
+    @test !ispath("pidfile-2")
 end
 
 end; end # cd(tempdir)

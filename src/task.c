@@ -1765,6 +1765,7 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
         ptls2->in_finalizer ||
         ptls2->finalizers_inhibited != 0 ||
         ptls2->defer_signal != 0 ||
+        ptls2->safe_restore != NULL ||
         jl_atomic_load_relaxed(&ptls2->sleep_check_state) != 0 || // 0 == not_sleeping
         jl_atomic_load_relaxed(&jl_uv_mutex.owner) == ct) {
         // Ping before the terminal store: the requester consumes (and may

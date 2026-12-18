@@ -230,9 +230,12 @@ static int64_t old_live_after_full_sweep = 0;
 static int prev_sweep_full_auto = 0; // the last collection did a full sweep chosen by the heuristics
 static int prev_collection_forced = 0; // the last collection was a `JL_GC_FULL` request
 static int64_t last_live_bytes = 0; // live_bytes at last collection
-#ifdef __GLIBC__
-// maxrss at last malloc_trim
+#if defined(__GLIBC__) || defined(MIMALLOC_ENABLED)
+// maxrss when freed memory was last forced back to the OS
 static int64_t last_trim_maxrss = 0;
+#endif
+#ifdef MIMALLOC_ENABLED
+static uint64_t last_mi_collect_time = 0;
 #endif
 
 static void gc_sync_cache(jl_ptls_t ptls, jl_gc_mark_cache_t *gc_cache) JL_NOTSAFEPOINT
@@ -252,6 +255,12 @@ static void gc_sync_all_caches(jl_ptls_t ptls) JL_NOTSAFEPOINT
         if (ptls2 != NULL)
             gc_sync_cache(ptls, &ptls2->gc_tls.gc_cache);
     }
+}
+
+// Without parallel marker threads, nothing races with the thread that marks
+STATIC_INLINE int gc_mark_is_serial(void) JL_NOTSAFEPOINT
+{
+    return jl_n_markthreads == 0;
 }
 
 // Atomically set the mark bit for object and return whether it was previously unmarked
@@ -276,6 +285,11 @@ FORCE_INLINE int gc_try_setmark_tag(jl_taggedvalue_t *o, uint8_t mark_mode) JL_N
     // page metadata for pool allocated objects.
     // The second step is **not** idempotent, so we need a compare exchange here
     // (instead of a pair of load&store) to avoid marking an object twice
+    if (gc_mark_is_serial()) {
+        o->header = tag;
+        verify_val(jl_valueof(o));
+        return 1;
+    }
     tag = jl_atomic_exchange_relaxed((_Atomic(uintptr_t)*)&o->header, tag);
     verify_val(jl_valueof(o));
     return !gc_marked(tag);
@@ -313,7 +327,10 @@ STATIC_INLINE void gc_setmark_pool_(jl_ptls_t ptls, jl_taggedvalue_t *o,
     if (mark_mode == GC_OLD_MARKED) {
         ptls->gc_tls.gc_cache.perm_scanned_bytes += page->osize;
         static_assert(sizeof(_Atomic(uint16_t)) == sizeof(page->nold), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
+        if (gc_mark_is_serial())
+            page->nold++;
+        else
+            jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
     }
     else {
         ptls->gc_tls.gc_cache.scanned_bytes += page->osize;
@@ -379,7 +396,7 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
 {
     jl_weakref_t *wr = (jl_weakref_t*)jl_gc_alloc(ptls, sizeof(void*),
                                                   jl_weakref_type);
-    wr->value = value;  // NOTE: wb not needed here
+    jl_atomic_store_relaxed(&wr->value, value);  // NOTE: wb not needed here
     small_arraylist_push(&ptls->gc_tls_common.heap.weak_refs, wr);
     return wr;
 }
@@ -396,9 +413,9 @@ static arraylist_t remset_weak_refs;
 
 STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember) JL_NOTSAFEPOINT
 {
-    uint8_t bits = jl_astaggedvalue(wr->value)->bits.gc;
+    uint8_t bits = jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc;
     if (!gc_marked(bits)) {
-        wr->value = (jl_value_t*)jl_nothing;
+        jl_atomic_store_relaxed(&wr->value, (jl_value_t*)jl_nothing);
     }
     else if (remember && bits != GC_OLD_MARKED) {
         arraylist_push(&ptls->gc_tls.heap.remset, wr);
@@ -519,7 +536,7 @@ static void sweep_weak_processing(void) JL_NOTSAFEPOINT
 STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
 {
     return jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED &&
-           jl_astaggedvalue(wr->value)->bits.gc == GC_OLD_MARKED;
+           jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc == GC_OLD_MARKED;
 }
 
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
@@ -870,11 +887,14 @@ void jl_gc_reset_alloc_count(void)
     gc_num.deferred_alloc = 0;
 }
 
-static size_t jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT
+static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
 {
     assert(jl_is_genericmemory(m));
     assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
     char *d = (char*)m->ptr;
+    int isaligned = flags & GC_MALLOCD_ALIGNED;
+    if (flags & GC_MALLOCD_OFFSET)
+        d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
     size_t freed_bytes = memory_block_usable_size(d, isaligned);
     assert(freed_bytes != 0);
     if (isaligned)
@@ -893,13 +913,13 @@ static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *n
     void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
     // filter without preserving order
     while (n < l) {
-        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
         if (gc_marked(jl_astaggedvalue(m)->bits.gc)) {
             n++;
         }
         else {
-            int isaligned = (uintptr_t)lst[n] & 1;
-            *freed += jl_gc_free_memory(m, isaligned);
+            int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
+            *freed += jl_gc_free_memory(m, flags);
             (*nfreed)++;
             l--;
             lst[n] = lst[l];
@@ -1510,12 +1530,18 @@ static void share_idle_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
 static void sweep_per_thread_loop(void) JL_NOTSAFEPOINT
 {
     size_t freed_bytes = 0, nfreed = 0;
-    int sweep_big_serially = gc_sweep_big_serially();
     jl_atomic_fetch_add(&gc_n_threads_sweeping_per_thread, 1);
     while (1) {
-        int i = jl_atomic_fetch_add_relaxed(&gc_ptls_sweep_idx, -1);
+        // A collector thread may get here late, on a request from an earlier
+        // collection, and claim work from the current one. Claiming an index is
+        // then its only synchronization with the thread that set up this sweep,
+        // so this acquires what that thread released when it published the
+        // indices, and nothing that depends on the current collection may be
+        // read before an index has been claimed.
+        int i = jl_atomic_fetch_add_acquire(&gc_ptls_sweep_idx, -1);
         if (i < 0)
             break;
+        int sweep_big_serially = gc_sweep_big_serially();
         jl_ptls_t ptls2 = gc_all_tls_states[i];
         if (ptls2 == NULL)
             continue;
@@ -2063,8 +2089,23 @@ STATIC_INLINE void gc_ptr_queue_push(jl_gc_markqueue_t *mq, jl_value_t *obj) JL_
 STATIC_INLINE jl_value_t *gc_ptr_queue_pop(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
 {
     jl_value_t *v = NULL;
-    ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    if (gc_mark_is_serial())
+        ws_queue_pop_nosteal(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    else
+        v = (jl_value_t*)ws_queue_pop_ptr(&mq->ptr_queue, GC_PTR_STEAL_BATCH_SIZE);
     return v;
+}
+
+// Steal pointers from `mq2`: return one and queue the others in `mq`
+STATIC_INLINE jl_value_t *gc_ptr_queue_steal_batch_from(jl_gc_markqueue_t *mq, jl_gc_markqueue_t *mq2) JL_NOTSAFEPOINT
+{
+    void *objs[GC_PTR_STEAL_BATCH_SIZE];
+    int n = ws_queue_steal_ptrs_from(&mq2->ptr_queue, objs, GC_PTR_STEAL_BATCH_SIZE);
+    if (n <= 0)
+        return NULL;
+    for (int i = n - 1; i > 0; i--)
+        gc_ptr_queue_push(mq, (jl_value_t*)objs[i]);
+    return (jl_value_t*)objs[0];
 }
 
 // Steal from `mq2`
@@ -2123,22 +2164,23 @@ STATIC_INLINE jl_gc_chunk_t gc_chunkqueue_steal_from(jl_gc_markqueue_t *mq2) JL_
     return c;
 }
 
-// Sysimage objects are never swept, and `gc_queue_remset` restores the old bit of those the
+// Image objects are never swept, and `gc_queue_remset` restores the old bit of those the
 // write barrier queued, so all of them are old and marked while marking. Recognizing them by
-// address avoids loading their headers, which often misses the cache: in inference and Pkg
-// operations, many references the mark loop follows point into the sysimage.
-STATIC_INLINE int gc_in_sysimg(const void *obj) JL_NOTSAFEPOINT
+// address avoids loading their headers, which often misses the cache: many references the
+// mark loop follows point into an image.
+STATIC_INLINE int gc_in_image(const void *obj) JL_NOTSAFEPOINT
 {
-    int in_sysimg = (uintptr_t)obj - jl_sysimage_start - 1 < jl_sysimage_size;
-    assert(!in_sysimg || (jl_astaggedvalue(obj)->bits.perm && jl_astaggedvalue(obj)->bits.gc == GC_OLD_MARKED));
-    return in_sysimg;
+    int in_image = ((uintptr_t)obj - jl_sysimage_start - 1 < jl_sysimage_size) |
+                   ((uintptr_t)obj - jl_pkgimage_range_start < jl_pkgimage_range_size);
+    assert(!in_image || (jl_astaggedvalue(obj)->bits.perm && jl_astaggedvalue(obj)->bits.gc == GC_OLD_MARKED));
+    return in_image;
 }
 
 // Enqueue an unmarked obj. last bit of `nptr` is set if `_obj` is young
 STATIC_INLINE void gc_try_claim_and_push(jl_gc_markqueue_t *mq, void *_obj,
                            uintptr_t *nptr) JL_NOTSAFEPOINT
 {
-    if (_obj == NULL || gc_in_sysimg(_obj))
+    if (_obj == NULL || gc_in_image(_obj))
         return;
     jl_value_t *obj = (jl_value_t *)jl_assume(_obj);
     jl_taggedvalue_t *o = jl_astaggedvalue(obj);
@@ -2169,7 +2211,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj8(jl_ptls_t ptls, char *obj8_parent, uint8_
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2206,7 +2248,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj16(jl_ptls_t ptls, char *obj16_parent, uint
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2243,7 +2285,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj32(jl_ptls_t ptls, char *obj32_parent, uint
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2259,15 +2301,77 @@ STATIC_INLINE jl_value_t *gc_mark_obj32(jl_ptls_t ptls, char *obj32_parent, uint
     return new_obj;
 }
 
+STATIC_INLINE jl_value_t **gc_chunk_end(jl_value_t **begin, jl_value_t **end, size_t step) JL_NOTSAFEPOINT
+{
+    if ((end - begin) / GC_CHUNK_BATCH_SIZE <= (ptrdiff_t)step) // use this order of operations to avoid idiv
+        return end;
+    return begin + step * GC_CHUNK_BATCH_SIZE;
+}
+
+// Queue what is past the first `GC_CHUNK_BATCH_SIZE` elements of an array as a chunk, so
+// that other threads can scan it, and return the end of what is left to the caller.
+// The chunks of an old array share what they find: whether it goes in the remset is
+// only known once all of it is scanned
+STATIC_INLINE jl_value_t **gc_chunk_split(jl_gc_markqueue_t *mq, gc_chunk_id_t cid, jl_value_t *parent,
+                                          jl_value_t **begin, jl_value_t **end, void *elem_begin,
+                                          void *elem_end, size_t step, uintptr_t nptr,
+                                          jl_gc_chunk_shared_t **pshared) JL_NOTSAFEPOINT
+{
+    jl_value_t **rest = gc_chunk_end(begin, end, step);
+    if (rest == end)
+        return end;
+    jl_gc_chunk_shared_t *shared = *pshared;
+    if (nptr & 0x2) {
+        if (shared == NULL) {
+            shared = (jl_gc_chunk_shared_t*)malloc_s(sizeof(jl_gc_chunk_shared_t));
+            jl_atomic_store_relaxed(&shared->nchunks, 1);
+            jl_atomic_store_relaxed(&shared->young, 0);
+            *pshared = shared;
+        }
+        jl_atomic_fetch_add_relaxed(&shared->nchunks, 1);
+    }
+    jl_gc_chunk_t c = {cid, parent, rest, end, elem_begin, elem_end, (uint32_t)step, nptr, shared};
+    gc_chunkqueue_push(mq, &c);
+    return rest;
+}
+
+// A serial marker can pre-scan the whole array before splitting. Queue the
+// remainder after scanning the batch so it inherits the updated young bit.
+// Keep batching to bound the number of pointers pushed onto the mark queue.
+STATIC_INLINE void gc_chunk_done(jl_ptls_t ptls, gc_chunk_id_t cid, jl_value_t *parent,
+                                 jl_value_t **scan_end, jl_value_t **end, void *elem_begin,
+                                 void *elem_end, size_t step, uintptr_t nptr,
+                                 jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
+{
+    if (scan_end != end) {
+        jl_gc_chunk_t c = {cid, parent, scan_end, end, elem_begin, elem_end, (uint32_t)step, nptr, NULL};
+        gc_chunkqueue_push(&ptls->gc_tls.mark_queue, &c);
+        return;
+    }
+    // The last parallel chunk decides whether the array belongs in the remset.
+    if (shared != NULL) {
+        if (nptr & 0x1)
+            jl_atomic_store_relaxed(&shared->young, 1);
+        if (jl_atomic_fetch_add(&shared->nchunks, -1) != 1)
+            return;
+        nptr |= jl_atomic_load_relaxed(&shared->young);
+        free(shared);
+    }
+    gc_mark_push_remset(ptls, parent, nptr);
+}
+
 // Mark object array
-STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_value_t **obj_begin,
-                      jl_value_t **obj_end, uint32_t step, uintptr_t nptr) JL_NOTSAFEPOINT
+STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_value_t **obj_begin,
+                      jl_value_t **obj_end, uint32_t step, uintptr_t nptr,
+                      jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
 {
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
     jl_value_t *new_obj;
-    // Decide whether need to chunk objary
     assert(step > 0);
     (void)jl_assume(step > 0);
+    int serial_old = (nptr & 0x2) && gc_mark_is_serial();
+    if (!serial_old)
+        obj_end = gc_chunk_split(mq, GC_objary_chunk, obj_parent, obj_begin, obj_end, NULL, NULL, step, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2278,7 +2382,7 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             if (new_obj != NULL) {
                 verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
                                gc_slot_to_arrayidx(obj_parent, obj_begin));
-                if (!gc_in_sysimg(new_obj)) {
+                if (!gc_in_image(new_obj)) {
                     jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                     if (!gc_old(o->header))
                         nptr |= 1;
@@ -2289,23 +2393,7 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             }
         }
     }
-    size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = obj_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = obj_begin + step * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
+    jl_value_t **scan_end = serial_old ? gc_chunk_end(obj_begin, obj_end, step) : obj_end;
     for (; obj_begin < scan_end; obj_begin += step) {
         jl_value_t **slot = obj_begin;
         new_obj = *obj_begin;
@@ -2317,27 +2405,27 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             gc_heap_snapshot_record_array_edge(obj_parent, slot);
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, obj_parent, nptr);
-    }
+    gc_chunk_done(ptls, GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr, shared);
+}
+
+STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_value_t **obj_begin,
+                      jl_value_t **obj_end, uint32_t step, uintptr_t nptr) JL_NOTSAFEPOINT
+{
+    gc_mark_objarray_(ptls, obj_parent, obj_begin, obj_end, step, nptr, NULL);
 }
 
 // Mark array with 8bit field descriptors
-STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_value_t **ary8_begin,
+STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_value_t **ary8_begin,
                     jl_value_t **ary8_end, uint8_t *elem_begin, uint8_t *elem_end, uintptr_t elsize,
-                    uintptr_t nptr) JL_NOTSAFEPOINT
+                    uintptr_t nptr, jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
 {
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
     jl_value_t *new_obj;
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
-    // Decide whether need to chunk objary
+    int serial_old = (nptr & 0x2) && gc_mark_is_serial();
+    if (!serial_old)
+        ary8_end = gc_chunk_split(mq, GC_ary8_chunk, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end, elsize, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2350,7 +2438,7 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 if (new_obj != NULL) {
                     verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
                                 gc_slot_to_arrayidx(ary8_parent, ary8_begin));
-                    if (!gc_in_sysimg(new_obj)) {
+                    if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                         if (!gc_old(o->header))
                             nptr |= 1;
@@ -2366,23 +2454,7 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 break;
         }
     }
-    size_t too_big = (ary8_end - ary8_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = ary8_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = ary8_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
+    jl_value_t **scan_end = serial_old ? gc_chunk_end(ary8_begin, ary8_end, elsize) : ary8_end;
     for (; ary8_begin < scan_end; ary8_begin += elsize) {
         for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
             jl_value_t **slot = &ary8_begin[*pindex];
@@ -2396,27 +2468,28 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
             }
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, ary8_parent, nptr);
-    }
+    gc_chunk_done(ptls, GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr, shared);
+}
+
+STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_value_t **ary8_begin,
+                    jl_value_t **ary8_end, uint8_t *elem_begin, uint8_t *elem_end, size_t elsize,
+                    uintptr_t nptr) JL_NOTSAFEPOINT
+{
+    gc_mark_memory8_(ptls, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end, elsize, nptr, NULL);
 }
 
 // Mark array with 16bit field descriptors
-STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl_value_t **ary16_begin,
+STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, jl_value_t **ary16_begin,
                      jl_value_t **ary16_end, uint16_t *elem_begin, uint16_t *elem_end, size_t elsize,
-                     uintptr_t nptr) JL_NOTSAFEPOINT
+                     uintptr_t nptr, jl_gc_chunk_shared_t *shared) JL_NOTSAFEPOINT
 {
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
     jl_value_t *new_obj;
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
-    // Decide whether need to chunk objary
+    int serial_old = (nptr & 0x2) && gc_mark_is_serial();
+    if (!serial_old)
+        ary16_end = gc_chunk_split(mq, GC_ary16_chunk, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end, elsize, nptr, &shared);
     if ((nptr & 0x2) == 0x2) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
@@ -2429,7 +2502,7 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 if (new_obj != NULL) {
                     verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
                                 gc_slot_to_arrayidx(ary16_parent, ary16_begin));
-                    if (!gc_in_sysimg(new_obj)) {
+                    if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                         if (!gc_old(o->header))
                             nptr |= 1;
@@ -2445,23 +2518,7 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 break;
         }
     }
-    size_t too_big = (ary16_end - ary16_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
-    jl_value_t **scan_end = ary16_end;
-    int pushed_chunk = 0;
-    if (too_big) {
-        scan_end = ary16_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
-    }
+    jl_value_t **scan_end = serial_old ? gc_chunk_end(ary16_begin, ary16_end, elsize) : ary16_end;
     for (; ary16_begin < scan_end; ary16_begin += elsize) {
         for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
             jl_value_t **slot = &ary16_begin[*pindex];
@@ -2475,15 +2532,14 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
             }
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
-        gc_mark_push_remset(ptls, ary16_parent, nptr);
-    }
+    gc_chunk_done(ptls, GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr, shared);
+}
+
+STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl_value_t **ary16_begin,
+                    jl_value_t **ary16_end, uint16_t *elem_begin, uint16_t *elem_end, size_t elsize,
+                    uintptr_t nptr) JL_NOTSAFEPOINT
+{
+    gc_mark_memory16_(ptls, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end, elsize, nptr, NULL);
 }
 
 // Mark gc frame
@@ -2617,7 +2673,7 @@ static void gc_mark_finlist_(jl_gc_markqueue_t *mq, jl_value_t *fl_parent, jl_va
     // Decide whether need to chunk finlist
     size_t nrefs = (fl_end - fl_begin);
     if (nrefs > GC_CHUNK_BATCH_SIZE) {
-        jl_gc_chunk_t c = {GC_finlist_chunk, NULL, fl_begin + GC_CHUNK_BATCH_SIZE, fl_end, 0, 0, 0, 0};
+        jl_gc_chunk_t c = {GC_finlist_chunk, NULL, fl_begin + GC_CHUNK_BATCH_SIZE, fl_end, 0, 0, 0, 0, NULL};
         gc_chunkqueue_push(mq, &c);
         fl_end = fl_begin + GC_CHUNK_BATCH_SIZE;
     }
@@ -2666,8 +2722,8 @@ STATIC_INLINE void gc_mark_chunk(jl_ptls_t ptls, jl_gc_markqueue_t *mq, jl_gc_ch
             jl_value_t **obj_end = c->end;
             uint32_t step = c->step;
             uintptr_t nptr = c->nptr;
-            gc_mark_objarray(ptls, obj_parent, obj_begin, obj_end,
-                             step, nptr);
+            gc_mark_objarray_(ptls, obj_parent, obj_begin, obj_end,
+                              step, nptr, c->shared);
             break;
         }
         case GC_ary8_chunk: {
@@ -2678,8 +2734,8 @@ STATIC_INLINE void gc_mark_chunk(jl_ptls_t ptls, jl_gc_markqueue_t *mq, jl_gc_ch
             uint8_t *elem_end = (uint8_t *)c->elem_end;
             size_t elsize = c->step;
             uintptr_t nptr = c->nptr;
-            gc_mark_memory8(ptls, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end,
-                           elsize, nptr);
+            gc_mark_memory8_(ptls, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end,
+                             elsize, nptr, c->shared);
             break;
         }
         case GC_ary16_chunk: {
@@ -2690,8 +2746,8 @@ STATIC_INLINE void gc_mark_chunk(jl_ptls_t ptls, jl_gc_markqueue_t *mq, jl_gc_ch
             uint16_t *elem_end = (uint16_t *)c->elem_end;
             size_t elsize = c->step;
             uintptr_t nptr = c->nptr;
-            gc_mark_memory16(ptls, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end,
-                            elsize, nptr);
+            gc_mark_memory16_(ptls, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end,
+                              elsize, nptr, c->shared);
             break;
         }
         case GC_finlist_chunk: {
@@ -3135,7 +3191,7 @@ static void gc_mark_and_steal(jl_ptls_t ptls) JL_NOTSAFEPOINT
             jl_ptls_t ptls2 = gc_all_tls_states[v];
             gc_check_ptls_of_parallel_collector_thread(ptls2);
             jl_gc_markqueue_t *mq2 = &ptls2->gc_tls.mark_queue;
-            new_obj = gc_ptr_queue_steal_from(mq2);
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq2);
             if (new_obj != NULL)
                 goto mark;
         }
@@ -3144,12 +3200,13 @@ static void gc_mark_and_steal(jl_ptls_t ptls) JL_NOTSAFEPOINT
             jl_ptls_t ptls2 = gc_all_tls_states[i];
             gc_check_ptls_of_parallel_collector_thread(ptls2);
             jl_gc_markqueue_t *mq2 = &ptls2->gc_tls.mark_queue;
-            new_obj = gc_ptr_queue_steal_from(mq2);
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq2);
             if (new_obj != NULL)
                 goto mark;
         }
         // Try to steal pointer from initiator thread
-        new_obj = gc_ptr_queue_steal_from(mq_initiator);
+        if (mq_initiator != mq)
+            new_obj = gc_ptr_queue_steal_batch_from(mq, mq_initiator);
         if (new_obj != NULL)
             goto mark;
     }
@@ -4032,15 +4089,29 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
     }
 
-#ifdef __GLIBC__
+#if defined(__GLIBC__) || defined(MIMALLOC_ENABLED)
     if (sweep_full) {
         // issue #30653
         // empirically, the malloc runaway seemed to occur within a growth gap
         // of about 20-25%
         if (jl_maxrss() > (last_trim_maxrss/4)*5) {
-            malloc_trim(0);
+#ifdef MIMALLOC_ENABLED
+            mi_collect(true);
+            last_mi_collect_time = gc_end_time;
+#endif
+#ifdef __GLIBC__
+            malloc_trim(0); // for the counted allocators (`jl_malloc` etc.)
+#endif
             last_trim_maxrss = jl_maxrss();
         }
+    }
+#endif
+#ifdef MIMALLOC_ENABLED
+    // mimalloc otherwise only checks for freed memory whose purge delay has expired every so
+    // many slow-path allocations, so a burst of frees could stay resident.
+    if (gc_end_time - last_mi_collect_time > 1000000000) {
+        mi_collect(false);
+        last_mi_collect_time = gc_end_time;
     }
 #endif
 
@@ -4356,6 +4427,7 @@ void jl_parallel_gc_threadfun(void *arg)
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     JL_GC_PROMISE_ROOTED(ct);
+    jl_gc_init_thread_malloc();
     (void)jl_atomic_fetch_add_relaxed(&n_threads_running, -1);
     // wait for all threads
     jl_gc_state_set(ptls, JL_GC_PARALLEL_COLLECTOR_THREAD, JL_GC_STATE_UNSAFE);
@@ -4397,6 +4469,7 @@ void jl_concurrent_gc_threadfun(void *arg)
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     JL_GC_PROMISE_ROOTED(ct);
+    jl_gc_init_thread_malloc();
     (void)jl_atomic_fetch_add_relaxed(&n_threads_running, -1);
     // wait for all threads
     jl_gc_state_set(ptls, JL_GC_CONCURRENT_COLLECTOR_THREAD, JL_GC_STATE_UNSAFE);
@@ -4415,6 +4488,7 @@ void jl_concurrent_gc_threadfun(void *arg)
 // System-wide initializations
 void jl_gc_init(void)
 {
+    jl_gc_init_malloc();
     JL_MUTEX_INIT(&heapsnapshot_lock, "heapsnapshot_lock");
     JL_MUTEX_INIT(&finalizers_lock, "finalizers_lock");
     JL_MUTEX_INIT(&image_remset_lock, "image_remset_lock");
@@ -4576,7 +4650,8 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 
 // allocating blocks for Arrays and Strings
 
-JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+// with `flags`, a large block may start past its allocation, see `jl_gc_malloc_genericmemory_data`
+static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     maybe_collect(ptls);
@@ -4588,15 +4663,27 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
 #endif
+    size_t offs = 0;
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
         if (allocsz >= 1u<<18u) {
-            b = malloc_page_align(allocsz);
-            if (jl_hugepage_size > 0) {
+            if (flags != NULL) {
+                // stagger the start so that equal-size buffers do not share their low address bits
+                // an odd number of cache lines visits every offset in the page
+                // the thread id keeps threads that allocate in step apart
+                size_t n = ptls->gc_tls_common.heap.large_malloc_count++ + (size_t)ptls->tid;
+                offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
+                if (allocsz + offs < allocsz)
+                    jl_throw(jl_memory_exception);
+            }
+            b = malloc_page_align(allocsz + offs);
+            if (b != NULL && jl_hugepage_size > 0) {
+                // decided on the size without the offset, so that it does not depend on the offset
                 size_t leftover = jl_hugepage_size - (allocsz % jl_hugepage_size);
                 if ((leftover <= allocsz / 4) || (leftover == jl_hugepage_size))  // limit fragmentation
-                    madvise(b, allocsz, MADV_HUGEPAGE);
+                    madvise(b, allocsz + offs, MADV_HUGEPAGE);
             }
+            allocsz += offs;
         }
         else {
             b = malloc_cache_align(allocsz);
@@ -4620,7 +4707,19 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     errno = last_errno;
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
-    return b;
+    if (flags != NULL)
+        *flags = GC_MALLOCD_ALIGNED | (offs ? GC_MALLOCD_OFFSET : 0);
+    return (char*)b + offs;
+}
+
+JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+{
+    return gc_managed_malloc(sz, NULL);
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    return gc_managed_malloc(sz, flags);
 }
 
 // Perm gen allocator

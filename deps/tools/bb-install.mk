@@ -1,7 +1,13 @@
 # Appends OS versions to the OS component of a triplet:
 #   $(call bb_triplet_add_os_version,x86_64-apple-darwin-libgfortran5,darwin=20 freebsd=14.1)
 # gives `x86_64-apple-darwin20-libgfortran5`.  Triplets whose OS is not listed are unchanged.
-bb_triplet_add_os_version = $(subst $(SPACE),-,$(foreach w,$(subst -,$(SPACE),$1),$(w)$(patsubst $(w)=%,%,$(filter $(w)=%,$2))))
+# An entry may be restricted to one architecture by prefixing it with the
+# architecture; such an entry takes precedence over one without architecture:
+#   $(call bb_triplet_add_os_version,x86_64-apple-darwin,x86_64-darwin=14 darwin=20)
+# gives `x86_64-apple-darwin14`, while `aarch64-apple-darwin` becomes `aarch64-apple-darwin20`.
+bb_triplet_add_os_version = $(subst $(SPACE),-,$(foreach w,$(subst -,$(SPACE),$1),$(w)$(call bb_os_version,$(firstword $(subst -,$(SPACE),$1)),$(w),$2)))
+# $(call bb_os_version,arch,os,entries): the OS version listed for `arch-os`, else for `os`
+bb_os_version = $(or $(patsubst $1-$2=%,%,$(filter $1-$2=%,$3)),$(patsubst $2=%,%,$(filter $2=%,$3)))
 
 #$(call bb-install, \
 #    1 target, \               # name (lowercase)
@@ -38,7 +44,8 @@ $(2)_JLL_TAGS ?=
 # JLLs built with BinaryBuilder2 carry the OS version in the macOS and FreeBSD
 # triplets of their tarball names (e.g. `aarch64-apple-darwin20`).  Such JLLs
 # list the OS versions they were built against in their `.version` file, e.g.
-# `ZLIB_JLL_OS_VERSIONS := darwin=20 freebsd=14.1`.
+# `ZLIB_JLL_OS_VERSIONS := darwin=20 freebsd=14.1`.  An entry such as
+# `x86_64-darwin=14` applies to one architecture only.
 $(2)_JLL_OS_VERSIONS ?=
 
 $(2)_BB_TRIPLET := $$($$(TRIPLET_VAR))

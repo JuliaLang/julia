@@ -27,7 +27,7 @@ const _lowering_world = Ref{UInt}(0)
     return invokelatest(f, args...)
 end
 
-function __interpolate_syntax(st::SyntaxTree, depth, @nospecialize(vals), val_i)
+function __interpolate_syntax(st::SyntaxTree, depth, vals::Core.SimpleVector, val_i)
     is_leaf(st) && return st
     k = head(st)
     inner_depth = k == :syntaxquote ? depth + 1 :
@@ -35,10 +35,10 @@ function __interpolate_syntax(st::SyntaxTree, depth, @nospecialize(vals), val_i)
     cs_out = SyntaxList()
     for c in children(st)
         if head(c) == :syntaxunquote && inner_depth == 0
-            tup = vals[val_i[] += 1]::Tuple
+            sv = vals[val_i[] += 1]::Core.SimpleVector
             @jl_assert numchildren(c) == 1 st
-            @jl_assert head(c[1]) === :... || length(tup) == 1 st
-            for v in tup
+            @jl_assert head(c[1]) === :... || length(sv) == 1 st
+            for v in sv
                 v2 = !(v isa SyntaxTree) ? expr_to_est(v, c) : v
                 push!(cs_out, v2)
             end
@@ -48,76 +48,20 @@ function __interpolate_syntax(st::SyntaxTree, depth, @nospecialize(vals), val_i)
     end
     @mknode(st; children=cs_out)
 end
-function _interpolate_syntax(st::SyntaxTree, @nospecialize(vals::Tuple))
-    # TODO: copy probably not required if immutable
-    st = mktree(st)
+function _interpolate_syntax(st::SyntaxTree, vals::Core.SimpleVector)
     val_i = Ref(0)
     out = __interpolate_syntax((@ast _ st [:none st]), 0, vals, val_i)
     @jl_assert val_i[] == length(vals) st
     @jl_assert numchildren(out) == 1 st
     out[1]
 end
-@noinline function interpolate_syntax(st::SyntaxTree, @nospecialize(vals...))
+@noinline function interpolate_syntax(st::SyntaxTree, vals::Core.SimpleVector)
     return __script_exit_invoke_in_lowering_world(
         _interpolate_syntax, st, vals)::SyntaxTree
 end
 
-#--------------------------------------------------
-# Functions called by closure conversion
-function eval_closure_type(mod::Module, closure_type_name::Symbol,
-                           capt_sp, field_names, field_is_box,
-                           field_is_nospec=nothing)
-    type_params = Core.TypeVar[]
-    field_types = []
-    for name in capt_sp
-        push!(type_params, Core.TypeVar(name))
-    end
-    for (i, (name, isbox)) in enumerate(zip(field_names, field_is_box))
-        if isbox
-            push!(field_types, Core.Box)
-        elseif !isnothing(field_is_nospec) && field_is_nospec[i]
-            push!(field_types, Any)
-        else
-            T = Core.TypeVar(Symbol(name, "_type"))
-            push!(type_params, T)
-            push!(field_types, T)
-        end
-    end
-    type = Core._structtype(mod, closure_type_name,
-                            Core.svec(type_params...),
-                            Core.svec(field_names...),
-                            Core.svec(),
-                            false,
-                            length(field_names))
-    Core._setsuper!(type, Core.Function)
-    Core.declare_const(mod, closure_type_name, type)
-    Core._typebody!(type, Core.svec(field_types...))
-    type
-end
-
-# Interpolate captured local variables into the CodeInfo for a global method
-function replace_captured_locals(ci_in::Core.CodeInfo, locals::Core.SimpleVector)
-    ci = copy(ci_in)
-    for (i, ex) in enumerate(ci.code)
-        ci.code[i] = _replace_captured_locals(ex, locals)
-    end
-    ci
-end
-function _replace_captured_locals(@nospecialize(e), locals)
-    if e isa Expr
-        if e.head === :captured_local
-            v = locals[e.args[1]::Int]
-            isa_lowering_ast_node(v) ? QuoteNode(v) : v
-        else
-            # could possibly limit to foreigncall
-            Expr(e.head, Any[_replace_captured_locals(a, locals) for a in e.args]...)
-        end
-    elseif e isa QuoteNode
-        QuoteNode(_replace_captured_locals(e.value, locals))
-    else
-        e
-    end
-end
+generated_assert_syntax(@nospecialize(x)) = x isa Syntax ? x :
+    throw(ErrorException("""expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
 
 #--------------------------------------------------
 # Functions which create modules or mutate their bindings
@@ -260,15 +204,12 @@ end
 function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Method,
                                sc::SyntaxContext, __module__::Module,
                                world::UInt, @nospecialize(ex0))
-    if ex0 isa Expr
-        ex0 = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
-    end
-    # TODO: the above is possible with interpolated `return`, matching flisp,
-    # but we want to throw an error like below
+    # As with macros, a generator must return `Syntax` when >=JL_NEW_EDITION.
+    # This is usually caught earlier, but explicit `return` reaches this.
     if !(ex0 isa SyntaxTree)
-        ex0 isa Expr && throw(LoweringError(
-            ex0, "implicit expr->syntaxtree: may later be allowed, but is probably a mistake today"))
-        ex0 = expr_to_est(ex0, g.srcref, sc)
+        est = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
+        is_flisp_compat(sc) || throw(LoweringError(est, """expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
+        ex0 = est
     end
 
     @jl_assert base_layer(sc).mod == __module__ ex0
@@ -374,20 +315,19 @@ function is_defined_and_owned_global(mod, name, world::UInt=Base.get_world_count
     return _invoke_in_world(world, Base.binding_kind, mod, name) === Base.PARTITION_KIND_GLOBAL
 end
 
-function lookup_method_instance(@nospecialize(func), args::Vector{Any}, world::Integer)
-    allargs = Any[func]
-    append!(allargs, args)
-    mi = @ccall jl_method_lookup(allargs::Ptr{Any}, length(allargs)::Csize_t,
-                                 world::Csize_t)::Ptr{Cvoid}
-    return mi == C_NULL ? nothing : unsafe_pointer_to_objref(mi)
-end
-
-# Like `Base.methods()` but with world age support
-function methods_in_world(func, arg_sig, world, err_ex)
+function macro_method(func, arg_sig, world, err_ex)
+    if world == typemax(UInt)
+        world = ccall(:jl_is_in_pure_context, Int8, ()) != 0 ?
+            # wrong, terrible hack, see #65558
+            Core._call_in_world_total(typemax(UInt), Base.tls_world_age) :
+            # still reached by Meta.lower and others; TODO deprecate
+            world = Base.get_world_counter()
+    end
     out = Base._methods(func, arg_sig, -1, world)
     @jl_assert(out isa Vector{Any},
                (err_ex, string(
                    "Base._methods returned non-vector;",
                    " bad world age provided? (", world, ")")))
     out::Vector{Any}
+    isempty(out) ? nothing : (out[1]::Core.MethodMatch).method
 end

@@ -64,7 +64,6 @@ struct JLOptions
     hard_heap_limit::UInt64
     heap_target_increment::UInt64
     trace_compile_timing::Int8
-    trim::Int8
     trace_eval::Int8
     task_metrics::Int8
     timeout_for_safepoint_straggler_s::Int16

@@ -587,7 +587,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
             if arg == 0
                 buf[newpos] = UInt8('0')
                 newpos += 1
-                if prec > 0
+                if prec > 0 || hash
                     buf[newpos] = UInt8('.')
                     newpos += 1
                     while prec > 0

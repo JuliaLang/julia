@@ -1547,6 +1547,19 @@ end
 
 Experimental.register_error_hint(methods_on_iterable, MethodError)
 
+function transpose_adjoint_hint_handler(io, ex, arg_types, kwargs)
+    @nospecialize
+    f = ex.f
+    if (f === transpose || f === adjoint) && length(arg_types) == 1 && !(arg_types[1] <: AbstractArray)
+        fname = f === transpose ? "transpose" : "adjoint"
+        print(io, "\n$fname is a linear-algebra operation that applies recursively to elements.")
+        print(io, "\nTo permute dimensions of an array, use permutedims.")
+    end
+    nothing
+end
+
+Experimental.register_error_hint(transpose_adjoint_hint_handler, MethodError)
+
 # Display a hint in case the user tries to access non-member fields of container type datastructures
 function fielderror_dict_hint_handler(io, exc)
     @nospecialize
@@ -1629,7 +1642,7 @@ function UndefVarError_hint(io::IO, ex::UndefVarError)
                 "importing it from a particular module, or qualifying the name ",
                 "with the module it should come from.")
             elseif is_some_explicit_imported(kind)
-                print(io, "\nSuggestion: this global was defined as `$(partition_restriction(bpart).globalref)` but not assigned a value.")
+                print(io, "\nSuggestion: this global was imported from `$(partition_restriction(bpart).globalref)` but not assigned a value.")
             elseif kind === PARTITION_KIND_BACKDATED_CONST
                 print(io, "\nSuggestion: define the const at top-level before running function that uses it (stricter Julia v1.12+ rule).")
             end

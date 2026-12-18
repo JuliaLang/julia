@@ -111,6 +111,7 @@ end
 
         # clamp should not allocate a BigInt for typemax(Int16)
         let x = big(2) ^ 100
+            clamp(x, Int16) # the first call looks up GMP's functions, which can allocate
             @test (@allocated clamp(x, Int16)) == 0
         end
 
@@ -1701,6 +1702,15 @@ end
     # two cases where we have observed > 1 ULP in the past
     @test 0.0013653274095082324^-97.60372292227069 == 4.088393948750035e279
     @test 8.758520413376658e-5^70.55863059215994 == 5.052076767078296e-287
+
+    # exponents 1 and 2 give the same result as a literal exponent
+    for x in (2.2375022193600617e-154, -2.1095373229726e-154, 1.7900017754880494e-153,
+              0.1, -3.0, floatmin(), floatmax(), 5.0e-324, 0.0, -0.0, Inf, -Inf),
+        I in (Int8, Int64, UInt, BigInt)
+        @test x^I(1) === x
+        @test x^I(2) === x * x
+    end
+    @test isnan(NaN^Int(1)) && isnan(NaN^Int(2))
 
     # issue #53881
     c53881 = 2.2844135865398217e222 # check correctness within 2 ULPs

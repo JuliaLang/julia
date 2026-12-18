@@ -111,6 +111,16 @@ Base.setproperty!(t::T1234321, ::Symbol, ::Symbol) = "foo"
 # Make sure `do` block works with `@code_...` macros
 @test (@code_typed map(1:1) do x; x; end).second == Vector{Int}
 @test (@code_typed open(`cat`; read=true) do _; 1; end).second == Int
+do_kw(g::Function, x::Int; k::Int=0) = :function_first
+do_kw(x::Int, g::Function; k::Int=0) = 0
+let m = @which do_kw(identity, 10; k=1)
+    @test (@which do_kw(10, k=1) do y; y; end) === m
+    @test (@which do_kw(10, k=1;) do y; y; end) === m
+    @test (@which do_kw(10; k=1) do y; y; end) === m
+    @test (@which do_kw(10; (k=1,)...) do y; y; end) === m
+    @test (@which do_kw(10) do y; y; end) === @which do_kw(identity, 10)
+    @test (@code_typed do_kw(10, k=1) do y; y; end).second == Symbol
+end
 
 module ImportIntrinsics15819
 # Make sure changing the lookup path of an intrinsic doesn't break
@@ -551,7 +561,7 @@ end
 
 # manually generate a broken function, which will break codegen
 # and make sure Julia doesn't crash (when using a non-asserts build)
-is_asserts() = ccall(:jl_is_assertsbuild, Cint, ()) == 1
+is_asserts() = !iszero(ccall(:jl_is_assertsbuild, Int8, ()))
 if !is_asserts()
 @eval @noinline Base.@constprop :none f_broken_code() = 0
 let m = which(f_broken_code, ())
@@ -598,10 +608,8 @@ let errf = tempname(),
                 Internal error: encountered unexpected error during compilation of f_broken_code:
                 ErrorException(\"unsupported or misplaced expression \\\"invalid\\\" in function f_broken_code\")
                 """, errstr) context=errstr
-            @test occursin("""\nlater
-                Internal error: encountered unexpected error during compilation of f_broken_code:
-                ErrorException(\"unsupported or misplaced expression \\\"invalid\\\" in function f_broken_code\")
-                """, errstr) context=errstr
+            # `g_broken_code` might not call `h_broken_code`, so that is compiled only if it does
+            @test occursin("\nlater\nend\n", errstr) context=errstr
             @test endswith(errstr, "\nend\n") context=errstr
         end
         rm(errf)
@@ -1419,7 +1427,12 @@ const _interactiveutils_some_var_ = 0
         run(pipeline(`$(Base.julia_cmd()) --startup-file=no --trace-compile=$path -e $script`, stderr=devnull))
         read(path, String)
     end
-    recompiled = filter(l -> occursin("# recompile", l) && occursin("Base.Compiler.", l), split(trace, '\n'))
+    # Printing the code (`Base.Compiler.IRShow`) runs in the current world, so what the
+    # definitions invalidated in it is compiled again: only the compiler itself must not be
+    recompiled = filter(split(trace, '\n')) do l
+        occursin("# recompile", l) && occursin("Base.Compiler.", l) &&
+            !occursin(r"^precompile\(Tuple\{(typeof\()?Base\.Compiler\.IRShow\.", l)
+    end
     @test isempty(recompiled)
 end
 

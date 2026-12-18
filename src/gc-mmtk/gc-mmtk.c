@@ -77,6 +77,7 @@ static small_arraylist_t orphaned_weak_processing_list;
 static uv_mutex_t orphaned_weak_processing_lock;
 
 void jl_gc_init(void) {
+    jl_gc_init_malloc();
     // TODO: use jl_options.heap_size_hint to set MMTk's fixed heap size? (see issue: https://github.com/mmtk/mmtk-julia/issues/167)
     JL_MUTEX_INIT(&finalizers_lock, "finalizers_lock");
 
@@ -881,6 +882,7 @@ JL_DLLEXPORT void jl_gc_sweep_weak_processing(void) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT void jl_gc_mmtk_sweep_malloced_memory(void) JL_NOTSAFEPOINT
 {
+    jl_gc_init_thread_malloc();
     void* iter = mmtk_new_mutator_iterator();
     jl_ptls_t ptls2 = (jl_ptls_t)mmtk_get_next_mutator_tls(iter);
     while(ptls2 != NULL) {
@@ -889,12 +891,12 @@ JL_DLLEXPORT void jl_gc_mmtk_sweep_malloced_memory(void) JL_NOTSAFEPOINT
         void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
         // filter without preserving order
         while (n < l) {
-            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
             if (mmtk_is_live_object(m)) {
                 n++;
             }
             else {
-                int isaligned = (uintptr_t)lst[n] & 1;
+                int isaligned = (uintptr_t)lst[n] & GC_MALLOCD_ALIGNED;
                 jl_gc_free_memory(m, isaligned);
                 l--;
                 lst[n] = lst[l];
@@ -1080,7 +1082,7 @@ JL_DLLEXPORT size_t jl_gc_genericmemory_how(void *arg) JL_NOTSAFEPOINT
 JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *value)
 {
     jl_weakref_t *wr = (jl_weakref_t*)jl_gc_alloc(ptls, sizeof(void*), jl_weakref_type);
-    wr->value = value;  // NOTE: wb not needed here
+    jl_atomic_store_relaxed(&wr->value, value);  // NOTE: wb not needed here
     mmtk_add_weak_candidate(wr);
     return wr;
 }
@@ -1417,6 +1419,12 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
     return b;
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    *flags = GC_MALLOCD_ALIGNED;
+    return jl_gc_managed_malloc(sz);
 }
 
 void jl_gc_notify_image_load(const char* img_data, size_t len)

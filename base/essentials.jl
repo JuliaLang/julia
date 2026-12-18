@@ -14,9 +14,9 @@ length(t::AbstractArray) = (@inline; prod(size(t)))
 size(a::GenericMemory) = (getfield(a, :length),)
 throw_boundserror(A) = (@noinline; throw(BoundsError(A, ())))
 throw_boundserror(A, I) = (@noinline; throw(BoundsError(A, I)))
-throw_boundserror(A, i1, i2, I...) = (@noinline; throw(BoundsError(A, (i1, i2, I...))))
+throw_boundserror(A, i1, i2, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, i2, I...))))
 _throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
-_throw_boundserror_indices(A, i1, I...) = (@noinline; throw(BoundsError(A, (i1, I...))))
+_throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
 
 # multidimensional getindex will be defined later on
 
@@ -821,6 +821,9 @@ function reinterpret(::Type{Out}, x) where {Out}
     # only available when Base is fully loaded.
     return _reinterpret(Out, x)
 end
+
+# Avoid unintentional specialization for widened `x::Function`.
+reinterpret(::Type{Int32}, x::Core.IntrinsicFunction) = bitcast(Int32, x)
 
 """
     sizeof(T::DataType)

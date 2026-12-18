@@ -291,9 +291,7 @@ typedef struct _jl_tls_states_t {
     // Saved exception for previous *external* API call or NULL if cleared.
     // Access via jl_exception_occurred().
     struct _jl_value_t *previous_exception;
-#ifdef _OS_DARWIN_
     jl_jmp_buf *volatile safe_restore;
-#endif
 
     // currently-held locks, to be released when an exception is thrown
     small_arraylist_t locks;
@@ -310,6 +308,8 @@ typedef struct _jl_tls_states_t {
 #ifdef JL_LIBRARY_EXPORTS
     uv_mutex_t sleep_lock;
     uv_cond_t wake_signal;
+    // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
+    _Atomic(int8_t) sleep_parked;
 #endif
 } jl_tls_states_t;
 

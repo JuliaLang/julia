@@ -100,13 +100,41 @@ end
 # in the case multiple pushmeta!-based macros are combined
 @attach_meta 40 @attach_meta 41 @attach_meta 42 dummy_multi() = return nothing
 let ast = only(code_lowered(dummy_multi, Tuple{}))
-    @test filter(x -> Meta.isexpr(x, :meta), ast.code) == [Expr(:meta, :test40, :test41, :test42)]
+    @test filter(x -> Meta.isexpr(x, :meta), ast.code) ==
+        [Expr(:meta, :test40), Expr(:meta, :test41), Expr(:meta, :test42)]
     body = Expr(:block)
     body.args = ast.code
     @test popmeta!(body, :test40) == (true, [])
     @test popmeta!(body, :test41) == (true, [])
     @test popmeta!(body, :test42) == (true, [])
     @test popmeta!(body, :nonexistent) == (false, [])
+end
+
+# pushmeta! does not add to a meta expression that is already in the body:
+# the arguments of that expression can have a meaning of their own
+let ex = Base.pushmeta!(:(function f(x); $(Expr(:meta, :nospecialize)); x; end), :inline)
+    @test filter(x -> Meta.isexpr(x, :meta), ex.args[2].args) ==
+        [Expr(:meta, :nospecialize), Expr(:meta, :inline)]
+end
+function meta_generated_only end
+@eval Base.@assume_effects :nothrow function meta_generated_only()
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, identity))
+end
+let m = only(methods(meta_generated_only))
+    @test isdefined(m, :generator)
+    @test !isdefined(m, :source) # `generated_only` was seen
+    @test m.purity === Base.encode_effects_override(Base.EffectsOverride(nothrow=true))
+end
+function meta_generated end
+@eval Base.@assume_effects :nothrow function meta_generated()
+    $(Expr(:meta, :generated, identity))
+    $(Expr(:meta, :generated_only))
+end
+let m = only(methods(meta_generated))
+    @test isdefined(m, :generator)
+    @test !isdefined(m, :source)
+    @test m.purity === Base.encode_effects_override(Base.EffectsOverride(nothrow=true))
 end
 
 # tests to fully cover functions in base/meta.jl

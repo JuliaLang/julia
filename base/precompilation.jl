@@ -266,9 +266,13 @@ Base.@kwdef mutable struct PrecompileSession
     ext_to_parent::Dict{PkgId, PkgId}
     parent_to_exts::Dict{PkgId, Vector{PkgId}}
     triggers::Dict{PkgId, Vector{PkgId}}
+    loadable::Dict{PkgId, Vector{PkgId}}
+    extensions::Dict{PkgId, Vector{Pair{String, Vector{PkgId}}}}
+    env_path::String # the environment the graph was built from, or "" if there are several
     project_deps::Vector{PkgId}
     serial_deps::Vector{PkgId}
     circular_deps::Vector{PkgId}
+    unforced::Set{PkgId} = Set{PkgId}() # added only for an extension that a request triggers
 
     # Progress counters and flags
     n_done::Int                            = 0
@@ -289,6 +293,7 @@ Base.@kwdef mutable struct PrecompileSession
     was_processed::Dict{PkgConfig, Base.Event}
     stale_cache::Dict{StaleCacheKey, Bool}         = Dict{StaleCacheKey,Bool}()
     cachepath_cache::Dict{PkgId, Vector{String}}   = Dict{PkgId,Vector{String}}()
+    sourcespecs::Dict{PkgId, Union{Nothing,Base.PkgLoadSpec}} = Dict{PkgId,Union{Nothing,Base.PkgLoadSpec}}()
     # cache files accepted without reading them, because their checksums passed earlier in this process
     unverified::Set{String}                        = Set{String}()
     pkg_queue::Vector{PkgConfig}                   = PkgConfig[]
@@ -739,14 +744,6 @@ function ExplicitEnv(envpath::String)
     sizehint!(weakdeps_expanded, length(deps))
     sizehint!(extensions_expanded, length(deps))
 
-    if proj_name !== nothing && proj_uuid !== nothing
-        deps_expanded[proj_uuid] = filter!(!=(proj_uuid), collect(values(project_deps)))
-        extensions_expanded[proj_uuid] = project_extensions
-        path = get(project_d, "path", nothing)::Union{String, Nothing}
-        entry_point = path !== nothing ? path : dirname(envpath)
-        lookup_strategy[proj_uuid] = entry_point
-    end
-
     for key in ["deps", "weakdeps"]
         d = key == "deps" ? deps :
             key == "weakdeps" ? weakdeps :
@@ -774,16 +771,31 @@ function ExplicitEnv(envpath::String)
     end
 
     for (pkg, exts) in extensions
+        # a trigger names one of the package's own dependencies, which matters when a name is not unique
+        own = Dict{String, UUID}()
+        for d in (weakdeps_expanded, deps_expanded), uuid in get(Vector{UUID}, d, pkg)
+            own[names[uuid]] = uuid
+        end
         exts_expanded = Dict{String, Vector{UUID}}()
         for (ext, triggers) in exts
             triggers_expanded = UUID[]
             sizehint!(triggers_expanded, length(triggers))
             for trigger in triggers
-                push!(triggers_expanded, name_to_uuid[trigger])
+                push!(triggers_expanded, get(() -> name_to_uuid[trigger], own, trigger))
             end
             exts_expanded[ext] = triggers_expanded
         end
         extensions_expanded[pkg] = exts_expanded
+    end
+
+    # Loading takes the project's dependencies and extensions from its own file, also when
+    # the manifest has an entry for it, as it does for a workspace member.
+    if proj_name !== nothing && proj_uuid !== nothing
+        deps_expanded[proj_uuid] = filter!(!=(proj_uuid), collect(values(project_deps)))
+        extensions_expanded[proj_uuid] = project_extensions
+        path = get(project_d, "path", nothing)::Union{String, Nothing}
+        entry_point = path !== nothing ? path : dirname(envpath)
+        lookup_strategy[proj_uuid] = entry_point
     end
 
     fixup_stdlib_deps!(deps_expanded, weakdeps_expanded, extensions_expanded, names, lookup_strategy)
@@ -901,9 +913,13 @@ function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID,
             push!(pkg_weakdeps, dep_uuid)
             get!(names, dep_uuid, dep_name)
         end
-        pkg_extensions = get!(Dict{String, Vector{UUID}}, extensions, uuid)
+        # The extensions are those of the copy that gets loaded: the manifest's for a path or
+        # an installed tree, and the ones listed here for the stdlib itself.
+        strategy = lookup_strategy[uuid]
+        strategy isa String && continue
+        strategy isa SHA1 && Base.find_installed_tree(PkgId(uuid, name), strategy) !== nothing && continue
+        pkg_extensions = empty!(get!(Dict{String, Vector{UUID}}, extensions, uuid))
         for (ext, triggers) in project_extensions
-            haskey(pkg_extensions, ext) && continue
             triggers = triggers isa String ? [triggers] : triggers::Vector{String}
             trigger_uuids = UUID[]
             for trigger in triggers
@@ -1026,12 +1042,15 @@ function visit_indirect_deps!(direct_deps::Dict{PkgId, Vector{PkgId}}, visited::
 end
 
 # Build dependency graph from an ExplicitEnv.
-# Returns a NamedTuple of (direct_deps, ext_to_parent, parent_to_exts, triggers, project_deps, serial_deps).
+# Returns a NamedTuple of (direct_deps, ext_to_parent, parent_to_exts, triggers, loadable, extensions, project_deps, serial_deps).
 function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, requested_pkgids::Vector{PkgId})
     direct_deps = Dict{PkgId, Vector{PkgId}}()
     parent_to_exts = Dict{PkgId, Vector{PkgId}}()
     ext_to_parent = Dict{PkgId, PkgId}()
     triggers = Dict{PkgId, Vector{PkgId}}()
+    # What code loading resolves for each node, which workers are handed instead of looking it up:
+    loadable = Dict{PkgId, Vector{PkgId}}() # the packages it may load by name
+    extensions = Dict{PkgId, Vector{Pair{String, Vector{PkgId}}}}() # all its extensions and their triggers
 
     # Determine which packages to consider for precompilation by walking
     # transitive dependencies from the appropriate roots.
@@ -1047,10 +1066,15 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
         pkg = PkgId(dep, env.names[dep])
         Base.in_sysimage(pkg) && continue
         deps = [PkgId(x, env.names[x]) for x in env.deps[dep]]
+        # a name is the first dependency listed with it, as in the manifest
+        loadable[pkg] = unique(d -> d.name, deps)
         direct_deps[pkg] = filter!(!Base.in_sysimage, deps)
+        extensions[pkg] = Pair{String, Vector{PkgId}}[]
         for (ext_name, trigger_uuids) in get(Dict{String, Vector{UUID}}, env.extensions, dep)
             ext_uuid = Base.uuid5(pkg.uuid, ext_name)
             ext = PkgId(ext_uuid, ext_name)
+            ext_triggers = PkgId[PkgId(x, env.names[x]) for x in trigger_uuids]
+            push!(extensions[pkg], ext_name => ext_triggers)
             triggers[ext] = PkgId[pkg]
             all_triggers_available = true
             for trigger_uuid in trigger_uuids
@@ -1064,6 +1088,9 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
             end
             all_triggers_available || continue
             ext_to_parent[ext] = pkg
+            # an extension may load its parent, its triggers, and what its parent may load
+            loadable[ext] = unique(d -> d.name, PkgId[pkg; ext_triggers; loadable[pkg]])
+            extensions[ext] = Pair{String, Vector{PkgId}}[]
             direct_deps[ext] = filter(!Base.in_sysimage, triggers[ext])
             if !haskey(parent_to_exts, pkg)
                 parent_to_exts[pkg] = PkgId[ext]
@@ -1145,7 +1172,7 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
         end
     end
 
-    return (; direct_deps, ext_to_parent, parent_to_exts, triggers, project_deps, serial_deps)
+    return (; direct_deps, ext_to_parent, parent_to_exts, triggers, loadable, extensions, project_deps, serial_deps)
 end
 
 # Detect circular dependencies and notify their Events so waiting tasks can skip them.
@@ -1173,7 +1200,8 @@ end
 
 # Filter the dependency graph to only include requested packages and their transitive deps.
 # Returns true if the graph became empty (caller should return early).
-function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgids)
+function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgids, triggered_exts::Bool,
+                           unforced::Set{PkgId}=Set{PkgId}())
     isempty(pkg_names) && return false
     keep = Set{PkgId}()
     for dep_pkgid in keys(direct_deps)
@@ -1188,19 +1216,71 @@ function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgi
             collect_all_deps(direct_deps, requested_pkgid, keep)
         end
     end
+    triggered = PkgId[]
     for ext in keys(ext_to_parent)
         if issubset(collect_all_deps(direct_deps, ext), keep)
             push!(keep, ext)
+        elseif triggered_exts && any(in(keep), direct_deps[ext])
+            push!(triggered, ext)
+        end
+    end
+    # build an extension that a requested package triggers in another package only if that
+    # package and the other triggers are precompiled, as then the package is likely in use
+    if !isempty(triggered)
+        outside = unique!(PkgId[dep for ext in triggered for dep in direct_deps[ext] if !(dep in keep)])
+        precompiled = Dict(zip(outside, Base.isprecompiled(outside; ignore_loaded=true)))
+        # an extension with fewer triggers goes first, as one with more can depend on it
+        sort!(triggered, by = ext -> length(direct_deps[ext]))
+        for ext in triggered
+            if all(dep -> dep in keep || precompiled[dep], direct_deps[ext])
+                push!(keep, ext)
+                # these are precompiled already, so `force` leaves them alone
+                added = setdiff!(collect_all_deps(direct_deps, ext), keep)
+                union!(keep, added)
+                union!(unforced, added)
+            end
         end
     end
     filter!(d->in(first(d), keep), direct_deps)
     return isempty(direct_deps)
 end
 
-# Include only cache files that are ready for workers.
-function preresolved_snapshot(s::PrecompileSession)
-    paths = @lock s.cache_lock Pair{Base.PkgId,String}[k => first(v) for (k, v) in s.cachepath_cache if !isempty(v)]
-    return filter!(kv -> checked_now!(s, kv.second), paths)
+# What this session resolved for everything a worker precompiling `pkg` may load, so that
+# the worker does not look any of it up again. The dependencies of `pkg` are done by now.
+function preresolved_closure(s::PrecompileSession, pkg::PkgId)
+    load_path = Base.load_path()
+    # the graph only says what the environment it was built from resolves
+    resolved = !isempty(load_path) && abspath(load_path[1]) == s.env_path
+    nodes = PkgId[pkg]
+    seen = Set{PkgId}(nodes)
+    loadable = Vector{PkgId}[]
+    extensions = Union{Nothing, Vector{Pair{String, Vector{PkgId}}}}[]
+    @lock s.print_lock begin # the drainer extends the graph under this lock
+        i = 0
+        while i < length(nodes)
+            node = nodes[i += 1]
+            for dep in get(Vector{PkgId}, s.direct_deps, node)
+                dep in seen && continue
+                push!(seen, dep)
+                push!(nodes, dep)
+            end
+            push!(loadable, resolved ? get(Vector{PkgId}, s.loadable, node) : PkgId[])
+            push!(extensions, resolved ? get(s.extensions, node, nothing) : nothing)
+        end
+    end
+    sourcespecs = Vector{Union{Nothing, Base.PkgLoadSpec}}(nothing, length(nodes))
+    cachefiles = Vector{Union{Nothing, String}}(nothing, length(nodes))
+    @lock s.cache_lock for (i, node) in enumerate(nodes)
+        resolved && (sourcespecs[i] = get(s.sourcespecs, node, nothing))
+        freshpaths = get(s.cachepath_cache, node, nothing)
+        freshpaths === nothing || isempty(freshpaths) || (cachefiles[i] = first(freshpaths))
+    end
+    for (i, path) in enumerate(cachefiles)
+        path === nothing || checked_now!(s, path) || (cachefiles[i] = nothing)
+    end
+    return Base.PreresolvedPkg[
+        Base.PreresolvedPkg(nodes[i], loadable[i], sourcespecs[i], cachefiles[i], UInt128(0), extensions[i])
+        for i in eachindex(nodes)]
 end
 
 # Workers and loading trust these paths without checks, so check a file the scan did not read.
@@ -1222,7 +1302,8 @@ progress tracking, and various compilation configurations.
 `pkgs::Union{Vector{String}, Vector{PkgId}}`: Packages to precompile. When
 empty (default), precompiles all project dependencies. When specified,
 precompiles only the given packages and their dependencies (unless
-`manifest=true`).
+`manifest=true`), along with the extensions they trigger in other packages
+when those packages and the extensions' other triggers are already precompiled.
 
 !!! note
     Errors will only throw when precompiling the top-level dependencies, given that
@@ -2717,6 +2798,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
     batch_tasks = Task[]
     sourcespecs = Dict{PkgId,Union{Nothing,Base.PkgLoadSpec}}(pkg => Base.locate_package_load_spec(pkg) for pkg in keys(direct_deps))
     priorities = SchedulePriorities(direct_deps, sourcespecs)
+    @lock s.cache_lock merge!(s.sourcespecs, sourcespecs)
     for (pkg, deps) in direct_deps
         cachepaths = Base.find_all_in_cache_path(pkg)
         freshpaths = String[]
@@ -2758,7 +2840,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     end
                 end
                 circular = pkg in circular_deps
-                forced = s.force && !circular && (s.force_stdlibs || !is_stdlib_source(sourcespec))
+                forced = s.force && !circular && !(@lock s.print_lock pkg in s.unforced) && (s.force_stdlibs || !is_stdlib_source(sourcespec))
                 freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
                     stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
                 is_stale = forced || freshpath === nothing
@@ -2849,7 +2931,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                                 Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
                                                   flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
                                                   pid_channel=pid_ch, report_timing=true,
-                                                  preresolved=preresolved_snapshot(s))
+                                                  preresolved=preresolved_closure(s, pkg))
                             end
                         else
                             fullname = full_name(s.ext_to_parent, pkg)
@@ -2875,7 +2957,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                                 Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
                                                   flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
                                                   pid_channel=pid_ch, report_timing=true,
-                                                  preresolved=preresolved_snapshot(s))
+                                                  preresolved=preresolved_closure(s, pkg))
                             end
                         end
                         if ret isa Exception
@@ -2997,6 +3079,9 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                     merge!(s.ext_to_parent, new_graph.ext_to_parent)
                     merge!(s.parent_to_exts, new_graph.parent_to_exts)
                     merge!(s.triggers, new_graph.triggers)
+                    merge!(s.loadable, new_graph.loadable)
+                    merge!(s.extensions, new_graph.extensions)
+                    new_env.path == s.env_path || (s.env_path = "")
                     union!(s.project_deps, new_graph.project_deps)
                     union!(s.serial_deps, new_graph.serial_deps)
                     union!(s.requested_pkgids, effective_pkgids)
@@ -3010,7 +3095,9 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 end
                 new_pkg_names = String[pkg isa PkgId ? pkg.name : pkg for pkg in request.pkgs]
                 new_dd = new_graph.direct_deps
-                filter_dep_graph!(new_dd, new_pkg_names, new_graph.ext_to_parent, req_pkgids)
+                new_unforced = Set{PkgId}()
+                filter_dep_graph!(new_dd, new_pkg_names, new_graph.ext_to_parent, req_pkgids, !request._from_loading, new_unforced)
+                @lock s.print_lock union!(s.unforced, new_unforced)
                 skip_pkgs = Set{PkgId}()
                 @lock BG begin
                     for pkgid in keys(new_dd)
@@ -3411,7 +3498,8 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
 
     circular_deps = detect_circular_deps!(graph.direct_deps, graph.serial_deps, was_processed, io, graph.ext_to_parent)
 
-    if filter_dep_graph!(graph.direct_deps, pkg_names, graph.ext_to_parent, requested_pkgids)
+    unforced = Set{PkgId}()
+    if filter_dep_graph!(graph.direct_deps, pkg_names, graph.ext_to_parent, requested_pkgids, !_from_loading, unforced)
         @lock BG BG.result = ""
         return
     end
@@ -3469,8 +3557,9 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         start_loaded_modules=Set{PkgId}(keys(Base.loaded_modules)), requested_pkgids, requested_all,
         direct_deps=graph.direct_deps,
         ext_to_parent=graph.ext_to_parent, parent_to_exts=graph.parent_to_exts,
-        triggers=graph.triggers, project_deps=graph.project_deps,
-        serial_deps=graph.serial_deps, circular_deps,
+        triggers=graph.triggers, loadable=graph.loadable, extensions=graph.extensions,
+        env_path=env.path, project_deps=graph.project_deps,
+        serial_deps=graph.serial_deps, circular_deps, unforced,
         n_total=length(graph.direct_deps) * nconfigs,
         printloop_should_exit=!fancyprint, target,
         jobs, was_processed,

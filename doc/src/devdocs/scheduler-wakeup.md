@@ -134,6 +134,14 @@ wakes `io_loop_tid`. Outside a threaded region no wake is needed, since `io_loop
 waits for the iolock instead of leaving the loop to its holder, and the thread that
 ends a threaded region wakes `io_loop_tid`.
 
+When a pool thread skips `uv_run` for an iolock waiter, its unlock can run a
+finalizer that also takes the iolock. A second pool thread preparing to sleep
+can skip `uv_run` if it sees the finalizer waiting, or fail its trylock if the
+finalizer holds the lock. Without a check after the unlock, both threads could
+park with work pending. A thread that skipped `uv_run` therefore makes the same
+check as one that found the loop idle. It retries if the iolock is busy or the
+loop has work.
+
 [`IoLoopWake.tla`](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/scheduler-wakeup/IoLoopWake.tla)
 models this handoff outside threaded regions, including iolock contention and
 finalizers that take the iolock before the loop runs and after its unlock. It
@@ -147,4 +155,22 @@ counterexample:
 cd doc/src/devdocs/scheduler-wakeup
 java -cp tla2tools.jar tlc2.TLC -config IoLoopWake.cfg IoLoopWake.tla
 java -cp tla2tools.jar tlc2.TLC -config IoLoopWakeUnfixed.cfg IoLoopWake.tla
+```
+
+[`IoLoopRegion.tla`](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/scheduler-wakeup/IoLoopRegion.tla)
+models the handoff inside a threaded region, where any pool thread may run the loop
+if its trylock succeeds, with finalizers run by the unlock and a thread outside
+the thread pools that takes the iolock. Its `Check` constant selects the check a
+thread makes before parking. For the given bounds, TLC finds no `NoLostWakeup`
+violation with `IoLoopRegion.cfg`, and a counterexample with the other two, which
+decide before the unlock has run its finalizers:
+
+| Config | Check before parking |
+|:-------|:---------------------|
+| `IoLoopRegion.cfg` | after the unlock, if `uv_run` was skipped or returned 0 |
+| `IoLoopRegionUnfixed.cfg` | after the unlock, only if `uv_run` returned 0 |
+| `IoLoopRegionFlag.cfg` | none after the unlock: `uv_loop_alive` when skipping `uv_run` for a waiter, and `jl_uv_loop_unwatched` set before the unlock |
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -config IoLoopRegion.cfg IoLoopRegion.tla
 ```

@@ -29,17 +29,22 @@ import ..Rounding: Rounding,
     rounding_raw, setrounding_raw, rounds_to_nearest, rounds_away_from_zero,
     tie_breaker_is_to_even, correct_rounding_requires_increment
 
-import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, BigInt
+import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, libgcc_s, BigInt
 
 import ..FastMath.sincos_fast
 
-if Sys.iswindows()
-    const libmpfr = "libmpfr-6.dll"
-elseif Sys.isapple()
-    const libmpfr = "@rpath/libmpfr.6.dylib"
-else
-    const libmpfr = "libmpfr.so.6"
-end
+import .Base.Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
+
+const libmpfr = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libmpfr-6.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libmpfr.6.dylib")
+    else
+        BundledLazyLibraryPath("libmpfr.so.6")
+    end;
+    dependencies = Sys.iswindows() ? LazyLibrary[libgmp, libgcc_s] : LazyLibrary[libgmp]
+)
 
 # Calls that may take time proportional to their operands are `gc_safe`, so that a collection
 # does not wait for them; constant-time ones skip the GC state transitions.
@@ -47,14 +52,10 @@ end
 version() = VersionNumber(unsafe_string(@ccall libmpfr.mpfr_get_version()::Ptr{Cchar}))
 patches() = split(unsafe_string(@ccall libmpfr.mpfr_get_patches()::Ptr{Cchar}),' ')
 
-function __init__()
-    try
-        # set exponent to full range by default
-        set_emin!(get_emin_min())
-        set_emax!(get_emax_max())
-    catch ex
-        Base.showerror_nostdio(ex, "WARNING: Error during initialization of module MPFR")
-    end
+# MPFR has an exponent range for each thread, so each thread has to set the full range
+const init_exponent_range = OncePerThread{Nothing}() do
+    @ccall libmpfr.mpfr_set_emin((@ccall libmpfr.mpfr_get_emin_min()::Clong)::Clong)::Cint
+    @ccall libmpfr.mpfr_set_emax((@ccall libmpfr.mpfr_get_emax_max()::Clong)::Clong)::Cint
     nothing
 end
 
@@ -219,6 +220,7 @@ Base.cconvert(::Type{Ref{BigFloat}}, x::BigFloat) = x.d # BigFloatData is the Re
 Base.cconvert(::Type{Ref{BigFloat}}, x::Number) = convert(BigFloat, x).d # avoid default conversion to Ref(BigFloat(x))
 Base.cconvert(::Type{Ref{BigFloat}}, x::Ref{BigFloat}) = x[].d
 function Base.unsafe_convert(::Type{Ref{BigFloat}}, x::BigFloatData)
+    init_exponent_range() # here because almost every call into MPFR converts an argument
     d = getfield(x, :d)
     p = Base.unsafe_convert(Ptr{Limb}, d)
     dptrptr = Ptr{Ptr{Limb}}(p) + offset_d
@@ -1310,17 +1312,17 @@ function show(io::IO, b::BigFloat)
 end
 
 # get/set exponent min/max
-get_emax() = @ccall libmpfr.mpfr_get_emax()::Clong
+get_emax() = (init_exponent_range(); @ccall libmpfr.mpfr_get_emax()::Clong)
 get_emax_min() = @ccall libmpfr.mpfr_get_emax_min()::Clong
 get_emax_max() = @ccall libmpfr.mpfr_get_emax_max()::Clong
 
-get_emin() = @ccall libmpfr.mpfr_get_emin()::Clong
+get_emin() = (init_exponent_range(); @ccall libmpfr.mpfr_get_emin()::Clong)
 get_emin_min() = @ccall libmpfr.mpfr_get_emin_min()::Clong
 get_emin_max() = @ccall libmpfr.mpfr_get_emin_max()::Clong
 
 check_exponent_err(ret) = ret == 0 || throw(ArgumentError("Invalid MPFR exponent range"))
-set_emax!(x) = check_exponent_err(@ccall libmpfr.mpfr_set_emax(x::Clong)::Cint)
-set_emin!(x) = check_exponent_err(@ccall libmpfr.mpfr_set_emin(x::Clong)::Cint)
+set_emax!(x) = (init_exponent_range(); check_exponent_err(@ccall libmpfr.mpfr_set_emax(x::Clong)::Cint))
+set_emin!(x) = (init_exponent_range(); check_exponent_err(@ccall libmpfr.mpfr_set_emin(x::Clong)::Cint))
 
 function Base.deepcopy_internal(x::BigFloat, stackdict::IdDict)
     get!(stackdict, x) do

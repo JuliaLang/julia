@@ -154,7 +154,7 @@ function init_depot_path()
         # otherwise, populate the depot path with the entries in JULIA_DEPOT_PATH,
         # expanding empty strings to the bundled depot
         pushfirst_default = true
-        for (i, path) in enumerate(eachsplit(str, Sys.iswindows() ? ';' : ':'))
+        for (i, path) in enumerate(eachsplit(str, Filesystem.path_list_separator))
             if isempty(path)
                 append_bundled_depot_path!(DEPOT_PATH)
             else
@@ -272,7 +272,7 @@ end
 function parse_load_path(str::String)
     envs = String[]
     isempty(str) && return envs
-    for env in eachsplit(str, Sys.iswindows() ? ';' : ':')
+    for env in eachsplit(str, Filesystem.path_list_separator)
         if isempty(env)
             for env′ in DEFAULT_LOAD_PATH
                 env′ in envs || push!(envs, env′)
@@ -331,7 +331,7 @@ function init_named_env!(path)
         mkpath(dirname(path))
         io = open(path, "w")
         try
-            print(io, "syntax.julia_version = \"",VERSION,"\"")
+            print(io, "julia.edition = \"", edition_string(LATEST_EDITION), "\"\n")
         finally
             close(io)
         end
@@ -602,9 +602,13 @@ function init_build_rng()
     nothing
 end
 
+# set while the runtime is set up by `__init_build`
+global _build_initialized::Bool = false
+
 # Limited equivalent to `__init__` that sets up enough of the runtime to run top-level
 # code "normally".
 function __init_build()
+    global _build_initialized = true
     global _atexit_hooks_finished = false
     init_build_rng()
     Sys.__init_build()
@@ -618,8 +622,10 @@ function __init_build()
 end
 
 # Modifications to the global heap from __init_build() are (mostly) reversed
-# here, to avoid polluting the image.
+# here, to avoid polluting the image. This does nothing if they are reversed already.
 function __uninit_build()
+    _build_initialized || return nothing
+    global _build_initialized = false
     uninit_toml_cache()
     uninit_exec_options()
     uninit_args()
@@ -630,6 +636,13 @@ function __uninit_build()
     uninit_depot_path()
     uninit_stdio()
     Sys.__uninit_build()
+    nothing
+end
+
+# Runs the `atexit` hooks, then undoes `__init_build()`, before an image is written
+function __finish_build()
+    ScopedValues.@with(CANCEL_TOKEN => nothing, _run_atexit_hooks(Cint(0)))
+    __uninit_build()
     nothing
 end
 

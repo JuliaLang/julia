@@ -100,8 +100,8 @@ function Base.getproperty(c::Completion, name::Symbol)
         return getfield(c, :field)::Symbol
     elseif name === :method
         return getfield(c, :method)::Method
-    elseif name === :bslash
-        return getfield(c, :bslash)::String
+    elseif name === :bslash # `BslashCompletion` field renamed to `completion`
+        return getfield(c, :completion)::String
     elseif name === :text
         return getfield(c, :text)::String
     elseif name === :key
@@ -121,6 +121,7 @@ _completion_text(c::PackageCompletion) = c.package
 _completion_text(c::PropertyCompletion) = sprint(Base.show_sym, c.property)
 _completion_text(c::FieldCompletion) = sprint(Base.show_sym, c.field)
 _completion_text(c::MethodCompletion) = repr(c.method)
+_completion_text(c::BslashCompletion) = c.completion
 _completion_text(c::ShellCompletion) = c.text
 _completion_text(c::DictCompletion) = c.key
 _completion_text(c::KeywordArgumentCompletion) = c.kwarg*'='
@@ -403,7 +404,7 @@ function cache_PATH()
     this_PATH_cache = Set{String}()
 
     @debug "caching PATH files" PATH=path
-    pathdirs = split(path, @static Sys.iswindows() ? ";" : ":")
+    pathdirs = split(path, Base.Filesystem.path_list_separator)
 
     next_yield_time = time() + 0.01
 

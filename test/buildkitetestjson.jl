@@ -25,7 +25,29 @@ function json_repr end
 
 function json_repr(io::IO, val::String; indent::Int=0)
     print(io, '"')
-    escape_string(io, val, ('"',))
+    for c in val
+        if !isvalid(c)
+            print(io, "\\ufffd")
+        elseif c == '"'
+            print(io, "\\\"")
+        elseif c == '\\'
+            print(io, "\\\\")
+        elseif c == '\b'
+            print(io, "\\b")
+        elseif c == '\f'
+            print(io, "\\f")
+        elseif c == '\n'
+            print(io, "\\n")
+        elseif c == '\r'
+            print(io, "\\r")
+        elseif c == '\t'
+            print(io, "\\t")
+        elseif c < ' '
+            print(io, "\\u00", string(Int(c), base=16, pad=2))
+        else
+            print(io, c)
+        end
+    end
     print(io, '"')
 end
 json_repr(io::IO, val::Integer; indent::Int=0) = print(io, val)
@@ -52,6 +74,8 @@ function json_repr(io::IO, val::Dict; indent::Int=0)
     print(io, '\n', ' '^indent, '}')
 end
 json_repr(io::IO, val::Any; indent::Int=0) = json_repr(io, string(val))
+
+split_error_trace(result_show::String) = split(result_show, r"\n[ \t]*Stacktrace:\n", limit=2)
 
 # Test result processing
 
@@ -197,7 +221,7 @@ function result_dict(result::Test.Result, result_counts::ResultCountDict)
         firstline = split(result_show, '\n')[1]
         # put the job label at the end here because of the way buildkite UI is laid out
         data["failure_reason"] = generalize_file_paths(firstline) * " | $job_label"
-        err_trace = split(result_show, "\nStacktrace:\n", limit=2)
+        err_trace = split_error_trace(result_show)
         if length(err_trace) == 2
             err, trace = err_trace
             data["failure_expanded"] = [Dict{String,Any}("expanded" => split(err, '\n'), "backtrace" => split(trace, '\n'))]

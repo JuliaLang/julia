@@ -78,7 +78,7 @@ fi
 
 if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
     CREATE=( gh release create "${TAG}" --repo "${REPO}" --verify-tag
-             "${PRERELEASE_ARGS[@]}" --title "${TAG}" --notes "${NOTES}" )
+             ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"} --title "${TAG}" --notes "${NOTES}" )
 else
     echo "Release ${TAG} already exists; will only upload assets."
     CREATE=()

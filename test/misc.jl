@@ -132,6 +132,21 @@ let l = ReentrantLock()
     @test_throws ErrorException unlock(l)
 end
 
+let l = ReentrantLock()
+    lock(l)
+    l.reentrancy_cnt = typemax(UInt32) - 1
+    @test trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test_throws ErrorException("lock count overflow") lock(l)
+    @test_throws ErrorException("lock count overflow") trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test islocked(l) && l.locked_by === current_task()
+    @test !fetch(@async trylock(l))
+    l.reentrancy_cnt = 0x0000_0001
+    @test unlock(l) === nothing
+    @test !islocked(l)
+end
+
 # Lockable{T, L<:AbstractLock}
 using Base: Lockable
 let
@@ -623,6 +638,8 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #64767
+@test summarysize(Type{Int8}) == sizeof(Int)
 
 # issue #33675
 let vec = vcat(missing, ones(100000))
@@ -1158,6 +1175,25 @@ let call_test() = begin
     end
     xs = setindex!_test()
     @test xs.xs[1] == 1
+
+    @testset "@invokelatest assignment syntax" begin
+        A = zeros(Int, 2, 2)
+        M = Any[0 0; 0 0]
+        b = atinvokelatest.X(nothing)
+        r = Ref(0)
+        @invokelatest A[1, 2] = 99
+        @test A == [0 99; 0 0]
+        I = (2,)
+        @invokelatest A[2, I...] = 5
+        @test A == [0 99; 0 5]
+        @invokelatest M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invokelatest(Dict((1,) => :ok)[(1,)]) === :ok
+        @invokelatest b.x = (1, 2)
+        @test getfield(b, :x) == (1, 2)
+        @invokelatest r[] = 42
+        @test r[] == 42
+    end
 end
 
 abstract type InvokeX end
@@ -1215,6 +1251,14 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test 3 == @invoke f(1::Any; kw1 = 1, kw2 = 2)
     end
 
+    # splatted arguments get the types of their elements
+    let f(x, ys...; kw = 0) = (ys, kw)
+        f(::Integer, ys...; kw = 0) = error("don't call me")
+        @test @invoke(f(1::Any, ()...)) === ((), 0)
+        @test @invoke(f(1::Any, (2, 3)...)) === ((2, 3), 0)
+        @test @invoke(f(1::Any, [2, 3]...; kw = 1)) === ((2, 3), 1)
+    end
+
     # additional syntax test
     let x = InvokeX2(nothing)
         @test_throws "overload InvokeX" @invoke (x::InvokeX).x
@@ -1229,6 +1273,20 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[1] = 42
         @invoke xs[1] = 42
         @test 42 == xs.xs[1]
+    end
+
+    let A = zeros(Int, 2, 2), M = Any[0 0; 0 0], x = InvokeX2(nothing), r = Ref(0)
+        @invoke (A::Matrix{Int})[1::Int, 2::Int] = 77::Int
+        @test A == [0 77; 0 0]
+        @invoke A[2, 1] = 55
+        @test A == [0 77; 55 0]
+        @invoke M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invoke(Dict((1,) => :ok)[(1,)]) === :ok
+        @invoke x.x = (1, 2)
+        @test x.x == (1, 2)
+        @invoke r[] = 42
+        @test r[] == 42
     end
 end
 

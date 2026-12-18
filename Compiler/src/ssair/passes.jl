@@ -590,6 +590,7 @@ function lift_comparison!(::typeof(isa), compact::IncrementalCompact,
     length(args) == 3 || return
     cmp = argextype(args[3], compact)
     val = args[2]
+    isa_nothrow(𝕃ₒ, argextype(val, compact), cmp) || return # the call must stay to throw
     lift_comparison_leaves!(isa_tfunc, compact, val, cmp, idx, 𝕃ₒ)
 end
 
@@ -1286,6 +1287,20 @@ function update_scope_mapping!(scope_mapping, bb, val)
     scope_mapping[bb] = val
 end
 
+# Inference may have narrowed a field read further than the type `val_t` of the value `val`
+# that SROA forwards to it, e.g. after an `isa` check on the field. Return the `PiNode` that
+# keeps that type to replace the read with, and the type of the `PiNode`, or `nothing` if
+# `val` itself can replace the read.
+function narrow_forwarded_value(@nospecialize(val), @nospecialize(val_t), @nospecialize(read_t))
+    val_wt, read_wt = widenconst_split(val_t), widenconst_split(read_t)
+    val_wt <: read_wt && return nothing
+    read_wt <: val_wt && return Pair{PiNode,Any}(PiNode(val, read_t), read_t)
+    # Neither type contains the other: keep what both say.
+    meet_t = typeintersect(val_wt, read_wt)
+    meet_t === Union{} && return nothing # the read is unreachable
+    return Pair{PiNode,Any}(PiNode(val, meet_t), meet_t)
+end
+
 """
     sroa_pass!(ir::IRCode) -> newir::IRCode
 
@@ -1367,13 +1382,14 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         # check whether this statement is `getfield` / `setfield!` (or other "interesting" statement)
         is_setfield = is_isdefined = is_finalizer = false
         field_ordering = :unspecified
-        if is_known_call(stmt, setfield!, compact)
+        f = isexpr(stmt, :call) ? _global_call_singleton(stmt.args[1], compact) : nothing
+        if f === setfield!
             4 <= length(stmt.args) <= 5 || continue
             is_setfield = true
             if length(stmt.args) == 5
                 field_ordering = argextype(stmt.args[5], compact)
             end
-        elseif is_known_call(stmt, getfield, compact)
+        elseif f === getfield
             3 <= length(stmt.args) <= 5 || continue
             if length(stmt.args) == 5
                 field_ordering = argextype(stmt.args[5], compact)
@@ -1381,14 +1397,14 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
                 field_ordering = argextype(stmt.args[4], compact)
                 widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
             end
-        elseif is_known_call(stmt, isdefined, compact)
+        elseif f === isdefined
             3 <= length(stmt.args) <= 4 || continue
             is_isdefined = true
             if length(stmt.args) == 4
                 field_ordering = argextype(stmt.args[4], compact)
                 widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
             end
-        elseif is_known_call(stmt, Core.finalizer, compact)
+        elseif f === Core.finalizer
             3 <= length(stmt.args) <= 5 || continue
             info = compact[SSAValue(idx)][:info]
             if isa(info, FinalizerInfo)
@@ -1447,20 +1463,21 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             end
             continue
         else # TODO: This isn't the best place to put these
-            if is_known_call(stmt, typeassert, compact)
+            if f === typeassert
                 canonicalize_typeassert!(compact, idx, stmt)
-            elseif is_known_call(stmt, Core._svec_ref, compact)
+            elseif f === Core._svec_ref
                 lift_svec_ref!(compact, idx, stmt)
-            elseif is_known_call(stmt, (===), compact)
+            elseif f === (===)
                 lift_comparison!(===, compact, idx, stmt, 𝕃ₒ)
-            elseif is_known_call(stmt, isa, compact)
+            elseif f === isa
                 lift_comparison!(isa, compact, idx, stmt, 𝕃ₒ)
-            elseif is_known_call(stmt, Core.ifelse, compact)
+            elseif f === Core.ifelse
                 fold_ifelse!(compact, idx, stmt, 𝕃ₒ)
-            elseif is_known_invoke_or_call(stmt, Core.OptimizedGenerics.KeyValue.get, compact)
+            elseif f === Core.OptimizedGenerics.KeyValue.get ||
+                    (isexpr(stmt, :invoke) && is_known_invoke_or_call(stmt, Core.OptimizedGenerics.KeyValue.get, compact))
                 2 == (length(stmt.args) - (isexpr(stmt, :invoke) ? 2 : 1)) || continue
                 lift_keyvalue_get!(compact, idx, stmt, 𝕃ₒ)
-            elseif is_known_call(stmt, Core.current_scope, compact)
+            elseif f === Core.current_scope
                 length(stmt.args) == 1 || continue
                 scope_mapping !== nothing || continue
                 bb = compact.active_result_bb
@@ -1470,7 +1487,7 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
                 compact[SSAValue(idx)] = (compact[enter_ssa][:stmt]::EnterNode).scope
             elseif isexpr(stmt, :new)
                 refine_new_effects!(𝕃ₒ, compact, idx, stmt)
-            elseif is_known_call(stmt, Core._apply_iterate, compact)
+            elseif f === Core._apply_iterate
                 length(stmt.args) >= 4 || continue
                 lift_apply_args!(compact, idx, stmt)
             end
@@ -1549,7 +1566,17 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
 
         should_delete_node = false
         line = compact[SSAValue(idx)][:line]
-        if lifted_val !== nothing && !⊑(𝕃ₒ, compact[SSAValue(idx)][:type], result_t)
+        stmt_t = compact[SSAValue(idx)][:type]
+        narrowed = lifted_val === nothing ? nothing :
+            narrow_forwarded_value(lifted_val.val, result_t, stmt_t)
+        if narrowed !== nothing
+            new_stmt, new_t = narrowed
+            compact[idx] = new_stmt
+            if new_t !== stmt_t # typed with the meet of both types
+                compact[SSAValue(idx)][:type] = new_t
+                add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
+            end
+        elseif lifted_val !== nothing && !⊑(𝕃ₒ, stmt_t, result_t)
             compact[idx] = lifted_val.val
             compact[SSAValue(idx)][:type] = result_t
             add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
@@ -1998,6 +2025,16 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                         result_t = tmerge(𝕃ₒ, result_t, argextype(v, ir))
                     end
                     ir[phinodes[b]][:type] = result_t
+                end
+                # keep the types inference narrowed the reads to, which we can check
+                # only now that the types of the inserted phis are known
+                for use in du.uses
+                    use.kind === :getfield || continue
+                    inst = ir[SSAValue(use.idx)]
+                    val = inst[:stmt]
+                    narrowed = narrow_forwarded_value(val, argextype(val, ir), inst[:type])
+                    narrowed === nothing && continue
+                    inst[:stmt], inst[:type] = narrowed
                 end
             end
             all_eliminated || continue

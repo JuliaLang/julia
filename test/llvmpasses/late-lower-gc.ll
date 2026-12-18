@@ -251,7 +251,7 @@ define void @overaligned_gc_alloca(<8 x ptr addrspace(10)> %values) {
 ; CHECK: %roots = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 6)
 ; FINAL-LABEL: @overaligned_gc_alloca
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 17, align 64
-; FINAL: %roots = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
+; FINAL: %roots = getelementptr inbounds nuw i8, ptr %gcframe, i64 64
   %pgcstack = call {}*** @julia.get_pgcstack()
   %roots = alloca <8 x ptr addrspace(10)>, align 64
 ; CHECK: store <8 x ptr addrspace(10)> %values, ptr %roots, align 64
@@ -274,7 +274,7 @@ define void @overaligned_gc_call(<8 x ptr addrspace(10)> %values) {
 ; CHECK: call void @aligned_root_array(ptr align 64 %roots)
 ; FINAL-LABEL: @overaligned_gc_call
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 16, align 64
-; FINAL: %roots = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
+; FINAL: %roots = getelementptr inbounds nuw i8, ptr %gcframe, i64 64
 ; FINAL: call void @aligned_root_array(ptr align 64 %roots)
   %pgcstack = call {}*** @julia.get_pgcstack()
   %roots = alloca <8 x ptr addrspace(10)>, align 64
@@ -297,8 +297,8 @@ define void @overaligned_gc_padding(<4 x ptr addrspace(10)> %values) {
 ; CHECK-DAG: call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 14)
 ; FINAL-LABEL: @overaligned_gc_padding
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 20, align 64
-; FINAL-DAG: getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
-; FINAL-DAG: getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 16
+; FINAL-DAG: getelementptr inbounds nuw i8, ptr %gcframe, i64 64
+; FINAL-DAG: getelementptr inbounds nuw i8, ptr %gcframe, i64 128
 ; FINAL: store <4 x ptr addrspace(10)> %values, ptr %a, align 64
 ; FINAL: store <4 x ptr addrspace(10)> %values, ptr %b, align 64
   %pgcstack = call {}*** @julia.get_pgcstack()
@@ -486,7 +486,7 @@ left:
 ; CHECK-NEXT: [[LOCAL_L:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
 ; CHECK-NEXT: store ptr addrspace(10) %val, ptr [[LOCAL_L]], align 8
 ; FINAL: left:
-; FINAL-NEXT: [[FINAL_L:%.*]] = getelementptr inbounds {{(nuw )?}}ptr addrspace(10), ptr %gcframe, i32 2
+; FINAL-NEXT: [[FINAL_L:%.*]] = getelementptr inbounds nuw i8, ptr %gcframe, i64 16
 ; FINAL-NEXT: store ptr addrspace(10) %val, ptr [[FINAL_L]], align 8
   store ptr addrspace(10) %val, ptr %local, align 8
   call void @jl_safepoint()
@@ -499,7 +499,7 @@ right:
 ; CHECK-NEXT: [[LOCAL_R:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
 ; CHECK-NEXT: store ptr addrspace(10) %val, ptr [[LOCAL_R]], align 8
 ; FINAL: right:
-; FINAL-NEXT: [[FINAL_R:%.*]] = getelementptr inbounds {{(nuw )?}}ptr addrspace(10), ptr %gcframe, i32 2
+; FINAL-NEXT: [[FINAL_R:%.*]] = getelementptr inbounds nuw i8, ptr %gcframe, i64 16
 ; FINAL-NEXT: store ptr addrspace(10) %val, ptr [[FINAL_R]], align 8
   store ptr addrspace(10) %val, ptr %local, align 8
   call void @jl_safepoint()
@@ -538,15 +538,126 @@ exit:
   ret void
 }
 
+declare ptr addrspace(10) @julia.pointer_to_objref(ptr)
+
+; The object is rooted through the result of julia.pointer_to_objref from the call on
+define ptr addrspace(10) @pointer_to_objref_root(ptr %p, i1 %cond) {
+top:
+; CHECK-LABEL: @pointer_to_objref_root
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+; FINAL-LABEL: @pointer_to_objref_root
+; FINAL-NOT: @julia.pointer_to_objref
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: %obj = addrspacecast ptr %p to ptr addrspace(10)
+; CHECK-NEXT: [[OBJ_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %obj, ptr [[OBJ_SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  %obj = call ptr addrspace(10) @julia.pointer_to_objref(ptr %p)
+  call void @jl_safepoint()
+  br i1 %cond, label %use, label %exit
+
+use:
+  ret ptr addrspace(10) %obj
+
+exit:
+  ret ptr addrspace(10) null
+}
+
+; The call is not a safepoint itself
+define ptr addrspace(10) @pointer_to_objref_no_safepoint(ptr %p, i64 %a) {
+top:
+; CHECK-LABEL: @pointer_to_objref_no_safepoint
+; CHECK-NOT: @julia.new_gc_frame
+; CHECK: %obj = addrspacecast ptr %p to ptr addrspace(10)
+; CHECK-NOT: @julia.new_gc_frame
+; CHECK: ret ptr addrspace(10) %aboxed
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %aboxed = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+  %obj = call ptr addrspace(10) @julia.pointer_to_objref(ptr %p)
+  store ptr addrspace(10) %obj, ptr %p
+  ret ptr addrspace(10) %aboxed
+}
+
+; An object used only by an identity comparison must stay rooted across the
+; safepoint, or its address can be reused by the next allocation (#65412).
+define i1 @root_icmp_use(i64 %a) {
+top:
+; CHECK-LABEL: @root_icmp_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %x = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %x, ptr [[SLOT]]
+; CHECK-NEXT: %y = call ptr addrspace(10) @jl_box_int64
+  %y = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK: %cmp = icmp eq ptr addrspace(10) %x, %y
+  %cmp = icmp eq ptr addrspace(10) %x, %y
+  ret i1 %cmp
+}
+
+@const.a = private unnamed_addr constant i64 1
+@const.b = private unnamed_addr constant i64 2
+@switch.table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @const.a to ptr addrspace(11)), ptr addrspace(11) addrspacecast (ptr @const.b to ptr addrspace(11))]
+declare void @derived_user(ptr addrspace(11))
+
+; SimplifyCFG can turn a switch over derived constants into a table lookup.
+; The loaded pointer is not GC rooted, so it needs no gc frame slot.
+define void @load_derived_from_constant_table(i64 %i, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_constant_table
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %gep = getelementptr inbounds [2 x ptr addrspace(11)], ptr @switch.table, i64 0, i64 %i
+  %p = load ptr addrspace(11), ptr %gep, align 8
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
+; The same holds for a derived pointer loaded from `jtbaa_const` memory.
+define void @load_derived_from_const_memory(ptr %table, i1 %c) {
+top:
+; CHECK-LABEL: @load_derived_from_const_memory
+; CHECK-NOT: %gcframe
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  br i1 %c, label %lookup, label %join
+
+lookup:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !3
+  br label %join
+
+join:
+  %sink = phi ptr addrspace(11) [ %p, %lookup ], [ addrspacecast (ptr @const.a to ptr addrspace(11)), %top ]
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK: call void @derived_user(ptr addrspace(11) %sink)
+  call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
 
-; The physical allocator sizes include the hidden header, but their returned
-; pointers start after it, so they must not carry allocsize.
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[PHYSICAL_ALLOC_ATTRS:[0-9]+]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[PHYSICAL_ALLOC_ATTRS]]
-; FINAL: attributes #[[PHYSICAL_ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
+; The allocators return pointers that start after the hidden header, which
+; generated code reads through them, so they must not carry allocsize. The
+; physical allocator sizes also include that header.
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed_reset_safe(ptr, i64, i64) #[[RESET_SAFE_ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: attributes #[[ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
+; FINAL: attributes #[[RESET_SAFE_ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") }
 
 ; CHECK: attributes [[ATTRS_STRIPPED]] = { nounwind willreturn "julia.safepoint" }
 

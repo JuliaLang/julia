@@ -14,6 +14,10 @@
 # Set to zero to turn off extra precompile (e.g. for the REPL)
 JULIA_PRECOMPILE ?= 1
 
+# Set to zero to write the heap of the system image into sys.$(SHLIB_EXT) instead of
+# sys.$(SHLIB_EXT).ji beside it
+SPLIT_SYSIMAGE ?= 1
+
 # Set to 1 to compile coverage instrumentation into the sysimage and the
 # stdlib pkgimages. The resulting images collect coverage without recompiling
 # any image code when run with `--code-coverage` in the default `hit` mode,
@@ -65,9 +69,6 @@ USE_SYSTEM_LLVM:=0
 USE_SYSTEM_LIBUNWIND:=0
 DISABLE_LIBUNWIND:=0
 USE_SYSTEM_PCRE:=0
-USE_SYSTEM_LIBM:=0
-USE_SYSTEM_OPENLIBM:=0
-UNTRUSTED_SYSTEM_LIBM:=0
 USE_SYSTEM_DSFMT:=0
 USE_SYSTEM_LIBBLASTRAMPOLINE:=0
 USE_SYSTEM_BLAS:=0
@@ -1314,13 +1315,37 @@ endif
 endif
 
 
+# Unwind with framehop (deps/framehopunwind.mk). On by default on aarch64, except with
+# musl, which LibFramehopUnwind_jll does not cover.
+ifeq ($(ARCH)-$(DISABLE_LIBUNWIND),aarch64-0)
+ifneq ($(filter $(OS),Linux Darwin),)
+ifeq (,$(findstring musl,$(shell $(CC) -dumpmachine 2>/dev/null)))
+USE_FRAMEHOP ?= 1
+endif
+endif
+endif
+USE_FRAMEHOP ?= 0
+FRAMEHOPUNWIND :=
+ifeq ($(USE_FRAMEHOP), 1)
+ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64),)
+$(error USE_FRAMEHOP=1 is not supported on $(OS)-$(ARCH))
+endif
+ifneq ($(DISABLE_LIBUNWIND), 0)
+$(error USE_FRAMEHOP=1 cannot be combined with DISABLE_LIBUNWIND=1)
+endif
+FRAMEHOPUNWIND := -lframehopunwind
+JCPPFLAGS_COMMON += -DJL_USE_FRAMEHOP
+endif
+
 ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
 LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
-ifneq ($(findstring $(OS),Darwin OpenBSD),)
+ifeq ($(USE_FRAMEHOP), 1)
+# only used to capture registers: framehop unwinds
+else ifneq ($(findstring $(OS),Darwin OpenBSD),)
 JCPPFLAGS_COMMON+=-DLLVMLIBUNWIND
 else ifeq ($(USE_SYSTEM_LIBUNWIND), 1)
 # Only for linux and freebsd since we want to use not yet released gnu libunwind features
@@ -1435,20 +1460,33 @@ LIBLAPACKNAME := liblapack
 endif
 endif
 
-ifeq ($(USE_SYSTEM_LIBM), 1)
-LIBM := -lm
-LIBMNAME := libm
-else
-LIBM := -lopenlibm
-LIBMNAME := libopenlibm
-endif
-
 ifeq ($(USE_SYSTEM_LIBUV), 1)
   LIBUV := $(LOCALBASE)/lib/libuv-julia.a
   LIBUV_INC := $(LOCALBASE)/include
 else
   LIBUV := $(build_libdir)/libuv.a
   LIBUV_INC := $(build_includedir)
+endif
+
+# Allocate the GC's large objects with mimalloc instead of the system allocator.
+# Linux and Windows only: it is not faster than the system allocator on macOS, and is
+# not benchmarked elsewhere.
+ifneq ($(filter Linux WINNT,$(OS)),)
+WITH_MIMALLOC ?= 1
+else
+WITH_MIMALLOC ?= 0
+endif
+# The sanitizers need to intercept the allocations.
+ifeq ($(SANITIZE),1)
+override WITH_MIMALLOC := 0
+endif
+
+ifeq ($(WITH_MIMALLOC), 1)
+  MIMALLOC := $(build_libdir)/libmimalloc.a
+  JCFLAGS += -DMIMALLOC_ENABLED
+  JCXXFLAGS += -DMIMALLOC_ENABLED
+else
+  MIMALLOC :=
 endif
 
 ifeq ($(USE_SYSTEM_UTF8PROC), 1)
@@ -1490,6 +1528,7 @@ endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
 FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+FC_OR_CC_VERSION := $(FC_VERSION)
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
@@ -1510,6 +1549,21 @@ LIBC := musl
 else
 LIBC := glibc
 endif
+endif
+
+# The system math library, as named by `Base.libm_name`. An unversioned `libm.so` can be a
+# linker script that cannot be loaded at runtime, so use the versioned names where they exist.
+# musl reserves `libm.so` as an alias for itself. On Windows, ucrtbase has the C99 math functions
+# that packages call, which msvcrt does not, although Julia itself links against msvcrt.
+LIBMNAME := libm
+ifeq ($(LIBC),glibc)
+LIBMNAME := libm.so.6
+else ifeq ($(LIBC),musl)
+LIBMNAME := libm.so
+else ifeq ($(OS),FreeBSD)
+LIBMNAME := libm.so.5
+else ifeq ($(OS),WINNT)
+LIBMNAME := ucrtbase
 endif
 
 # CSL_NEXT_GLIBCXX_VERSION is a triple of the symbols representing support for whatever
@@ -1539,7 +1593,7 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # Note: we explicitly _do not_ define `CSL` here, since it requires some more
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
-BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT
+BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT MIMALLOC FRAMEHOPUNWIND
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting
@@ -1727,8 +1781,7 @@ WIN_LD_EXE_CRT_START := $(build_private_libdir)/crt2.o $(build_private_libdir)/c
 WIN_LD_CRT_END_OBJ := $(build_private_libdir)/crtend.o
 WIN_LD_CRT_END := $(WIN_MINGW_CRT_LIBS) $(WIN_LD_CRT_END_OBJ)
 WIN_LD_STDCXX := $(build_shlibdir)/$(call versioned_libname,libstdc++,6)
-WIN_LD_ATOMIC := $(build_shlibdir)/$(call versioned_libname,libatomic,1)
-WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization $(WIN_LD_ATOMIC) -lole32
+WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
 DLLTOOL_MACHINE := i386:x86-64
@@ -1749,7 +1802,6 @@ ifeq ($(ARCH),i686)
 JLDFLAGS += --large-address-aware
 endif
 JCPPFLAGS_COMMON += -D_WIN32_WINNT=0x0602 # (0x0602 = _WIN32_WINNT_WIN8)
-UNTRUSTED_SYSTEM_LIBM := 1
 # Use hard links for files on windows, rather than soft links
 #   https://stackoverflow.com/questions/3648819/how-to-make-a-symbolic-link-with-cygwin-in-windows-7
 # Usage: $(WIN_MAKE_HARD_LINK) <source> <target>
@@ -1842,11 +1894,6 @@ ifeq ($(USE_SYSTEM_BLAS),1)
 USE_BINARYBUILDER_OPENBLAS := 0
 # Disable BB LIBSUITESPARSE if we're using system BLAS
 USE_BINARYBUILDER_LIBSUITESPARSE := 0
-endif
-
-ifeq ($(USE_SYSTEM_LIBM),1)
-# If we're using system libm, disable BB OpenLibm
-USE_BINARYBUILDER_OPENLIBM := 0
 endif
 
 
@@ -2025,19 +2072,8 @@ LIBSTDCXX_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/
 endif
 
 
-# USE_SYSTEM_LIBM and USE_SYSTEM_OPENLIBM causes it to get symlinked into build_private_shlibdir
-ifeq ($(USE_SYSTEM_LIBM),1)
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-else ifeq ($(USE_SYSTEM_OPENLIBM),1)
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-else
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-endif
-LIBM_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-
 # We list:
 #  * libgcc_s, because FreeBSD needs to load ours, not the system one.
-#  * libopenlibm, because Windows has an untrustworthy libm, and we want to use ours more than theirs
 #  * libstdc++, because while performing `libstdc++` probing we need to
 #    know the path to the bundled `libstdc++` library.
 #  * libjulia-internal, which must always come second-to-last.
@@ -2049,8 +2085,8 @@ LIBM_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/$(LIB
 # That second point will no longer be true for most deps once they are placed within Artifacts directories.
 # Note that we prefix `libjulia-codegen` and `libjulia-internal` with `@` to signify to the loader that it
 # should not automatically dlopen() it in its loading loop, it is "special" and should happen later.
-# We do the same for `libstdc++`, and explicitly place it _after_ `libgcc_s`, and `libm` since `libstdc++`
-# may depend on those libraries (e.g. when USE_SYSTEM_LIBM=1)
+# We do the same for `libstdc++`, and explicitly place it _after_ `libgcc_s` since `libstdc++`
+# may depend on that library
 
 # Helper function to join a list with colons, then place an extra at the end.
 define build_deplibs
@@ -2059,7 +2095,6 @@ endef
 
 LOADER_BUILD_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_BUILD_DEPLIB) \
-    $(LIBM_BUILD_DEPLIB) \
     @$(LIBSTDCXX_BUILD_DEPLIB) \
     @$(LIBJULIAINTERNAL_BUILD_DEPLIB) \
     @$(LIBJULIACODEGEN_BUILD_DEPLIB) \
@@ -2067,7 +2102,6 @@ LOADER_BUILD_DEP_LIBS = $(call build_deplibs, \
 
 LOADER_DEBUG_BUILD_DEP_LIBS = $(call build_deplibs, \
    $(LIBGCC_BUILD_DEPLIB) \
-   $(LIBM_BUILD_DEPLIB) \
    @$(LIBSTDCXX_BUILD_DEPLIB) \
    @$(LIBJULIAINTERNAL_DEBUG_BUILD_DEPLIB) \
    @$(LIBJULIACODEGEN_DEBUG_BUILD_DEPLIB) \
@@ -2075,14 +2109,12 @@ LOADER_DEBUG_BUILD_DEP_LIBS = $(call build_deplibs, \
 
 LOADER_INSTALL_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_INSTALL_DEPLIB) \
-    $(LIBM_INSTALL_DEPLIB) \
     @$(LIBSTDCXX_INSTALL_DEPLIB) \
     @$(LIBJULIAINTERNAL_INSTALL_DEPLIB) \
     @$(LIBJULIACODEGEN_INSTALL_DEPLIB) \
 )
 LOADER_DEBUG_INSTALL_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_INSTALL_DEPLIB) \
-    $(LIBM_INSTALL_DEPLIB) \
     @$(LIBSTDCXX_INSTALL_DEPLIB) \
     @$(LIBJULIAINTERNAL_DEBUG_INSTALL_DEPLIB) \
     @$(LIBJULIACODEGEN_DEBUG_INSTALL_DEPLIB) \
@@ -2100,9 +2132,6 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
 ifneq ($(OS),WINNT)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
-endif
-ifeq ($(USE_SYSTEM_LIBM),0)
-JL_RUNTIME_LIBS-$(USE_SYSTEM_OPENLIBM) += libopenlibm
 endif
 # compiler support libraries
 JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgfortran libquadmath libstdc++ libgomp libssp libatomic
@@ -2129,6 +2158,9 @@ JL_RUNTIME_LIBS-0 += libTracyClient
 endif
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 JL_RUNTIME_LIBS-0 += libmmtk_julia
+endif
+ifeq ($(USE_FRAMEHOP),1)
+JL_RUNTIME_LIBS-0 += libframehopunwind
 endif
 JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
 

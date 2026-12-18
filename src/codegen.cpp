@@ -1043,6 +1043,15 @@ static const auto jlapplygeneric_func = new JuliaFunction<>{
     get_func_sig,
     get_func_attrs,
 };
+static const auto jlapplygenericspans_func = new JuliaFunction<TypeFnContextAndSizeT>{
+    XSTR(jl_apply_generic_spans),
+    [](LLVMContext &C, Type *T_size) { return FunctionType::get(PointerType::get(C, AddressSpace::Tracked),
+            {PointerType::get(C, AddressSpace::Tracked), T_size}, true); },
+    [](LLVMContext &C) { return AttributeList::get(C,
+            AttributeSet(),
+            Attributes(C, {Attribute::NonNull}),
+            {}); },
+};
 static const auto jlinvoke_func = new JuliaFunction<>{
     XSTR(jl_invoke),
     get_func2_sig,
@@ -1219,7 +1228,10 @@ static const auto jl_alloc_obj_func = new JuliaFunction<TypeFnContextAndSizeT>{
     },
     [](LLVMContext &C) {
         auto FnAttrs = AttrBuilder(C);
-        FnAttrs.addAllocSizeAttr(1, std::nullopt); // returns %1 bytes
+        // Returns %1 bytes.
+        // N.B.: `allocsize` is only valid pre-lowering. We hide accesses that
+        // violate its invariants behind intrinsics like julia.typeof.
+        FnAttrs.addAllocSizeAttr(1, std::nullopt);
         FnAttrs.addAllocKindAttr(AllocFnKind::Alloc);
         FnAttrs.addMemoryAttr(MemoryEffects::argMemOnly(ModRefInfo::Ref) | MemoryEffects::inaccessibleMemOnly());
         FnAttrs.addAttribute(Attribute::WillReturn);
@@ -1615,6 +1627,30 @@ static const auto pointer_from_objref_func = new JuliaFunction<>{
         return AttributeList::get(C,
             AttributeSet::get(C, FnAttrs),
             Attributes(C, {Attribute::NonNull}),
+            {}); },
+};
+// The inverse of `julia.pointer_from_objref`: the result is a reference to the object that the
+// argument points at, and that object is rooted through it like through any other reference from
+// this call on. It is lowered to an address space cast once the GC roots are placed. Until then it
+// has to stay where it is relative to every safepoint, and to the control flow that decides if it
+// runs: only here is the object known to be alive, so a later root would come too late, and an
+// earlier or speculated one could be of something that is not an object. The optimizer moves a cast
+// freely, and may move a call that only reads memory past another one, so this claims to modify
+// state that only the runtime sees.
+static const auto pointer_to_objref_func = new JuliaFunction<>{
+    "julia.pointer_to_objref",
+    [](LLVMContext &C) { return FunctionType::get(JuliaType::get_prjlvalue_ty(C),
+            {getPointerTy(C)}, false); },
+    [](LLVMContext &C) {
+        AttrBuilder FnAttrs(C);
+        FnAttrs.addMemoryAttr(MemoryEffects::inaccessibleMemOnly());
+        FnAttrs.addAttribute(Attribute::NoUnwind);
+        FnAttrs.addAttribute(Attribute::WillReturn);
+        FnAttrs.addAttribute(Attribute::NoRecurse);
+        FnAttrs.addAttribute(Attribute::NoSync);
+        return AttributeList::get(C,
+            AttributeSet::get(C, FnAttrs),
+            AttributeSet(),
             {}); },
 };
 static const auto gc_loaded_func = new JuliaFunction<>{
@@ -4918,35 +4954,57 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         }
     }
 
-    else if (f == BUILTIN(_apply_iterate) && nargs == 3) {
-        // turn Core._apply_iterate(iter, f, Tuple) ==> f(Tuple...) using the jlcall calling convention if Tuple is the va allocation
-        if (ctx.vaSlot > 0) {
-            if (LoadInst *load = dyn_cast_or_null<LoadInst>(argv[3].V)) {
-                if (load->getPointerOperand() == ctx.slots[ctx.vaSlot].boxroot && ctx.argArray) {
-                    Value *theF = boxed(ctx, argv[2]);
-                    Value *nva = emit_n_varargs(ctx);
-#ifdef _P64
-                    nva = ctx.builder.CreateTrunc(nva, getInt32Ty(ctx.builder.getContext()));
-#endif
-                    Value *theArgs = emit_ptrgep(ctx, ctx.argArray, ctx.nReqArgs * sizeof(jl_value_t*));
-                    Value *r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, theArgs, nva });
-                    *ret = mark_julia_type(ctx, r, true, jl_any_type);
-                    return true;
+    else if (f == BUILTIN(_apply_iterate) && nargs >= 3) {
+        auto is_va = [&](const jl_cgval_t &arg) {
+            if (ctx.vaSlot > 0 && ctx.argArray)
+                if (LoadInst *load = dyn_cast_or_null<LoadInst>(arg.V))
+                    return load->getPointerOperand() == ctx.slots[ctx.vaSlot].boxroot;
+            return false;
+        };
+        bool all_spans = true;
+        for (size_t i = 3; i <= nargs; i++)
+            all_spans &= is_va(argv[i]) || argv[i].typ == (jl_value_t*)jl_simplevector_type;
+        if (all_spans) {
+            size_t nspans = nargs - 2;
+            SmallVector<Value*, 4> data(nspans), lens(nspans), roots;
+            for (size_t i = 0; i < nspans; i++) {
+                const jl_cgval_t &arg = argv[i + 3];
+                if (is_va(arg)) {
+                    data[i] = emit_ptrgep(ctx, ctx.argArray, ctx.nReqArgs * sizeof(jl_value_t*));
+                    lens[i] = emit_n_varargs(ctx);
+                }
+                else {
+                    Value *svec_val = boxed(ctx, arg);
+                    data[i] = emit_ptrgep(ctx, emit_pointer_from_objref(ctx, svec_val), ctx.types().sizeof_ptr);
+                    lens[i] = ctx.builder.CreateAlignedLoad(ctx.types().T_size, decay_derived(ctx, svec_val), Align(ctx.types().sizeof_ptr));
+                    roots.push_back(svec_val);
                 }
             }
-        }
-        // optimization for _apply_iterate when there is one argument and it is a SimpleVector
-        const jl_cgval_t &arg = argv[3];
-        if (arg.typ == (jl_value_t*)jl_simplevector_type) {
             Value *theF = boxed(ctx, argv[2]);
-            Value *svec_val = boxed(ctx, arg);
-            Value *svec_len = ctx.builder.CreateAlignedLoad(ctx.types().T_size, decay_derived(ctx, svec_val), Align(ctx.types().sizeof_ptr));
+            SmallVector<OperandBundleDef, 1> bundles;
+            if (!roots.empty())
+                bundles.emplace_back("jl_roots", roots);
+            Value *r;
+            if (nspans == 1) {
+                Value *len = lens[0];
 #ifdef _P64
-            svec_len = ctx.builder.CreateTrunc(svec_len, getInt32Ty(ctx.builder.getContext()));
+                len = ctx.builder.CreateTrunc(len, getInt32Ty(ctx.builder.getContext()));
 #endif
-            Value *svec_data = emit_ptrgep(ctx, emit_pointer_from_objref(ctx, svec_val), ctx.types().sizeof_ptr);
-            OperandBundleDef OpBundle("jl_roots", svec_val);
-            Value *r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, svec_data, svec_len }, OpBundle);
+                r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, data[0], len }, bundles);
+            }
+            else {
+                SmallVector<Value*, 8> args{theF, ConstantInt::get(ctx.types().T_size, nspans)};
+                for (size_t i = 0; i < nspans; i++) {
+                    args.push_back(data[i]);
+                    args.push_back(lens[i]);
+                }
+                CallInst *call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
+                LLVMContext &C = ctx.builder.getContext();
+                for (size_t i = 0; i < nspans; i++)
+                    call->setAttributes(call->getAttributes().addParamAttributes(C, 2 + 2 * i,
+                        AttrBuilder(C, Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}))));
+                r = call;
+            }
             *ret = mark_julia_type(ctx, r, true, jl_any_type);
             return true;
         }
@@ -7675,12 +7733,13 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
             argv[i] = emit_expr(ctx, args[i]);
         }
         jl_value_t *ty = argv[0].typ;
-        // requires an egality-pinned type value: the constructed instance must
-        // have exactly the runtime type object, not an `==`-equal rep (#61323)
-        // (any other type takes the runtime call, which throws)
-        if (is_uniquerep_Type(ty) && jl_is_generic_new_type(jl_some_Type_T(ty))) {
-            jl_value_t *tp0 = jl_some_Type_T(ty);
-            assert(nargs <= jl_datatype_nfields(tp0) + 1);
+        // inline only for an egality-pinned type value (the instance must have
+        // exactly the runtime type object, not an `==`-equal rep, #61323) and a
+        // number of values that `new` accepts; leave anything else to the runtime
+        // call, which checks them
+        jl_value_t *tp0 = is_uniquerep_Type(ty) ? jl_some_Type_T(ty) : NULL;
+        if (tp0 && jl_is_generic_new_type(tp0) &&
+            jl_is_generic_new_nargs((jl_datatype_t*)tp0, nargs - 1)) {
             jl_cgval_t res = emit_new_struct(ctx, tp0, nargs - 1, ArrayRef<jl_cgval_t>(argv).drop_front(), is_promotable);
             if (is_promotable && res.promotion_point && res.promotion_ssa==-1)
                 res.promotion_ssa = ssaidx_0based;
@@ -7720,9 +7779,12 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
             emit_error(ctx, "(INTERNAL ERROR - IR Validity): opaque closure source must be constant");
             return jl_cgval_t();
         }
+        // these must match the checks in `new_opaque_closure`, which throws otherwise
         bool can_optimize = argt.constant != NULL && lb.constant != NULL && ub.constant != NULL &&
-            jl_is_tuple_type(argt.constant) &&
-            jl_is_type(lb.constant) && jl_is_type(ub.constant) && jl_is_method(source.constant) &&
+            jl_is_tuple_type(argt.constant) && !jl_has_free_typevars(argt.constant) &&
+            jl_is_type(lb.constant) && jl_is_type(ub.constant) &&
+            !jl_has_free_typevars(lb.constant) && !jl_has_free_typevars(ub.constant) &&
+            jl_is_method(source.constant) &&
             ((jl_method_t*)source.constant)->nargs > 0 &&
             jl_is_valid_oc_argtype((jl_tupletype_t*)argt.constant, (jl_method_t*)source.constant);
 
@@ -8564,47 +8626,12 @@ static Function *gen_cfun_wrapper(
 
         fargt_sig.insert(fargt_sig.begin() + sig.sret, JuliaType::get_pprjlvalue_ty(M->getContext()));
 
-        // Shift LLVM attributes for parameters one to the right, as
-        // we are adding the extra nest parameter after sret arg.
-        SmallVector<std::pair<unsigned, AttributeSet>, 0> newAttributes;
-        newAttributes.reserve(attributes.getNumAttrSets() + 1);
-        auto it = *attributes.indexes().begin();
-        const auto it_end = *attributes.indexes().end();
-
-        // Skip past FunctionIndex
-        if (it == AttributeList::AttrIndex::FunctionIndex) {
-            ++it;
-        }
-
-        // Move past ReturnValue and parameter return value
-        for (;it < AttributeList::AttrIndex::FirstArgIndex + sig.sret; ++it) {
-            if (attributes.hasAttributesAtIndex(it)) {
-                newAttributes.emplace_back(it, attributes.getAttributes(it));
-            }
-        }
-
-        // Add the new nest attribute
-        AttrBuilder attrBuilder(M->getContext());
-        attrBuilder.addAttribute(Attribute::Nest);
-        newAttributes.emplace_back(it, AttributeSet::get(M->getContext(), attrBuilder));
-
-        // Shift forward the rest of the attributes
-        if (attributes.getNumAttrSets() > 0) { // without this check the loop range below is invalid
-            for(; it != it_end; ++it) {
-                if (attributes.hasAttributesAtIndex(it)) {
-                    newAttributes.emplace_back(it + 1, attributes.getAttributes(it));
-                }
-            }
-        }
-
-        // Remember to add back FunctionIndex
-        if (attributes.hasAttributesAtIndex(AttributeList::AttrIndex::FunctionIndex)) {
-            newAttributes.emplace_back(AttributeList::AttrIndex::FunctionIndex,
-                                       attributes.getFnAttrs());
-        }
-
-        // Create the new AttributeList
-        attributes = AttributeList::get(M->getContext(), newAttributes);
+        // Insert the nest attribute likewise.
+        SmallVector<AttributeSet, 0> paramattrs;
+        for (size_t i = 0; i < sig.fargt_sig.size(); i++)
+            paramattrs.push_back(attributes.getParamAttrs(i));
+        paramattrs.insert(paramattrs.begin() + sig.sret, Attributes(M->getContext(), {Attribute::Nest}));
+        attributes = AttributeList::get(M->getContext(), attributes.getFnAttrs(), attributes.getRetAttrs(), paramattrs);
         functype = FunctionType::get(sig.sret ? getVoidTy(M->getContext()) : sig.prt, fargt_sig, /*isVa*/false);
     }
     else {
@@ -8935,7 +8962,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     if (rt != declrt && rt != (jl_value_t*)jl_any_type)
         jl_temporary_root(ctx, rt);
 
-    function_sig_t sig("cfunction", lrt, rt, retboxed, false, argt, unionall_env, false, CallingConv::C, false, &ctx.emission_context);
+    function_sig_t sig(lrt, rt, retboxed, false, argt, unionall_env, false, CallingConv::C, false, /*cfunction*/true, &ctx.emission_context);
     assert(sig.fargt.size() + sig.sret == sig.fargt_sig.size());
     if (!sig.err_msg.empty()) {
         emit_error(ctx, sig.err_msg);
@@ -9056,6 +9083,12 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
     jl_value_t *ff = ft->instance;
     assert(ff);
     const char *name = !jl_is_string(nameval) ? jl_symbol_name(ft->name->singletonname) : jl_string_data(nameval);
+    // The caller is expected to reject duplicate names with a better message. LLVM would
+    // rename the second definition (to `name.1`) instead of failing, exporting whichever
+    // one happened to come first.
+    if (out.get_module().getNamedValue(name))
+        jl_errorf("@ccallable: cannot export `%s` as \"%s\": the output already defines a symbol with that name",
+                  jl_symbol_name(ft->name->singletonname), name);
     jl_value_t *crt = declrt;
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);
@@ -9074,8 +9107,8 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
     }
     jl_value_t *err;
     { // scope block for sig
-        function_sig_t sig("cfunction", lcrt, crt, toboxed, false,
-                           argtypes, NULL, false, CallingConv::C, false, &out);
+        function_sig_t sig(lcrt, crt, toboxed, false,
+                           argtypes, NULL, false, CallingConv::C, false, /*cfunction*/true, &out);
         if (sig.err_msg.empty()) {
             //Safe b/c out holds context lock
             Function *cw = gen_cfun_wrapper(&out.get_module(), out, sig, ff, name, declrt, sigt, NULL, NULL, NULL);
@@ -11340,6 +11373,7 @@ void emit_always_inline(jl_codegen_output_t &out,
     // that are here for inlining only, so we'll restore the original ci_funcs
     // map after emitting everything necessary for inlining.
     auto orig_ci_funcs = out.ci_funcs;
+    bool safepoint_on_entry = out.safepoint_on_entry;
     while (true) {
         for (auto &[call, target] : out.call_targets) {
             auto [ci, api] = call;
@@ -11348,6 +11382,7 @@ void emit_always_inline(jl_codegen_output_t &out,
         }
         if (queue.empty()) {
             out.ci_funcs = std::move(orig_ci_funcs);
+            out.safepoint_on_entry = safepoint_on_entry;
             return;
         }
 
@@ -11522,6 +11557,7 @@ static void init_jit_functions(void)
     add_named_global(gc_preserve_begin_func, (void*)NULL);
     add_named_global(gc_preserve_end_func, (void*)NULL);
     add_named_global(pointer_from_objref_func, (void*)NULL);
+    add_named_global(pointer_to_objref_func, (void*)NULL);
     add_named_global(julia_call, (void*)NULL);
     add_named_global(julia_call2, (void*)NULL);
     add_named_global(jllockvalue_func, &jl_lock_value);

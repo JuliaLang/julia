@@ -43,6 +43,7 @@ ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Base, is_primary_base_module)
 # until after array.jl, and so we will mark them within a function body instead.
 macro inline()   Expr(:meta, :inline)   end
 macro noinline() Expr(:meta, :noinline) end
+macro nospecializeinfer() Expr(:meta, :nospecializeinfer) end
 
 macro _boundscheck() Expr(:boundscheck) end
 
@@ -144,8 +145,6 @@ import Core: @doc, @__doc__, WrappedException, @int128_str, @uint128_str, @big_s
 include("exports.jl")
 
 _topmod(m::Module) = ccall(:jl_base_relative_to, Any, (Any,), m)::Module
-
-function _setup_module! end # Revise/JuliaInterpreter compat
 
 # core docsystem
 include("docs/core.jl")

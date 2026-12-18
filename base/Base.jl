@@ -334,6 +334,20 @@ include("docs/basedocs.jl")
 include(@__MODULE__, string(DATAROOT, "julia/JuliaSyntax/src/JuliaSyntax.jl"))
 JuliaSyntax.enable_in_core!(true; freeze_world_age=false)
 
+# Classify names as operators (for printing) as JuliaSyntax does from now on,
+# rather than as the runtime's frontend, which the definitions of these in
+# meta.jl and show.jl ask for bootstrapping
+delete_method(which(Meta._isoperator, (Any,)))
+delete_method(which(Meta.isunaryoperator, (Symbol,)))
+delete_method(which(Meta.is_unary_and_binary_operator, (Symbol,)))
+delete_method(which(Meta.is_syntactic_operator, (Symbol,)))
+delete_method(which(operator_precedence, (Symbol,)))
+Meta._isoperator(s) = JuliaSyntax.operator_info(s).isop
+Meta.isunaryoperator(s::Symbol) = JuliaSyntax.operator_info(s).unary
+Meta.is_unary_and_binary_operator(s::Symbol) = JuliaSyntax.operator_info(s).unary_binary
+Meta.is_syntactic_operator(s::Symbol) = JuliaSyntax.operator_info(s).syntactic
+operator_precedence(s::Symbol) = Int(JuliaSyntax.operator_info(s).prec)
+
 include(@__MODULE__, string(DATAROOT, "julia/JuliaLowering/src/JuliaLowering.jl"))
 JuliaLowering.activate!(true; freeze_world_age=false)
 
@@ -398,7 +412,9 @@ end
 function start_profile_listener()
     cond = AsyncCondition()
     uv_unref(cond.handle)
-    t = errormonitor(Threads.@spawn(profile_printing_listener(cond)))
+    # on the interactive pool, so that exit() is not held up by a busy default pool
+    # (e.g. a REPL hint task inferring a slow call)
+    t = errormonitor(Threads.@spawn :interactive profile_printing_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_peek_cond, Cvoid, (Ptr{Cvoid},), C_NULL)

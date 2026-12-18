@@ -579,6 +579,7 @@ function _eq(t1::Tuple, t2::Tuple)
     elseif ismissing(eq)
         return _eq_missing(tail(t1), tail(t2))
     else
+        eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq(tail(t1), tail(t2))
     end
 end
@@ -587,6 +588,7 @@ function _eq_missing(t1::Tuple, t2::Tuple)
     if eq === false
         return false
     else
+        ismissing(eq) || eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq_missing(tail(t1), tail(t2))
     end
 end

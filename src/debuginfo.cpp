@@ -57,7 +57,7 @@ struct debug_link_info {
 };
 }  // anonymous namespace
 
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || (defined(_OS_DARWIN_) && defined(LLVM_SHLIB)))
+#ifndef _OS_WINDOWS_
 extern "C" {
     JL_DLLIMPORT extern void __register_frame(void*) JL_NOTSAFEPOINT;
     JL_DLLIMPORT extern void __deregister_frame(void*) JL_NOTSAFEPOINT;
@@ -88,7 +88,7 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
 
 jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
 {
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return nullptr;
     auto region = cimap.lower_bound(pointer);
     jl_code_instance_t *linfo = NULL;
@@ -404,8 +404,8 @@ void JITDebugInfoRegistry::registerJITObject(
         if (it != sym_to_ci.end()) {
             codeinst = it->second;
         }
-        // opaque-closure code instances are pre-promoted to global roots
-        // by jl_register_jit_object before this JL_NOTSAFEPOINT region runs.
+        // opaque-closure code instances were made global roots when they were
+        // emitted (see jl_emit_codeinsts_to_jit_impl).
         // All other codeinstances are rooted by the cache.
         JL_GC_PROMISE_ROOTED(codeinst);
         jl_profile_atomic([&]() JL_NOTSAFEPOINT {
@@ -428,24 +428,6 @@ void jl_register_jit_object(const object::ObjectFile &Object,
                             std::function<uint64_t(const StringRef &)> getLoadAddress,
                             const jl_linker_info_t &Info)
 {
-    // Opaque-closure code instances are not otherwise reachable through their
-    // method, so promote them to global roots here, before entering the
-    // JL_NOTSAFEPOINT registerJITObject body. Scanning the list is safe in the
-    // GC-safe materialization state (registerJITObject reads the same fields),
-    // so only switch to GC-unsafe around the rare allocating promotion.
-    jl_task_t *ct = jl_current_task;
-    for (auto &[ci, funcs] : Info.ci_funcs) {
-        jl_method_instance_t *mi = jl_get_ci_mi(ci);
-        if (jl_is_method(mi->def.method) && mi->def.method->is_for_opaque_closure) {
-            jl_code_instance_t *ci_root = ci;
-            // jl_gc_unsafe_enter may safepoint, so root before the transition.
-            JL_GC_PUSH1(&ci_root);
-            int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
-            jl_as_global_root((jl_value_t*)ci_root, 1);
-            JL_GC_POP();
-            jl_gc_unsafe_leave(ct->ptls, gc_state);
-        }
-    }
     getJITDebugRegistry().registerJITObject(Object, getLoadAddress, Info);
 }
 
@@ -610,7 +592,7 @@ static int lookup_pointer(
 
 
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry) {
     frame_register_func libc_register_frame_ = this->libc_register_frame_.load(std::memory_order_relaxed);
@@ -621,7 +603,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry)
     assert(libc_register_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_register_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also register with the libunwind that Julia links
         __register_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 
@@ -634,7 +618,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_deregister_frame(const char *Entr
     assert(libc_deregister_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_deregister_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also deregister from the libunwind that Julia links
         __deregister_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 #endif
@@ -912,7 +898,10 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
 
 // GOAL: Read debuginfo from file
     jl_object_file_entry_t entry{nullptr, nullptr, 0, nullptr};
-    auto success = getJITDebugRegistry().get_objfile_map()->emplace(fbase, entry);
+    // Keep the map locked until the entry is filled in. A lookup on another thread would
+    // otherwise find the empty entry while this one reads the file.
+    auto objfilemap = getJITDebugRegistry().get_objfile_map();
+    auto success = objfilemap->emplace(fbase, entry);
     if (!success.second)
         // Return cached value
         return success.first->second;
@@ -1031,7 +1020,7 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
 
         entry = {debugobj, context, slide, new std::map<uintptr_t, StringRef, std::greater<size_t>>()};
         // update cache
-        (*getJITDebugRegistry().get_objfile_map())[fbase] = entry;
+        success.first->second = entry;
     }
     else {
         // TODO: report the error instead of silently consuming it?
@@ -1316,14 +1305,11 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_code_instance_t *jl_gdblookupci(void *p) JL_N
     return getJITDebugRegistry().lookupCodeInstance((size_t)p);
 }
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 /*
  * We use a custom unwinder, so we need to make sure that when registering dynamic
- * frames, we do so with our unwinder rather than with the system one. If LLVM is
- * statically linked everything works out fine, but if it's dynamically linked
- * it would usually pick up the system one, so we need to do the registration
- * ourselves to ensure the right one gets picked.
+ * frames, we do so with both our unwinder and the system one.
  */
 
 // This implementation handles frame registration for local targets.
@@ -1334,6 +1320,10 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
   processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_register_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  // framehop reads the bytes in place until deregister_eh_frames
+  fh_register_jit_auto(Addr, Size);
+#endif
 }
 
 void deregister_eh_frames(uint8_t *Addr, size_t Size)
@@ -1341,6 +1331,29 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_deregister_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  fh_deregister_jit_eh_frame(Addr);
+#endif
+}
+
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+    // System unwinder
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+    // framehop reads the bytes in place until deregister_eh_frames
+    fh_register_jit_auto(Addr, Size);
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+    fh_deregister_jit_eh_frame(Addr);
 }
 
 #elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && \
@@ -1668,6 +1681,40 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // data structures).
 }
 
+#elif !defined(_OS_WINDOWS_)
+
+// only one unwinder to tell
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    // LLVM libunwind takes one FDE at a time
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __register_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+#endif
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __deregister_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+#endif
+}
+
 #else
 
 void register_eh_frames(uint8_t *Addr, size_t Size)
@@ -1685,7 +1732,7 @@ uint64_t jl_getUnwindInfo_impl(uint64_t dwAddr) JL_NOTSAFEPOINT
 {
     // Might be called from unmanaged thread
     uint64_t ipstart = 0;
-    if (!jl_trylock_profile())
+    if (!jl_lock_profile_rd())
         return ipstart;
     auto &objmap = getJITDebugRegistry().getObjectMap();
     auto it = objmap.lower_bound(dwAddr);

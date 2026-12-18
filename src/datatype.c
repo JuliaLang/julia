@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdalign.h>
+#include <stdint.h>
 #include "julia.h"
 #include "julia_internal.h"
 #include "julia_assert.h"
@@ -192,7 +193,7 @@ static int layoutcache_initialized = 0;
 static jl_datatype_layout_t *jl_get_layout(uint32_t sz,
                                            uint32_t nfields,
                                            uint32_t npointers,
-                                           uint32_t alignment,
+                                           uint16_t alignment,
                                            int haspadding,
                                            int isbitsegal,
                                            int arrayelem,
@@ -874,6 +875,10 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             haspadding |= structsz > sz;
             sz = structsz;
         }
+
+        if (alignm > UINT16_MAX)
+            jl_errorf("alignment out of bounds");
+
         if (should_malloc && npointers)
             pointers = (uint32_t*)malloc_s(npointers * sizeof(uint32_t));
         else
@@ -893,6 +898,7 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             }
         }
         assert(ptr_i == npointers);
+
         st->layout = jl_get_layout(sz, nfields, npointers, alignm, haspadding, isbitsegal, 0, 0, desc, pointers);
         if (should_malloc) {
             free(desc);
@@ -1744,8 +1750,7 @@ JL_DLLEXPORT jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, 
 {
     jl_task_t *ct = jl_current_task;
     check_new_struct_type(type);
-    size_t nf = jl_datatype_nfields(type);
-    if (nf - type->name->n_uninitialized > na || na > nf)
+    if (!jl_is_generic_new_nargs(type, na))
         jl_error("invalid struct allocation");
     for (size_t i = 0; i < na; i++) {
         jl_value_t *ft = jl_field_type_concrete(type, i);
@@ -2195,18 +2200,18 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
             int success = memcmp(px, (char*)r, fsz) == 0;
             if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
                 success = jl_egal__bits((jl_value_t*)px, r, (jl_datatype_t*)rty);
+            // `op` may have moved the union to another arm; then retry without writing
+            if (success && isunion)
+                success = (rty == normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)));
             if (success) {
                 if (isunion) {
-                    success = (rty == normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)));
-                    if (success) {
-                        unsigned nth = 0;
-                        if (!jl_find_union_component(ty, yty, &nth))
-                            assert(0 && "invalid field assignment to isbits union");
-                        *psel = nth;
-                        if (jl_is_datatype_singleton((jl_datatype_t*)yty)) {
-                            unlock(p, parent, needlock, isatomic);
-                            break;
-                        }
+                    unsigned nth = 0;
+                    if (!jl_find_union_component(ty, yty, &nth))
+                        assert(0 && "invalid field assignment to isbits union");
+                    *psel = nth;
+                    if (jl_is_datatype_singleton((jl_datatype_t*)yty)) {
+                        unlock(p, parent, needlock, isatomic);
+                        break;
                     }
                     fsz = jl_datatype_size((jl_datatype_t*)yty); // need to shrink-wrap the final copy
                 }

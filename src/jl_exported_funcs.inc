@@ -97,7 +97,6 @@
     XX(jl_precompile_jobserver_acquire) \
     XX(jl_precompile_jobserver_release) \
     XX(jl_crc32c_sw) \
-    XX(jl_create_system_image) \
     XX(jl_cstr_to_string) \
     XX(jl_current_exception) \
     XX(jl_debug_method_invalidation) \
@@ -286,10 +285,7 @@
     XX(jl_is_in_pure_context) \
     XX(jl_is_memdebug) \
     XX(jl_is_not_broken_subtype) \
-    XX(jl_is_operator) \
     XX(jl_is_task_started) \
-    XX(jl_is_unary_and_binary_operator) \
-    XX(jl_is_unary_operator) \
     XX(jl_lazy_load_and_lookup) \
     XX(jl_load) \
     XX(jl_load_) \
@@ -356,7 +352,6 @@
     XX(jl_object_id) \
     XX(jl_object_id_) \
     XX(jl_obvious_subtype) \
-    XX(jl_operator_precedence) \
     XX(jl_parse) \
     XX(jl_parse_opts) \
     XX(jl_pathname_for_handle) \
@@ -387,7 +382,7 @@
     XX(jl_cache_flags) \
     XX(jl_match_cache_flags_current) \
     XX(jl_match_cache_flags) \
-    XX(jl_read_verify_header) \
+    XX(jl_read_verify_incremental_header) \
     XX(jl_realloc) \
     XX(jl_register_newmeth_tracer) \
     XX(jl_resolve_definition_effects_in_ir) \
@@ -525,6 +520,7 @@
 
 #define JL_RUNTIME_EXPORTED_FUNCS_WIN(XX) \
     XX(jl_setjmp) \
+    XX(jl_win_filename_matches) \
 
 // use YY instead of XX to avoid jl -> ijl renaming in libjulia-codegen
 #define JL_CODEGEN_EXPORTED_FUNCS(YY) \
@@ -542,7 +538,6 @@
     YY(jl_get_llvm_gv_inits) \
     YY(jl_get_llvm_external_fns) \
     YY(jl_get_llvm_cis) \
-    YY(jl_get_llvm_mi_cache_order) \
     YY(jl_dump_function_asm) \
     YY(jl_LLVMCreateDisasm) \
     YY(jl_LLVMDisasmInstruction) \
@@ -576,6 +571,7 @@
     YY(jl_jit_abi_converter) \
     YY(jl_jit_register_ci) \
     YY(jl_jit_unregister_ci) \
+    YY(jl_jit_link_deferred_stubs) \
     YY(JLJITGetLLVMOrcExecutionSession) \
     YY(JLJITGetJuliaOJIT) \
     YY(JLJITCreateJITDylib) \

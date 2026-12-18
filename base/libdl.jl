@@ -329,7 +329,8 @@ const private_shlibdir = Base.OncePerProcess{String}() do
         # libjulia-internal is linked into the executable, so it cannot tell us
         # where the private libraries live. Assume the installed layout, which
         # keeps them in `$(private_shlibdir)` relative to the executable.
-        return Sys.iswindows() ? Sys.BINDIR : abspath(Sys.BINDIR, Base.PRIVATE_LIBDIR)
+        bindir = Sys.BINDIR::String # `Sys.BINDIR` is declared after this file
+        return Sys.iswindows() ? bindir : abspath(bindir, Base.PRIVATE_LIBDIR)
     end
     path = unsafe_string(p)
     Sys.iswindows() && Libc.free(p)

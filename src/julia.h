@@ -803,7 +803,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_vararg_t {
 
 typedef struct JL_GC_TRACKED_TYPE _jl_weakref_t {
     JL_DATA_TYPE
-    jl_value_t *value;
+    _Atomic(jl_value_t*) value;
 } jl_weakref_t;
 
 // N.B: Needs to be synced with runtime_internals.jl
@@ -2475,16 +2475,21 @@ typedef enum {
     JL_IMAGE_KIND_SO,
 } jl_image_kind_t;
 
-// A loaded, but unparsed .ji or .so image file
+struct _jl_ji_header_t;
+
 typedef struct {
     jl_image_kind_t kind;
-    const void *pointers; // jl_image_pointers_t *
-    const char *data;
-    size_t size;
-    uint64_t base;
-    uint32_t heap_checksum;
     bool_t is_split;
+    const char *ji_path;  // the heap image of a split package image, NULL to look beside the library
+    const char *data;     // the buffer to free() once the image is loaded, or NULL
+    const struct _jl_ji_header_t *header; // followed by the incremental header
+    const char *heap;     // non-owning pointer to uncompressed heap section (NULL if failed)
+    const char *loader;   // non-owning pointer to loader metadata section
+    const void *pointers; // jl_image_pointers_t *
     const void *coverage; // jl_image_coverage_t *, if built with coverage counters
+    uint64_t base;        // load address of the native library, 0 if non-native
+    size_t heap_size;
+    uint32_t heap_checksum;
 } jl_image_buf_t;
 
 struct _jl_image_t;
@@ -2509,7 +2514,6 @@ JL_DLLEXPORT const char *jl_get_libjulia_internal_path(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT jl_image_buf_t jl_preload_sysimg(const char *fname) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle) JL_NOTSAFEPOINT;
-JL_DLLEXPORT uint32_t jl_create_system_image(void **, jl_array_t *worklist, bool_t emit_split, bool_t compress, ios_t **s, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT, int64_t *srctextpos, jl_array_t *module_init_order) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int complete, const char *pkgimage) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
@@ -2589,11 +2593,12 @@ JL_DLLEXPORT const char *jl_cdi_file(jl_debuginfo_t *di) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uint8_t jl_encode_inlining_cost(uint16_t inlining_cost) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uint16_t jl_decode_inlining_cost(uint8_t inlining_cost) JL_NOTSAFEPOINT;
 
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_unary_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_unary_and_binary_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_syntactic_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_operator_precedence(const char *sym) JL_CANSAFEPOINT;
+// flisp's classification of operators
+JL_DLLEXPORT int jl_frontend_is_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_unary_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_unary_and_binary_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_syntactic_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_operator_precedence(const char *sym) JL_CANSAFEPOINT;
 
 STATIC_INLINE int jl_vinfo_sa(uint8_t vi)
 {
@@ -2962,11 +2967,6 @@ JL_DLLEXPORT int jl_generating_output(void) JL_NOTSAFEPOINT;
 #define JL_OPTIONS_USE_PKGIMAGES_EXISTING 2
 #define JL_OPTIONS_USE_PKGIMAGES_YES 1
 #define JL_OPTIONS_USE_PKGIMAGES_NO 0
-
-#define JL_TRIM_NO 0
-#define JL_TRIM_SAFE 1
-#define JL_TRIM_UNSAFE 2
-#define JL_TRIM_UNSAFE_WARN 3
 
 #define JL_OPTIONS_TASK_METRICS_OFF 0
 #define JL_OPTIONS_TASK_METRICS_ON 1

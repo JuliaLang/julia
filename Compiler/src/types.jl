@@ -79,7 +79,7 @@ If `v.typ === Bottom` it means that the variable is strictly undefined.
 If zero, then the value comes from an argument.
 If negative, this refers to a "virtual ϕ-block" preceding the given index,
 that would have been inserted as the value of this slot in a truly SSA-form IR.
-If a slot has the same `ssadef` at two different points of execution,
+If a slot has the same `ssadef` at two different program points,
 the slot contents are guaranteed to share identity (`x₀ === x₁`).
 """
 struct VarState
@@ -211,6 +211,24 @@ end
 
 inference_proof(result::LocalInferenceResult) = result.proof
 
+"""
+    LimitedInferenceResult
+
+A completed [`InferenceResult`](@ref) of a call whose accuracy was limited by the recursion
+heuristic, i.e. a tombstoned one, together with the `proof` of its dependencies. Its facts
+depend on the inference context of the call, so it is never cached. Instead, the calling
+frame keeps it while that frame is being inferred, and later calls made by that frame
+reuse it instead of inferring it again.
+"""
+struct LimitedInferenceResult
+    result::InferenceResult
+    proof::LocalInferenceProof
+    function LimitedInferenceResult(result::InferenceResult, proof::LocalInferenceProof)
+        @assert result.tombstone "a limited result must be tombstoned"
+        return new(result, proof)
+    end
+end
+
 const InferenceCacheEntry = Union{InferenceResult,LocalInferenceResult}
 function InferenceResult(mi::MethodInstance, 𝕃::AbstractLattice=fallback_lattice)
     argtypes = matching_cache_argtypes(𝕃, mi)
@@ -293,8 +311,11 @@ Parameters that control abstract interpretation-based type inference operation.
   annotation basis.
 ---
 - `inf_params.max_union_splitting::Int = 4`\\
-  Specifies the maximum number of union-tuples to swap or expand before computing the set of
-  matching methods or conditional types.
+  Specifies the maximum cost of splitting the union-typed arguments of a call before computing
+  the set of matching methods or conditional types. The cost is the product of the numbers of
+  members of those unions, with the largest union counted as having 2 members. So a call with
+  a single union argument costs 2 however many members it has, and a call with a 3-member and
+  a 2-member union argument costs 4 although it splits into 6 signatures.
 ---
 - `inf_params.max_apply_union_enum::Int = 8`\\
   Specifies the maximum number of union-tuples to swap or expand when inferring a call to
@@ -535,7 +556,8 @@ end
 
 function NativeInterpreter(world::UInt = get_world_counter();
                            inf_params::InferenceParams = InferenceParams(),
-                           opt_params::OptimizationParams = OptimizationParams())
+                           opt_params::OptimizationParams = OptimizationParams(),
+                           codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,CodeInfo}())
     curr_max_world = get_world_counter()
     # Sometimes the caller is lazy and passes typemax(UInt).
     # we cap it to the current world age for correctness
@@ -547,7 +569,6 @@ function NativeInterpreter(world::UInt = get_world_counter();
     @assert world <= curr_max_world
     method_table = CachedMethodTable(InternalMethodTable(world))
     inf_cache = InferenceCache() # Initially empty cache
-    codegen = IdDict{CodeInstance,CodeInfo}()
     return NativeInterpreter(world, method_table, inf_cache, codegen, inf_params, opt_params)
 end
 
@@ -581,9 +602,6 @@ may_compress(::AbstractInterpreter) = true
 may_discard_trees(::AbstractInterpreter) = true
 may_discard_trees(::NativeInterpreter) =
     ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
-precompile_keep_ir(::AbstractInterpreter) = false
-precompile_keep_ir(::NativeInterpreter) =
-    ccall(:jl_get_precompile_keep_ir, Int8, ()) != 0
 
 """
     method_table(interp::AbstractInterpreter)::MethodTableView

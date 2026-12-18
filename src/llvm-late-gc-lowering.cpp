@@ -494,6 +494,10 @@ int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
         // Externally rooted somehow hopefully (otherwise there's a bug in the
         // input IR)
         Number = -1;
+    } else if (isa<LoadInst>(CurrentV) &&
+            isDerivedLoadFromConstMemory(cast<LoadInst>(CurrentV))) {
+        // Perm rooted
+        Number = -2;
     } else if (isa<SelectInst>(CurrentV) && !isTrackedValue(CurrentV)) {
         LiftSelect(S, cast<SelectInst>(CurrentV));
         Number = S.AllPtrNumbering[CurrentV];
@@ -1292,7 +1296,8 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                             continue;
                         }
                         // Known functions emitted in codegen that are not safepoints
-                        if (callee == pointer_from_objref_func || callee == gc_preserve_begin_func ||
+                        if (callee == pointer_from_objref_func || callee == pointer_to_objref_func ||
+                            callee == gc_preserve_begin_func ||
                             callee == gc_preserve_end_func || callee == typeof_func ||
                             callee == blackbox_func ||
                             callee == pgcstack_getter || callee->getName() == XSTR(jl_egal__unboxed) ||
@@ -1365,7 +1370,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     RefinedPtr.push_back(task_local ? -1 : -2);
                     refined_globally = true;
                 }
-                if (!hasLoadedTy(Ty))
+                if (!hasLoadedTy(Ty) && !isDerivedLoadFromConstMemory(LI))
                     if (MaybeNoteDef(S, BBS, LI, std::move(RefinedPtr)))
                         if (!refined_globally)
                             BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
@@ -1433,7 +1438,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                 NoteOperandUses(S, BBS, I);
                 if (MaybeTrackStore(S, SI))
                     BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
-            } else if (isa<ReturnInst>(&I)) {
+            } else if (isa<ReturnInst>(&I) || isa<ICmpInst>(&I)) {
                 NoteOperandUses(S, BBS, I);
             } else if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
                 if (isTrackedValue(ASCI)) {
@@ -2162,6 +2167,13 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
             } else if (pointer_from_objref_func != nullptr && callee == pointer_from_objref_func) {
                 auto *obj = CI->getOperand(0);
                 auto *ASCI = new AddrSpaceCastInst(obj, CI->getType(), "", CI->getIterator());
+                ASCI->takeName(CI);
+                CI->replaceAllUsesWith(ASCI);
+                UpdatePtrNumbering(CI, ASCI, S);
+            } else if (pointer_to_objref_func != nullptr && callee == pointer_to_objref_func) {
+                // The roots are placed, so the definition no longer has to be kept in place
+                auto *ptr = CI->getOperand(0);
+                auto *ASCI = new AddrSpaceCastInst(ptr, CI->getType(), "", CI->getIterator());
                 ASCI->takeName(CI);
                 CI->replaceAllUsesWith(ASCI);
                 UpdatePtrNumbering(CI, ASCI, S);
