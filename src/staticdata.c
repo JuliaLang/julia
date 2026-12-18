@@ -4912,6 +4912,8 @@ static int live_image_can_save(jl_value_t *v, uint8_t *used, int depth) JL_NOTSA
     }
     if (!live_image_can_save((jl_value_t*)t, used, depth))
         return 0;
+    if (v == t->instance) // such as the shared empty memory of a type
+        return 1;
     // Anything mutable has an identity, which a copy in an image doesn't keep. A pointer
     // means nothing in another process.
     if (t->name->mutabl || t->layout == NULL || jl_is_layout_opaque(t->layout) || type_has_pointer_bits(t))
