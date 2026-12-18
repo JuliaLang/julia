@@ -7,7 +7,7 @@
 # Its code then needs no inference, and its native code comes from the native code cache.
 module CodeCache
 
-using ..Base: PkgId, loaded_modules_order, package_callbacks, module_build_id, moduleroot
+using ..Base: PkgId, IdSet, loaded_modules_order, package_callbacks, module_build_id, moduleroot
 using Core: CodeInstance, MethodInstance, DebugInfo, SimpleVector
 
 struct Segment
@@ -285,15 +285,27 @@ function select()
             end
         end
     end
+    # what `__init__` functions call goes in separate groups, which load before they run
+    init = IdSet{CodeInstance}()
+    work = CodeInstance[ci for ci in keys(uses) if ((ci.def::MethodInstance).def::Method).name === :__init__]
+    while !isempty(work)
+        ci = pop!(work)
+        ci in init && continue
+        push!(init, ci)
+        for e in new_callees(ci)
+            haskey(uses, e) && push!(work, e)
+        end
+    end
     groups = Dict{Uses,Vector{Any}}()
+    init_groups = Dict{Uses,Vector{Any}}()
     for ci in inferred # in this order
         ci isa CodeInstance || continue
         u = pop!(uses, ci, nothing)
         u === nothing && continue
         ccall(:jl_live_image_close, Cvoid, (Ptr{UInt8}, Csize_t), u, length(u))
-        push!(get!(Vector{Any}, groups, u), ci)
+        push!(get!(Vector{Any}, ci in init ? init_groups : groups, u), ci)
     end
-    return groups
+    return groups, init_groups
 end
 
 # The time saved by not inferring and compiling `cis` again. The runtime stores the bits of a
@@ -391,7 +403,11 @@ function serialize(m::Module, stash::Vector{Any})
     ccall(:jl_safepoint_try_suspend_all_threads, Cint, (UInt64,), SUSPEND_TIMEOUT_NS) == 0 && return images
     try
         islocked(Base.require_lock) && return images
-        groups = merge_small!(collect(select()), Set(earlier), dropped)
+        groups, init_groups = select()
+        groups = merge_small!(collect(groups), Set(earlier), dropped)
+        # init code runs on every load, and a bigger group would load after it runs
+        append!(groups, init_groups)
+        sort!(groups; by = g -> sum(Int, g[1]))
         attached = attach_records(groups)
         for (i, (uses, cis)) in enumerate(groups)
             mods = Any[x for x in available() if in_image(x) && uses[image_index(x)] != 0]
