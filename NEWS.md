@@ -103,6 +103,9 @@ New library functions
 New library features
 --------------------
 
+* Unary `+` on an `AbstractArray` now applies `+` elementwise, like unary `-`
+  does, so `+view(Bool[1, 0], :)` returns an `Int` array rather than the same
+  object ([#58295]).
 * An unquoted `*`, `?` or `[` in a command literal makes a glob, which expands to the matching
   paths when the command is created. Julia calls a `glob` function provided by a package,
   such as Glob.jl, to match the pattern, so globbing works after `using Glob` ([#20401]).
