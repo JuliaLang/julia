@@ -161,21 +161,26 @@ end
 
 """
     floor(x::Period, precision::T) where T <: Union{TimePeriod, Week, Day} -> T
+    floor(::Type{T}, x::Period) where T <: Union{TimePeriod, Week, Day} -> T
 
 Round `x` down to the nearest multiple of `precision`. If `x` and `precision` are different
 subtypes of `Period`, the return value will have the same type as `precision`.
 
-For convenience, `precision` may be a type instead of a value: `floor(x, Dates.Hour)` is a
-shortcut for `floor(x, Dates.Hour(1))`.
+For convenience, `precision` may be a type instead of a value. When `precision` is a type,
+pass it first: `floor(Dates.Hour, x)` is a shortcut for `floor(x, Dates.Hour(1))`.
+When `precision` is a value, pass it second: `floor(Day(16), Week(1))`.
+
+!!! compat "Julia 1.15"
+    The `floor(::Type{<:Period}, x)` method was added in Julia 1.15.
 
 ```jldoctest
-julia> floor(Day(16), Week)
+julia> floor(Week, Day(16))
 2 weeks
 
 julia> floor(Minute(44), Minute(15))
 30 minutes
 
-julia> floor(Hour(36), Day)
+julia> floor(Day, Hour(36))
 1 day
 ```
 
@@ -189,44 +194,52 @@ function Base.floor(x::ConvertiblePeriod, precision::T) where T <: ConvertiblePe
 end
 
 """
+    floor(p::Period, dt::TimeType)::TimeType
     floor(dt::TimeType, p::Period)::TimeType
 
 Return the nearest `Date`, `DateTime`, or `Timestamp` less than or equal to `dt`
 at resolution `p`.
 
-For convenience, `p` may be a type instead of a value: `floor(dt, Dates.Hour)` is a shortcut
-for `floor(dt, Dates.Hour(1))`.
+For convenience, `p` may be a type instead of a value: `floor(Dates.Hour, dt)` is a shortcut
+for `floor(Dates.Hour(1), dt)`. The legacy order `floor(dt, p)` is also supported.
+
+!!! compat "Julia 1.15"
+    The period-first argument order `floor(p, dt)` was added in Julia 1.15.
 
 ```jldoctest
-julia> floor(Date(1985, 8, 16), Month)
+julia> floor(Month, Date(1985, 8, 16))
 1985-08-01
 
-julia> floor(DateTime(2013, 2, 13, 0, 31, 20), Minute(15))
+julia> floor(Minute(15), DateTime(2013, 2, 13, 0, 31, 20))
 2013-02-13T00:30:00
 
-julia> floor(DateTime(2016, 8, 6, 12, 0, 0), Day)
+julia> floor(Day, DateTime(2016, 8, 6, 12, 0, 0))
 2016-08-06T00:00:00
 ```
 """
 Base.floor(::Dates.TimeType, ::Dates.Period)
 
 """
+    ceil(p::Period, dt::TimeType)::TimeType
     ceil(dt::TimeType, p::Period)::TimeType
 
 Return the nearest `Date`, `DateTime`, or `Timestamp` greater than or equal to
 `dt` at resolution `p`.
 
-For convenience, `p` may be a type instead of a value: `ceil(dt, Dates.Hour)` is a shortcut
-for `ceil(dt, Dates.Hour(1))`.
+For convenience, `p` may be a type instead of a value: `ceil(Dates.Hour, dt)` is a shortcut
+for `ceil(Dates.Hour(1), dt)`. The legacy order `ceil(dt, p)` is also supported.
+
+!!! compat "Julia 1.15"
+    The period-first argument order `ceil(p, dt)` was added in Julia 1.15.
 
 ```jldoctest
-julia> ceil(Date(1985, 8, 16), Month)
+julia> ceil(Month, Date(1985, 8, 16))
 1985-09-01
 
-julia> ceil(DateTime(2013, 2, 13, 0, 31, 20), Minute(15))
+julia> ceil(Minute(15), DateTime(2013, 2, 13, 0, 31, 20))
 2013-02-13T00:45:00
 
-julia> ceil(DateTime(2016, 8, 6, 12, 0, 0), Day)
+julia> ceil(Day, DateTime(2016, 8, 6, 12, 0, 0))
 2016-08-07T00:00:00
 ```
 """
@@ -237,21 +250,26 @@ end
 
 """
     ceil(x::Period, precision::T) where T <: Union{TimePeriod, Week, Day} -> T
+    ceil(::Type{T}, x::Period) where T <: Union{TimePeriod, Week, Day} -> T
 
 Round `x` up to the nearest multiple of `precision`. If `x` and `precision` are different
 subtypes of `Period`, the return value will have the same type as `precision`.
 
-For convenience, `precision` may be a type instead of a value: `ceil(x, Dates.Hour)` is a
-shortcut for `ceil(x, Dates.Hour(1))`.
+For convenience, `precision` may be a type instead of a value. When `precision` is a type,
+pass it first: `ceil(Dates.Hour, x)` is a shortcut for `ceil(x, Dates.Hour(1))`.
+When `precision` is a value, pass it second: `ceil(Day(16), Week(1))`.
+
+!!! compat "Julia 1.15"
+    The `ceil(::Type{<:Period}, x)` method was added in Julia 1.15.
 
 ```jldoctest
-julia> ceil(Day(16), Week)
+julia> ceil(Week, Day(16))
 3 weeks
 
 julia> ceil(Minute(44), Minute(15))
 45 minutes
 
-julia> ceil(Hour(36), Day)
+julia> ceil(Day, Hour(36))
 2 days
 ```
 
@@ -287,27 +305,32 @@ function floorceil(x::ConvertiblePeriod, precision::ConvertiblePeriod)
 end
 
 """
+    round(p::Period, dt::TimeType, [r::RoundingMode]) -> TimeType
     round(dt::TimeType, p::Period, [r::RoundingMode]) -> TimeType
 
 Return the `Date`, `DateTime`, or `Timestamp` nearest to `dt` at resolution `p`. By default
 (`RoundNearestTiesUp`), ties (e.g., rounding 9:30 to the nearest hour) will be rounded up.
 
-For convenience, `p` may be a type instead of a value: `round(dt, Dates.Hour)` is a shortcut
-for `round(dt, Dates.Hour(1))`.
+For convenience, `p` may be a type instead of a value: `round(Dates.Hour, dt)` is a shortcut
+for `round(Dates.Hour(1), dt)`. The legacy order `round(dt, p)` is also supported.
+
+!!! compat "Julia 1.15"
+    The period-first argument order `round(p, dt)` was added in Julia 1.15.
 
 ```jldoctest
-julia> round(Date(1985, 8, 16), Month)
+julia> round(Month, Date(1985, 8, 16))
 1985-08-01
 
-julia> round(DateTime(2013, 2, 13, 0, 31, 20), Minute(15))
+julia> round(Minute(15), DateTime(2013, 2, 13, 0, 31, 20))
 2013-02-13T00:30:00
 
-julia> round(DateTime(2016, 8, 6, 12, 0, 0), Day)
+julia> round(Day, DateTime(2016, 8, 6, 12, 0, 0))
 2016-08-07T00:00:00
 ```
 
-Valid rounding modes for `round(::TimeType, ::Period, ::RoundingMode)` are
-`RoundNearestTiesUp` (default), `RoundDown` (`floor`), and `RoundUp` (`ceil`).
+Valid rounding modes for `round(::Period, ::TimeType, ::RoundingMode)` and
+`round(::TimeType, ::Period, ::RoundingMode)` are `RoundNearestTiesUp` (default),
+`RoundDown` (`floor`), and `RoundUp` (`ceil`).
 """
 function Base.round(dt::TimeType, p::Period, ::RoundingMode{:NearestTiesUp})
     f, c = floorceil(dt, p)
@@ -322,23 +345,28 @@ end
 
 """
     round(x::Period, precision::T, [r::RoundingMode]) where T <: Union{TimePeriod, Week, Day} -> T
+    round(::Type{T}, x::Period, [r::RoundingMode]) where T <: Union{TimePeriod, Week, Day} -> T
 
 Round `x` to the nearest multiple of `precision`. If `x` and `precision` are different
 subtypes of `Period`, the return value will have the same type as `precision`. By default
 (`RoundNearestTiesUp`), ties (e.g., rounding 90 minutes to the nearest hour) will be rounded
 up.
 
-For convenience, `precision` may be a type instead of a value: `round(x, Dates.Hour)` is a
-shortcut for `round(x, Dates.Hour(1))`.
+For convenience, `precision` may be a type instead of a value. When `precision` is a type,
+pass it first: `round(Dates.Hour, x)` is a shortcut for `round(x, Dates.Hour(1))`.
+When `precision` is a value, pass it second: `round(Day(16), Week(1))`.
+
+!!! compat "Julia 1.15"
+    The `round(::Type{<:Period}, x)` method was added in Julia 1.15.
 
 ```jldoctest
-julia> round(Day(16), Week)
+julia> round(Week, Day(16))
 2 weeks
 
 julia> round(Minute(44), Minute(15))
 45 minutes
 
-julia> round(Hour(36), Day)
+julia> round(Day, Hour(36))
 2 days
 ```
 
@@ -378,3 +406,13 @@ end
 function Base.round(::Type{Date}, x::TimeTypeOrPeriod, ::Type{P}, r::RoundingMode=RoundNearestTiesUp) where P <: Period
     return Base.round(Date(x), oneunit(P), r)
 end
+
+# Standard argument order: period or period type first, value second.
+Base.floor(p::Period, dt::TimeType) = Base.floor(dt, p)
+Base.ceil(p::Period, dt::TimeType) = Base.ceil(dt, p)
+Base.round(p::Period, dt::TimeType, r::RoundingMode=RoundNearestTiesUp) = Base.round(dt, p, r)
+
+Base.floor(::Type{P}, x::TimeTypeOrPeriod) where P <: Period = Base.floor(x, oneunit(P))
+Base.ceil(::Type{P}, x::TimeTypeOrPeriod) where P <: Period = Base.ceil(x, oneunit(P))
+Base.round(::Type{P}, x::TimeTypeOrPeriod, r::RoundingMode=RoundNearestTiesUp) where P <: Period =
+    Base.round(x, oneunit(P), r)

@@ -265,5 +265,56 @@ end
         end
     end
 end
+@testset "Standard period-first rounding argument order" begin
+    dt = Dates.Date(2016, 2, 28)    # Sunday
+    @test floor(Dates.Year, dt) == Dates.Date(2016)
+    @test floor(Dates.Year(5), dt) == Dates.Date(2015)
+    @test floor(Dates.Month, dt) == Dates.Date(2016, 2)
+    @test floor(Dates.Week, dt) == Dates.toprev(dt, Dates.Monday)
+    @test ceil(Dates.Year, dt) == Dates.Date(2017)
+    @test ceil(Dates.Month, dt) == Dates.Date(2016, 3)
+    @test ceil(Dates.Week, dt) == Dates.tonext(dt, Dates.Monday)
+    @test round(Dates.Year, dt) == Dates.Date(2016)
+    @test round(Dates.Month, dt) == Dates.Date(2016, 3)
+    @test round(Dates.Week, dt) == Dates.Date(2016, 2, 29)
+
+    dt = Dates.DateTime(2016, 2, 28, 15, 10, 50, 500)
+    @test floor(Dates.Day, dt) == Dates.DateTime(2016, 2, 28)
+    @test floor(Dates.Hour, dt) == Dates.DateTime(2016, 2, 28, 15)
+    @test floor(Dates.Hour(2), dt) == Dates.DateTime(2016, 2, 28, 14)
+    @test ceil(Dates.Minute(15), dt) == Dates.DateTime(2016, 2, 28, 15, 15)
+    @test round(Dates.Second(30), dt) == Dates.DateTime(2016, 2, 28, 15, 11, 0)
+    @test round(Dates.Hour, dt, RoundUp) == Dates.DateTime(2016, 2, 28, 16)
+    @test round(Dates.Hour(12), dt, RoundDown) == Dates.DateTime(2016, 2, 28, 12)
+    @test_throws DomainError round(Dates.Hour, dt, RoundNearest)
+    @test_throws DomainError floor(Dates.Week(0), dt)
+    @test_throws DomainError ceil(Dates.Week(0), dt)
+    @test_throws DomainError round(Dates.Week(0), dt)
+
+    t = Time(9, 25, 45, 25, 650, 500)
+    @test floor(Dates.Hour, t) == Time(9)
+    @test ceil(Dates.Minute(15), t) == Time(9, 30)
+    @test round(Dates.Second, t) == Time(9, 25, 45)
+
+    ts = Dates.Timestamp(2026, 8, 31, 13, 45, 30)
+    @test floor(Dates.Minute, ts) == Dates.Timestamp(2026, 8, 31, 13, 45)
+    @test ceil(Dates.Hour(2), ts) == Dates.Timestamp(2026, 8, 31, 14)
+    @test round(Dates.Second(30), ts) == Dates.Timestamp(2026, 8, 31, 13, 45, 30)
+
+    x = Dates.Second(172799)
+    @test floor(Dates.Week, x) == Dates.Week(0)
+    @test ceil(Dates.Week, x) == Dates.Week(1)
+    @test round(Dates.Day, x) == Dates.Day(2)
+    @test floor(Dates.Minute, Dates.Minute(44)) == Dates.Minute(44)
+    @test ceil(Dates.Week, Dates.Day(16)) == Dates.Week(3)
+    @test round(Dates.Day, Dates.Hour(36)) == Dates.Day(2)
+    @test round(Dates.Day, Dates.Hour(36), RoundDown) == Dates.Day(1)
+    @test_throws DomainError round(Dates.Day, Dates.Hour(36), RoundNearest)
+
+    # The legacy order for two period values must keep working.
+    @test floor(Dates.Minute(15), Dates.Minute(44)) == Dates.Minute(0)
+    @test ceil(Dates.Minute(15), Dates.Minute(44)) == Dates.Minute(44)
+    @test round(Dates.Minute(15), Dates.Minute(44)) == Dates.Minute(0)
+end
 
 end
