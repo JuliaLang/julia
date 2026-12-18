@@ -16,6 +16,7 @@ using Printf: @printf
 export GitConfig, GitRepo, with
 
 using LibGit2_jll
+using LibSSH2_jll: libssh2
 
 const GITHUB_REGEX =
     r"^(?:(?:ssh://)?git@|git://|https://(?:[\w\.\+\-]+@)?)github.com[:/](([^/].+)/(.+?))(?:\.git)?$"i
