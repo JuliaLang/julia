@@ -300,16 +300,20 @@ function DateTime(func::Function, y, m=1; step::Period=Day(1), limit::Int=10000)
     return adjust(DateFunction(func, DateTime(y, m)), DateTime(y, m), step, limit)
 end
 function DateTime(func::Function, y, m, d; step::Period=Hour(1), limit::Int=10000)
-    return adjust(DateFunction(func, DateTime(y)), DateTime(y, m, d), step, limit)
+    start = DateTime(y, m, d)
+    return adjust(DateFunction(func, start), start, step, limit)
 end
 function DateTime(func::Function, y, m, d, h; step::Period=Minute(1), limit::Int=10000)
-    return adjust(DateFunction(func, DateTime(y)), DateTime(y, m, d, h), step, limit)
+    start = DateTime(y, m, d, h)
+    return adjust(DateFunction(func, start), start, step, limit)
 end
 function DateTime(func::Function, y, m, d, h, mi; step::Period=Second(1), limit::Int=10000)
-    return adjust(DateFunction(func, DateTime(y)), DateTime(y, m, d, h, mi), step, limit)
+    start = DateTime(y, m, d, h, mi)
+    return adjust(DateFunction(func, start), start, step, limit)
 end
 function DateTime(func::Function, y, m, d, h, mi, s; step::Period=Millisecond(1), limit::Int=10000)
-    return adjust(DateFunction(func, DateTime(y)), DateTime(y, m, d, h, mi, s), step, limit)
+    start = DateTime(y, m, d, h, mi, s)
+    return adjust(DateFunction(func, start), start, step, limit)
 end
 
 """
