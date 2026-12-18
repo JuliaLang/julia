@@ -243,7 +243,15 @@ function check_readable(a::ReinterpretArray{T, N, S} where N) where {T,S}
     if !a.readable && !array_subpadding(T, S)
         throw(PaddingError(T, S))
     end
+    _check_readable_parent(parent(a))
 end
+
+function _check_readable_parent(a::ReinterpretArray)
+    check_readable(a)
+end
+_check_readable_parent(a::Union{ReshapedArray, FastContiguousSubArray}) =
+    _check_readable_parent(parent(a))
+_check_readable_parent(::AbstractArray) = nothing
 
 function check_writable(a::ReinterpretArray{T, N, S} where N) where {T,S}
     # `array_subpadding` is relatively expensive (compared to a simple arrayref),
@@ -255,7 +263,15 @@ function check_writable(a::ReinterpretArray{T, N, S} where N) where {T,S}
     if !a.writable && !array_subpadding(S, T)
         throw(PaddingError(T, S))
     end
+    _check_writable_parent(parent(a))
 end
+
+function _check_writable_parent(a::ReinterpretArray)
+    check_writable(a)
+end
+_check_writable_parent(a::Union{ReshapedArray, FastContiguousSubArray}) =
+    _check_writable_parent(parent(a))
+_check_writable_parent(::AbstractArray) = nothing
 
 ## IndexStyle specializations
 

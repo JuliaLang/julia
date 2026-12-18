@@ -993,6 +993,30 @@ end
     @test !Base.array_subpadding(S_1_3, T_5)
 end
 
+@testset "issue #62830" begin
+    # Reading through a view or reshape of a ReinterpretArray must not bypass
+    # padding restrictions.
+    a = [(0x01, 0x0203), (0x04, 0x0506)]
+    b = reinterpret(UInt8, a)
+    r = reinterpret(UInt16, view(b, :))
+    @test_throws Base.PaddingError r[1]
+    @test_throws Base.PaddingError collect(r)
+    rs = reinterpret(UInt16, reshape(b, 2, 4))
+    @test_throws Base.PaddingError rs[1]
+    @test_throws Base.PaddingError collect(rs)
+
+    # Writing through a wrapped ReinterpretArray must also respect the inner
+    # array's write restrictions.
+    a2 = zeros(UInt8, 8)
+    b2 = reinterpret(Tuple{UInt8,UInt16}, a2)
+    w = reinterpret(UInt8, view(b2, :))
+    @test_throws Base.PaddingError setindex!(w, 0xaa, 1)
+    @test a2 == zeros(UInt8, 8)
+    ws = reinterpret(UInt8, reshape(b2, 2, 1))
+    @test_throws Base.PaddingError setindex!(ws, 0xaa, 1)
+    @test a2 == zeros(UInt8, 8)
+end
+
 @testset "issue #63305" begin
     a = ones(UInt64, 2)
     b = reinterpret(UInt8, reinterpret(reshape, UInt16, a))
