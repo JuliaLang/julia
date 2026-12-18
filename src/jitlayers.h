@@ -864,6 +864,10 @@ public:
                           size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvPutSync(Ns, Key, KeyLen, Val, ValLen, Check, Old, OldLen);
     }
+    int64_t objCacheKVATime(const char *Ns, const uint8_t *Key,
+                            size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvATime(Ns, Key, KeyLen);
+    }
     int objCacheKVEnabled() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvEnabled();
     }

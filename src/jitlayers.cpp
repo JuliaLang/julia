@@ -3292,7 +3292,14 @@ int jl_objcache_kv_put_sync_impl(const char *ns, const uint8_t *key, size_t keyl
     return jl_ExecutionEngine->objCacheKVPutSync(ns, key, keylen, val, vallen, check, old, oldlen);
 }
 
-// restores the code cache image stored under key from the memory map, without a copy;
+extern "C" JL_DLLEXPORT_CODEGEN
+int64_t jl_objcache_kv_atime_impl(const char *ns, const uint8_t *key,
+                                  size_t keylen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCacheKVATime(ns, key, keylen);
+}
+
+// restores the code cache image stored under key, read from the memory map;
 // returns nothing if it is missing or damaged
 extern "C" JL_DLLEXPORT_CODEGEN
 jl_value_t *jl_codecache_restore_impl(const char *ns, const uint8_t *key, size_t keylen,

@@ -100,7 +100,7 @@ function add_to_index(new::Vector{Segment})
     key = index_key()
     for _ in 1:10
         stored = kvget_stored(key)
-        segments = prune!(append!(read_index(unwrap(stored)), new))
+        segments = prune!(append!(read_index(unwrap(stored)), new), new)
         words = UInt128[]
         for s in segments
             push!(words, s.id, length(s.requires))
@@ -512,7 +512,7 @@ end
 
 # Drop the segments that could not be loaded and those that need them. Then, while there are
 # too many, drop the oldest that no other segment needs.
-function prune!(segments::Vector{Segment})
+function prune!(segments::Vector{Segment}, new::Vector{Segment})
     gone = copy(failed)
     # a segment comes after those it needs
     filter!(segments) do s
@@ -520,9 +520,15 @@ function prune!(segments::Vector{Segment})
         push!(gone, s.id)
         return false
     end
+    # drop first what was read longest ago, or never read since it was saved
+    atime(s) = ccall(:jl_objcache_kv_atime, Int64, (Cstring, Ptr{UInt8}, Csize_t),
+        NAMESPACE, bytes(UInt128[s.id]), 16)
     while length(segments) > MAX_SEGMENTS
         needed = Set{UInt128}(id for s in segments for id in s.requires)
-        deleteat!(segments, findfirst(s -> !(s.id in needed), segments)::Int)
+        old = findall(s -> !(s.id in needed) && !any(n -> n.id == s.id, new), segments)
+        # what this session saved goes only if every older segment is needed
+        isempty(old) && (old = findall(s -> !(s.id in needed), segments))
+        deleteat!(segments, argmin(i -> atime(segments[i]), old))
     end
     return segments
 end
