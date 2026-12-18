@@ -1469,7 +1469,8 @@ function completed_inference_result(interp::AbstractInterpreter, frame::Inferenc
         proof = result.ci
     else
         cache = get_inference_cache(interp)
-        indices = get_indices(cache, result.linfo)
+        indices = result.overridden_by_const === nothing ?
+            get_nonconst_indices(cache, result.linfo) : get_indices(cache, result.linfo)
         for i in length(indices):-1:1
             cached = cache.results[indices[i]]
             if cached isa LocalInferenceResult && cached.result === result
@@ -1994,7 +1995,7 @@ end
 function find_local_cached_ci(interp::AbstractInterpreter, mi::MethodInstance,
                               valid_worlds::WorldRange, source_mode::UInt8)
     cache = get_inference_cache(interp)
-    indices = get_indices(cache, mi)
+    indices = get_nonconst_indices(cache, mi)
     world = get_inference_world(interp)
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]
