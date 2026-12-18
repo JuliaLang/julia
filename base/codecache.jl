@@ -412,7 +412,10 @@ function serialize(m::Module, stash::Vector{Any})
         for (i, (uses, cis)) in enumerate(groups)
             mods = Any[x for x in available() if in_image(x) && uses[image_index(x)] != 0]
             empty!(stash)
-            isempty(attached[i]) || push!(stash, digest, attached[i]...)
+            if !isempty(attached[i])
+                push!(stash, digest)
+                append!(stash, attached[i])
+            end
             data = ccall(:jl_save_live_image, Any, (Any, Any, Any), m, cis, mods)::Union{Nothing,Vector{UInt8}}
             if data === nothing && !isempty(stash)
                 empty!(stash)
