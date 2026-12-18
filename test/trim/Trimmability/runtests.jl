@@ -46,4 +46,10 @@ outdir = ARGS[1]
     @test lines[34] == "lazy_library_ccall: $(VERSION.major) 1"
     @test lines[35] == "symbols: :sym Symbol(\"a b\") :(::)"
     @test lines[36] == "dates: 2026-03-08 2026-03-08T16:00:00.500"
+
+    # an uncaught error is printed, and then the program exits without crashing
+    err = IOBuffer()
+    p = run(pipeline(ignorestatus(`$trimmability_exe throw`); stderr=err))
+    @test p.exitcode == 1 && p.termsignal == 0
+    @test contains(String(take!(err)), "ErrorException(\"uncaught\")")
 end
