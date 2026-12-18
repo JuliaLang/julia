@@ -3034,6 +3034,17 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
         end
     end
     sparams = mapsyntax(typevar_bounds, wheres)
+    if head(mtable) === :identifier
+        mname = syntax_name(mtable)
+        for sp in sparams
+            name = sp[1]
+            head(name) === :placeholder && continue
+            if syntax_name(name) == mname
+                throw(LoweringError(mtable,
+                    "function name `$mname` conflicts with a static parameter of the same name"))
+            end
+        end
+    end
     if has_kws
         keywords_method_def_expr(
             ctx, src, mtable, sparams, argl, body, rett, overlay)

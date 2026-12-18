@@ -2493,3 +2493,23 @@ end
         @test only(ms).method.module === Base
     end
 end
+
+@testset "method name conflicts with static parameter (#33537)" begin
+    @test_throws JuliaLowering.LoweringError JL.include_string(test_mod,
+        "T33537(a, b, c) where T33537 = 1")
+    @test_throws JuliaLowering.LoweringError JL.include_string(test_mod,
+        "T33537b(x::T33537b) where T33537b = x")
+    @test_throws JuliaLowering.LoweringError JL.include_string(test_mod,
+        "function T33537c(x) where {T33537c <: Integer}; x; end")
+    @test_throws JuliaLowering.LoweringError JL.include_string(test_mod,
+        "T33537d(x; y=1) where T33537d = x")
+    @test JL.include_string(test_mod, """
+        module MethodNameStaticParamQualified33537
+            T(x) = x
+        end
+        """) isa Module
+    @test JL.include_string(test_mod,
+        "MethodNameStaticParamQualified33537.T(x::T) where T = x") === nothing
+    @test JL.include_string(test_mod,
+        "MethodNameStaticParamQualified33537.T(1)") == 1
+end
