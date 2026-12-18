@@ -24,6 +24,18 @@ const pending = Segment[]
 const loaded = Module[]
 # the ids of the segments this session could not load
 const failed = Set{UInt128}()
+# Segments of code that needs no package, loaded only once inference or the JIT asks for their
+# code, since any session can load them, and they would all load at start. Guarded by the
+# package loading lock.
+const lazy = Dict{UInt128,Segment}()
+# the ids of all the segments that were listed as such
+const lazy_ids = Set{UInt128}()
+# the segment that has code for a signature, by its `objectid`
+const lazy_keys = Dict{UInt64,UInt128}()
+# the segment that has a record of how to link the code for a signature
+const record_keys = Dict{UInt64,UInt128}()
+# set while a segment loads, which may need code that another segment has
+const loading = Ref(false)
 # how many of the loaded modules have been checked for the segments that need them
 const checked = Ref(0)
 # How each batch of code this session compiled was linked, so that a later session can link
@@ -64,6 +76,9 @@ function kvput(key::Vector{UInt8}, val::Vector{UInt8}, stored...)
 end
 
 bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
+# the signatures a segment has code for, if it is loaded only when needed
+lazy_key(id::UInt128) = push!(bytes(UInt128[id]), 0x02)
+sig_key(ci) = objectid((ci::CodeInstance).def.specTypes) % UInt64
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
 
@@ -104,6 +119,7 @@ function start(async::Bool)
     ccall(:jl_start_live_image, Cvoid, (Any,), m)
     ccall(:jl_codecache_record, Cvoid, (Any,), records)
     checked[] = length(loaded_modules_order)
+    Base.Compiler.cache_miss[] = load_for
     async || load_ready()
     push!(package_callbacks, on_load)
     atexit(save)
@@ -149,12 +165,66 @@ function load_next(new::Union{Nothing,Vector{UInt128}})
     @lock Base.require_lock begin
         have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
         i = findfirst(pending) do s
-            all(id -> haskey(have, id), s.requires) && (new === nothing || any(in(new), s.requires))
+            all(id -> haskey(have, id) || haskey(lazy, id), s.requires) && (new === nothing || any(in(new), s.requires))
         end
         i === nothing && return nothing
         s = popat!(pending, i)
-        load(s, Any[have[id] for id in s.requires]) === nothing && push!(failed, s.id)
+        keys = kvget(lazy_key(s.id))
+        if keys === nothing
+            load_segment(s)
+        else
+            lazy[s.id] = s
+            push!(lazy_ids, s.id)
+            words = reinterpret(UInt64, keys)
+            n = Int(words[1])
+            for k in words[2:n+1]
+                lazy_keys[k] = s.id
+            end
+            for k in words[n+2:end]
+                record_keys[k] = s.id
+            end
+        end
         return s.id
+    end
+end
+
+# with the segments it needs first; requires the package loading lock
+function load_segment(s::Segment)
+    for id in s.requires
+        r = pop!(lazy, id, nothing)
+        r === nothing || load_segment(r)
+    end
+    have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
+    if !all(id -> haskey(have, id), s.requires)
+        push!(failed, s.id)
+        return
+    end
+    loading[] = true
+    try
+        load(s, Any[have[id] for id in s.requires]) === nothing && push!(failed, s.id)
+    finally
+        loading[] = false
+    end
+    nothing
+end
+
+# Called when no code is cached for `mi`, or with `records`, when there is no record of how to
+# link it. Returns whether a segment was loaded.
+function load_for(mi::MethodInstance, records::Bool)
+    isempty(lazy) && return false
+    key = objectid(mi.specTypes) % UInt64
+    # another thread that holds the lock may wait for this inference
+    trylock(Base.require_lock) || return false
+    try
+        loading[] && return false
+        id = get(records ? record_keys : lazy_keys, key, nothing)
+        id === nothing && return false
+        s = pop!(lazy, id, nothing)
+        s === nothing && return false
+        load_segment(s)
+        return true
+    finally
+        unlock(Base.require_lock)
     end
 end
 
@@ -170,10 +240,14 @@ function load(s::Segment, deps::Vector{Any})
     sv = sv::SimpleVector
     Base.ReinferUtils.insert_backedges_typeinf(sv[3]::Vector{Any})
     m = (sv[1]::Vector{Any})[end]::Module
-    isdefined(m, :shortcuts) && ccall(:jl_codecache_add_shortcuts, Cvoid, (Any,), getglobal(m, :shortcuts))
+    # a load from inference runs in an older world, where the module's globals don't exist yet
+    Base.invoke_in_world(Base.get_world_counter(), add_shortcuts, m)
     push!(loaded, m)
     return m
 end
+
+add_shortcuts(m::Module) =
+    isdefined(m, :shortcuts) && ccall(:jl_codecache_add_shortcuts, Cvoid, (Any,), getglobal(m, :shortcuts))
 
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0
 
@@ -395,7 +469,7 @@ end
 # Serialize the code in groups. Other threads must not change what it refers to meanwhile, nor
 # hold a lock that this needs.
 function serialize(m::Module, stash::Vector{Any})
-    images = Tuple{Vector{UInt8},Vector{Any}}[]
+    images = Tuple{Vector{UInt8},Vector{Any},Union{Nothing,Vector{Any}},Vector{Any}}[]
     dropped_key = append!(index_key(), 0x01)
     earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
     dropped = UInt64[]
@@ -421,7 +495,10 @@ function serialize(m::Module, stash::Vector{Any})
                 empty!(stash)
                 data = ccall(:jl_save_live_image, Any, (Any, Any, Any), m, cis, mods)::Union{Nothing,Vector{UInt8}}
             end
-            data === nothing || push!(images, (data, mods))
+            # code for packages loads with them
+            listed = all(x -> image_index(x) == image_index(Base) ||
+                                             module_build_id(x) in lazy_ids, mods)
+            data === nothing || push!(images, (data, mods, listed ? cis : nothing, copy(stash)))
         end
     finally
         ccall(:jl_safepoint_resume_all_threads, Cvoid, (Any,), current_task())
@@ -455,10 +532,27 @@ function save_session(m::Module)
         stash = Any[]
         Core.declare_const(m, :shortcuts, stash)
         new = Segment[]
-        for (data, mods) in serialize(m, stash)
+        for (data, mods, cis, recs) in serialize(m, stash)
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(m) % UInt64)
             kvput(bytes(UInt128[id]), data) == 1 || continue
+            if cis !== nothing
+                keys = UInt64[sig_key(ci) for ci in cis]
+                unique!(sort!(keys))
+                rkeys = UInt64[]
+                for r in recs
+                    r isa SimpleVector || continue
+                    list = r[2]::Vector{Any}
+                    for j in 1:4:length(list)
+                        push!(rkeys, sig_key(list[j]))
+                    end
+                end
+                unique!(sort!(rkeys))
+                words = UInt64[length(keys)]
+                append!(words, keys)
+                append!(words, rkeys)
+                kvput(lazy_key(id), collect(reinterpret(UInt8, words)))
+            end
             push!(new, Segment(id, UInt128[module_build_id(x) for x in mods]))
         end
         isempty(new) && return

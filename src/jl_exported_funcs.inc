@@ -568,6 +568,7 @@
     YY(jl_codecache_env_digest) \
     YY(jl_codecache_add_shortcuts) \
     YY(jl_add_codeinst_from_cache) \
+    YY(jl_codecache_shortcut) \
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \
     YY(jl_create_native) \
