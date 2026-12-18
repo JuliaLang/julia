@@ -24,6 +24,8 @@ const pending = Segment[]
 const loaded = Module[]
 # the ids of the segments this session could not load
 const failed = Set{UInt128}()
+# how many of the loaded modules have been checked for the segments that need them
+const checked = Ref(0)
 # How each batch of code this session compiled was linked, so that a later session can link
 # its object without emitting it. A segment keeps those of its code in `shortcuts`.
 const records = Any[]
@@ -81,16 +83,24 @@ function write_index(segments::Vector{Segment})
     return kvput(index_key(), bytes(words))
 end
 
-function start()
+# With `async`, what is ready now is left for `load_in_background`.
+function start(async::Bool)
     append!(pending, read_index())
     m = Module(:CodeCacheSegment, false, false)
     session[] = m
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
     ccall(:jl_start_live_image, Cvoid, (Any,), m)
     ccall(:jl_codecache_record, Cvoid, (Any,), records)
-    load_ready()
+    checked[] = length(loaded_modules_order)
+    async || load_ready()
     push!(package_callbacks, on_load)
     atexit(save)
+    nothing
+end
+
+# for a REPL, once it is loaded, since this holds up package loads
+function load_in_background()
+    session[] === nothing || errormonitor(Threads.@spawn load_ready())
     nothing
 end
 
@@ -99,29 +109,41 @@ function on_load(::PkgId)
     # in the loading world, so that loaded packages can't invalidate this code
     world = Base._require_world_age[]
     world == typemax(UInt) && (world = Base.get_world_counter())
-    Base.invoke_in_world(world, load_ready)
+    Base.invoke_in_world(world, load_ready, true)
     nothing
 end
 
 available() = Module[loaded_modules_order; loaded]
 
-function load_ready()
-    @lock Base.require_lock begin
-        isempty(pending) && return
-        have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
-        i = 1
-        while i <= length(pending)
-            s = pending[i]
-            if all(id -> haskey(have, id), s.requires)
-                deleteat!(pending, i)
-                m = load(s, Any[have[id] for id in s.requires])
-                m === nothing ? push!(failed, s.id) : (have[s.id] = m)
-            else
-                i += 1
-            end
+# One segment at a time, so that a load in the background holds up other loads little. With
+# `new_only`, only the segments that need a module loaded since the last check, so that a
+# package load doesn't wait for what loads in the background.
+function load_ready(new_only::Bool = false)
+    new = nothing
+    if new_only
+        new = @lock Base.require_lock begin
+            ids = UInt128[module_build_id(m) for m in loaded_modules_order[checked[]+1:end]]
+            checked[] = length(loaded_modules_order)
+            ids
         end
     end
+    while (id = load_next(new)) !== nothing
+        new === nothing || push!(new, id)
+    end
     nothing
+end
+
+function load_next(new::Union{Nothing,Vector{UInt128}})
+    @lock Base.require_lock begin
+        have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
+        i = findfirst(pending) do s
+            all(id -> haskey(have, id), s.requires) && (new === nothing || any(in(new), s.requires))
+        end
+        i === nothing && return nothing
+        s = popat!(pending, i)
+        load(s, Any[have[id] for id in s.requires]) === nothing && push!(failed, s.id)
+        return s.id
+    end
 end
 
 function load(s::Segment, deps::Vector{Any})
