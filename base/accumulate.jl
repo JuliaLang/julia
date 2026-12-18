@@ -42,14 +42,21 @@ end
 
 
 """
-    cumsum!(B, A; dims::Integer)
+    cumsum!(B, A=B; dims::Integer)
 
-Cumulative sum of `A` along the dimension `dims`, storing the result in `B`. See also [`cumsum`](@ref).
+Cumulative sum of `A` along the dimension `dims`, storing the result in `B`.
+If `A` is omitted, the cumulative sum is computed in place on `B`.
+See also [`cumsum`](@ref).
 
 $(_DOCS_ALIASING_WARNING)
 """
+cumsum!(B::AbstractArray{T}; dims::Integer) where {T} =
+    accumulate!(add_sum, B, B, dims=dims)
+
 cumsum!(B::AbstractArray{T}, A; dims::Integer) where {T} =
     accumulate!(add_sum, B, A, dims=dims)
+
+cumsum!(v::AbstractVector; dims::Integer=1) = cumsum!(v, v; dims=dims)
 
 function cumsum!(out::AbstractArray, v::AbstractVector; dims::Integer=1)
     dims > 0 || throw(ArgumentError("dims must be a positive integer"))
@@ -152,24 +159,31 @@ cumsum(itr) = accumulate(add_sum, itr)
 
 
 """
-    cumprod!(B, A; dims::Integer)
+    cumprod!(B, A=B; dims::Integer)
 
 Cumulative product of `A` along the dimension `dims`, storing the result in `B`.
+If `A` is omitted, the cumulative product is computed in place on `B`.
 See also [`cumprod`](@ref).
 
 $(_DOCS_ALIASING_WARNING)
 """
+cumprod!(B::AbstractArray{T}; dims::Integer) where {T} =
+    accumulate!(mul_prod, B, B, dims=dims)
+
 cumprod!(B::AbstractArray{T}, A; dims::Integer) where {T} =
     accumulate!(mul_prod, B, A, dims=dims)
 
 """
+    cumprod!(x::AbstractVector; dims::Integer=1)
     cumprod!(y::AbstractVector, x::AbstractVector)
 
 Cumulative product of a vector `x`, storing the result in `y`.
+If `y` is omitted, the cumulative product is computed in place on `x`.
 See also [`cumprod`](@ref).
 
 $(_DOCS_ALIASING_WARNING)
 """
+cumprod!(x::AbstractVector; dims::Integer=1) = cumprod!(x, x; dims=dims)
 cumprod!(y::AbstractVector, x::AbstractVector) = cumprod!(y, x, dims=1)
 
 """
@@ -304,9 +318,11 @@ function accumulate(op, xs::Tuple; init = _InitialValue())
 end
 
 """
+    accumulate!(op, B; [dims], [init])
     accumulate!(op, B, A; [dims], [init])
 
 Cumulative operation `op` on `A` along the dimension `dims`, storing the result in `B`.
+If `A` is omitted, the operation is computed in place on `B`.
 Providing `dims` is optional for vectors.  If the keyword argument `init` is given, its
 value is used to instantiate the accumulation.
 
@@ -355,6 +371,8 @@ function accumulate!(op, B, A; dims::Union{Integer, Nothing} = nothing, kw...)
         throw(ArgumentError("accumulate! does not support the keyword arguments $(setdiff(keys(nt), (:init,)))"))
     end
 end
+
+accumulate!(op, A::AbstractArray; kw...) = accumulate!(op, A, A; kw...)
 
 function _accumulate!(op, B, A, dims::Nothing, init::Union{Nothing, Some})
     throw(ArgumentError("Keyword argument dims must be provided for multidimensional arrays"))
