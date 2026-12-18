@@ -173,10 +173,10 @@ invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPar
 # Not every access records an edge (one inference left on the runtime path does not), so this
 # source scan is what covers them, and it must ask the same question the edge check asks:
 # `binding_changed_since_require_world`, not just "was this binding repartitioned".
-function scan_new_method!(method::Method, world::UInt, image_backedges_only::Bool)
+function scan_new_method!(method::Method, world::UInt, image_backedges_only::Bool, require_image_globalref::Bool=image_backedges_only)
     isdefined(method, :source) || return
     isa(method.source, MaybeCompressed) || return
-    if image_backedges_only && !has_image_globalref(method)
+    if require_image_globalref && !has_image_globalref(method)
         return
     end
     _scan_method_source!(method, world, image_backedges_only)
@@ -205,10 +205,10 @@ names_main(method::Method) = method.module === Core.Main || !isa(method.source, 
     ccall(:jl_method_has_root, Cint, (Any, Any), method, Core.Main) != 0
 
 # Return whether the scan can be deferred, scanning methods that reference `Main` now.
-function defers_image_scan(method::Method, world::UInt)
+function defers_image_scan(method::Method, world::UInt, require_image_globalref::Bool=true)
     isdefined(method, :source) || return false
     isa(method.source, MaybeCompressed) || return false
-    has_image_globalref(method) || return false
+    (!require_image_globalref || has_image_globalref(method)) || return false
     names_main(method) || return true
     _scan_method_source!(method, world, true)
     return false
@@ -232,7 +232,7 @@ function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::U
         method isa Method || continue
         (method.did_scan_source & 0x1) == 0x0 || continue
         external_blob_index(method) == image && continue
-        defers_image_scan(method, world) || continue
+        defers_image_scan(method, world, false) || continue
         earlier === nothing && (earlier = IdSet{Method}())
         method in earlier && continue
         push!(earlier, method)
@@ -314,9 +314,18 @@ function scan_new_methods!(internal_methods::Vector{Any}, world::UInt, image_bac
         # Replacing image bindings is forbidden during incremental precompilation - skip backedge insertion
         return
     end
-    for method in internal_methods
-        if isa(method, Method)
-            scan_new_method!(method, world, image_backedges_only)
+    earlier = nothing
+    for item in internal_methods
+        if isa(item, Method)
+            scan_new_method!(item, world, image_backedges_only)
+        elseif item isa CodeInstance
+            method = get_ci_mi(item).def
+            method isa Method || continue
+            (method.did_scan_source & 0x1) == 0x0 || continue
+            earlier === nothing && (earlier = IdSet{Method}())
+            method in earlier && continue
+            push!(earlier, method)
+            scan_new_method!(method, world, image_backedges_only, false)
         end
     end
 end

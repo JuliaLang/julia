@@ -7130,6 +7130,31 @@ end
     end
 end
 
+# #65828: invalidations when another image specializes a method
+precompile_test_harness("cross-image method specialization invalidation (#65828)") do load_path
+    write(joinpath(load_path, "SpecA65828.jl"), """
+        module SpecA65828
+        const C = 1
+        getc() = C
+        end
+        """)
+    write(joinpath(load_path, "SpecB65828.jl"), """
+        module SpecB65828
+        using SpecA65828
+        precompile(SpecA65828.getc, ())
+        end
+        """)
+    before, after = @eval begin
+        using SpecA65828, SpecB65828
+        b = SpecA65828.getc()
+        @eval SpecA65828 const C = 2
+        a = SpecA65828.getc()
+        (b, a)
+    end
+    @test before == 1
+    @test after == 2
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
