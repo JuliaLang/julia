@@ -66,6 +66,9 @@ typedef struct {
     // during the current sweep; processed (and the list drained) by
     // sweep_weak_processing before the world restarts
     small_arraylist_t weak_processing_objs;
+    // dead malloc'd buffers that a collection left for this thread to free; only
+    // collections and the thread itself, between them, touch the list
+    arraylist_t dead_buffers;
 } jl_gc_tls_states_t;
 
 #ifdef __cplusplus
