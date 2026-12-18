@@ -670,8 +670,9 @@ end
         # damaged entries are ignored
         damage = """
             index = Base.CodeCache.read_index()
-            put(key, val) = ccall(:jl_objcache_kv_put_sync, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
-                Base.CodeCache.NAMESPACE, key, length(key), val, length(val))
+            put(key, val) = ccall(:jl_objcache_kv_put_sync, Cint,
+                (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint, Ptr{UInt8}, Csize_t),
+                Base.CodeCache.NAMESPACE, key, length(key), val, length(val), 0, C_NULL, 0)
             for s in index
                 key = Base.CodeCache.bytes(UInt128[s.id])
                 val = Base.CodeCache.kvget(key)

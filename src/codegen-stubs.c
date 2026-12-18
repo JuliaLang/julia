@@ -119,7 +119,8 @@ JL_DLLEXPORT int jl_objcache_kv_put_fallback(const char *ns, const uint8_t *key,
 
 JL_DLLEXPORT int jl_objcache_kv_put_sync_fallback(const char *ns, const uint8_t *key,
                                                   size_t keylen, const uint8_t *val,
-                                                  size_t vallen)
+                                                  size_t vallen, int check,
+                                                  const uint8_t *old, size_t oldlen)
 {
     return 0;
 }
