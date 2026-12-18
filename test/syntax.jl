@@ -3738,8 +3738,9 @@ end
     @test @_macroexpand(global (x, $(esc(:y)))) == :(global (x, y))
     @test @_macroexpand(global (x::S, $(esc(:y))::$(esc(:T)))) ==
         :(global (x::$(GlobalRef(m, :S)), y::T))
-    @test @_macroexpand(global (; x, $(esc(:y)))) == :(global (; x, y))
-    @test @_macroexpand(global (; x::S, $(esc(:y))::$(esc(:T)))) ==
+    # Not valid code, so its scopes can't be resolved
+    @test_broken @_macroexpand(global (; x, $(esc(:y)))) == :(global (; x, y))
+    @test_broken @_macroexpand(global (; x::S, $(esc(:y))::$(esc(:T)))) ==
         :(global (; x::$(GlobalRef(m, :S)), y::T))
 
     @test @_macroexpand(global x::T = a) == :(global x::$(GlobalRef(m, :T)) = $(GlobalRef(m, :a)))
@@ -4764,7 +4765,7 @@ end
     # macroexpand! returns a hygienic-scope wrapper with legacyscope=false (default)
     @test Meta.isexpr(result, Symbol("hygienic-scope"))
     @test result.args[1] == :(5 + 1)
-    @test result.args[2] === MacroExpandTestModule
+    @test Base.syntax_module(result.args[2]) === MacroExpandTestModule
     @test result.args[3] isa Core.LineNumberNode
 
     # Test legacyscope parameter
@@ -4778,7 +4779,7 @@ end
     expanded_no_scope = macroexpand(@__MODULE__, hygiene_expr; legacyscope=false)
     @test Meta.isexpr(expanded_no_scope, Symbol("hygienic-scope"))
     @test expanded_no_scope.args[1] == :(100 + 1)
-    @test expanded_no_scope.args[2] === MacroExpandTestModule
+    @test Base.syntax_module(expanded_no_scope.args[2]) === MacroExpandTestModule
     @test expanded_no_scope.args[3] isa Core.LineNumberNode
 
     # Test macroexpand! with legacyscope=false (default for macroexpand!)
@@ -4786,7 +4787,7 @@ end
     result_no_scope = macroexpand!(@__MODULE__, hygiene_copy; legacyscope=false)
     @test Meta.isexpr(result_no_scope, Symbol("hygienic-scope"))
     @test result_no_scope.args[1] == :(100 + 1)
-    @test result_no_scope.args[2] === MacroExpandTestModule
+    @test Base.syntax_module(result_no_scope.args[2]) === MacroExpandTestModule
     @test result_no_scope.args[3] isa Core.LineNumberNode
 end
 

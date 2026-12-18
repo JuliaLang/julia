@@ -956,17 +956,31 @@ is so difficult that it motivated the creation of `Syntax`.)  Separating this
 step gives `Syntax` users different options for calling old macros.
 
 Note that (hygienic-scope st sc::SyntaxContext lno) is used, which flisp
-lowering will not handle.
+reads as the module of `sc` (`fl_scope_modules`).
 """
 function expand_expr_hygiene(st::Syntax, base::SyntaxContext=st.context)
     _expand_expr_hygiene(base, base, st, 0)
+end
+
+function fl_scope_modules(ex::Expr)
+    args = nothing
+    for (i, a) in enumerate(ex.args)
+        a2 = i == 2 && ex.head === :var"hygienic-scope" && a isa SyntaxContext ?
+            syntax_module(a) : fl_scope_modules(a)
+        if a2 !== a
+            args === nothing && (args = copy(ex.args))
+            args[i] = a2
+        end
+    end
+    args === nothing ? ex : Expr(ex.head, args...)
 end
 
 function _collapse_expr_hygiene(slmap, sc, st, qdepth)
     h = head(st)
     qdepth += (h === :inert ? INERT_DEPTH : h === :quote ? 1 : h === :$ ? -1 : 0)
     if h === :escape && qdepth <= 0
-        is_base_layer(sc) && return fill_context(st, sc)
+        is_base_layer(sc) && return @mknode(st; context=sc, children=map(
+            x->_collapse_expr_hygiene(slmap, sc, x, qdepth), children(st)))
         if numchildren(st) !== 1
             throw(SyntaxError(st, "`escape` requires one argument"))
         elseif sc.edition > FLISP_EDITION
@@ -1016,7 +1030,7 @@ function _collapse_expr_hygiene(slmap, sc, st, qdepth)
 end
 """
 Absorb `escape` and `hygienic-scope` forms, undoing `expand_expr_hygiene`.  Note
-that unresolved escapes (and anything within them) are left for later expansion.
+that unresolved escapes are left for later expansion.
 """
 function collapse_expr_hygiene(st::Syntax)
     @assert find_mixed_context(st, st.context) == nothing st

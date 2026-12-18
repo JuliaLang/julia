@@ -22,15 +22,19 @@ function fl_parse(text::AbstractString, filename::AbstractString, lineno,
     fl_parse(String(text), String(filename), lineno, offset, options, edition)
 end
 
+# flisp reads the scope of a `hygienic-scope` form only as a module.  The method
+# for `Expr` is in syntax.jl, with the `SyntaxContext` such a form may have.
+fl_scope_modules(@nospecialize(x)) = x
+
 function fl_macroexpand(mod::Module, @nospecialize(x), world::UInt, recursive::Bool)
     ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
-          x, mod, world, Cint(recursive), Cint(false), Cint(false))
+          fl_scope_modules(x), mod, world, Cint(recursive), Cint(false), Cint(false))
 end
 
 function fl_lower(mod::Module, @nospecialize(ex), world::UInt, warn::Bool,
                   loc::LineNumberNode)
     ccall(:jl_fl_lower, Any, (Any, Any, Csize_t, Cint, Any),
-          mod, ex, world, warn, loc)
+          mod, fl_scope_modules(ex), world, warn, loc)
 end
 
 # flisp lowering treats all syntax as FLISP_EDITION, so opt-in to flisp also
