@@ -993,7 +993,8 @@ function _collapse_expr_hygiene(slmap, sc, st, qdepth)
             x
         elseif base_layer(sc) !== base_layer(arg2)
             sl = ScopeLayer(arg2.layer.mod, sc.layer)
-            slmap[sl] = SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
+            slmap[arg2.layer] = slmap[sl] =
+                SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
         else
             _get_sc!(slmap, sl) = let out = get(slmap, sl, nothing)
                 out === nothing || return out
@@ -1002,7 +1003,7 @@ function _collapse_expr_hygiene(slmap, sc, st, qdepth)
             end
             b = base_layer(arg2)
             haskey(slmap, b) || (slmap[b] =
-                SyntaxContext(base_layer(sc), arg2.unexpanded, FLISP_EDITION, false))
+                SyntaxContext(b, arg2.unexpanded, FLISP_EDITION, false))
             _get_sc!(slmap, arg2.layer::ScopeLayer)
         end
         _collapse_expr_hygiene(slmap, hyg_sc, st[1], qdepth)
