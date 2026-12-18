@@ -151,6 +151,8 @@ Standard library changes
   commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
   longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
   commands in shell mode set and remove environment variables for later commands ([#20401]).
+* Pressing `meta-v` at the `julia>` prompt now shows `ans` in a pager, where wide and long output
+  can be scrolled in both directions ([#65779]).
 
 #### SharedArrays
 

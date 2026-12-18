@@ -331,6 +331,7 @@ to do so), or pressing Esc and then the key.
 | `meta-Right Arrow`    | Indent the current line on the right                                                                       |
 | `meta-.`              | Insert last word from previous history entry                                                               |
 | `meta-e`              | Edit the current input in an editor                                                                        |
+| `meta-v`              | View `ans` in a pager, with sideways scrolling for wide output                                             |
 | **History search**    |                                                                                                            |
 | Up arrow, `^P`, `^K`  | Move the focus one entry up                                                                                |
 | Down arrow, `^P`, `^N`| Move the focus one entry down                                                                              |
