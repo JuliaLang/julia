@@ -2646,7 +2646,13 @@ end
 
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
     mi2 = ccall(:jl_normalize_to_compilable_mi, Any, (Any,), mi)::MethodInstance
-    ci = typeinf_ext(interp, mi2, source_mode)
+    # code loaded from the code cache may have an object, which then needs no source
+    ci = source_mode == SOURCE_MODE_ABI ? find_typeinf_cached_ci(interp, mi2,
+        WorldRange(get_inference_world(interp)), SOURCE_MODE_NOT_REQUIRED) : nothing
+    if !(ci isa CodeInstance && !ci_has_invoke(ci) && ci.owner === nothing &&
+         !ci_meets_requirement(interp, ci, source_mode))
+        ci = typeinf_ext(interp, mi2, source_mode)
+    end
     ci = add_codeinsts_to_jit!(interp, ci, source_mode)
     return ci
 end
