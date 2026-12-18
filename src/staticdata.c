@@ -3667,7 +3667,15 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     // (see Base._require_dependencies). These get stored in `udeps` and written to the ji-file header
     // (abspath will be converted to a relocatable @depot path before writing, cf. Base.replace_depot_path).
     // Also write Preferences.
-    write_dependency_list(f, worklist, udeps);
+    if (saving_live_image) {
+        // nothing reads the dependencies of a live image, so skip running code for them
+        write_uint64(f, 16);
+        write_int32(f, 0);
+        write_int32(f, 0);
+    }
+    else {
+        write_dependency_list(f, worklist, udeps);
+    }
     // write description of requirements for loading (modules that must be pre-loaded if initialization is to succeed)
     // this can return errors during deserialize,
     // best to keep it early (before any actual initialization)
@@ -4972,9 +4980,9 @@ JL_DLLEXPORT jl_value_t *jl_save_live_image(jl_module_t *mod, jl_array_t *cis, j
     opts.emit_split = jl_options.use_pkgimages & 1;
     opts.no_native = 1;
     opts.cpu_target = jl_options.cpu_target;
-    ios_t *s = jl_prepare_system_image(worklist, &opts, mods, &udeps);
     live_image_failed = 0;
     saving_live_image = 1;
+    ios_t *s = jl_prepare_system_image(worklist, &opts, mods, &udeps);
     live_image_root = mod;
     jl_create_system_image(NULL, code, worklist, &opts, s, mods, init_order, NULL);
     saving_live_image = 0;
