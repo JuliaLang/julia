@@ -33,13 +33,18 @@ import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, BigInt
 
 import ..FastMath.sincos_fast
 
-if Sys.iswindows()
-    const libmpfr = "libmpfr-6.dll"
-elseif Sys.isapple()
-    const libmpfr = "@rpath/libmpfr.6.dylib"
-else
-    const libmpfr = "libmpfr.so.6"
-end
+import .Base.Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
+
+const libmpfr = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libmpfr-6.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libmpfr.6.dylib")
+    else
+        BundledLazyLibraryPath("libmpfr.so.6")
+    end;
+    dependencies = LazyLibrary[libgmp]
+)
 
 # Calls that may take time proportional to their operands are `gc_safe`, so that a collection
 # does not wait for them; constant-time ones skip the GC state transitions.
