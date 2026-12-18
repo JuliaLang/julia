@@ -285,9 +285,9 @@ end
 
 image_index(m::Module) = ccall(:jl_external_blob_index, Csize_t, (Any,), m) + 1
 
-# The records to save with each group. A record goes with the group that holds the new code it
-# refers to, if that group's image can refer to the rest. If it refers to no new code, it goes
-# with the smallest group that can refer to all of it.
+# The records to save with each group. A record goes with the smallest group that can refer
+# to all it does. The code it refers to may be saved with other groups; a session that uses
+# the record finds that code in its cache.
 function attach_records(groups::Vector{Pair{Uses,Vector{Any}}})
     group_of = IdDict{CodeInstance,Int}()
     for (i, (_, cis)) in enumerate(groups), ci in cis
@@ -298,7 +298,6 @@ function attach_records(groups::Vector{Pair{Uses,Vector{Any}}})
     nimages = length(groups[1][1])
     for r in records
         r = r::SimpleVector
-        i = 0
         u = zeros(UInt8, nimages)
         ok = true
         for (list, step) in ((r[2], 4), (r[3], 3), (r[4], 2), (r[5], 3))
@@ -306,8 +305,8 @@ function attach_records(groups::Vector{Pair{Uses,Vector{Any}}})
                 x = list[j]
                 if x isa CodeInstance && !in_image(x)
                     g = get(group_of, x, 0)
-                    ok = g != 0 && (i == 0 || g == i)
-                    i = g
+                    ok = g != 0
+                    ok && (u .|= groups[g][1])
                 else
                     ok = can_save(x, u) && !(x isa Core.Binding && !can_save_binding(x, u))
                 end
@@ -316,12 +315,9 @@ function attach_records(groups::Vector{Pair{Uses,Vector{Any}}})
             ok || break
         end
         ok || continue
-        covers(g) = all(k -> u[k] <= groups[g][1][k], eachindex(u))
-        if i == 0
-            # groups are sorted by the number of images they refer to
-            i = something(findfirst(covers, eachindex(groups)), 0)
-        end
-        i != 0 && covers(i) && push!(attached[i], r)
+        # groups are sorted by the number of images they refer to
+        i = findfirst(g -> all(k -> u[k] <= groups[g][1][k], eachindex(u)), eachindex(groups))
+        i === nothing || push!(attached[i], r)
     end
     return attached
 end
