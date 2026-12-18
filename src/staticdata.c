@@ -4813,6 +4813,8 @@ JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT
     return jl_live_image_module != NULL;
 }
 
+static int union_has_pointer_bits(jl_value_t *u) JL_NOTSAFEPOINT;
+
 static int type_has_pointer_bits(jl_datatype_t *t) JL_NOTSAFEPOINT
 {
     if (jl_is_cpointer_type((jl_value_t*)t))
@@ -4823,10 +4825,18 @@ static int type_has_pointer_bits(jl_datatype_t *t) JL_NOTSAFEPOINT
         if (jl_is_datatype(ft) && jl_is_concrete_type(ft) && !jl_field_isptr(t, i) &&
             type_has_pointer_bits((jl_datatype_t*)ft))
             return 1;
-        if (jl_is_uniontype(ft) && !jl_field_isptr(t, i))
-            return 1; // not worth looking into
+        if (jl_is_uniontype(ft) && !jl_field_isptr(t, i) && union_has_pointer_bits(ft))
+            return 1;
     }
     return 0;
+}
+
+static int union_has_pointer_bits(jl_value_t *u) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(u))
+        return union_has_pointer_bits(((jl_uniontype_t*)u)->a) ||
+               union_has_pointer_bits(((jl_uniontype_t*)u)->b);
+    return !jl_is_datatype(u) || type_has_pointer_bits((jl_datatype_t*)u);
 }
 
 // Whether another session that loads the same images can find or rebuild `v`. Marks those
