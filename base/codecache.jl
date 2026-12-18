@@ -24,6 +24,11 @@ const pending = Segment[]
 const loaded = Module[]
 # the ids of the segments this session could not load
 const failed = Set{UInt128}()
+# For each segment, the packages loaded in sessions where most of its code was invalid when it
+# loaded. A session that has all of one of those sets loaded does not load the segment.
+const unusable = Dict{UInt128,Vector{Vector{UInt128}}}()
+# what this session adds to it
+const new_unusable = Pair{UInt128,Vector{UInt128}}[]
 # Segments of code that needs no package, loaded only once inference or the JIT asks for their
 # code, since any session can load them, and they would all load at start. Guarded by the
 # package loading lock.
@@ -48,6 +53,8 @@ const MAX_SEGMENTS = 64
 const MIN_SECONDS = 0.02
 # how many dropped signatures are remembered
 const MAX_DROPPED = 4096
+# how many sets of packages a segment is not loaded with are remembered
+const MAX_UNUSABLE = 256
 
 # how long the other threads get to stop when saving
 const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
@@ -82,18 +89,30 @@ sig_key(ci) = objectid((ci::CodeInstance).def.specTypes) % UInt64
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
 
-function read_index(data = kvget(index_key()))
-    segments = Segment[]
-    data === nothing && return segments
+unusable_key() = push!(index_key(), 0x03)
+
+# a list of ids, each followed by a list of ids
+function read_lists(data::Union{Nothing,Vector{UInt8}})
+    lists = Segment[]
+    data === nothing && return lists
     words = reinterpret(UInt128, data)
     i = 1
     while i < length(words)
         n = Int(words[i+1])
-        push!(segments, Segment(words[i], words[i+2:i+1+n]))
+        push!(lists, Segment(words[i], words[i+2:i+1+n]))
         i += 2 + n
     end
-    return segments
+    return lists
 end
+function write_lists(lists::Vector{Segment})
+    words = UInt128[]
+    for s in lists
+        push!(words, s.id, length(s.requires))
+        append!(words, s.requires)
+    end
+    return bytes(words)
+end
+read_index(data = kvget(index_key())) = read_lists(data)
 
 # Add `new` to the index, unless other sessions keep changing it
 function add_to_index(new::Vector{Segment})
@@ -101,18 +120,29 @@ function add_to_index(new::Vector{Segment})
     for _ in 1:10
         stored = kvget_stored(key)
         segments = prune!(append!(read_index(unwrap(stored)), new), new)
-        words = UInt128[]
-        for s in segments
-            push!(words, s.id, length(s.requires))
-            append!(words, s.requires)
-        end
-        kvput(key, bytes(words), stored) == -1 || return
+        kvput(key, write_lists(segments), stored) == -1 || return
+    end
+end
+
+# Add what this session found unusable, for the segments still in the index
+function add_unusable()
+    key = unusable_key()
+    ids = Set{UInt128}(s.id for s in read_index())
+    for _ in 1:10
+        stored = kvget_stored(key)
+        lists = append!(read_lists(unwrap(stored)), Segment(id, pkgs) for (id, pkgs) in new_unusable)
+        filter!(s -> s.id in ids, lists)
+        lists = lists[max(1, end - MAX_UNUSABLE + 1):end]
+        kvput(key, write_lists(lists), stored) == -1 || return
     end
 end
 
 # With `async`, what is ready now is left for `load_in_background`.
 function start(async::Bool)
     append!(pending, read_index())
+    for s in read_lists(kvget(unusable_key()))
+        push!(get!(Vector{Vector{UInt128}}, unusable, s.id), s.requires)
+    end
     m = Module(:CodeCacheSegment, false, false)
     session[] = m
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
@@ -164,11 +194,15 @@ end
 function load_next(new::Union{Nothing,Vector{UInt128}})
     @lock Base.require_lock begin
         have = Dict{UInt128,Module}(module_build_id(m) => m for m in available())
-        i = findfirst(pending) do s
-            all(id -> haskey(have, id) || haskey(lazy, id), s.requires) && (new === nothing || any(in(new), s.requires))
+        ready(s) = all(id -> haskey(have, id) || haskey(lazy, id), s.requires) && (new === nothing || any(in(new), s.requires))
+        local s
+        while true
+            i = findfirst(ready, pending)
+            i === nothing && return nothing
+            s = popat!(pending, i)
+            # the packages it was invalid with are loaded, and stay loaded
+            any(pkgs -> all(id -> haskey(have, id), pkgs), get(unusable, s.id, ())) || break
         end
-        i === nothing && return nothing
-        s = popat!(pending, i)
         keys = kvget(lazy_key(s.id))
         if keys === nothing
             load_segment(s)
@@ -238,7 +272,17 @@ function load(s::Segment, deps::Vector{Any})
         return nothing
     end
     sv = sv::SimpleVector
-    Base.ReinferUtils.insert_backedges_typeinf(sv[3]::Vector{Any})
+    cis = sv[3]::Vector{Any}
+    Base.ReinferUtils.insert_backedges_typeinf(cis)
+    n = count(ci -> ci isa CodeInstance, cis)
+    invalid = count(ci -> ci isa CodeInstance && (@atomic :monotonic ci.max_world) != typemax(UInt), cis)
+    if 2 * invalid > n
+        pkgs = UInt128[module_build_id(x) for x in loaded_modules_order
+                       if in_image(x) && image_index(x) != image_index(Base)]
+        filter!(!in(s.requires), pkgs)
+        # with none, the methods that made it invalid are not from a package
+        isempty(pkgs) || push!(new_unusable, s.id => pkgs)
+    end
     m = (sv[1]::Vector{Any})[end]::Module
     # a load from inference runs in an older world, where the module's globals don't exist yet
     Base.invoke_in_world(Base.get_world_counter(), add_shortcuts, m)
@@ -462,8 +506,9 @@ function save(code::Integer)
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
     ccall(:jl_start_live_image, Cvoid, (Ptr{Cvoid},), C_NULL)
     ccall(:jl_codecache_record, Cvoid, (Any,), nothing)
-    (code == 0 && !isempty(inferred)) || return
-    save_session(m)
+    code == 0 || return
+    isempty(new_unusable) || add_unusable()
+    isempty(inferred) || save_session(m)
 end
 
 # Serialize the code in groups. Other threads must not change what it refers to meanwhile, nor
