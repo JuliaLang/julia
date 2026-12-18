@@ -850,6 +850,11 @@ public:
                               size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvGet(Ns, Key, KeyLen);
     }
+    jl_value_t *objCacheKVView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                               llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
+        JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvView(Ns, Key, KeyLen, Use);
+    }
     int objCacheKVPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
                       const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvPut(Ns, Key, KeyLen, Val, ValLen);

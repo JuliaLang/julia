@@ -129,6 +129,13 @@ JL_DLLEXPORT int jl_objcache_kv_enabled_fallback(void)
     return 0;
 }
 
+JL_DLLEXPORT jl_value_t *jl_codecache_restore_fallback(const char *ns, const uint8_t *key,
+                                                       size_t keylen, jl_array_t *depmods,
+                                                       const char *name)
+{
+    return jl_nothing;
+}
+
 JL_DLLEXPORT void jl_codecache_record_fallback(jl_value_t *records)
 {
 }

@@ -5068,18 +5068,15 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
 
 JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name)
 {
-    const jl_ji_header_t *h = (const jl_ji_header_t*)data;
-    if (size < sizeof(*h) || !jl_verify_header(h) || h->payload_start + h->payload_size > size)
+    // the data may not be aligned
+    jl_ji_header_t header;
+    const jl_ji_header_t *h = &header;
+    if (size >= sizeof(header))
+        memcpy(&header, data, sizeof(header));
+    if (size < sizeof(*h) || !jl_verify_header(h) || h->payload_start > size ||
+        h->payload_size > size - h->payload_start || h->heap_size > h->payload_size)
         return jl_get_exceptionf(jl_errorexception_type, "the image of %s is not valid", name);
-    char *heap = NULL;
-#ifndef _OS_WINDOWS_
-    heap = pkgimage_range_alloc(h->heap_size);
-    if (heap && mmap(heap, h->heap_size, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != heap)
-        return jl_get_exceptionf(jl_errorexception_type, "no memory for the image of %s", name);
-#endif
-    if (!heap)
-        heap = jl_image_alloc_pages(h->heap_size);
+    char *heap = jl_image_alloc_pages(h->heap_size);
     memcpy(heap, data + h->payload_start, h->heap_size);
     size_t loader_size = h->payload_size - h->heap_size;
     char *buf = (char*)malloc_s(h->payload_start + loader_size);
