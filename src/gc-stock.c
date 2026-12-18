@@ -65,6 +65,8 @@ _Atomic(int) gc_n_threads_sweeping_per_thread;
 _Atomic(int) gc_ptls_sweep_idx;
 // whether this stack sweep gives idle pooled stacks back
 static int gc_trim_stack_pools;
+// whether this sweep may leave dead malloc'd buffers for the threads that allocated them
+static int gc_owner_frees_buffers;
 // when idle pooled stacks were last given back
 static uint64_t gc_last_stack_trim_time;
 // pooled stacks count as idle once unused for this long
@@ -920,27 +922,48 @@ void jl_gc_reset_alloc_count(void)
     gc_num.deferred_alloc = 0;
 }
 
-static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
+// mimalloc frees a block faster on the thread that allocated it, and that thread gets
+// the block back for its next allocation. A dead buffer of at most `GC_OWNER_FREE_MAX`
+// bytes is therefore left for the thread that allocated it, which frees one of them
+// every time it allocates a buffer. What it has not freed by the next collection is
+// freed there.
+// The limit is mimalloc's `MI_MAX_RECLAIM_OBJ_SIZE` (20 KiB, 10 KiB on 32-bit): the page
+// of a larger block does not go back to the thread that frees it. Freeing more than one
+// buffer per allocation empties pages faster than the thread refills them, and they
+// have to be set up again.
+#ifdef MIMALLOC_ENABLED
+#define GC_OWNER_FREES 1
+#else
+#define GC_OWNER_FREES 0
+#endif
+#define GC_OWNER_FREE_MAX ((size_t)5 * sizeof(void*) << 9)
+
+// `buf` has `GC_MALLOCD_ALIGNED` in its low bit
+STATIC_INLINE void gc_free_buffer(void *buf) JL_NOTSAFEPOINT
 {
-    assert(jl_is_genericmemory(m));
-    assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
-    char *d = (char*)m->ptr;
-    int isaligned = flags & GC_MALLOCD_ALIGNED;
-    if (flags & GC_MALLOCD_OFFSET)
-        d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
-    size_t freed_bytes = memory_block_usable_size(d, isaligned);
-    assert(freed_bytes != 0);
-    if (isaligned)
+    void *d = (void*)((uintptr_t)buf & ~(uintptr_t)GC_MALLOCD_ALIGNED);
+    if ((uintptr_t)buf & GC_MALLOCD_ALIGNED)
         jl_free_aligned(d);
     else
         free(d);
-    return freed_bytes;
+}
+
+static void gc_free_dead_buffers(arraylist_t *dead) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < dead->len; i++)
+        gc_free_buffer(dead->items[i]);
+    dead->len = 0;
 }
 
 // Free the unmarked malloc'd buffers owned by `ptls2`. May run on any collector
 // thread in parallel with others (each list is only touched by one thread).
 static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *nfreed) JL_NOTSAFEPOINT
 {
+    arraylist_t *dead = &ptls2->gc_tls.dead_buffers;
+    gc_free_dead_buffers(dead);
+    // a thread that waits for this collection was running, and likely allocates again soon
+    int owner_frees = gc_owner_frees_buffers &&
+        jl_atomic_load_relaxed(&ptls2->gc_state) == JL_GC_STATE_WAITING;
     size_t n = 0;
     size_t l = ptls2->gc_tls_common.heap.mallocarrays.len;
     void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
@@ -949,14 +972,25 @@ static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *n
         jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
         if (gc_marked(jl_astaggedvalue(m)->bits.gc)) {
             n++;
+            continue;
         }
-        else {
-            int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
-            *freed += jl_gc_free_memory(m, flags);
-            (*nfreed)++;
-            l--;
-            lst[n] = lst[l];
-        }
+        assert(jl_is_genericmemory(m));
+        assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
+        int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
+        char *d = (char*)m->ptr;
+        if (flags & GC_MALLOCD_OFFSET)
+            d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
+        size_t sz = memory_block_usable_size(d, flags & GC_MALLOCD_ALIGNED);
+        assert(sz != 0);
+        void *buf = (void*)((uintptr_t)d | (flags & GC_MALLOCD_ALIGNED));
+        if (owner_frees && sz <= GC_OWNER_FREE_MAX)
+            arraylist_push(dead, buf);
+        else
+            gc_free_buffer(buf);
+        *freed += sz;
+        (*nfreed)++;
+        l--;
+        lst[n] = lst[l];
     }
     ptls2->gc_tls_common.heap.mallocarrays.len = l;
 }
@@ -3907,6 +3941,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         // foreign sweepfuncs run before any malloc'd buffer is freed
         gc_sweep_foreign_objs();
         uint64_t stack_pool_time = jl_hrtime();
+        // after a requested collection the threads may not allocate again for long
+        gc_owner_frees_buffers = GC_OWNER_FREES && collection == JL_GC_AUTO;
         gc_sweep_stack_pools(ptls, collection == JL_GC_FULL);
         stack_pool_time = jl_hrtime() - stack_pool_time;
         gc_num.total_stack_pool_sweep_time += stack_pool_time;
@@ -4375,6 +4411,7 @@ void jl_init_thread_heap(jl_ptls_t ptls)
     arraylist_new(&heap->remset, 0);
     arraylist_new(&ptls->finalizers, 0);
     arraylist_new(&ptls->gc_tls.sweep_objs, 0);
+    arraylist_new(&ptls->gc_tls.dead_buffers, 0);
     small_arraylist_new(&ptls->gc_tls.weak_processing_objs, 0);
 
     jl_gc_mark_cache_t *gc_cache = &ptls->gc_tls.gc_cache;
@@ -4689,6 +4726,9 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     maybe_collect(ptls);
+    arraylist_t *dead = &ptls->gc_tls.dead_buffers;
+    if (dead->len != 0)
+        gc_free_buffer(dead->items[--dead->len]);
     size_t allocsz = LLT_ALIGN(sz, JL_CACHE_BYTE_ALIGNMENT);
     if (allocsz < sz)  // overflow in adding offs, size was "negative"
         jl_throw(jl_memory_exception);
