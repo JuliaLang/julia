@@ -1320,7 +1320,7 @@ function deserialize(s::AbstractSerializer, ::Type{Core.MethodTable})
 end
 
 function deserialize(s::AbstractSerializer, ::Type{Core.MethodInstance})
-    linfo = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, (Ptr{Cvoid},), C_NULL)
+    linfo = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ())
     deserialize_cycle(s, linfo)
     if format_version(s) < 28
         tag = Int32(_read(s.io, UInt8))
