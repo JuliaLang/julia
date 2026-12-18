@@ -56,6 +56,11 @@ public:
     // exit); a get in the same session may still miss right after a put.
     jl_value_t *kvGet(const char *Ns, const uint8_t *Key,
                       size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // Like kvGet, but returns what Use makes of the stored value, which is only valid during
+    // the call.
+    jl_value_t *kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                       llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
+        JL_CANSAFEPOINT_ENTER_LEAVE;
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Like kvPut, but the entry is written on return, and may replace an older value.

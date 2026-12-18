@@ -590,6 +590,17 @@ static ObjCache::Hash hashKVKey(const char *Ns, const uint8_t *Key,
 jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
                             size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE
 {
+    return kvView(Ns, Key, KeyLen, [](const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT {
+        jl_array_t *Ret = jl_alloc_array_1d(jl_array_uint8_type, ValLen);
+        memcpy(jl_array_data(Ret, uint8_t), Val, ValLen);
+        return (jl_value_t *)Ret;
+    });
+}
+
+jl_value_t *ObjCache::kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                             llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
+    JL_CANSAFEPOINT_ENTER_LEAVE
+{
     if (!Initialized.load(memory_order_acquire))
         initDB();
     if (!isEnabled())
@@ -598,7 +609,8 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
     auto Hash = hashKVKey(Ns, Key, KeyLen);
     auto ObjKey = toObjKey(Hash);
 
-    jl_array_t *Ret = nullptr;
+    jl_value_t *Ret = nullptr;
+    size_t Size;
     {
         MDBTxn Txn = beginTxn(MDB_RDONLY);
         if (!Txn.Txn)
@@ -612,24 +624,24 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
             return jl_nothing;
         }
 
-        // Copy out of the memory map while the read transaction is alive.
-        // The allocation can run GC, which is fine: LMDB read txns only
+        // Use the memory map while the read transaction is alive.
+        // This can run GC, which is fine: LMDB read txns only
         // pin a snapshot, they hold no lock that Julia code can contend on.
+        Size = Data.mv_size;
         JL_GC_PUSH1(&Ret);
         jl_task_t *ct = jl_current_task;
         int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
-        Ret = jl_alloc_array_1d(jl_array_uint8_type, Data.mv_size);
-        memcpy(jl_array_data(Ret, uint8_t), Data.mv_data, Data.mv_size);
+        Ret = Use((const uint8_t *)Data.mv_data, Size);
         jl_gc_unsafe_leave(ct->ptls, gc_state);
         JL_GC_POP();
     }
     NHit.fetch_add(1, memory_order_relaxed);
-    NRead.fetch_add(jl_array_len(Ret), memory_order_relaxed);
+    NRead.fetch_add(Size, memory_order_relaxed);
 
     // Queue an atime refresh for LRU bookkeeping.
     enqueue(Hash, nullptr);
 
-    return (jl_value_t *)Ret;
+    return Ret;
 }
 
 int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,

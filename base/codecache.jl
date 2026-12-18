@@ -147,10 +147,10 @@ function load_next(new::Union{Nothing,Vector{UInt128}})
 end
 
 function load(s::Segment, deps::Vector{Any})
-    data = kvget(bytes(UInt128[s.id]))
-    data === nothing && return nothing # evicted
-    sv = GC.@preserve data ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring),
-        data, length(data), deps, "the code cache")
+    key = bytes(UInt128[s.id])
+    sv = ccall(:jl_codecache_restore, Any, (Cstring, Ptr{UInt8}, Csize_t, Any, Cstring),
+        NAMESPACE, key, length(key), deps, "the code cache")
+    sv === nothing && return nothing # evicted or damaged
     if sv isa Exception
         @debug "code cache: image not loaded" exception = sv
         return nothing

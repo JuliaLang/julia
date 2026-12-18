@@ -4993,7 +4993,11 @@ JL_DLLEXPORT jl_value_t *jl_save_live_image(jl_module_t *mod, jl_array_t *cis, j
 
 JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name)
 {
-    const jl_ji_header_t *h = (const jl_ji_header_t*)data;
+    // the data may not be aligned
+    jl_ji_header_t header;
+    const jl_ji_header_t *h = &header;
+    if (size >= sizeof(header))
+        memcpy(&header, data, sizeof(header));
     if (size < sizeof(*h) || !jl_verify_header(h) || h->payload_start + h->payload_size > size)
         return jl_get_exceptionf(jl_errorexception_type, "the image of %s is not valid", name);
     char *heap = NULL;
