@@ -133,11 +133,11 @@ let ci = code_typed(exec_gp_goodswap, ())[1][1]
     @test exec_gp_goodswap() === 1 # swap returns the old value
     @test exec_gp_g === 7
 end
-global exec_gp_def::Int = 3
+global exec_gp_def::Int
 exec_gp_isdef() = isdefinedglobal(@__MODULE__, :exec_gp_def, true, :acquire)
 let ci = code_typed(exec_gp_isdef, ())[1][1]
     @assert any(x -> iscall_gr(x, :isdefinedglobal_partition), ci.code)
-    @test exec_gp_isdef() === true
+    @test exec_gp_isdef() === false
 end
 
 # An `:invoke_modify` node carries the reduce function's code instance (or method instance),

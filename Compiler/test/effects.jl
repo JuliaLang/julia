@@ -1300,6 +1300,15 @@ end |> !Compiler.is_nothrow
     getglobal(@__MODULE__, :my_defined_var, :foo, nothing)
 end |> !Compiler.is_nothrow
 
+# A load from a global's value slot throws only while the slot is unassigned
+global assigned_typed_global::Int = 1
+global unassigned_typed_global::Int
+@test Compiler.is_nothrow(Base.infer_effects(() -> assigned_typed_global))
+@test Base.infer_exception_type(() -> swapglobal!(@__MODULE__, :assigned_typed_global, 2)) === Union{}
+@test fully_eliminated(() -> isdefinedglobal(@__MODULE__, :assigned_typed_global); retval=true)
+@test !Compiler.is_nothrow(Base.infer_effects(() -> unassigned_typed_global))
+@test Base.infer_exception_type(() -> unassigned_typed_global) === UndefVarError
+
 # irinterp should refine `:nothrow` information only if profitable
 Base.@assume_effects :nothrow function irinterp_nothrow_override(x, y)
     z = sin(y)

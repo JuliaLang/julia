@@ -1100,20 +1100,30 @@ let m = BackdatedNotFrozen
     @test rt === Int
 end
 
-# The inline store to a typed global never freezes the value slot's definedness at compile
-# time: `setglobalonce!` compiled while the global is assigned still attempts its store, and
-# the RMW kinds still null-check what they load.
-module StoreNoFrozenDefinedness
+# Within a process an assigned value slot stays assigned: code compiled while a typed global is
+# unassigned checks every access to its slot, code compiled after its assignment checks none.
+module GlobalSlotDefinedness
     using Test
     using InteractiveUtils
     global g::Int
-    g = 1
+    fread() = g
     fonce() = setglobalonce!(@__MODULE__, :g, 2)
-    fswap() = swapglobal!(@__MODULE__, :g, 2)
+    fswap() = swapglobal!(@__MODULE__, :g, 3)
+    fmodify() = modifyglobal!(@__MODULE__, :g, +, 1)
+    llvm(f) = sprint(code_llvm, f, ())
+    @test occursin("jl_undefined_var_error", llvm(fread))
+    @test occursin("jl_undefined_var_error", llvm(fswap))
+    @test occursin("jl_undefined_var_error", llvm(fmodify))
+    @test occursin("cmpxchg", llvm(fonce))
+    g = 1
     @test fonce() === false
     @test fswap() === 1
-    @test occursin("cmpxchg", sprint(code_llvm, fonce, ()))
-    @test occursin("jl_undefined_var_error", sprint(code_llvm, fswap, ()))
+    @test fmodify() === (3 => 4)
+    @test fread() === 4
+    for f in (fread, fswap, fmodify)
+        @test !occursin("jl_undefined_var_error", llvm(f))
+    end
+    @test !occursin("cmpxchg", llvm(fonce))
 end
 
 # A store to a typed global that codegen validates inline raises the same `TypeError` as
