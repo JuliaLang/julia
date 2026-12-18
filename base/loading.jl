@@ -1735,6 +1735,8 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String; i
 
     inits = sv[2]::Vector{Any}
     if !isempty(inits)
+        # so that saved code that `__init__` runs is used
+        CodeCache.on_load(pkg)
         unlock(require_lock) # temporarily _unlock_ during these callbacks
         try
             for (i, mod) in pairs(inits)
