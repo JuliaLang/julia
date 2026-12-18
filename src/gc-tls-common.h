@@ -49,7 +49,9 @@ typedef struct {
     _Atomic(uint64_t) poolalloc;
     _Atomic(uint64_t) bigalloc;
     _Atomic(int64_t) free_acc;
+    // allocated bytes that are not in the heap size yet, and how many of them to gather
     _Atomic(uint64_t) alloc_acc;
+    _Atomic(uint64_t) alloc_acc_limit;
 } jl_thread_gc_num_common_t;
 
 typedef struct {
