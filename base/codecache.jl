@@ -33,7 +33,7 @@ const records = Any[]
 const NAMESPACE = "julia-codecache"
 const MAX_SEGMENTS = 64
 # not worth an image, unless an earlier session dropped the same code
-const MIN_INFERENCE_SECONDS = 0.02
+const MIN_SECONDS = 0.02
 # how many dropped signatures are remembered
 const MAX_DROPPED = 4096
 
@@ -296,9 +296,11 @@ function select()
     return groups
 end
 
-# the runtime stores the bits of a `Float16`
-inference_seconds(cis::Vector{Any}) =
-    sum(ci -> Float64(reinterpret(Float16, (ci::CodeInstance).time_infer_self)), cis; init = 0.0)
+# The time saved by not inferring and compiling `cis` again. The runtime stores the bits of a
+# `Float16`, and adds the time to compile a batch to each of its code instances.
+seconds(t) = Float64(reinterpret(Float16, t))
+saved_seconds(cis::Vector{Any}) = sum(ci -> seconds((ci::CodeInstance).time_infer_self), cis; init = 0.0) +
+    maximum(ci -> seconds((ci::CodeInstance).time_compile), cis; init = 0.0)
 
 # Add each group that isn't worth an image to the next one that refers to all it does. Keep it
 # if there is none and an earlier session dropped all of its code; otherwise add it to `dropped`.
@@ -307,7 +309,7 @@ function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64},
     i = 1
     while i <= length(groups)
         uses, cis = groups[i]
-        if inference_seconds(cis) >= MIN_INFERENCE_SECONDS
+        if saved_seconds(cis) >= MIN_SECONDS
             i += 1
             continue
         end
