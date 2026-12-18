@@ -760,6 +760,16 @@ end
     @test findprev(isodd, A, CartesianIndex(2, 1)) == CartesianIndex(2, 1)
     @test findnext(isodd, A, CartesianIndex(1, 2)) === nothing
     @test findprev(iseven, A, CartesianIndex(2, 1)) === nothing
+
+    # Empty matrices can have Cartesian endpoints in ascending order (#65853).
+    A = Matrix{Bool}(undef, 0, 2)
+    pred = _ -> error("predicate called on an empty matrix")
+    @test findfirst(pred, A) === nothing
+    @test findlast(pred, A) === nothing
+    @test findnext(pred, A, first(keys(A))) === nothing
+    @test findprev(pred, A, last(keys(A))) === nothing
+    @test findfirst(A) === nothing
+    @test findlast(A) === nothing
 end
 
 @testset "findmin findmax argmin argmax" begin

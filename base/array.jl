@@ -2524,8 +2524,10 @@ julia> findnext(isspace, "a b c", 3)
 ```
 """
 function findnext(testf::Function, A, start)
-    i = oftype(first(keys(A)), start)
-    l = last(keys(A))
+    inds = keys(A)
+    i = oftype(first(inds), start)
+    A isa AbstractArray && isempty(inds) && return nothing
+    l = last(inds)
     i > l && return nothing
     while true
         testf(A[i]) && return i
@@ -2724,8 +2726,10 @@ julia> findprev(isspace, "a b c", 3)
 ```
 """
 function findprev(testf::Function, A, start)
-    f = first(keys(A))
+    inds = keys(A)
+    f = first(inds)
     i = oftype(f, start)
+    A isa AbstractArray && isempty(inds) && return nothing
     i < f && return nothing
     while true
         testf(A[i]) && return i
