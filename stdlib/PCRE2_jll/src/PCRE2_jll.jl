@@ -14,17 +14,8 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libpcre2_8_path::String = ""
-const libpcre2_8 = LazyLibrary(
-    if Sys.iswindows()
-        BundledLazyLibraryPath("libpcre2-8-0.dll")
-    elseif Sys.isapple()
-        BundledLazyLibraryPath("libpcre2-8.0.dylib")
-    elseif Sys.islinux() || Sys.isfreebsd()
-        BundledLazyLibraryPath("libpcre2-8.so.0")
-    else
-        error("PCRE2_jll: Library 'libpcre2_8' is not available for $(Sys.KERNEL)")
-    end
-)
+# Base's library, so that Julia has one object for this file
+const libpcre2_8 = Base.PCRE.PCRE_LIB
 
 function eager_mode()
     dlopen(libpcre2_8)
