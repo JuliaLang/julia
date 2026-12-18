@@ -462,10 +462,10 @@ end
 #Useful in Base submodule __init__ functions where stderr isn't defined yet.
 function showerror_nostdio(@nospecialize(err), msg::AbstractString)
     stderr_stream = ccall(:jl_stderr_stream, Ptr{Cvoid}, ())
-    ccall(:jl_printf, Cint, (Ptr{Cvoid},Cstring), stderr_stream, msg)
-    ccall(:jl_printf, Cint, (Ptr{Cvoid},Cstring), stderr_stream, ":\n")
+    ccall(:jl_printf, Cint, (Ptr{Cvoid}, Cstring, Cstring...), stderr_stream, "%s", msg)
+    ccall(:jl_printf, Cint, (Ptr{Cvoid}, Cstring, Cstring...), stderr_stream, "%s", ":\n")
     ccall(:jl_static_show, Csize_t, (Ptr{Cvoid},Any), stderr_stream, err)
-    ccall(:jl_printf, Cint, (Ptr{Cvoid},Cstring), stderr_stream, "\n")
+    ccall(:jl_printf, Cint, (Ptr{Cvoid}, Cstring, Cstring...), stderr_stream, "%s", "\n")
 end
 
 stacktrace_expand_basepaths()::Bool = Base.get_bool_env("JULIA_STACKTRACE_EXPAND_BASEPATHS", false) === true
