@@ -8,6 +8,7 @@
 #include "gc-common.h"
 #include "julia.h"
 #include "julia_internal.h"
+#include "julia_gcext.h"
 #include "threading.h"
 #include "julia_assert.h"
 
@@ -68,6 +69,24 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 }
 
 
+// Whether `sp` is on the signal stack of a thread and `nextsp` is not on that stack.
+static int jl_unw_left_signal_stack(uintptr_t sp, uintptr_t nextsp) JL_NOTSAFEPOINT
+{
+#ifndef _OS_WINDOWS_
+    jl_ptls_t *allstates = jl_atomic_load_relaxed(&jl_all_tls_states);
+    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+    for (int i = 0; i < nthreads; i++) {
+        jl_ptls_t ptls2 = allstates[i];
+        if (ptls2 == NULL || ptls2->signal_stack == NULL)
+            continue;
+        uintptr_t lo = (uintptr_t)ptls2->signal_stack;
+        if (sp - lo < ptls2->signal_stack_size)
+            return nextsp - lo >= ptls2->signal_stack_size;
+    }
+#endif
+    return 0;
+}
+
 // Record backtrace entries into bt_data by stepping cursor with jl_unw_step
 // until the outermost frame is encountered or the buffer bt_data is (close to)
 // full. Returned instruction pointers are adjusted to point to the address of
@@ -94,6 +113,9 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
     volatile int need_more_space = 0;
     uintptr_t return_ip = 0;
     uintptr_t thesp = 0;
+    uintptr_t prevsp = 0;
+    int left_signal_stack = 0;
+    int left_interrupted_frame = 0;
 #if defined(_OS_WINDOWS_)
 #if !defined(_CPU_X86_64_)
     if (!from_signal_handler) {
@@ -129,8 +151,17 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
                 // (on x86, the platform first pushes the new stack frame, then does the
                 // call, on almost all other platforms, the platform first does the call,
                 // then the user pushes the link register to the frame).
-                have_more_frames = 0;
+                // Except also, once each, for the step from a signal stack to the frame
+                // that the signal interrupted, which may be on a lower stack, and for
+                // the step after it, as for n==1.
+                if (oldsp > thesp && !left_signal_stack && jl_unw_left_signal_stack(oldsp, thesp))
+                    left_signal_stack = 1;
+                else if (oldsp == thesp && !left_interrupted_frame && jl_unw_left_signal_stack(prevsp, oldsp))
+                    left_interrupted_frame = 1;
+                else
+                    have_more_frames = 0;
             }
+            prevsp = oldsp;
             if (return_ip == 0) {
                 // The return address is clearly wrong, and while the unwinder
                 // might try to continue (by popping another stack frame), that
@@ -266,6 +297,15 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 #endif
     return bt_size;
 }
+
+#ifndef JL_USE_FRAMEHOP
+size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsize,
+                                bt_context_t *context, jl_gcframe_t *pgcstack,
+                                jl_ptls_t target_ptls, jl_task_t *target_task) JL_NOTSAFEPOINT
+{
+    return rec_backtrace_ctx(bt_data, maxsize, context, pgcstack);
+}
+#endif
 
 // Records a backtrace from `context`. Call it from the same frame that called
 // jl_unw_get(context). Pass may_alloc = 0 if this can run in a signal handler.
@@ -940,18 +980,65 @@ void jl_unw_init_framehop(void)
     jl_unw_nonalloc_pool = fh_slot_pool_create(8);
 }
 
+// `target_task` is the task that the walk is of, or NULL to take the one running on
+// `target_ptls`.
+static int jl_unw_init_target(bt_cursor_t *cursor, fh_context *c,
+                              jl_ptls_t target_ptls, jl_task_t *target_task,
+                              int may_alloc) JL_NOTSAFEPOINT
+{
+    // fh_context.r[1] is the captured sp on both supported arches.
+    uintptr_t sp = (uintptr_t)c->r[1];
+    // framehop reads the stack only in [lo, hi), the stack of `sp`, and [next_lo, next_hi), the
+    // stack that the walk continues on, or in a range it picks itself if the first is empty.
+    char *lo = NULL, *hi = NULL, *next_lo = NULL, *next_hi = NULL;
+    if (target_task == NULL && target_ptls != NULL)
+        target_task = jl_atomic_load_relaxed(&target_ptls->current_task);
+    if (target_task != NULL) {
+        jl_ptls_t ptls = target_ptls != NULL ? target_ptls : target_task->ptls;
+        char *active_start, *active_end, *sig_lo = NULL, *sig_hi = NULL;
+        // `lo` is 0 if unknown. Below a frame, framehop reads only the red zone, so `lo`
+        // need only be at or below each stack pointer of the walk.
+        jl_active_task_stack(target_task, &active_start, &active_end, &lo, &hi);
+        // The full allocation identifies the stack even when SP is in the guard.
+        // Framehop can then recover a caller using the readable range above the guard.
+        int in_task_stack = (uintptr_t)lo <= sp && sp < (uintptr_t)hi;
+        size_t guard_size = LLT_ALIGN(jl_guard_size, jl_page_size);
+        if (lo != NULL && !target_task->ctx.copy_stack && target_task->start != NULL)
+            lo += guard_size;
+        if (ptls != NULL)
+            jl_signal_stack(ptls, &sig_lo, &sig_hi);
+        if ((uintptr_t)sig_lo <= sp && sp < (uintptr_t)sig_hi) {
+            // the walk continues on the stack that the signal interrupted
+            next_lo = lo;
+            next_hi = hi;
+            // A malloc fallback has no protected prefix.
+            lo = sig_lo + (ptls->signal_stack_size ? guard_size : 0);
+            hi = sig_hi;
+        }
+        else if (!in_task_stack) {
+            lo = hi = NULL;
+        }
+    }
+    if (may_alloc)
+        return fh_cursor_init(cursor, c, (uintptr_t)lo, (uintptr_t)hi, (uintptr_t)next_lo, (uintptr_t)next_hi) == 0;
+    return fh_cursor_init_no_alloc(cursor, c, (uintptr_t)lo, (uintptr_t)hi, (uintptr_t)next_lo, (uintptr_t)next_hi, jl_unw_nonalloc_pool) == 0;
+}
+
+static void jl_unw_fh_context(fh_context *c, bt_context_t *context) JL_NOTSAFEPOINT
+{
+#ifdef _OS_DARWIN_
+    fh_context_from_thread_state(c, (const void*)context);
+#else
+    fh_context_from_ucontext(c, (const void*)context);
+#endif
+}
+
+// A walk of the calling thread is bounded by the stack of its current task.
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc)
 {
     fh_context c;
-#ifdef _OS_DARWIN_
-    fh_context_from_thread_state(&c, (const void*)context);
-#else
-    fh_context_from_ucontext(&c, (const void*)context);
-#endif
-    // no stack bounds, as with libunwind: jl_unw_stepn recovers from bad reads
-    if (may_alloc)
-        return fh_cursor_init(cursor, &c, 0, UINT64_MAX, 0, 0) == 0;
-    return fh_cursor_init_no_alloc(cursor, &c, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
+    jl_unw_fh_context(&c, context);
+    return jl_unw_init_target(cursor, &c, NULL, jl_get_current_task(), may_alloc);
 }
 
 // The walk did not capture this context: it is in a signal handler, or of a suspended thread.
@@ -969,6 +1056,23 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     *ip = (uintptr_t)i;
     *sp = (uintptr_t)s;
     return r > 0;
+}
+
+NOINLINE size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsize,
+                                         bt_context_t *context, jl_gcframe_t *pgcstack,
+                                         jl_ptls_t target_ptls, jl_task_t *target_task) JL_NOTSAFEPOINT
+{
+    if (maxsize == 0)
+        return 0;
+    fh_context c;
+    jl_unw_fh_context(&c, context);
+    bt_cursor_t cursor;
+    if (!jl_unw_init_target(&cursor, &c, target_ptls, target_task, 0))
+        return 0;
+    size_t bt_size = 0;
+    jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, 0, &pgcstack, 1);
+    jl_unw_fini(&cursor);
+    return bt_size;
 }
 
 #elif !defined(JL_DISABLE_LIBUNWIND)
@@ -1828,7 +1932,8 @@ JL_DLLEXPORT size_t jl_try_record_thread_backtrace(jl_ptls_t ptls2, jl_bt_elemen
         // thread is stopped, safe to read the task it was running before we stopped it
         t = jl_atomic_load_relaxed(&ptls2->current_task);
         context = &c;
-        bt_size = rec_backtrace_ctx(bt_data, max_bt_size, context, ptls2->previous_task ? NULL : t->gcstack);
+        bt_size = rec_backtrace_ctx_target(bt_data, max_bt_size, context,
+                                           ptls2->previous_task ? NULL : t->gcstack, ptls2, t);
         jl_thread_resume(tid);
     }
     return bt_size;
@@ -1854,7 +1959,8 @@ static size_t rec_backtrace_task(jl_task_t *t, bt_context_t *c, int use_ctx,  jl
 #endif
     }
     if (use_ctx)
-        return rec_backtrace_ctx(bt_data, max_bt_size, c, all_tasks_profiler ? NULL : t->gcstack);
+        return rec_backtrace_ctx_target(bt_data, max_bt_size, c,
+                                        all_tasks_profiler ? NULL : t->gcstack, NULL, t);
     return 0;
 }
 

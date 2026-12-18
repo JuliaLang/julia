@@ -956,6 +956,7 @@ void restore_signals(void) JL_NOTSAFEPOINT;
 void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 #endif
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+void jl_signal_stack(jl_ptls_t ptls, char **lo, char **hi) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
@@ -1769,7 +1770,7 @@ static inline uint64_t jl_fpctrl_enter_default(void) JL_NOTSAFEPOINT
 }
 
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
-void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
+void jl_init_stack_limits(void **stack_lo, void **stack_hi) JL_NOTSAFEPOINT;
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
@@ -2080,6 +2081,7 @@ typedef unw_context_t bt_context_t;
 #    pragma GCC visibility push(default)
 #    include "framehopunwind.h"
 #    pragma GCC visibility pop
+extern const size_t jl_guard_size;
 void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
 typedef fh_cursor bt_cursor_t;
 #  else
@@ -2104,6 +2106,13 @@ size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t 
 #ifdef LLVMLIBUNWIND
 size_t rec_backtrace_ctx_dwarf(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t *ctx, jl_gcframe_t *pgcstack) JL_NOTSAFEPOINT;
 #endif
+// rec_backtrace_ctx for a context belonging to another (suspended) thread or a
+// not-currently-running task. The walk may start on the signal stack of `target_ptls`,
+// or of the thread running `target_task`. Under framehop it also stays on the stack of
+// `target_task`, or of the task running on `target_ptls`.
+size_t rec_backtrace_ctx_target(jl_bt_element_t *bt_data, size_t maxsize, bt_context_t *ctx,
+                                jl_gcframe_t *pgcstack, jl_ptls_t target_ptls,
+                                jl_task_t *target_task) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_backtrace(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip) JL_CANSAFEPOINT;
 void jl_fprint_critical_error(ios_t *t, int sig, int si_code, bt_context_t *context, jl_task_t *ct) JL_CANSAFEPOINT;

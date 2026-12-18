@@ -363,15 +363,17 @@ JL_DLLEXPORT void jl_active_task_stack(jl_task_t *task,
         *total_start = *active_start = (char*)ptls2->stackbase - ptls2->stacksize;
         *total_end = *active_end = (char*)ptls2->stackbase;
     }
+    else if (task->ctx.stkbuf && task->ctx.bufsz == 0) {
+        // a root task whose lower bound is unknown (see jl_init_root_task)
+        *total_start = 0;
+        *total_end = *active_start = *active_end = (char*)task->ctx.stkbuf;
+    }
     else if (task->ctx.stkbuf) {
         *total_start = *active_start = (char*)task->ctx.stkbuf;
 #ifndef _OS_WINDOWS_
         jl_ptls_t ptls0 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
         if (ptls0->root_task == task) {
-            // See jl_init_root_task(). The root task of the main thread
-            // has its buffer enlarged by an artificial 3000000 bytes, but
-            // that means that the start of the buffer usually points to
-            // inaccessible memory. We need to correct for this.
+            // The adjustment in jl_init_root_task covers overflow faults below the stack.
             *active_start += ROOT_TASK_STACK_ADJUSTMENT;
             *total_start += ROOT_TASK_STACK_ADJUSTMENT;
         }
@@ -1500,14 +1502,6 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     jl_task_t *ct = (jl_task_t*)jl_gc_alloc(ptls, sizeof(jl_task_t), jl_task_type);
     jl_set_typetagof(ct, jl_task_tag, 0);
     memset(ct, 0, sizeof(jl_task_t));
-    void *stack = stack_lo;
-    size_t ssize = (char*)stack_hi - (char*)stack_lo;
-#ifndef _OS_WINDOWS_
-    if (ptls->tid == 0) {
-        stack = (void*)((char*)stack - ROOT_TASK_STACK_ADJUSTMENT); // offset our guess of the address of the bottom of stack to cover the guard pages too
-        ssize += ROOT_TASK_STACK_ADJUSTMENT; // sizeof stack is known exactly, but not where we are in that stack
-    }
-#endif
     if (always_copy_stacks) {
         ct->ctx.copy_stack = 1;
         ct->ctx.stkbuf = NULL;
@@ -1515,8 +1509,15 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     }
     else {
         ct->ctx.copy_stack = 0;
-        ct->ctx.stkbuf = stack;
-        ct->ctx.bufsz = ssize;
+        // Represent an unknown lower bound with an empty buffer at the top.
+        uintptr_t stack = (uintptr_t)(stack_lo == NULL ? stack_hi : stack_lo);
+#ifndef _OS_WINDOWS_
+        // Include the area below thread 0's stack when classifying overflow faults.
+        if (stack_lo != NULL && ptls->tid == 0)
+            stack -= ROOT_TASK_STACK_ADJUSTMENT;
+#endif
+        ct->ctx.stkbuf = (void*)stack;
+        ct->ctx.bufsz = (uintptr_t)stack_hi - stack;
     }
 
 #ifdef USE_TRACY
@@ -1590,7 +1591,10 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
         // when this is set, we will attempt to corrupt the process stack to switch tasks,
         // although this is unreliable, and thus not recommended
         ptls->stackbase = (void*)((uintptr_t)jl_get_frame_addr() & ~(uintptr_t)15);
-        ptls->stacksize =  (char*)ptls->stackbase - (char*)stack_lo;
+        if (stack_lo == NULL) // lower bound unknown
+            ptls->stacksize = JL_STACK_SIZE;
+        else
+            ptls->stacksize = (char*)ptls->stackbase - (char*)stack_lo;
     }
     else {
         size_t bufsz = JL_STACK_SIZE;
