@@ -5179,7 +5179,7 @@ void jl_init_types(void) JL_GC_DISABLED
                                         "_isexception",
                                         "preempt_request",
                                         "bound_cancel_default",
-                                        "pad02",
+                                        "sched_class",
                                         "rngState0",
                                         "rngState1",
                                         "rngState2",
@@ -5243,10 +5243,10 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_value_t *boundt = jl_new_struct(jl_uniontype_type, (jl_value_t*)jl_cancel_source_type, jl_nothing_type);
     jl_svecset(jl_task_type->types, 31, boundt);
     // Set field 20 (metrics_enabled) as const
-    // Set fields 8 (_state), 12 (preempt_request), 24-27 (metric counters),
+    // Set fields 8 (_state), 12 (preempt_request), 14 (sched_class), 24-27 (metric counters),
     // 28 (waiting_on) and 32 (bound_cancel_token) as atomic
     const static uint32_t task_constfields[1]  = { 0b00000000000010000000000000000000 };
-    const static uint32_t task_atomicfields[1] = { 0b10001111100000000000100010000000 };
+    const static uint32_t task_atomicfields[1] = { 0b10001111100000000010100010000000 };
     jl_task_type->name->constfields = task_constfields;
     jl_task_type->name->atomicfields = task_atomicfields;
 

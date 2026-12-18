@@ -2075,3 +2075,307 @@ end
 if threadpoolsize(:default) > 1
     @test relink_race_misses(Module(), 5000) == 0
 end
+
+# `Threads.@spawn fair=true|false` (experimental): the keyword, the class each task gets at its
+# first enqueue, the opt-out, the weight, and that marked work is neither lost nor run twice,
+# cancelled or not. A pool of one thread never reaches the multiqueue, so there a mark or an
+# opt-out is kept as set and nothing else is classed.
+@testset "@spawn fair=" begin
+    P = Base.Partr
+    cls(t::Task = current_task()) = @atomic :monotonic t.sched_class
+    nd = threadpoolsize(:default)
+    multi = nd >= 2
+    # every thread in `tids` held by a spinner pinned to it; `release` ends them
+    function hold(tids)
+        go = Threads.Atomic{Bool}(true)
+        up = Threads.Atomic{Int}(0)
+        ts = [spawn_pinned(tid) do
+                  Threads.atomic_add!(up, 1)
+                  while go[]
+                      GC.safepoint()
+                      ccall(:jl_cpu_pause, Cvoid, ())
+                  end
+              end for tid in tids]
+        while up[] < length(tids)
+            yield()
+        end
+        return go, ts
+    end
+    release(go, ts) = (go[] = false; foreach(wait, ts))
+    parked(t::Task) = istaskstarted(t) && (@atomic :monotonic t.waiting_on) !== nothing
+    cancellable(f) = (src = Base.CancellationTokenSource();
+                      (Base.ScopedValues.with(f, Base.CANCEL_TOKEN => Base.CancellationToken(src)), src))
+    # the :default threads other than this task's own
+    free = [tid for tid in Threads.threadpooltids(:default) if tid != Threads.threadid()]
+
+    # an opted-out task, once running: its first enqueue cleared the class, except where it never
+    # reached the multiqueue (a pool of one thread)
+    optout = multi ? P.C_NONE : P.C_STOCK
+    kid = multi ? P.C_R : P.C_NONE
+    function spawn_error(ex)
+        try
+            macroexpand(@__MODULE__, ex)
+        catch e
+            return e
+        end
+        return nothing
+    end
+
+    # this block must stay first: it needs a process where nothing was marked, and the flag,
+    # once set by the first marked insert, is never cleared. An opted-out task gets no class
+    # (a pool of one thread keeps C_STOCK), and opting out does not set the flag.
+    @test !(@atomic P.fl.on)
+    @test fetch(Threads.@spawn fair=false cls()) == optout
+    @test !(@atomic P.fl.on)
+
+    @testset "keyword" begin
+        x = 40
+        @test fetch(Threads.@spawn fair=(x > 0) $x + 2) == 42
+        @test fetch(Threads.@spawn :default fair=true cls()) == P.C_F
+        @test fetch(Threads.@spawn fair=true :default cls()) == P.C_F
+        @test fetch(Threads.@spawn fair=false cls()) == optout
+        @test fetch(Threads.@spawn :default fair=false cls()) == optout
+        @test fetch(Threads.@spawn fair=false :default cls()) == optout
+        y = false
+        @test fetch(Threads.@spawn fair=y :default cls()) == optout
+        @test_throws ArgumentError @macroexpand Threads.@spawn unfair=true 1
+        @test_throws ArgumentError @macroexpand Threads.@spawn :default unfair=true 1
+        # `fair=` anywhere but right before or right after the pool
+        for ex in (:(Threads.@spawn fair=true fair=false 1),
+                   :(Threads.@spawn :default fair=true :default 1),
+                   :(Threads.@spawn fair=true :default :default 1),
+                   :(Threads.@spawn :default :default fair=true 1))
+            e = spawn_error(ex)
+            @test e isa ArgumentError && occursin("right before or right after the threadpool", e.msg)
+        end
+        # the last argument is the expression, whatever its form
+        @test fetch(Threads.@spawn :default fair=true z = 3) == 3
+        t = Threads.@spawn nothing
+        wait(t)
+        @test_throws ArgumentError Threads._spawn_set_fair(t, true)
+        @test_throws ArgumentError Threads._spawn_set_fair(t, false)
+        @test cls(Base.roottask) == P.C_NONE
+    end
+
+    @testset "classes" begin
+        function classes()
+            r = Dict{Symbol,Any}()
+            r[:self] = cls()
+            r[:spawn] = fetch(Threads.@spawn cls())
+            local t
+            @sync t = Threads.@spawn cls()
+            r[:sync] = fetch(t)
+            ws = fill(0xff, 2nd)
+            Threads.@threads :dynamic for i in 1:2nd
+                ws[i] = cls()
+            end
+            r[:threads] = unique(ws)
+            yield()
+            r[:after] = cls()
+            return r
+        end
+        m = fetch(Threads.@spawn fair=true classes())
+        @test m[:self] == P.C_F                      # a marked root before it has waited
+        @test m[:after] == (multi ? P.C_R : P.C_F)   # once it has started and waited
+        @test m[:spawn] == m[:sync] == kid
+        @test m[:threads] == [kid]
+        u = fetch(Threads.@spawn classes())
+        @test u[:self] == u[:spawn] == u[:sync] == u[:after] == P.C_NONE
+        @test u[:threads] == [P.C_NONE]
+    end
+
+    @testset "a mark outside :default" begin
+        # one rule at every layout: the keyword writes a class only on a task whose pool is
+        # `:default` when it is spawned (`:interactive` falls back to `:default` when it has no
+        # thread), so a marked `:interactive` task and its `:default` child have no class
+        for fair in (true, false)
+            tp, c, kc = fetch(Threads.@spawn :interactive fair=fair (Threads.threadpool(), cls(),
+                                                                     fetch(Threads.@spawn :default cls())))
+            if tp === :default
+                @test c == (fair ? P.C_F : optout)
+                @test kc == (fair ? kid : P.C_NONE)
+            else
+                @test c == P.C_NONE
+                @test kc == P.C_NONE
+            end
+        end
+        # a task built by hand: the pool it has when `_spawn_set_fair` is called decides
+        if threadpoolsize(:interactive) > 0
+            t = Task(() -> cls())
+            t.sticky = false
+            Threads._spawn_set_thrpool(t, :interactive)
+            Threads._spawn_set_fair(t, true)    # not `:default` now: nothing is written
+            @test cls(t) == P.C_NONE
+            Threads._spawn_set_thrpool(t, :default)
+            schedule(t)
+            @test fetch(t) == P.C_NONE
+        end
+    end
+
+    @testset "fair=false" begin
+        # under a marked root: the opted-out task and its own child have no class, and a plain
+        # spawn beside it is still the root's request work
+        r = fetch(Threads.@spawn fair=true begin
+            o = Threads.@spawn fair=false (cls(), fetch(Threads.@spawn cls()))
+            p = Threads.@spawn cls()
+            (fetch(o)..., fetch(p))
+        end)
+        @test r[1] == optout
+        @test r[2] == P.C_NONE
+        @test r[3] == kid
+        # kept alive past its marked root, it spawns again: still no class
+        go = Channel{Nothing}(1)
+        out = Channel{Tuple{UInt8,UInt8}}(1)
+        root = Threads.@spawn fair=true begin
+            Threads.@spawn fair=false begin
+                take!(go)
+                put!(out, (cls(), fetch(Threads.@spawn cls())))
+            end
+            nothing
+        end
+        wait(root)
+        put!(go, nothing)
+        c, kc = take!(out)
+        @test c == optout
+        @test kc == P.C_NONE
+    end
+
+    @testset "sticky tasks" begin
+        # a sticky task (`@async`, or a `Task` scheduled as it was built) goes to its thread's work
+        # queue and never reaches the multiqueue: under a marked root it has no class, at every
+        # layout. A task built by hand and made non-sticky is inserted as a spawned one is, and so
+        # is the root's request work: the insert decides that, not the macro.
+        r = fetch(Threads.@spawn fair=true begin
+            a = fetch(@async cls())
+            s = fetch(schedule(Task(() -> cls())))
+            t = Task(() -> cls())
+            t.sticky = false
+            n = fetch(schedule(t))
+            # `@async` made this root sticky as well (#41324): what it spawns is still its
+            # request work
+            (a, s, n, fetch(Threads.@spawn cls()), current_task().sticky)
+        end)
+        @test r[1] == P.C_NONE
+        @test r[2] == P.C_NONE
+        @test r[3] == kid
+        @test r[4] == kid
+        @test r[5]
+    end
+
+    @testset "the weight" begin
+        w0 = @atomic P.fp.w
+        @test w0 == 500
+        @test_throws ArgumentError P.set_fair_weight!(0)
+        @test_throws ArgumentError P.set_fair_weight!(1)
+        @test_throws ArgumentError P.set_fair_weight!(NaN)
+        @test_throws ArgumentError P.set_fair_weight!(-0.5)
+        @test_throws ArgumentError P.set_fair_weight!(0.0004)   # rounds to 0 thousandths
+        @test_throws MethodError P.set_fair_weight!("1/2")
+        @test_throws MethodError P.set_fair_weight!(0.5 + 0im)
+        @test (@atomic P.fp.w) == w0
+        try
+            P.set_fair_weight!(0.1)
+            @test (@atomic P.fp.w) == 100
+            P.set_fair_weight!(0.9)
+            @test (@atomic P.fp.w) == 900
+            P.set_fair_weight!(1//4)
+            @test (@atomic P.fp.w) == 250
+        finally
+            # the weight is process-wide: the rest of this file runs at the default
+            P.set_fair_weight!(w0 // 1000)
+        end
+        @test (@atomic P.fp.w) == w0
+    end
+
+    @testset "every marked task runs once" begin
+        nr, nk = 8nd, 4
+        hits = [Threads.Atomic{Int}(0) for _ in 1:nr*(nk + 1)]
+        @sync for i in 1:nr
+            Threads.@spawn fair=true begin
+                Threads.atomic_add!(hits[(i - 1)*(nk + 1) + 1], 1)
+                @sync for j in 1:nk
+                    Threads.@spawn Threads.atomic_add!(hits[(i - 1)*(nk + 1) + 1 + j], 1)
+                end
+            end
+        end
+        @test all(h -> h[] == 1, hits)
+    end
+
+    @testset "cancelled marked work runs at most once" begin
+        # a marked root cancelled while still queued: every other :default thread is held, and
+        # this task does not yield until the root is cancelled
+        go, ts = hold(free)
+        ran = Threads.Atomic{Int}(0)
+        t, src = cancellable() do
+            Threads.@spawn fair=true (Threads.atomic_add!(ran, 1); Base.@cancel_check; :not_cancelled)
+        end
+        @test ran[] == 0
+        Base.cancel!(src)
+        release(go, ts)
+        @test_throws TaskFailedException wait(t)
+        @test ran[] <= 1 && t.result isa Base.CancellationRequest
+
+        # request work in flight: a marked root and its child, both parked
+        kid = Ref{Task}()
+        ran = Threads.Atomic{Int}(0)
+        t, src = cancellable() do
+            Threads.@spawn fair=true begin
+                kid[] = Threads.@spawn (Threads.atomic_add!(ran, 1); sleep(1000))
+                sleep(1000)
+            end
+        end
+        while !(parked(t) && isassigned(kid) && parked(kid[]))
+            sleep(0.001)
+        end
+        Base.cancel!(src)
+        @test_throws TaskFailedException wait(t)
+        @test_throws TaskFailedException wait(kid[])
+        @test ran[] == 1 && kid[].result isa Base.CancellationRequest
+
+        # the marked children of a @sync, parked
+        nk = 2nd
+        hits = [Threads.Atomic{Int}(0) for _ in 1:nk]
+        t, src = cancellable() do
+            Threads.@spawn fair=true @sync for i in 1:nk
+                Threads.@spawn fair=true (Threads.atomic_add!(hits[i], 1); sleep(1000))
+            end
+        end
+        while !(all(h -> h[] == 1, hits) && parked(t))
+            sleep(0.001)
+        end
+        Base.cancel!(src)
+        @test_throws TaskFailedException wait(t)
+        @test all(h -> h[] == 1, hits)
+
+        # the marked children of a @sync, still queued: the root runs on one free thread, the
+        # others are held, and this task does not yield until they are cancelled
+        if !isempty(free)
+            go, ts = hold(free[2:end])
+            hits = [Threads.Atomic{Int}(0) for _ in 1:nk]
+            spawned = Threads.Atomic{Int}(0)
+            spin = Threads.Atomic{Bool}(true)
+            kids = Vector{Task}(undef, nk)
+            t, src = cancellable() do
+                Threads.@spawn fair=true @sync begin
+                    for i in 1:nk
+                        kids[i] = Threads.@spawn fair=true (Threads.atomic_add!(hits[i], 1); sleep(1000))
+                        Threads.atomic_add!(spawned, 1)
+                    end
+                    while spin[]
+                        GC.safepoint()
+                    end
+                end
+            end
+            while spawned[] < nk
+                GC.safepoint()
+            end
+            @test all(h -> h[] == 0, hits)
+            Base.cancel!(src)
+            spin[] = false
+            release(go, ts)
+            @test_throws TaskFailedException wait(t)
+            @test all(h -> h[] <= 1, hits)
+            @test all(istaskfailed, kids)
+        end
+    end
+end

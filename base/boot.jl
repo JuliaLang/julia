@@ -198,7 +198,7 @@
 #    @atomic _isexception::UInt8
 #    @atomic preempt_request::UInt8
 #    bound_cancel_default::UInt8
-#    pad02::UInt8
+#    @atomic sched_class::UInt8
 #    rngState0::UInt64
 #    rngState1::UInt64
 #    rngState2::UInt64

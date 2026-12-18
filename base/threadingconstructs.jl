@@ -834,7 +834,28 @@ function _spawn_set_thrpool(t::Task, tp::Symbol)
 end
 
 """
-    Threads.@spawn [:default|:interactive|:samepool] expr
+    Threads._spawn_set_fair(t::Task, fair::Bool)
+
+Set the class of `t`, a task that has not started, as `Threads.@spawn fair=...` does:
+`fair = true` marks it as a root of request work, `fair = false` opts it out (it and what it
+spawns are not request work of a marked task that makes it runnable). Only a `:default` task
+gets a class, for `true` and `false` alike: the pool is read here, so call this after the task's
+pool is set, as `@spawn` does. A task whose pool is set after the call keeps what the call wrote:
+nothing if its pool was not `:default` then (a hand-built `Task` starts in its creator's pool),
+and otherwise a class that the scheduler clears, with no effect, if the task is in another pool
+at its first enqueue.
+"""
+function _spawn_set_fair(t::Task, fair::Bool)
+    Base.istaskstarted(t) && throw(ArgumentError("cannot mark a task that has started"))
+    ccall(:jl_get_task_threadpoolid, Int8, (Any,), t) == Base.Partr.f_tpid || return nothing
+    Base.Partr.set_sched_class!(t, fair ? Base.Partr.C_F : Base.Partr.C_STOCK)
+    return nothing
+end
+
+const _SPAWN_FORMS = "@spawn takes `fair=` right before or right after the threadpool: `@spawn [:pool] [fair=x] expr` or `@spawn [fair=x] [:pool] expr`"
+
+"""
+    Threads.@spawn [:default|:interactive|:samepool] [fair=true|false] expr
 
 Create a [`Task`](@ref) and [`schedule`](@ref) it to run on any available
 thread in the specified threadpool: `:default`, `:interactive`, or `:samepool`
@@ -847,6 +868,23 @@ Values can be interpolated into `@spawn` via `\$`, which copies the value
 directly into the constructed underlying closure. This allows you to insert
 the _value_ of a variable, isolating the asynchronous code from changes to
 the variable's value in the current task.
+
+`fair=true` (any expression that evaluates to a `Bool`) marks the task as a root of request
+work. While anything in the process is marked, marked `:default` tasks start in approximately
+the order they were spawned, the tasks they make runnable are served as theirs, and while other
+tasks are waiting too a thread gives that work one half of its time. `fair=false` keeps the
+task, and what it spawns, out of the request work of a marked task that spawns it. Use it for
+work that outlives the task that spawns it, such as a background loop, a cache warmer or a queue
+consumer: spawned plainly from a marked task, such work is that task's request work for its whole
+life and is served ahead of newly marked tasks. Only `:default` tasks take either; in another
+threadpool the keyword does nothing. `fair=` may come before or after the threadpool argument.
+A sticky task, such as one created by [`@async`](@ref) or a `Task` scheduled as it was
+constructed, is never request work: it runs from its thread's own queue, as it does without the
+keyword. With nothing marked the scheduler's order is unchanged.
+
+!!! warning
+    This interface is experimental and subject to change or removal without notice. The name of
+    the `fair` keyword and its form may change in a later version.
 
 !!! note
     The thread that the task runs on may change if the task yields, therefore `threadid()` should not
@@ -866,6 +904,9 @@ the variable's value in the current task.
 !!! compat "Julia 1.12"
     The same threadpool may be specified as of Julia 1.12.
 
+!!! compat "Julia 1.15"
+    The `fair` keyword is available as of Julia 1.15.
+
 # Examples
 ```julia-repl
 julia> t() = println("Hello from ", Threads.threadid());
@@ -879,7 +920,27 @@ Hello from 4
 """
 macro spawn(args...)
     tp = QuoteNode(:default)
+    # `fair=` is absent (no class is written), or one argument right before or right after the
+    # threadpool; the last argument is always the expression, whatever its form.
+    haskw = false
+    fair = false
     na = length(args)
+    ikw = 0
+    for i in 1:(na - 1)
+        a = args[i]
+        if a isa Expr && a.head === :(=)
+            a.args[1] === :fair ||
+                throw(ArgumentError(LazyString("unsupported keyword in @spawn: ", a.args[1])))
+            ikw == 0 && na <= 3 || throw(ArgumentError(_SPAWN_FORMS))
+            ikw = i
+        end
+    end
+    if ikw != 0
+        haskw = true
+        fair = args[ikw].args[2]
+        args = (args[1:ikw - 1]..., args[ikw + 1:na]...)
+        na -= 1
+    end
     if na == 2
         ttype, ex = args
         if ttype isa QuoteNode
@@ -910,6 +971,7 @@ macro spawn(args...)
                 tp = Threads.threadpool()
             end
             _spawn_set_thrpool(task, tp)
+            $(haskw ? :(_spawn_set_fair(task, $(esc(fair)))) : nothing)
             if $(Expr(:islocal, var))
                 put!($var, task)
             end

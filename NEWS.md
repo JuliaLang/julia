@@ -70,6 +70,11 @@ Multi-threading changes
   the default control state, so for example unmasking floating-point exceptions with
   `feenableexcept` no longer makes compilation fail. The sticky exception status flags are not
   preserved across task switches, nor across any of those runtime entries ([#51277], [#63570]).
+* `Threads.@spawn fair=true` marks a task as a root of request work (experimental). While
+  anything is marked, marked `:default` tasks start in approximately the order they were spawned,
+  the tasks they make runnable are served with them, and a thread shares its time equally between
+  that work and the rest. `fair=false` keeps a task, and what it spawns, out of a marked task's
+  request work. A program that marks nothing is scheduled as before.
 
 Build system changes
 --------------------
