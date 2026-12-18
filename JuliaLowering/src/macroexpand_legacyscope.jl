@@ -235,7 +235,7 @@ function ls_assign_layers(st::SyntaxTree, s::Union{Nothing, LegacyScope},
         (_, when=head(st) in (:symboliclabel, :symbolicgoto, :symbolicblock,
                               :break, :continue)) ->
             ls_rename_label(mapchildren(recur, st), labels)
-        (_, when=head(st) in (:inert, :module)) -> st
+        (_, when=head(st) in (:inert, :module, :toplevel)) -> st
         (_, when=s === nothing && ls_opaque(st)) ->
             mapchildren(ls_julia_expand_macroscopes_, st)
         [:macrocall _...] -> st
@@ -732,4 +732,31 @@ function ls_resolve_arrow_sig(st::SyntaxTree, env::LegacyEnv, inarg::Bool)
     ls_resolve_expansion_vars_with_new_env(st, env, true)
 end
 
+end
+
+function _macroexpand_legacyscope(mod::Module, st::SyntaxTree, world::UInt)
+    if st.context.layer === nothing
+        st1 = rebase_layers(st, mod)
+    else
+        sc = is_base_layer(st.context) ? st.context : escape_layer(st.context, true)
+        st1 = expand_expr_hygiene(st, sc)
+    end
+    MacroexpandLegacyscope.macroexpand_legacyscope(st1)
+end
+
+"""
+    macroexpand_legacyscope(mod, x, world)
+
+The second step of `macroexpand(mod, x; legacyscope=true)`: resolve the hygiene
+of the macro-expanded `x` by renaming.  `x` is `Syntax` with its hygiene in its
+contexts, or an `Expr` (or `Syntax` with no layers) with `hygienic-scope` and
+`escape` forms.
+"""
+function macroexpand_legacyscope(mod::Module, st::SyntaxTree, world::UInt)
+    __script_exit_invoke_in_lowering_world(
+        _macroexpand_legacyscope, mod, st, world)::SyntaxTree
+end
+function macroexpand_legacyscope(mod::Module, @nospecialize(ex), world::UInt)
+    ex isa Expr || return ex
+    syntax_to_expr(macroexpand_legacyscope(mod, expr_to_syntax(ex), world))
 end
