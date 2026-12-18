@@ -251,6 +251,18 @@ function traverse_analysis_results(callback, (;analysis_results)::Union{Inferenc
 end
 
 """
+    ConstPropCacheGroup
+
+The constant propagation results for a `MethodInstance` in an [`InferenceCache`](@ref) that
+share the same `overridden_by_const`, bucketed by [`constprop_argtypes_hash`](@ref) of their
+`argtypes` at the overridden positions.
+"""
+struct ConstPropCacheGroup
+    overridden_by_const::BitVector
+    buckets::IdDict{UInt, Vector{Int}}
+end
+
+"""
     InferenceCache
 
 A cache for local inference work that maintains an index for fast lookups by
@@ -258,6 +270,12 @@ A cache for local inference work that maintains an index for fast lookups by
 raw `InferenceResult` entries are retained only as internal unresolved-cycle or tombstone
 markers for constant propagation. Entries are reused only at their exact `cache_world`;
 their static world range is not itself registered for invalidation while they remain local.
+
+Besides the index by `MethodInstance`, the entries are indexed separately for the two kinds
+of lookups: entries of regular inference, i.e. those without `overridden_by_const`, are
+listed in `nonconst_index`, and the results of constant propagation are grouped and bucketed
+in `constprop_index` (see [`ConstPropCacheGroup`](@ref)), so that a lookup does not need to
+compare the given argtypes with every constant propagation result of the `MethodInstance`.
 """
 struct InferenceCache
     results::Vector{InferenceCacheEntry}
@@ -265,10 +283,13 @@ struct InferenceCache
     index::IdDict{MethodInstance, Vector{Int}}
     # Same as `index`, but only for the entries whose `overridden_by_const === nothing`
     nonconst_index::IdDict{MethodInstance, Vector{Int}}
+    # Index of the other entries, i.e. the results of constant propagation
+    constprop_index::IdDict{MethodInstance, Vector{ConstPropCacheGroup}}
 end
 
 InferenceCache() = InferenceCache(Vector{InferenceCacheEntry}(),
-    IdDict{MethodInstance, Vector{Int}}(), IdDict{MethodInstance, Vector{Int}}())
+    IdDict{MethodInstance, Vector{Int}}(), IdDict{MethodInstance, Vector{Int}}(),
+    IdDict{MethodInstance, Vector{ConstPropCacheGroup}}())
 
 function Base.push!(cache::InferenceCache, entry::InferenceCacheEntry)
     if entry isa InferenceResult
@@ -279,10 +300,32 @@ function Base.push!(cache::InferenceCache, entry::InferenceCacheEntry)
     mi = result.linfo
     idx = length(cache.results)
     push!(get!(Vector{Int}, cache.index, mi), idx)
-    if result.overridden_by_const === nothing
+    overridden_by_const = result.overridden_by_const
+    if overridden_by_const === nothing
         push!(get!(Vector{Int}, cache.nonconst_index, mi), idx)
+    else
+        add_constprop_cache_entry!(cache, mi, result.argtypes, overridden_by_const, idx)
     end
     return cache
+end
+
+function add_constprop_cache_entry!(cache::InferenceCache, mi::MethodInstance,
+                                    argtypes::Vector{Any}, overridden_by_const::BitVector, idx::Int)
+    groups = get!(Vector{ConstPropCacheGroup}, cache.constprop_index, mi)
+    group = nothing
+    for g in groups
+        if g.overridden_by_const == overridden_by_const
+            group = g
+            break
+        end
+    end
+    if group === nothing
+        group = ConstPropCacheGroup(copy(overridden_by_const), IdDict{UInt, Vector{Int}}())
+        push!(groups, group)
+    end
+    h = constprop_argtypes_hash(argtypes, overridden_by_const)
+    push!(get!(Vector{Int}, group.buckets, h), idx)
+    return nothing
 end
 
 Base.length(cache::InferenceCache) = length(cache.results)
