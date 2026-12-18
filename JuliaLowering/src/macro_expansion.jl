@@ -46,7 +46,8 @@ function exprquote_inert(prov, @nospecialize(x))
     elseif x isa LineNumberNode || !Base.isa_ast_node(x)
         @ast _ prov x::value
     else
-        @ast _ prov [:copyast expr_to_est(QuoteNode(x))]
+        lno = x isa Expr ? first_linenode(x) : LineNumberNode(0, :var"")
+        @ast _ prov [:copyast expr_to_syntax(QuoteNode(x), lno, prov.context)]
     end
 end
 
@@ -116,15 +117,15 @@ function expand_syntaxquote(ctx, st)
 end
 
 struct MacroExpansionError <: Exception
-    context::Union{Nothing,MacroContext}
+    macrocall::Union{Nothing,Syntax}
     ex::SyntaxTree
     msg::String
     "Error that occurred inside the macro function call (`nothing` if no inner exception)"
     err
     MacroExpansionError(
-        context::Union{Nothing,MacroContext}, ex::SyntaxTree, msg::AbstractString,
+        macrocall::Union{Nothing,Syntax}, ex::Syntax, msg::AbstractString,
         @nospecialize err = nothing
-    ) = new(context, ex, msg, err)
+    ) = new(macrocall, ex, msg, err)
 end
 
 function MacroExpansionError(ex::SyntaxTree, msg::AbstractString)
@@ -133,16 +134,16 @@ end
 
 function Base.showerror(io::IO, exc::MacroExpansionError)
     print(io, "MacroExpansionError")
-    ctx = exc.context
+    ctx = exc.macrocall
     if !isnothing(ctx)
         # Use `Expr` formatting to pretty print the macro name for now -
         # there's quite a lot of special cases. We could alternatively consider
         # calling sourcetext() though that won't work well if it's a
         # synthetically-generated macro name path.
         macname_str = string(Expr(
-            :macrocall, syntax_to_expr(ctx.macrocall[1], nothing), nothing))
+            :macrocall, syntax_to_expr(ctx[1], nothing), nothing))
         print(io, " while expanding ", macname_str,
-              " in module ", syntax_module(ctx.macrocall))
+              " in module ", syntax_module(ctx))
     end
     print(io, ":\n")
     src = sourceref(exc.ex)
@@ -184,7 +185,7 @@ end
 # it from the correct module in ctx.world.  Otherwise, we need to eval arbitrary
 # code (which, TODO: does not use the correct world age, and it isn't clear the
 # language is meant to support this).
-function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
+function eval_macro_name(ctx, macrocall::SyntaxTree, st0::SyntaxTree)
     st = expand_forms_1(ctx, st0)
     try
         ed = _eval_dot(ctx.world, st)
@@ -203,78 +204,55 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
             ccall(:jl_toplevel_eval, Any, (Any, Any), mod, expr_form)
         end
     catch err
-        rethrow(MacroExpansionError(mctx, st, "Macro not found", err))
+        rethrow(MacroExpansionError(macrocall, st, "Macro not found", err))
     end
-end
-
-function find_mixed_context(st, sc)
-    st.context === sc || return st
-    for c in children(st)
-        x = find_mixed_context(c, sc)
-        x === nothing || return x
-    end
-end
-@noinline function macro_downgrade_error(st, bad_in_st, marg_i)
-    sts = Syntax[st[1], bad_in_st]
-    msgs = String["this macrocall expects `Expr`", "this `Syntax` contains hygiene information"]
-    if st[marg_i] !== bad_in_st
-        insert!(sts, 2, st[marg_i])
-        insert!(msgs, 2, "this macrocall argument couldn't be downgraded")
-    end
-    LoweringError("""failed to downgrade `Syntax` to bare expression for edition-1.14 macro.  This macro expects `Expr`, but the `Syntax` provided to it contains enhanced hygiene information.  To fix this, do one of the following:
-- Remove or overwrite the existing context (if this can be done correctly)
-- Upgrade the old macro to accept Syntax so conversion isn't needed
-""", sts, msgs, false)
-    # TODO: add
-    # - Call `encode_expr_hygiene` to represent hygiene with `escape` and `hygienic-scope` forms
 end
 
 function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     @jl_assert head(st) === :macrocall st
     numchildren(st) >= 1 ||
         throw(LoweringError(st, "`macrocall` requires a macro name"))
-    mctx = MacroContext(st)
-    f = eval_macro_name(ctx, mctx, st[1])
+    f = eval_macro_name(ctx, st, st[1])
     raw_args = st[2:end]
     new_m, old_m, any_new_m = nothing, nothing, false
-    new_args = Any[mctx, raw_args...]
-    method = new_m = macro_method(f, Tuple{typeof.(new_args)...}, ctx.world, st)
+    method = new_m = macro_method(
+        f, Tuple{MacroContext, typeof.(raw_args)...}, ctx.world, st)
     if new_m === nothing
         old_args = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
-        for a in raw_args
+        for a in expand_expr_hygiene(_ensure_edition(st, JL_OLD_EDITION))[2:end]
             push!(old_args, syntax_to_expr(a, nothing))
         end
         method = old_m = macro_method(
             f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
         if old_m === nothing
             any_new_m = nothing !== macro_method(
-                f, Tuple{typeof(mctx), Vararg{Syntax}}, ctx.world, st)
+                f, Tuple{MacroContext, Vararg{Syntax}}, ctx.world, st)
         end
     end
-    if new_m !== nothing || (old_m === nothing && any_new_m)
-        margs = new_args
-    else
-        margs = old_args
-        for i in eachindex(raw_args)
-            bad = find_mixed_context(raw_args[i], st.context)
-            bad isa Syntax && throw(macro_downgrade_error(st, bad, i+1))
-        end
-    end
+    new_macro = new_m !== nothing || (old_m === nothing && any_new_m)
+    sl2 = method isa Method ? ScopeLayer(method.module, st.context.layer) :
+        ScopeLayer(JuliaLowering, st.context.layer)
+    # todo: Core.get_edition(new_m.module)
+    sc2 = SyntaxContext(sl2, st, new_macro ? JL_NEW_EDITION : JL_OLD_EDITION, false)
+    mctx = MacroContext(st)
+    margs = new_macro ? Any[mctx, raw_args...] : old_args
     expanded = try
         _invoke_in_world(ctx.world, __script_entry_macro, f, margs...)
     catch exc
-        rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
+        rethrow(MacroExpansionError(st, st, "Error expanding macro", exc))
     end
-    st_out = new_m === nothing ? expr_to_syntax(expanded, first_linenode(st)) :
-        expanded isa Syntax ? expanded : throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
 
-    sc2 = SyntaxContext(
-        ScopeLayer((method::Method).module, st.context.layer), st,
-        (new_m !== nothing ? JL_NEW_EDITION : JL_OLD_EDITION), false)
-    st_out2 = apply_expansion_layer(ctx, st_out, sc2, true, 0, 0)
-    st_out3 = !ctx.recursive ? st_out2 : expand_forms_1(ctx, st_out2)
-    new_m !== nothing || _note_32026_hack!(st_out3, sc2)
-    st_out3
+    if new_macro
+        expanded isa Syntax || throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
+        st_out = apply_expansion_layer(ctx, expanded, sc2, true, 0, 0)
+        ctx.recursive && (st_out = expand_forms_1(ctx, st_out))
+    else
+        st_out = collapse_expr_hygiene(
+            expr_to_syntax(expanded, first_linenode(st), sc2))
+        ctx.recursive && (st_out = expand_forms_1(ctx, st_out))
+        _note_32026_hack!(st_out, sc2)
+    end
+    st_out
 end
 
 function known_layer(ctx, sl::Union{Nothing, ScopeLayer})
@@ -292,60 +270,23 @@ simpler and less powerful (we lose any layer we overwrite, but we gain the
 invariant that all layers have the same root after every expansion, so
 `escape` is well-defined).
 
-Implementation notes:
-
-- `escape` in an argument of a macrocall cannot be resolved to a layer, since we
-  must expand to know whether (old) more escapes will surround it or (new) the
-  macro moves the escape to another layer.
-
-- `escape` nodes coming in usually have no layer (old expansion).  New
-  expansions can't create escapes, but can pass an argument containing `escape`
-  through, and arguments must have full context.  Thus, if we see `escape` with
-  any context, we know the layer is uniform, and is the layer we want to escape
-  from, so we remove inner context. (if there's an an old macro requiring
-  caller-side `esc(arg)`, the new macro must also bump `esc(arg)`'s layer.)
-
-- We could try some shortcuts in module/toplevel, but note that macrocall/quote
-  need full context (a macro may extract an arbitrary child), and even when
-  `done`, module/toplevel may contain syntax with arbitrary layers that we must
-  clean up now (later, we lose the base layer used to detect new syntax)
+We could try some shortcuts in module/toplevel, but note that macrocall/quote
+need full context (a macro may extract an arbitrary child), and even when
+`done`, module/toplevel may contain syntax with arbitrary layers that we must
+clean up now (later, we lose the base layer used to detect new syntax)
 """
 function apply_expansion_layer(ctx, st::SyntaxTree, sc_in::SyntaxContext, done,
                                qdepth, sqdepth)
     @jl_assert known_layer(ctx, base_layer(sc_in)) st
     sc0 = st.context
     sc = sc0.layer === nothing || !known_layer(ctx, sc0.layer) ? sc_in : sc0
-    k = head(st)
-    absorb_esc = done && qdepth == 0 && sqdepth == 0
+    h = head(st)
     out = if is_leaf(st)
         st.context !== sc ? @mknode(st; context=sc) : st
-    elseif k === :escape && absorb_esc
-        if numchildren(st) !== 1
-            throw(LoweringError(st, "`escape` requires one argument"))
-        elseif is_base_layer(sc)
-            throw(LoweringError(st, "`escape` node in outer context"))
-        elseif !is_flisp_compat(sc)
-            throw(LoweringError(st, "new macros should not use `escape`"))
-        end
-        st1 = isnothing(sc0.layer) ? st[1] : remove_scope(st[1])
-        apply_expansion_layer(
-            ctx, st1, escape_layer(sc, false), true, qdepth, sqdepth)
-    elseif k === Symbol("hygienic-scope") && absorb_esc
-        if !(2 <= numchildren(st) <= 3)
-            throw(LoweringError(st, "`hygienic-scope` requires 2-3 children"))
-        elseif head(st[2]) !== :value || !(st[2].value isa Module)
-            throw(LoweringError(st, "`hygienic-scope` arg 2: expected Module"))
-        elseif !is_flisp_compat(sc)
-            throw(LoweringError(st, "new macros should not use `hygienic-scope`"))
-        end
-        new_sl = ScopeLayer(st[2].value::Module, sc.layer)
-        st1 = isnothing(sc0.layer) ? st[1] : remove_scope(st[1])
-        sc2 = SyntaxContext(new_sl, sc.unexpanded, sc.edition, sc.internal)
-        apply_expansion_layer(ctx, st1, sc2, true, qdepth, sqdepth)
     else
-        done2 = done && k !== :macrocall && k !== :inert && k !== :syntaxinert
-        qdepth2 = qdepth + (k === :quote ? 1 : k === :$ ? -1 : 0)
-        sqdepth2 = sqdepth + (k === :syntaxquote ? 1 : k === :syntaxunquote ? -1 : 0)
+        done2 = done && h !== :macrocall && h !== :inert && h !== :syntaxinert
+        qdepth2 = qdepth + (h === :quote ? 1 : h === :$ ? -1 : 0)
+        sqdepth2 = sqdepth + (h === :syntaxquote ? 1 : h === :syntaxunquote ? -1 : 0)
         @mknode(st; context=sc, children=mapsyntax(c->apply_expansion_layer(
             ctx, c, sc_in, done2, qdepth2, sqdepth2), children(st)))
     end
@@ -382,9 +323,6 @@ function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
             throw(LoweringError(st, "`syntaxquote` requires one argument"))
         end
         expand_forms_1(ctx, expand_syntaxquote(ctx, st[1]))
-    elseif k === :escape || k === Symbol("hygienic-scope")
-        expand_forms_1(
-            ctx, apply_expansion_layer(ctx, st, st.context, true, 0, 0))
     else
         mapchildren(c->expand_forms_1(ctx, c), st)
     end
@@ -404,5 +342,6 @@ end
     DEBUG && assert_expandable(st)
     ctx = MacroExpansionContext(st, world, recursive)
     st_out = expand_forms_1(ctx, st)
+    # DEBUG && assert_expandable(st_out)
     return st_out
 end

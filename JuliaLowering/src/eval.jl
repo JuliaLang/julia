@@ -12,18 +12,28 @@ function lower(mod::Module, ex_in::SyntaxTree, softscope::Bool=false)
     ex5
 end
 
-function macroexpand(mod::Module, ex_in::SyntaxTree; recursive::Bool=true)
-    # TODO: prevent this from being called in macro bodies
-    ex0 = rebase_layers(ex_in, mod)
-    __script_exit_invoke_in_lowering_world(
-        expand_forms_1, ex0, Base.get_world_counter(), recursive)::Syntax
+function _macroexpand(mod::Module, st::SyntaxTree, world::UInt, recursive::Bool)
+    expand_forms_1(st, world, recursive)
 end
 
+function macroexpand(mod::Module, st::SyntaxTree; recursive::Bool=true)
+    # TODO: prevent this from being called in macro bodies
+    st0 = rebase_layers(st, mod)
+    __script_exit_invoke_in_lowering_world(
+        _macroexpand, mod, st0, Base.get_world_counter(), recursive)::Syntax
+end
+
+# TODO: rename to local_macroexpand
 "May be used in macros or from any module"
 function macroexpand(st::SyntaxTree)
     DEBUG && assert_expandable(st)
     ctx = MacroExpansionContext(st, Base.get_world_counter(), true)
     __script_exit_invoke_in_lowering_world(expand_forms_1, ctx, st)::Syntax
+end
+
+function expr_to_expandable(mod::Module, @nospecialize(ex), loc=LineNumberNode(0, :var""))
+    sc = SyntaxContext(mod, JL_OLD_EDITION)
+    collapse_expr_hygiene(expr_to_syntax(ex, loc, sc))
 end
 
 # If a top-level thunk has any existing layer, we can assume all syntax has the
@@ -819,7 +829,7 @@ end
 
 @fzone "JL: eval" function eval(mod::Module, @nospecialize(ex), softscope::Bool=false)
     if !(ex isa SyntaxTree)
-        ex = expr_to_est(ex)
+        ex = expr_to_expandable(mod, ex)
     end
     return _eval(mod, lower_init(ex), false, softscope)
 end
@@ -830,7 +840,7 @@ function to_compatible_exception(@nospecialize(exc))
     if exc isa LoweringError && !exc.internal
         ErrorException(sprint(showerror, exc))
     elseif exc isa MacroExpansionError
-        lnn = first_linenode(exc.context.macrocall)
+        lnn = first_linenode(exc.macrocall)
         file = lnn.file isa Symbol && lnn.file !== :var"" ? String(lnn.file) : "<macrocall>"
         LoadError(file, lnn.line, to_compatible_exception(exc.err))
     else
@@ -922,10 +932,9 @@ function include_string(mapexpr::Function, mod::Module, code::AbstractString,
     if mapexpr !== identity
         # TODO: Is there any way to support provenance here?
         local last = nothing
-        sc = SyntaxContext(mod, Core.get_edition(mod))
         for c in children(st)
-            last = eval(mod, expr_to_est(
-                mapexpr(syntax_to_expr(c)), first_linenode(c), sc))
+            last = eval(mod, expr_to_expandable(mod,
+                mapexpr(syntax_to_expr(c)), first_linenode(c)))
         end
         last
     else

@@ -16,7 +16,7 @@ function _core_lowering_hook(mod::Module, @nospecialize(code), world, warn, loc)
     end
     local st0, st1 = nothing, nothing
     try
-        st0 = code isa Expr ? expr_to_est(code, loc) : code
+        st0 = code isa Expr ? expr_to_expandable(mod, code, loc) : code
         if head(st0) in (:toplevel, :module, :error, :incomplete)
             return Core.svec(code)
         end
@@ -37,12 +37,26 @@ function _core_lowering_hook(mod::Module, @nospecialize(code), world, warn, loc)
     end
 end
 
+function core_macroexpand_hook(mod::Module, st::Syntax, world::UInt, recursive::Bool)
+    st0 = rebase_layers(st, mod)
+    __script_exit_invoke_in_lowering_world(
+        _macroexpand, mod, st0, world, recursive)::Syntax
+end
+function core_macroexpand_hook(mod::Module, ex, world::UInt, recursive::Bool)
+    @nospecialize ex
+    st = expr_to_expandable(mod, ex)
+    out = __script_exit_invoke_in_lowering_world(
+        _macroexpand, mod, st0, world, recursive)::Syntax
+    sc = escape_layer(st.context, true)
+    syntax_to_expr(expand_expr_hygiene(out, sc))
+end
+
 @fzone "JL: eval" function __script_exit_eval(mod::Module, @nospecialize(st))
     if st isa Expr && st.head === :thunk
         return ccall(:jl_toplevel_eval, Any, (Any, Any), mod, st)
     end
     if !(st isa SyntaxTree)
-        st = expr_to_est(st)
+        st = expr_to_expandable(mod, st)
     end
     return _eval(mod, lower_init(st), true, false)
 end
@@ -63,9 +77,12 @@ function activate!(enable=true; freeze_world_age=true)
 
     _lowering_world[] = (enable && freeze_world_age) ? Base.get_world_counter() : UInt(0)
     if enable
+        # TODO: @doc
+        # Core._set_macroexpand!(core_macroexpand_hook)
         Core._setlowerer!(core_lowering_hook)
         Core._set_toplevel_eval!(__script_exit_eval)
     else
+        Core._set_macroexpand!(Base.fl_macroexpand)
         Core._setlowerer!(Base.fl_lower)
         Core._set_toplevel_eval!(Base.fl_toplevel_eval)
     end

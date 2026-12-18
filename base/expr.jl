@@ -207,30 +207,44 @@ julia> macroexpand(M, :(@m2()), recursive=false)
     The `legacyscope` keyword argument requires at least Julia 1.13.
 """
 function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, false, legacyscope)
+    if legacyscope
+        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+              x, m, get_world_counter(), recursive, false, legacyscope)
+    else
+        Core._macroexpand(m, x, get_world_counter(), recursive)
+    end
 end
 
 """
     macroexpand!(m::Module, x; recursive=true, legacyscope=false)
 
 Take the expression `x` and return an equivalent expression with all macros removed (expanded)
-for executing in module `m`, modifying `x` in place without copying.
+for executing in module `m`.  Where possible, this modifies `x` in place without copying.
 The `recursive` keyword controls whether deeper levels of nested macros are also expanded.
 The `legacyscope` keyword controls whether legacy macroscope expansion is performed.
 
-This function performs macro expansion without the initial copy step, making it more efficient
-when the original expression is no longer needed. By default, macroscope expansion is disabled
-for in-place expansion as it can be called separately if needed.
+By default, macroscope expansion is disabled for in-place expansion as it can be
+called separately if needed.
 
 !!! warning
-    This function modifies the input expression `x` in place. Use `macroexpand` if you need
+    This function may modify the input expression `x` in place. Use `macroexpand` if you need
     to preserve the original expression.
 
 !!! compat "Julia 1.13"
     This function requires at least Julia 1.13.
 """
 function macroexpand!(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, true, legacyscope)
+    if legacyscope
+        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+              x, m, get_world_counter(), recursive, true, legacycscope)
+    else
+        out = Core._macroexpand(m, x, get_world_counter(), recursive)
+        if x isa Expr && out isa Expr && x !== out
+            x.head = out.head
+            x.args = out.args
+        end
+        out
+    end
 end
 
 """

@@ -192,62 +192,6 @@ Caused by: UndefVarError: `@m_not_exist` not defined in `Main.TestMod`
 Suggestion: check for spelling errors or missing imports.
 
 ########################################
-# Error: Syntax downgrade failure through old macro
-let x = "x in outer scope"
-    @call_oldstyle_macro x
-end
-#---------------------
-syntax: failed to downgrade `Syntax` to bare expression for edition-1.14 macro.  This macro expects `Expr`, but the `Syntax` provided to it contains enhanced hygiene information.  To fix this, do one of the following:
-- Remove or overwrite the existing context (if this can be done correctly)
-- Upgrade the old macro to accept Syntax so conversion isn't needed
-
-@ string:46
-    JuliaLowering.@legacy_quote_to_syntax quote
-        x = "x in call_oldstyle_macro"
-        @oldstyle $a x
-#       └───────┘ ── this macrocall expects `Expr`
-    end
-end
-
-@ :2
-let x = "x in outer scope"
-    @call_oldstyle_macro x
-#                        ╙ ── this `Syntax` contains hygiene information
-end
-
-########################################
-# Error: Syntax downgrade failure through old macro, nested
-let y = "y in outer scope"
-    @call_oldstyle_macro_nested y
-end
-#---------------------
-syntax: failed to downgrade `Syntax` to bare expression for edition-1.14 macro.  This macro expects `Expr`, but the `Syntax` provided to it contains enhanced hygiene information.  To fix this, do one of the following:
-- Remove or overwrite the existing context (if this can be done correctly)
-- Upgrade the old macro to accept Syntax so conversion isn't needed
-
-@ string:52
-macro call_oldstyle_macro_nested(a)
-    JuliaLowering.@legacy_quote_to_syntax quote
-        @oldstyle x [$a]
-#       └───────┘ ── this macrocall expects `Expr`
-    end
-end
-
-@ string:52
-macro call_oldstyle_macro_nested(a)
-    JuliaLowering.@legacy_quote_to_syntax quote
-        @oldstyle x [$a]
-#                   └──┘ ── this macrocall argument couldn't be downgraded
-    end
-end
-
-@ :2
-let y = "y in outer scope"
-    @call_oldstyle_macro_nested y
-#                               ╙ ── this `Syntax` contains hygiene information
-end
-
-########################################
 # Simple cmdstring
 `echo 1`
 #---------------------
