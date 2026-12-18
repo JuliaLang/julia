@@ -525,13 +525,50 @@ _bcs(::Tuple{}, ::Tuple{}) = ()
 _bcs(::Tuple{}, newshape::Tuple) = (newshape[1], _bcs((), tail(newshape))...)
 _bcs(shape::Tuple, ::Tuple{}) = (shape[1], _bcs(tail(shape), ())...)
 function _bcs(shape::Tuple, newshape::Tuple)
-    return (_bcs1(shape[1], newshape[1]), _bcs(tail(shape), tail(newshape))...)
+    return _bcs(shape, newshape, shape, newshape)
 end
+function _bcs(::Tuple{}, ::Tuple{}, ::Tuple, ::Tuple)
+    return ()
+end
+function _bcs(::Tuple{}, newshape::Tuple, ::Tuple, ::Tuple)
+    return (newshape[1], _bcs((), tail(newshape))...)
+end
+function _bcs(shape::Tuple, ::Tuple{}, ::Tuple, ::Tuple)
+    return (shape[1], _bcs(tail(shape), ())...)
+end
+function _bcs(shape::Tuple, newshape::Tuple, orig_shape::Tuple, orig_newshape::Tuple)
+    return (_bcs1(shape[1], newshape[1], orig_shape, orig_newshape),
+            _bcs(tail(shape), tail(newshape), orig_shape, orig_newshape)...)
+end
+_shape_dimension(x::Integer) = x
+_shape_dimension(x) = length(x)
+_broadcast_shape_lengths(shape::Tuple) = map(_shape_dimension, shape)
+_broadcast_dimension_mismatch(shape::Tuple, newshape::Tuple) =
+    DimensionMismatch(LazyString("arrays could not be broadcast to a common size: got shapes ",
+        _broadcast_shape_lengths(shape), " and ", _broadcast_shape_lengths(newshape)))
 # _bcs1 handles the logic for a single dimension
-_bcs1(a::Integer, b::Integer) = a == 1 ? b : (b == 1 ? a : (a == b ? a : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", b)))))
-_bcs1(a::Integer, b) = a == 1 ? b : (first(b) == 1 && last(b) == a ? b : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", length(b)))))
-_bcs1(a, b::Integer) = _bcs1(b, a)
-_bcs1(a, b) = _bcsm(b, a) ? axistype(b, a) : _bcsm(a, b) ? axistype(a, b) : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size: a has axes ", a, " and b has axes ", b)))
+_bcs1(a::Integer, b::Integer) = _bcs1(a, b, (a,), (b,))
+_bcs1(a::Integer, b) = _bcs1(a, b, (a,), (b,))
+_bcs1(a, b::Integer) = _bcs1(b, a, (a,), (b,))
+_bcs1(a, b) = _bcs1(a, b, (a,), (b,))
+function _bcs1(a::Integer, b::Integer, orig_shape::Tuple, orig_newshape::Tuple)
+    a == 1 ? b :
+    b == 1 ? a :
+    a == b ? a :
+    throw(_broadcast_dimension_mismatch(orig_shape, orig_newshape))
+end
+function _bcs1(a::Integer, b, orig_shape::Tuple, orig_newshape::Tuple)
+    a == 1 ? b :
+    first(b) == 1 && last(b) == a ? b :
+    throw(_broadcast_dimension_mismatch(orig_shape, orig_newshape))
+end
+_bcs1(a, b::Integer, orig_shape::Tuple, orig_newshape::Tuple) =
+    _bcs1(b, a, orig_newshape, orig_shape)
+function _bcs1(a, b, orig_shape::Tuple, orig_newshape::Tuple)
+    _bcsm(b, a) ? axistype(b, a) :
+    _bcsm(a, b) ? axistype(a, b) :
+    throw(_broadcast_dimension_mismatch(orig_shape, orig_newshape))
+end
 # _bcsm tests whether the second index is consistent with the first
 _bcsm(a, b) = a == b || length(b) == 1
 _bcsm(a, b::Number) = b == 1

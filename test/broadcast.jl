@@ -20,6 +20,14 @@ using Test, Random
 @test @inferred(_bcs((-1:1,),     (-1:1, 2:5))) == (-1:1, 2:5)
 @test_throws DimensionMismatch _bcs((-1:1, 2:6), (-1:1, 2:5))
 @test_throws DimensionMismatch _bcs((-1:1, 2:5), (2, 2:5))
+let err = try _bcs((3,5), (2,2)) catch e; e end
+    @test err isa DimensionMismatch
+    @test sprint(showerror, err) == "DimensionMismatch: arrays could not be broadcast to a common size: got shapes (3, 5) and (2, 2)"
+end
+let err = try ones(3,5) .+ ones(2,2) catch e; e end
+    @test err isa DimensionMismatch
+    @test sprint(showerror, err) == "DimensionMismatch: arrays could not be broadcast to a common size: got shapes (3, 5) and (2, 2)"
+end
 
 @test @inferred(Broadcast.combine_axes(zeros(3,4), zeros(3,4))) == (OneTo(3),OneTo(4))
 @test @inferred(Broadcast.combine_axes(zeros(3,4), zeros(3)))   == (OneTo(3),OneTo(4))
