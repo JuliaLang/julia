@@ -583,6 +583,23 @@ A few special features are supported:
 
 ## Debugging and profiling
 
+### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
+
+On macOS, Julia maps package images directly to speed up package loading.
+Julia's backtraces and profiler can still identify package code, but LLDB,
+Instruments and macOS crash reports rely on the system dynamic loader.
+To make package code visible to these tools, start Julia with
+
+```sh
+JULIA_PKGIMAGE_DLOPEN=1 julia
+```
+
+Any nonempty value other than `0` makes Julia load package images with `dlopen`.
+This variable has no effect on other operating systems.
+
+!!! compat "Julia 1.15"
+    This environment variable requires Julia 1.15 or later.
+
 ### [`JULIA_DEBUG`](@id JULIA_DEBUG)
 
 Enable debug logging for a file or module, see [`Logging`](@ref man-logging) for more information.
