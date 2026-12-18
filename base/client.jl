@@ -391,7 +391,7 @@ function exec_options(opts)
     interactiveinput = (repl || is_interactive::Bool) && isa(stdin, TTY)
     is_interactive::Bool |= interactiveinput
 
-    CodeCache.enabled() && CodeCache.start()
+    CodeCache.enabled() && CodeCache.start(interactiveinput)
 
     # load ~/.julia/config/startup.jl file
     if startup
@@ -749,6 +749,7 @@ function run_main_repl(interactive::Bool, quiet::Bool, banner::Symbol, history_f
             load_REPL()
         end
     end
+    CodeCache.load_in_background()
     REPL = REPL_MODULE_REF[]
     if !fallback_repl && interactive && REPL !== Base
         invokelatest(run_std_repl, REPL, quiet, early_banner ? :no : banner, history_file)

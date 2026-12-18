@@ -45,8 +45,9 @@ precompile(Tuple{typeof(Base.unsafe_write), Base.TTY, Ptr{UInt8}, UInt})
 precompile(Tuple{typeof(Base.unsafe_write), Base.GenericIOBuffer{Memory{UInt8}}, Ptr{UInt8}, UInt})
 
 # code cache, so that using it compiles nothing
-precompile(Tuple{typeof(Base.CodeCache.start)})
+precompile(Tuple{typeof(Base.CodeCache.start), Bool})
 precompile(Tuple{typeof(Base.CodeCache.load_ready)})
+precompile(Tuple{typeof(Base.CodeCache.load_in_background)})
 precompile(Tuple{typeof(Base.CodeCache.on_load), Base.PkgId})
 precompile(Tuple{typeof(Base.CodeCache.save), Int32})
 precompile(Tuple{typeof(Base.CodeCache.save_session), Module})
