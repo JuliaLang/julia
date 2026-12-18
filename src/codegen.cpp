@@ -10925,10 +10925,10 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     JL_TIMING(CODEGEN, CODEGEN_LLVM);
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
     JL_TRY {
-        ret = emit_function(out, li, src, abi_at, abi_rt, codeinst);
+        jl_llvm_functions_t decls = emit_function(out, li, src, abi_at, abi_rt, codeinst);
         auto stream = *jl_ExecutionEngine->get_dump_emitted_mi_name_stream();
         if (stream) {
-            ios_printf(stream, "%s\t", ret->specptr->getName().str().c_str());
+            ios_printf(stream, "%s\t", decls.specptr->getName().str().c_str());
             // NOTE: We print the Type Tuple without surrounding quotes, because the quotes
             // break CSV parsing if there are any internal quotes in the Type name (e.g. in
             // Symbol("...")). The \t delineator should be enough to ensure whitespace is
@@ -10937,6 +10937,7 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
             jl_static_show(stream, li->specTypes);
             ios_printf(stream, "\n");
         }
+        ret = decls;
     }
     JL_CATCH {
         // Something failed! This is very, very bad.

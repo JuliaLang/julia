@@ -310,7 +310,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         struct uv_shutdown_queue queue = {NULL, NULL};
         JL_UV_LOCK();
         uv_walk(loop, jl_uv_exitcleanup_walk, &queue);
-        struct uv_shutdown_queue_item *item = queue.first;
+        struct uv_shutdown_queue_item *volatile item = queue.first;
         if (ct) {
             while (item) {
                 JL_TRY {
