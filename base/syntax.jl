@@ -924,8 +924,8 @@ function _expand_expr_hygiene(sc, sc_up, st::Syntax, qdepth)
     sc === sc_up === st.context &&
         return mapchildren(x->_expand_expr_hygiene(sc, sc_up, x, qdepth), st)
 
-    out = @mknode(st; context=sc, children=is_leaf(st) ? nothing : map(
-        x->_expand_expr_hygiene(sc, st.context, x, qdepth), children(st)))
+    out = @mknode(st; context=sc, children=is_leaf(st) ? nothing : Syntax[
+        _expand_expr_hygiene(sc, st.context, x, qdepth) for x in children(st)])
     sc_up.layer === st.context.layer && return out
 
     ccl = closest_common_layer(sc_up.layer, st.context.layer)
@@ -1010,8 +1010,8 @@ function _collapse_expr_hygiene(slmap, sc, st, qdepth)
     elseif st.context === sc
         mapchildren(x->_collapse_expr_hygiene(slmap, sc, x, qdepth), st)
     else
-        @mknode(st; context=sc, children=is_leaf(st) ? nothing : map(
-            x->_collapse_expr_hygiene(slmap, sc, x, qdepth), children(st)))
+        @mknode(st; context=sc, children=is_leaf(st) ? nothing : Syntax[
+            _collapse_expr_hygiene(slmap, sc, x, qdepth) for x in children(st)])
     end
 end
 """
