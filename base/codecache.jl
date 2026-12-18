@@ -32,8 +32,10 @@ const records = Any[]
 
 const NAMESPACE = "julia-codecache"
 const MAX_SEGMENTS = 64
-# not worth an image
+# not worth an image, unless an earlier session dropped the same code
 const MIN_INFERENCE_SECONDS = 0.02
+# how many dropped signatures are remembered
+const MAX_DROPPED = 4096
 
 # how long the other threads get to stop when saving
 const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
@@ -298,8 +300,9 @@ end
 inference_seconds(cis::Vector{Any}) =
     sum(ci -> Float64(reinterpret(Float16, (ci::CodeInstance).time_infer_self)), cis; init = 0.0)
 
-# Add each group that isn't worth an image to the next one that refers to all it does
-function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}})
+# Add each group that isn't worth an image to the next one that refers to all it does. Keep it
+# if there is none and an earlier session dropped all of its code; otherwise add it to `dropped`.
+function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
     sort!(groups; by = g -> sum(Int, g[1]))
     i = 1
     while i <= length(groups)
@@ -309,7 +312,17 @@ function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}})
             continue
         end
         j = findnext(g -> all(k -> uses[k] <= g[1][k], eachindex(uses)), groups, i + 1)
-        j === nothing || append!(groups[j][2], cis)
+        if j === nothing
+            # these are the same in every session of this build
+            ids = UInt64[objectid((ci::CodeInstance).def.specTypes) for ci in cis]
+            if all(in(seen), ids)
+                i += 1
+                continue
+            end
+            append!(dropped, Iterators.filter(!in(seen), ids))
+        else
+            append!(groups[j][2], cis)
+        end
         deleteat!(groups, i)
     end
     return groups
@@ -375,10 +388,13 @@ end
 # first that the code is still valid.
 function serialize(m::Module, stash::Vector{Any})
     images = Tuple{Vector{UInt8},Vector{Any}}[]
+    dropped_key = append!(index_key(), 0x01)
+    earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
+    dropped = UInt64[]
     digest = ccall(:jl_codecache_env_digest, Any, ())
     (islocked(Base.require_lock) || !trylock(Base.require_lock)) && return images
     try
-        groups = merge_small!(collect(select()))
+        groups = merge_small!(collect(select()), Set(earlier), dropped)
         attached = attach_records(groups)
         work = Any[]
         for (i, (uses, cis)) in enumerate(groups)
@@ -397,6 +413,10 @@ function serialize(m::Module, stash::Vector{Any})
         end
     finally
         unlock(Base.require_lock)
+    end
+    if !isempty(dropped)
+        ids = append!(earlier, dropped)
+        kvput(dropped_key, collect(reinterpret(UInt8, ids[max(1, end - MAX_DROPPED + 1):end])))
     end
     return images
 end
