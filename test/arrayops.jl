@@ -760,6 +760,17 @@ end
     @test findprev(isodd, A, CartesianIndex(2, 1)) == CartesianIndex(2, 1)
     @test findnext(isodd, A, CartesianIndex(1, 2)) === nothing
     @test findprev(iseven, A, CartesianIndex(2, 1)) === nothing
+
+    # Searching an empty matrix must not call the predicate (issue #65853).
+    for dims in ((0, 2), (2, 0))
+        B = Matrix{Bool}(undef, dims)
+        @test findfirst(B) === nothing
+        @test findlast(B) === nothing
+        @test findfirst(error, B) === nothing
+        @test findlast(error, B) === nothing
+        @test findnext(error, B, first(keys(B))) === nothing
+        @test findprev(error, B, last(keys(B))) === nothing
+    end
 end
 
 @testset "findmin findmax argmin argmax" begin
