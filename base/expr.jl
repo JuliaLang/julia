@@ -207,12 +207,9 @@ julia> macroexpand(M, :(@m2()), recursive=false)
     The `legacyscope` keyword argument requires at least Julia 1.13.
 """
 function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
-    if legacyscope
-        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
-              x, m, get_world_counter(), recursive, false, legacyscope)
-    else
-        Core._macroexpand(m, x, get_world_counter(), recursive)
-    end
+    world = get_world_counter()
+    out = Core._macroexpand(m, x, world, recursive)
+    legacyscope ? JuliaLowering.macroexpand_legacyscope(m, out, world) : out
 end
 
 """
@@ -234,17 +231,14 @@ called separately if needed.
     This function requires at least Julia 1.13.
 """
 function macroexpand!(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
-    if legacyscope
-        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
-              x, m, get_world_counter(), recursive, true, legacycscope)
-    else
-        out = Core._macroexpand(m, x, get_world_counter(), recursive)
-        if x isa Expr && out isa Expr && x !== out
-            x.head = out.head
-            x.args = out.args
-        end
-        out
+    world = get_world_counter()
+    out = Core._macroexpand(m, x, world, recursive)
+    legacyscope && (out = JuliaLowering.macroexpand_legacyscope(m, out, world))
+    if x isa Expr && out isa Expr && x !== out
+        x.head = out.head
+        x.args = out.args
     end
+    out
 end
 
 """

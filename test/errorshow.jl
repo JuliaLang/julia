@@ -640,7 +640,10 @@ end
     ex = :(@nest2b 42)
     @test _macroexpand1(ex) != macroexpand(M,ex)
     @test _macroexpand1(_macroexpand1(ex)) == macroexpand(M, ex)
-    @test (@macroexpand1 @nest2b 42) == _macroexpand1(:(@nest2b 42))
+    # scopes left for later are distinct objects: compare them by module
+    scmod(x) = x isa Expr ? Expr(x.head, map(scmod, x.args)...) :
+        x isa Base.SyntaxContext ? Base.syntax_module(x) : x
+    @test scmod(@macroexpand1 @nest2b 42) == scmod(_macroexpand1(:(@nest2b 42)))
 end
 
 module TwoargMacroExpand

@@ -2191,6 +2191,12 @@ end
         macro brk() quote r = 0; for i in 1:5; i == 2 && continue; i == 4 && break; r += i end; r end end
         macro esc2(ex) quote y = 1; $(esc(esc(ex))) end end
         macro st() quote struct LegacyScopeS; a; end; global legacyscope_g = 1 end end
+        macro tv(ty) :(Tuple{T, $(esc(ty))} where T) end
+        macro tvs(ty) quote struct LegacyScopeW{T}; a::T; b::$(esc(ty)); end end end
+        macro tl() Expr(:toplevel, :(legacyscope_tl() = g)) end
+        macro qd() :(identity($(QuoteNode(:(@legacyscope_nope a))))) end
+        macro thrower() error("thrown by a macro") end
+        macro fdef() :(legacyscope_fdef(x) = x + g) end
     end
     """)
     JuliaLowering.include_string(macro_mod, raw"""
@@ -2229,6 +2235,7 @@ end
         "let; M.@clo() end" => 2,
         "let; M.@lbl() end" => 3,
         "let; M.@brk() end" => 4,
+        "let T = Int; M.@tv(T) end" => (Tuple{T, Int} where T),
     ]
         mod = caller_mod()
         @test jl_eval(mod, src) == val
@@ -2264,4 +2271,32 @@ end
         @test invokelatest(isdefined, mod, :LegacyScopeS)
         @test invokelatest(isdefined, mod, :legacyscope_g)
     end
+    # Type parameters are renamed
+    @test occursin(r"\(struct false \(curly LegacyScopeW #(\d+)#T\) \(block \(:: a #\1#T\) \(:: b T\)\)\)",
+                   sexpr(legacyscope(mod, "M.@tvs(T)")))
+
+    # The same as `Base.macroexpand` does it: on the `Expr` of an expansion
+    function hook(ex)
+        world = Base.get_world_counter()
+        JuliaLowering.macroexpand_legacyscope(
+            mod, JuliaLowering.core_macroexpand_hook(mod, ex, world, true), world)
+    end
+    scoped(ex) = Meta.isexpr(ex, Symbol("hygienic-scope")) &&
+        Base.syntax_module(ex.args[2]) === macro_mod
+    @test hook(:(M.@cap(1))).args[end].args[end] == GlobalRef(macro_mod, :g)
+    # A definition that is all of an expansion is a global of the macro's module
+    @test hook(:(M.@fdef())).args[1].args[1] == GlobalRef(macro_mod, :legacyscope_fdef)
+    # Each argument of a `toplevel` keeps its scope until it is expanded
+    let ex = hook(:(M.@tl()))
+        @test ex.head === :toplevel
+        @test scoped(ex.args[end])
+        @test hook(ex.args[end]).args[end].args[end] == GlobalRef(macro_mod, :g)
+    end
+    # Quoted code is data, whatever is in it
+    @test hook(:(M.@qd())).args[2].value.head === :macrocall
+    # Code that can't be analysed out of its context keeps its scopes
+    @test any(scoped, hook(Expr(:block, :(M.@cap(1)), :(break))).args)
+    # A macro's own error is thrown as it is
+    @test_throws "thrown by a macro" hook(:(M.@thrower()))
+    @test_throws UndefVarError hook(:(@legacyscope_undefined()))
 end

@@ -44,11 +44,22 @@ function core_macroexpand_hook(mod::Module, st::Syntax, world::UInt, recursive::
 end
 function core_macroexpand_hook(mod::Module, ex, world::UInt, recursive::Bool)
     @nospecialize ex
-    st = expr_to_expandable(mod, ex)
-    out = __script_exit_invoke_in_lowering_world(
-        _macroexpand, mod, st0, world, recursive)::Syntax
-    sc = escape_layer(st.context, true)
-    syntax_to_expr(expand_expr_hygiene(out, sc))
+    try
+        st = expr_to_expandable(mod, ex)
+        out = __script_exit_invoke_in_lowering_world(
+            _macroexpand, mod, st, world, recursive)::Syntax
+        sc = escape_layer(st.context, true)
+        syntax_to_expr(expand_expr_hygiene(out, sc))
+    catch exc
+        if exc isa LoweringError && !exc.internal
+            Expr(:error, sprint(showerror, exc))
+        elseif exc isa MacroExpansionError && exc.err !== nothing
+            # `macroexpand` throws what the macro threw, unwrapped
+            rethrow(exc.err)
+        else
+            rethrow()
+        end
+    end
 end
 
 @fzone "JL: eval" function __script_exit_eval(mod::Module, @nospecialize(st))
@@ -77,8 +88,7 @@ function activate!(enable=true; freeze_world_age=true)
 
     _lowering_world[] = (enable && freeze_world_age) ? Base.get_world_counter() : UInt(0)
     if enable
-        # TODO: @doc
-        # Core._set_macroexpand!(core_macroexpand_hook)
+        Core._set_macroexpand!(core_macroexpand_hook)
         Core._setlowerer!(core_lowering_hook)
         Core._set_toplevel_eval!(__script_exit_eval)
     else

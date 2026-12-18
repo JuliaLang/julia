@@ -267,7 +267,8 @@ with_flisp(f) = with_lowering(f, false)
 
 function fl_macroexpand(mod::Module, x::Expr)
     with_flisp() do
-        Base.macroexpand(mod, x; recursive=true, legacyscope=true)
+        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+              x, mod, Base.get_world_counter(), true, false, true)
     end
 end
 
