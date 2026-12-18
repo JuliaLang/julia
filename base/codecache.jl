@@ -43,26 +43,30 @@ enabled() = Base.get_bool_env("JULIA_CODE_CACHE", true) === true && !Base.genera
     ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
 
 # Each value ends with its checksum, so that a damaged one is ignored
-function kvget(key::Vector{UInt8})
-    val = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
-        NAMESPACE, key, length(key))::Union{Nothing,Vector{UInt8}}
+kvget_stored(key::Vector{UInt8}) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+    NAMESPACE, key, length(key))::Union{Nothing,Vector{UInt8}}
+function unwrap(val::Union{Nothing,Vector{UInt8}})
     (val === nothing || length(val) < 4) && return nothing
-    crc = reinterpret(UInt32, splice!(val, length(val)-3:length(val)))[1]
-    return Base._crc32c(val) == crc ? val : nothing
+    data = val[1:end-4]
+    return Base._crc32c(data) == reinterpret(UInt32, val[end-3:end])[1] ? data : nothing
 end
-function kvput(key::Vector{UInt8}, val::Vector{UInt8})
+kvget(key::Vector{UInt8}) = unwrap(kvget_stored(key))
+# With `stored`, the value is written only if what is stored is still that (`nothing`: no value),
+# and -1 is returned otherwise
+function kvput(key::Vector{UInt8}, val::Vector{UInt8}, stored...)
     val = append!(copy(val), reinterpret(UInt8, [Base._crc32c(val)]))
-    return ccall(:jl_objcache_kv_put_sync, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
-        NAMESPACE, key, length(key), val, length(val)) != 0
+    old = something(stored..., UInt8[])
+    return ccall(:jl_objcache_kv_put_sync, Cint,
+        (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint, Ptr{UInt8}, Csize_t),
+        NAMESPACE, key, length(key), val, length(val), !isempty(stored), old, length(old))
 end
 
 bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
 
-function read_index()
+function read_index(data = kvget(index_key()))
     segments = Segment[]
-    data = kvget(index_key())
     data === nothing && return segments
     words = reinterpret(UInt128, data)
     i = 1
@@ -74,13 +78,19 @@ function read_index()
     return segments
 end
 
-function write_index(segments::Vector{Segment})
-    words = UInt128[]
-    for s in segments
-        push!(words, s.id, length(s.requires))
-        append!(words, s.requires)
+# Add `new` to the index, unless other sessions keep changing it
+function add_to_index(new::Vector{Segment})
+    key = index_key()
+    for _ in 1:10
+        stored = kvget_stored(key)
+        segments = prune!(append!(read_index(unwrap(stored)), new))
+        words = UInt128[]
+        for s in segments
+            push!(words, s.id, length(s.requires))
+            append!(words, s.requires)
+        end
+        kvput(key, bytes(words), stored) == -1 || return
     end
-    return kvput(index_key(), bytes(words))
 end
 
 # With `async`, what is ready now is left for `load_in_background`.
@@ -407,11 +417,11 @@ function save_session(m::Module)
         for (data, mods) in serialize(m, stash)
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(m) % UInt64)
-            kvput(bytes(UInt128[id]), data) || continue
+            kvput(bytes(UInt128[id]), data) == 1 || continue
             push!(new, Segment(id, UInt128[module_build_id(x) for x in mods]))
         end
         isempty(new) && return
-        write_index(prune!(append!(read_index(), new)))
+        add_to_index(new)
     catch err
         @debug "code cache: not saved" exception = err
     end

@@ -659,7 +659,8 @@ int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
 }
 
 int ObjCache::kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
-                        const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE
+                        const uint8_t *Val, size_t ValLen, bool Check, const uint8_t *Old,
+                        size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     if (!Initialized.load(memory_order_acquire))
         initDB();
@@ -672,6 +673,17 @@ int ObjCache::kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
     if (!Txn.Txn || !maybeEvictLRU(Txn, ValLen))
         return 0;
     MDB_val MKey = mdbVal(ObjKey);
+    if (Check) {
+        MDB_val Cur;
+        int Err = mdb_get(Txn.Txn, ObjCacheDbi, &MKey, &Cur);
+        if (Err != 0 && Err != MDB_NOTFOUND) {
+            checkMDB(Err);
+            return 0;
+        }
+        size_t CurLen = Err == 0 ? Cur.mv_size : 0;
+        if (CurLen != OldLen || (OldLen && memcmp(Cur.mv_data, Old, OldLen) != 0))
+            return -1;
+    }
     MDB_val Data{ValLen, (void *)Val};
     if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &MKey, &Data, 0)) {
         if (Err != MDB_MAP_FULL)

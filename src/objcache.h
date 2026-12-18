@@ -64,8 +64,11 @@ public:
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Like kvPut, but the entry is written on return, and may replace an older value.
+    // With Check, it is written only if the stored value is still Old (OldLen 0: no value),
+    // and -1 is returned otherwise.
     int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
-                  size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
+                  size_t ValLen, bool Check = false, const uint8_t *Old = nullptr,
+                  size_t OldLen = 0) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Whether the cache is operational (initializes it if needed).  Lets KV
     // consumers fall back to their own storage when the objcache is disabled
     // (JULIA_OBJCACHE=0, network filesystem, ...).
