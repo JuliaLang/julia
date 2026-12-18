@@ -252,17 +252,18 @@ RT_RELEASE_LIBS := $(COMMON_LIBPATHS) $(call whole_archive,$(BUILDDIR)/flisp/lib
 CG_RELEASE_LIBS := $(COMMON_LIBPATHS) $(CG_LIBS) -ljulia -ljulia-internal
 
 # assembly in arch/<arch>/, linked into libjulia-internal; each file only defines
-# code for the operating systems it applies to (win_setjmp is part of libsupport)
+# code for the operating systems it applies to (win_setjmp is part of libsupport,
+# and plt_JIT_stubs of libjulia-codegen)
 ASM_ARCH := $(if $(filter arm%,$(ARCH)),arm,$(ARCH))
-ASM_SRCS := $(filter-out win_setjmp,$(basename $(notdir $(wildcard $(SRCDIR)/arch/$(ASM_ARCH)/*.S))))
+ASM_SRCS := $(filter-out win_setjmp plt_JIT_stubs,$(basename $(notdir $(wildcard $(SRCDIR)/arch/$(ASM_ARCH)/*.S))))
 
 OBJS := $(SRCS:%=$(BUILDDIR)/%.o) $(ASM_SRCS:%=$(BUILDDIR)/arch_%.o)
 DOBJS := $(SRCS:%=$(BUILDDIR)/%.dbg.obj) $(ASM_SRCS:%=$(BUILDDIR)/arch_%.dbg.obj)
 STATIC_OBJS := $(SRCS:%=$(BUILDDIR)/%.static.o) $(ASM_SRCS:%=$(BUILDDIR)/arch_%.static.o)
 STATIC_DOBJS := $(SRCS:%=$(BUILDDIR)/%.static.dbg.obj) $(ASM_SRCS:%=$(BUILDDIR)/arch_%.static.dbg.obj)
 
-CODEGEN_OBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.o)
-CODEGEN_DOBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.dbg.obj)
+CODEGEN_OBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.o) $(BUILDDIR)/arch_plt_JIT_stubs.o
+CODEGEN_DOBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.dbg.obj) $(BUILDDIR)/arch_plt_JIT_stubs.dbg.obj
 
 ifeq ($(OS)_$(BINARY),WINNT_32)
 OBJS += $(BUILDDIR)/llvm-Compression.o
