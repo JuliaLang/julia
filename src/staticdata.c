@@ -3691,7 +3691,15 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     // (see Base._require_dependencies). These get stored in `udeps` and written to the ji-file header
     // (abspath will be converted to a relocatable @depot path before writing, cf. Base.replace_depot_path).
     // Also write Preferences.
-    write_dependency_list(f, worklist, udeps);
+    if (live_image_root) {
+        // nothing reads the dependencies of a live image, so skip running code for them
+        write_uint64(f, 16);
+        write_int32(f, 0);
+        write_int32(f, 0);
+    }
+    else {
+        write_dependency_list(f, worklist, udeps);
+    }
     // write description of requirements for loading (modules that must be pre-loaded if initialization is to succeed)
     // this can return errors during deserialize,
     // best to keep it early (before any actual initialization)
