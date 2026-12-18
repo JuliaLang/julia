@@ -263,9 +263,12 @@ struct InferenceCache
     results::Vector{InferenceCacheEntry}
     # Index from MethodInstance to indices in `results` where linfo === mi
     index::IdDict{MethodInstance, Vector{Int}}
+    # Same as `index`, but only for the entries whose `overridden_by_const === nothing`
+    nonconst_index::IdDict{MethodInstance, Vector{Int}}
 end
 
-InferenceCache() = InferenceCache(Vector{InferenceCacheEntry}(), IdDict{MethodInstance, Vector{Int}}())
+InferenceCache() = InferenceCache(Vector{InferenceCacheEntry}(),
+    IdDict{MethodInstance, Vector{Int}}(), IdDict{MethodInstance, Vector{Int}}())
 
 function Base.push!(cache::InferenceCache, entry::InferenceCacheEntry)
     if entry isa InferenceResult
@@ -275,10 +278,9 @@ function Base.push!(cache::InferenceCache, entry::InferenceCacheEntry)
     result = entry isa LocalInferenceResult ? entry.result : entry
     mi = result.linfo
     idx = length(cache.results)
-    if haskey(cache.index, mi)
-        push!(cache.index[mi], idx)
-    else
-        cache.index[mi] = Int[idx]
+    push!(get!(Vector{Int}, cache.index, mi), idx)
+    if result.overridden_by_const === nothing
+        push!(get!(Vector{Int}, cache.nonconst_index, mi), idx)
     end
     return cache
 end
@@ -294,6 +296,11 @@ Base.getindex(cache::InferenceCache, i::Int) = cache.results[i]
 # Get indices for a specific MethodInstance (returns empty vector if not found)
 function get_indices(cache::InferenceCache, mi::MethodInstance)
     return get(cache.index, mi, Int[])
+end
+
+# Same as `get_indices`, but only for the entries whose `overridden_by_const === nothing`
+function get_nonconst_indices(cache::InferenceCache, mi::MethodInstance)
+    return get(cache.nonconst_index, mi, Int[])
 end
 
 """
@@ -702,7 +709,7 @@ end
 
 function lookup_local_inference_result(interp::AbstractInterpreter, mi::MethodInstance)
     cache = get_inference_cache(interp)
-    indices = get_indices(cache, mi)
+    indices = get_nonconst_indices(cache, mi)
     world = get_inference_world(interp)::UInt
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]
