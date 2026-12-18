@@ -4880,7 +4880,7 @@ static int live_image_can_save(jl_value_t *v, uint8_t *used, int depth) JL_NOTSA
 {
     if (v == NULL || jl_is_symbol(v) || jl_is_string(v))
         return 1;
-    if (depth > 32)
+    if (depth > 128)
         return 0;
     if (jl_is_module(v)) // `Main` is in an image, but what it holds is not
         return v != (jl_value_t*)jl_main_module && in_image_used(v, used);
