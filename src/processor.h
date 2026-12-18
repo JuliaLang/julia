@@ -43,7 +43,7 @@ typedef struct _jl_image_fptrs_t {
     // function pointer of cloned functions
     void **clone_ptrs;
     // sorted indices of the cloned functions (including the tag bit)
-    const uint32_t *clone_idxs;
+    uint32_t *clone_idxs;
 } jl_image_fptrs_t;
 
 struct _jl_image_t {
