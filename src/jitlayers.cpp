@@ -1080,9 +1080,9 @@ public:
 // svec(key, [ci, api, invoke, specptr]..., [ci, api, name]..., [value, name]..., [ci, api, got]...)
 static std::atomic<jl_array_t *> ShortcutRecords JL_GLOBALLY_ROOTED{nullptr}; // rooted by Base
 static jl_mutex_t ShortcutRecordsLock; // held to push to ShortcutRecords
-// the records of the images this session loaded, by the CodeInstances they define
+// the records of the images this session loaded, by the MethodInstances they define code for
 static std::mutex ShortcutsMutex;
-static DenseMap<jl_code_instance_t *, jl_svec_t *> Shortcuts; // in images, so never freed
+static DenseMap<jl_method_instance_t *, jl_svec_t *> Shortcuts; // in images, so never freed
 
 // Whether M has a constant address. Such an address can differ in the next session.
 // No system maps anything in the first 64 KiB, so smaller integers are tags, not addresses.
@@ -3335,8 +3335,41 @@ void jl_codecache_add_shortcuts_impl(jl_array_t *stash) JL_NOTSAFEPOINT
         jl_svec_t *r = (jl_svec_t *)jl_array_ptr_ref(stash, i);
         jl_array_t *cis = (jl_array_t *)jl_svecref(r, 1);
         for (size_t j = 0; j < jl_array_nrows(cis); j += 4)
-            Shortcuts.try_emplace((jl_code_instance_t *)jl_array_ptr_ref(cis, j), r);
+            Shortcuts.try_emplace(jl_get_ci_mi((jl_code_instance_t *)jl_array_ptr_ref(cis, j)), r);
     }
+}
+
+// The CodeInstance in the cache with the ABI of `ci`, which may be a copy from another image.
+// Null if there is none.
+static jl_code_instance_t *resolveRecordedCI(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    jl_code_instance_t *found = NULL;
+    for (jl_code_instance_t *c = jl_atomic_load_relaxed(&mi->cache); c; c = jl_atomic_load_relaxed(&c->next)) {
+        if (c == ci)
+            return ci;
+        if (!found && jl_atomic_load_relaxed(&c->max_world) == ~(size_t)0 &&
+            jl_egal(c->owner, ci->owner) && jl_egal(c->rettype, ci->rettype) &&
+            (c->rettype_const == NULL) == (ci->rettype_const == NULL) &&
+            (c->rettype_const == NULL || jl_egal(c->rettype_const, ci->rettype_const)))
+            found = c;
+    }
+    return found;
+}
+
+// Replace the CodeInstances in every `stride`th element of `a` by those in the cache
+static bool resolveRecordedCIs(jl_array_t *a, size_t stride) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < jl_array_nrows(a); i += stride) {
+        jl_value_t *x = jl_array_ptr_ref(a, i);
+        if (!jl_is_code_instance(x))
+            continue;
+        jl_code_instance_t *c = resolveRecordedCI((jl_code_instance_t *)x);
+        if (!c)
+            return false;
+        jl_array_ptr_set(a, i, (jl_value_t *)c);
+    }
+    return true;
 }
 
 // If a session recorded how it compiled `ci`, add that code to the JIT, from the object cache,
@@ -3348,18 +3381,28 @@ jl_value_t *jl_add_codeinst_from_cache_impl(jl_code_instance_t *ci) JL_NOTSAFEPO
     jl_array_t *cis;
     {
         std::lock_guard Lock{ShortcutsMutex};
-        auto It = Shortcuts.find(ci);
+        auto It = Shortcuts.find(jl_get_ci_mi(ci));
         if (It == Shortcuts.end())
             return jl_nothing;
         r = It->second;
         // whatever happens next, the record is tried once
         cis = (jl_array_t *)jl_svecref(r, 1);
         for (size_t i = 0; i < jl_array_nrows(cis); i += 4) {
-            auto Other = Shortcuts.find((jl_code_instance_t *)jl_array_ptr_ref(cis, i));
+            auto Other = Shortcuts.find(jl_get_ci_mi((jl_code_instance_t *)jl_array_ptr_ref(cis, i)));
             if (Other != Shortcuts.end() && Other->second == r)
                 Shortcuts.erase(Other);
         }
     }
+    // the record may refer to copies of code that another image holds
+    if (!resolveRecordedCIs(cis, 4) || !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 2), 3) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 3), 2) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 4), 3))
+        return jl_nothing;
+    bool Found = false;
+    for (size_t i = 0; i < jl_array_nrows(cis); i += 4)
+        Found |= jl_array_ptr_ref(cis, i) == (jl_value_t *)ci;
+    if (!Found)
+        return jl_nothing;
     jl_array_t *key = (jl_array_t *)jl_svecref(r, 0);
     ObjCache::Hash Key;
     if (jl_array_nrows(key) != Key.size())
