@@ -561,6 +561,7 @@
     YY(jl_objcache_kv_get) \
     YY(jl_objcache_kv_put) \
     YY(jl_objcache_kv_put_sync) \
+    YY(jl_objcache_kv_atime) \
     YY(jl_objcache_kv_enabled) \
     YY(jl_codecache_restore) \
     YY(jl_codecache_record) \

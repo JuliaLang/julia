@@ -564,6 +564,15 @@ end
     end
 end
 
+# The index keeps no more segments than its limit, even when each one needs the one before it.
+@testset "code cache index limit" begin
+    C = Base.CodeCache
+    chain = [C.Segment(UInt128(i), i == 1 ? UInt128[] : UInt128[i - 1]) for i in 1:C.MAX_SEGMENTS + 1]
+    @test length(C.prune!(copy(chain), chain[end:end])) == C.MAX_SEGMENTS
+    fresh = [C.Segment(UInt128(i), UInt128[]) for i in 1:C.MAX_SEGMENTS + 1]
+    @test length(C.prune!(copy(fresh), fresh)) == C.MAX_SEGMENTS
+end
+
 # Later sessions use what earlier ones inferred for the packages they load.
 @testset "code cache" begin
     mktempdir() do dir

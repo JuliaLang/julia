@@ -125,6 +125,12 @@ JL_DLLEXPORT int jl_objcache_kv_put_sync_fallback(const char *ns, const uint8_t 
     return 0;
 }
 
+JL_DLLEXPORT int64_t jl_objcache_kv_atime_fallback(const char *ns, const uint8_t *key,
+                                                    size_t keylen)
+{
+    return -1;
+}
+
 JL_DLLEXPORT int jl_objcache_kv_enabled_fallback(void)
 {
     return 0;

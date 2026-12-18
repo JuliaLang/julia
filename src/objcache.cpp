@@ -665,6 +665,30 @@ jl_value_t *ObjCache::kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
     return Ret;
 }
 
+int64_t ObjCache::kvATime(const char *Ns, const uint8_t *Key, size_t KeyLen)
+    JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled())
+        return -1;
+    auto ObjKey = toObjKey(hashKVKey(Ns, Key, KeyLen));
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
+    if (!Txn.Txn)
+        return -1;
+    MDB_val MKey = mdbVal(ObjKey);
+    MDB_val Data;
+    if (int Err = mdb_get(Txn.Txn, ObjMetaDbi, &MKey, &Data)) {
+        if (Err != MDB_NOTFOUND)
+            checkMDB(Err);
+        return -1;
+    }
+    int64_t Time;
+    assert(Data.mv_size == sizeof Time);
+    memcpy(&Time, Data.mv_data, sizeof Time);
+    return Time;
+}
+
 int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
                     const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE
 {
