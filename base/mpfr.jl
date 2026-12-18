@@ -1181,7 +1181,7 @@ isnegative(x::BigFloat) = signbit(x) && !iszero(x) && !isnan(x)
 function nextfloat!(x::BigFloat, n::Integer=1)
     signbit(n) && return prevfloat!(x, abs(n))
     for _ = 1:n
-        @ccall gc_safe=true libmpfr.mpfr_nextabove(x::Ref{BigFloat})::Int32
+        @ccall gc_safe=true libmpfr.mpfr_nextabove(x::Ref{BigFloat})::Cvoid
     end
     return x
 end
@@ -1189,7 +1189,7 @@ end
 function prevfloat!(x::BigFloat, n::Integer=1)
     signbit(n) && return nextfloat!(x, abs(n))
     for _ = 1:n
-        @ccall gc_safe=true libmpfr.mpfr_nextbelow(x::Ref{BigFloat})::Int32
+        @ccall gc_safe=true libmpfr.mpfr_nextbelow(x::Ref{BigFloat})::Cvoid
     end
     return x
 end

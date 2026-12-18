@@ -743,8 +743,8 @@ function add_entrypoint(types::Type)
     world = get_world_counter()
     # Get the method instance for this signature
     mi = ccall(:jl_get_compile_hint_specialization, Any,
-                   (Any, Csize_t, Cint),
-                   types, world, 1)
+                   (Any, Csize_t),
+                   types, world)
     if mi === nothing
         return false
     end
