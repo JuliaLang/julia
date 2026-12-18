@@ -27,7 +27,7 @@ for (T, c) in (
         (Core.MethodInstance, [#=:def, :specTypes, :sparam_vals=#]),
         (Core.MethodTable, [:cache, :module, :name]),
         (Core.MethodCache, []),
-        (Core.TypeMapEntry, [:sig, :guardsigs, :func, :isleafsig, :issimplesig, :va]),
+        (Core.TypeMapEntry, [:sig, :guardsigs, :func, :isleafsig, :issimplesig, :va, :isegalsig]),
         (Core.TypeMapLevel, []),
         (Core.TypeName, [:name, :module, :names, :wrapper, :hash, :n_uninitialized, :flags]),
         (DataType, [:name, :parameters, :instance, :hash]),
@@ -47,11 +47,11 @@ for (T, c) in (
         (Core.Method, [:primary_world, :did_scan_source, :dispatch_status, :interferences]),
         (Core.MethodInstance, [:cache, :flags, :dispatch_status, :precompile]),
         (Core.MethodTable, [:defs, :contributors]),
-        (Core.MethodCache, [:leafcache, :cache, :var""]),
+        (Core.MethodCache, [:cache, :var""]),
         (Core.TypeMapEntry, [:next, :min_world, :max_world]),
         (Core.TypeMapLevel, [:arg1, :targ, :name1, :tname, :list, :any]),
-        (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args, :cache_entry_count]),
-        (DataType, [:super, :types, :layout]),
+        (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args]),
+        (DataType, [:super, :types, :layout, :dispatch_hint]),
         (Core.Memory, []),
         (Core.GenericMemoryRef, []),
         (Task, [:_state, :preempt_request, :running_time_ns, :finished_at, :first_enqueued_at, :last_started_running_at, :waiting_on, :bound_cancel_token]),
@@ -9895,3 +9895,8 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end
+vtail_i(x::Int, ys::Int...) = length(ys)
+for _ in 1:2, n in (1, 3, 4, 2, 5) # an empty tail, and lengths sharing one `Vararg` entry
+    @test Base.inferencebarrier(vtail_i)(ntuple(identity, n)...) == n - 1
+end
+@test_throws MethodError Base.inferencebarrier(vtail_i)(1, 2, 3.0)

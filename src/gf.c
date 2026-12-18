@@ -12,6 +12,7 @@
 #include <string.h>
 #include "julia.h"
 #include "julia_internal.h"
+#include "builtin_proto.h"
 #ifndef _OS_WINDOWS_
 #include <unistd.h>
 #endif
@@ -1134,19 +1135,7 @@ static void drop_all_methcache(jl_methcache_t *mc) JL_CANSAFEPOINT
 {
     JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_all_entries, NULL);
-    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-    size_t i, l = leafcache->length;
-    for (i = 1; i < l; i++) { // entries are dense from slot 1 (slot 0 is the index)
-        jl_typemap_entry_t *oldentry = (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(leafcache, i);
-        if (oldentry) {
-            while ((jl_value_t*)oldentry != jl_nothing) {
-                invalidate_all_entries(oldentry, NULL);
-                oldentry = jl_atomic_load_relaxed(&oldentry->next);
-            }
-        }
-    }
     jl_gc_write_atomic(mc, mc->cache, jl_value_t, jl_nothing, relaxed);
-    jl_gc_write_atomic(mc, mc->leafcache, jl_genericmemory_t, (jl_genericmemory_t*)jl_an_empty_memory_any, relaxed);
     JL_UNLOCK(&mc->writelock);
 }
 
@@ -1673,76 +1662,8 @@ JL_DLLEXPORT int jl_isa_compileable_sig(
     return 1;
 }
 
-
-// The leafcache is an insertion-ordered dictionary stored inline in a Memory{Any}:
-// slot [0] holds a `smallintset` mapping each key's hash to its logical entry
-// index, and entry `p` (0-based) is stored densely at slot `1 + p`. The key of
-// each entry is derivable from its value (`entry->sig == tt`), so no separate key
-// column is needed.
-static uint_t leafcache_hash(size_t p, jl_value_t *data) JL_NOTSAFEPOINT
+static jl_typemap_entry_t *mt_find_cache_entry(_Atomic(jl_typemap_t*) *cache JL_PROPAGATES_ROOT, jl_datatype_t *tt, size_t world, int offs) JL_CANSAFEPOINT
 {
-    jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(data, 1 + p);
-    // entry should not be NULL, unless there was concurrent corruption
-    return entry == NULL ? 0 : (uint_t)jl_object_id((jl_value_t*)entry->sig);
-}
-
-static int leafcache_eq(size_t p, const void *tt, jl_value_t *data, uint_t hv) JL_NOTSAFEPOINT
-{
-    size_t i = 1 + p;
-    if (i >= ((jl_genericmemory_t*)data)->length)
-        return 0; // OOB access, probably due to a data race
-    jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(data, i);
-    return entry != NULL && jl_egal((jl_value_t*)entry->sig, (jl_value_t*)tt);
-}
-
-// find the logical index of the chain whose entries have `entry->sig == tt`, or -1
-static ssize_t leafcache_peek(jl_genericmemory_t *leafcache JL_PROPAGATES_ROOT, jl_value_t *tt) JL_NOTSAFEPOINT
-{
-    if (leafcache == (jl_genericmemory_t*)jl_an_empty_memory_any)
-        return -1;
-    jl_genericmemory_t *idxs = (jl_genericmemory_t*)jl_genericmemory_ptr_ref(leafcache, 0); // acquire
-    JL_GC_PROMISE_ROOTED(idxs);
-    // leafcache_eq does not safepoint, so declare this lookup is safe from JL_NOTSAFEPOINT callers
-    ssize_t jl_smallintset_lookup(jl_genericmemory_t *cache, smallintset_eq eq JL_NOTSAFEPOINT, const void *key, jl_value_t *data, uint_t hv, int pop) JL_NOTSAFEPOINT;
-    return jl_smallintset_lookup(idxs, leafcache_eq, tt, (jl_value_t*)leafcache, (uint_t)jl_object_id(tt), 0);
-}
-
-// append `entry` as a new chain and publish it in the index (caller holds the write lock)
-static void leafcache_insert(_Atomic(jl_genericmemory_t*) *pcache, jl_value_t *parent, jl_typemap_entry_t *entry) JL_CANSAFEPOINT
-{
-    size_t p = jl_ordereddict_reserve(pcache, parent, 1); // reserve one entry
-    jl_genericmemory_t *a = jl_atomic_load_relaxed(pcache);
-    jl_genericmemory_ptr_set(a, 1 + p, (jl_value_t*)entry); // release
-    // publish the entry last, so a concurrent lookup that observes it in the
-    // index also observes the entry written above
-    jl_smallintset_insert((_Atomic(jl_genericmemory_t*)*)a->ptr, (jl_value_t*)a, leafcache_hash, p, (jl_value_t*)a);
-}
-
-// if available, returns a TypeMapEntry in the "leafcache" that matches `tt` (by type-equality) and is valid during `world`
-static inline jl_typemap_entry_t *lookup_leafcache(jl_genericmemory_t *leafcache JL_PROPAGATES_ROOT, jl_value_t *tt, size_t world) JL_NOTSAFEPOINT
-{
-    ssize_t p = leafcache_peek(leafcache, tt);
-    jl_typemap_entry_t *entry = p == -1 ? NULL : (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(leafcache, 1 + p);
-    if (entry) {
-        // search tail of the linked-list (including the returned entry) for an entry intersecting world
-        //
-        // n.b. this entire chain is type-equal to tt (by construction), so it is unnecessary to call `tt<:entry->sig`
-        do {
-            if (jl_atomic_load_relaxed(&entry->min_world) <= world && world <= jl_atomic_load_relaxed(&entry->max_world))
-                return entry;
-            entry = jl_atomic_load_relaxed(&entry->next);
-        } while ((jl_value_t*)entry != jl_nothing);
-    }
-    return NULL;
-}
-
-static jl_typemap_entry_t *mt_find_cache_entry(_Atomic(jl_typemap_t*) *cache JL_PROPAGATES_ROOT, _Atomic(jl_genericmemory_t*) *leafcache JL_PROPAGATES_ROOT, jl_datatype_t *tt, size_t world, int offs) JL_CANSAFEPOINT
-{
-    if (leafcache) {
-        jl_typemap_entry_t *entry = lookup_leafcache(jl_atomic_load_relaxed(leafcache), (jl_value_t*)tt, world);
-        if (entry)
-            return entry;
-    }
     struct jl_typemap_assoc search = {(jl_value_t*)tt, world, NULL};
     assert(cache);
     // the lookup can reach a safepoint, and another thread may replace the
@@ -1757,48 +1678,16 @@ static jl_typemap_entry_t *mt_find_cache_entry(_Atomic(jl_typemap_t*) *cache JL_
 
 JL_DLLEXPORT jl_typemap_entry_t *jl_mt_find_cache_entry(jl_methcache_t *cache, jl_datatype_t *tt, size_t world) JL_CANSAFEPOINT
 { // exported only for debugging purposes, not for casual use
-    return mt_find_cache_entry(&cache->cache, &cache->leafcache, tt, world, jl_cachearg_offset());
-}
-
-// `jl_typemap_assoc_exact` matches `TypeEgal{A}` slots from the argument values, while
-// the leafcache needs the argument tuple type to be built first (#60701). So the
-// compilation signature of a call into a slot declared as a concrete `Type{X}`
-// (constructors mostly) is filed in the typemap too. Other `TypeEgal{A}` slots are not
-// worth it: every entry in the typemap is visited when a method is added and scanned by
-// lookups by type.
-static int has_concrete_type_slot(jl_method_t *definition, jl_tupletype_t *tt) JL_NOTSAFEPOINT
-{
-    size_t i, np = jl_nparams(tt);
-    for (i = 0; i < np; i++) {
-        if (jl_is_typeegal(jl_tparam(tt, i))) {
-            jl_value_t *decl_i = jl_nth_slot_type(definition->sig, i);
-            if (jl_is_typeeq(decl_i) && !jl_has_free_typevars(decl_i))
-                return 1;
-        }
-    }
-    return 0;
-}
-
-// `jl_lookup_generic_slow` reads this count to pick which cache to search first
-static void count_cache_entry(jl_value_t *tt) JL_NOTSAFEPOINT
-{
-    jl_typename_t *tn = jl_nth_argument_datatypename(tt, 1);
-    if (tn) {
-        int cache_entry_count = jl_atomic_load_relaxed(&tn->cache_entry_count);
-        if (cache_entry_count < 31)
-            jl_atomic_store_relaxed(&tn->cache_entry_count, cache_entry_count + 1);
-    }
+    return mt_find_cache_entry(&cache->cache, tt, world, jl_cachearg_offset());
 }
 
 static void cache_insert(
-        jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
+        jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_method_t *definition,
-        jl_tupletype_t *tt, // the original tupletype of the signature
         size_t min_valid, size_t max_valid, size_t current_world,
         jl_tupletype_t *cachett,
         jl_svec_t *guardsigs,
         jl_method_instance_t *newmeth,
-        int compilationsig, // `cachett` is the compilation signature
         int offs) JL_CANSAFEPOINT
 {
     // exact-dispatch lookups (`jl_typemap_entry_assoc_exact`) require datatype sigs
@@ -1809,39 +1698,7 @@ static void cache_insert(
     jl_typemap_entry_t *newentry = NULL;
     JL_GC_PUSH1(&newentry);
     newentry = jl_typemap_alloc(cachett, guardsigs, (jl_value_t*)newmeth, min_valid, max_valid);
-    if (mc && tt && cachett == tt && tt->hash && !tt->hasfreetypevars &&
-        !(compilationsig && has_concrete_type_slot(definition, tt))) {
-        // we check `tt->hash` exists, since otherwise the NamedTuple
-        // constructor and `structdiff` method pollutes this lookup with a lot
-        // of garbage in the linear table search
-        if (jl_lookup_cache_type_(tt) == NULL) {
-            // if this type isn't normally in the cache, force it in there now
-            // anyways so that we can depend on it as a token (especially since
-            // we just cached it in memory as this method signature anyways)
-            JL_LOCK(&typecache_lock);
-            if (jl_lookup_cache_type_(tt) == NULL)
-                jl_cache_type_(tt);
-            JL_UNLOCK(&typecache_lock); // Might GC
-        }
-        jl_genericmemory_t *oldcache = jl_atomic_load_relaxed(&mc->leafcache);
-        ssize_t p = leafcache_peek(oldcache, (jl_value_t*)tt);
-        jl_typemap_entry_t *old = p == -1 ? (jl_typemap_entry_t*)jl_nothing
-                                          : (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(oldcache, 1 + p);
-        jl_gc_write_atomic(newentry, newentry->next, jl_typemap_entry_t, old, relaxed);
-        if (p != -1) {
-            // prepend to the existing chain by replacing its head in place (release,
-            // so a concurrent lookup sees a consistent, world-versioned chain)
-            jl_genericmemory_ptr_set(oldcache, 1 + p, (jl_value_t*)newentry);
-        }
-        else {
-            leafcache_insert(&mc->leafcache, (jl_value_t*)mc, newentry);
-        }
-    }
-    else {
-         jl_typemap_insert(cache, parent, newentry, offs);
-         if (mt)
-             count_cache_entry((jl_value_t*)(tt ? tt : cachett));
-    }
+    jl_typemap_insert(cache, parent, newentry, offs);
     if (mc) {
         jl_method_cache_inserted();
         JL_UNLOCK(&mc->writelock); // before acquiring world_counter_lock
@@ -1893,7 +1750,7 @@ static jl_method_instance_t *cache_result(
     int8_t offs = mc ? jl_cachearg_offset() : 1;
     // short-circuit (now that we hold the lock) if this entry is already present
     if (!tt_known_absent) {
-        jl_typemap_entry_t *entry = mt_find_cache_entry(cache, mc ? &mc->leafcache : NULL, tt, world, offs);
+        jl_typemap_entry_t *entry = mt_find_cache_entry(cache, tt, world, offs);
         if (entry) {
             jl_method_instance_t *mi = typemap_entry_linfo(entry); // `entry` may not outlive the lock
             if (mc) JL_UNLOCK(&mc->writelock);
@@ -1909,8 +1766,6 @@ static jl_method_instance_t *cache_result(
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
         JL_GC_PUSH1(&newentry);
         jl_typemap_insert(cache, parent, newentry, offs);
-        if (mt)
-            count_cache_entry((jl_value_t*)cachett);
         if (mc)
             jl_method_cache_inserted();
         JL_GC_POP();
@@ -1920,8 +1775,8 @@ static jl_method_instance_t *cache_result(
 
     newmeth = jl_specializations_get_linfo(definition, (jl_value_t*)tt, sparams);
     JL_GC_PUSH1(&newmeth);
-    cache_insert(mt, mc, cache, parent, definition, tt, min_valid, max_valid, current_world, tt,
-        jl_emptysvec, newmeth, 0, offs);
+    cache_insert(mc, cache, parent, definition, min_valid, max_valid, current_world, tt,
+        jl_emptysvec, newmeth, offs);
     JL_GC_POP();
     return newmeth;
 }
@@ -1953,19 +1808,6 @@ static void recache_method(
     // check each cache this might be present in, and update it there
     // TODO: should/how do we check min/max valid on the previous entry before updating to newmeth?
     int orig_in_cache = 0;
-    if (mc && tt != NULL) {
-        jl_typemap_entry_t *entry = lookup_leafcache(jl_atomic_load_relaxed(&mc->leafcache), (jl_value_t*)tt, world);
-        if (entry) {
-            jl_gc_write_atomic(entry, *(_Atomic(jl_method_instance_t*)*)&entry->func.linfo,
-                   jl_method_instance_t, newmeth, release);
-            orig_in_cache = 1;
-            if (jl_egal((jl_value_t*)tt, (jl_value_t*)newmeth->specTypes) &&
-                !has_concrete_type_slot(definition, tt)) {
-                if (mc) JL_UNLOCK(&mc->writelock);
-                return; // cache entry already sufficient
-            }
-        }
-    }
     { // scope block
         struct jl_typemap_assoc search = {tt ? (jl_value_t*)tt : compilationsig, world, NULL};
         assert(cache);
@@ -1997,7 +1839,7 @@ static void recache_method(
         cache_with_orig = 1;
     if (cache_with_orig && (orig_in_cache || tt == NULL)) {
         if (mc) JL_UNLOCK(&mc->writelock);
-        return; // leafcache entry alone is sufficient (or no orig tt to cache with)
+        return; // the entry for `tt` alone is sufficient (or no orig tt to cache with)
     }
 
     jl_value_t *matches = NULL;
@@ -2080,13 +1922,13 @@ static void recache_method(
             if (orig_in_cache || tt == NULL) {
                 if (mc) JL_UNLOCK(&mc->writelock);
                 JL_GC_POP();
-                return; // leafcache entry alone is sufficient (or no orig tt to cache with)
+                return; // the entry for `tt` alone is sufficient (or no orig tt to cache with)
             }
         }
     }
 
-    cache_insert(mt, mc, cache, parent, definition, tt, min_valid, max_valid, current_world, (jl_tupletype_t*)cachett,
-        guardsigs, newmeth, !cache_with_orig, offs);
+    cache_insert(mc, cache, parent, definition, min_valid, max_valid, current_world, (jl_tupletype_t*)cachett,
+        guardsigs, newmeth, offs);
     JL_GC_POP();
     return;
 }
@@ -2219,9 +2061,7 @@ static jl_method_instance_t *jl_mt_assoc_by_type(
     jl_methtable_t *mt, jl_methcache_t *mc JL_PROPAGATES_ROOT, jl_datatype_t *tt, size_t world) JL_CANSAFEPOINT
 {
     size_t cache_insert_generation = jl_method_cache_insert_generation_load();
-    jl_typemap_entry_t *entry = mt_find_cache_entry(&mc->cache,
-         tt->isdispatchtuple ? &mc->leafcache : NULL,
-         tt, world, jl_cachearg_offset());
+    jl_typemap_entry_t *entry = mt_find_cache_entry(&mc->cache, tt, world, jl_cachearg_offset());
     if (entry)
         return typemap_entry_linfo(entry);
     assert(tt->isdispatchtuple || tt->hasfreetypevars);
@@ -2233,9 +2073,7 @@ static jl_method_instance_t *jl_mt_assoc_by_type(
     // lock-free probe above.
     int tt_known_absent = jl_method_cache_insert_generation_load() == cache_insert_generation;
     if (!tt_known_absent) {
-        entry = mt_find_cache_entry(&mc->cache,
-         tt->isdispatchtuple ? &mc->leafcache : NULL,
-         tt, world, jl_cachearg_offset());
+        entry = mt_find_cache_entry(&mc->cache, tt, world, jl_cachearg_offset());
         if (entry)
             mi = typemap_entry_linfo(entry);
     }
@@ -3080,23 +2918,6 @@ static void invalidate_mt_cache_shadowed(jl_methcache_t *mc, jl_value_t *type, j
     JL_GC_POP();
 }
 
-// End the validity of every entry in the leafcache at `max_world`, and empty it.
-static void invalidate_leafcache(jl_methcache_t *mc, size_t max_world) JL_NOTSAFEPOINT
-{
-    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-    size_t i, l = leafcache->length;
-    for (i = 1; i < l; i++) { // entries are dense from slot 1 (slot 0 is the index)
-        jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
-        if (entry) {
-            while (entry != jl_nothing) {
-                jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
-                entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
-            }
-        }
-    }
-    jl_gc_write_atomic(mc, mc->leafcache, jl_genericmemory_t, (jl_genericmemory_t*)jl_an_empty_memory_any, relaxed);
-}
-
 // Apply the dispatch cache invalidations that methods activated together in one world
 // recorded instead of applying.
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT
@@ -3115,7 +2936,6 @@ void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world)
             ;
         invalidate_mt_cache_shadowed(mc, type, &pairs[2 * i], j - i, 2, max_world);
     }
-    invalidate_leafcache(mc, max_world);
     JL_UNLOCK(&mc->writelock);
 }
 
@@ -3158,17 +2978,6 @@ static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEP
     // it, and the walk may end early, leaving a deleted method to be called still.
     JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), disable_mt_cache, env0);
-    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-    size_t i, l = leafcache->length;
-    for (i = 1; i < l; i++) { // entries are dense from slot 1 (slot 0 is the index)
-        jl_typemap_entry_t *oldentry = (jl_typemap_entry_t*)jl_genericmemory_ptr_ref(leafcache, i);
-        if (oldentry) {
-            while ((jl_value_t*)oldentry != jl_nothing) {
-                disable_mt_cache(oldentry, env0);
-                oldentry = jl_atomic_load_relaxed(&oldentry->next);
-            }
-        }
-    }
     JL_UNLOCK(&mc->writelock);
 }
 
@@ -4055,9 +3864,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
             }
         }
         else {
-            // drop leafcache and search mc->cache and drop anything that might overlap with the new method
             invalidate_mt_cache_shadowed(mc, type, jl_array_ptr_data(oldmi), jl_array_nrows(oldmi), 1, max_world);
-            invalidate_leafcache(mc, max_world);
         }
     }
     JL_UNLOCK(&mc->writelock);
@@ -4132,11 +3939,6 @@ void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_method_error(jl_value_t *f, jl_valu
 jl_tupletype_t *arg_type_tuple(jl_value_t *arg1, jl_value_t **args, size_t nargs)
 {
     return jl_inst_arg_tuple_type(arg1, args, nargs, 1);
-}
-
-static jl_tupletype_t *lookup_arg_type_tuple(jl_value_t *arg1 JL_PROPAGATES_ROOT, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
-{
-    return jl_lookup_arg_tuple_type(arg1, args, nargs, 1);
 }
 
 // hook provided for caching-enhanced fast method instance lookup
@@ -4476,19 +4278,6 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         if (unspecialized == NULL)
             continue;
         invalidate_mt_cache_shadowed(mc, mi->specTypes, (jl_value_t**)&unspecialized, 1, 1, 0);
-        jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-        size_t i, l = leafcache->length;
-        for (i = 1; i < l; i++) { // entries are dense from slot 1 (slot 0 is the index)
-            jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
-            if (entry) {
-                while (entry != jl_nothing) {
-                    jl_method_instance_t *cacheli = typemap_entry_linfo((jl_typemap_entry_t*)entry);
-                    if (cacheli == unspecialized)
-                        jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, 0);
-                    entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
-                }
-            }
-        }
     }
     JL_UNLOCK(&mc->writelock);
 }
@@ -5283,103 +5072,159 @@ STATIC_INLINE int sig_match_fast(jl_value_t *arg1t, jl_value_t **args, jl_value_
     return 1;
 }
 
+// Like `sig_match_fast`, but also matching a type value to a `TypeEgal{T}` slot (which
+// `sig_match_fast` never matches, since no value has the type `TypeEgal{T}`), and the
+// arguments past `nfixed` to the element of the trailing unbound `Vararg`
+STATIC_INLINE int sig_match_fast_type(jl_value_t *F, jl_value_t **args, jl_value_t **sig, size_t nfixed, size_t n) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *decl = i < nfixed ? sig[i] : jl_unwrap_vararg(sig[nfixed]);
+        jl_value_t *a = i == 0 ? F : args[i - 1];
+        if (jl_is_typeegal(decl) ? !typeegal_match(jl_typeegal_T(decl), a) : jl_typeof(a) != decl)
+            return 0;
+    }
+    return 1;
+}
+
+// Whether `entry` can go in the call-site cache, which matches only by pointer comparison
+// (`isleafsig`), and `TypeEgal{T}` slots and a `Vararg` tail by egality (`isegalsig`): 0 for
+// any other, since rejecting one there would cost an `isa` on every probe of its slot, while the
+// typemap already splits those by typename; else 2 for one with a `TypeEgal{T}` slot, whose
+// callee then keys the cache by type values, and 1 for one without.
+static int call_cache_admissible(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
+{
+    if (entry->guardsigs != jl_emptysvec)
+        return 0;
+    if (entry->isleafsig)
+        return 1;
+    if (!entry->isegalsig)
+        return 0;
+    if (!entry->va)
+        return 2;
+    jl_svec_t *sig = entry->sig->parameters;
+    for (size_t i = 0, l = jl_svec_len(sig); i < l; i++) {
+        jl_value_t *decl = jl_svecref(sig, i);
+        if (jl_is_typeegal(i == l - 1 ? jl_unwrap_vararg(decl) : decl))
+            return 2;
+    }
+    return 1;
+}
+
 _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
 static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 #ifdef JL_GF_PROFILE
 size_t ncalls;
 void call_cache_stats()
 {
-    int pick_which_stat[4] = {0, 0, 0, 0};
     int i, count = 0;
     for (i = 0; i < N_CALL_CACHE; i++) {
         if (jl_atomic_load_relaxed(&call_cache[i]))
             count++;
-        ++pick_which_stat[jl_atomic_load_relaxed(&pick_which[i]) & 3];
     }
-    jl_safe_printf("cache occupied: %d / %d; pick_which stats: {%d, %d, %d, %d}\n",
-            count, N_CALL_CACHE,
-            pick_which_stat[0], pick_which_stat[1], pick_which_stat[2], pick_which_stat[3]);
+    jl_safe_printf("cache occupied: %d / %d\n", count, N_CALL_CACHE);
 }
 #endif
 
-// compute the entry hashes
-// use different parts of the value
-// so that a collision across all of
-// them is less likely
-STATIC_INLINE void call_cache_indices(uint32_t callsite, uint32_t cache_idx[4]) JL_NOTSAFEPOINT
+// a call site's three slots, from different parts of its hash, so that a collision
+// across all of them is less likely
+FORCE_INLINE void call_cache_indices(uint32_t callsite, uint32_t cache_idx[3]) JL_NOTSAFEPOINT
 {
     cache_idx[0] = (callsite) & (N_CALL_CACHE - 1);
     cache_idx[1] = (callsite >> 8) & (N_CALL_CACHE - 1);
     cache_idx[2] = (callsite >> 16) & (N_CALL_CACHE - 1);
-    cache_idx[3] = (callsite >> 24 | callsite << 8) & (N_CALL_CACHE - 1);
+}
+
+// Besides its call site's three slots, a call may find its entry in one slot keyed by the
+// callee alone (for a callee that mostly has one entry, from any site) and in two keyed by the
+// callee and its first few arguments (for a site cycling through more types than its slots
+// hold). A value's key is its type, or, for a callee whose entries can have a `TypeEgal{T}`
+// slot, a type value itself. `nargs` includes F.
+#define CALL_CACHE_HASH_ARGS 3
+FORCE_INLINE uintptr_t call_cache_key(jl_value_t *a, int typevalues) JL_NOTSAFEPOINT
+{
+    return typevalues && jl_is_type(a) ? (uintptr_t)a : (uintptr_t)jl_typeof(a);
+}
+
+FORCE_INLINE uint32_t call_cache_callee_index(jl_value_t *F, int typevalues) JL_NOTSAFEPOINT
+{
+    uint64_t h = (uint64_t)call_cache_key(F, typevalues) * 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(h >> 40) & (N_CALL_CACHE - 1);
+}
+
+FORCE_INLINE void call_cache_type_indices(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+                                          int typevalues, uint32_t cache_idx[2]) JL_NOTSAFEPOINT
+{
+    const uint64_t k = 0x9e3779b97f4a7c15ull;
+    uint64_t h = ((uint64_t)call_cache_key(F, typevalues) ^ nargs) * k;
+    uint32_t i, n = nargs - 1 < CALL_CACHE_HASH_ARGS ? nargs - 1 : CALL_CACHE_HASH_ARGS;
+    for (i = 0; i < n; i++)
+        h = (h ^ call_cache_key(args[i], typevalues)) * k;
+    uint32_t x = (uint32_t)(h >> 32);
+    cache_idx[0] = x & (N_CALL_CACHE - 1);
+    cache_idx[1] = (x >> 16) & (N_CALL_CACHE - 1);
 }
 
 // The lookup beyond the call-site cache, kept out of line so that the frame of
 // every dynamic call (`jl_apply_generic`) stays small
 static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                             uint32_t callsite, size_t world, int for_call,
-                                                             jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                             uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
     // recomputed rather than passed in: taking the address of the caller's array
     // would put it on the stack and add a stack-protector check to `jl_apply_generic`
-    uint32_t cache_idx[4];
+    uint32_t cache_idx[3];
     call_cache_indices(callsite, cache_idx);
-    jl_value_t *FT = jl_typeof(F);
     jl_typemap_entry_t *entry = NULL;
     jl_tupletype_t *tt = NULL;
     int64_t last_alloc = 0;
     // if no method was found in the associative cache, check the full cache
     JL_TIMING(METHOD_LOOKUP_FAST, METHOD_LOOKUP_FAST);
     jl_methcache_t *mc = jl_method_table->cache;
-    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-    int cache_entry_count = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->name->cache_entry_count);
-    if (leafcache != (jl_genericmemory_t*)jl_an_empty_memory_any && (cache_entry_count == 0 || cache_entry_count >= 8)) {
-        // hashing args is expensive, but so do that only if looking at mc->cache is probably even more expensive
-        tt = lookup_arg_type_tuple(F, args, nargs);
-        // lookup_arg_type_tuple can reach a safepoint (via jl_types_equal),
-        // so mc->leafcache may have been replaced and the old one freed
-        if (tt != NULL) {
-            leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-            entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
-        }
-    }
+    // the lookup can reach a safepoint, and another thread may replace
+    // mc->cache (via Base.drop_all_caches), so keep the root rooted
+    jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
+    JL_GC_PUSH1(&cache);
+    entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
+    JL_GC_POP();
     if (entry == NULL) {
-        // the lookup can reach a safepoint, and another thread may replace
-        // mc->cache (via Base.drop_all_caches), so keep the root rooted
-        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache);
-        JL_GC_PUSH1(&cache);
-        entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
-        JL_GC_POP();
-        if (entry == NULL) {
-            last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
-            if (tt == NULL) {
-                tt = arg_type_tuple(F, args, nargs);
-                // arg_type_tuple can allocate and hit a safepoint; a GC there may
-                // grow/replace mc->leafcache, freeing the memory `leafcache` still
-                // points at. Reload before dereferencing it in lookup_leafcache.
-                leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-                entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
-            }
-        }
+        last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
+        tt = arg_type_tuple(F, args, nargs);
     }
-    if (entry != NULL && entry->isleafsig && entry->guardsigs == jl_emptysvec) {
+    int admissible = entry != NULL ? call_cache_admissible(entry) : 0;
+    if (admissible == 2) {
+        // (a builtin's entry is never admitted, and its hint holds an index instead)
+        jl_datatype_t *ft = (jl_datatype_t*)jl_typeof(F);
+        uint8_t hint = jl_atomic_load_relaxed(&ft->dispatch_hint);
+        if (!(hint & (DISPATCH_HINT_TYPE_VALUES | DISPATCH_HINT_BUILTIN)))
+            jl_atomic_store_relaxed(&ft->dispatch_hint, hint | DISPATCH_HINT_TYPE_VALUES);
+    }
+    if (admissible) {
         // put the entry into the cache if it's valid for a leafsig lookup,
         // using pick_which to slightly randomize where it ends up
         // (intentionally not atomically synchronized, since we're just using it for randomness)
         // TODO: use the thread's `cong` instead as a source of randomness
-        int which = jl_atomic_load_relaxed(&pick_which[cache_idx[0]]) + 1;
+        uint8_t which = jl_atomic_load_relaxed(&pick_which[cache_idx[0]]) + 1;
         jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
-        jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
+        jl_atomic_store_release(&call_cache[cache_idx[which % 3]], entry);
+        // and in the callee's slot, and for a fixed-length entry in one of the two slots by
+        // type (whose hash has the argument count, so calls of other lengths never look there)
+        uint32_t type_idx[2];
+        uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)jl_typeof(F))->dispatch_hint);
+        int typevalues = hint & DISPATCH_HINT_TYPE_VALUES;
+        jl_atomic_store_release(&call_cache[call_cache_callee_index(F, typevalues)], entry);
+        if (!entry->va) {
+            call_cache_type_indices(F, args, nargs, typevalues, type_idx);
+            which = jl_atomic_load_relaxed(&pick_which[type_idx[0]]) + 1;
+            jl_atomic_store_relaxed(&pick_which[type_idx[0]], which);
+            jl_atomic_store_release(&call_cache[type_idx[which & 1]], entry);
+        }
     }
 
     jl_method_instance_t *mfunc;
     if (entry) {
         mfunc = typemap_entry_linfo(entry);
         // mfunc was found in slow path, so log --trace-dispatch
-        if (for_call && record_dispatch_statement_on_first_dispatch(mfunc))
-            entry = NULL; // not rooted
-        if (entry_out)
-            *entry_out = entry;
+        if (for_call)
+            record_dispatch_statement_on_first_dispatch(mfunc);
     }
     else {
         assert(tt);
@@ -5405,9 +5250,9 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     return mfunc;
 }
 
+// Returns NULL, for a call (`for_call`), when F is a builtin: see `call_builtin`
 STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                       uint32_t callsite, size_t world, int for_call,
-                                                       jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                       uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
 #ifdef JL_GF_PROFILE
     ncalls++;
@@ -5430,19 +5275,32 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
       if no generic match, use the concrete one even if inexact
       otherwise instantiate the generic method and use it
     */
-    uint32_t cache_idx[4];
-    call_cache_indices(callsite, cache_idx);
     jl_typemap_entry_t *entry;
     jl_method_instance_t *mfunc;
+    uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->dispatch_hint);
+    int typevalues; // (a builtin's hint holds an index instead)
+    if (__unlikely(hint & DISPATCH_HINT_BUILTIN)) {
+        if (for_call) {
+#ifdef JL_TRACE
+            if (traceen)
+                jl_printf(JL_STDOUT, " (builtin)\n");
+#endif
+            return NULL;
+        }
+        goto lookup;
+    }
+    typevalues = hint & DISPATCH_HINT_TYPE_VALUES;
+    uint32_t cache_idx[4];
+    call_cache_indices(callsite, cache_idx);
     // check each cache entry to see if it matches
-    //#pragma unroll
-    //for (i = 0; i < 4; i++) {
-    //    LOOP_BODY(i);
-    //}
 #define LOOP_BODY(_i) do { \
             entry = jl_atomic_load_relaxed(&call_cache[cache_idx[_i]]); \
-            if (entry && nargs == jl_svec_len(entry->sig->parameters) && \
-                sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) && \
+            if (entry && (nargs == jl_svec_len(entry->sig->parameters) || \
+                          (entry->va && nargs + 1 >= jl_svec_len(entry->sig->parameters))) && \
+                (entry->isleafsig ? \
+                    sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) : \
+                    sig_match_fast_type(F, args, jl_svec_data(entry->sig->parameters), \
+                                        jl_svec_len(entry->sig->parameters) - entry->va, nargs)) && \
                 world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) { \
                 goto have_entry; \
             } \
@@ -5450,14 +5308,17 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
     LOOP_BODY(0);
     LOOP_BODY(1);
     LOOP_BODY(2);
+    cache_idx[3] = call_cache_callee_index(F, typevalues);
     LOOP_BODY(3);
+    call_cache_type_indices(F, args, nargs, typevalues, cache_idx);
+    LOOP_BODY(0);
+    LOOP_BODY(1);
 #undef LOOP_BODY
-    mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
+lookup:
+    mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call);
     goto done;
 have_entry:
     mfunc = typemap_entry_linfo(entry);
-    if (entry_out)
-        *entry_out = entry;
 done:
 
 #ifdef JL_TRACE
@@ -5473,7 +5334,16 @@ jl_method_instance_t *jl_apply_lookup(jl_value_t **args, size_t nargs, size_t wo
 {
     assert(nargs);
     return jl_lookup_generic_(args[0], &args[1], nargs - 1,
-            jl_int32hash_fast(jl_return_address()), world, 0, NULL);
+            jl_int32hash_fast(jl_return_address()), world, 0);
+}
+
+// A builtin needs no dispatch: no method can be added to one (see `jl_method_def`), and its
+// method is valid from the first world on, so its `DataType` holds the index of the function to call.
+static NOINLINE jl_value_t *call_builtin(jl_value_t *F, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
+{
+    uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)jl_typeof(F))->dispatch_hint);
+    assert(hint & DISPATCH_HINT_BUILTIN);
+    return verify_type(jl_builtin_f_addrs[hint & ~DISPATCH_HINT_BUILTIN](F, args, nargs));
 }
 
 JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint32_t nargs)
@@ -5481,7 +5351,9 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint
     size_t world = jl_current_task->world_age;
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
                                                      jl_int32hash_fast(jl_return_address()),
-                                                     world, 1, NULL);
+                                                     world, 1);
+    if (__unlikely(mfunc == NULL))
+        return call_builtin(F, args, nargs);
     JL_GC_PROMISE_ROOTED(mfunc);
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
@@ -5491,75 +5363,9 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint
 jl_value_t *jl_apply_generic_site(jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite)
 {
     size_t world = jl_current_task->world_age;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, NULL);
-    JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
-}
-
-// What a call site's cache matches an argument on: its type, or TypeEgal{T} for an argument
-// that is the type T, on whose value dispatch can depend (NULL for a T with free typevars,
-// which is not cached). No argument has a TypeEgal{T} as its type, so the two cannot be confused.
-static jl_value_t *site_key(jl_value_t *a) JL_CANSAFEPOINT
-{
-    jl_value_t *t = jl_typeof(a);
-    if (!jl_is_kind(t))
-        return t;
-    return jl_has_free_typevars(a) ? NULL : jl_wrap_TypeEgal(a);
-}
-
-STATIC_INLINE int site_key_matches(jl_value_t *k, jl_value_t *a) JL_NOTSAFEPOINT
-{
-    return jl_typeof(a) == k || (jl_is_typeegal(k) && jl_egal(jl_typeegal_T(k), a));
-}
-
-// jl_apply_generic for an interpreted call site with a cache of one dispatch, `sites[i]`:
-// svec(typemap entry, key of F, key of each argument), or NULL. A hit costs a comparison
-// per argument and a world check; on a miss the call is dispatched as usual, and replaces
-// what the site holds when its lookup found a method cache entry.
-jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                    jl_genericmemory_t *sites, size_t i, uint32_t callsite,
-                                    size_t world)
-{
-    _Atomic(jl_value_t*) *slot = &((_Atomic(jl_value_t*)*)jl_genericmemory_ptr_data(sites))[i];
-    jl_svec_t *site = (jl_svec_t*)jl_atomic_load_acquire(slot);
-    // (the interpreter keeps other things at a site, which are never a typemap entry)
-    if (site != NULL && jl_svec_len(site) == nargs + 2 && site_key_matches(jl_svecref(site, 1), F) &&
-            jl_typetagis(jl_svecref(site, 0), jl_typemap_entry_type)) {
-        uint32_t j;
-        for (j = 0; j < nargs; j++) {
-            if (!site_key_matches(jl_svecref(site, j + 2), args[j]))
-                break;
-        }
-        jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_svecref(site, 0);
-        if (j == nargs && world >= jl_atomic_load_relaxed(&entry->min_world) &&
-                world <= jl_atomic_load_relaxed(&entry->max_world)) {
-            jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
-            // owned by its method, not by `site`, which another thread may replace
-            JL_GC_PROMISE_ROOTED(mfunc);
-            return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
-        }
-    }
-    jl_typemap_entry_t *entry = NULL;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, &entry);
-    if (entry != NULL) {
-        jl_value_t *k = NULL;
-        site = NULL;
-        JL_GC_PUSH4(&entry, &mfunc, &site, &k);
-        site = jl_alloc_svec(nargs + 2);
-        jl_svecset(site, 0, (jl_value_t*)entry);
-        uint32_t j;
-        for (j = 0; j <= nargs; j++) {
-            k = site_key(j == 0 ? F : args[j - 1]);
-            if (k == NULL)
-                break;
-            jl_svecset(site, j + 1, k);
-        }
-        if (j > nargs) {
-            jl_atomic_store_release(slot, (jl_value_t*)site);
-            jl_gc_wb(sites, slot, site);
-        }
-        JL_GC_POP();
-    }
+    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1);
+    if (__unlikely(mfunc == NULL))
+        return call_builtin(F, args, nargs);
     JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
@@ -6350,44 +6156,7 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
     JL_GC_PUSH6(&env.t, &env.matc, &env.match.env, &search.env, &env.match.ti, &isect2);
 
     if (mc) {
-        // first check the leaf cache if the type might have been put in there
-        if (((jl_datatype_t*)unw)->isdispatchtuple) {
-            jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-            jl_typemap_entry_t *entry = lookup_leafcache(leafcache, (jl_value_t*)type, world);
-            if (entry) {
-                // leafcache found a match, construct the MethodMatch by computing the effective
-                // types + sparams and the world bounds
-                // (`entry` is not rooted, and the leafcache may be emptied at any safepoint below)
-                jl_method_instance_t *mi = typemap_entry_linfo(entry);
-                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
-                jl_method_t *meth = mi->def.method;
-                if (!jl_is_unionall(meth->sig)) {
-                    env.match.env = jl_emptysvec;
-                    env.match.ti = unw;
-                }
-                else if (jl_egal((jl_value_t*)type, mi->specTypes)) {
-                    env.match.env = mi->sparam_vals;
-                    env.match.ti = mi->specTypes;
-                }
-                else {
-                    // this just calls jl_subtype_env (since we know that `type <: meth->sig` by transitivity)
-                    env.match.ti = jl_type_intersection_env((jl_value_t*)type, (jl_value_t*)meth->sig, &env.match.env);
-                }
-                env.matc = make_method_match((jl_tupletype_t*)env.match.ti,
-                    env.match.env, meth, 1);
-                env.t = (jl_value_t*)jl_alloc_vec_any(1);
-                jl_array_ptr_set(env.t, 0, env.matc);
-                if (*min_valid < min_world)
-                    *min_valid = min_world;
-                if (*max_valid > max_world)
-                    *max_valid = max_world;
-                JL_GC_POP();
-                return env.t;
-            }
-        }
-
-        // then check the full cache if it seems profitable
+        // first check the cache, for a dispatch tuple
         if (((jl_datatype_t*)unw)->isdispatchtuple) {
             // the lookup can reach a safepoint, and another thread may replace
             // mc->cache (via Base.drop_all_caches), so keep the root rooted
@@ -6395,18 +6164,25 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
             JL_GC_PUSH1(&cache);
             jl_typemap_entry_t *entry = jl_typemap_assoc_by_type(cache, &search, jl_cachearg_offset(), /*subtype*/1);
             JL_GC_POP();
-            if (entry && (((jl_datatype_t*)unw)->isdispatchtuple || entry->guardsigs == jl_emptysvec)) {
-                // full cache found a match, construct the MethodMatch by computing the effective
+            if (entry) {
+                // found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds
                 jl_method_instance_t *mi = typemap_entry_linfo(entry);
                 jl_method_t *meth = mi->def.method;
                 size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                // only return this if it appears min_would is fully computed, otherwise do the full lookup to compute min_world exactly
-                if (min_world == jl_atomic_load_relaxed(&meth->primary_world)) {
+                // the world bounds of an entry for exactly `type` were computed for it, but only
+                // return another if it appears min_world is fully computed, otherwise do the full
+                // lookup to compute min_world exactly
+                int exact = jl_egal((jl_value_t*)entry->sig, (jl_value_t*)type);
+                if (exact || min_world == jl_atomic_load_relaxed(&meth->primary_world)) {
                     size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
-                    if (!jl_is_unionall(meth->sig) && ((jl_datatype_t*)unw)->isdispatchtuple) {
+                    if (!jl_is_unionall(meth->sig)) {
                         env.match.env = jl_emptysvec;
                         env.match.ti = unw;
+                    }
+                    else if (exact && jl_egal((jl_value_t*)type, mi->specTypes)) {
+                        env.match.env = mi->sparam_vals;
+                        env.match.ti = mi->specTypes;
                     }
                     else {
                         // this just calls jl_subtype_env (since we know that `type <: meth->sig` by transitivity)
