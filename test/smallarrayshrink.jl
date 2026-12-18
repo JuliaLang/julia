@@ -4,8 +4,8 @@
         @test x[2] == 2
         @test x[3] == 3
         @test x[4] == 4
-        @test ccall(:jl_array_size, Int, (Any, UInt), x, 0) == size
-        @test ccall(:jl_array_size, Int, (Any, UInt), x, 1) == capacity
+        @test ccall(:jl_array_size, Csize_t, (Any, Cint), x, 0) == size
+        @test ccall(:jl_array_size, Csize_t, (Any, Cint), x, 1) == capacity
     end
     for hint_size = [10000, 1000000]
         x = [1, 2, 3, 4]
