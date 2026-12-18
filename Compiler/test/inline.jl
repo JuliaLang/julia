@@ -167,8 +167,9 @@ end
 @testset "issue #19122: [no]inline of short func. def. with return type annotation" begin
     exf19122 = @macroexpand(@inline f19122()::Bool = true)
     exg19122 = @macroexpand(@noinline g19122()::Bool = true)
-    @test exf19122.args[2].args[1].args[1] === :inline
-    @test exg19122.args[2].args[1].args[1] === :noinline
+    firststmt(ex) = first(filter(x -> !(x isa LineNumberNode), ex.args[2].args))
+    @test firststmt(exf19122).args[1] === :inline
+    @test firststmt(exg19122).args[1] === :noinline
 
     @inline f19122()::Bool = true
     @noinline g19122()::Bool = true

@@ -56,6 +56,7 @@ _include("closure_conversion.jl")
 _include("linear_ir.jl")
 _include("runtime.jl")
 _include("syntax_macros.jl")
+_include("macroexpand_legacyscope.jl")
 
 _include("eval.jl")
 _include("compat.jl")
