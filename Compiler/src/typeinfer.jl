@@ -685,8 +685,10 @@ end
 # collecting the code for the image does not infer it again. A cache without native
 # code stores it, or loading it means inferring them all again. Caches with native
 # code drop it on save (see should_store_source in staticdata.c).
+# A session that saves its code to the code cache keeps it for the same reason.
 keep_source_for_output(mi::MethodInstance) =
-    ccall(:jl_generating_output, Cint, ()) != 0 && isa_compileable_sig(mi)
+    (ccall(:jl_generating_output, Cint, ()) != 0 || ccall(:jl_saving_live_image, Cint, ()) != 0) &&
+    isa_compileable_sig(mi)
 
 function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInfo,
                                  ipo_effects::Effects)
@@ -2547,6 +2549,17 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
                 continue
             end
         end
+        # an earlier session may have left its object in the code cache
+        load_shortcut_code!(interp, callee)
+        let calls = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
+            if calls !== nothing
+                markinspected!(workqueue, callee)
+                for i = 1:3:length(calls::Vector{Any})
+                    push!(workqueue, calls[i]::CodeInstance)
+                end
+                continue
+            end
+        end
         src = ci_get_source(interp, callee)
         if !isa(src, CodeInfo)
             newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
@@ -2632,9 +2645,36 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
     end
 end
 
+# Load the saved code that a recorded way of compiling `ci` links to, if it isn't loaded yet
+function load_shortcut_code!(interp::AbstractInterpreter, ci::CodeInstance)
+    f = cache_miss[]
+    f === nothing && return
+    r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
+    if !(r isa SimpleVector)
+        ci.owner === nothing && f(get_ci_mi(ci), true)::Bool || return
+        r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
+        r isa SimpleVector || return
+    end
+    cache = code_cache(interp)
+    for (k, step) in ((2, 4), (3, 3), (4, 2), (5, 3))
+        list = r[k]::Vector{Any}
+        for i = 1:step:length(list)
+            x = list[i]
+            x isa CodeInstance && get(cache, get_ci_mi(x), nothing)
+        end
+    end
+    nothing
+end
+
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
     mi2 = ccall(:jl_normalize_to_compilable_mi, Any, (Any,), mi)::MethodInstance
-    ci = typeinf_ext(interp, mi2, source_mode)
+    # code loaded from the code cache may have an object, which then needs no source
+    ci = source_mode == SOURCE_MODE_ABI ? find_typeinf_cached_ci(interp, mi2,
+        WorldRange(get_inference_world(interp)), SOURCE_MODE_NOT_REQUIRED) : nothing
+    if !(ci isa CodeInstance && !ci_has_invoke(ci) && ci.owner === nothing &&
+         !ci_meets_requirement(interp, ci, source_mode))
+        ci = typeinf_ext(interp, mi2, source_mode)
+    end
     ci = add_codeinsts_to_jit!(interp, ci, source_mode)
     return ci
 end

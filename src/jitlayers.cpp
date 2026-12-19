@@ -26,6 +26,7 @@
 #include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/FormattedStream.h>
@@ -1073,6 +1074,111 @@ public:
 };
 } // namespace anonymous
 
+// While a session saves its code to the code cache, it records the object key and linker info
+// of each batch it compiles. A later session that loads that code links the object without
+// emitting the IR. Each record is
+// svec(key, [ci, api, invoke, specptr]..., [ci, api, name]..., [value, name]..., [ci, api, got]...)
+static std::atomic<jl_array_t *> ShortcutRecords JL_GLOBALLY_ROOTED{nullptr}; // rooted by Base
+static jl_mutex_t ShortcutRecordsLock; // held to push to ShortcutRecords
+// the records of the images this session loaded, by the MethodInstances they define code for
+static std::mutex ShortcutsMutex;
+static DenseMap<jl_method_instance_t *, jl_svec_t *> Shortcuts; // in images, so never freed
+
+// Whether M has a constant address. Such an address can differ in the next session.
+// No system maps anything in the first 64 KiB, so smaller integers are tags, not addresses.
+static bool hasConstantAddress(const Module &M) JL_NOTSAFEPOINT
+{
+    auto IsAddress = [](const Value *V) JL_NOTSAFEPOINT {
+        auto *CI = dyn_cast<ConstantInt>(V);
+        return CI && CI->getValue().uge(1 << 16);
+    };
+    SmallPtrSet<const Constant *, 16> Seen;
+    SmallVector<const Constant *, 16> Work;
+    auto Push = [&](const Value *V) JL_NOTSAFEPOINT {
+        auto *C = dyn_cast<Constant>(V);
+        if (C && !isa<GlobalValue>(C) && Seen.insert(C).second)
+            Work.push_back(C);
+    };
+    for (auto &G : M.globals())
+        if (G.hasInitializer())
+            Push(G.getInitializer());
+    for (auto &F : M) {
+        for (auto &I : instructions(F)) {
+            if (isa<IntToPtrInst>(I) && IsAddress(I.getOperand(0)))
+                return true;
+            for (auto &Op : I.operands())
+                Push(Op);
+        }
+    }
+    while (!Work.empty()) {
+        auto *C = Work.pop_back_val();
+        auto *CE = dyn_cast<ConstantExpr>(C);
+        if (CE && CE->getOpcode() == Instruction::IntToPtr && IsAddress(CE->getOperand(0)))
+            return true;
+        for (auto &Op : C->operands())
+            Push(Op);
+    }
+    return false;
+}
+
+static void pushInt32(jl_array_t *a, int32_t x) JL_CANSAFEPOINT
+{
+    jl_value_t *v = jl_box_int32(x);
+    JL_GC_PUSH1(&v);
+    jl_array_ptr_1d_push(a, v);
+    JL_GC_POP();
+}
+
+static void pushName(jl_array_t *a, const orc::SymbolStringPtr &S) JL_CANSAFEPOINT
+{
+    jl_value_t *v = S ? jl_pchar_to_string((*S).data(), (*S).size()) : jl_nothing;
+    JL_GC_PUSH1(&v);
+    jl_array_ptr_1d_push(a, v);
+    JL_GC_POP();
+}
+
+// GC-unsafe only
+static void recordShortcut(const ObjCache::Hash &Key, const jl_linker_info_t &Info) JL_CANSAFEPOINT
+{
+    jl_array_t *key = nullptr, *cis = nullptr, *calls = nullptr, *globals = nullptr, *gots = nullptr;
+    jl_array_t *records = nullptr;
+    jl_value_t *r = nullptr;
+    JL_GC_PUSH7(&key, &cis, &calls, &globals, &gots, &records, &r);
+    key = jl_alloc_array_1d(jl_array_uint8_type, Key.size());
+    memcpy(jl_array_data(key, uint8_t), Key.data(), Key.size());
+    cis = jl_alloc_vec_any(0);
+    for (auto &[CI, F] : Info.ci_funcs) {
+        jl_array_ptr_1d_push(cis, (jl_value_t *)CI);
+        pushInt32(cis, F.invoke_api);
+        pushName(cis, F.invoke);
+        pushName(cis, F.specptr);
+    }
+    calls = jl_alloc_vec_any(0);
+    for (auto &[Call, S] : Info.call_targets) {
+        jl_array_ptr_1d_push(calls, (jl_value_t *)Call.first);
+        pushInt32(calls, Call.second);
+        pushName(calls, S);
+    }
+    globals = jl_alloc_vec_any(0);
+    for (auto &[Addr, S] : Info.global_targets) {
+        jl_array_ptr_1d_push(globals, (jl_value_t *)Addr);
+        pushName(globals, S);
+    }
+    gots = jl_alloc_vec_any(0);
+    for (auto &[CI, API, S] : Info.deferred_gots) {
+        jl_array_ptr_1d_push(gots, (jl_value_t *)CI);
+        pushInt32(gots, API);
+        pushName(gots, S);
+    }
+    r = (jl_value_t *)jl_svec(5, key, cis, calls, globals, gots);
+    JL_LOCK(&ShortcutRecordsLock);
+    records = ShortcutRecords.load(std::memory_order_relaxed);
+    if (records)
+        jl_array_ptr_1d_push(records, r);
+    JL_UNLOCK(&ShortcutRecordsLock);
+    JL_GC_POP();
+}
+
 class JLMaterializationUnit : public orc::MaterializationUnit {
 public:
     // Must hold LinkerMutex when calling Create and until the
@@ -1106,21 +1212,25 @@ public:
 
         // Tell ORC about all the other definition in this module.  When
         // linker_info contains enough information to produce the full
-        // Interface, remove this.
-        auto SSP = JIT.getExecutionSession().getSymbolStringPool();
-        for (auto &G : Out.module->global_objects()) {
-            if (G.isDeclaration() || !G.hasExternalLinkage())
-                continue;
-            auto Flags = JITSymbolFlags::Exported;
-            if (isa<Function>(&G))
-                Flags |= JITSymbolFlags::Callable;
-            auto S = JIT.mangle(G.getName());
-            if (CISyms.contains(S))
-                continue;
-            Syms[S] = Flags;
+        // Interface, remove this. Code from the object cache has none, or it
+        // would not have been recorded.
+        bool OtherExports = false;
+        if (Out.module) {
+            for (auto &G : Out.module->global_objects()) {
+                if (G.isDeclaration() || !G.hasExternalLinkage())
+                    continue;
+                auto Flags = JITSymbolFlags::Exported;
+                if (isa<Function>(&G))
+                    Flags |= JITSymbolFlags::Callable;
+                auto S = JIT.mangle(G.getName());
+                if (CISyms.contains(S))
+                    continue;
+                Syms[S] = Flags;
+                OtherExports = true;
+            }
         }
 
-        return JLMaterializationUnit{JIT, OL, std::move(Out), std::move(I)};
+        return JLMaterializationUnit{JIT, OL, std::move(Out), std::move(I), OtherExports};
     }
 
     // During materialization: finalizers disabled, GC safe
@@ -1128,10 +1238,14 @@ public:
     {
         auto &ES = R->getExecutionSession();
 
-        std::unique_ptr<MemoryBuffer> Obj;
+        std::unique_ptr<MemoryBuffer> Obj = std::move(Out.object);
+        std::optional<ObjCache::Hash> Key;
+        bool Record = false;
         uint64_t start_time = jl_hrtime();
-        {
+        if (!Obj) {
+            jl_typeinf_timing_compiles();
             TimeTraceScope CompileScope("JIT Compile", Out.module->getModuleIdentifier());
+            Record = canRecordShortcut();
             // Embeds the optlevel, CPU, and features into the module, so they form part of
             // the cache key.
             selectOptLevel(*Out.module);
@@ -1151,7 +1265,7 @@ public:
             if (*JIT.get_dump_llvm_opt_stream())
                 Obj = Compile();
             else
-                Obj = JIT.OCache.get(*Out.module, Compile);
+                Obj = JIT.OCache.get(*Out.module, Compile, Record ? &Key : nullptr);
             if (!Obj) {
                 R->failMaterialization();
                 return;
@@ -1185,6 +1299,8 @@ public:
             JL_GC_PROMISE_ROOTED(CI);
             jl_do_dump_compile(CI, end_time - start_time);
         }
+        if (Key)
+            recordShortcut(*Key, *Out.linker_info);
         JIT.publishCIs(CIs);
         jl_gc_unsafe_leave(ct->ptls, gc_state);
 
@@ -1195,24 +1311,42 @@ public:
 
     StringRef getName() const override JL_NOTSAFEPOINT
     {
-        return Out.module->getName();
+        return Out.module ? Out.module->getName() : "code cache";
     }
 
     void discard(const JITDylib &JD, const SymbolStringPtr &Name) override {}
 
 protected:
     JLMaterializationUnit(JuliaOJIT &JIT, ObjectLinkingLayer &OL, jl_emitted_output_t Out,
-                          Interface I) JL_NOTSAFEPOINT : orc::MaterializationUnit(I),
-                                                         JIT(JIT),
-                                                         OL(OL),
-                                                         Out(std::move(Out))
+                          Interface I, bool OtherExports) JL_NOTSAFEPOINT
+        : orc::MaterializationUnit(I),
+          JIT(JIT),
+          OL(OL),
+          Out(std::move(Out)),
+          OtherExports(OtherExports)
     {
     }
 
 private:
+    // whether a later session may link the object from its key and the linker info alone;
+    // must run before optimizing
+    bool canRecordShortcut() JL_NOTSAFEPOINT
+    {
+        if (!ShortcutRecords.load(std::memory_order_relaxed) || OtherExports ||
+            Out.linker_info->ci_funcs.empty() || !Out.linker_info->coverage_counters.empty())
+            return false;
+        for (auto &[CI, _] : Out.linker_info->ci_funcs) {
+            jl_method_instance_t *MI = jl_get_ci_mi(CI);
+            if (!jl_is_method(MI->def.value) || MI->def.method->is_for_opaque_closure)
+                return false;
+        }
+        return !hasConstantAddress(*Out.module);
+    }
+
     JuliaOJIT &JIT;
     ObjectLinkingLayer &OL;
     jl_emitted_output_t Out;
+    bool OtherExports;
 };
 
 // x16, x17 (ip0, ip1) are the intra-procedure-call scratch registers
@@ -2303,6 +2437,7 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
 {
     JL_TIMING(LLVM_JIT, JIT_Total);
     ++ModulesAdded;
+    jl_typeinf_timing_compiles();
 #ifdef ENABLE_TIMINGS
     timing_print_module_names(JL_TIMING_DEFAULT_BLOCK, *O.module);
 #endif
@@ -2311,6 +2446,21 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
         JLMaterializationUnit::Create(*this, ObjectLayer, std::move(O)));
     ExitOnError check{"Failed to add objectfile to JIT!"};
     check(JD.define(MU, JD.getDefaultResourceTracker()));
+}
+
+bool JuliaOJIT::addCachedOutput(jl_emitted_output_t O)
+{
+    std::unique_lock Lock{LinkerMutex};
+    // linking aborts on a CodeInstance whose code the JIT didn't make (interpreted, or from an image)
+    for (auto &[CI, _] : O.linker_info->ci_funcs) {
+        if (jl_atomic_load_relaxed(&CI->invoke) && !CISymbols.contains(CI))
+            return false;
+    }
+    auto MU = std::make_unique<JLMaterializationUnit>(
+        JLMaterializationUnit::Create(*this, ObjectLayer, std::move(O)));
+    ExitOnError check{"Failed to add objectfile to JIT!"};
+    check(JD.define(MU, JD.getDefaultResourceTracker()));
+    return true;
 }
 
 orc::JITDylib& JuliaOJIT::createJITDylib(StringRef NamePrefix)
@@ -3134,6 +3284,223 @@ int jl_objcache_kv_put_impl(const char *ns, const uint8_t *key, size_t keylen,
                             const uint8_t *val, size_t vallen) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     return jl_ExecutionEngine->objCacheKVPut(ns, key, keylen, val, vallen);
+}
+
+extern "C" JL_DLLEXPORT_CODEGEN
+int jl_objcache_kv_put_sync_impl(const char *ns, const uint8_t *key, size_t keylen,
+                                 const uint8_t *val, size_t vallen, int check,
+                                 const uint8_t *old, size_t oldlen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCacheKVPutSync(ns, key, keylen, val, vallen, check, old, oldlen);
+}
+
+extern "C" JL_DLLEXPORT_CODEGEN
+int64_t jl_objcache_kv_atime_impl(const char *ns, const uint8_t *key,
+                                  size_t keylen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCacheKVATime(ns, key, keylen);
+}
+
+// restores the code cache image stored under key, read from the memory map;
+// returns nothing if it is missing or damaged
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_codecache_restore_impl(const char *ns, const uint8_t *key, size_t keylen,
+                                      jl_array_t *depmods, const char *name) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCacheKVView(ns, key, keylen,
+        [&](const uint8_t *val, size_t len) JL_CANSAFEPOINT -> jl_value_t * {
+            uint32_t crc;
+            if (len < sizeof(crc))
+                return jl_nothing;
+            len -= sizeof(crc);
+            memcpy(&crc, val + len, sizeof(crc));
+            if (jl_crc32c(0, (const char *)val, len) != crc)
+                return jl_nothing;
+            return jl_restore_live_image((const char *)val, len, depmods, name);
+        });
+}
+
+// record each batch compiled from now on into `records`, or stop for `nothing`
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_codecache_record_impl(jl_value_t *records) JL_CANSAFEPOINT
+{
+    JL_LOCK(&ShortcutRecordsLock);
+    ShortcutRecords.store(jl_is_array(records) ? (jl_array_t *)records : nullptr,
+                          std::memory_order_relaxed);
+    JL_UNLOCK(&ShortcutRecordsLock);
+}
+
+static ObjCache::Hash codecacheEnvDigest() JL_NOTSAFEPOINT
+{
+    static ObjCache::Hash Digest = ObjCache::envDigest(jl_ExecutionEngine->getTargetCPU(),
+                                                       jl_ExecutionEngine->getTargetFeatureString());
+    return Digest;
+}
+
+// records are only used by sessions with the same digest
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_codecache_env_digest_impl(void) JL_CANSAFEPOINT
+{
+    auto Digest = codecacheEnvDigest();
+    jl_array_t *a = jl_alloc_array_1d(jl_array_uint8_type, Digest.size());
+    memcpy(jl_array_data(a, uint8_t), Digest.data(), Digest.size());
+    return (jl_value_t *)a;
+}
+
+// stash is [digest, records...], from an image
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_codecache_add_shortcuts_impl(jl_array_t *stash) JL_NOTSAFEPOINT
+{
+    size_t n = jl_array_nrows(stash);
+    if (n == 0)
+        return;
+    auto Digest = codecacheEnvDigest();
+    jl_value_t *d = jl_array_ptr_ref(stash, 0);
+    if (!jl_is_array(d) || jl_array_nrows((jl_array_t *)d) != Digest.size() ||
+        memcmp(jl_array_data((jl_array_t *)d, uint8_t), Digest.data(), Digest.size()) != 0)
+        return;
+    std::lock_guard Lock{ShortcutsMutex};
+    for (size_t i = 1; i < n; i++) {
+        jl_svec_t *r = (jl_svec_t *)jl_array_ptr_ref(stash, i);
+        jl_array_t *cis = (jl_array_t *)jl_svecref(r, 1);
+        for (size_t j = 0; j < jl_array_nrows(cis); j += 4)
+            Shortcuts.try_emplace(jl_get_ci_mi((jl_code_instance_t *)jl_array_ptr_ref(cis, j)), r);
+    }
+}
+
+// Whether `c` has the ABI and the edges of `ci`, so that the code compiled for one is valid for the other
+static bool sameABI(jl_code_instance_t *c, jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_value_t *edges = (jl_value_t *)jl_atomic_load_relaxed(&c->edges);
+    jl_value_t *edges2 = (jl_value_t *)jl_atomic_load_relaxed(&ci->edges);
+    return jl_egal(c->owner, ci->owner) && jl_egal(c->rettype, ci->rettype) &&
+        (c->rettype_const == NULL) == (ci->rettype_const == NULL) &&
+        (c->rettype_const == NULL || jl_egal(c->rettype_const, ci->rettype_const)) &&
+        edges && edges2 && jl_egal(edges, edges2);
+}
+
+// Whether `c` is saved code that is still valid
+static bool validSavedCI(jl_code_instance_t *c) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&c->max_world) == ~(size_t)0 && jl_object_in_image((jl_value_t *)c);
+}
+
+// The valid saved CodeInstance in the cache with the ABI of `ci`, which may be a copy from another
+// image. That is `target` if it is for the same method instance. Null if there is none, since
+// code inferred in this session may differ from what the record was compiled from.
+static jl_code_instance_t *resolveRecordedCI(jl_code_instance_t *ci, jl_code_instance_t *target) JL_NOTSAFEPOINT
+{
+    if (!validSavedCI(ci))
+        return NULL;
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    if (mi == jl_get_ci_mi(target))
+        return validSavedCI(target) && sameABI(target, ci) ? target : NULL;
+    jl_code_instance_t *found = NULL;
+    for (jl_code_instance_t *c = jl_atomic_load_relaxed(&mi->cache); c; c = jl_atomic_load_relaxed(&c->next)) {
+        if (c == ci)
+            return ci;
+        if (!found && validSavedCI(c) && sameABI(c, ci))
+            found = c;
+    }
+    return found;
+}
+
+// Replace the CodeInstances in every `stride`th element of `a` by those in the cache
+static bool resolveRecordedCIs(jl_array_t *a, size_t stride, jl_code_instance_t *target) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < jl_array_nrows(a); i += stride) {
+        jl_value_t *x = jl_array_ptr_ref(a, i);
+        if (!jl_is_code_instance(x))
+            continue;
+        jl_code_instance_t *c = resolveRecordedCI((jl_code_instance_t *)x, target);
+        if (!c)
+            return false;
+        jl_array_ptr_set(a, i, (jl_value_t *)c);
+    }
+    return true;
+}
+
+// How a session compiled `ci`, if it recorded that, or `nothing`
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_codecache_shortcut_impl(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    std::lock_guard Lock{ShortcutsMutex};
+    auto It = Shortcuts.find(jl_get_ci_mi(ci));
+    return It == Shortcuts.end() ? jl_nothing : (jl_value_t *)It->second;
+}
+
+// If a session recorded how it compiled `ci`, add that code to the JIT, from the object cache,
+// and return the calls it links to, as `[ci, api, name]...`. Returns `nothing` otherwise.
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_add_codeinst_from_cache_impl(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_svec_t *r;
+    jl_array_t *cis;
+    {
+        std::lock_guard Lock{ShortcutsMutex};
+        auto It = Shortcuts.find(jl_get_ci_mi(ci));
+        if (It == Shortcuts.end())
+            return jl_nothing;
+        r = It->second;
+        // whatever happens next, the record is tried once
+        cis = (jl_array_t *)jl_svecref(r, 1);
+        for (size_t i = 0; i < jl_array_nrows(cis); i += 4) {
+            auto Other = Shortcuts.find(jl_get_ci_mi((jl_code_instance_t *)jl_array_ptr_ref(cis, i)));
+            if (Other != Shortcuts.end() && Other->second == r)
+                Shortcuts.erase(Other);
+        }
+    }
+    // the record may refer to copies of code that another image holds
+    if (!resolveRecordedCIs(cis, 4, ci) || !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 2), 3, ci) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 3), 2, ci) ||
+        !resolveRecordedCIs((jl_array_t *)jl_svecref(r, 4), 3, ci))
+        return jl_nothing;
+    bool Found = false;
+    for (size_t i = 0; i < jl_array_nrows(cis); i += 4)
+        Found |= jl_array_ptr_ref(cis, i) == (jl_value_t *)ci;
+    if (!Found)
+        return jl_nothing;
+    jl_array_t *key = (jl_array_t *)jl_svecref(r, 0);
+    ObjCache::Hash Key;
+    if (jl_array_nrows(key) != Key.size())
+        return jl_nothing;
+    memcpy(Key.data(), jl_array_data(key, uint8_t), Key.size());
+    auto Obj = jl_ExecutionEngine->objCacheGetByKey(Key);
+    if (!Obj)
+        return jl_nothing; // evicted
+    auto &SSP = *jl_ExecutionEngine->getExecutionSession().getSymbolStringPool();
+    auto Name = [&](jl_value_t *s) JL_NOTSAFEPOINT {
+        return jl_is_string(s) ? SSP.intern(StringRef(jl_string_data(s), jl_string_len(s)))
+                               : orc::SymbolStringPtr();
+    };
+    auto Info = std::make_unique<jl_linker_info_t>();
+    for (size_t i = 0; i < jl_array_nrows(cis); i += 4) {
+        auto *CI = (jl_code_instance_t *)jl_array_ptr_ref(cis, i);
+        auto API = (jl_invoke_api_t)jl_unbox_int32(jl_array_ptr_ref(cis, i + 1));
+        Info->ci_funcs[CI] = {API, Name(jl_array_ptr_ref(cis, i + 2)),
+                              Name(jl_array_ptr_ref(cis, i + 3))};
+    }
+    jl_array_t *calls = (jl_array_t *)jl_svecref(r, 2);
+    for (size_t i = 0; i < jl_array_nrows(calls); i += 3) {
+        auto *CI = (jl_code_instance_t *)jl_array_ptr_ref(calls, i);
+        auto API = jl_unbox_int32(jl_array_ptr_ref(calls, i + 1));
+        Info->call_targets[{CI, API}] = Name(jl_array_ptr_ref(calls, i + 2));
+    }
+    jl_array_t *globals = (jl_array_t *)jl_svecref(r, 3);
+    for (size_t i = 0; i < jl_array_nrows(globals); i += 2)
+        Info->global_targets[jl_array_ptr_ref(globals, i)] = Name(jl_array_ptr_ref(globals, i + 1));
+    jl_array_t *gots = (jl_array_t *)jl_svecref(r, 4);
+    for (size_t i = 0; i < jl_array_nrows(gots); i += 3) {
+        auto *CI = (jl_code_instance_t *)jl_array_ptr_ref(gots, i);
+        auto API = (jl_invoke_api_t)jl_unbox_int32(jl_array_ptr_ref(gots, i + 1));
+        Info->deferred_gots.push_back({CI, API, Name(jl_array_ptr_ref(gots, i + 2))});
+    }
+    jl_emitted_output_t O;
+    O.linker_info = std::move(Info);
+    O.object = std::move(Obj);
+    if (!jl_ExecutionEngine->addCachedOutput(std::move(O)))
+        return jl_nothing;
+    return (jl_value_t *)calls;
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN

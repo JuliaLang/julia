@@ -2420,7 +2420,7 @@ JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
     jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
     if (src == NULL || !jl_is_string(src) || ci->owner != jl_nothing ||
             (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE) ||
-            jl_ir_inlining_cost(src) != UINT16_MAX || jl_generating_output() ||
+            jl_ir_inlining_cost(src) != UINT16_MAX || jl_generating_output() || jl_live_image_module ||
             jl_atomic_load_relaxed(&jl_type_infer_preserve_ir))
         return 0;
     return jl_atomic_cmpswap(&ci->inferred, &src, jl_nothing);
@@ -6495,7 +6495,7 @@ JL_DLLEXPORT uint64_t jl_typeinf_timing_begin(void)
     jl_task_t *ct = jl_current_task;
     if (ct->reentrant_timing & 1)
         return 0;
-    ct->reentrant_timing |= 1;
+    ct->reentrant_timing = (ct->reentrant_timing & ~0b10000u) | 1;
     return jl_hrtime();
 }
 
@@ -6505,7 +6505,7 @@ JL_DLLEXPORT void jl_typeinf_timing_end(uint64_t start, int is_recompile)
         return;
     jl_task_t *ct = jl_current_task;
     ct->reentrant_timing &= ~1u;
-    if (jl_atomic_load_relaxed(&jl_measure_compile_time_enabled)) {
+    if ((ct->reentrant_timing & 0b10000) && jl_atomic_load_relaxed(&jl_measure_compile_time_enabled)) {
         uint64_t inftime = jl_hrtime() - start;
         jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, inftime);
         if (is_recompile) {

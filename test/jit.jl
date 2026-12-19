@@ -535,6 +535,229 @@ end
     end
 end
 
+# Once the file has its full size, its free pages are scattered. Large values must still fit.
+@testset "object-cache large values in a full database" begin
+    mktempdir() do dir
+        function run_fill(capacity, code)
+            script = """
+                put(key, val, old...) = ccall(:jl_objcache_kv_put_sync, Cint,
+                    (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint, Ptr{UInt8}, Csize_t),
+                    "full-test", key, sizeof(key), val, length(val), !isempty(old), something(old..., C_NULL), isempty(old) ? 0 : length(old[1]))
+                get(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "full-test", key, sizeof(key))
+                if ccall(:jl_objcache_kv_enabled, Cint, ()) == 0
+                    print("disabled")
+                    exit()
+                end
+                $code
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, "JULIA_OBJCACHE" => "1",
+                "JULIA_CODE_CACHE" => "0", "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(capacity))
+            return read(cmd, String)
+        end
+        fill_with(keys) = "for i in $keys; put(string(i), rand(UInt8, rand(4_000:30_000))) == 1 || error(\"not written\"); end"
+        # The file can have twice the capacity. The second session can't make it any larger.
+        if run_fill(8 << 20, fill_with(1:450)) == "disabled"
+            @test_skip false # the native code cache is disabled here
+            return
+        end
+        size = filesize(joinpath(dir, "data.mdb"))
+        out = run_fill(size ÷ 2, """
+            $(fill_with(1001:1500))
+            sleep(1.1) # what was used in the same second is evicted in any order
+            a, b, c = rand(UInt8, 1_000_000), rand(UInt8, 600_000), rand(UInt8, 100)
+            print(put("large", a) == 1 && get("large") == a, " ")
+            print(put("large", b, c) == -1 && get("large") == a, " ") # not what is stored
+            print(put("large", b, a) == 1 && get("large") == b, " ")
+            print(put("large", c, b) == 1 && get("large") == c)
+            """)
+        @test out == "true true true true"
+        @test filesize(joinpath(dir, "data.mdb")) <= size + 2^16
+    end
+end
+
+# The index keeps no more segments than its limit, even when each one needs the one before it.
+@testset "code cache index limit" begin
+    C = Base.CodeCache
+    chain = [C.Segment(UInt128(i), i == 1 ? UInt128[] : UInt128[i - 1]) for i in 1:C.MAX_SEGMENTS + 1]
+    @test length(C.prune!(copy(chain), chain[end:end])) == C.MAX_SEGMENTS
+    fresh = [C.Segment(UInt128(i), UInt128[]) for i in 1:C.MAX_SEGMENTS + 1]
+    @test length(C.prune!(copy(fresh), fresh)) == C.MAX_SEGMENTS
+end
+
+# Later sessions use what earlier ones inferred for the packages they load.
+@testset "code cache" begin
+    mktempdir() do dir
+        write(joinpath(dir, "CodeCachePkg.jl"), """
+            module CodeCachePkg
+            struct Item; name::String; x::Float64; end
+            scale(i::Item) = 2 * i.x
+            function report(n)
+                items = [Item(string('a' + k % 5), k / 3) for k in 1:n]
+                groups = Dict{String,Vector{Item}}()
+                for i in items
+                    push!(get!(Vector{Item}, groups, i.name), i)
+                end
+                rows = [(; name, total = sum(scale, v), top = maximum(i -> i.x, v)) for (name, v) in groups]
+                sort!(rows; by = r -> (-r.total, r.name))
+                return join(map(r -> string(r.name, '=', round(r.total; digits = 2), '/', round(r.top; digits = 1)), rows), ' ')
+            end
+            end
+            """)
+        function session(code; flags = ``, env...)
+            script = """
+                $code
+                println(stderr, "stats ", length(Base.CodeCache.loaded), " ", length(Base.CodeCache.inferred), " ", length(Base.CodeCache.records))
+                """
+            cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no --code-coverage=none -e $script`,
+                "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * (Sys.iswindows() ? ";" : ":"),
+                "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                (string(k) => v for (k, v) in env)...)
+            out, err = IOBuffer(), IOBuffer()
+            ok = success(pipeline(ignorestatus(cmd); stdout = out, stderr = err))
+            err = String(take!(err))
+            stats = match(r"^stats (\d+) (\d+) (\d+)$"m, err)
+            ok && stats !== nothing || @info "code cache session failed" err
+            @test ok
+            stats === nothing && return String(take!(out)), 0, 0, 0
+            return String(take!(out)), parse(Int, stats[1]), parse(Int, stats[2]), parse(Int, stats[3])
+        end
+        use = "using CodeCachePkg; print(CodeCachePkg.report(50))"
+        if session("print(Base.CodeCache.enabled())")[1] == "false"
+            @test_skip false # the native code cache is disabled here
+            return
+        end
+        rm(joinpath(dir, "cache"); force = true, recursive = true) # what that session saved
+        expected, _, _ = session(use; JULIA_CODE_CACHE = "0")
+
+        out, nloaded, ninferred, ncompiled = session(use)
+        @test out == expected
+        @test nloaded == 0
+        out, nloaded, ninferred2, ncompiled2 = session(use)
+        @test out == expected
+        @test nloaded > 0
+        @test ninferred2 < ninferred / 2
+        # some of the code is linked from the objects the first session compiled
+        @test ncompiled2 < ncompiled
+
+        # loading saved code is not compiling it
+        timed() = session("""
+            using CodeCachePkg
+            t = @timed invokelatest(CodeCachePkg.report, 50) # compiled while timed
+            print(t.compile_time, " ", t.recompile_time)"""; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
+        cold = parse.(Float64, split(timed()))
+        timed()
+        warm = parse.(Float64, split(timed()))
+        @test cold[1] > 0
+        @test warm == [0.0, 0.0]
+
+        # sessions that save the same code at the same time
+        together = joinpath(dir, "cache-together")
+        @sync for _ in 1:3
+            @async session(use; JULIA_OBJCACHE_PATH = together)
+        end
+        # one that started before another saved, and saves more
+        more = joinpath(dir, "cache-more")
+        started, saved = joinpath(dir, "started"), joinpath(dir, "saved")
+        waiting = @async session("""
+            using CodeCachePkg
+            CodeCachePkg.report(50)
+            touch($(repr(started)))
+            while !isfile($(repr(saved)))
+                sleep(0.05)
+            end
+            CodeCachePkg.report(Int8(50))
+            """; JULIA_OBJCACHE_PATH = more)
+        while !isfile(started) && !istaskdone(waiting)
+            sleep(0.05)
+        end
+        session(use; JULIA_OBJCACHE_PATH = more)
+        touch(saved)
+        wait(waiting)
+        no_copies = """
+            C = Base.CodeCache
+            index = C.read_index()
+            sigs(s) = Set(reinterpret(UInt64, something(C.kvget(C.sigs_key(s.id)), UInt8[])))
+            print(!any(a -> any(b -> a !== b && a.requires == b.requires && issubset(sigs(a), sigs(b)), index), index))
+            """
+        @test session(no_copies; JULIA_OBJCACHE_PATH = together)[1] == "true"
+        @test session(no_copies; JULIA_OBJCACHE_PATH = more)[1] == "true"
+
+        # methods that replace what the saved code used
+        pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"
+        out, _, _ = session(pirate)
+        @test out == session(pirate; JULIA_CODE_CACHE = "0")[1] != expected
+        redefine = "using CodeCachePkg; CodeCachePkg.scale(i::CodeCachePkg.Item) = 1.0; print(CodeCachePkg.report(50))"
+        out, _, _ = session(redefine)
+        @test out == session(redefine; JULIA_CODE_CACHE = "0")[1] != expected
+        @test session(use)[1] == expected
+
+        # after a package changes, the code saved for its old version is not used
+        pkgfile = joinpath(dir, "CodeCachePkg.jl")
+        write(pkgfile, replace(read(pkgfile, String), "2 * i.x" => "2.5 * i.x"))
+        changed = session(use; JULIA_CODE_CACHE = "0")[1]
+        @test changed != expected
+        @test session(use)[1] == changed
+        uses_new = """
+            $use
+            used = Set(Base.module_build_id(m) for m in Base.CodeCache.loaded)
+            id = Base.module_build_id(CodeCachePkg)
+            print(" ", any(s -> s.id in used && id in s.requires, Base.CodeCache.read_index()))
+            """
+        @test session(uses_new)[1] == changed * " true"
+        expected = changed
+
+        # a module a session defines, and its methods, stay in that session
+        @test session("module Defined; Base.convert(::Type{Int}, x::String) = 7; end; $use")[1] == expected
+        @test session("print(applicable(convert, Int, \"\"), isdefined(Main, :Defined))")[1] == "falsefalse"
+
+        # code needed before the last package loads isn't saved with what loads after it
+        write(joinpath(dir, "CodeCacheEarly.jl"), """
+            module CodeCacheEarly
+            struct Tag; x::Int; end
+            next(x::Int) = Tag(x + 1)
+            end
+            """)
+        write(joinpath(dir, "CodeCacheLate.jl"), """
+            module CodeCacheLate
+            using CodeCacheEarly, CodeCachePkg
+            run(n) = (CodeCacheEarly.Tag(n), CodeCachePkg.report(n))
+            end
+            """)
+        early = """
+            using CodeCacheEarly
+            CodeCacheEarly.next(1)
+            using CodeCacheLate
+            CodeCacheLate.run(50)
+            print(any(ci -> ci isa Core.CodeInstance && ci.def.def.name === :next, Base.CodeCache.inferred))
+            """
+        early_cache = joinpath(dir, "cache-early")
+        inferred_again = [session(early; JULIA_OBJCACHE_PATH = early_cache)[1] for _ in 1:3]
+        @test inferred_again[1] == "true"
+        @test inferred_again[3] == "false"
+
+        # damaged entries are ignored
+        damage = """
+            index = Base.CodeCache.read_index()
+            put(key, val) = ccall(:jl_objcache_kv_put_sync, Cint,
+                (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint, Ptr{UInt8}, Csize_t),
+                Base.CodeCache.NAMESPACE, key, length(key), val, length(val), 0, C_NULL, 0)
+            for s in index
+                key = Base.CodeCache.bytes(UInt128[s.id])
+                val = Base.CodeCache.kvget(key)
+                val[end÷2] ⊻= 0x01
+                put(key, val)
+            end
+            print(join((s.id for s in index), " "))
+            """
+        damaged = session(damage)[1]
+        @test !isempty(damaged)
+        # the damaging session may save a group of its own when it exits
+        check = "print(count(m -> string(Base.module_build_id(m)) in split(\"$damaged\"), Base.CodeCache.loaded))"
+        out, _ = session("$use; $check")
+        @test out == expected * "0"
+    end
+end
+
 # Callees called only where they might not run are compiled when first called (see
 # `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.

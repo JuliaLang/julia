@@ -370,6 +370,8 @@ struct jl_emitted_output_t {
     std::unique_ptr<LLVMContext> ctx;
     std::unique_ptr<Module> module;
     std::unique_ptr<jl_linker_info_t> linker_info;
+    // compiled by an earlier session; replaces the module
+    std::unique_ptr<MemoryBuffer> object;
 
     jl_emitted_output_t() JL_NOTSAFEPOINT = default;
     jl_emitted_output_t(jl_emitted_output_t &&) JL_NOTSAFEPOINT = default;
@@ -792,6 +794,11 @@ public:
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    // returns false, adding nothing, if a CodeInstance has code the JIT didn't make
+    bool addCachedOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    std::unique_ptr<MemoryBuffer> objCacheGetByKey(const ObjCache::Hash &Key) JL_NOTSAFEPOINT {
+        return OCache.getByKey(Key);
+    }
 
     // Methods mainly for the C API
     Error addExternalModule(orc::JITDylib &JD, orc::ThreadSafeModule TSM, bool ShouldOptimize = false) JL_NOTSAFEPOINT;
@@ -843,9 +850,23 @@ public:
                               size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvGet(Ns, Key, KeyLen);
     }
+    jl_value_t *objCacheKVView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                               llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
+        JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvView(Ns, Key, KeyLen, Use);
+    }
     int objCacheKVPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
                       const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvPut(Ns, Key, KeyLen, Val, ValLen);
+    }
+    int objCacheKVPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                          const uint8_t *Val, size_t ValLen, bool Check, const uint8_t *Old,
+                          size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvPutSync(Ns, Key, KeyLen, Val, ValLen, Check, Old, OldLen);
+    }
+    int64_t objCacheKVATime(const char *Ns, const uint8_t *Key,
+                            size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvATime(Ns, Key, KeyLen);
     }
     int objCacheKVEnabled() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvEnabled();

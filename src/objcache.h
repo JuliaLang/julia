@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <optional>
 
 #include <llvm/ADT/FunctionExtras.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -36,20 +37,41 @@ class ObjCache {
 public:
     ObjCache() = default;
     ~ObjCache() JL_NOTSAFEPOINT;
+    using Hash = std::array<uint8_t, 20>;
+
+    // sets *KeyOut to the key of M's object, if the cache is enabled
     std::unique_ptr<llvm::MemoryBuffer>
-    get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE;
+    get(llvm::Module &M, CompileFn Compile,
+        std::optional<Hash> *KeyOut = nullptr) JL_CANSAFEPOINT_ENTER_LEAVE;
+    std::unique_ptr<llvm::MemoryBuffer> getByKey(const Hash &Key) JL_NOTSAFEPOINT;
+    // what the key of an object depends on besides its module
+    static Hash envDigest(llvm::StringRef CPU, llvm::StringRef Features) JL_NOTSAFEPOINT;
     // Generic key/value interface for other compilation caches (e.g. GPU
     // kernels) that want to share the objcache's storage and LRU eviction.
-    // Keys are content hashes: entries are write-once and must be immutable,
-    // so `ns` (a consumer namespace, e.g. the package UUID) and `key` must
-    // cover every input of the cached computation.  kvGet returns a
+    // Keys are content hashes: entries written with kvPut are write-once and
+    // must be immutable, so `ns` (a consumer namespace, e.g. the package UUID)
+    // and `key` must cover every input of the cached computation.  kvGet returns a
     // Vector{UInt8} with a copy of the value, or jl_nothing on a miss.
     // kvPut queues the write (asynchronous, and dropped if still pending at
     // exit); a get in the same session may still miss right after a put.
     jl_value_t *kvGet(const char *Ns, const uint8_t *Key,
                       size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // Like kvGet, but returns what Use makes of the stored value, which is only valid during
+    // the call.
+    jl_value_t *kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                       llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
+        JL_CANSAFEPOINT_ENTER_LEAVE;
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // Like kvPut, but the entry is written on return, and may replace an older value. It can
+    // be of any size, as it needs no contiguous space in the database.
+    // With Check, it is written only if the stored value is still Old (OldLen 0: no value),
+    // and -1 is returned otherwise.
+    int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
+                  size_t ValLen, bool Check = false, const uint8_t *Old = nullptr,
+                  size_t OldLen = 0) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // When the entry was last used, as the eviction order sees it, or -1 if there is none
+    int64_t kvATime(const char *Ns, const uint8_t *Key, size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Whether the cache is operational (initializes it if needed).  Lets KV
     // consumers fall back to their own storage when the objcache is disabled
     // (JULIA_OBJCACHE=0, network filesystem, ...).
@@ -67,14 +89,20 @@ public:
     std::string compact(const char *Dir) JL_CANSAFEPOINT_ENTER_LEAVE;
     void shutdown() JL_NOTSAFEPOINT;
 
-    using Hash = std::array<uint8_t, 20>;
-
 protected:
     void writerThread();
     void initDB() JL_CANSAFEPOINT_ENTER_LEAVE;
-    bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh);
-    bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor);
-    size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi);
+    bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh) JL_NOTSAFEPOINT;
+    bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor) JL_NOTSAFEPOINT;
+    size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi) JL_NOTSAFEPOINT;
+    size_t maxPieceSize() const JL_NOTSAFEPOINT;
+    // Returns an LMDB error code. If the value is in pieces, Joined holds it and Pieces gets
+    // their keys.
+    int readValue(MDBTxn &Txn, const Hash &H, llvm::StringRef &Val,
+                  llvm::SmallVectorImpl<char> &Joined,
+                  llvm::SmallVectorImpl<Hash> &Pieces) JL_NOTSAFEPOINT;
+    bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val) JL_NOTSAFEPOINT;
+    bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
     // Queues an object write or, for a null object, an access time update. Returns
     // false if a fatal error disabled the cache.

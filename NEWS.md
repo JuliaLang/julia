@@ -43,6 +43,9 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* What a session infers for Base and package code is now saved when it exits, in the same database
+  as the native code cache, so that later scripts and interactive sessions that load the same
+  packages start up faster. Set `JULIA_CODE_CACHE=0` to disable this.
 
 Command-line option changes
 ---------------------------
