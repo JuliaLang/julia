@@ -2529,6 +2529,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     push!(workqueue, ci)
     codeinsts, srcs, deferred = Any[], Any[], Any[]
     eager = IdSet{Any}()
+    stubbed = Any[] # what `eager` code from the code cache calls through a trampoline
     # Compile along with `ci` only the code likely to run when it does; a callee called only
     # where it might not run is compiled the first time it is called. Also when generating
     # a package image: what goes into it is decided by what was inferred, not by what the
@@ -2537,8 +2538,17 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
-        ci_has_invoke(callee) && continue
         isinspected(workqueue, callee) && continue
+        if ci_has_invoke(callee)
+            # code from the code cache is linked along with other code, which may have left
+            # its callees to be compiled when first called
+            if callee in eager
+                markinspected!(workqueue, callee)
+                r = ccall(:jl_codecache_link_record, Any, (Any,), callee)
+                r isa LinkRecord && push_linked!(workqueue, eager, stubbed, r, true)
+            end
+            continue
+        end
         if !has_valid_abi_sparams(get_ci_mi(callee))
             markinspected!(workqueue, callee)
             continue
@@ -2550,13 +2560,11 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             end
         end
         # an earlier session may have left its object in the code cache
-        load_shortcut_code!(interp, callee)
-        let calls = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
-            if calls !== nothing
+        load_linked_code!(interp, callee)
+        let r = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
+            if r isa LinkRecord
                 markinspected!(workqueue, callee)
-                for i = 1:3:length(calls::Vector{Any})
-                    push!(workqueue, calls[i]::CodeInstance)
-                end
+                push_linked!(workqueue, eager, stubbed, r, callee in eager)
                 continue
             end
         end
@@ -2612,6 +2620,12 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     for callee in codeinsts
         ccall(:jl_drop_deferred_source, Cint, (Any,), callee)
     end
+    for callee in stubbed
+        # no code refers to it directly, so the JIT would only finish it when first called
+        cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(interp))::CodeInstance
+        ccall(:jl_compile_codeinst, Cint, (Any,), cached)
+        ccall(:jl_jit_link_deferred_stubs, Cvoid, (Any,), callee)
+    end
     keep_deferred_sources!(codegen, deferred)
     return ci
 end
@@ -2645,28 +2659,43 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
     end
 end
 
-# The lists in the record the JIT keeps of how it linked a batch, as their index and the length
-# of their entries. An entry starts with what the code refers to. The first list has the code
-# that the record is for.
-const SHORTCUT_LISTS = ((2, 4), (3, 3), (4, 2), (5, 3))
+# The JIT's record of how it linked a batch of code
+const LinkRecord = SimpleVector
+link_defines(r::LinkRecord) = r[2]::Vector{Any} # the code in the batch
+link_calls(r::LinkRecord) = r[3]::Vector{Any}   # the code it calls directly
+link_refs(r::LinkRecord) = r[4]::Vector{Any}    # other values, and code to compile when first called
 
-# Load the saved code that a recorded way of compiling `ci` links to, if it isn't loaded yet
-function load_shortcut_code!(interp::AbstractInterpreter, ci::CodeInstance)
-    f = cache_miss[]
-    f === nothing && return
-    r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
-    if !(r isa SimpleVector)
-        ci.owner === nothing && f(get_ci_mi(ci), true)::Bool || return
-        r = ccall(:jl_codecache_shortcut, Any, (Any,), ci)
-        r isa SimpleVector || return
+# Queue what linked code calls, and if `iseager` also what it left to be compiled when first called
+function push_linked!(workqueue::CompilationQueue, eager::IdSet{Any}, stubbed::Vector{Any},
+                      r::LinkRecord, iseager::Bool)
+    for x in link_calls(r)
+        x isa CodeInstance || continue
+        iseager && push!(eager, x)
+        push!(workqueue, x)
     end
+    iseager || return
+    for x in link_refs(r)
+        x isa CodeInstance || continue
+        push!(eager, x)
+        push!(stubbed, x)
+        push!(workqueue, x)
+    end
+end
+
+# Load the saved code that `ci` was linked to when an earlier session compiled it
+function load_linked_code!(interp::AbstractInterpreter, ci::CodeInstance)
+    # a record is only used for code from an image
+    ccall(:jl_object_in_image, UInt8, (Any,), ci) == 0 && return
+    r = ccall(:jl_codecache_link_record, Any, (Any,), ci)
+    if r === nothing
+        ci.owner === nothing && load_saved(get_ci_mi(ci), true) || return
+        r = ccall(:jl_codecache_link_record, Any, (Any,), ci)
+        r === nothing && return
+    end
+    r = r::LinkRecord
     cache = code_cache(interp)
-    for (k, step) in SHORTCUT_LISTS
-        list = r[k]::Vector{Any}
-        for i = 1:step:length(list)
-            x = list[i]
-            x isa CodeInstance && get(cache, get_ci_mi(x), nothing)
-        end
+    for list in (link_defines(r), link_calls(r), link_refs(r)), x in list
+        x isa CodeInstance && get(cache, get_ci_mi(x), nothing)
     end
     nothing
 end

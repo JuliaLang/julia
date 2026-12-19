@@ -364,6 +364,7 @@ struct jl_linker_info_t {
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
+    bool relinkable = true;
 };
 
 struct jl_emitted_output_t {
@@ -423,6 +424,8 @@ public:
     // The GOT entries of the trampolines for deferred calls (see emitDeferredStub), with the
     // callee and API each is for.
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, GlobalVariable *>, 0> deferred_gots;
+    // whether another session could link the object from the linker info alone
+    bool relinkable = true;
     // Imaging-mode coverage counter globals keyed by (interned filename, line),
     // and whether the location is user code. Insertion-ordered so the emitted
     // image coverage table is reproducible.

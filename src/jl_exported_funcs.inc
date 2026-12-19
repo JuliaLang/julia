@@ -121,6 +121,7 @@
     XX(jl_errorf) \
     XX(jl_eval_string) \
     XX(jl_exceptionf) \
+    XX(jl_excess_matching_methods) \
     XX(jl_exception_clear) \
     XX(jl_exception_occurred) \
     XX(jl_excstack_state) \
@@ -292,6 +293,7 @@
     XX(jl_load_and_lookup) \
     XX(jl_load_dynamic_library) \
     XX(jl_load_file_string) \
+    XX(jl_load_saved_code) \
     XX(jl_lookup_code_address) \
     XX(jl_lower) \
     XX(jl_lseek) \
@@ -394,7 +396,8 @@
     XX(jl_save_live_images) \
     XX(jl_saving_live_image) \
     XX(jl_start_live_image) \
-    XX(jl_live_image_uses) \
+    XX(jl_stop_live_image) \
+    XX(jl_live_image_can_save) \
     XX(jl_live_image_close) \
     XX(jl_live_image_nimages) \
     XX(jl_restore_package_image_from_file) \
@@ -410,6 +413,7 @@
     XX(jl_set_ARGS) \
     XX(jl_set_const) \
     XX(jl_set_errno) \
+    XX(jl_set_function_max_methods) \
     XX(jl_set_global) \
     XX(jl_set_istopmod) \
     XX(jl_set_module_compile) \
@@ -421,6 +425,7 @@
     XX(jl_set_next_task) \
     XX(jl_set_nth_field) \
     XX(jl_set_safe_restore) \
+    XX(jl_set_saved_code_loader) \
     XX(jl_set_sysimg_so) \
     XX(jl_set_task_tid) \
     XX(jl_set_task_threadpoolid) \
@@ -566,9 +571,9 @@
     YY(jl_codecache_restore) \
     YY(jl_codecache_record) \
     YY(jl_codecache_env_digest) \
-    YY(jl_codecache_add_shortcuts) \
+    YY(jl_codecache_add_link_records) \
     YY(jl_add_codeinst_from_cache) \
-    YY(jl_codecache_shortcut) \
+    YY(jl_codecache_link_record) \
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \
     YY(jl_create_native) \

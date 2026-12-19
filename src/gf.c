@@ -1464,7 +1464,7 @@ static jl_value_t *inst_varargp_in_env(jl_value_t *decl, jl_svec_t *sparams) JL_
 
 static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                               jl_tupletype_t *type, int lim, int include_ambiguous,
-                              int intersections, size_t world, int cache_result_recursion,
+                              int intersections, size_t world, int cache_result_recursion, int excess,
                               size_t *min_valid, size_t *max_valid, int *ambig) JL_CANSAFEPOINT;
 
 // get the compilation signature specialization for this method
@@ -1884,7 +1884,7 @@ static void recache_method(
         size_t min_valid2 = 1;
         size_t max_valid2 = ~(size_t)0;
         // TODO: check if inferences is empty, before doing the filtered lookup
-        matches = ml_matches(mt, mc, (jl_tupletype_t*)compilationsig, MAX_UNSPECIALIZED_CONFLICTS, 1, 1, world, 0, &min_valid2, &max_valid2, NULL);
+        matches = ml_matches(mt, mc, (jl_tupletype_t*)compilationsig, MAX_UNSPECIALIZED_CONFLICTS, 1, 1, world, 0, 0, &min_valid2, &max_valid2, NULL);
         int guards = 0;
         if (matches == jl_nothing) {
             cache_with_orig = 1;
@@ -2286,7 +2286,7 @@ JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
     jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
     if (src == NULL || !jl_is_string(src) || ci->owner != jl_nothing ||
             (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE) ||
-            jl_ir_inlining_cost(src) != UINT16_MAX || jl_generating_output() || jl_live_image_module ||
+            jl_ir_inlining_cost(src) != UINT16_MAX || jl_generating_output() || jl_saving_live_image() ||
             jl_atomic_load_relaxed(&jl_type_infer_preserve_ir))
         return 0;
     return jl_atomic_cmpswap(&ci->inferred, &src, jl_nothing);
@@ -4028,7 +4028,15 @@ JL_DLLEXPORT jl_value_t *jl_matching_methods(jl_tupletype_t *types, jl_value_t *
     if (mt == jl_nothing)
         mt = (jl_value_t*)jl_method_table;
     jl_methcache_t *mc = ((jl_methtable_t*)mt)->cache;
-    return ml_matches((jl_methtable_t*)mt, mc, types, lim, include_ambiguous, 1, world, 1, min_valid, max_valid, ambig);
+    return ml_matches((jl_methtable_t*)mt, mc, types, lim, include_ambiguous, 1, world, 1, 0, min_valid, max_valid, ambig);
+}
+
+// For a lookup that found more than `lim` methods, the matches it had found when it gave up.
+JL_DLLEXPORT jl_value_t *jl_excess_matching_methods(jl_tupletype_t *types, int lim, size_t world)
+{
+    size_t min_valid = 0;
+    size_t max_valid = ~(size_t)0;
+    return ml_matches(jl_method_table, NULL, types, lim, 0, 1, world, 0, 1, &min_valid, &max_valid, NULL);
 }
 
 JL_DLLEXPORT jl_method_instance_t *jl_get_unspecialized(jl_method_t *def JL_PROPAGATES_ROOT) JL_CANSAFEPOINT
@@ -5401,7 +5409,7 @@ static jl_method_match_t *_gf_invoke_lookup(jl_value_t *types JL_PROPAGATES_ROOT
     if (unw == (jl_value_t*)jl_emptytuple_type || jl_tparam0(unw) == jl_bottom_type)
         return NULL;
     jl_methcache_t *mc = ((jl_methtable_t*)mt)->cache;
-    jl_value_t *matches = ml_matches((jl_methtable_t*)mt, mc, (jl_tupletype_t*)types, 1, 0, 0, world, cache_result_recursion, min_valid, max_valid, NULL);
+    jl_value_t *matches = ml_matches((jl_methtable_t*)mt, mc, (jl_tupletype_t*)types, 1, 0, 0, world, cache_result_recursion, 0, min_valid, max_valid, NULL);
     if (matches == jl_nothing || jl_array_nrows(matches) != 1)
         return NULL;
     jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(matches, 0);
@@ -5553,6 +5561,7 @@ struct ml_matches_env {
     size_t world;
     int lim;
     int include_ambiguous;
+    int excess; // keep the matches when there are more than `lim`
     // results:
     jl_value_t *t; // array of method matches
     jl_method_match_t *matc; // current working method match
@@ -5607,18 +5616,18 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
         closure->match.max_valid = max_world;
     jl_method_t *meth = ml->func.method;
     int only = jl_atomic_load_relaxed(&meth->interferences)->length == 0;
-    if (closure->lim >= 0 && only) {
-        if (closure->lim == 0) {
-            closure->t = jl_an_empty_vec_any;
-            return 0;
-        }
-        closure->lim--;
+    int over = closure->lim == 0 && only;
+    if (over && !closure->excess) {
+        closure->t = jl_an_empty_vec_any;
+        return 0;
     }
+    if (closure->lim > 0 && only)
+        closure->lim--;
     closure->matc = make_method_match((jl_tupletype_t*)closure->match.ti,
         closure->match.env, meth,
         closure->match.issubty);
     size_t len = jl_array_nrows(closure->t);
-    if (closure->match.issubty && only) {
+    if (closure->match.issubty && only && !over) {
         if (len == 0)
             closure->t = (jl_value_t*)jl_alloc_vec_any(1);
         else if (len > 1)
@@ -5633,6 +5642,8 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
     else {
         jl_array_ptr_1d_push((jl_array_t*)closure->t, (jl_value_t*)closure->matc);
     }
+    if (over)
+        return 0;
     // don't need to consider other similar methods if this ml will always fully intersect with them and dominates all of them
     if (!closure->include_ambiguous || closure->lim != -1)
         typemap_bottom_search(ml, &closure->match);
@@ -6111,7 +6122,7 @@ JL_DLLEXPORT int jl_sort_method_matches(jl_array_t *t, int include_ambiguous) JL
 // the method signature.
 static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                               jl_tupletype_t *type, int lim, int include_ambiguous,
-                              int intersections, size_t world, int cache_result_recursion,
+                              int intersections, size_t world, int cache_result_recursion, int excess,
                               size_t *min_valid, size_t *max_valid, int *ambig)
 {
     size_t current_world = jl_atomic_load_acquire(&jl_world_counter);
@@ -6144,6 +6155,7 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
         world,
         lim,
         include_ambiguous,
+        excess,
 
         /* outputs */
         /* .t = */ jl_an_empty_vec_any,
@@ -6214,6 +6226,10 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
     // if we return early, set only the min/max valid collected from matching
     *min_valid = env.match.min_valid;
     *max_valid = env.match.max_valid;
+    if (excess) {
+        JL_GC_POP();
+        return env.t;
+    }
     // done with many of these values now
     env.match.ti = NULL; env.matc = NULL; env.match.env = NULL; search.env = NULL;
 

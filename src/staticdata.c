@@ -726,9 +726,7 @@ static int effects_foldable(uint32_t effects)
 #define jl_queue_for_serialization(s, v) jl_queue_for_serialization_((s), (jl_value_t*)(v), 1)
 static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, int recursive) JL_CANSAFEPOINT JL_GC_DISABLED;
 
-// The module of the live image being saved, and the first value found that it can't hold.
-// Only set while the other threads are suspended.
-static jl_module_t *live_image_root = NULL;
+// the first value found that the live image being saved can't hold
 static jl_value_t *live_image_failed = NULL;
 
 static void live_image_fail(jl_value_t *v) JL_NOTSAFEPOINT
@@ -740,7 +738,7 @@ static void live_image_fail(jl_value_t *v) JL_NOTSAFEPOINT
 // a live image is dropped instead, since an error would leave the writer's state set
 static int cannot_serialize(jl_value_t *v, const char *msg)
 {
-    if (!live_image_root)
+    if (!image_options.live)
         jl_error(msg);
     live_image_fail(v);
     return 1;
@@ -1027,7 +1025,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->cache);
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->linearcache);
         // a live image may not hold a type the session added to a module in an image
-        if (live_image_root && jl_object_in_image((jl_value_t*)tn->module))
+        if (image_options.live && jl_object_in_image((jl_value_t*)tn->module))
             live_image_fail(v);
         if (s->incremental && !live_image_failed) {
             assert(!jl_object_in_image((jl_value_t*)tn->module));
@@ -1209,7 +1207,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     }
     else if (jl_is_module(v)) {
         // a live image may hold only its own module, not those the session defined
-        if (live_image_root && v != (jl_value_t*)live_image_root)
+        if (image_options.live && ((jl_module_t*)v)->build_id.lo != s->worklist_key)
             live_image_fail(v);
         jl_queue_module_for_serialization(s, (jl_module_t*)v);
     }
@@ -1471,7 +1469,7 @@ static uint64_t depref(jl_serializer_state *s, image_metadata_t *meta, const voi
 {
     uint64_t depsidx = jl_array_data(s->buildid_depmods_idxs, uint32_t)[meta->idx];
     uint64_t offset = (uintptr_t)addr - meta->base;
-    if (live_image_root && (uint32_t)depsidx == UINT32_MAX) {
+    if (image_options.live && (uint32_t)depsidx == UINT32_MAX) {
         // not among the images this one may refer to, so it will not be saved
         live_image_fail(jl_nothing);
         return DEPREF_ENCODE(0, 0);
@@ -3674,9 +3672,9 @@ static uint8_t jl_get_toplevel_syntax_version(void) JL_CANSAFEPOINT
     return jl_unbox_uint8(syntax_version);
 }
 
-static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_array_t *mod_array, jl_array_t **udeps, bool_t emit_split) JL_CANSAFEPOINT
+static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_array_t *mod_array, jl_array_t **udeps, const jl_image_options_t *opts) JL_CANSAFEPOINT
 {
-    write_uint8(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
+    write_uint8(f, (jl_cache_flags() & ~1) | (opts->emit_split ? 1 : 0));
     // coverage instrumentation of the image, part of the cache identity
     write_uint8(f, jl_image_coverage_config());
     // write the syntax version marker. Note that unlike a VersionNumber, this is
@@ -3691,7 +3689,7 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     // (see Base._require_dependencies). These get stored in `udeps` and written to the ji-file header
     // (abspath will be converted to a relocatable @depot path before writing, cf. Base.replace_depot_path).
     // Also write Preferences.
-    if (live_image_root) {
+    if (opts->live) {
         // nothing reads the dependencies of a live image, so skip running code for them
         write_uint64(f, 16);
         write_int32(f, 0);
@@ -3717,10 +3715,11 @@ ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *o
     ios_mem(f, 0);
     // without native code the .ji is standalone, but keeps the cache flags of a split image
     jl_ji_header_t h = ji_header_init((worklist ? JI_FLAG_INCREMENTAL : 0) |
-                                      (opts->emit_split && !opts->no_native ? JI_FLAG_SPLIT : 0));
+                                      (opts->emit_split && !opts->no_native ? JI_FLAG_SPLIT : 0) |
+                                      (opts->live ? JI_FLAG_LIVE : 0));
     ios_write(f, (const char *)&h, sizeof(h));
     if (worklist)
-        jl_write_header_for_incremental(f, worklist, mod_array, udeps, opts->emit_split);
+        jl_write_header_for_incremental(f, worklist, mod_array, udeps, opts);
     return f;
 }
 
@@ -3787,7 +3786,7 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
         extext_methods = jl_alloc_vec_any(0);
         extext_records = jl_alloc_vec_any(0);
         // a live image adds no methods: those not in an image are this session's own
-        if (!live_image_root)
+        if (!opts->live)
             jl_collect_extext_methods(extext_methods, extext_records, mod_array);
 
         // Record the CPU target for any image written with `--pkgimages=yes`, even one
@@ -4658,7 +4657,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     jl_atomic_store_relaxed(&meta->world, pkg ? 0 : jl_require_world);
     jl_atomic_store_relaxed(&meta->binding_replaced, 0);
     jl_atomic_store_relaxed(&meta->deps_unreplaced, 0);
-    meta->live = 0;
+    meta->live = !!(buf->header->flags & JI_FLAG_LIVE);
     if (meta_out)
         *meta_out = meta;
     // adopt the image's coverage counters
@@ -4740,7 +4739,7 @@ static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmod
 }
 
 // TODO?: refactor to make it easier to create the "package inspector"
-static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl_image_t *image, jl_array_t *depmods, int completeinfo, const char *pkgname, int live) JL_CANSAFEPOINT
+static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl_image_t *image, jl_array_t *depmods, int completeinfo, const char *pkgname) JL_CANSAFEPOINT
 {
     JL_TIMING(LOAD_IMAGE, LOAD_Pkgimg);
     jl_timing_printf(JL_TIMING_DEFAULT_BLOCK, pkgname);
@@ -4757,10 +4756,9 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         image_metadata_t *meta = NULL;
         jl_restore_system_image_from_stream_(buf, image, depmods, &pkg, &internal_methods, &meta);
         JL_SIGATOMIC_END();
-        meta->live = live; // before its code can be verified
 
         // Add roots to methods
-        int failed = jl_copy_roots(pkg.method_roots_list, jl_worklist_key(pkg.worklist), live);
+        int failed = jl_copy_roots(pkg.method_roots_list, jl_worklist_key(pkg.worklist), meta->live);
         if (failed != 0) {
             jl_printf(JL_STDERR, "Error copying roots to methods from Module: %s\n", pkgname);
             abort();
@@ -4826,51 +4824,77 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
     ios_close(&f);
     jl_gc_notify_image_load(buf.heap, buf.heap_size);
     jl_image_t pkgimage = {};
-    jl_value_t *ret = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname, 0);
+    jl_value_t *ret = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
     free((char*)buf.data);
     return ret;
 }
 
 // --- images of the code a live session compiled ---
 
-jl_module_t *jl_live_image_module = NULL;
+_Atomic(jl_module_t*) jl_live_image_module = NULL;
 
 // Keep the optimized source of what this session infers, so that `mod` can own a copy of it.
-// NULL stops this.
 JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod)
 {
-    jl_live_image_module = mod;
+    jl_atomic_store_release(&jl_live_image_module, mod);
+}
+
+// Stop keeping what this session infers, its source, and how it was linked.
+JL_DLLEXPORT void jl_stop_live_image(void)
+{
+    jl_set_newly_inferred(jl_nothing);
+    jl_atomic_store_relaxed(&jl_live_image_module, NULL);
+    jl_codecache_record(jl_nothing);
 }
 
 JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT
 {
-    return jl_live_image_module != NULL;
+    return jl_atomic_load_relaxed(&jl_live_image_module) != NULL;
 }
 
-static int union_has_pointer_bits(jl_value_t *u) JL_NOTSAFEPOINT;
+static _Atomic(jl_value_t*) saved_code_loader JL_GLOBALLY_ROOTED = NULL; // a function in Base
 
-static int type_has_pointer_bits(jl_datatype_t *t) JL_NOTSAFEPOINT
+JL_DLLEXPORT void jl_set_saved_code_loader(jl_value_t *f)
 {
-    if (jl_is_cpointer_type((jl_value_t*)t))
-        return 1;
+    jl_atomic_store_release(&saved_code_loader, f == jl_nothing ? NULL : f);
+}
+
+// Load the code that earlier sessions saved for `mi`, or with `records`, how they linked it.
+// Returns whether anything was loaded.
+JL_DLLEXPORT int jl_load_saved_code(jl_method_instance_t *mi, int records)
+{
+    jl_value_t *f = jl_atomic_load_acquire(&saved_code_loader);
+    if (f == NULL)
+        return 0;
+    jl_value_t *args[2] = {(jl_value_t*)mi, records ? jl_true : jl_false};
+    return jl_apply_generic(f, args, 2) == jl_true;
+}
+
+static int data_has_address(const char *data, jl_datatype_t *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_cpointer_type((jl_value_t*)t)) {
+        uintptr_t p = *(const uintptr_t*)data;
+        // no system maps the first 64 KiB, so those are tags, as is -1
+        return p >= (1 << 16) && p != (uintptr_t)-1;
+    }
     size_t i, n = jl_datatype_nfields(t);
     for (i = 0; i < n; i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        const char *fld = data + jl_field_offset(t, i);
         jl_value_t *ft = jl_field_type_concrete(t, i);
-        if (jl_is_datatype(ft) && jl_is_concrete_type(ft) && !jl_field_isptr(t, i) &&
-            type_has_pointer_bits((jl_datatype_t*)ft))
-            return 1;
-        if (jl_is_uniontype(ft) && !jl_field_isptr(t, i) && union_has_pointer_bits(ft))
+        if (jl_is_uniontype(ft))
+            ft = jl_nth_union_component(ft, ((const uint8_t*)fld)[jl_field_size(t, i) - 1]);
+        if (jl_is_datatype(ft) && data_has_address(fld, (jl_datatype_t*)ft))
             return 1;
     }
     return 0;
 }
 
-static int union_has_pointer_bits(jl_value_t *u) JL_NOTSAFEPOINT
+// Whether `v` holds an address inline, which means nothing in another process
+JL_DLLEXPORT int jl_has_address(jl_value_t *v) JL_NOTSAFEPOINT
 {
-    if (jl_is_uniontype(u))
-        return union_has_pointer_bits(((jl_uniontype_t*)u)->a) ||
-               union_has_pointer_bits(((jl_uniontype_t*)u)->b);
-    return !jl_is_datatype(u) || type_has_pointer_bits((jl_datatype_t*)u);
+    return data_has_address((const char*)jl_data_ptr(v), (jl_datatype_t*)jl_typeof(v));
 }
 
 // Whether another session that loads the same images can find or rebuild `v`. Marks those
@@ -4884,45 +4908,45 @@ static int in_image_used(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT
     return 1;
 }
 
-static int live_image_can_save(jl_value_t *v, uint8_t *used, int depth) JL_NOTSAFEPOINT
+static int live_image_can_save(jl_value_t *v, uint8_t *used, int depth, int *left) JL_NOTSAFEPOINT
 {
     if (v == NULL || jl_is_symbol(v) || jl_is_string(v))
         return 1;
-    if (depth > 128)
+    if (depth > 128 || --*left < 0)
         return 0;
     if (jl_is_module(v)) // `Main` is in an image, but what it holds is not
         return v != (jl_value_t*)jl_main_module && in_image_used(v, used);
     if (jl_is_globalref(v))
-        return live_image_can_save((jl_value_t*)jl_globalref_mod(v), used, depth + 1);
+        return live_image_can_save((jl_value_t*)jl_globalref_mod(v), used, depth + 1, left);
     if (jl_is_binding(v))
         return ((jl_binding_t*)v)->globalref &&
-            live_image_can_save((jl_value_t*)((jl_binding_t*)v)->globalref->mod, used, depth + 1);
+            live_image_can_save((jl_value_t*)((jl_binding_t*)v)->globalref->mod, used, depth + 1, left);
     if (in_image_used(v, used))
         return 1;
     depth++;
     if (jl_is_uniontype(v))
-        return live_image_can_save(((jl_uniontype_t*)v)->a, used, depth) &&
-               live_image_can_save(((jl_uniontype_t*)v)->b, used, depth);
+        return live_image_can_save(((jl_uniontype_t*)v)->a, used, depth, left) &&
+               live_image_can_save(((jl_uniontype_t*)v)->b, used, depth, left);
     if (jl_is_unionall(v))
-        return live_image_can_save((jl_value_t*)((jl_unionall_t*)v)->var, used, depth) &&
-               live_image_can_save(((jl_unionall_t*)v)->body, used, depth);
+        return live_image_can_save((jl_value_t*)((jl_unionall_t*)v)->var, used, depth, left) &&
+               live_image_can_save(((jl_unionall_t*)v)->body, used, depth, left);
     if (jl_is_typevar(v))
-        return live_image_can_save(((jl_tvar_t*)v)->lb, used, depth) &&
-               live_image_can_save(((jl_tvar_t*)v)->ub, used, depth);
+        return live_image_can_save(((jl_tvar_t*)v)->lb, used, depth, left) &&
+               live_image_can_save(((jl_tvar_t*)v)->ub, used, depth, left);
     if (jl_is_vararg(v))
-        return live_image_can_save(((jl_vararg_t*)v)->T, used, depth) &&
-               live_image_can_save(((jl_vararg_t*)v)->N, used, depth);
+        return live_image_can_save(((jl_vararg_t*)v)->T, used, depth, left) &&
+               live_image_can_save(((jl_vararg_t*)v)->N, used, depth, left);
     if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
         return in_image_used((jl_value_t*)dt->name, used) &&
-               live_image_can_save((jl_value_t*)dt->parameters, used, depth);
+               live_image_can_save((jl_value_t*)dt->parameters, used, depth, left);
     }
     if (jl_is_some_Type(v))
-        return live_image_can_save(jl_some_Type_T(v), used, depth);
+        return live_image_can_save(jl_some_Type_T(v), used, depth, left);
     if (jl_is_svec(v)) {
         size_t i, l = jl_svec_len(v);
         for (i = 0; i < l; i++) {
-            if (!live_image_can_save(jl_svecref(v, i), used, depth))
+            if (!live_image_can_save(jl_svecref(v, i), used, depth, left))
                 return 0;
         }
         return 1;
@@ -4930,49 +4954,44 @@ static int live_image_can_save(jl_value_t *v, uint8_t *used, int depth) JL_NOTSA
     if (jl_is_method_instance(v)) {
         jl_method_instance_t *mi = (jl_method_instance_t*)v;
         return jl_is_method(mi->def.value) && in_image_used(mi->def.value, used) &&
-               live_image_can_save((jl_value_t*)mi->def.method->module, used, depth) &&
-               live_image_can_save(mi->specTypes, used, depth) &&
-               live_image_can_save((jl_value_t*)mi->sparam_vals, used, depth);
+               live_image_can_save((jl_value_t*)mi->def.method->module, used, depth, left) &&
+               live_image_can_save(mi->specTypes, used, depth, left) &&
+               live_image_can_save((jl_value_t*)mi->sparam_vals, used, depth, left);
     }
     jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
     if (t == jl_partial_struct_type) {
         jl_array_t *fields = (jl_array_t*)jl_get_nth_field_noalloc(v, 2);
         size_t i, l = jl_array_nrows(fields);
         for (i = 0; i < l; i++) {
-            if (!live_image_can_save(jl_array_ptr_ref(fields, i), used, depth))
+            if (!live_image_can_save(jl_array_ptr_ref(fields, i), used, depth, left))
                 return 0;
         }
-        return live_image_can_save(jl_get_nth_field_noalloc(v, 0), used, depth);
+        return live_image_can_save(jl_get_nth_field_noalloc(v, 0), used, depth, left);
     }
-    if (!live_image_can_save((jl_value_t*)t, used, depth))
+    if (!live_image_can_save((jl_value_t*)t, used, depth, left))
         return 0;
     if (v == t->instance) // such as the shared empty memory of a type
         return 1;
-    // Anything mutable has an identity, which a copy in an image doesn't keep. A pointer
-    // means nothing in another process.
-    if (t->name->mutabl || t->layout == NULL || jl_is_layout_opaque(t->layout) || type_has_pointer_bits(t))
+    // anything mutable has an identity, which a copy in an image doesn't keep
+    if (t->name->mutabl || t->layout == NULL || jl_is_layout_opaque(t->layout) || jl_has_address(v))
         return 0;
     size_t i, np = t->layout->npointers;
     for (i = 0; i < np; i++) {
-        if (!live_image_can_save(((jl_value_t**)v)[jl_ptr_offset(t, i)], used, depth))
+        if (!live_image_can_save(((jl_value_t**)v)[jl_ptr_offset(t, i)], used, depth, left))
             return 0;
     }
     return 1;
 }
 
-int jl_live_image_can_save(jl_value_t *v) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT
 {
-    return live_image_can_save(v, NULL, 0);
+    int left = 10000; // walking a type with a million parameters for each function that uses it is slow
+    return live_image_can_save(v, used, 0, &left);
 }
 
 JL_DLLEXPORT size_t jl_live_image_nimages(void) JL_NOTSAFEPOINT
 {
     return n_linkage_blobs();
-}
-
-JL_DLLEXPORT int jl_live_image_uses(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT
-{
-    return live_image_can_save(v, used, 0);
 }
 
 // Mark also what the images in `used` were built against
@@ -5012,11 +5031,10 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
     opts.emit_split = jl_options.use_pkgimages & 1;
     opts.no_native = 1;
     opts.cpu_target = jl_options.cpu_target;
+    opts.live = 1;
     live_image_failed = NULL;
-    live_image_root = mod;
     ios_t *s = jl_prepare_system_image(worklist, &opts, mods, &udeps);
     jl_create_system_image(NULL, code, worklist, &opts, s, mods, init_order, NULL);
-    live_image_root = NULL;
     // what failed is reachable from `cis`
     code = live_image_failed;
     live_image_failed = NULL;
@@ -5034,17 +5052,11 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
     return code;
 }
 
-static void set_stash(jl_array_t *stash, jl_array_t *records) JL_CANSAFEPOINT
-{
-    jl_array_del_end(stash, jl_array_nrows(stash));
-    jl_array_ptr_1d_append(stash, records);
-}
-
-// Save each of `groups`, a `svec(cis, mods, records)`, as an image, with its records in
+// Save each of `groups`, a `svec(cis, mods, records, runs)`, as an image, with the last two in
 // `stash`, which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the
 // other threads could not be suspended within `timeout` ns. A group that can only be saved
-// without its records has them emptied.
-JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout)
+// without its records has them emptied. Those not started by `deadline` give `nothing`.
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout, uint64_t deadline)
 {
     jl_array_t *saved = NULL;
     jl_value_t *image = NULL;
@@ -5057,20 +5069,25 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
         return jl_nothing;
     }
     for (size_t i = 0; i < n; i++) {
+        if (jl_hrtime() >= deadline) {
+            jl_array_ptr_set(saved, i, jl_nothing);
+            continue;
+        }
         jl_svec_t *group = (jl_svec_t*)jl_array_ptr_ref(groups, i);
         jl_array_t *cis = (jl_array_t*)jl_svecref(group, 0);
         jl_array_t *mods = (jl_array_t*)jl_svecref(group, 1);
         jl_array_t *records = (jl_array_t*)jl_svecref(group, 2);
-        set_stash(stash, records);
+        jl_array_ptr_set(stash, 0, records);
+        jl_array_ptr_set(stash, 1, jl_svecref(group, 3));
         image = save_live_image(mod, cis, mods);
         if (jl_is_svec(image) && jl_array_nrows(records)) {
             jl_array_del_end(records, jl_array_nrows(records));
-            set_stash(stash, records);
             image = save_live_image(mod, cis, mods);
         }
         jl_array_ptr_set(saved, i, image);
     }
-    jl_array_del_end(stash, jl_array_nrows(stash));
+    jl_array_ptr_set(stash, 0, jl_nothing);
+    jl_array_ptr_set(stash, 1, jl_nothing);
     jl_safepoint_resume_all_threads(jl_current_task);
     JL_GC_POP();
     return (jl_value_t*)saved;
@@ -5100,7 +5117,7 @@ JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl
     image.loader = buf + h->payload_start;
     jl_gc_notify_image_load(image.heap, image.heap_size);
     jl_image_t pkgimage = {};
-    jl_value_t *ret = jl_restore_incremental_from_buf(&image, &pkgimage, depmods, 0, name, 1);
+    jl_value_t *ret = jl_restore_incremental_from_buf(&image, &pkgimage, depmods, 0, name);
     free(buf);
     return ret;
 }
@@ -5182,7 +5199,7 @@ JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, c
         IMAGE_NATIVE_CODE_TAINTED = 1;
     }
 
-    jl_value_t* mod = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname, 0);
+    jl_value_t* mod = jl_restore_incremental_from_buf(&buf, &pkgimage, depmods, completeinfo, pkgname);
     free((char*)buf.data);
     return mod;
 }

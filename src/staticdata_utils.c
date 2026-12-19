@@ -81,6 +81,9 @@ JL_DLLEXPORT jl_array_t* jl_compute_new_used_ci(void) JL_CANSAFEPOINT
     return new_used;
 }
 
+// how much inferred code a session keeps to save; its source can't be freed meanwhile
+#define MAX_LIVE_INFERRED (1 << 16)
+
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
 {
     if (!newly_inferred)
@@ -97,12 +100,28 @@ JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
     // re-check under the lock: a concurrent jl_set_newly_inferred may have
     // cleared or replaced the array since the unlocked fast-path check above
     jl_array_t *arr = newly_inferred;
+    int full = 0;
     if (arr != NULL) {
         size_t end = jl_array_nrows(arr);
         jl_array_grow_end(arr, 1);
         jl_array_ptr_set(arr, end, ci);
+        full = jl_saving_live_image() && end + 1 >= MAX_LIVE_INFERRED;
     }
     JL_UNLOCK(&newly_inferred_mutex);
+    if (full)
+        jl_stop_live_image();
+}
+
+// a copy of what was added after the first `n`, since other threads may be adding more
+JL_DLLEXPORT jl_array_t *jl_copy_newly_inferred(size_t n)
+{
+    JL_LOCK(&newly_inferred_mutex);
+    size_t end = newly_inferred == NULL ? 0 : jl_array_nrows(newly_inferred);
+    jl_array_t *added = jl_alloc_vec_any(end > n ? end - n : 0);
+    for (size_t i = n; i < end; i++)
+        jl_array_ptr_set(added, i - n, jl_array_ptr_ref(newly_inferred, i));
+    JL_UNLOCK(&newly_inferred_mutex);
+    return added;
 }
 
 
@@ -663,6 +682,8 @@ typedef struct _jl_ji_header_t {
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
 // This .ji must be loaded from the associated native image (.so/.dylib/.dll).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
+// This .ji holds the code of a running session, not a package.
+static const uint32_t JI_FLAG_LIVE = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {

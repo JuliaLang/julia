@@ -152,7 +152,7 @@ JL_DLLEXPORT jl_value_t *jl_codecache_env_digest_fallback(void)
     return jl_nothing;
 }
 
-JL_DLLEXPORT void jl_codecache_add_shortcuts_fallback(jl_array_t *stash)
+JL_DLLEXPORT void jl_codecache_add_link_records_fallback(jl_array_t *stash)
 {
 }
 
@@ -161,7 +161,7 @@ JL_DLLEXPORT jl_value_t *jl_add_codeinst_from_cache_fallback(jl_code_instance_t 
     return jl_nothing;
 }
 
-JL_DLLEXPORT jl_value_t *jl_codecache_shortcut_fallback(jl_code_instance_t *ci)
+JL_DLLEXPORT jl_value_t *jl_codecache_link_record_fallback(jl_code_instance_t *ci)
 {
     return jl_nothing;
 }

@@ -11273,6 +11273,8 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     std::optional<jl_llvm_functions_t> ret;
     JL_TIMING(CODEGEN, CODEGEN_LLVM);
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
+    if (jl_has_meta(src->code, jl_force_compile_sym))
+        out.relinkable = false; // whoever links it needs to know to compile its callees first
     JL_TRY {
         jl_llvm_functions_t decls = emit_function(out, li, src, abi_at, abi_rt, codeinst);
         auto stream = *jl_ExecutionEngine->get_dump_emitted_mi_name_stream();

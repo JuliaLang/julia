@@ -1196,6 +1196,7 @@ jl_value_t *jl_gf_invoke(jl_value_t *types, jl_value_t *f, jl_value_t **args, si
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup_worlds(jl_value_t *types, jl_value_t *mt, size_t world, size_t *min_world, size_t *max_world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_matching_methods(jl_tupletype_t *types, jl_value_t *mt, int lim, int include_ambiguous,
                                              size_t world, size_t *min_valid, size_t *max_valid, int *ambig) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_excess_matching_methods(jl_tupletype_t *types, int lim, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup_worlds(jl_value_t *types, jl_value_t *mt, size_t world, size_t *min_world, size_t *max_world);
 JL_DLLEXPORT jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_invoke_modify(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *op_target) JL_CANSAFEPOINT;
@@ -1233,8 +1234,10 @@ extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
 // The module that will own the code this session saves to the code cache, or NULL
-extern jl_module_t *jl_live_image_module JL_GLOBALLY_ROOTED;
-JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v) JL_NOTSAFEPOINT;
+extern _Atomic(jl_module_t*) jl_live_image_module JL_GLOBALLY_ROOTED;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_has_address(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_codecache_record(jl_value_t *records) JL_CANSAFEPOINT;
 int jl_safepoint_try_suspend_all_threads(uint64_t timeout) JL_CANSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
@@ -2881,6 +2884,7 @@ typedef struct {
     int8_t emit_split;      // the native code is written to a separate file
     int8_t no_native;       // a split package image has no native code, so none is written
     int8_t compress;        // compress the serialized data
+    int8_t live;            // the code of a running session: a value that can't be saved is not an error
     const char *cpu_target; // the targets of the native code, for a split package image
 } jl_image_options_t;
 ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t *mod_array, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;

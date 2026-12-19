@@ -161,7 +161,7 @@ JL_DLLEXPORT jl_value_t *jl_serialize_heap(jl_value_t *code, void *native_code, 
         jl_error("only a system image with native code can be trimmed");
     JL_TYPECHK(jl_serialize_heap, array_any, jl_svecref(image_code, 2));
     jl_array_t *ext_foreign_cis = (jl_array_t*)jl_svecref(image_code, 2);
-    jl_image_options_t opts;
+    jl_image_options_t opts = {};
     opts.trim = trim;
     opts.strip_ir = strip_ir;
     opts.strip_metadata = strip_metadata;
