@@ -129,8 +129,8 @@ function update(f, key::Vector{UInt8})
     end
 end
 
-# Add `new` to the index, except the segments whose code an indexed one with the same
-# requirements already has, as when sessions run at the same time
+# Add `new` to the index. If one segment has all the code of another with the same
+# requirements, as when sessions run at the same time, only keep that one.
 function add_to_index(new::Vector{Segment}, sigs::Dict{UInt128,Vector{UInt64}})
     update(index_key()) do data
         segments = read_index(data)
@@ -142,6 +142,13 @@ function add_to_index(new::Vector{Segment}, sigs::Dict{UInt128,Vector{UInt64}})
             end
         end
         isempty(fresh) && return nothing
+        needed = Set{UInt128}(id for s in Iterators.flatten((segments, fresh)) for id in s.requires)
+        filter!(segments) do s
+            s.id in needed && return true
+            have = kvget(sigs_key(s.id))
+            have === nothing && return true
+            return !any(n -> s.requires == n.requires && issubset(reinterpret(UInt64, have), sigs[n.id]), fresh)
+        end
         write_lists(prune!(append!(segments, fresh), fresh))
     end
 end

@@ -655,6 +655,24 @@ end
         @sync for _ in 1:3
             @async session(use; JULIA_OBJCACHE_PATH = together)
         end
+        # one that started before another saved, and saves more
+        more = joinpath(dir, "cache-more")
+        started, saved = joinpath(dir, "started"), joinpath(dir, "saved")
+        waiting = @async session("""
+            using CodeCachePkg
+            CodeCachePkg.report(50)
+            touch($(repr(started)))
+            while !isfile($(repr(saved)))
+                sleep(0.05)
+            end
+            CodeCachePkg.report(Int8(50))
+            """; JULIA_OBJCACHE_PATH = more)
+        while !isfile(started) && !istaskdone(waiting)
+            sleep(0.05)
+        end
+        session(use; JULIA_OBJCACHE_PATH = more)
+        touch(saved)
+        wait(waiting)
         no_copies = """
             C = Base.CodeCache
             index = C.read_index()
@@ -662,6 +680,7 @@ end
             print(!any(a -> any(b -> a !== b && a.requires == b.requires && issubset(sigs(a), sigs(b)), index), index))
             """
         @test session(no_copies; JULIA_OBJCACHE_PATH = together)[1] == "true"
+        @test session(no_copies; JULIA_OBJCACHE_PATH = more)[1] == "true"
 
         # methods that replace what the saved code used
         pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"
