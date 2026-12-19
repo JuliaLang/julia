@@ -1976,8 +1976,11 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 template<typename ModuleReleasedFunc>
 static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, StringRef name, unsigned threads, unsigned workers,
                 bool unopt_out, bool opt_out, bool obj_out, bool asm_out,
-                JobserverClient *jobserver, ModuleReleasedFunc module_released) {
+                JobserverClient *jobserver, ModuleReleasedFunc module_released,
+                std::shared_ptr<const JuliaRemarkHandler::CodeInstMap> remark_codeinsts) {
     SmallVector<AOTOutputs, 16> outputs(threads);
+    if (remark_codeinsts)
+        JuliaRemarkHandler::install(M.getContext(), remark_codeinsts);
     assert(threads);
     assert(workers && workers <= threads);
     assert(unopt_out || opt_out || obj_out || asm_out);
@@ -2095,6 +2098,8 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                         break;
                     LLVMContext ctx;
                     ctx.setDiscardValueNames(true);
+                    if (remark_codeinsts)
+                        JuliaRemarkHandler::install(ctx, remark_codeinsts);
                     // Lazily deserialize the entire module
                     timers[i].deserialize.startTimer();
                     auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
@@ -2317,8 +2322,21 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
+    // the CodeInstances of the functions, to print optimization remarks with their inlining stack
+    std::shared_ptr<JuliaRemarkHandler::CodeInstMap> remark_codeinsts;
+    if (JuliaRemarkHandler::enabled()) {
+        remark_codeinsts = std::make_shared<JuliaRemarkHandler::CodeInstMap>();
+        for (auto &[ci, ids] : data->jl_fvar_map) {
+            for (int32_t id : {(int32_t)std::get<0>(ids), (int32_t)std::get<1>(ids)}) {
+                if (id > 0)
+                    (*remark_codeinsts)[data->jl_sysimg_fvars[id - 1]->getName()] = ci;
+            }
+        }
+    }
+
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
-        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released,
+                          &M == &dataM ? remark_codeinsts : nullptr);
     };
 
     SmallVector<AOTOutputs, 16> sysimg_outputs;

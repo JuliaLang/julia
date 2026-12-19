@@ -1393,6 +1393,26 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     @test readchomp(`$exename -E "Base.JLOptions().opt_level_min"`) == "0"
     @test readchomp(`$exename -E "Base.JLOptions().opt_level_min" --min-optlevel=2`) == "2"
 
+    # optimization remarks are printed with the inlining stack of the code they are about
+    withenv("JULIA_LLVM_ARGS" => "-pass-remarks-analysis=loop-vectorize", "JULIA_OBJCACHE" => "0") do
+        let code = readchomperrors(`$exename -e "
+                function remark_sum(x)
+                    s = 0.0
+                    for i in eachindex(x)
+                        s += x[i]
+                    end
+                    s
+                end
+                remark_sum(zeros(3))"`)
+            @test code[1]
+            @test occursin(r"""
+                remark: analysis \[loop-vectorize\] loop not vectorized: cannot prove it is safe to reorder floating-point operations
+                  @ float\.jl:\d+ \+ \[inlined\]
+                  @ none:5 remark_sum
+                """, code[3] * "\n")
+        end
+    end
+
     # -g
     @test readchomp(`$exename -E "Base.JLOptions().debug_level" -g`) == "2"
     # --print-before/--print-after with pass names is broken on Windows due to no-gnu-unique issues

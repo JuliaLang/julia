@@ -27,6 +27,9 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IR/DiagnosticHandler.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/FormattedStream.h>
 #include <llvm/Support/TimeProfiler.h>
@@ -515,6 +518,57 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
         out.call_targets.erase(It);
     }
 }
+bool JuliaRemarkHandler::enabled()
+{
+    // whether any of LLVM's `-pass-remarks` options is set
+    return DiagnosticHandler().isAnyRemarkEnabled();
+}
+
+void JuliaRemarkHandler::install(LLVMContext &ctx, std::shared_ptr<const CodeInstMap> codeinsts)
+{
+    // only pass the remarks that are enabled for their pass to the handler
+    ctx.setDiagnosticHandler(std::make_unique<JuliaRemarkHandler>(std::move(codeinsts)),
+                             /*RespectFilters=*/true);
+}
+
+static void print_remark_frame(void *data, const char *func_name, const char *file_name,
+                               int line, int inlined) JL_NOTSAFEPOINT
+{
+    raw_ostream &OS = *(raw_ostream*)data;
+    OS << "  @ " << file_name;
+    if (line != -1)
+        OS << ":" << line;
+    OS << " " << func_name;
+    if (inlined)
+        OS << " [inlined]";
+    OS << "\n";
+}
+
+bool JuliaRemarkHandler::handleDiagnostics(const DiagnosticInfo &DI)
+{
+    auto *Remark = dyn_cast<DiagnosticInfoOptimizationBase>(&DI);
+    if (!Remark)
+        return false;
+    // build the whole remark first, as several threads may emit remarks
+    std::string str;
+    raw_string_ostream OS(str);
+    const Function &F = Remark->getFunction();
+    OS << "remark: " << (Remark->isPassed() ? "passed" : Remark->isMissed() ? "missed" : "analysis")
+       << " [" << Remark->getPassName() << "] " << Remark->getMsg() << "\n";
+    if (Remark->isLocationAvailable()) {
+        DiagnosticLocation Loc = Remark->getLocation();
+        auto it = codeinsts->find(F.getName());
+        // the column is the statement index of the CodeInstance, if it fit
+        if (it == codeinsts->end() || Loc.getColumn() == 0 ||
+                !jl_codeinst_codelocs(it->second, Loc.getColumn(), print_remark_frame, &OS))
+            OS << "  @ " << Loc.getRelativePath() << ":" << Loc.getLine() << " " << F.getName() << "\n";
+    }
+    else {
+        OS << "  @ unknown location in " << F.getName() << "\n";
+    }
+    jl_safe_printf("%s", str.c_str());
+    return true;
+}
 
 extern "C" JL_DLLEXPORT_CODEGEN void
 jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **srcs, int len)
@@ -569,6 +623,17 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         return;
 
     emit_llvmcall_modules(out);
+
+    if (JuliaRemarkHandler::enabled()) {
+        auto remark_codeinsts = std::make_shared<JuliaRemarkHandler::CodeInstMap>();
+        for (auto &it : out.ci_funcs) {
+            if (it.second.invoke)
+                (*remark_codeinsts)[it.second.invoke->getName()] = it.first;
+            if (it.second.specptr)
+                (*remark_codeinsts)[it.second.specptr->getName()] = it.first;
+        }
+        JuliaRemarkHandler::install(*ctx, std::move(remark_codeinsts));
+    }
 
     auto &ES = jl_ExecutionEngine->getExecutionSession();
     jl_emitted_output_t emitted =

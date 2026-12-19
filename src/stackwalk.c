@@ -1184,6 +1184,45 @@ static void jl_fprint_debugloc(ios_t *s, jl_debuginfo_t *debuginfo, jl_value_t *
     }
 }
 
+static void jl_debuginfo_codelocs(jl_debuginfo_t *debuginfo, jl_value_t *func, size_t ip, int inlined,
+                                  jl_codeloc_callback_t callback, void *data) JL_NOTSAFEPOINT
+{
+    // see jl_fprint_debugloc
+    if (!jl_is_symbol(debuginfo->def))
+        func = debuginfo->def;
+    struct jl_codeloc_t stmt = jl_uncompress1_codeloc(debuginfo, ip);
+    intptr_t edges_idx = stmt.to;
+    if (edges_idx) {
+        jl_debuginfo_t *edge = (jl_debuginfo_t*)jl_svecref(debuginfo->edges, edges_idx - 1);
+        assert(jl_typetagis(edge, jl_debuginfo_type));
+        jl_debuginfo_codelocs(edge, NULL, stmt.pc, 1, callback, data);
+    }
+    intptr_t ip2 = stmt.loc;
+    if (ip2 >= 0 && ip > 0 && jl_is_debuginfo(debuginfo->linetable)) {
+        jl_debuginfo_codelocs((jl_debuginfo_t*)debuginfo->linetable, func, ip2, inlined, callback, data);
+    }
+    else {
+        jl_locspan_t xy = jl_cdi_firstxy(debuginfo, ip);
+        callback(data, jl_debuginfo_name(func), jl_cdi_file(debuginfo), xy.first, inlined);
+    }
+}
+
+// Call `callback` with each frame of the inlining stack of the statement `pc` of `ci`,
+// innermost frame first, rebuilt from the CodeInstance debuginfo like backtraces do.
+// Returns 0 if the CodeInstance has no debuginfo to rebuild it from.
+JL_DLLEXPORT int jl_codeinst_codelocs(jl_code_instance_t *ci, size_t pc,
+                                      jl_codeloc_callback_t callback, void *data) JL_NOTSAFEPOINT
+{
+    jl_debuginfo_t *di = jl_atomic_load_relaxed(&ci->debuginfo);
+    if (!di || !jl_is_debuginfo(di))
+        return 0;
+    jl_value_t *def = ci->def;
+    if (jl_is_abioverride(def))
+        def = (jl_value_t*)((jl_abi_override_t*)def)->def;
+    jl_debuginfo_codelocs(di, def, pc, 0, callback, data);
+    return 1;
+}
+
 // Print code location for backtrace buffer entry at *bt_entry
 void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEPOINT
 {
