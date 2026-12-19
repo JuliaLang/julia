@@ -41,7 +41,7 @@ outdir = ARGS[1]
     @test lines[31] == "dense decompositions: 6.0 0.666667 4.0"
     # TODO: needs LinearAlgebra to specialize on `sortby` and on the number of `diagm` pairs
     # @test lines[32] == "dense eigen: 4.0 3.0 6.0 3.0 5.0"
-    @test lines[32] == "threads: 4160 204"
+    @test lines[32] == "threads: 4160 204 6"
     @test lines[33] == "custom_library_ccall: $(VERSION.major)"
     @test lines[34] == "lazy_library_ccall: $(VERSION.major) 1"
     @test lines[35] == "symbols: :sym Symbol(\"a b\") :(::)"

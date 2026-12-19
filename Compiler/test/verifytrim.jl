@@ -106,7 +106,7 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Base.CFunction, Tuple{typeof(make
     @test repr == "unresolved ccallable for Tuple{$(typeof(make_cfunction_bad)), Any} => Base.CFunction\n\n"
 end
 
-let infos = typeinf_ext_toplevel(Any[Core.svec(Base.SecretBuffer, Tuple{Type{Base.SecretBuffer}})], [Base.get_world_counter()], true, false)[1]
+let infos = typeinf_ext_toplevel(Any[Core.svec(Base.PipeEndpoint, Tuple{Type{Base.PipeEndpoint}})], [Base.get_world_counter()], true, false)[1]
     @test length(infos) > 4
     errors, parents = get_verify_typeinf_trim(infos)
     @test isempty(errors)
@@ -117,11 +117,11 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Base.SecretBuffer, Tuple{Type{Bas
     (warn, desc) = only(errors)
     @test !warn
     @test desc isa CCallableMissing
-    @test desc.rt == Base.SecretBuffer
-    @test desc.sig == Tuple{Type{Base.SecretBuffer}}
+    @test desc.rt == Base.PipeEndpoint
+    @test desc.sig == Tuple{Type{Base.PipeEndpoint}}
     @test occursin("unresolved ccallable", desc.desc)
     repr = sprint(verify_print_error, desc, parents, warn)
-    @test repr == "unresolved ccallable for Tuple{Type{Base.SecretBuffer}} => Base.SecretBuffer\n\n"
+    @test repr == "unresolved ccallable for Tuple{Type{Base.PipeEndpoint}} => Base.PipeEndpoint\n\n"
 end
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Float64, Tuple{typeof(+), Int32, Int64})], [Base.get_world_counter()], true, false)[1]
