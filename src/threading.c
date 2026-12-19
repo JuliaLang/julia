@@ -556,12 +556,28 @@ static int is_unloaded_image(void *image) JL_NOTSAFEPOINT
     return *(jl_get_pgcstack_func_t*)pointers->ptls->pgcstack_func_slot != getter;
 }
 
-JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_ENTER
+static uv_once_t autoinit_once = UV_ONCE_INIT;
+static uv_mutex_t autoinit_lock;
+
+static void init_autoinit_lock(void) JL_NOTSAFEPOINT
+{
+    if (uv_mutex_init(&autoinit_lock))
+        abort();
+}
+
+// Unlike runtime no-GC locks, autoinit_lock must allow safepoints during startup.
+JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_ENTER JL_NO_SAFEPOINT_ANALYSIS
 {
     void *retaddr = __builtin_extract_return_addr(__builtin_return_address(0));
+    // jl_is_initialized can become true before initialization has finished.
+    // All auto-init callers must wait for the initializing call to return.
+    uv_once(&autoinit_once, init_autoinit_lock);
+    uv_mutex_lock(&autoinit_lock);
     if (!jl_is_initialized()) {
         void *handle = jl_find_dynamic_library_by_addr(retaddr, 0, 0);
         if (handle == NULL) {
+            // atexit hooks may call back in here or join a thread waiting on the lock
+            uv_mutex_unlock(&autoinit_lock);
             fprintf(stderr, "error: runtime auto-initialization failed due to bad sysimage lookup\n"
                             "       (this should not happen, please file a bug report)\n");
             exit(1);
@@ -570,8 +586,10 @@ JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_E
         // runtime is linked statically into the image
         jl_init_options();
         jl_init_with_image_handle(handle);
+        uv_mutex_unlock(&autoinit_lock);
         return &jl_get_current_task()->gcstack;
     }
+    uv_mutex_unlock(&autoinit_lock);
 
     // NULL for JIT-compiled cfunctions, which are not in any library
     void *handle = jl_find_dynamic_library_by_addr(retaddr, 0, 1);
