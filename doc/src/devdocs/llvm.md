@@ -95,6 +95,17 @@ Here are example settings using `bash` syntax:
   * `-print-after=PASS`: prints the IR after any execution of `PASS`, useful for checking changes done by a pass.
   * `-print-before=PASS`: prints the IR before any execution of `PASS`, useful for checking the input to a pass.
   * `-print-changed`: prints the IR whenever a pass changes the IR, useful for narrowing down which passes are causing problems.
+  * `-pass-remarks=REGEX`, `-pass-remarks-missed=REGEX`, `-pass-remarks-analysis=REGEX`: prints the
+    optimization remarks of the passes whose name matches `REGEX`, e.g., `loop-vectorize`: the optimizations
+    that they performed, those that they missed, and the analysis results that explain why. Julia prints
+    each remark with the inlining stack of the code that it is about, innermost frame first:
+    ```
+    remark: analysis [loop-vectorize] loop not vectorized: cannot prove it is safe to reorder floating-point operations
+      @ float.jl:487 + [inlined]
+      @ REPL[1]:4 mysum
+    ```
+    Remarks are only emitted when code is optimized, so set `JULIA_OBJCACHE=0` to also see those of
+    code that would be loaded from the object cache.
   * `-print-(before|after)=MARKER-PASS`: the Julia pipeline ships with a number of marker passes in the pipeline, which can be used to identify where problems or optimizations are occurring. A marker pass is defined as a pass which appears once in the pipeline and performs no transformations on the IR, and is only useful for targeting print-before/print-after. Currently, the following marker passes exist in the pipeline:
     * BeforeOptimization
     * BeforeEarlySimplification
