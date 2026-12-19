@@ -449,6 +449,8 @@ end
              watch_file("____nonexistent_file", 10))
 @test_throws(Base._UVError("FolderMonitor (start)", Base.UV_ENOENT),
              watch_folder("____nonexistent_file", 10))
+#65875: errors in FileMonitor/FolderMonitor must not leak the global iolock
+sleep(0.05)
 @test(@elapsed(
     @test(poll_file("____nonexistent_file", 1, 3.1) ==
           (StatStruct(), EOFError()))) > 3)

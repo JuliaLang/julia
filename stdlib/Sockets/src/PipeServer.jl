@@ -17,10 +17,13 @@ end
 function PipeServer()
     pipe = PipeServer(Libc.malloc(Base._sizeof_uv_named_pipe), StatusUninit)
     iolock_begin()
-    err = ccall(:uv_pipe_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint), eventloop(), pipe.handle, 0)
-    uv_error("failed to create pipe server", err)
-    pipe.status = StatusInit
-    iolock_end()
+    try
+        err = ccall(:uv_pipe_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint), eventloop(), pipe.handle, 0)
+        uv_error("failed to create pipe server", err)
+        pipe.status = StatusInit
+    finally
+        iolock_end()
+    end
     return pipe
 end
 
@@ -31,13 +34,16 @@ end
 
 function Base.open_pipe!(p::PipeServer, handle::OS_HANDLE)
     iolock_begin()
-    if p.status != StatusInit
-        error("pipe is already in use or has been closed")
+    try
+        if p.status != StatusInit
+            error("pipe is already in use or has been closed")
+        end
+        err = ccall(:uv_pipe_open, Int32, (Ptr{Cvoid}, OS_HANDLE), p.handle, handle)
+        uv_error("pipe_open", err)
+        p.status = StatusOpen
+    finally
+        iolock_end()
     end
-    err = ccall(:uv_pipe_open, Int32, (Ptr{Cvoid}, OS_HANDLE), p.handle, handle)
-    uv_error("pipe_open", err)
-    p.status = StatusOpen
-    iolock_end()
     return p
 end
 
@@ -47,15 +53,18 @@ accept(server::PipeServer) = accept(server, PipeEndpoint())
 
 function accept_nonblock(server::PipeServer, client::PipeEndpoint)
     iolock_begin()
-    if client.status != StatusInit
-        error("client is already in use or has been closed")
+    try
+        if client.status != StatusInit
+            error("client is already in use or has been closed")
+        end
+        err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
+        if err == 0
+            client.status = StatusOpen
+        end
+        return err
+    finally
+        iolock_end()
     end
-    err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
-    if err == 0
-        client.status = StatusOpen
-    end
-    iolock_end()
-    return err
 end
 
 function accept_nonblock(server::PipeServer)
@@ -66,21 +75,23 @@ end
 
 function bind(server::PipeServer, name::AbstractString)
     iolock_begin()
-    @assert server.status == StatusInit
-    err = ccall(:uv_pipe_bind, Int32, (Ptr{Cvoid}, Cstring),
-                server, name)
-    if err != 0
-        iolock_end()
-        if err != UV_EADDRINUSE && err != UV_EACCES
-            #TODO: this codepath is currently not tested
-            throw(_UVError("bind", err))
-        else
-            return false
+    try
+        @assert server.status == StatusInit
+        err = ccall(:uv_pipe_bind, Int32, (Ptr{Cvoid}, Cstring),
+                    server, name)
+        if err != 0
+            if err != UV_EADDRINUSE && err != UV_EACCES
+                #TODO: this codepath is currently not tested
+                throw(_UVError("bind", err))
+            else
+                return false
+            end
         end
+        server.status = StatusOpen
+        return true
+    finally
+        iolock_end()
     end
-    server.status = StatusOpen
-    iolock_end()
-    return true
 end
 
 """
@@ -99,13 +110,16 @@ end
 
 function connect!(sock::PipeEndpoint, path::AbstractString)
     iolock_begin()
-    @assert sock.status == StatusInit
-    req = Libc.malloc(Base._sizeof_uv_connect)
-    uv_req_set_data(req, C_NULL)
-    ccall(:uv_pipe_connect, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}), req, sock.handle, path,
-          @cfunction(uv_connectcb_pipe, Cvoid, (Ptr{Cvoid}, Cint)))
-    sock.status = StatusConnecting
-    iolock_end()
+    try
+        @assert sock.status == StatusInit
+        req = Libc.malloc(Base._sizeof_uv_connect)
+        uv_req_set_data(req, C_NULL)
+        ccall(:uv_pipe_connect, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}), req, sock.handle, path,
+              @cfunction(uv_connectcb_pipe, Cvoid, (Ptr{Cvoid}, Cint)))
+        sock.status = StatusConnecting
+    finally
+        iolock_end()
+    end
     return sock
 end
 

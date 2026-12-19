@@ -89,21 +89,27 @@ function TCPSocket(; delay=true)
     tcp = TCPSocket(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
     af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
     iolock_begin()
-    err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
-                eventloop(), tcp.handle, af_spec)
-    uv_error("failed to create tcp socket", err)
-    tcp.status = StatusInit
-    iolock_end()
+    try
+        err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
+                    eventloop(), tcp.handle, af_spec)
+        uv_error("failed to create tcp socket", err)
+        tcp.status = StatusInit
+    finally
+        iolock_end()
+    end
     return tcp
 end
 
 function TCPSocket(fd::OS_HANDLE)
     tcp = TCPSocket()
     iolock_begin()
-    err = ccall(:uv_tcp_open, Int32, (Ptr{Cvoid}, OS_HANDLE), tcp.handle, fd)
-    uv_error("tcp_open", err)
-    tcp.status = StatusOpen
-    iolock_end()
+    try
+        err = ccall(:uv_tcp_open, Int32, (Ptr{Cvoid}, OS_HANDLE), tcp.handle, fd)
+        uv_error("tcp_open", err)
+        tcp.status = StatusOpen
+    finally
+        iolock_end()
+    end
     return tcp
 end
 if OS_HANDLE != RawFD
@@ -136,11 +142,14 @@ function TCPServer(; delay=true)
     tcp = TCPServer(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
     af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
     iolock_begin()
-    err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
-                eventloop(), tcp.handle, af_spec)
-    uv_error("failed to create tcp server", err)
-    tcp.status = StatusInit
-    iolock_end()
+    try
+        err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
+                    eventloop(), tcp.handle, af_spec)
+        uv_error("failed to create tcp server", err)
+        tcp.status = StatusInit
+    finally
+        iolock_end()
+    end
     return tcp
 end
 
@@ -197,11 +206,14 @@ end
 function UDPSocket()
     this = UDPSocket(Libc.malloc(Base._sizeof_uv_udp), StatusUninit)
     iolock_begin()
-    err = ccall(:uv_udp_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}),
-                eventloop(), this.handle)
-    uv_error("failed to create udp socket", err)
-    this.status = StatusInit
-    iolock_end()
+    try
+        err = ccall(:uv_udp_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}),
+                    eventloop(), this.handle)
+        uv_error("failed to create udp socket", err)
+        this.status = StatusInit
+    finally
+        iolock_end()
+    end
     return this
 end
 
@@ -310,22 +322,25 @@ Set UDP socket options.
 """
 function setopt(sock::UDPSocket; multicast_loop=nothing, multicast_ttl=nothing, enable_broadcast=nothing, ttl=nothing)
     iolock_begin()
-    if sock.status == StatusUninit
-        error("Cannot set options on uninitialized socket")
+    try
+        if sock.status == StatusUninit
+            error("Cannot set options on uninitialized socket")
+        end
+        if multicast_loop !== nothing
+            uv_error("multicast_loop", ccall(:uv_udp_set_multicast_loop, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_loop))
+        end
+        if multicast_ttl !== nothing
+            uv_error("multicast_ttl", ccall(:uv_udp_set_multicast_ttl, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_ttl))
+        end
+        if enable_broadcast !== nothing
+            uv_error("enable_broadcast", ccall(:uv_udp_set_broadcast, Cint, (Ptr{Cvoid}, Cint), sock.handle, enable_broadcast))
+        end
+        if ttl !== nothing
+            uv_error("ttl", ccall(:uv_udp_set_ttl, Cint, (Ptr{Cvoid}, Cint), sock.handle, ttl))
+        end
+    finally
+        iolock_end()
     end
-    if multicast_loop !== nothing
-        uv_error("multicast_loop", ccall(:uv_udp_set_multicast_loop, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_loop))
-    end
-    if multicast_ttl !== nothing
-        uv_error("multicast_ttl", ccall(:uv_udp_set_multicast_ttl, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_ttl))
-    end
-    if enable_broadcast !== nothing
-        uv_error("enable_broadcast", ccall(:uv_udp_set_broadcast, Cint, (Ptr{Cvoid}, Cint), sock.handle, enable_broadcast))
-    end
-    if ttl !== nothing
-        uv_error("ttl", ccall(:uv_udp_set_ttl, Cint, (Ptr{Cvoid}, Cint), sock.handle, ttl))
-    end
-    iolock_end()
     nothing
 end
 
@@ -354,21 +369,27 @@ Read a UDP packet from the specified socket, returning a tuple of `(host_port, d
 function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
     tok = Base.check_cancel_arg(cancel)
     iolock_begin()
-    # If the socket has not been bound, it will be bound implicitly to ::0 and a random port
-    if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
-        error("UDPSocket is not initialized and open")
+    iolocked = true
+    try
+        # If the socket has not been bound, it will be bound implicitly to ::0 and a random port
+        if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
+            error("UDPSocket is not initialized and open")
+        end
+        if ccall(:uv_is_active, Cint, (Ptr{Cvoid},), sock.handle) == 0
+            err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
+                        sock,
+                        @cfunction(Base.uv_alloc_buf, Cvoid, (Ptr{Cvoid}, Csize_t, Ptr{Cvoid})),
+                        @cfunction(uv_recvcb, Cvoid, (Ptr{Cvoid}, Cssize_t, Ptr{Cvoid}, Ptr{Cvoid}, Cuint)))
+            uv_error("recv_start", err)
+        end
+        sock.status = StatusActive
+        lock(sock.recvnotify)
+        locked = true
+        iolocked = false
+        iolock_end()
+    finally
+        iolocked && iolock_end()
     end
-    if ccall(:uv_is_active, Cint, (Ptr{Cvoid},), sock.handle) == 0
-        err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
-                    sock,
-                    @cfunction(Base.uv_alloc_buf, Cvoid, (Ptr{Cvoid}, Csize_t, Ptr{Cvoid})),
-                    @cfunction(uv_recvcb, Cvoid, (Ptr{Cvoid}, Cssize_t, Ptr{Cvoid}, Ptr{Cvoid}, Cuint)))
-        uv_error("recv_start", err)
-    end
-    sock.status = StatusActive
-    lock(sock.recvnotify)
-    locked = true
-    iolock_end()
     try
         From = Union{InetAddr{IPv4}, InetAddr{IPv6}}
         Data = Vector{UInt8}
@@ -480,17 +501,23 @@ function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg;
               cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
     # If the socket has not been bound, it will be bound implicitly to ::0 and a random port
     iolock_begin()
-    if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
-        error("UDPSocket is not initialized and open")
+    iolocked = true
+    try
+        if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
+            error("UDPSocket is not initialized and open")
+        end
+        src = Base.cancel_source(Base.resolve_cancel_token(cancel))
+        # entry check: throw before handing anything to libuv
+        Base._iolocked_checkcancel(src)
+        uvw = _send_async(sock, ipaddr, UInt16(port), msg)
+        # A UDP send request itself cannot be cancelled, so an interrupted wait
+        # detaches it, with `msg` rooted until its completion callback frees it.
+        iolocked = false
+        status = Base._wait_uvreq(src, sock, uvw, false, msg)::Cint
+        uv_error("send", status)
+    finally
+        iolocked && iolock_end()
     end
-    src = Base.cancel_source(Base.resolve_cancel_token(cancel))
-    # entry check: throw before handing anything to libuv
-    Base._iolocked_checkcancel(src)
-    uvw = _send_async(sock, ipaddr, UInt16(port), msg)
-    # A UDP send request itself cannot be cancelled, so an interrupted wait
-    # detaches it, with `msg` rooted until its completion callback frees it.
-    status = Base._wait_uvreq(src, sock, uvw, false, msg)::Cint
-    uv_error("send", status)
     nothing
 end
 
@@ -532,18 +559,21 @@ end
 
 function connect!(sock::TCPSocket, host::Union{IPv4, IPv6}, port::Integer)
     iolock_begin()
-    if sock.status != StatusInit
-        error("TCPSocket is not in initialization state")
+    try
+        if sock.status != StatusInit
+            error("TCPSocket is not in initialization state")
+        end
+        if !(0 <= port <= typemax(UInt16))
+            throw(ArgumentError("port out of range, must be 0 ≤ port ≤ 65535, got $port"))
+        end
+        host_in = Ref(hton(host.host))
+        uv_error("connect", ccall(:jl_tcp_connect, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Cint),
+                                  sock, host_in, hton(UInt16(port)), @cfunction(uv_connectcb_tcp, Cvoid, (Ptr{Cvoid}, Cint)),
+                                  host isa IPv6))
+        sock.status = StatusConnecting
+    finally
+        iolock_end()
     end
-    if !(0 <= port <= typemax(UInt16))
-        throw(ArgumentError("port out of range, must be 0 ≤ port ≤ 65535, got $port"))
-    end
-    host_in = Ref(hton(host.host))
-    uv_error("connect", ccall(:jl_tcp_connect, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Cint),
-                              sock, host_in, hton(UInt16(port)), @cfunction(uv_connectcb_tcp, Cvoid, (Ptr{Cvoid}, Cint)),
-                              host isa IPv6))
-    sock.status = StatusConnecting
-    iolock_end()
     nothing
 end
 
@@ -551,13 +581,18 @@ connect!(sock::TCPSocket, addr::InetAddr) = connect!(sock, addr.host, addr.port)
 
 function wait_connected(x::LibuvStream, tok::Base.MaybeToken=Base.default_cancel_token())
     iolock_begin()
-    check_open(x)
-    isopen(x) || x.readerror === nothing || throw(x.readerror)
-    preserve_handle(x)
-    lock(x.cond)
-    locked = true
+    iolocked = true
+    locked = false
+    preserved = false
     try
+        check_open(x)
+        isopen(x) || x.readerror === nothing || throw(x.readerror)
+        preserve_handle(x)
+        preserved = true
+        lock(x.cond)
+        locked = true
         while x.status == StatusConnecting
+            iolocked = false
             iolock_end()
             locked = false
             wait(x.cond, tok)
@@ -565,13 +600,15 @@ function wait_connected(x::LibuvStream, tok::Base.MaybeToken=Base.default_cancel
             unlock(x.cond)
             locked = false
             iolock_begin()
+            iolocked = true
             lock(x.cond)
             locked = true
         end
         isopen(x) || x.readerror === nothing || throw(x.readerror)
     finally
         locked && unlock(x.cond)
-        unpreserve_handle(x)
+        iolocked && iolock_end()
+        preserved && unpreserve_handle(x)
     end
     iolock_end()
     nothing
@@ -642,11 +679,14 @@ active on a given TCP server or socket. The opposite option is called
 function nagle(sock::Union{TCPServer, TCPSocket}, enable::Bool)
     # disable or enable Nagle's algorithm on all OSes
     iolock_begin()
-    check_open(sock)
-    err = ccall(:uv_tcp_nodelay, Cint, (Ptr{Cvoid}, Cint), sock.handle, Cint(!enable))
-    # TODO: check err
-    iolock_end()
-    return err
+    try
+        check_open(sock)
+        err = ccall(:uv_tcp_nodelay, Cint, (Ptr{Cvoid}, Cint), sock.handle, Cint(!enable))
+        # TODO: check err
+        return err
+    finally
+        iolock_end()
+    end
 end
 
 """
@@ -656,14 +696,17 @@ On Linux systems, the TCP_QUICKACK is disabled or enabled on `socket`.
 """
 function quickack(sock::Union{TCPServer, TCPSocket}, enable::Bool)
     iolock_begin()
-    check_open(sock)
-    @static if Sys.islinux()
-        # tcp_quickack is a linux only option
-        if ccall(:jl_tcp_quickack, Cint, (Ptr{Cvoid}, Cint), sock.handle, Cint(enable)) < 0
-            @warn "Networking unoptimized ( Error enabling TCP_QUICKACK : $(Libc.strerror(Libc.errno())) )" maxlog=1
+    try
+        check_open(sock)
+        @static if Sys.islinux()
+            # tcp_quickack is a linux only option
+            if ccall(:jl_tcp_quickack, Cint, (Ptr{Cvoid}, Cint), sock.handle, Cint(enable)) < 0
+                @warn "Networking unoptimized ( Error enabling TCP_QUICKACK : $(Libc.strerror(Libc.errno())) )" maxlog=1
+            end
         end
+    finally
+        iolock_end()
     end
-    iolock_end()
     nothing
 end
 
@@ -714,29 +757,35 @@ end
 
 function trylisten(sock::LibuvServer; backlog::Integer=BACKLOG_DEFAULT)
     iolock_begin()
-    check_open(sock)
-    err = ccall(:uv_listen, Cint, (Ptr{Cvoid}, Cint, Ptr{Cvoid}),
-                sock, backlog, @cfunction(uv_connectioncb, Cvoid, (Ptr{Cvoid}, Cint)))
-    if err == 0
-        sock.status = StatusActive
+    try
+        check_open(sock)
+        err = ccall(:uv_listen, Cint, (Ptr{Cvoid}, Cint, Ptr{Cvoid}),
+                    sock, backlog, @cfunction(uv_connectioncb, Cvoid, (Ptr{Cvoid}, Cint)))
+        if err == 0
+            sock.status = StatusActive
+        end
+        return err
+    finally
+        iolock_end()
     end
-    iolock_end()
-    return err
 end
 
 ##
 
 function accept_nonblock(server::TCPServer, client::TCPSocket)
     iolock_begin()
-    if client.status != StatusInit
-        error("client TCPSocket is not in initialization state")
+    try
+        if client.status != StatusInit
+            error("client TCPSocket is not in initialization state")
+        end
+        err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
+        if err == 0
+            client.status = StatusOpen
+        end
+        return err
+    finally
+        iolock_end()
     end
-    err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
-    if err == 0
-        client.status = StatusOpen
-    end
-    iolock_end()
-    return err
 end
 
 function accept_nonblock(server::TCPServer)
@@ -748,33 +797,39 @@ end
 function accept(server::LibuvServer, client::LibuvStream; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
     tok = Base.check_cancel_arg(cancel)
     iolock_begin()
-    if server.status != StatusActive && server.status != StatusClosing && server.status != StatusClosed
-        throw(ArgumentError("server not connected, make sure \"listen\" has been called"))
-    end
-    while isopen(server)
-        err = accept_nonblock(server, client)
-        if err == 0
+    iolocked = true
+    try
+        if server.status != StatusActive && server.status != StatusClosing && server.status != StatusClosed
+            throw(ArgumentError("server not connected, make sure \"listen\" has been called"))
+        end
+        while isopen(server)
+            err = accept_nonblock(server, client)
+            if err == 0
+                return client
+            elseif err != UV_EAGAIN
+                uv_error("accept", err)
+            end
+            preserve_handle(server)
+            lock(server.cond)
+            iolocked = false
             iolock_end()
-            return client
-        elseif err != UV_EAGAIN
-            uv_error("accept", err)
-        end
-        preserve_handle(server)
-        lock(server.cond)
-        iolock_end()
-        locked = true
-        try
-            locked = false
-            wait(server.cond, tok)
             locked = true
-        finally
-            locked && unlock(server.cond)
-            unpreserve_handle(server)
+            try
+                locked = false
+                wait(server.cond, tok)
+                locked = true
+            finally
+                locked && unlock(server.cond)
+                unpreserve_handle(server)
+            end
+            iolock_begin()
+            iolocked = true
         end
-        iolock_begin()
+        uv_error("accept", UV_ECONNABORTED)
+        nothing
+    finally
+        iolocked && iolock_end()
     end
-    uv_error("accept", UV_ECONNABORTED)
-    nothing
 end
 
 ## Utility functions

@@ -226,17 +226,20 @@ mutable struct FileMonitor
         this = new(handle, file, Base.ThreadSynchronizer(), 0, 0)
         associate_julia_struct(handle, this)
         iolock_begin()
-        err = ccall(:uv_fs_event_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), eventloop(), handle)
-        if err != 0
-            Libc.free(handle)
-            uv_error("FileMonitor", err)
+        try
+            err = ccall(:uv_fs_event_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), eventloop(), handle)
+            if err != 0
+                Libc.free(handle)
+                uv_error("FileMonitor", err)
+            end
+            finalizer(uvfinalize, this)
+            uv_jl_fseventscb_file = @cfunction(uv_fseventscb_file, Cvoid, (Ptr{Cvoid}, Ptr{Int8}, Int32, Int32))
+            uv_error("FileMonitor (start)",
+                     ccall(:uv_fs_event_start, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32),
+                           this.handle, uv_jl_fseventscb_file::Ptr{Cvoid}, file, 0))
+        finally
+            iolock_end()
         end
-        finalizer(uvfinalize, this)
-        uv_jl_fseventscb_file = @cfunction(uv_fseventscb_file, Cvoid, (Ptr{Cvoid}, Ptr{Int8}, Int32, Int32))
-        uv_error("FileMonitor (start)",
-                 ccall(:uv_fs_event_start, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32),
-                       this.handle, uv_jl_fseventscb_file::Ptr{Cvoid}, file, 0))
-        iolock_end()
         return this
     end
 end
@@ -269,17 +272,20 @@ mutable struct FolderMonitor
         this = new(handle, Base.ThreadSynchronizer(), Pair{String, FileEvent}[])
         associate_julia_struct(handle, this)
         iolock_begin()
-        err = ccall(:uv_fs_event_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), eventloop(), handle)
-        if err != 0
-            Libc.free(handle)
-            throw(_UVError("FolderMonitor", err))
+        try
+            err = ccall(:uv_fs_event_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), eventloop(), handle)
+            if err != 0
+                Libc.free(handle)
+                throw(_UVError("FolderMonitor", err))
+            end
+            finalizer(uvfinalize, this)
+            uv_jl_fseventscb_folder = @cfunction(uv_fseventscb_folder, Cvoid, (Ptr{Cvoid}, Ptr{Int8}, Int32, Int32))
+            uv_error("FolderMonitor (start)",
+                     ccall(:uv_fs_event_start, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32),
+                           handle, uv_jl_fseventscb_folder::Ptr{Cvoid}, folder, 0))
+        finally
+            iolock_end()
         end
-        finalizer(uvfinalize, this)
-        uv_jl_fseventscb_folder = @cfunction(uv_fseventscb_folder, Cvoid, (Ptr{Cvoid}, Ptr{Int8}, Int32, Int32))
-        uv_error("FolderMonitor (start)",
-                 ccall(:uv_fs_event_start, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32),
-                       handle, uv_jl_fseventscb_folder::Ptr{Cvoid}, folder, 0))
-        iolock_end()
         return this
     end
 end
@@ -353,38 +359,40 @@ mutable struct _FDWatcher
                 end
 
                 iolock_begin()
-                if fdnum > length(FDWatchers)
-                    old_len = length(FDWatchers)
-                    resize!(FDWatchers, fdnum)
-                    FDWatchers[(old_len + 1):fdnum] .= nothing
-                elseif FDWatchers[fdnum] !== nothing
-                    this = FDWatchers[fdnum]::_FDWatcher
-                    this.refcount = (this.refcount[1] + Int(readable), this.refcount[2] + Int(writable))
-                    iolock_end()
-                    return this
-                end
-                if ccall(:jl_uv_unix_fd_is_watched, Int32, (RawFD, Ptr{Cvoid}, Ptr{Cvoid}), fd, C_NULL, eventloop()) == 1
-                    throw(ArgumentError("$(fd) is already being watched by libuv"))
-                end
+                try
+                    if fdnum > length(FDWatchers)
+                        old_len = length(FDWatchers)
+                        resize!(FDWatchers, fdnum)
+                        FDWatchers[(old_len + 1):fdnum] .= nothing
+                    elseif FDWatchers[fdnum] !== nothing
+                        this = FDWatchers[fdnum]::_FDWatcher
+                        this.refcount = (this.refcount[1] + Int(readable), this.refcount[2] + Int(writable))
+                        return this
+                    end
+                    if ccall(:jl_uv_unix_fd_is_watched, Int32, (RawFD, Ptr{Cvoid}, Ptr{Cvoid}), fd, C_NULL, eventloop()) == 1
+                        throw(ArgumentError("$(fd) is already being watched by libuv"))
+                    end
 
-                handle = Libc.malloc(_sizeof_uv_poll)
-                this = new(
-                    handle,
-                    fdnum,
-                    (Int(readable), Int(writable)),
-                    Base.ThreadSynchronizer(),
-                    Int32(0),
-                    (false, false))
-                associate_julia_struct(handle, this)
-                err = ccall(:uv_poll_init, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, RawFD), eventloop(), handle, fd)
-                if err != 0
-                    Libc.free(handle)
-                    throw(_UVError("FDWatcher", err))
+                    handle = Libc.malloc(_sizeof_uv_poll)
+                    this = new(
+                        handle,
+                        fdnum,
+                        (Int(readable), Int(writable)),
+                        Base.ThreadSynchronizer(),
+                        Int32(0),
+                        (false, false))
+                    associate_julia_struct(handle, this)
+                    err = ccall(:uv_poll_init, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, RawFD), eventloop(), handle, fd)
+                    if err != 0
+                        Libc.free(handle)
+                        throw(_UVError("FDWatcher", err))
+                    end
+                    finalizer(uvfinalize, this)
+                    FDWatchers[fdnum] = this
+                    return this
+                finally
+                    iolock_end()
                 end
-                finalizer(uvfinalize, this)
-                FDWatchers[fdnum] = this
-                iolock_end()
-                return this
             end
         end
 
@@ -600,6 +608,7 @@ Base.stat(pfw::PollingFileWatcher) = Base.Filesystem.checkstat(@lock pfw.notify 
 # n.b. this _wait may return spuriously early with a timedout event
 function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
     iolock_begin()
+    iolocked = true
     preserve_handle(fdw)
     lock(fdw.notify)
     locked = true
@@ -622,17 +631,20 @@ function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
                                uv_jl_pollcb::Ptr{Cvoid}))
                 fdw.active = (readable, writable)
             end
+            iolocked = false
             iolock_end()
             locked = false
             evt = wait(fdw.notify, tok)::Int32
             locked = true
             return FDEvent(evt)
         else
+            iolocked = false
             iolock_end()
             return events
         end
     finally
         locked && unlock(fdw.notify)
+        iolocked && iolock_end()
         unpreserve_handle(fdw)
     end
 end

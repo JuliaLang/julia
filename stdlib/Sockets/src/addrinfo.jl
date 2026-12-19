@@ -66,19 +66,25 @@ function getalladdrinfo(host::String; cancel::Base.CancelTokenArg=Base.DEFAULT_C
     req = Libc.malloc(Base._sizeof_uv_getaddrinfo)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
     iolock_begin()
-    status = ccall(:jl_getaddrinfo, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}, Ptr{Cvoid}),
-                   eventloop(), req, host, #=service=#C_NULL,
-                   @cfunction(uv_getaddrinfocb, Cvoid, (Ptr{Cvoid}, Cint, Ptr{Cvoid})))
-    if status < 0
-        Libc.free(req)
-        if status == UV_EINVAL
-            throw(ArgumentError("Invalid getaddrinfo argument"))
-        elseif status == UV_ENOMEM || status == UV_ENOBUFS
-            throw(OutOfMemoryError())
+    iolocked = true
+    r = try
+        status = ccall(:jl_getaddrinfo, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}, Ptr{Cvoid}),
+                       eventloop(), req, host, #=service=#C_NULL,
+                       @cfunction(uv_getaddrinfocb, Cvoid, (Ptr{Cvoid}, Cint, Ptr{Cvoid})))
+        if status < 0
+            Libc.free(req)
+            if status == UV_EINVAL
+                throw(ArgumentError("Invalid getaddrinfo argument"))
+            elseif status == UV_ENOMEM || status == UV_ENOBUFS
+                throw(OutOfMemoryError())
+            end
+            uv_error("getaddrinfo", status)
         end
-        uv_error("getaddrinfo", status)
+        iolocked = false
+        _wait_dns_req(req, tok)
+    finally
+        iolocked && iolock_end()
     end
-    r = _wait_dns_req(req, tok)
     if isa(r, IOError)
         code = r.code
         if code in (UV_EAI_ADDRFAMILY, UV_EAI_AGAIN, UV_EAI_BADFLAGS,
@@ -182,18 +188,24 @@ function getnameinfo(address::Union{IPv4, IPv6}; cancel::Base.CancelTokenArg=Bas
     uvcb = @cfunction(uv_getnameinfocb, Cvoid, (Ptr{Cvoid}, Cint, Cstring, Cstring))
     host_in = Ref(hton(address.host))
     iolock_begin()
-    status = ccall(:jl_getnameinfo, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Cint, Ptr{Cvoid}, Cint),
-                   eventloop(), req, host_in, port, flags, uvcb, address isa IPv6)
-    if status < 0
-        Libc.free(req)
-        if status == UV_EINVAL
-            throw(ArgumentError("Invalid getnameinfo argument"))
-        elseif status == UV_ENOMEM || status == UV_ENOBUFS
-            throw(OutOfMemoryError())
+    iolocked = true
+    r = try
+        status = ccall(:jl_getnameinfo, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Cint, Ptr{Cvoid}, Cint),
+                       eventloop(), req, host_in, port, flags, uvcb, address isa IPv6)
+        if status < 0
+            Libc.free(req)
+            if status == UV_EINVAL
+                throw(ArgumentError("Invalid getnameinfo argument"))
+            elseif status == UV_ENOMEM || status == UV_ENOBUFS
+                throw(OutOfMemoryError())
+            end
+            uv_error("getnameinfo", status)
         end
-        uv_error("getnameinfo", status)
+        iolocked = false
+        _wait_dns_req(req, tok)
+    finally
+        iolocked && iolock_end()
     end
-    r = _wait_dns_req(req, tok)
     if isa(r, IOError)
         code = r.code
         if code in (UV_EAI_ADDRFAMILY, UV_EAI_AGAIN, UV_EAI_BADFLAGS,

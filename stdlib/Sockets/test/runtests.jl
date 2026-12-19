@@ -1025,6 +1025,20 @@ end
 end
 
 
+@testset "iolock release on error (#65875)" begin
+    let s = TCPSocket()
+        @test_throws ArgumentError Sockets.connect!(s, ip"127.0.0.1", -1)
+        close(s)
+    end
+    let srv = TCPServer()
+        @test_throws ArgumentError accept(srv)
+        close(srv)
+    end
+    # Ensure libuv I/O is not deadlocked
+    sleep(0.05)
+    @test true
+end
+
 close(sockets_watchdog_timer)
 
 @testset "Docstrings" begin
