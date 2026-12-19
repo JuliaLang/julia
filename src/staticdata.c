@@ -4412,13 +4412,19 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             jl_cache_type_(dt);
     }
     htable_free(&new_dt_objs);
+    // these have a parameter new to the process, so none is cached yet.
+    // Cache them all before any is compared: a comparison may instantiate another
     for (size_t i = 0; i < nfixup_types; i++) {
         uintptr_t item = fixup_types[i];
         jl_value_t *obj = (jl_value_t*)(image_base + item);
         assert(jl_is_datatype(obj));
-        jl_cache_type_((jl_datatype_t*)obj);
+        jl_cache_new_type_((jl_datatype_t*)obj);
     }
 #ifndef NDEBUG
+    for (size_t i = 0; i < nfixup_types; i++) {
+        jl_datatype_t *dt = (jl_datatype_t*)(image_base + fixup_types[i]);
+        assert(jl_lookup_cache_type_(dt) == dt); // type cache keys must be unique
+    }
     for (size_t i = 0; i < nimports; i++) {
         if (IMPORT_TYPE(imports[i]) == IMPORT_DATATYPE)
             assert(jl_lookup_cache_type_((jl_datatype_t*)s.imports_resolved[i]) == (jl_datatype_t*)s.imports_resolved[i] &&
