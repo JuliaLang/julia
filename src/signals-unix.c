@@ -528,7 +528,7 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
         sigdie_handler(sig, info, context);
         return;
     }
-    if (sig == SIGSEGV && info->si_code == SEGV_ACCERR && jl_addr_is_safepoint((uintptr_t)info->si_addr) && !is_write_fault(context, info->si_addr)) {
+    if (sig == SIGSEGV && info->si_code == SEGV_ACCERR && jl_addr_is_safepoint(ct->ptls, (uintptr_t)info->si_addr) && !is_write_fault(context, info->si_addr)) {
         jl_set_gc_and_wait(ct);
         // (vestigial thread-0 gate from the old sigint force-throw, which
         // is now delivered through the cancellation system instead - see

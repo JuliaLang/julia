@@ -1792,15 +1792,16 @@ extern JL_DLLEXPORT const int jl_tls_elf_support;
 void jl_init_threading(void) JL_NOTSAFEPOINT;
 void jl_start_threads(void) JL_CANSAFEPOINT;
 
-// Whether the GC is running
-extern uv_mutex_t safepoint_lock;
+// Poll addresses recognized by the fault handlers.
 extern char *jl_safepoint_pages;
-STATIC_INLINE int jl_addr_is_safepoint(uintptr_t addr)
+STATIC_INLINE int jl_addr_is_safepoint(jl_ptls_t ptls, uintptr_t addr) JL_NOTSAFEPOINT
 {
     uintptr_t safepoint_addr = (uintptr_t)jl_safepoint_pages;
-    return addr >= safepoint_addr && addr < safepoint_addr + jl_page_size * 4;
+    if (addr >= safepoint_addr && addr < safepoint_addr + jl_page_size * 3)
+        return 1;
+    uintptr_t suspend_page = (uintptr_t)jl_atomic_load_acquire(&ptls->suspend_page);
+    return suspend_page && addr >= suspend_page && addr < suspend_page + jl_page_size;
 }
-extern _Atomic(uint32_t) jl_gc_running;
 extern _Atomic(uint32_t) jl_gc_disable_counter;
 // All the functions are safe to be called from within a signal handler
 // provided that the thread will not be interrupted by another asynchronous
@@ -1808,8 +1809,8 @@ extern _Atomic(uint32_t) jl_gc_disable_counter;
 // Initialize the safepoint
 void jl_safepoint_init(void) JL_NOTSAFEPOINT;
 // Start the GC, return `1` if the thread should be running the GC.
-// Otherwise, the thread will wait in this function until the GC finishes on
-// another thread and return `0`.
+// On failure return `0`. The caller must restore gc_state with
+// jl_gc_state_set so it polls before returning to unsafe execution.
 // The caller should have saved the `gc_state` and set it to `WAITING`
 // before calling this function. If the calling thread is to run the GC,
 // it should also wait for the mutator threads to hit a safepoint **AFTER**
@@ -1824,12 +1825,8 @@ void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT;
 // disables the safepoint (for GC) and wakes up waiting threads if there's any.
 // The caller should restore `gc_state` **AFTER** calling this function.
 void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
-// Wait for the GC to finish
-// This function does **NOT** modify the `gc_state` to inform the GC thread
-// The caller should set it **BEFORE** calling this function.
-void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT;
-void jl_safepoint_wait_thread_resume(jl_task_t *ct) JL_NOTSAFEPOINT;
-void jl_safepoint_take_sleep_lock(jl_ptls_t ptls) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+// Wait out the current pause on an unregistered thread.
+void jl_safepoint_wait_gc(void) JL_NOTSAFEPOINT;
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 void jl_wake_libuv(void) JL_NOTSAFEPOINT;

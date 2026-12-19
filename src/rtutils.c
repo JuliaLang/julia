@@ -335,6 +335,9 @@ JL_DLLEXPORT void jl_eh_restore_state(jl_task_t *ct, jl_handler_t *eh) JL_NO_SAF
         ptls->sig_exception = NULL;
         jl_gc_unsafe_leave(ptls, oldstate);
     }
+    // Exception unwinding bypasses _jl_mutex_unlock.
+    if (unlocks && !eh->locks_len && jl_atomic_load_relaxed(&ptls->deferred_stops))
+        jl_set_gc_and_wait(ct);
     if (old_defer_signal && !eh->defer_signal)
         jl_sigint_safepoint(ptls);
     if (jl_atomic_load_relaxed(&jl_gc_have_pending_finalizers) &&

@@ -1360,9 +1360,19 @@ JL_DLLEXPORT void jl_free_stack(void *stkbuf, size_t bufsz);
 JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref(jl_value_t *value) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT void jl_gc_safepoint(void) JL_CANSAFEPOINT;
+// Let the stopped threads run to their last JL_UNLOCK first, so the caller
+// may take runtime locks once the stop is acknowledged. The caller must hold
+// none. Nested requests on one thread must agree on this flag.
+#define JL_SUSPEND_LOCK_AWARE 4
+// waitstate: 0..3 (see safepoint.c), optionally | JL_SUSPEND_LOCK_AWARE.
 JL_DLLEXPORT int jl_safepoint_suspend_thread(int tid, int waitstate) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_suspend_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct);
+// Stop every other mutator at the GC rendezvous, with collection and
+// finalizers disabled on the caller. flags: 0 or JL_SUSPEND_LOCK_AWARE.
+// Returns 0, with nothing paused, if an ordinary individual stop holds a
+// thread whose stop was deferred. Do not yield or run Julia callbacks before
+// jl_safepoint_resume_all_threads.
+JL_DLLEXPORT int jl_safepoint_suspend_all_threads(struct _jl_task_t *ct, int flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT;
 
 void *mtarraylist_get(small_arraylist_t *_a, size_t idx) JL_NOTSAFEPOINT;

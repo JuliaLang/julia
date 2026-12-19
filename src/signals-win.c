@@ -563,7 +563,7 @@ LONG WINAPI jl_exception_handler(struct _EXCEPTION_POINTERS *ExceptionInfo)
             }
             break;
         case EXCEPTION_ACCESS_VIOLATION:
-            if (jl_addr_is_safepoint(ExceptionInfo->ExceptionRecord->ExceptionInformation[1])) {
+            if (jl_addr_is_safepoint(ptls, ExceptionInfo->ExceptionRecord->ExceptionInformation[1])) {
                 jl_set_gc_and_wait(ct);
                 // (The sigint force-throw that lived here is gone: SIGINT is
                 // delivered through the cancellation system - see
