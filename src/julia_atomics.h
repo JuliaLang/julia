@@ -138,6 +138,7 @@ T jl_atomic_fetch_add_explicit(std::atomic<T> *ptr, S val, std::memory_order ord
 }
 #define jl_atomic_fetch_add_relaxed(ptr, val) jl_atomic_fetch_add_explicit(ptr, val, memory_order_relaxed)
 #define jl_atomic_fetch_add_acquire(ptr, val) jl_atomic_fetch_add_explicit(ptr, val, memory_order_acquire)
+#define jl_atomic_fetch_add_release(ptr, val) jl_atomic_fetch_add_explicit(ptr, val, memory_order_release)
 template<class T, class S>
 T jl_atomic_fetch_and(std::atomic<T> *ptr, S val)
 {
@@ -201,6 +202,8 @@ extern "C" {
     atomic_fetch_add_explicit(obj, arg, memory_order_relaxed)
 #  define jl_atomic_fetch_add_acquire(obj, arg)         \
     atomic_fetch_add_explicit(obj, arg, memory_order_acquire)
+#  define jl_atomic_fetch_add_release(obj, arg)         \
+    atomic_fetch_add_explicit(obj, arg, memory_order_release)
 #  define jl_atomic_fetch_add(obj, arg)                 \
     atomic_fetch_add(obj, arg)
 #  define jl_atomic_fetch_and_relaxed(obj, arg)         \
@@ -325,6 +328,7 @@ extern "C" {
 #undef jl_atomic_fetch_or
 #undef jl_atomic_fetch_add_relaxed
 #undef jl_atomic_fetch_add_acquire
+#undef jl_atomic_fetch_add_release
 #undef jl_atomic_fetch_and_relaxed
 #undef jl_atomic_fetch_or_relaxed
 #define jl_atomic_fetch_add(obj, val) \
@@ -350,6 +354,7 @@ extern "C" {
         }))
 #define jl_atomic_fetch_add_relaxed jl_atomic_fetch_add
 #define jl_atomic_fetch_add_acquire jl_atomic_fetch_add
+#define jl_atomic_fetch_add_release jl_atomic_fetch_add
 #define jl_atomic_fetch_and_relaxed jl_atomic_fetch_and
 #define jl_atomic_fetch_or_relaxed jl_atomic_fetch_or
 
