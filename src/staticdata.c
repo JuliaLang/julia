@@ -3195,8 +3195,15 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_new(&memory_trims, 0);
     // the replacements recorded below are only reachable from these tables
     int en = jl_gc_enable(0);
-    if (worklist)
+    if (worklist) {
         jl_foreach_reachable_mtable(jl_prune_internal_mtable, mod_array, NULL);
+    }
+    else {
+        // almost any package load empties the leafcache, after writing to every entry,
+        // and in a lazily mapped image that write copies every page the entries are on
+        jl_methcache_t *mc = jl_method_table->cache;
+        record_field_change((jl_value_t*)mc, (jl_value_t**)&mc->leafcache, jl_an_empty_memory_any);
+    }
     jl_nulldebuginfo = (jl_debuginfo_t*)jl_get_global(jl_core_module, jl_symbol("NullDebugInfo"));
     // strip metadata and IR and backedges when requested
     if (image_options.strip_metadata || image_options.strip_ir || image_options.trim) {
