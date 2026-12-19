@@ -2613,7 +2613,8 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
 end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on set of Method matches
-function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::Bool, external_linkage::Bool)
+function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::Bool, external_linkage::Bool;
+                              callbacks::Vector{Any} = Any[])
     # During `--trim`, infer against an isolated cache namespace. The owner is re-stamped
     # back to `nothing` at serialization time (see `src/staticdata.c`).
     cache_owner = trim ? :trim : nothing
@@ -2642,11 +2643,24 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
                  enqueue_unprepared_invokes = trim, emitted)
     end
 
+    callback_cis = IdSet{CodeInstance}()
     if invokelatest_queue !== nothing
         # This queue is intentionally aliased, to handle e.g. a `finalizer` calling `Core.finalizer`
         # (it will enqueue into itself and immediately drain)
         compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
                  enqueue_unprepared_invokes = trim, emitted)
+
+        # `callbacks` are just another invokelatest target, but they are compiled separately to
+        # identify the CIs that are reachable exclusively from `callbacks`
+        first_cb = length(codeinfos) + 1
+        append!(invokelatest_queue, callbacks)
+        compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
+                 enqueue_unprepared_invokes = trim, emitted)
+
+        for item in codeinfos[first_cb:end]
+            item isa CodeInstance || continue
+            push!(callback_cis, item)
+        end
     end
 
     # `methods` is processed once per world, and may list the same entrypoint more than
@@ -2722,7 +2736,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
             ccall(:jl_get_ci_equiv, Any, (Any, UInt), ci, 0x0)::CodeInstance !== ci
     end
 
-    return Core.svec(codeinfos, cis)
+    return Core.svec(codeinfos, cis, callback_cis)
 end
 
 function _return_type_opaque_closure(@nospecialize(oc::Core.OpaqueClosure), t::DataType)

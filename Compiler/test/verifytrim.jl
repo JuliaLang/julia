@@ -390,3 +390,26 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled
     @test_throws ArgumentError "link mode must be" LinkPolicy(:eager)
     @test_throws ArgumentError "cannot redirect" LinkPolicy(:lazy, :trim_record_g)
 end
+
+# the foreign calls of the code that only `LazyLibrary` on-load callbacks reach are marked
+abstract type LibCallback <: Base.Libc.Libdl.LazyLibraryCallback end
+struct LibInit <: LibCallback end
+@noinline lib_setup() = ccall((:trim_lib_setup, record_bundled_lib), Cint, ())
+@noinline lib_version() = ccall((:trim_lib_version, record_bundled_lib), Cint, ())
+(::LibInit)() = lib_setup() + lib_version()
+# as Libdl does when it opens a library: a call of some callback, which inference leaves alone
+# even though only one method matches
+@noinline open_lib(@nospecialize(cb)) = (cb isa LibCallback && cb(); nothing)
+const lib_callback = Ref{Any}(LibInit())
+use_lib() = (open_lib(lib_callback[]); lib_version())
+
+let (infos, cis, callback_cis) = typeinf_ext_toplevel(
+        Any[Core.svec(Cint, Tuple{typeof(use_lib)})], [Base.get_world_counter()], true, false;
+        callbacks = Any[Base.method_instance(LibInit(), ())])
+    # the callback is compiled
+    @test any(ci -> Compiler.get_ci_mi(ci).specTypes === Tuple{LibInit}, callback_cis)
+    calls = Compiler.foreign_calls(Compiler.ImageCode(infos, cis, Any[], false, callback_cis))
+    sym_of(symbol) = only(info for (_, info) in calls if info.symbol === symbol)
+    @test sym_of(:trim_lib_setup).in_callback
+    @test !sym_of(:trim_lib_version).in_callback # also called by `use_lib`
+end
