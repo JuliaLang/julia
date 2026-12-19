@@ -3253,6 +3253,10 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
             return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
+        # An abstract call of `LazyLibrary` on-load callbacks must be opaque to
+        # inference so that callback code is collected separately in `collectinvokes!`
+        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     # non-constant function, but the number of arguments is known and the `f` is not a builtin or intrinsic
     atype = argtypes_to_type(arginfo.argtypes)
@@ -3996,9 +4000,13 @@ function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate:
         abstract_eval_value(interp, x, sstate, sv)
     end
     cconv = e.args[5]
-    if isa(cconv, QuoteNode) && (v = cconv.value; isa(v, Tuple{Symbol, UInt16, Bool}))
-        override = decode_effects_override(v[2])
-        effects = override_effects(effects, override)
+    if isa(cconv, QuoteNode)
+        cc = cconv.value
+        cc isa SimpleVector && (cc = cc[3])
+        if isa(cc, Tuple{Symbol, UInt16, Bool})
+            override = decode_effects_override(cc[2])
+            effects = override_effects(effects, override)
+        end
     end
     return RTEffects(t, Any, effects)
 end

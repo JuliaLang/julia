@@ -4553,7 +4553,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
     elseif k == :inert || k == :syntaxinert || k == :foreignsymbol
         ex
     elseif k == :foreignglobal
-        @ast ctx ex [:foreignglobal expand_csymbol(ctx, ex[1])]
+        @ast ctx ex [:foreignglobal expand_csymbol(ctx, ex[1]) children(ex)[2:end]...]
     elseif k == :foreigncall
         # Assume user macros may produce this, but static_eval means desugaring
         # has already occurred.

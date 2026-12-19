@@ -163,7 +163,9 @@ void *jl_dlopen(const char *filename, unsigned flags)
         lib = GetModuleHandleW(wfilename);
     }
     else {
-        lib = LoadLibraryExW(wfilename, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        // LOAD_WITH_ALTERED_SEARCH_PATH behavior is unspecified for relative paths
+        // packaged UWP apps will reject the flag if we pass it when we should not
+        lib = LoadLibraryExW(wfilename, NULL, jl_isabspath(filename) ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     }
     return lib;
 }
@@ -268,11 +270,28 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
     if (jl_use_rtld_deepbind(/*recheck*/0))
         real_flags = real_flags | JL_RTLD(flags, DEEPBIND);
 #endif
+#ifdef _OS_DARWIN_
+    // Reuse an existing package image before dyld can load a second copy.
+    if (filename) {
+        // dyld ignores RTLD_NODELETE on an explicit RTLD_NOLOAD probe.
+        // Preserve it when probing on behalf of an ordinary open.
+        int probe = real_flags | RTLD_NOLOAD;
+        if (real_flags & RTLD_NOLOAD)
+            probe &= ~RTLD_NODELETE;
+        void *image = jl_macho_dlopen(filename, probe, NULL, 0);
+        if (image)
+            return image;
+    }
+#endif
     void *hnd = dlopen_fptr(filename, real_flags);
 #if defined(_COMPILER_MSAN_ENABLED_) && defined(__GLIBC__)
     struct link_map *map = (struct link_map*)hnd;
     if (filename && map)
       ForEachMappedRegion(map, __msan_unpoison);
+#endif
+#ifdef JL_USE_FRAMEHOP
+    if (hnd && !(flags & JL_RTLD_NOLOAD))
+        fh_modules_refresh();
 #endif
     return hnd;
 }
@@ -312,7 +331,16 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
-    return dlclose(handle);
+#ifdef _OS_DARWIN_
+    if (jl_macho_is_handle(handle))
+        return jl_macho_dlclose(handle);
+#endif
+    int rc = dlclose(handle);
+#ifdef JL_USE_FRAMEHOP
+    if (rc == 0)
+        fh_modules_refresh();
+#endif
+    return rc;
 #endif
 }
 
@@ -328,6 +356,11 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
         return NULL;
     }
 #else
+#ifdef _OS_DARWIN_
+    Dl_info dlinfo;
+    if (jl_macho_dladdr(symbol, &dlinfo))
+        return dlinfo.dli_fbase;
+#endif
     const char *path = jl_pathname_for_symbol(symbol);
     if (path == NULL) {
         if (throw_err)
@@ -487,6 +520,10 @@ success:
  * handle and all its dependencies.  Use this option only when compatibility
  * with dlsym(3) is required, though this behaviour is not possible on Windows.
  *
+ * On macOS, handles for package images mapped by Julia always behave as if
+ * opened with RTLD_FIRST. Even when search_deps is 1, jl_macho_dlsym searches
+ * only the image's own exports and skips its dependencies.
+ *
  * At time of writing, only Base.dlsym() uses search_deps = 1.
  */
 JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int throw_err, int search_deps) JL_NOTSAFEPOINT
@@ -497,11 +534,19 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #if defined(_OS_WINDOWS_)
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
+    if (jl_macho_is_handle(handle)) {
+        *value = jl_macho_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     /* When !search_deps and the handle isn't special, force RTLD_FIRST. */
     if (!search_deps && handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
+    if (*value == NULL && handle == jl_RTLD_DEFAULT_handle)
+        *value = jl_macho_dlsym(handle, symbol);
 #else
     *value = dlsym(handle, symbol);
 #endif
@@ -587,6 +632,48 @@ JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
     // oops, we didn't find it. NULL defaults to searching jl_RTLD_DEFAULT_handle,
     // which defaults to jl_libjulia_internal_handle, where we won't find it, and
     // will throw the appropriate error.
+}
+
+// If `*f_name` is a runtime `jl_` function, set `*f_lib` to libjulia-internal and `*f_name`
+// to the interned name of its `i` copy there, and return 1. Otherwise return 0 and leave
+// both unchanged.
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name)
+{
+    // Only the runtime's exported jl_ functions have an i-prefixed name (see
+    // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+    // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+    // its message reading the environment, which another thread may be changing.
+    if (strncmp(*f_name, "jl_", 3) != 0)
+        return 0;
+    char iname[128];
+    size_t len = strlen(*f_name);
+    if (len + 2 > sizeof(iname))
+        return 0; // too long for a runtime function
+    iname[0] = 'i';
+    memcpy(iname + 1, *f_name, len + 1);
+    void *dummy;
+    if (!jl_dlsym(jl_libjulia_internal_handle, iname, &dummy, 0, 0))
+        return 0;
+    *f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
+    *f_name = jl_symbol_name(jl_symbol(iname));
+    return 1;
+}
+
+// Classify an unqualified reference for Compiler.JuliaRuntimeLibrary without
+// exposing the runtime's special library handles to Julia.
+JL_DLLEXPORT jl_sym_t *jl_foreignsymbol_library(jl_sym_t *name)
+{
+    const char *f_name = jl_symbol_name(name);
+    const char *lib = NULL;
+    if (!jl_dlfind_internal(&lib, &f_name))
+        lib = jl_dlfind(f_name);
+    if (lib == JL_EXE_LIBNAME)
+        return jl_symbol("executable");
+    if (lib == JL_LIBJULIA_DL_LIBNAME)
+        return jl_symbol("libjulia");
+    if (lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME)
+        return jl_symbol("libjulia_internal");
+    return jl_symbol("default");
 }
 
 #ifdef __cplusplus

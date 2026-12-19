@@ -67,6 +67,8 @@ using Random
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("nonalphanumeric!",), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("nonalphanumeric!", 1), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, (1, "nonalphanumeric!"), ())
+@test_throws ArgumentError VersionNumber(4, 3, 2, ("newline\n",), ())
+@test_throws ArgumentError VersionNumber(4, 3, 2, (), ("newline\n",))
 
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("", 1), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, (1, ""), ())
@@ -84,6 +86,14 @@ using Random
 @test_throws ArgumentError parse(VersionNumber, "not a version")
 @test tryparse(VersionNumber, "3.2.1") == v"3.2.1"
 @test tryparse(VersionNumber, "not a version") === nothing
+@test tryparse(VersionNumber, "1.2.3\n") == v"1.2.3"
+@test tryparse(VersionNumber, "1.2.3\n\n") === nothing
+@test tryparse(VersionNumber, "1.2.3a..b") === nothing
+@test tryparse(VersionNumber, "1.2.3-a.") === nothing
+@test tryparse(VersionNumber, "1.2.3+") == VersionNumber(1, 2, 3, (), ("",))
+@test tryparse(VersionNumber, "1.2.3-+") === nothing
+@test tryparse(VersionNumber, "1.2.3-\u212a") === nothing # KELVIN SIGN is not an ASCII letter
+@test tryparse(VersionNumber, "1.\u0662") === nothing # nor is ARABIC-INDIC DIGIT TWO a digit
 
 # show
 io = IOBuffer()
@@ -279,7 +289,11 @@ end
     @test_throws ErrorException semver_spec("0.0.0")
     @test_throws ErrorException semver_spec(">=0.0.0")
     @test_throws ErrorException semver_spec("1.2.3.4")
-    @test semver_spec("1.2.3.4"; throw = false) === nothing
+    for invalid in ("1.2.3.4", "1..2", "1.", "1-2", "1 -2", "1- 2", "1,", "~ v1", ">=+1", "*")
+        @test semver_spec(invalid; throw = false) === nothing
+    end
+    @test semver_spec("v1.2\t-\tv2") == VersionSpec("1.2 - 2")
+    @test semver_spec("~v1.2, ≥ v2") == VersionSpec(["1.2", "2.0.0-*"])
 
     @test v"1.5.2" in semver_spec("1.2.3")
     @test !(v"2.0.0" in semver_spec("1.2.3"))

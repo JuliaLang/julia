@@ -4961,12 +4961,12 @@ f(x) = yt(x)
                                         (compile-args (list (cadr e)) break-labels))
                                     (list-head (cddr e) 4)
                                     (compile-args (list-tail e 6) break-labels)))
-                           ;; NOTE: the 1st (and only) argument is handled just like
-                           ;;       foreigncall, compiled if not a syntactic tuple
+                           ;; Compile the target like foreigncall and leave the optional ID in place.
                            ((eq? (car e) 'foreignglobal)
-                            (if (tuple-syntax? (cadr e))
-                                (list (cadr e))
-                                (compile-args (list (cadr e)) break-labels)))
+                            (append (if (tuple-syntax? (cadr e))
+                                        (list (cadr e))
+                                        (compile-args (list (cadr e)) break-labels))
+                                    (cddr e)))
                            ;; NOTE: arguments of cfunction must be left in place
                            ;;       except for argument 2 (fptr)
                            ((eq? (car e) 'cfunction)

@@ -17,6 +17,7 @@ using SHA: sha1, sha256
 export with, GitRepo, GitConfig
 
 using LibGit2_jll
+using LibSSH2_jll: libssh2
 
 const GITHUB_REGEX =
     r"^(?:(?:ssh://)?git@|git://|https://(?:[\w\.\+\-]+@)?)github.com[:/](([^/].+)/(.+?))(?:\.git)?$"i

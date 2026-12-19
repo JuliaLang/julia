@@ -111,6 +111,7 @@ end
 
         # clamp should not allocate a BigInt for typemax(Int16)
         let x = big(2) ^ 100
+            clamp(x, Int16) # the first call looks up GMP's functions, which can allocate
             @test (@allocated clamp(x, Int16)) == 0
         end
 

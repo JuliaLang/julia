@@ -1362,9 +1362,33 @@ endif
 endif
 
 
+# Unwind with framehop (deps/framehopunwind.mk). On by default on aarch64, except with
+# musl, which LibFramehopUnwind_jll does not cover.
+ifeq ($(ARCH)-$(DISABLE_LIBUNWIND),aarch64-0)
+ifneq ($(filter $(OS),Linux Darwin),)
+ifeq (,$(findstring musl,$(shell $(CC) -dumpmachine 2>/dev/null)))
+USE_FRAMEHOP ?= 1
+endif
+endif
+endif
+USE_FRAMEHOP ?= 0
+FRAMEHOPUNWIND :=
+ifeq ($(USE_FRAMEHOP), 1)
+ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64),)
+$(error USE_FRAMEHOP=1 is not supported on $(OS)-$(ARCH))
+endif
+ifneq ($(DISABLE_LIBUNWIND), 0)
+$(error USE_FRAMEHOP=1 cannot be combined with DISABLE_LIBUNWIND=1)
+endif
+FRAMEHOPUNWIND := -lframehopunwind
+JCPPFLAGS_COMMON += -DJL_USE_FRAMEHOP
+endif
+
 ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
+LIBUNWIND:=
+else ifeq ($(USE_FRAMEHOP), 1)
 LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
@@ -1588,7 +1612,7 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # Note: we explicitly _do not_ define `CSL` here, since it requires some more
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
-BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT
+BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT FRAMEHOPUNWIND
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting
@@ -2146,7 +2170,7 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_GMP) += libgmp
 JL_RUNTIME_LIBS-$(USE_SYSTEM_MPFR) += libmpfr
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
-ifneq ($(OS),WINNT)
+ifneq ($(LIBUNWIND),)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
 endif
 ifeq ($(USE_SYSTEM_LIBM),0)
@@ -2177,6 +2201,9 @@ JL_RUNTIME_LIBS-0 += libTracyClient
 endif
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 JL_RUNTIME_LIBS-0 += libmmtk_julia
+endif
+ifeq ($(USE_FRAMEHOP),1)
+JL_RUNTIME_LIBS-0 += libframehopunwind
 endif
 JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
 

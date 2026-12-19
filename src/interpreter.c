@@ -390,7 +390,7 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
         jl_error("`ccall` requires the compiler");
     }
     else if (head == jl_foreignglobal_sym) {
-        assert(nargs == 1);
+        assert(nargs == 1 || nargs == 2); // (target[, id])
         jl_value_t *fptr = jl_exprarg(ex, 0);
         if (jl_is_quotenode(fptr)) {
             if (jl_is_string(jl_quotenode_value(fptr)) ||

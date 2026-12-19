@@ -2085,6 +2085,141 @@ end
     end
 end
 
+# A build script chooses the function that writes the requested output, and writes its image
+# itself, linking some foreign symbols natively
+@testset "write the image from a script" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        asm_file = joinpath(dir, "img.s")
+        result = joinpath(dir, "result.txt")
+        script = """
+            module ImageScript
+            global hname::Symbol = :image_script_h
+            function answer()
+                ccall(:image_script_collect, Cvoid, (Cint,), 0)
+                ccall(:image_script_name, Ptr{UInt8}, (Any,), :answer)
+                return ccall((:image_script_f, "libimagescript"), Cint, ()) +
+                       ccall((hname, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_g, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_r, "libimagescript_rt"), Cint, ()) +
+                       unsafe_load(Ptr{Cint}(cglobal((:image_script_v, "libimagescript"))))
+            end
+            end
+            Base.Experimental.entrypoint(ImageScript.answer, ())
+            const asm_file, result = ARGS
+            const Compiler = Base.Compiler
+            const finalized = Ref(false)
+            const holder = Ref{Any}(nothing)
+            function build()
+            o_file = unsafe_string(Base.JLOptions().outputo)
+            Compiler.wait_for_other_tasks()
+            GC.gc()
+            GC.enable_finalizers(false)
+            Compiler.wait_for_other_tasks()
+            # finalizers do not run until they are enabled again (the object escapes, so that its
+            # finalizer is not called where its lifetime ends)
+            holder[] = finalizer(_ -> (finalized[] = true), Ref(0))
+            holder[] = nothing
+            GC.gc()
+            finalized_before = finalized[]
+            code = Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                   compile_all = false)
+            Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
+            LinkPolicy = Compiler.LinkPolicy
+            link_policy = Pair{Compiler.ForeignCallID,LinkPolicy}[]
+            libraries = String[]
+            for (id, (; symbol, library)) in Compiler.foreign_calls(code)
+                library = library isa Core.Const ? library.val : library
+                if library isa String
+                    push!(libraries, library)
+                    if library == "libimagescript"
+                        push!(link_policy, id => LinkPolicy(:dynamic))
+                    elseif library == "libimagescript_rt" && symbol === nothing
+                        push!(link_policy, id => LinkPolicy(:dynamic, :image_script_h2))
+                    elseif symbol === :image_script_r
+                        push!(link_policy, id => LinkPolicy(:dynamic, :image_script_r2))
+                    end
+                elseif library === Compiler.JuliaRuntimeLibrary(:default)
+                    # Keep the exact linker name even for a runtime alias and a codegen intrinsic.
+                    if symbol === :image_script_collect
+                        push!(link_policy, id => LinkPolicy(:static, :jl_gc_collect))
+                    elseif symbol === :image_script_name
+                        push!(link_policy, id => LinkPolicy(:static, :jl_symbol_name))
+                    end
+                end
+            end
+            names = join(sort(unique(libraries)), ",")
+            native = Compiler.create_native(code; use_method_roots = false, link_policy)
+            # native code that reuses method roots, as for an image that keeps its IR
+            unstripped = Compiler.create_native(Compiler.ImageCode())
+            stripped = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            # the hooks run before the image is written, and are not stored in it
+            hook_ran = Ref(false)
+            atexit(() -> (hook_ran[] = true))
+            Base.__finish_build()
+            hooks = hook_ran[] && isempty(Base.atexit_hooks) ? "hooks ran" : "hooks did not run"
+            late = try atexit(() -> nothing); "registered" catch e; sprint(showerror, e) end
+            # serializing changes neither the code nor the native code, so it can be repeated
+            unwritten = Compiler.serialize_heap(code, native; trim = true, strip_ir = true)
+            heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                           strip_metadata = true)
+            # a heap is written with the native code it was serialized with
+            mismatched = try Compiler.write_image!(heap, unstripped; o = o_file); "written" catch e; sprint(showerror, e) end
+            Compiler.write_image!(heap, native; o = o_file, asm = asm_file)
+            # which frees both
+            again = try Compiler.write_image!(heap, native; o = o_file); "written again" catch e; sprint(showerror, e) end
+            reused = try Compiler.serialize_heap(code, native; trim = true, strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            GC.enable_finalizers(true)
+            GC.gc()
+            finalizers = "finalized before writing: \$finalized_before, after: \$(finalized[])"
+            write(result, again, "\n", stripped, "\n", names, "\n",
+                  hooks, "\n", late, "\n", finalizers, "\n", mismatched, "\n", reused)
+            end
+            # called in place of the compiler's own function once the program returns
+            var"#__write_compiler_output__#" = build
+            """
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0
+                       --strip-ir --strip-metadata --output-o $o_file
+                       -e $script $asm_file $result`)
+        lines = readlines(result)
+        @test lines[1] == "the heap was written already"
+        @test endswith(lines[2], "needs its native code generated with `use_method_roots = false`")
+        # (the image also calls libraries of Base)
+        @test ["libimagescript", "libimagescript_rt"] ⊆ split(lines[3], ",")
+        @test lines[4] == "hooks ran"
+        @test endswith(lines[5], "cannot register new atexit hook; already exiting.")
+        @test lines[6] == "finalized before writing: false, after: true"
+        @test lines[7] == "the heap must be written with the native code it was serialized with"
+        @test lines[8] == "the native code was written already"
+        @test filesize(o_file) > 0
+        # the symbols linked natively are referenced directly, the other one is looked up by name
+        asm = read(asm_file, String)
+        @test occursin(r"\b_?jl_gc_collect\b", asm)
+        @test occursin(r"\b_?jl_symbol_name\b", asm)
+        for name in ("image_script_f", "image_script_v", "image_script_h2")
+            @test occursin(name, asm) && !occursin(Regex("\"$name(\\\\000)?\""), asm)
+        end
+        @test occursin(r"\"image_script_g(\\000)?\"", asm)
+        @test occursin("image_script_r2", asm) && !occursin(r"image_script_r(?!2)", asm)
+    end
+end
+
+# The image is written once the program returns, so exiting before that is an error
+@testset "exit before the image is written" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        script = "module ImageScript end; atexit(code -> println(\"hook ran with \$code\")); exit()"
+        out = IOBuffer()
+        p = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --output-o $o_file
+                                       -e $script`); stdout=out, stderr=out))
+        output = String(take!(out))
+        @test p.exitcode == 1
+        @test occursin("exited before writing the image requested by --output", output)
+        @test occursin("hook ran with 1", output)
+        @test !isfile(o_file)
+    end
+end
+
 # Build and use a system image, exercising both split (--output-o together with
 # --output-ji, heap goes into the .ji) and non-split (--output-o only, heap goes
 # into the .so) layouts, with --compress-sysimage on and off in each.

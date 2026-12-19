@@ -298,6 +298,7 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1(vcx, cconv) &
         allv(vst1, vcx, roots_args)
     [:foreignglobal fname] -> vst1(vcx, fname) # TODO: could be stricter
+    [:foreignglobal fname [:inert _]] -> vst1(vcx, fname)
     [:cfunction [:value] f rt at [:inert [:identifier]]] ->
         vst1(vcx, f) & vst1(vcx, rt) & vst1(vcx, at)
     [:cconv tup nreq] -> (tup.value isa Tuple && nreq.value isa Int) ? pass() :
@@ -1338,6 +1339,7 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
          vst2(vcx, cconv) &
          allv(vst2, vcx, roots_args)
     [:foreignglobal _] -> pass()
+    [:foreignglobal _ [:inert _]] -> pass()
     [:cfunction [:value] [:static_eval fptr] [:static_eval rt] [:static_eval at] [:symbol]] ->
          vst2(vcx, fptr) & vst2(vcx, rt) & vst2(vcx, at)
     [:cfunction [:value] fptr [:static_eval rt] [:static_eval at] [:symbol]] ->

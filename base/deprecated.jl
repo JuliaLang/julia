@@ -30,6 +30,7 @@ const __internal_changes_list = (
     :syntacticccall, #59165
     :svectvar, #61645
     :syntacticcglobal, #61709
+    :foreigncall_id, #65780
     # Add new change names above this line
 )
 
