@@ -1197,6 +1197,12 @@ For example, for [CUDA](https://llvm.org/docs/NVPTXUsage.html), we need to be ab
 ccall("llvm.nvvm.read.ptx.sreg.tid.x", llvmcall, Int32, ())
 ```
 
+The [`@llvmcall`](@ref) macro does the same with the syntax of `@ccall`:
+
+```julia
+@llvmcall llvm.nvvm.read.ptx.sreg.tid.x()::Int32
+```
+
 As with any `ccall`, it is essential to get the argument signature exactly correct.
 Also, note that there is no compatibility layer that ensures the intrinsic makes
 sense and works on the current target,

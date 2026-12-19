@@ -264,6 +264,29 @@ end
 llvmcall_nothing_arg() = Core.Intrinsics.llvmcall("ret i8 0", Int8, Tuple{Nothing}, nothing)
 @test_throws ErrorException llvmcall_nothing_arg()
 
+@testset "@llvmcall" begin
+    sqrt_f64(x) = @llvmcall llvm.sqrt.f64(x::Float64)::Float64
+    @test sqrt_f64(4.0) === 2.0
+    # without the overload suffix, the overload follows the argument types
+    sqrt_f32(x) = @llvmcall llvm.sqrt(x::Float32)::Float32
+    @test sqrt_f32(9f0) === 3f0
+    sqrt_v2(x) = @llvmcall llvm.sqrt(x::NTuple{2,VecElement{Float64}})::NTuple{2,VecElement{Float64}}
+    @test sqrt_v2((VecElement(4.0), VecElement(9.0))) === (VecElement(2.0), VecElement(3.0))
+    # arguments are converted as for `@ccall`
+    sqrt_int(x::Int) = @llvmcall llvm.sqrt.f64(x::Float64)::Float64
+    @test sqrt_int(4) === 2.0
+
+    ex = @macroexpand @llvmcall llvm.amdgcn.mfma.f32.var"32x32x1f32"(x::Float32)::Float32
+    @test ex.args[2] == "llvm.amdgcn.mfma.f32.32x32x1f32"
+    @test ex.args[3] == Expr(:cconv, (:llvmcall, UInt16(0), false), 0)
+
+    err = ArgumentError("@llvmcall needs an LLVM intrinsic name, such as `llvm.sqrt`")
+    @test_throws err @macroexpand @llvmcall sqrt(x::Float64)::Float64
+    @test_throws err @macroexpand @llvmcall libllvm.sqrt(x::Float64)::Float64
+    @test_throws err @macroexpand @llvmcall $p(x::Float64)::Float64
+    @test_throws ArgumentError("@llvmcall does not take varargs") @macroexpand @llvmcall llvm.f(x::Cint; y::Cint)::Cint
+end
+
 # Intrinsics that belong to a different target cannot be selected by the host back-end.
 # LLVM reports that as a fatal error (`LLVM ERROR: Cannot select: intrinsic ...`) and
 # aborts the process, so such code must be rejected during codegen instead. This matters

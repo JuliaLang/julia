@@ -310,9 +310,9 @@ exp10_fast(x::Union{Float32,Float64}) = Base.Math.exp10_fast(x)
     z = y % Int32
     z == y ? pow_fast(x, z) : x^y
 end
-pow_fast(x::Float16, y::Int32) = ccall("llvm.powi", llvmcall, Float16, (Float16, Int32), x, y)
-pow_fast(x::Float32, y::Int32) = ccall("llvm.powi", llvmcall, Float32, (Float32, Int32), x, y)
-pow_fast(x::Float64, y::Int32) = ccall("llvm.powi", llvmcall, Float64, (Float64, Int32), x, y)
+pow_fast(x::Float16, y::Int32) = @llvmcall llvm.powi(x::Float16, y::Int32)::Float16
+pow_fast(x::Float32, y::Int32) = @llvmcall llvm.powi(x::Float32, y::Int32)::Float32
+pow_fast(x::Float64, y::Int32) = @llvmcall llvm.powi(x::Float64, y::Int32)::Float64
 pow_fast(x::FloatTypes, ::Val{p}) where {p} = pow_fast(x, p) # inlines already via llvm.powi
 @inline pow_fast(x, v::Val) = Base.literal_pow(^, x, v)
 

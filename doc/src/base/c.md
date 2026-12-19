@@ -54,5 +54,6 @@ Base.Cdouble
 # LLVM Interface
 
 ```@docs
+@llvmcall
 Core.Intrinsics.llvmcall
 ```
