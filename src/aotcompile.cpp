@@ -991,7 +991,16 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     data->jl_value_to_llvm.reserve(out.global_targets.size());
     data->jl_sysimg_gvars.reserve(out.global_targets.size() + out.external_fns.size());
 
-    for (auto &[val, gv] : out.global_targets) {
+    // sort by name: global_targets is keyed by the address of the object a slot
+    // names, so the slot numbering would differ between builds
+    SmallVector<std::pair<void *, GlobalVariable *>, 0> ordered_globals(
+        out.global_targets.begin(), out.global_targets.end());
+    std::sort(ordered_globals.begin(), ordered_globals.end(),
+              [](const std::pair<void *, GlobalVariable *> &a,
+                 const std::pair<void *, GlobalVariable *> &b) {
+                  return a.second->getName() < b.second->getName();
+              });
+    for (auto &[val, gv] : ordered_globals) {
         data->jl_value_to_llvm.push_back(val);
         data->jl_sysimg_gvars.push_back(gv);
     }
@@ -1014,7 +1023,21 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                                              covctr.second.first->getName().str()});
     }
 
-    for (auto &[ci, funcs] : out.ci_funcs) {
+    // sort by name: ci_funcs is keyed by the address of the code instance, so
+    // the function numbering would differ between builds
+    auto first_name = [](const jl_llvm_functions_t &funcs) {
+        if (funcs.invoke_api == JL_INVOKE_SPECSIG)
+            return funcs.invoke->getName();
+        return funcs.specptr ? funcs.specptr->getName() : StringRef();
+    };
+    SmallVector<std::pair<jl_code_instance_t *, jl_llvm_functions_t>, 0> ordered_funcs(
+        out.ci_funcs.begin(), out.ci_funcs.end());
+    std::sort(ordered_funcs.begin(), ordered_funcs.end(),
+              [&](const std::pair<jl_code_instance_t *, jl_llvm_functions_t> &a,
+                  const std::pair<jl_code_instance_t *, jl_llvm_functions_t> &b) {
+                  return first_name(a.second) < first_name(b.second);
+              });
+    for (auto &[ci, funcs] : ordered_funcs) {
         uint32_t invoke_id, specptr_id = 0;
         if (funcs.invoke_api == JL_INVOKE_SPECSIG) {
             assert(funcs.invoke);
