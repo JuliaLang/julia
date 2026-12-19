@@ -143,6 +143,28 @@ static bool runtime_sym_gvs(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
     return runtime_lib;
 }
 
+// Emit a ccall/cglobal name or library element. A module path `A.B.c` (see
+// `normalize_foreignsymbol_path`) reads each binding in turn, and every
+// intermediate value must be a `Module`.
+static jl_cgval_t emit_foreignsymbol_path(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOINT
+{
+    if (!(jl_is_expr(ex) && ((jl_expr_t*)ex)->head == jl_dot_sym))
+        return emit_expr(ctx, ex);
+    jl_cgval_t parent = emit_foreignsymbol_path(ctx, jl_exprarg(ex, 0));
+    if (parent.typ == jl_bottom_type)
+        return parent;
+    jl_sym_t *name = (jl_sym_t*)jl_quotenode_value(jl_exprarg(ex, 1));
+    if (parent.constant && jl_is_module(parent.constant))
+        return emit_globalref(ctx, (jl_module_t*)parent.constant, name, AtomicOrdering::Unordered);
+    emit_typecheck(ctx, parent, (jl_value_t*)jl_module_type, "ccall/cglobal name");
+    if (parent.constant)
+        return jl_cgval_t(); // unreachable: the typecheck always throws
+    const jl_cgval_t argv[2] = {parent, mark_julia_const(ctx, (jl_value_t*)name)};
+    Value *ret = emit_jlcall(ctx, builtin_func_map().lookup(BUILTIN(getglobal)),
+                             Constant::getNullValue(ctx.types().T_prjlvalue), argv, 2, julia_call);
+    return mark_julia_type(ctx, ret, true, jl_any_type);
+}
+
 static Value *runtime_sym_lookup(
         jl_codegen_output_t &emission_context,
         IRBuilder<> &irbuilder,
@@ -211,15 +233,15 @@ static Value *runtime_sym_lookup(
         if (symarg.f_name)
             fname_val = track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)jl_symbol(symarg.f_name)));
         else
-            fname_val = boxed(ctx, emit_expr(ctx, symarg.f_name_expr));
+            fname_val = boxed(ctx, emit_foreignsymbol_path(ctx, symarg.f_name_expr));
         Value *lib_val;
         if (symarg.f_lib)
             lib_val = track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)jl_symbol(symarg.f_lib)));
         else if (symarg.f_lib_expr)
             // n.b. f_lib_expr is required to be something simple here (from
-            // resolve_definition_effects validation) such as a globalref or a
-            // quote node for example, not a general expression
-            lib_val = boxed(ctx, emit_expr(ctx, symarg.f_lib_expr));
+            // resolve_definition_effects validation) such as a globalref, a
+            // module path, or a quote node, not a general expression
+            lib_val = boxed(ctx, emit_foreignsymbol_path(ctx, symarg.f_lib_expr));
         else
             lib_val = ConstantPointerNull::get(ctx.types().T_prjlvalue);
         llvmf = irbuilder.CreateCall(prepare_call(jllazydlsym_func), {lib_val, fname_val});
