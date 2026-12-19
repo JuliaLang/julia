@@ -449,7 +449,8 @@ static void jl_proc_exit_cleanup_cb(uv_process_t *process, int64_t exit_status, 
 JL_DLLEXPORT void jl_close_uv(uv_handle_t *handle)
 {
     jl_iolock_begin();
-    if (handle->type == UV_PROCESS && ((uv_process_t*)handle)->pid != 0) {
+    if (handle->type == UV_PROCESS && ((uv_process_t*)handle)->pid != 0 &&
+            uv_process_kill((uv_process_t*)handle, 0) != UV_ESRCH) {
         // take ownership of this handle,
         // so we can waitpid for the resource to exit and avoid leaving zombies
         assert(handle->data == NULL); // make sure Julia has forgotten about it already
@@ -1173,8 +1174,8 @@ static inline int ishexchar(char c)
 
 JL_DLLEXPORT int jl_ispty(uv_pipe_t *pipe)
 {
-    char namebuf[0];
-    size_t len = 0;
+    char namebuf[1];
+    size_t len = sizeof(namebuf);
     if (pipe->type != UV_NAMED_PIPE)
         return 0;
     if (uv_pipe_getpeername(pipe, namebuf, &len) != UV_ENOBUFS)

@@ -1608,6 +1608,8 @@ USE_BINARYBUILDER_$(1) ?= 1
 endif
 endif
 endef
+# Testing JuliaLang/libuv kc/julia-uv2-1.53.0 from source; do not merge.
+USE_BINARYBUILDER_LIBUV ?= 0
 $(foreach proj,$(BB_PROJECTS),$(eval $(call SET_BB_DEFAULT,$(proj))))
 
 # Set the CSL default here too because it affects top-level source flags in

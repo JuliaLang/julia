@@ -1597,7 +1597,8 @@ end
     end
 end
 
-@testset "cancellation of closewrite (shutdown) waits" begin
+# a Windows named pipe has no shutdown request to wait on
+Sys.iswindows() || @testset "cancellation of closewrite (shutdown) waits" begin
     p = linked_pipe()
     try
         # A blocked write keeps the shutdown request (which queues behind it)

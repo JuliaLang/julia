@@ -178,7 +178,6 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_TIMER:
     case UV_ASYNC:
     case UV_FS_EVENT:
-    case UV_FS_POLL:
     case UV_IDLE:
     case UV_PREPARE:
     case UV_CHECK:
