@@ -259,7 +259,8 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back_nosync(jl_gc_page_stack_t *pool) JL_
 STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back(jl_gc_page_stack_t *pool) JL_NOTSAFEPOINT
 {
     while (1) {
-        jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
+        // acquire: orders the read of `next` after the push that published `old_back`
+        jl_gc_pagemeta_t *old_back = jl_atomic_load_acquire(&pool->bottom);
         if (old_back == NULL) {
             return NULL;
         }
