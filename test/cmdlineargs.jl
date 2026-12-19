@@ -536,6 +536,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 
     # --procs
     @test readchomp(`$exename -q -p 2 -e "println(nworkers())"`) == "2"
+    mktemp() do file, io
+        print(io, "loaded = myid()")
+        close(io)
+        code = "print(nprocs(), remotecall_fetch(getglobal, 2, Main, :loaded))"
+        @test readchomp(`$exename -q --compiled-modules=no --depwarn=error -p 1 -L $file -e $code`) == "22"
+    end
     @test errors_not_signals(`$exename -p 0`)
     let p = run(`$exename --procs=1.0`, wait=false)
         wait(p)
