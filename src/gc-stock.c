@@ -380,9 +380,16 @@ STATIC_INLINE void gc_setmark_buf(jl_ptls_t ptls, void *o, uint8_t mark_mode, si
     }
 }
 
+// Set by a thread that finds the heap at its target when adding to the heap size, cleared
+// by a collection. Every allocation reads it, so nothing else is on its cache line.
+static union {
+    _Atomic(int) full;
+    char pad[2 * JL_CACHE_BYTE_ALIGNMENT];
+} gc_heap_trigger __attribute__((aligned(JL_CACHE_BYTE_ALIGNMENT)));
+
 STATIC_INLINE void maybe_collect(jl_ptls_t ptls) JL_CANSAFEPOINT
 {
-    if (jl_atomic_load_relaxed(&gc_heap_stats.heap_size) >= jl_atomic_load_relaxed(&gc_heap_stats.heap_target) || (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
+    if (__unlikely(jl_atomic_load_relaxed(&gc_heap_trigger.full)) || (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
         jl_gc_collect(JL_GC_AUTO);
     }
     else {
@@ -583,14 +590,38 @@ static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 }
 
 
+#define GC_ALLOC_ACC_MIN ((uint64_t)16 * 1024)
+#define GC_ALLOC_ACC_MAX ((uint64_t)1024 * 1024)
+
+// Add what a thread has allocated to the heap size. It may then allocate a share of what
+// is left before the heap target until it has to do so again.
+static NOINLINE void gc_flush_alloc_acc(jl_thread_gc_num_common_t *num) JL_NOTSAFEPOINT
+{
+    uint64_t acc = jl_atomic_exchange_relaxed(&num->alloc_acc, 0);
+    uint64_t heap_size = jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, acc) + acc;
+    uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+    uint64_t limit = GC_ALLOC_ACC_MIN;
+    if (heap_size >= target) {
+        if (!jl_atomic_load_relaxed(&gc_heap_trigger.full))
+            jl_atomic_store_relaxed(&gc_heap_trigger.full, 1);
+    }
+    else {
+        limit = (target - heap_size) / (4 * (uint64_t)jl_atomic_load_relaxed(&jl_n_threads) + 4);
+        if (limit < GC_ALLOC_ACC_MIN)
+            limit = GC_ALLOC_ACC_MIN;
+        if (limit > GC_ALLOC_ACC_MAX)
+            limit = GC_ALLOC_ACC_MAX;
+    }
+    jl_atomic_store_relaxed(&num->alloc_acc_limit, limit);
+}
+
 // The counted allocators call these from gc-safe regions too, concurrently with a
 // collector that takes each per-thread counter with an exchange, so every update is an atomic add.
 STATIC_INLINE void jl_batch_accum_heap_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
 {
     uint64_t alloc_acc = jl_atomic_fetch_add_relaxed(&num->alloc_acc, sz) + sz;
-    if (alloc_acc >= 16*1024)
-        jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size,
-            jl_atomic_exchange_relaxed(&num->alloc_acc, 0));
+    if (alloc_acc >= jl_atomic_load_relaxed(&num->alloc_acc_limit))
+        gc_flush_alloc_acc(num);
 }
 
 STATIC_INLINE void jl_batch_accum_free_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
@@ -861,6 +892,8 @@ static void consume_gc_num(jl_thread_gc_num_common_t *num) JL_NOTSAFEPOINT
     gc_num.freed += free_acc;
     freed_in_runtime += free_acc;
     jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, jl_atomic_exchange_relaxed(&num->alloc_acc, 0));
+    // the share was of what the last heap target left
+    jl_atomic_store_relaxed(&num->alloc_acc_limit, 0);
 }
 
 static void consume_thread_gc_counts(void) JL_NOTSAFEPOINT
@@ -1007,7 +1040,7 @@ static NOINLINE jl_taggedvalue_t *gc_add_page(jl_gc_pool_t *p) JL_NOTSAFEPOINT
     set_page_metadata(pg);
     push_lf_back(&ptls->gc_tls.page_metadata_allocd, pg);
     jl_taggedvalue_t *fl = gc_reset_page(ptls, p, pg);
-    jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, GC_PAGE_SZ);
+    jl_batch_accum_heap_size(&ptls->gc_tls_common.gc_num, GC_PAGE_SZ);
     p->newpages = fl;
     return fl;
 }
@@ -4010,6 +4043,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         target_heap = heap_size + jl_options.heap_target_increment;
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
     }
+    jl_atomic_store_relaxed(&gc_heap_trigger.full, heap_size >= target_heap);
     if (sweep_full || !have_full_gc_baseline) {
         // these are the difference between the number of gc-perm bytes scanned
         // on the first collection after sweep_full, and the current scan
