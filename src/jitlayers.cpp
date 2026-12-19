@@ -1243,6 +1243,7 @@ public:
         bool Record = false;
         uint64_t start_time = jl_hrtime();
         if (!Obj) {
+            jl_typeinf_timing_compiles();
             TimeTraceScope CompileScope("JIT Compile", Out.module->getModuleIdentifier());
             Record = canRecordShortcut();
             // Embeds the optlevel, CPU, and features into the module, so they form part of
@@ -2437,6 +2438,7 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
 {
     JL_TIMING(LLVM_JIT, JIT_Total);
     ++ModulesAdded;
+    jl_typeinf_timing_compiles();
 #ifdef ENABLE_TIMINGS
     timing_print_module_names(JL_TIMING_DEFAULT_BLOCK, *O.module);
 #endif

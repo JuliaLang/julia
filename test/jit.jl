@@ -673,6 +673,34 @@ end
         # some of the code is linked from the objects the first session compiled
         @test ncompiled2 < ncompiled
 
+        # equal constants of functions compiled together become one object in a later session
+        write(joinpath(dir, "CodeCacheConstants.jl"), """
+            module CodeCacheConstants
+            using CodeCachePkg
+            name(::Val{x}) where {x} = x
+            # inference makes a tuple for each of these, and each method keeps its own
+            first_pair(i) = (name(Val(:one)), :two)[i]
+            second_pair(i) = (name(Val(:one)), :two)[i]
+            run(i) = string(length(CodeCachePkg.report(50)) > 0, @noinline(first_pair(i)), @noinline(second_pair(i)))
+            end
+            """)
+        constants_cache = joinpath(dir, "cache-constants")
+        for _ in 1:3
+            out, _ = session("using CodeCacheConstants; print(CodeCacheConstants.run(1))"; JULIA_OBJCACHE_PATH = constants_cache)
+            @test out == "trueoneone"
+        end
+
+        # loading saved code is not compiling it
+        timed() = session("""
+            using CodeCachePkg
+            t = @timed invokelatest(CodeCachePkg.report, 50) # compiled while timed
+            print(t.compile_time, " ", t.recompile_time)"""; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
+        cold = parse.(Float64, split(timed()))
+        timed()
+        warm = parse.(Float64, split(timed()))
+        @test cold[1] > 0
+        @test warm == [0.0, 0.0]
+
         # sessions that save the same code at the same time
         together = joinpath(dir, "cache-together")
         @sync for _ in 1:3

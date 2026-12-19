@@ -555,6 +555,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // Bit 0: 1 if we are currently running inference/codegen
     // Bit 1-2: 0-3 counter of how many times we've reentered inference
     // Bit 3: 1 if we are writing the image and inference is illegal
+    // Bit 4: 1 if anything was inferred or compiled since bit 0 was set
     uint8_t reentrant_timing;
     // 2 bytes of padding on 32-bit, 6 bytes on 64-bit
     // uint16_t padding2_32;
