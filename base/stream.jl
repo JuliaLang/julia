@@ -2332,11 +2332,13 @@ end
 
 show(io::IO, s::BufferStream) = print(io, "BufferStream(bytes waiting=", bytesavailable(s.buffer), ", isopen=", isopen(s), ")")
 
-function readuntil(s::BufferStream, c::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+# The lock of `s.cond` can yield, so unlike the method for a `LibuvStream` this must not
+# hold the iolock: a task that then needs the iolock on this thread would block it forever.
+function copyuntil(out::IO, s::BufferStream, c::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     lock(s.cond)
     locked = true
-    bytes = try
+    try
         while isopen(s) && !occursin(c, s.buffer)
             # a cancelled wait unwinds with the buffer intact (nothing has
             # been consumed until the delimiter is present)
@@ -2344,11 +2346,11 @@ function readuntil(s::BufferStream, c::UInt8; keep::Bool=false, cancel::CancelTo
             wait(s.cond, tok)
             locked = true
         end
-        readuntil(s.buffer, c, keep=keep)
+        copyuntil(out, s.buffer, c; keep, cancel=tok)
     finally
         locked && unlock(s.cond)
     end
-    return bytes
+    return out
 end
 
 function wait_close(s::BufferStream, tok::MaybeToken=default_cancel_token())
