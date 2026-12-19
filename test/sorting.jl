@@ -1380,6 +1380,22 @@ end
             @test searchsortedlast(r, x, Reverse) === searchsortedlast(v, x, Reverse)
         end
     end
+
+    @testset "searchsorted keyword specialization (issue #65682)" begin
+        v = collect(range(0.5f0, 0.0f0; length=14_001))
+        ssf_kw(v, x) = @noinline searchsortedfirst(v, x; rev=true)
+        ssl_kw(v, x) = @noinline searchsortedlast(v, x; rev=true)
+        ss_kw(v, x) = @noinline searchsorted(v, x; rev=true)
+        ssf_lt(v, x) = @noinline searchsortedfirst(v, x; lt=(>))
+        ssf_by(v, x) = @noinline searchsortedfirst(v, x; by=-)
+        for f in (ssf_kw, ssl_kw, ss_kw, ssf_lt, ssf_by)
+            f(v, 0.3f0) # warm up
+            @test (@allocations f(v, 0.3f0)) == 0
+        end
+        @test ssf_kw(v, 0.3f0) == searchsortedfirst(v, 0.3f0, Base.Order.Reverse)
+        @test ssl_kw(v, 0.3f0) == searchsortedlast(v, 0.3f0, Base.Order.Reverse)
+        @test ss_kw(v, 0.3f0) == searchsorted(v, 0.3f0, Base.Order.Reverse)
+    end
 end
 # The "searchsorted" testset is at the end of the file because it is slow.
 

@@ -309,7 +309,7 @@ for s in [:searchsortedfirst, :searchsortedlast, :searchsorted]
     @eval begin
         $s(v::AbstractVector, x, o::Ordering) = $s(v,x,firstindex(v),lastindex(v),o)
         $s(v::AbstractVector, x;
-           lt=isless, by=identity, rev::Union{Bool,Nothing}=nothing, order::Ordering=Forward) =
+           lt::L=isless, by::B=identity, rev::Union{Bool,Nothing}=nothing, order::Ordering=Forward) where {L,B} =
             $s(v,x,ord(lt,by,rev,order))
     end
 end
