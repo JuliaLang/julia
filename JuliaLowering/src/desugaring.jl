@@ -778,7 +778,9 @@ function expand_dotcall(ctx, ex)
     k = head(ex)
     if k == :dotcall
         @jl_assert numchildren(ex) >= 1 ex
-        farg = setmeta(ex[1], :is_called, true)
+        farg = ex[1]
+        dotname = dotcall_callee_name(farg)
+        farg = isnothing(dotname) ? setmeta(farg, :is_called, true) : dotcall_resolve(farg, dotname)
         args = SyntaxList()
         append!(args, ex[2:end])
         kws = remove_kw_args!(ctx, args)
@@ -1999,8 +2001,40 @@ function has_kwargs(args)
     false
 end
 
+# UFCS: `x.f(args...)` calls the property `f` of `x` if there is one, and the global function
+# `f(x, args...)` otherwise. Both are reached through `dotresolve(x, :f, mod)`, where `mod` is the
+# module that `f` is looked up in: the module of the code that wrote the name, which for a macro
+# expansion is the macro's module.
+
+# The name node when `farg` is `x.f` with a plain name `f`, and `nothing` otherwise.
+function dotcall_callee_name(farg)
+    (head(farg) === :. && numchildren(farg) == 2) || return nothing
+    r = farg[2]
+    if head(r) === :symbol
+        return r
+    elseif (head(r) === :inert || head(r) === :syntaxinert) && numchildren(r) == 1 &&
+            head(r[1]) === :identifier
+        return r[1]
+    end
+    return nothing
+end
+
+function dotcall_resolve(farg, name)
+    mod = something(name.mod, name.context.layer.mod)
+    @ast _ farg [:call
+        "dotresolve"::top
+        farg[1]
+        syntax_name(name)::symbol
+        mod::value
+    ]
+end
+
 function expand_call(ctx, ex)
     farg = ex[1]
+    dotname = dotcall_callee_name(farg)
+    if !isnothing(dotname)
+        return expand_forms_2(ctx, @ast ctx ex [:call dotcall_resolve(farg, dotname) ex[2:end]...])
+    end
     if head(farg) === :identifier && syntax_name(farg) === "ccall"
         return expand_ccall(ctx, ex)
     elseif head(farg) === :identifier && syntax_name(farg) === "cglobal"
@@ -2036,6 +2070,12 @@ end
 #-------------------------------------------------------------------------------
 
 function expand_dot(ctx, ex)
+    name = dotcall_callee_name(ex)
+    if !isnothing(name) && head(name) === :identifier && !isnothing(name.mod)
+        # The callee of a macro's `x.f(args...)`, taken out of its call: the name records the
+        # macro's module, which a property access has no use for.
+        return @ast ctx ex [:call "getproperty"::top ex[1] syntax_name(name)::symbol]
+    end
     @stm ex begin
         # eg, `f = .+`
         # Upstream TODO: Remove the (. +) representation and replace with use

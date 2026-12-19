@@ -247,6 +247,7 @@ function Base.getproperty(ti::TextInterface, name::Symbol)
     end
     return getfield(ti, name)
 end
+Base.hasproperty(ti::TextInterface, name::Symbol) = hasfield(typeof(ti), name)
 
 struct ModalInterface <: TextInterface
     modes::Vector{TextInterface}
@@ -2684,6 +2685,7 @@ function Base.getproperty(s::ModeState, name::Symbol)
     end
     return getfield(s, name)
 end
+Base.hasproperty(s::ModeState, name::Symbol) = hasfield(typeof(s), name)
 
 init_state(terminal, p::PrefixHistoryPrompt) = PrefixSearchState(terminal, p, "", IOBuffer())
 

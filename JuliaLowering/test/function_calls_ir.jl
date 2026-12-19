@@ -683,3 +683,90 @@ splatting can only be done into a `call`, `tuple`, `curly`, or array-like expres
 @ :1
 (xs...)
 #└───┘
+
+########################################
+# Dot call: the property `f` of `x`, or else the function `f`
+x.f(y)
+#---------------------
+1   TestMod.x
+2   (call top.dotresolve %₁ :f TestMod)
+3   TestMod.y
+4   (call %₂ %₃)
+5   (return %₄)
+
+########################################
+# Dot call with keywords
+x.f(y; a=1)
+#---------------------
+1   TestMod.x
+2   (call top.dotresolve %₁ :f TestMod)
+3   (call core.tuple :a)
+4   (call core.apply_type core.NamedTuple %₃)
+5   (call core.tuple 1)
+6   (call %₄ %₅)
+7   TestMod.y
+8   (call core.kwcall %₆ %₂ %₇)
+9   (return %₈)
+
+########################################
+# Dot call with splatting
+x.f(ys...)
+#---------------------
+1   TestMod.x
+2   (call top.dotresolve %₁ :f TestMod)
+3   TestMod.ys
+4   (call core._apply_iterate top.iterate %₂ %₃)
+5   (return %₄)
+
+########################################
+# Dot call with a do block: the block stays the first argument
+x.f(y) do z
+    z
+end
+#---------------------
+1   TestMod.x
+2   (call top.dotresolve %₁ :f TestMod)
+3   (call core.svec)
+4   (call core.svec)
+5   (call core.svec)
+6   (call core.eval_closure_type TestMod :#1#2 %₃ %₄ %₅)
+7   latestworld
+8   TestMod.#1#2
+9   (new %₈)
+10  TestMod.#1#2
+11  (call core.svec %₁₀ core.Any)
+12  (call core.svec)
+13  SourceLocation:1
+14  (call core.svec %₁₁ %₁₂ %₁₃)
+15  (call core.define_method TestMod core.nothing %₁₄
+    --- code_info
+    slots: [slot₁/#self#(!read) slot₂/z]
+    1   slot₂/z
+    2   (return %₁)
+16  latestworld
+17  (= slot₁/#-># %₉)
+18  TestMod.y
+19  (call top.dotdo %₂ slot₁/#-># %₁₈)
+20  (return %₁₉)
+
+########################################
+# Broadcast dot call
+x.f.(y)
+#---------------------
+1   TestMod.x
+2   (call top.dotresolve %₁ :f TestMod)
+3   TestMod.y
+4   (call top.broadcasted %₂ %₃)
+5   (call top.materialize %₄)
+6   (return %₅)
+
+########################################
+# Dot call on a qualified name
+A.B.f(y)
+#---------------------
+1   TestMod.A
+2   (call top.getproperty %₁ :B)
+3   (call top.dotresolve %₂ :f TestMod)
+4   TestMod.y
+5   (call %₃ %₄)
+6   (return %₅)

@@ -319,6 +319,11 @@ ccall(:jl_toplevel_eval_in, Any, (Any, Any),
       end
       end)
 
+# `x.f(args...)` lowers to `dotresolve(x, :f, mod)(args...)`. Within `Core` every property is a
+# field, so there is no fallback to `f(x, args...)` here. See `Base.dotresolve`.
+dotresolve(x, name, mod) = getfield(x, name)
+dotresolve(x::Module, name::Symbol, mod) = getglobal(x, name)
+
 function iterate end
 
 macro nospecialize(x)
@@ -1314,6 +1319,18 @@ struct Pair{A, B}
         @inline
         return new(a::A, b::B)
     end
+end
+
+# `x.f(args...) do ... end` lowers to `dotdo(dotresolve(x, :f, mod), block, args...)`.
+# The type parameters force specialization on the block and the arguments.
+dotdo(c::C, block::B, args::Vararg{Any,N}) where {C,B,N} = c(block, args...)
+
+# The method that a call with signature `tt` dispatches to, or `nothing`.
+function _which(@nospecialize(tt)) # this function has a special tfunc
+    @nospecializeinfer
+    @noinline
+    world = ccall(:jl_get_tls_world_age, UInt, ()) # tls_world_age()
+    return ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tt, nothing, world)::Union{Method, Nothing}
 end
 
 function _hasmethod(@nospecialize(tt)) # this function has a special tfunc

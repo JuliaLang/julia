@@ -1421,7 +1421,10 @@ macro invokelatest(ex)
                 $s = $(esc(f.args[1]))
                 isa($s, Module)
             end
-            push!(out_f.args, Expr(:(.), s, esc(f.args[2])))
+            # `x.f(args...)` may call the function `f(x, args...)`
+            push!(out_f.args, f.args[2] isa QuoteNode && f.args[2].value isa Symbol ?
+                Expr(:call, GlobalRef(Base, :dotresolve), s, f.args[2], __module__) :
+                Expr(:(.), s, esc(f.args[2])))
         else
             push!(out_f.args, esc(f))
         end

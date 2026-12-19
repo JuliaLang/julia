@@ -7089,6 +7089,23 @@ Base.delete_method(which(fhasmethod, ()))
 @test only(Base.return_types(()) do; Core._hasmethod(+, Tuple, 1); end) === Any
 @test only(Base.return_types(()) do; Core._hasmethod(+, 1); end) === Bool
 @test only(Base.return_types(()) do; Core._hasmethod(+, Tuple{1}); end) === Bool
+
+# `Core._which` folds to the method that a signature dispatches to
+@test Core._which(Tuple{typeof(sin),Float64}) === which(sin, (Float64,))
+@test Core._which(Tuple{typeof(sin),String}) === nothing
+@test Base.infer_return_type(() -> Core._which(Tuple{typeof(sin),Float64})) === Method
+@test Base.infer_return_type(() -> Core._which(Tuple{typeof(sin),String})) === Nothing
+@test Base.infer_return_type(() -> Core._which(Tuple{typeof(sin),Float64}) === Core._which(Tuple{typeof(sin),Float32})) === Bool
+@test Base.infer_return_type(T -> Core._which(T), (Type,)) === Union{Method,Nothing}
+@test Base.infer_return_type(() -> Core._which(1)) === Union{Method,Nothing}
+which_callee(x) = 1
+which_caller() = Core._which(Tuple{typeof(which_callee),Int})
+let m = which_caller()
+    @test m === which(which_callee, (Int,))
+    @eval which_callee(x::Int) = 2
+    @test which_caller() !== m
+    @test which_caller() === which(which_callee, (Int,))
+end
 @test only(Base.return_types((Any,)) do x; Val(hasmethod(x...)); end) == Val
 @test only(Base.return_types(()) do; Val(hasmethod(+, Tuple{Int, Int})); end) === Val{true}
 @test only(Base.return_types(()) do; Val(hasmethod(+, Tuple{Int, Int, Vararg{Int}})); end) === Val{false}

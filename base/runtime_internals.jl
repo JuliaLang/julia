@@ -1724,6 +1724,69 @@ See also [`propertynames`](@ref), [`hasfield`](@ref).
 hasproperty(x, s::Symbol) = s in propertynames(x)
 
 """
+    DotFix(f, x)
+
+The callable that `x.f(args...)` resolves to when `x` has no property `f`: calling it with
+`args...` calls `f(x, args...)`. A function can take `x` in another position by defining how
+its `DotFix` is called, as `map` and the other functions that take a function first do:
+`xs.map(g)` calls `map(g, xs)`.
+"""
+struct DotFix{F,X} <: Function
+    f::F
+    x::X
+    DotFix(f, x) = (@inline; new{Core.Typeof(f),Core.Typeof(x)}(f, x))
+end
+# The `Vararg{Any,N}` forces specialization on arguments that are only passed along.
+(b::DotFix)(args::Vararg{Any,N}) where {N} = (@inline; getfield(b, :f)(getfield(b, :x), args...))
+Core.kwcall(kws::NamedTuple, b::DotFix, args::Vararg{Any,N}) where {N} =
+    (@inline; Core.kwcall(kws, getfield(b, :f), getfield(b, :x), args...))
+
+# `x.f(args...) do ... end` lowers to `dotdo(dotresolve(x, :f, mod), block, args...)`, so that
+# the block stays the first argument: `f(block, x, args...)`.
+dotdo(b::DotFix, block::B, args::Vararg{Any,N}) where {B,N} =
+    (@inline; getfield(b, :f)(block, getfield(b, :x), args...))
+Core.kwcall(kws::NamedTuple, ::typeof(dotdo), c::C, block::B, args::Vararg{Any,N}) where {C,B,N} =
+    (@inline; Core.kwcall(kws, c, block, args...))
+Core.kwcall(kws::NamedTuple, ::typeof(dotdo), b::DotFix, block::B, args::Vararg{Any,N}) where {B,N} =
+    (@inline; Core.kwcall(kws, getfield(b, :f), block, getfield(b, :x), args...))
+
+const _getproperty_default = Core._which(Tuple{typeof(getproperty),Any,Symbol})::Method
+const _getproperty_type_default = Core._which(Tuple{typeof(getproperty),Type,Symbol})::Method
+const _hasproperty_default = Core._which(Tuple{typeof(hasproperty),Any,Symbol})::Method
+const _propertynames_default = Core._which(Tuple{typeof(propertynames),Any})::Method
+
+# Whether `x.name(args...)` calls the property `name` of `x`, rather than the function `name`.
+# This is defined before most of Base, so it sticks to intrinsics.
+function _hasdotproperty(x, name::Symbol)
+    @inline
+    T = Core.Typeof(x)
+    m = Core._which(Tuple{typeof(getproperty),T,Symbol})
+    if m === _getproperty_default || m === _getproperty_type_default ||
+       m === _getproperty_datatype_default # defined in operators.jl
+        # The properties are exactly the fields. `isdefined` answers for a field that is known
+        # to be assigned even when the type of `x` is not known exactly.
+        return isdefined(x, name) || Core.Intrinsics.slt_int(0, _fieldindex_nothrow(typeof(x), name))
+    elseif Core._which(Tuple{typeof(hasproperty),T,Symbol}) === _hasproperty_default &&
+           Core._which(Tuple{typeof(propertynames),T}) === _propertynames_default
+        # A type that overloads `getproperty` without saying which properties it has: every
+        # name is treated as a property.
+        return true
+    end
+    return hasproperty(x, name)::Bool
+end
+typeof(_hasdotproperty).name.constprop_heuristic = Core.FORCE_CONST_PROP
+
+function dotresolve(x, name::Symbol, mod::Module)
+    @inline
+    if _hasdotproperty(x, name)
+        return getproperty(x, name)
+    elseif isdefinedglobal(mod, name)
+        return DotFix(getglobal(mod, name), x)
+    end
+    return getproperty(x, name) # for the error
+end
+
+"""
     delete_method(m::Method)
 
 Make method `m` uncallable and force recompilation of any methods that use(d) it.

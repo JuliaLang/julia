@@ -556,7 +556,15 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             @ast _ st [:macro rec(ctx, apply_arglist_meta(l, arg_meta)) r2]
         end
         [:do [:call f args...] lam] -> let
-            @ast _ st [:call rec(ctx, f) rec(ctx, lam) dst_sink_parameters(ctx, args)...]
+            f = rec(ctx, f)
+            dotname = dotcall_callee_name(f)
+            if isnothing(dotname)
+                @ast _ st [:call f rec(ctx, lam) dst_sink_parameters(ctx, args)...]
+            else
+                # `x.f(args...) do ... end`: the block stays the first argument of the
+                # function, as in `f(block, x, args...)`
+                @ast _ st [:call "dotdo"::top dotcall_resolve(f, dotname) rec(ctx, lam) dst_sink_parameters(ctx, args)...]
+            end
         end
         ([:let binds body], when=(head(binds) !== :block)) ->
             @ast _ st [:let [:block(binds) rec(ctx, binds)] rec(ctx, body)]
