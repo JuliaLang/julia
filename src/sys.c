@@ -321,6 +321,15 @@ JL_DLLEXPORT unsigned long jl_geteuid(void)
 #endif
 }
 
+JL_DLLEXPORT unsigned long jl_getegid(void)
+{
+#ifdef _OS_WINDOWS_
+    return -1;
+#else
+    return getegid();
+#endif
+}
+
 // --- buffer manipulation ---
 
 JL_DLLEXPORT jl_array_t *jl_take_buffer(ios_t *s)
