@@ -76,6 +76,9 @@ protected:
     bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor);
     size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi);
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
+    // Finds the value of an entry. Returns MDB_NOTFOUND if it does not match its
+    // checksum, so that the caller writes the entry again.
+    int lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT;
     // Queues an object write or, for a null object, an access time update. Returns
     // false if a fatal error disabled the cache.
     bool enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) JL_NOTSAFEPOINT;
