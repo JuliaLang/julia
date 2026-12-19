@@ -63,7 +63,8 @@ public:
         JL_CANSAFEPOINT_ENTER_LEAVE;
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
-    // Like kvPut, but the entry is written on return, and may replace an older value.
+    // Like kvPut, but the entry is written on return, and may replace an older value. It can
+    // be of any size, as it needs no contiguous space in the database.
     // With Check, it is written only if the stored value is still Old (OldLen 0: no value),
     // and -1 is returned otherwise.
     int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
@@ -94,6 +95,14 @@ protected:
     bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh) JL_NOTSAFEPOINT;
     bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor) JL_NOTSAFEPOINT;
     size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi) JL_NOTSAFEPOINT;
+    size_t maxPieceSize() const JL_NOTSAFEPOINT;
+    // Returns an LMDB error code. If the value is in pieces, Joined holds it and Pieces gets
+    // their keys.
+    int readValue(MDBTxn &Txn, const Hash &H, llvm::StringRef &Val,
+                  llvm::SmallVectorImpl<char> &Joined,
+                  llvm::SmallVectorImpl<Hash> &Pieces) JL_NOTSAFEPOINT;
+    bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val) JL_NOTSAFEPOINT;
+    bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
     // Queues an object write or, for a null object, an access time update. Returns
     // false if a fatal error disabled the cache.
