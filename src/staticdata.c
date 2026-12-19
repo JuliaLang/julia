@@ -4453,12 +4453,21 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     }
     { JL_TRY {
         jl_typecache_region_end(&region, 1);
+        // these have a parameter new to the process, so none is cached yet.
+        // Cache them all before any is compared: a comparison may compute the
+        // lazy supertype of one, which instantiates another
         for (size_t i = 0; i < nfixup_types; i++) {
             uintptr_t item = fixup_types[i];
             jl_value_t *obj = (jl_value_t*)(image_base + item);
             assert(jl_is_datatype(obj));
-            jl_cache_type_((jl_datatype_t*)obj);
+            jl_cache_new_type_((jl_datatype_t*)obj);
         }
+#ifndef NDEBUG
+        for (size_t i = 0; i < nfixup_types; i++) {
+            jl_datatype_t *dt = (jl_datatype_t*)(image_base + fixup_types[i]);
+            assert(jl_lookup_cache_type_(dt) == dt); // type cache keys must be unique
+        }
+#endif
     }
     JL_CATCH {
         JL_UNLOCK(&typecache_lock);
