@@ -48,9 +48,9 @@ public:
     static Hash envDigest(llvm::StringRef CPU, llvm::StringRef Features) JL_NOTSAFEPOINT;
     // Generic key/value interface for other compilation caches (e.g. GPU
     // kernels) that want to share the objcache's storage and LRU eviction.
-    // Keys are content hashes: entries are write-once and must be immutable,
-    // so `ns` (a consumer namespace, e.g. the package UUID) and `key` must
-    // cover every input of the cached computation.  kvGet returns a
+    // Keys are content hashes: entries written with kvPut are write-once and
+    // must be immutable, so `ns` (a consumer namespace, e.g. the package UUID)
+    // and `key` must cover every input of the cached computation.  kvGet returns a
     // Vector{UInt8} with a copy of the value, or jl_nothing on a miss.
     // kvPut queues the write (asynchronous, and dropped if still pending at
     // exit); a get in the same session may still miss right after a put.

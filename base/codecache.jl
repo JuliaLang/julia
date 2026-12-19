@@ -85,6 +85,8 @@ end
 bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
 # the signatures a segment has code for, if it is loaded only when needed
 lazy_key(id::UInt128) = push!(bytes(UInt128[id]), 0x02)
+# the signatures a segment has code for, sorted
+sigs_key(id::UInt128) = push!(bytes(UInt128[id]), 0x04)
 sig_key(ci) = objectid((ci::CodeInstance).def.specTypes) % UInt64
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
@@ -114,26 +116,41 @@ function write_lists(lists::Vector{Segment})
 end
 read_index(data = kvget(index_key())) = read_lists(data)
 
-# Add `new` to the index, unless other sessions keep changing it
-function add_to_index(new::Vector{Segment})
-    key = index_key()
+# Replace the value under `key` by what `f` makes of it (`nothing`: leave it), unless other
+# sessions keep changing it
+function update(f, key::Vector{UInt8})
     for _ in 1:10
         stored = kvget_stored(key)
-        segments = prune!(append!(read_index(unwrap(stored)), new), new)
-        kvput(key, write_lists(segments), stored) == -1 || return
+        val = f(unwrap(stored))
+        val === nothing && return
+        kvput(key, val, stored) == -1 || return
+    end
+end
+
+# Add `new` to the index, except the segments whose code an indexed one with the same
+# requirements already has, as when sessions run at the same time
+function add_to_index(new::Vector{Segment}, sigs::Dict{UInt128,Vector{UInt64}})
+    update(index_key()) do data
+        segments = read_index(data)
+        fresh = filter(new) do n
+            !any(segments) do s
+                s.requires == n.requires || return false
+                have = kvget(sigs_key(s.id))
+                have !== nothing && issubset(sigs[n.id], reinterpret(UInt64, have))
+            end
+        end
+        isempty(fresh) && return nothing
+        write_lists(prune!(append!(segments, fresh), fresh))
     end
 end
 
 # Add what this session found unusable, for the segments still in the index
 function add_unusable()
-    key = unusable_key()
     ids = Set{UInt128}(s.id for s in read_index())
-    for _ in 1:10
-        stored = kvget_stored(key)
-        lists = append!(read_lists(unwrap(stored)), Segment(id, pkgs) for (id, pkgs) in new_unusable)
+    update(unusable_key()) do data
+        lists = append!(read_lists(data), Segment(id, pkgs) for (id, pkgs) in new_unusable)
         filter!(s -> s.id in ids, lists)
-        lists = lists[max(1, end - MAX_UNUSABLE + 1):end]
-        kvput(key, write_lists(lists), stored) == -1 || return
+        write_lists(lists[max(1, end - MAX_UNUSABLE + 1):end])
     end
 end
 
@@ -514,7 +531,7 @@ end
 # Serialize the code in groups. Other threads must not change what it refers to meanwhile, nor
 # hold a lock that this needs.
 function serialize(m::Module, stash::Vector{Any})
-    images = Tuple{Vector{UInt8},Vector{Any},Union{Nothing,Vector{Any}},Vector{Any}}[]
+    images = Tuple{Vector{UInt8},Vector{Any},Vector{Any},Bool,Vector{Any}}[]
     dropped_key = append!(index_key(), 0x01)
     earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
     dropped = UInt64[]
@@ -543,14 +560,14 @@ function serialize(m::Module, stash::Vector{Any})
             # code for packages loads with them
             listed = all(x -> image_index(x) == image_index(Base) ||
                                              module_build_id(x) in lazy_ids, mods)
-            data === nothing || push!(images, (data, mods, listed ? cis : nothing, copy(stash)))
+            data === nothing || push!(images, (data, mods, cis, listed, copy(stash)))
         end
     finally
         ccall(:jl_safepoint_resume_all_threads, Cvoid, (Any,), current_task())
     end
-    if !isempty(dropped)
-        ids = append!(earlier, dropped)
-        kvput(dropped_key, collect(reinterpret(UInt8, ids[max(1, end - MAX_DROPPED + 1):end])))
+    isempty(dropped) || update(dropped_key) do data
+        ids = append!(collect(reinterpret(UInt64, something(data, UInt8[]))), dropped)
+        collect(reinterpret(UInt8, ids[max(1, end - MAX_DROPPED + 1):end]))
     end
     return images
 end
@@ -583,13 +600,16 @@ function save_session(m::Module)
         stash = Any[]
         Core.declare_const(m, :shortcuts, stash)
         new = Segment[]
-        for (data, mods, cis, recs) in serialize(m, stash)
+        sigs = Dict{UInt128,Vector{UInt64}}()
+        for (data, mods, cis, listed, recs) in serialize(m, stash)
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(m) % UInt64)
             kvput(bytes(UInt128[id]), data) == 1 || continue
-            if cis !== nothing
-                keys = UInt64[sig_key(ci) for ci in cis]
-                unique!(sort!(keys))
+            keys = UInt64[sig_key(ci) for ci in cis]
+            unique!(sort!(keys))
+            kvput(sigs_key(id), collect(reinterpret(UInt8, keys)))
+            sigs[id] = keys
+            if listed
                 rkeys = UInt64[]
                 for r in recs
                     r isa SimpleVector || continue
@@ -607,7 +627,7 @@ function save_session(m::Module)
             push!(new, Segment(id, UInt128[module_build_id(x) for x in mods]))
         end
         isempty(new) && return
-        add_to_index(new)
+        add_to_index(new, sigs)
     catch err
         @debug "code cache: not saved" exception = err
     end

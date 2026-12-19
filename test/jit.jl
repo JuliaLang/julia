@@ -599,6 +599,13 @@ end
         # some of the code is linked from the objects the first session compiled
         @test ncompiled2 < ncompiled
 
+        # sessions that save the same code at the same time
+        together = joinpath(dir, "cache-together")
+        @sync for _ in 1:3
+            @async session(use; JULIA_OBJCACHE_PATH = together)
+        end
+        @test session(use; JULIA_OBJCACHE_PATH = together)[2] == nloaded
+
         # methods that replace what the saved code used
         pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"
         out, _, _ = session(pirate)
