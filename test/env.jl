@@ -196,6 +196,32 @@ end
     @test !haskey(ENV, "testing_gbe")
 end
 
+@static if Sys.iswindows()
+    @testset "Windows EnvDict iteration (#65879)" begin
+        let r = iterate(ENV)
+            if r !== nothing
+                _, state = r
+                @test state[2] isa Base.WinEnvBlock
+                @test state[2].ptr != C_NULL
+            end
+        end
+        GC.gc()
+
+        # Malformed entry must be skipped rather than looping infinitely
+        raw = transcode(UInt16, "BADENTRY\0GOODKEY=goodval\0\0")
+        GC.@preserve raw begin
+            blk = Base.WinEnvBlock(pointer(raw))
+            try
+                kv, st = (@test_logs (:warn, r"malformed environment entry") iterate(ENV, (pointer(raw), blk)))
+                @test kv == ("GOODKEY" => "goodval")
+                @test st[2] === blk
+            finally
+                blk.ptr = C_NULL
+            end
+        end
+    end
+end
+
 # Restore the original environment
 for k in collect(keys(ENV))
     if !haskey(original_env, k)

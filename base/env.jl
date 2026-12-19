@@ -191,7 +191,21 @@ setindex!(::EnvDict, v, k::AbstractString) = _setenv(k,string(v))
 push!(::EnvDict, kv::Pair{<:AbstractString}) = setindex!(ENV, kv.second, kv.first)
 
 if Sys.iswindows()
-    GESW() = (pos = ccall(:GetEnvironmentStringsW, stdcall, Ptr{UInt16}, ()); (pos, pos))
+    mutable struct WinEnvBlock
+        ptr::Ptr{UInt16}
+        function WinEnvBlock(ptr::Ptr{UInt16} = ccall(:GetEnvironmentStringsW, stdcall, Ptr{UInt16}, ()))
+            systemerror(:GetEnvironmentStringsW, ptr == C_NULL)
+            blk = new(ptr)
+            finalizer(blk) do b
+                if b.ptr != C_NULL
+                    ccall(:FreeEnvironmentStringsW, stdcall, Int32, (Ptr{UInt16},), b.ptr)
+                    b.ptr = C_NULL
+                end
+            end
+            return blk
+        end
+    end
+    GESW() = (blk = WinEnvBlock(); (blk.ptr, blk))
     function winuppercase(s::AbstractString)
         isempty(s) && return s
         LOCALE_INVARIANT = 0x0000007f
@@ -202,14 +216,17 @@ if Sys.iswindows()
         systemerror(:LCMapStringW, iszero(result))
         return transcode(String, ws)
     end
-    function iterate(hash::EnvDict, block::Tuple{Ptr{UInt16},Ptr{UInt16}} = GESW())
-        while true
-            if unsafe_load(block[1]) == 0
-                ccall(:FreeEnvironmentStringsW, stdcall, Int32, (Ptr{UInt16},), block[2])
+    function iterate(hash::EnvDict, block::Tuple{Ptr{UInt16},WinEnvBlock} = GESW())
+        pos = block[1]
+        blk = block[2]
+        GC.@preserve blk while true
+            if unsafe_load(pos) == 0
+                if blk.ptr != C_NULL
+                    ccall(:FreeEnvironmentStringsW, stdcall, Int32, (Ptr{UInt16},), blk.ptr)
+                    blk.ptr = C_NULL
+                end
                 return nothing
             end
-            pos = block[1]
-            blk = block[2]
             len = ccall(:wcslen, UInt, (Ptr{UInt16},), pos)
             buf = Vector{UInt16}(undef, len)
             GC.@preserve buf unsafe_copyto!(pointer(buf), pos, len)
