@@ -2292,6 +2292,9 @@ public:
     // compiler inserts on its own (prologue, phi copies, error paths) can
     // never be tagged from a stale statement.
     ssize_t current_stmt_idx = -1;
+    // Extra fast-math flags (JL_FASTMATH_* bits) that math_builder adds to
+    // every floating-point operation emitted while this is set.
+    uint32_t fastmath_bits = 0;
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;

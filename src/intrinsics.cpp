@@ -1249,24 +1249,48 @@ static Value *emit_checked_srem_int(jl_codectx_t &ctx, Value *x, Value *den) JL_
     return ret;
 }
 
+static FastMathFlags jl_fastmath_flags(uint32_t bits)
+{
+    FastMathFlags fmf;
+    if (bits & JL_FASTMATH_REASSOC)
+        fmf.setAllowReassoc();
+    if (bits & JL_FASTMATH_NNAN)
+        fmf.setNoNaNs();
+    if (bits & JL_FASTMATH_NINF)
+        fmf.setNoInfs();
+    if (bits & JL_FASTMATH_NSZ)
+        fmf.setNoSignedZeros();
+    if (bits & JL_FASTMATH_ARCP)
+        fmf.setAllowReciprocal();
+    if (bits & JL_FASTMATH_CONTRACT)
+        fmf.setAllowContract(true);
+    if (bits & JL_FASTMATH_AFN)
+        fmf.setApproxFunc();
+    return fmf;
+}
+
+// The fast-math flags to put on a floating-point operation that itself asks
+// for `bits` (e.g. JL_FASTMATH_ALL for the `*_fast` intrinsics), combined
+// with the flags requested by the surrounding context and the global
+// `--math-mode` option.
+static FastMathFlags get_fastmath_flags(jl_codectx_t &ctx, uint32_t bits)
+{
+    if (jl_options.fast_math == JL_OPTIONS_FAST_MATH_OFF)
+        return FastMathFlags();
+    if (jl_options.fast_math == JL_OPTIONS_FAST_MATH_ON)
+        bits = JL_FASTMATH_ALL;
+    return jl_fastmath_flags(bits | ctx.fastmath_bits);
+}
+
 // Temporarily switch the ctx.builder to fast-math mode if requested
 struct math_builder {
     IRBuilder<> &ctxbuilder;
     FastMathFlags old_fmf;
-    math_builder(jl_codectx_t &ctx, bool always_fast = false, bool contract_only = false)
+    math_builder(jl_codectx_t &ctx, uint32_t bits = 0)
       : ctxbuilder(ctx.builder),
         old_fmf(ctxbuilder.getFastMathFlags())
     {
-        FastMathFlags fmf;
-        if (jl_options.fast_math != JL_OPTIONS_FAST_MATH_OFF &&
-            (always_fast ||
-             jl_options.fast_math == JL_OPTIONS_FAST_MATH_ON)) {
-            if (contract_only)
-                fmf.setAllowContract(true);
-            else
-                fmf.setFast();
-        }
-        ctxbuilder.setFastMathFlags(fmf);
+        ctxbuilder.setFastMathFlags(get_fastmath_flags(ctx, bits));
     }
     IRBuilder<>& operator()() const { return ctxbuilder; }
     ~math_builder() {
@@ -1274,8 +1298,21 @@ struct math_builder {
     }
 };
 
+static Value *emit_fp_intrinsic_call(jl_codectx_t &ctx, Intrinsic::ID id, Type *t,
+                                     ArrayRef<Value*> args, uint32_t bits = 0)
+{
+#if JL_LLVM_VERSION >= 200000
+    FunctionCallee intr = Intrinsic::getOrInsertDeclaration(jl_Module, id, ArrayRef<Type*>(t));
+#else
+    FunctionCallee intr = Intrinsic::getOrInsertDeclaration(jl_Module, id, ArrayRef<Type*>(t));
+#endif
+    // math_builder sets the flags on the call since it returns a floating-point value.
+    return math_builder(ctx, bits)().CreateCall(intr, args);
+}
+
 static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Value*> argvalues, size_t nargs,
                                      jl_datatype_t **newtyp, jl_value_t *xtyp) JL_CANSAFEPOINT;
+static jl_cgval_t emit_intrinsic_args(jl_codectx_t &ctx, intrinsic f, ArrayRef<jl_cgval_t> argv, size_t nargs) JL_CANSAFEPOINT;
 
 
 static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_cgval_t y, jl_value_t *rt_hint) JL_CANSAFEPOINT
@@ -1446,7 +1483,6 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
 
 static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
-    auto &DL = ctx.emission_context.DL;
     assert(f < num_intrinsics);
     if (f == cglobal && nargs == 1)
         f = cglobal_auto;
@@ -1470,6 +1506,53 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
 
     // this forces everything to use runtime-intrinsics (e.g. for testing)
     // return emit_runtime_call(ctx, f, argv, nargs);
+
+    return emit_intrinsic_args(ctx, f, argv, nargs);
+}
+
+// For the `*_fmf` intrinsics, return the intrinsic that does the same
+// operation without the explicit fast-math flags argument.
+static intrinsic fmf_base_intrinsic(intrinsic f)
+{
+    switch (f) {
+    case neg_float_fmf: return neg_float;
+    case add_float_fmf: return add_float;
+    case sub_float_fmf: return sub_float;
+    case mul_float_fmf: return mul_float;
+    case div_float_fmf: return div_float;
+    case min_float_fmf: return min_float;
+    case max_float_fmf: return max_float;
+    case fma_float_fmf: return fma_float;
+    case muladd_float_fmf: return muladd_float;
+    case eq_float_fmf: return eq_float;
+    case ne_float_fmf: return ne_float;
+    case lt_float_fmf: return lt_float;
+    case le_float_fmf: return le_float;
+    case sqrt_llvm_fmf: return sqrt_llvm;
+    default: return f;
+    }
+}
+
+static jl_cgval_t emit_intrinsic_args(jl_codectx_t &ctx, intrinsic f, ArrayRef<jl_cgval_t> argv, size_t nargs) JL_CANSAFEPOINT
+{
+    auto &DL = ctx.emission_context.DL;
+    intrinsic basef = fmf_base_intrinsic(f);
+    if (basef != f) {
+        // The last argument holds the fast-math flags (JL_FASTMATH_* bits).
+        // Emit the base operation with those flags added to the context.
+        const jl_cgval_t &flags = argv[nargs - 1];
+        if (flags.typ != (jl_value_t*)jl_uint32_type)
+            return emit_runtime_call(ctx, f, argv, nargs);
+        uint32_t bits = 0;
+        // Flags that are not known at compile time are dropped, which is always valid.
+        if (flags.constant)
+            bits = jl_unbox_uint32(flags.constant) & JL_FASTMATH_ALL;
+        uint32_t old_bits = ctx.fastmath_bits;
+        ctx.fastmath_bits = old_bits | bits;
+        jl_cgval_t res = emit_intrinsic_args(ctx, basef, argv.drop_back(), nargs - 1);
+        ctx.fastmath_bits = old_bits;
+        return res;
+    }
 
     switch (f) {
     case pointerref:
@@ -1682,56 +1765,39 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     case urem_int: return ctx.builder.CreateURem(x, y);
 
     case neg_float: return math_builder(ctx)().CreateFNeg(x);
-    case neg_float_fast: return math_builder(ctx, true)().CreateFNeg(x);
+    case neg_float_fast: return math_builder(ctx, JL_FASTMATH_ALL)().CreateFNeg(x);
     case add_float: return math_builder(ctx)().CreateFAdd(x, y);
     case sub_float: return math_builder(ctx)().CreateFSub(x, y);
     case mul_float: return math_builder(ctx)().CreateFMul(x, y);
     case div_float: return math_builder(ctx)().CreateFDiv(x, y);
-    case min_float: {
+    case min_float:
         assert(x->getType() == y->getType());
-        FunctionCallee minintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-        return ctx.builder.CreateCall(minintr, {x, y});
-    }
-    case max_float: {
+        return emit_fp_intrinsic_call(ctx, Intrinsic::minimum, t, {x, y});
+    case max_float:
         assert(x->getType() == y->getType());
-        FunctionCallee maxintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-        return ctx.builder.CreateCall(maxintr, {x, y});
-    }
-    case min_float_fast: {
+        return emit_fp_intrinsic_call(ctx, Intrinsic::maximum, t, {x, y});
+    case min_float_fast:
         assert(x->getType() == y->getType());
-        FunctionCallee minintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-        auto call = ctx.builder.CreateCall(minintr, {x, y});
-        auto fmf = call->getFastMathFlags();
-        fmf.setFast();
-        call->copyFastMathFlags(fmf);
-        return call;
-    }
-    case max_float_fast: {
+        return emit_fp_intrinsic_call(ctx, Intrinsic::minimum, t, {x, y}, JL_FASTMATH_ALL);
+    case max_float_fast:
         assert(x->getType() == y->getType());
-        FunctionCallee maxintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-        auto call = ctx.builder.CreateCall(maxintr, {x, y});
-        auto fmf = call->getFastMathFlags();
-        fmf.setFast();
-        call->copyFastMathFlags(fmf);
-        return call;
-    }
-    case add_float_fast: return math_builder(ctx, true)().CreateFAdd(x, y);
-    case sub_float_fast: return math_builder(ctx, true)().CreateFSub(x, y);
-    case mul_float_fast: return math_builder(ctx, true)().CreateFMul(x, y);
-    case div_float_fast: return math_builder(ctx, true)().CreateFDiv(x, y);
+        return emit_fp_intrinsic_call(ctx, Intrinsic::maximum, t, {x, y}, JL_FASTMATH_ALL);
+    case add_float_fast: return math_builder(ctx, JL_FASTMATH_ALL)().CreateFAdd(x, y);
+    case sub_float_fast: return math_builder(ctx, JL_FASTMATH_ALL)().CreateFSub(x, y);
+    case mul_float_fast: return math_builder(ctx, JL_FASTMATH_ALL)().CreateFMul(x, y);
+    case div_float_fast: return math_builder(ctx, JL_FASTMATH_ALL)().CreateFDiv(x, y);
     case fma_float: {
         assert(y->getType() == x->getType());
         assert(z->getType() == y->getType());
         if (t->getScalarType()->isBFloatTy())
             return emit_bfloat_fma(ctx, x, y, z);
-        FunctionCallee fmaintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::fma, ArrayRef<Type*>(t));
-        return ctx.builder.CreateCall(fmaintr, {x, y, z});
+        return emit_fp_intrinsic_call(ctx, Intrinsic::fma, t, {x, y, z});
     }
     case muladd_float: {
         // LLVM 5.0 can create FMA in the backend for contractible fmul and fadd
         // Emitting fmul and fadd here since they are easier for other LLVM passes to
         // optimize.
-        auto mathb = math_builder(ctx, true, true);
+        auto mathb = math_builder(ctx, JL_FASTMATH_CONTRACT);
         return mathb().CreateFAdd(mathb().CreateFMul(x, y), z);
     }
 
@@ -1806,10 +1872,10 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     case lt_float: *newtyp = jl_bool_type; return math_builder(ctx)().CreateFCmpOLT(x, y);
     case le_float: *newtyp = jl_bool_type; return math_builder(ctx)().CreateFCmpOLE(x, y);
 
-    case eq_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, true)().CreateFCmpOEQ(x, y);
-    case ne_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, true)().CreateFCmpUNE(x, y);
-    case lt_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, true)().CreateFCmpOLT(x, y);
-    case le_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, true)().CreateFCmpOLE(x, y);
+    case eq_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, JL_FASTMATH_ALL)().CreateFCmpOEQ(x, y);
+    case ne_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, JL_FASTMATH_ALL)().CreateFCmpUNE(x, y);
+    case lt_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, JL_FASTMATH_ALL)().CreateFCmpOLT(x, y);
+    case le_float_fast: *newtyp = jl_bool_type; return math_builder(ctx, JL_FASTMATH_ALL)().CreateFCmpOLE(x, y);
 
     case fpiseq: {
         *newtyp = jl_bool_type;
@@ -1922,14 +1988,10 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         FunctionCallee rintintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::rint, ArrayRef<Type*>(t));
         return ctx.builder.CreateCall(rintintr, x);
     }
-    case sqrt_llvm: {
-        FunctionCallee sqrtintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-        return ctx.builder.CreateCall(sqrtintr, x);
-    }
-    case sqrt_llvm_fast: {
-        FunctionCallee sqrtintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-        return math_builder(ctx, true)().CreateCall(sqrtintr, x);
-    }
+    case sqrt_llvm:
+        return emit_fp_intrinsic_call(ctx, Intrinsic::sqrt, t, {x});
+    case sqrt_llvm_fast:
+        return emit_fp_intrinsic_call(ctx, Intrinsic::sqrt, t, {x}, JL_FASTMATH_ALL);
 
     default:
         assert(0 && "invalid intrinsic");

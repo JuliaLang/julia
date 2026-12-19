@@ -45,6 +45,21 @@
     ALIAS(lt_float_fast, lt_float) \
     ALIAS(le_float_fast, le_float) \
     ADD_I(fpiseq, 2) \
+    /*  floating point operations with explicit fast-math flags (last argument, a UInt32) */ \
+    ADD_I(neg_float_fmf, 2) \
+    ADD_I(add_float_fmf, 3) \
+    ADD_I(sub_float_fmf, 3) \
+    ADD_I(mul_float_fmf, 3) \
+    ADD_I(div_float_fmf, 3) \
+    ADD_I(min_float_fmf, 3) \
+    ADD_I(max_float_fmf, 3) \
+    ADD_I(fma_float_fmf, 4) \
+    ADD_I(muladd_float_fmf, 4) \
+    ADD_I(eq_float_fmf, 3) \
+    ADD_I(ne_float_fmf, 3) \
+    ADD_I(lt_float_fmf, 3) \
+    ADD_I(le_float_fmf, 3) \
+    ADD_I(sqrt_llvm_fmf, 2) \
     /*  bitwise operators */ \
     ADD_I(and_int, 2) \
     ADD_I(or_int, 2) \
