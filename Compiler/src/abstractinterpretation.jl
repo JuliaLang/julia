@@ -3257,8 +3257,8 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
         end
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
-        # A call of some `LazyLibrary` on-load callback stays a dynamic call, however few
-        # callbacks there are: the code that opens a library does not reach their code.
+        # An abstract call of `LazyLibrary` on-load callbacks must be opaque to
+        # inference so that callback code is collected separately in `collectinvokes!`
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     # non-constant function, but the number of arguments is known and the `f` is not a builtin or intrinsic
