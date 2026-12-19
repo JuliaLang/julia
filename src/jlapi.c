@@ -892,6 +892,18 @@ JL_DLLEXPORT uint64_t jl_cumulative_recompile_time_ns(void)
 }
 
 /**
+ * @brief Get the cumulative time spent loading code in nanoseconds.
+ *
+ * Compilation during a load is counted as compilation time, not here.
+ *
+ * @return The cumulative loading time in nanoseconds.
+ */
+JL_DLLEXPORT uint64_t jl_cumulative_load_time_ns(void)
+{
+    return jl_atomic_load_relaxed(&jl_cumulative_load_time);
+}
+
+/**
  * @brief Enable per-task timing.
  */
 JL_DLLEXPORT void jl_task_metrics_enable(void)

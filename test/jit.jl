@@ -763,6 +763,32 @@ end
         warm = parse.(Float64, split(timed()))
         @test cold[1] > 0
         @test warm == [0.0, 0.0]
+        # loading a package and its saved code is loading time
+        loads = session("""
+            t = @timed @eval using CodeCachePkg
+            print(0 < t.load_time <= t.time, " ", t.compile_time + t.load_time <= t.time)""";
+            JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
+        @test loads == "true true"
+        # but not running package code again to check saved code
+        write(joinpath(dir, "CodeCacheSlow.jl"), """
+            module CodeCacheSlow
+            using CodeCachePkg
+            @generated function slow(x)
+                start = time_ns()
+                while time_ns() - start < 500_000_000 end
+                return :(x + 1)
+            end
+            run() = (CodeCachePkg.report(50); slow(1))
+            end
+            """)
+        for _ in 1:3
+            slow = session("""
+                using CodeCacheSlow
+                t = @timed invokelatest(CodeCacheSlow.run)
+                print(t.time > 0.5, " ", t.load_time < 0.4)""";
+                JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
+            @test slow == "true true"
+        end
 
         # sessions that save the same code at the same time
         together = joinpath(dir, "cache-together")

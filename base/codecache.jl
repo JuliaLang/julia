@@ -249,6 +249,15 @@ function load_image(s::Session, image::SavedImage)
     nothing
 end
 
+function timed_load(f)
+    t = ccall(:jl_load_timing_begin, UInt64, ())
+    try
+        return f()
+    finally
+        ccall(:jl_load_timing_end, Cvoid, (UInt64,), t)
+    end
+end
+
 # Called when no code is cached for `mi`, or with `records`, when there is no record of how to
 # link it. Returns whether an image was loaded.
 function load_for(mi::MethodInstance, records::Bool)
@@ -279,17 +288,20 @@ function restore(s::Session, image::SavedImage)
         push!(deps, have[id])
     end
     key = bytes(UInt128[image.id])
-    sv = ccall(:jl_codecache_restore, Any, (Cstring, Ptr{UInt8}, Csize_t, Any, Cstring),
-        NAMESPACE, key, length(key), deps, "the code cache")
+    sv = timed_load() do
+        ccall(:jl_codecache_restore, Any, (Cstring, Ptr{UInt8}, Csize_t, Any, Cstring),
+            NAMESPACE, key, length(key), deps, "the code cache")
+    end
     sv === nothing && return false # evicted or damaged
     sv isa Exception && throw(sv)
-    sv = sv::SimpleVector
-    m = (sv[1]::Vector{Any})[end]::Module
+    images, edges = (sv::SimpleVector)[1]::Vector{Any}, sv[3]::Vector{Any}
+    m = images[end]::Module
     # a load from inference runs in an older world, where the module's globals don't exist yet
     records, runs = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)::Vector{Any}
+    # not timed as loading, since inference would run this too
     isempty(runs::Vector{Any}) || note_results(s)
     all(run -> same_result(s, run), runs) || return false
-    Base.ReinferUtils.insert_backedges_typeinf(sv[3]::Vector{Any})
+    timed_load(() -> Base.ReinferUtils.insert_backedges_typeinf(edges))
     ccall(:jl_codecache_add_link_records, Cvoid, (Any,), records)
     push!(s.loaded, m)
     isempty(runs) || push!(s.loaded_with_runs, m)
