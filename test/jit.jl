@@ -564,6 +564,51 @@ end
     end
 end
 
+# Once the file has its full size, its free pages are scattered. Large values must still fit.
+@testset "object-cache large values in a full database" begin
+    mktempdir() do dir
+        function run_fill(capacity, code)
+            script = """
+                put(key, val, old...) = @ccall gc_safe=true jl_objcache_kv_put_sync("full-test"::Cstring,
+                    key::Ptr{UInt8}, sizeof(key)::Csize_t, val::Ptr{UInt8}, length(val)::Csize_t, (!isempty(old))::Cint,
+                    something(old..., C_NULL)::Ptr{UInt8}, (isempty(old) ? 0 : length(old[1]))::Csize_t)::Cint
+                get(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "full-test", key, sizeof(key))
+                if ccall(:jl_objcache_kv_enabled, Cint, ()) == 0
+                    print("disabled")
+                    exit()
+                end
+                $code
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, "JULIA_OBJCACHE" => "1",
+                "JULIA_CODE_CACHE" => "0", "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(capacity))
+            return read(cmd, String)
+        end
+        fill_with(keys) = "for i in $keys; put(string(i), rand(UInt8, rand(4_000:30_000))) == 1 || error(\"not written\"); end"
+        # The file can have twice the capacity. The second session can't make it any larger.
+        if run_fill(8 << 20, fill_with(1:450)) == "disabled"
+            @test_skip false # the native code cache is disabled here
+            return
+        end
+        size = filesize(joinpath(dir, "data.mdb"))
+        out = run_fill(size ÷ 2, """
+            $(fill_with(1001:1500))
+            sleep(1.1) # what was used in the same second is evicted in any order
+            a, b, c = rand(UInt8, 1_000_000), rand(UInt8, 600_000), rand(UInt8, 100)
+            print(put("large", a) == 1 && get("large") == a, " ")
+            print(put("large", b, c) == -1 && get("large") == a, " ") # not what is stored
+            print(put("large", b, a) == 1 && get("large") == b, " ")
+            print(put("large", c, b) == 1 && get("large") == c, " ")
+            # what the writer thread writes, like native code
+            d = rand(UInt8, 200_000)
+            ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                "full-test", "queued", 6, d, length(d))
+            print(timedwait(() -> get("queued") == d, 10))
+            """)
+        @test out == "true true true true ok"
+        @test filesize(joinpath(dir, "data.mdb")) <= size + 2^16
+    end
+end
+
 # The index keeps no more segments than its limit, even when each one needs the one before it.
 @testset "code cache index limit" begin
     C = Base.CodeCache

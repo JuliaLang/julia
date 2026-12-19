@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <optional>
 
 #include <llvm/ADT/FunctionExtras.h>
@@ -58,14 +59,16 @@ public:
                       size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Like kvGet, but returns what Use makes of the stored value, which is only valid during
     // the call.
+    using UseFn = llvm::function_ref<jl_value_t *(llvm::StringRef)>;
     jl_value_t *kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
-                       llvm::function_ref<jl_value_t *(const uint8_t *, size_t)> Use)
-        JL_CANSAFEPOINT_ENTER_LEAVE;
+                       UseFn Use) JL_CANSAFEPOINT_ENTER_LEAVE;
     int kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
               size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Like kvPut, but the entry is written on return, and may replace an older value.
     // With Check, it is written only if the stored value is still Old (OldLen 0: no value),
     // and -1 is returned otherwise.
+    // Gives up, returning 0, if this takes long, as when another process holds the write lock.
+    // Later calls then do nothing.
     int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
                   size_t ValLen, bool Check = false, const uint8_t *Old = nullptr,
                   size_t OldLen = 0) JL_CANSAFEPOINT_ENTER_LEAVE;
@@ -94,6 +97,23 @@ protected:
     bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh) JL_NOTSAFEPOINT;
     bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor) JL_NOTSAFEPOINT;
     size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi) JL_NOTSAFEPOINT;
+    size_t maxPieceSize() const JL_NOTSAFEPOINT;
+    struct StoredValue {
+        llvm::StringRef Data;             // in the memory map, or in Joined
+        llvm::SmallVector<char, 0> Joined; // the value, if it is stored in pieces
+        llvm::SmallVector<Hash, 0> Pieces; // their keys
+        StoredValue() JL_NOTSAFEPOINT {}
+        ~StoredValue() JL_NOTSAFEPOINT = default;
+    };
+    // Returns an LMDB error code
+    int readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFEPOINT;
+    // Queues access time updates
+    void enqueueHit(const Hash &H, const StoredValue &Val) JL_NOTSAFEPOINT;
+    bool canGrowBy(size_t Size) JL_NOTSAFEPOINT;
+    bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
+    bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
+    int putNow(const Hash &H, llvm::StringRef Val, std::optional<llvm::StringRef> Old) JL_NOTSAFEPOINT;
+    void runSyncPuts() JL_NOTSAFEPOINT;
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
     // Finds the value of an entry. Returns MDB_NOTFOUND if it does not match its
     // checksum, so that the caller writes the entry again.
@@ -113,9 +133,20 @@ private:
     bool Started = false;
     std::atomic<bool> Exiting = false;
     std::atomic<bool> WriterExited = false;
+    std::atomic<bool> PutTimedOut = false;
     // Non-null MemoryBuffer -> cache miss, want to write new entry
     // Null MemoryBuffer     -> cache hit, want to update atime
     std::vector<std::pair<Hash, std::unique_ptr<llvm::MemoryBuffer>>> ObjQueue;
+    // Writes that a caller waits for, which go before those in ObjQueue. Shared, as the caller
+    // may give up first.
+    struct SyncPut {
+        Hash Key;
+        std::string Val;
+        std::optional<std::string> Old;
+        std::optional<int> Ret;
+    };
+    std::deque<std::shared_ptr<SyncPut>> SyncPuts;
+    std::condition_variable SyncPutDone;
     std::mutex Mutex;
     std::mutex LogMutex;
     std::condition_variable QueueCond;

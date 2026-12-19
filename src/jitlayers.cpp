@@ -3307,15 +3307,15 @@ jl_value_t *jl_codecache_restore_impl(const char *ns, const uint8_t *key, size_t
                                       jl_array_t *depmods, const char *name) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     return jl_ExecutionEngine->objCacheKVView(ns, key, keylen,
-        [&](const uint8_t *val, size_t len) JL_CANSAFEPOINT -> jl_value_t * {
+        [&](StringRef val) JL_CANSAFEPOINT -> jl_value_t * {
             uint32_t crc;
-            if (len < sizeof(crc))
+            if (val.size() < sizeof(crc))
                 return jl_nothing;
-            len -= sizeof(crc);
-            memcpy(&crc, val + len, sizeof(crc));
-            if (jl_crc32c(0, (const char *)val, len) != crc)
+            size_t len = val.size() - sizeof(crc);
+            memcpy(&crc, val.data() + len, sizeof(crc));
+            if (jl_crc32c(0, val.data(), len) != crc)
                 return jl_nothing;
-            return jl_restore_live_image((const char *)val, len, depmods, name);
+            return jl_restore_live_image(val.data(), len, depmods, name);
         });
 }
 
