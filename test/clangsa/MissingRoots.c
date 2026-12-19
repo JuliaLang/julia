@@ -405,3 +405,25 @@ JL_DLLEXPORT jl_value_t *jl_totally_used_function(int i)
     return v; // expected-warning{{Return value may have been GCed}}
               // expected-note@-1{{Return value may have been GCed}}
 }
+
+// A JL_CANCALLBACK function may be called from a gc-safe region, but it is
+// still a safepoint, so values must be rooted across the call.
+extern void can_callback(void) JL_CANCALLBACK;
+extern void gcsafe_enter(void) JL_NOTSAFEPOINT_ENTER;
+extern void gcsafe_leave(void) JL_NOTSAFEPOINT_LEAVE;
+void can_callback_in_gcsafe_region(void) {
+    gcsafe_enter();
+    can_callback();
+    gcsafe_leave();
+}
+void can_callback_body(void) JL_CANCALLBACK {
+    gcsafe_leave();
+    jl_gc_safepoint();
+    gcsafe_enter();
+}
+jl_value_t *can_callback_is_safepoint(void) {
+    jl_svec_t *val = jl_svec1(NULL); // expected-note{{Started tracking value here}}
+    can_callback(); // expected-note{{Value may have been GCed here}}
+    return jl_svecref(val, 0); // expected-warning{{Argument value may have been GCed}}
+                               // expected-note@-1{{Argument value may have been GCed}}
+}
