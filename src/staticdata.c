@@ -1205,7 +1205,6 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
                 if (!jl_typetagis(cache, jl_typemap_entry_type) || ((jl_typemap_entry_t*)cache)->sig != jl_tuple_type) { // aka Builtins (maybe sometimes OpaqueClosure too)
                     record_field_change((jl_value_t*)mc, (jl_value_t **)&mc->cache, jl_nothing);
                 }
-                record_field_change((jl_value_t*)mc, (jl_value_t **)&mc->leafcache, jl_an_empty_memory_any);
             }
             // TODO: prune any partitions and partition data that has been deleted in the current world
             //else if (jl_is_binding(v)) {
@@ -3127,7 +3126,6 @@ static int jl_prune_internal_mtable(jl_methtable_t *mt, void *env)
     record_field_change((jl_value_t*)mt, (jl_value_t**)&mt->defs, jl_nothing);
     jl_methcache_t *mc = mt->cache;
     record_field_change((jl_value_t*)mc, (jl_value_t**)&mc->cache, jl_nothing);
-    record_field_change((jl_value_t*)mc, (jl_value_t**)&mc->leafcache, jl_an_empty_memory_any);
     return 1;
 }
 
