@@ -639,6 +639,17 @@ end
         # some of the code is linked from the objects the first session compiled
         @test ncompiled2 < ncompiled
 
+        # loading saved code is not compiling it
+        timed() = session("""
+            using CodeCachePkg
+            t = @timed invokelatest(CodeCachePkg.report, 50) # compiled while timed
+            print(t.compile_time, " ", t.recompile_time)"""; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
+        cold = parse.(Float64, split(timed()))
+        timed()
+        warm = parse.(Float64, split(timed()))
+        @test cold[1] > 0
+        @test warm == [0.0, 0.0]
+
         # sessions that save the same code at the same time
         together = joinpath(dir, "cache-together")
         @sync for _ in 1:3

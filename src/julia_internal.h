@@ -355,6 +355,12 @@ static inline uint64_t cycleclock(void) JL_NOTSAFEPOINT
 #include "timing.h"
 
 JL_DLLEXPORT uint64_t jl_typeinf_timing_begin(void) JL_NOTSAFEPOINT;
+// Time is only counted if this is called while it is measured, so not if it only went into
+// loading code from a cache.
+STATIC_INLINE void jl_typeinf_timing_compiles(void) JL_NOTSAFEPOINT
+{
+    jl_current_task->reentrant_timing |= 0b10000;
+}
 JL_DLLEXPORT void jl_typeinf_timing_end(uint64_t start, int is_recompile) JL_NOTSAFEPOINT;
 
 // Global *atomic* integers controlling *process-wide* measurement of compilation time.
