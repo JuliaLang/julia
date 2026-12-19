@@ -191,6 +191,13 @@ end
         dt = dt + Dates.Day(1)
         dt1 = dt1 + Dates.Day(1)
     end
+    # #65881: ISO week numbers for dates before 0001-01-01 (days <= 0)
+    @test Dates.week(Dates.Date(0, 1, 10)) == 2
+    @test Dates.week(Dates.Date(0, 12, 31)) == 52
+    @test Dates.week(Dates.Date(0, 1, 1)) == 52
+    @test Dates.week(Dates.Date(-1, 12, 31)) == 52
+    @test Dates.week(Dates.Date(0, 1, 10)) == Dates.week(Dates.Date(400, 1, 10))
+    @test Dates.week(Dates.Date(-400, 1, 10)) == Dates.week(Dates.Date(400, 1, 10))
 end
 @testset "ISO year utils" begin
     @test Dates.isoyear(Date(2021, 1, 1)) == Year(2020)
