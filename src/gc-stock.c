@@ -1466,10 +1466,10 @@ done:
         if (pg->fl_begin_offset != UINT16_MAX) {
             // pooled for adoption by any thread, with its own NULL-terminated free list
             // (a page that was not scanned was not allocated from and still has it)
-            if (!pg_skpd) {
-                jl_taggedvalue_t *fl_end = (jl_taggedvalue_t*)(pg->data + pg->fl_end_offset);
+            jl_taggedvalue_t *fl_end = (jl_taggedvalue_t*)(pg->data + pg->fl_end_offset);
+            if (!pg_skpd)
                 fl_end->next = NULL;
-            }
+            assert(fl_end->next == NULL);
             if (acc->partial[pool_n] == NULL) {
                 acc->partial_tail[pool_n] = pg;
                 acc->partial_pools |= (uint64_t)1 << pool_n;
