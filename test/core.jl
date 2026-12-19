@@ -710,6 +710,7 @@ compilesig_typetypeT(::Type{Type{T}}) where {T} = 1
 compilesig_typeTtype(::Type{T}) where {T<:Type} = 1
 compilesig_typetypes(x::Union{Type{Type{Int}},Type{Type{Float64}}}) = 1
 compilesig_kind(x::Union{DataType,Int}) = 1
+compilesig_va(y::Int, x::Type{T}...) where {T} = 1
 let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)[2],
     compsig(m, sig) = ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint), sig, sparams(m, sig), m, 0),
     iscompileable(m, sig) = ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, sparams(m, sig), m) == 1
@@ -742,6 +743,12 @@ let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig
     S = Tuple{typeof(compilesig_kind), Type{Tuple{Union{Int,String}}}}
     @test compsig(m, S) == S
     @test !iscompileable(m, S)
+    # a limited vararg tail stays within the declared one, which shares `T` here
+    m = only(methods(compilesig_va))
+    S = compsig(m, Tuple{typeof(compilesig_va), Int, Core.TypeEgal{Type{Int}}, Core.TypeEgal{Type{Int}}})
+    @test S == Tuple{typeof(compilesig_va), Int, Core.TypeEgal{Type{Int}}, Vararg{Type{Type{Int}}}}
+    @test iscompileable(m, S)
+    @test compsig(m, ccall(:jl_type_intersection_with_env, Any, (Any, Any), S, m.sig)[1]) == S
 end
 
 @test promote_type(Bool,Bottom) === Bool
