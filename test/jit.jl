@@ -633,7 +633,13 @@ end
         @sync for _ in 1:3
             @async session(use; JULIA_OBJCACHE_PATH = together)
         end
-        @test session(use; JULIA_OBJCACHE_PATH = together)[2] == nloaded
+        no_copies = """
+            C = Base.CodeCache
+            index = C.read_index()
+            sigs(s) = Set(reinterpret(UInt64, something(C.kvget(C.sigs_key(s.id)), UInt8[])))
+            print(!any(a -> any(b -> a !== b && a.requires == b.requires && issubset(sigs(a), sigs(b)), index), index))
+            """
+        @test session(no_copies; JULIA_OBJCACHE_PATH = together)[1] == "true"
 
         # methods that replace what the saved code used
         pirate = "Base.maximum(f, v::Vector{<:Any}) = 0.5; $use"
