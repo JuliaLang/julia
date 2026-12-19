@@ -1226,18 +1226,53 @@ intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)),
 
 intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
 
+@inline function _pos_diff(hi, lo)
+    d = hi - lo
+    return hi isa BitSigned ? unsigned(d) : d
+end
+
+@inline function _pos_rem(hi, lo, ste)
+    diff = _pos_diff(hi, lo)
+    uste = ste isa BitSigned ? unsigned(ste) : ste
+    return oftype(ste, rem(diff, uste))
+end
+
+@inline function _align_up_offset(lo, sta, ste)
+    d = _pos_rem(lo, sta, ste)
+    return iszero(d) ? zero(d) : ste - d
+end
+
+@inline function _empty_steprange(::Type{T}, start, step) where {T}
+    S = typeof(step)
+    if T <: Unsigned
+        return step < zero(step) ? StepRange{T,S}(zero(T), step, oneunit(T)) : StepRange{T,S}(oneunit(T), step, zero(T))
+    else
+        return StepRange{T,S}(start, step, start - step)
+    end
+end
+
 function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
     T = promote_type(eltype(r), eltype(s))
     if isempty(s)
-        StepRange{T}(first(r), +step(s), first(r)-step(s))
-    else
-        sta, ste, sto = first_step_last_ascending(s)
-        lo = first(r)
-        hi = last(r)
-        i0 = max(sta, lo + mod(sta - lo, ste))
-        i1 = min(sto, hi - mod(hi - sta, ste))
-        StepRange{T}(i0, ste, i1)
+        return _empty_steprange(T, first(r), +step(s))
     end
+    sta, ste, sto = first_step_last_ascending(s)
+    lo = first(r)
+    hi = last(r)
+    if isempty(r) || lo > sto || hi < sta
+        return _empty_steprange(T, sta, ste)
+    end
+    if lo <= sta
+        i0 = sta
+    else
+        offset = _align_up_offset(lo, sta, ste)
+        if offset > _pos_diff(sto, lo)
+            return _empty_steprange(T, sta, ste)
+        end
+        i0 = lo + offset
+    end
+    i1 = min(sto, hi - _pos_rem(hi, sta, ste))
+    return StepRange{T}(i0, ste, i1)
 end
 
 function first_step_last_ascending(r::StepRange)
@@ -1260,31 +1295,51 @@ function intersect(r::StepRange, s::StepRange)
     T = promote_type(eltype(r), eltype(s))
     S = promote_type(typeof(step(r)), typeof(step(s)))
     if isempty(r) || isempty(s)
-        return StepRange{T,S}(first(r), step(r), first(r)-step(r))
+        return _empty_steprange(T, first(r), convert(S, step(r)))
     end
 
     start1, step1, stop1 = first_step_last_ascending(r)
     start2, step2, stop2 = first_step_last_ascending(s)
     a = lcm(step1, step2)
-
-    g, x, _ = gcdx(step1, step2)
-
-    if !iszero(rem(start1 - start2, g))
-        # Unaligned, no overlap possible.
-        if  step(r) < zero(step(r))
-            return StepRange{T,S}(stop1, -a, stop1+a)
-        else
-            return StepRange{T,S}(start1, a, start1-a)
-        end
+    step_out = step(r) < zero(step(r)) ? -a : a
+    if stop1 < start2 || stop2 < start1
+        return _empty_steprange(T, step(r) < zero(step(r)) ? stop1 : start1, step_out)
     end
 
-    z = div(start1 - start2, g)
-    b = start1 - x * z * step1
-    # Possible points of the intersection of r and s are
-    # ..., b-2a, b-a, b, b+a, b+2a, ...
-    # Determine where in the sequence to start and stop.
-    m = max(start1 + mod(b - start1, a), start2 + mod(b - start2, a))
-    n = min(stop1 - mod(stop1 - b, a), stop2 - mod(stop2 - b, a))
+    g, x, _ = gcdx(step1, step2)
+    d = start1 >= start2 ? _pos_diff(start1, start2) : _pos_diff(start2, start1)
+    ug = g isa BitSigned ? unsigned(g) : g
+    if !iszero(rem(d, ug))
+        return _empty_steprange(T, step(r) < zero(step(r)) ? stop1 : start1, step_out)
+    end
+
+    s2g = div(step2, g)
+    us2g = s2g isa BitSigned ? unsigned(s2g) : s2g
+    z_mod = oftype(s2g, rem(div(d, ug), us2g))
+    if start1 >= start2 && !iszero(z_mod)
+        z_mod = s2g - z_mod
+    end
+    x_mod = x isa Unsigned ? mod(signed(x), signed(s2g)) : mod(x, s2g)
+    k1 = oftype(s2g, mod(widemul(x_mod, z_mod), s2g))
+    ustep1 = step1 isa BitSigned ? unsigned(step1) : step1
+    if k1 > div(_pos_diff(stop1, start1), ustep1)
+        return _empty_steprange(T, step(r) < zero(step(r)) ? stop1 : start1, step_out)
+    end
+    m1 = start1 + k1 * step1
+    if m1 < start2
+        offset = _align_up_offset(start2, m1, a)
+        if offset > _pos_diff(min(stop1, stop2), start2)
+            return _empty_steprange(T, step(r) < zero(step(r)) ? stop1 : start1, step_out)
+        end
+        m = start2 + offset
+    else
+        m = m1
+    end
+    if m > stop1 || m > stop2
+        return _empty_steprange(T, step(r) < zero(step(r)) ? stop1 : start1, step_out)
+    end
+    hi = min(stop1, stop2)
+    n = hi - _pos_rem(hi, m, a)
     step(r) < zero(step(r)) ? StepRange{T,S}(n, -a, m) : StepRange{T,S}(m, a, n)
 end
 

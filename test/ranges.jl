@@ -594,6 +594,16 @@ end
         @test intersect(reverse(typemin(Int):2:typemax(Int)),typemin(Int):2:typemax(Int)) == reverse(typemin(Int):2:typemax(Int))
         @test intersect(typemin(Int):2:typemax(Int),reverse(typemin(Int):2:typemax(Int))) == typemin(Int):2:typemax(Int)
 
+        # #65877: Unsigned StepRange intersect
+        @test intersect(UInt(5):UInt(15), UInt(2):UInt(3):UInt(14)) === UInt(5):UInt(3):UInt(14)
+        @test intersect(UInt(2):UInt(3):UInt(14), UInt(5):UInt(15)) === UInt(5):UInt(3):UInt(14)
+        @test intersect(UInt(2):UInt(5):UInt(20), UInt(4):UInt(3):UInt(20)) === UInt(7):UInt(15):UInt(7)
+        @test intersect(UInt(5):UInt(3):UInt(20), UInt(2):UInt(5):UInt(20)) === UInt(17):UInt(15):UInt(17)
+        @test intersect(UInt(2):UInt(3):UInt(20), UInt(20):UInt(5):UInt(20)) === UInt(20):UInt(15):UInt(20)
+        @test isempty(intersect(UInt(0):UInt(3):UInt(10), UInt(1):UInt(3):UInt(10)))
+        @test isempty(intersect(UInt8(250):UInt8(5):UInt8(255), UInt8(252):UInt8(253)))
+        @test intersect(UInt8(254):UInt8(255), UInt8(250):UInt8(5):UInt8(255)) === UInt8(255):UInt8(5):UInt8(255)
+
         @test intersect(UnitRange(1, 2), 3) === UnitRange(3, 2)
         @test intersect(UnitRange(1, 2), UnitRange(1, 5), UnitRange(3, 7), UnitRange(4, 6)) === UnitRange(4, 2)
 
