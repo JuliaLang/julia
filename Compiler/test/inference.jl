@@ -59,6 +59,110 @@ let
     @test_throws AssertionError push!(Compiler.get_inference_cache(interp), artifact)
 end
 
+# The results of constant propagation in the local cache are bucketed by a hash of their
+# argtypes, which needs to be consistent with `is_lattice_equal`
+let 𝕃 = Compiler.typeinf_lattice(Compiler.NativeInterpreter())
+    argtype_hash(@nospecialize x) =
+        first(Compiler.constprop_argtype_hash(x, zero(UInt), Compiler.CONSTPROP_HASH_MAX_NODES))
+    PS(@nospecialize(T), fields...) = Core.PartialStruct(𝕃, T, Any[fields...])
+    for (a, b) in Any[
+            (Const(nothing), Nothing),
+            (Const(Union{}), Core.TypeofBottom),
+            (Core.TypeofBottom, Type{Union{}}),
+            (PS(Some{Any}, Core.TypeofBottom), PS(Some{Any}, Type{Union{}})),
+            (PS(Some{Any}, Const(nothing)), PS(Some{Any}, Nothing)),
+            (PS(Tuple{Int,Any}, Int, Const(:x)), PS(Tuple{Int,Any}, Int, Const(:x))),
+            (Const(true), Conditional(1, 0, Any, Union{})),
+            (Const(false), Conditional(1, 0, Union{}, Any)),
+            (Conditional(1, 0, Int, Union{}), Conditional(1, 0, Int, Union{})),
+            (Const(LineNumberNode(1, :a)), Const(LineNumberNode(1, :a))),
+            (Const((1, :a, "b")), Const((1, :a, String(['b'])))),
+            (Const("abc"), Const(String(['a', 'b', 'c']))),
+            (Const(Vector{Int}), Const(Array{Int,1})),
+        ]
+        @test Compiler.is_lattice_equal(𝕃, a, b)
+        @test argtype_hash(a) == argtype_hash(b)
+    end
+    # `===` on types with type variables may not be consistent with `objectid`
+    x, y = TypeVar(:T), TypeVar(:T)
+    A, B = UnionAll(x, UnionAll(y, Tuple{x,y,x})), UnionAll(y, UnionAll(x, Tuple{y,x,x}))
+    for (a, b) in Any[(Const(A), Const(B)), (Const((A,)), Const((B,)))]
+        if Compiler.is_lattice_equal(𝕃, a, b)
+            @test argtype_hash(a) == argtype_hash(b)
+        end
+    end
+    # but different constants are usually distinguished
+    for (a, b) in Any[
+            (Const(1), Const(2)),
+            (Const("a"), Const("b")),
+            (PS(Some{Any}, Const(:a)), PS(Some{Any}, Const(:b))),
+            (PS(Tuple{Int,Int}, Int, Const(1)), PS(Tuple{Int,Int}, Const(1), Int)),
+        ]
+        @test argtype_hash(a) != argtype_hash(b)
+    end
+    # hashing stays cheap for a deeply nested partial struct whose fields share an element
+    let p = PS(Tuple{Any,Any}, Any, Any)
+        for _ = 1:30
+            p = PS(Tuple{Any,Any}, p, p)
+        end
+        @test argtype_hash(p) isa UInt
+    end
+end
+
+# `constprop_cache_lookup` finds the same results as the linear search over the local cache
+local_cache_f(a, b, c) = nothing
+local_cache_g(a, xs...) = nothing
+let 𝕃 = Compiler.typeinf_lattice(Compiler.NativeInterpreter())
+    PS(@nospecialize(T), fields...) = Core.PartialStruct(𝕃, T, Any[fields...])
+    # including different elements that are lattice-equal
+    elements = Any[Any, Int, Const(1), Const(2), Nothing, Const(nothing), Union{},
+        Core.TypeofBottom, Type{Union{}}, Const(Union{}), Const("abc"), Const(String(['a', 'b', 'c'])),
+        Bool, Const(true), Const(false),
+        Conditional(1, 0, Any, Union{}), Conditional(1, 0, Union{}, Any), Conditional(1, 0, Int, Any),
+        Compiler.MustAlias(1, 0, Some{Any}, 1, Union{}), Compiler.MustAlias(1, 0, Some{Any}, 1, Int),
+        PS(Some{Any}, Const(nothing)), PS(Some{Any}, Nothing), PS(Some{Any}, Const(1)),
+        PS(Tuple{Any,Any}, PS(Some{Any}, Const(nothing)), Const(:a)),
+        PS(Tuple{Any,Any}, PS(Some{Any}, Nothing), Const(:a)),
+        PS(Tuple{Any,Any}, Const(1), Const(2)), Const((1, 2))]
+    mi_fixed = Base.method_instance(local_cache_f, (Any, Any, Any))
+    mi_vararg = Base.specialize_method(only(methods(local_cache_g)),
+        Tuple{typeof(local_cache_g),Any,Vararg{Any}}, Core.svec())
+    rng = Xoshiro(0)
+    nmismatch = nfound = ntombstone = 0
+    for (mi, nargs) in ((mi_fixed, 4:4), (mi_vararg, 2:5)), _ = 1:30
+        cache = Compiler.InferenceCache()
+        for _ = 1:rand(rng, 1:200)
+            argtypes = Any[rand(rng, elements) for _ = 1:rand(rng, nargs)]
+            overridden_by_const = rand(rng) < 0.05 ? nothing : bitrand(rng, length(argtypes))
+            result = Compiler.InferenceResult(mi, argtypes, overridden_by_const)
+            result.cache_world = rand(rng) < 0.9 ? UInt(5) : UInt(6)
+            result.valid_worlds = rand(rng) < 0.9 ? Compiler.WorldRange(1, 10) : Compiler.WorldRange(1, 4)
+            result.tombstone = rand(rng) < 0.3
+            push!(cache, result)
+        end
+        for _ = 1:100
+            if rand(rng) < 0.7
+                # modify the argtypes of a cached result, which may then match other results
+                argtypes = copy(rand(rng, cache.results).argtypes)
+                for i = 1:length(argtypes)
+                    rand(rng) < 0.3 && (argtypes[i] = rand(rng, elements))
+                end
+            else
+                argtypes = Any[rand(rng, elements) for _ = 1:rand(rng, nargs)]
+            end
+            world = rand(rng) < 0.9 ? UInt(5) : UInt(6)
+            found = Compiler.constprop_cache_lookup(𝕃, mi, argtypes, cache, world)
+            found === Compiler.constprop_cache_lookup_linear(𝕃, mi, argtypes, cache, world) ||
+                (nmismatch += 1)
+            found isa Compiler.InferenceResult && (nfound += 1)
+            found === missing && (ntombstone += 1)
+        end
+    end
+    @test nmismatch == 0
+    @test nfound > 0
+    @test ntombstone > 0
+end
+
 # A nested inference session can publish a global CI while an outer SCC member is still
 # in progress. No provisional CI that is later kept local may escape into a published
 # caller, and every exact CI used by a published SCC edge must itself be published.
