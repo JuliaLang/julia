@@ -97,6 +97,8 @@ public:
         jl_image_fptrs_t fptrs;
         jl_code_instance_t **fvars_cinst;
         size_t fvars_n;
+        // whether the function pointers are sorted by address, done on the first lookup
+        bool sorted;
     };
 
     struct libc_frames_t {
@@ -157,6 +159,7 @@ public:
     objectmap_t& getObjectMap() JL_NOTSAFEPOINT;
     void add_image_info(image_info_t info) JL_NOTSAFEPOINT;
     bool get_image_info(uint64_t base, image_info_t *info) const JL_NOTSAFEPOINT;
+    jl_code_instance_t *lookup_image_cinst(uint64_t base, void *fptr) JL_NOTSAFEPOINT;
     Locked<objfilemap_t>::LockT get_objfile_map() JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 
     std::shared_mutex symbol_mutex;
