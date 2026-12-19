@@ -297,6 +297,21 @@ end
     weakref_generations_test()
 end
 
+# The recollection of a forced full collection follows it without any mutator time.
+# That must not be counted as thrashing, which notifies of GC pressure.
+@testset "forced collections are not thrashing" begin
+    script = """
+        const hits = Ref(0)
+        cb() = (hits[] += 1; nothing)
+        ccall(:jl_gc_set_cb_notify_gc_pressure, Cvoid, (Ptr{Cvoid}, Cint), @cfunction(cb, Cvoid, ()), 1)
+        for _ in 1:8
+            GC.gc()
+        end
+        exit(hits[])
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $script`)
+end
+
 @testset "GC concurrent sweep reuse stress smoke" begin
     run_gc_aba_sweep_crash_oracle()
 end
