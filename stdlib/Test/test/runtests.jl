@@ -2662,6 +2662,24 @@ end
     end
 end
 
+@testset "non-boolean JULIA_TEST_* environment variables" begin
+    script = """
+        using Test
+        @testset "a" begin
+            @test true
+        end
+        """
+    for var in ("JULIA_TEST_VERBOSE", "JULIA_TEST_FAILFAST", "JULIA_TEST_RECORD_PASSES")
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script`, var => "on")
+        buf = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd), stdout=buf, stderr=buf))
+        @test !success(proc)
+        output = String(take!(buf))
+        @test occursin("Value for environment variable `$var` could not be parsed as Boolean: \"on\"", output)
+        @test !occursin("non-boolean (Nothing)", output)
+    end
+end
+
 # world age increments implicitly after each statement in the body of both
 # `@testset begin` and `@testset for`, as a special case
 let m = Module()
