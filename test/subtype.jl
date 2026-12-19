@@ -3912,6 +3912,17 @@ end
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
 
+@testset "issue #65046" begin
+    let S = MemoryRef{Union{Vector{A}, A}} where A
+        @test _type_intersect(Tuple{S, S}, Tuple{MemoryRef{T}, MemoryRef{T}} where T) ==
+              Tuple{MemoryRef{Union{Vector{A}, A}}, MemoryRef{Union{Vector{A}, A}}} where A
+    end
+    let S = Ref{Tuple{Vector{T}, T}} where T
+        @test _type_intersect(Tuple{S, S}, Tuple{Ref{V}, Ref{V}} where V) ==
+              Tuple{Ref{Tuple{Vector{T}, T}}, Ref{Tuple{Vector{T}, T}}} where T
+    end
+end
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
