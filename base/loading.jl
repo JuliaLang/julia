@@ -3860,7 +3860,7 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
         t_include_end = time_ns()
         cumulative_compile_timing(false)
         _precompile_track_dep_load[] = false
-        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false)
+        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
             println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
                     " include_ns=", t_include_end -% t_include_start,
                     " deps_ns=", _precompile_dep_load_ns[],
