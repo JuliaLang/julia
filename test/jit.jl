@@ -689,6 +689,31 @@ end
         @test session("module Defined; Base.convert(::Type{Int}, x::String) = 7; end; $use")[1] == expected
         @test session("print(applicable(convert, Int, \"\"), isdefined(Main, :Defined))")[1] == "falsefalse"
 
+        # code needed before the last package loads isn't saved with what loads after it
+        write(joinpath(dir, "CodeCacheEarly.jl"), """
+            module CodeCacheEarly
+            struct Tag; x::Int; end
+            next(x::Int) = Tag(x + 1)
+            end
+            """)
+        write(joinpath(dir, "CodeCacheLate.jl"), """
+            module CodeCacheLate
+            using CodeCacheEarly, CodeCachePkg
+            run(n) = (CodeCacheEarly.Tag(n), CodeCachePkg.report(n))
+            end
+            """)
+        early = """
+            using CodeCacheEarly
+            CodeCacheEarly.next(1)
+            using CodeCacheLate
+            CodeCacheLate.run(50)
+            print(any(ci -> ci isa Core.CodeInstance && ci.def.def.name === :next, Base.CodeCache.inferred))
+            """
+        early_cache = joinpath(dir, "cache-early")
+        inferred_again = [session(early; JULIA_OBJCACHE_PATH = early_cache)[1] for _ in 1:3]
+        @test inferred_again[1] == "true"
+        @test inferred_again[3] == "false"
+
         # damaged entries are ignored
         damage = """
             index = Base.CodeCache.read_index()

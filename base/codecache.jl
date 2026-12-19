@@ -39,6 +39,8 @@ const record_keys = Dict{UInt64,UInt128}()
 const loading = Ref(false)
 # how many of the loaded modules have been checked for the segments that need them
 const checked = Ref(0)
+# how much code this session had inferred when each of the loaded modules was loaded
+const inferred_at_load = Int[]
 # How each batch of code this session compiled was linked, so that a later session can link
 # its object without emitting it. A segment keeps those of its code in `shortcuts`.
 const records = Any[]
@@ -143,6 +145,7 @@ function start(async::Bool)
     ccall(:jl_start_live_image, Cvoid, (Any,), m)
     ccall(:jl_codecache_record, Cvoid, (Any,), records)
     checked[] = length(loaded_modules_order)
+    append!(inferred_at_load, zeros(Int, checked[]))
     Base.Compiler.cache_miss[] = load_for
     async || load_ready()
     push!(package_callbacks, on_load)
@@ -157,6 +160,9 @@ function load_in_background()
 end
 
 function on_load(::PkgId)
+    while length(inferred_at_load) < length(loaded_modules_order)
+        push!(inferred_at_load, length(inferred))
+    end
     isempty(pending) && return
     # in the loading world, so that loaded packages can't invalidate this code
     world = Base._require_world_age[]
@@ -413,10 +419,26 @@ seconds(t) = Float64(reinterpret(Float16, t))
 saved_seconds(cis::Vector{Any}) = sum(ci -> seconds((ci::CodeInstance).time_infer_self), cis; init = 0.0) +
     maximum(ci -> seconds((ci::CodeInstance).time_compile), cis; init = 0.0)
 
-# Add each group that isn't worth an image to the next one that refers to all it does. Keep it
-# if there is none and an earlier session dropped all of its code; otherwise add it to `dropped`.
+# How much code this session had inferred when it could have loaded a group with these uses
+function ready_at(uses::Uses)
+    at = 0
+    for (m, n) in zip(loaded_modules_order, inferred_at_load)
+        in_image(m) && uses[image_index(m)] != 0 && (at = max(at, n))
+    end
+    return at
+end
+
+# Add each group that isn't worth an image to the next one that refers to all it does. Not to
+# one that loads only after the code was needed, as a package load would then always infer it
+# again. Keep it if there is none and an earlier session dropped all of its code; otherwise add
+# it to `dropped`.
 function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
     sort!(groups; by = g -> sum(Int, g[1]))
+    ready = Int[ready_at(g[1]) for g in groups]
+    position = IdDict{Any,Int}()
+    for i in length(inferred):-1:1
+        position[inferred[i]] = i
+    end
     i = 1
     while i <= length(groups)
         uses, cis = groups[i]
@@ -424,7 +446,10 @@ function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64},
             i += 1
             continue
         end
-        j = findnext(g -> all(k -> uses[k] <= g[1][k], eachindex(uses)), groups, i + 1)
+        first_needed = minimum(ci -> position[ci], cis)
+        j = findnext(eachindex(groups), i + 1) do j
+            ready[j] < first_needed && all(k -> uses[k] <= groups[j][1][k], eachindex(uses))
+        end
         if j === nothing
             # these are the same in every session of this build
             ids = UInt64[objectid((ci::CodeInstance).def.specTypes) for ci in cis]
@@ -437,6 +462,7 @@ function merge_small!(groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64},
             append!(groups[j][2], cis)
         end
         deleteat!(groups, i)
+        deleteat!(ready, i)
     end
     return groups
 end
