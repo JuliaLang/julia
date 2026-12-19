@@ -4297,6 +4297,31 @@ JL_DLLEXPORT void jl_force_trace_compile_timing_disable(void)
     jl_atomic_fetch_add(&jl_force_trace_compile_timing_enabled, -1);
 }
 
+// the caller must hold the lock for f
+static JL_STREAM *open_statement_stream(ios_t *f, const char *path, int force_stderr, const char *kind) JL_CANSAFEPOINT
+{
+    if (force_stderr || !strncmp(path, "stderr", 6))
+        return JL_STDERR;
+    jl_ptls_t ptls = jl_current_task->ptls;
+    int8_t gc_state = jl_gc_safe_enter(ptls); // file I/O may block
+    int opened = ios_file(f, path, 1, 1, 1, 1) != NULL;
+    jl_gc_safe_leave(ptls, gc_state);
+    if (!opened)
+        jl_errorf("cannot open %s statement file \"%s\" for writing", kind, path);
+    ios_bufmode(f, bm_none); // each statement is a single write
+    return (JL_STREAM*)f;
+}
+
+// writes out and frees buf; the caller must hold the lock for s
+static void write_statement(JL_STREAM *s, ios_t *buf) JL_CANSAFEPOINT
+{
+    jl_ptls_t ptls = jl_current_task->ptls;
+    int8_t gc_state = jl_gc_safe_enter(ptls); // I/O may block
+    jl_uv_puts(s, buf->buf, buf->size);
+    jl_gc_safe_leave(ptls, gc_state);
+    ios_close(buf);
+}
+
 static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
 {
     static ios_t f_precompile;
@@ -4311,34 +4336,26 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
         return; // OpaqueClosure methods cannot be looked up by their types, so are incompatible with `precompile(...)`
 
     JL_LOCK(&precomp_statement_out_lock);
-    if (s_precompile == NULL) {
-        const char *t = jl_options.trace_compile;
-        if (force_trace_compile || !strncmp(t, "stderr", 6)) {
-            s_precompile = JL_STDERR;
-        }
-        else {
-            if (ios_file(&f_precompile, t, 1, 1, 1, 1) == NULL)
-                jl_errorf("cannot open precompile statement file \"%s\" for writing", t);
-            s_precompile = (JL_STREAM*) &f_precompile;
-        }
-    }
+    if (s_precompile == NULL)
+        s_precompile = open_statement_stream(&f_precompile, jl_options.trace_compile, force_trace_compile, "precompile");
     if (!jl_has_free_typevars(mi->specTypes)) {
+        ios_t buf;
+        ios_mem(&buf, 0);
         if (is_recompile && s_precompile == JL_STDERR && jl_options.color != JL_OPTIONS_COLOR_OFF)
-            jl_printf(s_precompile, "\e[33m");
+            jl_printf((JL_STREAM*)&buf, "\e[33m");
         if (force_trace_compile || jl_options.trace_compile_timing)
-            jl_printf(s_precompile, "#= %6.1f ms =# ", compilation_time / 1e6);
-        jl_printf(s_precompile, "precompile(");
-        jl_static_show(s_precompile, mi->specTypes);
-        jl_printf(s_precompile, ")");
+            jl_printf((JL_STREAM*)&buf, "#= %6.1f ms =# ", compilation_time / 1e6);
+        jl_printf((JL_STREAM*)&buf, "precompile(");
+        jl_static_show((JL_STREAM*)&buf, mi->specTypes);
+        jl_printf((JL_STREAM*)&buf, ")");
         if (is_recompile) {
-            jl_printf(s_precompile, " # recompile");
+            jl_printf((JL_STREAM*)&buf, " # recompile");
             if (s_precompile == JL_STDERR && jl_options.color != JL_OPTIONS_COLOR_OFF) {
-                jl_printf(s_precompile, "\e[0m");
+                jl_printf((JL_STREAM*)&buf, "\e[0m");
             }
         }
-        jl_printf(s_precompile, "\n");
-        if (s_precompile != JL_STDERR)
-            ios_flush(&f_precompile);
+        jl_printf((JL_STREAM*)&buf, "\n");
+        write_statement(s_precompile, &buf);
     }
     JL_UNLOCK(&precomp_statement_out_lock);
 }
@@ -4374,24 +4391,16 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
 
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     JL_LOCK(&dispatch_statement_out_lock);
-    if (s_dispatch == NULL) {
-        const char *t = jl_options.trace_dispatch;
-        if (force_trace_dispatch || !strncmp(t, "stderr", 6)) {
-            s_dispatch = JL_STDERR;
-        }
-        else {
-            if (ios_file(&f_dispatch, t, 1, 1, 1, 1) == NULL)
-                jl_errorf("cannot open dispatch statement file \"%s\" for writing", t);
-            s_dispatch = (JL_STREAM*) &f_dispatch;
-        }
-    }
+    if (s_dispatch == NULL)
+        s_dispatch = open_statement_stream(&f_dispatch, jl_options.trace_dispatch, force_trace_dispatch, "dispatch");
     // NOTE: For builtin functions, the specTypes is just `Tuple`, which is not useful to print.
     if (!jl_has_free_typevars(mi->specTypes) && (jl_datatype_t*)mi->specTypes != jl_tuple_type) {
-        jl_printf(s_dispatch, "precompile(");
-        jl_static_show(s_dispatch, mi->specTypes);
-        jl_printf(s_dispatch, ")\n");
-        if (s_dispatch != JL_STDERR)
-            ios_flush(&f_dispatch);
+        ios_t buf;
+        ios_mem(&buf, 0);
+        jl_printf((JL_STREAM*)&buf, "precompile(");
+        jl_static_show((JL_STREAM*)&buf, mi->specTypes);
+        jl_printf((JL_STREAM*)&buf, ")\n");
+        write_statement(s_dispatch, &buf);
     }
     JL_UNLOCK(&dispatch_statement_out_lock);
 }
