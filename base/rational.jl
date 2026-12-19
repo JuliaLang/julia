@@ -334,9 +334,17 @@ end
 rationalize(x::Integer; kvs...) = Rational(x)
 function rationalize(::Type{T}, x::Integer; kvs...) where {T<:Integer}
     T<:Unsigned && x < 0 && __throw_negate_unsigned()
-    if Base.hastypemax(T) # BigInt doesn't
-        x < typemin(T) && return unsafe_rational(-one(T), zero(T))
-        x > typemax(T) && return unsafe_rational(one(T), zero(T))
+    if hastypemax(T) # BigInt doesn't
+        # Like the floating-point method, round out-of-range values to the nearest finite
+        # value, and only to ±1//0 once they are twice as far from zero as that value.
+        # Neither subtraction can overflow, as `x` already lies beyond the range of `T`.
+        if x > typemax(T)
+            return x - typemax(T) < typemax(T) ? unsafe_rational(typemax(T), one(T)) :
+                                                 unsafe_rational(one(T), zero(T))
+        elseif x < typemin(T)
+            return x - typemin(T) > typemin(T) ? unsafe_rational(typemin(T), one(T)) :
+                                                 unsafe_rational(-one(T), zero(T))
+        end
     end
     return Rational{T}(x)
 end
