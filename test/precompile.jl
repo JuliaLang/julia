@@ -6624,6 +6624,36 @@ end
     end
 end
 
+# Issue #65862
+@testset "non-boolean JULIA_PRECOMP_REPORT_TIMING" begin
+    mkdepottempdir() do depot
+        project_path = joinpath(depot, "TimingEnvPkg")
+        mkpath(joinpath(project_path, "src"))
+        write(joinpath(project_path, "Project.toml"), """
+            name = "TimingEnvPkg"
+            uuid = "d4000000-0000-0000-0000-000000000002"
+            version = "0.1.0"
+            """)
+        write(joinpath(project_path, "src", "TimingEnvPkg.jl"), """
+            module TimingEnvPkg
+            f(x) = x + 1
+            end
+            """)
+        script = """Base.compilecache(Base.identify_package("TimingEnvPkg"))"""
+        for (val, marker) in (("maybe", false), ("0", false), ("1", true))
+            rm(joinpath(depot, "compiled"); force=true, recursive=true)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`,
+                         "JULIA_DEPOT_PATH" => depot, "JULIA_PRECOMP_REPORT_TIMING" => val)
+            err = IOBuffer()
+            p = run(pipeline(ignorestatus(cmd); stdout=devnull, stderr=err))
+            output = String(take!(err))
+            @test success(p)
+            @test !occursin("non-boolean (Nothing)", output)
+            @test occursin(Base.PRECOMPILE_VERBOSE_TIMING_MARKER, output) == marker
+        end
+    end
+end
+
 @testset "jl_set_newly_inferred rejects a typed vector" begin
     @test_throws TypeError ccall(:jl_set_newly_inferred, Cvoid, (Any,), Core.CodeInstance[])
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), Any[])
