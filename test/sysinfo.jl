@@ -12,8 +12,8 @@ Base.Sys.loadavg()
 
 @test length(ccall(:jl_get_cpu_name, String, ())) != 0
 @test length(ccall(:jl_get_cpu_features, String, ())) >= 0
-foo_fma() = Core.Intrinsics.have_fma(Int64)
-@test ccall(:jl_cpu_has_fma, Bool, (Cint,), 64) == foo_fma()
+foo_fma() = Core.Intrinsics.have_fma(Float64)
+@test ccall(:jl_cpu_has_fma, Any, (Cint,), 64) == foo_fma()
 # The runtime fallback must agree with the codegen lowering of `have_fma`
 for (T, f) in ((Float16, () -> Core.Intrinsics.have_fma(Float16)),
                (Float32, () -> Core.Intrinsics.have_fma(Float32)),
