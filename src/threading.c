@@ -469,7 +469,7 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     jl_ptls_t *allstates = jl_atomic_load_relaxed(&jl_all_tls_states);
     if (jl_all_tls_states_size <= tid) {
         int i, newsize = jl_all_tls_states_size + tid + 2;
-        jl_ptls_t *newpptls = (jl_ptls_t*)calloc(newsize, sizeof(jl_ptls_t));
+        jl_ptls_t *newpptls = (jl_ptls_t*)calloc_s(newsize * sizeof(jl_ptls_t));
         for (i = 0; i < jl_all_tls_states_size; i++) {
             newpptls[i] = allstates[i];
         }
