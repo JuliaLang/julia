@@ -3043,6 +3043,8 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
     for a in argl
         head(a) === :parameters && continue
         aname = head(a) === :kw ? a[1][1] : a[1]
+        # Optional argument wrappers call #self# to forward the call.
+        a === a1 && aname.context.internal && continue
         head(aname) === :identifier && push!(ctx.fn_args[fid], NameKey(aname))
     end
     sparams = mapsyntax(typevar_bounds, wheres)

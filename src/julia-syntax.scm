@@ -1210,9 +1210,13 @@
                   ;; fill in missing argnames for nospecialize-wrapped args first,
                   ;; so that annotations reference the correct generated names
                   (argl    (map (lambda (a)
-                                  (if (nospecialize-meta? a)
-                                      `(meta ,(cadr a) ,(fill-missing-argname (caddr a) #f))
-                                      a))
+                                  (cond ((nospecialize-meta? a)
+                                         `(meta ,(cadr a) ,(fill-missing-argname (caddr a) #f)))
+                                        ;; Treat @nospecialize(x) = v like @nospecialize(x = v).
+                                        ((and (kwarg? a) (nospecialize-meta? (cadr a) #t))
+                                         (let ((m (cadr a)))
+                                           `(meta ,(cadr m) (kw ,(fill-missing-argname (caddr m) #f) ,(caddr a)))))
+                                        (else a)))
                                 argl))
                   ;; strip @nospecialize
                   (annotations (map (lambda (a) `(meta ,(cadr a) ,(arg-name (caddr a))))
@@ -2206,7 +2210,10 @@
              (kws (car kws+args))
              (kws (if (null? kws) kws (list (cons 'parameters kws))))
              (args (map dot-to-fuse (cdr kws+args)))
-             (make `(call (top ,(if (null? kws) 'broadcasted 'broadcasted_kwsyntax)) ,@kws ,f ,@args)))
+             (make `(call (top ,(if (null? kws) 'broadcasted 'broadcasted_kwsyntax)) ,@kws ,f ,@args))
+             ;; Keep the callee visible to variable analysis even when kwcall or
+             ;; _apply_iterate obscures the broadcasted call.
+             (make (if (symbol? f) `(block (mark-called ,f) ,make) make)))
         (if top (cons 'fuse make) make)))
     (cond ((and (length= e 3) (eq? (car e) '|.|))
            (let ((f (cadr e)) (x (caddr e)))
@@ -3720,7 +3727,7 @@
                       (vinfo:set-asgn! vi #t))))
          (unless (null? (cddr e))
            (analyze-vars (caddr e) env captvars sp tab)))
-        ((call)
+        ((call mark-called)
          (let ((vi (get tab (cadr e) #f)))
            (if vi
                (vinfo:set-called! vi #t))
@@ -4090,7 +4097,7 @@ f(x) = yt(x)
                    (lambda (x) (and (pair? x) (not (eq? (car x) 'lambda)))))))
 
 (define lambda-opt-ignored-exprs
-  (Set '(quote top core lineinfo line inert local-def unnecessary copyast
+  (Set '(quote top core lineinfo line inert local-def mark-called unnecessary copyast
          meta inbounds boundscheck loopinfo decl aliasscope popaliasscope
          thunk with-static-parameters toplevel-only
          global globalref global-if-global assign-const-if-global isglobal thismodule thisfunction
@@ -4387,6 +4394,7 @@ f(x) = yt(x)
            (let ((var (cadr e))
                  (rhs (cl-convert (caddr e) fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)))
              (convert-assignment var rhs fname lam interp opaq toplevel-pure parsed-method-stack globals locals)))
+          ((mark-called) '(null))
           ((local-def) ;; make new Box for local declaration of defined variable
            (let ((vi (get locals (cadr e) #f)))
              (if (and vi (vinfo:asgn vi) (vinfo:capt vi))

@@ -3685,9 +3685,8 @@ f45162(f) = f(x=1)
 f45162_2(f) = f([]...)
 @test first(methods(f45162_2)).called != 0
 
-# arguments forwarded to a method that calls them are marked called
-# (whether argument `i` of `m`, not counting the function itself, is called)
-called_arg(m::Method, i::Int) = (m.called >> (i - 1)) & 0x1 == 0x1
+# Arguments forwarded to a method that calls them are marked called.
+called_arg(m::Method, i::Int) = !iszero(m.called & (1 << (i - 1)))
 f_called_kw(f, x; k = 1) = f(x) + k
 f_called_kw_map(f, x; k = 1) = map(f, x)
 f_called_opt(f::Function, x = 1) = f(x)
@@ -3700,10 +3699,12 @@ f_called_both(f, x = 1; k = 1) = f(x) + k
 f_called_rett(g, x = 1)::g() = x
 f_called_chain(g, x::T = 1, y = g(T)) where {T} = y
 f_called_bcast(g, x = [1]) = g.(x)
+f_called_bcast_kw(g, x = [1]) = g.(x; k = 1)
 f_called_quoted(g, x; k = 1) = :(g(x))
 @test called_arg(which(f_called_rett, (Any,)), 1)
 @test called_arg(which(f_called_chain, (Any,)), 1)
 @test called_arg(which(f_called_bcast, (Any,)), 1)
+@test called_arg(which(f_called_bcast_kw, (Any,)), 1)
 @test !called_arg(which(f_called_quoted, (Any, Any)), 1)
 f_called_shadow(g, x; k = 1) = let g = identity; g(x); end
 f_called_shadow_opt(g, x = 1) = let g = identity; g(x); end
@@ -3711,9 +3712,8 @@ f_called_dflt(g, x = g(), y = 2) = x + y
 @test !called_arg(which(f_called_shadow, (Any, Any)), 1)
 @test !called_arg(which(f_called_shadow_opt, (Any,)), 1)
 @test called_arg(which(f_called_dflt, (Any,)), 1)
-# `(g, x)` only forwards `g` to a method that doesn't call it, but the call in
-# the default for `x` marks `g` in every method of `f_called_dflt`
-@test_broken !called_arg(which(f_called_dflt, (Any, Any)), 1)
+# Only the one-argument wrapper calls g. JuliaLowering shares the flag across all arities.
+@test !called_arg(which(f_called_dflt, (Any, Any)), 1) broken=(Core._lower !== Base.fl_lower)
 function f_called_gen(g, x = 1; k = 1)
     if @generated
         :(g(x))
@@ -3731,6 +3731,15 @@ let g = let y = 1; x -> x + y; end
     @test f_called_kw(g, 1) == 3
     @test all(mi -> mi.specTypes.parameters[2] !== Function, Base.specializations(which(f_called_kw, (Any, Any))))
 end
+
+# An annotation on an optional argument applies only to methods that accept it.
+f_nospec_opt(a, @nospecialize(b) = nothing) = b
+f_nospec_both(@nospecialize(a), @nospecialize(b::Any) = nothing, c = b) = c
+@test which(f_nospec_opt, (Any,)).nospecialize == 0
+@test which(f_nospec_opt, (Any, Any)).nospecialize == 0b10
+@test which(f_nospec_both, (Any,)).nospecialize & 0b1 == 0b1
+@test which(f_nospec_both, (Any, Any)).nospecialize & 0b11 == 0b11
+@test which(f_nospec_both, (Any, Any, Any)).nospecialize == 0b11
 
 # issue #45024
 @test_parseerror "const x" "expected assignment after \"const\""

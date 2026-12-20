@@ -752,12 +752,14 @@ end
 # All bindings corresponding to the same argument of one syntactic function get
 # the same "called" flag
 function mark_called!(ctx::VariableAnalysisContext, b::BindingInfo)
+    b.is_called && return
     b.is_called = true
     b.kind === :argument || return
     fid = enclosing_function(ctx, ctx.scopes[b.lambda_id])
     isnothing(fid) && return # lambda st1, generated, or opaque
     nk = NameKey(b)
-    nk in ctx.fn_args[fid] && for lam in ctx.fn_lambdas[fid]
+    nk in ctx.fn_args[fid] || return
+    for lam in ctx.fn_lambdas[fid]
         bid2 = get(ctx.scopes[lam].vars, nk, nothing)
         isnothing(bid2) && continue
         b2 = get_binding(ctx, bid2)
