@@ -964,11 +964,12 @@ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *mi JL_PROPAGATES
     jl_value_t *ret = NULL;
     jl_code_info_t *src = NULL;
     if (jl_is_method(mi->def.value)) {
-        if (mi->def.method->source) {
-            jl_method_t *m = mi->def.method;
-            // Acquire pairs with the release publish below: a reader that sees
-            // the uncompressed CodeInfo pointer must also see its contents.
-            src = (jl_code_info_t*)jl_atomic_load_acquire((_Atomic(jl_value_t*)*)&m->source);
+        jl_method_t *m = mi->def.method;
+        // Acquire pairs with the release publish below: a reader that sees
+        // the uncompressed CodeInfo pointer must also see its contents.
+        jl_value_t *msource = jl_atomic_load_acquire((_Atomic(jl_value_t*)*)&m->source);
+        if (msource) {
+            src = (jl_code_info_t*)msource;
             if (!jl_is_code_info(src)) {
                 // Root the compressed blob across the (allocating) decode:
                 // another thread interpreting the same method concurrently can
