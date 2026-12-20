@@ -505,3 +505,9 @@ keeps its assignments, while one interpolated after a program name is just words
 as ``` `A=1 B=2` ```, can be interpolated in front of another like this, but running it on its
 own is an error. Interpolated strings never become assignments: ``` `$s cmd` ``` with
 `s = "A=1"` runs a program named `A=1`.
+
+`addenv` adds to the environment in the same way, so ``addenv(`cmd`, "A" => "1")`` runs like
+``` `A=1 cmd` ```, and a later assignment to the same name wins. The difference is that
+variables added with `addenv` are not words of the command, so such a command can't be
+interpolated after a program name, which would put the values of the variables on its command
+line. `setenv` replaces the whole environment, including any assignments.

@@ -130,11 +130,8 @@ end
         disassociate_julia_struct(handle)
         (; exec, flags, env, dir, uid, gid) = cmd
         if cmd.nassign > 0
-            # the leading environment assignments add to the environment, the last one winning
-            assignments = view(exec, 1:cmd.nassign)
-            env = addenv(cmd, Dict(let j = findfirst('=', w)::Int
-                                       w[1:prevind(w, j)] => w[nextind(w, j):end]
-                                   end for w in assignments)).env
+            # the leading environment assignments apply on top of the environment
+            env = _run_env(cmd)
             exec = exec[cmd.nassign+1:end]
         end
         flags ⊻= UV_PROCESS_WINDOWS_DISABLE_EXACT_NAME # libuv inverts the default for this, so flip this bit now
