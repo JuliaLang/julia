@@ -450,6 +450,35 @@ end
                 end
             end
         end
+        # LMDB does not notice a change inside a value: the entry must be compiled and
+        # stored again, instead of linked
+        @testset "object code damaged" begin
+            cache = joinpath(dir, "object")
+            path = joinpath(cache, "data.mdb")
+            name = "objcache_damaged_object"
+            script = kv * """
+                $name(x) = x + 1
+                print($name(1))
+                stored() = findfirst(b"$name", read($(repr(path)))) !== nothing
+                enabled() && print(" ", timedwait(stored, 30; pollint=0.05))
+            """
+            ok, out, err = run_julia(cache, script)
+            @test ok
+            if out == "2"
+                @test_skip false
+            else
+                @test out == "2 ok"
+                data = read(path)
+                for r in findall(codeunits(name), data)
+                    data[r] .= UInt8('X')
+                end
+                write(path, data)
+                ok, out, err = run_julia(cache, script)
+                @test ok
+                @test out == "2 ok"
+                @test isempty(err)
+            end
+        end
     end
 end
 
