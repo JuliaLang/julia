@@ -3805,7 +3805,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
     valid_worlds, leaf = binding_access_range(gr, binding_world_hints(world, sv), false)
     update_valid_age!(sv, world, valid_worlds)
     rte = abstract_eval_partition_load(interp, leaf)
-    if rte.exct == Union{} || global_slot_stays_assigned(leaf.binding, leaf.partition)
+    if rte.exct == Union{}
         rt = Const(true)
     elseif rte.rt === Union{} && rte.exct === UndefVarError
         rt = Const(false)
@@ -4253,22 +4253,14 @@ function abstract_eval_partition_load(binding::Core.Binding, partition::Core.Bin
         isdefined(binding, :value))
         exct = Union{}
         effects = Effects(generic_getglobal_effects; nothrow=true)
-    elseif global_slot_stays_assigned(binding, partition)
-        exct = Union{}
-        effects = Effects(effects; nothrow=true)
     else
+        # An assigned global is not assumed to stay assigned (#65788): a package image refers to
+        # another image's binding by name only, a future image may save bindings as they were
+        # before `__init__` ran, and JIT code is meant to be shareable with image code.
         exct = UndefVarError
     end
     return RTEffects(rt, exct, effects)
 end
-
-# Whether the value slot behind `partition` is assigned wherever code compiled now runs. Within
-# a process, an assigned slot stays assigned. A package image, however, refers to a binding of
-# another image by name only (see `jl_binding_value_stays_assigned`). Only a strong global
-# qualifies: a backdated constant can supersede a weakly declared global within its own worlds.
-global_slot_stays_assigned(binding::Core.Binding, partition::Core.BindingPartition) =
-    binding_kind(partition) == PARTITION_KIND_GLOBAL &&
-    ccall(:jl_binding_value_stays_assigned, Cint, (Any,), binding) != 0
 
 # This key is our definition for whether two binding partition behave identically under a global access.
 # Shared between invalidations and inference, so they have a common vocabulary of what it means to be valid interchangeably.

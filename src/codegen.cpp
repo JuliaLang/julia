@@ -2491,7 +2491,7 @@ static jl_aliasinfo_t memorybuf_aliasinfo(jl_codectx_t &ctx, const jl_datatype_l
 
 static Type *julia_type_to_llvm(jl_codectx_t &ctx, jl_value_t *jt, bool *isboxed = NULL) JL_CANSAFEPOINT;
 static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaval = -1) JL_CANSAFEPOINT;
-static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name, jl_value_t *scope, bool isvol, const jl_aliasinfo_t &ai, AtomicOrdering order=AtomicOrdering::Unordered, bool maybe_undef=true) JL_CANSAFEPOINT;
+static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name, jl_value_t *scope, bool isvol, const jl_aliasinfo_t &ai, AtomicOrdering order=AtomicOrdering::Unordered) JL_CANSAFEPOINT;
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i) JL_CANSAFEPOINT;
 static Value *emit_condition(jl_codectx_t &ctx, const jl_cgval_t &condV, const Twine &msg) JL_CANSAFEPOINT;
 static Value *get_current_task(jl_codectx_t &ctx);
@@ -3978,10 +3978,8 @@ static jl_cgval_t emit_globalref_partition(jl_codectx_t &ctx, jl_binding_partiti
     Value *bpval = julia_binding_pvalue(ctx, julia_binding_gv(ctx, bnd));
     if (ty == nullptr)
         ty = (jl_value_t*)jl_any_type;
-    // A weakly declared global can be superseded by a backdated constant within its own worlds,
-    // so only a strong global relies on its slot staying assigned.
-    bool maybe_undef = kind != PARTITION_KIND_GLOBAL || !jl_binding_value_stays_assigned(bnd);
-    return update_julia_type(ctx, emit_checked_var(ctx, bpval, name, (jl_value_t*)mod, false, ctx.alias().binding, order, maybe_undef), ty);
+    // Always checked, even if assigned now: see `abstract_eval_partition_load`.
+    return update_julia_type(ctx, emit_checked_var(ctx, bpval, name, (jl_value_t*)mod, false, ctx.alias().binding, order), ty);
 }
 
 // Emit the out-of-line store path for a global: check that the binding is currently
@@ -4079,8 +4077,7 @@ static jl_cgval_t emit_globalop(jl_codectx_t &ctx, jl_binding_t *bnd, jl_binding
         }
         return typed_store(ctx, julia_binding_pvalue(ctx, bp), rval, cmp, ty,
                            ctx.alias().binding, nullptr, bp, /*isboxed*/true,
-                           Order, FailOrder, 0, nullptr, op,
-                           /*maybe_null*/!jl_binding_value_stays_assigned(bnd),
+                           Order, FailOrder, 0, nullptr, op, /*maybe_null*/true,
                            modifyop, fname, mod, sym);
     }
     Value *r = emit_globalop_runtime_call(ctx, op, bp, bpart, mod, sym, rval, cmp, modifyop);
@@ -4637,19 +4634,12 @@ static jl_cgval_t emit_isdefinedglobal_partition(jl_codectx_t &ctx, jl_binding_p
     if (!jl_bkind_is_some_global(kind))
         return mark_julia_const(ctx, jl_bkind_is_defined_constant(kind) ? jl_true : jl_false);
     // A typed or weakly-declared global: the binding's own value slot.
-    jl_binding_t *bnd = jl_binding_partition_owner(bpart);
-    bool assigned = kind == PARTITION_KIND_GLOBAL && jl_binding_value_stays_assigned(bnd);
-    // Up to monotonic, the load matters only for its result.
-    if (assigned && order <= jl_memory_order_monotonic)
-        return mark_julia_const(ctx, jl_true);
-    Value *bp = julia_binding_gv(ctx, bnd);
+    Value *bp = julia_binding_gv(ctx, jl_binding_partition_owner(bpart));
     bp = julia_binding_pvalue(ctx, bp);
     LoadInst *v = ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, bp, Align(sizeof(void*)));
     jl_aliasinfo_t ai = ctx.alias().binding;
     ai.decorateInst(v);
     v->setOrdering(get_llvm_atomic_order(order));
-    if (assigned)
-        return mark_julia_const(ctx, jl_true);
     Value *isnull = ctx.builder.CreateICmpNE(v, Constant::getNullValue(ctx.types().T_prjlvalue));
     return mark_julia_type(ctx, isnull, false, jl_bool_type);
 }
@@ -6739,20 +6729,17 @@ static void emit_hasnofield_error_ifnot(jl_codectx_t &ctx, Value *ok, jl_datatyp
     ctx.builder.SetInsertPoint(ifok);
 }
 
-static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name, jl_value_t *scope, bool isvol, const jl_aliasinfo_t &ai, AtomicOrdering order, bool maybe_undef)
+static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name, jl_value_t *scope, bool isvol, const jl_aliasinfo_t &ai, AtomicOrdering order)
 {
     LoadInst *v = ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, bp, Align(sizeof(void*)));
-    setName(ctx.emission_context, v, jl_symbol_name(name) + StringRef(maybe_undef ? ".checked" : ""));
+    setName(ctx.emission_context, v, jl_symbol_name(name) + StringRef(".checked"));
     if (isvol)
         v->setVolatile(true);
     v->setOrdering(order == AtomicOrdering::NotAtomic ? AtomicOrdering::Unordered : order);
     if (ai) {
         ai.decorateInst(v);
     }
-    if (maybe_undef)
-        undef_var_error_ifnot(ctx, ctx.builder.CreateIsNotNull(v), name, scope);
-    else
-        maybe_mark_load_dereferenceable(v, /*can_be_null*/false, 0, 0);
+    undef_var_error_ifnot(ctx, ctx.builder.CreateIsNotNull(v), name, scope);
     return mark_julia_type(ctx, v, true, jl_any_type);
 }
 

@@ -2863,42 +2863,23 @@ precompile_test_harness("Binding Unique") do load_path
     end
 end
 
-# A package image refers to a binding of another image without its value. Code in the image
-# compiled while such a global was assigned must still check whether it is assigned.
+# A package image refers to a binding of another image without its value, so code in the
+# image compiled while that global was assigned must still check it (#65788).
 precompile_test_harness("Global of another image assigned during precompilation") do load_path
-    write(joinpath(load_path, "SlotOwner.jl"),
-        """
-        module SlotOwner
-            global g::Vector{Int}
-            global h::Vector{Int}
-        end
-        """)
+    write(joinpath(load_path, "SlotOwner.jl"), "module SlotOwner; global g::Int; end")
     write(joinpath(load_path, "SlotAssigner.jl"),
         """
         module SlotAssigner
             import SlotOwner
-            SlotOwner.g = [1, 2, 3]
-            SlotOwner.h = [1, 2, 3]
-            global own::Vector{Int} = [4, 5, 6]
-            fread() = @inbounds SlotOwner.g[1]
-            fdef() = isdefinedglobal(SlotOwner, :g)
-            fonce() = setglobalonce!(SlotOwner, :g, [8])
-            fswap() = swapglobal!(SlotOwner, :h, [7])
-            fown() = @inbounds own[1]
-            for f in (fread, fdef, fonce, fswap, fown)
-                precompile(f, ())
-            end
+            SlotOwner.g = 1
+            f() = SlotOwner.g
+            precompile(f, ())
         end
         """)
     @eval using SlotAssigner
     invokelatest() do
         @test !isdefinedglobal(SlotAssigner.SlotOwner, :g)
-        @test_throws UndefVarError SlotAssigner.fread()
-        @test SlotAssigner.fdef() === false
-        @test SlotAssigner.fonce() === true
-        @test SlotAssigner.fread() === 8
-        @test_throws UndefVarError SlotAssigner.fswap()
-        @test SlotAssigner.fown() === 4
+        @test_throws UndefVarError SlotAssigner.f()
     end
 end
 
