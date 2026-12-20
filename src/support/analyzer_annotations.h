@@ -36,13 +36,12 @@
 // -- Nullability --
 //
 //   JL_NONNULL  Mark a pointer (argument, field, or return value) that is never
-//               NULL. On Clang with the nullability feature it expands to the
-//               real `_Nonnull` qualifier (the analyzer then flags passing or
-//               storing NULL where a non-null pointer is required, and assumes
-//               a value loaded from it is not NULL, which also avoids false
-//               positives on paths where the analyzer has lost track of the
-//               field's value); on every other compiler `_Nonnull`, and hence
-//               JL_NONNULL, is nothing.
+//               NULL. Under `__clang_gcanalyzer__` with nullability it expands
+//               to the real `_Nonnull` qualifier (the analyzer then flags
+//               passing or storing NULL where a non-null pointer is required,
+//               and assumes a value loaded from it is not NULL, which also
+//               avoids false positives on paths where the analyzer has lost
+//               track of the field's value); otherwise it expands to nothing.
 //
 // -- Safepoint annotations (on function prototypes) --
 //
@@ -147,10 +146,11 @@
 #ifndef __has_feature
 #define __has_feature(x) 0
 #endif
-#if !(defined(__clang__) && __has_feature(nullability))
-#define _Nonnull
-#endif
+#if defined(__clang_gcanalyzer__)
 #define JL_NONNULL _Nonnull
+#else
+#define JL_NONNULL
+#endif
 
 #ifdef __clang_gcanalyzer__
 
