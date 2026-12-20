@@ -400,6 +400,21 @@ end
     end
 end
 
+# Test that division and remainder promote narrow unsigned dividends with wider signed divisors.
+@testset "mixed signedness division promotion" begin
+    for (x, y) in ((UInt8(10), -3), (UInt8(10), Int16(-3)), (UInt16(10), Int32(-3)),
+                   (UInt32(10), Int64(-3)), (UInt64(10), Int128(-3)))
+        tx, ty = promote(x, y)
+        @test div(x, y) === div(tx, ty)
+        @test rem(x, y) === rem(tx, ty)
+        @test divrem(x, y) === divrem(tx, ty)
+        @test fld(x, y) === fld(tx, ty)
+        @test cld(x, y) === cld(tx, ty)
+        @test fldmod(x, y) === fldmod(tx, ty)
+    end
+    @test div(UInt8(10), Int8(-3)) isa UInt8
+end
+
 # Check both comparison directions at signed and unsigned limits, including equal values.
 @testset "mixed signedness comparisons" begin
     for S in Base.BitSigned_types,

@@ -278,10 +278,18 @@ signed(x) = x % typeof(convert(Signed, zero(x)))
 signed(x::BitUnsigned) = reinterpret(typeof(convert(Signed, zero(x))), x)
 
 div(x::BitSigned, y::Unsigned) = flipsign(signed(div(unsigned(abs(x)), y)), x)
-div(x::Unsigned, y::BitSigned) = unsigned(flipsign(signed(div(x, unsigned(abs(y)))), y))
+function div(x::Unsigned, y::BitSigned)
+    T = promote_type(typeof(x), typeof(y))
+    T <: Signed && return div(T(x), T(y))
+    return unsigned(flipsign(signed(div(x, unsigned(abs(y)))), y))
+end
 
 rem(x::BitSigned, y::Unsigned) = flipsign(signed(rem(unsigned(abs(x)), y)), x)
-rem(x::Unsigned, y::BitSigned) = rem(x, unsigned(abs(y)))
+function rem(x::Unsigned, y::BitSigned)
+    T = promote_type(typeof(x), typeof(y))
+    T <: Signed && return rem(T(x), T(y))
+    return rem(x, unsigned(abs(y)))
+end
 
 function divrem(x::BitSigned, y::Unsigned)
     q, r = divrem(unsigned(abs(x)), y)
@@ -289,6 +297,8 @@ function divrem(x::BitSigned, y::Unsigned)
 end
 
 function divrem(x::Unsigned, y::BitSigned)
+    T = promote_type(typeof(x), typeof(y))
+    T <: Signed && return divrem(T(x), T(y))
     q, r = divrem(x, unsigned(abs(y)))
     unsigned(flipsign(signed(q), y)), r
 end
