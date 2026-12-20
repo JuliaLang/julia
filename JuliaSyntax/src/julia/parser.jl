@@ -2160,8 +2160,11 @@ function parse_resword(ps::ParseState)
         # module A end  ==> (module A (block))
         # baremodule A end ==> (module-bare A (block))
         bump(ps, TRIVIA_FLAG)
-        if is_reserved_word(peek(ps))
+        # The name may be on the next line, so look past newlines here too
+        if is_reserved_word(peek(ps, skip_newlines=true))
             # module do \n end  ==>  (module (error do) (block))
+            # module \n struct \n end  ==>  (module (error struct) (block))
+            bump_trivia(ps, skip_newlines=true)
             bump(ps, error="Invalid module name")
         else
             # module $A end  ==>  (module ($ A) (block))
