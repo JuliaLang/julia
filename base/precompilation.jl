@@ -3197,10 +3197,15 @@ function report_precompile_results!(s::PrecompileSession)
             break
         end
     end
+    # The requested packages did not need the packages that failed, so their errors are not
+    # reported. Name them in the summary, though, since the progress display marked them failed.
+    unneeded_failures = String[]
     if !s.strict && !requested_errs && !s.interrupted && !s.canceled
-        for (_, job) in s.jobs
+        for ((dep, _), job) in s.jobs
+            is_failed(job) && push!(unneeded_failures, full_name(s.ext_to_parent, dep))
             (is_failed(job) || is_dep_failed(job)) && clear_failure!(job)
         end
+        unique!(sort!(unneeded_failures))
     end
     if s.canceled && !(@lock BG BG.info_requested)
         # Drop captured stdout/stderr from jobs that didn't fail before cancel,
@@ -3217,7 +3222,7 @@ function report_precompile_results!(s::PrecompileSession)
     n_failed = count(j -> is_failed(j), values(s.jobs))
     # skipped extensions are implied by their parent or trigger failing, so only count packages
     n_dep_failed = count(((k, j),) -> is_dep_failed(j) && !haskey(s.ext_to_parent, first(k)), s.jobs)
-    if ndeps > 0 || n_failed > 0 || s.interrupted || s.canceled
+    if ndeps > 0 || n_failed > 0 || !isempty(unneeded_failures) || s.interrupted || s.canceled
         if !quick_exit
             logstr = sprint(context=s.logio) do iostr
                 if s.fancyprint
@@ -3300,6 +3305,16 @@ function report_precompile_results!(s::PrecompileSession)
                     print(iostr, "\n  ",
                         color_string(string(n_soft_errors), Base.warn_color(), s.hascolor),
                         " $(pluralpc) failed but may be precompilable after restarting julia"
+                    )
+                end
+                if !isempty(unneeded_failures)
+                    n_unneeded = length(unneeded_failures)
+                    print(iostr, "\n  ",
+                        color_string(string(n_unneeded), Base.warn_color(), s.hascolor),
+                        n_unneeded == 1 ? " dependency failed to precompile but was" :
+                                          " dependencies failed to precompile but were",
+                        " not needed for the requested packages: ", format_names_list(unneeded_failures),
+                        ". Pass `strict=true` to report ", n_unneeded == 1 ? "the error." : "the errors."
                     )
                 end
             end

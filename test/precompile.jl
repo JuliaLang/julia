@@ -3680,6 +3680,8 @@ end
         @test count("Now LoadsFailPkg is running.", output) == 1
         @test count("Now MidPkg is running.", output) == 1
         @test count("DependsOnly precompiling.", output) == 0
+        # the failure is an error of a requested package, so it is not described as unneeded
+        @test count("not needed for the requested packages", output) == 0
 
         # DependsOnly should succeed because it doesn't actually load FailPkg
         output = read(DependsOnly_output, String)
@@ -3689,11 +3691,16 @@ end
         @test count("Precompiling DependsOnly finished.", output) == 1
         @test count("Now FailPkg is running.", output) == 0
         @test count("Now DependsOnly is running.", output) == 1
+        # the error of FailPkg is left out, but the summary explains why it is marked failed
+        unneeded_failure = "1 dependency failed to precompile but was not needed for the requested packages: FailPkg."
+        @test count(unneeded_failure, output) == 1
 
-        # nothing to do: the fresh cache is reused, so no package runs and no summary is printed
+        # the fresh cache of DependsOnly is reused, so it does not run; FailPkg has no cache, so it
+        # is attempted and fails again, and the summary still names it
         output = read(Fresh_output, String)
         @test count("Now DependsOnly is running.", output) == 0
-        @test count("successfully precompiled", output) == 0
+        @test count("0 dependencies successfully precompiled", output) == 1
+        @test count(unneeded_failure, output) == 1
         output = read(Forced_output, String)
         @test count("Now DependsOnly is running.", output) == 1
         @test count("1 dependency successfully precompiled", output) == 1
