@@ -1031,7 +1031,7 @@ function getindex(r::AbstractUnitRange, s::AbstractUnitRange{T}) where {T<:Integ
         return range(first(s) ? first(r) : last(r), length = last(s))
     else
         f = first(r)
-        start = oftype(f, f + first(s) - firstindex(r))
+        start = oftype(f, f + (first(s) - firstindex(r)))
         len = length(s)
         stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : _range_wrapping_add(start, len - oneunit(len)))
         return range(start, stop)
@@ -1053,7 +1053,7 @@ function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
         return range(first(s) ? first(r) : last(r), step=oneunit(eltype(r)), length=len)
     else
         f = first(r)
-        start = oftype(f, f + s.start - firstindex(r))
+        start = oftype(f, f + (s.start - firstindex(r)))
         st = step(s)
         len = length(s)
         stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)

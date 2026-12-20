@@ -789,6 +789,13 @@ end
         end
     end
 end
+# Test that slicing small-integer ranges does not overflow intermediate arithmetic.
+@testset "small-integer range slicing" begin
+    r = Int8(120):Int8(127)
+    @test r[Int8(8):Int8(8)] == Int8(127):Int8(127)
+    @test r[Int8(8):Int8(1):Int8(8)] == Int8(127):Int8(1):Int8(127)
+end
+
 # indexing with negative ranges (#8351)
 for a=AbstractRange[3:6, 0:2:10], b=AbstractRange[0:1, 2:-1:0]
     @test_throws BoundsError a[b]
