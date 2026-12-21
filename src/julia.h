@@ -685,7 +685,6 @@ typedef struct JL_GC_TRACKED_TYPE {
     // the runtime's own constructor may allocate them
     uint8_t hiddenfields:1;
     uint8_t _unused:4;
-    _Atomic(uint8_t) cache_entry_count; // (approximate counter of TypeMapEntry for heuristics)
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
     uint8_t concrete_only; // Bool: inference refuses to commit (records no backedge) at non-concrete call sites
@@ -1079,11 +1078,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_typemap_level_t {
 
 typedef struct JL_GC_TRACKED_TYPE _jl_methcache_t {
     JL_DATA_TYPE
-    // hash map from dispatchtuple type to a linked-list of TypeMapEntry
-    // entry.sig == type for all entries in the linked-list
-    _Atomic(jl_genericmemory_t*) leafcache;
-
-    // cache for querying everything else (anything that didn't seem profitable to put into leafcache)
+    // dispatch cache: TypeMapEntry of each cached specialization, keyed by signature
     _Atomic(jl_typemap_t*) cache;
 
     jl_mutex_t writelock;
