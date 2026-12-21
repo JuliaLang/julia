@@ -249,12 +249,25 @@ JL_DLLEXPORT void jl_array_del_end(jl_array_t *a, size_t dec)
     }
 }
 
-JL_DLLEXPORT void jl_array_ptr_1d_push(jl_array_t *a, jl_value_t *item)
+static NOINLINE void jl_array_ptr_1d_push_grow(jl_array_t *a, jl_value_t *item) JL_CANSAFEPOINT
 {
-    assert(jl_typetagis(a, jl_array_any_type));
     jl_array_grow_end(a, 1);
     size_t n = jl_array_nrows(a);
     jl_array_ptr_set(a, n - 1, item);
+}
+
+JL_DLLEXPORT void jl_array_ptr_1d_push(jl_array_t *a, jl_value_t *item)
+{
+    assert(jl_typetagis(a, jl_array_any_type));
+    size_t n = jl_array_nrows(a);
+    jl_genericmemory_t *mem = a->ref.mem;
+    // grow the memory only when it has no room after the last element
+    if (__unlikely(jl_array_data(a, jl_value_t*) + n >= (jl_value_t**)mem->ptr + mem->length)) {
+        jl_array_ptr_1d_push_grow(a, item);
+        return;
+    }
+    a->dimsize[0] = n + 1;
+    jl_array_ptr_set(a, n, item);
 }
 
 JL_DLLEXPORT void jl_array_ptr_1d_append(jl_array_t *a, jl_array_t *a2)
