@@ -991,6 +991,13 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                             if !newmethod_removed_silently(meth, interference_method, ti, sig, expected)
                                 interference_fast_path_success = false
                                 new_isect = true
+                                # No method is more specific than or ambiguous with one without
+                                # interferences, so a lookup that meets it keeps it (`ml_matches`
+                                # counts it against `lim` as such): the result has changed.
+                                if isempty(interference_method.interferences) &&
+                                        _jl_debug_method_invalidation[] === nothing
+                                    return UInt(1), UInt(0)
+                                end
                                 break
                             end
                         end
