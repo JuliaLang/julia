@@ -53,6 +53,19 @@ struct VerifyMethodLookup
     has_ambig::Int32
 end
 
+# A memoized `verify_call`: the code of one image calls the same signature from many callers,
+# with the same expected methods, and every such edge has the same answer
+struct VerifyCallMemo
+    callees::Core.SimpleVector # the edges list whose items `i:i+n-1` were the expected ones
+    i::Int
+    n::Int
+    world::UInt
+    image::UInt
+    flags::UInt8 # `fully_covers | possibly_ambiguous << 1`
+    min_valid::UInt
+    max_valid::UInt
+end
+
 # For an image whose dependencies have replaced bindings: the bindings of each module that a
 # replacement can have made stale at `world` (see `stale_binding_names`)
 mutable struct StaleBindings
@@ -80,6 +93,7 @@ struct VerifyMethodWorkspace
     has_ambig::RefValue{Int32}
     changed::RefValue{Cint}
     lookups::IdDict{Any,VerifyMethodLookup}
+    calls::IdDict{Any,Vector{VerifyCallMemo}}
     backedge_scratch::IdSet{Any}
 
     stale::StaleBindings
@@ -88,7 +102,7 @@ struct VerifyMethodWorkspace
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0), RefValue{Cint}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}(), StaleBindings())
+            IdDict{Any,VerifyMethodLookup}(), IdDict{Any,Vector{VerifyCallMemo}}(), IdSet{Any}(), StaleBindings())
     end
 end
 
@@ -162,9 +176,10 @@ function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWo
         # codeinst.owner === nothing || continue
         validation_world = get_world_counter()
         if validation_world != lookup_world
-            # a method was added or deleted since the memoized lookups were made (an open-ended
-            # `max_world` in them is no longer trustworthy)
+            # a method was added or deleted since the memoized lookups and calls were made (an
+            # open-ended `max_world` in them is no longer trustworthy)
             empty!(workspace.lookups)
+            empty!(workspace.calls)
             lookup_world = validation_world
         end
         verify_method_graph(codeinst, validation_world, workspace)
@@ -487,14 +502,14 @@ function verify_callees(codeinst::CodeInstance, callees::Core.SimpleVector, worl
                 max_valid2 = typemax(UInt)
             else
                 sig = edge.specTypes
-                min_valid2, max_valid2 = verify_call(sig, callees, j, 1, world, true, possibly_ambiguous, workspace, image)
+                min_valid2, max_valid2 = verify_call_memoized(sig, callees, j, 1, world, true, possibly_ambiguous, workspace, image)
             end
             j += 1
         elseif edge isa Int
             sig = callees[j+1]
             nmatches = abs(edge)
             fully_covers = edge > 0
-            min_valid2, max_valid2 = verify_call(sig, callees, j+2, nmatches, world, fully_covers, possibly_ambiguous, workspace, image)
+            min_valid2, max_valid2 = verify_call_memoized(sig, callees, j+2, nmatches, world, fully_covers, possibly_ambiguous, workspace, image)
             j += 2 + nmatches
             edge = sig
         elseif edge isa Core.Binding
@@ -908,6 +923,41 @@ function verify_call_lookup(@nospecialize(sig), lim::Int, world::UInt, workspace
         workspace.lookups[sig] = VerifyMethodLookup(lim, world, result, minworld[], maxworld[], has_ambig[])
     end
     return result, minworld[], maxworld[], has_ambig[]
+end
+
+# `verify_call`, memoized in `workspace` for the edges of one image (unless the debug log is
+# on: then the calls fill `workspace.matches`). The answer depends only on `sig`, the expected
+# edges (by identity), the flags, `world`, `image` and the method table, which does not change
+# while the memo lives (`scan_new_code!` empties it when the world moves). Its side effect, the
+# promotion of the single expected method instance, is the same for the same edges.
+function verify_call_memoized(@nospecialize(sig), callees::Core.SimpleVector, i::Int, n::Int, world::UInt,
+                              fully_covers::Bool, possibly_ambiguous::Bool, workspace::VerifyMethodWorkspace,
+                              image::UInt)
+    _jl_debug_method_invalidation[] === nothing ||
+        return verify_call(sig, callees, i, n, world, fully_covers, possibly_ambiguous, workspace, image)
+    flags = UInt8(fully_covers) | (UInt8(possibly_ambiguous) << 1)
+    memos = get(workspace.calls, sig, nothing)
+    if memos !== nothing
+        for memo in memos
+            (memo.n == n && memo.world == world && memo.image == image && memo.flags == flags) || continue
+            same = true
+            for k = 0:n-1
+                if memo.callees[memo.i+k] !== callees[i+k]
+                    same = false
+                    break
+                end
+            end
+            same && return memo.min_valid, memo.max_valid
+        end
+    end
+    min_valid, max_valid = verify_call(sig, callees, i, n, world, fully_covers, possibly_ambiguous, workspace, image)
+    memo = VerifyCallMemo(callees, i, n, world, image, flags, min_valid, max_valid)
+    if memos === nothing
+        workspace.calls[sig] = VerifyCallMemo[memo]
+    else
+        push!(memos, memo)
+    end
+    return min_valid, max_valid
 end
 
 # Return true if a call to `sig` was the same matches as `expecteds` when run in `world` as it was in `image`.
