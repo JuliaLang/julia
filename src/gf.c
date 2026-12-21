@@ -911,13 +911,13 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
     arraylist_new(&workqueue, 0);
 
     // Push initial work item as jl_value_t* then int (cast to void*)
-    arraylist_push(&workqueue, a);
-    arraylist_push(&workqueue, (void*)(uintptr_t)n);
+    arraylist_push_inline(&workqueue, a);
+    arraylist_push_inline(&workqueue, (void*)(uintptr_t)n);
 
     while (workqueue.len > 0) {
         // Pop int n then jl_value_t* a (reverse order)
-        int current_n = (int)(uintptr_t)arraylist_pop(&workqueue);
-        jl_value_t *current_a = (jl_value_t*)arraylist_pop(&workqueue);
+        int current_n = (int)(uintptr_t)arraylist_pop_inline(&workqueue);
+        jl_value_t *current_a = (jl_value_t*)arraylist_pop_inline(&workqueue);
         JL_GC_PROMISE_ROOTED(current_a);
 
         if (jl_is_some_Type(current_a)) {
@@ -928,8 +928,8 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
                 *facts |= EXACTLY_TYPE;
             }
             else {
-                arraylist_push(&workqueue, jl_some_Type_T(current_a));
-                arraylist_push(&workqueue, (void*)(uintptr_t)-1);
+                arraylist_push_inline(&workqueue, jl_some_Type_T(current_a));
+                arraylist_push_inline(&workqueue, (void*)(uintptr_t)-1);
             }
         }
         else if (jl_is_datatype(current_a)) {
@@ -974,33 +974,33 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
                 jl_value_t *last = np > 0 ? jl_tparam(current_a, np - 1) : NULL;
                 if (last != NULL && jl_is_vararg(last) && np <= (size_t)current_n) {
                     // The nth argument, if there is one, comes from the trailing Vararg
-                    arraylist_push(&workqueue, jl_unwrap_vararg(last));
-                    arraylist_push(&workqueue, (void*)(uintptr_t)0);
+                    arraylist_push_inline(&workqueue, jl_unwrap_vararg(last));
+                    arraylist_push_inline(&workqueue, (void*)(uintptr_t)0);
                     *facts |= SHORT_TUPLE;
                 }
                 else if (np >= (size_t)current_n) {
-                    arraylist_push(&workqueue, jl_tparam(current_a, current_n - 1));
-                    arraylist_push(&workqueue, (void*)(uintptr_t)0);
+                    arraylist_push_inline(&workqueue, jl_tparam(current_a, current_n - 1));
+                    arraylist_push_inline(&workqueue, (void*)(uintptr_t)0);
                 }
                 else
                     *facts |= SHORT_TUPLE;
             }
         }
         else if (jl_is_typevar(current_a)) {
-            arraylist_push(&workqueue, ((jl_tvar_t*)current_a)->ub);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, ((jl_tvar_t*)current_a)->ub);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
         else if (jl_is_unionall(current_a)) {
-            arraylist_push(&workqueue, ((jl_unionall_t*)current_a)->body);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, ((jl_unionall_t*)current_a)->body);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
         else if (jl_is_uniontype(current_a)) {
             jl_uniontype_t *u = (jl_uniontype_t*)current_a;
             // Add both union branches to workqueue (push a second to visit first)
-            arraylist_push(&workqueue, u->b);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
-            arraylist_push(&workqueue, u->a);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, u->b);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, u->a);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
     }
 
@@ -2026,9 +2026,9 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
         arraylist_t workqueue;
         arraylist_new(&workqueue, 0);
         for (size_t i = 0; i < n; i++)
-            arraylist_push(&workqueue, cis[i]);
+            arraylist_push_inline(&workqueue, cis[i]);
         while (workqueue.len > 0) {
-            jl_code_instance_t *current_ci = (jl_code_instance_t *)arraylist_pop(&workqueue);
+            jl_code_instance_t *current_ci = (jl_code_instance_t *)arraylist_pop_inline(&workqueue);
             if (jl_atomic_load_relaxed(&current_ci->max_world) != validated_world)
                 continue;
             jl_atomic_store_relaxed(&current_ci->max_world, ~(size_t)0);
@@ -2037,7 +2037,7 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
                 jl_value_t *edge = jl_svecref(edges, i);
                 if (!jl_is_code_instance(edge))
                     continue;
-                arraylist_push(&workqueue, edge);
+                arraylist_push_inline(&workqueue, edge);
             }
         }
         arraylist_free(&workqueue);

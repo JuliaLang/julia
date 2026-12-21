@@ -2446,8 +2446,8 @@ static void jl_apply_bind(jl_loader_state *s, uintptr_t *pv) JL_NOTSAFEPOINT
     size_t idx = BIND_PAYLOAD(bind);
     *pv = s->imports_resolved[idx] | (bind & BIND_LOW_MASK);
     if (s->pending[idx]) {
-        arraylist_push(&s->waiting, pv);
-        arraylist_push(&s->waiting, (void*)s->first_waiting[idx]);
+        arraylist_push_inline(&s->waiting, pv);
+        arraylist_push_inline(&s->waiting, (void*)s->first_waiting[idx]);
         s->first_waiting[idx] = s->waiting.len / 2;
     }
 }
