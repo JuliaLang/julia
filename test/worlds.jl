@@ -968,3 +968,22 @@ bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverA} = 2
 bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverB} = 3
 @test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 3
 @test bottomcover_f(Union{}, 1) === 0
+
+# Methods that intersect only at calls which pass `Union{}` interfere, in whichever order they
+# are defined
+module BottomInterference
+using Test
+abstract type A{T} end
+struct B end
+struct C{T} <: A{T} end
+let sigf = :((::C, ::AbstractVector{<:B}, ::Type{V} where V<:Vector{String}, ::Vararg{A{Nothing}, N}) where {N}),
+    sigg = :((::T, ::Union{A, Type{<:T}, AbstractVector{<:Integer}, T}, ::T, ::Vararg{A{T}}) where {T})
+    method(f, sig, r) = Expr(:(=), Expr(:where, Expr(:call, f, sig.args[1].args...), sig.args[2]), r)
+    @eval $(method(:f, sigf, 1))
+    @eval $(method(:f, sigg, 2))
+    @eval $(method(:g, sigg, 2))
+    @eval $(method(:g, sigf, 1))
+end
+@test f(C{Union{}}(), Union{}[], Union{}) === 1
+@test g(C{Union{}}(), Union{}[], Union{}) === 1
+end

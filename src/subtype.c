@@ -6714,6 +6714,141 @@ JL_DLLEXPORT int jl_has_empty_intersection(jl_value_t *x, jl_value_t *y)
     return intersect_types(x, y, 1) == jl_bottom_type;
 }
 
+// the parameter that `other`, a tuple type that may be the other side of an intersection,
+// has at position `i` (the element of a trailing `Vararg` past its fixed ones), or NULL
+static jl_value_t *other_tuple_param(jl_value_t *other, size_t i) JL_NOTSAFEPOINT
+{
+    other = jl_unwrap_unionall(other);
+    if (!jl_is_tuple_type(other))
+        return NULL;
+    size_t n = jl_nparams(other);
+    if (n == 0)
+        return NULL;
+    jl_value_t *last = jl_tparam(other, n - 1);
+    if (i < n - 1 || (i == n - 1 && !jl_is_vararg(last)))
+        return jl_tparam(other, i);
+    if (jl_is_vararg(last))
+        return jl_unwrap_vararg(last);
+    return NULL;
+}
+
+// A type `w <: t` other than `Union{}`, found cheaply, or NULL. `t` is a tuple type
+// `Tuple{P1, ..., Pn} where {...}` with no free variables, and `w` is the tuple of these:
+// a trailing `Vararg` is dropped; a `Pi` that is no `UnionAll` is kept, unless it has a
+// variable of `t` or is a union (then there is no `w`); a `Pi` that is a `UnionAll`, a
+// covariant position (so every instance of `Pi` is below it), becomes an instance:
+// `Type{Union{}}` for `Type{V} where {..., V, ...}` with `V`'s lower bound `Union{}`
+// (whatever else bounds `V`), else, if `Pi` has no variable of `t`, `Pi` itself where
+// `other` has `Pi` or `Any`, or `Pi` with each of its variables at its lower bound
+// `Union{}`. A `Pi` that is `Type{V}` with `V` a variable of `t` of lower bound `Union{}`
+// becomes `Type{Union{}}` too (`V` then occurs in no `Pi` kept). This is only a
+// candidate: the caller tests `w <: t`. Two signatures `f(::Type{<:X})` and
+// `f(::Type{<:Y})` with unrelated `X` and `Y` intersect only at `f(::Type{Union{}})`,
+// which the intersection takes tens of thousands of instructions to find, and many
+// method tables have many such signatures.
+static jl_value_t *bottom_instance(jl_value_t *t, jl_value_t *other) JL_CANSAFEPOINT
+{
+    jl_value_t *body = jl_unwrap_unionall(t);
+    if (!jl_is_tuple_type(body))
+        return NULL;
+    size_t i, np = jl_nparams(body);
+    int changed = 0;
+    if (np > 0 && jl_is_vararg(jl_tparam(body, np - 1))) {
+        np--;
+        changed = 1;
+    }
+    jl_value_t *w = NULL;
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, np + 1);
+    for (i = 0; i < np; i++) {
+        jl_value_t *p = jl_tparam(body, i);
+        if (jl_is_unionall(p)) {
+            jl_value_t *pbody = jl_unwrap_unionall(p);
+            if (jl_is_typeeq(pbody) && jl_is_typevar(jl_typeeq_T(pbody))) {
+                jl_tvar_t *V = (jl_tvar_t*)jl_typeeq_T(pbody);
+                jl_value_t *u = p;
+                while (jl_is_unionall(u) && ((jl_unionall_t*)u)->var != V)
+                    u = ((jl_unionall_t*)u)->body;
+                if (!jl_is_unionall(u) || V->lb != jl_bottom_type)
+                    break;
+                p = (jl_value_t*)jl_typeofbottom_type; // `Type{Union{}}`
+                changed = 1;
+            }
+            else {
+                if (jl_has_free_typevars(p))
+                    break;
+                jl_value_t *vals[8];
+                size_t nv = 0;
+                jl_value_t *u = p;
+                while (jl_is_unionall(u) && nv < 8 && ((jl_unionall_t*)u)->var->lb == jl_bottom_type) {
+                    vals[nv++] = jl_bottom_type;
+                    u = ((jl_unionall_t*)u)->body;
+                }
+                if (!jl_is_datatype(u))
+                    break;
+                // the same parameter (or `Any`) on the other side: `p` itself will do
+                jl_value_t *op = other_tuple_param(other, i);
+                if (op != p && op != (jl_value_t*)jl_any_type) {
+                    p = jl_instantiate_type_in_env(u, (jl_unionall_t*)p, vals); // `Union{}` if invalid
+                    changed = 1;
+                }
+            }
+        }
+        else if (jl_is_typeeq(p) && jl_is_typevar(jl_typeeq_T(p))) {
+            // `Type{V}` with `V` a variable of `t` (which has no free ones): as above, but
+            // `V` must occur in no parameter kept
+            if (((jl_tvar_t*)jl_typeeq_T(p))->lb != jl_bottom_type)
+                break;
+            p = (jl_value_t*)jl_typeofbottom_type;
+            changed = 1;
+        }
+        else if (jl_is_uniontype(p) || jl_has_free_typevars(p)) {
+            // (a union in the candidate can make testing it cost more than the intersection)
+            break;
+        }
+        if (p == jl_bottom_type || jl_is_vararg(p))
+            break;
+        params[i] = p;
+    }
+    if (i == np && changed)
+        w = jl_apply_tuple_type_v(params, np);
+    JL_GC_POP();
+    return w;
+}
+
+// whether `w`, a `bottom_instance` of `x` or `y`, is a type other than `Union{}` below both
+static int is_intersection_witness(jl_value_t *w JL_MAYBE_UNROOTED, jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
+{
+    if (w == NULL || w == jl_bottom_type)
+        return 0;
+    JL_GC_PUSH1(&w);
+    int r = jl_subtype(w, y) && jl_subtype(w, x);
+    JL_GC_POP();
+    return r;
+}
+
+// `jl_has_empty_intersection(x, y)` for the scan of a method table, which first looks for
+// a type that witnesses a nonempty intersection (see `bottom_instance`); where the full
+// intersection is precise this is the same answer, and where it is not, the exact one.
+int jl_has_empty_intersection_witnessed(jl_value_t *x, jl_value_t *y)
+{
+    if (obviously_disjoint(x, y, 0))
+        return 1;
+    if (!jl_has_free_typevars(x) && !jl_has_free_typevars(y)) {
+        jl_value_t *w = bottom_instance(x, y);
+        JL_GC_PUSH1(&w);
+        int found = is_intersection_witness(w, x, y);
+        if (!found) {
+            w = bottom_instance(y, x);
+            found = is_intersection_witness(w, x, y);
+        }
+        JL_GC_POP();
+        if (found)
+            return 0;
+    }
+    return intersect_types(x, y, 1) == jl_bottom_type;
+}
+
 // return a SimpleVector of all vars from UnionAlls wrapping a given type
 jl_svec_t *jl_outer_unionall_vars(jl_value_t *u)
 {
