@@ -731,6 +731,11 @@ static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     }
     if (jl_is_typeegal(a) && jl_is_typeegal(b))
         return obviously_unequal(jl_typeegal_T(a), jl_typeegal_T(b));
+    // `Type{X}` is invariant in `X`, like a parameter of a datatype (which it was before it
+    // had its own kind): its members are the types `== X`, so `Type{X} == Type{Y}` only if
+    // `X == Y`. (`Type{Union{}}` was normalized to `TypeofBottom` above.)
+    if (jl_is_typeeq(a) && jl_is_typeeq(b))
+        return obviously_unequal(jl_typeeq_T(a), jl_typeeq_T(b));
     if (jl_is_typevar(a) && jl_is_typevar(b) && obviously_unequal(((jl_tvar_t*)a)->ub, ((jl_tvar_t*)b)->ub))
         return 1;
     if (jl_is_long(a)) {
