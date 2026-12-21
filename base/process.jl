@@ -354,8 +354,19 @@ function setup_stdio(stdio::IO, child_readable::Bool)
             t = @async try
                 write(in, out)
             catch ex
-                @warn "Process I/O error" exception=(ex, catch_backtrace())
-                rethrow()
+                # As with a file, the child may leave input unread. Its exit status reports failures.
+                # An equal `IOError` from the source is ignored too, as it has no identity.
+                # Windows reports writing into a pipe without readers as `EOF` or `EPIPE`.
+                ignore = false
+                if ex isa IOError && (ex.code == UV_EPIPE || ex.code == UV_EOF)
+                    iolock_begin()
+                    ignore = ex === parent.writeerror
+                    iolock_end()
+                end
+                if !ignore
+                    @warn "Process I/O error" exception=(ex, catch_backtrace())
+                    rethrow()
+                end
             finally
                 close(parent)
             end

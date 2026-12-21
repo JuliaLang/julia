@@ -121,6 +121,9 @@ New library features
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
+* A command may now stop reading data passed to it from Julia before the end, as in
+  ``read(pipeline(`head -n1`; stdin=IOBuffer(data)), String)``. Before, such a call printed a
+  warning and threw an error when `data` was larger than the pipe buffer.
 
 Standard library changes
 ------------------------
