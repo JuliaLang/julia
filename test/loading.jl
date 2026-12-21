@@ -3226,7 +3226,7 @@ end
         fetch_script = serial -> """
             Base.disable_parallel_precompile = $serial
             hits = Ref(0)
-            Base.CACHE_FETCH_HOOK[] = function (pkg, sourcepath)
+            restore = function (pkg, sourcepath)
                 @assert pkg.name == "CacheHookPkg"
                 @assert isfile(sourcepath)
                 hits[] += 1
@@ -3237,6 +3237,7 @@ end
                 end
                 return true
             end
+            Base.CACHE_FETCH_HOOK[] = $serial ? Base.CacheFetchHook(restore; strict=true) : restore
             using CacheHookPkg
             @assert CacheHookPkg.answer() == 42
             @assert hits[] == 1
@@ -3246,6 +3247,33 @@ end
         @test success(runchild(fetch_script(false)))
         rm(joinpath(depot, "compiled"); recursive=true, force=true)
         @test success(runchild(fetch_script(true)))
+        rm(joinpath(depot, "compiled"); recursive=true, force=true)
+
+        # Strict providers promise a usable cache only when they report a hit.
+        touch(joinpath(pkgdir, "Manifest.toml"))
+        @test success(runchild("""
+            id = Base.identify_package("CacheHookPkg")
+            hits = Ref(0)
+            Base.CACHE_FETCH_HOOK[] = Base.CacheFetchHook(; strict=true) do pkg, path
+                hits[] += 1
+                return true
+            end
+            for attempt in (() -> Base.Precompilation.precompilepkgs([id]),
+                            () -> Base.require(Main, :CacheHookPkg))
+                err = try
+                    attempt()
+                    nothing
+                catch ex
+                    ex
+                end
+                @assert err isa Base.CacheFetchError && err.pkg == id
+                @assert isempty(Base.find_all_in_cache_path(id))
+            end
+            @assert hits[] == 2
+            Base.CACHE_FETCH_HOOK[] = Base.CacheFetchHook(Returns(false); strict=true)
+            using CacheHookPkg
+            @assert CacheHookPkg.answer() == 42
+            """))
         rm(joinpath(depot, "compiled"); recursive=true, force=true)
 
         # a hook serving garbage is harmless: normal compilation takes over

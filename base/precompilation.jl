@@ -284,6 +284,7 @@ Base.@kwdef mutable struct PrecompileSession
     interrupted::Bool                      = false
     canceled::Bool                         = false
     interrupted_or_done::Bool              = false
+    fetch_error::Union{Nothing,Base.CacheFetchError} = nothing
     printloop_should_exit::Bool
     target::String
     pkg_liveprinted::Union{Nothing, PkgId} = nothing
@@ -1477,7 +1478,7 @@ function precompile_for_loading(into::Module, names::Vector{Symbol})
     try
         _precompile_for_loading(into, names)
     catch err
-        err isa Union{InterruptException, Base.CancellationRequest} && rethrow()
+        err isa Union{InterruptException, Base.CancellationRequest, Base.CacheFetchError} && rethrow()
         @debug "Look-ahead precompilation failed, leaving it to `require`" exception=(err, catch_backtrace())
     end
     return
@@ -2847,17 +2848,28 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                 # Loading keeps using the version that is already loaded, so a build of the
                 # environment's version could not be used in this session.
                 skip_loaded = is_stale && !forced && from_loading && !s.ignore_loaded && pkg in s.start_loaded_modules
-                if is_stale && !forced && !circular && !skip_loaded && Base.CACHE_FETCH_HOOK[] !== nothing
+                hook = Base.CACHE_FETCH_HOOK[]
+                if is_stale && !forced && !circular && !skip_loaded && hook !== nothing
                     # a cache-fetch hook gets one chance to materialize a
                     # cachefile before we schedule a local compile; this runs
                     # after the dep waits above, so dependency cachefiles are
                     # in place for the hook to key against
-                    if Base.maybe_fetch_cache(pkg, sourcespec.path)
+                    if Base.maybe_fetch_cache(pkg, sourcespec.path, hook)
+                        local reasons = Base.strict_cache_fetch(hook) ? Dict{Symbol,Int}() : nothing
                         local fetched_cachepaths = Base.find_all_in_cache_path(pkg)
                         freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
                             stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache,
-                            cachepaths=fetched_cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
+                            cachepaths=fetched_cachepaths, sourcespec, reasons, flags=cacheflags, unverified=unverified_set(s, from_loading))
                         is_stale = freshpath === nothing
+                        if is_stale && reasons !== nothing
+                            # A broken fetch promise is a session error, even for a transitive
+                            # dependency. Stop scheduling work and let running workers finish.
+                            @lock s.print_lock begin
+                                s.fetch_error === nothing && (s.fetch_error = Base.CacheFetchError(pkg, reasons))
+                                s.interrupted_or_done = true
+                            end
+                            return
+                        end
                     end
                 end
                 if !is_stale
@@ -3160,7 +3172,8 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                         foreach(wait, values(new_wp))
                         paths = @lock s.cache_lock collect(String, Iterators.flatten((v for (pkgid, v) in s.cachepath_cache if pkgid in effective_pkgids)))
                         request._from_loading && filter!(p -> checked_now!(s, p), paths)
-                        try; put!(request.result, paths); catch; end
+                        err = @lock s.print_lock s.fetch_error
+                        try; put!(request.result, err === nothing ? paths : err); catch; end
                     finally
                         isready(request.result) || try; put!(request.result, String[]); catch; end
                     end
@@ -3607,6 +3620,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         s.interrupted_or_done = true
         notify(s.first_started) # unblock print loop if nothing ever started (no-op case)
         fancyprint && wait(t_print)
+        s.fetch_error === nothing || throw(s.fetch_error)
         return report_precompile_results!(s)
     finally
         # Ensure print loop exits even on exception

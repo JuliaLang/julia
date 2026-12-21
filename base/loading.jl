@@ -1791,6 +1791,31 @@ function run_package_callbacks(modkey::PkgId)
 end
 
 """
+    Base.CacheFetchHook(f; strict=false)
+
+Wrap a callback for [`Base.CACHE_FETCH_HOOK`](@ref). With `strict=true`, a
+`true` result promises that the caller can now use a cached build. If the
+ordinary cache search still fails, throw `Base.CacheFetchError` instead of
+compiling locally. Misses and exceptions from `f` still allow compilation.
+"""
+struct CacheFetchHook{F}
+    f::F
+    strict::Bool
+end
+CacheFetchHook(f; strict::Bool=false) = CacheFetchHook(f, strict)
+(h::CacheFetchHook)(pkg::PkgId, path::String) = h.f(pkg, path)
+strict_cache_fetch(h) = h isa CacheFetchHook && h.strict
+
+struct CacheFetchError <: Exception
+    pkg::PkgId
+    reasons::Dict{Symbol,Int}
+end
+function showerror(io::IO, err::CacheFetchError)
+    print(io, "Cache fetch reported a hit for ", err.pkg, " but no usable cache was found",
+          list_reasons(err.reasons; full=true))
+end
+
+"""
     Base.CACHE_FETCH_HOOK
 
 An optional callable that is consulted when `require` or precompilation has
@@ -1807,7 +1832,9 @@ compiling if nothing valid appeared. Any other return value — or a thrown
 error, which is caught and logged at debug level — proceeds directly to
 compilation.
 
-The hook is advisory and its output is untrusted: fetched files undergo the
+To fail on an unusable hit, set
+`Base.CACHE_FETCH_HOOK[] = Base.CacheFetchHook(hook; strict=true)`.
+This policy does not change when the hook runs. Fetched files undergo the
 same validation as any other cache candidate. Implementations must not load
 non-sysimage code, and must be safe to call from concurrent tasks. The hook
 is never invoked from output-generating (precompile worker) processes, nor
@@ -1822,8 +1849,7 @@ Invoke `CACHE_FETCH_HOOK` under its safety guards (never while generating
 output, never reentrantly, errors demoted to `false`) and return whether
 the caller should rescan the compile cache candidates.
 """
-function maybe_fetch_cache(pkg::PkgId, sourcepath::String)
-    h = CACHE_FETCH_HOOK[]
+function maybe_fetch_cache(pkg::PkgId, sourcepath::String, h=CACHE_FETCH_HOOK[])
     h === nothing && return false
     generating_output() && return false
     tls = task_local_storage()
@@ -3419,7 +3445,7 @@ function __require_prelocked(pkg::PkgId, env)
     set_pkgorigin_version_path(pkg, path)
 
     parallel_precompile_attempted = Ref(false) # being safe to avoid getting stuck in a precompilepkgs loop
-    cache_fetch_attempted = Ref(false)         # the cache-fetch hook gets one shot, then we compile
+    fetch_state = Ref(:pending) # retry the search at most once after a fetch
     reasons = Dict{Symbol,Int}()
     # attempt to load the module file via the precompile cache locations
     if JLOptions().use_compiled_modules != 0
@@ -3460,7 +3486,7 @@ function __require_prelocked(pkg::PkgId, env)
             end
             # spawn off a new incremental pre-compile task for recursive `require` calls
             loaded = let spec = spec, reasons = reasons, parallel_precompile_attempted = parallel_precompile_attempted,
-                         cache_fetch_attempted = cache_fetch_attempted
+                         fetch_state = fetch_state
                 maybe_cachefile_lock(pkg, spec.path) do
                     # double-check the search now that we have lock
                     m = _require_search_from_serialized(pkg, spec, UInt128(0), true)
@@ -3473,9 +3499,18 @@ function __require_prelocked(pkg::PkgId, env)
                         # a cache-fetch hook gets one chance to materialize a
                         # cachefile before we spend time compiling; returning
                         # `nothing` retries the cache search from the top
-                        if !cache_fetch_attempted[] && CACHE_FETCH_HOOK[] !== nothing
-                            cache_fetch_attempted[] = true
-                            maybe_fetch_cache(pkg, spec.path) && return nothing
+                        hook = CACHE_FETCH_HOOK[]
+                        if fetch_state[] === :required
+                            throw(CacheFetchError(pkg, reasons))
+                        elseif fetch_state[] === :pending && hook !== nothing
+                            fetch_state[] = :attempted
+                            if maybe_fetch_cache(pkg, spec.path, hook)
+                                if strict_cache_fetch(hook)
+                                    empty!(reasons)
+                                    fetch_state[] = :required
+                                end
+                                return nothing
+                            end
                         end
                         if !generating_output() && !parallel_precompile_attempted[] && !disable_parallel_precompile && @isdefined(Precompilation)
                             parallel_precompile_attempted[] = true
