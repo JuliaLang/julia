@@ -2411,6 +2411,40 @@ static void _invalidate_backedges(jl_method_instance_t *replaced_mi, jl_code_ins
     JL_GC_POP();
 }
 
+// The number of `Union`s in the type `t`, at any depth (in parameters and bounds), or
+// at least `max` if that is more.
+static size_t type_union_count(jl_value_t *t, size_t max, int depth) JL_NOTSAFEPOINT
+{
+    if (depth > 16)
+        return max;
+    size_t n = 0;
+    while (jl_is_unionall(t) && n < max) {
+        jl_tvar_t *v = ((jl_unionall_t*)t)->var;
+        n += type_union_count(v->lb, max, depth + 1);
+        n += type_union_count(v->ub, max, depth + 1);
+        t = ((jl_unionall_t*)t)->body;
+    }
+    if (n >= max)
+        return n;
+    if (jl_is_uniontype(t)) {
+        n += 1 + type_union_count(((jl_uniontype_t*)t)->a, max, depth + 1);
+        return n >= max ? n : n + type_union_count(((jl_uniontype_t*)t)->b, max, depth + 1);
+    }
+    if (jl_is_vararg(t)) {
+        jl_value_t *T = jl_unwrap_vararg(t);
+        return T == NULL ? n : n + type_union_count(T, max, depth + 1);
+    }
+    if (jl_is_datatype(t)) {
+        jl_svec_t *p = ((jl_datatype_t*)t)->parameters;
+        for (size_t i = 0, l = jl_svec_len(p); i < l && n < max; i++)
+            n += type_union_count(jl_svecref(p, i), max, depth + 1);
+        return n;
+    }
+    if (jl_is_some_Type(t))
+        return n + type_union_count(jl_some_Type_T(t), max, depth + 1);
+    return jl_is_intersecttype(t) ? max : n;
+}
+
 static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **isect JL_REQUIRE_ROOTED_SLOT, jl_value_t **isect2 JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT
 {
     *isect2 = NULL;
@@ -2423,6 +2457,15 @@ static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **is
     // TODO: sometimes type intersection returns types with free variables
     if (jl_has_free_typevars(t1) || jl_has_free_typevars(t2))
         return 1;
+    // An intersection that lies within both types is exact: the reversed one, which
+    // contains the exact intersection too, is then not empty, and could only be a
+    // wider type, which is a subtype of no type that `*isect` is not a subtype of.
+    // (Not tested for an intersection with many unions: those subtype tests can cost
+    // far more than the reversed intersection.)
+    if (!jl_has_free_typevars(*isect) && type_union_count(*isect, 17, 0) <= 16 &&
+            jl_subtype(*isect, t1) && jl_subtype(*isect, t2)) {
+        return 1;
+    }
     // determine if type-intersection can be convinced to give a better, non-bad answer
     // if the intersection was imprecise, see if we can do better by switching the types
     *isect2 = jl_type_intersection(t2, t1);
