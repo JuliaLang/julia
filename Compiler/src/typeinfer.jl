@@ -2042,7 +2042,9 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
         end
     end
     if !InferenceParams(interp).force_enable_inference
-        if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
+        # (`jl_mi_noinfer`: the runtime compiles this one instance without inference, src/toplevel.c)
+        if isa(def, Method) && (ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0 ||
+                                ccall(:jl_mi_noinfer, Cint, (Any,), mi) != 0)
             src = retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)

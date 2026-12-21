@@ -906,6 +906,8 @@ JL_DLLEXPORT void jl_add_binding_backedge(jl_binding_t *b, jl_value_t *edge) JL_
 static const uint8_t MI_FLAG_BACKEDGES_INUSE = 0b0100;
 static const uint8_t MI_FLAG_BACKEDGES_DIRTY = 0b1000;
 static const uint8_t MI_FLAG_BACKEDGES_ALL = 0b1100;
+// set only while the instance is compiled without inference (see `jl_compile_initializer_noinfer`)
+static const uint8_t MI_FLAG_NOINFER = 0b10000;
 
 STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) {
     *flags = jl_atomic_load_relaxed(&mi->flags) & (MI_FLAG_BACKEDGES_ALL);
