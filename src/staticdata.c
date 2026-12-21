@@ -4610,9 +4610,10 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             assert(pkg);
         }
         else if (jl_is_method_instance(obj)) {
-            jl_method_instance_t *newobj = jl_specializations_get_or_insert((jl_method_instance_t*)obj);
-            assert(newobj == (jl_method_instance_t*)obj); // strict insertion expected
-            (void)newobj;
+            // Its specTypes mentions a type of this image's worklist (see `caching_tag`), so none `==` to it
+            // exists. (Bar degenerate types like `Union{W,T} where T`: this then adds it beside its equal, which
+            // lookups still find first, as they would if this one were left out.)
+            jl_specializations_insert_new((jl_method_instance_t*)obj);
         }
         else if (jl_is_module(obj)) {
             // rebuild the usings table for module v

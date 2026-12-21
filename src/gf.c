@@ -187,7 +187,9 @@ static int jl_is_builtinfunc(jl_method_t *m)
 
 
 // get or create the MethodInstance for a specialization
-static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams, jl_method_instance_t *mi_insert) JL_CANSAFEPOINT
+// With `known_new`, the caller guarantees that no specialization `==` to `type` exists
+// (`mi_insert` is then inserted without searching for one): only the free slot is looked for.
+static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams, jl_method_instance_t *mi_insert, int known_new) JL_CANSAFEPOINT
 {
     if (jl_is_builtinfunc(m))
         return jl_atomic_load_relaxed(&m->unspecialized); // handle builtin methods
@@ -203,6 +205,9 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
                 return NULL;
             JL_LOCK(&m->writelock);
         }
+        else if (known_new) {
+            continue; // nothing to find: go and insert under the lock
+        }
         lastcl = cl;
         speckeyset = jl_atomic_load_acquire(&m->speckeyset);
         specializations = jl_atomic_load_relaxed(&m->specializations);
@@ -210,7 +215,7 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             continue;
         if (!jl_is_svec(specializations)) {
             jl_method_instance_t *mi = (jl_method_instance_t*)specializations;
-            if (jl_types_equal(mi->specTypes, type)) {
+            if (!known_new && jl_types_equal(mi->specTypes, type)) {
                 if (locked)
                     JL_UNLOCK(&m->writelock);
                 return mi;
@@ -218,7 +223,17 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             continue;
         }
         cl = jl_svec_len(specializations);
-        if (hv) {
+        if (known_new) {
+            if (!hv) {
+                // the unhashed entries fill the svec from its end: find the free slot below them
+                _Atomic(jl_method_instance_t*) *data = (_Atomic(jl_method_instance_t*)*)jl_svec_data(specializations);
+                for (i += cl - lastcl; i > 0; i--) {
+                    if ((jl_value_t*)jl_atomic_load_relaxed(&data[i]) == jl_nothing)
+                        break;
+                }
+            }
+        }
+        else if (hv) {
             ssize_t jl_smallintset_lookup(jl_genericmemory_t *cache, smallintset_eq eq JL_CANSAFEPOINT, const void *key, jl_value_t *data, uint_t hv, int pop) JL_CANSAFEPOINT;
             ssize_t idx = jl_smallintset_lookup(speckeyset, speccache_eq, type, specializations, hv, 0);
             if (idx != -1) {
@@ -325,15 +340,19 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
 
 JL_DLLEXPORT jl_method_instance_t *jl_specializations_get_linfo(jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams)
 {
-    return jl_specializations_get_linfo_(m, type, sparams, NULL);
+    return jl_specializations_get_linfo_(m, type, sparams, NULL, 0);
 }
 
-jl_method_instance_t *jl_specializations_get_or_insert(jl_method_instance_t *mi)
+// Insert `mi` into the specializations of its method, which the caller knows to have none
+// `==` to it, without searching for one. A specialization whose `specTypes` is unhashed
+// would otherwise be compared with every unhashed one of the method.
+void jl_specializations_insert_new(jl_method_instance_t *mi)
 {
     jl_method_t *m = mi->def.method;
     jl_value_t *type = mi->specTypes;
     jl_svec_t *sparams = mi->sparam_vals;
-    return jl_specializations_get_linfo_(m, type, sparams, mi);
+    jl_method_instance_t *ins = jl_specializations_get_linfo_(m, type, sparams, mi, 1);
+    assert(ins == mi); (void)ins;
 }
 
 JL_DLLEXPORT jl_value_t *jl_specializations_lookup(jl_method_t *m, jl_value_t *type) JL_CANSAFEPOINT
