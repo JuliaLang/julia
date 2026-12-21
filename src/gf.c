@@ -2736,6 +2736,55 @@ JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance
     JL_UNLOCK(&mc->writelock);
 }
 
+// Register the backedges that the forward edges list `edges` of `caller` gives, all of them:
+// `store_backedges` for an edges list known to give no backedge twice, which code of package
+// images is (`CI_FLAGS_UNIQUE_BACKEDGES`). It walks the list as `ForwardToBackedgeIterator` does
+// and adds each backedge as `add_backedge!` does, in one call for the whole list.
+JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges)
+{
+    assert(jl_is_code_instance(caller));
+    jl_method_t *def = (jl_method_t*)jl_get_ci_mi(caller)->def.value;
+    if (!jl_is_method(def))
+        return; // no backedges to a toplevel method instance
+    size_t i = 0, l = jl_svec_len(edges);
+    while (i < l) {
+        jl_value_t *item = jl_svecref(edges, i);
+        if (jl_typetagis(item, jl_possibly_ambiguous_type) || jl_is_method(item)) {
+            i += 1; // a marker, or a `Method` edge (from e.g. a failed `abstract_call_method`)
+        }
+        else if (jl_is_long(item)) {
+            i += 2; // the query information of a dispatch edge: its matches follow
+        }
+        else if (jl_is_binding(item)) {
+            jl_maybe_add_binding_backedge((jl_binding_t*)item, (jl_value_t*)caller, def);
+            i += 1;
+        }
+        else if (jl_is_code_instance(item)) {
+            jl_method_instance_add_backedge(jl_get_ci_mi((jl_code_instance_t*)item), jl_nothing, caller);
+            i += 1;
+        }
+        else if (jl_is_method_instance(item)) {
+            jl_method_instance_add_backedge((jl_method_instance_t*)item, jl_nothing, caller);
+            i += 1;
+        }
+        else {
+            // an `invoke` signature, or the signature of an abstract dispatch, and its target
+            jl_value_t *callee = jl_svecref(edges, i + 1);
+            i += 2;
+            if (jl_is_method(callee))
+                continue;
+            if (jl_is_mtable(callee)) {
+                jl_method_table_add_backedge(item, caller);
+                continue;
+            }
+            if (jl_is_code_instance(callee))
+                callee = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)callee);
+            assert(jl_is_method_instance(callee));
+            jl_method_instance_add_backedge((jl_method_instance_t*)callee, item, caller);
+        }
+    }
+}
+
 // ---- method-table contributors ----
 // Per top typename (keyed like the backedges), the linkage blobs that activated or
 // deleted methods under it this session, or -1 for a change made at run time.
