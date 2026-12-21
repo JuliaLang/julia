@@ -3871,9 +3871,13 @@ static jl_genericmemory_t *activate_against_methods(struct activate_env *env, jl
 {
     JL_GC_PUSH1(&interferences);
     size_t j;
-    // Compute the morespec values not given upfront
-    for (j = nknown; j < n; j++)
-        morespec[j] = (char)jl_type_morespecific(d[j]->sig, type);
+    // Compute the morespec and ambig values not given upfront: is old m more specific than
+    // the new method, and if not, is there an ambiguity between them (neither is more specific)?
+    for (j = nknown; j < n; j++) {
+        int newmore;
+        morespec[j] = (char)jl_type_morespecific_both(d[j]->sig, type, &newmore);
+        ambigs[j] = !morespec[j] && !newmore;
+    }
     // `d` has no duplicates, so a duplicate key can only be one of the entries
     // already present at loop entry (a precompile re-activation, or a replayed
     // record); for a freshly defined method the set starts empty and the probe
@@ -3885,9 +3889,6 @@ static jl_genericmemory_t *activate_against_methods(struct activate_env *env, jl
     int completing = n > nknown && recording_ext_backinterferences() && jl_ext_backinterferences != NULL && jl_object_in_image((jl_value_t*)method);
     for (j = 0; j < n; j++) {
         jl_method_t *m = d[j];
-        // Compute ambig state: is there an ambiguity between new method and old m?
-        if (j >= nknown)
-            ambigs[j] = !morespec[j] && !jl_type_morespecific(type, m->sig);
         char ambig = ambigs[j];
         if (newrecord && j >= nknown && !morespec[j] && jl_object_in_image((jl_value_t*)m))
             jl_array_ptr_1d_push(newrecord, (jl_value_t*)m); // gains the new method in its interference set below

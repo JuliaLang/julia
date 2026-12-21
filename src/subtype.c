@@ -7937,6 +7937,32 @@ JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b)
     return type_morespecific_(a, b, a, b, 0, NULL);
 }
 
+// `jl_type_morespecific(a, b)`, and in `*ba`, when that is false, `jl_type_morespecific(b, a)`
+// (else 0: specificity is antisymmetric). The same answers as those two calls, but the
+// subtype tests they would both make are made once.
+int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int *ba)
+{
+    *ba = 0;
+    if (obviously_disjoint(a, b, 1)) {
+        *ba = jl_type_morespecific(b, a);
+        return 0;
+    }
+    if (jl_has_free_typevars(a) || jl_has_free_typevars(b))
+        return 0; // both directions
+    if (jl_subtype(b, a)) {
+        // `jl_type_morespecific(b, a)` would test `a <: b` next, then return 1
+        *ba = !obviously_disjoint(b, a, 1) && !jl_subtype(a, b);
+        return 0;
+    }
+    if (jl_subtype(a, b))
+        return 1;
+    if (type_morespecific_(a, b, a, b, 0, NULL))
+        return 1;
+    // neither is a subtype of the other
+    *ba = !obviously_disjoint(b, a, 1) && type_morespecific_(b, a, b, a, 0, NULL);
+    return 0;
+}
+
 // Equivalent to `jl_type_morespecific` of the signatures, except that more recent
 // methods are more specific, iff the methods signatures are type-equal
 JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
