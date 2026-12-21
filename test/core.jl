@@ -9039,6 +9039,14 @@ code_typed(caller63844, ())
 @test f63844(1, 2, 3, 4, 5, 6, (7, 8)) === 2
 @test caller63844() === 2
 
+# inferring `op_unbound_sparam(::Type, ::Float64)` from a caller must not make the
+# calls under that signature dispatch to a MethodInstance with `T` undetermined
+op_unbound_sparam(::Type{T}, y) where {T} = promote_type(T, typeof(y))
+caller_unbound_sparam(a, v) = op_unbound_sparam(a, v[1])
+@test caller_unbound_sparam(Int, Union{Int,Float64}[1.0]) === Float64
+@test caller_unbound_sparam(Float32, Union{Int,Float64}[1]) === Float32
+@test op_unbound_sparam(Int8, 1.0) === Float64
+
 # issue #64751: both methods are partial matches with the same compilation signature;
 # recording the varargs one must leave dispatch to the tuple one alone
 f64751(::DataType, ::Tuple) = :tuple
