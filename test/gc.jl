@@ -171,6 +171,7 @@ end
     run_gctest("gc/chunks.jl")
     run_gctest("gc/old_array_chunks.jl")
     run_gctest("gc/copyto.jl")
+    run_gctest("gc/old_pages_stress.jl")
 end
 
 @testset "errno survives allocation" begin
@@ -259,6 +260,114 @@ end
 @noinline weakrefs_hold(wrs, vals) = all(i -> wrs[i].value === vals[i], eachindex(wrs, vals))
 @noinline weakrefs_cleared(wrs) = all(wr -> wr.value === nothing, wrs)
 
+pool_live_bytes() = ccall(:jl_gc_pool_live_bytes, Int64, ())
+
+# Check that quick sweeps count full old pages and full sweeps reclaim them.
+function old_pages_live_bytes_test()
+    num_cells = 2^20
+    held = [Ref(i) for i in 1:num_cells]
+    GC.gc(false)
+    GC.gc(false)
+    live = pool_live_bytes()
+    for _ in 1:4
+        GC.gc(false)
+        @test abs(pool_live_bytes() - live) < 2^20
+    end
+    @test all(i -> held[i][] == i, 1:num_cells)
+    held = nothing
+    GC.gc(true); GC.gc(true)
+    @test pool_live_bytes() < live - sizeof(Int) * num_cells
+end
+
+# Fill `range` of `cells` with new cells, each with finalizer `finalize` unless it is `nothing`.
+# The cells live only in `cells`, so no stale stack slot keeps a dropped cell alive.
+@noinline function old_pages_fill!(cells, range, finalize=nothing)
+    for i in range
+        cells[i] = finalize === nothing ? Ref(i) : finalizer(finalize, Ref(i))
+    end
+end
+
+@noinline old_pages_drop!(cells, range) = foreach(i -> cells[i] = nothing, range)
+
+# Check that a quick sweep reclaims finalized cells on full old pages.
+# Refilled cells share full old pages with old marked cells, then die one collection after promotion.
+# Marking them for finalization must return their pages to the walk.
+function old_pages_finalizer_test()
+    num_cells = 2^18
+    cells = Vector{Any}(nothing, 2num_cells)
+    old_pages_fill!(cells, 1:2num_cells)
+    GC.gc(false)
+    GC.gc(false)
+    old_pages_drop!(cells, 1:2:2num_cells)
+    GC.gc(true)
+    GC.gc(false)
+    finalized = Threads.Atomic{Int}(0)
+    old_pages_fill!(cells, 1:2:2num_cells, _ -> (Threads.atomic_add!(finalized, 1); nothing))
+    GC.gc(false)
+    live = pool_live_bytes()
+    @test finalized[] == 0
+    old_pages_drop!(cells, 1:2:2num_cells)
+    for _ in 1:3
+        GC.gc(false)
+    end
+    @test finalized[] == num_cells
+    @test pool_live_bytes() < live - sizeof(Int) * num_cells
+    @test all(i -> cells[i][] == i, 2:2:2num_cells)
+end
+
+# Fill `range` of `roots` with new cancellation token sources; the sources live only in `roots`.
+@noinline function old_pages_fill_sources!(roots, range)
+    for i in range
+        roots[i] = Base.CancellationTokenSource()
+    end
+end
+
+# Attach one child to each source in `roots`; the children die at once.
+@noinline old_pages_attach_children!(roots) =
+    foreach(root -> Base.CancellationTokenSource(Base.CancellationToken(root)), roots)
+
+# Check that sources on full old pages keep correct child lists when short-lived children attach.
+# The parents' pages join the old lists before the children attach.
+# Attaching flags those pages for weak processing, so assertion builds also check that they leave the lists.
+function old_pages_weak_processing_test()
+    num_roots = 2^14
+    roots = Vector{Any}(nothing, num_roots)
+    old_pages_fill_sources!(roots, 1:num_roots)
+    GC.gc(false)
+    GC.gc(false)
+    old_pages_attach_children!(roots)
+    GC.gc(false)
+    GC.gc(false)
+    @test all(root -> (@atomic root.child_head) === nothing, roots)
+    GC.gc(true)
+    @test all(root -> (@atomic root.child_head) === nothing, roots)
+end
+
+# Check that a quick sweep that skips full old pages reports the pool utilization that a walk reports.
+# Other tests' objects share the pool, so the checks compare utilizations of this pool only.
+function old_pages_fragmentation_test(payload)
+    num_cells = 2048
+    cells = Union{Nothing, typeof(Ref(payload))}[Ref(payload) for _ in 1:num_cells]
+    # a live view of the runtime's per-pool statistics, updated by each sweep
+    utilization = Base.gc_page_utilization_data()
+    GC.@preserve cells begin
+        GC.gc(false)
+        GC.gc(true)
+        GC.gc(false)
+        pool = findlast(!iszero, utilization)
+        all_live_utilization = utilization[pool]
+        cells[(num_cells ÷ 2 + 1):2:end] .= nothing
+        GC.gc(true)
+        # the first quick sweep after a full sweep walks every page and fills the old lists
+        GC.gc(false)
+        walked_utilization = utilization[pool]
+        GC.gc(false)
+        skipped_utilization = utilization[pool]
+        @test walked_utilization < all_live_utilization - 0.02
+        @test isapprox(skipped_utilization, walked_utilization; atol=0.03)
+    end
+end
+
 function weakref_generations_test()
     vals, wrs = old_weakrefs(100)
     foreach(store_young_weakref!, wrs)
@@ -295,6 +404,18 @@ end
 
 @testset "WeakRef generations" begin
     weakref_generations_test()
+end
+
+@testset "Old pages skipped by quick sweeps" begin
+    auto_full_enabled = @ccall jl_gc_enable_auto_full_collection(0::Cint)::Cint
+    try
+        old_pages_live_bytes_test()
+        old_pages_finalizer_test()
+        old_pages_weak_processing_test()
+        old_pages_fragmentation_test(ntuple(UInt64, Val(250)))
+    finally
+        @ccall jl_gc_enable_auto_full_collection(auto_full_enabled::Cint)::Cint
+    end
 end
 
 @testset "GC concurrent sweep reuse stress smoke" begin
