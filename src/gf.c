@@ -2885,6 +2885,112 @@ JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *m
     return decomposed && env.clean ? env.min_world : 0;
 }
 
+struct covered_matches_env {
+    struct typemap_intersection_env match;
+    jl_image_cover_t cover;
+    size_t world;
+    size_t min_world; // the newest activation world among the covered entries skipped
+};
+
+static int covered_entry_active(struct covered_matches_env *closure, jl_typemap_entry_t *ml) JL_NOTSAFEPOINT
+{
+    size_t min_world = jl_atomic_load_relaxed(&ml->min_world);
+    return min_world <= closure->world && closure->world <= jl_atomic_load_relaxed(&ml->max_world) &&
+           jl_image_cover_active_method(&closure->cover, ml->func.method);
+}
+
+// Skip, without intersecting it, an entry active in `world` whose method the image's own
+// compilation saw: one of the image, of a dependency of it, or of the sysimage. Keep the
+// entries of any other method, and the entries not active in `world` (replaced, deleted
+// or newer), for the intersection with the signature. While the scan is in the bucket of
+// `Type{Union{}}`, keep them all: the visitor below then lets the matches there end that
+// search as `ml_matches` does (`typemap_bottom_search`).
+static int covered_entry_filter(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
+{
+    struct covered_matches_env *closure = container_of(closure0, struct covered_matches_env, match);
+    if (closure0->search_bottom || !covered_entry_active(closure, ml))
+        return 1;
+    size_t min_world = jl_atomic_load_relaxed(&ml->min_world);
+    if (closure->min_world < min_world)
+        closure->min_world = min_world;
+    return 0;
+}
+
+static int covered_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_CANSAFEPOINT
+{
+    struct covered_matches_env *closure = container_of(closure0, struct covered_matches_env, match);
+    if (closure0->search_bottom && covered_entry_active(closure, ml)) {
+        size_t min_world = jl_atomic_load_relaxed(&ml->min_world);
+        if (closure->min_world < min_world)
+            closure->min_world = min_world;
+        typemap_bottom_search(ml, closure0);
+        return 1;
+    }
+    // an entry that the image's compilation did not see, or one not active in `world`,
+    // intersects the signature
+    return 0;
+}
+
+// Whether the methods that `ml_matches` would find for `sig` in the worlds `min_world` to
+// `world` are exactly those that the compilation of the image at linkage blob `image`
+// found: if every method of `mt` that intersects `sig` (as `ml_matches` decides it) in one
+// of these worlds is active in all of them, and is a method of the image, of a dependency
+// of it, or of the sysimage, the newest world in which one of the methods the scan skipped
+// for this was activated (at least `min_world`; those include every method that intersects
+// `sig`, and possibly others), else 0. This is `jl_sig_contributors_world` decided per method
+// instead of per typename: it intersects `sig` with just the methods of other images, of
+// no image, and those not active in `world`, that the scan of `ml_matches` would visit.
+JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world) JL_CANSAFEPOINT
+{
+    if (image == (size_t)-1 || min_world == 0 || min_world > world)
+        return 0;
+    if (world > jl_atomic_load_acquire(&jl_world_counter))
+        return 0;
+    jl_value_t *unw = jl_unwrap_unionall(sig);
+    if (!jl_is_tuple_type(unw) || unw == (jl_value_t*)jl_emptytuple_type || jl_tparam0(unw) == jl_bottom_type)
+        return 0;
+    if (((jl_datatype_t*)unw)->isdispatchtuple && mt->cache) {
+        // a dispatch tuple that `ml_matches` answers from the dispatch cache is a cheaper
+        // lookup than this scan (the same test as there)
+        jl_typemap_entry_t *entry = mt_find_cache_entry(&mt->cache->cache, (jl_datatype_t*)unw, world, jl_cachearg_offset());
+        if (entry && (jl_egal((jl_value_t*)entry->sig, unw) ||
+                      jl_atomic_load_relaxed(&entry->min_world) ==
+                          jl_atomic_load_relaxed(&typemap_entry_linfo(entry)->def.method->primary_world)))
+            return 0;
+    }
+    struct covered_matches_env env = {
+        /* match */ {
+            /* fptr / callback */ covered_matches_visitor,
+            /* sig */ sig,
+            /* vararg type / tparam0 */ sig_vararg_type(sig),
+            /* .search_bottom = */ 0,
+            // an entry no longer active in `min_world` cannot change the matches in these
+            // worlds (`ml_matches` skips it once it has narrowed its range to them)
+            /* .min_valid = */ min_world,
+            /* .max_valid = */ ~(size_t)0,
+            /* .ti = */ NULL,
+            /* .env = */ NULL, // no sparams: only whether the intersection is empty
+            /* .issubty = */ 0,
+            /* .emptiness_only = */ 0, // the same intersection as `ml_matches`
+            /* .entry_filter = */ covered_entry_filter,
+            /* .lazy_env = */ 1,
+        },
+        /* .cover = */ {0},
+        /* .world = */ world,
+        /* .min_world = */ min_world,
+    };
+    JL_GC_PUSH1(&env.match.ti);
+    // the cover reads the world -> image table, which grows with world_counter_lock held (as
+    // during method insertion, a costly intersection in the scan then also holds up method
+    // definitions on other threads)
+    JL_LOCK(&world_counter_lock);
+    int clean = jl_image_cover_try_init(&env.cover, image) &&
+        jl_typemap_intersection_visitor(jl_atomic_load_relaxed(&mt->defs), 0, &env.match);
+    JL_UNLOCK(&world_counter_lock);
+    JL_GC_POP();
+    return clean ? env.min_world : 0;
+}
+
 // ---- ext_backinterferences: the activation records of methods ----
 // During incremental image building, we keep a record of all interferences that get added to other methods
 // against the methods in this new image. When re-activating our methods against our dependencies,

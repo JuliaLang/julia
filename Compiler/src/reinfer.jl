@@ -708,6 +708,17 @@ function sig_contributors_world(@nospecialize(sig), mt::Core.MethodTable, image:
     return ccall(:jl_sig_contributors_world, Csize_t, (Any, Any, Csize_t), sig, mt, image)
 end
 
+# Whether the methods that intersect `sig` in the worlds `minworld` to `world` are all present
+# in those worlds and were present when `image` was precompiled: `sig_contributors_world`
+# decided per method instead of per typename. It skips, without intersecting them, the methods
+# of `image`, of its dependencies and of the sysimage, and intersects `sig` with the others
+# that a lookup would visit.
+function sig_matches_covered(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt)
+    _jl_debug_method_invalidation[] === nothing || return false
+    image == typemax(UInt) && return false
+    return ccall(:jl_sig_matches_covered_world, Csize_t, (Any, Any, Csize_t, UInt, UInt), sig, mt, image, minworld, world) != 0
+end
+
 function promote_mi_to_current(mi::Union{Nothing,MethodInstance}, minworld::UInt, world::UInt)
     if mi isa MethodInstance
         ccall(:jl_promote_mi_to_current, Cvoid, (Any, UInt, UInt), mi, minworld, world)
@@ -881,6 +892,7 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
     empty!(expected)
     mi = nothing
     expected_deleted = false
+    new_isect = false # a method that `image` was not compiled against intersects `sig`
     for j = 1:n
         meth = get_method_from_edge(expecteds[i+j-1])
         push!(expected, meth)
@@ -971,6 +983,7 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                             # falls through to the full lookup.
                             if !newmethod_removed_silently(meth, interference_method, ti, sig, expected)
                                 interference_fast_path_success = false
+                                new_isect = true
                                 break
                             end
                         end
@@ -984,6 +997,21 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                 # All interference sets are covered by expecteds, can return success
                 @assert interference_minworld ≤ world "expected method not present in verification world"
                 return interference_minworld, typemax(UInt)
+            end
+        end
+        # The typename check above is coarse (a typename such as that of `getproperty` has
+        # contributors in hundreds of images): if no method from outside `image`'s
+        # dependencies intersects `sig` at all, the lookup would still find what it found
+        # when `image` was precompiled. That costs a lookup's scan without the
+        # intersections of the methods of the dependencies, the bulk of them.
+        if !possibly_ambiguous && n != 0 && !new_isect
+            minworld = UInt(1)
+            for meth in expected
+                minworld = max(minworld, meth.primary_world)
+            end
+            if sig_matches_covered(sig, Core.methodtable, image, minworld, world)
+                promote_mi_to_current(mi, minworld, world)
+                return minworld, typemax(UInt)
             end
         end
    end

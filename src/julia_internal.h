@@ -1921,6 +1921,8 @@ typedef struct {
 } jl_image_cover_t;
 // Fill `c` for `image`, which is loaded. Valid while world_counter_lock is held.
 void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT;
+// `jl_image_cover_init` if `image` is a loaded package image (which has its dependencies), else 0.
+int jl_image_cover_try_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT;
 // Is the active method `m` of the image, one of its dependencies, or the sysimage? A package
 // image activates all of its methods in a world of its own (their primary world), and
 // the sysimage's are active from `jl_require_world`.
@@ -1940,6 +1942,8 @@ size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_N
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
+// The same decided per method: whether every method intersecting `sig` in the worlds `min_world` to `world` is active in them and of `image`, a dependency of it, or the sysimage (then nonzero).
+JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world) JL_CANSAFEPOINT;
 void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
 // The ext_backinterferences of a method: It is the back direction of `interferences`, computed for external methods during incremental precompile.
 JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NOTSAFEPOINT;
