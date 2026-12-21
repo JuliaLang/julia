@@ -1559,42 +1559,49 @@ function wait_forever()
                 wait()
             end
         catch e
-            if Threads.threadid() == 1 && isa(e, InterruptException) && isempty(Workqueue)
-                # An InterruptException landed on this internal scheduler task while
-                # the thread was idle (it parked here after running a completed task).
-                # N.B.: SIGINT no longer force-throws InterruptException on any
-                # platform (it cancels the ^C episode source instead), so this
-                # branch is reachable only via an explicit user/library throw
-                # (`throwto`, `schedule(..., error=...)`) into a scheduler
-                # task; kept as defense in depth.
-                # Forward it to a task that can observe it: the REPL backend if it is
-                # evaluating user code; nothing at an idle REPL prompt (drop it); the
-                # root task otherwise, e.g. a non-interactive script blocked in wait
-                # (#58689).
-                victim = repl_backend_task()
-                if !(victim isa Task)
-                    at_repl_prompt = @isdefined(active_repl_backend) && active_repl_backend !== nothing
-                    victim = (at_repl_prompt || istaskdone(roottask)) ? nothing : roottask
-                end
-                if victim isa Task
-                    try
-                        throwto(victim, e)
-                    catch
-                        # delivery is best-effort: the victim may have been
-                        # rescheduled concurrently, or a second interrupt may arrive
-                        # while this task is suspended in the switch
-                    end
-                end
-            else
-                local errs = stderr
-                # try to display the failure atomically
-                errio = IOContext(PipeBuffer(), errs::IO)
-                emphasize(errio, "Internal Task ")
-                display_error(errio, current_exceptions())
-                write(errs, errio)
-            end
+            # `invokelatest`, as every blocking operation has edges to this task's body, and
+            # must not be invalidated by new methods of what the error display calls
+            invokelatest(wait_forever_handle_error, e)
         end
     end
+end
+
+function wait_forever_handle_error(@nospecialize e)
+    if Threads.threadid() == 1 && isa(e, InterruptException) && isempty(Workqueue)
+        # An InterruptException landed on this internal scheduler task while
+        # the thread was idle (it parked here after running a completed task).
+        # N.B.: SIGINT no longer force-throws InterruptException on any
+        # platform (it cancels the ^C episode source instead), so this
+        # branch is reachable only via an explicit user/library throw
+        # (`throwto`, `schedule(..., error=...)`) into a scheduler
+        # task; kept as defense in depth.
+        # Forward it to a task that can observe it: the REPL backend if it is
+        # evaluating user code; nothing at an idle REPL prompt (drop it); the
+        # root task otherwise, e.g. a non-interactive script blocked in wait
+        # (#58689).
+        victim = repl_backend_task()
+        if !(victim isa Task)
+            at_repl_prompt = @isdefined(active_repl_backend) && active_repl_backend !== nothing
+            victim = (at_repl_prompt || istaskdone(roottask)) ? nothing : roottask
+        end
+        if victim isa Task
+            try
+                throwto(victim, e)
+            catch
+                # delivery is best-effort: the victim may have been
+                # rescheduled concurrently, or a second interrupt may arrive
+                # while this task is suspended in the switch
+            end
+        end
+    else
+        local errs = stderr
+        # try to display the failure atomically
+        errio = IOContext(PipeBuffer(), errs::IO)
+        emphasize(errio, "Internal Task ")
+        display_error(errio, current_exceptions())
+        write(errs, errio)
+    end
+    return nothing
 end
 
 function _new_sched_task()
