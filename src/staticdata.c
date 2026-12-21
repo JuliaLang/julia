@@ -88,6 +88,7 @@ static arraylist_t object_worklist;  // used to mimic recursion by jl_serialize_
 static eyt_tree_t image_tree;
 typedef struct {
     uintptr_t base;          // base address of the image
+    size_t size;             // its heap holds the objects in (base, base + size]
     jl_module_t *top_mod;    // owning top-level module
     size_t idx;              // range index in image_tree (for serialization)
     int coverage_compatible; // counters support the requested coverage mode
@@ -182,11 +183,65 @@ static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT
     return eyt_tree_nranges(&image_tree);
 }
 
+// Finding the image of an address without searching `image_tree`, which takes about a
+// hundred instructions with a thousand images. The sysimage is recognized by its range,
+// and a package image in the reserved range by the granules it was allocated: every
+// `PKGIMAGE_RANGE_ALIGN` granule of the range belongs to at most one image. Both are set
+// after the image is in `image_tree`, and an address is only answered from them when it
+// lies in that image's range (ranges are disjoint), so the answer is always the tree's.
+static image_metadata_t *sysimage_metadata;
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+#define PKGIMAGE_RANGE_NGRANULES (PKGIMAGE_RANGE_RESERVE / PKGIMAGE_RANGE_ALIGN)
+static _Atomic(image_metadata_t*) pkgimage_granules[PKGIMAGE_RANGE_NGRANULES];
+#endif
+
 static image_metadata_t *external_blob_metadata(jl_value_t *v) JL_NOTSAFEPOINT
 {
     assert((uintptr_t) v % 4 == 0 && "Object not 4-byte aligned!");
-    void *data = eyt_tree_find_data(&image_tree, (uintptr_t)v);
+    uintptr_t addr = (uintptr_t)v;
+    // an image holds the objects in (base, base + size]
+    if (addr - jl_sysimage_start - 1 < jl_sysimage_size)
+        return sysimage_metadata;
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+    uintptr_t off = addr - jl_pkgimage_range_start;
+    if (off < jl_pkgimage_range_size) {
+        image_metadata_t *meta = jl_atomic_load_acquire(&pkgimage_granules[off / PKGIMAGE_RANGE_ALIGN]);
+        if (meta != NULL && addr - meta->base - 1 < meta->size)
+            return meta;
+    }
+#endif
+    void *data = eyt_tree_find_data(&image_tree, addr);
     return data == EYT_NOTFOUND ? NULL : (image_metadata_t*)data;
+}
+
+#ifndef NDEBUG
+// check the shortcuts against the tree
+static image_metadata_t *external_blob_metadata_checked(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = external_blob_metadata(v);
+    void *data = eyt_tree_find_data(&image_tree, (uintptr_t)v);
+    assert(meta == (data == EYT_NOTFOUND ? NULL : (image_metadata_t*)data));
+    return meta;
+}
+#define external_blob_metadata(v) external_blob_metadata_checked(v)
+#endif
+
+// Make `meta`, which is in `image_tree` already, findable without the tree.
+static void image_metadata_publish(image_metadata_t *meta, int is_sysimage) JL_NOTSAFEPOINT
+{
+    if (is_sysimage) {
+        sysimage_metadata = meta; // before jl_sysimage_size enables the check
+        return;
+    }
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+    uintptr_t off = meta->base - jl_pkgimage_range_start;
+    if (meta->size == 0 || off >= jl_pkgimage_range_size || meta->size > jl_pkgimage_range_size - off)
+        return; // not in the reserved range
+    for (uintptr_t g = off / PKGIMAGE_RANGE_ALIGN, last = (off + meta->size - 1) / PKGIMAGE_RANGE_ALIGN; g <= last; g++) {
+        assert(jl_atomic_load_relaxed(&pkgimage_granules[g]) == NULL && "a granule of the package image range was allocated twice");
+        jl_atomic_store_release(&pkgimage_granules[g], meta);
+    }
+#endif
 }
 
 static size_t external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT
@@ -322,7 +377,7 @@ JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t *obj) JL_NOTSAFEPOINT
     assert((uintptr_t) obj % 4 == 0 && "Object not 4-byte aligned!");
     // the `perm` bit marks every permanent object, so it only rules objects out
     uint8_t in_image = jl_astaggedvalue(obj)->bits.perm != 0 &&
-                       eyt_tree_is_in_range(&image_tree, (uintptr_t)obj);
+                       external_blob_metadata(obj) != NULL;
 #ifndef NDEBUG
     if (!jl_astaggedvalue(obj)->bits.perm && eyt_tree_is_in_range(&image_tree, (uintptr_t)obj)) {
         // print enough context to identify the object before aborting
@@ -4585,6 +4640,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     // Also sets up images for protection against garbage collection
     image_metadata_t *meta = (image_metadata_t*)malloc_s(sizeof(image_metadata_t));
     meta->base = (uintptr_t)image_base;
+    meta->size = sizeof_sysimg;
     meta->deps = NULL; // until the blob index is known
     // the sysimage's methods are active by jl_require_world; a package image's
     // are activated by the caller, which records the world
@@ -4616,6 +4672,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         (uintptr_t)image_base + sizeof_sysimg,
         (void*)meta);
     meta->deps = image_deps_new(meta->idx, depmods);
+    image_metadata_publish(meta, !pkg);
     if (!pkg) {
         jl_sysimage_start = (uintptr_t)image_base;
         jl_sysimage_size = sizeof_sysimg;
