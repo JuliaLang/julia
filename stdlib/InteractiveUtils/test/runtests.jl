@@ -1153,9 +1153,8 @@ end
                     module Foo3242
                     function foo()
                         Base.Experimental.@force_compile
-                        foo(1)
+                        Ref(1) # A fresh mutable result prevents constant folding.
                     end
-                    foo(x) = x
                     function bar()
                         Base.Experimental.@force_compile
                         bar(1)
