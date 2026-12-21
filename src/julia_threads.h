@@ -499,7 +499,11 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // source; saved and restored alongside `bound_cancel_token` by exception
     // handlers and the finalizer bracket.
     uint8_t bound_cancel_default;
-    uint8_t pad0[1];
+    // scheduler class (base/partr.jl): 0 stock, 1 a marked root, until its first insert into the
+    // multiqueue after it has started, 2 request work in flight, 3 opted out at the spawn
+    // (`fair=false`), until its first insert into the multiqueue
+    // (the last padding byte of this cache line: the line has no padding left)
+    _Atomic(uint8_t) sched_class;
     // === 64 bytes (cache line)
     uint64_t rngState[JL_RNG_SIZE];
     // flag indicating whether or not to record timing metrics for this task
