@@ -85,6 +85,9 @@ void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name)
             lib_ptr = jl_get_library(jl_string_data(lib_val));
         else if (jl_libdl_dlopen_func != NULL) {
             lib_ptr = jl_unbox_voidpointer(jl_apply_generic(jl_libdl_dlopen_func, &lib_val, 1));
+            if (lib_ptr == NULL)
+                jl_errorf("could not look up symbol \"%s\": its library is linked statically "
+                          "into the image", fname_str);
         } else
             jl_type_error("cglobal/ccall", (jl_value_t*)jl_symbol_type, lib_val);
     }
