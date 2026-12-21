@@ -70,13 +70,14 @@ struct VerifyMethodWorkspace
     minworld::RefValue{UInt}
     maxworld::RefValue{UInt}
     has_ambig::RefValue{Int32}
+    changed::RefValue{Cint}
     lookups::IdDict{Any,VerifyMethodLookup}
     backedge_scratch::IdSet{Any}
 
     function VerifyMethodWorkspace()
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
-            Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0),
+            Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0), RefValue{Cint}(0),
             IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
     end
 end
@@ -713,17 +714,22 @@ end
 # decided per method instead of per typename. It skips, without intersecting them, the methods
 # of `image`, of its dependencies and of the sysimage, and intersects `sig` with the others
 # that a lookup would visit.
-function sig_matches_covered(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt)
-    return sig_matches_covered_world(sig, mt, image, minworld, world) != 0
+function sig_matches_covered(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt,
+                             changed::RefValue{Cint})
+    return sig_matches_covered_world(sig, mt, image, minworld, world, changed) != 0
 end
 
 # `sig_matches_covered`, with the newest world in which a method that the check skipped
 # (one of `image`, of its dependencies or of the sysimage) was activated, at least `minworld`,
-# or 0 if the check fails.
-function sig_matches_covered_world(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt)
+# or 0 if the check fails. If it fails because it met a method that a lookup returns and
+# `image` was not compiled against, it sets `changed[]`: the edge has changed.
+function sig_matches_covered_world(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt,
+                                   changed::RefValue{Cint})
+    changed[] = 0
     _jl_debug_method_invalidation[] === nothing || return UInt(0)
     image == typemax(UInt) && return UInt(0)
-    return ccall(:jl_sig_matches_covered_world, Csize_t, (Any, Any, Csize_t, UInt, UInt), sig, mt, image, minworld, world)
+    return ccall(:jl_sig_matches_covered_or_changed, Csize_t, (Any, Any, Csize_t, UInt, UInt, Ptr{Cint}),
+                 sig, mt, image, minworld, world, changed)
 end
 
 function promote_mi_to_current(mi::Union{Nothing,MethodInstance}, minworld::UInt, world::UInt)
@@ -1023,20 +1029,22 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
             for meth in expected
                 minworld = max(minworld, meth.primary_world)
             end
-            if sig_matches_covered(sig, Core.methodtable, image, minworld, world)
+            if sig_matches_covered(sig, Core.methodtable, image, minworld, world, workspace.changed)
                 promote_mi_to_current(mi, minworld, world)
                 return minworld, typemax(UInt)
             end
+            workspace.changed[] == 0 || return UInt(1), UInt(0)
         elseif !new_isect
             # An empty or ambiguous result is the same too, but a lookup can drop an ambiguous
             # pair of which one was the sole match in an older world: as on the contributors
             # path, date it from the newest of the methods the check skipped. Those include every
             # method that intersects `sig`, and all of them are active from that world on.
-            minworld = sig_matches_covered_world(sig, Core.methodtable, image, get_require_world(), world)
+            minworld = sig_matches_covered_world(sig, Core.methodtable, image, get_require_world(), world, workspace.changed)
             if minworld != 0
                 @assert minworld ≤ world "covered method activated after the verification world"
                 return minworld, typemax(UInt)
             end
+            workspace.changed[] == 0 || return UInt(1), UInt(0)
         end
    end
     # next, compare the current result of ml_matches to the old result
