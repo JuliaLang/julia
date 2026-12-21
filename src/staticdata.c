@@ -332,6 +332,15 @@ void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT
     c->nworlds = world_blobs_len;
 }
 
+int jl_image_cover_try_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = (image_metadata_t*)eyt_tree_range_data(&image_tree, image);
+    if (meta == EYT_NOTFOUND || meta == NULL || meta->deps == NULL)
+        return 0;
+    jl_image_cover_init(c, image);
+    return 1;
+}
+
 size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_NOTSAFEPOINT
 {
     if (!jl_astaggedvalue(v)->bits.perm)
