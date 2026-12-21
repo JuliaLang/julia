@@ -511,7 +511,7 @@ julia> @elapsed sleep(0.3)
 """
 macro elapsed(ex)
     quote
-        Experimental.@force_compile
+        @force_compile
         local t0 = time_ns()
         $(esc(ex))
         (time_ns() -% t0) / 1e9
@@ -528,7 +528,7 @@ function gc_bytes()
 end
 
 @constprop :none function allocated(f, args::Vararg{Any,N}) where {N}
-    Experimental.@force_compile
+    @force_compile
     b0 = Ref{Int64}(0)
     b1 = Ref{Int64}(0)
     Base.gc_bytes(b0)
@@ -539,7 +539,7 @@ end
 only(methods(allocated)).called = 0xff
 
 @constprop :none function allocations(f, args::Vararg{Any,N}) where {N}
-    Experimental.@force_compile
+    @force_compile
     stats = Base.gc_num()
     @noinline f(args...)
     diff = Base.GC_Diff(Base.gc_num(), stats)
@@ -573,13 +573,13 @@ function _gen_allocation_measurer(ex, fname::Symbol)
         end
         pushfirst!(ex.args, GlobalRef(Base, fname))
         return quote
-            Experimental.@force_compile
+            @force_compile
             $(esc(ex))
         end
     elseif fname === :allocated
         # v1.11-compatible implementation
         return quote
-            Experimental.@force_compile
+            @force_compile
             local b0 = Ref{Int64}(0)
             local b1 = Ref{Int64}(0)
             gc_bytes(b0)
@@ -590,7 +590,7 @@ function _gen_allocation_measurer(ex, fname::Symbol)
     else
         @assert fname === :allocations "unexpected fname"
         return quote
-            Experimental.@force_compile
+            @force_compile
             # Note this value is unused, but without it `allocated` and `allocations`
             # are sufficiently different that the compiler can remove allocations here
             # that it cannot remove there, giving inconsistent numbers.
@@ -740,7 +740,7 @@ julia> stats.recompile_time
 """
 macro timed(ex)
     quote
-        Experimental.@force_compile
+        @force_compile
         Threads.lock_profiling(true)
         local lock_conflicts = Threads.LOCK_CONFLICT_COUNT[]
         local stats = gc_num()

@@ -335,6 +335,7 @@ Base.@assume_effects
 Base.@optlevel
 Base.@max_methods
 Base.@compiler_options
+Base.@force_compile
 ```
 
 ## Managing deprecations

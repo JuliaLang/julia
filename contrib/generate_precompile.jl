@@ -223,7 +223,7 @@ end
 write(IOBuffer(), "")
 
 # precompile @time report generation and printing
-@time @eval Base.Experimental.@force_compile
+@time @eval Base.@force_compile
 """
 
 # Runs in a subprocess with stdout/stderr attached to a pty, so that the traced

@@ -125,6 +125,7 @@ public
     @compiler_options,
     @constprop,
     @cpu_supports,
+    @force_compile,
     @locals,
     @max_methods,
     @optlevel,

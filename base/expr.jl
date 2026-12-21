@@ -1200,6 +1200,34 @@ macro compiler_options(args...)
 end
 
 """
+    Base.@force_compile
+
+Force compilation of the block or function (Julia's built-in interpreter is blocked from executing it).
+
+# Examples
+
+```
+julia> occursin("interpreter", string(stacktrace(begin
+           # with forced compilation
+           Base.@force_compile
+           backtrace()
+       end, true)))
+false
+
+julia> occursin("interpreter", string(stacktrace(begin
+           # without forced compilation
+           backtrace()
+       end, true)))
+true
+```
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15 this macro is only available as `Base.Experimental.@force_compile`,
+    a name that keeps working.
+"""
+macro force_compile() Expr(:meta, :force_compile) end
+
+"""
     @propagate_inbounds
 
 Tells the compiler to inline a function while retaining the caller's inbounds context.

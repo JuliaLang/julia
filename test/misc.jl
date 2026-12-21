@@ -2008,7 +2008,8 @@ if !Sys.iswindows() && !running_under_rr()
 end
 
 @testset "compiler option macros are public in Base" begin
-    for name in (Symbol("@optlevel"), Symbol("@max_methods"), Symbol("@compiler_options"))
+    for name in (Symbol("@optlevel"), Symbol("@max_methods"), Symbol("@compiler_options"),
+                 Symbol("@force_compile"))
         @test Base.ispublic(Base, name)
         @test getglobal(Base.Experimental, name) === getglobal(Base, name)
     end

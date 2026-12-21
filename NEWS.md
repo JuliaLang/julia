@@ -118,7 +118,7 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
-* The macros `@optlevel`, `@max_methods` and `@compiler_options` are no longer experimental and
+* The macros `@optlevel`, `@max_methods`, `@compiler_options` and `@force_compile` are no longer experimental and
   are now public in `Base`. The names in `Base.Experimental` keep working.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
