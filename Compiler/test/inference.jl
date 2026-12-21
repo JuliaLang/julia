@@ -9301,4 +9301,34 @@ let interp = Compiler.NativeInterpreter(), T = Base.RefValue{Float64}
     @test x[] === 3.5
 end
 
+# Unannotated forwarders returning the result of the invoke (#65926).
+struct Backend65926 end
+struct Alloc65926 end
+@noinline function kernel65926!(C, A, p, flag, backend, allocator)
+    C[p[1]] += flag ? -A[p[2]] : A[p[2]]
+    return C
+end
+forward65926!(C, A, p, flag) = forward65926!(C, A, p, flag, Backend65926())
+forward65926!(C, A, p, flag, b) = forward65926!(C, A, p, flag, b, Alloc65926())
+forward65926!(C, A, p, flag, b, a) = kernel65926!(C, A, p, flag, b, a)
+warm65926!(C, A) = forward65926!(C, A, (1, 2), false)
+caller65926!(C, A) = forward65926!(C, A, (1, 2), false)
+let interp = Compiler.NativeInterpreter(), T = Vector{Int}
+    # Measure a fresh caller after ordinary inference has cached the callees.
+    code_typed(warm65926!, (T, T))
+    src, rt = only(code_typed(caller65926!, (T, T); interp))
+    @test rt === T
+    @test Meta.isexpr(src.code[1], :invoke)
+    @test src.code[1].args[5] === (1, 2)
+    @test src.code[1].args[6] === false
+    @test src.code[2] === ReturnNode(SSAValue(1))
+    @test !any(Compiler.get_inference_cache(interp).results) do entry
+        entry isa Compiler.LocalInferenceResult && entry.result.linfo.def in methods(forward65926!) &&
+            entry.result.overridden_by_const !== nothing
+    end
+    C = [1, 2]
+    @test caller65926!(C, [3, 4]) === C
+    @test C == [5, 2]
+end
+
 end # module inference

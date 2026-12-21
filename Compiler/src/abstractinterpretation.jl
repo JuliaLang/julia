@@ -1474,22 +1474,22 @@ function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInf
     return SimpleArgtypes(arginfo.argtypes)
 end
 
-# An inline wrapper can pass constants straight through to a non-inlined call.
-# If the call's result is unused and the wrapper returns an unrefined argument,
-# inlining already substitutes the constants without re-inferring the wrapper.
+# Inlining an already optimized wrapper can substitute constants directly into
+# a single invoke. Also consider wrappers returning the invoke result when
+# its concrete type matches that of a forwarded runtime operand.
 function forwards_constants(interp::NativeInterpreter, mi::MethodInstance,
                             result::MethodCallResult, argtypes::Vector{Any}, overridden::BitVector)
     method = mi.def::Method
-    is_declared_inline(method) && !method.isva || return false
+    !is_declared_noinline(method) && !method.isva || return false
     rt = result.rt
     rt isa DataType && isconcretetype(rt) || return false
-    # Avoid decompressing IR when the wrapper cannot return an argument unchanged.
+    # Check for a matching operand type before decompressing IR.
     any(@nospecialize(x)->x === rt, argtypes) || return false
     argtypes[1] isa Const && !force_const_prop(interp, argtypes[1].val, method) || return false
     edge = result.edge
     edge isa CodeInstance && get_ci_mi(edge) === mi || return false
     src = ci_get_source(interp, edge)
-    src isa CodeInfo && src.nargs == length(argtypes) || return false
+    src isa CodeInfo && is_inlineable(src) && src.nargs == length(argtypes) || return false
     # Folding a branch can leave empty statement slots before the invoke.
     pc = 1
     while pc <= length(src.code) && src.code[pc] === nothing
@@ -1497,12 +1497,22 @@ function forwards_constants(interp::NativeInterpreter, mi::MethodInstance,
     end
     pc + 1 == length(src.code) || return false
     call, ret = src.code[pc], src.code[pc+1]
-    isa(ret, ReturnNode) && isdefined(ret, :val) && isa(ret.val, Argument) || return false
-    idx = ret.val.n
-    !overridden[idx] && argtypes[idx] === rt || return false
+    isa(ret, ReturnNode) && isdefined(ret, :val) || return false
+    if isa(ret.val, Argument)
+        is_declared_inline(method) || return false
+        idx = ret.val.n
+        !overridden[idx] && argtypes[idx] === rt || return false
+    elseif isa(ret.val, SSAValue) && ret.val.id == pc
+        idx = findfirst(i -> !overridden[i] && argtypes[i] === rt, 2:length(argtypes))
+        idx === nothing && return false
+        idx += 1
+    else
+        return false
+    end
     isexpr(call, :invoke) && call.args[1] isa CodeInstance || return false
     target = get_ci_mi(call.args[1]).def
-    target isa Method && is_declared_noinline(target) && !is_aggressive_constprop(target) || return false
+    target isa Method && !is_aggressive_constprop(target) && !is_declared_inline(target) || return false
+    (isa(ret.val, SSAValue) || is_declared_noinline(target)) || return false
     is_stmt_inline(src.ssaflags[pc]) && return false
     # Require a runtime operand as well, so the kernel is not a constant call.
     # Every refined argument must be a literal passed directly to the kernel.
@@ -1568,7 +1578,7 @@ function const_prop_call(interp::AbstractInterpreter,
     end
     if interp isa NativeInterpreter && concrete_eval_result === nothing &&
        forwards_constants(interp, mi, result, argtypes, overridden_by_const)
-        add_remark!(interp, sv, "[constprop] Constants forwarded to a non-inlined call")
+        add_remark!(interp, sv, "[constprop] Constants forwarded to a single invoke")
         return nothing
     end
     # perform fresh constant prop'
