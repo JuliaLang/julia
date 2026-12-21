@@ -28,6 +28,10 @@ Language changes
 Compiler/Runtime improvements
 -----------------------------
 
+* On macOS, Julia now maps package images directly to speed up package loading.
+  Julia's backtraces and profiler still work by default. To see package code in
+  LLDB, Instruments or macOS crash reports, set `JULIA_PKGIMAGE_DLOPEN=1` before
+  starting Julia ([#65219]).
 * After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
@@ -47,6 +51,8 @@ Command-line option changes
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* The experimental `--trim` option has been removed. Existing trim support is still available
+  via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 
 Multi-threading changes
 -----------------------
@@ -81,8 +87,8 @@ Build system changes
   binary dependencies, now come from the system libm, so their results can differ slightly.
   `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
 * The build system now produces a split image (introduced in [#61649]) by default.  Binary
-  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and `lib/julia/sys.ji`,
-  which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
   the old behavior ([#64840]).
 
 New library functions
@@ -97,6 +103,9 @@ New library functions
 New library features
 --------------------
 
+* Unary `+` on an `AbstractArray` now applies `+` elementwise, like unary `-`
+  does, so `+view(Bool[1, 0], :)` returns an `Int` array rather than the same
+  object ([#58295]).
 * An unquoted `*`, `?` or `[` in a command literal makes a glob, which expands to the matching
   paths when the command is created. Julia calls a `glob` function provided by a package,
   such as Glob.jl, to match the pattern, so globbing works after `using Glob` ([#20401]).

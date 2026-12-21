@@ -1466,6 +1466,30 @@ void jl_cache_type_(jl_datatype_t *type)
     }
 }
 
+// Insert a type whose key no cached type has, without comparing it to the
+// cached ones: a comparison may compute a lazy supertype, and so instantiate
+// (and cache) types
+void jl_cache_new_type_(jl_datatype_t *type)
+{
+    JL_TIMING(TYPE_CACHE_INSERT, TYPE_CACHE_INSERT);
+    assert(is_cacheable(type));
+    jl_value_t **key = jl_svec_data(type->parameters);
+    int n = jl_svec_len(type->parameters);
+    unsigned hv = typekey_hash(type->name, key, n, 0);
+    if (hv) {
+        assert(hv == type->hash);
+        cache_insert_type_set(type, hv);
+    }
+    else {
+        jl_svec_t *cache = jl_atomic_load_relaxed(&type->name->linearcache);
+        size_t i, l = jl_svec_len(cache);
+        for (i = 0; i < l; i++)
+            if (jl_svecref(cache, i) == jl_nothing)
+                break;
+        cache_insert_type_linear(type, i);
+    }
+}
+
 jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type)
 {
     assert(is_cacheable(type));
@@ -3339,7 +3363,7 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
         ptrhash_put(&region->pending, ndt, region_encode(low < level ? low : level));
     typecache_stack = stack;
     typecache_region = region;
-    int done = 0;
+    volatile int done = 0;
     JL_TRY {
         res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, 1, defer);
         arraylist_pop(&region->frames);

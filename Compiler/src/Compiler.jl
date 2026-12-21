@@ -78,7 +78,7 @@ using Base
 using Base.Order
 
 import Base: ==, _topmod, append!, convert, copy, copy!, findall, first, get, get!,
-    getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world,
+    getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world, merge,
     min_world, popfirst!, push!, resize!, setindex!, size, intersect
 
 # Needs to match UUID defined in Project.toml
@@ -192,6 +192,7 @@ include("typeinfer.jl")
 include("optimize.jl")
 
 include("bootstrap.jl")
+include("linkpolicy.jl")
 include("precompile.jl")
 include("reflection_interface.jl")
 include("opaque_closure.jl")
@@ -214,14 +215,8 @@ if isdefined(Base, :end_base_include)
     include(TrimVerifier, "verifytrim.jl")
 else
     function load_irshow!()
-        Base.delete_method(Base.which(verify_typeinf_trim, (IO, Vector{Any}, Bool)),)
         include(IRShow, "ssair/show.jl")
         include(TrimVerifier, "verifytrim.jl")
-    end
-    function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
-        # stub implementation
-        msg = "--trim verifier not defined"
-        onlywarn ? println(io, msg) : error(msg)
     end
     # During bootstrap, skip including these files and defer to base/show.jl to include it later
 end

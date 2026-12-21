@@ -83,7 +83,6 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
-#ifdef _OS_DARWIN_
     jl_task_t *ct = jl_get_current_task();
     if (ct != NULL && ct->ptls) {
         if (sr == NULL)
@@ -92,7 +91,6 @@ JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
         if (sr == NULL)
             return;
     }
-#endif
     pthread_setspecific(jl_safe_restore_key, (void*)sr);
 }
 #endif
@@ -187,6 +185,9 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
     SAVE_ERRNO;
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct->ptls)
+        ct->ptls->safe_restore = sr;
     TlsSetValue(jl_safe_restore_key, (void*)sr);
     LOAD_ERRNO;
 }
@@ -483,7 +484,7 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     jl_fence();
     uv_mutex_unlock(&tls_lock);
 
-#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND)
+#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
     // ensures libunwind TLS space for this thread is allocated eagerly
     // to make unwinding async-signal-safe even when using thread local caches.
     unw_tls_ensure_func jl_unw_ensure_tls = NULL;

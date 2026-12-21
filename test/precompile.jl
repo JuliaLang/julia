@@ -2171,8 +2171,8 @@ precompile_test_harness("PkgCacheInspector") do load_path
     end
 
     if ocachefile !== nothing
-        sv = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Any, Cint, Cstring, Cint),
-            ocachefile, depmods, #=completeinfo=#true, "PCI", false)
+        sv = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Cstring, Any, Cint, Cstring, Cint),
+            ocachefile, cachefile, depmods, #=completeinfo=#true, "PCI", false)
     else
         sv = ccall(:jl_restore_incremental, Any, (Cstring, Any, Cint, Cstring),
             cachefile, depmods, #=completeinfo=#true, "PCI")
@@ -2354,6 +2354,42 @@ let exename = `$(Base.julia_cmd()) --startup-file=no`
             $body
             """
         return readchomp(`$exename -e $code`)
+    end
+end
+
+# A checksum mismatch must unload the stale native image so Julia can load
+# the recompiled image at the same path.
+precompile_test_harness("mismatched native image") do load_path
+    name = "MismatchedNativeImage"
+    source = joinpath(load_path, "$name.jl")
+    write(source, "module $name\nf() = 1\nprecompile(f, ())\nend\n")
+    _, ofile = Base.compilecache(Base.PkgId(name))
+    ofile === nothing && return # no native code in this configuration
+    old_image = joinpath(load_path, "old-image")
+    cp(ofile, old_image)
+    write(source, "module $name\nf() = 2\nprecompile(f, ())\nend\n")
+    ji, ofile = Base.compilecache(Base.PkgId(name))
+    cp(old_image, ofile; force=true)
+
+    listed = """
+        using Libdl
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(DEPOT_PATH[1])))
+        using $name
+        images = filter(endswith("." * Libdl.dlext), readdir($(repr(dirname(ji))); join=true))
+        print($name.f(), " ", any(image -> any(path -> samefile(path, image), Libdl.dllist()), images))
+        """
+    julia = `$(Base.julia_cmd()) --startup-file=no`
+    check_mismatch = """
+        err = ccall(:jl_restore_package_image_from_file, Any, (Cstring, Cstring, Any, Cint, Cstring, Cint),
+                    $(repr(ofile)), $(repr(ji)), Any[], false, $(repr(name)), false)
+        print(err isa ErrorException && occursin("checksum mismatch", err.msg), " ")
+        """ * listed
+    out = readchomp(addenv(`$julia -e $check_mismatch`, "JULIA_PKGIMAGE_DLOPEN" => "0"))
+    # dyld does not list the package images that Julia maps itself on macOS
+    @test out == "true 2 $(!Sys.isapple())"
+    if Sys.isapple()
+        @test readchomp(addenv(`$julia -e $listed`, "JULIA_PKGIMAGE_DLOPEN" => "1")) == "2 true"
     end
 end
 
@@ -5640,6 +5676,61 @@ precompile_test_harness("pkgimage type cache dedup") do dir
     end
 end
 
+precompile_test_harness("pkgimage types with a new parameter are cached before they are compared") do dir
+    # Caching `X` compares it with the cached arrays of unions, which computes the
+    # supertype of `Matrix{W}` and so instantiates `Y`: it must find the image's.
+    write(joinpath(dir, "NewParamSuper.jl"),
+          """
+          module NewParamSuper
+              struct W end
+              const X = Vector{Union{Nothing, Matrix{W}}}
+              const Y = DenseMatrix{W}
+              const Z = AbstractMatrix{W}
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewParamSuper"))
+    @eval using NewParamSuper
+    invokelatest() do
+        W = NewParamSuper.W
+        # `===` compares types by name and parameters
+        same(a, b) = pointer_from_objref(a) == pointer_from_objref(b)
+        @test same(supertype(Matrix{W}), NewParamSuper.Y)
+        @test same(DenseMatrix{W}, NewParamSuper.Y)
+        @test same(supertype(NewParamSuper.Y), NewParamSuper.Z)
+        @test same(AbstractMatrix{W}, NewParamSuper.Z)
+    end
+end
+
+precompile_test_harness("pkgimage types with a new parameter are cached after the uniquing loop") do dir
+    # Until the uniquing loop is done, the parameters of `F1` and `F2` may reach
+    # image copies of types, so the lookups of `K1`, `K2` and `K3` in that loop
+    # must not find them in the cache to compare with.
+    write(joinpath(dir, "NewParamUnion.jl"),
+          """
+          module NewParamUnion
+              struct W end
+              struct P{T} end
+              const F1 = Pair{Union{Missing, P{Tuple{Int8,UInt16}}}, W}
+              const F2 = Pair{Union{Missing, Vector{P{Int8}}}, W}
+              const K1 = Pair{Union{Missing, Tuple{Int16,UInt8}}, Tuple{Int8,UInt16}}
+              const K2 = Pair{Union{Nothing, Vector{Tuple{Int8,UInt16}}}, Int}
+              const K3 = Pair{Union{Missing, Vector{Tuple{UInt8,UInt16}}}, Vector{Tuple{Int8,UInt16}}}
+              f(x::Pair{Union{Missing, Vector{Tuple{Int8,UInt16}}}, W}) = 1
+          end
+          """)
+    Base.compilecache(Base.PkgId("NewParamUnion"))
+    @eval using NewParamUnion
+    invokelatest() do
+        M = NewParamUnion
+        same(a, b) = pointer_from_objref(a) == pointer_from_objref(b)
+        @test same(M.F1, Pair{Union{Missing, M.P{Tuple{Int8,UInt16}}}, M.W})
+        @test same(M.F2, Pair{Union{Missing, Vector{M.P{Int8}}}, M.W})
+        @test same(M.K1, Pair{Union{Missing, Tuple{Int16,UInt8}}, Tuple{Int8,UInt16}})
+        @test same(M.K2, Pair{Union{Nothing, Vector{Tuple{Int8,UInt16}}}, Int})
+        @test same(M.K3, Pair{Union{Missing, Vector{Tuple{UInt8,UInt16}}}, Vector{Tuple{Int8,UInt16}}})
+    end
+end
+
 precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     # An existing instantiation whose supertype, unset in the image it came from, was
     # never computed must be reused even though another image brings that supertype
@@ -6533,6 +6624,36 @@ end
     end
 end
 
+# Issue #65862
+@testset "non-boolean JULIA_PRECOMP_REPORT_TIMING" begin
+    mkdepottempdir() do depot
+        project_path = joinpath(depot, "TimingEnvPkg")
+        mkpath(joinpath(project_path, "src"))
+        write(joinpath(project_path, "Project.toml"), """
+            name = "TimingEnvPkg"
+            uuid = "d4000000-0000-0000-0000-000000000002"
+            version = "0.1.0"
+            """)
+        write(joinpath(project_path, "src", "TimingEnvPkg.jl"), """
+            module TimingEnvPkg
+            f(x) = x + 1
+            end
+            """)
+        script = """Base.compilecache(Base.identify_package("TimingEnvPkg"))"""
+        for (val, marker) in (("maybe", false), ("0", false), ("1", true))
+            rm(joinpath(depot, "compiled"); force=true, recursive=true)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`,
+                         "JULIA_DEPOT_PATH" => depot, "JULIA_PRECOMP_REPORT_TIMING" => val)
+            err = IOBuffer()
+            p = run(pipeline(ignorestatus(cmd); stdout=devnull, stderr=err))
+            output = String(take!(err))
+            @test success(p)
+            @test !occursin("non-boolean (Nothing)", output)
+            @test occursin(Base.PRECOMPILE_VERBOSE_TIMING_MARKER, output) == marker
+        end
+    end
+end
+
 @testset "jl_set_newly_inferred rejects a typed vector" begin
     @test_throws TypeError ccall(:jl_set_newly_inferred, Cvoid, (Any,), Core.CodeInstance[])
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), Any[])
@@ -6816,7 +6937,29 @@ precompile_test_harness("@ccallable name conflicts") do load_path
         mktempdir() do dir
             cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
             if output_o
-                cmd = `$cmd --experimental --trim=unsafe --strip-ir --strip-metadata --output-o $(joinpath(dir, "out.o"))`
+                o_file = joinpath(dir, "out.o")
+                cmd = `$cmd --strip-ir --strip-metadata --output-o $o_file`
+                # write a trimmed image, as a build script does
+                script *= """
+                    const Compiler = Base.Compiler
+                    function build()
+                    Compiler.wait_for_other_tasks()
+                    code = try
+                        Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                        compile_all = false)
+                    catch e
+                        e isa Compiler.CCallableConflict || rethrow()
+                        println(stderr, e.msg)
+                        exit(1)
+                    end
+                    native = Compiler.create_native(code; use_method_roots = false)
+                    Base.__finish_build()
+                    heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                                   strip_metadata = true)
+                    Compiler.write_image!(heap, native; o = $(repr(o_file)))
+                    end
+                    var"#__write_compiler_output__#" = build
+                    """
             end
             cmd = addenv(`$cmd -e $script`,
                          "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
@@ -6909,7 +7052,6 @@ function _libm_write_checks(dir, image, cases)
     write(checks, """
         using LibmImage, Libdl
         image = $(repr(image))
-        @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded: " * image
 
         function check_entry(operation, types)
             signature = Tuple{typeof(operation), types...}
@@ -7078,7 +7220,6 @@ end
             built && length(images) == 1 || return
             checks = joinpath(dir, "check-rint.jl")
             write(checks, "using RintImage, Libdl\nimage = " * repr(only(images)) * "\n" * raw"""
-                @assert any(path -> samefile(path, image), Libdl.dllist()) "Package image was not loaded"
                 for operation in (RintImage.intrinsic, RintImage.libcall), T in (Float32, Float64)
                     signature = Tuple{typeof(operation), T}
                     instance = only(mi for mi in Base.specializations(which(operation, (T,)))

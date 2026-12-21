@@ -1599,8 +1599,8 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
         sv = try
             if ocachepath !== nothing
                 @debug "Loading object cache file $ocachepath for $(repr(MIME"text/plain"(), pkg))"
-                ccall(:jl_restore_package_image_from_file, Any, (Cstring, Any, Cint, Cstring, Cint),
-                    ocachepath, depmods, #=completeinfo=#false, pkg.name, ignore_native)
+                ccall(:jl_restore_package_image_from_file, Any, (Cstring, Cstring, Any, Cint, Cstring, Cint),
+                    ocachepath, path, depmods, #=completeinfo=#false, pkg.name, ignore_native)
             else
                 @debug "Loading cache file $path for $(repr(MIME"text/plain"(), pkg))"
                 ccall(:jl_restore_incremental, Any, (Cstring, Any, Cint, Cstring),
@@ -3902,7 +3902,7 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
         t_include_end = time_ns()
         cumulative_compile_timing(false)
         _precompile_track_dep_load[] = false
-        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false)
+        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
             println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
                     " include_ns=", t_include_end -% t_include_start,
                     " deps_ns=", _precompile_dep_load_ns[],

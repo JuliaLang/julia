@@ -153,10 +153,31 @@ static void normalize_foreignsymbol(jl_expr_t *e, jl_module_t *module, const cha
     }
 }
 
+static void check_foreign_id(jl_value_t *meta, size_t len)
+{
+    JL_TYPECHK(ccall/cglobal metadata, simplevector, meta);
+    if (jl_svec_len(meta) != len)
+        jl_error("invalid ccall/cglobal metadata length");
+    jl_value_t *owner = jl_svecref(meta, 0);
+    if (!jl_is_method(owner) && !jl_is_method_instance(owner))
+        jl_type_error("ccall/cglobal ID owner", (jl_value_t*)jl_method_type, owner);
+    JL_TYPECHK(ccall/cglobal ID, long, jl_svecref(meta, 1));
+}
+
+static jl_value_t *foreign_id_metadata(jl_value_t *owner, size_t k, jl_value_t *cc) JL_CANSAFEPOINT
+{
+    jl_value_t *meta = jl_box_long(k);
+    JL_GC_PUSH1(&meta);
+    meta = (jl_value_t*)(cc ? jl_svec3(owner, meta, cc) : jl_svec2(owner, meta));
+    meta = jl_new_struct(jl_quotenode_type, meta);
+    JL_GC_POP();
+    return meta;
+}
+
 // Resolve references to non-locally-defined variables to become references to global
 // variables in `module` (unless the rvalue is one of the type parameters in `sparam_vals`).
-static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *module, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
-                                              int binding_effects) JL_CANSAFEPOINT
+static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *module, jl_svec_t *sparam_vals,
+                                              jl_value_t *foreign_id_owner, size_t *foreign_id_k) JL_CANSAFEPOINT
 {
     if (jl_is_symbol(expr)) {
         jl_errorf("Found raw symbol %s in code returned from lowering. Expected all symbols to have been resolved to GlobalRef or slots.",
@@ -170,10 +191,10 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     jl_expr_t *e = (jl_expr_t*)expr;
     // These exprs are not fully linearized
     if (e->head == jl_assign_sym) {
-        jl_exprargset(e, 1, resolve_definition_effects(jl_exprarg(e, 1), module, sparam_vals, binding_edge, binding_effects));
+        jl_exprargset(e, 1, resolve_definition_effects(jl_exprarg(e, 1), module, sparam_vals, foreign_id_owner, foreign_id_k));
         return expr;
     } else if (e->head == jl_new_opaque_closure_sym) {
-        jl_exprargset(e, 4, resolve_definition_effects(jl_exprarg(e, 4), module, sparam_vals, binding_edge, binding_effects));
+        jl_exprargset(e, 4, resolve_definition_effects(jl_exprarg(e, 4), module, sparam_vals, foreign_id_owner, foreign_id_k));
         return expr;
     }
     size_t nargs = jl_array_nrows(e->args);
@@ -238,7 +259,7 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         return expr;
     }
     if (e->head == jl_foreigncall_sym) {
-        JL_NARGSV(ccall method definition, 5); // (target, rt, at, nreq, (cc, effects, gc_safe))
+        JL_NARGSV(ccall method definition, 5); // (target, rt, at, nreq, cc or svec(owner, k, cc))
         jl_task_t *ct = jl_current_task;
         normalize_foreignsymbol(e, module, "ccall");
         jl_value_t *rt = jl_exprarg(e, 1);
@@ -271,6 +292,11 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         JL_TYPECHK(ccall method definition, long, jl_exprarg(e, 3));
         JL_TYPECHK(ccall method definition, quotenode, jl_exprarg(e, 4));
         jl_value_t *cc = jl_quotenode_value(jl_exprarg(e, 4));
+        int has_id = jl_is_svec(cc);
+        if (has_id) {
+            check_foreign_id(cc, 3);
+            cc = jl_svecref(cc, 2);
+        }
         if (!jl_is_symbol(cc)) {
             JL_TYPECHK(ccall method definition, tuple, cc);
             if (jl_nfields(cc) < 3 || jl_nfields(cc) > 4) {
@@ -282,10 +308,22 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
             for (size_t i = 2; i < (size_t)jl_nfields(cc); i++)
                 JL_TYPECHK(ccall method definition, bool, jl_get_nth_field(cc, i));
         }
+        if (foreign_id_owner && !has_id)
+            jl_exprargset(e, 4, foreign_id_metadata(foreign_id_owner, ++*foreign_id_k, cc));
     }
     if (e->head == jl_foreignglobal_sym) {
-        JL_NARGS(cglobal method definition, 1, 1); // (target)
+        JL_NARGS(cglobal method definition, 1, 2); // (target[, id])
+        if (nargs == 2) {
+            JL_TYPECHK(cglobal method definition, quotenode, jl_exprarg(e, 1));
+            check_foreign_id(jl_quotenode_value(jl_exprarg(e, 1)), 2);
+        }
         normalize_foreignsymbol(e, module, "cglobal");
+        if (foreign_id_owner && nargs == 1) {
+            jl_value_t *meta = foreign_id_metadata(foreign_id_owner, ++*foreign_id_k, NULL);
+            JL_GC_PUSH1(&meta);
+            jl_array_ptr_1d_push(e->args, meta);
+            JL_GC_POP();
+        }
     }
     if (e->head == jl_call_sym && nargs > 0 &&
             jl_is_globalref(jl_exprarg(e, 0))) {
@@ -317,14 +355,21 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     return expr;
 }
 
-JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
-                              int binding_effects)
+static void resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals,
+                                             jl_value_t *foreign_id_owner) JL_CANSAFEPOINT
 {
+    size_t foreign_id_k = 0;
     size_t i, l = jl_array_nrows(stmts);
     for (i = 0; i < l; i++) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
-        jl_array_ptr_set(stmts, i, resolve_definition_effects(stmt, m, sparam_vals, binding_edge, binding_effects));
+        jl_array_ptr_set(stmts, i, resolve_definition_effects(stmt, m, sparam_vals, foreign_id_owner, &foreign_id_k));
     }
+}
+
+JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
+                              int binding_effects)
+{
+    resolve_definition_effects_in_ir(stmts, m, sparam_vals, NULL);
 }
 
 static jl_value_t *expr_arg1(jl_value_t *expr) {
@@ -823,7 +868,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         }
         func = (jl_code_info_t*)ex;
         jl_array_t *stmts = (jl_array_t*)func->code;
-        jl_resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, NULL, 1);
+        resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, (jl_value_t*)mi);
         ex = NULL;
 
         // If this generated function has an opaque closure, cache it for
@@ -960,11 +1005,13 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
     m->purity.bits = src->purity.bits;
 
     jl_array_t *copy = NULL;
+    jl_value_t *stmt_copy = NULL;
     jl_svec_t *sparam_vars = jl_outer_unionall_vars(m->sig);
-    JL_GC_PUSH3(&copy, &sparam_vars, &src);
+    JL_GC_PUSH4(&copy, &stmt_copy, &sparam_vars, &src);
     assert(jl_typetagis(src->code, jl_array_any_type));
     jl_array_t *stmts = (jl_array_t*)src->code;
     size_t i, n = jl_array_nrows(stmts);
+    size_t foreign_id_k = 0;
     copy = jl_alloc_vec_any(n);
     for (i = 0; i < n; i++) {
         jl_value_t *st = jl_array_ptr_ref(stmts, i);
@@ -1035,7 +1082,14 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
             }
         }
         else {
-            st = resolve_definition_effects(st, m->module, sparam_vars, (jl_value_t*)m, 1);
+            jl_value_t *rhs = jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_assign_sym ? jl_exprarg(st, 1) : st;
+            if (jl_is_expr(rhs) && (((jl_expr_t*)rhs)->head == jl_foreigncall_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_foreignglobal_sym)) {
+                // `src` can be installed in several methods (e.g. by a loop): copy before adding an ID
+                stmt_copy = jl_copy_ast(st);
+                st = stmt_copy;
+            }
+            st = resolve_definition_effects(st, m->module, sparam_vars, (jl_value_t*)m, &foreign_id_k);
         }
         jl_array_ptr_set(copy, i, st);
     }

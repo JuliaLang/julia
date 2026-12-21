@@ -169,6 +169,7 @@ end
     run_gctest("gc/linkedlist.jl")
     run_gctest("gc/objarray.jl")
     run_gctest("gc/chunks.jl")
+    run_gctest("gc/old_array_chunks.jl")
     run_gctest("gc/copyto.jl")
 end
 
@@ -308,6 +309,17 @@ end
     cmd = `$(Base.julia_cmd()) --depwarn=error --startup-file=no --gc-sweep-always-full -e $prog`
     @test success(cmd)
 end
+end
+
+# The only pointer of an element is more than a batch of the array scan into it on 32-bit.
+struct FarPointerElem
+    pad::NTuple{8000,Int32}
+    p::Any
+end
+@testset "old array of elements with a far pointer" begin
+    a = Vector{FarPointerElem}(undef, 4)
+    GC.gc(true); GC.gc(true); GC.gc(true)
+    @test length(a) == 4
 end
 
 @testset "Base.GC docstrings" begin

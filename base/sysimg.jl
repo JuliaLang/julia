@@ -71,7 +71,6 @@ isfile("userimg.jl") && error("""
     system image with `julia --sysimage <image> --output-o <file> <script>`.""")
 
 Base.__init_build()
-atexit(Base.__uninit_build)
 
 # load some stdlib packages but don't put their names in Main
 let
@@ -79,7 +78,8 @@ let
     # Run with the `--exclude-jlls` option to filter out all JLL packages
     if isdefined(Base.BuildSettings, :INCLUDE_STDLIBS)
         # e.g. INCLUDE_STDLIBS = "FileWatching,Libdl,Artifacts,SHA,Sockets,LinearAlgebra,Random"
-        stdlibs = Symbol.(split(Base.BuildSettings.INCLUDE_STDLIBS, ","))
+        include_stdlibs = Base.BuildSettings.INCLUDE_STDLIBS
+        stdlibs = isempty(include_stdlibs) ? Symbol[] : Symbol.(split(include_stdlibs, ","))
     else
         # TODO: this is included for compatibility with PackageCompiler, which looks for it.
         # This should eventually be removed so we only use `BuildSettings`.

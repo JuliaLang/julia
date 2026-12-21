@@ -3,8 +3,8 @@
 LIBGIT2_JLL_NAME := LibGit2
 
 ## source build
-LIBGIT2_BRANCH=v1.9.7
-LIBGIT2_SHA1=49e408b3208bc3093757a1c2db938d3590f3f412
+LIBGIT2_BRANCH=v1.9.8
+LIBGIT2_SHA1=22ebbe6b04048de51b74d4735de48503f9f3a7b6
 
 ## Other deps
 # Specify the version of the Mozilla CA Certificate Store to obtain.

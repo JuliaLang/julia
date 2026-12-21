@@ -57,7 +57,7 @@ struct debug_link_info {
 };
 }  // anonymous namespace
 
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || (defined(_OS_DARWIN_) && defined(LLVM_SHLIB)))
+#ifndef _OS_WINDOWS_
 extern "C" {
     JL_DLLIMPORT extern void __register_frame(void*) JL_NOTSAFEPOINT;
     JL_DLLIMPORT extern void __deregister_frame(void*) JL_NOTSAFEPOINT;
@@ -128,6 +128,57 @@ void JITDebugInfoRegistry::add_image_info(image_info_t info) {
     (**this->image_info)[info.base] = info;
 }
 
+
+// Sort the function pointers of an image in place, so that they can be binary searched.
+static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSAFEPOINT
+{
+    jl_image_fptrs_t &fptrs = image.fptrs;
+    size_t n = image.fvars_n;
+    std::vector<std::pair<void *, uint32_t>> sorted(n);
+    for (size_t i = 0; i < n; i++)
+        sorted[i] = {fptrs.ptrs[i], (uint32_t)i};
+    llvm::sort(sorted);
+    std::vector<jl_code_instance_t *> cinsts(image.fvars_cinst, image.fvars_cinst + n);
+    std::vector<uint32_t> new_idxs(n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t old_idx = sorted[i].second;
+        fptrs.ptrs[i] = sorted[i].first;
+        image.fvars_cinst[i] = cinsts[old_idx];
+        new_idxs[old_idx] = i;
+    }
+    sorted.clear();
+    for (size_t i = 0; i < fptrs.nclones; i++) {
+        uint32_t idx = fptrs.clone_idxs[i] & jl_sysimg_val_mask;
+        if (idx < n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
+            sorted.push_back({fptrs.clone_ptrs[i], new_idxs[idx]});
+    }
+    llvm::sort(sorted);
+    fptrs.nclones = sorted.size();
+    for (size_t i = 0; i < sorted.size(); i++) {
+        fptrs.clone_ptrs[i] = sorted[i].first;
+        fptrs.clone_idxs[i] = sorted[i].second;
+    }
+    image.sorted = true;
+}
+
+jl_code_instance_t *JITDebugInfoRegistry::lookup_image_cinst(uint64_t base, void *fptr) {
+    auto infos = *this->image_info;
+    auto it = infos->find(base);
+    if (it == infos->end())
+        return nullptr;
+    image_info_t &image = it->second;
+    if (!image.sorted)
+        sort_image_fptrs(image);
+    void **end = image.fptrs.ptrs + image.fvars_n;
+    void **ptr = std::lower_bound(image.fptrs.ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[ptr - image.fptrs.ptrs];
+    end = image.fptrs.clone_ptrs + image.fptrs.nclones;
+    ptr = std::lower_bound(image.fptrs.clone_ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[image.fptrs.clone_idxs[ptr - image.fptrs.clone_ptrs]];
+    return nullptr;
+}
 
 bool JITDebugInfoRegistry::get_image_info(uint64_t base, JITDebugInfoRegistry::image_info_t *info) const {
     auto infos = *this->image_info;
@@ -592,7 +643,7 @@ static int lookup_pointer(
 
 
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry) {
     frame_register_func libc_register_frame_ = this->libc_register_frame_.load(std::memory_order_relaxed);
@@ -603,7 +654,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry)
     assert(libc_register_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_register_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also register with the libunwind that Julia links
         __register_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 
@@ -616,7 +669,9 @@ void JITDebugInfoRegistry::libc_frames_t::libc_deregister_frame(const char *Entr
     assert(libc_deregister_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_deregister_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also deregister from the libunwind that Julia links
         __deregister_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 #endif
@@ -771,7 +826,13 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
     bool needs_name = name && (!*name || untrusted_dladdr);
     // Try platform specific methods first since they are usually faster
     if (needs_saddr) {
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
+#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+        uint64_t start;
+        if (fh_find_function_start((uint64_t)pointer, &start)) {
+            *saddr = (void*)start;
+            needs_saddr = false;
+        }
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
         unw_proc_info_t pip;
         // Seems that libunwind may return NULL IP depending on what info it finds...
         if (unw_get_proc_info_by_ip(unw_local_addr_space, pointer,
@@ -1122,6 +1183,9 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
     if (pointer == ~(size_t)0) {
         return false;
     }
+    if (jl_macho_dladdr((void*)pointer, &dlinfo))
+        dladdr_success = 1;
+    else
 #endif
     dladdr_success = dladdr((void*)pointer, &dlinfo) != 0;
 #endif
@@ -1200,26 +1264,8 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
         return 1;
     }
     frame0->fromC = !isImage;
-    {
-        JITDebugInfoRegistry::image_info_t image;
-        bool inimage = getJITDebugRegistry().get_image_info(fbase, &image);
-        if (isImage && saddr && inimage) {
-            for (size_t i = 0; i < image.fptrs.nclones; i++) {
-                if (saddr == image.fptrs.clone_ptrs[i]) {
-                    uint32_t idx = image.fptrs.clone_idxs[i] & jl_sysimg_val_mask;
-                    if (idx < image.fvars_n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
-                        frame0->ci = image.fvars_cinst[idx];
-                    break;
-                }
-            }
-            for (size_t i = 0; i < image.fvars_n; i++) {
-                if (saddr == image.fptrs.ptrs[i]) {
-                    frame0->ci = image.fvars_cinst[i];
-                    break;
-                }
-            }
-        }
-    }
+    if (isImage && saddr)
+        frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
     return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
 }
 
@@ -1301,14 +1347,11 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_code_instance_t *jl_gdblookupci(void *p) JL_N
     return getJITDebugRegistry().lookupCodeInstance((size_t)p);
 }
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 /*
  * We use a custom unwinder, so we need to make sure that when registering dynamic
- * frames, we do so with our unwinder rather than with the system one. If LLVM is
- * statically linked everything works out fine, but if it's dynamically linked
- * it would usually pick up the system one, so we need to do the registration
- * ourselves to ensure the right one gets picked.
+ * frames, we do so with both our unwinder and the system one.
  */
 
 // This implementation handles frame registration for local targets.
@@ -1319,6 +1362,10 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
   processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_register_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  // framehop reads the bytes in place until deregister_eh_frames
+  fh_register_jit_auto(Addr, Size);
+#endif
 }
 
 void deregister_eh_frames(uint8_t *Addr, size_t Size)
@@ -1326,6 +1373,29 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_deregister_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  fh_deregister_jit_eh_frame(Addr);
+#endif
+}
+
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+    // System unwinder
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+    // framehop reads the bytes in place until deregister_eh_frames
+    fh_register_jit_auto(Addr, Size);
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+    fh_deregister_jit_eh_frame(Addr);
 }
 
 #elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && \
@@ -1651,6 +1721,40 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // Deregistering with our unwinder (_U_dyn_cancel) requires a lookup table
     // to find the allocated entry above (or looking into libunwind's internal
     // data structures).
+}
+
+#elif !defined(_OS_WINDOWS_)
+
+// only one unwinder to tell
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    // LLVM libunwind takes one FDE at a time
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __register_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+#endif
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __deregister_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+#endif
 }
 
 #else

@@ -100,7 +100,9 @@ function ld(; strict_definitions::Bool = false)
     elseif Sys.isapple()
         flavor = "darwin"
         arch = Sys.ARCH == :aarch64 ? :arm64 : Sys.ARCH
-        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION)`
+        # `-fixup_chains` is needed because Julia's package image loader does not support
+        # the older LC_DYLD_INFO format (default in LLD for macOS ≤12)
+        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION) -fixup_chains`
         if !strict_definitions
             default_args = `$default_args -undefined dynamic_lookup`
         end
@@ -240,6 +242,15 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         append!(LIBS,     String["--as-needed", ld_linux, "--no-as-needed"])
         append!(crtbegin, String[_find_static("crti.o"), _find_static("crtbeginS.o")])
         append!(crtend,   String[_find_static("crtendS.o"), _find_static("crtn.o")])
+    end
+
+    # Images instrumented for ASAN must link the Darwin runtime dylib, which
+    # deps/sanitizers.mk installs into the lib directory. On Linux, the main
+    # executable provides the runtime callbacks.
+    @static if Sys.isapple()
+        if Base.JLOptions().target_sanitize_address != 0
+            push!(LIBS, "-lclang_rt.asan_osx_dynamic")
+        end
     end
 
     V = verbose_linking() ? "--verbose" : ""

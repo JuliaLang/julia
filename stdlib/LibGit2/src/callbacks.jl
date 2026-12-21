@@ -43,7 +43,7 @@ end
 function user_abort()
     ensure_initialized()
     # Note: Potentially it could be better to just throw a Julia error.
-    ccall((:git_error_set_str, libgit2), Cvoid,
+    ccall((:git_error_set_str, libgit2), Cint,
           (Cint, Cstring), Cint(Error.Callback),
           "Aborting, user cancelled credential request.")
     return Cint(Error.EUSER)
@@ -51,7 +51,7 @@ end
 
 function prompt_limit()
     ensure_initialized()
-    ccall((:git_error_set_str, libgit2), Cvoid,
+    ccall((:git_error_set_str, libgit2), Cint,
           (Cint, Cstring), Cint(Error.Callback),
           "Aborting, maximum number of prompts reached.")
     return Cint(Error.EAUTH)
@@ -59,7 +59,7 @@ end
 
 function exhausted_abort()
     ensure_initialized()
-    ccall((:git_error_set_str, libgit2), Cvoid,
+    ccall((:git_error_set_str, libgit2), Cint,
           (Cint, Cstring), Cint(Error.Callback),
           "All authentication methods have failed.")
     return Cint(Error.EAUTH)
@@ -340,7 +340,7 @@ function credentials_callback(libgit2credptr::Ptr{Ptr{Cvoid}}, url_ptr::Cstring,
     if err == 0
         if p.explicit !== nothing
             ensure_initialized()
-            ccall((:git_error_set_str, libgit2), Cvoid, (Cint, Cstring), Cint(Error.Callback),
+            ccall((:git_error_set_str, libgit2), Cint, (Cint, Cstring), Cint(Error.Callback),
                   "The explicitly provided credential is incompatible with the requested " *
                   "authentication methods.")
         end
@@ -456,7 +456,7 @@ function ssh_knownhost_check(
     len = length(key)
     mask = Consts.LIBSSH2_KNOWNHOST_TYPE_PLAIN |
            Consts.LIBSSH2_KNOWNHOST_KEYENC_RAW
-    session = @ccall "libssh2".libssh2_session_init_ex(
+    session = @ccall libssh2.libssh2_session_init_ex(
         C_NULL :: Ptr{Cvoid},
         C_NULL :: Ptr{Cvoid},
         C_NULL :: Ptr{Cvoid},
@@ -464,20 +464,20 @@ function ssh_knownhost_check(
     ) :: Ptr{Cvoid}
     for file in files
         ispath(file) || continue
-        hosts = @ccall "libssh2".libssh2_knownhost_init(
+        hosts = @ccall libssh2.libssh2_knownhost_init(
             session :: Ptr{Cvoid},
         ) :: Ptr{Cvoid}
-        count = @ccall "libssh2".libssh2_knownhost_readfile(
+        count = @ccall libssh2.libssh2_knownhost_readfile(
             hosts :: Ptr{Cvoid},
             file  :: Cstring,
             1     :: Cint, # standard OpenSSH format
         ) :: Cint
         if count < 0
             @warn("Error parsing SSH known hosts file `$file`")
-            @ccall "libssh2".libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
+            @ccall libssh2.libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
             continue
         end
-        check = @ccall "libssh2".libssh2_knownhost_checkp(
+        check = @ccall libssh2.libssh2_knownhost_checkp(
             hosts  :: Ptr{Cvoid},
             host   :: Cstring,
             port   :: Cint,
@@ -488,11 +488,11 @@ function ssh_knownhost_check(
         ) :: Cint
         if check == Consts.LIBSSH2_KNOWNHOST_CHECK_MATCH ||
             check == Consts.LIBSSH2_KNOWNHOST_CHECK_MISMATCH
-            @ccall "libssh2".libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
-            @assert 0 == @ccall "libssh2".libssh2_session_free(session::Ptr{Cvoid})::Cint
+            @ccall libssh2.libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
+            @assert 0 == @ccall libssh2.libssh2_session_free(session::Ptr{Cvoid})::Cint
             return check
         else
-            @ccall "libssh2".libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
+            @ccall libssh2.libssh2_knownhost_free(hosts::Ptr{Cvoid})::Cvoid
             if check == Consts.LIBSSH2_KNOWNHOST_CHECK_FAILURE
                 @warn("Error searching SSH known hosts file `$file`")
             end
@@ -500,7 +500,7 @@ function ssh_knownhost_check(
         end
     end
     # name not found in any known hosts files
-    @assert 0 == @ccall "libssh2".libssh2_session_free(session::Ptr{Cvoid})::Cint
+    @assert 0 == @ccall libssh2.libssh2_session_free(session::Ptr{Cvoid})::Cint
     return Consts.LIBSSH2_KNOWNHOST_CHECK_NOTFOUND
 end
 

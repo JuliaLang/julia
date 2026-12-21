@@ -583,6 +583,23 @@ A few special features are supported:
 
 ## Debugging and profiling
 
+### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
+
+On macOS, Julia maps package images directly to speed up package loading.
+Julia's backtraces and profiler can still identify package code, but LLDB,
+Instruments and macOS crash reports rely on the system dynamic loader.
+To make package code visible to these tools, start Julia with
+
+```sh
+JULIA_PKGIMAGE_DLOPEN=1 julia
+```
+
+Any nonempty value other than `0` makes Julia load package images with `dlopen`.
+This variable has no effect on other operating systems.
+
+!!! compat "Julia 1.15"
+    This environment variable requires Julia 1.15 or later.
+
 ### [`JULIA_DEBUG`](@id JULIA_DEBUG)
 
 Enable debug logging for a file or module, see [`Logging`](@ref man-logging) for more information.
@@ -628,11 +645,12 @@ event listener for just-in-time (JIT) profiling.
     This environment variable only has an effect if Julia was compiled with JIT
     profiling support, using either
     * Intel's [VTune™ Amplifier](https://software.intel.com/en-us/vtune)
-      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration), or
+      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration). This integration is enabled
+      by default on x86-64 Linux.
     * [OProfile](https://oprofile.sourceforge.io/news/) (`USE_OPROFILE_JITEVENTS` set to `1`
       in the build configuration).
     * [Perf](https://perf.wiki.kernel.org) (`USE_PERF_JITEVENTS` set to `1`
-      in the build configuration). This integration is enabled by default.
+      in the build configuration). This integration is enabled by default on Linux.
 
 ### [`ENABLE_GDBLISTENER`](@id ENABLE_GDBLISTENER)
 

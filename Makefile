@@ -312,6 +312,13 @@ endif
 endif
 endif
 
+# libunwind for LibUnwind_jll, when the runtime does not link it
+ifneq ($(OS),WINNT)
+ifeq ($(LIBUNWIND),)
+JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
+endif
+endif
+
 # the runtime's libraries, listed in Make.inc
 JL_PRIVATE_LIBS-0 += $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-0)
 JL_PRIVATE_LIBS-1 += $(JL_RUNTIME_LIBS-1) $(JL_RUNTIME_CODEGEN_LIBS-1)
@@ -465,10 +472,10 @@ endif
 	# that `-ljulia-internal` finds, so linkers keep preferring that library.
 ifeq ($(JULIA_BUILD_MODE),release)
 	$(INSTALL_M) $(build_private_libdir)/sys.$(SHLIB_EXT) $(DESTDIR)$(private_libdir)
-	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys.ji $(DESTDIR)$(private_libdir))
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys.$(SHLIB_EXT).ji $(DESTDIR)$(private_libdir))
 else ifeq ($(JULIA_BUILD_MODE),debug)
 	$(INSTALL_M) $(build_private_libdir)/sys-debug.$(SHLIB_EXT) $(DESTDIR)$(private_libdir)
-	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys-debug.ji $(DESTDIR)$(private_libdir))
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),$(INSTALL_F) $(build_private_libdir)/sys-debug.$(SHLIB_EXT).ji $(DESTDIR)$(private_libdir))
 endif
 ifeq ($(OS),WINNT)
 	$(INSTALL_F) $(build_libdir)/$(JL_STATIC_RUNTIME) $(DESTDIR)$(libdir)
@@ -774,9 +781,9 @@ test: check-whitespace $(JULIA_BUILD_MODE)
 .PHONY: testall
 testall: check-whitespace $(JULIA_BUILD_MODE)
 	cp $(JULIA_SYSIMG) $(BUILDROOT)/local.$(SHLIB_EXT)
-	$(if $(filter 1,$(SPLIT_SYSIMAGE)),cp $(JULIA_SYSIMG:.$(SHLIB_EXT)=.ji) $(BUILDROOT)/local.ji)
+	$(if $(filter 1,$(SPLIT_SYSIMAGE)),cp $(JULIA_SYSIMG).ji $(BUILDROOT)/local.$(SHLIB_EXT).ji)
 	$(call spawn,$(JULIA_EXECUTABLE) -J $(call cygpath_w,$(BUILDROOT)/local.$(SHLIB_EXT)) -e 'true')
-	rm $(BUILDROOT)/local.$(SHLIB_EXT) $(if $(filter 1,$(SPLIT_SYSIMAGE)),$(BUILDROOT)/local.ji)
+	rm $(BUILDROOT)/local.$(SHLIB_EXT) $(if $(filter 1,$(SPLIT_SYSIMAGE)),$(BUILDROOT)/local.$(SHLIB_EXT).ji)
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/test all JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 .PHONY: testall1

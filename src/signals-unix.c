@@ -1554,6 +1554,10 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
             do_critical_profile();
         }
         else if (profile) {
+#ifdef JL_USE_FRAMEHOP
+            // pick up libraries loaded without jl_dlopen
+            fh_modules_refresh();
+#endif
             if (profile_all_tasks) {
                 // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
                 jl_profile_task();
@@ -1652,7 +1656,7 @@ static void fpe_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
 static void jl_longjmp_in_ctx(int sig, void *_ctx, jl_jmp_buf jmpbuf, int val)
 {
 #if defined(_OS_DARWIN_)
-    jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(_ctx), jmpbuf, val);
+    jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(_ctx), jl_to_float_state(_ctx), jmpbuf, val);
 #else
     if (jl_simulate_longjmp(jmpbuf, jl_to_bt_context(_ctx), val))
         return;

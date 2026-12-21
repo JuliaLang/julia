@@ -122,6 +122,10 @@ ifeq ($(OS),WINNT)
 SRCS += win32_ucontext
 endif
 
+ifeq ($(OS),Darwin)
+SRCS += macho-image
+endif
+
 ifeq ($(WITH_DTRACE),1)
 DTRACE_HEADERS := uprobes.h.gen
 ifneq ($(OS),Darwin)
@@ -194,10 +198,6 @@ endif # OS
 CG_LLVMLINK += -lz -lzstd
 endif # USE_LLVM_SHLIB
 endif # USE_SYSTEM_LLVM
-
-ifeq ($(USE_LLVM_SHLIB),1)
-FLAGS_COMMON += -DLLVM_SHLIB
-endif # USE_LLVM_SHLIB == 1
 endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
@@ -228,6 +228,9 @@ RT_LIBS := $(call whole_archive,$(LIBUV)) $(call whole_archive,$(LIBUTF8PROC)) $
 # NB: CG needs uv_mutex_* symbols, but we expect to export them from libjulia-internal
 CG_LIBS := $(LIBUNWIND) $(CG_LLVMLINK) $(OSLIBS) $(LIBTRACYCLIENT) $(LIBITTAPI) $(LIBLMDB)
 endif
+
+RT_LIBS += $(FRAMEHOPUNWIND)
+CG_LIBS += $(FRAMEHOPUNWIND)
 
 ifeq ($(USEGCC),1)
 ifeq ($(USE_RT_STATIC_LIBGCC),1)
@@ -323,7 +326,7 @@ $(BUILDDIR)/%.h.gen : $(SRCDIR)/%.d
 # When running under clang-tidy or the clang static analyzer, directly alias
 # the _fallback or _impl names to the exported name. This additionally catches any mistakes
 # where the prototype declaration mismatches the declaration.
-$(BUILDDIR)/jl_internal_funcs.inc: $(SRCDIR)/jl_exported_funcs.inc
+$(BUILDDIR)/jl_internal_funcs.inc: $(SRCDIR)/jl_exported_funcs.inc $(SRCDIR)/Makefile
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	{ \
 		grep 'XX(..*)' $< | sed -E 's/.*XX\((.+)\).*/#define \1 i\1/g'; \
@@ -338,7 +341,7 @@ $(BUILDDIR)/jl_internal_funcs.inc: $(SRCDIR)/jl_exported_funcs.inc
 	} > $$TMPFILE; \
 	mv $$TMPFILE $@
 
-$(BUILDDIR)/jl_static_codegen_fallbacks.inc: $(SRCDIR)/jl_exported_funcs.inc
+$(BUILDDIR)/jl_static_codegen_fallbacks.inc: $(SRCDIR)/jl_exported_funcs.inc $(SRCDIR)/Makefile
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	grep 'YY(..*)' $< | sed -E 's/.*YY\((.+)\).*/#define \1_fallback \1/g' > $$TMPFILE; \
 	mv $$TMPFILE $@
@@ -447,7 +450,7 @@ $(build_shlibdir)/libccalltest.$(SHLIB_EXT): $(SRCDIR)/ccalltest.c
 	@$(call PRINT_LINK, $(call link-dll,$@.tmp, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared, \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared, \
 		$@.tmp.o))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalltest.$(SHLIB_EXT) $@.tmp
@@ -470,7 +473,7 @@ $(build_shlibdir)/libccalllazyfoo.$(SHLIB_EXT): $(SRCDIR)/ccalllazyfoo.c
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazyfoo.$(SHLIB_EXT)), \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazyfoo.$(SHLIB_EXT)), \
 		$@.tmp.o))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalllazyfoo.$(SHLIB_EXT) $@
@@ -480,7 +483,7 @@ $(build_shlibdir)/libccalllazybar.$(SHLIB_EXT): $(SRCDIR)/ccalllazybar.c $(build
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) -lccalllazyfoo $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CC) $(LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazybar.$(SHLIB_EXT)), \
+		$(CC) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS) $(call SONAME_FLAGS,libccalllazybar.$(SHLIB_EXT)), \
 		$@.tmp.o -lccalllazyfoo))
 	@rm -f $@.tmp.o
 	$(INSTALL_NAME_CMD)libccalllazybar.$(SHLIB_EXT) $@
@@ -490,7 +493,7 @@ $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvmcalltest.cpp $(LLV
 	@$(call PRINT_LINK, $(call link-dll,$@, \
 		$(WIN_LD_LIBPATHS), \
 		$(WIN_LD_DLL_CRT_START) $@.tmp.o $(COMMON_LIBPATHS) $(CG_LLVMLINK) $(WIN_LD_STDCXX) $(WIN_SYSTEM_LIBS) $(WIN_MINGW_LIBS) -lssp $(WIN_LD_CRT_END), \
-		$(CXX) $(LDFLAGS) -shared $(COMMON_LIBPATHS), \
+		$(CXX) $(LDFLAGS) $(SANITIZE_LDFLAGS) -shared $(COMMON_LIBPATHS), \
 		$@.tmp.o $(CG_LLVMLINK) -lpthread))
 	@rm -f $@.tmp.o
 
@@ -821,6 +824,9 @@ else ifeq ($(OS),OpenBSD)
 ANALYSIS_DEPS += llvmunwind
 else ifneq ($(OS),WINNT)
 ANALYSIS_DEPS += unwind
+endif
+ifeq ($(USE_FRAMEHOP),1)
+ANALYSIS_DEPS += framehopunwind
 endif
 .PHONY: install-analysis-deps
 install-analysis-deps:
