@@ -592,6 +592,10 @@ precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
 precompile(Tuple{typeof(wait_forever_handle_error), Any})
 precompile(Tuple{typeof(report_task_failure), Task})
 precompile(Tuple{typeof(show_hook_error), Any, Vector{Union{Ptr{Nothing}, InterpreterIP}}})
+# Reading the output of a command through a `Pipe`, as package initializers that probe the
+# system do: nothing else compiles it into the image.
+precompile(Tuple{typeof(readlines), Pipe})
+precompile(Tuple{typeof(read), Pipe, Type{String}})
 
 function start_sigint_listener()
     cond = AsyncCondition()
