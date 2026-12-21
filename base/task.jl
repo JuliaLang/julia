@@ -1026,36 +1026,41 @@ function errormonitor(t::Task)
     # scope's cancellation so a cancelled scope still gets its report
     t2 = ScopedValues.with(CANCEL_TOKEN => nothing) do
         Task() do
-        if istaskfailed(t)
-            local errs = stderr
-            try # try to display the failure atomically
-                errio = IOContext(PipeBuffer(), errs::IO)
-                emphasize(errio, "Unhandled Task ")
-                display_error(errio, scrub_repl_backtrace(current_exceptions(t)))
-                write(errs, errio)
-            catch
-                try # try to display the secondary error atomically
-                    errio = IOContext(PipeBuffer(), errs::IO)
-                    print(errio, "\nSYSTEM: caught exception while trying to print a failed Task notice: ")
-                    display_error(errio, scrub_repl_backtrace(current_exceptions()))
-                    write(errs, errio)
-                    flush(errs)
-                    # and then the actual error, as best we can
-                    Core.print(Core.stderr, "while handling: ")
-                    Core.println(Core.stderr, current_exceptions(t)[end][1])
-                catch e
-                    # give up
-                    Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", typeof(e).name.name,
-                            " while trying to print a failed Task notice; giving up\n")
-                end
-            end
+            # `invokelatest`, so that new methods of what the error display calls do not
+            # invalidate the callers of `errormonitor`
+            istaskfailed(t) && invokelatest(report_task_failure, t)
+            nothing
         end
-        nothing
-    end
     end
     t2.sticky = false
     schedule_on_notify!(t, t2)
     return t
+end
+
+function report_task_failure(t::Task)
+    local errs = stderr
+    try # try to display the failure atomically
+        errio = IOContext(PipeBuffer(), errs::IO)
+        emphasize(errio, "Unhandled Task ")
+        display_error(errio, scrub_repl_backtrace(current_exceptions(t)))
+        write(errs, errio)
+    catch
+        try # try to display the secondary error atomically
+            errio = IOContext(PipeBuffer(), errs::IO)
+            print(errio, "\nSYSTEM: caught exception while trying to print a failed Task notice: ")
+            display_error(errio, scrub_repl_backtrace(current_exceptions()))
+            write(errs, errio)
+            flush(errs)
+            # and then the actual error, as best we can
+            Core.print(Core.stderr, "while handling: ")
+            Core.println(Core.stderr, current_exceptions(t)[end][1])
+        catch e
+            # give up
+            Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", typeof(e).name.name,
+                    " while trying to print a failed Task notice; giving up\n")
+        end
+    end
+    return nothing
 end
 
 # Capture interpolated variables in $() and move them to let-block
