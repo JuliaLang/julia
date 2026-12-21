@@ -1047,8 +1047,9 @@ function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false, cancel::CancelT
             end
         end
         # `tok` is resolved above: the write to `out` runs under it (or its
-        # explicit shield), not the ambient scope
-        write(out, v; cancel=tok)
+        # explicit shield), not the ambient scope (one call per token type, so that the
+        # keyword arguments have a concrete type)
+        tok === nothing ? write(out, v; cancel=nothing) : write(out, v; cancel=tok)
         return out
     else
         # Else, we can just copy the data directly into the buffer, and then

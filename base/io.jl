@@ -709,7 +709,9 @@ Logan
 """
 function readline(filename::AbstractString; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
-    return open(io -> readline(io; keep, cancel=tok), filename)
+    # one call per token type, so that the keyword arguments have a concrete type
+    return tok === nothing ? open(io -> readline(io; keep, cancel=nothing), filename) :
+                             open(io -> readline(io; keep, cancel=tok), filename)
 end
 readline(s::IO=stdin; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL) =
     takestring!(cancel === DEFAULT_CANCEL ? copyline(IOBuffer(sizehint=16), s; keep) :
@@ -753,7 +755,9 @@ julia> rm("my_file.txt")
 function copyline(out::IO, filename::AbstractString; keep::Bool=false,
                   cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
-    return open(io -> copyline(out, io; keep, cancel=tok), filename)
+    # one call per token type, so that the keyword arguments have a concrete type
+    return tok === nothing ? open(io -> copyline(out, io; keep, cancel=nothing), filename) :
+                             open(io -> copyline(out, io; keep, cancel=tok), filename)
 end
 
 # fallback to optimized methods for IOBuffer in iobuffer.jl
@@ -1403,8 +1407,10 @@ function iterate(itr::EachLine, state=nothing)
     cancel = itr.cancel
     check_cancel_arg(cancel)
     eof(itr.stream) && return (itr.ondone(); nothing)
+    # one call per token type, so that the keyword arguments have a concrete type
     line = cancel === DEFAULT_CANCEL ? readline(itr.stream; keep=itr.keep) :
-                                       readline(itr.stream; keep=itr.keep, cancel)
+           cancel === nothing ? readline(itr.stream; keep=itr.keep, cancel=nothing) :
+                                readline(itr.stream; keep=itr.keep, cancel)
     (line, nothing)
 end
 

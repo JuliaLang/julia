@@ -1352,8 +1352,10 @@ function copyuntil(out::IO, x::LibuvStream, c::UInt8; keep::Bool=false, cancel::
         end
     end
     # thread the resolved token (or explicit shield): the in-memory copy's
-    # write to `out` is itself token-gated
-    copyuntil(out, buf, c; keep, cancel=tok)
+    # write to `out` is itself token-gated (one call per token type, so that the keyword
+    # arguments have a concrete type)
+    tok === nothing ? copyuntil(out, buf, c; keep, cancel=nothing) :
+                      copyuntil(out, buf, c; keep, cancel=tok)
     iolock_end()
     return out
 end

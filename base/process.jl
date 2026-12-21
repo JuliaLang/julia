@@ -397,6 +397,11 @@ function eachline(cmd::AbstractCmd; keep::Bool=false, cancel::CancelTokenArg=DEF
     out = PipeEndpoint()
     processes = _spawn(cmd, Redirectable[devnull, out, stderr], tok)
     # if the user consumes all the data, also check process exit status for success
+    # (one call per token type, so that the keyword arguments have a concrete type)
+    if tok === nothing
+        ondone = () -> (success(processes; cancel=nothing) || pipeline_error(processes); nothing)
+        return EachLine(out; keep, ondone, cancel=nothing)::EachLine
+    end
     ondone = () -> (success(processes; cancel=tok) || pipeline_error(processes); nothing)
     return EachLine(out; keep, ondone, cancel=tok)::EachLine
 end
@@ -526,9 +531,19 @@ Run `command` and return the resulting output as an array of bytes.
 function read(cmd::AbstractCmd; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
     @cancel_check tok
-    procs = open(cmd, "r", devnull; cancel=tok)
-    bytes = read(procs.out; cancel=tok)
-    success(procs; cancel=tok) || pipeline_error(procs)
+    # one call per token type, so that the keyword arguments have a concrete type, and a
+    # statically resolved `read` for the pipe that `open` gives for a command
+    if tok === nothing
+        procs = open(cmd, "r", devnull; cancel=nothing)
+        out = procs.out
+        bytes = out isa PipeEndpoint ? read(out; cancel=nothing) : read(out; cancel=nothing)
+        success(procs; cancel=nothing) || pipeline_error(procs)
+    else
+        procs = open(cmd, "r", devnull; cancel=tok)
+        out = procs.out
+        bytes = out isa PipeEndpoint ? read(out; cancel=tok) : read(out; cancel=tok)
+        success(procs; cancel=tok) || pipeline_error(procs)
+    end
     return bytes::Vector{UInt8}
 end
 
@@ -566,7 +581,9 @@ function run(cmds::AbstractCmd, args...; wait::Bool = true, cancel::CancelTokenA
     @cancel_check tok
     if wait
         ps = _spawn(cmds, spawn_opts_inherit(args...), tok)
-        success(ps; cancel=tok) || pipeline_error(ps)
+        # one call per token type, so that the keyword arguments have a concrete type
+        ok = tok === nothing ? success(ps; cancel=nothing) : success(ps; cancel=tok)
+        ok || pipeline_error(ps)
     else
         stdios = spawn_opts_swallow(args...)
         ps = _spawn(cmds, stdios, tok)
@@ -708,7 +725,9 @@ An exception is raised if the process cannot be started.
 function success(cmd::AbstractCmd; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
     @cancel_check tok
-    return success(_spawn(cmd, tok); cancel=tok)
+    ps = _spawn(cmd, tok)
+    # one call per token type, so that the keyword arguments have a concrete type
+    return tok === nothing ? success(ps; cancel=nothing) : success(ps; cancel=tok)
 end
 
 

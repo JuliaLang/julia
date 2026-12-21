@@ -621,7 +621,9 @@ function connect(sock::TCPSocket, host::AbstractString, port::Integer;
     if sock.status != StatusInit
         error("TCPSocket is not in initialization state")
     end
-    ipaddr = getaddrinfo(host; cancel=tok)
+    # one call per token type, so that the keyword arguments have a concrete type
+    ipaddr = tok === nothing ? getaddrinfo(host; cancel=nothing) :
+                               getaddrinfo(host; cancel=tok)
     connect!(sock, ipaddr, port)
     wait_connected(sock, tok)
     return sock

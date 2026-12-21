@@ -1835,6 +1835,21 @@ end
     @test Cmd(["ls", args...]) == `ls -l /tmp`
 end
 
+# A command type of its own may open a process whose output is not a pipe
+struct BufferCmd <: Base.AbstractCmd end
+struct BufferProcess
+    out::IO
+end
+Base.open(::BufferCmd, ::AbstractString, ::Base.Redirectable; cancel=Base.DEFAULT_CANCEL) =
+    BufferProcess(IOBuffer("abc"))
+Base.success(::BufferProcess; cancel=Base.DEFAULT_CANCEL) = true
+@testset "read from a command whose output is not a pipe" begin
+    @test read(BufferCmd(), String) == "abc"
+    @test read(BufferCmd(), String; cancel=nothing) == "abc"
+    tok = Base.CancellationToken(Base.CancellationTokenSource())
+    @test read(BufferCmd(), String; cancel=tok) == "abc"
+end
+
 let buf = IOBuffer()
     run(pipeline(`$(Base.julia_cmd()) -e 'println(Base.PipeEndpoint(RawFD(3)), "Hello")'`, 3=>buf))
     @test String(take!(buf)) == "Hello\n"

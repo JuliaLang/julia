@@ -917,7 +917,8 @@ function watch_file(s::String, timeout_s::Float64=-1.0; cancel::Base.CancelToken
             end
         end
         try
-            return wait(fm; cancel=tok)
+            # one call per token type, so that the keyword arguments have a concrete type
+            return tok === nothing ? wait(fm; cancel=nothing) : wait(fm; cancel=tok)
         catch ex
             ex isa EOFError && return FileEvent()
             rethrow()
@@ -962,7 +963,14 @@ function watch_folder(s::String, timeout_s::Real=-1; cancel::Base.CancelTokenArg
         @lock fm.notify isempty(fm.channel) || return popfirst!(fm.channel)
         if timeout_s <= 0.010
             # for very small timeouts, we can just sleep for the whole timeout-interval
-            (timeout_s == 0) ? yield() : sleep(timeout_s; cancel=tok)
+            # (one call per token type, so that the keyword arguments have a concrete type)
+            if timeout_s == 0
+                yield()
+            elseif tok === nothing
+                sleep(timeout_s; cancel=nothing)
+            else
+                sleep(timeout_s; cancel=tok)
+            end
             @lock fm.notify isempty(fm.channel) || return popfirst!(fm.channel)
             return "" => FileEvent() # timeout
         else
@@ -1036,8 +1044,11 @@ the functionality, but this function has a small race window between consecutive
 function poll_file(s::AbstractString, interval_seconds::Real=5.007, timeout_s::Real=-1; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
     tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     # the watcher constructor performs an initial wait: it must run under
-    # this operation's resolved token, not the ambient scope
-    pfw = PollingFileWatcher(s, Float64(interval_seconds); cancel=tok)
+    # this operation's resolved token, not the ambient scope (one call per
+    # token type, so that the keyword arguments have a concrete type)
+    interval = Float64(interval_seconds)
+    pfw = tok === nothing ? PollingFileWatcher(s, interval; cancel=nothing) :
+                            PollingFileWatcher(s, interval; cancel=tok)
     local timer
     try
         if timeout_s >= 0
@@ -1045,7 +1056,7 @@ function poll_file(s::AbstractString, interval_seconds::Real=5.007, timeout_s::R
                 close(pfw)
             end
         end
-        return wait(pfw; cancel=tok)
+        return tok === nothing ? wait(pfw; cancel=nothing) : wait(pfw; cancel=tok)
     finally
         close(pfw)
         @isdefined(timer) && close(timer)
