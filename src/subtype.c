@@ -7234,13 +7234,20 @@ JL_DLLEXPORT jl_value_t *jl_widen_diagonal(jl_value_t *t, jl_unionall_t *ua) JL_
 }
 
 // specificity comparison
-static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env)
+
+// The number of the variables of `env` that `x` needs to be wrapped in: those that occur in
+// `x`, and those that occur in the bounds of those. Bit `i` of `*mask` is set when the `i`-th
+// variable of `env` (from the innermost, for `i` < 64) is one of them: the others do not
+// occur in `x` wrapped in the variables before them, so wrapping in them changes nothing.
+static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env, uint64_t *mask)
 {
+    *mask = 0;
     if (!jl_has_free_typevars(x))
         return 0;
     jl_typeenv_t *wrapped = NULL;
     int count = 0;
-    for (jl_typeenv_t *env2 = env; env2 != NULL; env2 = env2->prev) {
+    int i = 0;
+    for (jl_typeenv_t *env2 = env; env2 != NULL; env2 = env2->prev, i++) {
         int need_wrap = 0;
         for (jl_typeenv_t *env3 = wrapped; env3 != NULL && need_wrap == 0; env3 = env3->prev) {
             if (env3->var == env2->var)
@@ -7252,6 +7259,8 @@ static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env)
                     need_wrap == -1 ? 0 : 1;
         if (need_wrap) {
             count++;
+            if (i < 64)
+                *mask |= (uint64_t)1 << i;
             jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
             newenv->var = env2->var;
             newenv->val = NULL;
@@ -7306,8 +7315,9 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
         a = b;
         b = temp;
     }
-    int wrapa = count_missing_wrap(a, env);
-    int wrapb = count_missing_wrap(b, env);
+    uint64_t maska, maskb;
+    int wrapa = count_missing_wrap(a, env, &maska);
+    int wrapb = count_missing_wrap(b, env, &maskb);
     // first check if a <: b has an obvious answer
     int subtype_ab = 2;
     if (b == (jl_value_t*)jl_any_type || a == jl_bottom_type) {
@@ -7341,15 +7351,14 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
         return 1;
 #endif
     // finally, do full subtyping for any inconclusive test, of `a` and `b` wrapped in the
-    // variables of `env` (none occurs in a type whose count of missing wraps is 0)
+    // variables of `env` (only in those that `count_missing_wrap` found to occur)
     JL_GC_PUSH2(&a, &b);
     jl_typeenv_t *env2 = env;
-    while (env2 != NULL) {
-        if (wrapa)
+    for (int i = 0; env2 != NULL; env2 = env2->prev, i++) {
+        if (wrapa && (i >= 64 || (maska >> i) & 1))
             a = jl_type_unionall(env2->var, a);
-        if (wrapb)
+        if (wrapb && (i >= 64 || (maskb >> i) & 1))
             b = jl_type_unionall(env2->var, b);
-        env2 = env2->prev;
     }
     // with assertions, every obvious answer is still checked, but a test whose answer
     // is not needed is skipped: a lazy supertype in progress may leave it unanswerable
@@ -7405,8 +7414,9 @@ static int sub_msp(jl_value_t *x, jl_value_t *y, jl_value_t *y0, jl_typeenv_t *e
         return 1;
     }
     int obvious_sub = 2;
-    int wrapx = count_missing_wrap(x, env);
-    int wrapy = count_missing_wrap(y, env);
+    uint64_t maskx, masky;
+    int wrapx = count_missing_wrap(x, env, &maskx);
+    int wrapy = count_missing_wrap(y, env, &masky);
     if (obvious_subtype_msp(x, y, y0, &obvious_sub, wrapx, wrapy)) {
 #ifdef NDEBUG
         return obvious_sub;
@@ -7415,15 +7425,14 @@ static int sub_msp(jl_value_t *x, jl_value_t *y, jl_value_t *y0, jl_typeenv_t *e
     else {
         obvious_sub = 3;
     }
-    // wrap `x` and `y` in the variables of `env` (none occurs in a type whose count of
-    // missing wraps is 0)
+    // wrap `x` and `y` in the variables of `env` (only in those that `count_missing_wrap`
+    // found to occur)
     JL_GC_PUSH2(&x, &y);
-    while (env != NULL) {
-        if (wrapx && (jl_is_type(x) || jl_is_typevar(x)))
+    for (int i = 0; env != NULL; env = env->prev, i++) {
+        if (wrapx && (i >= 64 || (maskx >> i) & 1) && (jl_is_type(x) || jl_is_typevar(x)))
             x = jl_type_unionall(env->var, x);
-        if (wrapy && (jl_is_type(y) || jl_is_typevar(y)))
+        if (wrapy && (i >= 64 || (masky >> i) & 1) && (jl_is_type(y) || jl_is_typevar(y)))
             y = jl_type_unionall(env->var, y);
-        env = env->prev;
     }
     init_stenv(&e, NULL, 0);
     e.closed_inputs = -1;
