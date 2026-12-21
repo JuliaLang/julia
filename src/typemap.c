@@ -770,7 +770,7 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
             // subtype test would fail for those anyway. (`issubty` is then what the full
             // path, jl_type_intersection_env_s, reports, as long as the emptiness test does
             // not find a pair with `type <: ml->sig` disjoint.)
-            nonempty = !jl_has_empty_intersection(closure->type, (jl_value_t*)ml->sig);
+            nonempty = !jl_has_empty_intersection_witnessed(closure->type, (jl_value_t*)ml->sig);
             closure->issubty = nonempty && jl_subtype(closure->type, (jl_value_t*)ml->sig);
             closure->ti = nonempty ? (jl_value_t*)jl_any_type : jl_bottom_type;
         }
