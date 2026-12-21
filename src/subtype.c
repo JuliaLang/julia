@@ -7430,7 +7430,100 @@ static int sub_msp(jl_value_t *x, jl_value_t *y, jl_value_t *y0, jl_typeenv_t *e
     return subtype;
 }
 
-static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env) JL_CANSAFEPOINT;
+// The answers of `type_morespecific_` found so far in one top-level comparison. The Union
+// cases compare the same pair of types again and again (an element of one union against
+// each tail of the other, at every level of a long union), in the same environment, so once
+// a comparison has made more than a few steps, each step is looked up here first.
+// The keys are the types compared, which are parts of the two inputs and so stay alive
+// (apart from those made by `args_morespecific_fix1`, which are never memoized), which
+// of the two inputs is `a0`, and the environment, identified by the UnionAlls whose
+// unwrapping made it (`msp_env_push`). The answer depends on nothing else.
+#define MSP_MEMO_SIZE 512 // entries, a power of 2
+#define MSP_MEMO_ENVS 48 // distinct environments that can be identified
+#define MSP_MEMO_AFTER 16 // steps made before the memo is used
+typedef struct {
+    uintptr_t a, b; // 0: empty
+    uint32_t envid;
+    uint8_t flipped; // a0 is the second input (and b0 the first, as always)
+    uint8_t invariant;
+    uint8_t ans;
+} msp_memo_entry_t;
+typedef struct {
+    uintptr_t ua; // the UnionAll unwrapped
+    uint32_t prev; // in the environment `prev`
+    intptr_t occurs; // count_occurs(ua->body, ua->var)
+} msp_memo_env_t;
+typedef struct {
+    uintptr_t a0; // the first input: a0 and b0 are always the two inputs
+    uint32_t steps; // calls of type_morespecific_ so far
+    uint32_t nextid; // identifiers 1 .. MSP_MEMO_ENVS are those of `envs`
+    uint32_t nenvs;
+    uint32_t disabled; // nonzero while comparing types made during the comparison
+    msp_memo_env_t envs[MSP_MEMO_ENVS];
+    msp_memo_entry_t entries[MSP_MEMO_SIZE];
+} msp_memo_t;
+// An environment of the specificity walk: a type variable, its number of occurrences
+// (`e.val`) and the enclosing environment, with an identifier for the memo: equal
+// identifiers mean equal environments (0 is the empty one).
+typedef struct {
+    jl_typeenv_t e;
+    uint32_t id;
+} msp_env_t;
+
+static void msp_memo_init(msp_memo_t *memo, jl_value_t *a0) JL_NOTSAFEPOINT
+{
+    memo->a0 = (uintptr_t)a0;
+    memo->steps = 0;
+    memo->nextid = MSP_MEMO_ENVS + 1;
+    memo->nenvs = 0;
+    memo->disabled = 0;
+}
+
+static inline uint32_t msp_env_id_of(jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    return env == NULL ? 0 : ((msp_env_t*)env)->id;
+}
+
+// Make `newenv` the environment `env` extended by the variable of `ua`.
+static void msp_env_push(msp_env_t *newenv, jl_unionall_t *ua, jl_typeenv_t *env, msp_memo_t *memo) JL_NOTSAFEPOINT
+{
+    uint32_t prev = msp_env_id_of(env);
+    newenv->e.var = ua->var;
+    newenv->e.prev = env;
+    if (!memo->disabled) {
+        for (uint32_t i = 0; i < memo->nenvs; i++) {
+            msp_memo_env_t *k = &memo->envs[i];
+            if (k->ua == (uintptr_t)ua && k->prev == prev) {
+                newenv->e.val = (jl_value_t*)k->occurs;
+                newenv->id = i + 1;
+                return;
+            }
+        }
+    }
+    intptr_t occurs = count_occurs(ua->body, ua->var);
+    newenv->e.val = (jl_value_t*)occurs;
+    if (!memo->disabled && memo->nenvs < MSP_MEMO_ENVS) {
+        msp_memo_env_t *k = &memo->envs[memo->nenvs++];
+        k->ua = (uintptr_t)ua;
+        k->prev = prev;
+        k->occurs = occurs;
+        newenv->id = memo->nenvs;
+    }
+    else {
+        newenv->id = memo->nextid++; // never equal to another
+    }
+}
+
+static inline msp_memo_entry_t *msp_memo_slot(msp_memo_t *memo, jl_value_t *a, jl_value_t *b, uint32_t envid) JL_NOTSAFEPOINT
+{
+    uint64_t h = ((uintptr_t)a >> 4) * 0x9E3779B97F4A7C15ull; // 64 bits on every platform
+    h ^= ((uintptr_t)b >> 4) + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
+    h ^= envid * 0x85EBCA77C2B2AE63ull;
+    h *= 0xC2B2AE3D27D4EB4Full;
+    return &memo->entries[(h >> 32) & (MSP_MEMO_SIZE - 1)];
+}
+
+static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env, msp_memo_t *memo) JL_CANSAFEPOINT;
 
 static int num_occurs(jl_tvar_t *v, jl_typeenv_t *env);
 
@@ -7453,7 +7546,7 @@ static jl_value_t *nth_tuple_elt(jl_datatype_t *t JL_PROPAGATES_ROOT, size_t i) 
     return NULL;
 }
 
-static int tuple_morespecific(jl_datatype_t *cdt, jl_datatype_t *pdt, jl_value_t *c0, jl_value_t *p0, int invariant, jl_typeenv_t *env) JL_CANSAFEPOINT
+static int tuple_morespecific(jl_datatype_t *cdt, jl_datatype_t *pdt, jl_value_t *c0, jl_value_t *p0, int invariant, jl_typeenv_t *env, msp_memo_t *memo) JL_CANSAFEPOINT
 {
     size_t plen = jl_nparams(pdt);
     if (plen == 0) return 0;
@@ -7483,8 +7576,8 @@ static int tuple_morespecific(jl_datatype_t *cdt, jl_datatype_t *pdt, jl_value_t
             break;
         }
 
-        if (type_morespecific_(pe, ce, p0, c0, invariant, env)) {
-            assert(!type_morespecific_(ce, pe, c0, p0, invariant, env));
+        if (type_morespecific_(pe, ce, p0, c0, invariant, env, memo)) {
+            assert(!type_morespecific_(ce, pe, c0, p0, invariant, env, memo));
             return 0;
         }
 
@@ -7497,7 +7590,7 @@ static int tuple_morespecific(jl_datatype_t *cdt, jl_datatype_t *pdt, jl_value_t
         if (cva && pva && i >= clen-1 && i >= plen-1 && (some_morespecific || (cdiag && !pdiag)))
             return 1;
 
-        int cms = type_morespecific_(ce, pe, c0, p0, invariant, env);
+        int cms = type_morespecific_(ce, pe, c0, p0, invariant, env, memo);
 
         if (!cms && !sub_msp(ce, pe, p0, env)) {
             /*
@@ -7541,7 +7634,7 @@ static size_t tuple_full_length(jl_value_t *t)
 
 // Called when a is a bound-vararg and b is not a vararg. Sets the vararg length
 // in a to match b, as long as this makes some earlier argument more specific.
-static int args_morespecific_fix1(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int swap, jl_typeenv_t *env) JL_CANSAFEPOINT
+static int args_morespecific_fix1(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int swap, jl_typeenv_t *env, msp_memo_t *memo) JL_CANSAFEPOINT
 {
     size_t n = jl_nparams(a);
     int taillen = tuple_full_length(b)-n+1;
@@ -7563,10 +7656,14 @@ static int args_morespecific_fix1(jl_value_t *a, jl_value_t *b, jl_value_t *a0, 
     if (changed) {
         if (eq_msp(b, (jl_value_t*)new_a, b0, a0, env))
             ret = swap;
-        else if (swap)
-            ret = type_morespecific_(b, (jl_value_t*)new_a, b0, a0, 0, env);
-        else
-            ret = type_morespecific_((jl_value_t*)new_a, b, a0, b0, 0, env);
+        else {
+            memo->disabled++; // new_a does not live as long as the memo
+            if (swap)
+                ret = type_morespecific_(b, (jl_value_t*)new_a, b0, a0, 0, env, memo);
+            else
+                ret = type_morespecific_((jl_value_t*)new_a, b, a0, b0, 0, env, memo);
+            memo->disabled--;
+        }
     }
     JL_GC_POP();
     return ret;
@@ -7659,21 +7756,21 @@ static int tuple_cmp_typeofbottom(jl_datatype_t *a, jl_datatype_t *b)
 // (and then `b` must not be more specific than `a`). The tail is a smaller union, so
 // `b <: tail` is false too: the tail is examined here directly, where `type_morespecific_`
 // would repeat that subtype test at every level of a long union.
-static int union_morespecific_(jl_uniontype_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env) JL_CANSAFEPOINT
+static int union_morespecific_(jl_uniontype_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env, msp_memo_t *memo) JL_CANSAFEPOINT
 {
     assert(!jl_is_unionall(b) && (invariant || b != (jl_value_t*)jl_any_type));
     jl_value_t *tail = a->b;
-    int found = type_morespecific_(a->a, b, a0, b0, invariant, env);
+    int found = type_morespecific_(a->a, b, a0, b0, invariant, env, memo);
     if (!found) {
         if (jl_is_uniontype(tail) && tail != b)
-            found = union_morespecific_((jl_uniontype_t*)tail, b, a0, b0, invariant, env);
+            found = union_morespecific_((jl_uniontype_t*)tail, b, a0, b0, invariant, env, memo);
         else
-            found = type_morespecific_(tail, b, a0, b0, invariant, env);
+            found = type_morespecific_(tail, b, a0, b0, invariant, env, memo);
     }
     if (found) {
         if (jl_is_uniontype(b)) {
             jl_uniontype_t *v = (jl_uniontype_t*)b;
-            if (type_morespecific_(v->a, (jl_value_t*)a, b0, a0, invariant, env) || type_morespecific_(v->b, (jl_value_t*)a, b0, a0, invariant, env))
+            if (type_morespecific_(v->a, (jl_value_t*)a, b0, a0, invariant, env, memo) || type_morespecific_(v->b, (jl_value_t*)a, b0, a0, invariant, env, memo))
                 return 0;
         }
         return 1;
@@ -7683,21 +7780,47 @@ static int union_morespecific_(jl_uniontype_t *a, jl_value_t *b, jl_value_t *a0,
 
 #define HANDLE_UNIONALL_A                                               \
     jl_unionall_t *ua = (jl_unionall_t*)a;                              \
-    jl_typeenv_t newenv = { ua->var, 0x0, env };                        \
-    newenv.val = (jl_value_t*)(intptr_t)count_occurs(ua->body, ua->var); \
-    return type_morespecific_(ua->body, b, a0, b0, invariant, &newenv)
+    msp_env_t newenv;                                                   \
+    msp_env_push(&newenv, ua, env, memo);                               \
+    return type_morespecific_(ua->body, b, a0, b0, invariant, &newenv.e, memo)
 
 #define HANDLE_UNIONALL_B                                               \
     jl_unionall_t *ub = (jl_unionall_t*)b;                              \
-    jl_typeenv_t newenv = { ub->var, 0x0, env };                        \
-    newenv.val = (jl_value_t*)(intptr_t)count_occurs(ub->body, ub->var); \
-    return type_morespecific_(a, ub->body, a0, b0, invariant, &newenv)
+    msp_env_t newenv;                                                   \
+    msp_env_push(&newenv, ub, env, memo);                               \
+    return type_morespecific_(a, ub->body, a0, b0, invariant, &newenv.e, memo)
 
-static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env)
+static int type_morespecific_uncached(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env, msp_memo_t *memo) JL_CANSAFEPOINT;
+
+static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env, msp_memo_t *memo)
 {
     if (a == b)
         return 0;
+    if (memo->disabled)
+        return type_morespecific_uncached(a, b, a0, b0, invariant, env, memo);
+    if (memo->steps < MSP_MEMO_AFTER) {
+        if (++memo->steps == MSP_MEMO_AFTER)
+            memset(memo->entries, 0, sizeof(memo->entries));
+        return type_morespecific_uncached(a, b, a0, b0, invariant, env, memo);
+    }
+    uint32_t envid = msp_env_id_of(env);
+    uint8_t flipped = (uintptr_t)a0 != memo->a0;
+    msp_memo_entry_t *slot = msp_memo_slot(memo, a, b, envid);
+    if (slot->a == (uintptr_t)a && slot->b == (uintptr_t)b && slot->envid == envid &&
+        slot->flipped == flipped && slot->invariant == invariant)
+        return slot->ans;
+    int ans = type_morespecific_uncached(a, b, a0, b0, invariant, env, memo);
+    slot->a = (uintptr_t)a;
+    slot->b = (uintptr_t)b;
+    slot->envid = envid;
+    slot->flipped = flipped;
+    slot->invariant = invariant;
+    slot->ans = ans;
+    return ans;
+}
 
+static int type_morespecific_uncached(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env, msp_memo_t *memo)
+{
     if (jl_is_tuple_type(a) && jl_is_tuple_type(b)) {
         // compare whether a and b have Type{Union{}} included,
         // which makes them instantly the most specific, regardless of all else,
@@ -7712,14 +7835,14 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
         jl_vararg_kind_t bkind = jl_va_tuple_kind((jl_datatype_t*)b);
         int ans = -1;
         if (akind == JL_VARARG_BOUND && bkind < JL_VARARG_BOUND) {
-            ans = args_morespecific_fix1(a, b, a0, b0, 0, env);
+            ans = args_morespecific_fix1(a, b, a0, b0, 0, env, memo);
             if (ans == 1) return 1;
         }
         if (bkind == JL_VARARG_BOUND && akind < JL_VARARG_BOUND) {
-            ans = args_morespecific_fix1(b, a, b0, a0, 1, env);
+            ans = args_morespecific_fix1(b, a, b0, a0, 1, env, memo);
             if (ans == 0) return 0;
         }
-        return tuple_morespecific((jl_datatype_t*)a, (jl_datatype_t*)b, a0, b0, invariant, env);
+        return tuple_morespecific((jl_datatype_t*)a, (jl_datatype_t*)b, a0, b0, invariant, env, memo);
     }
 
     if (!invariant) {
@@ -7735,7 +7858,7 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
         // not vice-versa.
         if (sub_msp(b, a, a0, env))
             return 0;
-        return union_morespecific_((jl_uniontype_t*)a, b, a0, b0, invariant, env);
+        return union_morespecific_((jl_uniontype_t*)a, b, a0, b0, invariant, env, memo);
     }
 
     if (jl_is_some_Type(a) && !invariant) {
@@ -7761,8 +7884,8 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
             HANDLE_UNIONALL_A;
         }
         jl_uniontype_t *u = (jl_uniontype_t*)b;
-        if (type_morespecific_(a, u->a, a0, b0, invariant, env) || type_morespecific_(a, u->b, a0, b0, invariant, env))
-            return !type_morespecific_(b, a, b0, a0, invariant, env);
+        if (type_morespecific_(a, u->a, a0, b0, invariant, env, memo) || type_morespecific_(a, u->b, a0, b0, invariant, env, memo))
+            return !type_morespecific_(b, a, b0, a0, invariant, env, memo);
         return 0;
     }
 
@@ -7773,9 +7896,9 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
         int bfree = jl_has_free_typevars(bpara);
         if (!afree && !bfree && !jl_types_equal(apara, bpara))
             return 0;
-        if (type_morespecific_(apara, bpara, a0, b0, 1, env) && (jl_is_typevar(apara) || !afree || bfree))
+        if (type_morespecific_(apara, bpara, a0, b0, 1, env, memo) && (jl_is_typevar(apara) || !afree || bfree))
             return 1;
-        if (type_morespecific_(bpara, apara, b0, a0, 1, env) && (jl_is_typevar(bpara) || !bfree || afree))
+        if (type_morespecific_(bpara, apara, b0, a0, 1, env, memo) && (jl_is_typevar(bpara) || !bfree || afree))
             return 0;
         if (eq_msp(apara, bpara, a0, b0, env))
             return !afree && bfree;
@@ -7814,9 +7937,9 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
                     int bfree = jl_has_free_typevars(bpara);
                     if (!afree && !bfree && !jl_types_equal(apara, bpara))
                         return 0;
-                    if (type_morespecific_(apara, bpara, a0, b0, 1, env) && (jl_is_typevar(apara) || !afree || bfree))
+                    if (type_morespecific_(apara, bpara, a0, b0, 1, env, memo) && (jl_is_typevar(apara) || !afree || bfree))
                         ascore += 1;
-                    else if (type_morespecific_(bpara, apara, b0, a0, 1, env) && (jl_is_typevar(bpara) || !bfree || afree))
+                    else if (type_morespecific_(bpara, apara, b0, a0, 1, env, memo) && (jl_is_typevar(bpara) || !bfree || afree))
                         bscore += 1;
                     else if (eq_msp(apara, bpara, a0, b0, env)) {
                         if (!afree && bfree)
@@ -7859,13 +7982,13 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
     if (jl_is_typevar(a)) {
         if (jl_is_typevar(b)) {
             return (( type_morespecific_((jl_value_t*)((jl_tvar_t*)a)->ub,
-                                         (jl_value_t*)((jl_tvar_t*)b)->ub, a0, b0, 0, env) &&
+                                         (jl_value_t*)((jl_tvar_t*)b)->ub, a0, b0, 0, env, memo) &&
                      !type_morespecific_((jl_value_t*)((jl_tvar_t*)a)->lb,
-                                         (jl_value_t*)((jl_tvar_t*)b)->lb, a0, b0, 0, env)) ||
+                                         (jl_value_t*)((jl_tvar_t*)b)->lb, a0, b0, 0, env, memo)) ||
                     ( type_morespecific_((jl_value_t*)((jl_tvar_t*)b)->lb,
-                                         (jl_value_t*)((jl_tvar_t*)a)->lb, b0, a0, 0, env) &&
+                                         (jl_value_t*)((jl_tvar_t*)a)->lb, b0, a0, 0, env, memo) &&
                      !type_morespecific_((jl_value_t*)((jl_tvar_t*)b)->ub,
-                                         (jl_value_t*)((jl_tvar_t*)a)->ub, b0, a0, 0, env)));
+                                         (jl_value_t*)((jl_tvar_t*)a)->ub, b0, a0, 0, env, memo)));
         }
         if (!jl_is_type(b))
             return 0;
@@ -7883,7 +8006,7 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
                 num_occurs((jl_tvar_t*)a, env) >= 2)
                 return 1;
         }
-        return type_morespecific_(((jl_tvar_t*)a)->ub, b, a0, b0, 0, env);
+        return type_morespecific_(((jl_tvar_t*)a)->ub, b, a0, b0, 0, env, memo);
     }
     if (jl_is_typevar(b)) {
         if (!jl_is_type(a))
@@ -7892,7 +8015,7 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
             if (((jl_tvar_t*)b)->ub == jl_bottom_type)
                 return 0;
             if (jl_has_free_typevars(a)) {
-                if (type_morespecific_(a, ((jl_tvar_t*)b)->ub, a0, b0, 0, env))
+                if (type_morespecific_(a, ((jl_tvar_t*)b)->ub, a0, b0, 0, env, memo))
                     return 1;
                 if (eq_msp(a, ((jl_tvar_t*)b)->ub, a0, b0, env))
                     return num_occurs((jl_tvar_t*)b, env) < 2;
@@ -7901,12 +8024,12 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
             else {
                 if (obviously_disjoint(a, ((jl_tvar_t*)b)->ub, 1))
                     return 0;
-                if (type_morespecific_(((jl_tvar_t*)b)->ub, a, b0, a0, 0, env))
+                if (type_morespecific_(((jl_tvar_t*)b)->ub, a, b0, a0, 0, env, memo))
                     return 0;
                 return 1;
             }
         }
-        return type_morespecific_(a, ((jl_tvar_t*)b)->ub, a0, b0, 0, env);
+        return type_morespecific_(a, ((jl_tvar_t*)b)->ub, a0, b0, 0, env, memo);
     }
 
     if (jl_is_unionall(a)) {
@@ -7919,6 +8042,13 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
     return 0;
 }
 
+static int type_morespecific_top(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+{
+    msp_memo_t memo;
+    msp_memo_init(&memo, a);
+    return type_morespecific_(a, b, a, b, 0, NULL, &memo);
+}
+
 JL_DLLEXPORT int jl_type_morespecific(jl_value_t *a, jl_value_t *b)
 {
     if (obviously_disjoint(a, b, 1))
@@ -7929,12 +8059,12 @@ JL_DLLEXPORT int jl_type_morespecific(jl_value_t *a, jl_value_t *b)
         return 0;
     if (jl_subtype(a, b))
         return 1;
-    return type_morespecific_(a, b, a, b, 0, NULL);
+    return type_morespecific_top(a, b);
 }
 
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b)
 {
-    return type_morespecific_(a, b, a, b, 0, NULL);
+    return type_morespecific_top(a, b);
 }
 
 // `jl_type_morespecific(a, b)`, and in `*ba`, when that is false, `jl_type_morespecific(b, a)`
@@ -7956,10 +8086,12 @@ int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int *ba)
     }
     if (jl_subtype(a, b))
         return 1;
-    if (type_morespecific_(a, b, a, b, 0, NULL))
+    // neither is a subtype of the other: the two walks share a memo
+    msp_memo_t memo;
+    msp_memo_init(&memo, a);
+    if (type_morespecific_(a, b, a, b, 0, NULL, &memo))
         return 1;
-    // neither is a subtype of the other
-    *ba = !obviously_disjoint(b, a, 1) && type_morespecific_(b, a, b, a, 0, NULL);
+    *ba = !obviously_disjoint(b, a, 1) && type_morespecific_(b, a, b, a, 0, NULL, &memo);
     return 0;
 }
 
@@ -7980,7 +8112,7 @@ JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
     }
     if (jl_subtype(a, b))
         return 1;
-    return type_morespecific_(a, b, a, b, 0, NULL);
+    return type_morespecific_top(a, b);
 }
 
 #ifdef __cplusplus
