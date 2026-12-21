@@ -422,6 +422,23 @@ JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image)
     return replaced;
 }
 
+// What can have changed a binding of module `m` since the require world. Bits: 0x1, `m` is
+// `Main` or a module of no image (`jl_image_binding_replaced` does not record either); 0x2,
+// a binding of its image was replaced or a `using` was added to a module of it; 0x4, the
+// same for its image or one of the image's dependencies; 0x8, it has reexporting `using`s.
+JL_DLLEXPORT int jl_module_binding_changes(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    int changes = jl_atomic_load_relaxed(&m->has_reexports) ? 0x8 : 0;
+    image_metadata_t *meta = m == jl_main_module ? NULL : external_blob_metadata((jl_value_t*)m);
+    if (meta == NULL)
+        return changes | 0x1 | 0x2 | 0x4;
+    if (image_binding_replaced(meta))
+        return changes | 0x2 | 0x4;
+    if (meta->deps == NULL || jl_linkage_blob_deps_replaced(meta->idx))
+        changes |= 0x4;
+    return changes;
+}
+
 JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t *obj) JL_NOTSAFEPOINT
 {
     if (obj == NULL)
