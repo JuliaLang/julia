@@ -1922,6 +1922,22 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     return Core.TypeEgal
 end
 
+# Whether `ai` is known to be a valid non-`Vararg` parameter of `Tuple`: a type other
+# than `Union{}`, or a `TypeVar`.
+function tuple_tparam_nothrow(𝕃::AbstractLattice, @nospecialize(ai))
+    if isa(ai, Const)
+        v = ai.val
+        return isa(v, TypeVar) || (isa(v, Type) && v !== Union{})
+    elseif isa(ai, PartialTypeVar)
+        return true
+    elseif isTypeEgal(ai) || isTypeEq(ai)
+        # every value `==` to a type that is not empty is a type other than `Union{}`
+        T = type_parameter(ai)
+        return isa(T, Type) && !has_free_typevars(T) && !(T <: Union{})
+    end
+    return ⊑(𝕃, ai, Union{DataType, UnionAll, Union, TypeVar})
+end
+
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
     rt === Type && return false
     length(argtypes) >= 1 || return false
@@ -1939,8 +1955,16 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     isa(rt, Const) && return true
+    if headtype === Tuple
+        # A `Tuple` instantiation throws only for a parameter that is not a type or
+        # `TypeVar`, for a `Union{}` parameter, or for a misplaced `Vararg`.
+        for i = 2:length(argtypes)
+            tuple_tparam_nothrow(𝕃, widenconditional(argtypes[i])) || return false
+        end
+        return true
+    end
     u = headtype
-    # TODO: implement optimization for isvarargtype(u) and istuple occurrences (which are valid but are not UnionAll)
+    # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])

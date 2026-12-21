@@ -9265,4 +9265,28 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# JuliaLang/julia#65905: `Tuple{...}` with parameters known to be types other than
+# `Union{}` cannot throw, so an unused signature built from a `UnionAll` is eliminated
+let 𝕃 = Compiler.fallback_lattice
+    sig = Tuple{AbstractVector{<:Real}}
+    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{AbstractVector{<:Real}}], Type{sig})
+    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{AbstractVector{<:Real}}, Const(Int)], Type{Tuple{AbstractVector{<:Real},Int}})
+    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, UnionAll], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{Union{}}], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Const(Union{})], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{<:Integer}], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Core.TypeofVararg], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Const(1)], Type{<:Tuple})
+end
+issue65905_g(v::AbstractVector{<:Real}) = v[1]
+issue65905_h(v::DenseArray{<:Real}) = invoke(issue65905_g, Tuple{AbstractVector{<:Real}}, v)
+issue65905_k(v::DenseArray{<:Real,N}) where N = N == 1 ? invoke(issue65905_g, Tuple{AbstractVector{<:Real}}, v) : zero(eltype(v))
+for f in (issue65905_h, issue65905_k)
+    src = code_typed1(f, (Vector{Float64},))
+    @test !any(iscall((src, Core._typevar)), src.code)
+    @test !any(@nospecialize(x) -> isexpr(x, :foreigncall), src.code)
+    @test f([1.0, 2.0]) === 1.0
+end
+@test Base.infer_effects(x::DataType -> Tuple{x, Int}, (DataType,)) |> Compiler.is_nothrow
+
 end # module inference
