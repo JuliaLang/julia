@@ -1942,8 +1942,8 @@ size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_N
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
-// The same decided per method: whether every method intersecting `sig` in the worlds `min_world` to `world` is active in them and of `image`, a dependency of it, or the sysimage (then nonzero).
-JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world) JL_CANSAFEPOINT;
+// The same decided per method: whether every method intersecting `sig` in the worlds `min_world` to `world` is active in them and of `image`, a dependency of it, or the sysimage (then nonzero); also telling whether it fails at a method that `ml_matches` returns and the image was not compiled against.
+JL_DLLEXPORT size_t jl_sig_matches_covered_or_changed(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world, int *changed) JL_CANSAFEPOINT;
 void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
 // The ext_backinterferences of a method: It is the back direction of `interferences`, computed for external methods during incremental precompile.
 JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NOTSAFEPOINT;

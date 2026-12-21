@@ -2890,6 +2890,7 @@ struct covered_matches_env {
     jl_image_cover_t cover;
     size_t world;
     size_t min_world; // the newest activation world among the covered entries skipped
+    int changed;      // the scan stopped at a method that `ml_matches` must return
 };
 
 static int covered_entry_active(struct covered_matches_env *closure, jl_typemap_entry_t *ml) JL_NOTSAFEPOINT
@@ -2927,7 +2928,15 @@ static int covered_matches_visitor(jl_typemap_entry_t *ml, struct typemap_inters
         return 1;
     }
     // an entry that the image's compilation did not see, or one not active in `world`,
-    // intersects the signature
+    // intersects the signature. If it is active, the image's compilation did not see it, and
+    // no method is more specific than it or ambiguous with it (no interferences), `ml_matches`
+    // returns it (it counts it against `lim` as such), so the matches have changed.
+    if (!closure0->search_bottom &&
+        jl_atomic_load_relaxed(&ml->min_world) <= closure->world &&
+        closure->world <= jl_atomic_load_relaxed(&ml->max_world) &&
+        !jl_image_cover_active_method(&closure->cover, ml->func.method) &&
+        jl_atomic_load_relaxed(&ml->func.method->interferences)->length == 0)
+        closure->changed = 1;
     return 0;
 }
 
@@ -2940,8 +2949,13 @@ static int covered_matches_visitor(jl_typemap_entry_t *ml, struct typemap_inters
 // `sig`, and possibly others), else 0. This is `jl_sig_contributors_world` decided per method
 // instead of per typename: it intersects `sig` with just the methods of other images, of
 // no image, and those not active in `world`, that the scan of `ml_matches` would visit.
-JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world) JL_CANSAFEPOINT
+// If it returns 0 because the scan met a method that `ml_matches` returns in `world` and that
+// the image's compilation did not see, it sets `*changed` (when not NULL): these matches are
+// not the ones the image was compiled with.
+JL_DLLEXPORT size_t jl_sig_matches_covered_or_changed(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world, int *changed) JL_CANSAFEPOINT
 {
+    if (changed)
+        *changed = 0;
     if (image == (size_t)-1 || min_world == 0 || min_world > world)
         return 0;
     if (world > jl_atomic_load_acquire(&jl_world_counter))
@@ -2978,6 +2992,7 @@ JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t
         /* .cover = */ {0},
         /* .world = */ world,
         /* .min_world = */ min_world,
+        /* .changed = */ 0,
     };
     JL_GC_PUSH1(&env.match.ti);
     // the cover reads the world -> image table, which grows with world_counter_lock held (as
@@ -2988,6 +3003,8 @@ JL_DLLEXPORT size_t jl_sig_matches_covered_world(jl_value_t *sig, jl_methtable_t
         jl_typemap_intersection_visitor(jl_atomic_load_relaxed(&mt->defs), 0, &env.match);
     JL_UNLOCK(&world_counter_lock);
     JL_GC_POP();
+    if (!clean && changed)
+        *changed = env.changed;
     return clean ? env.min_world : 0;
 }
 
