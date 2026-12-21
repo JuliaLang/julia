@@ -1474,6 +1474,12 @@ erronce() = @error "an error" maxlog=1
 
     # Respect `maxlog` (#41625). We check we only find one logging message.
     @test_logs (:error, "an error") (erronce(); erronce())
+    # Non-positive `maxlog` (#65914)
+    for m in (0, -1, typemin(Int))
+        @test_logs for i in 1:3
+            @info "suppressed" maxlog=m
+        end
+    end
 
     # Test `respect_maxlog=false`:
     test_logger = Test.TestLogger(; respect_maxlog=false)
