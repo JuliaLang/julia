@@ -7653,6 +7653,34 @@ static int tuple_cmp_typeofbottom(jl_datatype_t *a, jl_datatype_t *b)
 }
 
 
+// The Union case of `type_morespecific_` for the union `a`, given that `b <: a` is false (in
+// the environment `env`), and that `b` is neither a UnionAll nor, unless `invariant`, `Any`.
+// For a union `Union{x, rest...}`, an element `x` or the tail is more specific than `b`
+// (and then `b` must not be more specific than `a`). The tail is a smaller union, so
+// `b <: tail` is false too: the tail is examined here directly, where `type_morespecific_`
+// would repeat that subtype test at every level of a long union.
+static int union_morespecific_(jl_uniontype_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env) JL_CANSAFEPOINT
+{
+    assert(!jl_is_unionall(b) && (invariant || b != (jl_value_t*)jl_any_type));
+    jl_value_t *tail = a->b;
+    int found = type_morespecific_(a->a, b, a0, b0, invariant, env);
+    if (!found) {
+        if (jl_is_uniontype(tail) && tail != b)
+            found = union_morespecific_((jl_uniontype_t*)tail, b, a0, b0, invariant, env);
+        else
+            found = type_morespecific_(tail, b, a0, b0, invariant, env);
+    }
+    if (found) {
+        if (jl_is_uniontype(b)) {
+            jl_uniontype_t *v = (jl_uniontype_t*)b;
+            if (type_morespecific_(v->a, (jl_value_t*)a, b0, a0, invariant, env) || type_morespecific_(v->b, (jl_value_t*)a, b0, a0, invariant, env))
+                return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 #define HANDLE_UNIONALL_A                                               \
     jl_unionall_t *ua = (jl_unionall_t*)a;                              \
     jl_typeenv_t newenv = { ua->var, 0x0, env };                        \
@@ -7707,16 +7735,7 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
         // not vice-versa.
         if (sub_msp(b, a, a0, env))
             return 0;
-        jl_uniontype_t *u = (jl_uniontype_t*)a;
-        if (type_morespecific_(u->a, b, a0, b0, invariant, env) || type_morespecific_(u->b, b, a0, b0, invariant, env)) {
-            if (jl_is_uniontype(b)) {
-                jl_uniontype_t *v = (jl_uniontype_t*)b;
-                if (type_morespecific_(v->a, a, b0, a0, invariant, env) || type_morespecific_(v->b, a, b0, a0, invariant, env))
-                    return 0;
-            }
-            return 1;
-        }
-        return 0;
+        return union_morespecific_((jl_uniontype_t*)a, b, a0, b0, invariant, env);
     }
 
     if (jl_is_some_Type(a) && !invariant) {
