@@ -714,9 +714,16 @@ end
 # of `image`, of its dependencies and of the sysimage, and intersects `sig` with the others
 # that a lookup would visit.
 function sig_matches_covered(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt)
-    _jl_debug_method_invalidation[] === nothing || return false
-    image == typemax(UInt) && return false
-    return ccall(:jl_sig_matches_covered_world, Csize_t, (Any, Any, Csize_t, UInt, UInt), sig, mt, image, minworld, world) != 0
+    return sig_matches_covered_world(sig, mt, image, minworld, world) != 0
+end
+
+# `sig_matches_covered`, with the newest world in which a method that the check skipped
+# (one of `image`, of its dependencies or of the sysimage) was activated, at least `minworld`,
+# or 0 if the check fails.
+function sig_matches_covered_world(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt)
+    _jl_debug_method_invalidation[] === nothing || return UInt(0)
+    image == typemax(UInt) && return UInt(0)
+    return ccall(:jl_sig_matches_covered_world, Csize_t, (Any, Any, Csize_t, UInt, UInt), sig, mt, image, minworld, world)
 end
 
 function promote_mi_to_current(mi::Union{Nothing,MethodInstance}, minworld::UInt, world::UInt)
@@ -1011,6 +1018,16 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
             end
             if sig_matches_covered(sig, Core.methodtable, image, minworld, world)
                 promote_mi_to_current(mi, minworld, world)
+                return minworld, typemax(UInt)
+            end
+        elseif !new_isect
+            # An empty or ambiguous result is the same too, but a lookup can drop an ambiguous
+            # pair of which one was the sole match in an older world: as on the contributors
+            # path, date it from the newest of the methods the check skipped. Those include every
+            # method that intersects `sig`, and all of them are active from that world on.
+            minworld = sig_matches_covered_world(sig, Core.methodtable, image, get_require_world(), world)
+            if minworld != 0
+                @assert minworld ≤ world "covered method activated after the verification world"
                 return minworld, typemax(UInt)
             end
         end
