@@ -240,7 +240,7 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
                     jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[j]);
                     if ((jl_value_t*)mi == jl_nothing)
                         break;
-                    if (jl_egal(mi->specTypes, type)) {
+                    if (jl_types_egal(mi->specTypes, type)) {
                         JL_GC_POP();
                         return mi;
                     }
