@@ -633,7 +633,9 @@ doc = makedocs(
 )
 
 # Update this when the number of public docstrings missing from the manual changes.
-const known_missing_from_manual = 316
+# Without GPL libraries the SuiteSparse page is left out, and with it the only `@docs` entries
+# for `SparseArrays.sparse_lowrankupdate!` and `SparseArrays.sparse_lowrankdowndate!`.
+const known_missing_from_manual = 316 + (Base.USE_GPL_LIBS ? 0 : 2)
 
 # Documenter skips the document checks when only running doctests.
 if doc.user.doctest ∉ (:fix, :only)
