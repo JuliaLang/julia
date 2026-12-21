@@ -7469,7 +7469,7 @@ typedef struct {
 typedef struct {
     uintptr_t ua; // the UnionAll unwrapped
     uint32_t prev; // in the environment `prev`
-    intptr_t occurs; // count_occurs(ua->body, ua->var)
+    intptr_t occurs; // count_occurs(ua->body, ua->var), or -1 until counted
 } msp_memo_env_t;
 typedef struct {
     uintptr_t a0; // the first input: a0 and b0 are always the two inputs
@@ -7486,6 +7486,9 @@ typedef struct {
 typedef struct {
     jl_typeenv_t e;
     uint32_t id;
+    jl_unionall_t *ua; // the UnionAll unwrapped: `e.val` is -1 until its variable's occurrences in
+                       // its body are counted, when first asked for (`num_occurs`)
+    msp_memo_env_t *k; // the memo's record of the environment, which keeps that count, or NULL
 } msp_env_t;
 
 static void msp_memo_init(msp_memo_t *memo, jl_value_t *a0) JL_NOTSAFEPOINT
@@ -7508,27 +7511,30 @@ static void msp_env_push(msp_env_t *newenv, jl_unionall_t *ua, jl_typeenv_t *env
     uint32_t prev = msp_env_id_of(env);
     newenv->e.var = ua->var;
     newenv->e.prev = env;
+    newenv->ua = ua;
     if (!memo->disabled) {
         for (uint32_t i = 0; i < memo->nenvs; i++) {
             msp_memo_env_t *k = &memo->envs[i];
             if (k->ua == (uintptr_t)ua && k->prev == prev) {
                 newenv->e.val = (jl_value_t*)k->occurs;
                 newenv->id = i + 1;
+                newenv->k = k;
                 return;
             }
         }
     }
-    intptr_t occurs = count_occurs(ua->body, ua->var);
-    newenv->e.val = (jl_value_t*)occurs;
+    newenv->e.val = (jl_value_t*)(intptr_t)-1;
     if (!memo->disabled && memo->nenvs < MSP_MEMO_ENVS) {
         msp_memo_env_t *k = &memo->envs[memo->nenvs++];
         k->ua = (uintptr_t)ua;
         k->prev = prev;
-        k->occurs = occurs;
+        k->occurs = -1;
         newenv->id = memo->nenvs;
+        newenv->k = k;
     }
     else {
         newenv->id = memo->nextid++; // never equal to another
+        newenv->k = NULL;
     }
 }
 
@@ -7721,8 +7727,18 @@ static int count_occurs(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 static int num_occurs(jl_tvar_t *v, jl_typeenv_t *env)
 {
     while (env != NULL) {
-        if (env->var == v)
-            return (int)(ssize_t)env->val;
+        if (env->var == v) {
+            // every environment of the specificity walk is an `msp_env_t`
+            msp_env_t *menv = (msp_env_t*)env;
+            intptr_t occurs = (intptr_t)env->val;
+            if (occurs < 0) {
+                occurs = count_occurs(menv->ua->body, menv->ua->var);
+                env->val = (jl_value_t*)occurs;
+                if (menv->k != NULL)
+                    menv->k->occurs = occurs;
+            }
+            return (int)occurs;
+        }
         env = env->prev;
     }
     return 0;
