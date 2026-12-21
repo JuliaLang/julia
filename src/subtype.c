@@ -6851,13 +6851,15 @@ static jl_svec_t *intersection_env(jl_value_t *b, jl_value_t **env, int szb, int
     return e;
 }
 
-// sets *issubty to 1 iff `a` is a subtype of `b`
+// sets *issubty to 1 iff `a` is a subtype of `b`, and `*exact` (if given) to 1 when the
+// result is known to be the exact intersection: one of the types, a subtype of the other.
 // With `lazy`, an env that needs its own subtype query (of the intersection against `b`,
 // which can cost far more than the intersection) is not computed: `*penv` is set to
 // `JL_ENV_DEFERRED` instead, for `jl_type_intersection_env_finish` to complete.
-static jl_value_t *type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty, int lazy) JL_CANSAFEPOINT
+static jl_value_t *type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty, int lazy, int *exact) JL_CANSAFEPOINT
 {
     if (issubty) *issubty = 0;
+    if (exact) *exact = 0;
     if (obviously_disjoint(a, b, 0)) {
         if (issubty && a == jl_bottom_type) *issubty = 1;
         return jl_bottom_type;
@@ -6875,12 +6877,14 @@ static jl_value_t *type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec
     if (jl_subtype_env(a, b, env, szb)) {
         *ans = a; sz = szb;
         if (issubty) *issubty = 1;
+        if (exact) *exact = 1;
     }
     // else if (lta && ltb) { // !jl_type_equality_is_identity known in this case because obviously_disjoint returned false
     //     goto bot;
     // }
     else if (jl_subtype(b, a)) {
         *ans = b;
+        if (exact) *exact = 1;
     }
     else {
         // TODO: these tests could probably be ordered better with above
@@ -6953,13 +6957,20 @@ static jl_value_t *type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec
 
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
-    return type_intersection_env_s(a, b, penv, issubty, 0);
+    return type_intersection_env_s(a, b, penv, issubty, 0, NULL);
+}
+
+// `jl_type_intersection_env_s(a, b, NULL, issubty)` that also tells in `*exact` whether the
+// result is one of the types, a subtype of the other (and so the exact intersection)
+jl_value_t *jl_type_intersection_exact(jl_value_t *a, jl_value_t *b, int *issubty, int *exact)
+{
+    return type_intersection_env_s(a, b, NULL, issubty, 0, exact);
 }
 
 // `jl_type_intersection_env_s` that may leave `*penv` as `JL_ENV_DEFERRED`
 jl_value_t *jl_type_intersection_env_lazy(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
-    return type_intersection_env_s(a, b, penv, issubty, 1);
+    return type_intersection_env_s(a, b, penv, issubty, 1, NULL);
 }
 
 // The env that `jl_type_intersection_env_lazy` deferred for its result `ti` with `b`: what

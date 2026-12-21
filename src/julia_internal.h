@@ -1001,6 +1001,7 @@ JL_DLLEXPORT int jl_struct_try_layout(jl_datatype_t *dt) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_type_mappable_to_c(jl_value_t *ty) JL_CANSAFEPOINT;
 jl_svec_t *jl_outer_unionall_vars(jl_value_t *u) JL_CANSAFEPOINT;
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty) JL_CANSAFEPOINT;
+jl_value_t *jl_type_intersection_exact(jl_value_t *a, jl_value_t *b, int *issubty, int *exact) JL_CANSAFEPOINT;
 // marks an env that `jl_type_intersection_env_lazy` left for `jl_type_intersection_env_finish`
 #define JL_ENV_DEFERRED ((jl_svec_t*)jl_nothing)
 jl_value_t *jl_type_intersection_env_lazy(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty) JL_CANSAFEPOINT;

@@ -2448,12 +2448,18 @@ static size_t type_union_count(jl_value_t *t, size_t max, int depth) JL_NOTSAFEP
 static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **isect JL_REQUIRE_ROOTED_SLOT, jl_value_t **isect2 JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT
 {
     *isect2 = NULL;
-    int is_subty = 0;
-    *isect = jl_type_intersection_env_s(t1, t2, NULL, &is_subty);
+    int is_subty = 0, exact = 0;
+    *isect = jl_type_intersection_exact(t1, t2, &is_subty, &exact);
     if (*isect == jl_bottom_type)
         return 0;
     if (is_subty)
         return 1;
+    if (exact) {
+        // `t2 <: t1`, so the intersection is `t2`, and so is the reversed one (which finds
+        // the same subtype relation first)
+        assert(*isect == t2);
+        return 1;
+    }
     // TODO: sometimes type intersection returns types with free variables
     if (jl_has_free_typevars(t1) || jl_has_free_typevars(t2))
         return 1;
