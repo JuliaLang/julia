@@ -9265,23 +9265,44 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
-# JuliaLang/julia#65905: `Tuple{...}` with parameters known to be types other than
-# `Union{}` cannot throw, so an unused signature built from a `UnionAll` is eliminated
+# JuliaLang/julia#65904: `Tuple{...}` with parameters that cannot make it throw is
+# `nothrow`, so an unused signature built from a `UnionAll` is eliminated
 let 𝕃 = Compiler.fallback_lattice
-    sig = Tuple{AbstractVector{<:Real}}
-    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{AbstractVector{<:Real}}], Type{sig})
-    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{AbstractVector{<:Real}}, Const(Int)], Type{Tuple{AbstractVector{<:Real},Int}})
-    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, UnionAll], Type{<:Tuple})
-    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{Union{}}], Type{<:Tuple})
-    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Const(Union{})], Type{<:Tuple})
-    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Type{<:Integer}], Type{<:Tuple})
-    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Core.TypeofVararg], Type{<:Tuple})
-    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), Const(1)], Type{<:Tuple})
+    tnothrow(args...) = Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), args...], Type{<:Tuple})
+    # parameters that cannot throw
+    @test tnothrow(Type{AbstractVector{<:Real}})
+    @test tnothrow(Type{AbstractVector{<:Real}}, Const(Int))
+    @test tnothrow(Type{Union{Nothing,AbstractVector{<:Real}}})
+    @test tnothrow(DataType, UnionAll)
+    @test tnothrow(Union{DataType,Type{Type{Int}}})
+    @test tnothrow(Core.TypeEq, Core.TypeEgal)
+    @test tnothrow(Core.TypeEgal{Int})
+    @test tnothrow(Const(1), Const(:x), Const(Base), Const((1, :x)))
+    @test tnothrow(Compiler.PartialTypeVar(TypeVar(:T), true, true))
+    @test tnothrow(Type{AbstractVector{<:Real}}, Const(Vararg{Int}))
+    @test tnothrow(Const(Vararg))
+    @test tnothrow(Const(Vararg{Union{}}))
+    # parameters that throw, or may throw
+    @test !tnothrow(Type{Union{}})
+    @test !tnothrow(Const(Union{}))
+    @test !tnothrow(Core.TypeofBottom)
+    @test !tnothrow(Union{DataType,Core.TypeofBottom})
+    @test !tnothrow(Type{<:Integer})
+    @test !tnothrow(Type)
+    @test !tnothrow(Any)
+    @test !tnothrow(String)
+    @test !tnothrow(Const("a"))
+    @test !tnothrow(Const([1]))
+    @test !tnothrow(Core.TypeofVararg)
+    @test !tnothrow(Const(Vararg{Int}), Const(Int)) # `Vararg` must be last
+    @test !tnothrow(Const(Vararg{Union{},1}))
+    @test !tnothrow(Const(Vararg{Int,3})) # not handled
 end
-issue65905_g(v::AbstractVector{<:Real}) = v[1]
-issue65905_h(v::DenseArray{<:Real}) = invoke(issue65905_g, Tuple{AbstractVector{<:Real}}, v)
-issue65905_k(v::DenseArray{<:Real,N}) where N = N == 1 ? invoke(issue65905_g, Tuple{AbstractVector{<:Real}}, v) : zero(eltype(v))
-for f in (issue65905_h, issue65905_k)
+issue65904_g(v::AbstractVector{<:Real}, xs::Int...) = v[1]
+issue65904_h(v::DenseArray{<:Real}) = invoke(issue65904_g, Tuple{AbstractVector{<:Real}}, v)
+issue65904_k(v::DenseArray{<:Real,N}) where N = N == 1 ? invoke(issue65904_g, Tuple{AbstractVector{<:Real}}, v) : zero(eltype(v))
+issue65904_va(v::DenseArray{<:Real}) = invoke(issue65904_g, Tuple{AbstractVector{<:Real},Vararg{Int}}, v, 1, 2)
+for f in (issue65904_h, issue65904_k, issue65904_va)
     src = code_typed1(f, (Vector{Float64},))
     @test !any(iscall((src, Core._typevar)), src.code)
     @test !any(@nospecialize(x) -> isexpr(x, :foreigncall), src.code)
