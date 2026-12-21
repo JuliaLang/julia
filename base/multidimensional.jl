@@ -309,8 +309,7 @@ module IteratorsMD
 
     _convert2ind(sz::Bool) = Base.OneTo(Int8(sz))
     _convert2ind(sz::Integer) = Base.oneto(sz)
-    _convert2ind(sz::AbstractUnitRange) = first(sz):last(sz)
-    _convert2ind(sz::OrdinalRange) = first(sz):step(sz):last(sz)
+    _convert2ind(sz::OrdinalRange) = sz
 
     function show(io::IO, iter::CartesianIndices)
         print(io, "CartesianIndices(")
@@ -468,7 +467,7 @@ module IteratorsMD
     __inc(::Tuple{}, ::Tuple{}) = false, ()
     @inline function __inc(state::Tuple{Int}, indices::Tuple{OrdinalRangeInt})
         rng = indices[1]
-        I = state[1] + step(rng)
+        I = state[1] +% step(rng)
         valid = state[1] != last(rng)
         return valid, (I,)
     end
@@ -592,13 +591,13 @@ module IteratorsMD
     @inline __dec(::Tuple{}, ::Tuple{}) = false, ()
     @inline function __dec(state::Tuple{Int}, indices::Tuple{OrdinalRangeInt})
         rng = indices[1]
-        I = state[1] - step(rng)
+        I = state[1] -% step(rng)
         valid = state[1] != first(rng)
         return valid, (I,)
     end
     @inline function __dec(state::Tuple{Int,Int,Vararg{Int}}, indices::Tuple{OrdinalRangeInt,OrdinalRangeInt,Vararg{OrdinalRangeInt}})
         rng = indices[1]
-        I = state[1] - step(rng)
+        I = state[1] -% step(rng)
         if state[1] != first(rng)
             return true, (I, tail(state)...)
         end
@@ -759,12 +758,12 @@ end
 # Here we try to consume N of the indices (if there are that many available)
 @inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{CartesianIndex,Vararg})
     inds1, rest = IteratorsMD.split(inds, Val(length(I[1])))
-    checkindex(Bool, inds1, I[1]) & checkbounds_indices(Bool, rest, tail(I))
+    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
 end
 @inline checkindex(::Type{Bool}, inds::Tuple, I::CartesianIndex) =
     checkbounds_indices(Bool, inds, I.I)
 @inline checkindex(::Type{Bool}, inds::Tuple, i::AbstractRange{<:CartesianIndex}) =
-    isempty(i) | (checkindex(Bool, inds, first(i)) & checkindex(Bool, inds, last(i)))
+    isempty(i) | (checkindex(Bool, inds, first(i)) && checkindex(Bool, inds, last(i)))
 
 # Indexing into Array with mixtures of Integers and CartesianIndices is
 # extremely performance-sensitive. While the abstract fallbacks support this,
@@ -781,7 +780,7 @@ end
 # Here we try to consume N of the indices (if there are that many available)
 @inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{AbstractArray{CartesianIndex{N}},Vararg}) where N
     inds1, rest = IteratorsMD.split(inds, Val(N))
-    checkindex(Bool, inds1, I[1]) & checkbounds_indices(Bool, rest, tail(I))
+    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
 end
 @inline checkindex(::Type{Bool}, inds::Tuple, I::CartesianIndices) =
     checkbounds_indices(Bool, inds, I.indices)
@@ -818,6 +817,10 @@ index_lengths() = ()
 index_shape() = ()
 @inline index_shape(::Real, rest...) = index_shape(rest...)
 @inline index_shape(A::AbstractArray, rest...) = (axes(A)..., index_shape(rest...)...)
+
+index_sizes() = ()
+@inline index_sizes(::Real, rest...) = index_sizes(rest...)
+@inline index_sizes(A::AbstractArray, rest...) = (size(A)..., index_sizes(rest...)...)
 
 """
     LogicalIndex(mask)
@@ -898,6 +901,18 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool,
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 
+function copyto_unaliased!(::IndexLinear, dest::AbstractArray, ::IndexStyle, src::LogicalIndex)
+    isempty(src) && return dest
+    i = first(LinearIndices(dest)) - 1
+    @inbounds for a in src
+        dest[i+=1] = a
+    end
+    return dest
+end
+
+setindex!(A::Array, X::AbstractArray, I::LogicalIndex{Int}) =
+    (@_propagate_inbounds_meta; _setindex!(IndexStyle(A), A, X, I))
+
 ## Boundscheck for AbstractArray{Bool}
 # Disallow linear indexing with AbstractArray{Bool}
 checkbounds(::Type{Bool}, A::AbstractArray, i::AbstractArray{Bool}) =
@@ -907,12 +922,12 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::AbstractVector{Bool}) =
     checkindex(Bool, eachindex(IndexLinear(), A), i)
 @inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{AbstractArray{Bool},Vararg})
     inds1, rest = IteratorsMD.split(inds, Val(ndims(I[1])))
-    checkindex(Bool, inds1, I[1]) & checkbounds_indices(Bool, rest, tail(I))
+    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
 end
 checkindex(::Type{Bool}, inds::AbstractUnitRange, I::AbstractVector{Bool}) = axes1(I) == inds
 checkindex(::Type{Bool}, inds::AbstractUnitRange, I::AbstractRange{Bool}) = axes1(I) == inds
 checkindex(::Type{Bool}, inds::Tuple, I::AbstractArray{Bool}) = _check_boolean_axes(inds, axes(I))
-_check_boolean_axes(inds::Tuple, axes::Tuple) = (inds[1] == axes[1]) & _check_boolean_axes(tail(inds), tail(axes))
+_check_boolean_axes(inds::Tuple, axes::Tuple) = (inds[1] == axes[1]) && _check_boolean_axes(tail(inds), tail(axes))
 _check_boolean_axes(::Tuple{}, axes::Tuple) = all(==(OneTo(1)), axes)
 
 ensure_indexable(I::Tuple{}) = ()
@@ -922,6 +937,7 @@ ensure_indexable(I::Tuple{}) = ()
 # In simple cases, we know that we don't need to use axes(A). Optimize those
 # until Julia gets smart enough to elide the call on its own:
 @inline to_indices(A, I::Tuple{Vararg{Union{Integer, CartesianIndex}}}) = to_indices(A, (), I)
+_drop_zerodim(I::Tuple{CartesianIndex{0}, Vararg}) = (@inline; _drop_zerodim(tail(I)))
 # But some index types require more context spanning multiple indices
 # CartesianIndex is unfolded outside the inner to_indices for better inference
 @inline function to_indices(A, inds, I::Tuple{CartesianIndex{N}, Vararg}) where N
@@ -959,8 +975,16 @@ Fallback to `iterate` by default, but optimized for indices type in `Base`.
 @propagate_inbounds _prechecked_iterate(iter) = iterate(iter)
 @propagate_inbounds _prechecked_iterate(iter, state) = iterate(iter, state)
 
-_prechecked_iterate(iter::AbstractUnitRange, i = first(iter)) = i, convert(eltype(iter), i + step(iter))
-_prechecked_iterate(iter::LinearIndices, i = first(iter)) = i, i + 1
+_prechecked_iterate(iter::AbstractUnitRange) = first(iter), first(iter)
+function _prechecked_iterate(iter::AbstractUnitRange, i)
+    i′ = convert(eltype(iter), i + step(iter))
+    return i′, i′
+end
+_prechecked_iterate(iter::LinearIndices) = first(iter), first(iter)
+function _prechecked_iterate(iter::LinearIndices, i)
+    i′ = i + 1
+    return i′, i′
+end
 _prechecked_iterate(iter::CartesianIndices) = first(iter), first(iter)
 function _prechecked_iterate(iter::CartesianIndices, i::CartesianIndex)
     i′ = IteratorsMD.inc(i.I, iter.indices)
@@ -1041,8 +1065,7 @@ function _generate_unsafe_setindex!_body(N::Int)
     quote
         x′ = unalias(A, x)
         @nexprs $N d->(I_d = unalias(A, I[d]))
-        idxlens = @ncall $N index_lengths I
-        @ncall $N setindex_shape_check x′ (d->idxlens[d])
+        setindex_shape_check(x′, @ncall $N index_sizes I)
         X = eachindex(x′)
         Xy = _prechecked_iterate(X)
         @inbounds @nloops $N i d->I_d begin
@@ -1118,12 +1141,12 @@ end
 function mightalias(A::SubArray, B::SubArray)
     # There are three ways that SubArrays might _problematically_ alias one another:
     #   1. The parents are the same we can conservatively check if the indices might overlap OR
-    #   2. The parents alias eachother in a more complicated manner (and we can't trace indices) OR
+    #   2. The parents alias each other in a more complicated manner (and we can't trace indices) OR
     #   3. One's parent is used in the other's indices
     # Note that it's ok for just the indices to alias each other as those should not be mutated,
     # so we can always do better than the default !_isdisjoint(dataids(A), dataids(B))
-    if isbits(A.parent) || isbits(B.parent)
-        return false # Quick out for immutables
+    if isbits(A.parent) || isbits(B.parent) || isempty(A) || isempty(B)
+        return false # Quick out for immutables and empty arrays
     elseif _parentsmatch(A.parent, B.parent)
         # Each SubArray unaliases its own parent from its own indices upon construction, so if
         # the two parents are the same, then by construction one cannot alias the other's indices
@@ -1177,27 +1200,33 @@ _indicesmightoverlap(A::Tuple{Any, Vararg{Any}}, B::Tuple{Any, Vararg{Any}}) = t
 
 function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
                   src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    isempty(Rdest) && return dest
+    @_propagate_inbounds_meta
     if size(Rdest) != size(Rsrc)
-        throw(ArgumentError("source and destination must have same size (got $(size(Rsrc)) and $(size(Rdest)))"))
+        throw(ArgumentError(LazyString("source and destination must have same size (got ", size(Rsrc), " and ", size(Rdest), ")")))
     end
-    checkbounds(dest, first(Rdest))
-    checkbounds(dest, last(Rdest))
-    checkbounds(src, first(Rsrc))
-    checkbounds(src, last(Rsrc))
+    isempty(Rdest) && return dest
+    @boundscheck checkbounds(dest, first(Rdest))
+    @boundscheck checkbounds(dest, last(Rdest))
+    @boundscheck checkbounds(src, first(Rsrc))
+    @boundscheck checkbounds(src, last(Rsrc))
     src′ = unalias(dest, src)
+    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+end
+
+function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
+                        src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
     CRdest = CartesianIndices(Rdest)
     CRsrc = CartesianIndices(Rsrc)
     ΔI = first(CRdest) - first(CRsrc)
     if @generated
         quote
             @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src′,n->Rsrc.indices[n][i_n])
+                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src,n->Rsrc.indices[n][i_n])
             end
         end
     else
         for I in CRsrc
-            @inbounds dest[Rdest[I + ΔI]] = src′[Rsrc[I]]
+            @inbounds dest[Rdest[I + ΔI]] = src[Rsrc[I]]
         end
     end
     dest
@@ -1328,6 +1357,7 @@ function circcopy!(dest, src)
     if (szsrc = map(length, indssrc)) != (szdest = map(length, indsdest))
         throw(DimensionMismatch("src and dest must have the same sizes (got $szsrc and $szdest)"))
     end
+    isempty(src) && return dest
     shift = map((isrc, idest)->first(isrc)-first(idest), indssrc, indsdest)
     all(x->x==0, shift) && return copyto!(dest, src)
     _circcopy!(dest, (), indsdest, src, (), indssrc)
@@ -1401,7 +1431,7 @@ end
     end
 end
 
-# in the general multidimensional non-scalar case, can we do about 10% better
+# in the general multidimensional non-scalar case, we can do about 10% better
 # in most cases by manually hoisting the bitarray chunks access out of the loop
 # (This should really be handled by the compiler or with an immutable BitArray)
 @generated function _unsafe_getindex!(X::BitArray, B::BitArray, I::Union{Int,AbstractArray{Int}}...)
@@ -1423,12 +1453,12 @@ end
 
 ## setindex!
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray, pos_s::Int, numbits::Int)
     bind = pos_d
     cind = pos_s
     lastind = pos_d + numbits - 1
     @inbounds while bind ≤ lastind
-        unsafe_bitsetindex!(Bc, Bool(C[cind]), bind)
+        unsafe_bitsetindex!(Bc, convert(Bool, C[cind]), bind)
         bind += 1
         cind += 1
     end
@@ -1444,7 +1474,7 @@ end
     x == 0 || x == 1 || throw(InexactError(:try_bool_conversion, Bool, x))
 @inline unchecked_bool_convert(x::Real) = x == 1
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray{<:Real}, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray{<:Real}, pos_s::Int, numbits::Int)
     @inbounds for i = (1:numbits) .+ (pos_s - 1)
         try_bool_conversion(C[i])
     end
@@ -1488,7 +1518,7 @@ function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArra
     end
 
     @inbounds if bind ≤ kd1
-        @assert bind == kd1
+        @assert bind == kd1 "bind != kd1"
         c = UInt64(0)
         for j = 0:ld1
             c |= (UInt64(unchecked_bool_convert(C[ind])) << j)
@@ -1523,7 +1553,7 @@ end
     N = length(I)
     quote
         idxlens = @ncall $N index_lengths I0 d->I[d]
-        @ncall $N setindex_shape_check X idxlens[1] d->idxlens[d+1]
+        setindex_shape_check(X, @ncall $N index_sizes I0 d->I[d])
         isempty(X) && return B
         f0 = indexoffset(I0)+1
         l0 = idxlens[1]
@@ -1564,18 +1594,18 @@ function fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{In
     I0 = V.indices[1]
     l0 = length(I0)
     l0 == 0 && return V
-    fill_chunks!(B.chunks, Bool(x), first(I0), l0)
+    fill_chunks!(B.chunks, convert(Bool, x), first(I0), l0)
     return V
 end
 
 fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}, Vararg{Union{Int,AbstractUnitRange{Int}}}}}, x) =
-    _unsafe_fill_indices!(V.parent, x, V.indices...)
+    (_unsafe_fill_indices!(V.parent, x, V.indices...); V)
 
 @generated function _unsafe_fill_indices!(B::BitArray, x,
         I0::AbstractUnitRange{Int}, I::Union{Int,AbstractUnitRange{Int}}...)
     N = length(I)
     quote
-        y = Bool(x)
+        y = convert(Bool, x)
         idxlens = @ncall $N index_lengths I0 d->I[d]
 
         f0 = indexoffset(I0)+1
@@ -1905,7 +1935,7 @@ If `dims` is `(2, 1)` instead, the same slices will be taken,
 but the result order will be row-major instead.
 
 # Higher dimensional examples
-```
+```jldoctest
 julia> A = [4 3; 2 1 ;;; 'A' 'B'; 'C' 'D']
 2×2×2 Array{Any, 3}:
 [:, :, 1] =
@@ -2048,7 +2078,7 @@ end
 """
     union_split(f, x, ts::Tuple{Vararg{Val}}, args...)
 
-call `f(x, args...)`, union-splitting on all the types specified by `ts`
+Call `f(x, args...)`, union-splitting on all the types specified by `ts`
 
 `union_split(f, x, (Val{T1}(), Val{T2}()), y, z)` is equivalent to
 
@@ -2088,14 +2118,15 @@ function hash_shaped(A, h0::UInt, eltype_hint=())
     elseif len < 32768
         # separate accumulator streams, unrolled
         @nexprs 8 i -> p_i::UInt = h
+        off = firstindex(A) - 1
         n  = 1
         limit = len - 7
         while n <= limit
-            @nexprs 8 i -> p_i = union_split(hash, A[n + i - 1], eltype_hint, p_i)
+            @nexprs 8 i -> p_i = union_split(hash, A[off + n + i - 1], eltype_hint, p_i)
             n += 8
         end
         while n <= len
-            p_1 = union_split(hash, A[n], eltype_hint, p_1)
+            p_1 = union_split(hash, A[off + n], eltype_hint, p_1)
             n += 1
         end
         # fold all streams back together

@@ -46,6 +46,32 @@ end
     return nothing
 end
 
+# `supertype(::UnionAll)` can throw (its recursion hits `supertype(::Union)` for
+# inputs like `Union{S,T} where {S,T}`), so it must be `:foldable` rather than
+# `:total` and a dead call to it must not be eliminated (issue #61988)
+@test Compiler.is_foldable(Base.infer_effects(supertype, (UnionAll,)))
+@test !Compiler.is_nothrow(Base.infer_effects(supertype, (UnionAll,)))
+@test !fully_eliminated((UnionAll,)) do x
+    supertype(x)
+    return nothing
+end
+@test_throws MethodError (x -> (supertype(x); nothing))(Union{S,T} where {S,T})
+
+# `DataType.super` is left unset for an instantiation in a package image, and filled
+# on demand: a raw read that throws may succeed once the slot is filled, so neither
+# the throw nor the `isdefined` answer may be folded
+lazy_super_get(T) = getfield(T, :super)
+lazy_super_isdef(T) = isdefined(T, :super)
+let
+    @test !Compiler.is_consistent(Base.infer_effects(lazy_super_get, (DataType,)))
+    @test !Compiler.is_consistent(Base.infer_effects(lazy_super_isdef, (DataType,)))
+    # the other fields of a type are still foldable
+    @test Compiler.is_foldable(Base.infer_effects(T -> getfield(T, :name), (DataType,)))
+    # an object that may be a type but is not mutation free keeps the usual answer
+    @test Compiler.is_consistent_if_inaccessiblememonly(Compiler.builtin_effects(Compiler.fallback_lattice,
+        Core.isdefined, Any[Any, Symbol], Bool))
+end
+
 # Test that a missing methtable identification gets tainted
 # appropriately
 struct FCallback; f::Union{Nothing, Function}; end
@@ -118,6 +144,144 @@ function recur_termination2x()
 end
 @test fully_eliminated(recur_termination2x)
 @test fully_eliminated() do; recur_termination2x(); end
+
+# the override of one method in a cycle covers the other cycle members it calls,
+# also for the other callers of the cycle
+Base.@assume_effects :terminates_globally function recur_termination31(x::Int)
+    x > 0 || return 0
+    return recur_termination32(x)
+end
+function recur_termination32(x::Int)
+    while x > 100
+        x -= 1
+    end
+    return recur_termination33(x - 1)
+end
+recur_termination33(x::Int) = recur_termination31(x)
+@test Compiler.is_terminates(Base.infer_effects(x -> recur_termination33(x), (Int,)))
+@test !Compiler.is_terminates(Base.infer_effects(x -> recur_termination32(x), (Int,)))
+
+global recur_consistent_state::Int = 0
+Base.@assume_effects :consistent function recur_consistent1(x::Int)
+    x > 0 || return 0
+    return recur_consistent2(x)
+end
+recur_consistent2(x::Int) = recur_consistent3(recur_consistent_state == 0 ? x - 1 : x - 2)
+recur_consistent3(x::Int) = recur_consistent1(x)
+@test Compiler.is_consistent(Base.infer_effects(x -> recur_consistent3(x), (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(x -> recur_consistent2(x), (Int,)))
+
+# and so does a call-site override
+recur_callsite1(x::Int) = x > 0 ? (Base.@assume_effects :terminates_globally recur_callsite2(x)) : 0
+function recur_callsite2(x::Int)
+    while x > 100
+        x -= 1
+    end
+    return recur_callsite1(x - 1)
+end
+@test Compiler.is_terminates(Base.infer_effects(x -> recur_callsite1(x), (Int,)))
+
+# the effects of a cycle member must not make a call into it look safer than it is:
+# this call throws a `MethodError` unless `length(xs) == 1`
+Base.@assume_effects :removable recur_removable1(x::Int) = x > 0 ? recur_removable2(Int[x - 1]) : nothing
+function recur_removable2(xs::Vector{Int})
+    recur_removable1(xs...)
+    return nothing
+end
+recur_removable3(xs::Vector{Int}) = recur_removable2(xs)
+@test !Compiler.is_nothrow(Base.infer_effects(recur_removable3, (Vector{Int},)))
+@test !fully_eliminated(recur_removable3, (Vector{Int},))
+
+# a taint that a cycle member only acquires after another member has called it still
+# reaches that caller, and the flags of its call
+global recur_late_state::Int = 0
+Base.@assume_effects :terminates_globally function recur_late1(x::Int)
+    x > 0 || return 0
+    recur_late2(x - 1)
+    global recur_late_state = x
+    return 0
+end
+recur_late2(x::Int) = (recur_late1(x); 0)
+recur_late3(x::Int) = recur_late2(x)
+Base.infer_effects(x -> recur_late1(x), (Int,)) # start the cycle at `recur_late1`
+@test !Compiler.is_effect_free(Base.infer_effects(recur_late3, (Int,)))
+@test !fully_eliminated(recur_late3, (Int,))
+
+# and so does a frame that calls itself
+const recur_self_count = Ref(0)
+Base.@assume_effects :terminates_globally function recur_self(x::Int)
+    x > 0 || return 0
+    recur_self(x - 1)
+    recur_self_count[] += 1
+    return 0
+end
+@test any(isinvoke(:recur_self), only(Base.code_typed(recur_self, (Int,)))[1].code)
+
+# a `:terminates_globally` caller lets an unused call into another cycle member be removed
+Base.@assume_effects :terminates_globally function recur_dce1(x::Int)
+    x > 0 || return 0
+    recur_dce2(x - 1)
+    return x
+end
+recur_dce2(x::Int) = (recur_dce1(x); 0)
+# (`recur_dce1` is inlined here, and then nothing is left to call)
+@test !any(x -> Meta.isexpr(x, :invoke), only(Base.code_typed(x -> recur_dce1(x), (Int,)))[1].code)
+
+# an `@inbounds` call keeps such a taint of `:noub`, rather than taking on the callee's
+# `:noub_if_noinbounds` override (`recur_noub_taint` keeps the return and exception types,
+# which would revisit the call)
+Base.@assume_effects :nothrow :terminates_globally recur_noub_taint() =
+    (Base.llvmcall("ret void", Cvoid, Tuple{}); nothing)
+Base.@assume_effects :noub_if_noinbounds function recur_noub1(x::Int)
+    x > 0 || return 0
+    recur_noub2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+recur_noub2(x::Int) = (@inbounds recur_noub1(x); 0)
+recur_noub3(x::Int) = recur_noub2(x)
+Base.infer_effects(x -> recur_noub1(x), (Int,)) # start the cycle at `recur_noub1`
+@test Base.infer_effects(recur_noub3, (Int,)).noub === Compiler.ALWAYS_FALSE
+
+# while a `Base.@propagate_inbounds` caller leaves it conditional on its own caller
+Base.@assume_effects :noub_if_noinbounds function recur_noub_prop1(x::Int)
+    x > 0 || return 0
+    recur_noub_prop2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+Base.@propagate_inbounds recur_noub_prop2(x::Int) = (recur_noub_prop1(x); 0)
+Base.@propagate_inbounds recur_noub_prop3(x::Int) = recur_noub_prop2(x)
+Base.infer_effects(x -> recur_noub_prop1(x), (Int,)) # start the cycle at `recur_noub_prop1`
+@test Base.infer_effects(recur_noub_prop3, (Int,)).noub === Compiler.NOUB_IF_NOINBOUNDS
+
+# a frame that calls itself under `@inbounds` turns the conditional `:noub` it only
+# acquires after that call into a taint, as a cycle would
+Base.@assume_effects :noub_if_noinbounds :nothrow :terminates_globally recur_noub_cond_taint() =
+    (Base.llvmcall("ret void", Cvoid, Tuple{}); nothing)
+Base.@propagate_inbounds function recur_noub_self(x::Int)
+    x > 0 || return 0
+    @inbounds recur_noub_self(x - 1)
+    recur_noub_cond_taint()
+    return 0
+end
+@test Base.infer_effects(x -> recur_noub_self(x), (Int,)).noub === Compiler.ALWAYS_FALSE
+
+# without overrides, a taint that a cycle member acquires late reaches all members, also
+# those that only call it through others
+function recur_reach1(x::Int)
+    x > 0 || return 0
+    recur_reach2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+recur_reach2(x::Int) = (recur_reach3(x); 0)
+recur_reach3(x::Int) = (recur_reach1(x); 0)
+Base.infer_effects(x -> recur_reach1(x), (Int,)) # start the cycle at `recur_reach1`
+for f in (recur_reach1, recur_reach2, recur_reach3)
+    effects = Base.infer_effects(x -> f(x), (Int,))
+    @test !Compiler.is_noub(effects) && !Compiler.is_effect_free(effects)
+end
 
 # anonymous function support for `@assume_effects`
 @test fully_eliminated() do
@@ -266,6 +430,18 @@ end |> Compiler.is_consistent
 @test Base.infer_effects() do
     Maybe{String}()[]
 end |> Compiler.is_consistent
+@test Base.infer_effects() do
+    Maybe{Some{Base.RefValue{Int}}}()
+end |> Compiler.is_consistent
+# the field type of an uninitialized inline field may have no layout
+mutable struct UninitSubArray{T<:Real}
+    a::Int
+    v::SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
+    UninitSubArray{T}(a) where {T<:Real} = new{T}(a)
+end
+@test Base.infer_return_type((Any,)) do T
+    UninitSubArray{T}(1)
+end == UninitSubArray
 let f() = Maybe{String}()[]
     @test Base.return_types() do
         f() # this call should be concrete evaluated
@@ -369,7 +545,7 @@ let effects = Base.infer_effects(f_glob_assign_int, (); optimize=false)
     @test !Compiler.is_effect_free(effects)
     @test Compiler.is_nothrow(effects)
 end
-# effects modeling for for setglobal!
+# effects modeling for setglobal!
 global SETGLOBAL!_NOTHROW::Int = 0
 let effects = Base.infer_effects(; optimize=false) do
         setglobal!(@__MODULE__, :SETGLOBAL!_NOTHROW, 42)
@@ -523,6 +699,9 @@ end |> !Compiler.is_inaccessiblememonly
 @test Base.infer_effects((Int,)) do v
     constant_mutable_global[] = v
 end |> !Compiler.is_inaccessiblememonly
+@test Base.infer_effects() do
+    Core.current_scope()
+end |> !Compiler.is_inaccessiblememonly
 module ConsistentModule
 const global constant_global::Int = 42
 const global ConstantType = Ref
@@ -554,6 +733,27 @@ end |> !Compiler.is_inaccessiblememonly
 @test Base.infer_effects() do M
     M.ConstantType{Any}()
 end |> !Compiler.is_inaccessiblememonly
+
+# concrete evaluation should preserve the `:inaccessiblememonly` taint of a call whose
+# result refers to global mutable memory (JuliaLang/julia#64412)
+const constant_mutable_global2 = Ref(0)
+pick_constant_mutable_global(x::Bool) = x ? constant_mutable_global : constant_mutable_global2
+@noinline pick_constant_mutable_global_noinline(x::Bool) = x ? constant_mutable_global : constant_mutable_global2
+let effects = Base.infer_effects() do
+        pick_constant_mutable_global(true)[]
+    end
+    @test !Compiler.is_inaccessiblememonly(effects)
+    @test !Compiler.is_consistent(effects)
+end
+let effects = Base.infer_effects() do
+        pick_constant_mutable_global_noinline(true)[]
+    end
+    @test !Compiler.is_inaccessiblememonly(effects)
+    @test !Compiler.is_consistent(effects)
+end
+@test Base.infer_effects() do
+    pick_constant_mutable_global(true) === constant_mutable_global
+end |> Compiler.is_consistent
 
 # the `:inaccessiblememonly` helper effect allows us to prove `:consistent`-cy of frames
 # including `getfield` / `isdefined` accessing to local mutable object
@@ -771,6 +971,25 @@ let tt = (MemoryRef{Any},Any,Symbol,Bool)
         @test Compiler.is_terminates(effects)
     end
 end
+
+# Byte accesses retain argument-memory effects and account for bounds checks.
+@testset "MemoryRef byte access effects" begin
+    geteffects = Base.infer_effects((MemoryRef{UInt8}, Int)) do ref, offset
+        Core.unsafe_memoryrefload(ref, UInt32, offset, true)
+    end
+    seteffects = Base.infer_effects((MemoryRef{UInt8}, UInt32, Int)) do ref, value, offset
+        Core.unsafe_memoryrefstore!(ref, value, offset, true)
+    end
+    for effects in (geteffects, seteffects)
+        @test Compiler.is_consistent_if_inaccessiblememonly(effects)
+        @test Compiler.is_inaccessiblemem_or_argmemonly(effects)
+        @test !Compiler.is_nothrow(effects)
+        @test Compiler.is_noub(effects)
+    end
+    @test Compiler.is_effect_free(geteffects)
+    @test Compiler.is_effect_free_if_inaccessiblememonly(seteffects)
+end
+
 # nothrow for arrayset
 @test Base.infer_effects((MemoryRef{Int},Int)) do a, v
     Core.memoryrefset!(a, v, :not_atomic, true)
@@ -906,6 +1125,32 @@ end |> Compiler.is_foldable_nothrow
 end
 @test Compiler.is_foldable(Base.infer_effects(ImmutRef, Tuple{Any}))
 
+# Test that :new and :splatnew of a `Type{T}`-typed value are not `:nothrow`, since the value
+# may be a `UnionAll` rep that is `==` to `T`, which they reject (#61323)
+struct NewTypeEqRep{T}
+    x::T
+end
+@eval new_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:new, :T, :x)); nothing)
+@eval splatnew_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:splatnew, :T, :((x,)))); nothing)
+@eval splatnew_const_typeeq_rep(T::Type{NewTypeEqRep{Int}}) = ($(Expr(:splatnew, :T, :((1,)))); nothing)
+# `Core.apply_type(Union, T)` returns `T` itself, which is not necessarily a `DataType`
+@eval Base.@nospecializeinfer apply_union_typeeq_rep(@nospecialize(T::Type{NewTypeEqRep{Int}}), x::Int) =
+    ($(Expr(:new, :(Core.apply_type(Union, T)), :x)); nothing)
+let S = (NewTypeEqRep{T} where Int<:T<:Int)
+    @test S == NewTypeEqRep{Int} && S isa Type{NewTypeEqRep{Int}}
+    for f in Any[new_typeeq_rep, splatnew_typeeq_rep]
+        @test f(NewTypeEqRep{Int}, 1) === nothing
+        @test_throws TypeError f(S, 1)
+        @test !Compiler.is_nothrow(Base.infer_effects(f, (Type{NewTypeEqRep{Int}}, Int)))
+        @test Compiler.is_nothrow(Base.infer_effects(f, (Core.TypeEgal{NewTypeEqRep{Int}}, Int)))
+    end
+    @test !Compiler.is_nothrow(Base.infer_effects(splatnew_const_typeeq_rep, (Type{NewTypeEqRep{Int}},); optimize=false))
+    @test Compiler.is_nothrow(Base.infer_effects(splatnew_const_typeeq_rep, (Core.TypeEgal{NewTypeEqRep{Int}},); optimize=false))
+    @test apply_union_typeeq_rep(NewTypeEqRep{Int}, 1) === nothing
+    @test_throws TypeError apply_union_typeeq_rep(S, 1)
+    @test !Compiler.is_nothrow(Base.infer_effects(apply_union_typeeq_rep, (Type{NewTypeEqRep{Int}}, Int); optimize=true))
+end
+
 @test Compiler.is_foldable_nothrow(Base.infer_effects(typejoin, ()))
 
 # nothrow-ness of subtyping operations
@@ -927,7 +1172,8 @@ unknown_sparam_nothrow1(x::Ref{T}) where T = (T; nothing)
 unknown_sparam_nothrow2(x::Ref{Ref{T}}) where T = (T; nothing)
 @test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Type{Int},)))
 @test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Type{<:Integer},)))
-@test !Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Type,)))
+@test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Type{Ref{T}} where {T},)))
+@test Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Type,)))
 @test !Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Nothing,)))
 @test !Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Union{Type{Int},Nothing},)))
 @test !Compiler.is_nothrow(Base.infer_effects(unknown_sparam_throw, (Any,)))
@@ -1008,6 +1254,30 @@ end
     @isdefined($(gensym("some_undef_symbol")))
 end |> !Compiler.is_consistent
 
+# `@isdefined`-guarded read of a slot whose value is a `MustAlias` must still refine
+# the slot's `undef` info
+function isdefined_alias_loop(t::Tuple)
+    local prev
+    s = ""
+    for x in t
+        @isdefined(prev) && (s = prev)
+        prev = x
+    end
+    return s
+end
+@test Compiler.is_nothrow(Base.infer_effects(isdefined_alias_loop, (Tuple{String,String},)))
+
+# ... and when two `@isdefined` results of the same slot merge
+function isdefined_merged(b1::Bool, b2::Bool)
+    if b1
+        x = 1
+    end
+    c = b2 ? @isdefined(x) : @isdefined(x)
+    c && return x
+    return 0
+end
+@test Compiler.is_nothrow(Base.infer_effects(isdefined_merged, (Bool, Bool)))
+
 # Effects of Base.hasfield (#50198)
 hf50198(s) = hasfield(typeof((;x=1, y=2)), s)
 f50198() = (hf50198(Ref(:x)[]); nothing)
@@ -1046,9 +1316,13 @@ end |> Compiler.is_nothrow
 # Effects for :compilerbarrier
 f1_compilerbarrier(b) = Base.compilerbarrier(:type, b)
 f2_compilerbarrier(b) = Base.compilerbarrier(:conditional, b)
+f3_compilerbarrier(b) = Base.compilerbarrier(:blackbox, b)
 
 @test !Compiler.is_consistent(Base.infer_effects(f1_compilerbarrier, (Bool,)))
 @test Compiler.is_consistent(Base.infer_effects(f2_compilerbarrier, (Bool,)))
+# :blackbox is not consistent (prevents CSE/constant-folding) but is nothrow
+@test !Compiler.is_consistent(Base.infer_effects(f3_compilerbarrier, (Bool,)))
+@test Compiler.is_nothrow(Base.infer_effects(f3_compilerbarrier, (Bool,)))
 
 # Optimizer-refined effects
 function f1_optrefine(b)
@@ -1194,8 +1468,8 @@ callgetfield_inbounds(x, f) = @inbounds callgetfield2(x, f)
       Compiler.ALWAYS_FALSE
 
 # noub modeling for memory ops
-let (memoryrefnew, memoryrefget, memoryref_isassigned, memoryrefset!) =
-        (Core.memoryrefnew, Core.memoryrefget, Core.memoryref_isassigned, Core.memoryrefset!)
+let (memoryrefnew, memoryrefget, const_memoryrefget, memoryref_isassigned, memoryrefset!) =
+        (Core.memoryrefnew, Core.memoryrefget, Core.const_memoryrefget, Core.memoryref_isassigned, Core.memoryrefset!)
     function builtin_effects(@nospecialize xs...)
         interp = Compiler.NativeInterpreter()
         𝕃 = Compiler.typeinf_lattice(interp)
@@ -1216,6 +1490,10 @@ let (memoryrefnew, memoryrefget, memoryref_isassigned, memoryrefset!) =
     @test Compiler.is_noub(builtin_effects(memoryrefget, Any[MemoryRef,Symbol,Int]))
     @test !Compiler.is_noub(builtin_effects(memoryrefget, Any[MemoryRef,Symbol,Vararg{Bool}]))
     @test !Compiler.is_noub(builtin_effects(memoryrefget, Any[MemoryRef,Vararg{Any}]))
+    # `Core.const_memoryrefget` (loads of `Base.Experimental.Const`, #63129) has the same effects
+    @test Compiler.is_noub(builtin_effects(const_memoryrefget, Any[MemoryRef,Symbol,Core.Const(true)]))
+    @test !Compiler.is_noub(builtin_effects(const_memoryrefget, Any[MemoryRef,Symbol,Core.Const(false)]))
+    @test Compiler.is_effect_free(builtin_effects(const_memoryrefget, Any[MemoryRef,Symbol,Bool]))
     @test Compiler.is_noub(builtin_effects(memoryref_isassigned, Any[MemoryRef,Symbol,Core.Const(true)]))
     @test !Compiler.is_noub(builtin_effects(memoryref_isassigned, Any[MemoryRef,Symbol,Core.Const(false)]))
     @test !Compiler.is_noub(builtin_effects(memoryref_isassigned, Any[MemoryRef,Symbol,Bool]))
@@ -1465,7 +1743,7 @@ let effects = Base.infer_effects(Core.Intrinsics.atomic_pointermodify, Tuple{Var
 end
 
 # JuliaLang/julia#57780
-let effects = Base.infer_effects(Base._unsetindex!, (MemoryRef{String},))
+let effects = Base.infer_effects(Base.unsetindex!, (MemoryRef{String},))
     @test !Compiler.is_effect_free(effects)
 end
 
@@ -1474,6 +1752,20 @@ end
 @test Base.infer_effects(Core.invoke_in_world, Tuple{Vararg{Any}}) == Compiler.Effects()
 @test Base.infer_effects(invokelatest, Tuple{Vararg{Any}}) == Compiler.Effects()
 @test Base.infer_effects(invoke, Tuple{Vararg{Any}}) == Compiler.Effects()
+
+bitsizeof_int() = Core.bitsizeof(Int)
+let effects = Base.infer_effects(bitsizeof_int)
+    @test Compiler.is_foldable_nothrow(effects)
+    @test Compiler.is_inaccessiblememonly(effects)
+end
+bitsizeof_struct() = (Core.bitsizeof(Pair{Int32,Int16}); nothing)
+@test !Compiler.is_nothrow(Base.infer_effects(bitsizeof_struct))
+@test_throws ErrorException bitsizeof_struct()
+# intrinsics on a primitive `UnionAll` such as `Ptr`, which has no `Core.bitsizeof`
+for f in (p -> Core.Intrinsics.bitcast(UInt, p), p -> Core.Intrinsics.trunc_int(UInt8, p),
+          Core.Intrinsics.bswap_int)
+    @test Base.infer_effects(f, (Ptr,)) isa Compiler.Effects
+end
 
 # Core._svec_ref effects modeling (required for external abstract interpreter that doesn't run optimization)
 let effects = Base.infer_effects((Core.SimpleVector,Int); optimize=false) do svec, i
@@ -1486,3 +1778,271 @@ let effects = Base.infer_effects((Core.SimpleVector,Int); optimize=false) do sve
 end
 
 @test Compiler.is_nothrow(Base.infer_effects(length, (Core.SimpleVector,)))
+
+
+# https://github.com/JuliaLang/julia/issues/60009
+function null_offset(offset)
+    Ptr{UInt8}(C_NULL) + offset
+end
+@test null_offset(Int(100)) == Ptr{UInt8}(UInt(100))
+
+# https://github.com/JuliaLang/julia/issues/61435
+function catch_error_61435(f, x)
+    try
+        f(x)
+    catch
+        return :caught
+    end
+end
+let f = (x) -> Core.Intrinsics.sext_int(Int16, x)
+    @test Compiler.is_nothrow(Base.infer_effects(f, (Int8,)))
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (Int16,)))
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (Int32,)))
+    @test catch_error_61435(f, Int16(0)) === :caught
+end
+let f = (x) -> Core.Intrinsics.zext_int(UInt16, x)
+    @test Compiler.is_nothrow(Base.infer_effects(f, (UInt8,)))
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (UInt16,)))
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (UInt32,)))
+    @test catch_error_61435(f, UInt16(0)) === :caught
+end
+let f = (x) -> Core.Intrinsics.trunc_int(Int16, x)
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (Int8,)))
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (Int16,)))
+    @test Compiler.is_nothrow(Base.infer_effects(f, (Int32,)))
+    @test catch_error_61435(f, Int16(0)) === :caught
+end
+
+# Intrinsic width checks use logical primitive widths rather than storage sizes.
+primitive type EffectsUInt17 17 end
+primitive type EffectsUInt23 23 end
+let f = (x) -> Core.Intrinsics.bitcast(EffectsUInt17, x)
+    @test !Compiler.is_nothrow(Base.infer_effects(f, (EffectsUInt23,)))
+    @test Base.infer_exception_type(f, (EffectsUInt23,)) === ErrorException
+    @test !fully_eliminated((EffectsUInt23,)) do x
+        f(x)
+        return nothing
+    end
+end
+let f = (x) -> Core.Intrinsics.zext_int(EffectsUInt23, x)
+    @test Compiler.is_nothrow(Base.infer_effects(f, (EffectsUInt17,)))
+end
+let f = (x) -> Core.Intrinsics.sext_int(EffectsUInt23, x)
+    @test Compiler.is_nothrow(Base.infer_effects(f, (EffectsUInt17,)))
+end
+let f = (x) -> Core.Intrinsics.trunc_int(EffectsUInt17, x)
+    @test Compiler.is_nothrow(Base.infer_effects(f, (EffectsUInt23,)))
+end
+
+# issue #57324
+module Issue57324
+struct T <: AbstractVector{Float64}
+    m::Memory{UInt64}
+end
+function f(w)
+    r = Base.OneTo(w.m[1])
+    setindex!(w, 0.0, r[1])
+end
+Base.setindex!(w::T, v, i::Int) = _setindex!(w, i)
+function _setindex!(w, i)
+    w.m[w.m[1]] = 0 > i ? nothing : 0
+    w
+end
+Base.size(::T) = (0,)
+end
+let effects = Base.infer_effects(Issue57324.f, (Issue57324.T,))
+    @test Compiler.is_terminates(effects)
+    @test Compiler.is_notaskstate(effects)
+    @test Compiler.is_nortcall(effects)
+end
+
+# issue #61590
+@test !Compiler.is_consistent(Base.infer_effects(getproperty, (Core.TypeName, Symbol)))
+@test !Compiler.is_consistent(Base.infer_effects(getfield, (Core.TypeName, Symbol)))
+
+# task_result_type effects modeling (should have !consistent effect)
+let effects = Base.infer_effects(Core.task_result_type, (Task,))
+    @test !Compiler.is_consistent(effects)  # !consistent bit should be set
+    @test Compiler.is_effect_free(effects)
+    @test Compiler.is_nothrow(effects)
+    @test Compiler.is_terminates(effects)
+end
+let effects = Base.infer_effects(Core.task_result_type, (Union{Task,Int},))
+    @test Compiler.is_effect_free(effects)
+    @test !Compiler.is_nothrow(effects)
+end
+for argtypes in ((), (Int,), (Task, Task))
+    @test !Compiler.is_nothrow(Base.infer_effects(Core.task_result_type, argtypes))
+end
+
+# Core._task effects modeling: creating a task terminates and has no UB, but
+# accesses task state (scope inheritance, parent RNG split) and may throw
+let effects = Base.infer_effects(Core._task, (Function, Int))
+    @test !Compiler.is_consistent(effects)
+    @test !Compiler.is_effect_free(effects)
+    @test !Compiler.is_nothrow(effects)
+    @test Compiler.is_terminates(effects)
+    @test !Compiler.is_notaskstate(effects)
+    @test Compiler.is_noub(effects)
+end
+
+# `Base.Experimental.Const` indexing goes through `Core.const_memoryrefget` (#63129) and must
+# keep the effects of the corresponding `Array` indexing
+let CT = Base.Experimental.Const{Float64,2}
+    @test Compiler.is_noub_if_noinbounds(Base.infer_effects(getindex, (CT, Int)))
+    @test Compiler.is_effect_free(Base.infer_effects(getindex, (CT, Int)))
+    @test Compiler.is_effect_free(Base.infer_effects(getindex, (CT, Int, Int)))
+end
+
+# Every `*_partition` builtin the reformulation pass emits must have its effects modeled by
+# `builtin_effects`, so that re-deriving the flags of a reformulated statement is no more
+# pessimistic than the `getglobal`/`setglobal!` it replaced.
+module PartitionEffects
+    const c = 42
+    global g::Int = 1
+end
+let 𝕃 = Compiler.SimpleInferenceLattice.instance,
+    Const = Compiler.Const,
+    part(name) = Base.lookup_binding_partition(Base.get_world_counter(),
+                     convert(Core.Binding, GlobalRef(PartitionEffects, name)))
+    for f in (Core.getglobal_partition, Core.setglobal_partition, Core.swapglobal_partition,
+              Core.replaceglobal_partition, Core.setglobalonce_partition,
+              Core.isdefinedglobal_partition, Core.depwarn_binding)
+        @test f in Compiler._EFFECTS_KNOWN_BUILTINS
+    end
+
+    effects = Compiler.builtin_effects(𝕃, Core.getglobal_partition,
+        Any[Const(GlobalRef(PartitionEffects, :c)), Const(part(:c)), Const(:monotonic)], Int)
+    @test Compiler.is_effect_free(effects)
+    @test Compiler.is_consistent(effects)
+    @test !Compiler.is_nothrow(effects) # the memory order argument may be invalid
+    effects = Compiler.builtin_effects(𝕃, Core.getglobal_partition,
+        Any[Const(GlobalRef(PartitionEffects, :g)), Const(part(:g)), Const(:monotonic)], Int)
+    @test Compiler.is_effect_free(effects)
+    @test !Compiler.is_consistent(effects)
+    # Only a plain store is `:consistent`; the read-modify-write forms return the old value.
+    for f in (Core.setglobal_partition, Core.swapglobal_partition, Core.replaceglobal_partition,
+              Core.setglobalonce_partition)
+        effects = Compiler.builtin_effects(𝕃, f, Any[Const(part(:g)), Int], Int)
+        @test !Compiler.is_effect_free(effects)
+        @test Compiler.is_consistent(effects) === (f === Core.setglobal_partition)
+    end
+    Base.deprecate(PartitionEffects, :c)
+    effects = Compiler.builtin_effects(𝕃, Core.getglobal_partition,
+        Any[Const(GlobalRef(PartitionEffects, :c)), Const(part(:c)), Const(:monotonic)], Int)
+    @test !Compiler.is_effect_free(effects)
+    Base.deprecate(PartitionEffects, :c, 0)
+end
+
+# reading a `const` field of a mutable object is consistent
+mutable struct ConstFieldEffects
+    const a::Union{String, Nothing}
+    b::Union{String, Nothing}
+    const p::Ptr{Cvoid}
+end
+const const_field_effects = ConstFieldEffects("a", "b", C_NULL)
+@test Compiler.is_consistent(Base.infer_effects(x -> x.a, (ConstFieldEffects,)))
+@test Compiler.is_consistent(Base.infer_effects(x -> x.p, (ConstFieldEffects,)))
+@test !Compiler.is_consistent(Base.infer_effects(x -> x.b, (ConstFieldEffects,)))
+@test Compiler.is_foldable_nothrow(Base.infer_effects(() -> const_field_effects.a, ()))
+@test !Compiler.is_consistent(Base.infer_effects(() -> const_field_effects.b, ()))
+abstract type AbstractConstFieldEffects end
+@test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, 1), (Any,)))
+@test !Compiler.is_immutable_type(Union{Nothing, T} where T)
+@test !Compiler.is_consistent(Base.infer_effects(x -> x.a, (AbstractConstFieldEffects,)))
+# `Memory` and `MemoryRef` data pointers are relocated by staticdata.c
+@test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
+@test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, :ptr_or_offset), (MemoryRef{Int},)))
+let 𝕃 = Compiler.SimpleInferenceLattice.instance
+    effects = Compiler.builtin_effects(𝕃, getfield, Any[Memory{Int}, Compiler.Const(:ptr)], Ptr{Cvoid})
+    @test Compiler.is_consistent_if_inaccessiblememonly(effects)
+    @test Compiler.is_inaccessiblemem_or_argmemonly(effects)
+    effects = Compiler.builtin_effects(𝕃, getfield, Any[Core.TypeName, Compiler.Const(:constfields)], Ptr{Cvoid})
+    @test !Compiler.is_consistent(effects)
+    @test Compiler.is_inaccessiblemem_or_argmemonly(effects)
+end
+
+# reading a field that never changes accesses no mutable memory
+@test Compiler.is_inaccessiblememonly(Base.infer_effects(x -> x.a, (ConstFieldEffects,)))
+@test !Compiler.is_inaccessiblememonly(Base.infer_effects(x -> x.b, (ConstFieldEffects,)))
+@test Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, 1), (Tuple{Vector{Int}},)))
+@test !Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
+
+# relocated pointer fields are not folded from constant objects
+const relocatable_mem = Memory{Int}(undef, 2)
+const relocatable_refs = (memoryref(relocatable_mem, 1), memoryref(relocatable_mem, 2))
+relocatable_ptr(m) = m.ptr
+@test !fully_eliminated(() -> relocatable_mem.ptr, ())
+@test !fully_eliminated(() -> relocatable_ptr(relocatable_mem), ())
+@test !fully_eliminated(() -> getfield(relocatable_refs[1], :ptr_or_offset), ())
+@test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
+    x isa PhiNode && any(v -> v isa Ptr, x.values)
+end
+
+# comparing effects whose `:consistent` conditions differ
+let c(v) = Compiler.Effects(Compiler.EFFECTS_TOTAL; consistent=v)
+    NR = Compiler.CONSISTENT_IF_NOTRETURNED
+    IM = Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY
+    AF = Compiler.ALWAYS_FALSE
+    @test !Compiler.is_better_effects(c(NR), c(IM))
+    @test !Compiler.is_better_effects(c(IM), c(NR))
+    @test !Compiler.is_better_effects(c(NR | IM), c(IM))
+    @test Compiler.is_better_effects(c(NR), c(NR | IM))
+    @test Compiler.is_better_effects(c(AF), Compiler.Effects(c(AF); nothrow=false))
+end
+
+# `GC.@preserve` markers are effect-free globally, not effect-free if inaccessiblememonly
+let src = code_typed1(x -> GC.@preserve(x, 1), (Vector{Int},); optimize=false)
+    i = findfirst(x -> isexpr(x, :gc_preserve_begin), src.code)::Int
+    @test iszero(src.ssaflags[i] & Compiler.IR_FLAG_EFIIMO)
+end
+
+# `new_opaque_closure` throws on an argument tuple whose arity does not fit the method, on an
+# argument type that is not a tuple `DataType` (a `Type{Tuple{Int}}`-typed value may be a
+# `UnionAll` rep, unlike the result of `Core.apply_type(Tuple, ...)`), and on free type variables
+# in the argument type or the bounds, so it must not be removed
+oc_arity_mismatch() = (Base.Experimental.@opaque Tuple{Int,Int}->_ (x)->x; nothing)
+@eval oc_arity_va() = ($(Expr(:opaque_closure, Tuple{Vararg{Int}}, Union{}, Any, false, :((x)->1))); nothing)
+@test Base.infer_return_type(oc_arity_mismatch, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_mismatch, ()))
+@test Base.infer_return_type(oc_arity_va, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_va, ()))
+let T = TypeVar(:T)
+    @eval oc_freetv_lb() = ($(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1))); nothing)
+    @eval oc_freetv_ub() = ($(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1))); nothing)
+    @eval oc_freetv_argt() = ($(Expr(:opaque_closure, Tuple{T}, Union{}, Any, false, :((x)->1))); nothing)
+end
+@eval oc_unionall_argt() = ($(Expr(:opaque_closure, Tuple{Vector{T}} where T, Union{}, Any, true, :((x)->1))); nothing)
+oc_abstract_ub(@nospecialize(T::Type)) = (Base.Experimental.@opaque Tuple{Int}->T (x)->x; nothing)
+@test !fully_eliminated(oc_freetv_lb, ())
+@test !fully_eliminated(oc_freetv_ub, ())
+@test !fully_eliminated(oc_freetv_argt, ())
+@test !fully_eliminated(oc_unionall_argt, ())
+@test !fully_eliminated(oc_abstract_ub, (Type,))
+struct OCArgtHolder; t::Type{Tuple{Int}}; end
+struct OCTypeHolder; t::Type{Int}; end
+@eval oc_typeeq_argt(h::OCArgtHolder) = ($(Expr(:opaque_closure, :(h.t), Union{}, Any, true, :((x)->1))); nothing)
+oc_typeeq_apply_type(h::OCTypeHolder) = (Base.Experimental.@opaque Tuple{h.t}->Int (x)->x; nothing)
+@test !fully_eliminated(oc_typeeq_argt, (OCArgtHolder,))
+@test !any(x -> isexpr(x, :new_opaque_closure), code_typed1(oc_typeeq_apply_type, (OCTypeHolder,)).code)
+oc_valid_dead() = (Base.Experimental.@opaque Tuple{Int}->Int (x)->x; nothing)
+@test fully_eliminated(oc_valid_dead, ())
+oc_valid_va_dead() = (Base.Experimental.@opaque Tuple{Int,Vararg{Int}}->Int (x, ys...)->x; nothing)
+oc_valid_va_fixed_dead() = (Base.Experimental.@opaque Tuple{Int,Int}->Int (ys...)->1; nothing)
+@test fully_eliminated(oc_valid_va_dead, ())
+@test fully_eliminated(oc_valid_va_fixed_dead, ())
+
+# free type variables in an exactly known argument type or bound make `new_opaque_closure`
+# throw, so it is inferred as `Union{}` rather than inferring the closure with them
+let T = TypeVar(:T)
+    @eval oc_freetv_argt_used() = $(Expr(:opaque_closure, Tuple{T}, Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_apply_type_used() = $(Expr(:opaque_closure, :(Core.apply_type(Tuple, $T)), Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_va_used() = $(Expr(:opaque_closure, Tuple{Vararg{T}}, Union{}, Any, true, :((xs...)->1)))
+    @eval oc_freetv_lb_used() = $(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1)))
+    @eval oc_freetv_ub_used() = $(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1)))
+end
+for f in (oc_freetv_argt_used, oc_freetv_apply_type_used, oc_freetv_va_used,
+          oc_freetv_lb_used, oc_freetv_ub_used)
+    @test Base.infer_return_type(f, ()) === Union{}
+    @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+end

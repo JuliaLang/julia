@@ -7,7 +7,7 @@ using LibGit2_jll
 using Test
 using Random, Serialization, Sockets
 
-const BASE_TEST_PATH = joinpath(Sys.BINDIR, "..", "share", "julia", "test")
+const BASE_TEST_PATH = joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test")
 isdefined(Main, :ChallengePrompts) || @eval Main include(joinpath($(BASE_TEST_PATH), "testhelpers", "ChallengePrompts.jl"))
 using .Main.ChallengePrompts: challenge_prompt as basic_challenge_prompt
 
@@ -16,6 +16,18 @@ challenge_prompt(cmd::Cmd, challenges) = basic_challenge_prompt(cmd, challenges)
 
 const LIBGIT2_MIN_VER = v"1.0.0"
 const LIBGIT2_HELPER_PATH = joinpath(@__DIR__, "libgit2-helpers.jl")
+
+function with_output_on_failure(f)
+    mktemp() do _, child_stderr
+        try
+            return f(child_stderr)
+        catch
+            seekstart(child_stderr)
+            write(stderr, read(child_stderr))
+            rethrow()
+        end
+    end
+end
 
 const KEY_DIR = joinpath(@__DIR__, "keys")
 const HOME = Sys.iswindows() ? "USERPROFILE" : "HOME"  # Environment variable name for home
@@ -114,7 +126,7 @@ end
 end
 
 @testset "Default config" begin
-    with_libgit2_temp_home() do tmphome
+    with_libgit2_temp_home() do _tmphome
         cfg = LibGit2.GitConfig()
         @test isa(cfg, LibGit2.GitConfig)
         @test LibGit2.getconfig("fake.property", "") == ""
@@ -144,7 +156,7 @@ end
 
 @testset "Git URL parsing" begin
     @testset "HTTPS URL" begin
-        m = match(LibGit2.URL_REGEX, "https://user:pass@server.com:80/org/project.git")
+        m = something(match(LibGit2.URL_REGEX, "https://user:pass@server.com:80/org/project.git"))
         @test m[:scheme] == "https"
         @test m[:user] == "user"
         @test m[:password] == "pass"
@@ -154,7 +166,7 @@ end
     end
 
     @testset "SSH URL" begin
-        m = match(LibGit2.URL_REGEX, "ssh://user:pass@server:22/project.git")
+        m = something(match(LibGit2.URL_REGEX, "ssh://user:pass@server:22/project.git"))
         @test m[:scheme] == "ssh"
         @test m[:user] == "user"
         @test m[:password] == "pass"
@@ -164,7 +176,7 @@ end
     end
 
     @testset "SSH URL, scp-like syntax" begin
-        m = match(LibGit2.URL_REGEX, "user@server:project.git")
+        m = something(match(LibGit2.URL_REGEX, "user@server:project.git"))
         @test m[:scheme] === nothing
         @test m[:user] == "user"
         @test m[:password] === nothing
@@ -176,7 +188,7 @@ end
     # scp-like syntax corner case. The SCP syntax does not support port so everything after
     # the colon is part of the path.
     @testset "scp-like syntax, no port" begin
-        m = match(LibGit2.URL_REGEX, "server:1234/repo")
+        m = something(match(LibGit2.URL_REGEX, "server:1234/repo"))
         @test m[:scheme] === nothing
         @test m[:user] === nothing
         @test m[:password] === nothing
@@ -186,7 +198,7 @@ end
     end
 
     @testset "HTTPS URL, realistic" begin
-        m = match(LibGit2.URL_REGEX, "https://github.com/JuliaLang/Example.jl.git")
+        m = something(match(LibGit2.URL_REGEX, "https://github.com/JuliaLang/Example.jl.git"))
         @test m[:scheme] == "https"
         @test m[:user] === nothing
         @test m[:password] === nothing
@@ -196,7 +208,7 @@ end
     end
 
     @testset "SSH URL, realistic" begin
-        m = match(LibGit2.URL_REGEX, "git@github.com:JuliaLang/Example.jl.git")
+        m = something(match(LibGit2.URL_REGEX, "git@github.com:JuliaLang/Example.jl.git"))
         @test m[:scheme] === nothing
         @test m[:user] == "git"
         @test m[:password] === nothing
@@ -206,20 +218,20 @@ end
     end
 
     @testset "usernames with special characters" begin
-        m = match(LibGit2.URL_REGEX, "user-name@hostname.com")
+        m = something(match(LibGit2.URL_REGEX, "user-name@hostname.com"))
         @test m[:user] == "user-name"
     end
 
     @testset "HTTPS URL, no path" begin
-        m = match(LibGit2.URL_REGEX, "https://user:pass@server.com:80")
+        m = something(match(LibGit2.URL_REGEX, "https://user:pass@server.com:80"))
         @test m[:path] === nothing
     end
 
     @testset "scp-like syntax, no path" begin
-        m = match(LibGit2.URL_REGEX, "user@server:")
+        m = something(match(LibGit2.URL_REGEX, "user@server:"))
         @test m[:path] == ""
 
-        m = match(LibGit2.URL_REGEX, "user@server")
+        m = something(match(LibGit2.URL_REGEX, "user@server"))
         @test m[:path] === nothing
     end
 
@@ -486,6 +498,27 @@ end
         cred = LibGit2.GitCredential("https", "github.com", nothing, nothing)
         @test !LibGit2.ismatch("https://@github.com", cred)
         Base.shred!(cred)
+
+        # A `*` host label matches exactly one label, as in git
+        cred = LibGit2.GitCredential("https", "foo.example.com")
+        @test LibGit2.ismatch("https://*.example.com", cred)
+        @test LibGit2.ismatch("https://*.*.com", cred)
+        @test !LibGit2.ismatch("https://*.example.org", cred)
+        @test !LibGit2.ismatch("https://*.foo.example.com", cred)
+        Base.shred!(cred)
+
+        cred = LibGit2.GitCredential("https", "foo.bar.example.com")
+        @test !LibGit2.ismatch("https://*.example.com", cred)
+        Base.shred!(cred)
+
+        cred = LibGit2.GitCredential("https", "example.com")
+        @test !LibGit2.ismatch("https://*.example.com", cred)
+        Base.shred!(cred)
+
+        # A URL that cannot be parsed matches nothing (#63412)
+        cred = LibGit2.GitCredential("https", "github.com")
+        @test !LibGit2.ismatch("https://my_host", cred)
+        Base.shred!(cred)
     end
 
     @testset "GITHUB_REGEX" begin
@@ -686,9 +719,8 @@ mktempdir() do dir
                 @test LibGit2.isattached(repo)
             end
 
-            path = joinpath("garbagefakery", "Example.Bare")
             try
-                LibGit2.GitRepo(path)
+                LibGit2.GitRepo(joinpath("garbagefakery", "Example.Bare"))
                 error("unexpected")
             catch e
                 @test typeof(e) == LibGit2.GitError
@@ -696,8 +728,7 @@ mktempdir() do dir
                     lowercase(sprint(show, e)),
                     lowercase("GitError(Code:ENOTFOUND, Class:OS, failed to resolve path"))
             end
-            path = joinpath(dir, "Example.BareTwo")
-            LibGit2.with(LibGit2.init(path, true)) do repo
+            LibGit2.with(LibGit2.init(joinpath(dir, "Example.BareTwo"), true)) do repo
                 #just to see if this works
                 LibGit2.cleanup(repo)
             end
@@ -743,6 +774,23 @@ mktempdir() do dir
             callbacks = LibGit2.Callbacks(:credentials => (C_NULL, 0))
             cred_payload = LibGit2.CredentialPayload()
             @test_throws ArgumentError LibGit2.clone(cache_repo, test_repo, callbacks=callbacks, credentials=cred_payload)
+        end
+        @testset "shallow clone" begin
+            @static if LibGit2.VERSION >= v"1.7.0"
+                # Note: Shallow clones are not supported with local file:// transport
+                # This is a limitation in libgit2 - shallow clones only work with
+                # network protocols (http, https, git, ssh)
+                # See online-tests.jl for tests with remote repositories
+
+                # Test normal clone is not shallow
+                normal_path = joinpath(dir, "Example.NotShallow")
+                LibGit2.with(LibGit2.clone(cache_repo, normal_path)) do repo
+                    @test !LibGit2.isshallow(repo)
+                end
+            else
+                # Test that depth parameter throws error on older libgit2
+                @test_throws ArgumentError LibGit2.clone(cache_repo, joinpath(dir, "Example.Shallow"), depth=1)
+            end
         end
     end
 
@@ -893,18 +941,30 @@ mktempdir() do dir
                     # null because we are looking for a REMOTE branch
                     @test LibGit2.lookup_branch(repo, test_branch, true) === nothing
                     # not nothing because we are now looking for a LOCAL branch
-                    LibGit2.with(LibGit2.lookup_branch(repo, test_branch, false)) do tbref
+                    LibGit2.with(something(LibGit2.lookup_branch(repo, test_branch, false))) do tbref
                         @test LibGit2.shortname(tbref) == test_branch
                         @test LibGit2.upstream(tbref) === nothing
                     end
                     @test LibGit2.lookup_branch(repo, test_branch2, true) === nothing
                     # test deleting the branch
                     LibGit2.branch!(repo, test_branch2; set_head=false)
-                    LibGit2.with(LibGit2.lookup_branch(repo, test_branch2, false)) do tbref
+                    LibGit2.with(something(LibGit2.lookup_branch(repo, test_branch2, false))) do tbref
                         @test LibGit2.shortname(tbref) == test_branch2
                         LibGit2.delete_branch(tbref)
                         @test LibGit2.lookup_branch(repo, test_branch2, true) === nothing
                     end
+
+                    # an invalid branch name propagates the underlying error
+                    # instead of a generic "cannot create branch" error
+                    err = try
+                        LibGit2.branch!(repo, "invalid name", string(commit_oid1),
+                                        set_head=false, force=true)
+                        nothing
+                    catch ex
+                        ex
+                    end
+                    @test err isa LibGit2.Error.GitError
+                    @test err.code == LibGit2.Error.EINVALIDSPEC
                 end
                 branches = map(b->LibGit2.shortname(b[1]), LibGit2.GitBranchIter(repo))
                 @test default_branch in branches
@@ -1030,6 +1090,20 @@ mktempdir() do dir
                 @test length(blob2) == len1
                 @test blob  == blob2
                 @test blob !== blob2
+
+                # showing a text blob previews only the first 3 lines
+                text_file = joinpath(dir, "long_text_blob")
+                write(text_file, "l1\nl2\nl3\nl4\nl5\n")
+                text_blob = LibGit2.GitBlob(repo, LibGit2.addblob!(repo, text_file))
+                @test sprint(show, text_blob) ==
+                      "GitBlob:\nBlob id: $(LibGit2.GitHash(text_blob))\nContents:\nl1\nl2\nl3\n"
+
+                # showing a text blob with fewer than 3 lines should not error
+                short_file = joinpath(dir, "short_text_blob")
+                write(short_file, "l1\n")
+                short_blob = LibGit2.GitBlob(repo, LibGit2.addblob!(repo, short_file))
+                @test sprint(show, short_blob) ==
+                      "GitBlob:\nBlob id: $(LibGit2.GitHash(short_blob))\nContents:\nl1\n\n"
             end
         end
         @testset "trees" begin
@@ -1058,7 +1132,10 @@ mktempdir() do dir
                 @test te_str == ref_te_str
                 blob = LibGit2.GitBlob(tree_entry)
                 blob_str = sprint(show, blob)
-                @test blob_str == "GitBlob:\nBlob id: $(LibGit2.GitHash(blob))\nContents:\n$(LibGit2.content(blob))\n"
+                blob_lines = split(LibGit2.content(blob), "\n")
+                expected = "GitBlob:\nBlob id: $(LibGit2.GitHash(blob))\nContents:\n" *
+                           join([blob_lines[i] for i in 1:min(length(blob_lines), 3)], "\n") * "\n"
+                @test blob_str == expected
 
                 # tests for walking the tree and accessing objects
                 @test tree[""] == tree
@@ -1082,6 +1159,39 @@ mktempdir() do dir
                         rethrow()
                     end
                 end
+
+                # Test GitTree constructor with GitHash
+                tree1 = LibGit2.GitTree(repo, "HEAD^{tree}")
+                tree_hash = LibGit2.GitHash(tree1)
+                tree2 = LibGit2.GitTree(repo, tree_hash)
+                @test isa(tree2, LibGit2.GitTree)
+                @test LibGit2.GitHash(tree1) == LibGit2.GitHash(tree2)
+
+                LibGit2.with(LibGit2.GitCommit(repo, "HEAD")) do cmt
+                    @test LibGit2.repository(cmt) === repo
+                    @test LibGit2.GitHash(LibGit2.GitTree(cmt)) == tree_hash
+                    @test LibGit2.GitHash(LibGit2.peel(cmt)) == tree_hash
+                end
+                @test haskey(tree, test_file)
+                @test LibGit2.objtype(LibGit2.Consts.OBJ_TAG) == LibGit2.GitTag
+                @test LibGit2.objtype(LibGit2.Consts.OBJ_ANY) == LibGit2.GitUnknownObject
+                @test_throws "OBJ_BAD is not supported" LibGit2.objtype(LibGit2.Consts.OBJ_BAD)
+                @test LibGit2.Consts.OBJECT(LibGit2.GitUnknownObject) == LibGit2.Consts.OBJ_ANY
+
+                # a positive return from the callback skips the children of an entry
+                for (post, skip, expected) in (
+                        (false, 0, [("", test_dir), ("$test_dir/", "testfile")]),
+                        (true,  0, [("$test_dir/", "testfile"), ("", test_dir)]),
+                        (false, 1, [("", test_dir)]))
+                    walked = Tuple{String,String}[]
+                    LibGit2.treewalk(tree, post) do root, entry
+                        push!(walked, (root, LibGit2.filename(entry)))
+                        return skip
+                    end
+                    @test walked == expected
+                end
+
+                @test LibGit2.count(tree1) == LibGit2.count(tree2)
             end
         end
 
@@ -1196,7 +1306,6 @@ mktempdir() do dir
             # from branch/a
             # set up the merge using GitAnnotated objects
             upst_ann = LibGit2.GitAnnotated(repo, "branch/ff_a")
-            head_ann = LibGit2.GitAnnotated(repo, "master")
 
             # ff merge them
             @test LibGit2.merge!(repo, [upst_ann], true)
@@ -1219,7 +1328,7 @@ mktempdir() do dir
             oldhead = LibGit2.head_oid(repo)
             LibGit2.branch!(repo, "branch/ff_c")
             add_and_commit_file(repo, "ff_file5", "555\n")
-            branchhead = add_and_commit_file(repo, "ff_file6", "666\n")
+            add_and_commit_file(repo, "ff_file6", "666\n")
             LibGit2.branch!(repo, "master")
             # switch back, now try to ff-merge the changes
             # from branch/ff_c using branch name
@@ -1227,7 +1336,7 @@ mktempdir() do dir
             @test LibGit2.is_ancestor_of(string(oldhead), string(LibGit2.head_oid(repo)), repo)
 
             LibGit2.branch!(repo, "branch/ff_d")
-            branchhead = add_and_commit_file(repo, "ff_file7", "777\n")
+            add_and_commit_file(repo, "ff_file7", "777\n")
             LibGit2.branch!(repo, "master")
             # switch back, now try to ff-merge the changes
             # from branch/a
@@ -1245,7 +1354,6 @@ mktempdir() do dir
             # Create a commit on the new branch and cherry-pick it over to
             # master. Since the cherry-pick does *not* make a new commit on
             # master, we have to create our own commit of the dirty state.
-            oldhead = LibGit2.head_oid(repo)
             LibGit2.branch!(repo, "branch/cherry_a")
             cmt_oid = add_and_commit_file(repo, "file1", "111\n")
             cmt = LibGit2.GitCommit(repo, cmt_oid)
@@ -1253,7 +1361,7 @@ mktempdir() do dir
             # from branch/cherry_a
             LibGit2.branch!(repo, "master")
             LibGit2.cherrypick(repo, cmt, options=LibGit2.CherrypickOptions())
-            cmt_oid2 = LibGit2.commit(repo, "add file1")
+            LibGit2.commit(repo, "add file1")
             @test isempty(LibGit2.diff_files(repo, "master", "branch/cherry_a"))
         end
     end
@@ -1278,7 +1386,6 @@ mktempdir() do dir
 
             add_and_commit_file(repo, "file2", "222\n")
             upst_ann = LibGit2.GitAnnotated(repo, "branch/merge_a")
-            head_ann = LibGit2.GitAnnotated(repo, default_branch)
 
             # (fail to) merge them because we can't fastforward
             @test_logs (:warn,"Cannot perform fast-forward merge") !LibGit2.merge!(repo, [upst_ann], true)
@@ -1313,6 +1420,35 @@ mktempdir() do dir
         finally
             close(our_repo)
             close(up_repo)
+        end
+
+        @testset "force push" begin
+            bare_path = joinpath(dir, "Example.ForcePushUp")
+            close(LibGit2.clone(cache_repo, bare_path, isbare = true))
+            LibGit2.with(setup_clone_repo(bare_path, joinpath(dir, "Example.ForcePush"))) do repo
+                refspec = "refs/heads/$default_branch:refs/heads/$default_branch"
+                head = LibGit2.head_oid(repo)
+                add_and_commit_file(repo, "file1", "111\n")
+                LibGit2.push(repo, refspecs = [refspec])
+                # rewrite the history that has already been pushed
+                LibGit2.reset!(repo, head, LibGit2.Consts.RESET_HARD)
+                rewritten_head = add_and_commit_file(repo, "file2", "222\n")
+                @test_throws LibGit2.GitError LibGit2.push(repo, refspecs = [refspec])
+                LibGit2.push(repo, refspecs = [refspec], force = true)
+                LibGit2.with(LibGit2.GitRepo(bare_path)) do bare_repo
+                    @test LibGit2.GitHash(bare_repo, "refs/heads/$default_branch") == rewritten_head
+                end
+                # without `refspecs`, the configured push refspecs are forced
+                LibGit2.reset!(repo, head, LibGit2.Consts.RESET_HARD)
+                LibGit2.with(LibGit2.get(LibGit2.GitRemote, repo, "origin")) do remote
+                    LibGit2.add_push!(repo, remote, refspec)
+                end
+                @test_throws LibGit2.GitError LibGit2.push(repo)
+                LibGit2.push(repo, force = true)
+                LibGit2.with(LibGit2.GitRepo(bare_path)) do bare_repo
+                    @test LibGit2.GitHash(bare_repo, "refs/heads/$default_branch") == head
+                end
+            end
         end
 
         @testset "credentials callback conflict" begin
@@ -1444,21 +1580,21 @@ mktempdir() do dir
                 @test length(oids) == 1
 
                 test_oids = LibGit2.with(LibGit2.GitRevWalker(repo)) do walker
-                    LibGit2.map((oid,repo)->string(oid), walker, by = LibGit2.Consts.SORT_TIME)
+                    LibGit2.map((oid,_repo)->string(oid), walker, by = LibGit2.Consts.SORT_TIME)
                 end
                 cache_oids = LibGit2.with(LibGit2.GitRevWalker(cache)) do walker
-                    LibGit2.map((oid,repo)->string(oid), walker, by = LibGit2.Consts.SORT_TIME)
+                    LibGit2.map((oid,_repo)->string(oid), walker, by = LibGit2.Consts.SORT_TIME)
                 end
                 for i in eachindex(oids)
                     @test cache_oids[i] == test_oids[i]
                 end
                 # test with specified oid
                 LibGit2.with(LibGit2.GitRevWalker(repo)) do walker
-                    @test LibGit2.count((oid,repo)->(oid == commit_oid1), walker, oid=commit_oid1, by=LibGit2.Consts.SORT_TIME) == 1
+                    @test LibGit2.count((oid,_repo)->(oid == commit_oid1), walker, oid=commit_oid1, by=LibGit2.Consts.SORT_TIME) == 1
                 end
                 # test without specified oid
                 LibGit2.with(LibGit2.GitRevWalker(repo)) do walker
-                    @test LibGit2.count((oid,repo)->(oid == commit_oid1), walker, by=LibGit2.Consts.SORT_TIME) == 1
+                    @test LibGit2.count((oid,_repo)->(oid == commit_oid1), walker, by=LibGit2.Consts.SORT_TIME) == 1
                 end
             finally
                 close(repo)
@@ -1490,6 +1626,12 @@ mktempdir() do dir
                 LibGit2.add!(repo, test_file)
                 LibGit2.update!(repo, test_file)
                 @test LibGit2.count(idx) == 1
+
+                # reloading the index discards changes that were not written
+                LibGit2.remove!(idx, test_file)
+                @test LibGit2.count(idx) == 0
+                @test LibGit2.need_update(repo) === nothing
+                @test LibGit2.count(idx) == 1
             end
 
             # check non-existent file status
@@ -1507,7 +1649,7 @@ mktempdir() do dir
             end
 
             # file modified but not staged
-            st_mod = LibGit2.status(repo, test_file)
+            st_mod = something(LibGit2.status(repo, test_file))
             @test !LibGit2.isset(st_mod, LibGit2.Consts.STATUS_INDEX_MODIFIED)
             @test LibGit2.isset(st_mod, LibGit2.Consts.STATUS_WT_MODIFIED)
 
@@ -1515,7 +1657,7 @@ mktempdir() do dir
             LibGit2.add!(repo, test_file)
 
             # modified file staged
-            st_stg = LibGit2.status(repo, test_file)
+            st_stg = something(LibGit2.status(repo, test_file))
             @test LibGit2.isset(st_stg, LibGit2.Consts.STATUS_INDEX_MODIFIED)
             @test !LibGit2.isset(st_stg, LibGit2.Consts.STATUS_WT_MODIFIED)
 
@@ -1527,14 +1669,14 @@ mktempdir() do dir
             @test st_new == st_stg
 
             # try to unstage to HEAD
-            new_head = LibGit2.reset!(repo, LibGit2.Consts.HEAD_FILE, test_file)
+            LibGit2.reset!(repo, LibGit2.Consts.HEAD_FILE, test_file)
             st_uns = LibGit2.status(repo, test_file)
             @test st_uns == st_mod
 
             # reset repo
             @test_throws LibGit2.Error.GitError LibGit2.reset!(repo, LibGit2.GitHash(), LibGit2.Consts.RESET_HARD)
 
-            new_head = LibGit2.reset!(repo, LibGit2.head_oid(repo), LibGit2.Consts.RESET_HARD)
+            LibGit2.reset!(repo, LibGit2.head_oid(repo), LibGit2.Consts.RESET_HARD)
             open(joinpath(test_repo, test_file), "r") do io
                 @test read(io)[end] != 0x41
             end
@@ -1552,7 +1694,7 @@ mktempdir() do dir
             for r in (repo, path)
                 # Set just the fetch URL
                 LibGit2.set_remote_fetch_url(r, remote_name, url)
-                remote = LibGit2.lookup_remote(repo, remote_name)
+                remote = something(LibGit2.lookup_remote(repo, remote_name))
                 @test LibGit2.name(remote) == remote_name
                 @test LibGit2.url(remote) == url
                 @test LibGit2.push_url(remote) == ""
@@ -1562,7 +1704,7 @@ mktempdir() do dir
 
                 # Set just the push URL
                 LibGit2.set_remote_push_url(r, remote_name, url)
-                remote = LibGit2.lookup_remote(repo, remote_name)
+                remote = something(LibGit2.lookup_remote(repo, remote_name))
                 @test LibGit2.name(remote) == remote_name
                 @test LibGit2.url(remote) == ""
                 @test LibGit2.push_url(remote) == url
@@ -1572,7 +1714,7 @@ mktempdir() do dir
 
                 # Set the fetch and push URL
                 LibGit2.set_remote_url(r, remote_name, url)
-                remote = LibGit2.lookup_remote(repo, remote_name)
+                remote = something(LibGit2.lookup_remote(repo, remote_name))
                 @test LibGit2.name(remote) == remote_name
                 @test LibGit2.url(remote) ==  url
                 @test LibGit2.push_url(remote) == url
@@ -1647,7 +1789,6 @@ mktempdir() do dir
         LibGit2.with(setup_clone_repo(cache_repo, joinpath(dir, "Example.simple_merge"))) do repo
             LibGit2.branch!(repo, "branch/merge_a")
 
-            a_head = LibGit2.head_oid(repo)
             add_and_commit_file(repo, "merge_file1", "111\n")
             LibGit2.branch!(repo, default_branch)
             a_head_ann = LibGit2.GitAnnotated(repo, "branch/merge_a")
@@ -1664,7 +1805,7 @@ mktempdir() do dir
             @test_throws ErrorException LibGit2.transact(repo) do trepo
                 mv(joinpath(test_repo, test_file), joinpath(test_repo, "BBB"))
                 LibGit2.add!(trepo, "BBB")
-                oid = LibGit2.commit(trepo, "test commit"; author=test_sig, committer=test_sig)
+                LibGit2.commit(trepo, "test commit"; author=test_sig, committer=test_sig)
                 error("Force recovery")
             end
             @test isfile(joinpath(test_repo, "AAA"))
@@ -1692,6 +1833,9 @@ mktempdir() do dir
             LibGit2.checkout!(repo, string(commit_oid1))
             @test !LibGit2.isattached(repo)
             @test LibGit2.headname(repo) == "(detached from $(string(commit_oid1)[1:7]))"
+            # the reflog message should end with the commit id (no stray paren)
+            reflog_msg = split(last(readlines(joinpath(cache_repo, ".git", "logs", "HEAD"))), '\t')[2]
+            @test endswith(reflog_msg, "to $(string(commit_oid1))")
         end
     end
 
@@ -1704,14 +1848,14 @@ mktempdir() do dir
                 # change in file permissions (#17610)
                 chmod(joinpath(test_repo, "proptest"),0o744)
                 LibGit2.add!(repo, "proptest")
-                id2 = LibGit2.commit(repo, "test property change 2")
+                LibGit2.commit(repo, "test property change 2")
                 LibGit2.checkout!(repo, string(id1))
                 @test !LibGit2.isdirty(repo)
                 # change file to symlink (#18420)
                 mv(joinpath(test_repo, "proptest"), joinpath(test_repo, "proptest2"))
                 symlink(joinpath(test_repo, "proptest2"), joinpath(test_repo, "proptest"))
                 LibGit2.add!(repo, "proptest", "proptest2")
-                id3 = LibGit2.commit(repo, "test symlink change")
+                LibGit2.commit(repo, "test symlink change")
                 LibGit2.checkout!(repo, string(id1))
                 @test !LibGit2.isdirty(repo)
             end
@@ -1748,6 +1892,7 @@ mktempdir() do dir
 
         url = "https://github.com/JuliaLang/Example.jl"
         cred_id = LibGit2.credential_identifier(url)
+        @test_throws ArgumentError LibGit2.credential_identifier("")
         cred = LibGit2.UserPasswordCredential("julia", "password")
 
         @test !haskey(cache, cred_id)
@@ -1820,7 +1965,7 @@ mktempdir() do dir
                 username = LibGit2.default_username(cfg, github_cred)
                 @test username === nothing
 
-                # Add a credential setting for a specific for a URL
+                # Add a credential setting for a specific URL
                 LibGit2.set!(cfg, "credential.https://github.com.username", "foo")
 
                 username = LibGit2.default_username(cfg, github_cred)
@@ -1887,7 +2032,7 @@ mktempdir() do dir
                 @test !LibGit2.use_http_path(cfg, github_cred)
                 @test !LibGit2.use_http_path(cfg, mygit_cred)
 
-                # Add a credential setting for a specific for a URL
+                # Add a credential setting for a specific URL
                 LibGit2.set!(cfg, "credential.https://github.com.useHttpPath", "true")
 
                 @test LibGit2.use_http_path(cfg, github_cred)
@@ -1934,6 +2079,12 @@ mktempdir() do dir
                     [credential "helperselector"]
                         selected = manager-core
                     """)
+                write(fp, """
+                    [credential "https://*.github.com"]
+                        helper = !echo wildcard
+                    [credential "https://my_host"]
+                        helper = !echo unparsable
+                    """)
             end
 
             LibGit2.with(LibGit2.GitConfig(config_path, LibGit2.Consts.CONFIG_LEVEL_APP)) do cfg
@@ -1948,8 +2099,66 @@ mktempdir() do dir
                 @test LibGit2.credential_helpers(cfg, github_cred) == expected
                 @test LibGit2.credential_helpers(cfg, mygit_cred) == expected[2:2]
 
+                api_cred = GitCredential("https", "api.github.com")
+                @test LibGit2.credential_helpers(cfg, api_cred) ==
+                    [expected; GitCredentialHelper(`echo wildcard`)]
+
                 Base.shred!(github_cred)
                 Base.shred!(mygit_cred)
+                Base.shred!(api_cred)
+            end
+        end
+
+        @testset "fill! with multiple helpers" begin
+            # Requires `git` to be installed and available on the path.
+            if GIT_INSTALLED
+                config_path = joinpath(dir, config_file)
+                empty_store = joinpath(dir, "empty-credentials")
+                bob_store = joinpath(dir, "bob-credentials")
+                alice_store = joinpath(dir, "alice-credentials")
+                alice_alt_store = joinpath(dir, "alice-alt-credentials")
+                touch(empty_store)
+                write(bob_store, "https://bob:s3cre7@mygithost\n")
+                write(alice_store, "https://alice:pa55w0rd@mygithost\n")
+                write(alice_alt_store, "https://alice:0therpa55@mygithost\n")
+                store_helper(path) = "store --file=$(replace(path, '\\' => '/'))"
+
+                # helpers after one that returned nothing are still tried
+                open(config_path, "w+") do fp
+                    write(fp, """
+                        [credential]
+                            helper = $(store_helper(empty_store))
+                        [credential]
+                            helper = $(store_helper(bob_store))
+                        """)
+                end
+                LibGit2.with(LibGit2.GitConfig(config_path, LibGit2.Consts.CONFIG_LEVEL_APP)) do cfg
+                    cred = GitCredential("https", "mygithost")
+                    LibGit2.fill!(cfg, cred)
+                    @test LibGit2.isfilled(cred)
+                    @test cred.username == "bob"
+                    Base.shred!(cred)
+                end
+
+                # no more helpers are tried once the credential is filled
+                open(config_path, "w+") do fp
+                    write(fp, """
+                        [credential]
+                            helper = $(store_helper(alice_store))
+                        [credential]
+                            helper = $(store_helper(alice_alt_store))
+                        """)
+                end
+                LibGit2.with(LibGit2.GitConfig(config_path, LibGit2.Consts.CONFIG_LEVEL_APP)) do cfg
+                    cred = GitCredential("https", "mygithost")
+                    LibGit2.fill!(cfg, cred)
+                    @test LibGit2.isfilled(cred)
+                    @test cred.username == "alice"
+                    Base.shred!(Base.SecretBuffer("pa55w0rd")) do pw
+                        @test cred.password == pw
+                    end
+                    Base.shred!(cred)
+                end
             end
         end
 
@@ -2151,7 +2360,6 @@ mktempdir() do dir
             "All authentication methods have failed.")
 
         @testset "SSH credential prompt" begin
-            url = "git@github.com:test/package.jl"
             username = "git"
 
             valid_key = joinpath(KEY_DIR, "valid")
@@ -2164,7 +2372,7 @@ mktempdir() do dir
             invalid_key = joinpath(KEY_DIR, "invalid")
 
             function gen_ex(cred; username="git")
-                url = username !== nothing && !isempty(username) ? "$username@" : ""
+                local url = username !== nothing && !isempty(username) ? "$username@" : ""
                 url *= "github.com:test/package.jl"
                 quote
                     include($LIBGIT2_HELPER_PATH)
@@ -2177,12 +2385,12 @@ mktempdir() do dir
             ssh_u_ex = gen_ex(valid_cred, username=nothing)
 
             # Note: We cannot use the default ~/.ssh/id_rsa for tests since we cannot be
-            # sure a users will actually have these files. Instead we will use the ENV
+            # sure a user will actually have these files. Instead we will use the ENV
             # variables to set the default values.
 
             # ENV credentials are valid
             withenv("SSH_KEY_PATH" => valid_key) do
-                err, auth_attempts, p = challenge_prompt(ssh_ex, [])
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, [])
                 @test err == git_ok
                 @test auth_attempts == 1
             end
@@ -2192,7 +2400,7 @@ mktempdir() do dir
                 challenges = [
                     "Passphrase for $valid_p_key: " => "$passphrase\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
 
@@ -2205,7 +2413,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com' [$valid_p_key]: " => "\n",
                     "Passphrase for $valid_p_key: " => "$passphrase\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 2
 
@@ -2213,7 +2421,7 @@ mktempdir() do dir
                 challenges = [
                     "Passphrase for $valid_p_key: " => "\x04",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 1
 
@@ -2221,14 +2429,14 @@ mktempdir() do dir
                 challenges = [
                     "Passphrase for $valid_p_key: " => "\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 1
             end
 
             # ENV credential requiring passphrase
             withenv("SSH_KEY_PATH" => valid_p_key, "SSH_KEY_PASS" => passphrase) do
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, [])
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, [])
                 @test err == git_ok
                 @test auth_attempts == 1
             end
@@ -2239,7 +2447,7 @@ mktempdir() do dir
                 challenges = [
                     "Username for 'github.com': " => "$username\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_u_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_u_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
 
@@ -2247,7 +2455,7 @@ mktempdir() do dir
                 challenges = [
                     "Username for 'github.com': " => "\x04",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_u_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_u_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 1
 
@@ -2256,7 +2464,7 @@ mktempdir() do dir
                     "Username for 'github.com': " => "\n",
                     "Username for 'github.com': " => "\x04",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_u_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_u_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 2
 
@@ -2267,7 +2475,7 @@ mktempdir() do dir
                     "Private key location for 'foo@github.com' [$valid_key]: " => "\n",
                     "Username for 'github.com' [foo]: " => "\x04",  # Need to manually abort
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_u_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_u_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 3
 
@@ -2277,7 +2485,7 @@ mktempdir() do dir
                 challenges = [
                     "Username for 'github.com': " => "$username\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_user_empty_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_user_empty_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
             end
@@ -2298,7 +2506,7 @@ mktempdir() do dir
                 challenges = [
                     "Private key location for 'git@github.com': " => "$valid_key\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
 
@@ -2307,7 +2515,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com': " => "$valid_p_key\n",
                     "Passphrase for $valid_p_key: " => "$passphrase\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_p_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_p_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
 
@@ -2315,7 +2523,7 @@ mktempdir() do dir
                 challenges = [
                     "Private key location for 'git@github.com': " => "\x04",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 1
 
@@ -2324,7 +2532,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com': " => "\n",
                     "Private key location for 'git@github.com': " => "\x04",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == abort_prompt
                 @test auth_attempts == 2
 
@@ -2335,7 +2543,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com' [foo]: " => "foo\n",
                     "Private key location for 'git@github.com' [foo]: " => "foo\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == prompt_limit
                 @test auth_attempts == 3
             end
@@ -2347,7 +2555,7 @@ mktempdir() do dir
                 challenges = [
                     "Private key location for 'git@github.com' [$invalid_key]: " => "$valid_key\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 2
 
@@ -2357,7 +2565,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com' [$invalid_key]: " => "\n",
                     "Private key location for 'git@github.com' [$invalid_key]: " => "\n",
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == prompt_limit
                 @test auth_attempts == 4
             end
@@ -2371,7 +2579,7 @@ mktempdir() do dir
                     # "Private key location for 'git@github.com' [$valid_key]: " => "\n"
                     "Public key location for 'git@github.com' [$valid_key.public]: " => "$valid_key.pub\n"
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 1
             end
@@ -2386,7 +2594,7 @@ mktempdir() do dir
                     "Private key location for 'git@github.com' [$valid_key]: " => "\n"
                     "Public key location for 'git@github.com' [$invalid_key.pub]: " => "$valid_key.pub\n"
                 ]
-                err, auth_attempts, p = challenge_prompt(ssh_ex, challenges)
+                err, auth_attempts, _p = challenge_prompt(ssh_ex, challenges)
                 @test err == git_ok
                 @test auth_attempts == 2
             end
@@ -2399,7 +2607,6 @@ mktempdir() do dir
             CHECK_MATCH    = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_MATCH
             CHECK_MISMATCH = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_MISMATCH
             CHECK_NOTFOUND = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_NOTFOUND
-            CHECK_FAILURE  = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_FAILURE
 
             # randomly generated hashes matching no hosts
             random_key = collect(reinterpret(Cchar, codeunits("\0\0\0\assh-rsa\0\0\0\x01#\0\0\0\x81\0¿\x95\xbe9\xfc9g\n:\xcf&\x06YA\xb5`\x97\xc13A\xbf;T+C\xc9Ut J>\xc5ҍ\xc4_S\x8a \xc1S\xeb\x15FH\xd2a\x04.D\xeeb\xac\x8f\xdb\xcc\xef\xc4l G\x9bR\xafp\x17s<=\x12\xab\x04ڳif\\A\x9ba0\xde%\xdei\x04\xc3\r\xb3\x81w\x88\xec\xc0f\x15A;AÝ\xc0r\xa1\u5fe\xd3\xf6)8\x8e\xa3\xcbc\xee\xdd\$\x04\x0f\xc1\xb4\x1f\xcc\xecK\xe0\x99")))
@@ -2482,7 +2689,7 @@ mktempdir() do dir
                 "Username for 'https://github.com': " => "$valid_username\n",
                 "Password for 'https://$valid_username@github.com': " => "$valid_password\n",
             ]
-            err, auth_attempts, p = challenge_prompt(https_ex, challenges)
+            err, auth_attempts, _p = challenge_prompt(https_ex, challenges)
             @test err == git_ok
             @test auth_attempts == 1
 
@@ -2490,7 +2697,7 @@ mktempdir() do dir
             challenges = [
                 "Username for 'https://github.com': " => "\x04",
             ]
-            err, auth_attempts, p = challenge_prompt(https_ex, challenges)
+            err, auth_attempts, _p = challenge_prompt(https_ex, challenges)
             @test err == abort_prompt
             @test auth_attempts == 1
 
@@ -2499,7 +2706,7 @@ mktempdir() do dir
                 "Username for 'https://github.com': " => "foo\n",
                 "Password for 'https://foo@github.com': " => "\x04",
             ]
-            err, auth_attempts, p = challenge_prompt(https_ex, challenges)
+            err, auth_attempts, _p = challenge_prompt(https_ex, challenges)
             @test err == abort_prompt
             @test auth_attempts == 1
 
@@ -2509,7 +2716,7 @@ mktempdir() do dir
                 "Username for 'https://github.com': " => "foo\n",
                 "Password for 'https://foo@github.com': " => "\n",
             ]
-            err, auth_attempts, p = challenge_prompt(https_ex, challenges)
+            err, auth_attempts, _p = challenge_prompt(https_ex, challenges)
             @test err == abort_prompt
             @test auth_attempts == 1
 
@@ -2523,7 +2730,7 @@ mktempdir() do dir
                 "Username for 'https://github.com' [foo]: " => "foo\n",
                 "Password for 'https://foo@github.com': " => "bar\n",
             ]
-            err, auth_attempts, p = challenge_prompt(https_ex, challenges)
+            err, auth_attempts, _p = challenge_prompt(https_ex, challenges)
             @test err == prompt_limit
             @test auth_attempts == 3
 
@@ -2547,14 +2754,14 @@ mktempdir() do dir
 
             # An empty string username_ptr
             ex = gen_ex(username="")
-            err, auth_attempts, p = challenge_prompt(ex, [])
+            err, auth_attempts, _p = challenge_prompt(ex, [])
             @test err == exhausted_error
             @test auth_attempts == 3
 
             # A null username_ptr passed into `git_cred_ssh_key_from_agent` can cause a
             # segfault.
             ex = gen_ex(username=nothing)
-            err, auth_attempts, p = challenge_prompt(ex, [])
+            err, auth_attempts, _p = challenge_prompt(ex, [])
             @test err == exhausted_error
             @test auth_attempts == 2
 
@@ -2615,7 +2822,7 @@ mktempdir() do dir
                         "Private key location for 'git@github.com' [$default_key]: " => "\n",
                         "Passphrase for $default_key: " => "$passphrase\n",
                     ]
-                    err, auth_attempts, p = challenge_prompt(ex, challenges)
+                    err, auth_attempts, _p = challenge_prompt(ex, challenges)
                     @test err == git_ok
                     @test auth_attempts == 1
                 end
@@ -2775,7 +2982,7 @@ mktempdir() do dir
             end
 
             # Cache contains a correct credential
-            err, auth_attempts, p = challenge_prompt(gen_ex(cached_cred=valid_cred), [])
+            err, auth_attempts, _p = challenge_prompt(gen_ex(cached_cred=valid_cred), [])
             @test err == git_ok
             @test auth_attempts == 1
 
@@ -2973,7 +3180,7 @@ mktempdir() do dir
                                 $allowed_types, payload)
             end
 
-            err, auth_attempts, p = challenge_prompt(ex, [])
+            err, auth_attempts, _p = challenge_prompt(ex, [])
             @test err == git_ok
             @test auth_attempts == 1
 
@@ -3009,11 +3216,11 @@ mktempdir() do dir
             ]
             first_result, second_result = challenge_prompt(ex, challenges)
 
-            err, auth_attempts, p = first_result
+            err, auth_attempts, _p = first_result
             @test err == git_ok
             @test auth_attempts == 1
 
-            err, auth_attempts, p = second_result
+            err, auth_attempts, _p = second_result
             @test err == git_ok
             @test auth_attempts == 1
 
@@ -3068,11 +3275,33 @@ mktempdir() do dir
                 key = joinpath(root, common_name * ".key")
                 cert = joinpath(root, common_name * ".crt")
                 pem = joinpath(root, common_name * ".pem")
+                conf = joinpath(root, common_name * ".conf")
 
-                # Generated a certificate which has the CN set correctly but no subjectAltName
-                run(pipeline(`openssl req -new -x509 -newkey rsa:2048 -sha256 -nodes -keyout $key -out $cert -days 1 -subj "/CN=$common_name"`, stderr=devnull))
+                # Make sure test doesn't depend on system OpenSSL config (which may be broken)
+                open(conf, "w") do io
+                    write(io, """
+                        [req]
+                        distinguished_name = req_distinguished_name
+
+                        [req_distinguished_name]
+                        CN = $common_name
+                        """)
+                end
+
+                # Generate a certificate which has the CN set correctly but no subjectAltName
+                err = IOBuffer()
+                p = run(pipeline(addenv(
+                    `openssl req -new -x509 -newkey rsa:2048 -sha256 -nodes -keyout $key -out $cert -days 1 -subj "/CN=$common_name"`,
+                    "OPENSSL_CONF" => conf), stderr=err); wait=false)
+                wait(p)
+                @testset let err = String(take!(err))
+                    @test success(p)
+                end
                 run(`openssl x509 -in $cert -out $pem -outform PEM`)
 
+                # Make a fake Julia package and minimal HTTPS server with our generated
+                # certificate. The minimal server can't actually serve a Git repository.
+                mkdir(joinpath(root, "Example.jl"))
                 local pobj, port
                 for attempt in 1:10
                     # Find an available port by listening, but there's a race condition where
@@ -3080,24 +3309,24 @@ mktempdir() do dir
                     port, server = listenany(49052 + rand(1:100) + attempt*10)
                     close(server)
 
-                    # Make a fake Julia package and minimal HTTPS server with our generated
-                    # certificate. The minimal server can't actually serve a Git repository.
-                    mkdir(joinpath(root, "Example.jl"))
                     pobj = cd(root) do
-                        run(pipeline(`openssl s_server -key $key -cert $cert -WWW -accept $port`, stderr=RawFD(2)), wait=false)
+                        open(`openssl s_server -key $key -cert $cert -WWW -accept $port`)
                     end
-                    @test readuntil(pobj, "ACCEPT") == ""
 
                     # Two options: Either we reached "ACCEPT" and the process is running and ready
                     # or it failed to listen and exited, in which case we try again.
-                    process_running(pobj) && break
+                    if !contains(readuntil(pobj, "ACCEPT"; keep=true), "ACCEPT")
+                        close(pobj)
+                    else
+                        break
+                    end
                 end
 
                 @test process_running(pobj)
 
                 if process_running(pobj)
                     errfile = joinpath(root, "error")
-                    repo_url = "https://$common_name:$port/Example.jl"
+                    local repo_url = "https://$common_name:$port/Example.jl"
                     repo_dir = joinpath(root, "dest")
                     code = """
                         using Serialization
@@ -3117,7 +3346,9 @@ mktempdir() do dir
 
                     try
                         # The generated certificate is normally invalid
-                        run(cmd)
+                        with_output_on_failure() do child_stderr
+                            run(pipeline(cmd; stderr=child_stderr))
+                        end
                         err = open(errfile, "r") do f
                             deserialize(f)
                         end

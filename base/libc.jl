@@ -7,7 +7,7 @@ Interface to libc, the C standard library.
 
 import Base: transcode, windowserror, show
 # these need to be defined separately for bootstrapping but belong to Libc
-import Base: memcpy, memmove, memset, memcmp
+import Base: memcmp, memcpy, memmove, memset
 import Core.Intrinsics: bitcast
 
 export FILE, TmStruct, strftime, strptime, getpid, gethostname, free, malloc, memcpy,
@@ -43,7 +43,11 @@ Duplicate the file descriptor `src` so that the duplicate refers to the same OS
 resource (e.g. a file or socket). A `target` file descriptor may optionally
 be passed to use for the new duplicate.
 """
-dup(x::RawFD) = ccall((@static Sys.iswindows() ? :_dup : :dup), RawFD, (RawFD,), x)
+function dup(x::RawFD)
+    fd = ccall((@static Sys.iswindows() ? :_dup : :dup), RawFD, (RawFD,), x)
+    systemerror("dup", fd == RawFD(-1))
+    return fd
+end
 dup(src::RawFD, target::RawFD) = systemerror("dup", -1 ==
     ccall((@static Sys.iswindows() ? :_dup2 : :dup2), Int32,
                 (RawFD, RawFD), src, target))
@@ -62,6 +66,7 @@ if Sys.iswindows()
     WindowsRawSocket(handle::WindowsRawSocket) = handle
 
     Base.cconvert(::Type{Ptr{Cvoid}}, fd::WindowsRawSocket) = bitcast(Ptr{Cvoid}, fd)
+    show(io::IO, fd::WindowsRawSocket) = (print(io, "WindowsRawSocket("); show(io, bitcast(UInt, fd)); print(io, ')'))  # avoids invalidation via show_default
     _get_osfhandle(fd::RawFD) = ccall(:_get_osfhandle, WindowsRawSocket, (RawFD,), fd)
     _get_osfhandle(fd::WindowsRawSocket) = fd
     function dup(src::WindowsRawSocket)
@@ -266,9 +271,39 @@ function strptime(fmt::AbstractString, timestr::AbstractString)
         throw(ArgumentError("invalid arguments"))
     end
     @static if Sys.isapple()
+        function shouldcallmktime(s::AbstractString)
+            # Equivalent to !occursin(r"([^%]|^)%(a|A|j|w|Ow)"a, s), but
+            # without regex since this is not available yet
+
+            c = Base.utf8units(s)
+            N = length(c)
+            i = findfirst(==(UInt8('%')), c)
+
+            while true
+                isnothing(i) && break
+                i >= N && break
+
+                # Ignore % following after another %
+                if i == firstindex(c) || c[i-1] != UInt8('%')
+                    # Detect %a, %A, %j, %w, %Ow
+                    if c[i+1] in b"aAjw"
+                        return false
+                    end
+                    if (checkbounds(Bool, c, i+2) &&
+                        c[i+1] == UInt8('O') &&
+                        c[i+2] == UInt8('w')
+                    )
+                        return false
+                    end
+                end
+
+                i = findnext(==(UInt8('%')), c, i+1)
+            end
+            return true
+        end
         # if we didn't explicitly parse the weekday or year day, use mktime
         # to fill them in automatically.
-        if !occursin(r"([^%]|^)%(a|A|j|w|Ow)"a, fmt)
+        if shouldcallmktime(fmt)
             ccall(:mktime, Int, (Ref{TmStruct},), tm)
         end
     end
@@ -280,7 +315,7 @@ end
 """
     time(t::TmStruct)::Float64
 
-Converts a `TmStruct` struct to a number of seconds since the epoch.
+Convert a `TmStruct` struct to a number of seconds since the epoch.
 """
 time(tm::TmStruct) = Float64(ccall(:mktime, Int, (Ref{TmStruct},), tm))
 
@@ -574,7 +609,7 @@ end
 
 getuid() = ccall(:jl_getuid, Culong, ())
 geteuid() = ccall(:jl_geteuid, Culong, ())
-getegid() = Sys.iswindows() ? Culong(-1) : ccall(:getegid, Culong, ())
+getegid() = ccall(:jl_getegid, Culong, ())
 
 # Include dlopen()/dlpath() code
 include("libdl.jl")

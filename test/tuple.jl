@@ -89,6 +89,20 @@ end
     @test NTuple{20,Float64}(Iterators.countfrom(2)) === (2.,3.,4.,5.,6.,7.,8.,9.,10.,11.,12.,13.,14.,15.,16.,17.,18.,19.,20.,21.)
     @test_throws ArgumentError NTuple{20,Int}([1,2])
 
+    # long tuples (>=32 elements) constructed from indexable inputs hit a fast path
+    let v = collect(1.0:40.0)
+        @test NTuple{40,Float64}(v) === ntuple(i -> Float64(i), Val(40))
+        @test NTuple{40,Int}(v) === ntuple(i -> i, Val(40))
+        # over-long input is silently truncated to match the iterator-based fallback
+        @test NTuple{40,Float64}(collect(1.0:41.0)) === ntuple(i -> Float64(i), Val(40))
+        @test_throws ArgumentError NTuple{40,Float64}(collect(1.0:39.0))
+    end
+    let m = Memory{Float64}(undef, 40); m .= 1.0:40.0
+        @test NTuple{40,Float64}(m) === ntuple(i -> Float64(i), Val(40))
+        @test_throws ArgumentError NTuple{40,Float64}(Memory{Float64}(undef, 39))
+    end
+    @test NTuple{40,Float64}(reshape(collect(1.0:40.0), 5, 8)) === ntuple(i -> Float64(i), Val(40))
+
     @test Tuple{Vararg{Float32}}(Float64[1,2,3]) === (1.0f0, 2.0f0, 3.0f0)
     @test Tuple{Int,Vararg{Float32}}(Float64[1,2,3]) === (1, 2.0f0, 3.0f0)
     @test Tuple{Int,Vararg{Any}}(Float64[1,2,3]) === (1, 2.0, 3.0)
@@ -147,6 +161,17 @@ end
     # @test_throws ArgumentError size((), 2)
     # @test_throws ArgumentError size((1,), 2)
     # @test_throws ArgumentError size((1,2), 2)
+    @test_throws ArgumentError Base.front(())
+    @test Base.front((1,)) === ()
+    @test Base.front((1, 2, 3)) === (1, 2)
+    @test Base.front((1, 2.0, "three", :four)) === (1, 2.0, "three")
+
+    let t = ntuple(identity, Val(40))
+        @test @inferred(Base.front(t)) === ntuple(identity, Val(39))
+    end
+    let t = (1.0, ntuple(identity, Val(33))...)
+        @test @inferred(Base.front(t)) === (1.0, ntuple(identity, Val(32))...)
+    end
 end
 
 @testset "indexing" begin
@@ -214,7 +239,7 @@ end
 end
 
 
-@testset "elelement/value/key types" begin
+@testset "element/value/key types" begin
     @test eltype((1,2,3)) === Int
     @test eltype((1.0,2.0,3.0)) <: AbstractFloat
     @test eltype((true, false)) === Bool
@@ -229,6 +254,18 @@ end
         typejoin(Int, Float64, Bool)
     @test eltype(Tuple{Int, Missing}) === Union{Missing, Int}
     @test eltype(Tuple{Int, Nothing}) === Union{Nothing, Int}
+
+    # Single-element tuple with a non-concrete element type must return the type
+    # itself, not the internal where-binding env entry (svec(E<:T, ::Bool))
+    let Abs = Integer
+        @test eltype(Tuple{Abs}) === Abs
+        @test eltype(Tuple{Vector{T} where T<:Integer}) === Vector{T} where T<:Integer
+        @test eltype(Tuple{Any}) === Any
+        # downstream: pairs over a NamedTuple whose field type is a UnionAll
+        local NT = @NamedTuple{x::(Vector{T} where T<:Integer)}
+        @test eltype(NT) === Vector{T} where T<:Integer
+        @test pairs(NT(([1],))) isa Base.Pairs
+    end
 
     @test valtype((1,2,3)) === eltype((1,2,3))
     @test valtype(Tuple{Int, Missing}) === eltype(Tuple{Int, Missing})
@@ -348,6 +385,12 @@ end
     @test filter(x -> x<2, (longtuple..., 1.5)) === (1, 1.5)
 end
 
+# A type whose `==` returns neither a `Bool` nor `missing`, like
+# elementwise comparisons of SIMD vectors
+struct NonBoolEq end
+Base.:(==)(::NonBoolEq, ::NonBoolEq) = NonBoolEq()
+Base.:!(::NonBoolEq) = NonBoolEq()
+
 @testset "comparison and hash" begin
     @test isequal((), ())
     @test isequal((1,2,3), (1,2,3))
@@ -372,6 +415,23 @@ end
     @test hash(()) === Base.tuplehash_seed ⊻ Base.HASH_SEED
     @test hash((1,)) === hash(1, Base.tuplehash_seed ⊻ Base.HASH_SEED)
     @test hash((1,2)) === hash(1, hash(2, Base.tuplehash_seed ⊻ Base.HASH_SEED))
+
+    # `missing` elements
+    @test ((1, missing) == (1, 2)) === missing
+    @test ((missing, 1) == (2, 1)) === missing
+    @test ((missing, 1) == (2, 3)) === false
+    @test ((missing, missing) == (1, 2)) === missing
+
+    # An element whose `==` returns neither a `Bool` nor `missing` throws a
+    # `TypeError`, as for longer tuples and for arrays
+    x = NonBoolEq()
+    @test_throws TypeError (x,) == (x,)
+    @test_throws TypeError (1, x) == (1, x)
+    @test_throws TypeError (x, 1) == (x, 2)
+    @test_throws TypeError (missing, x) == (1, x)
+    @test_throws TypeError (ntuple(identity, 40)..., x) == (ntuple(identity, 40)..., x)
+    @test_throws TypeError [x] == [x]
+    @test ((1, x) == (2, x)) === false
 
     # Test Any32 methods
     t = ntuple(identity, 32)
@@ -838,6 +898,22 @@ namedtup = (;a=1, b=2, c=3)
     end
 end
 
+@testset "`Base.split_rest` with negative `n`" begin
+    for itr in (Any[1, 2, 3], [1, 2, 3], trues(3), view([1, 2, 3], :), (a=1, b=2), "abc", (x for x in 1:3))
+        @test_throws ArgumentError Base.split_rest(itr, -1)
+    end
+end
+
+@testset "`Base.split_rest` only splits the rest after the iteration state" begin
+    @test Base.split_rest((1, 2, 3), 1, 2) === ((2,), (3,))
+    @test_throws ArgumentError Base.split_rest((1, 2, 3), 2, 3)
+    @test_throws ArgumentError Base.split_rest((x = 1, y = 2, z = 3), 2, 3)
+    mid(t) = ((a, b..., c) = t; (a, b, c))
+    @test mid((1, 2)) === (1, (), 2)
+    @test_throws ArgumentError mid((1,))
+    @test_throws ArgumentError mid((x = 1,))
+end
+
 # Make sure that tuple iteration is foldable
 @test Core.Compiler.is_foldable(Base.infer_effects(iterate, Tuple{NTuple{4, Float64}, Int}))
 @test Core.Compiler.is_foldable(Base.infer_effects(eltype, Tuple{Tuple}))
@@ -849,6 +925,8 @@ end
 @test_throws ErrorException("Tuple field type cannot be Union{}") Tuple{Vararg{Union{},1}}
 @test Tuple{} <: Tuple{Vararg{Union{},N}} where N
 @test !(Tuple{} >: Tuple{Vararg{Union{},N}} where N)
+@test (() -> () isa (NTuple{N,Union{}} where N))()
+@test (x -> x isa Tuple{Int,Vararg{1}})((1,))
 
 @test Val{Tuple{T,T,T} where T} === Val{Tuple{Vararg{T,3}} where T}
 @test Val{Tuple{Vararg{T,4}} where T} === Val{Tuple{T,T,T,T} where T}
@@ -880,6 +958,14 @@ end
             @test circshift(v, shift) == collect(circshift(t, shift))
         end
     end
+end
+
+@testset "isassigned" begin
+    t = (1, 2, 3)
+    @test isassigned(t, 0) === false
+    @test isassigned(t, 1) === true
+    @test isassigned(t, 3) === true
+    @test isassigned(t, 4) === false
 end
 
 @test NTuple == Base.infer_return_type(reverse, Tuple{NTuple})

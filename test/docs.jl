@@ -2,7 +2,7 @@
 
 import Base.Docs: meta, DocStr, parsedoc, bindingexpr, namify
 
-macro var(x) # just for testing bindingexpr/nameify more conveniently
+macro var(x) # just for testing bindingexpr/namify more conveniently
     esc(bindingexpr(namify(x)))
 end
 
@@ -120,6 +120,17 @@ end
 @doc "I am a macro"  :@ModuleMacroDoc.m
 
 @test docstrings_equal(@doc(ModuleMacroDoc), doc"I am a module")
+
+# docstrings on overlay methods (`Base.Experimental.@overlay`) apply to the function binding
+module OverlayDocs
+using Base.Experimental: @MethodTable, @overlay
+@MethodTable mt
+function devfun end
+"I am an overlay method"
+@overlay mt devfun(x::Int) = 1
+end
+@test docstrings_equal(@doc(OverlayDocs.devfun), doc"I am an overlay method")
+@test isempty(methods(OverlayDocs.devfun))
 @test docstrings_equal(@doc(ModuleMacroDoc.@m), doc"I am a macro")
 
 # issue #38819
@@ -399,6 +410,61 @@ end
 let fields = meta(DocsTest)[@var(DocsTest.FieldDocs)].docs[Union{}].data[:fields]
     @test haskey(fields, :one) && fields[:one] == "one"
     @test haskey(fields, :two) && fields[:two] == doc"two"
+end
+
+# field docstrings on `const` and `@atomic` fields (#58820)
+module FieldModifierDocs
+"ConstFields"
+mutable struct ConstFields
+    "a"
+    const a::Int
+    b::Int
+    "c"
+    const c
+    "d"
+    d
+    "e"
+    const e::Int
+end
+"AtomicFields"
+mutable struct AtomicFields
+    "a"
+    @atomic a::Int
+    b::Int
+    "c"
+    const @atomic c::Int
+    "d"
+    d::Int
+end
+"KwdefFields"
+Base.@kwdef mutable struct KwdefFields
+    "a"
+    const a::Int = 1
+    b::Int = 2
+    "c"
+    @atomic c::Int
+    "d"
+    d::Int = 4
+end
+macro escapedconst(name, field)
+    quote
+        "EscapedFields"
+        mutable struct $(esc(name))
+            "a"
+            const $(esc(field))
+            "b"
+            b::Int
+        end
+    end
+end
+@escapedconst EscapedFields a::Int
+end
+
+let fielddocs(b) = meta(FieldModifierDocs)[b].docs[Union{}].data[:fields]
+    @test fielddocs(@var(FieldModifierDocs.ConstFields)) == Dict(:a => "a", :c => "c", :d => "d", :e => "e")
+    @test fielddocs(@var(FieldModifierDocs.AtomicFields)) == Dict(:a => "a", :c => "c", :d => "d")
+    @test fielddocs(@var(FieldModifierDocs.KwdefFields)) == Dict(:a => "a", :c => "c", :d => "d")
+    @test fielddocs(@var(FieldModifierDocs.EscapedFields)) == Dict(:a => "a", :b => "b")
 end
 
 let a = @doc(DocsTest.multidoc),
@@ -741,7 +807,7 @@ Base.collect(::Type{EmptyType{T}}) where {T} = "borked"
 end
 
 let fd = meta(I12515)[@var(Base.collect)]
-    @test fd.order[1] == (Union{Tuple{Type{I12515.EmptyType{T}}}, Tuple{T}} where T)
+    @test fd.order[1] == (Tuple{Type{I12515.EmptyType{T}}} where T)
 end
 
 # PR #12593
@@ -1296,6 +1362,10 @@ let x = Binding(Main, :+)
     @test Meta.parse(string(x)) == :(Base.:+)
 end
 
+let x = Binding(Main, :(:))
+    @test Meta.parse(string(x)) == :(Base.:(:))
+end
+
 let x = Binding(Meta, :parse)
     @test Meta.parse(string(x)) == :(Base.Meta.parse)
 end
@@ -1427,6 +1497,13 @@ end
     String 4
     """
 )
+
+module DocsTypevar
+"g vec" g(x::Vector{T}) where T = 1
+"g int" g(x::Int) = 2
+end
+@test docstrings_equal(@doc(DocsTypevar.g(::Int)), doc"g int")
+@test docstrings_equal(@doc(DocsTypevar.g(::Vector{Int})), doc"g vec")
 
 # issue #22105
 module I22105
@@ -1585,3 +1662,111 @@ This docmacroception has a docstring
 @docmacroception()
 
 @test Docs.hasdoc(@__MODULE__, :var"@docmacrofoo")
+
+# Test that @doc returns the value of the documented expression
+module DocReturnValue
+    using Test
+    # Test function definition returns the function
+    result = begin
+        "docstring for f"
+        function f end
+    end
+    @test result === f
+    # Test with regular function syntax
+    result2 = begin
+        "docstring for g"
+        g(x) = x + 1
+    end
+    @test result2 === g
+    # Test with struct definition
+    result3 = begin
+        "docstring for S"
+        struct S; x; end
+    end
+    @test result3 === nothing
+    # Test with const binding
+    result4 = begin
+        "docstring for K"
+        const K = 42
+    end
+    @test result4 === 42
+    # Test that documenting a global declaration returns nothing to avoid syntax errors
+    result5 = begin
+        "docstring for global x"
+        global x
+    end
+    @test result5 === nothing
+    @test Base.binding_module(DocReturnValue, :x) === DocReturnValue
+    # Test that assignment returns the RHS
+    result6 = begin
+        "docstring for global y"
+        global y = 4
+    end
+    @test result6 === 4
+    @test y === 4
+    # Test that assignment returns the RHS
+    result7 = begin
+        "docstring for const z"
+        const z = 5
+    end
+    @test result7 === z === 5
+    # Test module returns module
+    result8 = begin
+        "docstring for module A"
+        module A end
+    end
+    @test result8 === A
+    # Tests without definition effect
+    function t end
+    result9 = begin
+        "docstring for existing value t"
+        :t
+    end
+    @test result9 isa Base.Docs.Binding
+    macro s end
+    result10 = begin
+        "docstring for existing macro s"
+        :@s
+    end
+    @test result10 isa Base.Docs.Binding
+    function h end
+    result11 = begin
+        "docstring for existing function"
+        h()
+    end
+    @test result11 isa Base.Docs.Binding
+end
+
+# https://github.com/JuliaLang/julia/issues/59949
+struct Foo59949{T} end
+
+"""
+Bar59949{T}
+"""
+Bar59949{T} = Foo59949{T}
+@test docstrings_equal(@doc(Bar59949), doc"Bar59949{T}")
+
+# https://github.com/JuliaLang/julia/issues/60871
+"""
+    Bug60871(; x)
+
+kw constructor for `struct Bug60871`
+"""
+@kwdef struct Bug60871
+    x
+
+    @doc """
+        Bug60871(x)
+
+    normal constructor with input check
+    """
+    function Bug60871(x)
+        @assert x == 1
+        return new(x)
+    end
+end
+
+@test Bug60871 isa DataType
+@test Bug60871(1).x == 1
+@test_throws AssertionError Bug60871(2)
+@test length(fieldnames(Bug60871)) == 1

@@ -71,34 +71,36 @@ const char *jl_crtdll_name = CRTDLL_BASENAME ".dll";
 #ifdef _OS_WINDOWS_
 void win32_formatmessage(DWORD code, char *reason, int len) JL_NOTSAFEPOINT
 {
-    DWORD res;
-    LPWSTR errmsg;
-    res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                         FORMAT_MESSAGE_FROM_SYSTEM |
-                         FORMAT_MESSAGE_IGNORE_INSERTS |
-                         FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                         NULL, code,
-                         MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                         (LPWSTR)&errmsg, 0, NULL);
-    if (!res && (GetLastError() == ERROR_MUI_FILE_NOT_FOUND ||
-                 GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND)) {
-      res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                           FORMAT_MESSAGE_FROM_SYSTEM |
-                           FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                           NULL, code,
-                           0, (LPWSTR)&errmsg, 0, NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS |
+                        FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    LPWSTR errmsg = NULL;
+    // Prefer the English message, but if that is not available (e.g. on a
+    // non-English system without the English language pack, where this fails
+    // with ERROR_RESOURCE_LANG_NOT_FOUND, ERROR_MUI_FILE_NOT_FOUND, ...),
+    // fall back to the default language search order.
+    DWORD res = FormatMessageW(flags, NULL, code,
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               (LPWSTR)&errmsg, 0, NULL);
+    if (!res)
+        res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
+    if (!res) {
+        snprintf(reason, len, "Windows error code %lu", (unsigned long)code);
+        return;
     }
-    res = WideCharToMultiByte(CP_UTF8, 0, errmsg, -1, reason, len, NULL, NULL);
-    assert(res > 0 || GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    reason[len - 1] = '\0';
+    char *buf = reason;
+    size_t buflen = len - 1;
+    int err = uv_utf16_to_wtf8((uint16_t*)errmsg, -1, &buf, &buflen);
+    assert(err == 0 || err == UV_ENOBUFS); (void)err;
     LocalFree(errmsg);
 }
 #endif
 
-#if defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)
+typedef void* (*dlopen_prototype)(const char* filename, int flags) JL_CANCALLBACK;
+
+#if (defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)) && defined(__GLIBC__)
 struct link_map;
-typedef void* (dlopen_prototype)(const char* filename, int flags);
 
 /* This function is copied from the memory sanitizer runtime.
    Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -112,10 +114,8 @@ static inline uintptr_t RoundDownTo(uintptr_t x, uintptr_t boundary) {
   return x & ~(boundary - 1);
 }
 void ForEachMappedRegion(struct link_map *map, void (*cb)(const volatile void *, uintptr_t)) {
-#if !defined(_OS_FREEBSD_)
   typedef ElfW(Phdr) Elf_Phdr;
   typedef ElfW(Ehdr) Elf_Ehdr;
-#endif
   char *base = (char *)map->l_addr;
   Elf_Ehdr *ehdr = (Elf_Ehdr *)base;
   char *phdrs = base + ehdr->e_phoff;
@@ -150,18 +150,20 @@ void ForEachMappedRegion(struct link_map *map, void (*cb)(const volatile void *,
 #endif
 
 #if defined(_OS_WINDOWS_)
-JL_DLLEXPORT void *jl_dlopen(const char *filename, unsigned flags) JL_NOTSAFEPOINT
+void *jl_dlopen(const char *filename, unsigned flags)
 {
-    size_t len = MultiByteToWideChar(CP_UTF8, 0, filename, -1, NULL, 0);
-    if (!len) return NULL;
+    ssize_t len = uv_wtf8_length_as_utf16(filename);
+    if (len < 0) return NULL;
     WCHAR *wfilename = (WCHAR*)alloca(len * sizeof(WCHAR));
-    if (!MultiByteToWideChar(CP_UTF8, 0, filename, -1, wfilename, len)) return NULL;
+    uv_wtf8_to_utf16(filename, (uint16_t*)wfilename, len);
     HANDLE lib;
     if (flags & JL_RTLD_NOLOAD) {
         lib = GetModuleHandleW(wfilename);
     }
     else {
-        lib = LoadLibraryExW(wfilename, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        // LOAD_WITH_ALTERED_SEARCH_PATH behavior is unspecified for relative paths
+        // packaged UWP apps will reject the flag if we pass it when we should not
+        lib = LoadLibraryExW(wfilename, NULL, jl_isabspath(filename) ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     }
     return lib;
 }
@@ -169,32 +171,87 @@ JL_DLLEXPORT void *jl_dlopen(const char *filename, unsigned flags) JL_NOTSAFEPOI
 
 #define JL_RTLD(flags, FLAG) (flags & JL_RTLD_ ## FLAG ? RTLD_ ## FLAG : 0)
 
-JL_DLLEXPORT JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags) JL_NOTSAFEPOINT
+int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT
 {
-    /* The sanitizers break RUNPATH use in dlopen for annoying reasons that are
-       are hard to fix. Specifically, libc will use the return address of the
-       caller to determine certain paths and flags that affect .so location lookup.
-       To work around this, we need to avoid using the sanitizer's dlopen interposition,
-       instead using the real dlopen directly from the current shared library.
-       Of course, this does mean that we need to manually perform the work that
-       the sanitizers would otherwise do. */
-#if (defined(_COMPILER_MSAN_ENABLED_) || defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_)) && __GLIBC__
-    static dlopen_prototype *dlopen = NULL;
-    if (!dlopen) {
-        dlopen = (dlopen_prototype*)dlsym(RTLD_NEXT, "dlopen");
-        if (!dlopen)
-            return NULL;
-        void *libdl_handle = dlopen("libdl.so.2", RTLD_NOW | RTLD_NOLOAD);
-        assert(libdl_handle);
-        dlopen = (dlopen_prototype*)dlsym(libdl_handle, "dlopen");
-        dlclose(libdl_handle);
-        assert(dlopen);
+#if defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_) || defined(_COMPILER_MSAN_ENABLED_)
+    return 1;
+#else
+    static _Atomic(int) detected_ = -1;
+    int detected = jl_atomic_load_relaxed(&detected_);
+    if (detected < 0 || recheck) {
+        const char *env = getenv("JULIA_ASAN_COMPAT");
+        if (env != NULL && env[0] != '\0')
+            detected = strcmp(env, "0") != 0 ? 1 : 0;
+        else if (dlsym(RTLD_DEFAULT, "__asan_init") != NULL)
+            detected = 1;
+        else
+            detected = 0;
+        jl_atomic_store_relaxed(&detected_, detected);
     }
-    // The real interceptors check the validity of the string here, but let's
-    // just skip that for the time being.
+    return detected == 1;
 #endif
-    void *hnd = dlopen(filename,
-                  (flags & JL_RTLD_NOW ? RTLD_NOW : RTLD_LAZY)
+}
+
+#ifdef RTLD_DEEPBIND
+// RTLD_DEEPBIND is incompatible with the sanitizers' libc interposition
+// (c.f. https://github.com/google/sanitizers/issues/611)
+static int jl_use_rtld_deepbind(int recheck) JL_NOTSAFEPOINT
+{
+    static _Atomic(int) enabled_ = -1;
+    int enabled = jl_atomic_load_relaxed(&enabled_);
+    if (enabled < 0 || recheck) {
+        const char *env = getenv("JULIA_USE_RTLD_DEEPBIND");
+        if (env != NULL && env[0] != '\0')
+            enabled = strcmp(env, "0") != 0;
+        else
+            enabled = !jl_running_under_sanitizer(recheck);
+        jl_atomic_store_relaxed(&enabled_, enabled);
+    }
+    return enabled == 1;
+}
+#endif
+
+/* The sanitizers break RUNPATH use in dlopen for annoying reasons that are
+   are hard to fix. Specifically, libc will use the return address of the
+   caller to determine certain paths and flags that affect .so location lookup.
+   To work around this, we need to avoid using the sanitizer's dlopen interposition,
+   instead using the real dlopen directly from the current shared library.
+   Of course, this does mean that we need to manually perform the work that
+   the sanitizers would otherwise do. */
+static JL_NO_SANITIZE dlopen_prototype resolve_dlopen(void) JL_CANCALLBACK
+{
+#if defined(__GLIBC__)
+    // When a sanitizer is active, bypass its dlopen interposition by resolving and
+    // caching the real libdl dlopen; otherwise use dlopen directly.
+    if (jl_running_under_sanitizer(/*recheck*/0)) {
+        static dlopen_prototype real_dlopen = NULL;
+        if (!real_dlopen) {
+            dlopen_prototype fptr = (dlopen_prototype)dlsym(RTLD_NEXT, "dlopen");
+            if (!fptr)
+                return NULL;
+            // Since glibc 2.34, dlopen lives in libc and libdl.so.2 may not be loaded
+            void *libdl_handle = fptr("libdl.so.2", RTLD_NOW | RTLD_NOLOAD);
+            if (libdl_handle) {
+                fptr = (dlopen_prototype)dlsym(libdl_handle, "dlopen");
+                dlclose(libdl_handle);
+                assert(fptr);
+            }
+            real_dlopen = fptr;
+        }
+        // The real interceptors check the validity of the string here, but let's
+        // just skip that for the time being.
+        return real_dlopen;
+    }
+#endif
+    return &dlopen;
+}
+
+JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
+{
+    dlopen_prototype dlopen_fptr = resolve_dlopen();
+    if (dlopen_fptr == NULL)
+        return NULL;
+    int real_flags = (flags & JL_RTLD_NOW ? RTLD_NOW : RTLD_LAZY)
                   | JL_RTLD(flags, LOCAL)
                   | JL_RTLD(flags, GLOBAL)
 #ifdef RTLD_NODELETE
@@ -203,24 +260,64 @@ JL_DLLEXPORT JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags
 #ifdef RTLD_NOLOAD
                   | JL_RTLD(flags, NOLOAD)
 #endif
-#if defined(RTLD_DEEPBIND) && !(defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_) || defined(_COMPILER_MSAN_ENABLED_))
-                  | JL_RTLD(flags, DEEPBIND)
-#endif
 #ifdef RTLD_FIRST
                   | JL_RTLD(flags, FIRST)
 #endif
-                  );
+                  ;
+#ifdef RTLD_DEEPBIND
+    if (jl_use_rtld_deepbind(/*recheck*/0))
+        real_flags = real_flags | JL_RTLD(flags, DEEPBIND);
+#endif
+#ifdef _OS_DARWIN_
+    // Reuse an existing package image before dyld can load a second copy.
+    if (filename) {
+        // dyld ignores RTLD_NODELETE on an explicit RTLD_NOLOAD probe.
+        // Preserve it when probing on behalf of an ordinary open.
+        int probe = real_flags | RTLD_NOLOAD;
+        if (real_flags & RTLD_NOLOAD)
+            probe &= ~RTLD_NODELETE;
+        void *image = jl_macho_dlopen(filename, probe, NULL, 0);
+        if (image)
+            return image;
+    }
+#endif
+    void *hnd = dlopen_fptr(filename, real_flags);
 #if defined(_COMPILER_MSAN_ENABLED_) && defined(__GLIBC__)
     struct link_map *map = (struct link_map*)hnd;
     if (filename && map)
       ForEachMappedRegion(map, __msan_unpoison);
 #endif
+#ifdef JL_USE_FRAMEHOP
+    if (hnd && !(flags & JL_RTLD_NOLOAD))
+        fh_modules_refresh();
+#endif
     return hnd;
 }
 #endif
 
+static void jl_dlopen_throw(int err, const char *filename) {
+#ifdef _OS_WINDOWS_
+    char reason[256];
+    win32_formatmessage(err, reason, sizeof(reason));
+#else
+    const char *reason = dlerror();
+#endif
+    jl_errorf("could not load library \"%s\"\n%s", filename, reason);
+}
 
-JL_DLLEXPORT int jl_dlclose(void *handle) JL_NOTSAFEPOINT
+extern jl_libhandle jl_dlopen_e(const char *filename, unsigned flags) JL_NO_SAFEPOINT_ANALYSIS
+#ifdef __clang_gcanalyzer__
+; // function used when we know that jl_dlopen will not safepoint
+#else
+{
+    void *handle = jl_dlopen(filename, flags);
+    if (!handle)
+        jl_dlopen_throw(errno, filename);
+    return handle;
+}
+#endif
+
+int jl_dlclose(void *handle)
 {
 #ifdef _OS_WINDOWS_
     if (!handle) {
@@ -232,7 +329,16 @@ JL_DLLEXPORT int jl_dlclose(void *handle) JL_NOTSAFEPOINT
         dlerror(); /* Reset error status. */
         return -1;
     }
-    return dlclose(handle);
+#ifdef _OS_DARWIN_
+    if (jl_macho_is_handle(handle))
+        return jl_macho_dlclose(handle);
+#endif
+    int rc = dlclose(handle);
+#ifdef JL_USE_FRAMEHOP
+    if (rc == 0)
+        fh_modules_refresh();
+#endif
+    return rc;
 #endif
 }
 
@@ -248,39 +354,33 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
         return NULL;
     }
 #else
-    Dl_info info;
-    if (!dladdr(symbol, &info) || !info.dli_fname) {
+#ifdef _OS_DARWIN_
+    Dl_info dlinfo;
+    if (jl_macho_dladdr(symbol, &dlinfo))
+        return dlinfo.dli_fbase;
+#endif
+    const char *path = jl_pathname_for_symbol(symbol);
+    if (path == NULL) {
         if (throw_err)
             jl_error("could not load base module");
         return NULL;
     }
-    dlerror();
-    handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
-#if defined(_OS_FREEBSD_)
-    // FreeBSD will not give you a handle for the executable if you dlopen() it
-    // with RTLD_NOLOAD, so check jl_exe_handle.
-    if (handle == NULL && dlerror() == NULL) {
-        handle = jl_exe_handle;
+    if (path[0] == '\0') { // symbol is in the main executable
+        handle = dlopen(NULL, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+    } else {
+        handle = dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
     }
-#elif !defined(__APPLE__)
-    if (handle == RTLD_DEFAULT && (RTLD_DEFAULT != NULL || dlerror() == NULL)) {
-        // We loaded the executable but got RTLD_DEFAULT back, ask for a real handle instead
-        handle = dlopen("", RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
-    }
-#endif
     if (handle != NULL && close)
         dlclose(handle); // Undo ref count increment from `dlopen`
 #endif
     return handle;
 }
 
-JL_DLLEXPORT void *jl_load_dynamic_library(const char *modname, unsigned flags, int throw_err)
+JL_DLLEXPORT void *jl_load_dynamic_library(const char *modname, unsigned flags, int throw_err) JL_CANSAFEPOINT
 {
     ios_t path, relocated;
     int i;
-#ifdef _OS_WINDOWS_
-    int err;
-#endif
+    int err = 0;
     uv_stat_t stbuf;
     void *handle;
     int abspath;
@@ -401,15 +501,9 @@ JL_DLLEXPORT void *jl_load_dynamic_library(const char *modname, unsigned flags, 
 
 notfound:
     if (throw_err) {
-#ifdef _OS_WINDOWS_
-        char reason[256];
-        win32_formatmessage(err, reason, sizeof(reason));
-#else
-        const char *reason = dlerror();
-#endif
         ios_close(&relocated);
         ios_close(&path);
-        jl_errorf("could not load library \"%s\"\n%s", modname, reason);
+        jl_dlopen_throw(err, modname);
     }
     handle = NULL;
 
@@ -422,7 +516,11 @@ success:
 /*
  * When search_deps is 1, act like dlsym and search both the library for the
  * handle and all its dependencies.  Use this option only when compatibility
- * with dlsym(3) is required, thought this behaviour is not possible on Windows.
+ * with dlsym(3) is required, though this behaviour is not possible on Windows.
+ *
+ * On macOS, handles for package images mapped by Julia always behave as if
+ * opened with RTLD_FIRST. Even when search_deps is 1, jl_macho_dlsym searches
+ * only the image's own exports and skips its dependencies.
  *
  * At time of writing, only Base.dlsym() uses search_deps = 1.
  */
@@ -434,11 +532,19 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #if defined(_OS_WINDOWS_)
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
+    if (jl_macho_is_handle(handle)) {
+        *value = jl_macho_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     /* When !search_deps and the handle isn't special, force RTLD_FIRST. */
     if (!search_deps && handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
+    if (*value == NULL && handle == jl_RTLD_DEFAULT_handle)
+        *value = jl_macho_dlsym(handle, symbol);
 #else
     *value = dlsym(handle, symbol);
 #endif
@@ -524,6 +630,48 @@ JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
     // oops, we didn't find it. NULL defaults to searching jl_RTLD_DEFAULT_handle,
     // which defaults to jl_libjulia_internal_handle, where we won't find it, and
     // will throw the appropriate error.
+}
+
+// If `*f_name` is a runtime `jl_` function, set `*f_lib` to libjulia-internal and `*f_name`
+// to the interned name of its `i` copy there, and return 1. Otherwise return 0 and leave
+// both unchanged.
+JL_DLLEXPORT int jl_dlfind_internal(const char **f_lib, const char **f_name)
+{
+    // Only the runtime's exported jl_ functions have an i-prefixed name (see
+    // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+    // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+    // its message reading the environment, which another thread may be changing.
+    if (strncmp(*f_name, "jl_", 3) != 0)
+        return 0;
+    char iname[128];
+    size_t len = strlen(*f_name);
+    if (len + 2 > sizeof(iname))
+        return 0; // too long for a runtime function
+    iname[0] = 'i';
+    memcpy(iname + 1, *f_name, len + 1);
+    void *dummy;
+    if (!jl_dlsym(jl_libjulia_internal_handle, iname, &dummy, 0, 0))
+        return 0;
+    *f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
+    *f_name = jl_symbol_name(jl_symbol(iname));
+    return 1;
+}
+
+// Classify an unqualified reference for Compiler.JuliaRuntimeLibrary without
+// exposing the runtime's special library handles to Julia.
+JL_DLLEXPORT jl_sym_t *jl_foreignsymbol_library(jl_sym_t *name)
+{
+    const char *f_name = jl_symbol_name(name);
+    const char *lib = NULL;
+    if (!jl_dlfind_internal(&lib, &f_name))
+        lib = jl_dlfind(f_name);
+    if (lib == JL_EXE_LIBNAME)
+        return jl_symbol("executable");
+    if (lib == JL_LIBJULIA_DL_LIBNAME)
+        return jl_symbol("libjulia");
+    if (lib == JL_LIBJULIA_INTERNAL_DL_LIBNAME)
+        return jl_symbol("libjulia_internal");
+    return jl_symbol("default");
 }
 
 #ifdef __cplusplus

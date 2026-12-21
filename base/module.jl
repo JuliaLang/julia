@@ -9,20 +9,23 @@ for m in methods(_eval_using)
     delete_method(m)
 end
 
+# The `require` call below may define new modules and bindings, which are not visible in
+# the world age the import statement started in. As top-level code following the `require`
+# would, resolve the rest of the path in the latest world (`Core._import` and `Core._using`
+# always act on the latest world).
 function eval_import_path(at::Module, from::Union{Module, Nothing}, path::Expr, keyword::String)
     isempty(path.args) && error("malformed import statement")
 
-    i::Int = 1
+    i = RefValue(1)
     function next!()
         local v
-        i <= length(path.args) || error("invalid module path")
-        v = path.args[i]
-        i += 1
+        i[] <= length(path.args) || error("invalid module path")
+        v = path.args[i[]]
+        i[] += 1
         v isa Symbol || throw(TypeError(Symbol(keyword), "", Symbol, v))
         v
     end
     v = next!()
-    m = nothing
 
     if from !== nothing
         m = from
@@ -36,7 +39,7 @@ function eval_import_path(at::Module, from::Union{Module, Nothing}, path::Expr, 
             m = require(at, v)
             m isa Module || error("failed to load module $v")
         end
-        i > lastindex(path.args) && return m, nothing
+        i[] > lastindex(path.args) && return m, nothing
         v = next!()
     else
         # `.A.B.C`: strip off leading dots by following parent links
@@ -48,8 +51,8 @@ function eval_import_path(at::Module, from::Union{Module, Nothing}, path::Expr, 
 
     while true
         v === :. && error("invalid $keyword path: \".\" in identifier path")
-        i > lastindex(path.args) && break
-        m = getglobal(m, v)
+        i[] > lastindex(path.args) && break
+        m = invokelatest(getglobal, m, v)
         m isa Module || error("invalid $keyword path: \"$v\" does not name a module")
         v = next!()
     end
@@ -59,7 +62,7 @@ end
 function eval_import_path_all(at::Module, path::Expr, keyword::String)
     m, v = eval_import_path(at, nothing, path, keyword)
     if v !== nothing
-        m = getglobal(m, v)
+        m = invokelatest(getglobal, m, v)
         m isa Module || error("invalid $keyword path: \"$v\" does not name a module")
     end
     m
@@ -128,14 +131,14 @@ making its exports available to the `to` module; this is the lowered form of
 `using A`.
 
 ```
-using A.B            => _module_using(Main, Expr(:., :A, :B))
+using A.B            => _eval_using(Main, Expr(:., :A, :B))
 ```
 
 See also [`_using`](@ref Core._using).
 """
-function _eval_using(to::Module, path::Expr)
+function _eval_using(to::Module, path::Expr, flags::UInt8=UInt8(0))
     from = eval_import_path_all(to, path, "using")
-    Core._using(to, from)
+    Core._using(to, from, flags)
     is_package = length(path.args) == 1 && path.args[1] !== :.
     if to == Main && is_package
         Core._import(to, from, nameof(from))

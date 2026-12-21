@@ -9,7 +9,11 @@ const is_expr = isexpr
 """
     gensym([tag])
 
-Generates a symbol which will not conflict with other variable names (in the same module).
+Generate a symbol unique among all calls to this function within the same process.
+If a string or symbol tag argument is specified, it is included in the generated name.
+
+Note that packages may be precompiled in separate processes, so names will not be unique
+between definition time and run time.
 """
 gensym() = ccall(:jl_gensym, Ref{Symbol}, ())
 
@@ -19,10 +23,10 @@ gensym(ss::String...) = map(gensym, ss)
 gensym(s::Symbol) = ccall(:jl_tagged_gensym, Ref{Symbol}, (Ptr{UInt8}, Csize_t), s, -1 % Csize_t)
 
 """
-    @gensym
+    @gensym var1 var2 ...
 
-Generates a gensym symbol for a variable. For example, `@gensym x y` is transformed into
-`x = gensym("x"); y = gensym("y")`.
+Generate symbols with [`gensym`](@ref) and assign them to the given variables.
+For example, `@gensym x y` is transformed into `x = gensym("x"); y = gensym("y")`.
 """
 macro gensym(names...)
     blk = Expr(:block)
@@ -198,6 +202,9 @@ julia> macroexpand(M, :(@m2()), recursive=true)
 julia> macroexpand(M, :(@m2()), recursive=false)
 :(#= REPL[1]:6 =# @m1)
 ```
+
+!!! compat "Julia 1.13"
+    The `legacyscope` keyword argument requires at least Julia 1.13.
 """
 function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
     ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, false, legacyscope)
@@ -218,6 +225,9 @@ for in-place expansion as it can be called separately if needed.
 !!! warning
     This function modifies the input expression `x` in place. Use `macroexpand` if you need
     to preserve the original expression.
+
+!!! compat "Julia 1.13"
+    This function requires at least Julia 1.13.
 """
 function macroexpand!(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
     ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, true, legacyscope)
@@ -369,7 +379,7 @@ Give a hint to the compiler that calls within `block` are worth inlining.
     ```
 
 !!! warning
-    Although a callsite annotation will try to force inlining in regardless of the cost model,
+    Although a callsite annotation will try to force inlining regardless of the cost model,
     there are still chances it can't succeed in it. Especially, recursive calls can not be
     inlined even if they are annotated as `@inline`d.
 
@@ -693,7 +703,7 @@ were not executed.
 ---
 ## `:nothrow`
 
-The `:nothrow` settings asserts that this method does not throw an exception
+The `:nothrow` setting asserts that this method does not throw an exception
 (i.e. will either always return a value or never return).
 
 !!! note
@@ -711,7 +721,7 @@ The `:nothrow` settings asserts that this method does not throw an exception
 ---
 ## `:terminates_globally`
 
-The `:terminates_globally` settings asserts that this method will eventually terminate
+The `:terminates_globally` setting asserts that this method will eventually terminate
 (either normally or abnormally), i.e. does not loop indefinitely.
 
 !!! note
@@ -775,6 +785,7 @@ global state or mutable memory pointed to by its arguments.
     - a global reference or `getglobal` call to access a mutable global variable
     - a global assignment or `setglobal!` call to perform assignment to a non-constant global variable
     - `setfield!` call that changes a field of a global mutable variable
+    - returning a reference to a global mutable object, even without accessing it
 
 !!! note
     This `:inaccessiblememonly` assertion covers any other methods called by the annotated method.
@@ -865,13 +876,16 @@ the call is generally total, it may however throw.
 """
 macro assume_effects(args...)
     lastex = args[end]
-    override = compute_assumed_settings(args[begin:end-1])
-    if is_function_def(unwrap_macrocalls(lastex))
-        return esc(pushmeta!(lastex::Expr, form_purity_expr(override)))
-    elseif isexpr(lastex, :macrocall) && lastex.args[1] === Symbol("@ccall")
+    settings = args[begin:end-1]
+    if isexpr(lastex, :macrocall) && lastex.args[1] === Symbol("@ccall")
+        override = compute_assumed_settings(settings)
         lastex.args[1] = GlobalRef(Base, Symbol("@ccall_effects"))
         insert!(lastex.args, 3, encode_effects_override(override))
         return esc(lastex)
+    end
+    override = compute_assumed_settings(settings)
+    if is_function_def(unwrap_macrocalls(lastex))
+        return esc(pushmeta!(lastex::Expr, form_purity_expr(override)))
     end
     override′ = compute_assumed_setting(override, lastex)
     if override′ !== nothing
@@ -1025,10 +1039,18 @@ end
         @nospecialize ...
         ...
     end
+
     Base.@nospecializeinfer f(@nospecialize args...) = ...
+
+    function f(@nospecialize args...)
+        Base.@nospecializeinfer
+        ...
+    end
 
 Tells the compiler to infer `f` using the declared types of `@nospecialize`d arguments.
 This can be used to limit the number of compiler-generated specializations during inference.
+
+`@nospecializeinfer` can be applied immediately before a function definition or within a function body.
 
 # Examples
 
@@ -1056,6 +1078,9 @@ specialized code generation.
 
 !!! compat "Julia 1.10"
     Using `Base.@nospecializeinfer` requires Julia version 1.10.
+
+!!! compat "Julia 1.15"
+    The usage within a function body requires at least Julia 1.15.
 """
 macro nospecializeinfer(ex)
     esc(isa(ex, Expr) ? pushmeta!(ex, :nospecializeinfer) : ex)
@@ -1065,6 +1090,34 @@ end
     @propagate_inbounds
 
 Tells the compiler to inline a function while retaining the caller's inbounds context.
+
+An [`@inbounds`](@ref) block only elides the [`@boundscheck`](@ref) blocks of functions that
+are inlined directly into it, i.e. one level of inlining deep. Marking a function with
+`@propagate_inbounds` makes it pass on its caller's inbounds context, so that `@boundscheck`
+blocks in the functions it calls are elided too when it is called from an `@inbounds` block.
+This is useful e.g. for an indexing method that forwards to the indexing of another array.
+
+See also [Propagating inbounds](@ref) in the developer documentation.
+
+# Examples
+```julia-repl
+julia> @inline g(x) = (@boundscheck println("checking bounds"); x);
+
+julia> f1(x) = g(x);
+
+julia> Base.@propagate_inbounds f2(x) = g(x);
+
+julia> h1(x) = @inbounds f1(x);
+
+julia> h2(x) = @inbounds f2(x);
+
+julia> h1(1)
+checking bounds
+1
+
+julia> h2(1)
+1
+```
 """
 macro propagate_inbounds(ex)
     if isa(ex, Expr)
@@ -1094,12 +1147,20 @@ function unwrap_macrocalls(ex::Expr)
     return inner
 end
 
+# Preserves push order, although this likely isn't necessary
 function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
     inner = unwrap_macrocalls(ex)
     idx, exargs = findmeta(inner)
     if idx != 0
-        metastmt = exargs[idx]::Expr
-        push!(metastmt.args, tag)
+        for i in idx+1:length(exargs)
+            a = exargs[i]
+            if isexpr(a, :meta)
+                idx = i
+            elseif !isa(a, LineNumberNode)
+                break
+            end
+        end
+        insert!(exargs, idx + 1, Expr(:meta, tag))
     else
         body = inner.args[2]::Expr
         pushfirst!(body.args, Expr(:meta, tag))
@@ -1108,7 +1169,6 @@ function pushmeta!(ex::Expr, tag::Union{Symbol,Expr})
 end
 
 popmeta!(body, sym) = _getmeta(body, sym, true)
-peekmeta(body, sym) = _getmeta(body, sym, false)
 
 function _getmeta(body::Expr, sym::Symbol, delete::Bool)
     body.head === :block || return false, []
@@ -1165,7 +1225,7 @@ function is_short_function_def(@nospecialize(ex))
     while length(ex.args) >= 1 && isa(ex.args[1], Expr)
         (ex.args[1].head === :call) && return true
         (ex.args[1].head === :where || ex.args[1].head === :(::)) || return false
-        ex = ex.args[1]
+        ex = ex.args[1]::Expr
     end
     return false
 end
@@ -1448,8 +1508,14 @@ function make_atomic(order, ex)
         if length(ex.args) == 2
             if ex.head === :(+=)
                 op = :+
+            elseif ex.head === Symbol("+%=")
+                op = Symbol("+%")
             elseif ex.head === :(-=)
                 op = :-
+            elseif ex.head === Symbol("-%=")
+                op = Symbol("-%")
+            elseif ex.head === Symbol("*%=")
+                op = Symbol("*%")
             elseif ex.head === :(|=)
                 op = :|
             elseif ex.head === :(&=)
@@ -1776,6 +1842,7 @@ function isa_ast_node(@nospecialize x)
            x isa Argument ||
            x isa QuoteNode ||
            x isa GlobalRef ||
+           x isa Core.BindingPartition ||
            x isa Symbol ||
            x isa PiNode ||
            x isa PhiNode ||
@@ -1797,9 +1864,13 @@ types of AST object inside, and even may sometimes evaluate and interpolate any
 quoted(@nospecialize(x)) = isa_ast_node(x) ? QuoteNode(x) : x
 
 # Implementation of generated functions
-function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool)
-    ci = ccall(:jl_fl_lower, Any, (Any, Any, Ptr{UInt8}, Csize_t, Csize_t, Cint),
-               ex, defmod, "none", 0, typemax(Csize_t), 0)[1]
+function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
+                                    loc::LineNumberNode, world::UInt)
+    # TODO: This is the wrong world to pass to lowering (we actually want the
+    # TLS/@generated age) but historically we've exposed "when" the generator
+    # runs by allowing it to use macros defined in later worlds.  See #65558.
+    ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
+               defmod, ex, world, 0, loc)[1]
     if !isa(ci, CodeInfo)
         if isa(ci, Expr) && ci.head === :error
             msg = ci.args[1]
@@ -1807,8 +1878,10 @@ function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool)
         end
         error("The function body AST defined by this @generated function is not pure. This likely means it contains a closure, a comprehension or a generator.")
     end
-    ci.isva = isva
-    code = ci.code
+    # `getfield`/`setfield!`: the `CodeInfo` property methods in deprecated.jl would
+    # invalidate this code, which early-defined generators run in their old world
+    setfield!(ci, :isva, isva)
+    code = getfield(ci, :code)
     bindings = IdSet{Core.Binding}()
     for i = 1:length(code)
         stmt = code[i]
@@ -1817,7 +1890,7 @@ function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool)
         end
     end
     if !isempty(bindings)
-        ci.edges = Core.svec(bindings...)
+        setfield!(ci, :edges, Core.svec(bindings...))
     end
     return ci
 end
@@ -1828,15 +1901,17 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
     body = g.gen(args...)
     file = source.file
     file isa Symbol || (file = :none)
+    loc = LineNumberNode(Int(source.line), file)
     lam = Expr(:lambda, Expr(:argnames, g.argnames...).args,
                Expr(:var"scope-block",
-                    Expr(:block,
-                         LineNumberNode(Int(source.line), source.file),
-                         Expr(:meta, :push_loc, file, :var"@generated body"),
-                         Expr(:return, Expr(:toplevel_pure, body)),
-                         Expr(:meta, :pop_loc))))
-    spnames = g.spnames
-    return generated_body_to_codeinfo(spnames === Core.svec() ? lam : Expr(Symbol("with-static-parameters"), lam, spnames...),
+                    Expr(:block, loc, Expr(:return, body))))
+    if g.spnames !== Core.svec()
+        lam = Expr(Symbol("with-static-parameters"), lam, g.spnames...)
+    end
+    return generated_body_to_codeinfo(
+        Expr(:toplevel_pure, lam),
         source.module,
-        source.isva)
+        source.isva,
+        loc,
+        world)
 end

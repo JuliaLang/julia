@@ -171,7 +171,7 @@ function lcm(abc::AbstractArray{<:Real})
         eltype(abc) <: Integer && return one(eltype(abc))
         throw(ArgumentError("lcm has no identity for $(eltype(abc))"))
     end
-    l == 1 && return abs(only(abc))
+    l == 1 && return lcm(only(abc))
     return reduce(lcm, abc)
 end
 
@@ -186,11 +186,14 @@ function gcd(abc::AbstractArray{<:Integer})
     return a
 end
 
+_gcdx_update(s0::T, q::T, s1::T) where {T<:Unsigned} = s0 -% q *% s1
+_gcdx_update(s0, q, s1) = s0 - q*s1
+
 # return (gcd(a, b), x, y) such that ax+by == gcd(a, b)
 """
     gcdx(a, b...)
 
-Computes the greatest common (positive) divisor of `a` and `b` and their Bézout
+Compute the greatest common (positive) divisor of `a` and `b` and their Bézout
 coefficients, i.e. the integer coefficients `u` and `v` that satisfy
 ``u*a + v*b = d = gcd(a, b)``. ``gcdx(a, b)`` returns ``(d, u, v)``.
 
@@ -223,7 +226,8 @@ julia> gcdx(15, 12, 20)
     Bézout coefficients that are computed by the extended Euclidean algorithm.
     (Ref: D. Knuth, TAoCP, 2/e, p. 325, Algorithm X.)
     For signed integers, these coefficients `u` and `v` are minimal in
-    the sense that ``|u| < |b/d|`` and ``|v| < |a/d|``. Furthermore,
+    the sense that ``|u| <= |b/d|`` and ``|v| <= |a/d|`` (with strict inequality
+    when ``|b| > d`` and ``|a| > d``, respectively). Furthermore,
     the signs of `u` and `v` are chosen so that `d` is positive.
     For unsigned integers, the coefficients `u` and `v` might be near
     their `typemax`, and the identity then holds only via the unsigned
@@ -245,8 +249,8 @@ Base.@assume_effects :terminates_locally function gcdx(a::T, b::T) where {T<:Int
     while !iszero(b)
         q, r = divrem(a, b)
         a, b = b, r
-        s0, s1 = s1, s0 - q*s1
-        t0, t1 = t1, t0 - q*t1
+        s0, s1 = s1, _gcdx_update(s0, q, s1)
+        t0, t1 = t1, _gcdx_update(t0, q, t1)
     end
     # for cases like abs(Int8(-128))
     if isnegative(a) && isnegative(abs(a))
@@ -274,7 +278,7 @@ function gcdx(a::Signed, b::Unsigned)
     R = promote_typeof(a, b)
     d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
     flip_typemin = isnegative(a) & (R <: Signed)
-    d, flipsign(u, a - flip_typemin), v
+    d, flipsign(u, a -% oftype(a, flip_typemin)), v
 end
 function gcdx(a::Unsigned, b::Signed)
     d, v, u = gcdx(b, a)
@@ -358,20 +362,22 @@ inconvenient since the modulus is by definition too big to be represented by the
 type.
 
 The modular inverse is computed much more efficiently than the general case
-using the algorithm described in https://arxiv.org/pdf/2204.04342.pdf.
+using the algorithm described in [*An Improved Integer Modular Multiplicative
+Inverse (modulo ``2^w``)* by Jeffrey Hurchalla](https://arxiv.org/abs/2204.04342).
 
 !!! compat "Julia 1.11"
     The `invmod(n)` and `invmod(n, T)` methods require Julia 1.11 or later.
 """
 invmod(n::Integer, ::Type{T}) where {T<:BitInteger} = invmod(n % T)
+invmod(n, ::Type{Union{}}, slurp...) = throw(MethodError(invmod, (n, Union{}, slurp...)))
 
 function invmod(n::T) where {T<:BitInteger}
     isodd(n) || throw(DomainError(n, "Argument must be odd."))
-    x = (3*n ⊻ 2) % T
-    y = (1 - n*x) % T
+    x = (3 *% n ⊻ 2) % T
+    y = (one(T) -% n *% x) % T
     for _ = 1:trailing_zeros(2*sizeof(T))
-        x *= y + true
-        y *= y
+        x = x *% (y +% one(T))
+        y = y *% y
     end
     return x
 end
@@ -688,7 +694,7 @@ julia> prevpow(4, 16)
 """
 function prevpow(a::T, x::Real) where T <: Real
     x < 1 && throw(DomainError(x, "`x` must be ≥ 1."))
-    # See comment in nextpos() for a == special case.
+    # See comment in nextpow() for a == special case.
     a == 2 && isa(x, Integer) && return _prevpow2(x)
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     n = floor(Integer,log(a, x))
@@ -720,7 +726,7 @@ const powers_of_ten = [
 function bit_ndigits0z(x::Base.BitUnsigned64)
     lz = top_set_bit(x)
     nd = (1233*lz)>>12+1
-    nd -= x < powers_of_ten[nd]
+    return nd - (x < powers_of_ten[nd])
 end
 function bit_ndigits0z(x::UInt128)
     n = 0
@@ -757,6 +763,7 @@ ndigits0znb(x::Bool, b::Integer) = x % Int
 
 # The suffix "pb" stands for "positive base"
 function ndigits0zpb(x::Integer, b::Integer)
+    @constprop :aggressive
     # precondition: b > 1
     x == 0 && return 0
     b = Int(b)
@@ -821,6 +828,7 @@ julia> Base.ndigits0z(10)
 See also [`ndigits`](@ref).
 """
 function ndigits0z(x::Integer, b::Integer)
+    @constprop :aggressive
     if b < -1
         ndigits0znb(x, b)
     elseif b > 1
@@ -871,42 +879,45 @@ ndigits(x::Integer; base::Integer=10, pad::Integer=1) = max(pad, ndigits0z(x, ba
 function bin(x::Unsigned, pad::Int, neg::Bool)
     m = top_set_bit(x)
     n = neg + max(pad, m)
-    a = StringMemory(n)
-    # for i in 0x0:UInt(n-1) # automatic vectorization produces redundant codes
-    #     @inbounds a[n - i] = 0x30 + (((x >> i) % UInt8)::UInt8 & 0x1)
-    # end
-    i = n
-    @inbounds while i >= 4
-        b = UInt32((x % UInt8)::UInt8)
-        d = 0x30303030 + ((b * 0x08040201) >> 0x3) & 0x01010101
-        a[i-3] = (d >> 0x00) % UInt8
-        a[i-2] = (d >> 0x08) % UInt8
-        a[i-1] = (d >> 0x10) % UInt8
-        a[i]   = (d >> 0x18) % UInt8
-        x >>= 0x4
-        i -= 4
+    str = _string_n(n)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = n
+        while i >= 4
+            b = UInt32((x % UInt8)::UInt8)
+            d = 0x30303030 +% ((b *% 0x08040201) >> 0x3) & 0x01010101
+            unsafe_store!(p, (d >> 0x00) % UInt8, i-3)
+            unsafe_store!(p, (d >> 0x08) % UInt8, i-2)
+            unsafe_store!(p, (d >> 0x10) % UInt8, i-1)
+            unsafe_store!(p, (d >> 0x18) % UInt8, i)
+            x >>= 0x4
+            i -= 4
+        end
+        while i > neg
+            unsafe_store!(p, 0x30 + ((x % UInt8)::UInt8 & 0x1), i)
+            x >>= 0x1
+            i -= 1
+        end
+        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
     end
-    while i > neg
-        @inbounds a[i] = 0x30 + ((x % UInt8)::UInt8 & 0x1)
-        x >>= 0x1
-        i -= 1
-    end
-    neg && (@inbounds a[1] = 0x2d) # UInt8('-')
-    unsafe_takestring(a)
+    return str
 end
 
 function oct(x::Unsigned, pad::Int, neg::Bool)
     m = div(top_set_bit(x) + 2, 3)
     n = neg + max(pad, m)
-    a = StringMemory(n)
-    i = n
-    while i > neg
-        @inbounds a[i] = 0x30 + ((x % UInt8)::UInt8 & 0x7)
-        x >>= 0x3
-        i -= 1
+    str = _string_n(n)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = n
+        while i > neg
+            unsafe_store!(p, 0x30 + ((x % UInt8)::UInt8 & 0x7), i)
+            x >>= 0x3
+            i -= 1
+        end
+        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
     end
-    neg && (@inbounds a[1] = 0x2d) # UInt8('-')
-    unsafe_takestring(a)
+    return str
 end
 
 # 2-digit decimal characters ("00":"99")
@@ -937,7 +948,6 @@ function append_c_digits(olength::Int, digits::Unsigned, buf, pos::Int)
     end
     if i == 1
         @inbounds buf[pos] = UInt8('0') + rem(digits, 0xa) % UInt8
-        i -= 1
     end
     return pos + olength
 end
@@ -973,31 +983,63 @@ end
 
 function dec(x::Unsigned, pad::Int, neg::Bool)
     n = neg + ndigits(x, pad=pad)
-    a = StringMemory(n)
-    append_c_digits_fast(n, x, a, 1)
-    neg && (@inbounds a[1] = 0x2d) # UInt8('-')
-    unsafe_takestring(a)
+    str = _string_n(n)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = n
+        while i > 9 && x > typemax(UInt)
+            d, r = divrem(x, 0x3b9aca00) # 10^9
+            x = oftype(x, d)
+            r32 = r % UInt32
+            for j in 0:3
+                q, s = divrem(r32, 0x64)
+                r32 = q
+                v = @inbounds _dec_d100[1 + (s % Int)]
+                unsafe_store!(p, (v >> 8) % UInt8, i - 2*j)
+                unsafe_store!(p, v % UInt8, i - 2*j - 1)
+            end
+            unsafe_store!(p, 0x30 + (r32 % UInt8), i - 8)
+            i -= 9
+        end
+        y = x % UInt
+        while i >= 2
+            d, r = divrem(y, 0x64)
+            y = d
+            v = @inbounds _dec_d100[1 + (r % Int)]
+            unsafe_store!(p, (v >> 8) % UInt8, i)
+            unsafe_store!(p, v % UInt8, i - 1)
+            i -= 2
+        end
+        if i > neg
+            unsafe_store!(p, 0x30 + (rem(y, 0xa) % UInt8), i)
+        end
+        neg && unsafe_store!(p, 0x2d, 1) # '-'
+    end
+    return str
 end
 
 function hex(x::Unsigned, pad::Int, neg::Bool)
-    m = 2 * sizeof(x) - (leading_zeros(x) >> 2)
+    m = (top_set_bit(x) + 3) ÷ 4 # nibbles = ceil(bits / 4)
     n = neg + max(pad, m)
-    a = StringMemory(n)
-    i = n
-    while i >= 2
-        b = (x % UInt8)::UInt8
-        d1, d2 = b >> 0x4, b & 0xf
-        @inbounds a[i-1] = d1 + ifelse(d1 > 0x9, 0x57, 0x30)
-        @inbounds a[i]   = d2 + ifelse(d2 > 0x9, 0x57, 0x30)
-        x >>= 0x8
-        i -= 2
+    str = _string_n(n)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = n
+        while i >= 2
+            b = (x % UInt8)::UInt8
+            d1, d2 = b >> 0x4, b & 0xf
+            unsafe_store!(p, d1 + ifelse(d1 > 0x9, 0x57, 0x30), i-1)
+            unsafe_store!(p, d2 + ifelse(d2 > 0x9, 0x57, 0x30), i)
+            x >>= 0x8
+            i -= 2
+        end
+        if i > neg
+            d = (x % UInt8)::UInt8 & 0xf
+            unsafe_store!(p, d + ifelse(d > 0x9, 0x57, 0x30), i)
+        end
+        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
     end
-    if i > neg
-        d = (x % UInt8)::UInt8 & 0xf
-        @inbounds a[i] = d + ifelse(d > 0x9, 0x57, 0x30)
-    end
-    neg && (@inbounds a[1] = 0x2d) # UInt8('-')
-    unsafe_takestring(a)
+    return str
 end
 
 const base36digits = UInt8['0':'9';'a':'z']
@@ -1009,24 +1051,27 @@ function _base(base::Integer, x::Integer, pad::Int, neg::Bool)
     b = (base % Int)::Int
     digits = abs(b) <= 36 ? base36digits : base62digits
     n = neg + ndigits(x, base=b, pad=pad)
-    a = StringMemory(n)
-    i = n
-    @inbounds while i > neg
-        if b > 0
-            a[i] = digits[1 + (rem(x, b) % Int)::Int]
-            x = div(x,b)
-        else
-            a[i] = digits[1 + (mod(x, -b) % Int)::Int]
-            x = cld(x,b)
+    str = _string_n(n)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = n
+        while i > neg
+            if b > 0
+                unsafe_store!(p, @inbounds(digits[1 + (rem(x, b) % Int)::Int]), i)
+                x = div(x,b)
+            else
+                unsafe_store!(p, @inbounds(digits[1 + (mod(x, -b) % Int)::Int]), i)
+                x = cld(x,b)
+            end
+            i -= 1
         end
-        i -= 1
+        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
     end
-    neg && (@inbounds a[1] = 0x2d) # UInt8('-')
-    unsafe_takestring(a)
+    return str
 end
 
-split_sign(n::Integer) = unsigned(abs(n)), n < 0
-split_sign(n::Unsigned) = n, false
+split_sign(n::Integer) = (unsigned(abs(n)), n < 0)
+split_sign(n::Unsigned) = (n, false)
 
 """
     string(n::Integer; base::Integer = 10, pad::Integer = 1)
@@ -1055,6 +1100,7 @@ julia> @sprintf("%4i", 5)
 ```
 """
 function string(n::Integer; base::Integer = 10, pad::Integer = 1)
+    @constprop :aggressive
     pad = (min(max(pad, typemin(Int)), typemax(Int)) % Int)::Int
     if base == 2
         (n_positive, neg) = split_sign(n)
@@ -1094,20 +1140,31 @@ julia> bitstring(2.2)
 """
 function bitstring(x::T) where {T}
     isprimitivetype(T) || throw(ArgumentError(LazyString(T, " not a primitive type")))
-    sz = sizeof(T) * 8
-    str = StringMemory(sz)
-    i = sz
-    @inbounds while i >= 4
-        b = UInt32(sizeof(T) == 1 ? bitcast(UInt8, x) : trunc_int(UInt8, x))
-        d = 0x30303030 + ((b * 0x08040201) >> 0x3) & 0x01010101
-        str[i-3] = (d >> 0x00) % UInt8
-        str[i-2] = (d >> 0x08) % UInt8
-        str[i-1] = (d >> 0x10) % UInt8
-        str[i]   = (d >> 0x18) % UInt8
-        x = lshr_int(x, 4)
-        i -= 4
+    sz = Core.bitsizeof(T)
+    onebyte = sz == 8
+    subbyte = sz < 8
+    str = _string_n(sz)
+    GC.@preserve str begin
+        p = pointer(str)
+        i = sz
+        while i >= 4
+            b = UInt32(onebyte ? bitcast(UInt8, x) : subbyte ? zext_int(UInt8, x) : trunc_int(UInt8, x))
+            d = 0x30303030 +% ((b *% 0x08040201) >> 0x3) & 0x01010101
+            unsafe_store!(p, (d >> 0x00) % UInt8, i-3)
+            unsafe_store!(p, (d >> 0x08) % UInt8, i-2)
+            unsafe_store!(p, (d >> 0x10) % UInt8, i-1)
+            unsafe_store!(p, (d >> 0x18) % UInt8, i)
+            x = lshr_int(x, 4)
+            i -= 4
+        end
+        while i > 0
+            b = UInt8(onebyte ? bitcast(UInt8, x) : subbyte ? zext_int(UInt8, x) : trunc_int(UInt8, x))
+            unsafe_store!(p, 0x30 + (b & 0x01), i)
+            x = lshr_int(x, 1)
+            i -= 1
+        end
     end
-    return unsafe_takestring(str)
+    return str
 end
 
 """
@@ -1161,6 +1218,8 @@ end
 Return `true` if and only if the extrema `typemax(T)` and `typemin(T)` are defined.
 """
 hastypemax(::Type{T}) where {T} = applicable(typemax, T) && applicable(typemin, T)
+hastypemax(::Type{Union{}}) = false
+hastypemax(::Type{Union{}}, slurp...) = throw(MethodError(hastypemax, (Union{}, slurp...)))
 
 """
     digits!(array, n::Integer; base::Integer = 10)
@@ -1319,7 +1378,15 @@ Base.@assume_effects :terminates_locally function binomial(n::T, k::T) where T<:
     k < 0 && return zero(T)
     sgn = one(T)
     if n < 0
-        n = -n + k - one(T)
+        k == one(T) && return n
+        # binomial(n, k) == (-1)^k * binomial(k - 1 - n, k). Since 0 <= k <= typemax(T),
+        # k - 1 - typemax(T) cannot overflow, so this checks whether k - 1 - n would.
+        if hastypemax(T) && n < k - one(T) - typemax(T)
+            # binomial(-2, k) == (-1)^k * (k + 1) is the only result that still fits
+            n == -2 && return typemin(T)
+            throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
+        end
+        n = k - one(T) - n
         if isodd(k)
             sgn = -sgn
         end
@@ -1432,6 +1499,7 @@ function clamp(x, ::Type{T}) where {T<:Integer}
     hi = typemax(T)
     return (x > hi) ? hi : (x < lo) ? lo : convert(T, x)
 end
+clamp(x, ::Type{Union{}}, slurp...) = throw(MethodError(clamp, (x, Union{}, slurp...)))
 
 
 """

@@ -23,10 +23,6 @@
 #include <llvm-Compression.h>
 #include <llvm/Support/Compression.h>
 
-#ifdef _OS_DARWIN_
-#include <CoreFoundation/CoreFoundation.h>
-#endif
-
 using namespace llvm;
 
 #include "jitlayers.h"
@@ -50,14 +46,22 @@ static JITDebugInfoRegistry &getJITDebugRegistry() JL_NOTSAFEPOINT {
     return *DebugRegistry;
 }
 
+namespace {
+// JIT objects are small, and for small inputs zstd's level 5 uses a slow match
+// finder; level 3, zstd's own default, avoids most of that for a little more memory.
+constexpr int JIT_OBJ_ZSTD_LEVEL = 3;
+
 struct debug_link_info {
     StringRef filename;
     uint32_t crc32;
 };
+}  // anonymous namespace
 
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_) || (defined(_OS_DARWIN_) && defined(LLVM_SHLIB)))
-extern "C" void __register_frame(void*) JL_NOTSAFEPOINT;
-extern "C" void __deregister_frame(void*) JL_NOTSAFEPOINT;
+#ifndef _OS_WINDOWS_
+extern "C" {
+    JL_DLLIMPORT extern void __register_frame(void*) JL_NOTSAFEPOINT;
+    JL_DLLIMPORT extern void __deregister_frame(void*) JL_NOTSAFEPOINT;
+}
 
 template <typename callback>
 static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f) JL_NOTSAFEPOINT
@@ -82,23 +86,10 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
 }
 #endif
 
-std::string JITDebugInfoRegistry::mangle(StringRef Name, const DataLayout &DL)
-{
-    std::string MangledName;
-    {
-        raw_string_ostream MangledNameStream(MangledName);
-        Mangler::getNameWithPrefix(MangledNameStream, Name, DL);
-    }
-    return MangledName;
-}
-
-void JITDebugInfoRegistry::add_code_in_flight(StringRef name, jl_code_instance_t *codeinst, const DataLayout &DL) {
-    (**codeinst_in_flight)[mangle(name, DL)] = codeinst;
-}
-
 jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
 {
-    jl_lock_profile();
+    if (!jl_lock_profile_rd())
+        return nullptr;
     auto region = cimap.lower_bound(pointer);
     jl_code_instance_t *linfo = NULL;
     if (region != cimap.end() && pointer < region->first + region->second.first)
@@ -114,10 +105,80 @@ JITDebugInfoRegistry::getObjectMap()
     return objectmap;
 }
 
+#ifdef __clang_safetyanalysis__
+// Clang's thread-safety analysis drops the capability attributes when it
+// *implicitly* instantiates a member function of a class template (the
+// JL_NOTSAFEPOINT_ENTER on Locked<T>::operator* is lost), so it no longer sees
+// the accessor as entering the no-safepoint region. Force explicit
+// instantiations that carry the attribute for each Locked<T> accessor used
+// below, which the analyzer then honors. This is only needed for -D__clang_safetyanalysis__;
+// normal builds instantiate implicitly as usual.
+template JL_NOTSAFEPOINT_ENTER
+JITDebugInfoRegistry::Locked<llvm::DenseMap<uint64_t, JITDebugInfoRegistry::image_info_t>>::LockT
+JITDebugInfoRegistry::Locked<llvm::DenseMap<uint64_t, JITDebugInfoRegistry::image_info_t>>::operator*();
+template JL_NOTSAFEPOINT_ENTER
+JITDebugInfoRegistry::Locked<llvm::DenseMap<uint64_t, JITDebugInfoRegistry::image_info_t>>::ConstLockT
+JITDebugInfoRegistry::Locked<llvm::DenseMap<uint64_t, JITDebugInfoRegistry::image_info_t>>::operator*() const;
+template JL_NOTSAFEPOINT_ENTER
+JITDebugInfoRegistry::Locked<JITDebugInfoRegistry::objfilemap_t>::LockT
+JITDebugInfoRegistry::Locked<JITDebugInfoRegistry::objfilemap_t>::operator*();
+#endif
+
 void JITDebugInfoRegistry::add_image_info(image_info_t info) {
     (**this->image_info)[info.base] = info;
 }
 
+
+// Sort the function pointers of an image in place, so that they can be binary searched.
+static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSAFEPOINT
+{
+    jl_image_fptrs_t &fptrs = image.fptrs;
+    size_t n = image.fvars_n;
+    std::vector<std::pair<void *, uint32_t>> sorted(n);
+    for (size_t i = 0; i < n; i++)
+        sorted[i] = {fptrs.ptrs[i], (uint32_t)i};
+    llvm::sort(sorted);
+    std::vector<jl_code_instance_t *> cinsts(image.fvars_cinst, image.fvars_cinst + n);
+    std::vector<uint32_t> new_idxs(n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t old_idx = sorted[i].second;
+        fptrs.ptrs[i] = sorted[i].first;
+        image.fvars_cinst[i] = cinsts[old_idx];
+        new_idxs[old_idx] = i;
+    }
+    sorted.clear();
+    for (size_t i = 0; i < fptrs.nclones; i++) {
+        uint32_t idx = fptrs.clone_idxs[i] & jl_sysimg_val_mask;
+        if (idx < n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
+            sorted.push_back({fptrs.clone_ptrs[i], new_idxs[idx]});
+    }
+    llvm::sort(sorted);
+    fptrs.nclones = sorted.size();
+    for (size_t i = 0; i < sorted.size(); i++) {
+        fptrs.clone_ptrs[i] = sorted[i].first;
+        fptrs.clone_idxs[i] = sorted[i].second;
+    }
+    image.sorted = true;
+}
+
+jl_code_instance_t *JITDebugInfoRegistry::lookup_image_cinst(uint64_t base, void *fptr) {
+    auto infos = *this->image_info;
+    auto it = infos->find(base);
+    if (it == infos->end())
+        return nullptr;
+    image_info_t &image = it->second;
+    if (!image.sorted)
+        sort_image_fptrs(image);
+    void **end = image.fptrs.ptrs + image.fvars_n;
+    void **ptr = std::lower_bound(image.fptrs.ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[ptr - image.fptrs.ptrs];
+    end = image.fptrs.clone_ptrs + image.fptrs.nclones;
+    ptr = std::lower_bound(image.fptrs.clone_ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[image.fptrs.clone_idxs[ptr - image.fptrs.clone_ptrs]];
+    return nullptr;
+}
 
 bool JITDebugInfoRegistry::get_image_info(uint64_t base, JITDebugInfoRegistry::image_info_t *info) const {
     auto infos = *this->image_info;
@@ -136,11 +197,13 @@ JITDebugInfoRegistry::get_objfile_map() {
 
 JITDebugInfoRegistry::JITDebugInfoRegistry() { }
 
+namespace {
 struct unw_table_entry
 {
     int32_t start_ip_offset;
     int32_t fde_offset;
 };
+}  // anonymous namespace
 
 // some actions aren't signal (especially profiler) safe so we acquire a lock
 // around them to establish a mutual exclusion with unwinding from a signal
@@ -148,7 +211,13 @@ template <typename T>
 static void jl_profile_atomic(T f) JL_NOTSAFEPOINT
 {
     int havelock = jl_lock_profile_wr();
+    // Hidden from the thread-safety analysis: asserting a try-lock succeeded
+    // makes clang's try-lock tracking disagree with the `if (havelock)` below,
+    // and it disagrees differently depending on the clang version and on how
+    // the C library spells assert(). See llvm/llvm-project#211973.
+#ifndef __clang_safetyanalysis__
     assert(havelock);
+#endif
 #ifndef _OS_WINDOWS_
     sigset_t sset;
     sigset_t oset;
@@ -163,23 +232,7 @@ static void jl_profile_atomic(T f) JL_NOTSAFEPOINT
         jl_unlock_profile_wr();
 }
 
-
 // --- storing and accessing source location metadata ---
-void jl_add_code_in_flight(StringRef name, jl_code_instance_t *codeinst, const DataLayout &DL) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER
-{
-    // Non-opaque-closure MethodInstances are considered globally rooted
-    // through their methods, but for OC, we need to create a global root
-    // here.
-    jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
-    if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure) {
-        jl_task_t *ct = jl_current_task;
-        int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
-        jl_as_global_root((jl_value_t*)mi, 1);
-        jl_gc_unsafe_leave(ct->ptls, gc_state);
-    }
-    getJITDebugRegistry().add_code_in_flight(name, codeinst, DL);
-}
-
 
 #if defined(_OS_WINDOWS_)
 static void create_PRUNTIME_FUNCTION(uint8_t *Code, size_t Size, StringRef fnname,
@@ -235,10 +288,25 @@ static void create_PRUNTIME_FUNCTION(uint8_t *Code, size_t Size, StringRef fnnam
 }
 #endif
 
-void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
-                        std::function<uint64_t(const StringRef &)> getLoadAddress)
+void JITDebugInfoRegistry::registerJITObject(
+    const object::ObjectFile &Object,
+    std::function<uint64_t(const StringRef &)> getLoadAddress,
+    const jl_linker_info_t &Info)
 {
     object::section_iterator EndSection = Object.section_end();
+
+    StringMap<jl_code_instance_t *> sym_to_ci;
+    for (auto &[ci, funcs] : Info.ci_funcs) {
+        // don't remember toplevel thunks because
+        // they may not be rooted in the gc for the life of the program,
+        // and the runtime doesn't notify us when the code becomes unreachable :(
+        if (!jl_is_method(jl_get_ci_mi(ci)->def.method))
+            continue;
+        if (funcs.invoke)
+            sym_to_ci[*funcs.invoke] = ci;
+        if (funcs.specptr)
+            sym_to_ci[*funcs.specptr] = ci;
+    }
 
     bool anyfunctions = false;
     for (const object::SymbolRef &sym_iter : Object.symbols()) {
@@ -286,7 +354,7 @@ void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
                 continue;
             }
         }
-        unw_dyn_info_t *di = new unw_dyn_info_t;
+        unw_dyn_info_t *di = new unw_dyn_info_t();
         di->gp = 0;
         di->format = UNW_INFO_FORMAT_ARM_EXIDX;
         di->start_ip = (uintptr_t)arm_text_addr;
@@ -345,8 +413,12 @@ void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
         F = compression::Format::Zstd;
     else if (compression::zlib::isAvailable())
         F = compression::Format::Zlib;
-    if (F)
-        compression::compress(*F, unpacked, packed);
+    if (F) {
+        if (*F == compression::Format::Zstd)
+            compression::compress(compression::Params(*F, JIT_OBJ_ZSTD_LEVEL), unpacked, packed);
+        else
+            compression::compress(*F, unpacked, packed);
+    }
     // intentionally leak this so that we don't need to ref-count it
     // intentionally copy the input so that we exact-size the allocation (since no shrink_to_fit function)
     auto ObjectCopy = new LazyObjectInfo{SmallVector<uint8_t, 0>(F ? ArrayRef(packed) : unpacked), F ? Object.getData().size() : 0};
@@ -379,15 +451,14 @@ void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
                 (uint8_t*)(uintptr_t)SectionLoadAddr, (size_t)SectionSize, UnwindData);
 #endif
         jl_code_instance_t *codeinst = NULL;
-        {
-            auto lock = *this->codeinst_in_flight;
-            auto &codeinst_in_flight = *lock;
-            StringMap<jl_code_instance_t*>::iterator codeinst_it = codeinst_in_flight.find(sName);
-            if (codeinst_it != codeinst_in_flight.end()) {
-                codeinst = codeinst_it->second;
-                codeinst_in_flight.erase(codeinst_it);
-            }
+        auto it = sym_to_ci.find(sName);
+        if (it != sym_to_ci.end()) {
+            codeinst = it->second;
         }
+        // opaque-closure code instances were made global roots when they were
+        // emitted (see jl_emit_codeinsts_to_jit_impl).
+        // All other codeinstances are rooted by the cache.
+        JL_GC_PROMISE_ROOTED(codeinst);
         jl_profile_atomic([&]() JL_NOTSAFEPOINT {
             if (codeinst)
                 cimap[Addr] = std::make_pair(Size, codeinst);
@@ -395,7 +466,7 @@ void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
             objectmap.insert(std::pair{SectionLoadAddr, SectionInfo{
                 ObjectCopy,
                 (size_t)SectionSize,
-                (ptrdiff_t)(SectionAddr - SectionLoadAddr),
+                SectionAddr - SectionLoadAddr,
                 Section->getIndex()
                 }});
         });
@@ -405,9 +476,10 @@ void JITDebugInfoRegistry::registerJITObject(const object::ObjectFile &Object,
 }
 
 void jl_register_jit_object(const object::ObjectFile &Object,
-                            std::function<uint64_t(const StringRef &)> getLoadAddress)
+                            std::function<uint64_t(const StringRef &)> getLoadAddress,
+                            const jl_linker_info_t &Info)
 {
-    getJITDebugRegistry().registerJITObject(Object, getLoadAddress);
+    getJITDebugRegistry().registerJITObject(Object, getLoadAddress, Info);
 }
 
 // TODO: convert the safe names from aotcomile.cpp:makeSafeName back into symbols
@@ -448,7 +520,7 @@ done:
 // func_name and file_name are either NULL or malloc'd pointers
 static int lookup_pointer(
         object::SectionRef Section, DIContext *context,
-        jl_frame_t **frames, size_t pointer, int64_t slide,
+        jl_frame_t **frames, size_t pointer, uint64_t slide,
         bool demangle, bool noInline) JL_NOTSAFEPOINT
 {
     // This function is not allowed to reference any TLS variables
@@ -491,7 +563,7 @@ static int lookup_pointer(
     if (noInline)
         n_frames = 1;
     if (n_frames > 1) {
-        jl_frame_t *new_frames = (jl_frame_t*)calloc(sizeof(jl_frame_t), n_frames);
+        jl_frame_t *new_frames = (jl_frame_t*)calloc(n_frames, sizeof(jl_frame_t));
         memcpy(&new_frames[n_frames - 1], *frames, sizeof(jl_frame_t));
         free(*frames);
         *frames = new_frames;
@@ -504,9 +576,16 @@ static int lookup_pointer(
         }
         else {
             int havelock = jl_lock_profile_wr();
-            assert(havelock); (void)havelock;
-            info = context->getLineInfoForAddress(makeAddress(Section, pointer + slide), infoSpec);
-            jl_unlock_profile_wr();
+#ifndef __clang_safetyanalysis__
+            // see the comment in jl_profile_atomic
+            assert(havelock); // we got it earlier on this thread, so we can get it again
+#endif
+            if (havelock) {
+                auto lineinfo = context->getLineInfoForAddress(makeAddress(Section, pointer + slide), infoSpec);
+                jl_unlock_profile_wr();
+                if (lineinfo)
+                    info = std::move(*lineinfo);
+            }
         }
 
         jl_frame_t *frame = &(*frames)[i];
@@ -532,6 +611,17 @@ static int lookup_pointer(
             frame->fromC = 1;
 
         frame->line = info.Line;
+        if (fromC) {
+            frame->pc = info.Column;
+        }
+        else if (info.Column > 0) {
+            // See "DWARF column" in codegen.cpp: If any frame has nonzero
+            // column, it is a PC into the first (non-inlined) frame.  Move it
+            // there for sanity.
+            jl_frame_t *frame0 = &(*frames)[n_frames - 1];
+            assert((frame0->pc == 0 || frame0->pc == (int)info.Column) && "conflicting pcs");
+            frame0->pc = info.Column;
+        }
         std::string file_name(info.FileName);
 
         if (file_name == "<invalid>")
@@ -553,31 +643,35 @@ static int lookup_pointer(
 
 
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 void JITDebugInfoRegistry::libc_frames_t::libc_register_frame(const char *Entry) {
-    frame_register_func libc_register_frame_ = jl_atomic_load_relaxed(&this->libc_register_frame_);
+    frame_register_func libc_register_frame_ = this->libc_register_frame_.load(std::memory_order_relaxed);
     if (!libc_register_frame_) {
         libc_register_frame_ = (void(*)(void*))dlsym(RTLD_NEXT, "__register_frame");
-        jl_atomic_store_release(&this->libc_register_frame_, libc_register_frame_);
+        this->libc_register_frame_.store(libc_register_frame_, std::memory_order_release);
     }
     assert(libc_register_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_register_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also register with the libunwind that Julia links
         __register_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 
 void JITDebugInfoRegistry::libc_frames_t::libc_deregister_frame(const char *Entry) {
-    frame_register_func libc_deregister_frame_  = jl_atomic_load_relaxed(&this->libc_deregister_frame_);
+    frame_register_func libc_deregister_frame_  = this->libc_deregister_frame_.load(std::memory_order_relaxed);
     if (!libc_deregister_frame_) {
         libc_deregister_frame_ = (void(*)(void*))dlsym(RTLD_NEXT, "__deregister_frame");
-        jl_atomic_store_release(&this->libc_deregister_frame_, libc_deregister_frame_);
+        this->libc_deregister_frame_.store(libc_deregister_frame_, std::memory_order_release);
     }
     assert(libc_deregister_frame_);
     jl_profile_atomic([&]() JL_NOTSAFEPOINT {
         libc_deregister_frame_(const_cast<char *>(Entry));
+#ifdef LLVMLIBUNWIND // also deregister from the libunwind that Julia links
         __deregister_frame(const_cast<char *>(Entry));
+#endif
     });
 }
 #endif
@@ -718,15 +812,27 @@ static inline void ignoreError(T &err) JL_NOTSAFEPOINT
 #endif
 }
 
+// Malformed DWARF should not add LLVM diagnostics to Julia's backtrace output.
+static void ignoreDWARFDiag(llvm::Error E) JL_NOTSAFEPOINT
+{
+    consumeError(std::move(E));
+}
+
 static void get_function_name_and_base(llvm::object::SectionRef Section, std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap,
-                                       size_t pointer, int64_t slide, bool inimage,
+                                       size_t pointer, uint64_t slide, bool inimage,
                                        void **saddr, char **name, bool untrusted_dladdr) JL_NOTSAFEPOINT
 {
     bool needs_saddr = saddr && (!*saddr || untrusted_dladdr);
     bool needs_name = name && (!*name || untrusted_dladdr);
     // Try platform specific methods first since they are usually faster
     if (needs_saddr) {
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
+#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+        uint64_t start;
+        if (fh_find_function_start((uint64_t)pointer, &start)) {
+            *saddr = (void*)start;
+            needs_saddr = false;
+        }
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
         unw_proc_info_t pip;
         // Seems that libunwind may return NULL IP depending on what info it finds...
         if (unw_get_proc_info_by_ip(unw_local_addr_space, pointer,
@@ -849,7 +955,10 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
 
 // GOAL: Read debuginfo from file
     jl_object_file_entry_t entry{nullptr, nullptr, 0, nullptr};
-    auto success = getJITDebugRegistry().get_objfile_map()->emplace(fbase, entry);
+    // Keep the map locked until the entry is filled in. A lookup on another thread would
+    // otherwise find the empty entry while this one reads the file.
+    auto objfilemap = getJITDebugRegistry().get_objfile_map();
+    auto success = objfilemap->emplace(fbase, entry);
     if (!success.second)
         // Return cached value
         return success.first->second;
@@ -877,75 +986,13 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
         if (!morigobj || !getObjUUID(morigobj, uuid))
             return entry;
 
-        // Hide Darwin symbols (e.g. CoreFoundation) from non-Darwin systems.
-#ifndef _OS_DARWIN_
-        return entry;
-#else
-        // On macOS, debug symbols are not contained in the dynamic library.
-        // Use DBGCopyFullDSYMURLForUUID from the private DebugSymbols framework
-        // to make use of spotlight to find the dSYM file. If that fails, lookup
-        // the dSYM file in the same directory as the dynamic library.  TODO: If
-        // the DebugSymbols framework is moved or removed, an alternative would
-        // be to directly query Spotlight for the dSYM bundle.
-
-        typedef CFURLRef (*DBGCopyFullDSYMURLForUUIDfn)(CFUUIDRef, CFURLRef) JL_NOTSAFEPOINT;
-        DBGCopyFullDSYMURLForUUIDfn DBGCopyFullDSYMURLForUUID = NULL;
-
-        // First, try to load the private DebugSymbols framework.
-        CFURLRef dsfmwkurl = CFURLCreateWithFileSystemPath(
-            kCFAllocatorDefault,
-            CFSTR("/System/Library/PrivateFrameworks/DebugSymbols.framework"),
-            kCFURLPOSIXPathStyle, true);
-        CFBundleRef dsfmwkbundle =
-            CFBundleCreate(kCFAllocatorDefault, dsfmwkurl);
-        CFRelease(dsfmwkurl);
-
-        if (dsfmwkbundle) {
-            DBGCopyFullDSYMURLForUUID =
-                (DBGCopyFullDSYMURLForUUIDfn)CFBundleGetFunctionPointerForName(
-                    dsfmwkbundle, CFSTR("DBGCopyFullDSYMURLForUUID"));
-        }
-
-        if (DBGCopyFullDSYMURLForUUID != NULL) {
-            // Prepare UUID and shared object path URL.
-            CFUUIDRef objuuid = CFUUIDCreateWithBytes(
-                kCFAllocatorDefault, uuid[0], uuid[1], uuid[2], uuid[3],
-                uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10],
-                uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
-            CFURLRef objurl = CFURLCreateFromFileSystemRepresentation(
-                kCFAllocatorDefault, (UInt8 const *)fname.data(),
-                (CFIndex)strlen(fname.data()), FALSE);
-
-            // Call private DBGCopyFullDSYMURLForUUID() to find dSYM.
-            CFURLRef dsympathurl = DBGCopyFullDSYMURLForUUID(objuuid, objurl);
-            CFRelease(objuuid);
-            CFRelease(objurl);
-
-            char objpathcstr[JL_PATH_MAX];
-            if (dsympathurl != NULL &&
-                CFURLGetFileSystemRepresentation(
-                    dsympathurl, true, (UInt8 *)objpathcstr,
-                    (CFIndex)sizeof(objpathcstr))) {
-                // The dSYM was found. Copy its path.
-                debuginfopath = objpathcstr;
-                objpath = debuginfopath;
-                CFRelease(dsympathurl);
-            }
-        }
-
-        if (dsfmwkbundle) {
-            CFRelease(dsfmwkbundle);
-        }
-#endif
-
-        if (objpath.empty()) {
-            // Fall back to simple path relative to the dynamic library.
-            size_t sep = fname.rfind('/');
-            debuginfopath = fname.str();
-            debuginfopath += ".dSYM/Contents/Resources/DWARF/";
-            debuginfopath += fname.substr(sep + 1);
-            objpath = debuginfopath;
-        }
+        // On macOS, debug symbols are not contained in the dynamic library, so
+        // look for a dSYM bundle next to it.
+        size_t sep = fname.rfind('/');
+        debuginfopath = fname.str();
+        debuginfopath += ".dSYM/Contents/Resources/DWARF/";
+        debuginfopath += fname.substr(sep + 1);
+        objpath = debuginfopath;
     }
     else {
         // On Linux systems we need to mmap another copy because of the permissions on the mmap'ed shared library.
@@ -1011,24 +1058,26 @@ static jl_object_file_entry_t find_object_file(uint64_t fbase, StringRef fname) 
             }
         }
 
-        int64_t slide = 0;
+        uint64_t slide = 0;
         if (auto *OF = dyn_cast<const object::COFFObjectFile>(debugobj)) {
             if (!iswindows) // the COFF parser accepts some garbage inputs (like empty files) that the other parsers correctly reject, so we can end up here even when we should not
                 return entry;
             slide = OF->getImageBase() - fbase;
         }
         else {
-            slide = -(int64_t)fbase;
+            slide = -fbase;
         }
 
-        auto context = DWARFContext::create(*debugobj).release();
+        auto context = DWARFContext::create(*debugobj,
+                DWARFContext::ProcessDebugRelocations::Process, nullptr, "",
+                ignoreDWARFDiag, ignoreDWARFDiag).release();
         auto binary = errorobj->takeBinary();
         binary.first.release();
         binary.second.release();
 
         entry = {debugobj, context, slide, new std::map<uintptr_t, StringRef, std::greater<size_t>>()};
         // update cache
-        (*getJITDebugRegistry().get_objfile_map())[fbase] = entry;
+        success.first->second = entry;
     }
     else {
         // TODO: report the error instead of silently consuming it?
@@ -1044,14 +1093,21 @@ static object::SectionRef getModuleSectionForAddress(const object::ObjectFile *o
   for (object::SectionRef Sec : obj->sections()) {
       if (!Sec.isText() || Sec.isVirtual())
           continue;
-      if (Address >= Sec.getAddress() && Address < Sec.getAddress() + Sec.getSize())
+      uint64_t Size = Sec.getSize();
+      // A dSYM keeps the section headers but not their contents, and LLVM clamps
+      // the size of a section that extends past the end of the file, so use the
+      // size from the header instead (https://github.com/llvm/llvm-project/pull/197286).
+      if (auto *MO = dyn_cast<const object::MachOObjectFile>(obj))
+          Size = MO->is64Bit() ? MO->getSection64(Sec.getRawDataRefImpl()).size
+                               : MO->getSection(Sec.getRawDataRefImpl()).size;
+      if (Address >= Sec.getAddress() && Address < Sec.getAddress() + Size)
           return Sec;
   }
   return object::SectionRef();
 }
 
 
-bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, int64_t *slide, llvm::DIContext **context,
+bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
     bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename) JL_NOTSAFEPOINT
 {
     *Section = object::SectionRef();
@@ -1076,6 +1132,9 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, int64_t *
     IMAGEHLP_MODULE64 ModuleInfo;
     ModuleInfo.SizeOfStruct = sizeof(IMAGEHLP_MODULE64);
     uv_mutex_lock(&jl_in_stackwalk);
+    uv_mutex_lock(&jl_dll_notify_lock);
+    jl_profile_process_dll_events();
+    uv_mutex_unlock(&jl_dll_notify_lock);
     bool isvalid = SymGetModuleInfo64(GetCurrentProcess(), (DWORD64)pointer, &ModuleInfo);
     uv_mutex_unlock(&jl_in_stackwalk);
     if (!isvalid)
@@ -1124,6 +1183,9 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, int64_t *
     if (pointer == ~(size_t)0) {
         return false;
     }
+    if (jl_macho_dladdr((void*)pointer, &dlinfo))
+        dladdr_success = 1;
+    else
 #endif
     dladdr_success = dladdr((void*)pointer, &dlinfo) != 0;
 #endif
@@ -1177,6 +1239,9 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
     static IMAGEHLP_LINE64 frame_info_line;
     DWORD dwDisplacement = 0;
     uv_mutex_lock(&jl_in_stackwalk);
+    uv_mutex_lock(&jl_dll_notify_lock);
+    jl_profile_process_dll_events();
+    uv_mutex_unlock(&jl_dll_notify_lock);
     DWORD64 dwAddress = pointer;
     frame_info_line.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
     if (SymGetLineFromAddr64(GetCurrentProcess(), dwAddress, &dwDisplacement, &frame_info_line)) {
@@ -1190,7 +1255,7 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
 #endif
     object::SectionRef Section;
     llvm::DIContext *context = NULL;
-    int64_t slide;
+    uint64_t slide;
     bool isImage;
     void *saddr;
     uint64_t fbase;
@@ -1199,30 +1264,12 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
         return 1;
     }
     frame0->fromC = !isImage;
-    {
-        JITDebugInfoRegistry::image_info_t image;
-        bool inimage = getJITDebugRegistry().get_image_info(fbase, &image);
-        if (isImage && saddr && inimage) {
-            for (size_t i = 0; i < image.fptrs.nclones; i++) {
-                if (saddr == image.fptrs.clone_ptrs[i]) {
-                    uint32_t idx = image.fptrs.clone_idxs[i] & jl_sysimg_val_mask;
-                    if (idx < image.fvars_n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
-                        frame0->ci = image.fvars_cinst[idx];
-                    break;
-                }
-            }
-            for (size_t i = 0; i < image.fvars_n; i++) {
-                if (saddr == image.fptrs.ptrs[i]) {
-                    frame0->ci = image.fvars_cinst[i];
-                    break;
-                }
-            }
-        }
-    }
+    if (isImage && saddr)
+        frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
     return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
 }
 
-int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, int64_t *slide,
+int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, uint64_t *slide,
         object::SectionRef *Section, llvm::DIContext **context) JL_NOTSAFEPOINT
 {
     int found = 0;
@@ -1261,7 +1308,9 @@ int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, int64_t *slide,
             *Section = *std::next(lazyobject->object->section_begin(), fit->second.SectionIndex);
             if (context) {
                 if (lazyobject->context == nullptr)
-                    lazyobject->context = DWARFContext::create(*lazyobject->object);
+                    lazyobject->context = DWARFContext::create(*lazyobject->object,
+                            DWARFContext::ProcessDebugRelocations::Process, nullptr, "",
+                            ignoreDWARFDiag, ignoreDWARFDiag);
                 *context = lazyobject->context.get();
             }
         }
@@ -1277,13 +1326,13 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
     // This function is not allowed to reference any TLS variables if noInline
     // since it can be called from an unmanaged thread on OSX.
 
-    jl_frame_t *frames = (jl_frame_t*)calloc(sizeof(jl_frame_t), 1);
+    jl_frame_t *frames = (jl_frame_t*)calloc(1, sizeof(jl_frame_t));
     frames[0].line = -1;
     *frames_out = frames;
 
     llvm::DIContext *context = nullptr;
     object::SectionRef Section;
-    int64_t slide;
+    uint64_t slide;
     uint64_t symsize;
     if (jl_DI_for_fptr(pointer, &symsize, &slide, &Section, &context)) {
         frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer);
@@ -1293,29 +1342,30 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
     return jl_getDylibFunctionInfo(frames_out, pointer, skipC, noInline);
 }
 
-extern "C" jl_code_instance_t *jl_gdblookupci(void *p) JL_NOTSAFEPOINT
+extern "C" JL_DLLEXPORT_CODEGEN jl_code_instance_t *jl_gdblookupci(void *p) JL_NOTSAFEPOINT
 {
     return getJITDebugRegistry().lookupCodeInstance((size_t)p);
 }
 
-#if defined(_OS_DARWIN_) && defined(LLVM_SHLIB)
+#if defined(_OS_DARWIN_)
 
 /*
  * We use a custom unwinder, so we need to make sure that when registering dynamic
- * frames, we do so with our unwinder rather than with the system one. If LLVM is
- * statically linked everything works out fine, but if it's dynamically linked
- * it would usually pick up the system one, so we need to do the registration
- * ourselves to ensure the right one gets picked.
+ * frames, we do so with both our unwinder and the system one.
  */
 
 // This implementation handles frame registration for local targets.
 void register_eh_frames(uint8_t *Addr, size_t Size)
 {
-  // On OS X OS X __register_frame takes a single FDE as an argument.
+  // On OS X __register_frame takes a single FDE as an argument.
   // See http://lists.cs.uiuc.edu/pipermail/llvmdev/2013-April/061768.html
   processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_register_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  // framehop reads the bytes in place until deregister_eh_frames
+  fh_register_jit_auto(Addr, Size);
+#endif
 }
 
 void deregister_eh_frames(uint8_t *Addr, size_t Size)
@@ -1323,6 +1373,29 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
       getJITDebugRegistry().libc_frames.libc_deregister_frame(Entry);
     });
+#ifdef JL_USE_FRAMEHOP
+  fh_deregister_jit_eh_frame(Addr);
+#endif
+}
+
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+    // System unwinder
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+    // framehop reads the bytes in place until deregister_eh_frames
+    fh_register_jit_auto(Addr, Size);
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+    fh_deregister_jit_eh_frame(Addr);
 }
 
 #elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && \
@@ -1340,8 +1413,8 @@ static const uint8_t *consume_leb128(const uint8_t *Addr, const uint8_t *End) JL
     return P + 1;
 }
 
-// Parse a LEB128 encoding to a type T. Truncate the result if there's more
-// bytes than what there are more bytes than what the type can store.
+// Parse a LEB128 encoding to a type T. Truncate the result if there are more
+// bytes than what the type can store.
 // Adjust the pointer to the first unprocessed byte.
 template<typename T> static T parse_leb128(const uint8_t *&Addr,
                                            const uint8_t *End) JL_NOTSAFEPOINT
@@ -1397,7 +1470,7 @@ enum DW_EH_PE : uint8_t {
 
     DW_EH_PE_pcrel = 0x10, // Value is PC relative.
 
-    // We currently don't support the following once.
+    // We currently don't support the following ones.
     DW_EH_PE_textrel = 0x20, // Value is text relative.
     DW_EH_PE_datarel = 0x30, // Value is data relative.
     DW_EH_PE_funcrel = 0x40, // Value is relative to start of function.
@@ -1444,7 +1517,7 @@ static DW_EH_PE parseCIE(const uint8_t *Addr, const uint8_t *End) JL_NOTSAFEPOIN
     else {
         p = consume_leb128(p, cie_end);
     }
-    // Now it's the augmentation data. which may have the information we
+    // Now it's the augmentation data, which may have the information we
     // are interested in...
     for (const char *augp = augmentation;;augp++) {
         switch (*augp) {
@@ -1518,7 +1591,7 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
         return;
 
     // Our unwinder
-    unw_dyn_info_t *di = new unw_dyn_info_t;
+    unw_dyn_info_t *di = new unw_dyn_info_t();
     // In a shared library, this is set to the address of the PLT.
     // For us, just put 0 to emulate a static library. This field does
     // not seem to be used on our supported architectures.
@@ -1650,6 +1723,40 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // data structures).
 }
 
+#elif !defined(_OS_WINDOWS_)
+
+// only one unwinder to tell
+void register_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    // LLVM libunwind takes one FDE at a time
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __register_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __register_frame(Addr);
+    });
+#endif
+}
+
+void deregister_eh_frames(uint8_t *Addr, size_t Size)
+{
+#ifdef LLVMLIBUNWIND
+    processFDEs((char*)Addr, Size, [](const char *Entry) JL_NOTSAFEPOINT {
+        jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+            __deregister_frame(const_cast<char *>(Entry));
+        });
+    });
+#else
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        __deregister_frame(Addr);
+    });
+#endif
+}
+
 #else
 
 void register_eh_frames(uint8_t *Addr, size_t Size)
@@ -1666,10 +1773,11 @@ extern "C" JL_DLLEXPORT_CODEGEN
 uint64_t jl_getUnwindInfo_impl(uint64_t dwAddr) JL_NOTSAFEPOINT
 {
     // Might be called from unmanaged thread
-    jl_lock_profile();
+    uint64_t ipstart = 0;
+    if (!jl_lock_profile_rd())
+        return ipstart;
     auto &objmap = getJITDebugRegistry().getObjectMap();
     auto it = objmap.lower_bound(dwAddr);
-    uint64_t ipstart = 0; // ip of the start of the section (if found)
     if (it != objmap.end() && dwAddr < it->first + it->second.SectionSize) {
         ipstart = (uint64_t)(uintptr_t)(*it).first;
     }

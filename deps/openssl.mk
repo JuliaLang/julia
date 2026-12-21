@@ -15,9 +15,15 @@ OPENSSL_TARGET := mingw64
 else
 OPENSSL_TARGET := mingw
 endif
+# Read OPENSSLDIR, ENGINESDIR and MODULESDIR from the registry key
+# HKLM\SOFTWARE\WOW6432Node\OpenSSL-<major>.<minor>-julia at runtime instead of
+# using the build paths, matching the OpenSSL_jll build.
+OPENSSL_CONFIGURE_FLAGS := -DOSSL_WINCTX=julia
 else ifeq ($(OS),FreeBSD)
 ifeq ($(ARCH),aarch64)
 OPENSSL_TARGET := BSD-aarch64
+else ifeq ($(ARCH),powerpc64le)
+OPENSSL_TARGET := BSD-ppc64le
 else
 OPENSSL_TARGET := BSD-x86_64
 endif
@@ -59,7 +65,7 @@ $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCCACHE)/openssl-$(OPENS
 	mkdir -p $(dir $@)
 	cd $(dir $@) && \
         CC="$(CC) $(SANITIZE_OPTS)" CXX="$(CXX) $(SANITIZE_OPTS)" LDFLAGS="$(LDFLAGS) $(RPATH_ESCAPED_ORIGIN) $(SANITIZE_LDFLAGS)" \
-	$(dir $<)/Configure shared --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET)
+	$(dir $<)/Configure shared --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET) $(OPENSSL_CONFIGURE_FLAGS)
 	echo 1 > $@
 
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled: $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured
@@ -89,13 +95,13 @@ $(eval $(call staged-install, \
 	OPENSSL_INSTALL,,,$(OPENSSL_POST_INSTALL)))
 
 clean-openssl:
-	-rm -f $(BUILDDIR)/-openssl-$(OPENSSL_VER)/build-configured $(BUILDDIR)/-openssl-$(OPENSSL_VER)/build-compiled
-	-$(MAKE) -C $(BUILDDIR)/-openssl-$(OPENSSL_VER) clean
+	-rm -f $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled
+	-if [ -d $(BUILDDIR)/openssl-$(OPENSSL_VER) ]; then $(MAKE) -C $(BUILDDIR)/openssl-$(OPENSSL_VER) clean; fi
 
 distclean-openssl:
-	rm -rf $(SRCCACHE)/-openssl-$(OPENSSL_VER).tar.gz \
-		$(SRCCACHE)/-openssl-$(OPENSSL_VER) \
-		$(BUILDDIR)/-openssl-$(OPENSSL_VER)
+	rm -rf $(SRCCACHE)/openssl-$(OPENSSL_VER).tar.gz \
+		$(SRCCACHE)/openssl-$(OPENSSL_VER) \
+		$(BUILDDIR)/openssl-$(OPENSSL_VER)
 
 get-openssl: $(SRCCACHE)/openssl-$(OPENSSL_VER).tar.gz
 extract-openssl: $(SRCCACHE)/openssl-$(OPENSSL_VER)/source-extracted

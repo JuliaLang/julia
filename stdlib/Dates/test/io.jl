@@ -5,7 +5,7 @@ module IOTests
 using Test
 using Dates
 
-const BASE_TEST_PATH = joinpath(Sys.BINDIR, "..", "share", "julia", "test")
+const BASE_TEST_PATH = joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test")
 include(joinpath(BASE_TEST_PATH, "testhelpers", "withlocales.jl"))
 
 @testset "string/show representation of Date" begin
@@ -39,11 +39,22 @@ end
     ]
 
     for (t, (printed, shown)) in tests
+        @test repr("text/plain", t) == printed
+        @test sprint(show, t; context=:compact => true) == printed
         @test sprint(print, t) == printed
         @test string(t) == printed
         @test sprint(show, t) == shown
         @test repr(t) == shown
     end
+end
+
+# Adjacent tokens preserve the existing millisecond field; only `n` truncates to width.
+@testset "Fixed-width fractional formatting" begin
+    dt = DateTime(2026, 1, 1, 0, 0, 0, 123)
+    @test Dates.format(dt, dateformat"sS") == "1230"
+    @test Dates.format(dt, dateformat"ssS") == "1230"
+    @test Dates.format(dt, dateformat"nS") == "10"
+    @test Dates.format(dt, dateformat"nnS") == "120"
 end
 
 @testset "DateTime parsing" begin
@@ -67,6 +78,9 @@ end
     @test sprint(show, DateFormat("mmzzdd").tokens[2]) == "Delim(zz)"
     @test sprint(show, DateFormat("ddxmm").tokens[2]) == "Delim(x)"
     @test sprint(show, DateFormat("xxmmxx").tokens[2]) == "DatePart(mm)"
+    # escaped format letters
+    @test sprint(show, dateformat"\y\y") == "dateformat\"\\y\\y\""
+    @test sprint(show, dateformat"yyyy\m") == "dateformat\"yyyy\\m\""
 end
 
 @testset "Common Parsing Patterns" begin
@@ -101,20 +115,10 @@ end
     # Here we've specified a text month name, but given a number
     b3 = "96/2/15"
     @test_throws ArgumentError Dates.DateTime(b3, f)
-    try
-        Dates.parse(DateTime, "2012/2/20T9:9:31.25i90", dateformat"yyyy/mm/ddTHH:MM:SS.s")
-        @test false
-    catch err
-        @test isa(err, ArgumentError)
-        @test err.msg == "Found extra characters at the end of date time string"
-    end
-    try
-        Dates.parse(DateTime, "2012/2/20T9:9:3i90", dateformat"yyyy/mm/ddTHH:MM:SS.s")
-        @test false
-    catch err
-        @test isa(err, ArgumentError)
-        @test err.msg == "Unable to parse date time. Expected directive Delim(.) at char 16"
-    end
+    @test_throws ArgumentError("Found extra characters at the end of date time string") Dates.parse(
+        DateTime, "2012/2/20T9:9:31.25i90", dateformat"yyyy/mm/ddTHH:MM:SS.s")
+    @test_throws ArgumentError("Unable to parse date time. Expected directive Delim(.) at char 16") Dates.parse(
+        DateTime, "2012/2/20T9:9:3i90", dateformat"yyyy/mm/ddTHH:MM:SS.s")
 
     f = "yy:dd:mm"
     c = "96:15:01"
@@ -446,7 +450,6 @@ end
     end
 
     str = "2015-07-24T05:38:19.591Z"
-    dt = Dates.DateTime(2015, 7, 24, 5, 38, 19, 591)
     parsed = Any[
         Dates.Year(2015), Dates.Month(7), Dates.Day(24),
         Dates.Hour(5), Dates.Minute(38), Dates.Second(19), Dates.Millisecond(591)
@@ -512,6 +515,51 @@ end
 
     # Ensure that no overflow occurs when using Int32 literals: Int32(10)^10
     @test Dates.parse_components("." * rpad(999, 10, '0'), Dates.DateFormat(".s")) == [Dates.Millisecond(999)]
+end
+
+@testset "fractional second code `n`" begin
+    # digits parse as a fraction of a second, down to nanosecond resolution
+    @test Dates.parse_components(".1", Dates.DateFormat(".n")) == [Dates.Nanosecond(100000000)]
+    @test Dates.parse_components(".123", Dates.DateFormat(".n")) == [Dates.Nanosecond(123000000)]
+    @test Dates.parse_components(".123456789", Dates.DateFormat(".n")) == [Dates.Nanosecond(123456789)]
+    @test Dates.parse_components(".1234567890", Dates.DateFormat(".n")) == [Dates.Nanosecond(123456789)]
+    @test_throws ArgumentError Dates.parse_components(".1234567891", Dates.DateFormat(".n"))
+    @test Dates.parse_components(".1" * "0"^72, Dates.DateFormat(".n")) ==
+        [Dates.Nanosecond(100000000)]
+    @test_throws ArgumentError Dates.parse_components(".123456789" * "0"^64 * "1", Dates.DateFormat(".n"))
+    # formatting strips trailing zeros, padded to at least the code width
+    @test Dates.format(Dates.Time(0, 0, 0, 500), "s") == "5"
+    @test Dates.format(Dates.Time(0, 0, 0, 500), "sss") == "500"
+    @test Dates.format(Dates.Time(0, 0, 0, 500), "n") == "5"
+    @test Dates.format(Dates.Time(0, 0, 0, 500), "nnnnnnnnn") == "500000000"
+    @test Dates.format(Dates.Time(0, 0, 0, 0, 0, 1), "n") == "000000001"
+    @test Dates.format(Dates.Time(0, 0, 0, 0, 0, 1), "nnn") == "000000001"
+    @test Dates.format(Dates.Time(0), "n") == "0"
+    @test Dates.format(Dates.Time(0), "nnn") == "000"
+    # fixed-width `n` fields truncate; `s` preserves its existing minimum-width behavior
+    fixed_ms = Dates.DateFormat("sSS")
+    fixed_ns = Dates.DateFormat("nnnSS")
+    fixed_ns9 = Dates.DateFormat("nnnnnnnnnSS")
+    @test Dates.format(Dates.Time(0, 0, 45, 123), fixed_ms) == "12345"
+    @test Dates.format(Dates.Time(0, 0, 45, 0, 0, 1), fixed_ns) == "00045"
+    @test Dates.format(Dates.Time(0, 0, 45, 0, 0, 1), fixed_ns9) == "00000000145"
+    @test Dates.Time(Dates.format(Dates.Time(0, 0, 45, 0, 0, 1), fixed_ns9), fixed_ns9) ==
+        Dates.Time(0, 0, 45, 0, 0, 1)
+    # DateTime can use `n` when the fraction is exactly representable in milliseconds
+    @test Dates.format(Dates.DateTime(2020, 1, 1, 0, 0, 0, 123), "n") == "123"
+    @test Dates.DateTime("2020-01-01T00:00:00.5", dateformat"yyyy-mm-dd\THH:MM:SS.n") ==
+        Dates.DateTime(2020, 1, 1, 0, 0, 0, 500)
+    @test tryparse(Dates.DateTime, "2020-01-01T00:00:00.000000001",
+                   dateformat"yyyy-mm-dd\THH:MM:SS.n") === nothing
+    @test_throws ArgumentError parse(Dates.DateTime, "2020-01-01T00:00:00.000000001",
+                                     dateformat"yyyy-mm-dd\THH:MM:SS.n")
+    # sub-millisecond times round-trip through the default format
+    t = Dates.Time(12, 0, 0, 123, 456, 789)
+    @test string(t) == "12:00:00.123456789"
+    @test Dates.Time(string(t)) == t
+    @test Dates.Time("12:00:00.5") == Dates.Time(12, 0, 0, 500)
+    @test Dates.Time("12:00:00.123") == Dates.Time(12, 0, 0, 123)
+    @test Dates.format(t, "HH:MM:SS.n") == "12:00:00.123456789"
 end
 
 @testset "Time Parsing" begin
@@ -580,18 +628,19 @@ end
             @test DateTime("2018-01-01 $t12", "yyyy-mm-dd $HH:MMp") == d
             @test Time("$t12", "$HH:MMp") == t
         end
-        local tmstruct, strftime
-        withlocales(["C"]) do locale
+        tmstruct = Ref{Libc.TmStruct}()
+        strftime = Ref{String}()
+        withlocales(["C"]) do _
             # test am/pm comparison handling
-            tmstruct = Libc.strptime("%I:%M%p", t12)
-            strftime = Libc.strftime("%I:%M%p", tmstruct)
+            tmstruct[] = Libc.strptime("%I:%M%p", t12)
+            strftime[] = Libc.strftime("%I:%M%p", tmstruct[])
             nothing
         end
-        @test Time(tmstruct) == t
+        @test Time(tmstruct[]) == t
         @test uppercase(t12) ==
               Dates.format(t, "II:MMp") ==
               Dates.format(d, "II:MMp") ==
-              strftime
+              strftime[]
     end
     for bad in ("00:24am", "00:24pm", "13:24pm", "2pm", "12:24p.m.", "12:24 pm", "12:24pµ")
         @test_throws ArgumentError Time(bad, "II:MMp")
@@ -601,8 +650,8 @@ end
 end
 
 @testset "Issue #10561, two-digit year parsing ambiguities" begin
-    # All two-digit dates (whether full or resulting from truncation, e.g. 2010 -> 10)
-    # encoded in two digit year format YY are parsed as year 00YY
+    # All dates encoded in two digit year format YY are parsed as year 00YY
+    # for as many digits are there are in the input string (at least two).
 
     for test_year in ("00", "01", "99", "2021")
         @test Date(test_year, dateformat"yy") == Date(parse(Int, test_year))
@@ -625,24 +674,12 @@ end
             ("DateTime", "Date or Time", "Date or Time"),
             ("yyyy-mm-ddHHMMSS.s", "yyymmdd", "HHMMSS")
         )
-        @test_throws ArgumentError T("")
+        @test_throws ArgumentError("Cannot parse an empty string as a $name") T("")
         @test_throws ArgumentError T("", fmt)
         @test_throws ArgumentError T("", DateFormat(fmt))
-        try
-            T("")
-            @test false
-        catch err
-            @test err.msg == "Cannot parse an empty string as a $name"
-        end
 
-        @test_throws ArgumentError parse(T, "")
+        @test_throws ArgumentError("Cannot parse an empty string as a $name") parse(T, "")
         @test_throws ArgumentError parse(T, "", DateFormat(fmt))
-        try
-            parse(T, "")
-            @test false
-        catch err
-            @test err.msg == "Cannot parse an empty string as a $name"
-        end
 
         @test tryparse(T, "") === nothing
         @test tryparse(T, "", DateFormat(fmt)) === nothing

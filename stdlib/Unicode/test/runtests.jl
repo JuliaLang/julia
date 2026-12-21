@@ -2,8 +2,10 @@
 
 using Test
 using Unicode
-using Unicode: normalize, isassigned, julia_chartransform
+using Unicode: isassigned, julia_chartransform, normalize
 import Random
+
+@test isempty(Test.detect_closure_boxes(Unicode))
 
 Random.seed!(12345)
 
@@ -40,18 +42,16 @@ end
     #https://www.unicode.org/reports/tr15/
 
     @testset "canonical equivalence" begin
-        let ==(a::Array{Char},b::Array{Char}) = normalize(string(a...), :NFC)==normalize(string(b...), :NFC)
-            ==(a,b) = Base.:(==)(a,b)
+        let ==(a::Array{Char},b::Array{Char}) = Base.:(==)(normalize(string(a...), :NFC), normalize(string(b...), :NFC))
             @test ['C', '̧'] == ['Ç']
             @test ['q', '̇', '̣'] == ['q', '̣', '̇']
             @test ['가'] == ['ᄀ', 'ᅡ']
-            @test ['Ω'] == ['Ω']
+            @test ['\u2126'] == ['\u03a9']
         end
     end
 
     @testset "compatibility equivalence" begin
-        let ==(a::Array{Char},b::Array{Char}) = normalize(string(a...), :NFKC)==normalize(string(b...), :NFKC)
-            ==(a,b) = Base.:(==)(a,b)
+        let ==(a::Array{Char},b::Array{Char}) = Base.:(==)(normalize(string(a...), :NFKC), normalize(string(b...), :NFKC))
             @test ['ℌ'] == ['ℍ'] == ['H']
             @test ['ﻨ'] == ['ﻧ'] == ['ﻦ'] == ['ﻥ']
             @test ['①'] == ['1']
@@ -98,7 +98,7 @@ end
     end
 end
 
-@testset "#5939 uft8proc character predicates" begin
+@testset "#5939 utf8proc character predicates" begin
     alower=['a', 'd', 'j', 'y', 'z']
     ulower=['α', 'β', 'γ', 'δ', 'ф', 'я']
     for c in vcat(alower,ulower,['ª'])
@@ -170,7 +170,7 @@ end
     THINSPACE = Char(0x002009)
     ZWSPACE = Char(0x002060)
 
-    uspace = [ENSPACE, EMSPACE, THINSPACE]
+    uspace = [NBSP, ENSPACE, EMSPACE, THINSPACE]
     aspace = [' ']
     acntrl_space = ['\t', '\n', '\v', '\f', '\r']
     for c in vcat(aspace,uspace)
@@ -265,7 +265,7 @@ end
                     @test grph == g_
                     @test length(graphemes(s_)) == length(grph)
                 end
-                S = [T(normalize(s)) for (s,g) in grphtest]
+                S = [T(normalize(s)) for (s,_) in grphtest]
                 G = map(graphemes, S)
                 @test map(graphemes, sort!(S)) == sort!(G)
             end
@@ -303,7 +303,7 @@ end
     @test normalize("\0W", casefold=true) == "\0w"
 end
 
-@testset "ut8proc_map with GenericString" begin
+@testset "utf8proc_map with GenericString" begin
     @test normalize(GenericString("\u006e\u0303"), :NFC) == "\u00f1"
 end
 
@@ -326,6 +326,8 @@ end
     @test !isassigned(0xfffe)
     @test !isassigned(Int(0xffff))
     @test !isassigned(typemax(Int64))
+    @test !isassigned(-1)
+    @test !isassigned(typemin(Int64))
     @test !isassigned("\xf4\x90\x80\x80"[1])
     @test !isassigned("\xf7\xbf\xbf\xbf"[1])
     @test !isassigned("\xff"[1])
@@ -337,8 +339,14 @@ end
     @test isspace('\r')
     @test isspace('\u85')
     @test isspace('\ua0')
+    @test isspace('\u2028')
+    @test isspace('\u2029')
     @test !isspace('\ufffd')
     @test !isspace('\U10ffff')
+    # the Unicode White_Space property (PropList.txt)
+    @test filter(isspace, '\0':'\U10ffff') ==
+        ['\t':'\r'; ' '; '\u85'; '\ua0'; '\u1680'; '\u2000':'\u200a';
+         '\u2028'; '\u2029'; '\u202f'; '\u205f'; '\u3000']
 end
 
 @testset "grapheme iterators" begin
@@ -423,8 +431,8 @@ end
     @test typeof(lowercase(GenericString(str))) == String
 
     foomap(ch) = (ch > Char(65))
-    foobar(ch) = Char(0xd800)
-    foobaz(ch) = reinterpret(Char, typemax(UInt32))
+    foobar(_) = Char(0xd800)
+    foobaz(_) = reinterpret(Char, typemax(UInt32))
     @test_throws ArgumentError map(foomap, GenericString(str))
     @test map(foobar, GenericString(str)) == String(repeat(b"\ud800", outer=[length(str)]))
     @test map(foobaz, GenericString(str)) == String(repeat([0xff], outer=[4*length(str)]))
@@ -434,8 +442,8 @@ end
     @test ["a","b"].*["c" "d"] == ["ac" "ad"; "bc" "bd"]
 
     @test one(String) == ""
-    @test prod(["*" for i in 1:3]) == "***"
-    @test prod(["*" for i in 1:0]) == ""
+    @test prod(["*" for _ in 1:3]) == "***"
+    @test prod(["*" for _ in 1:0]) == ""
 end
 
 @testset "Grapheme breaks and iterator" begin
@@ -535,6 +543,11 @@ isequal_normalized_naive(s1, s2; kws...) = normalize(s1; kws...) == normalize(s2
         # combining characters in the same class are inequivalent if re-ordered:
         @test !isequal_normalized("x\u0334\u0335", "x\u0335\u0334")
     end
+end
+
+@testset "combining_class" begin
+    @test Unicode.combining_class('\u0302') === 0x00e6 # combining class "Above"
+    @test Unicode.combining_class(reinterpret(Char, UInt32(0xc0) << 24)) === 0x0000 # malformed
 end
 
 @testset "Docstrings" begin

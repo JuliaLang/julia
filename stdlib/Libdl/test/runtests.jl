@@ -3,6 +3,8 @@
 using Test
 using Libdl
 
+@test isempty(Test.detect_closure_boxes(Libdl))
+
 # these could fail on an embedded installation
 # but for now, we don't handle that case
 dlls = Libdl.dllist()
@@ -16,30 +18,36 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     end
 end
 @test length(filter(dlls) do dl
-      if Base.DARWIN_FRAMEWORK
-          return occursin(Regex("^$(Base.DARWIN_FRAMEWORK_NAME)(?:_debug)?\$"), basename(dl))
-      else
-          return occursin(Regex("^libjulia-internal(?:.*)\\.$(Libdl.dlext)(?:\\..+)?\$"), basename(dl))
-      end
+      return occursin(Regex("^libjulia-internal(?:.*)\\.$(Libdl.dlext)(?:\\..+)?\$"), basename(dl))
     end) == 1 # look for something libjulia-like (but only one)
 
 # library handle pointer must not be NULL
 @test_throws ArgumentError Libdl.dlsym(C_NULL, :foo)
 @test_throws ArgumentError Libdl.dlsym_e(C_NULL, :foo)
+@test_throws ArgumentError Libdl.dlpath(C_NULL)
+
+# dlsym can only return nothing when throw_error=false.
+@testset "dlsym return type inference ($S)" for S in (Symbol, String)
+    @test Base.infer_return_type(Libdl.dlsym, Tuple{Ptr{Cvoid}, S}) === Ptr{Cvoid}
+    @test Base.infer_return_type(Tuple{Ptr{Cvoid}, S}) do hnd, s
+        Libdl.dlsym(hnd, s; throw_error=false)
+    end === Union{Nothing, Ptr{Cvoid}}
+end
 
 # Find the library directory by finding the path of libjulia-internal (or libjulia-internal-debug,
 # as the case may be) to get the private library directory
-private_libdir = if Base.DARWIN_FRAMEWORK
-    if Base.isdebugbuild()
-        dirname(abspath(Libdl.dlpath(Base.DARWIN_FRAMEWORK_NAME * "_debug")))
-    else
-        joinpath(dirname(abspath(Libdl.dlpath(Base.DARWIN_FRAMEWORK_NAME))),"Frameworks")
-    end
-elseif Base.isdebugbuild()
+private_libdir = if Base.isdebugbuild()
     dirname(abspath(Libdl.dlpath("libjulia-internal-debug")))
 else
     dirname(abspath(Libdl.dlpath("libjulia-internal")))
 end
+
+# libjulia-internal is a shared library here, so it reports its own path
+let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
+    @test p != C_NULL
+    Sys.iswindows() && Libc.free(p)
+end
+@test realpath(Base.Libc.Libdl.private_shlibdir()) == realpath(private_libdir)
 
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))
@@ -225,7 +233,7 @@ mktempdir() do dir
     # Add an absurdly long entry to the load path to verify it doesn't lead to a buffer overflow
     push!(Base.DL_LOAD_PATH, joinpath(dir, join(rand('a':'z', 10000))))
 
-    # Add the temporary directors to load path by absolute path
+    # Add the temporary directory to load path by absolute path
     push!(Base.DL_LOAD_PATH, dir)
 
     # Test that we can now open that file
@@ -266,6 +274,12 @@ mktempdir() do dir
 end
 
 ## Tests for LazyLibrary
+# Path piece whose `string()` records that it was resolved, to check that `show` stays lazy
+mutable struct ResolvingPiece
+    resolved::Bool
+end
+Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
+
 @testset "LazyLibrary" begin
     lclf_path = joinpath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
     lclb_path = joinpath(private_libdir, "libccalllazybar.$(Libdl.dlext)")
@@ -339,6 +353,42 @@ end
     libname = LazyLibraryPath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
     lazy_name_lazy_lib = LazyLibrary(libname)
     @test dlpath(lazy_name_lazy_lib) == realpath(string(libname))
+
+    # Test that `show` is compact and does not resolve the lazy path
+    @test repr(libccalllazyfoo) == "LazyLibrary($(repr(lclf_path)))"
+    @test repr(libname) == "LazyLibraryPath($(repr(private_libdir)), $(repr("libccalllazyfoo.$(Libdl.dlext)")))"
+    @test repr(lazy_name_lazy_lib) == "LazyLibrary($(repr(libname)))"
+    @test repr(LazyLibrary(BundledLazyLibraryPath("libfoo.$(Libdl.dlext)"))) ==
+        "LazyLibrary($(repr("libfoo.$(Libdl.dlext)")))"
+    let piece = ResolvingPiece(false),
+        lazy_path = LazyLibraryPath(piece, "libfoo.$(Libdl.dlext)")
+        @test repr(lazy_path) == "LazyLibraryPath($(repr(piece)), $(repr("libfoo.$(Libdl.dlext)")))"
+        @test !piece.resolved
+        @test string(lazy_path) == joinpath("dir", "libfoo.$(Libdl.dlext)")
+        @test piece.resolved
+    end
+
+    let missing_lib = LazyLibrary("libdefinitely_missing"; on_load_callback=() -> error("unreachable")),
+        missing_dep = LazyLibrary(lclf_path; dependencies=[missing_lib])
+        @test dlopen(missing_lib; throw_error=false) === nothing
+        @test missing_lib.handle == C_NULL
+        @test dlopen(missing_dep; throw_error=false) === nothing
+        @test missing_dep.handle == C_NULL
+        @test_throws ErrorException dlopen(missing_lib)
+    end
+
+    # Test parallel loading doesn't return C_NULL (issue #60378)
+    script = """
+    using Libdl
+    ll = LazyLibrary(ARGS[1])
+    handles = Vector{Ptr{Cvoid}}(undef, 10)
+    @sync for i in 1:10
+        Threads.@spawn handles[i] = dlopen(ll)
+    end
+    @assert all(h -> h != C_NULL, handles) "Some handles were C_NULL"
+    @assert all(h -> h == handles[1], handles) "Handles were not all equal"
+    """
+    @test success(run(`$(Base.julia_cmd()) -t4 -e $script $lclf_path`))
 end
 
 @testset "Docstrings" begin

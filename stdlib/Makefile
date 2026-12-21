@@ -15,13 +15,12 @@ include $(JULIAHOME)/deps/*.version
 
 VERSDIR := v$(shell cut -d. -f1-2 < $(JULIAHOME)/VERSION)
 DIRS := $(build_datarootdir)/julia/stdlib/$(VERSDIR) $(build_prefix)/manifest/$(VERSDIR)
-LIBDIR := $(build_datarootdir)/lib/julia
 
 $(foreach dir,$(DIRS),$(eval $(call dir_target,$(dir))))
 
 JLLS = DSFMT GMP CURL LIBGIT2 LLVM LIBSSH2 LIBUV OPENSSL MPFR NGHTTP2 \
-       BLASTRAMPOLINE OPENBLAS OPENLIBM P7ZIP PCRE LIBSUITESPARSE ZLIB \
-       ZSTD LLVMUNWIND CSL UNWIND LLD
+       BLASTRAMPOLINE OPENBLAS P7ZIP PCRE LIBSUITESPARSE ZLIB \
+       ZSTD LLVMUNWIND CSL UNWIND LLD LIBPICOSAT
 
 # Initialize this with JLLs that aren't in "deps/$(LibName).version"
 JLL_NAMES := MozillaCACerts_jll
@@ -65,16 +64,17 @@ STDLIBS_LINK_TARGETS := $(addprefix $(build_datarootdir)/julia/stdlib/$(VERSDIR)
 remove-gpl-libs:
 ifeq ($(USE_GPL_LIBS),0)
 	@echo Removing GPL libs...
-	-rm -f $(LIBDIR)/libcholmod*
-	-rm -f $(LIBDIR)/libklu_cholmod*
-	-rm -f $(LIBDIR)/librbio*
-	-rm -f $(LIBDIR)/libspqr*
-	-rm -f $(LIBDIR)/libumfpack*
+	-rm -f $(build_private_libdir)/libcholmod*
+	-rm -f $(build_private_libdir)/libklu_cholmod*
+	-rm -f $(build_private_libdir)/librbio*
+	-rm -f $(build_private_libdir)/libspqr*
+	-rm -f $(build_private_libdir)/libumfpack*
 endif
 
 getall get: $(addprefix get-, $(STDLIBS_EXT) $(JLL_NAMES))
 
 install: version-check $(addprefix install-, $(STDLIBS_EXT) $(JLL_NAMES)) $(STDLIBS_LINK_TARGETS) remove-gpl-libs
+.PHONY: version-check
 version-check: $(addprefix version-check-, $(STDLIBS_EXT))
 uninstall: $(addprefix uninstall-, $(STDLIBS_EXT))
 extstdlibclean:

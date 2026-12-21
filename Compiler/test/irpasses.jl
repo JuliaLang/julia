@@ -577,6 +577,30 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# `isa` must not be lifted when its second argument may not be a type, since it throws then
+lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+let src = code_typed1(lift_isa_nontype, (Bool, Bool))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test lift_isa_nontype(true, true)
+@test !lift_isa_nontype(false, true)
+@test_throws TypeError lift_isa_nontype(true, false)
+@test_throws TypeError lift_isa_nontype(false, false)
+# nor must the call be removed when inference already knows its result if it returns
+isa_maybe_nontype(b::Bool) = isa(1, b ? Int : 1)
+let src = code_typed1(isa_maybe_nontype, (Bool,))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test isa_maybe_nontype(true)
+@test_throws TypeError isa_maybe_nontype(false)
+# while `Union{}` is a valid second argument
+struct IsaBottomField
+    t::Type
+end
+isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Union{})).t
+@test isa_bottom_field(true)
+@test !isa_bottom_field(false)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
@@ -935,6 +959,38 @@ let ir = Base.code_ircode(; optimize_until="CC: SLOT2REG") do
     @test na < nb
 end
 
+# `cfg_simplify!` must keep the `PhiCNode` operand of an upsilon in a block that it merges
+# into its successor (here the join block of `x > 0 && ...`, which holds only the
+# upsilon of `done = false`)
+@noinline upsilon_merged_g(x) = x == 1 ? error("boom") : nothing
+@inline function upsilon_merged(x, flag::Bool, r)
+    done = true
+    try
+        x > 0 && upsilon_merged_g(x + 1)
+        done = false
+        @goto next
+        @label next
+        upsilon_merged_g(x)
+        done = true
+    finally
+        r[] = done
+    end
+    return flag
+end
+let ir = only(Base.code_ircode(upsilon_merged, (Int, Bool, Base.RefValue{Bool})))[1]
+    nupsilon_false(ir) = count(s -> s isa UpsilonNode && s.val === false, ir.stmts.stmt)
+    @test nupsilon_false(ir) == 1
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test nupsilon_false(ir) == 1
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@noinline upsilon_merged_caller(x, r) = upsilon_merged(x, true, r)
+let r = Ref(true)
+    @test_throws ErrorException upsilon_merged_caller(1, r)
+    @test !r[]
+end
+
 # Issue #29213
 function f_29213()
     while true
@@ -987,19 +1043,9 @@ function pi_on_argument(x)
     end
     return -2
 end
-let code = code_typed(pi_on_argument, Tuple{Any})[1].first.code,
-    nisa = 0, found_pi = false
-    for stmt in code
-        if Meta.isexpr(stmt, :call)
-            callee = stmt.args[1]
-            if (callee === isa || callee === :isa || (isa(callee, GlobalRef) &&
-                                                      callee.name === :isa))
-                nisa += 1
-            end
-        elseif stmt === Core.PiNode(Core.Argument(2), Core.Argument)
-            found_pi = true
-        end
-    end
+let src = code_typed(pi_on_argument, Tuple{Any})[1].first
+    nisa = count(iscall((src, isa)), src.code)
+    found_pi = any(==(Core.PiNode(Core.Argument(2), Core.Argument)), src.code)
     @test nisa == 1
     @test found_pi
 end
@@ -1128,6 +1174,32 @@ end
     end
 end
 
+# a dead `:new` with fewer arguments than the fields that are always initialized throws,
+# so DCE must keep it
+struct NewTooFewArgsDCE
+    x::Int
+    y::Int
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewTooFewArgsDCE, 1), NewTooFewArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 1
+end
+# but it may still remove a dead `:new` that initializes only the fields that every inner
+# constructor initializes
+mutable struct NewMinArgsDCE
+    x::Int
+    y::Any
+    NewMinArgsDCE(x) = new(x)
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewMinArgsDCE, 1), NewMinArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 0
+end
+
 # allow branch folding to look at type information
 let ci = code_typed1(optimize=false) do
         cond = 1 + 1 == 2
@@ -1181,7 +1253,7 @@ end
 
 @test Compiler.is_effect_free(Base.infer_effects(getfield, (Complex{Int}, Symbol)))
 
-# We consider a potential deprecatio warning an effect, so for completely unknown getglobal,
+# We consider a potential deprecation warning an effect, so for completely unknown getglobal,
 # we taint the effect_free bit.
 @test !Compiler.is_effect_free(Base.infer_effects(getglobal, (Module, Symbol)))
 
@@ -1303,17 +1375,17 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
 end
 
 # Test that we can eliminate new{typeof(x)}(x)
-struct TParamTypeofTest1{T}
+@eval struct TParamTypeofTest1{T}
     x::T
-    @eval TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
+    TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
 end
 tparam_typeof_test_elim1(x) = TParamTypeofTest1(x).x
 @test fully_eliminated(tparam_typeof_test_elim1, Tuple{Any})
 
-struct TParamTypeofTest2{S,T}
+@eval struct TParamTypeofTest2{S,T}
     x::S
     y::T
-    @eval TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
+    TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
 end
 tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 @test fully_eliminated(tparam_typeof_test_elim2, Tuple{Any,Any})
@@ -1321,8 +1393,8 @@ tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 # Test that sroa doesn't get confused by free type parameters in struct types
 struct Wrap1{T}
     x::T
-    @eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 end
+@eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 Wrap1(x) = Wrap1{typeof(x)}(x)
 
 function wrap1_wrap1_ifelse(b, x, w1)
@@ -1336,6 +1408,19 @@ function wrap1_wrap1_wrapper(b, x, y)
 end
 @test wrap1_wrap1_wrapper(true, 1, 1.0) === 1.0
 @test wrap1_wrap1_wrapper(false, 1, 1.0) === 1
+
+# Regression test for #61740: `sroa_mutables!` previously asserted
+# `widenconst(:type)::DataType`, which broke after #61719 extended
+# `PartialStruct` to wrap parametric (UnionAll) types from `:new`.
+mutable struct MutBox61740{T}
+    const x::Some{Any}
+    y::Int
+    MutBox61740{T}(x, y) where T = new{T}(Some{Any}(x), y)
+end
+read_mutbox61740(box::MutBox61740) = box.x.value
+@test Base.infer_return_type((Type, Int)) do T, x
+    read_mutbox61740(MutBox61740{T}(x, 0))
+end === Int
 
 # Test unswitching-union optimization within SRO Apass
 function sroaunswitchuniontuple(c, x1, x2)
@@ -1386,7 +1471,33 @@ end
 @test foo(true, 1) == 2
 
 # ifelse folding
-@test Compiler.is_removable_if_unused(Base.infer_effects(exp, (Float64,)))
+# Math functions that should be removable if unused (nothrow + effect-free).
+# Test all IEEEFloat types for single-argument functions.
+@testset "math functions removable if unused: $f($T)" for (f, T) in Iterators.product(
+    (exp, exp2, exp10, expm1, sinh, cosh, tanh, cbrt, frexp, modf, significand, rad2deg, deg2rad),
+    (Float16, Float32, Float64),
+)
+    @test Compiler.is_removable_if_unused(Base.infer_effects(f, (T,)))
+end
+# ldexp takes (T, Int); test all float types
+@testset "ldexp($T, Int) removable if unused" for T in (Float16, Float32, Float64)
+    @test Compiler.is_removable_if_unused(Base.infer_effects(ldexp, (T, Int)))
+end
+# asinh is nothrow for Float32/Float64: non-finite inputs handled early; all log/log1p
+# calls receive positive arguments. Float16 promotes via a separate method.
+@testset "asinh($T) removable if unused" for T in (Float32, Float64)
+    @test Compiler.is_removable_if_unused(Base.infer_effects(asinh, (T,)))
+end
+# hypot(Float32/Float16): _hypot uses sqrt(muladd(x,x,y*y)); argument is always ≥ 0.
+# hypot(Float64) uses a more complex algorithm and is intentionally excluded here.
+@testset "hypot($T, $T) removable if unused" for T in (Float16, Float32)
+    @test Compiler.is_removable_if_unused(Base.infer_effects(hypot, (T, T)))
+end
+# unsafe_trunc(::Type{<:Integer}, ::Float64) is nothrow: the bit-shift result fits
+# within `Int` so `% Int` rather than `Int(...)` keeps the conversion non-throwing.
+@testset "unsafe_trunc($T, Float64) removable if unused" for T in (UInt128, Int128)
+    @test Compiler.is_removable_if_unused(Base.infer_effects(unsafe_trunc, (Type{T}, Float64)))
+end
 @test !Compiler.is_inlineable(code_typed1(exp, (Float64,)))
 @test fully_eliminated(; retval=Core.Argument(2)) do x::Float64
     return Core.ifelse(true, x, exp(x))
@@ -1499,17 +1610,39 @@ let code = Any[
     # Simulate the important results from inference
     interp = Compiler.NativeInterpreter()
     sv = Compiler.OptimizationState(mi, src, interp)
-    slot_id = 4
-    for block_id = 3:5
-        # (_4 !== nothing) conditional narrows the type, triggering PiNodes
-        sv.bb_vartables[block_id][slot_id] = VarState(Bool, #= maybe_undef =# false)
-    end
+    # (_4 !== nothing) conditional narrows the type, triggering PiNodes
+    sv.bb_states[#=block_id=#3].vartable[#=slot_id=#4] = VarState(Bool, #=def=#5, #=maybe_undef=#false)
+    sv.bb_states[#=block_id=#4].vartable[#=slot_id=#4] = VarState(Bool, #=def=#7, #=maybe_undef=#false)
+    sv.bb_states[#=block_id=#5].vartable[#=slot_id=#4] = VarState(Bool, #=def=#7, #=maybe_undef=#false)
 
-    ir = Compiler.convert_to_ircode(src, sv)
+    ir = Compiler.convert_to_ircode!(src, sv)
     ir = Compiler.slot2reg(ir, src, sv)
     ir = Compiler.compact!(ir)
 
     Compiler.verify_ir(ir)
+end
+
+# The result slot of a value-position `while` with a conditional `break` is
+# unassigned on the break path; lowering guards the read with `isdefined` and
+# backfills `nothing`. Driving the optimizer directly from lowered
+# (uninferred) code must treat every non-argument slot as maybe-undef —
+# slotflags carry no used-undef information — or the guard is folded away.
+f_breakblock_undef(c) = (v = while true; c && break; end; v)
+@test f_breakblock_undef(true) === nothing
+let m = only(methods(f_breakblock_undef))
+    mi = Compiler.specialize_method(m, Tuple{typeof(f_breakblock_undef),Bool}, Core.svec())
+    ci = Base.uncompressed_ir(m)
+    ci.slottypes = Any[Any for _ = 1:length(ci.slotflags)]
+    ci.ssavaluetypes = Any[Any for _ = 1:(ci.ssavaluetypes::Int)]
+    sv = Compiler.OptimizationState(mi, ci, Compiler.NativeInterpreter())
+    ir = Compiler.convert_to_ircode!(ci, sv)
+    ir = Compiler.slot2reg(ir, ci, sv)
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    Compiler.replace_code_newstyle!(ci, ir)
+    ci.ssavaluetypes = length(ci.ssavaluetypes::Vector{Any})
+    oc = Core.OpaqueClosure(ci; sig=Tuple{Bool}, rettype=Any, nargs=1)
+    @test oc(true) === nothing
 end
 
 function f_with_merge_to_entry_block()
@@ -1854,6 +1987,20 @@ let (ir,rt) = only(Base.code_ircode((Int,)) do y
     @test rt == Union{Nothing,Float64}
 end
 
+# issue #62082: a frame-less (`catch_dest == 0`) EnterNode's scope operand must be
+# renumbered too, else `Core.current_scope()` reads a stale value in the scoped region
+let sval = ScopedValue(1)
+    @noinline observe_scope() = Core.current_scope()
+    function scope_renumber(c::Bool)
+        if c
+            error("x")
+        end
+        @with sval => 2 observe_scope()
+    end
+    @test scope_renumber(false) isa Base.ScopedValues.Scope
+    @test_throws ErrorException scope_renumber(true)
+end
+
 # Test that adce_pass! sets Refined on PhiNode values
 let code = Any[
     # Basic Block 1
@@ -2045,7 +2192,7 @@ let code = Any[
         # block 1
         GotoNode(4), # skip
         # block 2
-        Expr(:leave, SSAValue(1)), # not domsorted - make sure we move it correctly
+        Expr(:leave, SSAValue(4)), # not domsorted - make sure we move it correctly
         # block 3
         ReturnNode(2),
         # block 4
@@ -2053,7 +2200,7 @@ let code = Any[
         # block 5
         GotoIfNot(Argument(1), 2),
         # block 6
-        Expr(:leave, SSAValue(1)),
+        Expr(:leave, SSAValue(4)),
         # block 7
         ReturnNode(1),
         # block 8
@@ -2111,6 +2258,15 @@ let src = code_typed1(()) do
     end
     @test count(iscall((src, isdefined)), src.code) == 0
 end
+
+# eliminating a `setfield!` must keep its return value
+sroa_setfield_return(y::Int) = setfield!(Ref(0), :x, y)
+let src = code_typed1(sroa_setfield_return, (Int,))
+    @test !any(iscall((src, setfield!)), src.code)
+    @test src.code[end] == ReturnNode(Argument(2))
+end
+@test sroa_setfield_return(42) == 42
+
 # We should successfully fold the default values of a ScopedValue
 const svalconstprop = ScopedValue(1)
 foosvalconstprop() = svalconstprop[]
@@ -2122,6 +2278,43 @@ let src = code_typed1(foosvalconstprop, ())
     @test count(is_constfield_load, src.code) == 0
 end
 
+# JuliaLang/julia#58330: propagate SROA type refinements through scoped value reads and comparisons
+const sval58330 = ScopedValue(1)
+struct SROAEgalNonConst
+    x::Any
+end
+
+@testset "SROA type refinement propagation" begin
+    let (ir, _) = only(Base.code_ircode(()) do
+            @with sval58330 => 2 sval58330[]
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === 2
+    end
+
+    let (ir, _) = only(Base.code_ircode(()) do
+            with(sval58330 => 2) do
+                sval58330[]
+            end
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === 2
+    end
+
+    let (ir, _) = only(Base.code_ircode(
+            (Bool, Int, Float64, String); optimize_until="CC: SROA") do b, x, y, z
+            local val
+            if b
+                val = SROAEgalNonConst(x)
+            else
+                val = SROAEgalNonConst(y)
+            end
+            val.x === z
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === false
+    end
+end
 # JuliaLang/julia #59548
 # Rewrite `Core._apply_iterate` to use `Core.svec` instead of `tuple` to better match
 # the codegen ABI
@@ -2134,4 +2327,158 @@ let src = code_typed1((Vector{Any},)) do xs
         println(stdout, 1, xs...) # convert tuples represented by `PartialStruct`
     end
     @test count(iscall((src, Core.svec)), src.code) == 1
+end
+
+# Negative NewSSAValue ids must be preserved during compaction
+function f_57827(op, init, x)
+    v = op(init, x)
+    i = 0
+    while i < 1
+        v = op(v, x)
+        i += 1
+    end
+    return v
+end
+let rf = (acc, x) -> ifelse(x > acc[1], (x,), (acc[1],))
+    @test f_57827(rf, (0.0,), 1) === (1,)
+    ir = first(only(Base.code_ircode(f_57827, (typeof(rf), Tuple{Float64}, Int64); optimize_until="CC: SROA")))
+    @test ir isa Compiler.IRCode
+end
+
+# Test that SROA lifting cache deduplicates phi nodes when multiple
+# getfield calls access the same field of the same phi node.
+struct LiftCachePoint
+    x::Float64
+    y::Float64
+end
+let src = code_typed1((Bool,)) do cond
+        p = cond ? LiftCachePoint(1.0, 2.0) : LiftCachePoint(3.0, 4.0)
+        return abs(p.x) + p.x * 2.0
+    end
+    @test count(isnew, src.code) == 0
+    @test !any(iscall((src, getfield)), src.code)
+    # the lifting cache should deduplicate: only 1 phi for `p.x`, not 2
+    @test count(x -> isa(x, Core.PhiNode), src.code) == 1
+end
+
+function inserted_phi_goto(x)
+    r = Ref{Any}(x)
+    if false
+        @label a
+        return r[]
+    end
+    r[] += 1
+    r[] * 100
+    @goto a
+end
+function inserted_phi_collatz(n, ::Val{skipcheck}) where skipcheck
+    st = Ref{Any}(n)
+    k = Ref{Any}(0)
+    skipcheck && @goto step
+    @label check
+    st[] == 1 && return k[]
+    @label step
+    st[] = iseven(st[]) ? st[] ÷ 2 : 3st[] + 1
+    k[] += 1
+    @goto check
+end
+@testset "#53011: forward reference from inserted phi" begin
+    @test inserted_phi_goto(15) == 16
+    @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
+    @test inserted_phi_collatz(6, Val(true)) == 8
+end
+
+# JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
+# the type inference narrowed the read to, even if the stored value has a wider type
+getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt
+    !iscall((src, getfield), stmt) || argextype(stmt.args[2], src) === Some{Int8}
+end
+
+struct NarrowedRead65450
+    x::Union{Some{Int8}, Nothing}
+end
+@inline function narrowed_read_wrap65450(x::Float32)
+    return x > 0 ? NarrowedRead65450(Some(Int8(1))) :
+           x < 0 ? NarrowedRead65450(Some(Int8(-1))) : NarrowedRead65450(nothing)
+end
+function narrowed_read65450(x::Float32)
+    found = narrowed_read_wrap65450(x)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+# the stored value and the narrowed read have overlapping types, neither containing the other
+@noinline narrowed_overlap_val65450(v::Float32) = v > 0 ? Some(Int8(1)) : nothing
+struct NarrowedOverlapRead65450
+    x::Any
+end
+function narrowed_overlap_read65450(v::Float32)
+    found = NarrowedOverlapRead65450(narrowed_overlap_val65450(v))
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableRead65450
+    const x::Union{Some{Int8}, Nothing}
+    NarrowedMutableRead65450(b::Bool) = new(b ? Some(Int8(1)) : nothing)
+end
+function narrowed_mutable_read65450(b::Bool)
+    found = NarrowedMutableRead65450(b)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableOverlapRead65450
+    const x::Any
+    NarrowedMutableOverlapRead65450(v::Float32) = new(narrowed_overlap_val65450(v))
+end
+function narrowed_mutable_overlap_read65450(v::Float32)
+    found = NarrowedMutableOverlapRead65450(v)
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedAnyRead65450
+    const x::Any
+    NarrowedAnyRead65450(b::Bool) = new(b ? 1.0 : "a")
+end
+function narrowed_any_read65450(b::Bool)
+    found = NarrowedAnyRead65450(b)
+    found.x isa Real || return 0
+    return found.x isa Int ? 1 : 2
+end
+
+@testset "#65450: SROA keeps the type inference narrowed a field read to" begin
+    # immutable structs
+    @test is_load_forwarded(code_typed1(narrowed_read65450, (Float32,)))
+    @test narrowed_read65450.(Float32[2, -1, 0]) == Int8[1, -1, 0]
+
+    @test getfield_objects_narrowed65450(code_typed1(narrowed_overlap_read65450, (Float32,)))
+    @test narrowed_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_overlap_read65450(-1f0) === Int8(0)
+
+    # mutable structs
+    let src = code_typed1(narrowed_mutable_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_read65450(true) === Int8(1)
+    @test narrowed_mutable_read65450(false) === Int8(0)
+
+    let src = code_typed1(narrowed_mutable_overlap_read65450, (Float32,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_mutable_overlap_read65450(-1f0) === Int8(0)
+
+    # the narrowed type must not be taken for more than inference proved
+    let src = code_typed1(narrowed_any_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test !any(src.code) do @nospecialize stmt
+            isa(stmt, ReturnNode) && isdefined(stmt, :val) && stmt.val === 1
+        end
+    end
+    @test narrowed_any_read65450(true) == 2
+    @test narrowed_any_read65450(false) == 0
 end

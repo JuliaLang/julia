@@ -1,20 +1,28 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Artifacts.jl is a Julia module that is used for managing and accessing
-artifacts in Julia packages. Artifacts are containers for
-platform-specific binaries, datasets, text, or any other kind of data
-that would be convenient to place within an immutable, life-cycled datastore.
+    Artifacts
+
+Access to the artifacts that packages declare in an `Artifacts.toml` file. Artifacts are
+immutable containers of platform-specific binaries, datasets, text, or any other data.
+Find one with the [`@artifact_str`](@ref) string macro, or with [`artifact_hash`](@ref)
+and [`artifact_path`](@ref).
 """
 module Artifacts
 
-import Base: get, SHA1
-using Base.BinaryPlatforms: AbstractPlatform, Platform, HostPlatform
-using Base.BinaryPlatforms: tags, triplet, select_platform
-using Base.TOML: TOML
+import Base: SHA1, get
+using Base.BinaryPlatforms: AbstractPlatform, HostPlatform, Platform
+using Base.BinaryPlatforms: select_platform, tags, triplet
 
-export artifact_exists, artifact_path, artifact_meta, artifact_hash,
-       select_downloadable_artifacts, find_artifacts_toml, @artifact_str
+export @artifact_str, artifact_exists, artifact_hash, artifact_meta, artifact_path,
+       find_artifacts_toml, select_downloadable_artifacts
+
+const _artifacts_world_age = Ref{UInt}(typemax(UInt))
+
+function __init__()
+    _artifacts_world_age[] = Base.get_world_counter()
+    nothing
+end
 
 """
     parse_toml(path::String)
@@ -36,7 +44,7 @@ const ARTIFACTS_DIR_OVERRIDE = Ref{Union{String,Nothing}}(nothing)
 Helper function to allow temporarily changing the artifact installation and search
 directory.  When this is set, no other directory will be searched for artifacts, and new
 artifacts will be installed within this directory.  Similarly, removing an artifact will
-only effect the given artifact directory.  To layer artifact installation locations, use
+only affect the given artifact directory.  To layer artifact installation locations, use
 the typical Julia depot path mechanism.
 """
 function with_artifacts_directory(f::Function, artifacts_dir::String)
@@ -53,7 +61,7 @@ end
 
 Return a list of paths joined into all possible artifacts directories, as dictated by the
 current set of depot paths and the current artifact directory override via the method
-`with_artifacts_dir()`.
+`with_artifacts_directory()`.
 """
 function artifacts_dirs(args...)
     if ARTIFACTS_DIR_OVERRIDE[] === nothing
@@ -64,22 +72,17 @@ function artifacts_dirs(args...)
     end
 end
 
-# Recursive function, let's not make this a closure because it then has to
-# be boxed.
-function parse_mapping(mapping::String, name::String, override_file::String)
-    if !isabspath(mapping) && !isempty(mapping)
-        mapping = tryparse(Base.SHA1, mapping)
-        if mapping === nothing
-            @error("Invalid override in '$(override_file)': entry '$(name)' must map to an absolute path or SHA1 hash!")
-        end
+# Return the target of one override, or `nothing` after logging an error if it is invalid.
+function parse_override_target(target, entry::String, override_file::String)
+    if target isa String && (isempty(target) || isabspath(target))
+        return target
     end
-    return mapping
+    hash = target isa String ? tryparse(Base.SHA1, target) : nothing
+    if hash === nothing
+        @error("Invalid override in '$(override_file)': $(entry) must map to an absolute path or SHA1 hash!")
+    end
+    return hash
 end
-function parse_mapping(mapping::Dict{String, Any}, name::String, override_file::String)
-    return Dict{String, Any}(k => parse_mapping(v, name, override_file) for (k, v) in mapping)
-end
-# Fallthrough for invalid Overrides.toml files
-parse_mapping(mapping, name::String, override_file::String) = nothing
 
 """
     ARTIFACT_OVERRIDES
@@ -124,53 +127,38 @@ function load_overrides(;force::Bool = false)::Dict{Symbol, Any}
         depot_override_dict = parse_toml(override_file)
 
         for (k, mapping) in depot_override_dict
-            # First, parse the mapping. Is it an absolute path, a valid SHA1-hash, or neither?
-            mapping = parse_mapping(mapping, k, override_file)
-            if mapping === nothing
-                @error("Invalid override in '$(override_file)': failed to parse entry `$(k)`")
-                continue
-            end
-
-            # Next, determine if this is a hash override or a UUID/name override
-            if isa(mapping, String) || isa(mapping, SHA1)
-                # if this mapping is a direct mapping (e.g. a String), store it as a hash override
-                hash = tryparse(Base.SHA1, k)
-                if hash === nothing
-                    @error("Invalid override in '$(override_file)': Invalid SHA1 hash '$(k)'")
-                    continue
-                end
-
-                # If this mapping is the empty string, un-override it
-                if mapping isa String && isempty(mapping)
-                    delete!(overrides_hash, hash)
-                else
-                    overrides_hash[hash] = mapping
-                end
-            elseif isa(mapping, Dict{String, Any})
-                # Convert `k` into a uuid
+            if mapping isa Dict{String, Any}
+                # A table maps the artifact names bound by one package UUID
                 uuid = tryparse(Base.UUID, k)
                 if uuid === nothing
                     @error("Invalid override in '$(override_file)': Invalid UUID '$(k)'")
                     continue
                 end
-
-                # If this mapping is itself a dict, store it as a set of UUID/artifact name overrides
-                if !haskey(overrides_uuid, uuid)
-                    overrides_uuid[uuid] = Dict{String,Union{String,SHA1}}()
-                end
-
-                # For each name in the mapping, update appropriately
-                for (name, override_value) in mapping
+                uuid_overrides = get!(Dict{String,Union{String,SHA1}}, overrides_uuid, uuid)
+                for (name, value) in mapping
+                    target = parse_override_target(value, "entry '$(name)' for UUID '$(k)'", override_file)
+                    target === nothing && continue
                     # If the mapping for this name is the empty string, un-override it
-                    if override_value isa String && isempty(override_value)
-                        delete!(overrides_uuid[uuid], name)
+                    if target isa String && isempty(target)
+                        delete!(uuid_overrides, name)
                     else
-                        # Otherwise, store it!
-                        overrides_uuid[uuid][name] = override_value::Union{Base.SHA1, String}
+                        uuid_overrides[name] = target
                     end
                 end
             else
-                @error("Invalid override in '$(override_file)': unknown mapping type for '$(k)': $(typeof(mapping))")
+                hash = tryparse(Base.SHA1, k)
+                if hash === nothing
+                    @error("Invalid override in '$(override_file)': Invalid SHA1 hash '$(k)'")
+                    continue
+                end
+                target = parse_override_target(mapping, "entry '$(k)'", override_file)
+                target === nothing && continue
+                # If this mapping is the empty string, un-override it
+                if target isa String && isempty(target)
+                    delete!(overrides_hash, hash)
+                else
+                    overrides_hash[hash] = target
+                end
             end
         end
     end
@@ -188,7 +176,7 @@ end
 # Helpers to map an override to an actual path
 map_override_path(x::AbstractString) = String(x)::String
 map_override_path(x::SHA1) = artifact_path(x)
-map_override_path(x::Nothing) = nothing
+map_override_path(::Nothing) = nothing
 
 """
     query_override(hash::SHA1; overrides::Dict = load_overrides())
@@ -365,7 +353,7 @@ function process_overrides(artifact_dict::Dict, pkg_uuid::Base.UUID)
 end
 
 # If someone tries to call process_overrides() with `nothing`, do exactly that
-process_overrides(artifact_dict::Dict, pkg_uuid::Nothing) = nothing
+process_overrides(::Dict, ::Nothing) = nothing
 
 """
     artifact_meta(name::String, artifacts_toml::String;
@@ -403,7 +391,7 @@ function artifact_meta(name::String, artifact_dict::Dict, artifacts_toml::String
         dl_dict = Dict{Platform,Dict{String,Any}}()
         for x in meta
             x = x::Dict{String, Any}
-            dl_dict[unpack_platform(x, name, artifacts_toml)] = x
+            dl_dict[unpack_platform(x, name, artifacts_toml)::Platform] = x
         end
         meta = select_platform(dl_dict, platform)
     # If it's NOT a dict, complain
@@ -438,7 +426,7 @@ collapsed artifact.  Returns `nothing` if no mapping can be found.
 function artifact_hash(name::String, artifacts_toml::String;
                        platform::AbstractPlatform = HostPlatform(),
                        pkg_uuid::Union{Base.UUID,Nothing}=nothing)::Union{Nothing, SHA1}
-    meta = artifact_meta(name, artifacts_toml; platform=platform)
+    meta = artifact_meta(name, artifacts_toml; platform=platform, pkg_uuid=pkg_uuid)
     if meta === nothing
         return nothing
     end
@@ -450,6 +438,7 @@ function select_downloadable_artifacts(artifact_dict::Dict, artifacts_toml::Stri
                                        platform::AbstractPlatform = HostPlatform(),
                                        pkg_uuid::Union{Nothing,Base.UUID} = nothing,
                                        include_lazy::Bool = false)
+    process_overrides(artifact_dict, pkg_uuid)
     artifacts = Dict{String,Any}()
     for name in keys(artifact_dict)
         # Get the metadata about this name for the requested platform
@@ -543,7 +532,7 @@ function jointail(dir, tail)
 end
 
 function _artifact_str(__module__, artifacts_toml, name, path_tail, artifact_dict, hash, platform, ::Val{LazyArtifacts}) where LazyArtifacts
-    world = Base._require_world_age[]
+    world = _artifacts_world_age[]
     if world == typemax(UInt)
         world = Base.get_world_counter()
     end
@@ -569,7 +558,7 @@ function __artifact_str(__module__, artifacts_toml, name, path_tail, artifact_di
     # If not, try determining what went wrong:
     meta = artifact_meta(name, artifact_dict, artifacts_toml; platform)
     if meta !== nothing && get(meta, "lazy", false)
-        if LazyArtifacts isa Module && isdefined(LazyArtifacts, :ensure_artifact_installed)
+        if LazyArtifacts isa Module && @invokelatest isdefined(LazyArtifacts, :ensure_artifact_installed)
             if nameof(LazyArtifacts) in (:Pkg, :Artifacts, :PkgArtifacts)
                 Base.depwarn("using Pkg instead of using LazyArtifacts is deprecated", :var"@artifact_str", force=true)
             end
@@ -595,7 +584,7 @@ function __artifact_str(__module__, artifacts_toml, name, path_tail, artifact_di
     error("Artifact $(repr(name)) was not found by looking in the $(path_str)$suggestion_str")
 end
 
-raw"""
+@doc raw"""
     split_artifact_slash(name::String)
 
 Splits an artifact indexing string by path delimiters, isolates the first path element,
@@ -636,7 +625,7 @@ function split_artifact_slash(name::String)
 end
 
 """
-    artifact_slash_lookup(name::String, atifact_dict::Dict,
+    artifact_slash_lookup(name::String, artifact_dict::Dict,
                           artifacts_toml::String, platform::Platform)
 
 Return `artifact_name`, `artifact_path_tail`, and `hash` by looking the results up in
@@ -671,7 +660,7 @@ If `name` contains a forward or backward slash, all elements after the first sla
 be taken to be path names indexing into the artifact, allowing for an easy one-liner to
 access a single file/directory within an artifact.  Example:
 
-    ffmpeg_path = @artifact"FFMPEG/bin/ffmpeg"
+    ffmpeg_path = artifact"FFMPEG/bin/ffmpeg"
 
 !!! compat "Julia 1.3"
     This macro requires at least Julia 1.3.
@@ -682,7 +671,8 @@ access a single file/directory within an artifact.  Example:
 macro artifact_str(name, platform=nothing)
     # Find Artifacts.toml file we're going to load from
     srcfile = string(__source__.file)
-    if ((isinteractive() && startswith(srcfile, "REPL[")) || (!isinteractive() && srcfile == "none")) && !isfile(srcfile)
+    is_repl_or_ijulia = isinteractive() && (startswith(srcfile, "REPL[") || startswith(srcfile, "In["))
+    if (is_repl_or_ijulia || (!isinteractive() && srcfile == "none")) && !isfile(srcfile)
         srcfile = pwd()
     end
     local artifacts_toml = find_artifacts_toml(srcfile)
@@ -750,21 +740,20 @@ artifact_meta(name::AbstractString, artifact_dict::Dict, artifacts_toml::Abstrac
 artifact_hash(name::AbstractString, artifacts_toml::AbstractString; kwargs...) =
     artifact_hash(String(name)::String, String(artifacts_toml)::String; kwargs...)
 select_downloadable_artifacts(artifact_dict::Dict, artifacts_toml::AbstractString; kwargs...) =
-    select_downloadable_artifacts(artifact_dict, String(artifacts_toml)::String, kwargs...)
+    select_downloadable_artifacts(artifact_dict, String(artifacts_toml)::String; kwargs...)
 select_downloadable_artifacts(artifacts_toml::AbstractString; kwargs...) =
-    select_downloadable_artifacts(String(artifacts_toml)::String, kwargs...)
+    select_downloadable_artifacts(String(artifacts_toml)::String; kwargs...)
 find_artifacts_toml(path::AbstractString) =
     find_artifacts_toml(String(path)::String)
 split_artifact_slash(name::AbstractString) =
     split_artifact_slash(String(name)::String)
-artifact_slash_lookup(name::AbstractString, artifact_dict::Dict, artifacts_toml::AbstractString) =
-    artifact_slash_lookup(String(name)::String, artifact_dict, String(artifacts_toml)::String)
+artifact_slash_lookup(name::AbstractString, artifact_dict::Dict, artifacts_toml::AbstractString, platform::Platform) =
+    artifact_slash_lookup(String(name)::String, artifact_dict, String(artifacts_toml)::String, platform)
 
 # Precompilation to reduce latency
 precompile(load_artifacts_toml, (String,))
 precompile(NamedTuple{(:pkg_uuid,)}, (Tuple{Base.UUID},))
 precompile(Core.kwfunc(load_artifacts_toml), (NamedTuple{(:pkg_uuid,), Tuple{Base.UUID}}, typeof(load_artifacts_toml), String))
-precompile(parse_mapping, (String, String, String))
-precompile(parse_mapping, (Dict{String, Any}, String, String))
+precompile(parse_override_target, (Any, String, String))
 precompile(Tuple{typeof(Artifacts.__artifact_str), Module, String, Base.SubString{String}, String, Base.Dict{String, Any}, Base.SHA1, Base.BinaryPlatforms.Platform, Base.Val{Artifacts}})
 end # module Artifacts

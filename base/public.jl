@@ -22,8 +22,27 @@ public
     ImmutableDict,
     OneTo,
     Pairs,
+    SignalCondition,
     LogRange,
     UUID,
+
+# signals
+    SIGHUP,
+    SIGINT,
+    SIGQUIT,
+    SIGKILL,
+    SIGUSR1,
+    SIGUSR2,
+    SIGPIPE,
+    SIGALRM,
+    SIGTERM,
+    SIGCHLD,
+    SIGCONT,
+    SIGWINCH,
+    SIGINFO,
+    sigrtmin,
+    sigrtmax,
+    signal_name,
 
 # Semaphores
     Semaphore,
@@ -35,6 +54,8 @@ public
     has_offset_axes,
     require_one_based_indexing,
     memoryindex,
+    unsetindex!,
+    unsetindex_atomic!,
 
 # collections
     IteratorEltype,
@@ -53,11 +74,13 @@ public
     DL_LOAD_PATH,
     load_path,
     active_project,
+    active_manifest,
 
 # Reflection and introspection
     get_extension,
     isambiguous,
     isexpr,
+    isfieldatomic,
     isidentifier,
     issingletontype,
     identify_package,
@@ -68,6 +91,7 @@ public
     isexported,
     ispublic,
     remove_linenums!,
+    generating_output,
 
 # AST handling
     IR,
@@ -85,6 +109,9 @@ public
     uabs,
     mul_hi,
 
+# Numbers
+    decompose,
+
 # C interface
     cconvert,
     unsafe_convert,
@@ -96,8 +123,11 @@ public
 # Macros
     @assume_effects,
     @constprop,
+    @cpu_supports,
     @locals,
     @propagate_inbounds,
+    @__doc__,
+    @nospecializeinfer,
 
 # External processes
     shell_escape,
@@ -109,6 +139,13 @@ public
 
 # Strings
     escape_raw_string,
+    raw_substring,
+    unannotate,
+
+# Chars
+    ismalformed,
+    isoverlong,
+    show_invalid,
 
 # IO
     # types
@@ -126,9 +163,13 @@ public
 # filesystem operations
     rename,
 
+# promotion
+    promote_typejoin,
+
 # misc
     notnothing,
     runtests,
     text_colors,
     depwarn,
+    blackbox,
     donotdelete

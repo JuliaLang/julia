@@ -4,16 +4,20 @@ module GMP
 
 export BigInt
 
-import .Base: *, +, -, /, <, <<, >>, >>>, <=, ==, >, >=, ^, (~), (&), (|), xor, nand, nor,
+import .Base: *, *%, +, +%, -, -%, /, <, <<, >>, >>>, <=, ==, >, >=, ^, ~, &, |, xor,
              binomial, cmp, convert, div, divrem, factorial, cld, fld, gcd, gcdx, lcm, mod,
              ndigits, promote_rule, rem, show, isqrt, string, powermod, sum, prod,
              trailing_zeros, trailing_ones, count_ones, count_zeros, tryparse_internal,
-             bin, oct, dec, hex, isequal, invmod, _prevpow2, _nextpow2, ndigits0zpb,
-             widen, signed, unsafe_trunc, trunc, iszero, isone, big, flipsign, signbit,
-             sign, isodd, iseven, digits!, hash, hash_integer, top_set_bit,
-             ispositive, isnegative, clamp, unsafe_takestring
+             invmod, _prevpow2, _nextpow2, ndigits0zpb,
+             widen, signed, unsafe_trunc, iszero, isone, big, flipsign, signbit,
+             sign, isodd, iseven, digits!, hash, hash_integer, top_set_bit, exponent,
+             ispositive, isnegative, clamp
 
 import Core: Signed, Float16, Float32, Float64
+
+using .Base: IEEEFloat, uinttype, exponent_bias, exponent_max, significand_mask, ieee754_representation
+using .Base.Rounding: rounds_to_nearest, rounds_away_from_zero, tie_breaker_is_to_even,
+    tie_breaker_rounds_away_from_zero
 
 if Clong == Int32
     const ClongMax = Union{Int8, Int16, Int32}
@@ -24,18 +28,74 @@ else
 end
 const CdoubleMax = Union{Float16, Float32, Float64}
 
-if Sys.iswindows()
-    const libgmp = "libgmp-10.dll"
-elseif Sys.isapple()
-    const libgmp = "@rpath/libgmp.10.dylib"
-else
-    const libgmp = "libgmp.so.10"
-end
+import .Base.Libc.Libdl: LazyLibrary, LazyLibraryCallback, BundledLazyLibraryPath
+
+# Sets up GMP when `libgmp` is first loaded
+struct GMPOnLoad <: LazyLibraryCallback end
+
+# Needed by GMP and MPFR on Windows
+const libgcc_s = LazyLibrary(
+    BundledLazyLibraryPath(Sys.ARCH === :x86_64 ? "libgcc_s_seh-1.dll" : "libgcc_s_sjlj-1.dll"))
+
+const libgmp = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libgmp-10.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libgmp.10.dylib")
+    else
+        BundledLazyLibraryPath("libgmp.so.10")
+    end,
+    dependencies = if Sys.iswindows() && Sys.WORD_SIZE == 32
+        LazyLibrary[libgcc_s]
+    else
+        LazyLibrary[]
+    end,
+    on_load_callback = GMPOnLoad()
+)
 
 _version() = unsafe_string(unsafe_load(cglobal((:__gmp_version, libgmp), Ptr{Cchar})))
 version() = VersionNumber(_version())
 major_version() = _version()[1]
 bits_per_limb() = Int(unsafe_load(cglobal((:__gmp_bits_per_limb, libgmp), Cint)))
+
+"""
+    ALLOC_OVERFLOW_FUNCTION
+
+A reference that holds a boolean, if true, indicating julia is linked with a patched GMP that
+does not abort on huge allocation and throws OutOfMemoryError instead.
+"""
+const ALLOC_OVERFLOW_FUNCTION = Ref(false)
+
+function (::GMPOnLoad)()
+    try
+        # While Julia is built, the first load is what defines the version constants below
+        if @isdefined(BITS_PER_LIMB) && (major_version() != MAJOR_VERSION || bits_per_limb() != BITS_PER_LIMB)
+            msg = """The dynamically loaded GMP library (v\"$(version())\" with __gmp_bits_per_limb == $(bits_per_limb()))
+                     does not correspond to the compile time version (v\"$VERSION\" with __gmp_bits_per_limb == $BITS_PER_LIMB).
+                     Please rebuild Julia."""
+            bits_per_limb() != BITS_PER_LIMB ? @error(msg) : @warn(msg)
+        end
+
+        @ccall libgmp.__gmp_set_memory_functions(
+            cglobal(:jl_gc_counted_malloc)::Ptr{Cvoid},
+            cglobal(:jl_gc_counted_realloc_with_old_size)::Ptr{Cvoid},
+            cglobal(:jl_gc_counted_free_with_size)::Ptr{Cvoid})::Cvoid
+    catch ex
+        Base.showerror_nostdio(ex, "WARNING: Error during initialization of module GMP")
+    end
+    # This only works with a patched version of GMP, ignore otherwise
+    try
+        @ccall libgmp.__gmp_set_alloc_overflow_function(
+            cglobal(:jl_throw_out_of_memory_error)::Ptr{Cvoid})::Cvoid
+        ALLOC_OVERFLOW_FUNCTION[] = true
+    catch ex
+        # ErrorException("ccall: could not find function...")
+        if typeof(ex) != ErrorException
+            rethrow()
+        end
+    end
+    return nothing
+end
 
 const VERSION = version()
 const MAJOR_VERSION = major_version()
@@ -97,45 +157,9 @@ julia> BigInt(10)^19
 """
 BigInt(x)
 
-"""
-    ALLOC_OVERFLOW_FUNCTION
-
-A reference that holds a boolean, if true, indicating julia is linked with a patched GMP that
-does not abort on huge allocation and throws OutOfMemoryError instead.
-"""
-const ALLOC_OVERFLOW_FUNCTION = Ref(false)
-
 function __init__()
-    try
-        if major_version() != MAJOR_VERSION || bits_per_limb() != BITS_PER_LIMB
-            msg = """The dynamically loaded GMP library (v\"$(version())\" with __gmp_bits_per_limb == $(bits_per_limb()))
-                     does not correspond to the compile time version (v\"$VERSION\" with __gmp_bits_per_limb == $BITS_PER_LIMB).
-                     Please rebuild Julia."""
-            bits_per_limb() != BITS_PER_LIMB ? @error(msg) : @warn(msg)
-        end
-
-        ccall((:__gmp_set_memory_functions, libgmp), Cvoid,
-              (Ptr{Cvoid},Ptr{Cvoid},Ptr{Cvoid}),
-              cglobal(:jl_gc_counted_malloc),
-              cglobal(:jl_gc_counted_realloc_with_old_size),
-              cglobal(:jl_gc_counted_free_with_size))
-        ZERO.alloc, ZERO.size, ZERO.d = 0, 0, C_NULL
-        ONE.alloc, ONE.size, ONE.d = 1, 1, pointer(_ONE)
-    catch ex
-        Base.showerror_nostdio(ex, "WARNING: Error during initialization of module GMP")
-    end
-    # This only works with a patched version of GMP, ignore otherwise
-    try
-        ccall((:__gmp_set_alloc_overflow_function, libgmp), Cvoid,
-              (Ptr{Cvoid},),
-              cglobal(:jl_throw_out_of_memory_error))
-        ALLOC_OVERFLOW_FUNCTION[] = true
-    catch ex
-        # ErrorException("ccall: could not find function...")
-        if typeof(ex) != ErrorException
-            rethrow()
-        end
-    end
+    ZERO.alloc, ZERO.size, ZERO.d = 0, 0, C_NULL
+    ONE.alloc, ONE.size, ONE.d = 1, 1, pointer(_ONE)
 end
 
 
@@ -151,15 +175,17 @@ using ..GMP: BigInt, Limb, BITS_PER_LIMB, libgmp
 const mpz_t = Ref{BigInt}
 const bitcnt_t = Culong
 
-gmpz(op::Symbol) = Expr(:tuple, QuoteNode(Symbol(:__gmpz_, op)), GlobalRef(MPZ, :libgmp))
+# Calls that may take time proportional to their operands are `gc_safe`, so that a collection
+# does not wait for them; constant-time ones skip the GC state transitions.
+gmpz(op::Symbol) = Expr(:., GlobalRef(MPZ, :libgmp), QuoteNode(Symbol(:__gmpz_, op)))
 
-init!(x::BigInt) = (ccall((:__gmpz_init, libgmp), Cvoid, (mpz_t,), x); x)
-init2!(x::BigInt, a) = (ccall((:__gmpz_init2, libgmp), Cvoid, (mpz_t, bitcnt_t), x, a); x)
+init!(x::BigInt) = (@ccall libgmp.__gmpz_init(x::mpz_t)::Cvoid; x)
+init2!(x::BigInt, a) = (@ccall libgmp.__gmpz_init2(x::mpz_t, a::bitcnt_t)::Cvoid; x)
 
-realloc2!(x, a) = (ccall((:__gmpz_realloc2, libgmp), Cvoid, (mpz_t, bitcnt_t), x, a); x)
+realloc2!(x, a) = (@ccall gc_safe=true libgmp.__gmpz_realloc2(x::mpz_t, a::bitcnt_t)::Cvoid; x)
 realloc2(a) = realloc2!(BigInt(), a)
 
-sizeinbase(a::BigInt, b) = Int(ccall((:__gmpz_sizeinbase, libgmp), Csize_t, (mpz_t, Cint), a, b))
+sizeinbase(a::BigInt, b) = Int(@ccall libgmp.__gmpz_sizeinbase(a::mpz_t, b::Cint)::Csize_t)
 
 for (op, nbits) in (:add => :(BITS_PER_LIMB*(1 + max(abs(a.size), abs(b.size)))),
                     :sub => :(BITS_PER_LIMB*(1 + max(abs(a.size), abs(b.size)))),
@@ -168,90 +194,90 @@ for (op, nbits) in (:add => :(BITS_PER_LIMB*(1 + max(abs(a.size), abs(b.size))))
                     :gcd => 0, :lcm => 0, :and => 0, :ior => 0, :xor => 0)
     op! = Symbol(op, :!)
     @eval begin
-        $op!(x::BigInt, a::BigInt, b::BigInt) = (ccall($(gmpz(op)), Cvoid, (mpz_t, mpz_t, mpz_t), x, a, b); x)
+        $op!(x::BigInt, a::BigInt, b::BigInt) = (@ccall gc_safe=true $(gmpz(op))(x::mpz_t, a::mpz_t, b::mpz_t)::Cvoid; x)
         $op(a::BigInt, b::BigInt) = $op!(BigInt(nbits=$nbits), a, b)
         $op!(x::BigInt, b::BigInt) = $op!(x, x, b)
     end
 end
 
 invert!(x::BigInt, a::BigInt, b::BigInt) =
-    ccall((:__gmpz_invert, libgmp), Cint, (mpz_t, mpz_t, mpz_t), x, a, b)
+    @ccall gc_safe=true libgmp.__gmpz_invert(x::mpz_t, a::mpz_t, b::mpz_t)::Cint
 invert!(x::BigInt, b::BigInt) = invert!(x, x, b)
 invert(a::BigInt, b::BigInt) = (ret=BigInt(); invert!(ret, a, b); ret)
 
 for op in (:add_ui, :sub_ui, :mul_ui, :mul_2exp, :fdiv_q_2exp, :pow_ui, :bin_ui)
     op! = Symbol(op, :!)
     @eval begin
-        $op!(x::BigInt, a::BigInt, b) = (ccall($(gmpz(op)), Cvoid, (mpz_t, mpz_t, Culong), x, a, b); x)
+        $op!(x::BigInt, a::BigInt, b) = (@ccall gc_safe=true $(gmpz(op))(x::mpz_t, a::mpz_t, b::Culong)::Cvoid; x)
         $op(a::BigInt, b) = $op!(BigInt(), a, b)
         $op!(x::BigInt, b) = $op!(x, x, b)
     end
 end
 
-ui_sub!(x::BigInt, a, b::BigInt) = (ccall((:__gmpz_ui_sub, libgmp), Cvoid, (mpz_t, Culong, mpz_t), x, a, b); x)
+ui_sub!(x::BigInt, a, b::BigInt) = (@ccall gc_safe=true libgmp.__gmpz_ui_sub(x::mpz_t, a::Culong, b::mpz_t)::Cvoid; x)
 ui_sub(a, b::BigInt) = ui_sub!(BigInt(), a, b)
 
 for op in (:scan1, :scan0)
     # when there is no meaningful answer, ccall returns typemax(Culong), where Culong can
     # be UInt32 (Windows) or UInt64; we return -1 in this case for all architectures
-    @eval $op(a::BigInt, b) = Int(signed(ccall($(gmpz(op)), Culong, (mpz_t, Culong), a, b)))
+    @eval $op(a::BigInt, b) = Int(signed(@ccall gc_safe=true $(gmpz(op))(a::mpz_t, b::Culong)::Culong))
 end
 
-mul_si!(x::BigInt, a::BigInt, b) = (ccall((:__gmpz_mul_si, libgmp), Cvoid, (mpz_t, mpz_t, Clong), x, a, b); x)
+mul_si!(x::BigInt, a::BigInt, b) = (@ccall gc_safe=true libgmp.__gmpz_mul_si(x::mpz_t, a::mpz_t, b::Clong)::Cvoid; x)
 mul_si(a::BigInt, b) = mul_si!(BigInt(), a, b)
 mul_si!(x::BigInt, b) = mul_si!(x, x, b)
 
 for op in (:neg, :com, :sqrt, :set)
     op! = Symbol(op, :!)
     @eval begin
-        $op!(x::BigInt, a::BigInt) = (ccall($(gmpz(op)), Cvoid, (mpz_t, mpz_t), x, a); x)
+        $op!(x::BigInt, a::BigInt) = (@ccall gc_safe=true $(gmpz(op))(x::mpz_t, a::mpz_t)::Cvoid; x)
         $op(a::BigInt) = $op!(BigInt(), a)
     end
     op === :set && continue # MPZ.set!(x) would make no sense
     @eval $op!(x::BigInt) = $op!(x, x)
 end
 
-for (op, T) in ((:fac_ui, Culong), (:set_ui, Culong), (:set_si, Clong), (:set_d, Cdouble))
+for (op, T, safe) in ((:fac_ui, Culong, true), (:set_ui, Culong, false), (:set_si, Clong, false), (:set_d, Cdouble, false))
     op! = Symbol(op, :!)
     @eval begin
-        $op!(x::BigInt, a) = (ccall($(gmpz(op)), Cvoid, (mpz_t, $T), x, a); x)
+        $op!(x::BigInt, a) = (@ccall gc_safe=$safe $(gmpz(op))(x::mpz_t, a::$T)::Cvoid; x)
         $op(a) = $op!(BigInt(), a)
     end
 end
 
-popcount(a::BigInt) = Int(signed(ccall((:__gmpz_popcount, libgmp), Culong, (mpz_t,), a)))
+popcount(a::BigInt) = Int(signed(@ccall gc_safe=true libgmp.__gmpz_popcount(a::mpz_t)::Culong))
 
-mpn_popcount(d::Ptr{Limb}, s::Integer) = Int(ccall((:__gmpn_popcount, libgmp), Culong, (Ptr{Limb}, Csize_t), d, s))
+mpn_popcount(d::Ptr{Limb}, s::Integer) = Int(@ccall gc_safe=true libgmp.__gmpn_popcount(d::Ptr{Limb}, s::Csize_t)::Culong)
 mpn_popcount(a::BigInt) = mpn_popcount(a.d, abs(a.size))
 
 function tdiv_qr!(x::BigInt, y::BigInt, a::BigInt, b::BigInt)
-    ccall((:__gmpz_tdiv_qr, libgmp), Cvoid, (mpz_t, mpz_t, mpz_t, mpz_t), x, y, a, b)
+    @ccall gc_safe=true libgmp.__gmpz_tdiv_qr(x::mpz_t, y::mpz_t, a::mpz_t, b::mpz_t)::Cvoid
     x, y
 end
 tdiv_qr(a::BigInt, b::BigInt) = tdiv_qr!(BigInt(), BigInt(), a, b)
 
 powm!(x::BigInt, a::BigInt, b::BigInt, c::BigInt) =
-    (ccall((:__gmpz_powm, libgmp), Cvoid, (mpz_t, mpz_t, mpz_t, mpz_t), x, a, b, c); x)
+    (@ccall gc_safe=true libgmp.__gmpz_powm(x::mpz_t, a::mpz_t, b::mpz_t, c::mpz_t)::Cvoid; x)
 powm(a::BigInt, b::BigInt, c::BigInt) = powm!(BigInt(), a, b, c)
 powm!(x::BigInt, b::BigInt, c::BigInt) = powm!(x, x, b, c)
 
 function gcdext!(x::BigInt, y::BigInt, z::BigInt, a::BigInt, b::BigInt)
-    ccall((:__gmpz_gcdext, libgmp), Cvoid, (mpz_t, mpz_t, mpz_t, mpz_t, mpz_t), x, y, z, a, b)
+    @ccall gc_safe=true libgmp.__gmpz_gcdext(x::mpz_t, y::mpz_t, z::mpz_t, a::mpz_t, b::mpz_t)::Cvoid
     x, y, z
 end
 gcdext(a::BigInt, b::BigInt) = gcdext!(BigInt(), BigInt(), BigInt(), a, b)
 
-cmp(a::BigInt, b::BigInt) = Int(ccall((:__gmpz_cmp, libgmp), Cint, (mpz_t, mpz_t), a, b))
-cmp_si(a::BigInt, b) = Int(ccall((:__gmpz_cmp_si, libgmp), Cint, (mpz_t, Clong), a, b))
-cmp_ui(a::BigInt, b) = Int(ccall((:__gmpz_cmp_ui, libgmp), Cint, (mpz_t, Culong), a, b))
-cmp_d(a::BigInt, b) = Int(ccall((:__gmpz_cmp_d, libgmp), Cint, (mpz_t, Cdouble), a, b))
+cmp(a::BigInt, b::BigInt) = Int(@ccall gc_safe=true libgmp.__gmpz_cmp(a::mpz_t, b::mpz_t)::Cint)
+cmp_si(a::BigInt, b) = Int(@ccall libgmp.__gmpz_cmp_si(a::mpz_t, b::Clong)::Cint)
+cmp_ui(a::BigInt, b) = Int(@ccall libgmp.__gmpz_cmp_ui(a::mpz_t, b::Culong)::Cint)
+cmp_d(a::BigInt, b) = Int(@ccall libgmp.__gmpz_cmp_d(a::mpz_t, b::Cdouble)::Cint)
 
-mpn_cmp(a::Ptr{Limb}, b::Ptr{Limb}, c) = ccall((:__gmpn_cmp, libgmp), Cint, (Ptr{Limb}, Ptr{Limb}, Clong), a, b, c)
+mpn_cmp(a::Ptr{Limb}, b::Ptr{Limb}, c) = @ccall gc_safe=true libgmp.__gmpn_cmp(a::Ptr{Limb}, b::Ptr{Limb}, c::Clong)::Cint
 mpn_cmp(a::BigInt, b::BigInt, c) = mpn_cmp(a.d, b.d, c)
 
-get_str!(x, a, b::BigInt) = (ccall((:__gmpz_get_str,libgmp), Ptr{Cchar}, (Ptr{Cchar}, Cint, mpz_t), x, a, b); x)
-set_str!(x::BigInt, a, b) = Int(ccall((:__gmpz_set_str, libgmp), Cint, (mpz_t, Ptr{UInt8}, Cint), x, a, b))
-get_d(a::BigInt) = ccall((:__gmpz_get_d, libgmp), Cdouble, (mpz_t,), a)
+get_str!(x, a, b::BigInt) = (@ccall gc_safe=true libgmp.__gmpz_get_str(x::Ptr{Cchar}, a::Cint, b::mpz_t)::Ptr{Cchar}; x)
+set_str!(x::BigInt, a, b) = Int(@ccall gc_safe=true libgmp.__gmpz_set_str(x::mpz_t, a::Ptr{UInt8}, b::Cint)::Cint)
+get_d(a::BigInt) = @ccall libgmp.__gmpz_get_d(a::mpz_t)::Cdouble
 
 function export!(a::AbstractVector{T}, n::BigInt; order::Integer=-1, nails::Integer=0, endian::Integer=0) where {T<:Base.BitInteger}
     stride(a, 1) == 1 || throw(ArgumentError("a must have stride 1"))
@@ -259,17 +285,17 @@ function export!(a::AbstractVector{T}, n::BigInt; order::Integer=-1, nails::Inte
     length(a) < ndigits && resize!(a, ndigits)
     fill!(a, zero(T))
     count = Ref{Csize_t}()
-    ccall((:__gmpz_export, libgmp), Ptr{T}, (Ptr{T}, Ref{Csize_t}, Cint, Csize_t, Cint, Csize_t, mpz_t),
-        a, count, order, sizeof(T), endian, nails, n)
-    @assert count[] ≤ length(a)
+    @ccall gc_safe=true libgmp.__gmpz_export(
+        a::Ptr{T}, count::Ref{Csize_t}, order::Cint, sizeof(T)::Csize_t, endian::Cint, nails::Csize_t, n::mpz_t)::Ptr{T}
+    @assert count[] ≤ length(a) "count[] > length(a)"
     return a, Int(count[])
 end
 
-limbs_write!(x::BigInt, a) = ccall((:__gmpz_limbs_write, libgmp), Ptr{Limb}, (mpz_t, Clong), x, a)
-limbs_finish!(x::BigInt, a) = ccall((:__gmpz_limbs_finish, libgmp), Cvoid, (mpz_t, Clong), x, a)
+limbs_write!(x::BigInt, a) = @ccall gc_safe=true libgmp.__gmpz_limbs_write(x::mpz_t, a::Clong)::Ptr{Limb}
+limbs_finish!(x::BigInt, a) = @ccall gc_safe=true libgmp.__gmpz_limbs_finish(x::mpz_t, a::Clong)::Cvoid
 
-setbit!(x, a) = (ccall((:__gmpz_setbit, libgmp), Cvoid, (mpz_t, bitcnt_t), x, a); x)
-tstbit(a::BigInt, b) = ccall((:__gmpz_tstbit, libgmp), Cint, (mpz_t, bitcnt_t), a, b) % Bool
+setbit!(x, a) = (@ccall gc_safe=true libgmp.__gmpz_setbit(x::mpz_t, a::bitcnt_t)::Cvoid; x)
+tstbit(a::BigInt, b) = (@ccall gc_safe=true libgmp.__gmpz_tstbit(a::mpz_t, b::bitcnt_t)::Cint) % Bool
 
 end # module MPZ
 
@@ -290,7 +316,11 @@ function tryparse_internal(::Type{BigInt}, s::AbstractString, startpos::Int, end
     # don't make a copy in the common case where we are parsing a whole String
     bstr = startpos == firstindex(s) && endpos == lastindex(s) ? String(s) : String(SubString(s,startpos,endpos))
 
-    sgn, base, i = Base.parseint_preamble(true,Int(base_),bstr,firstindex(bstr),lastindex(bstr))
+    sgn, base, i = Base.parseint_preamble(true,Int(base_),bstr,firstindex(bstr),ncodeunits(bstr))
+    if sgn == 0
+        raise && throw(ArgumentError("input string is empty or only contains whitespace"))
+        return nothing
+    end
     if !(2 <= base <= 62)
         raise && throw(ArgumentError("invalid base: base must be 2 ≤ base ≤ 62, got $base"))
         return nothing
@@ -332,7 +362,7 @@ function BigInt(x::Integer)
     isbits(x) && typemin(Clong) <= x <= typemax(Clong) && return BigInt((x % Clong)::Clong)
     nd = ndigits(x, base=2)
     z = MPZ.realloc2(nd)
-    ux = unsigned(x < 0 ? -x : x)
+    ux = unsigned(x < 0 ? -%(x) : x)
     size = 0
     limbnbits = sizeof(Limb) << 3
     while nd > 0
@@ -388,88 +418,63 @@ function (::Type{T})(x::BigInt) where T<:Base.BitSigned
     end
 end
 
-
-Float64(n::BigInt, ::RoundingMode{:ToZero}) = MPZ.get_d(n)
-
-function (::Type{T})(n::BigInt, ::RoundingMode{:ToZero}) where T<:Union{Float16,Float32}
-    T(Float64(n,RoundToZero),RoundToZero)
-end
-
-function (::Type{T})(n::BigInt, ::RoundingMode{:Down}) where T<:CdoubleMax
-    x = T(n,RoundToZero)
-    x > n ? prevfloat(x) : x
-end
-function (::Type{T})(n::BigInt, ::RoundingMode{:Up}) where T<:CdoubleMax
-    x = T(n,RoundToZero)
-    x < n ? nextfloat(x) : x
-end
-
-function Float64(x::BigInt, ::RoundingMode{:Nearest})
-    x == 0 && return 0.0
+# Correctly rounded conversion to `T` under any rounding mode. The result is computed
+# directly from the limbs of `x` so that only a single rounding step ever happens.
+function (::Type{T})(x::BigInt, r::RoundingMode) where T<:IEEEFloat
     xsize = abs(x.size)
-    if xsize*BITS_PER_LIMB > 1024
-        z = Inf64
-    elseif xsize == 1
-        z = Float64(unsafe_load(x.d))
-    elseif Limb == UInt32 && xsize == 2
-        z = Float64((unsafe_load(x.d, 2) % UInt64) << BITS_PER_LIMB + unsafe_load(x.d))
-    else
-        y1 = unsafe_load(x.d, xsize) % UInt64
-        n = top_set_bit(y1)
-        # load first 54(1 + 52 bits of fraction + 1 for rounding)
-        y = y1 >> (n - (precision(Float64)+1))
-        if Limb == UInt64
-            y += n > precision(Float64) ? 0 : (unsafe_load(x.d, xsize-1) >> (10+n))
-        else
-            y += (unsafe_load(x.d, xsize-1) % UInt64) >> (n-22)
-            y += n > (precision(Float64) - 32) ? 0 : (unsafe_load(x.d, xsize-2) >> (10+n))
-        end
-        y = (y + 1) >> 1 # round, ties up
-        y &= ~UInt64(trailing_zeros(x) == (n-54 + (xsize-1)*BITS_PER_LIMB)) # fix last bit to round to even
-        d = ((n+1021) % UInt64) << 52
-        z = reinterpret(Float64, d+y)
-        z = ldexp(z, (xsize-1)*BITS_PER_LIMB)
+    xsize == 0 && return zero(T)
+    sb = isnegative(x)
+    top = unsafe_load(x.d, xsize)
+    s = top_set_bit(top)
+    nbits = s + (xsize - 1) * BITS_PER_LIMB # abs(x) is in [2^(nbits-1), 2^nbits)
+    if nbits > exponent_max(T) + 1
+        # abs(x) ≥ 2^(exponent_max(T) + 1), which is beyond the finite range of T
+        overflow = rounds_to_nearest(r)::Bool || rounds_away_from_zero(r, sb)::Bool
+        u = overflow ? ieee754_representation(T, sb, Val(:inf)) : ieee754_representation(T, sb, Val(:omega))
+        return reinterpret(T, u)
     end
-    return flipsign(z, x.size)
-end
-
-function Float32(x::BigInt, ::RoundingMode{:Nearest})
-    x == 0 && return 0f0
-    xsize = abs(x.size)
-    if xsize*BITS_PER_LIMB > 128
-        z = Inf32
-    elseif xsize == 1
-        z = Float32(unsafe_load(x.d))
-    else
-        y1 = unsafe_load(x.d, xsize)
-        n = BITS_PER_LIMB - leading_zeros(y1)
-        # load first 25(1 + 23 bits of fraction + 1 for rounding)
-        y = (y1 >> (n - (precision(Float32)+1))) % UInt32
-        y += (n > precision(Float32) ? 0 : unsafe_load(x.d, xsize-1) >> (BITS_PER_LIMB - (25-n))) % UInt32
-        y = (y + one(UInt32)) >> 1 # round, ties up
-        y &= ~UInt32(trailing_zeros(x) == (n-25 + (xsize-1)*BITS_PER_LIMB)) # fix last bit to round to even
-        d = ((n+125) % UInt32) << 23
-        z = reinterpret(Float32, d+y)
-        z = ldexp(z, (xsize-1)*BITS_PER_LIMB)
+    # Left-align the leading bits of abs(x) in the window m, and track whether any lower
+    # bit is set. The window holds at least precision(T) + 1 bits and at least one limb.
+    W = promote_type(Limb, uinttype(T))
+    wbits = 8 * sizeof(W)
+    m = top % W
+    filled = s
+    i = xsize - 1
+    while i > 0 && filled + BITS_PER_LIMB <= wbits
+        m = m << BITS_PER_LIMB | unsafe_load(x.d, i)
+        filled += BITS_PER_LIMB
+        i -= 1
     end
-    return flipsign(z, x.size)
-end
-
-function Float16(x::BigInt, ::RoundingMode{:Nearest})
-    x == 0 && return Float16(0.0)
-    y1 = unsafe_load(x.d)
-    n = BITS_PER_LIMB - leading_zeros(y1)
-    if n > 16 || abs(x.size) > 1
-        z = Inf16
-    else
-        # load first 12(1 + 10 bits for fraction + 1 for rounding)
-        y = (y1 >> (n - (precision(Float16)+1))) % UInt16
-        y = (y + one(UInt16)) >> 1 # round, ties up
-        y &= ~UInt16(trailing_zeros(x) == (n-12)) # fix last bit to round to even
-        d = ((n+13) % UInt16) << 10
-        z = reinterpret(Float16, d+y)
+    sticky = false
+    if i > 0 && filled < wbits
+        l = unsafe_load(x.d, i)
+        k = wbits - filled
+        m = m << k | l >> (BITS_PER_LIMB - k)
+        sticky = l << k != 0
+        filled = wbits
+        i -= 1
     end
-    return flipsign(z, x.size)
+    while !sticky && i > 0
+        sticky = unsafe_load(x.d, i) != 0
+        i -= 1
+    end
+    m <<= wbits - filled
+    # round the leading precision(T) bits of m, using the bits below them
+    p = precision(T)
+    q = m >> (wbits - p)
+    rest = m << p
+    round_bit = rest >> (wbits - 1) != 0
+    sticky |= rest << 1 != 0
+    incr = if rounds_to_nearest(r)
+        tie_up = tie_breaker_is_to_even(r) ? isodd(q) : tie_breaker_rounds_away_from_zero(r, sb)
+        round_bit & (sticky | tie_up)
+    else
+        rounds_away_from_zero(r, sb)::Bool & (round_bit | sticky)
+    end
+    # a carry out of the significand correctly bumps the exponent, possibly up to infinity
+    signif = q % uinttype(T) & significand_mask(T)
+    u = ieee754_representation(T, sb, nbits - 1 + exponent_bias(T), signif) + incr
+    return reinterpret(T, u)
 end
 
 Float64(n::BigInt) = Float64(n, RoundNearest)
@@ -484,6 +489,12 @@ promote_rule(::Type{BigInt}, ::Type{<:Integer}) = BigInt
 Convert a number to a maximum precision representation (typically [`BigInt`](@ref) or
 `BigFloat`). See [`BigFloat`](@ref BigFloat(::Any, rounding::RoundingMode)) for
 information about some pitfalls with floating-point numbers.
+
+!!! note "big(x::BigFloat)"
+    Unlike `BigFloat(x)`, `big(x)` is a no-op when `x` is already a `BigFloat`,
+    ie. when doing `x = big(x)`, the precision of `x` remains unchanged even if the
+    current `BigFloat` precision is different.
+    ```
 """
 function big end
 
@@ -494,6 +505,7 @@ big(n::Integer) = convert(BigInt, n)
 
 # Binary ops
 for (fJ, fC) in ((:+, :add), (:-,:sub), (:*, :mul),
+                 (:+%, :add), (:-%,:sub), (:*%, :mul),
                  (:mod, :fdiv_r), (:rem, :tdiv_r),
                  (:gcd, :gcd), (:lcm, :lcm),
                  (:&, :and), (:|, :ior), (:xor, :xor))
@@ -530,7 +542,7 @@ function invmod(x::BigInt, y::BigInt)
     if y < 0
         MPZ.add!(z, y)
     end
-    # The postcondition is: mod(z * x, y) == mod(big(1), m) && div(z, y) == 0
+    # The postcondition is: mod(z * x, y) == mod(big(1), y) && div(z, y) == 0
     return z
 end
 
@@ -552,10 +564,10 @@ end
 -(x::BigInt, c::CulongMax) = MPZ.sub_ui(x, c)
 -(c::CulongMax, x::BigInt) = MPZ.ui_sub(c, x)
 
-+(x::BigInt, c::ClongMax) = c < 0 ? -(x, -(c % Culong)) : x + convert(Culong, c)
-+(c::ClongMax, x::BigInt) = c < 0 ? -(x, -(c % Culong)) : x + convert(Culong, c)
--(x::BigInt, c::ClongMax) = c < 0 ? +(x, -(c % Culong)) : -(x, convert(Culong, c))
--(c::ClongMax, x::BigInt) = c < 0 ? -(x + -(c % Culong)) : -(convert(Culong, c), x)
++(x::BigInt, c::ClongMax) = c < 0 ? -(x, -%(c % Culong)) : x + convert(Culong, c)
++(c::ClongMax, x::BigInt) = c < 0 ? -(x, -%(c % Culong)) : x + convert(Culong, c)
+-(x::BigInt, c::ClongMax) = c < 0 ? +(x, -%(c % Culong)) : -(x, convert(Culong, c))
+-(c::ClongMax, x::BigInt) = c < 0 ? -(x + -%(c % Culong)) : -(convert(Culong, c), x)
 
 *(x::BigInt, c::CulongMax) = MPZ.mul_ui(x, c)
 *(c::CulongMax, x::BigInt) = x * c
@@ -567,6 +579,7 @@ end
 
 # unary ops
 (-)(x::BigInt) = MPZ.neg(x)
+(-%)(x::BigInt) = MPZ.neg(x)
 (~)(x::BigInt) = MPZ.com(x)
 
 <<(x::BigInt, c::UInt) = c == 0 ? x : MPZ.mul_2exp(x, c)
@@ -605,13 +618,15 @@ Number of ones in the binary representation of abs(x).
 """
 count_ones_abs(x::BigInt) = iszero(x) ? 0 : MPZ.mpn_popcount(x)
 
-# all uses of _bit_magnitude MUST ensure at callsite that `x` is strictly positive, otherwise it is UB
-_bit_magnitude(x::BigInt) = x.size * sizeof(Limb) << 3 - leading_zeros(GC.@preserve x unsafe_load(x.d, x.size))
+# all uses of _bit_magnitude MUST ensure at callsite that `x` is nonzero, otherwise it is UB
+function _bit_magnitude(x::BigInt)
+    n = abs(x.size)
+    return n * sizeof(Limb) << 3 - leading_zeros(GC.@preserve x unsafe_load(x.d, n))
+end
 
 function exponent(x::BigInt)
     iszero(x) && throw(DomainError(x, "cannot be zero"))
-    ux = abs(x)
-    return _bit_magnitude(ux) - 1
+    return _bit_magnitude(x) - 1
 end
 
 function top_set_bit(x::BigInt)
@@ -632,7 +647,10 @@ cmp(x::Integer, y::BigInt) = -cmp(y, x)
 cmp(x::BigInt, y::CdoubleMax) = isnan(y) ? -1 : sign(MPZ.cmp_d(x, y))
 cmp(x::CdoubleMax, y::BigInt) = -cmp(y, x)
 
-isqrt(x::BigInt) = MPZ.sqrt(x)
+function isqrt(x::BigInt)
+    isnegative(x) && throw(DomainError(x, "isqrt requires a nonnegative integer."))
+    return MPZ.sqrt(x)
+end
 
 ^(x::BigInt, y::Culong) = MPZ.pow_ui(x, y)
 
@@ -766,13 +784,17 @@ function string(n::BigInt; base::Integer = 10, pad::Integer = 1)
     iszero(n) && pad < 1 && return ""
     nd1 = ndigits(n, base=base)
     nd  = max(nd1, pad)
-    sv  = Base.StringMemory(nd + isnegative(n))
-    GC.@preserve sv MPZ.get_str!(pointer(sv) + nd - nd1, base, n)
-    @inbounds for i = (1:nd-nd1) .+ isnegative(n)
-        sv[i] = '0' % UInt8
+    str = Base._string_n(nd + isnegative(n))
+    GC.@preserve str begin
+        p = pointer(str)
+        MPZ.get_str!(p + nd - nd1, base, n)
+        pad_len = nd - nd1
+        if pad_len > 0
+            Base.memset(p + isnegative(n), UInt8('0'), pad_len)
+        end
+        isnegative(n) && unsafe_store!(p, UInt8('-'))
     end
-    isnegative(n) && (sv[1] = '-' % UInt8)
-    unsafe_takestring(sv)
+    return str
 end
 
 function digits!(a::AbstractVector{T}, n::BigInt; base::Integer = 10) where {T<:Integer}
@@ -812,7 +834,7 @@ function ndigits0zpb(x::BigInt, b::Integer)
         # non-base 2 mpz_sizeinbase might return an answer 1 too big
         # use property that log(b, x) < ndigits(x, base=b) <= log(b, x) + 1
         n = MPZ.sizeinbase(x, 2)
-        lb = log2(b) # assumed accurate to <1ulp (true for openlibm)
+        lb = log2(b) # assumed accurate to <1ulp
         q,r = divrem(n,lb)
         iq = Int(q)
         maxerr = q*eps(lb) # maximum error in remainder
@@ -853,16 +875,12 @@ Base.checked_pow(x::BigInt, p::BigInt) = x^p
 
 Base.deepcopy_internal(x::BigInt, stackdict::IdDict) = get!(() -> MPZ.set(x), stackdict, x)::BigInt
 
-## streamlined hashing for BigInt, by avoiding allocation from shifts ##
-
-Base._hash_shl!(x::BigInt, n) = MPZ.mul_2exp!(x, n)
-
 if Limb === UInt64 === UInt
     # On 64 bit systems we can define
     # an optimized version for BigInt of hash_integer (used e.g. for Rational{BigInt}),
     # and of hash
 
-    using .Base: HASH_SECRET, hash_bytes, hash_finalizer
+    using .Base: HASH_SECRET, hash_bytes
 
     # UnsafeLimbView provides a safe iterator interface to BigInt limb data
     struct UnsafeLimbView <: AbstractVector{UInt8}
@@ -917,7 +935,7 @@ if Limb === UInt64 === UInt
                 return hash(unsafe_load(ptr), h)
             elseif sz == -1
                 limb = unsafe_load(ptr)
-                limb <= typemin(Int) % UInt && return hash(-(limb % Int), h)
+                limb <= typemin(Int) % UInt && return hash(-%(limb % Int), h)
             end
             pow = trailing_zeros(x)
             nd = Base.ndigits0z(x, 2)
@@ -955,7 +973,7 @@ module MPQ
 import .Base: unsafe_rational, __throw_rational_argerror_zero
 import ..GMP: BigInt, MPZ, Limb, libgmp
 
-gmpq(op::Symbol) = Expr(:tuple, QuoteNode(Symbol(:__gmpq_, op)), GlobalRef(MPZ, :libgmp))
+gmpq(op::Symbol) = Expr(:., GlobalRef(MPZ, :libgmp), QuoteNode(Symbol(:__gmpq_, op)))
 
 mutable struct _MPQ
     num_alloc::Cint
@@ -976,6 +994,15 @@ _MPQ(x::BigInt,y::BigInt) = _MPQ(x.alloc, x.size, x.d,
 _MPQ() = _MPQ(BigInt(), BigInt())
 _MPQ(x::Rational{BigInt}) = _MPQ(x.num, x.den)
 
+# GMP allows aliasing only via the same mpq_t, so copy BigInts `x` shares with the output (e.g. `x = inv(z)`)
+function _MPQ(zq::_MPQ, x::Rational{BigInt})
+    z = zq.rat
+    x === z && return zq
+    num = x.num === z.num || x.num === z.den ? MPZ.set(x.num) : x.num
+    den = x.den === z.num || x.den === z.den ? MPZ.set(x.den) : x.den
+    return _MPQ(num, den)
+end
+
 function sync_rational!(xq::_MPQ)
     xq.rat.num.alloc = xq.num_alloc
     xq.rat.num.size  = xq.num_size
@@ -992,20 +1019,20 @@ function Rational{BigInt}(num::BigInt, den::BigInt)
         return set_si(flipsign(1, num), 0)
     end
     xq = _MPQ(MPZ.set(num), MPZ.set(den))
-    ccall((:__gmpq_canonicalize, libgmp), Cvoid, (mpq_t,), xq)
+    @ccall gc_safe=true libgmp.__gmpq_canonicalize(xq::mpq_t)::Cvoid
     return sync_rational!(xq)
 end
 
 # define set, set_ui, set_si, set_z, and their inplace versions
 function set!(z::Rational{BigInt}, x::Rational{BigInt})
     zq = _MPQ(z)
-    ccall((:__gmpq_set, libgmp), Cvoid, (mpq_t, mpq_t), zq, _MPQ(x))
+    @ccall gc_safe=true libgmp.__gmpq_set(zq::mpq_t, _MPQ(zq, x)::mpq_t)::Cvoid
     return sync_rational!(zq)
 end
 
 function set_z!(z::Rational{BigInt}, x::BigInt)
     zq = _MPQ(z)
-    ccall((:__gmpq_set_z, libgmp), Cvoid, (mpq_t, MPZ.mpz_t), zq, x)
+    @ccall gc_safe=true libgmp.__gmpq_set_z(zq::mpq_t, x::MPZ.mpz_t)::Cvoid
     return sync_rational!(zq)
 end
 
@@ -1021,7 +1048,7 @@ for (op, T1, T2) in ((:set_ui, Culong, Culong), (:set_si, Clong, Culong))
     @eval begin
         function $op!(z::Rational{BigInt}, a, b)
             zq = _MPQ(z)
-            ccall($(gmpq(op)), Cvoid, (mpq_t, $T1, $T2), zq, a, b)
+            @ccall gc_safe=true $(gmpq(op))(zq::mpq_t, a::$T1, b::$T2)::Cvoid
             return sync_rational!(zq)
         end
         $op(a, b) = $op!(unsafe_rational(BigInt(), BigInt()), a, b)
@@ -1037,8 +1064,8 @@ function add!(z::Rational{BigInt}, x::Rational{BigInt}, y::Rational{BigInt})
         return set!(z, iszero(x.den) ? x : y)
     end
     zq = _MPQ(z)
-    ccall((:__gmpq_add, libgmp), Cvoid,
-          (mpq_t,mpq_t,mpq_t), zq, _MPQ(x), _MPQ(y))
+    @ccall gc_safe=true libgmp.__gmpq_add(
+        zq::mpq_t, _MPQ(zq, x)::mpq_t, _MPQ(zq, y)::mpq_t)::Cvoid
     return sync_rational!(zq)
 end
 
@@ -1051,8 +1078,8 @@ function sub!(z::Rational{BigInt}, x::Rational{BigInt}, y::Rational{BigInt})
         return set_si!(z, flipsign(-1, y.num), 0)
     end
     zq = _MPQ(z)
-    ccall((:__gmpq_sub, libgmp), Cvoid,
-          (mpq_t,mpq_t,mpq_t), zq, _MPQ(x), _MPQ(y))
+    @ccall gc_safe=true libgmp.__gmpq_sub(
+        zq::mpq_t, _MPQ(zq, x)::mpq_t, _MPQ(zq, y)::mpq_t)::Cvoid
     return sync_rational!(zq)
 end
 
@@ -1064,8 +1091,8 @@ function mul!(z::Rational{BigInt}, x::Rational{BigInt}, y::Rational{BigInt})
         return set_si!(z, ifelse(xor(isnegative(x.num), isnegative(y.num)), -1, 1), 0)
     end
     zq = _MPQ(z)
-    ccall((:__gmpq_mul, libgmp), Cvoid,
-          (mpq_t,mpq_t,mpq_t), zq, _MPQ(x), _MPQ(y))
+    @ccall gc_safe=true libgmp.__gmpq_mul(
+        zq::mpq_t, _MPQ(zq, x)::mpq_t, _MPQ(zq, y)::mpq_t)::Cvoid
     return sync_rational!(zq)
 end
 
@@ -1085,8 +1112,8 @@ function div!(z::Rational{BigInt}, x::Rational{BigInt}, y::Rational{BigInt})
         return set_si!(z, flipsign(1, x.num), 0)
     end
     zq = _MPQ(z)
-    ccall((:__gmpq_div, libgmp), Cvoid,
-          (mpq_t,mpq_t,mpq_t), zq, _MPQ(x), _MPQ(y))
+    @ccall gc_safe=true libgmp.__gmpq_div(
+        zq::mpq_t, _MPQ(zq, x)::mpq_t, _MPQ(zq, y)::mpq_t)::Cvoid
     return sync_rational!(zq)
 end
 
@@ -1099,7 +1126,12 @@ for (fJ, fC) in ((:+, :add), (:-, :sub), (:*, :mul), (://, :div))
 end
 
 function Base.cmp(x::Rational{BigInt}, y::Rational{BigInt})
-    Int(ccall((:__gmpq_cmp, libgmp), Cint, (mpq_t, mpq_t), _MPQ(x), _MPQ(y)))
+    if iszero(x.den) || iszero(y.den)
+        iszero(y.den) || return flipsign(1, x.num)
+        iszero(x.den) || return flipsign(-1, y.num)
+        return cmp(isnegative(y.num), isnegative(x.num))
+    end
+    sign(Int(@ccall gc_safe=true libgmp.__gmpq_cmp(_MPQ(x)::mpq_t, _MPQ(y)::mpq_t)::Cint))
 end
 
 end # MPQ module

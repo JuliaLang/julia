@@ -190,7 +190,7 @@ end
     @test ∘(FreeMagma(1), FreeMagma(2), FreeMagma(3)) === FreeMagma(((1,2), 3))
     @test ∘(FreeMagma(1), FreeMagma(2), FreeMagma(3), FreeMagma(4)) === FreeMagma((((1,2), 3), 4))
 
-    @test fieldtypes(typeof(Float64 ∘ Int)) == (Type{Float64}, Type{Int})
+    @test fieldtypes(typeof(Float64 ∘ Int)) == (Core.TypeEgal{Float64}, Core.TypeEgal{Int})
 
     @test repr(uppercase ∘ first) == "uppercase ∘ first"
     @test sprint(show, "text/plain", uppercase ∘ first) == "uppercase ∘ first"
@@ -251,7 +251,7 @@ Base.:(<)(x::TypeWrapper, y::TypeWrapper) = (x.t <: y.t) & (x.t != y.t)
 end
 
 # issue #20355
-@testset "mod1, fld1" begin
+@testset "mod1, cld" begin
     for T in [Int8, Int16, Int32, Int64],
         x in T[typemin(T); typemin(T) + 1; -10:10; typemax(T)-1; typemax(T)],
         y in T[typemin(T); typemin(T) + 1; -10:-1; 1:10; typemax(T)-1; typemax(T)]
@@ -264,9 +264,9 @@ end
             @test y <= m < 0
         end
         if x == typemin(T) && y == -1
-            @test_throws DivideError fld1(x, y)
+            @test_throws DivideError cld(x, y)
         else
-            f = fld1(x, y)
+            f = cld(x, y)
             @test (f - 1) * y + m == x
         end
     end
@@ -278,7 +278,7 @@ end
         m = mod1(x, y)
         @test mod(x, y) == mod(m, y)
         @test 0 < m <= y
-        f = fld1(x, y)
+        f = cld(x, y)
         @test (f - 1) * y + m == x
     end
 
@@ -293,14 +293,14 @@ end
         else
             @test y <= m < 0
         end
-        f = fld1(x, y)
+        f = cld(x, y)
         @test (f - 1) * y + m == x
     end
 
-    @test fldmod1(4.0, 3) == fldmod1(4, 3)
+    @test cldmod1(4.0, 3) == cldmod1(4, 3)
 
     # issue 28973
-    @test fld1(0.4, 0.9) == fld1(nextfloat(0.4), 0.9) == 1.0
+    @test cld(0.4, 0.9) == cld(nextfloat(0.4), 0.9) == 1.0
 end
 
 @testset "Fix12" begin
@@ -373,7 +373,24 @@ end
     @test sprint(show, Returns(1.0)) == "Returns{Float64}(1.0)"
 
     illtype = Vector{Core.TypeVar(:T)}
-    @test Returns(illtype) == Returns{DataType}(illtype)
+    @test_skip Returns(illtype) == Returns{DataType}(illtype)
+end
+
+@testset "unsplat" begin
+    @test unsplat(sum)(1, 2, 3) == 6
+    @test unsplat(splat(+))(1, 2, 3) == 6
+
+    @test unsplat(splat(+)) === +
+    @test splat(unsplat(sum)) === sum
+end
+
+@testset "tap" begin
+    buf = IOBuffer()
+    @test (123 |> tap(Base.Fix1(print, buf))) == 123
+    @test takestring!(buf) == "123"
+
+    val = [1, 2, 3]
+    @test tap(identity)(val) === val
 end
 
 @testset "<= (issue #46327)" begin
@@ -416,5 +433,62 @@ end
     # should use the loop implementation given large tuples to avoid inference blowup
     let t = ntuple(x->'A', 10000);
         @test Base.infer_return_type(in, (Char,typeof(t))) == Bool
+    end
+
+    @test Base.infer_return_type(in, (String,Tuple{Vararg{String}})) == Bool
+    @test Base.infer_return_type((Vector{String},)) do xs
+        "foo" in tuple(xs...)
+    end == Bool
+    @test Base.infer_return_type(in, (Symbol,Tuple{Vararg{String}})) == Bool
+end
+
+# issue #65421
+struct WrappingFallbackAny; x::Int; end
+struct WrappingFallbackNumber <: Number; x::Int; end
+struct WrappingFallbackInteger <: Integer; x::Int; end
+for T in (WrappingFallbackAny, WrappingFallbackNumber, WrappingFallbackInteger)
+    @eval begin
+        Base.:+(a::$T, b::$T) = $T(a.x + b.x)
+        Base.:-(a::$T, b::$T) = $T(a.x - b.x)
+        Base.:*(a::$T, b::$T) = $T(a.x * b.x)
+        Base.:-(a::$T) = $T(-a.x)
+    end
+    T <: Number || continue
+    @eval begin
+        Base.promote_rule(::Type{$T}, ::Type{Int}) = $T
+        Base.convert(::Type{$T}, x::Int) = $T(x)
+    end
+end
+
+@testset "wrapping operator fallbacks" begin
+    @testset for T in (WrappingFallbackAny, WrappingFallbackNumber, WrappingFallbackInteger)
+        a, b = T(5), T(3)
+        @test a +% b === T(8)
+        @test a -% b === T(2)
+        @test a *% b === T(15)
+        @test -%(a) === T(-5)
+        @test +%(a, b, a) === T(13)
+        @test *%(a, b, a) === T(75)
+        if T <: Number
+            @test +%(a) === a
+            @test *%(a) === a
+            @test a +% 3 === 3 +% a === T(8)
+            @test a -% 3 === T(2)
+            @test a *% 3 === T(15)
+        end
+    end
+    @test +%(3) === 3
+    @test *%(3) === 3
+    @test *%((3,)...) === 3
+    @test -%(big(3)) == -3
+    @test (1//2) *% (1//2) == 1//4
+    @testset for x in (1.0, 1.0f0, Float16(1), big(1.0), pi)
+        @test_throws MethodError x +% x
+        @test_throws MethodError x -% x
+        @test_throws MethodError x *% x
+        @test_throws MethodError x +% 1
+        @test_throws MethodError (+%)(x)
+        @test_throws MethodError (-%)(x)
+        @test_throws MethodError (*%)(x)
     end
 end

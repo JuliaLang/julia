@@ -2,7 +2,7 @@
 EditURL = "https://github.com/JuliaLang/julia/blob/master/stdlib/REPL/docs/src/index.md"
 ```
 
-# The Julia REPL
+# [REPL](@id The-Julia-REPL)
 
 Julia comes with a full-featured interactive command-line REPL (read-eval-print loop) built into
 the `julia` executable. In addition to allowing quick and easy evaluation of Julia statements,
@@ -148,8 +148,8 @@ Help mode can be exited by pressing backspace at the beginning of the line.
 
 ### [Shell mode](@id man-shell-mode)
 
-Just as help mode is useful for quick access to documentation, another common task is to use the
-system shell to execute system commands. Just as `?` entered help mode when at the beginning
+Just as help mode is useful for quick access to documentation, another common task is to
+run system commands. Just as `?` entered help mode when at the beginning
 of the line, a semicolon (`;`) will enter the shell mode. And it can be exited by pressing backspace
 at the beginning of the line.
 
@@ -159,6 +159,38 @@ julia> ; # upon typing ;, the prompt changes (in place) to: shell>
 shell> echo hello
 hello
 ```
+
+A line in shell mode is written in the syntax of Julia's [command literals](@ref
+Running-External-Programs), and it is run the same way on every system: directly, not
+through a system shell such as `sh`. So `$` interpolates Julia values, and shell features
+outside that syntax, such as shell functions or `$(...)` command substitution, are not
+available. Three commands are handled by the REPL itself, since they change the state of the
+Julia process: `cd dir` changes Julia's working directory (`cd -` returns to the previous one),
+`export NAME=value` sets an environment variable that later commands inherit, and `unset NAME`
+removes one. These commands are available only in shell mode: a command literal run with
+[`run`](@ref), such as ``` `cd dir` ```, runs a program with that name like any other command.
+
+Commands can be joined with `&&`, `||` and `;`, as in a shell: `a && b` runs `b` only if `a`
+succeeds, `a || b` runs `b` only if `a` fails, and `a; b` runs both. `&&` and `||` have equal
+precedence and group to the left. Each command is built just before it runs, so it sees the
+effects of the commands before it, such as a `cd`:
+
+```julia-repl
+shell> cd /tmp && pwd
+/tmp
+/tmp
+
+shell> false || echo fallback
+fallback
+```
+
+As in command literals, the characters `#`, `(`, `)` and a single `&` must be quoted:
+shell mode does not support comments, subshells or running commands in the background.
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15, on systems other than Windows, a command without pipes or redirections
+    was run through the shell named by `JULIA_SHELL` or `SHELL`, and `export` and `unset`
+    were not supported.
 !!! note
     For Windows users, Julia's shell mode does not expose windows shell commands.
     Hence, this will fail:
@@ -205,83 +237,111 @@ at the beginning of the line. The prompt for this mode is `pkg>`. It supports it
 entered by pressing `?` at the beginning  of the line of the `pkg>` prompt. The Package manager mode is
 documented in the Pkg manual, available at [https://julialang.github.io/Pkg.jl/v1/](https://julialang.github.io/Pkg.jl/v1/).
 
-### Search modes
+### History searching
 
 In all of the above modes, the executed lines get saved to a history file, which can be searched.
- To initiate an incremental search through the previous history, type `^R` -- the control key
-together with the `r` key. The prompt will change to ```(reverse-i-search)`':```, and as you
-type the search query will appear in the quotes. The most recent result that matches the query
-will dynamically update to the right of the colon as more is typed. To find an older result using
-the same query, simply type `^R` again.
+ To initiate an interactive search through the previous history, type `^R` -- the control key
+together with the `r` key.
 
-Just as `^R` is a reverse search, `^S` is a forward search, with the prompt ```(i-search)`':```.
- The two may be used in conjunction with each other to move through the previous or next matching
-results, respectively.
+You will be presented with an interactive history viewer. As you type your search history will be filtered;
+pressing enter will insert the selected history entry into the REPL. Detailed help for the history
+searcher is available within the REPL with the special queries `?`  and `??`.
 
 All executed commands in the Julia REPL are logged into `~/.julia/logs/repl_history.jl` along with a timestamp of when it was executed
-and the current REPL mode you were in. Search mode queries this log file in order to find the commands which you previously ran.
-This can be disabled at startup by passing the `--history-file=no` flag to Julia.
+and the current REPL mode you were in. The history searcher reads this log file in order to find the commands which you previously ran.
+Multiple REPLs can write to this file at once, and every time you begin a search the newest history is fetched.
+Use of this file can be disabled at startup by passing the `--history-file=no` flag to Julia.
+
+## Terminal integration
+
+The interactive REPL emits OSC 133 semantic prompt markers. Terminals that support these markers
+can identify prompts, input, and output, enabling features such as navigating between prompts and
+selecting a command's output. Unsupported terminals ignore the markers.
+In the VS Code integrated terminal, the REPL also reports the exact command line so that commands
+can be copied together with their output.
+
+Output from background tasks while the REPL is waiting for input is not bracketed by command
+markers, so terminals may associate it with the prompt rather than the command that started the task.
+
+Semantic prompt markers can be disabled in `startup.jl`:
+
+```julia
+atreplinit() do repl
+    repl.options.semantic_prompts = false
+end
+```
 
 ## Key bindings
 
 The Julia REPL makes great use of key bindings. Several control-key bindings were already introduced
-above (`^D` to exit, `^R` and `^S` for searching), but there are many more. In addition to the
+above (`^D` to exit, `^R` for searching), but there are many more. In addition to the
 control-key, there are also meta-key bindings. These vary more by platform, but most terminals
 default to using alt- or option- held down with a key to send the meta-key (or can be configured
 to do so), or pressing Esc and then the key.
 
-| Keybinding          | Description                                                                                                |
-|:------------------- |:---------------------------------------------------------------------------------------------------------- |
-| **Program control** |                                                                                                            |
-| `^D`                | Exit (when buffer is empty)                                                                                |
-| `^C`                | Interrupt or cancel                                                                                        |
-| `^L`                | Clear console screen                                                                                       |
-| Return/Enter, `^J`  | New line, executing if it is complete                                                                      |
-| meta-Return/Enter   | Insert new line without executing it                                                                       |
-| `?` or `;`          | Enter help or shell mode (when at start of a line)                                                         |
-| `^R`, `^S`          | Incremental history search, described above                                                                |
-| **Cursor movement** |                                                                                                            |
-| Right arrow, `^F`   | Move right one character                                                                                   |
-| Left arrow, `^B`    | Move left one character                                                                                    |
-| ctrl-Right, `meta-F`| Move right one word                                                                                        |
-| ctrl-Left, `meta-B` | Move left one word                                                                                         |
-| Home, `^A`          | Move to beginning of line                                                                                  |
-| End, `^E`           | Move to end of line                                                                                        |
-| Up arrow, `^P`      | Move up one line (or change to the previous history entry that matches the text before the cursor)         |
-| Down arrow, `^N`    | Move down one line (or change to the next history entry that matches the text before the cursor)           |
-| Shift-Arrow Key     | Move cursor according to the direction of the Arrow key, while activating the region ("shift selection")   |
-| Page-up, `meta-P`   | Change to the previous history entry                                                                       |
-| Page-down, `meta-N` | Change to the next history entry                                                                           |
-| `meta-<`            | Change to the first history entry (of the current session if it is before the current position in history) |
-| `meta->`            | Change to the last history entry                                                                           |
-| `^-Space`           | Set the "mark" in the editing region (and de-activate the region if it's active)                           |
-| `^-Space ^-Space`   | Set the "mark" in the editing region and make the region "active", i.e. highlighted                        |
-| `^G`                | De-activate the region (i.e. make it not highlighted)                                                      |
-| `^X^X`              | Exchange the current position with the mark                                                                |
-| **Editing**         |                                                                                                            |
-| Backspace, `^H`     | Delete the previous character, or the whole region when it's active                                        |
-| Delete, `^D`        | Forward delete one character (when buffer has text)                                                        |
-| meta-Backspace      | Delete the previous word                                                                                   |
-| `meta-d`            | Forward delete the next word                                                                               |
-| `^W`                | Delete previous text up to the nearest whitespace                                                          |
-| `meta-w`            | Copy the current region in the kill ring                                                                   |
-| `meta-W`            | "Kill" the current region, placing the text in the kill ring                                               |
-| `^U`                | "Kill" to beginning of line, placing the text in the kill ring                                             |
-| `^K`                | "Kill" to end of line, placing the text in the kill ring                                                   |
-| `^Y`                | "Yank" insert the text from the kill ring                                                                  |
-| `meta-y`            | Replace a previously yanked text with an older entry from the kill ring                                    |
-| `^T`                | Transpose the characters about the cursor                                                                  |
-| `meta-Up arrow`     | Transpose current line with line above                                                                     |
-| `meta-Down arrow`   | Transpose current line with line below                                                                     |
-| `meta-u`            | Change the next word to uppercase                                                                          |
-| `meta-c`            | Change the next word to titlecase                                                                          |
-| `meta-l`            | Change the next word to lowercase                                                                          |
-| `^/`, `^_`          | Undo previous editing action                                                                               |
-| `^Q`                | Write a number in REPL and press `^Q` to open editor at corresponding stackframe or method                 |
-| `meta-Left Arrow`   | Indent the current line on the left                                                                        |
-| `meta-Right Arrow`  | Indent the current line on the right                                                                       |
-| `meta-.`            | Insert last word from previous history entry                                                               |
-| `meta-e`            | Edit the current input in an editor                                                                        |
+| Keybinding            | Description                                                                                                |
+|:----------------------|:-----------------------------------------------------------------------------------------------------------|
+| **Program control**   |                                                                                                            |
+| `^D`                  | Exit (when buffer is empty)                                                                                |
+| `^C`                  | Interrupt or cancel                                                                                        |
+| `^L`                  | Clear console screen                                                                                       |
+| Return/Enter, `^J`    | New line, executing if it is complete                                                                      |
+| meta-Return/Enter     | Insert new line without executing it                                                                       |
+| `?` or `;`            | Enter help or shell mode (when at start of a line)                                                         |
+| `^R`, `^S`            | Interactive history search, described above                                                                |
+| **Cursor movement**   |                                                                                                            |
+| Right arrow, `^F`     | Move right one character                                                                                   |
+| Left arrow, `^B`      | Move left one character                                                                                    |
+| ctrl-Right, `meta-F`  | Move right one word                                                                                        |
+| ctrl-Left, `meta-B`   | Move left one word                                                                                         |
+| Home, `^A`            | Move to beginning of line                                                                                  |
+| End, `^E`             | Move to end of line                                                                                        |
+| Up arrow, `^P`        | Move up one line (or change to the previous history entry that matches the text before the cursor)         |
+| Down arrow, `^N`      | Move down one line (or change to the next history entry that matches the text before the cursor)           |
+| Shift-Arrow Key       | Move cursor according to the direction of the Arrow key, while activating the region ("shift selection")   |
+| Page-up, `meta-P`     | Change to the previous history entry                                                                       |
+| Page-down, `meta-N`   | Change to the next history entry                                                                           |
+| `meta-<`              | Change to the first history entry (of the current session if it is before the current position in history) |
+| `meta->`              | Change to the last history entry                                                                           |
+| `^-Space`             | Set the "mark" in the editing region (and de-activate the region if it's active)                           |
+| `^-Space ^-Space`     | Set the "mark" in the editing region and make the region "active", i.e. highlighted                        |
+| `^G`                  | De-activate the region (i.e. make it not highlighted)                                                      |
+| `^X^X`                | Exchange the current position with the mark                                                                |
+| **Editing**           |                                                                                                            |
+| Backspace, `^H`       | Delete the previous character, or the whole region when it's active                                        |
+| Delete, `^D`          | Forward delete one character (when buffer has text)                                                        |
+| meta-Backspace        | Delete the previous word                                                                                   |
+| `meta-d`              | Forward delete the next word                                                                               |
+| `^W`                  | Delete previous text up to the nearest whitespace                                                          |
+| `meta-w`              | Copy the current region in the kill ring                                                                   |
+| `meta-W`              | "Kill" the current region, placing the text in the kill ring                                               |
+| `^U`                  | "Kill" to beginning of line, placing the text in the kill ring                                             |
+| `^K`                  | "Kill" to end of line, placing the text in the kill ring                                                   |
+| `^Y`                  | "Yank" insert the text from the kill ring                                                                  |
+| `meta-y`              | Replace a previously yanked text with an older entry from the kill ring                                    |
+| `^T`                  | Transpose the characters about the cursor                                                                  |
+| `meta-Up arrow`       | Transpose current line with line above                                                                     |
+| `meta-Down arrow`     | Transpose current line with line below                                                                     |
+| `meta-u`              | Change the next word to uppercase                                                                          |
+| `meta-c`              | Change the next word to titlecase                                                                          |
+| `meta-l`              | Change the next word to lowercase                                                                          |
+| `^/`, `^_`            | Undo previous editing action                                                                               |
+| `^Q`                  | Write a number in REPL and press `^Q` to open editor at corresponding stackframe or method                 |
+| `meta-Left Arrow`     | Indent the current line on the left                                                                        |
+| `meta-Right Arrow`    | Indent the current line on the right                                                                       |
+| `meta-.`              | Insert last word from previous history entry                                                               |
+| `meta-e`              | Edit the current input in an editor                                                                        |
+| **History search**    |                                                                                                            |
+| Up arrow, `^P`, `^K`  | Move the focus one entry up                                                                                |
+| Down arrow, `^P`, `^N`| Move the focus one entry down                                                                              |
+| Page up, `^B`         | Move the focus one page up                                                                                 |
+| Page down, `^F`       | Move the focus one page down                                                                               |
+| `meta-<`              | Focus on the first (oldest) history entry                                                                  |
+| `meta->`              | Focus on the last (most recent) history entry                                                              |
+| Tab                   | Toggle selection of the currently focused entry                                                            |
+| Enter                 | Accept the currently focused/selected entries                                                              |
+| `^S`                  | Save the focused/selected entries to the clipboard or a file                                               |
+| `^C`, `^D`, `^G`      | Abort the history search                                                                                   |
 
 ### Customizing keybindings
 
@@ -289,7 +349,7 @@ Julia's REPL keybindings may be fully customized to a user's preferences by pass
 to `REPL.setup_interface`. The keys of this dictionary may be characters or strings. The key
 `'*'` refers to the default action. Control plus character `x` bindings are indicated with `"^x"`.
 Meta plus `x` can be written `"\\M-x"` or `"\ex"`, and Control plus `x` can be written
-`"\\C-x"` or `"^x"`.
+`"\\C-x"` or `"^x"`. A literal `^` can be escaped as `"\\^"`.
 The values of the custom keymap must be `nothing` (indicating
 that the input should be ignored) or functions that accept the signature
 `(PromptState, AbstractREPL, Char)`.
@@ -388,6 +448,24 @@ julia> Stri[TAB]
 StridedArray    StridedMatrix    StridedVecOrMat  StridedVector    String
 ```
 
+When completing a name qualified by a module, names that are [public](@ref modules) in that
+module (exported or declared with `public`) are listed first, followed by its other names under an
+`Internal:` header:
+
+```julia-repl
+julia> Base.Iterators.[TAB][TAB]
+Reverse     Stateful    accumulate  countfrom   cycle
+drop        dropwhile   enumerate   filter      findeach
+flatmap     flatten     map         nth         partition
+peel        product     repeated    rest        reverse
+take        takewhile   zip
+Internal:
+Accumulate                 Base                       Count
+Cycle                      Drop                       DropWhile
+Enumerate                  Filter                     Flatten
+⋮
+```
+
 The tab key can also be used to substitute LaTeX math symbols with their Unicode equivalents,
 and get a list of LaTeX matches as well:
 
@@ -425,7 +503,8 @@ julia> α="\alpha[TAB]"   # LaTeX completion also works in strings
 julia> α="α"
 ```
 
-A full list of tab-completions can be found in the [Unicode Input](@ref) section of the manual.
+Full lists of tab-completions can be found in the [Unicode Input](@ref) and
+[Emoji Input](@ref) sections of the manual.
 
 Completion of paths works for strings and julia's shell mode:
 
@@ -571,166 +650,178 @@ end
 The default syntax highlighting theme is quite conservative but can be customized using a TOML file `faces.toml` (https://julialang.github.io/StyledStrings.jl/dev/#stdlib-styledstrings-face-toml) in `.julia/config` (or by explicitly loading the faces from a face toml file).
 
 
-<details>
-<summary>Example: Monokai color theme (click to expand)</summary>
+!!! details "Example: Monokai color theme (click to expand)"
+    ```toml
 
-```toml
-# Monokai color theme for Julia syntax highlighting
+    # Monokai color theme for Julia syntax highlighting
 
-[julia_macro]
-foreground = "#A6E22E"
+    [julia_macro]
+    foreground = "#A6E22E"
 
-[julia_symbol]
-foreground = "#AE81FF"
+    [julia_symbol]
+    foreground = "#AE81FF"
 
-[julia_singleton_identifier]
-inherit = "julia_symbol"
+    [julia_singleton_identifier]
+    inherit = "julia_symbol"
 
-[julia_type]
-foreground = "#66D9EF"
+    [julia_type]
+    foreground = "#66D9EF"
 
-[julia_typedec]
-foreground = "#66D9EF"
-weight = "bold"
+    [julia_typedec]
+    foreground = "#66D9EF"
+    weight = "bold"
 
-[julia_comment]
-foreground = "#75715E"
-italic = true
+    [julia_comment]
+    foreground = "#75715E"
+    italic = true
 
-[julia_string]
-foreground = "#E6DB74"
+    [julia_string]
+    foreground = "#E6DB74"
 
-[julia_regex]
-inherit = "julia_string"
+    [julia_regex]
+    inherit = "julia_string"
 
-[julia_backslash_literal]
-foreground = "#FD971F"
-inherit = "julia_string"
+    [julia_backslash_literal]
+    foreground = "#FD971F"
+    inherit = "julia_string"
 
-[julia_string_delim]
-foreground = "#E6DB74"
-weight = "bold"
+    [julia_string_delim]
+    foreground = "#E6DB74"
+    weight = "bold"
 
-[julia_cmdstring]
-inherit = "julia_string"
+    [julia_cmd]
+    inherit = "julia_string"
 
-[julia_char]
-inherit = "julia_string"
+    [julia_char]
+    inherit = "julia_string"
 
-[julia_char_delim]
-inherit = "julia_string_delim"
+    [julia_char_delim]
+    inherit = "julia_string_delim"
 
-[julia_number]
-foreground = "#AE81FF"
+    [julia_number]
+    foreground = "#AE81FF"
 
-[julia_bool]
-foreground = "#AE81FF"
-weight = "bold"
+    [julia_bool]
+    foreground = "#AE81FF"
+    weight = "bold"
 
-[julia_funcall]
-foreground = "#A6E22E"
+    [julia_funcall]
+    foreground = "#A6E22E"
 
-[julia_broadcast]
-foreground = "#F92672"
-weight = "bold"
+    [julia_broadcast]
+    foreground = "#F92672"
+    weight = "bold"
 
-[julia_builtin]
-foreground = "#66D9EF"
-weight = "bold"
+    [julia_builtin]
+    foreground = "#66D9EF"
+    weight = "bold"
 
-[julia_operator]
-foreground = "#F92672"
+    [julia_operator]
+    foreground = "#F92672"
 
-[julia_comparator]
-inherit = "julia_operator"
+    [julia_comparator]
+    inherit = "julia_operator"
 
-[julia_assignment]
-foreground = "#F92672"
-weight = "bold"
+    [julia_assignment]
+    foreground = "#F92672"
+    weight = "bold"
 
-[julia_keyword]
-foreground = "#F92672"
-weight = "bold"
+    [julia_keyword]
+    foreground = "#F92672"
+    weight = "bold"
 
-[julia_parentheses]
-foreground = "#F8F8F2"
+    [julia_parentheses]
+    foreground = "#F8F8F2"
 
-[julia_unpaired_parentheses]
-background = "#F92672"
-foreground = "#F8F8F0"
-weight = "bold"
+    [julia_unpaired_parentheses]
+    background = "#F92672"
+    foreground = "#F8F8F0"
+    weight = "bold"
 
-[julia_error]
-background = "#F92672"
-foreground = "#F8F8F0"
+    [julia_error]
+    background = "#F92672"
+    foreground = "#F8F8F0"
 
-[julia_rainbow_paren_1]
-foreground = "#A6E22E"
-inherit = "julia_parentheses"
+    [julia_rainbow_paren_1]
+    foreground = "#A6E22E"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_paren_2]
-foreground = "#66D9EF"
-inherit = "julia_parentheses"
+    [julia_rainbow_paren_2]
+    foreground = "#66D9EF"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_paren_3]
-foreground = "#FD971F"
-inherit = "julia_parentheses"
+    [julia_rainbow_paren_3]
+    foreground = "#FD971F"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_paren_4]
-inherit = "julia_rainbow_paren_1"
+    [julia_rainbow_paren_4]
+    inherit = "julia_rainbow_paren_1"
 
-[julia_rainbow_paren_5]
-inherit = "julia_rainbow_paren_2"
+    [julia_rainbow_paren_5]
+    inherit = "julia_rainbow_paren_2"
 
-[julia_rainbow_paren_6]
-inherit = "julia_rainbow_paren_3"
+    [julia_rainbow_paren_6]
+    inherit = "julia_rainbow_paren_3"
 
-# Rainbow brackets
-[julia_rainbow_bracket_1]
-foreground = "#AE81FF"
-inherit = "julia_parentheses"
+    # Rainbow brackets
+    [julia_rainbow_bracket_1]
+    foreground = "#AE81FF"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_bracket_2]
-foreground = "#E6DB74"
-inherit = "julia_parentheses"
+    [julia_rainbow_bracket_2]
+    foreground = "#E6DB74"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_bracket_3]
-inherit = "julia_rainbow_bracket_1"
+    [julia_rainbow_bracket_3]
+    inherit = "julia_rainbow_bracket_1"
 
-[julia_rainbow_bracket_4]
-inherit = "julia_rainbow_bracket_2"
+    [julia_rainbow_bracket_4]
+    inherit = "julia_rainbow_bracket_2"
 
-[julia_rainbow_bracket_5]
-inherit = "julia_rainbow_bracket_1"
+    [julia_rainbow_bracket_5]
+    inherit = "julia_rainbow_bracket_1"
 
-[julia_rainbow_bracket_6]
-inherit = "julia_rainbow_bracket_2"
+    [julia_rainbow_bracket_6]
+    inherit = "julia_rainbow_bracket_2"
 
-# Rainbow curlies
-[julia_rainbow_curly_1]
-foreground = "#F92672"
-inherit = "julia_parentheses"
+    # Rainbow curlies
+    [julia_rainbow_curly_1]
+    foreground = "#F92672"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_curly_2]
-foreground = "#A6E22E"
-inherit = "julia_parentheses"
+    [julia_rainbow_curly_2]
+    foreground = "#A6E22E"
+    inherit = "julia_parentheses"
 
-[julia_rainbow_curly_3]
-inherit = "julia_rainbow_curly_1"
+    [julia_rainbow_curly_3]
+    inherit = "julia_rainbow_curly_1"
 
-[julia_rainbow_curly_4]
-inherit = "julia_rainbow_curly_2"
+    [julia_rainbow_curly_4]
+    inherit = "julia_rainbow_curly_2"
 
-[julia_rainbow_curly_5]
-inherit = "julia_rainbow_curly_1"
+    [julia_rainbow_curly_5]
+    inherit = "julia_rainbow_curly_1"
 
-[julia_rainbow_curly_6]
-inherit = "julia_rainbow_curly_2"
-```
-
-</details>
+    [julia_rainbow_curly_6]
+    inherit = "julia_rainbow_curly_2"
+    ```
 
 For a complete list of customizable faces, see the [JuliaSyntaxHighlighting package documentation](https://julialang.github.io/JuliaSyntaxHighlighting.jl/dev/).
+
+## Customising the history searcher
+
+The history searcher uses the following default faces, that can be customised:
+
+```toml
+[REPL.History.search]
+separator.fg  = "blue"
+prefix.fg = "magenta"
+selected.fg = "blue"
+unselected.fg = "grey"
+hint = { fg = "magenta", slant = "italic", weight ="light" }
+results.inherit = "shadow"
+match = { weight = "bold", underline = true }
+```
 
 ## Customizing Colors
 
@@ -849,11 +940,13 @@ It is possible to get an interface which is similar to the IPython REPL and the 
 
 ```julia
 atreplinit() do repl
-    @eval import REPL
-    if !isdefined(repl, :interface)
-        repl.interface = REPL.setup_interface(repl)
+    @eval begin
+        import REPL
+        if !isdefined($repl, :interface)
+            $repl.interface = REPL.setup_interface($repl)
+        end
+        REPL.numbered_prompt!($repl)
     end
-    REPL.numbered_prompt!(repl)
 end
 ```
 

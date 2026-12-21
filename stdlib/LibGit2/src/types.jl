@@ -2,7 +2,7 @@
 
 using Base: something
 import Base.@kwdef
-import .Consts: GIT_SUBMODULE_IGNORE, GIT_MERGE_FILE_FAVOR, GIT_MERGE_FILE, GIT_CONFIG, GIT_OID_TYPE
+import .Consts: GIT_CONFIG, GIT_MERGE_FILE, GIT_MERGE_FILE_FAVOR, GIT_OID_TYPE, GIT_SUBMODULE_IGNORE
 
 const OID_RAWSZ = 20
 const OID_HEXSZ = OID_RAWSZ * 2
@@ -20,7 +20,7 @@ struct GitHash <: AbstractGitHash
     val::NTuple{OID_RAWSZ, UInt8}
     GitHash(val::NTuple{OID_RAWSZ, UInt8}) = new(val)
 end
-GitHash() = GitHash(ntuple(i->zero(UInt8), OID_RAWSZ))
+GitHash() = GitHash(ntuple(_->zero(UInt8), OID_RAWSZ))
 GitHash(h::GitHash) = h
 
 """
@@ -643,7 +643,7 @@ The fields represent:
   * `version`: version of the struct in use, in case this changes later. For now, always `1`.
   * `flags`: one of `Consts.BLAME_NORMAL` or `Consts.BLAME_FIRST_PARENT` (the other blame flags
      are not yet implemented by libgit2).
-  * `min_match_characters`: the minimum number of *alphanumeric* characters which much change
+  * `min_match_characters`: the minimum number of *alphanumeric* characters which must change
     in a commit in order for the change to be associated with that commit. The default is 20.
     Only takes effect if one of the `Consts.BLAME_*_COPIES` flags are used, which libgit2 does
     not implement yet.
@@ -1521,7 +1521,7 @@ end
 """
     reject(payload::CredentialPayload; shred::Bool=true) -> nothing
 
-Discard the `payload` credential from begin re-used in future authentication. Should only be
+Discard the `payload` credential from being re-used in future authentication. Should only be
 called when authentication was unsuccessful.
 
 The `shred` keyword controls whether sensitive information in the payload credential field

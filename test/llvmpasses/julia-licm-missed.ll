@@ -1,6 +1,6 @@
 ; This file is a part of Julia. License is MIT: https://julialang.org/license
 
-; RUN: opt --load-pass-plugin=libjulia-codegen%shlibext -passes='JuliaLICM' -S %s | FileCheck %s --check-prefixes=CHECK,OPAQUE
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaLICM' -S %s | FileCheck %s --check-prefixes=CHECK,OPAQUE
 
 ; COM: This file contains functions that currently do not trigger allocations to be hoisted out of loops
 ; COM: i.e. they are missed optimizations
@@ -69,7 +69,7 @@ return:
 
 
 
-declare void @julia.write_barrier({}*, ...)
+declare void @julia.object_write_barrier({}*, ...)
 
 declare {}*** @julia.get_pgcstack()
 
@@ -85,11 +85,9 @@ declare void @llvm.lifetime.end.p0i8(i64 immarg, i8* nocapture) #2
 ; Function Attrs: inaccessiblemem_or_argmemonly
 declare void @ijl_gc_queue_root({} addrspace(10)*) #3
 
-; Function Attrs: allocsize(1)
-declare noalias nonnull {} addrspace(10)* @ijl_gc_small_alloc(i8*, i32, i32, i8*) #1
+declare noalias nonnull {} addrspace(10)* @ijl_gc_small_alloc(i8*, i32, i32, i8*)
 
-; Function Attrs: allocsize(1)
-declare noalias nonnull {} addrspace(10)* @ijl_gc_big_alloc(i8*, i64) #1
+declare noalias nonnull {} addrspace(10)* @ijl_gc_big_alloc(i8*, i64)
 
 ; COM: escape to make it easy to find
 declare nonnull {} addrspace(10)* @escape({} addrspace(10)*)

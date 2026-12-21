@@ -11,7 +11,6 @@ using Core: Const
 const CC = Base.Compiler
 using Base.Meta
 using Base: propertynames, something, IdSet
-using Base.Filesystem: _readdirx
 using Base.JuliaSyntax: @K_str, @KSet_str, parseall, byte_range, children, is_prefix_call, is_trivia, kind
 
 using ..REPL.LineEdit: NamedCompletion
@@ -38,7 +37,9 @@ end
 struct ModuleCompletion <: Completion
     parent::Module
     mod::String
+    internal::Bool # not public in the module, which was named explicitly
 end
+ModuleCompletion(parent::Module, mod::String) = ModuleCompletion(parent, mod, false)
 
 struct PackageCompletion <: Completion
     package::String
@@ -99,8 +100,8 @@ function Base.getproperty(c::Completion, name::Symbol)
         return getfield(c, :field)::Symbol
     elseif name === :method
         return getfield(c, :method)::Method
-    elseif name === :bslash
-        return getfield(c, :bslash)::String
+    elseif name === :bslash # `BslashCompletion` field renamed to `completion`
+        return getfield(c, :completion)::String
     elseif name === :text
         return getfield(c, :text)::String
     elseif name === :key
@@ -120,6 +121,7 @@ _completion_text(c::PackageCompletion) = c.package
 _completion_text(c::PropertyCompletion) = sprint(Base.show_sym, c.property)
 _completion_text(c::FieldCompletion) = sprint(Base.show_sym, c.field)
 _completion_text(c::MethodCompletion) = repr(c.method)
+_completion_text(c::BslashCompletion) = c.completion
 _completion_text(c::ShellCompletion) = c.text
 _completion_text(c::DictCompletion) = c.key
 _completion_text(c::KeywordArgumentCompletion) = c.kwarg*'='
@@ -127,6 +129,7 @@ _completion_text(c::KeywordArgumentCompletion) = c.kwarg*'='
 completion_text(c) = _completion_text(c)::String
 
 named_completion(c::BslashCompletion) = NamedCompletion(c.completion, c.name)
+named_completion(c::ModuleCompletion) = NamedCompletion(c.mod, c.mod, c.internal)
 
 function named_completion(c)
     text = completion_text(c)::String
@@ -141,19 +144,20 @@ function completes_global(x, name)
     return startswith(x, name) && !('#' in x)
 end
 
-function appendmacro!(syms, macros, needle, endchar)
+function appendmacro!(suggestions, mod, macros, needle, endchar, mark_internal)
     for macsym in macros
         s = String(macsym)
         if endswith(s, needle)
             from = nextind(s, firstindex(s))
             to = prevind(s, sizeof(s)-sizeof(needle)+1)
-            push!(syms, s[from:to]*endchar)
+            push!(suggestions, ModuleCompletion(mod, s[from:to]*endchar, mark_internal && !Base.ispublic(mod, macsym)))
         end
     end
 end
 
 function append_filtered_mod_names!(ffunc::Function, suggestions::Vector{Completion},
-                                    mod::Module, name::String, complete_internal_only::Bool)
+                                    mod::Module, name::String, complete_internal_only::Bool,
+                                    mark_internal::Bool)
     imported = usings = !complete_internal_only
     ssyms = names(mod; all=true, imported, usings)
     filter!(ffunc, ssyms)
@@ -171,12 +175,13 @@ function append_filtered_mod_names!(ffunc::Function, suggestions::Vector{Complet
         end
     end
 
-    syms = String[sprint((io,s)->Base.show_sym(io, s; allow_macroname=true), s) for s in ssyms if completes_global(String(s), name)]
-    appendmacro!(syms, macros, "_str", "\"")
-    appendmacro!(syms, macros, "_cmd", "`")
-    for sym in syms
-        push!(suggestions, ModuleCompletion(mod, sym))
+    for s in ssyms
+        completes_global(String(s), name) || continue
+        text = sprint((io,s)->Base.show_sym(io, s; allow_macroname=true), s)
+        push!(suggestions, ModuleCompletion(mod, text, mark_internal && !Base.ispublic(mod, s)))
     end
+    appendmacro!(suggestions, mod, macros, "_str", "\"", mark_internal)
+    appendmacro!(suggestions, mod, macros, "_cmd", "`", mark_internal)
     return suggestions
 end
 
@@ -187,6 +192,9 @@ function complete_symbol!(suggestions::Vector{Completion},
                           shift::Bool=false)
     local mod, t, val
     complete_internal_only = isempty(name)
+    # Only mark internal names when a module is named explicitly. Without a prefix, the
+    # user's own definitions would all count as internal.
+    mark_internal = false
     if prefix !== nothing
         res = repl_eval_ex(prefix, context_module)
         res === nothing && return Completion[]
@@ -194,6 +202,7 @@ function complete_symbol!(suggestions::Vector{Completion},
             val = res.val
             if isa(val, Module)
                 mod = val
+                mark_internal = true
                 if !shift
                     # when module is explicitly accessed, show internal bindings that are
                     # defined by the module, unless shift key is pressed
@@ -210,14 +219,15 @@ function complete_symbol!(suggestions::Vector{Completion},
     end
 
     if @isdefined(mod) # lookup names available within the module
-        let modname = nameof(mod),
-            is_main = mod===Main
-            append_filtered_mod_names!(suggestions, mod, name, complete_internal_only) do s::Symbol
-                if Base.isdeprecated(mod, s)
+        let mod_for_check = mod,
+            modname = nameof(mod_for_check),
+            is_main = mod_for_check === Main
+            append_filtered_mod_names!(suggestions, mod, name, complete_internal_only, mark_internal) do s::Symbol
+                if Base.isdeprecated(mod_for_check, s)
                     return false
                 elseif s === modname
                     return false # exclude `Main.Main.Main`, etc.
-                elseif complete_modules_only && !completes_module(mod, s)
+                elseif complete_modules_only && !completes_module(mod_for_check, s)
                     return false
                 elseif is_main && s === :MainInclude
                     return false
@@ -288,13 +298,17 @@ function complete_from_list!(suggestions::Vector{Completion}, T::Type, list::Vec
     return suggestions
 end
 
-const sorted_keywords = [
-    "abstract type", "baremodule", "begin", "break", "catch", "ccall",
-    "const", "continue", "do", "else", "elseif", "end", "export",
-    "finally", "for", "function", "global", "if", "import",
-    "let", "local", "macro", "module", "mutable struct",
-    "primitive type", "quote", "return", "struct",
-    "try", "using", "while"]
+const sorted_keywords = let
+    keywords = map(string, Base.JuliaSyntax.Tokenize.kws)
+    excluded = ("type", "doc", "var", "VERSION")
+    filter!(∉(excluded), keywords)
+    compound = ("abstract", "mutable", "primitive")
+    filter!(∉(compound), keywords)
+    push!(keywords, "abstract type", "mutable struct", "primitive type")
+    # Register additional keywords, not in JuliaSyntax keywords
+    push!(keywords, "ccall")
+    sort!(keywords)
+end
 
 complete_keyword!(suggestions::Vector{Completion}, s::String) =
     complete_from_list!(suggestions, KeywordCompletion, sorted_keywords, s)
@@ -304,11 +318,35 @@ const sorted_keyvals = ["false", "true"]
 complete_keyval!(suggestions::Vector{Completion}, s::String) =
     complete_from_list!(suggestions, KeyvalCompletion, sorted_keyvals, s)
 
-function do_cmd_escape(s)
-    return Base.escape_raw_string(Base.shell_escape_posixly(s), '`')
+function do_cmd_escape(s; escape_backticks::Bool=false)
+    s = Base.shell_escape_posixly(s)
+    escape_backticks && (s = Base.escape_raw_string(s, '`'))
+    return s
 end
-function do_shell_escape(s)
-    return Base.shell_escape_posixly(s)
+
+# Return tilde-completion strings for the user name `prefix`: `~/` for an empty prefix,
+# and otherwise the current user's `~name/` if their name starts with `prefix`. Other users
+# are not offered, since listing them means enumerating the passwd database, which can take
+# seconds with network directory services and is not thread-safe on every platform.
+function _complete_tilde_usernames(prefix::AbstractString)::Vector{String}
+    isempty(prefix) && return ["~/"]
+    me = try
+        Libc.getpw().username
+    catch err
+        err isa Base.IOError || rethrow()
+        return String[]
+    end
+    return startswith(me, prefix) ? ["~$me/"] : String[]
+end
+
+function do_cmd_escape_tilde(s; escape_backticks::Bool=false)
+    # Tilde paths: ~[username] is handled by shell_parse and must not be
+    # quoted.  Escape only the path component after the first slash.
+    i = findfirst(isequal('/'), s)
+    i === nothing && return s  # bare "~username" — no special chars possible
+    tilde_prefix = SubString(s, 1, i - 1)  # "~" or "~alice"
+    rest = SubString(s, i)                  # "/rest/of/path"
+    return string(tilde_prefix, do_cmd_escape(rest; escape_backticks))
 end
 function do_string_escape(s)
     return escape_string(s, ('\"','$'))
@@ -366,7 +404,7 @@ function cache_PATH()
     this_PATH_cache = Set{String}()
 
     @debug "caching PATH files" PATH=path
-    pathdirs = split(path, @static Sys.iswindows() ? ";" : ":")
+    pathdirs = split(path, Base.Filesystem.path_list_separator)
 
     next_yield_time = time() + 0.01
 
@@ -386,7 +424,7 @@ function cache_PATH()
         end
 
         path_entries = try
-            _readdirx(pathdir)
+            readdir(pathdir, DirEntry)
         catch e
             # Bash allows dirs in PATH that can't be read, so we should as well.
             if isa(e, Base.IOError) || isa(e, Base.ArgumentError)
@@ -401,8 +439,9 @@ function cache_PATH()
             # here, or even on whether the current user can execute the file in question.
             try
                 if isfile(entry)
-                    @lock PATH_cache_lock push!(PATH_cache, entry.name)
-                    push!(this_PATH_cache, entry.name)
+                    name = basename(entry)
+                    @lock PATH_cache_lock push!(PATH_cache, name)
+                    push!(this_PATH_cache, name)
                 end
             catch e
                 # `isfile()` can throw in rare cases such as when probing a
@@ -431,12 +470,11 @@ end
 
 function complete_path(path::AbstractString;
                        use_envpath=false,
-                       shell_escape=false,
                        cmd_escape=false,
+                       escape_backticks=false,
                        string_escape=false,
                        contract_user=false,
                        dirsep=Sys.iswindows() ? '\\' : '/')
-    @assert !(shell_escape && string_escape)
     if Base.Sys.isunix() && occursin(r"^~(?:/|$)", path)
         # if the path is just "~", don't consider the expanded username as a prefix
         if path == "~"
@@ -449,9 +487,9 @@ function complete_path(path::AbstractString;
     end
     entries = try
         if isempty(dir)
-            _readdirx()
+            readdir(DirEntry)
         elseif isdir(dir)
-            _readdirx(dir)
+            readdir(dir, DirEntry)
         else
             return Completion[], dir, false
         end
@@ -462,9 +500,10 @@ function complete_path(path::AbstractString;
 
     matches = Set{String}()
     for entry in entries
-        if startswith(entry.name, prefix)
+        name = basename(entry)
+        if startswith(name, prefix)
             is_dir = try isdir(entry) catch ex; ex isa Base.IOError ? false : rethrow() end
-            push!(matches, is_dir ? joinpath_withsep(entry.name, ""; dirsep) : entry.name)
+            push!(matches, is_dir ? joinpath_withsep(name, ""; dirsep) : name)
         end
     end
 
@@ -479,8 +518,8 @@ function complete_path(path::AbstractString;
         end
     end
 
-    matches = ((shell_escape ? do_shell_escape(s) : string_escape ? do_string_escape(s) : s) for s in matches)
-    matches = ((cmd_escape ? do_cmd_escape(s) : s) for s in matches)
+    matches = ((string_escape ? do_string_escape(s) : s) for s in matches)
+    matches = ((cmd_escape ? do_cmd_escape(s; escape_backticks) : s) for s in matches)
     matches = Completion[PathCompletion(contract_user ? contractuser(s) : s) for s in matches]
     return matches, dir, !isempty(matches)
 end
@@ -488,12 +527,11 @@ end
 function complete_path(path::AbstractString,
                        pos::Int;
                        use_envpath=false,
-                       shell_escape=false,
                        string_escape=false,
                        contract_user=false)
     ## TODO: enable this depwarn once Pkg is fixed
     #Base.depwarn("complete_path with pos argument is deprecated because the return value [2] is incorrect to use", :complete_path)
-    paths, dir, success = complete_path(path; use_envpath, shell_escape, string_escape, dirsep='/')
+    paths, dir, success = complete_path(path; use_envpath, string_escape, dirsep='/')
 
     if Base.Sys.isunix() && occursin(r"^~(?:/|$)", path)
         # if the path is just "~", don't consider the expanded username as a prefix
@@ -522,13 +560,13 @@ struct REPLInterpreter <: CC.AbstractInterpreter
     world::UInt
     inf_params::CC.InferenceParams
     opt_params::CC.OptimizationParams
-    inf_cache::Vector{CC.InferenceResult}
+    inf_cache::CC.InferenceCache
     function REPLInterpreter(limit_aggressive_inference::Bool=false;
                              world::UInt = Base.get_world_counter(),
                              inf_params::CC.InferenceParams = CC.InferenceParams(;
                                  aggressive_constant_propagation=true),
                              opt_params::CC.OptimizationParams = CC.OptimizationParams(),
-                             inf_cache::Vector{CC.InferenceResult} = CC.InferenceResult[])
+                             inf_cache::CC.InferenceCache = CC.InferenceCache())
         return new(limit_aggressive_inference, world, inf_params, opt_params, inf_cache)
     end
 end
@@ -584,13 +622,9 @@ function CC.abstract_eval_globalref(interp::REPLInterpreter, g::GlobalRef, baile
     # Ignore saw_latestworld
     if (interp.limit_aggressive_inference ? is_repl_frame(sv) : is_call_stack_uncached(sv))
         partition = CC.abstract_eval_binding_partition!(interp, g, sv)
-        if CC.is_defined_const_binding(CC.binding_kind(partition))
-            return CC.RTEffects(Const(CC.partition_restriction(partition)), Union{}, CC.EFFECTS_TOTAL)
-        else
-            b = convert(Core.Binding, g)
-            if CC.binding_kind(partition) == CC.PARTITION_KIND_GLOBAL && isdefined(b, :value)
-                return CC.RTEffects(Const(b.value), Union{}, CC.EFFECTS_TOTAL)
-            end
+        if Core.isdefinedglobal_partition(partition, :monotonic)
+            value = Core.getglobal_partition(g, partition, :monotonic)
+            return CC.RTEffects(Const(value), Union{}, CC.EFFECTS_TOTAL)
         end
         return CC.RTEffects(Union{}, UndefVarError, CC.EFFECTS_THROWS)
     end
@@ -605,7 +639,7 @@ function CC.concrete_eval_eligible(interp::REPLInterpreter, @nospecialize(f),
     if (interp.limit_aggressive_inference ? is_repl_frame(sv) : is_call_stack_uncached(sv))
         neweffects = CC.Effects(result.effects; consistent=CC.ALWAYS_TRUE)
         result = CC.MethodCallResult(result.rt, result.exct, neweffects, result.edge,
-                                     result.edgecycle, result.edgelimited, result.volatile_inf_result)
+                                     result.edgecycle, result.edgelimited, result.call_result)
     end
     ret = @invoke CC.concrete_eval_eligible(interp::CC.AbstractInterpreter, f::Any,
                                             result::CC.MethodCallResult, arginfo::CC.ArgInfo,
@@ -635,13 +669,42 @@ function resolve_toplevel_symbols!(src::Core.CodeInfo, mod::Module)
         #=jl_module_t *m=# mod::Any,
         #=jl_svec_t *sparam_vals=# Core.svec()::Any,
         #=jl_value_t *binding_edge=# C_NULL::Ptr{Cvoid},
-        #=int binding_effects=# 0::Int)::Cvoid
+        #=int binding_effects=# 0::Cint)::Cvoid
     return src
 end
 
 function construct_toplevel_mi(src::Core.CodeInfo, context_module::Module)
     resolve_toplevel_symbols!(src, context_module)
     return @ccall jl_method_instance_for_thunk(src::Any, context_module::Any)::Ref{Core.MethodInstance}
+end
+
+function try_eval_global(@nospecialize(ex), mod::Module)
+    if ex isa Symbol
+        !isdefinedglobal(mod, ex) && return nothing
+        return Const(getglobal(mod, ex))
+    elseif ex isa GlobalRef
+        !isdefinedglobal(ex.mod, ex.name) && return nothing
+        return Const(getglobal(ex.mod, ex.name))
+    elseif isexpr(ex, :., 2)
+        rhs = ex.args[2]
+        rhs isa QuoteNode || return nothing
+        s = rhs.value
+        s isa Symbol || return nothing
+        parent = try_eval_global(ex.args[1], mod)
+        parent isa Const || return nothing
+        mod = parent.val
+        mod isa Module || return nothing
+        isdefinedglobal(mod, s) || return nothing
+        return Const(getglobal(mod, s))
+    end
+    return nothing
+end
+
+# Lowering can misbehave with nested error expressions.
+function expr_has_error(@nospecialize(e))
+    e isa Expr || return false
+    e.head === :error &&  return true
+    any(expr_has_error, e.args)
 end
 
 # lower `ex` and run type inference on the resulting top-level expression
@@ -651,6 +714,8 @@ function repl_eval_ex(@nospecialize(ex), context_module::Module; limit_aggressiv
         # get the inference result for the last expression
         ex = ex.args[end]
     end
+    global_value = try_eval_global(ex, context_module)
+    global_value === nothing || return global_value
     lwr = try
         Meta.lower(context_module, ex)
     catch # macro expansion failed, etc.
@@ -679,7 +744,7 @@ end
 
 # `COMPLETION_WORLD[]` will be initialized within `__init__`
 # (to allow us to potentially remove REPL from the sysimage in the future).
-# Note that inference from the `code_typed` call below will use the current world age
+# Note that inference from the warmup calls below will use the current world age
 # rather than `typemax(UInt)`, since `Base.invoke_in_world` uses the current world age
 # when the given world age is higher than the current one.
 const COMPLETION_WORLD = Ref{UInt}(typemax(UInt))
@@ -688,7 +753,12 @@ const COMPLETION_WORLD = Ref{UInt}(typemax(UInt))
 # This code cache will be available at the world of `COMPLETION_WORLD`,
 # assuming no invalidation will happen before initializing REPL.
 # Once REPL is loaded, `REPLInterpreter` will be resilient against future invalidations.
+# Eval an end-to-end example so that the full compiler pipeline is exercised.
 code_typed(CC.typeinf, (REPLInterpreter, CC.InferenceState))
+repl_eval_ex(:(1 + 1), @__MODULE__)
+repl_eval_ex(:((1, 2).first), @__MODULE__)
+repl_eval_ex(:(identity((1, 2)...)), @__MODULE__)
+repl_eval_ex(:(invoke(identity, Tuple{Any}, 1)), @__MODULE__)
 
 # Method completion on function call expression that look like :(max(1))
 MAX_METHOD_COMPLETIONS::Int = 40
@@ -841,7 +911,7 @@ include("emoji_symbols.jl")
 
 const non_identifier_chars = [" \t\n\r\"\\'`\$><=:;|&{}()[],+-*/?%^~"...]
 const whitespace_chars = [" \t\n\r"...]
-# "\"'`"... is added to whitespace_chars as non of the bslash_completions
+# "\"'`"... is added to whitespace_chars as none of the bslash_completions
 # characters contain any of these characters. It prohibits the
 # bslash_completions function to try and complete on escaped characters in strings
 const bslash_separators = [whitespace_chars..., "\"'`"...]
@@ -874,8 +944,9 @@ function bslash_completions(string::String, pos::Int, hint::Bool=false)
         # return possible matches; these cannot be mixed with regular
         # Julian completions as only latex / emoji symbols contain the leading \
         symbol_dict = startswith(s, "\\:") ? emoji_symbols : latex_symbols
-        namelist = Iterators.filter(k -> startswith(k, s), keys(symbol_dict))
-        completions = Completion[BslashCompletion(name, "$(symbol_dict[name]) $name") for name in sort!(collect(namelist))]
+        filt = startswith(s, "\\?") ? k -> contains(k, s[3:end]) : k -> startswith(k, s)
+        namelist = Iterators.filter(filt, keys(symbol_dict)) |> collect |> sort!
+        completions = Completion[BslashCompletion(name, "$(symbol_dict[name]) $name") for name in namelist]
         return (true, (completions, slashpos:pos, true))
     end
     return (false, (Completion[], 1:0, false))
@@ -912,7 +983,7 @@ function complete_keyword_argument!(suggestions::Vector{Completion},
     # since the syntax "foo(; kwname)" is equivalent to "foo(; kwname=kwname)".
     kwargs = Set{String}()
     for m in methods
-        # if MAX_METHOD_COMPLETIONS is hit a single TextCompletion is return by complete_methods! with an explanation
+        # if MAX_METHOD_COMPLETIONS is hit a single TextCompletion is returned by complete_methods! with an explanation
         # which can be ignored here
         m isa TextCompletion && continue
         m::MethodCompletion
@@ -964,8 +1035,8 @@ function complete_loading_candidates!(suggestions::Vector{Completion}, s::String
             end
         end
         isdir(dir) || continue
-        for entry in _readdirx(dir)
-            pname = entry.name
+        for entry in readdir(dir, DirEntry)
+            pname = basename(entry)
             if pname[1] != '.' && pname != "METADATA" &&
                 pname != "REQUIRE" && startswith(pname, s)
                 # Valid file paths are
@@ -993,6 +1064,7 @@ end
 
 function completions(string::String, pos::Int, context_module::Module=Main, shift::Bool=true, hint::Bool=false)
     # filename needs to be string so macro can be evaluated
+    # TODO: JuliaSyntax version API here
     node = parseall(CursorNode, string, ignore_errors=true, keep_parens=true, filename="none")
     cur = @something seek_pos(node, pos) node
 
@@ -1021,10 +1093,19 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
         if obj !== nothing
             # Skip leading whitespace inside brackets.
             i = @something findnext(!isspace, string, first(key)) nextind(string, last(key))
-            key = i:last(key)
-            s = string[intersect(key, 1:pos)]
+            fullkey, key = key, intersect(i:last(key), 1:pos)
+            s = string[key]
             matches = find_dict_matches(obj, s)
-            length(matches) == 1 && !closed && (matches[1] *= ']')
+            if length(matches) == 1
+                if !closed
+                    matches[1] *= ']'
+                elseif endswith(matches[1], rstrip(string[nextind(string, pos):last(fullkey)]))
+                    # Also replace the rest of the key and the `]` (e.g. auto-inserted), so that
+                    # `d["a|"]` completes to `d["ab"]|` rather than `d["ab"|"]`
+                    matches[1] *= ']'
+                    key = first(key):nextind(string, last(fullkey))
+                end
+            end
             if length(matches) > 0
                 ret = Completion[DictCompletion(obj, match) for match in sort!(matches)]
                 return ret, key, true
@@ -1038,7 +1119,7 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
     #   `file ~/example.txt TAB  => `file /home/user/example.txt
     if (n = find_parent(cur, K"CmdString")) !== nothing
         off = char_first(n) - 1
-        ret, r, success = shell_completions(string[char_range(n)], pos - off, hint, cmd_escape=true)
+        ret, r, success = shell_completions(string[char_range(n)], pos - off, hint, escape_backticks=true)
         success && return ret, r .+ off, success
     end
 
@@ -1047,11 +1128,19 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
     #  "~/example.txt TAB => "/home/user/example.txt"
     r, closed = find_str(cur)
     if r !== nothing
+        rstr, r = r, intersect(r, 1:pos)
         s = do_string_unescape(string[r])
         ret, success = complete_path_string(s, hint; string_escape=true,
                                             dirsep=Sys.iswindows() ? '\\' : '/')
-        if length(ret) == 1 && !closed && close_path_completion(ret[1].path)
-            ret[1] = PathCompletion(ret[1].path * '"')
+        if length(ret) == 1
+            # Also replace the rest of the string after the cursor if the completion ends with
+            # it, so `"foo|.txt"` completes to `"foobar.txt"` rather than `"foobar.txt.txt"`
+            endswith(ret[1].path, string[nextind(string, pos):last(rstr)]) && (r = first(r):last(rstr))
+            # Close the string, replacing an existing closing quote
+            if last(r) == last(rstr) && close_path_completion(ret[1].path)
+                ret[1] = PathCompletion(ret[1].path * '"')
+                closed && (r = first(r):nextind(string, last(r)))
+            end
         end
         success && return ret, r, success
     end
@@ -1090,8 +1179,8 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
         # Keyword argument completion:
         #   foo(ar TAB   => keyword arguments like `arg1=`
         elseif kind(cur) == K"Identifier"
-            r = char_range(cur)
-            s = string[intersect(r, 1:pos)]
+            r = intersect(char_range(cur), 1:pos)
+            s = string[r]
             # Return without adding more suggestions if kwargs only
             complete_keyword_argument!(suggestions, e, s, context_module, arg_pos; shift) &&
                 return sort_suggestions(), r, true
@@ -1129,7 +1218,7 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
     if (n = find_parent(cur, K"importpath")) !== nothing
         # Given input lines like `using Foo|`, `import Foo, Bar|` and `using Foo.Bar, Baz, |`:
         # Let's look only for packages and modules we can reach from here
-        if prefix == nothing
+        if prefix === nothing
             complete_loading_candidates!(suggestions, s)
             return sort_suggestions(), r, true
         end
@@ -1152,13 +1241,6 @@ function close_path_completion(path)
     path = expanduser(path)
     path = do_string_unescape(path)
     !Base.isaccessibledir(path)
-end
-
-# Lowering can misbehave with nested error expressions.
-function expr_has_error(@nospecialize(e))
-    e isa Expr || return false
-    e.head === :error &&  return true
-    any(expr_has_error, e.args)
 end
 
 # Is the cursor inside the square brackets of a ref expression?  If so, returns:
@@ -1293,11 +1375,11 @@ function method_search(partial::AbstractString, context_module::Module, shift::B
     end
 end
 
-function shell_completions(str, pos, hint::Bool=false; cmd_escape::Bool=false)
+function shell_completions(str, pos, hint::Bool=false; escape_backticks::Bool=false)
     # First parse everything up to the current position
     scs = str[1:pos]
     args, last_arg_start = try
-        Base.shell_parse(scs, true)::Tuple{Expr,Int}
+        Base.shell_parse(scs, true; partial=true)::Tuple{Expr,Int}
     catch ex
         ex isa ArgumentError || ex isa ErrorException || rethrow()
         return Completion[], 1:0, false
@@ -1318,70 +1400,87 @@ function shell_completions(str, pos, hint::Bool=false; cmd_escape::Bool=false)
         return ret, range, true
     elseif endswith(scs, ' ') && !endswith(scs, "\\ ")
         r = pos+1:pos
-        paths, dir, success = complete_path(""; use_envpath=false, shell_escape=!cmd_escape, cmd_escape, dirsep='/')
+        paths, dir, success = complete_path(""; use_envpath=false, cmd_escape=true, escape_backticks, dirsep='/')
         return paths, r, success
     elseif all(@nospecialize(arg) -> arg isa AbstractString, ex.args)
-        # Join these and treat this as a path
-        path::String = join(ex.args)
+        path = join(ex.args)
+    elseif Meta.isexpr(get(ex.args, 1, nothing), :call) &&
+           (call = ex.args[1]::Expr; call.args[1] === :expanduser) &&
+           (tilde_idx = findfirst(a -> a isa String, call.args); tilde_idx !== nothing) &&
+           all(@nospecialize(arg) -> arg isa AbstractString, ex.args[2:end])
+        tilde_str = call.args[tilde_idx]::String  # "~" or "~alice"
+        rest = join(ex.args[2:end])
         r = last_arg_start:pos
-
-        # Also try looking into the env path if the user wants to complete the first argument
-        use_envpath = length(args.args) < 2
-
-        paths, success = complete_path_string(path, hint; use_envpath, shell_escape=!cmd_escape, cmd_escape, dirsep='/')
-        return paths, r, success
+        if isempty(rest)
+            # No path after the tilde: complete usernames.
+            username_prefix = SubString(tilde_str, 2)  # everything after "~"
+            usernames = _complete_tilde_usernames(username_prefix)
+            paths = Completion[PathCompletion(do_cmd_escape_tilde(u; escape_backticks))
+                               for u in usernames]
+            return paths, r, !isempty(paths)
+        end
+        path = tilde_str * rest
+    else
+        return Completion[], 1:0, false
     end
-    return Completion[], 1:0, false
+    r = last_arg_start:pos
+    use_envpath = length(args.args) < 2
+    paths, success = complete_path_string(path, hint; use_envpath, cmd_escape=true, escape_backticks, dirsep='/')
+    if length(paths) == 1
+        # Also replace the rest of the argument after the cursor if the completion ends with it
+        argend = prevind(str, something(findnext(isspace, str, nextind(str, pos)), nextind(str, lastindex(str))))
+        endswith(paths[1].path, str[nextind(str, pos):argend]) && (r = last_arg_start:argend)
+    end
+    return paths, r, success
 end
 
 function complete_path_string(path, hint::Bool=false;
-                              shell_escape::Bool=false,
                               cmd_escape::Bool=false,
+                              escape_backticks::Bool=false,
                               string_escape::Bool=false,
                               dirsep='/',
                               kws...)
     # Expand "~" and remember if we expanded it.
-    local expanded
-    try
-        let p = expanduser(path)
-            expanded = path != p
-            path = p
-        end
-    catch e
-        e isa ArgumentError || rethrow()
-        expanded = false
-    end
+    unexpanded_path = path
+    path = try expanduser(path) catch e; e isa ArgumentError || rethrow(); path end
+    expanded = path != unexpanded_path
 
     function escape(p)
-        shell_escape && (p = do_shell_escape(p))
+        # When the original input used a tilde (expanded=true), completions are
+        # returned in "~/..." form.  Use tilde-aware escaping so the "~[user]"
+        # prefix is left unquoted while the rest of the path is properly escaped.
         string_escape && (p = do_string_escape(p))
-        cmd_escape && (p = do_cmd_escape(p))
+        cmd_escape && (p = expanded ? do_cmd_escape_tilde(p; escape_backticks) : do_cmd_escape(p; escape_backticks))
         p
     end
 
     paths, dir, success = complete_path(path; dirsep, kws...)
 
-    # Expand '~' if the user hits TAB after exhausting completions (either
-    # because we have found an existing file, or there is no such file).
-    full_path = try
-        ispath(path) || isempty(paths)
-    catch err
-        # access(2) errors unhandled by ispath: EACCES, EIO, ELOOP, ENAMETOOLONG
-        if err isa Base.IOError
-            false
-        elseif err isa Base.ArgumentError && occursin("embedded NULs", err.msg)
-            false
-        else
-            rethrow()
+    # For string literals (not backtick commands): when the path already exists
+    # or has no completions, expand ~ to the absolute path so the user sees the
+    # resolved location. (In backtick context shell_parse handles ~ at runtime,
+    # so the contracted tilde form is kept; normal processing produces it.)
+    if !cmd_escape && expanded && !hint && !endswith(path, '/')
+        full_path = try
+            ispath(path) || isempty(paths)
+        catch err
+            if err isa Base.IOError
+                false
+            elseif err isa Base.ArgumentError && occursin("embedded NULs", String(err.msg)::String)
+                false
+            else
+                rethrow()
+            end
         end
+        full_path && return Completion[PathCompletion(escape(path))], true
     end
-    expanded && !hint && full_path && return Completion[PathCompletion(escape(path))], true
 
-    # Expand '~' if the user hits TAB on a path ending in '/'.
-    expanded && (hint || path != dir * "/") && (dir = contractuser(dir))
+    # Contract the directory back to tilde form when the input used a tilde.
+    expanded && (dir = contractuser(dir))
+    local dir_for_paths = dir
 
     map!(paths) do c::PathCompletion
-        p = joinpath_withsep(dir, c.path; dirsep)
+        p = joinpath_withsep(dir_for_paths, c.path; dirsep)
         PathCompletion(escape(p))
     end
     return sort!(paths, by=p->p.path), success

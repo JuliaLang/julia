@@ -363,7 +363,7 @@ end
 @test_nocompletion("Base.print(\"lol")
 
 # inexistent completion inside a cmd
-@test_nocompletion("run(`lol")
+@test_nocompletion("run(`nonexistent_program_8f3a")
 
 # issue 55856: copy(A').<TAB> errors in the REPL
 let
@@ -378,6 +378,18 @@ let s = "\\alpha"
     @test c[1].name == "α"
     @test r == 1:lastindex(s)
     @test length(c) == 1
+end
+
+# `completion_text` and the old `bslash` property work for backslash completions (#65687)
+let s = "\\alpha"
+    c = only(bslash_completions(s, lastindex(s))[2][1])
+    @test completion_text(c) == "α"
+    @test c.bslash == "α"
+end
+let s = "\\:ko"
+    c, r = map_completion_text(@inferred(completions(s, lastindex(s))))
+    @test "\\:koala:" in c
+    @test r == 1:lastindex(s)
 end
 
 # test latex symbol completions after unicode #9209
@@ -1129,14 +1141,14 @@ let s, c, r
     @test r == 8:10
     @test s[r] == "/tm"
 
-    # Tests path in Julia code and not double-closing "
+    # Tests path in Julia code and not double-closing " (the existing one is replaced)
     # Issue #8047
     s = "@show \"/dev/nul\""
     c,r = completions(s, 15)
     c = map(named_completion, c)
-    @test "/dev/null" in [_c.completion for _c in c]
-    @test r == 8:15
-    @test s[r] == "/dev/nul"
+    @test "/dev/null\"" in [_c.completion for _c in c]
+    @test r == 8:16
+    @test s[r] == "/dev/nul\""
 
     s = "/t"
     c,r = test_scomplete(s)
@@ -1149,6 +1161,13 @@ let s, c, r
     @test "/tmp/" in c
     @test r == 1:4
     @test s[r] == "/tmp"
+
+    # After a pipe or a redirection, the command being typed is completed.
+    for s in ("echo hi | cat /t", "echo hi > /t", "cat </t", "echo hi 2>>/t")
+        c,r = test_scomplete(s)
+        @test "/tmp/" in c
+        @test s[r] == "/t"
+    end
 
     # This should match things that are inside the tmp directory
     s = tempdir()
@@ -1193,23 +1212,91 @@ let s, c, r
     mktempdir() do tmphome
         withenv("HOME" => tmphome, "USERPROFILE" => tmphome) do
             path = homedir()
-            dir = joinpath(path, "tmpfoobar")
+            dname = "tilde_" * randstring(12)
+            prefix = dname[1:8]
+            dir = joinpath(path, dname)
             mkdir(dir)
-            s = "\"" * path * "/tmpfoob"
+            s = "\"" * path * "/" * prefix
             c,r = test_complete(s)
             @test string(dir, "/") in c
             @test r == 2:sizeof(s)
-            @test s[r] == joinpath(path, "tmpfoob")
+            @test s[r] == joinpath(path, prefix)
 
             # Homedir expansion inside Cmd string (#57624)
-            s = "`ls " * path * "/tmpfoob"
+            s = "`ls " * path * "/" * prefix
             c,r = test_complete(s)
             @test string(dir, "/") in c
             @test r == 5:sizeof(s)
-            @test s[r] == joinpath(path, "tmpfoob")
+            @test s[r] == joinpath(path, prefix)
+
+            # `~ completes to ~/ only: other users are not enumerated
+            me = Sys.username()
+            s_bare = "`ls ~"
+            c_bare, r_bare = test_complete(s_bare)
+            @test c_bare == ["~/"]
+            @test s_bare[r_bare] == "~"
+
+            # `~/prefix completes to ~/dname/ keeping the tilde form
+            s_tilde = "`ls ~/" * prefix
+            c_tilde, r_tilde = test_complete(s_tilde)
+            @test "~/$dname/" in c_tilde
+            @test all(c -> startswith(c, "~/"), c_tilde)
+            @test s_tilde[r_tilde] == "~/" * prefix
+
+            # `~/ (trailing slash) lists directory contents, all with ~/ prefix
+            s_tilde_slash = "`ls ~/"
+            c_tilde2, r_tilde2 = test_complete(s_tilde_slash)
+            @test "~/$dname/" in c_tilde2
+            @test all(c -> startswith(c, "~/"), c_tilde2)
+            @test s_tilde_slash[r_tilde2] == "~/"
+
+            # `~/. lists dotfiles (not just ~/.)
+            dotname = ".dot_" * randstring(12)
+            dotdir = joinpath(path, dotname)
+            mkdir(dotdir)
+            try
+                s_dot = "`ls ~/."
+                c_dot, r_dot = test_complete(s_dot)
+                @test "~/$dotname/" in c_dot          # dotfiles shown with tilde prefix
+                @test !("~/./" in c_dot)              # ~/. does NOT complete to ~/./
+                @test all(c -> startswith(c, "~/."), c_dot)
+                @test s_dot[r_dot] == "~/."
+            finally
+                rm(dotdir)
+            end
+
+            # `~prefix completes to the current user's name only, if it matches
+            first_char = string(first(me))
+            s_prefix = "`ls ~$first_char"
+            c_prefix, r_prefix = test_complete(s_prefix)
+            @test c_prefix == ["~$me/"]
+            @test s_prefix[r_prefix] == "~$first_char"
+            c_other, _ = test_complete("`ls ~$(me)_not_a_user")
+            @test isempty(c_other)
+
+            # `~name/prefix completes paths in that user's home directory, which is
+            # looked up by name rather than taken from HOME (set to `tmphome` here)
+            myhome = homedir(me)
+            entries = myhome === nothing || !isdir(myhome) ? String[] :
+                filter(e -> isascii(e) && all(c -> isletter(c) || isdigit(c) || c in "._-", e),
+                       readdir(myhome))
+            if !isempty(entries)
+                entry = first(entries)
+                s_named = "`ls ~$me/" * entry
+                c_named, r_named = test_complete(s_named)
+                @test any(c -> rstrip(c, '/') == joinpath(myhome, entry) ||
+                               endswith(rstrip(c, '/'), "/" * entry), c_named)
+                @test s_named[r_named] == "~$me/" * entry
+            end
+
+            # Shell mode: ~/prefix completes with tilde preserved, not escaped
+            s_shell = "ls ~/" * prefix
+            c_shell, r_shell = test_scomplete(s_shell)
+            @test "~/$dname/" in c_shell
+            @test all(c -> startswith(c, "~/"), c_shell)
 
             s = "\"~"
-            @test joinpath(path, "tmpfoobar/") in c
+            @test joinpath(path, "$dname/") in c
             c,r = test_complete(s)
             s = "\"~user"
             c, r = test_complete(s)
@@ -1249,7 +1336,10 @@ let s, c, r
                 @test s[r] == "tmp-execu"
 
                 c,r = test_scomplete("replcompletions-link")
-                @test isempty(c)
+                if !Sys.isunix() || Libc.getuid() != 0
+                    # Root bypasses permissions
+                    @test isempty(c)
+                end
             end
         finally
             # If we don't fix the permissions here, our cleanup fails.
@@ -1303,6 +1393,11 @@ let current_dir, forbidden
             end
             c, r = test_complete("\"$(escape_string(path))/selfsym")
             @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            # Directly before an existing closing quote, which gets replaced too
+            s = "f(\"$(escape_string(path))/selfsym|\")"
+            c, r = test_complete_pos(s)
+            @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            @test r == 4:lastindex(s) - 2
         end
     end
 
@@ -1414,12 +1509,9 @@ mktempdir() do path
 end
 
 # Test tilde path completion
-let (c, r, res) = test_complete("\"~/ka8w5rsz")
-    if !Sys.iswindows()
-        @test res && c == String[homedir() * "/ka8w5rsz\""]
-    else
-        @test !res
-    end
+let home = replace(homedir(), "\\" => "/"),
+    (c, r, res) = test_complete("\"~/ka8w5rsz")
+    @test res && c == String["$home/ka8w5rsz\""]
 
     c, r, res = test_complete("\"foo~bar")
     @test !res
@@ -1453,6 +1545,62 @@ end
 # Test the completion returns nothing when the folder do not exist
 let (c, r) = test_complete("cd(\"folder_do_not_exist_77/file")
     @test length(c) == 0
+end
+
+# Test path completion in the middle of a line (issue #60050)
+mktempdir() do path
+    # Create test directory structure
+    foo_dir = joinpath(path, "foo_dir")
+    mkpath(foo_dir)
+    touch(joinpath(path, "foo_file.txt"))
+
+    # On Windows, use backslashes; on Unix, use forward slashes
+    sep = Sys.iswindows() ? "\\\\" : "/"
+    # On Windows, completion results have escaped backslashes
+    path_expected = Sys.iswindows() ? replace(path, "\\" => "\\\\") : path
+
+    # Completion at end of line should work
+    let (c, r, res) = test_complete("\"$(path)$(sep)foo")
+        @test res
+        @test length(c) == 2
+        @test "$(path_expected)$(sep)foo_dir$(sep)" in c
+        @test "$(path_expected)$(sep)foo_file.txt" in c
+    end
+
+    # Completion in middle of line should also work (regression in 1.12)
+    let (c, r, res) = test_complete_pos("\"$(path)$(sep)foo|$(sep)bar.toml\"")
+        @test res
+        @test length(c) == 2
+        @test "$(path_expected)$(sep)foo_dir$(sep)" in c
+        @test "$(path_expected)$(sep)foo_file.txt" in c
+        # Check that the range covers only the part before the cursor
+        @test findfirst("$(sep)bar", "\"$(path)$(sep)foo$(sep)bar.toml\"")[1] - 1 in r
+    end
+
+    # Completion in middle of function call with trailing arguments
+    let (c, r, res) = test_complete_pos("run_something(\"$(path)$(sep)foo|$(sep)bar.toml\"; kwarg=true)")
+        @test res
+        @test length(c) == 2
+        @test "$(path_expected)$(sep)foo_dir$(sep)" in c
+        @test "$(path_expected)$(sep)foo_file.txt" in c
+    end
+
+    # Issue #60444: path completion should not delete text after the string (e.g. indexing)
+    let (c, r, res) = test_complete_pos("f(\"$(path)$(sep)foo|\")")
+        @test res
+        @test length(c) == 2
+        @test "$(path_expected)$(sep)foo_dir$(sep)" in c
+        @test "$(path_expected)$(sep)foo_file.txt" in c
+    end
+    let (c, r, res) = test_complete_pos("f(\"$(path)$(sep)foo|\")[1]")
+        @test res
+        @test length(c) == 2
+        @test "$(path_expected)$(sep)foo_dir$(sep)" in c
+        @test "$(path_expected)$(sep)foo_file.txt" in c
+        # Range should end at cursor position, not overwrite ")[1]"
+        pos = findfirst('|', "f(\"$(path)$(sep)foo|\")[1]") - 1
+        @test last(r) == pos
+    end
 end
 
 if Sys.iswindows()
@@ -1495,6 +1643,28 @@ if Sys.iswindows()
     rm(tmp)
 end
 
+# Completing in the middle of a path also replaces the rest of it if the completion ends with it
+mktempdir() do path
+    touch(joinpath(path, "foobar.txt"))
+    cd(path) do
+        c, r = test_complete_pos("cd(\"foob|.txt\")")
+        @test c == ["foobar.txt\""]
+        @test r == 5:13
+        c, r = test_complete_pos("cd(\"foob|ar.txt")
+        @test c == ["foobar.txt\""]
+        @test r == 5:14
+        c, r = test_complete_pos("cd(\"foob|.tx\")")
+        @test c == ["foobar.txt"]
+        @test r == 5:8
+        c, r = test_complete_pos("`cat foob|.txt -n`")
+        @test c == ["foobar.txt"]
+        @test r == 6:13
+        c, r = map_completion_text(shell_completions("cat foob.txt -n", 8))
+        @test c == ["foobar.txt"]
+        @test r == 5:12
+    end
+end
+
 # issue 51985
 let s = "`\\"
     c,r = test_scomplete(s)
@@ -1523,10 +1693,13 @@ end
     @test "ⁿ" in test_complete("\\^n")[1]
     @test "ᵞ" in test_complete("\\^gamma")[1]
     @test "⁽¹²³⁾ⁿ𐞥" in test_complete("\\^(123)nq")[1]
-    @test isempty(test_complete("\\^(123)nQ")[1])
+    @test "⁽¹²³⁾ⁿꟴ" in test_complete("\\^(123)nQ")[1]
+    @test isempty(test_complete("\\^(123)nX")[1])
     @test "₍₁₂₃₎ₙ" in test_complete("\\_(123)n")[1]
     @test "ₙ" in test_complete("\\_n")[1]
+    @test "ₓ₝₞₟" in test_complete("\\_xwyz")[1]
     @test "ᵧ" in test_complete("\\_gamma")[1]
+    @test "𝿐" in test_complete("\\_pgamma")[1]
     @test isempty(test_complete("\\_(123)nq")[1])
 end
 
@@ -1541,10 +1714,11 @@ function test_dict_completion(dict_name)
     s = "$dict_name[ \"abcd"  # leading whitespace
     c, r = test_complete(s)
     @test c == Any["\"abcd\"]"]
-    s = "$dict_name[Bas]"  # trailing close bracket
+    s = "$dict_name[Bas]"  # trailing close bracket, which is replaced
     c, r = completions(s, lastindex(s) - 1)
     c = map(x -> named_completion(x).completion, c)
-    @test c == Any["Base"]
+    @test c == Any["Base]"]
+    @test r == lastindex(s)-3:lastindex(s)
     s = "$dict_name[:b"
     c, r = test_complete(s)
     @test c == Any[":bar", ":bar2"]
@@ -1590,6 +1764,19 @@ function test_dict_completion(dict_name)
     s = "$dict_name["
     c, r = test_complete(s)
     @test c == sort!(repr.(keys(Main.CompletionFoo.test_dict)))
+    # Closing quote and bracket already present (e.g. auto-inserted) are replaced (#63817)
+    s = "$dict_name[\"abcd|\"]"
+    c, r = test_complete_pos(s)
+    @test c == Any["\"abcd\"]"]
+    @test r == sizeof(dict_name)+2:lastindex(s)-1
+    s = "$dict_name[:bar2|]"
+    c, r = test_complete_pos(s)
+    @test c == Any[":bar2]"]
+    @test r == sizeof(dict_name)+2:lastindex(s)-1
+    s = "$dict_name[\"ab|\"]"
+    c, r = test_complete_pos(s)
+    @test c == Any["\"abc\"", "\"abcd\""]
+    @test r == sizeof(dict_name)+2:sizeof(dict_name)+4
 end
 test_dict_completion("CompletionFoo.test_dict")
 test_dict_completion("CompletionFoo.test_customdict")
@@ -1604,6 +1791,14 @@ test_dict_completion("test_repl_comp_customdict")
     # Issue #55931: neither should this:
     let s = "test_dict_no_length["
         @test REPLCompletions.completions(s, sizeof(s), Main.CompletionFoo) isa Tuple
+    end
+
+    # Issue #60444: completing dict keys should not overwrite input after cursor
+    let s = "test_dict[\"ab|c\"]"
+        c, r = test_complete_context_pos(s, Main.CompletionFoo)
+        @test "\"abc\"" in c
+        @test "\"abcd\"" in c
+        @test r == 11:13  # range ends at cursor, not at end of key
     end
 end
 
@@ -1751,6 +1946,13 @@ end
     @test hasnokwsuggestions("CompletionFoo.kwtest5('a', 3, 5, unknownsplat...; xy")
     @test hasnokwsuggestions("CompletionFoo.kwtest5(3; somek")
     =#
+
+    # Issue #60444: completing keyword arguments should not overwrite input after cursor
+    let s = "CompletionFoo.kwtest3(a; foob|true)"
+        c, r = test_complete_pos(s)
+        @test c == ["foobar="]
+        @test r == 26:29
+    end
 end
 
 # Test completion in context
@@ -2096,6 +2298,21 @@ let s = "pop!(global_xs)."
 end
 @test length(global_xs) == 1 # the completion above shouldn't evaluate `pop!` call
 
+# https://github.com/JuliaLang/julia/issues/64794
+# completing a `push!` onto an empty vector must not write past its memory
+struct Issue64794Elem; x::Int; y::Int; end
+mutable struct Issue64794; v::Vector{Issue64794Elem}; end
+function issue64794(x::Int)
+    h = Issue64794(Issue64794Elem[])
+    push!(h.v, Issue64794Elem(x, x))
+    return h
+end
+let empty_mem = Issue64794Elem[].ref.mem
+    c, r, res = test_complete_context("issue64794(1).v.")
+    @test res
+    @test length(empty_mem) == 0
+end
+
 # https://github.com/JuliaLang/julia/issues/51499
 # allow aggressive concrete evaluation for child uncached frames
 struct Issue51499CompletionDict
@@ -2256,6 +2473,33 @@ end
     @test Base.ispublic(Base, :ispublic)
     # If this last test starts failing, that's okay, just pick a new example symbol:
     @test !Base.isexported(Base, :ispublic)
+end
+
+module TestPublicCompletions
+export pub_exported
+public pub_public, @pub_macro_str
+pub_exported() = 1
+pub_public() = 2
+pub_private() = 3
+macro pub_macro_str(x) end
+macro pub_private_str(x) end
+end
+
+@testset "non-public names are marked internal when the module is named" begin
+    for shift in (false, true)
+        c, r, res = map_named_completion(completions("TestPublicCompletions.pub_", 26, @__MODULE__, shift))
+        @test res
+        internal = Dict(x.completion => x.internal for x in c)
+        @test internal["pub_exported"] === false
+        @test internal["pub_public"] === false
+        @test internal["pub_macro\""] === false
+        @test internal["pub_private"] === true
+        @test internal["pub_private\""] === true
+    end
+    # without a prefix, names defined in the current module are not marked
+    c, r, res = map_named_completion(completions("pub_", 4, TestPublicCompletions, false))
+    @test "pub_private" in map(x -> x.completion, c)
+    @test !any(x -> x.internal, c)
 end
 
 # issue #51194
@@ -2674,17 +2918,17 @@ f54131 = F54131()
 @testset "performance of kwarg completion with large method tables" begin
     # The goal here is to simply ensure we aren't hitting catestrophically bad
     # behaviors when shift isn't pressed. The difference between good and bad
-    # is on the order of tens of milliseconds vs tens of seconds; using 1 sec as
+    # is on the order of tens of milliseconds vs tens of seconds; using 5 sec as
     # a very rough canary that is hopefully robust even in the noisy CI coalmines
     s = "g54131(kwa"
     a, b, c = completions(s, lastindex(s), @__MODULE__, #= shift =# false)
     @test REPLCompletions.KeywordArgumentCompletion("kwarg") in a
-    @test (@elapsed completions(s, lastindex(s), @__MODULE__, false)) < 1
+    @test (@elapsed completions(s, lastindex(s), @__MODULE__, false)) < 5
 
     s = "f54131.x("
     a, b, c = completions(s, lastindex(s), @__MODULE__, false)
     @test only(a) isa REPLCompletions.TextCompletion
-    @test (@elapsed completions(s, lastindex(s), @__MODULE__, false)) < 1
+    @test (@elapsed completions(s, lastindex(s), @__MODULE__, false)) < 5
 
     s = "f54131.x(kwa"
     a, b, c = completions(s, lastindex(s), @__MODULE__, false)

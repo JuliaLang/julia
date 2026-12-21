@@ -22,8 +22,9 @@ for period in (:Year, :Quarter, :Month, :Week, :Day, :Hour, :Minute, :Second, :M
     # The period type is printed when output, thus it already implies its own typeinfo
     @eval Base.typeinfo_implicit(::Type{$period}) = true
     # Period accessors
-    typs = period in (:Microsecond, :Nanosecond) ? ["Time"] :
-           period in (:Hour, :Minute, :Second, :Millisecond) ? ["Time", "DateTime"] : ["Date", "DateTime"]
+    typs = period in (:Microsecond, :Nanosecond) ? ["Time", "Timestamp"] :
+           period in (:Hour, :Minute, :Second, :Millisecond) ? ["Time", "DateTime", "Timestamp"] :
+           ["Date", "DateTime", "Timestamp"]
     reference = period === :Week ? " For details see [`$accessor_str(::Union{Date, DateTime})`](@ref)." : ""
     for typ_str in typs
         @eval begin
@@ -63,15 +64,16 @@ Month, and Day, and `T(0)` for Hour, Minute, Second, and Millisecond.
 """
 function default end
 
-default(p::Union{T,Type{T}}) where {T<:DatePeriod} = T(1)
-default(p::Union{T,Type{T}}) where {T<:TimePeriod} = T(0)
+default(::Union{T,Type{T}}) where {T<:DatePeriod} = T(1)
+default(::Union{T,Type{T}}) where {T<:TimePeriod} = T(0)
 
 (-)(x::P) where {P<:Period} = P(-value(x))
 ==(x::P, y::P) where {P<:Period} = value(x) == value(y)
 Base.isless(x::P, y::P) where {P<:Period} = isless(value(x), value(y))
 
 # Period Arithmetic, grouped by dimensionality:
-for op in (:+, :-, :lcm, :gcd)
+for f in Any[+, -, lcm, gcd]
+    op = nameof(f)
     @eval ($op)(x::P, y::P) where {P<:Period} = P(($op)(value(x), value(y)))
 end
 
@@ -93,7 +95,8 @@ end
 (*)(A::Period, B::AbstractArray) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 (*)(A::AbstractArray, B::Period) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 
-for op in (:(==), :isless, :/, :rem, :mod, :lcm, :gcd)
+for f in Any[==, isless, /, rem, mod, lcm, gcd]
+    op = nameof(f)
     @eval ($op)(x::Period, y::Period) = ($op)(promote(x, y)...)
 end
 div(x::Period, y::Period, r::RoundingMode) = div(promote(x, y)..., r)
@@ -204,9 +207,9 @@ CompoundPeriod(p::Period...) = CompoundPeriod(Period[p...])
 
 
 """
-    canonicalize(::CompoundPeriod)::CompoundPeriod
+    canonicalize(::Period)::CompoundPeriod
 
-Reduces the `CompoundPeriod` into its canonical form by applying the following rules:
+Reduces the `Period` into its canonical form by applying the following rules:
 
 * Any `Period` large enough be partially representable by a coarser `Period` will be broken
   into multiple `Period`s (eg. `Hour(30)` becomes `Day(1) + Hour(6)`)
@@ -215,7 +218,7 @@ Reduces the `CompoundPeriod` into its canonical form by applying the following r
 
 # Examples
 ```jldoctest
-julia> canonicalize(Dates.CompoundPeriod(Dates.Hour(12), Dates.Hour(13)))
+julia> canonicalize(Dates.Hour(25))
 1 day, 1 hour
 
 julia> canonicalize(Dates.CompoundPeriod(Dates.Hour(-1), Dates.Minute(1)))
@@ -224,9 +227,12 @@ julia> canonicalize(Dates.CompoundPeriod(Dates.Hour(-1), Dates.Minute(1)))
 julia> canonicalize(Dates.CompoundPeriod(Dates.Month(1), Dates.Week(-2)))
 1 month, -2 weeks
 
-julia> canonicalize(Dates.CompoundPeriod(Dates.Minute(50000)))
+julia> canonicalize(Dates.Minute(50000))
 4 weeks, 6 days, 17 hours, 20 minutes
 ```
+
+!!! compat "Julia 1.6"
+    Prior to Julia 1.6, the argument of `canonicalize` could only be a `CompoundPeriod`.
 """
 canonicalize(x::Period) = canonicalize(CompoundPeriod(x))
 function canonicalize(x::CompoundPeriod)
@@ -336,7 +342,7 @@ Base.convert(::Type{T}, x::CompoundPeriod) where T<:Period =
 # E.g. Year(1) - Month(1)
 (-)(x::Period, y::Period) = CompoundPeriod(Period[x, -y])
 (-)(x::CompoundPeriod, y::Period) = CompoundPeriod(vcat(x.periods, -y))
-(-)(x::CompoundPeriod) = CompoundPeriod(-x.periods)
+(-)(x::CompoundPeriod) = CompoundPeriod(Period[-p for p in x.periods])
 (-)(y::Union{Period, CompoundPeriod}, x::CompoundPeriod) = (-x) + y
 
 GeneralPeriod = Union{Period, CompoundPeriod}
@@ -368,6 +374,9 @@ function (-)(x::TimeType, y::CompoundPeriod)
     end
     return x
 end
+
+Base.iszero(x::CompoundPeriod) = isempty(canonicalize(x).periods)
+Base.zero(::Union{CompoundPeriod,Type{CompoundPeriod}}) = CompoundPeriod()
 
 # Fixed-value Periods (periods corresponding to a well-defined time interval,
 # as opposed to variable calendar intervals like Year).

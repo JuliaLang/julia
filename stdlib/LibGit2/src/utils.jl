@@ -12,7 +12,7 @@ const URL_REGEX = r"""
     (?<user>.*?)
     (?:\:(?<password>.*?))?@
 )?
-(?<host>[A-Za-z0-9\-\.]+)
+(?<host>[A-Za-z0-9\-\.*]+)
 (?(<scheme>)
     # Only parse port when not using scp-like syntax
     (?:\:(?<port>\d+))?
@@ -63,7 +63,7 @@ reset(val::Integer, flag::Integer) = (val &= ~flag)
 Flip the bits of `val` indexed by `flag`, so that if a bit is `0` it
 will be `1` after the toggle, and vice-versa.
 """
-toggle(val::Integer, flag::Integer) = (val |= flag)
+toggle(val::Integer, flag::Integer) = (val ⊻= flag)
 
 """
     features()
@@ -171,6 +171,7 @@ end
 
 function credential_identifier(url::AbstractString)
     m = match(URL_REGEX, url)
+    m === nothing && throw(ArgumentError("Unable to parse URL"))
     scheme = something(m[:scheme], SubString(""))
     host = something(m[:host])
     credential_identifier(scheme, host)

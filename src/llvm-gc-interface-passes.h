@@ -14,6 +14,7 @@
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/SparseBitVector.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
@@ -313,7 +314,8 @@ struct State {
     SmallVector<SmallVector<int, 0>> CalleeRoots;
     // We don't bother doing liveness on Allocas that were not mem2reg'ed.
     // they just get directly sunk into the root array.
-    DenseMap<AllocaInst *, unsigned> ArrayAllocas;
+    // Assign GC frame slots in discovery order, independent of AllocaInst addresses.
+    SmallMapVector<AllocaInst *, unsigned, 4> ArrayAllocas;
     DenseMap<AllocaInst *, AllocaInst *> ShadowAllocas;
     SmallVector<std::pair<StoreInst *, unsigned>, 0> TrackedStores;
     State(Function &F) : F(&F), DT(nullptr), MaxPtrNumber(-1), MaxSafepointNumber(-1) {}
@@ -340,6 +342,7 @@ private:
 
     void LiftPhi(State &S, PHINode *Phi);
     void LiftSelect(State &S, SelectInst *SI);
+    void LiftExtractElement(State &S, ExtractElementInst *EEI);
     Value *MaybeExtractScalar(State &S, std::pair<Value*,int> ValExpr, Instruction *InsertBefore);
     SmallVector<Value*, 0> MaybeExtractVector(State &S, Value *BaseVec, Instruction *InsertBefore);
     Value *GetPtrForNumber(State &S, unsigned Num, Instruction *InsertBefore);
@@ -350,25 +353,23 @@ private:
     SmallVector<int, 0> NumberAllBase(State &S, Value *Base);
 
     void NoteOperandUses(State &S, BBState &BBS, Instruction &UI);
-    void MaybeTrackDst(State &S, MemTransferInst *MI);
-    void MaybeTrackStore(State &S, StoreInst *I);
+    bool MaybeTrackStore(State &S, StoreInst *I);
     State LocalScan(Function &F);
     void ComputeLiveness(State &S);
     void ComputeLiveSets(State &S);
     std::pair<SmallVector<int, 0>, int> ColorRoots(const State &S);
     void PlaceGCFrameStore(State &S, unsigned R, unsigned MinColorRoot, ArrayRef<int> Colors, Value *GCFrame, Instruction *InsertBefore);
     void PlaceGCFrameStores(State &S, unsigned MinColorRoot, ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame);
-    void PlaceGCFrameReset(State &S, unsigned R, unsigned MinColorRoot, ArrayRef<int> Colors, Value *GCFrame, Instruction *InsertBefore);
+    void PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *GCFrame, Instruction *InsertBefore);
     void PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAssignedColors, State &S, std::map<Value *, std::pair<int, int>>);
+    void ElideFreshWriteBarriers(Function &F, State &S);
     void CleanupWriteBarriers(Function &F, State *S, const SmallVector<CallInst*, 0> &WriteBarriers, bool *CFGModified);
     bool CleanupIR(Function &F, State *S, bool *CFGModified);
-    void NoteUseChain(State &S, BBState &BBS, User *TheUser);
+    CallInst *EmitGCAllocBytes(IRBuilder<> &builder, CallInst *CI, Value *size, Value *tag);
+    Value *LowerGCAllocMemory(CallInst *CI);
     SmallVector<int, 1> GetPHIRefinements(PHINode *phi, State &S);
     void FixUpRefinements(ArrayRef<int> PHINumbers, State &S);
     void RefineLiveSet(LargeSparseBitVector &LS, State &S, ArrayRef<int> CalleeRoots);
-    Value *EmitTagPtr(IRBuilder<> &builder, Type *T, Type *T_size, Value *V);
-    Value *EmitLoadTag(IRBuilder<> &builder, Type *T_size, Value *V);
-    Value* lowerGCAllocBytesLate(CallInst *target, Function &F);
 };
 
 // The final GC lowering pass. This pass lowers platform-agnostic GC
@@ -388,6 +389,15 @@ private:
     Function *smallAllocFunc;
     Function *bigAllocFunc;
     Function *allocTypedFunc;
+    // Reset-safe variants of the above, used for call sites that
+    // CancellationLowering annotated with julia.reset_region metadata (they
+    // may execute with a cancellation reset region published): these entry
+    // points unpublish/republish the region themselves, so no per-site drop
+    // is needed (see llvm-cancellation-lowering.cpp).
+    Function *queueRootResetSafeFunc;
+    Function *smallAllocResetSafeFunc;
+    Function *bigAllocResetSafeFunc;
+    Function *allocTypedResetSafeFunc;
     Value *pgcstack;
     Type *T_size;
 
@@ -404,7 +414,7 @@ private:
     void lowerGetGCFrameSlot(CallInst *target, Function &F);
 
     // Lowers a `julia.gc_alloc_bytes` intrinsic.
-    void lowerGCAllocBytes(CallInst *target, Function &F);
+    Value* lowerGCAllocBytes(CallInst *target, Function &F);
 
     // Lowers a `julia.queue_gc_root` intrinsic.
     void lowerQueueGCRoot(CallInst *target, Function &F);
@@ -412,8 +422,41 @@ private:
     // Lowers a `julia.safepoint` intrinsic.
     void lowerSafepoint(CallInst *target, Function &F);
 
+    // Lowers a write barrier intrinsic (`julia.object_write_barrier` or a
+    // `julia.field_write_barrier.pN` variant).
+    void lowerWriteBarrier(CallInst *target, Function &F);
+
     // Check if the pass should be run
     bool shouldRunFinalGC();
 };
+
+// These are used by LateLower and FinalLower
+
+// Size of T is assumed to be `sizeof(void*)`
+inline Value *EmitTagPtr(IRBuilder<> &builder, Type *T, Type *T_size, Value *V)
+{
+    assert(T == T_size || isa<PointerType>(T));
+    return builder.CreateInBoundsGEP(T, V, ConstantInt::get(T_size, -1, true), V->getName() + ".tag_addr");
+}
+
+inline Value *EmitLoadTag(IRBuilder<> &builder, Type *T_size, Value *V, llvm::MDNode *tbaa_tag)
+{
+    auto addr = EmitTagPtr(builder, T_size, T_size, V);
+    auto &M = *builder.GetInsertBlock()->getModule();
+    LoadInst *load = builder.CreateAlignedLoad(T_size, addr, M.getDataLayout().getPointerABIAlignment(0), V->getName() + ".tag");
+    load->setOrdering(AtomicOrdering::Unordered);
+    // Mark as volatile to prevent optimizers from treating GC tag loads as constants
+    // since GC mark bits can change during runtime (issue #59547)
+    load->setVolatile(true);
+    load->setMetadata(LLVMContext::MD_tbaa, tbaa_tag);
+    MDBuilder MDB(load->getContext());
+    auto *NullInt = ConstantInt::get(T_size, 0);
+    // We can be sure that the tag is at least 16 (1<<4)
+    // Hopefully this is enough to convince LLVM that the value is still not NULL
+    // after masking off the tag bits
+    auto *NonNullInt = ConstantInt::get(T_size, 16);
+    load->setMetadata(LLVMContext::MD_range, MDB.createRange(NonNullInt, NullInt));
+    return load;
+}
 
 #endif // LLVM_GC_PASSES_H

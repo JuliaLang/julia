@@ -3,7 +3,7 @@
 # Re-exports from `Core`
 export Core,
     # key types
-    Any, DataType, Vararg, NTuple,
+    Any, TypeEq, DataType, Vararg, NTuple,
     Tuple, Type, UnionAll, TypeVar, Union, Nothing, Cvoid,
     AbstractArray, DenseArray, NamedTuple, Pair,
     # special objects
@@ -26,7 +26,7 @@ export Core,
     Expr, QuoteNode, LineNumberNode, GlobalRef,
     # object model functions
     fieldtype, getfield, setfield!, swapfield!, modifyfield!, replacefield!, setfieldonce!,
-    nfields, throw, tuple, ===, isdefined,
+    nfields, throw, tuple, ===, isdefined, bitsizeof,
     # access to globals
     getglobal, setglobal!, swapglobal!, modifyglobal!, replaceglobal!, setglobalonce!, isdefinedglobal,
     # ifelse, sizeof    # not exported, to avoid conflicting with Base
@@ -138,6 +138,7 @@ export
     StridedVector,
     SubArray,
     SubString,
+    StringView,
     SubstitutionString,
     Timer,
     UnitRange,
@@ -227,8 +228,11 @@ export
     ÷,
     &,
     *,
+    *%,
     +,
+    +%,
     -,
+    -%,
     /,
     //,
     <,
@@ -320,6 +324,7 @@ export
     fld1,
     fldmod,
     fldmod1,
+    cldmod1,
     flipsign,
     float,
     tryparse,
@@ -542,6 +547,7 @@ export
 
 # dequeues
     append!,
+    growat!,
     insert!,
     pop!,
     popat!,
@@ -571,6 +577,7 @@ export
     lastindex,
     filter!,
     filter,
+    filterfirst,
     foldl,
     foldr,
     foreach,
@@ -855,6 +862,7 @@ export
     parentmodule,
     pathof,
     pkgdir,
+    pkgrevision,
     pkgversion,
     names,
     which,
@@ -882,11 +890,14 @@ export
     exit,
     ntuple,
     splat,
+    tap,
+    unsplat,
 
 # I/O and events
     close,
     closewrite,
     countlines,
+    DirEntry,
     eachline,
     readeach,
     eof,
@@ -937,6 +948,7 @@ export
     unsafe_read,
     unsafe_write,
     write,
+    writepartial,
 
 # multimedia I/O
     AbstractDisplay,
@@ -979,6 +991,7 @@ export
     ctime,
     diskstat,
     download,
+    eachentry,
     filemode,
     filesize,
     gperm,
@@ -1107,6 +1120,7 @@ export
     @gensym,
     @eval,
     @deprecate,
+    @deprecate_binding,
 
     # performance annotations
     @boundscheck,

@@ -26,7 +26,8 @@ system, libc implementation, etc...  It is, at its heart, a key-value mapping of
 `"os" => "windows"`, etc...).  `Platform` objects are extensible in that the tag mapping
 is open for users to add their own mappings to, as long as the mappings do not conflict
 with the set of reserved tags: `arch`, `os`, `os_version`, `libc`, `call_abi`,
-`libgfortran_version`, `libstdcxx_version`, `cxxstring_abi` and `julia_version`.
+`libgfortran_version`, `libstdcxx_version`, `cxxlib`, `cxxlib_version`,
+`cxxstring_abi` and `julia_version`.
 
 Valid tags and values are composed of alphanumeric and period characters.  All tags and
 values will be lowercased when stored to reduce variation.
@@ -64,29 +65,17 @@ struct Platform <: AbstractPlatform
                 continue
             end
 
-            # Normalize things that are known to be version numbers so that comparisons are easy.
-            # Note that in our effort to be extremely compatible, we actually allow something that
-            # doesn't parse nicely into a VersionNumber to persist, but if `validate_strict` is
-            # set to `true`, it will cause an error later on.
-            if tag ∈ ("libgfortran_version", "libstdcxx_version", "os_version")
-                if isa(value, VersionNumber)
-                    value = string(value)
-                elseif isa(value, String)
-                    v = tryparse(VersionNumber, value)
-                    if isa(v, VersionNumber)
-                        value = string(v)
-                    end
-                end
-            end
-
-            # Use `add_tag!()` to add the tag to our collection of tags
-            add_tag!(tags, tag, string(value)::String)
+            add_platform_tag!(tags, tag, value)
         end
 
         # Auto-map call_abi and libc where necessary:
         if os == "linux" && !haskey(tags, "libc")
             # Default to `glibc` on Linux
             tags["libc"] = "glibc"
+        end
+        if os == "windows" && !haskey(tags, "libc")
+            # Default to `msvcrt` on Windows
+            tags["libc"] = "msvcrt"
         end
         if os == "linux" && arch ∈ ("armv7l", "armv6l") && "call_abi" ∉ keys(tags)
             # default `call_abi` to `eabihf` on 32-bit ARM
@@ -124,6 +113,43 @@ tagvalue(v::Union{String,VersionNumber,Nothing}) = v
 tagvalue(v::Symbol) = String(v)
 tagvalue(v::AbstractString) = convert(String, v)::String
 
+function add_platform_tag!(tags::Dict{String,String}, tag::String, value::Union{String,VersionNumber,Nothing})
+    tag = lowercase(tag)
+
+    # Drop `nothing` values; this means feature is not present or use default value.
+    if value === nothing
+        return nothing
+    end
+
+    # For compatibility, libstdcxx_version counts as both cxxlib=libstdcxx and
+    # cxxlib_version, but don't override an explicit existing cxxlib tag (the
+    # verifier will check for inconsistencies).
+    if tag == "libstdcxx_version"
+        haskey(tags, "cxxlib") || add_tag!(tags, "cxxlib", "libstdcxx")
+        tag = "cxxlib_version"
+    elseif tag == "cxxstring_abi"
+        # Implies cxxlib=libstdcxx for compatibility
+        haskey(tags, "cxxlib") || add_tag!(tags, "cxxlib", "libstdcxx")
+    end
+
+    # Normalize things that are known to be version numbers so that comparisons are easy.
+    # Note that in our effort to be extremely compatible, we actually allow something that
+    # doesn't parse nicely into a VersionNumber to persist, but if `validate_strict` is
+    # set to `true`, it will cause an error later on.
+    if tag ∈ ("libgfortran_version", "cxxlib_version", "os_version")
+        if isa(value, VersionNumber)
+            value = string(value)
+        elseif isa(value, String)
+            v = tryparse(VersionNumber, value)
+            if isa(v, VersionNumber)
+                value = string(v)
+            end
+        end
+    end
+
+    return add_tag!(tags, tag, string(value)::String)
+end
+
 # Simple tag insertion that performs a little bit of validation
 function add_tag!(tags::Dict{String,String}, tag::String, value::String)
     # I know we said only alphanumeric and dots, but let's be generous so that we can expand
@@ -151,7 +177,7 @@ tags(p::Platform) = p.tags
 Base.getindex(p::AbstractPlatform, k::String) = getindex(tags(p), k)
 Base.haskey(p::AbstractPlatform, k::String) = haskey(tags(p), k)
 function Base.setindex!(p::AbstractPlatform, v::String, k::String)
-    add_tag!(tags(p), k, v)
+    add_platform_tag!(tags(p), k, v)
     return p
 end
 
@@ -176,7 +202,9 @@ function Base.show(io::IO, p::Platform)
     print(io, ", ")
     show(io, os(p))
     print(io, "; ")
-    join(io, ("$(k) = $(repr(v))" for (k, v) in tags(p) if k ∉ ("arch", "os")), ", ")
+    # Sort tags so that the output does not depend on `Dict` iteration order
+    other_tags = sort!(filter!(kv -> kv[1] ∉ ("arch", "os"), collect(tags(p))); by=first)
+    join(io, ("$(k) = $(repr(v))" for (k, v) in other_tags), ", ")
     print(io, ")")
 end
 
@@ -194,11 +222,11 @@ end
 function validate_tags(tags::Dict)
     throw_invalid_key(k) = throw(ArgumentError("Key \"$(k)\" cannot have value \"$(tags[k])\""))
     # Validate `arch`
-    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64")
+    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64", "wasm32", "wasm64", "wasm32gc", "wasm64gc")
         throw_invalid_key("arch")
     end
     # Validate `os`
-    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows")
+    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows", "wasi", "emscripten", "standalone")
         throw_invalid_key("os")
     end
     # Validate `os`/`arch` combination
@@ -209,12 +237,28 @@ function validate_tags(tags::Dict)
     if tags["os"] == "macos" && tags["arch"] ∉ ("x86_64", "aarch64")
         throw_os_mismatch()
     end
+    # WebAssembly runs only on the WebAssembly OSes, and they only on it
+    if (tags["os"] ∈ ("wasi", "emscripten", "standalone")) != (tags["arch"] ∈ ("wasm32", "wasm64", "wasm32gc", "wasm64gc"))
+        throw_os_mismatch()
+    end
+    # WasmGC (the `gc` arches) has no Emscripten ABI; Emscripten is C on linear memory
+    if tags["os"] == "emscripten" && tags["arch"] ∈ ("wasm32gc", "wasm64gc")
+        throw_os_mismatch()
+    end
+    # Standalone WebAssembly has no host runtime, so nothing to version
+    if tags["os"] == "standalone" && haskey(tags, "os_version")
+        throw_invalid_key("os_version")
+    end
 
     # Validate `os`/`libc` combination
     throw_libc_mismatch() = throw(ArgumentError("Invalid os/libc combination: $(tags["os"])/$(tags["libc"])"))
     if tags["os"] == "linux"
         # Linux always has a `libc` entry
         if tags["libc"] ∉ ("glibc", "musl")
+            throw_libc_mismatch()
+        end
+    elseif tags["os"] == "windows"
+        if tags["libc"] ∉ ("msvcrt", "ucrt")
             throw_libc_mismatch()
         end
     else
@@ -227,7 +271,7 @@ function validate_tags(tags::Dict)
     # Validate `os`/`arch`/`call_abi` combination
     throw_call_abi_mismatch() = throw(ArgumentError("Invalid os/arch/call_abi combination: $(tags["os"])/$(tags["arch"])/$(tags["call_abi"])"))
     if tags["os"] == "linux" && tags["arch"] ∈ ("armv7l", "armv6l")
-        # If an ARM linux has does not have `call_abi` set to something valid, be sad.
+        # If an ARM linux does not have `call_abi` set to something valid, be sad.
         if !haskey(tags, "call_abi") || tags["call_abi"] ∉ ("eabihf", "eabi")
             throw_call_abi_mismatch()
         end
@@ -244,14 +288,19 @@ function validate_tags(tags::Dict)
         throw_version_number("libgfortran_version")
     end
 
-    # Validate `cxxstring_abi` is one of the two valid options:
-    if "cxxstring_abi" in keys(tags) && tags["cxxstring_abi"] ∉ ("cxx03", "cxx11")
+    # Validate `cxxlib` is one of the valid options.
+    if haskey(tags, "cxxlib") && tags["cxxlib"] ∉ ("libstdcxx", "libcxx")
+        throw_invalid_key("cxxlib")
+    end
+
+    # Validate `cxxstring_abi` is one of the two valid options and only used with libstdc++.
+    if haskey(tags, "cxxstring_abi") && (tags["cxxstring_abi"] ∉ ("cxx03", "cxx11") || !haskey(tags, "cxxlib") || tags["cxxlib"] != "libstdcxx")
         throw_invalid_key("cxxstring_abi")
     end
 
-    # Validate `libstdcxx_version` is a parsable `VersionNumber`
-    if "libstdcxx_version" in keys(tags) && tryparse(VersionNumber, tags["libstdcxx_version"]) === nothing
-        throw_version_number("libstdcxx_version")
+    # Validate `cxxlib_version` is a parsable `VersionNumber`
+    if haskey(tags, "cxxlib_version") && tryparse(VersionNumber, tags["cxxlib_version"]) === nothing
+        throw_version_number("cxxlib_version")
     end
 end
 
@@ -270,6 +319,9 @@ function get_compare_strategy(p::Platform, key::String, default = compare_defaul
 end
 get_compare_strategy(p::AbstractPlatform, key::String, default = compare_default) = default
 
+# Tags for which absence is meaningful: a platform without the tag only matches
+# platforms that also lack it (rather than acting as a wildcard).
+const strict_presence_tags = ("sanitize",)
 
 
 """
@@ -331,8 +383,8 @@ function HostPlatform(p::AbstractPlatform)
     if haskey(p, "os_version")
         set_compare_strategy!(p, "os_version", compare_version_cap)
     end
-    if haskey(p, "libstdcxx_version")
-        set_compare_strategy!(p, "libstdcxx_version", compare_version_cap)
+    if haskey(p, "cxxlib") && p["cxxlib"] == "libstdcxx" && haskey(p, "cxxlib_version")
+        set_compare_strategy!(p, "cxxlib_version", compare_version_cap)
     end
     return p
 end
@@ -399,6 +451,7 @@ julia> libc(Platform("aarch64", "linux"; libc="musl"))
 "musl"
 
 julia> libc(Platform("i686", "Windows"))
+"msvcrt"
 ```
 """
 libc(p::AbstractPlatform) = get(tags(p), "libc", nothing)
@@ -425,6 +478,9 @@ const platform_names = Dict(
     "windows" => "Windows",
     "freebsd" => "FreeBSD",
     "openbsd" => "OpenBSD",
+    "wasi" => "WASI",
+    "emscripten" => "Emscripten",
+    "standalone" => "Standalone",
     nothing => "Unknown",
 )
 
@@ -457,9 +513,19 @@ libgfortran_version(p::AbstractPlatform) = VNorNothing(tags(p), "libgfortran_ver
     libstdcxx_version(p::AbstractPlatform)
 
 Get the libstdc++ version dictated by this `Platform` object, or `nothing` if no
-compatibility bound is imposed.
+compatibility bound is imposed.  This is a compatibility accessor for
+`cxxlib = "libstdcxx"` platforms with a `cxxlib_version`.
 """
-libstdcxx_version(p::AbstractPlatform) = VNorNothing(tags(p), "libstdcxx_version")
+function libstdcxx_version(p::AbstractPlatform)
+    platform_tags = tags(p)
+    if haskey(platform_tags, "libstdcxx_version")
+        return VNorNothing(platform_tags, "libstdcxx_version")
+    end
+    if get(platform_tags, "cxxlib", nothing) == "libstdcxx"
+        return VNorNothing(platform_tags, "cxxlib_version")
+    end
+    return nothing
+end
 
 """
     cxxstring_abi(p::AbstractPlatform)
@@ -492,7 +558,7 @@ julia> wordsize(Platform("x86_64", "macos"))
 64
 ```
 """
-wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l")) ? 32 : 64
+wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l", "wasm32", "wasm32gc")) ? 32 : 64
 
 """
     triplet(p::AbstractPlatform)
@@ -533,9 +599,17 @@ function triplet(p::AbstractPlatform)
         str = string(str, "-libstdcxx", libstdcxx_version_.patch)
     end
 
-    # Tack on all extra tags
-    for (tag, val) in tags(p)
+    # Tack on all extra tags, sorted so that the output does not depend on `Dict` iteration order
+    for (tag, val) in sort!(collect(tags(p)); by=first)
         if tag ∈ ("os", "arch", "libc", "call_abi", "libgfortran_version", "libstdcxx_version", "cxxstring_abi", "os_version")
+            continue
+        end
+        if tag == "cxxlib" && val == "libstdcxx" && (cxxstring_abi_ !== nothing || libstdcxx_version_ !== nothing)
+            # Implied by above
+            continue
+        end
+        if tag == "cxxlib_version" && get(tags(p), "cxxlib", nothing) == "libstdcxx"
+            # Emitted as a libstdcxx compatibility tag above
             continue
         end
         str = string(str, "-", tag, "+", val)
@@ -554,7 +628,7 @@ function os_str(p::AbstractPlatform)
             return "-apple-darwin"
         end
     elseif os(p) == "windows"
-        return "-w64-mingw32"
+        return "-w64"
     elseif os(p) == "freebsd"
         osvn = os_version(p)
         if osvn !== nothing
@@ -564,6 +638,19 @@ function os_str(p::AbstractPlatform)
         end
     elseif os(p) == "openbsd"
         return "-unknown-openbsd"
+    elseif os(p) == "wasi"
+        # The WASI preview is the OS version: `wasip1`, `wasip2`. Without one, plain `wasi`, which matches any preview.
+        osvn = os_version(p)
+        if osvn !== nothing
+            return "-unknown-wasip$(osvn.major)"
+        else
+            return "-unknown-wasi"
+        end
+    elseif os(p) == "emscripten"
+        return "-unknown-emscripten"
+    elseif os(p) == "standalone"
+        # No host runtime: LLVM's and Rust's `wasm32-unknown-unknown`
+        return "-unknown-unknown"
     else
         return "-unknown"
     end
@@ -576,6 +663,10 @@ function libc_str(p::AbstractPlatform)
         return ""
     elseif lc === "glibc"
         return "-gnu"
+    elseif lc === "msvcrt"
+        return "-mingw32"
+    elseif lc === "ucrt"
+        return "-ucrt-mingw32"
     else
         return string("-", lc)
     end
@@ -601,6 +692,11 @@ const arch_mapping = Dict(
     "armv6l" => "armv6l",
     "powerpc64le" => "p(ower)?pc64le",
     "riscv64" => "(rv64|riscv64)",
+    "wasm32" => "wasm32",
+    "wasm64" => "wasm64",
+    # WasmGC, spelled in the arch as Rust does for its wasm variants (`wasm32v1`)
+    "wasm32gc" => "wasm32gc",
+    "wasm64gc" => "wasm64gc",
 )
 # Keep this in sync with `CPUID.ISAs_by_family`
 # These are the CPUID side of the microarchitectures targeted by GCC flags in BinaryBuilder.jl
@@ -620,22 +716,12 @@ const arch_march_isa_mapping = let
             "avx2" => get_set("x86_64", "haswell"),
             "avx512" => get_set("x86_64", "skylake_avx512"),
         ],
-        "armv6l" => [
-            "arm1176jzfs" => get_set("armv6l", "arm1176jzfs"),
-        ],
-        "armv7l" => [
-            "armv7l" => get_set("armv7l", "armv7l"),
-            "neonvfpv4" => get_set("armv7l", "armv7l+neon+vfpv4"),
-        ],
         "aarch64" => [
             "armv8_0" => get_set("aarch64", "armv8.0-a"),
             "armv8_1" => get_set("aarch64", "armv8.1-a"),
             "armv8_2_crypto" => get_set("aarch64", "armv8.2-a+crypto"),
             "a64fx" => get_set("aarch64", "a64fx"),
             "apple_m1" => get_set("aarch64", "apple_m1"),
-        ],
-        "powerpc64le" => [
-            "power8" => get_set("powerpc64le", "power8"),
         ],
         "riscv64" => [
             "riscv64" => get_set("riscv64", "riscv64"),
@@ -646,11 +732,16 @@ const os_mapping = Dict(
     "macos" => "-apple-darwin[\\d\\.]*",
     "freebsd" => "-(.*-)?freebsd[\\d\\.]*",
     "openbsd" => "-(.*-)?openbsd[\\d\\.]*",
-    "windows" => "-w64-mingw32",
+    "windows" => "-w64",
     "linux" => "-(.*-)?linux",
+    "wasi" => "-(.*-)?wasi(p\\d+)?",
+    "emscripten" => "-(.*-)?emscripten",
+    "standalone" => "-unknown-unknown",
 )
 const libc_mapping = Dict(
     "libc_nothing" => "",
+    "ucrt"  => "-ucrt-mingw32",
+    "msvcrt" => "-mingw32", # We default to msvcrt for plain -mingw32 on Windows
     "glibc" => "-gnu",
     "musl" => "-musl",
 )
@@ -762,6 +853,9 @@ function Base.parse(::Type{Platform}, triplet::String; validate_strict::Bool = f
         if os == "openbsd"
             os_version = extract_os_version("openbsd", r".*openbsd([\d.]+)"sa)
         end
+        if os == "wasi"
+            os_version = extract_os_version("wasi", r".*wasip(\d+)"sa)
+        end
         tags["os_version"] = os_version
 
         return Platform(arch, os, tags; validate_strict)
@@ -819,21 +913,37 @@ this function returns `"libfoo", v"3.2"`.  If the path name is not a
 valid dynamic library, this method throws an error.  If no soversion
 can be extracted from the filename, as in "libbar.so" this method
 returns `"libbar", nothing`.
+
+A soversion may carry a trailing tag, as Julia's own LLVM does; the tag is not part of the
+name and is not reported.
+
+# Examples
+```jldoctest
+julia> parse_dl_name_version("lib/libfoo.so.3.2", "linux")
+("libfoo", v"3.2.0")
+
+julia> parse_dl_name_version("libbar.so", "linux")
+("libbar", nothing)
+
+julia> parse_dl_name_version("libLLVM.so.21.1jl", "linux")
+("libLLVM", v"21.1.0")
+```
 """
 function parse_dl_name_version(path::String, os::String=_this_os_name())
     # Use an extraction regex that matches the given OS
+    # A tag may follow the soversion (`libLLVM.so.21.1jl`), but only after a version.
     local dlregex
     # Keep this up to date with _this_os_name
     if os == "windows"
         # On Windows, libraries look like `libnettle-6.dll`.
         # Stay case-insensitive, the suffix might be `.DLL`.
-        dlregex = r"^(.*?)(?:-((?:[\.\d]+)*))?\.dll$"isa
+        dlregex = r"^(.*?)(?:-(?:((?:[\.\d]+)+)([A-Za-z][\w\.]*)?)?)?\.dll$"isa
     elseif os == "macos"
         # On OSX, libraries look like `libnettle.6.3.dylib`
-        dlregex = r"^(.*?)((?:\.[\d]+)*)\.dylib$"sa
+        dlregex = r"^(.*?)(?:((?:\.[\d]+)+)([A-Za-z][\w\-]*)?)?\.dylib$"sa
     else
-        # On Linux and others BSD, libraries look like `libnettle.so.6.3.0`
-        dlregex = r"^(.*?)\.so((?:\.[\d]+)*)$"sa
+        # On Linux and other BSDs, libraries look like `libnettle.so.6.3.0`
+        dlregex = r"^(.*?)\.so(?:((?:\.[\d]+)+)([A-Za-z][\w\-]*)?)?$"sa
     end
 
     m = match(dlregex, basename(path))
@@ -872,6 +982,42 @@ function get_csl_member(member::Symbol)
     return nothing
 end
 
+
+function _get_libgfortran_path()
+    # If CompilerSupportLibraries_jll is a stdlib, we can just directly ask for
+    # the path here, without checking `dllist()`:
+    libgfortran_path = get_csl_member(:libgfortran_path)
+    if libgfortran_path !== nothing
+        return libgfortran_path::String
+    end
+
+    # Otherwise, look for it having already been loaded by something
+    libgfortran_paths = filter!(x -> occursin("libgfortran", x), Libdl.dllist())
+    if !isempty(libgfortran_paths)
+        return first(libgfortran_paths)::String
+    end
+
+    # One day, I hope to not be linking against libgfortran in base Julia
+    return nothing
+end
+
+function _get_libstdcxx_handle()
+    # If CompilerSupportLibraries_jll is a stdlib, we can just directly open it
+    libstdcxx = get_csl_member(:libstdcxx)
+    if libstdcxx !== nothing
+        return nothing
+    end
+
+    # Otherwise, look for it having already been loaded by something
+    libstdcxx_paths = filter!(x -> occursin("libstdc++", x), Libdl.dllist())
+    if !isempty(libstdcxx_paths)
+        return Libdl.dlopen(first(libstdcxx_paths), Libdl.RTLD_NOLOAD)::Ptr{Cvoid}
+    end
+
+    # One day, I hope to not be linking against libstdc++ in base Julia
+    return nothing
+end
+
 """
     detect_libgfortran_version()
 
@@ -880,26 +1026,8 @@ linked against (if any).  Returns `nothing` if no libgfortran version dependence
 detected.
 """
 function detect_libgfortran_version()
-    function get_libgfortran_path()
-        # If CompilerSupportLibraries_jll is a stdlib, we can just directly ask for
-        # the path here, without checking `dllist()`:
-        libgfortran_path = get_csl_member(:libgfortran_path)
-        if libgfortran_path !== nothing
-            return libgfortran_path::String
-        end
-
-        # Otherwise, look for it having already been loaded by something
-        libgfortran_paths = filter!(x -> occursin("libgfortran", x), Libdl.dllist())
-        if !isempty(libgfortran_paths)
-            return first(libgfortran_paths)::String
-        end
-
-        # One day, I hope to not be linking against libgfortran in base Julia
-        return nothing
-    end
-
-    libgfortran_path = get_libgfortran_path()
-    name, version = parse_dl_name_version(libgfortran_path, os())
+    libgfortran_path = _get_libgfortran_path()
+    _, version = parse_dl_name_version(libgfortran_path, os())
     if version === nothing
         # Even though we complain about this, we allow it to continue in the hopes that
         # we shall march on to a BRIGHTER TOMORROW.  One in which we are not shackled
@@ -922,25 +1050,8 @@ it is linked against (if any).  `max_minor_version` is the latest version in the
 3.4 series of GLIBCXX where the search is performed.
 """
 function detect_libstdcxx_version(max_minor_version::Int=30)
-    function get_libstdcxx_handle()
-        # If CompilerSupportLibraries_jll is a stdlib, we can just directly open it
-        libstdcxx = get_csl_member(:libstdcxx)
-        if libstdcxx !== nothing
-            return nothing
-        end
-
-        # Otherwise, look for it having already been loaded by something
-        libstdcxx_paths = filter!(x -> occursin("libstdc++", x), Libdl.dllist())
-        if !isempty(libstdcxx_paths)
-            return Libdl.dlopen(first(libstdcxx_paths), Libdl.RTLD_NOLOAD)::Ptr{Cvoid}
-        end
-
-        # One day, I hope to not be linking against libgfortran in base Julia
-        return nothing
-    end
-
     # Brute-force our way through GLIBCXX_* symbols to discover which version we're linked against
-    libstdcxx = get_libstdcxx_handle()
+    libstdcxx = _get_libstdcxx_handle()
 
     if libstdcxx !== nothing
         # Try all GLIBCXX versions down to GCC v4.8:
@@ -999,15 +1110,16 @@ function detect_cxxstring_abi()
 end
 
 """
-    host_triplet()
+    host_triplet(build_triplet::String = Base.BUILD_TRIPLET, ext_tags::String = Base.BUILD_EXT_TAGS)
 
 Build host triplet out of `Sys.MACHINE` and various introspective utilities that
 detect compiler ABI values such as `libgfortran_version`, `libstdcxx_version` and
 `cxxstring_abi`.  We do this without using any `Platform` tech as it must run before
-we have much of that built.
+we have much of that built.  Extended tags recorded by the build (e.g. `-sanitize+address`)
+are appended after the compiler ABI tags, as the triplet grammar requires.
 """
-function host_triplet()
-    str = Base.BUILD_TRIPLET
+function host_triplet(build_triplet::String = Base.BUILD_TRIPLET, ext_tags::String = Base.BUILD_EXT_TAGS)
+    str = build_triplet
 
     if !occursin("-libgfortran", str)
         libgfortran_version = detect_libgfortran_version()
@@ -1029,6 +1141,9 @@ function host_triplet()
             str = string(str, "-libstdcxx", libstdcxx_version.patch)
         end
     end
+
+    # Add on any extended tags recorded by the build
+    str = string(str, ext_tags)
 
     # Add on julia_version extended tag
     if !occursin("-julia_version+", str)
@@ -1068,14 +1183,22 @@ The reserved tags `os_version` and `libstdcxx_version` use this mechanism to pro
 bounded version constraints, where an artifact can specify that it was built using APIs
 only available in macOS `v"10.11"` and later, or an artifact can state that it requires
 a libstdc++ that is at least `v"3.4.22"`, etc...
+
+Keys present in only one of `a` or `b` are normally ignored, with the exception of the
+`sanitize` tag: a sanitized platform (e.g. `x86_64-linux-gnu-sanitize+memory`) never
+matches a platform without a `sanitize` tag, since instrumented and uninstrumented
+binaries cannot be mixed.
 """
 function platforms_match(a::AbstractPlatform, b::AbstractPlatform)
     for k in union(keys(tags(a)::Dict{String,String}), keys(tags(b)::Dict{String,String}))
         ak = get(tags(a), k, nothing)
         bk = get(tags(b), k, nothing)
 
-        # Only continue if both `ak` and `bk` are not `nothing`
+        # A tag missing from one side acts as a wildcard, except for strict tags
         if ak === nothing || bk === nothing
+            if k in strict_presence_tags
+                return false
+            end
             continue
         end
 

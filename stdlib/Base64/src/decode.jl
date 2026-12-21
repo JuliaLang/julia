@@ -32,16 +32,18 @@ julia> String(read(iob64_decode))
 "Hello!"
 ```
 """
-struct Base64DecodePipe <: IO
-    io::IO
+struct Base64DecodePipe{T <: IO} <: IO
+    io::T
     buffer::Buffer
     rest::Vector{UInt8}
 
-    function Base64DecodePipe(io::IO)
+    function Base64DecodePipe{T}(io::T) where {T <: IO}
         buffer = Buffer(512)
-        return new(io, buffer, UInt8[])
+        return new{T}(io, buffer, UInt8[])
     end
 end
+
+Base64DecodePipe(io::IO) = Base64DecodePipe{IO}(io)
 
 Base.isreadable(pipe::Base64DecodePipe) = !isempty(pipe.rest) || isreadable(pipe.io)
 Base.iswritable(::Base64DecodePipe) = false
@@ -66,7 +68,7 @@ function read_until_end(pipe::Base64DecodePipe, ptr::Ptr{UInt8}, n::UInt)
     buffer = pipe.buffer
     i = 0
     b1 = b2 = b3 = b4 = BASE64_CODE_IGN
-    while true
+    while p < p_end
         if b1 < 0x40 && b2 < 0x40 && b3 < 0x40 && b4 < 0x40 && p + 2 < p_end
             # fast path to decode
             unsafe_store!(p    , b1 << 2 | b2 >> 4)
@@ -102,34 +104,49 @@ function read_until_end(pipe::Base64DecodePipe, ptr::Ptr{UInt8}, n::UInt)
 end
 
 function Base.read(pipe::Base64DecodePipe, ::Type{UInt8})
-    if isempty(pipe.rest)
-        unsafe_read(pipe, convert(Ptr{UInt8}, C_NULL), 0)
-        if isempty(pipe.rest)
-            throw(EOFError())
-        end
-    end
-    return popfirst!(pipe.rest)
+    isempty(pipe.rest) || return popfirst!(pipe.rest)
+    return read!(pipe, Ref{UInt8}())[]
 end
 
-function Base.readbytes!(pipe::Base64DecodePipe, data::AbstractVector{UInt8}, nb::Integer=length(data))
+function Base.peek(pipe::Base64DecodePipe, ::Type{UInt8})
+    isempty(pipe.rest) && pushfirst!(pipe.rest, read(pipe, UInt8))
+    return first(pipe.rest)
+end
+
+function Base.readbytes!(pipe::Base64DecodePipe, data::MutableDenseArrayType{UInt8}, nb::Integer=length(data))
     require_one_based_indexing(data)
+    olb = lb = length(data)
     filled::Int = 0
-    while filled < nb && !eof(pipe)
-        if length(data) == filled
-            resize!(data, min(length(data) * 2, nb))
+    GC.@preserve data while filled < nb && !eof(pipe)
+        if lb == filled
+            lb = min(max(lb * 2, 1024), nb)
+            resize!(data, lb)
         end
         p = pointer(data, filled + 1)
-        p_end = read_until_end(pipe, p, UInt(min(length(data), nb) - filled))
+        p_end = read_until_end(pipe, p, UInt(min(lb, nb) - filled))
         filled += p_end - p
     end
-    resize!(data, filled)
+    lb > olb && resize!(data, max(olb, filled))
     return filled
 end
 
-Base.eof(pipe::Base64DecodePipe) = isempty(pipe.rest) && eof(pipe.io)::Bool
-Base.close(pipe::Base64DecodePipe) = nothing
+function Base.eof(pipe::Base64DecodePipe)
+    isempty(pipe.rest) || return false
+    buffer = pipe.buffer
+    while true
+        i = 0
+        while i < buffer.size && decode(buffer[i + 1]) == BASE64_CODE_IGN
+            i += 1
+        end
+        consumed!(buffer, i)
+        buffer.size > 0 && return false
+        eof(pipe.io) && return true
+        read_to_buffer(pipe.io, buffer)
+    end
+end
+Base.close(::Base64DecodePipe) = nothing
 
-# Decode data from (b1, b2, b3, b5, buffer, input) into (ptr, rest).
+# Decode data from (b1, b2, b3, b4, buffer, input) into (ptr, rest).
 function decode_slow(b1, b2, b3, b4, buffer, i, input, ptr, n, rest)
     # Skip ignore code.
     while true
@@ -172,25 +189,27 @@ function decode_slow(b1, b2, b3, b4, buffer, i, input, ptr, n, rest)
     # Write output.
     p::Ptr{UInt8} = ptr
     p_end = ptr + n
-    function output(b)
-        if p < p_end
-            unsafe_store!(p, b)
-            p += 1
-        else
-            push!(rest, b)
-        end
-    end
-    k ≥ 1 && output(b1 << 2 | b2 >> 4)
-    k ≥ 2 && output(b2 << 4 | b3 >> 2)
-    k ≥ 3 && output(b3 << 6 | b4     )
+    k ≥ 1 && (p = _output(b1 << 2 | b2 >> 4, p, p_end, rest))
+    k ≥ 2 && (p = _output(b2 << 4 | b3 >> 2, p, p_end, rest))
+    k ≥ 3 && (p = _output(b3 << 6 | b4     , p, p_end, rest))
 
     return i, p, k == 0
+end
+
+function _output(b, p, p_end, rest)
+    if p < p_end
+        unsafe_store!(p, b)
+        return p + 1
+    else
+        push!(rest, b)
+        return p
+    end
 end
 
 """
     base64decode(string)
 
-Decode the base64-encoded `string` and returns a `Vector{UInt8}` of the decoded
+Decode the base64-encoded `string` and return a `Vector{UInt8}` of the decoded
 bytes.
 
 See also [`base64encode`](@ref).

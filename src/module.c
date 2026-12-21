@@ -12,18 +12,39 @@
 extern "C" {
 #endif
 
-// In this translation unit and this translation unit only emit this symbol `extern` for use by julia
-EXTERN_INLINE_DEFINE uint8_t jl_bpart_get_kind(jl_binding_partition_t *bpart) JL_NOTSAFEPOINT;
-
-static jl_binding_partition_t *new_binding_partition(void)
+// A fresh partition is the last (oldest) in its chain, so its `next` field holds
+// a backreference to the owning binding rather than another partition. Callers
+// that link it ahead of another partition overwrite this.
+static jl_binding_partition_t *new_binding_partition(jl_binding_t *b) JL_CANSAFEPOINT
 {
     jl_binding_partition_t *bpart = (jl_binding_partition_t*)jl_gc_alloc(jl_current_task->ptls, sizeof(jl_binding_partition_t), jl_binding_partition_type);
     bpart->restriction = NULL;
     bpart->kind = (size_t)PARTITION_KIND_GUARD;
     jl_atomic_store_relaxed(&bpart->min_world, 0);
     jl_atomic_store_relaxed(&bpart->max_world, (size_t)-1);
-    jl_atomic_store_relaxed(&bpart->next, NULL);
+    jl_gc_write_atomic_fresh(bpart, bpart->next, jl_binding_partition_t, (jl_binding_partition_t*)b, relaxed);
     return bpart;
+}
+
+// Whether `p`, a value loaded from a partition's `next` field (or a binding's
+// `partitions` field), refers to an actual partition, as opposed to NULL (an
+// empty chain) or the owning-binding backreference stored in the last partition
+// of a chain.
+STATIC_INLINE int is_some_partition(jl_binding_partition_t *p) JL_NOTSAFEPOINT
+{
+    return p != NULL && jl_is_binding_partition((jl_value_t*)p);
+}
+
+// Recover the `jl_binding_t` that owns `bpart` by walking the chain to its end:
+// the last (oldest) partition's `next` is a backreference to the owning binding.
+JL_DLLEXPORT jl_binding_t *jl_binding_partition_owner(jl_binding_partition_t *bpart JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    jl_binding_partition_t *next = jl_atomic_load_relaxed(&bpart->next);
+    while (is_some_partition(next)) {
+        bpart = next;
+        next = jl_atomic_load_relaxed(&bpart->next);
+    }
+    return (jl_binding_t*)next;
 }
 
 struct implicit_search_gap {
@@ -40,20 +61,22 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition__(jl_binding_t *b
 {
     // Iterate through the list of binding partitions, keeping track of where to insert a new one for an implicit
     // resolution if necessary.
-    while (gap->replace) {
+    while (is_some_partition(gap->replace)) {
         size_t replace_min_world = jl_atomic_load_relaxed(&gap->replace->min_world);
         if (world >= replace_min_world)
             break;
         gap->insert = &gap->replace->next;
         gap->max_world = replace_min_world - 1;
         gap->parent = (jl_value_t*)gap->replace;
+        // The last partition's `next` is the owning-binding backreference, so
+        // `gap->replace` becomes that binding (not a partition) at end-of-chain.
         gap->replace = jl_atomic_load_relaxed(gap->insert);
     }
-    if (gap->replace && world <= jl_atomic_load_relaxed(&gap->replace->max_world)) {
+    if (is_some_partition(gap->replace) && world <= jl_atomic_load_relaxed(&gap->replace->max_world)) {
         return gap->replace;
     }
-    gap->min_world = gap->replace ? jl_atomic_load_relaxed(&gap->replace->max_world) + 1 : 0;
-    if (gap->replace)
+    gap->min_world = is_some_partition(gap->replace) ? jl_atomic_load_relaxed(&gap->replace->max_world) + 1 : 0;
+    if (is_some_partition(gap->replace))
         gap->inherited_flags = gap->replace->kind & PARTITION_MASK_FLAG;
     else
         gap->inherited_flags = 0;
@@ -77,13 +100,36 @@ struct implicit_search_resolution {
     size_t min_world;
     size_t max_world;
     int saw_cycle;
+    int should_be_reexported;  // Set if resolved through a using with JL_MODULE_USING_REEXPORT
     //// Not semantic, but used for reflection.
     // If non-null, the unique module from which this binding was imported
     jl_module_t *debug_only_import_from;
     // If non-null, the unique binding imported. For PARTITION_KIND_IMPLICIT_GLOBAL, always matches binding_or_const.
     // Must have trust_cache = 0.
     jl_binding_t *debug_only_ultimate_binding;
+    // Deprecation flags (PARTITION_FLAG_DEPRECATED / _DEPWARN, together with
+    // _IMPLICITLY_DEPRECATED to mark their provenance) to set on the resolved
+    // partition. A deprecated constant imported through `using` resolves to IMPLICIT_CONST
+    // (its value), so -- unlike a deprecated global, whose flag lives on the leaf the depwarn
+    // walk reaches -- there is no leaf to carry the deprecation. Recording it here and OR-ing
+    // it onto the importer's partition lets the walk (and `isdeprecated`)
+    // find it directly on the resolved partition, so access through `using` warns consistently
+    // for constants and globals. It is OR-ed together when constants unify.
+    size_t deprecation_flags;
 };
+
+static const size_t DEPWARN_FLAGS = PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED;
+
+// Flags to carry over when replacing a partition. Deprecation set by implicit resolution
+// belongs to the imported binding, so it does not survive replacement; explicitly set
+// deprecation does.
+size_t jl_carried_binding_flags(jl_binding_partition_t *bpart) JL_NOTSAFEPOINT
+{
+    size_t flags = bpart->kind & PARTITION_MASK_FLAG;
+    if (flags & PARTITION_FLAG_IMPLICITLY_DEPRECATED)
+        flags &= ~DEPWARN_FLAGS;
+    return flags;
+}
 
 static size_t WORLDMAX(size_t a, size_t b) { return a > b ? a : b; }
 static size_t WORLDMIN(size_t a, size_t b) { return a > b ? b : a; }
@@ -93,8 +139,9 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
     to_update->min_world = WORLDMAX(to_update->min_world, resolution.min_world);
     to_update->max_world = WORLDMIN(to_update->max_world, resolution.max_world);
     to_update->saw_cycle |= resolution.saw_cycle;
+    to_update->should_be_reexported |= resolution.should_be_reexported;
     if (resolution.ultimate_kind == PARTITION_FAKE_KIND_CYCLE) {
-        // Cycles get ignored. This causes the resolution resolution to only be partial, so we can't
+        // Cycles get ignored. This causes the resolution to only be partial, so we can't
         // cache it. This gets tracked in saw_cycle;
         to_update->saw_cycle = 1;
         return;
@@ -104,15 +151,29 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
         return;
     }
     if (to_update->ultimate_kind == PARTITION_KIND_GUARD) {
-        assert(resolution.binding_or_const);
         to_update->ultimate_kind = resolution.ultimate_kind;
         to_update->binding_or_const = resolution.binding_or_const;
+        to_update->deprecation_flags = resolution.deprecation_flags;
         to_update->debug_only_import_from = resolution.debug_only_import_from;
         to_update->debug_only_ultimate_binding = resolution.debug_only_ultimate_binding;
         return;
     }
-    if (resolution.ultimate_kind == to_update->ultimate_kind &&
-        resolution.binding_or_const == to_update->binding_or_const) {
+    int same;
+    if (resolution.ultimate_kind != to_update->ultimate_kind) {
+        same = 0;
+    }
+    else if (resolution.ultimate_kind == PARTITION_KIND_IMPLICIT_CONST) {
+        // Unify constants by `egal`
+        same = jl_egal(resolution.binding_or_const, to_update->binding_or_const);
+    }
+    else {
+        same = resolution.binding_or_const == to_update->binding_or_const;
+    }
+    if (same) {
+        // Deprecation is weak: unified constants are deprecated only if every contributing
+        // import was (`impstate`/`depimpstate` keep deprecated and non-deprecated resolutions
+        // apart, so this only OR-s together same-strength imports).
+        to_update->deprecation_flags |= resolution.deprecation_flags;
         if (resolution.debug_only_import_from != to_update->debug_only_import_from) {
             to_update->debug_only_import_from = NULL;
         }
@@ -123,13 +184,21 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
     }
     to_update->ultimate_kind = PARTITION_KIND_FAILED;
     to_update->binding_or_const = NULL;
+    to_update->deprecation_flags = 0;
     to_update->debug_only_import_from = NULL;
     to_update->debug_only_ultimate_binding = NULL;
 }
 
-static jl_binding_partition_t *jl_implicit_import_resolved(jl_binding_t *b, struct implicit_search_gap gap, struct implicit_search_resolution resolution)
+static jl_binding_partition_t *jl_implicit_import_resolved(jl_binding_t *b, struct implicit_search_gap gap, struct implicit_search_resolution resolution) JL_CANSAFEPOINT
 {
-    size_t new_kind = resolution.ultimate_kind | gap.inherited_flags;
+    // The deprecation flags come from the resolution (the imported binding), not from the
+    // importer's own inherited flags, so a stale deprecation from a prior resolution of this
+    // binding does not persist across a re-resolution (e.g. after the source is un-deprecated).
+    size_t new_kind = resolution.ultimate_kind | (gap.inherited_flags & ~DEPWARN_FLAGS) | resolution.deprecation_flags;
+    // If the resolution indicates this should be reexported, add the implicit export flag
+    if (resolution.should_be_reexported) {
+        new_kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
+    }
     size_t new_max_world = gap.max_world < resolution.max_world ? gap.max_world : resolution.max_world;
     size_t new_min_world = gap.min_world > resolution.min_world ? gap.min_world : resolution.min_world;
     jl_binding_partition_t *next = gap.replace;
@@ -151,7 +220,7 @@ retry:
                 }
                 // There remains a gap - proceed
             } else {
-                if (next) {
+                if (is_some_partition(next)) {
                     size_t next_min_world = jl_atomic_load_relaxed(&next->min_world);
                     expected_prev_min_world = new_min_world;
                     for (;;) {
@@ -160,9 +229,10 @@ retry:
                         if (next_max_world >= expected_prev_min_world-1 && next->kind == new_kind && next->restriction == resolution.binding_or_const) {
                             if (jl_atomic_cmpswap(&prev->min_world, &expected_prev_min_world, next_min_world)) {
                                 jl_binding_partition_t *nextnext = jl_atomic_load_relaxed(&next->next);
+                                jl_gc_wb(prev, (void*)&prev->next, nextnext);
                                 if (!jl_atomic_cmpswap(&prev->next, &next, nextnext)) {
                                     // `next` may have been merged into its subsequent partition - we need to retry
-                                    assert(next);
+                                    assert(is_some_partition(next));
                                     continue;
                                 }
                                 // N.B.: This can lose modifications to next->{min_world, next}.
@@ -178,13 +248,12 @@ retry:
             }
         }
     }
-    jl_binding_partition_t *new_bpart = new_binding_partition();
+    jl_binding_partition_t *new_bpart = new_binding_partition(b);
     jl_atomic_store_relaxed(&new_bpart->max_world, new_max_world);
     new_bpart->kind = new_kind;
-    new_bpart->restriction = resolution.binding_or_const;
-    jl_gc_wb_fresh(new_bpart, new_bpart->restriction);
+    jl_gc_write_fresh(new_bpart, new_bpart->restriction, jl_value_t, resolution.binding_or_const);
 
-    if (next) {
+    if (is_some_partition(next)) {
         // See if we can merge the next partition into this one
         size_t next_max_world = jl_atomic_load_relaxed(&next->max_world);
         if (next_max_world == new_min_world - 1 && next->kind == new_kind && next->restriction == resolution.binding_or_const) {
@@ -195,22 +264,25 @@ retry:
     }
 
     jl_atomic_store_relaxed(&new_bpart->min_world, new_min_world);
-    jl_atomic_store_relaxed(&new_bpart->next, next);
+    if (is_some_partition(next))
+        jl_atomic_store_relaxed(&new_bpart->next, next);
+    // else `new_bpart` is the last in the chain, so leave its `next` as the
+    // owning-binding backreference set by `new_binding_partition`.
+    jl_gc_wb(gap.parent, (void*)gap.insert, new_bpart);
     if (!jl_atomic_cmpswap(gap.insert, &gap.replace, new_bpart))
         return NULL;
-    jl_gc_wb(gap.parent, new_bpart);
     return new_bpart;
 }
 
 // find a binding from a module's `usings` list
-struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, modstack_t *st, size_t world, int trust_cache)
+static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, modstack_t *st, size_t world, int trust_cache) JL_CANSAFEPOINT
 {
     // First check if we've hit a cycle in this resolution
     {
         modstack_t *tmp = st;
         for (; tmp != NULL; tmp = tmp->prev) {
             if (tmp->b == b) {
-                return (struct implicit_search_resolution){ PARTITION_FAKE_KIND_CYCLE, NULL, 0, ~(size_t)0, 1, NULL, NULL };
+                return (struct implicit_search_resolution){ PARTITION_FAKE_KIND_CYCLE, NULL, 0, ~(size_t)0, 1, 0, NULL, NULL, 0 };
             }
         }
     }
@@ -223,7 +295,7 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
     struct implicit_search_resolution depimpstate;
     size_t min_world = 0;
     size_t max_world = ~(size_t)0;
-    impstate = depimpstate = (struct implicit_search_resolution){ PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, NULL, NULL };
+    impstate = depimpstate = (struct implicit_search_resolution){ PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, 0, NULL, NULL, 0 };
 
     JL_LOCK(&m->lock);
     int i = (int)module_usings_length(m) - 1;
@@ -245,16 +317,22 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
         max_world = WORLDMIN(max_world, data.max_world);
 
         jl_module_t *imp = data.mod;
+        uint8_t has_reexports = jl_atomic_load_relaxed(&imp->has_reexports);
         JL_GC_PROMISE_ROOTED(imp);
         jl_binding_t *tempb = jl_get_module_binding(imp, var, 0);
         if (!tempb) {
             // If the binding has never been allocated, it could not have been marked exported, so
             // it is irrelevant for our resolution. We can move on.
-            continue;
+            // Exception: if this module has reexports, the binding might be reexported from another module,
+            // so we need to create the binding to trigger implicit resolution
+            if (!has_reexports)
+                continue;
+            tempb = jl_get_module_binding(imp, var, 1);  // Create the binding
         }
 
         struct implicit_search_gap gap;
-        jl_binding_partition_t *tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
+        jl_binding_partition_t *tempbpart;
+        tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
         size_t tempbpart_flags = tempbpart ? (tempbpart->kind & PARTITION_MASK_FLAG) : gap.inherited_flags;
 
         while (tempbpart && jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart))) {
@@ -272,7 +350,8 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
         max_world = WORLDMIN(max_world, tembppart_max_world);
         min_world = WORLDMAX(min_world, tembppart_min_world);
 
-        if (!(tempbpart_flags & PARTITION_FLAG_EXPORTED)) {
+        uint8_t is_any_exported = jl_bpart_is_exported(tempbpart_flags);
+        if (!is_any_exported && (tempbpart_valid || !has_reexports)) {
             // Partition not exported - skip.
             continue;
         }
@@ -292,11 +371,22 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
             comparison = &depimpstate;
         }
 
-        struct implicit_search_resolution imp_resolution = { PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, NULL, NULL };
+        struct implicit_search_resolution imp_resolution = { PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, 0, NULL, NULL, 0 };
         if (!tempbpart_valid) {
             imp_resolution = jl_resolve_implicit_import(tempb, &top, world, trust_cache);
+            // imp_resolution is the resolution for import into tempb (which may have been cached for tempb
+            // if we're not in a cycle). `imp_resolution.should_be_reexported` indicates whether the binding
+            // should be reexported from `imp`, not `m`, so check here.
+            if (!(tempbpart_flags & PARTITION_FLAG_EXPORTED) && !imp_resolution.should_be_reexported)
+                continue;
+            imp_resolution.should_be_reexported = 0;
         } else {
             enum jl_partition_kind kind = jl_binding_kind(tempbpart);
+            // Copy the imported binding's deprecation onto the importer's partition,
+            // marked implicit so it is dropped again if the partition is replaced.
+            imp_resolution.deprecation_flags = tempbpart_flags & DEPWARN_FLAGS;
+            if (imp_resolution.deprecation_flags)
+                imp_resolution.deprecation_flags |= PARTITION_FLAG_IMPLICITLY_DEPRECATED;
             if (kind == PARTITION_KIND_IMPLICIT_GLOBAL) {
                 imp_resolution.binding_or_const = tempbpart->restriction;
                 imp_resolution.debug_only_ultimate_binding = (jl_binding_t*)tempbpart->restriction;
@@ -308,9 +398,17 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
             } else if (jl_bkind_is_defined_constant(kind)) {
                 assert(tempbpart->restriction);
                 imp_resolution.binding_or_const = tempbpart->restriction;
-                imp_resolution.debug_only_ultimate_binding = tempb;
                 imp_resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_CONST;
+                imp_resolution.debug_only_ultimate_binding = tempb;
+            } else if (kind == PARTITION_KIND_FAILED) {
+                imp_resolution.binding_or_const = NULL;
+                imp_resolution.debug_only_ultimate_binding = tempb;
+                imp_resolution.ultimate_kind = PARTITION_KIND_FAILED;
             }
+        }
+        // If this using has the reexport flag, mark that the binding should be reexported
+        if (data.flags & JL_MODULE_USING_REEXPORT) {
+            imp_resolution.should_be_reexported = 1;
         }
         imp_resolution.debug_only_import_from = imp;
         update_implicit_resolution(comparison, imp_resolution);
@@ -332,7 +430,7 @@ struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, mo
     return impstate;
 }
 
-JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b, size_t new_max_world)
+JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b, size_t new_max_world) JL_CANSAFEPOINT
 {
     struct implicit_search_gap gap;
     while (1) {
@@ -340,7 +438,8 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
         assert(bpart == jl_atomic_load_relaxed(&b->partitions));
         assert(bpart);
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_max_world+1, 0);
-        int resolution_unchanged = bpart->restriction == resolution.binding_or_const && jl_binding_kind(bpart) == resolution.ultimate_kind;
+        int resolution_unchanged = bpart->restriction == resolution.binding_or_const && jl_binding_kind(bpart) == resolution.ultimate_kind &&
+                                   (bpart->kind & DEPWARN_FLAGS) == resolution.deprecation_flags;
         size_t bpart_min_world = jl_atomic_load_relaxed(&bpart->min_world);
         if (resolution.min_world == bpart_min_world) {
             // The resolution has the same world bounds - it must be unchanged
@@ -369,11 +468,69 @@ JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t
     struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_atomic_load_acquire(&jl_world_counter), 0);
     jl_atomic_store_relaxed(&bpart->min_world, resolution.min_world);
     jl_atomic_store_relaxed(&bpart->max_world, resolution.max_world);
-    bpart->restriction = resolution.binding_or_const;
-    bpart->kind = resolution.ultimate_kind;
+    jl_gc_write(bpart, bpart->restriction, jl_value_t, resolution.binding_or_const);
+    bpart->kind = resolution.ultimate_kind | resolution.deprecation_flags;
 }
 
-STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b JL_PROPAGATES_ROOT, jl_value_t *parent, _Atomic(jl_binding_partition_t *)*insert, size_t world, size_t max_world, modstack_t *st) JL_GLOBALLY_ROOTED
+static void jl_walk_binding_inplace(jl_binding_t **bnd, jl_binding_partition_t **pbpart, size_t world) JL_CANSAFEPOINT
+{
+    jl_binding_partition_t *bpart = *pbpart;
+    while (1) {
+        enum jl_partition_kind kind = jl_binding_kind(bpart);
+        if (!jl_bkind_is_some_binding_import(kind))
+            break;
+        assert(jl_is_binding(bpart->restriction));
+        *bnd = (jl_binding_t*)bpart->restriction;
+        bpart = jl_get_binding_partition(*bnd, world);
+    }
+    *pbpart = bpart;
+}
+
+// Walk imports to the leaf while reporting whether any partition along the way carries a
+// deprecation `flag` (`PARTITION_FLAG_DEPWARN` for the access warning, or
+// `PARTITION_FLAG_DEPRECATED` for `isdeprecated`), suppressed once an explicit import is
+// passed (the `import`/`using: x` site is what should be fixed).
+// `skip_initial` leaves `*pbpart` itself out of that report, for a caller that was handed the
+// partition and so owns its deprecation: only what the walk reaches from there is reported.
+static void jl_walk_binding_inplace_depwarn(jl_binding_t **bnd, jl_binding_partition_t **pbpart, size_t world, size_t flag, int *found, int skip_initial) JL_CANSAFEPOINT
+{
+    int passed_explicit = 0;
+    int skip = skip_initial;
+    jl_binding_partition_t *bpart = *pbpart;
+    while (1) {
+        enum jl_partition_kind kind = jl_binding_kind(bpart);
+        if (!passed_explicit && !skip && found)
+            *found |= bpart->kind & flag;
+        skip = 0;
+        if (!jl_bkind_is_some_binding_import(kind))
+            break;
+        if (kind != PARTITION_KIND_IMPLICIT_GLOBAL)
+            passed_explicit = 1;
+        assert(jl_is_binding(bpart->restriction)); // as in `jl_walk_binding_inplace`
+        *bnd = (jl_binding_t*)bpart->restriction;
+        bpart = jl_get_binding_partition(*bnd, world);
+    }
+    *pbpart = bpart;
+}
+
+// Walk `(b, bpart)` to the leaf of the access, warning for a deprecation the walk reports.
+// `depwarn` selects whether to apply the deprecation rule at all; `skip_initial` is passed
+// through, and decides whether `bpart` itself is part of what is reported.
+static jl_binding_partition_t *walk_to_leaf_depwarn(jl_binding_t *b, jl_binding_partition_t *bpart, size_t world, int depwarn, int skip_initial) JL_CANSAFEPOINT
+{
+    if (depwarn && jl_options.depwarn) {
+        int needs_depwarn = 0;
+        jl_walk_binding_inplace_depwarn(&b, &bpart, world, PARTITION_FLAG_DEPWARN, &needs_depwarn, skip_initial);
+        if (needs_depwarn)
+            jl_binding_deprecation_warning(b);
+    }
+    else {
+        jl_walk_binding_inplace(&b, &bpart, world);
+    }
+    return bpart;
+}
+
+STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b JL_PROPAGATES_ROOT, jl_value_t *parent, _Atomic(jl_binding_partition_t *)*insert, size_t world, size_t max_world, modstack_t *st) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
 {
     assert(jl_is_binding(b));
     struct implicit_search_gap gap;
@@ -394,11 +551,18 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b 
     }
 }
 
+static NOINLINE jl_binding_partition_t *jl_get_binding_partition_slow(jl_binding_t *b JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
+{
+    // Duplicate the code for the entry frame for branch prediction
+    return jl_get_binding_partition_(b, (jl_value_t*)b, &b->partitions, world, ~(size_t)0, NULL);
+}
+
 jl_binding_partition_t *jl_get_binding_partition(jl_binding_t *b, size_t world) {
     if (!b)
         return NULL;
-    // Duplicate the code for the entry frame for branch prediction
-    return jl_get_binding_partition_(b, (jl_value_t*)b, &b->partitions, world, ~(size_t)0, NULL);
+    // without the frame of the search when the newest partition holds `world`
+    jl_binding_partition_t *bpart = jl_get_binding_partition_if_newest(b, world);
+    return bpart ? bpart : jl_get_binding_partition_slow(b, world);
 }
 
 jl_binding_partition_t *jl_get_binding_partition_with_hint(jl_binding_t *b, jl_binding_partition_t *prev, size_t world) JL_GLOBALLY_ROOTED {
@@ -408,69 +572,7 @@ jl_binding_partition_t *jl_get_binding_partition_with_hint(jl_binding_t *b, jl_b
     return jl_get_binding_partition_(b, (jl_value_t*)prev, &prev->next, world, prev_min_world-1, NULL);
 }
 
-jl_binding_partition_t *jl_get_binding_partition_all(jl_binding_t *b, size_t min_world, size_t max_world) {
-    if (!b)
-        return NULL;
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, min_world);
-    if (!bpart)
-        return NULL;
-    if (jl_atomic_load_relaxed(&bpart->max_world) < max_world)
-        return NULL;
-    return bpart;
-}
-
-JL_DLLEXPORT int jl_get_binding_leaf_partitions_restriction_kind(jl_binding_t *b JL_PROPAGATES_ROOT, struct restriction_kind_pair *rkp, size_t min_world, size_t max_world) {
-    if (!b)
-        return 0;
-
-    int first = 1;
-    size_t validated_min_world = max_world == ~(size_t)0 ? ~(size_t)0 : max_world + 1;
-    jl_binding_partition_t *bpart = NULL;
-    int maybe_depwarn = 0;
-    while (validated_min_world > min_world) {
-        bpart = bpart ? jl_get_binding_partition_with_hint(b, bpart, validated_min_world - 1) :
-                        jl_get_binding_partition(b, validated_min_world - 1);
-        size_t bpart_min_world = jl_atomic_load_relaxed(&bpart->min_world);
-        while (validated_min_world > min_world && validated_min_world > bpart_min_world) {
-            jl_binding_t *curb = b;
-            jl_binding_partition_t *curbpart = bpart;
-            size_t cur_min_world = bpart_min_world;
-            size_t cur_max_world = validated_min_world - 1;
-            jl_walk_binding_inplace_worlds(&curb, &curbpart, &cur_min_world, &cur_max_world, &maybe_depwarn, cur_max_world);
-            enum jl_partition_kind kind = jl_binding_kind(curbpart);
-            if (kind == PARTITION_KIND_IMPLICIT_CONST)
-                kind = PARTITION_KIND_CONST;
-            if (first == 1) {
-                rkp->kind = kind;
-                rkp->restriction = curbpart->restriction;
-                if (rkp->kind == PARTITION_KIND_GLOBAL || rkp->kind == PARTITION_KIND_DECLARED)
-                    rkp->binding_if_global = curb;
-                first = 0;
-            } else {
-                if (kind != rkp->kind || curbpart->restriction != rkp->restriction)
-                    return 0;
-                if ((rkp->kind == PARTITION_KIND_GLOBAL || rkp->kind == PARTITION_KIND_DECLARED) && rkp->binding_if_global != curb)
-                    return 0;
-            }
-            validated_min_world = cur_min_world;
-        }
-    }
-    rkp->maybe_depwarn = maybe_depwarn;
-    return 1;
-}
-
-JL_DLLEXPORT jl_value_t *jl_get_binding_leaf_partitions_value_if_const(jl_binding_t *b JL_PROPAGATES_ROOT, int *maybe_depwarn, size_t min_world, size_t max_world) {
-    struct restriction_kind_pair rkp = { NULL, NULL, PARTITION_KIND_GUARD, 0 };
-    if (!jl_get_binding_leaf_partitions_restriction_kind(b, &rkp, min_world, max_world))
-        return NULL;
-    if (jl_bkind_is_real_constant(rkp.kind)) {
-        *maybe_depwarn = rkp.maybe_depwarn;
-        return rkp.restriction;
-    }
-    return NULL;
-}
-
-JL_DLLEXPORT size_t jl_binding_backedges_length(jl_binding_t *b)
+JL_DLLEXPORT size_t jl_binding_backedges_length(jl_binding_t *b) JL_CANSAFEPOINT
 {
     JL_LOCK(&b->globalref->mod->lock);
     size_t len = 0;
@@ -480,7 +582,7 @@ JL_DLLEXPORT size_t jl_binding_backedges_length(jl_binding_t *b)
     return len;
 }
 
-JL_DLLEXPORT jl_value_t *jl_binding_backedges_getindex(jl_binding_t *b, size_t i)
+JL_DLLEXPORT jl_value_t *jl_binding_backedges_getindex(jl_binding_t *b, size_t i) JL_CANSAFEPOINT
 {
     JL_LOCK(&b->globalref->mod->lock);
     assert(b->backedges);
@@ -489,7 +591,7 @@ JL_DLLEXPORT jl_value_t *jl_binding_backedges_getindex(jl_binding_t *b, size_t i
     return ret;
 }
 
-static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
+static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     const jl_uuid_t uuid_zero = {0, 0};
@@ -516,6 +618,8 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
     m->compile = -1;
     m->infer = -1;
     m->max_methods = -1;
+    jl_atomic_store_relaxed(&m->has_reexports, 0);
+    jl_atomic_store_relaxed(&m->export_set_changed_since_require_world, 0);
     m->file = jl_empty_sym;
     m->line = 0;
     m->hash = parent == NULL ? bitmix(name->hash, jl_module_type->hash) :
@@ -527,7 +631,7 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
     return m;
 }
 
-static void jl_add_default_names(jl_module_t *m, uint8_t default_using_core, uint8_t self_name)
+static void jl_add_default_names(jl_module_t *m, uint8_t default_using_core, uint8_t self_name) JL_CANSAFEPOINT
 {
     if (jl_core_module) {
         // Bootstrap: Before jl_core_module is defined, we don't have enough infrastructure
@@ -542,10 +646,12 @@ static void jl_add_default_names(jl_module_t *m, uint8_t default_using_core, uin
     }
 }
 
-jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint8_t default_using_core, uint8_t self_name)
+jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint32_t edition,
+                            uint8_t default_using_core, uint8_t self_name)
 {
     jl_module_t *m = jl_new_module__(name, parent);
     JL_GC_PUSH1(&m);
+    jl_set_module_edition(m, edition);
     JL_LOCK(&world_counter_lock);
     jl_add_default_names(m, default_using_core, self_name);
     JL_UNLOCK(&world_counter_lock);
@@ -553,6 +659,20 @@ jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint8_t default
     return m;
 }
 
+
+// Policy check (like method overwriting during precompilation, see gf.c): refuse to
+// redefine a constant, e.g. by a second `const`, `struct` or `module` definition of the
+// same name with a different value, which is most likely a duplicate `include`. This does
+// not apply to explicit binding changes such as `Base.delete_binding`.
+static void check_precompile_const_redefinition(jl_binding_t *b) JL_CANSAFEPOINT
+{
+    if (!(jl_options.incremental && jl_generating_output()))
+        return;
+    jl_printf(JL_STDERR, "ERROR: Redefinition of constant `%s.%s` is not permitted during Module precompilation "
+              "(check for duplicate calls to `include`). Use `__precompile__(false)` to opt-out of precompilation.\n",
+              jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
+    jl_throw(jl_precompilable_error);
+}
 
 // Precondition: world_counter_lock is held
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
@@ -579,6 +699,12 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
                 new_bpart = bpart;
                 break;
             }
+            // Giving a value to `const x` (declared without one) is not a redefinition
+            if (kind != PARTITION_KIND_UNDEF_CONST) {
+                // Report the semantic restriction (on closed modules) before the policy one
+                check_safe_newbinding(b->globalref->mod, b->globalref->name);
+                check_precompile_const_redefinition(b);
+            }
         } else if (jl_bkind_is_some_explicit_import(kind)) {
             jl_errorf("cannot declare %s.%s constant; it was already declared as an import",
                       jl_symbol_name(mod->name), jl_symbol_name(var));
@@ -587,10 +713,8 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
                       jl_symbol_name(mod->name), jl_symbol_name(var));
         }
         if (jl_atomic_load_relaxed(&bpart->min_world) == new_world) {
-            bpart->kind = constant_kind | (bpart->kind & PARTITION_MASK_FLAG);
-            bpart->restriction = val;
-            if (val)
-                jl_gc_wb(bpart, val);
+            bpart->kind = constant_kind | jl_carried_binding_flags(bpart);
+            jl_gc_write(bpart, bpart->restriction, jl_value_t, val);
             new_bpart = bpart;
         } else {
             new_bpart = jl_replace_binding_locked(b, bpart, val, constant_kind, new_world);
@@ -618,26 +742,23 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
         // keep the flags partitioned.
         if (need_backdate) {
             jl_binding_partition_t *prev_bpart = bpart;
-            jl_binding_partition_t *backdate_bpart = new_binding_partition();
+            jl_binding_partition_t *backdate_bpart = new_binding_partition(b);
             new_prev_bpart = backdate_bpart;
             while (1) {
                 backdate_bpart->kind = (size_t)PARTITION_KIND_BACKDATED_CONST | (prev_bpart->kind & 0xf0);
-                backdate_bpart->restriction = val;
+                jl_gc_write_fresh(backdate_bpart, backdate_bpart->restriction, jl_value_t, val);
                 jl_atomic_store_relaxed(&backdate_bpart->min_world,
                     jl_atomic_load_relaxed(&prev_bpart->min_world));
-                jl_gc_wb_fresh(backdate_bpart, val);
                 jl_atomic_store_relaxed(&backdate_bpart->max_world,
                     jl_atomic_load_relaxed(&prev_bpart->max_world));
                 prev_bpart = jl_atomic_load_relaxed(&prev_bpart->next);
-                if (!prev_bpart)
+                if (!is_some_partition(prev_bpart))
                     break;
-                jl_binding_partition_t *next_prev_bpart = new_binding_partition();
-                jl_atomic_store_relaxed(&backdate_bpart->next, next_prev_bpart);
-                jl_gc_wb(backdate_bpart, next_prev_bpart);
+                jl_binding_partition_t *next_prev_bpart = new_binding_partition(b);
+                jl_gc_write_atomic(backdate_bpart, backdate_bpart->next, jl_binding_partition_t, next_prev_bpart, relaxed);
                 backdate_bpart = next_prev_bpart;
             }
-            jl_atomic_store_release(&new_bpart->next, new_prev_bpart);
-            jl_gc_wb(new_bpart, new_prev_bpart);
+            jl_gc_write_atomic(new_bpart, new_bpart->next, jl_binding_partition_t, new_prev_bpart, release);
         }
     }
     JL_GC_POP();
@@ -646,25 +767,37 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
 
 JL_DLLEXPORT jl_module_t *jl_new_module(jl_sym_t *name, jl_module_t *parent)
 {
-    return jl_new_module_(name, parent, 1, 1);
+    uint32_t edition = parent ? jl_get_module_edition(parent) : OLDEST_EDITION;
+    return jl_new_module_(name, parent, edition, 1, 1);
 }
 
-uint32_t jl_module_next_counter(jl_module_t *m)
+JL_DLLEXPORT uint32_t jl_module_next_counter(jl_module_t *m)
 {
     return jl_atomic_fetch_add_relaxed(&m->counter, 1);
 }
 
-JL_DLLEXPORT jl_value_t *jl_f_new_module(jl_sym_t *name, uint8_t std_imports, uint8_t default_names)
+JL_DLLEXPORT jl_value_t *jl_f_new_module(jl_sym_t *name, uint8_t std_imports, uint8_t default_names) JL_CANSAFEPOINT
 {
     // TODO: should we prohibit this during incremental compilation?
     // TODO: the parent module is a lie
-    jl_module_t *m = jl_new_module_(name, jl_main_module, default_names, default_names);
+    jl_module_t *m = jl_new_module_(
+        name, jl_main_module, OLDEST_EDITION, default_names, default_names);
     JL_GC_PUSH1(&m);
-    if (std_imports)
+    if (std_imports && jl_base_module != NULL)
         jl_add_standard_imports(m);
     JL_GC_POP();
     // TODO: should we somehow try to gc-root this correctly?
     return (jl_value_t*)m;
+}
+
+JL_DLLEXPORT void jl_set_module_edition(jl_module_t *m, uint32_t ed)
+{
+    jl_atomic_store_relaxed(&m->edition, ed);
+}
+
+JL_DLLEXPORT uint32_t jl_get_module_edition(jl_module_t *m)
+{
+    return jl_atomic_load_relaxed(&m->edition);
 }
 
 JL_DLLEXPORT void jl_set_module_nospecialize(jl_module_t *self, int on)
@@ -748,20 +881,18 @@ JL_DLLEXPORT uint8_t jl_istopmod(jl_module_t *mod)
     return mod->istopmod;
 }
 
-static jl_globalref_t *jl_new_globalref(jl_module_t *mod, jl_sym_t *name, jl_binding_t *b)
+static jl_globalref_t *jl_new_globalref(jl_module_t *mod, jl_sym_t *name, jl_binding_t *b) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     jl_globalref_t *g = (jl_globalref_t*)jl_gc_alloc(ct->ptls, sizeof(jl_globalref_t), jl_globalref_type);
-    g->mod = mod;
-    jl_gc_wb_fresh(g, g->mod);
-    g->name = name;
-    jl_gc_wb_fresh(g, g->name);
-    g->binding = b;
-    jl_gc_wb_fresh(g, g->binding);
+    jl_set_typetagof(g, jl_globalref_tag, 0);
+    jl_gc_write_fresh(g, g->mod, jl_module_t, mod);
+    jl_gc_write_fresh(g, g->name, jl_sym_t, name);
+    jl_gc_write_fresh(g, g->binding, jl_binding_t, b);
     return g;
 }
 
-static jl_binding_t *new_binding(jl_module_t *mod, jl_sym_t *name)
+static jl_binding_t *new_binding(jl_module_t *mod, jl_sym_t *name) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     assert(jl_is_module(mod) && jl_is_symbol(name));
@@ -772,15 +903,14 @@ static jl_binding_t *new_binding(jl_module_t *mod, jl_sym_t *name)
     b->backedges = NULL;
     jl_atomic_store_relaxed(&b->flags, 0);
     JL_GC_PUSH1(&b);
-    b->globalref = jl_new_globalref(mod, name, b);
-    jl_gc_wb(b, b->globalref);
+    jl_gc_write(b, b->globalref, jl_globalref_t, jl_new_globalref(mod, name, b));
     JL_GC_POP();
     return b;
 }
 
 extern jl_mutex_t jl_modules_mutex;
 
-static int is_module_open(jl_module_t *m)
+static int is_module_open(jl_module_t *m) JL_CANSAFEPOINT
 {
     JL_LOCK(&jl_modules_mutex);
     int open = ptrhash_has(&jl_current_modules, (void*)m);
@@ -797,7 +927,7 @@ static int is_module_open(jl_module_t *m)
     return open;
 }
 
-extern void check_safe_newbinding(jl_module_t *m, jl_sym_t *var)
+void check_safe_newbinding(jl_module_t *m, jl_sym_t *var)
 {
     if (jl_current_task->ptls->in_pure_callback)
         jl_errorf("new strong globals cannot be created in a generated function. Declare them outside using `global x::Any`.");
@@ -808,50 +938,58 @@ extern void check_safe_newbinding(jl_module_t *m, jl_sym_t *var)
     }
 }
 
-static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b) JL_GLOBALLY_ROOTED;
+static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
+
+// Raise the error for a write to a binding that is not a writable global.
+static void JL_NORETURN jl_binding_not_writable_error(jl_binding_t *b, jl_module_t *m, jl_sym_t *s, enum jl_partition_kind kind) JL_CANSAFEPOINT
+{
+    assert(kind != PARTITION_KIND_GLOBAL && kind != PARTITION_KIND_DECLARED);
+    if (jl_bkind_is_some_guard(kind)) {
+        jl_errorf("Global %s.%s does not exist and cannot be assigned.\n"
+                    "Note: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\n"
+                    "Hint: Declare it using `global %s` inside `%s` before attempting assignment.",
+                    jl_symbol_name(m->name), jl_symbol_name(s),
+                    jl_symbol_name(s), jl_symbol_name(m->name));
+    }
+    else if (jl_bkind_is_some_constant(kind) && kind != PARTITION_KIND_IMPLICIT_CONST) {
+        jl_errorf("invalid assignment to constant %s.%s. This redefinition may be permitted using the `const` keyword.",
+                    jl_symbol_name(m->name), jl_symbol_name(s));
+    }
+    else {
+        jl_module_t *from = jl_binding_dbgmodule(b);
+        if (from == m || !from)
+            jl_errorf("cannot assign a value to imported variable %s.%s",
+                      jl_symbol_name(m->name), jl_symbol_name(s));
+        else
+            jl_errorf("cannot assign a value to imported variable %s.%s from module %s",
+                      jl_symbol_name(from->name), jl_symbol_name(s), jl_symbol_name(m->name));
+    }
+}
 
 // Checks that the binding in general is currently writable, but does not perform any checks on the
 // value to be written into the binding.
-JL_DLLEXPORT void jl_check_binding_currently_writable(jl_binding_t *b, jl_module_t *m, jl_sym_t *s)
+// `bpart` is the partition the caller resolved this store against, or NULL to resolve `b` at the current world.
+JL_DLLEXPORT void jl_check_binding_currently_writable(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *m, jl_sym_t *s)
 {
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-    if (jl_options.depwarn && (bpart->kind & PARTITION_FLAG_DEPWARN)) {
-        jl_binding_deprecation_warning(b);
+    if (bpart == NULL) {
+        bpart = jl_get_binding_partition(b, jl_current_task->world_age);
+        if (bpart->kind & PARTITION_FLAG_DEPWARN)
+            jl_binding_depwarn(b);
     }
     enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (kind != PARTITION_KIND_GLOBAL && kind != PARTITION_KIND_DECLARED) {
-        if (jl_bkind_is_some_guard(kind)) {
-            jl_errorf("Global %s.%s does not exist and cannot be assigned.\n"
-                        "Note: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\n"
-                        "Hint: Declare it using `global %s` inside `%s` before attempting assignment.",
-                        jl_symbol_name(m->name), jl_symbol_name(s),
-                        jl_symbol_name(s), jl_symbol_name(m->name));
-        }
-        else if (jl_bkind_is_some_constant(kind) && kind != PARTITION_KIND_IMPLICIT_CONST) {
-            jl_errorf("invalid assignment to constant %s.%s. This redefinition may be permitted using the `const` keyword.",
-                        jl_symbol_name(m->name), jl_symbol_name(s));
-        }
-        else {
-            jl_module_t *from = jl_binding_dbgmodule(b);
-            if (from == m || !from)
-                jl_errorf("cannot assign a value to imported variable %s.%s",
-                          jl_symbol_name(m->name), jl_symbol_name(s));
-            else
-                jl_errorf("cannot assign a value to imported variable %s.%s from module %s",
-                          jl_symbol_name(from->name), jl_symbol_name(s), jl_symbol_name(m->name));
-        }
-    }
+    if (kind != PARTITION_KIND_GLOBAL && kind != PARTITION_KIND_DECLARED)
+        jl_binding_not_writable_error(b, m, s, kind);
 }
 
 JL_DLLEXPORT jl_binding_t *jl_get_binding_wr(jl_module_t *m JL_PROPAGATES_ROOT, jl_sym_t *var)
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 1);
-    jl_check_binding_currently_writable(b, m, var);
+    jl_check_binding_currently_writable(b, NULL, m, var);
     return b;
 }
 
 // return module of binding
-JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var)
+JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
 {
     size_t world = jl_current_task->world_age;
     jl_binding_t *b = jl_get_module_binding(m, var, 1);
@@ -890,63 +1028,125 @@ static inline void check_backdated_binding(jl_binding_t *b, enum jl_partition_ki
     }
 }
 
+// What a read of a resolved access means: `bpart` is the leaf it resolved to and `b` the
+// binding that owns `bpart`, or NULL to look it up only if needed. `seqcst` selects the
+// ordering of the mutable-binding load.
+static jl_value_t *binding_leaf_value(jl_binding_t *b, jl_binding_partition_t *bpart, int seqcst) JL_CANSAFEPOINT
+{
+    enum jl_partition_kind kind = jl_binding_kind(bpart);
+    assert(!jl_bkind_is_some_binding_import(kind));
+    if (jl_bkind_is_some_guard(kind))
+        return NULL;
+    if (jl_bkind_is_some_constant(kind)) {
+        if (__unlikely(kind == PARTITION_KIND_BACKDATED_CONST))
+            check_backdated_binding(b ? b : jl_binding_partition_owner(bpart), kind);
+        return bpart->restriction;
+    }
+    assert(!jl_bkind_is_some_import(kind));
+    if (b == NULL)
+        b = jl_binding_partition_owner(bpart);
+    return seqcst ? jl_atomic_load(&b->value) : jl_atomic_load_relaxed(&b->value);
+}
+
+// What a definedness query on a resolved access means, as `binding_leaf_value` is for a read.
+// Always seq_cst.
+static int binding_leaf_boundp(jl_binding_t *b, jl_binding_partition_t *bpart) JL_CANSAFEPOINT
+{
+    enum jl_partition_kind kind = jl_binding_kind(bpart);
+    assert(!jl_bkind_is_some_binding_import(kind));
+    if (jl_bkind_is_some_global(kind)) {
+        if (b == NULL)
+            b = jl_binding_partition_owner(bpart);
+        return jl_atomic_load(&b->value) != NULL;
+    }
+    if (jl_bkind_is_defined_constant(kind)) {
+        if (__unlikely(kind == PARTITION_KIND_BACKDATED_CONST))
+            return !(jl_current_task->ptls->in_pure_callback || jl_options.depwarn == JL_OPTIONS_DEPWARN_ERROR);
+        // N.B.: No backdated admonition for isdefined
+        return 1;
+    }
+    // A guard, or a `const` declared without a value.
+    return 0;
+}
+
 JL_DLLEXPORT jl_value_t *jl_get_binding_value(jl_binding_t *b)
 {
     return jl_get_binding_value_in_world(b, jl_current_task->world_age);
 }
 
+static NOINLINE jl_value_t *jl_get_binding_value_in_world_slow(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
+{
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
+    jl_walk_binding_inplace(&b, &bpart, world);
+    return binding_leaf_value(b, bpart, 0);
+}
+
 JL_DLLEXPORT jl_value_t *jl_get_binding_value_in_world(jl_binding_t *b, size_t world)
 {
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
-    jl_walk_binding_inplace(&b, &bpart, world);
-    enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_guard(kind))
-        return NULL;
-    if (jl_bkind_is_some_constant(kind)) {
-        check_backdated_binding(b, kind);
-        return bpart->restriction;
-    }
-    assert(!jl_bkind_is_some_import(kind));
-    return jl_atomic_load_relaxed(&b->value);
+    jl_value_t *v = jl_get_binding_value_if_newest(b, world, 0);
+    return v ? v : jl_get_binding_value_in_world_slow(b, world);
 }
 
-static jl_value_t *jl_get_binding_value_depwarn(jl_binding_t *b, size_t world)
+// Read the value of an already-resolved leaf binding partition `bpart`.
+JL_DLLEXPORT jl_value_t *jl_get_binding_partition_value(jl_binding_partition_t *bpart)
 {
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
-    if (jl_options.depwarn) {
-        int needs_depwarn = 0;
-        jl_walk_binding_inplace_depwarn(&b, &bpart, world, &needs_depwarn);
-        if (needs_depwarn)
-            jl_binding_deprecation_warning(b);
-    }
-    else {
-        jl_walk_binding_inplace(&b, &bpart, world);
-    }
-    enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_guard(kind))
-        return NULL;
-    if (jl_bkind_is_some_constant(kind)) {
-        check_backdated_binding(b, kind);
-        return bpart->restriction;
-    }
-    assert(!jl_bkind_is_some_import(kind));
-    return jl_atomic_load_relaxed(&b->value);
+    return binding_leaf_value(NULL, bpart, 0);
 }
 
-JL_DLLEXPORT jl_value_t *jl_get_binding_value_seqcst(jl_binding_t *b)
+// Definedness query on an already-resolved leaf binding partition `bpart`.
+JL_DLLEXPORT int jl_get_binding_partition_boundp(jl_binding_partition_t *bpart)
 {
-    size_t world = jl_current_task->world_age;
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
-    jl_walk_binding_inplace(&b, &bpart, world);
-    enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_guard(kind))
-        return NULL;
-    if (jl_bkind_is_some_constant(kind)) {
-        check_backdated_binding(b, kind);
-        return bpart->restriction;
-    }
-    assert(!jl_bkind_is_some_import(kind));
-    return jl_atomic_load(&b->value);
+    return binding_leaf_boundp(NULL, bpart);
+}
+
+// Read the value of a binding partition, following its imports to the leaf at the current
+// world. This is what a bare `Core.BindingPartition` in the IR means.
+JL_DLLEXPORT jl_value_t *jl_get_binding_partition_leaf_value(jl_binding_partition_t *bpart)
+{
+    bpart = jl_get_leaf_binding_partition(bpart, jl_current_task->world_age, 1);
+    return jl_get_binding_partition_value(bpart);
+}
+
+// Follow `bpart`'s imports to the leaf partition of the access it names, at `world`.
+// `depwarn` warns for a deprecation that walk reaches, but never for `bpart` itself,
+// which the caller supplied and is responsible for.
+JL_DLLEXPORT jl_binding_partition_t *jl_get_leaf_binding_partition(jl_binding_partition_t *bpart, size_t world, int depwarn)
+{
+    if (!jl_bkind_is_some_binding_import(jl_binding_kind(bpart)))
+        return bpart; // walks nowhere, so reports nothing, and needs no owner
+    return walk_to_leaf_depwarn(jl_binding_partition_owner(bpart), bpart, world, depwarn, 1);
+}
+
+// Resolve `b`'s access to its leaf binding partition in `world`, following imports and
+// issuing `getglobal`'s deprecation warning.
+JL_DLLEXPORT jl_binding_partition_t *jl_get_binding_leaf_partition_depwarn(jl_binding_t *b, size_t world)
+{
+    return walk_to_leaf_depwarn(b, jl_get_binding_partition(b, world), world, 1, 0);
+}
+
+// Read a binding's value at `world`, warning if it is deprecated (unless reached through an
+// explicit import, which `jl_walk_binding_inplace_depwarn` suppresses).
+static NOINLINE jl_value_t *jl_get_binding_value_depwarn_slow(jl_binding_t *b, size_t world, int seqcst) JL_CANSAFEPOINT
+{
+    jl_binding_partition_t *bpart = jl_get_binding_leaf_partition_depwarn(b, world);
+    return binding_leaf_value(NULL, bpart, seqcst);
+}
+
+STATIC_INLINE jl_value_t *jl_get_binding_value_depwarn_(jl_binding_t *b, size_t world, int seqcst) JL_CANSAFEPOINT
+{
+    assert(b); // alloc=1 parameter ensured that jl_get_module_binding returns a valid binding
+    jl_value_t *v = jl_get_binding_value_if_newest(b, world, seqcst);
+    return v ? v : jl_get_binding_value_depwarn_slow(b, world, seqcst);
+}
+
+static jl_value_t *jl_get_binding_value_depwarn(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
+{
+    return jl_get_binding_value_depwarn_(b, world, 0);
+}
+
+JL_DLLEXPORT jl_value_t *jl_get_binding_value_seqcst(jl_binding_t *b) JL_CANSAFEPOINT
+{
+    return jl_get_binding_value_depwarn_(b, jl_current_task->world_age, 1);
 }
 
 JL_DLLEXPORT jl_value_t *jl_get_latest_binding_value_if_const(jl_binding_t *b)
@@ -1060,7 +1260,7 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         }
         jl_module_t *from = jl_binding_dbgmodule(b);
         assert(from); // Can only be NULL if implicit, which we excluded above
-        jl_errorf("invalid method definition in %s: exported function %s.%s does not exist",
+        jl_errorf("invalid method definition in %s: imported function %s.%s does not exist",
                     jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
     }
     int istype = f && jl_is_type(f);
@@ -1101,7 +1301,7 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
     return f;
 }
 
-static void jl_binding_dep_message(jl_binding_t *b);
+static void jl_binding_dep_message(jl_binding_t *b, size_t world) JL_CANSAFEPOINT;
 
 // get type of binding m.var, without resolving the binding
 JL_DLLEXPORT jl_value_t *jl_get_binding_type(jl_module_t *m, jl_sym_t *var)
@@ -1150,7 +1350,59 @@ extern _Atomic(int) jl_lineno;
 
 static char const dep_message_prefix[] = "_dep_message_";
 
-static void jl_binding_dep_message(jl_binding_t *b)
+static void jl_print_dep_message_value(jl_value_t *dep_message) JL_CANSAFEPOINT
+{
+    if (jl_is_string(dep_message))
+        jl_uv_puts(JL_STDERR, jl_string_data(dep_message), jl_string_len(dep_message));
+    else
+        jl_static_show(JL_STDERR, dep_message);
+}
+
+// A binding deprecated only through `using` imports likely has no `_dep_message_<name>` in
+// its own module: the message(s) live on the source module(s) (which do not export them).
+// Walk `m`'s usings to each exported source of `name`, resolve reexports to the defining
+// leaf, and print every deprecated source's message -- so importing the same deprecated
+// constant from several modules reports each one's guidance. Returns 1 if any message was
+// printed. `msgsym` is the `_dep_message_<name>` symbol.
+static int jl_print_using_dep_messages(jl_module_t *m, jl_sym_t *name, jl_sym_t *msgsym, size_t world) JL_CANSAFEPOINT
+{
+    int printed = 0;
+    JL_LOCK(&m->lock);
+    size_t usings_len = module_usings_length(m);
+    JL_UNLOCK(&m->lock);
+    for (size_t i = 0; i < usings_len; i++) {
+        JL_LOCK(&m->lock);
+        struct _jl_module_using data = *module_usings_getidx(m, i);
+        JL_UNLOCK(&m->lock);
+        if (data.min_world > world || data.max_world < world)
+            continue;
+        jl_module_t *imp = data.mod;
+        JL_GC_PROMISE_ROOTED(imp); // rooted via `m->usings`
+        jl_binding_t *tempb = jl_get_module_binding(imp, name, 0);
+        if (!tempb)
+            continue;
+        jl_binding_partition_t *tempbpart = jl_get_binding_partition(tempb, world);
+        if (!jl_bpart_is_exported(tempbpart->kind))
+            continue;
+        // Resolve reexports to the module that defines the binding (and holds the message).
+        jl_walk_binding_inplace(&tempb, &tempbpart, world);
+        if (!(tempbpart->kind & PARTITION_FLAG_DEPRECATED))
+            continue;
+        jl_binding_t *msgb = jl_get_module_binding(tempb->globalref->mod, msgsym, 0);
+        if (!msgb)
+            continue;
+        jl_value_t *msg = jl_get_binding_value_in_world(msgb, world);
+        if (!msg)
+            continue;
+        JL_GC_PUSH1(&msg);
+        jl_print_dep_message_value(msg);
+        JL_GC_POP();
+        printed = 1;
+    }
+    return printed;
+}
+
+static void jl_binding_dep_message(jl_binding_t *b, size_t world)
 {
     jl_module_t *m = b->globalref->mod;
     jl_sym_t *name = b->globalref->name;
@@ -1160,21 +1412,19 @@ static void jl_binding_dep_message(jl_binding_t *b)
     memcpy(dep_binding_name, dep_message_prefix, prefix_len);
     memcpy(dep_binding_name + prefix_len, jl_symbol_name(name), name_len);
     dep_binding_name[prefix_len+name_len] = '\0';
-    jl_binding_t *dep_message_binding = jl_get_binding(m, jl_symbol(dep_binding_name));
+    jl_sym_t *msgsym = jl_symbol(dep_binding_name);
+    jl_binding_t *dep_message_binding = jl_get_binding(m, msgsym);
     jl_value_t *dep_message = NULL;
     if (dep_message_binding != NULL)
-        dep_message = jl_get_binding_value(dep_message_binding);
+        dep_message = jl_get_binding_value_in_world(dep_message_binding, world);
     JL_GC_PUSH1(&dep_message);
     if (dep_message != NULL) {
-        if (jl_is_string(dep_message)) {
-            jl_uv_puts(JL_STDERR, jl_string_data(dep_message), jl_string_len(dep_message));
-        }
-        else {
-            jl_static_show(JL_STDERR, dep_message);
-        }
+        jl_print_dep_message_value(dep_message);
     }
-    else {
-        jl_value_t *v = jl_get_binding_value(b);
+    // No message on `m` itself: the deprecation may come through `using`, so gather the
+    // source module(s)' messages before falling back to describing the value.
+    else if (!jl_print_using_dep_messages(m, name, msgsym, world)) {
+        jl_value_t *v = jl_get_binding_value_in_world(b, world);
         dep_message = v; // use as gc-root
         if (v) {
             if (jl_is_type(v) || jl_is_module(v)) {
@@ -1207,7 +1457,7 @@ JL_DLLEXPORT void check_safe_import_from(jl_module_t *m)
     }
 }
 
-static int eq_bindings(jl_binding_partition_t *owner, jl_binding_t *alias, size_t world)
+static int eq_bindings(jl_binding_partition_t *owner, jl_binding_t *alias, size_t world) JL_CANSAFEPOINT
 {
     jl_binding_t *ownerb = NULL;
     jl_binding_partition_t *alias_bpart = jl_get_binding_partition(alias, world);
@@ -1223,35 +1473,33 @@ static int eq_bindings(jl_binding_partition_t *owner, jl_binding_t *alias, size_
     return owner == alias_bpart;
 }
 
-// NOTE: we use explici since explicit is a C++ keyword
-JL_DLLEXPORT void jl_module_import(jl_task_t *ct, jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici)
+// Deprecated bindings assigned to `nothing` are silently not imported (to allow later mutation)
+static int jl_import_skipped(jl_binding_t *b, jl_binding_partition_t *bpart, size_t world) JL_CANSAFEPOINT
 {
-    check_safe_import_from(from);
-    jl_binding_t *b = jl_get_binding(from, s);
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-    if (bpart->kind & PARTITION_FLAG_DEPRECATED) {
-        if (jl_get_binding_value(b) == jl_nothing) {
-            // silently skip importing deprecated values assigned to nothing (to allow later mutation)
-            return;
-        }
-        else if (to != jl_main_module && to != jl_base_module &&
-                    jl_options.depwarn != JL_OPTIONS_DEPWARN_OFF) {
-            /* with #22763, external packages wanting to replace
-                deprecated Base bindings should simply export the new
-                binding */
-            jl_printf(JL_STDERR,
-                        "WARNING: importing deprecated binding %s.%s into %s%s%s.\n",
-                        jl_symbol_name(from->name), jl_symbol_name(s),
-                        jl_symbol_name(to->name),
-                        asname == s ? "" : " as ",
-                        asname == s ? "" : jl_symbol_name(asname));
-            jl_binding_dep_message(b);
-        }
+    return (bpart->kind & PARTITION_FLAG_DEPRECATED) && jl_get_binding_value_in_world(b, world) == jl_nothing;
+}
+
+// Warn about importing `b` (`from.s`, with partition `bpart` in `world`) into `to` as `asname`
+static void jl_import_warnings(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s,
+                               jl_binding_t *b, jl_binding_partition_t *bpart, size_t world) JL_CANSAFEPOINT
+{
+    if ((bpart->kind & PARTITION_FLAG_DEPRECATED) && to != jl_main_module && to != jl_base_module &&
+            jl_options.depwarn != JL_OPTIONS_DEPWARN_OFF) {
+        /* with #22763, external packages wanting to replace
+            deprecated Base bindings should simply export the new
+            binding */
+        jl_printf(JL_STDERR,
+                    "WARNING: importing deprecated binding %s.%s into %s%s%s",
+                    jl_symbol_name(from->name), jl_symbol_name(s),
+                    jl_symbol_name(to->name),
+                    asname == s ? "" : " as ",
+                    asname == s ? "" : jl_symbol_name(asname));
+        jl_binding_dep_message(b, world);
     }
 
     jl_binding_t *ownerb = b;
     jl_binding_partition_t *ownerbpart = bpart;
-    jl_walk_binding_inplace(&ownerb, &ownerbpart, ct->world_age);
+    jl_walk_binding_inplace(&ownerb, &ownerbpart, world);
 
     if (jl_bkind_is_some_guard(jl_binding_kind(ownerbpart))) {
         jl_printf(JL_STDERR,
@@ -1259,14 +1507,36 @@ JL_DLLEXPORT void jl_module_import(jl_task_t *ct, jl_module_t *to, jl_module_t *
                   jl_symbol_name(from->name), jl_symbol_name(s),
                   jl_symbol_name(to->name));
     }
+}
 
+// NOTE: we use explici since explicit is a C++ keyword
+JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici)
+{
+    check_safe_import_from(from);
+    jl_binding_t *b = jl_get_binding(from, s);
+    // Like `using`, this acts on the latest world rather than the caller's world age, which
+    // may predate `b` (e.g. if the import statement had to `require` `from` first).
+    size_t world = jl_atomic_load_acquire(&jl_world_counter);
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
+    if (jl_import_skipped(b, bpart, world))
+        return;
     jl_binding_t *bto = jl_get_module_binding(to, asname, 1);
     if (bto == b) {
         // importing a binding on top of itself. harmless.
+        jl_import_warnings(to, from, asname, s, b, bpart, world);
         return;
     }
+
     JL_LOCK(&world_counter_lock);
     size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    // The world may have changed since the check above
+    bpart = jl_get_binding_partition(b, new_world);
+    if (jl_import_skipped(b, bpart, new_world)) {
+        JL_UNLOCK(&world_counter_lock);
+        return;
+    }
+    jl_import_warnings(to, from, asname, s, b, bpart, new_world);
+
     jl_binding_partition_t *btopart = jl_get_binding_partition(bto, new_world);
     enum jl_partition_kind btokind = jl_binding_kind(btopart);
     if (jl_bkind_is_some_implicit(btokind)) {
@@ -1328,8 +1598,7 @@ void jl_add_usings_backedge(jl_module_t *from, jl_module_t *to)
 {
     JL_LOCK(&from->lock);
     if (from->usings_backedges == jl_nothing) {
-        from->usings_backedges = (jl_value_t*)jl_alloc_vec_any(0);
-        jl_gc_wb(from, from->usings_backedges);
+        jl_gc_write(from, from->usings_backedges, jl_value_t, (jl_value_t*)jl_alloc_vec_any(0));
     }
     jl_array_ptr_1d_push((jl_array_t*)from->usings_backedges, (jl_value_t*)to);
     JL_UNLOCK(&from->lock);
@@ -1340,38 +1609,65 @@ void jl_module_initial_using(jl_module_t *to, jl_module_t *from)
     struct _jl_module_using new_item = {
         .mod = from,
         .min_world = 0,
-        .max_world = ~(size_t)0
+        .max_world = ~(size_t)0,
+        .flags = 0
     };
+    jl_gc_wb_module_usings(to, from);
     arraylist_grow(&to->usings, sizeof(struct _jl_module_using)/sizeof(void*));
-    memcpy(&to->usings.items[to->usings.len-3], &new_item, sizeof(struct _jl_module_using));
-    jl_gc_wb(to, from);
+    memcpy(&to->usings.items[to->usings.len-4], &new_item, sizeof(struct _jl_module_using));
     jl_add_usings_backedge(from, to);
 }
 
-JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from)
+JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t flags)
 {
     if (to == from)
         return;
     check_safe_import_from(from);
     JL_LOCK(&world_counter_lock);
     JL_LOCK(&to->lock);
+
+    // Check if this module is already in the usings list
+    size_t existing_idx = (size_t)-1;
     for (size_t i = 0; i < module_usings_length(to); i++) {
         if (from == module_usings_getmod(to, i)) {
-            JL_UNLOCK(&to->lock);
-            JL_UNLOCK(&world_counter_lock);
-            return;
+            existing_idx = i;
+            break;
         }
     }
 
     size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
-    struct _jl_module_using new_item = {
-        .mod = from,
-        .min_world = new_world,
-        .max_world = ~(size_t)0
-    };
-    arraylist_grow(&to->usings, sizeof(struct _jl_module_using)/sizeof(void*));
-    memcpy(&to->usings.items[to->usings.len-3], &new_item, sizeof(struct _jl_module_using));
-    jl_gc_wb(to, from);
+
+    if (existing_idx == (size_t)-1) {
+        // Add new using entry
+        struct _jl_module_using new_item = {
+            .mod = from,
+            .min_world = new_world,
+            .max_world = ~(size_t)0,
+            .flags = flags
+        };
+        jl_gc_wb_module_usings(to, from);
+        arraylist_grow(&to->usings, sizeof(struct _jl_module_using)/sizeof(void*));
+        memcpy(&to->usings.items[to->usings.len-4], &new_item, sizeof(struct _jl_module_using));
+    } else {
+        // Update existing entry to add new flags
+        struct _jl_module_using *existing = module_usings_getidx(to, existing_idx);
+        // Early out if reexport is already set (strongest form), or if all requested flags are already set
+        if ((existing->flags & JL_MODULE_USING_REEXPORT) || (existing->flags & flags) == flags) {
+            JL_UNLOCK(&to->lock);
+            JL_UNLOCK(&world_counter_lock);
+            return;
+        }
+        existing->flags |= flags;
+    }
+
+    // Set has_reexports flag if this is a reexport using
+    if (flags & JL_MODULE_USING_REEXPORT) {
+        jl_atomic_store_relaxed(&to->has_reexports, 1);
+    }
+
+    // Adding a using can change name resolution without replacing an existing binding.
+    if (to != jl_main_module)
+        jl_image_binding_replaced(to, new_world);
 
     JL_UNLOCK(&to->lock);
 
@@ -1384,7 +1680,7 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from)
         if ((void*)b == jl_nothing)
             break;
         jl_binding_partition_t *frombpart = jl_get_binding_partition(b, new_world);
-        if (frombpart->kind & PARTITION_FLAG_EXPORTED) {
+        if (jl_bpart_is_exported(frombpart->kind)) {
             jl_sym_t *var = b->globalref->name;
             jl_binding_t *tob = jl_get_module_binding(to, var, 0);
             if (tob) {
@@ -1413,7 +1709,7 @@ JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m)
     return m->usings_backedges;
 }
 
-JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m)
+JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m) JL_CANSAFEPOINT
 {
     JL_LOCK(&m->lock);
     size_t len = 0;
@@ -1423,7 +1719,7 @@ JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m)
     return len;
 }
 
-JL_DLLEXPORT jl_value_t *jl_module_scanned_methods_getindex(jl_module_t *m, size_t i)
+JL_DLLEXPORT jl_value_t *jl_module_scanned_methods_getindex(jl_module_t *m, size_t i) JL_CANSAFEPOINT
 {
     JL_LOCK(&m->lock);
     assert(m->scanned_methods != jl_nothing);
@@ -1463,6 +1759,31 @@ int jl_module_public_(jl_module_t *from, jl_sym_t *s, int exported, size_t new_w
     return 0;
 }
 
+// Declare `symbols` in module `from` public or public+exported
+JL_DLLEXPORT void jl_module_public(jl_module_t *from, jl_value_t **symbols, size_t nsymbols, int exported)
+{
+    volatile int any_new = 0;
+    JL_LOCK(&world_counter_lock);
+    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    JL_TRY {
+        for (size_t i = 0; i < nsymbols; i++) {
+            jl_sym_t *name = (jl_sym_t*)symbols[i];
+            JL_TYPECHK(jl_module_public, symbol, (jl_value_t*)name);
+            if (jl_module_public_(from, name, exported, new_world))
+                any_new = 1;
+        }
+    }
+    JL_CATCH {
+        if (any_new)
+            jl_atomic_store_release(&jl_world_counter, new_world);
+        JL_UNLOCK(&world_counter_lock);
+        jl_rethrow();
+    }
+    if (any_new)
+        jl_atomic_store_release(&jl_world_counter, new_world);
+    JL_UNLOCK(&world_counter_lock);
+}
+
 JL_DLLEXPORT int jl_boundp(jl_module_t *m, jl_sym_t *var, int allow_import) // unlike most queries here, this is currently seq_cst
 {
     jl_binding_t *b = jl_get_module_binding(m, var, allow_import);
@@ -1477,27 +1798,19 @@ JL_DLLEXPORT int jl_boundp(jl_module_t *m, jl_sym_t *var, int allow_import) // u
     } else {
         jl_walk_binding_inplace(&b, &bpart, jl_current_task->world_age);
     }
-    enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_guard(kind))
-        return 0;
-    if (jl_bkind_is_defined_constant(kind)) {
-        if (__unlikely(kind == PARTITION_KIND_BACKDATED_CONST)) {
-            return !(jl_current_task->ptls->in_pure_callback || jl_options.depwarn == JL_OPTIONS_DEPWARN_ERROR);
-        }
-        // N.B.: No backdated admonition for isdefined
-        return 1;
-    }
-    return jl_atomic_load(&b->value) != NULL;
+    return binding_leaf_boundp(b, bpart);
 }
 
-JL_DLLEXPORT int jl_module_exports_p(jl_module_t *m, jl_sym_t *var)
+#ifndef __clang_gcanalyzer__ // this method is unsound due to mutating behavior of jl_get_binding_partition
+JL_DLLEXPORT int jl_module_exports_p(jl_module_t *m, jl_sym_t *var) JL_NO_SAFEPOINT_ANALYSIS
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 0);
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-    return b && (bpart->kind & PARTITION_FLAG_EXPORTED);
+    return b && jl_bpart_is_exported(bpart->kind);
 }
+#endif
 
-JL_DLLEXPORT int jl_module_public_p(jl_module_t *m, jl_sym_t *var)
+JL_DLLEXPORT int jl_module_public_p(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 0);
     return b && (jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP);
@@ -1515,6 +1828,8 @@ static int bindingkey_eq(size_t idx, const void *var, jl_value_t *data, uint_t h
     if (idx >= jl_svec_len(data))
         return 0; // We got a OOB access, probably due to a data race
     jl_binding_t *b = (jl_binding_t*)jl_svecref(data, idx);
+    if (b == NULL || (jl_value_t*)b == jl_nothing)
+        return 0; // slot not yet published, probably due to a data race
     jl_sym_t *name = b->globalref->name;
     return var == name;
 }
@@ -1553,8 +1868,7 @@ JL_DLLEXPORT jl_binding_t *jl_get_module_binding(jl_module_t *m, jl_sym_t *var, 
                     memcpy((char*)jl_svec_data(nc), jl_svec_data(bindings), sizeof(void*) * i);
                 for (size_t j = i; j < ncl; j++)
                     jl_svec_data(nc)[j] = jl_nothing;
-                jl_atomic_store_release(&m->bindings, nc);
-                jl_gc_wb(m, nc);
+                jl_gc_write_atomic(m, m->bindings, jl_svec_t, nc, release);
                 bindings = nc;
             }
             jl_binding_t *b = new_binding(m, var);
@@ -1572,8 +1886,7 @@ JL_DLLEXPORT jl_binding_t *jl_get_module_binding(jl_module_t *m, jl_sym_t *var, 
 jl_value_t *jl_get_globalref_value(jl_globalref_t *gr, size_t world)
 {
     jl_binding_t *b = gr->binding;
-    if (!b)
-        b = jl_get_module_binding(gr->mod, gr->name, 1);
+    assert(b);
     return jl_get_binding_value_depwarn(b, world);
 }
 
@@ -1591,15 +1904,15 @@ JL_DLLEXPORT jl_value_t *jl_get_global(jl_module_t *m, jl_sym_t *var)
     return jl_get_binding_value_depwarn(b, jl_atomic_load_acquire(&jl_world_counter));
 }
 
-JL_DLLEXPORT void jl_set_global(jl_module_t *m JL_ROOTING_ARGUMENT, jl_sym_t *var, jl_value_t *val JL_ROOTED_ARGUMENT)
+JL_DLLEXPORT void jl_set_global(jl_module_t *m, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(0))
 {
     jl_binding_t *bp = jl_get_binding_wr(m, var);
-    jl_checked_assignment(bp, m, var, val);
+    jl_checked_assignment(bp, NULL, m, var, val);
 }
 
-void jl_set_initial_const(jl_module_t *m JL_ROOTING_ARGUMENT, jl_sym_t *var, jl_value_t *val JL_ROOTED_ARGUMENT, int exported)
+void jl_set_initial_const(jl_module_t *m, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(0), int exported)
 {
-    // this function is only valid during initialization, so there is no risk of data races her are not too important to use
+    // this function is only valid during initialization, so there is no risk of data races
     int kind = PARTITION_KIND_CONST | (exported ? PARTITION_FLAG_EXPORTED : 0);
     // jl_declare_constant_val3(NULL, m, var, (jl_value_t*)jl_any_type, kind, 0);
     jl_binding_t *bp = jl_get_module_binding(m, var, 1);
@@ -1609,11 +1922,10 @@ void jl_set_initial_const(jl_module_t *m JL_ROOTING_ARGUMENT, jl_sym_t *var, jl_
     if (exported)
         jl_atomic_fetch_or_relaxed(&bp->flags, BINDING_FLAG_PUBLICP);
     bpart->kind = kind | (bpart->kind & PARTITION_MASK_FLAG);
-    bpart->restriction = val;
-    jl_gc_wb(bpart, val);
+    jl_gc_write(bpart, bpart->restriction, jl_value_t, val);
 }
 
-JL_DLLEXPORT void jl_set_const(jl_module_t *m JL_ROOTING_ARGUMENT, jl_sym_t *var, jl_value_t *val JL_ROOTED_ARGUMENT)
+JL_DLLEXPORT void jl_set_const(jl_module_t *m, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(0))
 {
     // this function is dangerous and unsound. do not use.
     jl_binding_t *bp = jl_get_module_binding(m, var, 1);
@@ -1621,11 +1933,10 @@ JL_DLLEXPORT void jl_set_const(jl_module_t *m JL_ROOTING_ARGUMENT, jl_sym_t *var
     jl_atomic_store_relaxed(&bpart->min_world, 0);
     jl_atomic_store_release(&bpart->max_world, ~(size_t)0);
     bpart->kind = PARTITION_KIND_CONST | (bpart->kind & PARTITION_MASK_FLAG);
-    bpart->restriction = val;
-    jl_gc_wb(bpart, val);
+    jl_gc_write(bpart, bpart->restriction, jl_value_t, val);
 }
 
-void jl_invalidate_binding_refs(jl_globalref_t *ref, jl_binding_partition_t *invalidated_bpart, jl_binding_partition_t *new_bpart, size_t new_world)
+static void jl_invalidate_binding_refs(jl_globalref_t *ref, jl_binding_partition_t *invalidated_bpart, jl_binding_partition_t *new_bpart, size_t new_world) JL_CANSAFEPOINT
 {
     jl_value_t *invalidate_code_for_globalref = NULL;
     if (jl_base_module != NULL)
@@ -1647,8 +1958,7 @@ JL_DLLEXPORT void jl_add_binding_backedge(jl_binding_t *b, jl_value_t *edge)
 {
     JL_LOCK(&b->globalref->mod->lock);
     if (!b->backedges) {
-        b->backedges = jl_alloc_vec_any(0);
-        jl_gc_wb(b, b->backedges);
+        jl_gc_write(b, b->backedges, jl_array_t, jl_alloc_vec_any(0));
     } else if (jl_array_len(b->backedges) > 0 &&
                jl_array_ptr_ref(b->backedges, jl_array_len(b->backedges)-1) == edge) {
         // Optimization: Deduplicate repeated insertion of the same edge (e.g. during
@@ -1680,42 +1990,72 @@ JL_DLLEXPORT int jl_maybe_add_binding_backedge(jl_binding_t *b, jl_value_t *edge
     return 0;
 }
 
+static int jl_is_primordial_module(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    return m == jl_core_module || (m->parent == jl_core_module && strcmp(jl_symbol_name(m->name), "Intrinsics") == 0);
+}
+
+JL_DLLEXPORT jl_value_t *jl_binding_primordial_const(jl_binding_t *b)
+{
+    if (!jl_is_primordial_module(b->globalref->mod))
+        return NULL;
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, 1);
+    if (jl_binding_kind(bpart) != PARTITION_KIND_CONST)
+        return NULL;
+    return bpart->restriction;
+}
+
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked(jl_binding_t *b,
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, enum jl_partition_kind kind, size_t new_world)
 {
     // Copy flags from old bpart
-    return jl_replace_binding_locked2(b, old_bpart, restriction_val, (size_t)kind | (size_t)(old_bpart->kind & PARTITION_MASK_FLAG),
+    return jl_replace_binding_locked2(b, old_bpart, restriction_val, (size_t)kind | jl_carried_binding_flags(old_bpart),
         new_world);
 }
 
-extern JL_DLLEXPORT _Atomic(size_t) jl_first_image_replacement_world;
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, size_t kind, size_t new_world)
 {
     check_safe_newbinding(b->globalref->mod, b->globalref->name);
 
-    // Check if this is a replacing a binding in the system or a package image.
-    // Until the first such replacement, we can fast-path validation.
-    // For these purposes, we consider the `Main` module to be a non-sysimg module.
-    // This is legal, because we special case the `Main` in check_safe_import_from.
-    if (jl_object_in_image((jl_value_t*)b) && b->globalref->mod != jl_main_module && jl_atomic_load_relaxed(&jl_first_image_replacement_world) == ~(size_t)0) {
+    // A primordial constant (a builtin, intrinsic, or core type: a constant binding of `Core`
+    // or `Core.Intrinsics` covering world age 1) is assumed immutable by the compiler, which
+    // embeds its value directly with no invalidation edge (`world1_const` in the optimizer,
+    // `binding_const_world1` in codegen). Flag-only repartitioning (e.g. `export`, depwarn)
+    // keeps the kind and value and is permitted; any replacement or deletion that changes
+    // them must error here rather than let stale values be embedded.
+    if ((kind & PARTITION_MASK_KIND) != PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE &&
+        (((kind ^ old_bpart->kind) & PARTITION_MASK_KIND) != 0 ||
+         restriction_val != old_bpart->restriction)) {
+        if (jl_binding_primordial_const(b))
+            jl_errorf("invalid binding replacement for `%s.%s`: a builtin constant is immutable and cannot be replaced or deleted",
+                      jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
+    }
+
+    // Record binding replacements in system and package images so dependent images
+    // use full validation. Exclude `Main`, which check_safe_import_from handles separately.
+    if (b->globalref->mod != jl_main_module && jl_image_binding_replaced(b->globalref->mod, new_world)) {
         // During incremental compilation replacement of image bindings is forbidden;
         // We use this to avoid inserting backedges while loading pkgimages.
-        // `check_safe_newbinding` checks an equivalent condition on `b->globalref->mod`,
-        // but doesn't quite query `jl_object_in_image`, so assert here to be extra sure.
+        // This also follows from check_safe_newbinding's check on `b->globalref->mod`.
         assert(!(jl_options.incremental && jl_generating_output()));
-        jl_atomic_store_relaxed(&jl_first_image_replacement_world, new_world);
     }
 
     assert(jl_atomic_load_relaxed(&b->partitions) == old_bpart);
-    jl_binding_partition_t *new_bpart = new_binding_partition();
+    jl_binding_partition_t *new_bpart = new_binding_partition(b);
     JL_GC_PUSH1(&new_bpart);
     jl_atomic_store_relaxed(&new_bpart->min_world, new_world);
     if ((kind & PARTITION_MASK_KIND) == PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE) {
         assert(!restriction_val);
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_world, 0);
-        new_bpart->kind = resolution.ultimate_kind | (kind & PARTITION_MASK_FLAG);
-        new_bpart->restriction = resolution.binding_or_const;
+        // Deprecation comes fresh from the resolution (see `jl_implicit_import_resolved`), so
+        // mask any prior deprecation out of the carried flags before OR-ing the new one in.
+        new_bpart->kind = resolution.ultimate_kind | ((kind & PARTITION_MASK_FLAG) & ~DEPWARN_FLAGS) | resolution.deprecation_flags;
+        // If the resolution indicates this should be reexported, add the implicit export flag
+        if (resolution.should_be_reexported) {
+            new_bpart->kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
+        }
+        jl_gc_write(new_bpart, new_bpart->restriction, jl_value_t, resolution.binding_or_const);
         assert(resolution.min_world <= new_world && resolution.max_world == ~(size_t)0);
         if (new_bpart->kind == old_bpart->kind && new_bpart->restriction == old_bpart->restriction) {
             JL_GC_POP();
@@ -1724,19 +2064,16 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     }
     else {
         new_bpart->kind = kind;
-        new_bpart->restriction = restriction_val;
-        jl_gc_wb_fresh(new_bpart, restriction_val);
+        jl_gc_write_fresh(new_bpart, new_bpart->restriction, jl_value_t, restriction_val);
     }
     jl_atomic_store_release(&old_bpart->max_world, new_world-1);
-    jl_atomic_store_relaxed(&new_bpart->next, old_bpart);
-    jl_gc_wb_fresh(new_bpart, old_bpart);
+    jl_gc_write_atomic(new_bpart, new_bpart->next, jl_binding_partition_t, old_bpart, relaxed);
 
-    if (((old_bpart->kind & PARTITION_FLAG_EXPORTED) || (kind & PARTITION_FLAG_EXPORTED)) && jl_require_world != ~(size_t)0) {
+    if ((jl_bpart_is_exported(old_bpart->kind) || jl_bpart_is_exported(kind)) && jl_require_world != ~(size_t)0) {
         jl_atomic_store_release(&b->globalref->mod->export_set_changed_since_require_world, 1);
     }
 
-    jl_atomic_store_release(&b->partitions, new_bpart);
-    jl_gc_wb(b, new_bpart);
+    jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, new_bpart, release);
     JL_GC_POP();
 
     if (jl_typeinf_world != 1) {
@@ -1751,7 +2088,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
 }
 
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding(jl_binding_t *b,
-        jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, enum jl_partition_kind kind) {
+        jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, enum jl_partition_kind kind) JL_CANSAFEPOINT {
 
     JL_LOCK(&world_counter_lock);
 
@@ -1772,46 +2109,44 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding(jl_binding_t *b,
 JL_DLLEXPORT int jl_globalref_is_const(jl_globalref_t *gr)
 {
     jl_binding_t *b = gr->binding;
-    if (!b)
-        b = jl_get_module_binding(gr->mod, gr->name, 1);
+    assert(b);
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     jl_walk_binding_inplace(&b, &bpart, jl_current_task->world_age);
     return jl_bkind_is_real_constant(jl_binding_kind(bpart));
 }
 
-JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr)
+JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr) JL_CANSAFEPOINT
 {
     jl_binding_t *b = gr->binding;
-    if (!b)
-        b = jl_get_module_binding(gr->mod, gr->name, 1);
+    assert(b);
 
-    for (;;) {
-        jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_atomic_load_acquire(&jl_world_counter));
+    JL_LOCK(&world_counter_lock);
+    size_t new_world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, new_world);
 
-        if (jl_binding_kind(bpart) == PARTITION_KIND_GUARD) {
-            // Already guard
-            return;
-        }
-
-        if (!jl_replace_binding(b, bpart, NULL, PARTITION_KIND_GUARD))
-            continue;
-
+    if (jl_binding_kind(bpart) == PARTITION_KIND_GUARD) {
+        // Already guard
+        JL_UNLOCK(&world_counter_lock);
         return;
     }
+
+    jl_replace_binding_locked(b, bpart, NULL, PARTITION_KIND_GUARD, new_world);
+    jl_atomic_store_release(&jl_world_counter, new_world);
+    JL_UNLOCK(&world_counter_lock);
 }
 
 JL_DLLEXPORT int jl_is_const(jl_module_t *m, jl_sym_t *var)
 {
     jl_binding_t *b = jl_get_binding(m, var);
+    assert(b);
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     jl_walk_binding_inplace(&b, &bpart, jl_current_task->world_age);
-    return b && jl_bkind_is_real_constant(jl_binding_kind(bpart));
+    return jl_bkind_is_real_constant(jl_binding_kind(bpart));
 }
 
 // set the deprecated flag for a binding:
 //   0=not deprecated, 1=renamed, 2=moved to another package
-static const size_t DEPWARN_FLAGS = PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN;
-JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag)
+JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag) JL_CANSAFEPOINT
 {
     jl_binding_t *b = jl_get_binding(m, var);
     size_t new_flags = flag == 1 ? PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN :
@@ -1819,7 +2154,7 @@ JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag)
                                    0;
     JL_LOCK(&world_counter_lock);
     size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
-    jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, jl_current_task->world_age);
+    jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
     if ((old_bpart->kind & DEPWARN_FLAGS) == new_flags) {
         JL_UNLOCK(&world_counter_lock);
         return;
@@ -1830,35 +2165,48 @@ JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag)
     JL_UNLOCK(&world_counter_lock);
 }
 
-static int should_depwarn(jl_binding_t *b, uint8_t flag)
+// Select the declared visibility of a binding:
+//   0=none (neither), 1=public, 2=export
+// The exported flag is world-versioned (it lives in the binding partition and
+// gates implicit resolution through `using`), so clearing it creates a new
+// partition and invalidates dependent code. The public flag is world-agnostic
+// (it lives on the binding). Unlike the `export`/`public` keyword path
+// (jl_module_public_), this both raises and lowers the state, so it does not
+// enforce the public-vs-exported conflict.
+JL_DLLEXPORT void jl_module_set_visibility(jl_module_t *m, jl_sym_t *var, int state)
 {
-    // We consider bindings deprecated, if:
-    //
-    // 1. The binding itself is deprecated, or
-    // 2. We implicitly import any deprecated binding.
-    //
-    // However, we do not consider the binding deprecated if the import was an explicit
-    // (`using` or `import`). The logic here is that the thing that needs to be adjusted
-    // is not the use itself, but rather the `using` or `import` (which already prints
-    // an appropriate warning).
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-    if (bpart->kind & flag)
-        return 1;
-    return 0;
+    int want_exported = state == 2;
+    int want_public = state >= 1;
+    jl_binding_t *b = jl_get_module_binding(m, var, 1);
+    JL_LOCK(&world_counter_lock);
+    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
+    int was_exported = (old_bpart->kind & PARTITION_FLAG_EXPORTED) != 0;
+    if (was_exported != want_exported) {
+        size_t new_kind = want_exported ? (old_bpart->kind | PARTITION_FLAG_EXPORTED) :
+                                          (old_bpart->kind & ~(size_t)PARTITION_FLAG_EXPORTED);
+        jl_replace_binding_locked2(b, old_bpart, old_bpart->restriction, new_kind, new_world);
+        jl_atomic_store_release(&jl_world_counter, new_world);
+    }
+    JL_UNLOCK(&world_counter_lock);
+    if (want_public)
+        jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_PUBLICP);
+    else
+        jl_atomic_fetch_and_relaxed(&b->flags, (uint8_t)~BINDING_FLAG_PUBLICP);
 }
 
-JL_DLLEXPORT void jl_binding_deprecation_check(jl_binding_t *b)
+JL_DLLEXPORT void jl_binding_depwarn(jl_binding_t *b) JL_CANSAFEPOINT
 {
-    if (jl_options.depwarn && should_depwarn(b, PARTITION_FLAG_DEPWARN))
+    if (jl_options.depwarn)
         jl_binding_deprecation_warning(b);
 }
 
-JL_DLLEXPORT int jl_is_binding_deprecated(jl_module_t *m, jl_sym_t *var)
+// Whether an access to `b` at the current world is deprecated, for reflection (`isdeprecated`).
+JL_DLLEXPORT int jl_is_binding_deprecated(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
 {
-    jl_binding_t *b = jl_get_module_binding(m, var, 0);
-    if (!b)
-        return 0;
-    return should_depwarn(b, PARTITION_FLAG_DEPRECATED);
+    jl_binding_t *b = jl_get_module_binding(m, var, 1);
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
+    return (bpart->kind & PARTITION_FLAG_DEPRECATED) != 0;
 }
 
 void jl_binding_deprecation_warning(jl_binding_t *b)
@@ -1869,7 +2217,7 @@ void jl_binding_deprecation_warning(jl_binding_t *b)
 
     jl_printf(JL_STDERR, "%s.%s is deprecated",
                 jl_symbol_name(b->globalref->mod->name), jl_symbol_name(b->globalref->name));
-    jl_binding_dep_message(b);
+    jl_binding_dep_message(b, jl_current_task->world_age);
 
     if (jl_options.depwarn != JL_OPTIONS_DEPWARN_ERROR) {
         if (jl_atomic_load_relaxed(&jl_lineno) != 0) {
@@ -1886,68 +2234,105 @@ void jl_binding_deprecation_warning(jl_binding_t *b)
 
 // For a generally writable binding (checked using jl_check_binding_currently_writable in this world age), check whether
 // we can actually write the value `rhs` to it.
-jl_value_t *jl_check_binding_assign_value(jl_binding_t *b JL_PROPAGATES_ROOT, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs JL_MAYBE_UNROOTED, const char *msg)
+jl_value_t *jl_check_binding_assign_value(jl_binding_t *b JL_PROPAGATES_ROOT, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs, const char *msg)
 {
-    JL_GC_PUSH1(&rhs); // callee-rooted
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
+    if (bpart == NULL)
+        bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
-    assert(kind == PARTITION_KIND_DECLARED || kind == PARTITION_KIND_GLOBAL);
+    assert(jl_bkind_is_some_global(kind));
     jl_value_t *old_ty = kind == PARTITION_KIND_DECLARED ? (jl_value_t*)jl_any_type : bpart->restriction;
     JL_GC_PROMISE_ROOTED(old_ty);
     if (old_ty != (jl_value_t*)jl_any_type && jl_typeof(rhs) != old_ty && !jl_isa(rhs, old_ty)) {
         jl_type_error_global(msg, mod, var, old_ty, rhs);
     }
-    JL_GC_POP();
     return old_ty;
 }
 
-JL_DLLEXPORT void jl_checked_assignment(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs)
+JL_DLLEXPORT void jl_checked_assignment(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs)
 {
-    if (jl_check_binding_assign_value(b, mod, var, rhs, "setglobal!") != NULL) {
-        jl_atomic_store_release(&b->value, rhs);
-        jl_gc_wb(b, rhs);
+    if (jl_check_binding_assign_value(b, bpart, mod, var, rhs, "setglobal!") != NULL) {
+        jl_gc_write_atomic(b, b->value, jl_value_t, rhs, release);
     }
 }
 
-JL_DLLEXPORT jl_value_t *jl_checked_swap(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs)
+JL_DLLEXPORT jl_value_t *jl_checked_swap(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs)
 {
-    jl_check_binding_assign_value(b, mod, var, rhs, "swapglobal!");
+    jl_check_binding_assign_value(b, bpart, mod, var, rhs, "swapglobal!");
+    jl_gc_wb(b, (void*)&b->value, rhs);
     jl_value_t *old = jl_atomic_exchange(&b->value, rhs);
-    jl_gc_wb(b, rhs);
     if (__unlikely(old == NULL))
         jl_undefined_var_error(var, (jl_value_t*)mod);
     return old;
 }
 
-JL_DLLEXPORT jl_value_t *jl_checked_replace(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *expected, jl_value_t *rhs)
+JL_DLLEXPORT jl_value_t *jl_checked_replace(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *expected, jl_value_t *rhs)
 {
-    jl_value_t *ty = jl_check_binding_assign_value(b, mod, var, rhs, "replaceglobal!");
-    return replace_value(ty, &b->value, (jl_value_t*)b, expected, rhs, 1, mod, var);
+    jl_value_t *ty = jl_check_binding_assign_value(b, bpart, mod, var, rhs, "replaceglobal!");
+    jl_value_t *r = expected;
+    JL_GC_PUSH1(&r);
+    int success;
+    while (1) {
+        jl_gc_wb(b, (void*)&b->value, rhs);
+        success = jl_atomic_cmpswap(&b->value, &r, rhs);
+        if (__unlikely(r == NULL))
+            jl_undefined_var_error(var, (jl_value_t*)mod);
+        if (success || !jl_egal(r, expected))
+            break;
+    }
+    jl_datatype_t *rettyp = jl_apply_cmpswap_type(ty);
+    JL_GC_PROMISE_ROOTED(rettyp); // (JL_ALWAYS_LEAFTYPE)
+    r = jl_new_struct(rettyp, r, success ? jl_true : jl_false);
+    JL_GC_POP();
+    return r;
 }
 
-JL_DLLEXPORT jl_value_t *jl_checked_modify(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *op, jl_value_t *rhs)
+JL_DLLEXPORT jl_value_t *jl_checked_modify(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *op, jl_value_t *rhs, jl_value_t *op_target)
 {
-    jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-    enum jl_partition_kind kind = jl_binding_kind(bpart);
+    jl_binding_partition_t *cur_bpart = bpart;
+    if (cur_bpart == NULL)
+        cur_bpart = jl_get_binding_partition(b, jl_current_task->world_age);
+    enum jl_partition_kind kind = jl_binding_kind(cur_bpart);
     assert(!jl_bkind_is_some_guard(kind) && !jl_bkind_is_some_import(kind));
     if (jl_bkind_is_some_constant(kind))
         jl_errorf("invalid assignment to constant %s.%s",
                   jl_symbol_name(mod->name), jl_symbol_name(var));
-    jl_value_t *ty = bpart->restriction;
+    jl_value_t *ty = NULL;
+    jl_value_t *r = jl_atomic_load(&b->value);
+    if (__unlikely(r == NULL))
+        jl_undefined_var_error(var, (jl_value_t*)mod);
+    jl_value_t **args;
+    JL_GC_PUSHARGS(args, 2);
+    args[0] = r;
+    while (1) {
+        args[1] = rhs;
+        jl_value_t *y = jl_apply_modifyop(op, args, op_target);
+        args[1] = y;
+        ty = jl_check_binding_assign_value(b, cur_bpart, mod, var, y, "modifyglobal!");
+        jl_gc_wb(b, (void*)&b->value, y);
+        if (jl_atomic_cmpswap(&b->value, &r, y))
+            break;
+        args[0] = r;
+        jl_gc_safepoint();
+    }
+    // args[0] == r (old), args[1] == y (new)
     JL_GC_PROMISE_ROOTED(ty);
-    return modify_value(ty, &b->value, (jl_value_t*)b, op, rhs, 1, b, mod, var);
+    jl_datatype_t *rettyp = jl_apply_modify_type(ty);
+    JL_GC_PROMISE_ROOTED(rettyp); // (JL_ALWAYS_LEAFTYPE)
+    args[0] = jl_new_struct(rettyp, args[0], args[1]);
+    JL_GC_POP();
+    return args[0];
 }
 
-JL_DLLEXPORT jl_value_t *jl_checked_assignonce(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs )
+JL_DLLEXPORT jl_value_t *jl_checked_assignonce(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs)
 {
-    jl_check_binding_assign_value(b, mod, var, rhs, "setglobalonce!");
+    jl_check_binding_assign_value(b, bpart, mod, var, rhs, "setglobalonce!");
     jl_value_t *old = NULL;
-    if (jl_atomic_cmpswap(&b->value, &old, rhs))
-        jl_gc_wb(b, rhs);
+    jl_gc_wb(b, (void*)&b->value, rhs);
+    jl_atomic_cmpswap(&b->value, &old, rhs);
     return old;
 }
 
-JL_DLLEXPORT jl_value_t *jl_module_usings(jl_module_t *m)
+JL_DLLEXPORT jl_value_t *jl_module_usings(jl_module_t *m) JL_CANSAFEPOINT
 {
     JL_LOCK(&m->lock);
     int j = module_usings_length(m);
@@ -1963,14 +2348,65 @@ JL_DLLEXPORT jl_value_t *jl_module_usings(jl_module_t *m)
     return (jl_value_t*)a;
 }
 
-void _append_symbol_to_bindings_array(jl_array_t* a, jl_sym_t *name) {
+static void _append_symbol_to_bindings_array(jl_array_t* a, jl_sym_t *name) JL_CANSAFEPOINT {
     jl_array_grow_end(a, 1);
     //XXX: change to jl_arrayset if array storage allocation for Array{Symbols,1} changes:
     jl_array_ptr_set(a, jl_array_dim0(a)-1, (jl_value_t*)name);
 }
 
-void append_module_names(jl_array_t* a, jl_module_t *m, int all, int imported, int usings)
+static void _materialize_reexported_bindings(jl_module_t *m, size_t world, jl_array_t *visited_modules) JL_CANSAFEPOINT
 {
+    size_t len = jl_array_len(visited_modules);
+    for (size_t i = 0; i < len; i++) {
+        if (jl_array_ptr_ref(visited_modules, i) == (jl_value_t*)m)
+            return;
+    }
+    jl_array_ptr_1d_push(visited_modules, (jl_value_t*)m);
+
+    JL_LOCK(&m->lock);
+    size_t usings_len = module_usings_length(m);
+    JL_UNLOCK(&m->lock);
+
+    for (size_t i = 0; i < usings_len; i++) {
+        JL_LOCK(&m->lock);
+        struct _jl_module_using data = *module_usings_getidx(m, i);
+        JL_UNLOCK(&m->lock);
+
+        if (data.min_world > world || data.max_world < world)
+            continue;
+
+        if (data.flags & JL_MODULE_USING_REEXPORT) {
+            jl_module_t *from = data.mod;
+            JL_GC_PROMISE_ROOTED(from);
+
+            _materialize_reexported_bindings(from, world, visited_modules);
+
+            jl_svec_t *table = jl_atomic_load_relaxed(&from->bindings);
+            for (size_t j = 0; j < jl_svec_len(table); j++) {
+                jl_binding_t *b = (jl_binding_t*)jl_svecref(table, j);
+                if ((void*)b == jl_nothing)
+                    break;
+
+                jl_binding_partition_t *frombpart = jl_get_binding_partition(b, world);
+                if (jl_bpart_is_exported(frombpart->kind)) {
+                    jl_sym_t *var = b->globalref->name;
+                    jl_binding_t *tob = jl_get_module_binding(m, var, 1);
+                    jl_get_binding_partition(tob, world);  // Force implicit resolution
+                }
+                table = jl_atomic_load_relaxed(&from->bindings);
+            }
+        }
+    }
+}
+
+static void append_module_names(jl_array_t* a, jl_module_t *m, int all, int imported, int usings, size_t world) JL_CANSAFEPOINT
+{
+    // Materialize reexported bindings first
+    jl_array_t *visited_modules = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&visited_modules);
+    _materialize_reexported_bindings(m, world, visited_modules);
+    JL_GC_POP();
+
     jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
     for (size_t i = 0; i < jl_svec_len(table); i++) {
         jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
@@ -1979,40 +2415,74 @@ void append_module_names(jl_array_t* a, jl_module_t *m, int all, int imported, i
         jl_sym_t *asname = b->globalref->name;
         int hidden = jl_symbol_name(asname)[0]=='#';
         int main_public = (m == jl_main_module && !(asname == jl_eval_sym || asname == jl_include_sym));
-        jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-        enum jl_partition_kind kind = jl_binding_kind(bpart);
-        if (((jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP) ||
-             (imported && (kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPORTED)) ||
-             (usings && kind == PARTITION_KIND_EXPLICIT) ||
-             ((kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_CONST || kind == PARTITION_KIND_DECLARED) && (all || main_public))) &&
-            (all || (!(bpart->kind & PARTITION_FLAG_DEPRECATED) && !hidden)))
-            _append_symbol_to_bindings_array(a, asname);
+        // Use non-materializing read to avoid creating binding partitions as a
+        // side effect. Only fall back to materializing for `usings`, since
+        // using'd bindings may not have partitions yet. Non-using'd bindings
+        // (imported, global, const, etc.) will already have been materialized
+        // by their definition.
+        struct implicit_search_gap gap;
+        jl_binding_partition_t *bpart = jl_get_binding_partition_if_present(b, world, &gap);
+        if (!bpart && usings)
+            bpart = jl_get_binding_partition(b, world);
+        if (!bpart) {
+            // No partition — check public flag on the binding and exported
+            // flag from adjacent partitions.
+            if (!(jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP) &&
+                !jl_bpart_is_exported(gap.inherited_flags))
+                continue;
+            if (!all && ((gap.inherited_flags & PARTITION_FLAG_DEPRECATED) || hidden))
+                continue;
+        } else {
+            enum jl_partition_kind kind = jl_binding_kind(bpart);
+            if (!(jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP) &&
+                !jl_bpart_is_exported(bpart->kind) &&
+                !(imported && (kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPORTED)) &&
+                !(usings && kind == PARTITION_KIND_EXPLICIT) &&
+                !((kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_CONST || kind == PARTITION_KIND_DECLARED) && (all || main_public)))
+                continue;
+            if (!all && ((bpart->kind & PARTITION_FLAG_DEPRECATED) || hidden))
+                continue;
+        }
+        _append_symbol_to_bindings_array(a, asname);
     }
 }
 
-void append_exported_names(jl_array_t* a, jl_module_t *m, int all)
+static void append_exported_names(jl_array_t* a, jl_module_t *m, int all, size_t world) JL_CANSAFEPOINT
 {
+    // First, materialize all reexported bindings
+    jl_array_t *visited_modules = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&visited_modules);
+    _materialize_reexported_bindings(m, world, visited_modules);
+    JL_GC_POP();
+
+    // Now collect all exported bindings
     jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
     for (size_t i = 0; i < jl_svec_len(table); i++) {
         jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
         if ((void*)b == jl_nothing)
             break;
-        jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
-        if ((bpart->kind & PARTITION_FLAG_EXPORTED) && (all || !(bpart->kind & PARTITION_FLAG_DEPRECATED)))
+        struct implicit_search_gap gap;
+        jl_binding_partition_t *bpart = jl_get_binding_partition_if_present(b, world, &gap);
+        if (!bpart) {
+            if (jl_bpart_is_exported(gap.inherited_flags) && (all || !(gap.inherited_flags & PARTITION_FLAG_DEPRECATED)))
+                _append_symbol_to_bindings_array(a, b->globalref->name);
+            continue;
+        }
+        if (jl_bpart_is_exported(bpart->kind) && (all || !(bpart->kind & PARTITION_FLAG_DEPRECATED)))
             _append_symbol_to_bindings_array(a, b->globalref->name);
     }
 }
 
-JL_DLLEXPORT jl_value_t *jl_module_names(jl_module_t *m, int all, int imported, int usings)
+JL_DLLEXPORT jl_value_t *jl_module_names(jl_module_t *m, int all, int imported, int usings, size_t world) JL_CANSAFEPOINT
 {
     jl_array_t *a = jl_alloc_array_1d(jl_array_symbol_type, 0);
     JL_GC_PUSH1(&a);
-    append_module_names(a, m, all, imported, usings);
+    append_module_names(a, m, all, imported, usings, world);
     if (usings) {
         // If `usings` is specified, traverse the list of `using`-ed modules and incorporate
         // the names exported by those modules into the list.
         for (int i = module_usings_length(m)-1; i >= 0; i--)
-            append_exported_names(a, module_usings_getmod(m, i), all);
+            append_exported_names(a, module_usings_getmod(m, i), all, world);
     }
     JL_GC_POP();
     return (jl_value_t*)a;
@@ -2042,7 +2512,7 @@ JL_DLLEXPORT jl_uuid_t jl_module_uuid(jl_module_t* m) { return m->uuid; }
 
 // TODO: make this part of the module constructor and read-only?
 JL_DLLEXPORT void jl_set_module_uuid(jl_module_t *m, jl_uuid_t uuid) { m->uuid = uuid; }
-JL_DLLEXPORT void jl_set_module_parent(jl_module_t *m, jl_module_t *parent) { m->parent = parent; }
+JL_DLLEXPORT void jl_set_module_parent(jl_module_t *m, jl_module_t *parent) { jl_gc_write(m, m->parent, jl_module_t, parent); }
 
 int jl_is_submodule(jl_module_t *child, jl_module_t *parent) JL_NOTSAFEPOINT
 {
@@ -2059,7 +2529,7 @@ int jl_is_submodule(jl_module_t *child, jl_module_t *parent) JL_NOTSAFEPOINT
 // resolution decisions for a module. This is dangerous, and should only be
 // done for modules that are essentially empty anyway. The only use case for this
 // is to leave `Main` as empty as possible in the default system image.
-JL_DLLEXPORT void jl_clear_implicit_imports(jl_module_t *m)
+JL_DLLEXPORT void jl_clear_implicit_imports(jl_module_t *m) JL_CANSAFEPOINT
 {
     JL_LOCK(&m->lock);
     jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
@@ -2069,13 +2539,13 @@ JL_DLLEXPORT void jl_clear_implicit_imports(jl_module_t *m)
             break;
         jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
         if (jl_bkind_is_some_implicit(jl_binding_kind(bpart))) {
-            jl_atomic_store_relaxed(&b->partitions, NULL);
+            jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, NULL, relaxed);
         }
     }
     JL_UNLOCK(&m->lock);
 }
 
-JL_DLLEXPORT void jl_add_to_module_init_list(jl_value_t *mod)
+JL_DLLEXPORT void jl_add_to_module_init_list(jl_value_t *mod) JL_CANSAFEPOINT
 {
     if (jl_module_init_order == NULL)
         jl_module_init_order = jl_alloc_vec_any(0);
@@ -2087,7 +2557,7 @@ JL_DLLEXPORT jl_svec_t *jl_module_get_bindings(jl_module_t *m)
     return jl_atomic_load_relaxed(&m->bindings);
 }
 
-JL_DLLEXPORT void jl_init_restored_module(jl_value_t *mod)
+JL_DLLEXPORT void jl_init_restored_module(jl_value_t *mod) JL_CANSAFEPOINT
 {
     if (!jl_generating_output() || jl_options.incremental) {
         jl_module_run_initializer((jl_module_t*)mod);

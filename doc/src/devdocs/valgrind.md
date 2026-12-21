@@ -20,6 +20,13 @@ line to `Make.user`:
 CFLAGS = -DMEMDEBUG -DMEMDEBUG2
 ```
 
+On Linux, the GC allocates large objects with mimalloc, whose allocations Valgrind does not see. To make
+it use `malloc`, also add:
+
+```make
+WITH_MIMALLOC = 0
+```
+
 Another thing to note: if your program uses multiple worker processes, it is likely that you
 want all such worker processes to run under Valgrind, not just the parent process. To do this,
 pass `--trace-children=yes` to `valgrind`.

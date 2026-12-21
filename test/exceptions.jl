@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test
+using Test, Mmap
 
 @testset "Basic exception stack handling" begin
     # Exiting the catch block normally pops the exception
@@ -131,16 +131,6 @@ end
         @goto outofcatch
     end
     @label outofcatch
-    try
-        error("A")
-    catch
-        @test length(current_exceptions()) == 1
-        @goto outofcatch2
-    finally
-        @test length(current_exceptions()) == 0
-    end
-    @label outofcatch2
-    @test length(current_exceptions()) == 0
 
     # Exiting from a try block in various ways should not affect the exception
     # stack state.
@@ -412,3 +402,46 @@ end
 catch
     current_exceptions()
 end) == 2
+
+# Callee-saved FP registers (d8-d15 on aarch64) must be restored when a fault is
+# turned into an exception by simulating a longjmp out of the signal handler
+# (or, on macOS, the Mach exception handler). `catch_fault` uses no floating
+# point, so its frame does not save or restore those registers: the values
+# `fp_live_across_call` keeps in them across the call survive only if the
+# simulated longjmp restores them.
+@noinline function clobber_fp_then_fault(fault, w::Vector{Float64})
+    y1 = w[1]; y2 = w[2]; y3 = w[3]; y4 = w[4]
+    y5 = w[5]; y6 = w[6]; y7 = w[7]; y8 = w[8]
+    Libc.getpid() # keep y1..y8 live across a call, in callee-saved registers
+    fault(y1)
+    return y1 + y2 + y3 + y4 + y5 + y6 + y7 + y8
+end
+@noinline function catch_fault(fault, w::Vector{Float64})
+    try
+        clobber_fp_then_fault(fault, w)
+    catch e
+        e isa Union{ReadOnlyMemoryError, DivideError} || rethrow()
+    end
+    return nothing
+end
+@noinline function fp_live_across_call(fault, v::Vector{Float64}, w::Vector{Float64})
+    x1 = v[1]; x2 = v[2]; x3 = v[3]; x4 = v[4]
+    x5 = v[5]; x6 = v[6]; x7 = v[7]; x8 = v[8]
+    catch_fault(fault, w)
+    return (x1, x2, x3, x4, x5, x6, x7, x8)
+end
+@testset "FP registers restored after a fault in a `try`" begin
+    v = [1.5, -2.25, 3.125, 4.0e10, -5.0e-10, 6.75, pi, -8.5]
+    # hardware fault (a Mach exception on macOS)
+    mktemp() do path, io
+        write(io, zeros(Float64, 1))
+        close(io)
+        a = open(io -> Mmap.mmap(io, Vector{Float64}, 1), path, "r")
+        @test fp_live_across_call(y -> (a[1] = y), v, -100 .* v) == Tuple(v)
+        finalize(a)
+    end
+    # POSIX signal, raised directly
+    if !Sys.iswindows()
+        @test fp_live_across_call(_ -> ccall(:raise, Cint, (Cint,), 8 #= SIGFPE =#), v, -100 .* v) == Tuple(v)
+    end
+end

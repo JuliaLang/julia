@@ -153,7 +153,7 @@ end
 function is_valid_phiblock_stmt(@nospecialize(stmt))
     isa(stmt, PhiNode) && return true
     isa(stmt, Union{UpsilonNode, PhiCNode, SSAValue}) && return false
-    isa(stmt, Expr) && return is_value_pos_expr_head(stmt.head)
+    isa(stmt, Expr) && return false
     return true
 end
 
@@ -192,7 +192,7 @@ mutable struct DebugInfoStream
     # DebugInfoStream(def::Union{MethodInstance,Nothing}, di::DebugInfo, nstmts::Int) =
     #     if debuginfo_file1(di.def) === debuginfo_file1(di.def)
     #         new(def, di.linetable, Core.svec(di.edges...), getdebugidx(di, 0),
-    #             ccall(:jl_uncompress_codelocs, Any, (Any, Int), di.codelocs, nstmts)::Vector{Int32})
+    #             ccall(:jl_uncompress_codelocs, Any, (Any, Int), di, nstmts)::Vector{Int32})
     #     else
     function DebugInfoStream(def::Union{MethodInstance,Nothing}, di::DebugInfo, nstmts::Int)
         codelocs = zeros(Int32, nstmts * 3)
@@ -208,8 +208,9 @@ Core.DebugInfo(di::DebugInfoStream, nstmts::Int) =
     DebugInfo(something(di.def), di.linetable, Core.svec(di.edges...),
         ccall(:jl_compress_codelocs, Any, (Int32, Any, Int), di.firstline, di.codelocs, nstmts)::String)
 
-getdebugidx(debuginfo::DebugInfo, pc::Int) =
-    ccall(:jl_uncompress1_codeloc, NTuple{3,Int32}, (Any, Int), debuginfo.codelocs, pc)
+function getdebugidx(debuginfo::DebugInfo, pc::Int)
+    ccall(:jl_uncompress1_codeloc, NTuple{3,Int32}, (Any, Int), debuginfo, pc)
+end
 
 function getdebugidx(debuginfo::DebugInfoStream, pc::Int)
     if 3 <= 3pc <= length(debuginfo.codelocs)
@@ -221,6 +222,52 @@ function getdebugidx(debuginfo::DebugInfoStream, pc::Int)
     end
 end
 
+has_prev_debuginfo(di, pc::Int) = prev_debuginfo(di, pc)[1] !== nothing
+
+"(debuginfo, nextpc) from the previous step in the compiler"
+function prev_debuginfo(di, pc::Int)
+    di.linetable isa Core.DebugInfo || return (nothing, 0)
+    pc > 0 || return (nothing, 0)
+    nextpc::Int = getdebugidx(di, pc)[1]
+    (di.linetable, nextpc)
+end
+
+"(debuginfo, nextpc) of inlinee"
+function edge_debuginfo(di, pc::Int)
+    _, eid::Int, epc::Int = getdebugidx(di, pc)
+    # XXX: eid > 0 should imply epc > 0
+    (eid > 0 && epc > 0) || return (nothing, 0)
+    (di.edges[eid]::DebugInfo, epc)
+end
+
+# All 1-based.  0 if unavailable.
+struct SourceLocation
+    byte::Int
+    byte_end::Int
+    col::Int
+    col_end::Int
+    line::Int
+    line_end::Int
+end
+
+function source_location(di::Union{DebugInfo,DebugInfoStream}, pc::Int)
+    while has_prev_debuginfo(di, pc)
+        di, pc = prev_debuginfo(di, pc)
+    end
+    if di isa DebugInfoStream
+        # DebugInfoStream with linetable=nothing does not contain source
+        # information on its own.
+        return SourceLocation(0,0,0,0,0,0)
+    end
+    @assert pc > 0 "no source for pc<=0"
+    (l1, c1) = ccall(:jl_cdi_firstxy, NTuple{2, Int32}, (Any, Int32), di, pc)
+    if c1 <= 0
+        return SourceLocation(0,0,0,0,l1,0)
+    end
+    (b1, b2) = ccall(:jl_cdi_bytespan, NTuple{2, Int32}, (Any, Int32), di, pc)
+    (l2, c2) = ccall(:jl_cdi_byte_to_xy, NTuple{2, Int32}, (Any, Int32), di, b2)
+    return SourceLocation(b1,b2,c1,c2,l1,l2)
+end
 
 # SSA values that need renaming
 struct OldSSAValue
@@ -242,7 +289,7 @@ on where they appear:
     ii. a `NewSSAValue` with negative `id` refers to post-compaction `new_node` node.
 
 2. In non-compacted nodes,
-    i. a `NewSSAValue` with positive `id` refers to the index of an already-compacted instructions.
+    i. a `NewSSAValue` with positive `id` refers to the index of an already-compacted instruction.
     ii. a `NewSSAValue` with negative `id` has the same meaning as in compacted nodes.
 """
 struct NewSSAValue
@@ -358,6 +405,10 @@ struct NewNodeInfo
     # Place the new instruction after this instruction (but in the same BB if this is an implicit terminator)
     attach_after::Bool
 end
+# Sort key giving the order in which new nodes are placed when materialized:
+# by position, with `attach_after` nodes after the statement at that position,
+# and by insertion index `idx` among nodes with the same position.
+new_node_order(info::NewNodeInfo, idx::Int) = (2info.pos + info.attach_after, idx)
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -444,6 +495,10 @@ struct IRCode
         @assert di.codelocs === stmts.line
         return new(stmts, ir.argtypes, ir.sptypes, di, cfg, new_nodes, ir.meta, ir.valid_worlds)
     end
+    # The same IR restricted to a narrower `valid_worlds` (see `reformulate_globals_pass!`).
+    function IRCode(ir::IRCode, valid_worlds::WorldRange)
+        return new(ir.stmts, ir.argtypes, ir.sptypes, ir.debuginfo, ir.cfg, ir.new_nodes, ir.meta, valid_worlds)
+    end
     global function copy(ir::IRCode)
         di = ir.debuginfo
         stmts = copy(ir.stmts)
@@ -527,42 +582,75 @@ end
 struct OOBToken end; const OOB_TOKEN = OOBToken()
 struct UndefToken end; const UNDEF_TOKEN = UndefToken()
 
-@noinline function _useref_getindex(@nospecialize(stmt), op::Int)
+# Fast path: the operands of any `Expr` except `=` are its `args`.
+@inline is_call_like_expr(@nospecialize(stmt)) = isa(stmt, Expr) && stmt.head !== :(=)
+
+# Split into op==1 and op>1 cases to avoid redundant comparisons. Most IR node
+# types only have a single operand, so the op==1 path can return directly without
+# checking `op == 1 || return OOB_TOKEN` for each type. The op>1 path only needs
+# to handle Expr, PhiNode, and PhiCNode which can have multiple operands.
+@inline function _useref_getindex(@nospecialize(stmt), op::Int)
+    if is_call_like_expr(stmt)
+        args = stmt.args
+        return op > length(args) ? OOB_TOKEN : args[op]
+    elseif op == 1
+        return _useref_getindex_op1(stmt)
+    else
+        return _useref_getindex_opN(stmt, op)
+    end
+end
+
+@noinline function _useref_getindex_op1(@nospecialize(stmt))
     if isa(stmt, Expr) && stmt.head === :(=)
         rhs = stmt.args[2]
-        if isa(rhs, Expr)
-            if is_relevant_expr(rhs)
-                op > length(rhs.args) && return OOB_TOKEN
-                return rhs.args[op]
-            end
+        if isa(rhs, Expr) && is_relevant_expr(rhs)
+            length(rhs.args) < 1 && return OOB_TOKEN
+            return rhs.args[1]
         end
-        op == 1 || return OOB_TOKEN
         return rhs
     elseif isa(stmt, Expr) # @assert is_relevant_expr(stmt)
-        op > length(stmt.args) && return OOB_TOKEN
-        return stmt.args[op]
+        length(stmt.args) < 1 && return OOB_TOKEN
+        return stmt.args[1]
     elseif isa(stmt, GotoIfNot)
-        op == 1 || return OOB_TOKEN
         return stmt.cond
     elseif isa(stmt, ReturnNode)
         isdefined(stmt, :val) || return OOB_TOKEN
-        op == 1 || return OOB_TOKEN
         return stmt.val
     elseif isa(stmt, EnterNode)
         isdefined(stmt, :scope) || return OOB_TOKEN
-        op == 1 || return OOB_TOKEN
         return stmt.scope
     elseif isa(stmt, PiNode)
         isdefined(stmt, :val) || return OOB_TOKEN
-        op == 1 || return OOB_TOKEN
         return stmt.val
     elseif isa(stmt, Union{AnySSAValue, GlobalRef})
-        op == 1 || return OOB_TOKEN
         return stmt
     elseif isa(stmt, UpsilonNode)
         isdefined(stmt, :val) || return OOB_TOKEN
-        op == 1 || return OOB_TOKEN
         return stmt.val
+    elseif isa(stmt, PhiNode)
+        length(stmt.values) < 1 && return OOB_TOKEN
+        isassigned(stmt.values, 1) || return UNDEF_TOKEN
+        return stmt.values[1]
+    elseif isa(stmt, PhiCNode)
+        length(stmt.values) < 1 && return OOB_TOKEN
+        isassigned(stmt.values, 1) || return UNDEF_TOKEN
+        return stmt.values[1]
+    else
+        return OOB_TOKEN
+    end
+end
+
+@noinline function _useref_getindex_opN(@nospecialize(stmt), op::Int)
+    if isa(stmt, Expr) && stmt.head === :(=)
+        rhs = stmt.args[2]
+        if isa(rhs, Expr) && is_relevant_expr(rhs)
+            op > length(rhs.args) && return OOB_TOKEN
+            return rhs.args[op]
+        end
+        return OOB_TOKEN
+    elseif isa(stmt, Expr) # @assert is_relevant_expr(stmt)
+        op > length(stmt.args) && return OOB_TOKEN
+        return stmt.args[op]
     elseif isa(stmt, PhiNode)
         op > length(stmt.values) && return OOB_TOKEN
         isassigned(stmt.values, op) || return UNDEF_TOKEN
@@ -578,14 +666,13 @@ end
 @inline getindex(x::UseRef) = _useref_getindex(x.urs.stmt, x.op)
 
 function is_relevant_expr(e::Expr)
-    return e.head in (:call, :invoke, :invoke_modify,
-                      :new, :splatnew, :(=), :(&),
-                      :gc_preserve_begin, :gc_preserve_end,
-                      :foreigncall, :isdefined, :copyast,
-                      :throw_undef_if_not,
-                      :cfunction, :method, :pop_exception,
-                      :leave,
-                      :new_opaque_closure)
+    head = e.head
+    return head === :call || head === :invoke || head === :new || head === :foreigncall ||
+           head === :gc_preserve_begin || head === :gc_preserve_end ||
+           head === :leave || head === :foreignglobal || head === :splatnew ||
+           head === :pop_exception || head === :isdefined || head === :invoke_modify ||
+           head === :throw_undef_if_not || head === :cfunction || head === :copyast ||
+           head === :(=) || head === :(&) || head === :new_opaque_closure
 end
 
 @noinline function _useref_setindex!(@nospecialize(stmt), op::Int, @nospecialize(v))
@@ -636,7 +723,12 @@ end
 end
 
 @inline function setindex!(x::UseRef, @nospecialize(v))
-    x.urs.stmt = _useref_setindex!(x.urs.stmt, x.op, v)
+    stmt = x.urs.stmt
+    if is_call_like_expr(stmt)
+        stmt.args[x.op] = v
+    else
+        x.urs.stmt = _useref_setindex!(stmt, x.op, v)
+    end
     return x
 end
 
@@ -658,7 +750,18 @@ end
 
 @inline function iterate(it::UseRefIterator, op::Int=0)
     it.relevant || return nothing
-    op = _advance(it.stmt, op)
+    stmt = it.stmt
+    if is_call_like_expr(stmt)
+        op += 1
+        op > length(stmt.args) && return nothing
+        return (UseRef(it, op), op)
+    elseif op == 0
+        isa(stmt, GotoIfNot) && return (UseRef(it, 1), 1)
+        isa(stmt, ReturnNode) && return isdefined(stmt, :val) ? (UseRef(it, 1), 1) : nothing
+    elseif !(isa(stmt, PhiNode) || isa(stmt, PhiCNode) || isa(stmt, Expr))
+        return nothing # every other node has at most one operand
+    end
+    op = _advance(stmt, op)
     op === nothing && return nothing
     return (UseRef(it, op), op)
 end
@@ -697,6 +800,9 @@ struct CFGTransformState
     bb_rename_pred::Vector{Int}
     bb_rename_succ::Vector{Int}
     domtree::Union{Nothing, DomTree}
+    # Scratch buffers reused for the in-place domtree updates performed while
+    # killing edges. Non-`nothing` exactly when `domtree` is.
+    domtree_cache::Union{Nothing, DomTreeCache}
 end
 
 # N.B.: Takes ownership of the CFG array
@@ -704,9 +810,9 @@ function CFGTransformState!(blocks::Vector{BasicBlock}, allow_cfg_transforms::Bo
     if allow_cfg_transforms
         bb_rename = Vector{Int}(undef, length(blocks))
         cur_bb = 1
-        domtree = construct_domtree(blocks)
+        dfs = DFS(blocks)
         for i = 1:length(bb_rename)
-            if bb_unreachable(domtree, i)
+            if i != 1 && dfs.to_pre[i] == 0 # if i is unreachable
                 bb_rename[i] = -1
             else
                 bb_rename[i] = cur_bb
@@ -729,17 +835,26 @@ function CFGTransformState!(blocks::Vector{BasicBlock}, allow_cfg_transforms::Bo
                 succs[j] = bb_rename[succs[j]]
             end
         end
-        let blocks = blocks, bb_rename = bb_rename
-            result_bbs = BasicBlock[blocks[i] for i = 1:length(blocks) if bb_rename[i] != -1]
+        if cur_bb - 1 == length(blocks)
+            # Every block is reachable, so the renaming is the identity: keep the array
+            result_bbs = blocks
+        else
+            let blocks = blocks, bb_rename = bb_rename
+                result_bbs = BasicBlock[blocks[i] for i = 1:length(blocks) if bb_rename[i] != -1]
+            end
         end
+        # Reuse the same cache for the initial construction and any later
+        # in-place updates while killing edges during compaction.
+        domtree_cache = DomTreeCache()
         # TODO: This could be done by just renaming the domtree
-        domtree = construct_domtree(result_bbs)
+        domtree = construct_domtree(result_bbs; cache=domtree_cache)
     else
         bb_rename = Vector{Int}()
         result_bbs = blocks
         domtree = nothing
+        domtree_cache = nothing
     end
-    return CFGTransformState(allow_cfg_transforms, allow_cfg_transforms, result_bbs, bb_rename, bb_rename, domtree)
+    return CFGTransformState(allow_cfg_transforms, allow_cfg_transforms, result_bbs, bb_rename, bb_rename, domtree, domtree_cache)
 end
 
 mutable struct IncrementalCompact
@@ -767,15 +882,13 @@ mutable struct IncrementalCompact
     renamed_new_nodes::Bool
 
     function IncrementalCompact(code::IRCode, cfg_transform::CFGTransformState)
-        # Sort by position with attach after nodes after regular ones
         info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->(2info[i].pos+info[i].attach_after, i))
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
         new_len = length(code.stmts) + length(info)
         result = InstructionStream(new_len)
         code.debuginfo.codelocs = result.line
         used_ssas = fill(0, new_len)
         new_new_used_ssas = Vector{Int}()
-        blocks = code.cfg.blocks
         ssa_rename = Any[SSAValue(i) for i = 1:new_len]
         late_fixup = Vector{Int}()
         new_new_nodes = NewNodeStream()
@@ -795,7 +908,7 @@ mutable struct IncrementalCompact
         bb_rename = Vector{Int}()
         pending_nodes = NewNodeStream()
         pending_perm = Int[]
-        return new(code, parent.result, CFGTransformState(false, false, parent.cfg_transform.result_bbs, bb_rename, bb_rename, nothing),
+        return new(code, parent.result, CFGTransformState(false, false, parent.cfg_transform.result_bbs, bb_rename, bb_rename, nothing, nothing),
             ssa_rename, parent.used_ssas,
             parent.late_fixup, perm, 1,
             parent.new_new_nodes, parent.new_new_used_ssas, pending_nodes, pending_perm,
@@ -915,10 +1028,9 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
         end
         if x′.id == y′.id
             if xinfo !== nothing && yinfo !== nothing
-                if xinfo.attach_after == yinfo.attach_after
-                    return x.id < y.id
-                end
-                return yinfo.attach_after
+                # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
+                # which are placed in `new_node_order` by the next compaction.
+                return new_node_order(xinfo, -x.id) < new_node_order(yinfo, -y.id)
             elseif xinfo !== nothing
                 return !xinfo.attach_after
             elseif yinfo !== nothing
@@ -985,7 +1097,7 @@ function insert_node!(compact::IncrementalCompact, @nospecialize(before), newins
         else
             newline = something(newinst.line, compact.ir.stmts[before.id][:line])
             node = add_pending!(compact, before.id, attach_after)
-            node = inst_from_newinst!(node, newinst, newline, newflag)
+            inst_from_newinst!(node, newinst, newline, newflag)
             os = OldSSAValue(length(compact.ir.stmts) + length(compact.ir.new_nodes) + length(compact.pending_nodes))
             push!(compact.ssa_rename, os)
             push!(compact.used_ssas, 0)
@@ -1009,7 +1121,7 @@ function insert_node!(compact::IncrementalCompact, @nospecialize(before), newins
             end
             newline = something(newinst.line, compact.ir.stmts[pos][:line])
             node = add_pending!(compact, pos, attach_after)
-            node = inst_from_newinst!(node, newinst, newline, newflag)
+            inst_from_newinst!(node, newinst, newline, newflag)
             os = OldSSAValue(length(compact.ir.stmts) + length(compact.ir.new_nodes) + length(compact.pending_nodes))
             push!(compact.ssa_rename, os)
             push!(compact.used_ssas, 0)
@@ -1049,16 +1161,14 @@ end
 
 function insert_node_here!(compact::IncrementalCompact, newinst::NewInstruction, reverse_affinity::Bool=false)
     newline = newinst.line::NTuple{3,Int32}
-    refinish = false
     result_idx = compact.result_idx
-    result_bbs = compact.cfg_transform.result_bbs
     refinish = reverse_affinity && maybe_reopen_bb!(compact)
     if result_idx > length(compact.result)
         @assert result_idx == length(compact.result) + 1
         resize!(compact, result_idx)
     end
     newflag = recompute_newinst_flag(newinst, compact)
-    node = inst_from_newinst!(compact.result[result_idx], newinst, newline, newflag)
+    inst_from_newinst!(compact.result[result_idx], newinst, newline, newflag)
     count_added_node!(compact, newinst.stmt) && push!(compact.late_fixup, result_idx)
     compact.result_idx = result_idx + 1
     inst = SSAValue(result_idx)
@@ -1382,16 +1492,28 @@ function kill_edge!(ir::IRCode, from::Int, to::Int, callback=nothing)
     kill_edge!(ir.cfg.blocks, from, to, callback)
 end
 
-# N.B.: from and to are non-renamed indices
-function kill_edge!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
+@inline function compacted_stmt_range(compact::IncrementalCompact, bb::BasicBlock, active_bb::Int, to::Int)
+    to == active_bb && return StmtRange(first(bb.stmts), compact.result_idx - 1)
+    return bb.stmts
+end
+
+"""
+    kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
+
+Kill a CFG edge while compacting a terminator in `active_bb`. Assumes all PhiNode
+block statements in `to` have already been processed, so the active BB may only
+scan the compacted prefix when `to == active_bb`. `from` and `to` are non-renamed indices.
+"""
+function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
     # Note: We recursively kill as many edges as are obviously dead.
-    (; bb_rename_pred, bb_rename_succ, result_bbs, domtree) = compact.cfg_transform
+    (; bb_rename_pred, bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
     preds = result_bbs[bb_rename_succ[to]].preds
     succs = result_bbs[bb_rename_pred[from]].succs
     deleteat!(preds, findfirst(x::Int->x==bb_rename_pred[from], preds)::Int)
     deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
     if domtree !== nothing
-        domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to])
+        domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
+                             cache=domtree_cache::DomTreeCache)
     end
     # Check if the block is now dead
     if length(preds) == 0 || (domtree !== nothing && bb_unreachable(domtree, bb_rename_succ[to]))
@@ -1399,7 +1521,7 @@ function kill_edge!(compact::IncrementalCompact, active_bb::Int, from::Int, to::
         for succ in copy(to_succs)
             new_succ = findfirst(x::Int->x==succ, bb_rename_pred)
             new_succ === nothing && continue
-            kill_edge!(compact, active_bb, to, new_succ)
+            kill_edge_terminator!(compact, active_bb, to, new_succ)
         end
         empty!(preds)
         empty!(to_succs)
@@ -1421,12 +1543,16 @@ function kill_edge!(compact::IncrementalCompact, active_bb::Int, from::Int, to::
         # Remove this edge from all phi nodes in `to` block
         # NOTE: It is possible for `to` to contain only `nothing` statements,
         #       so we must be careful to stop at its last statement
-        if to < active_bb
-            stmts = result_bbs[bb_rename_succ[to]].stmts
+        if to <= active_bb
+            bb = result_bbs[bb_rename_succ[to]]
+            stmts = compacted_stmt_range(compact, bb, active_bb, to)
             idx = first(stmts)
             while idx <= last(stmts)
                 stmt = compact.result[idx][:stmt]
-                stmt === nothing && continue
+                if stmt === nothing
+                    idx += 1
+                    continue
+                end
                 isa(stmt, PhiNode) || break
                 i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
                 if i !== nothing
@@ -1456,6 +1582,17 @@ struct Refined
     Refined(@nospecialize(val)) = new(val)
 end
 
+
+# Whether `gr` names a primordial constant: a constant binding of `Core` or `Core.Intrinsics`
+# (a builtin, intrinsic, or core type) covering world age 1. The runtime keeps these immutable,
+# so a read needs no edge and codegen can embed the value.
+function world1_const(gr::GlobalRef)
+    (gr.mod === Core || gr.mod === Core.Intrinsics) || return false
+    b = convert(Core.Binding, gr)
+    isdefined(b, :partitions) || return false
+    return binding_kind(lookup_binding_partition(UInt(1), b)) === PARTITION_KIND_CONST
+end
+
 function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instruction, idx::Int, processed_idx::Int, active_bb::Int, do_rename_ssa::Bool)
     stmt = inst[:stmt]
     (; result, ssa_rename, late_fixup, used_ssas, new_new_used_ssas) = compact
@@ -1474,6 +1611,19 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
         result[result_idx][:stmt] = GotoNode(label)
         result_idx += 1
     elseif isa(stmt, GlobalRef)
+        # Fold GlobalRef inline only when it is a world1_constant,
+        # otherwise it should be a BindingPartition before this transformation.
+        total_flags = IR_FLAG_CONSISTENT | IR_FLAG_EFFECT_FREE | IR_FLAG_NOTHROW
+        flag = result[result_idx][:flag]
+        if has_flag(flag, total_flags) && world1_const(stmt)
+            ssa_rename[idx] = stmt
+        else
+            ssa_rename[idx] = SSAValue(result_idx)
+            result[result_idx][:stmt] = stmt
+            result_idx += 1
+        end
+    elseif isa(stmt, Core.BindingPartition)
+        # A constant binding can be moved into argument position.
         total_flags = IR_FLAG_CONSISTENT | IR_FLAG_EFFECT_FREE | IR_FLAG_NOTHROW
         flag = result[result_idx][:flag]
         if has_flag(flag, total_flags)
@@ -1502,14 +1652,14 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             if cond
                 ssa_rename[idx] = nothing
                 result[result_idx][:stmt] = nothing
-                kill_edge!(compact, active_bb, active_bb, stmt.dest)
+                kill_edge_terminator!(compact, active_bb, active_bb, stmt.dest)
                 # Don't increment result_idx => Drop this statement
             else
                 label = bb_rename_succ[stmt.dest]
                 @assert label > 0
                 ssa_rename[idx] = SSAValue(result_idx)
                 result[result_idx][:stmt] = GotoNode(label)
-                kill_edge!(compact, active_bb, active_bb, active_bb+1)
+                kill_edge_terminator!(compact, active_bb, active_bb, active_bb+1)
                 result_idx += 1
             end
         else
@@ -1582,7 +1732,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 ssa_rename[idx] = pi_val
                 return result_idx
             end
-        elseif !isa(pi_val, AnySSAValue) && !isa(pi_val, GlobalRef)
+        elseif !isa(pi_val, AnySSAValue) && !isa(pi_val, GlobalRef) && !isa(pi_val, Core.BindingPartition)
             pi_val′ = isa(pi_val, QuoteNode) ? pi_val.value : pi_val
             stmttyp = stmt.typ
             if isa(stmttyp, Const) ? pi_val′ === stmttyp.val : typeof(pi_val′) === stmttyp
@@ -1684,7 +1834,10 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 stmt = ssa_rename[stmt.id]
             end
         elseif isa(stmt, NewSSAValue)
-            stmt = SSAValue(stmt.id)
+            if stmt.id > 0
+                # Negative ids reference new_new_nodes and must remain NewSSAValue.
+                stmt = SSAValue(stmt.id)
+            end
         else
             # Constant assign, replace uses of this ssa value with its result
         end
@@ -1710,7 +1863,7 @@ function may_replace_phi(values::Vector{Any}, phi_bb::BasicBlock, idx::Int)
     # unnecessary when DCE can remove those dead loops entirely, so this is
     # just to be safe.
     v = values[1]
-    before_def = isa(v, OldSSAValue) && idx < v.id
+    before_def = isa(v, OldSSAValue)
     return !before_def
 end
 
@@ -1955,7 +2108,6 @@ function iterate_compact(compact::IncrementalCompact)
     compact.idx = idx + 1
     compact.active_bb = active_bb
     if old_result_idx == compact.result_idx
-        idx += 1
         @goto restart
     end
     @assert isassigned(compact.result.stmt, old_result_idx)
@@ -2086,7 +2238,7 @@ function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{In
 end
 
 simple_dce!(compact::IncrementalCompact) = simple_dce!(null_dce_callback, compact)
-function simple_dce!(callback::Function, compact::IncrementalCompact)
+function simple_dce!(callback::T, compact::IncrementalCompact) where {T<:Function}
     # Perform simple DCE for unused values
     @assert isempty(compact.new_new_used_ssas) # just_fixup! wasn't run?
     extra_worklist = Int[]
@@ -2109,7 +2261,7 @@ function non_dce_finish!(compact::IncrementalCompact)
         # Finish the bb now
         finish_current_bb!(compact, 0)
     end
-    result_bbs = resize!(compact.cfg_transform.result_bbs, compact.active_result_bb-1)
+    resize!(compact.cfg_transform.result_bbs, compact.active_result_bb-1)
     compact.renamed_new_nodes = true
     nothing
 end

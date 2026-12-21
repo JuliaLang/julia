@@ -3,6 +3,8 @@
 using Test, UUIDs, Random
 using UUIDs: _build_uuid1, _build_uuid7
 
+@test isempty(Test.detect_closure_boxes(UUIDs))
+
 # results similar to Python builtin uuid
 # To reproduce the sequence
 #=
@@ -105,6 +107,11 @@ end
         result = uuid5(init_uuid, "julia")
         @test next_uuid == result
     end
+end
+
+@testset "uuid5 hashes the name bytes" begin
+    @test uuid5(UUIDs.namespace_dns, "a\\nb") == UUID("3784d226-71a4-55f7-92af-c39aeea8698f")
+    @test uuid5(UUIDs.namespace_dns, "C:\\Users\\julia") == UUID("a12d4ac5-f9f5-5f0b-a1fb-67ceba6217c3")
 end
 
 @testset "Use of Random.RandomDevice (#35860)" begin

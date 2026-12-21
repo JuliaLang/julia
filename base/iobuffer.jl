@@ -59,7 +59,7 @@ mutable struct GenericIOBuffer{T<:AbstractVector{UInt8}} <: IO
 
     # When the buffer is resized, or a new buffer allocated, this is the maximum size of the buffer.
     # A new GenericIOBuffer may be constructed with an existing data larger than `maxsize`.
-    # When that happensm we must make sure to not have more than `maxsize` bytes in the buffer,
+    # When that happens, we must make sure to not have more than `maxsize` bytes in the buffer,
     # else reallocating will lose data. So, never write to indices > `maxsize + get_offset(io)`
     # This value is always in 0:typemax(Int).
     maxsize::Int
@@ -118,6 +118,7 @@ function GenericIOBuffer{T}(
     ) where T<:AbstractVector{UInt8}
     require_one_based_indexing(data)
     mz = Int(maxsize)::Int
+    mz < 0 && throw(ArgumentError("negative maxsize"))
     len = Int(length(data))::Int
     if !truncate && mz < len
         throw(ArgumentError("maxsize must not be smaller than data length"))
@@ -146,6 +147,7 @@ function GenericIOBuffer(data::Vector{UInt8}, readable::Bool, writable::Bool, se
     # The user may pass a vector of length <= maxsize, but where the underlying memory
     # is larger than maxsize. Don't throw an error in that case.
     mz = Int(maxsize)::Int
+    mz < 0 && throw(ArgumentError("negative maxsize"))
     if !truncate && mz < length(data)
         throw(ArgumentError("maxsize must not be smaller than data length"))
     end
@@ -191,6 +193,7 @@ When `data` is not given, the buffer will be both readable and writable by defau
     offset leaving behind arbitrary values at other offsets. If `maxsize > length(data)`,
     the IOBuffer might re-allocate the data entirely, which
     may or may not be visible in any outstanding bindings to `array`.
+
 # Examples
 ```jldoctest
 julia> io = IOBuffer();
@@ -397,7 +400,7 @@ function load_from_array(T::MultiByteBitNumberType, data::AbstractArray{UInt8}, 
         unsigned(T)(0)
     end
     for i in 0:sizeof(x)-1
-        x |= typeof(x)(data[from + i]) << (8 * i)
+        x |= typeof(x)(data[from + i]::UInt8) << (8 * i)
     end
     reinterpret(T, ltoh(x))
 end
@@ -412,8 +415,6 @@ function peek(from::GenericIOBuffer, T::MultiByteBitNumberType)
     return load_from_array(T, from.data, from.ptr)
 end
 
-# This method can use a pointer, since the underlying buffer is dense
-# and memory backed
 function peek(from::GenericIOBuffer{<:MutableDenseArrayType}, T::MultiByteBitNumberType)
     from.readable || _throw_not_readable()
     avail = bytesavailable(from)
@@ -421,11 +422,8 @@ function peek(from::GenericIOBuffer{<:MutableDenseArrayType}, T::MultiByteBitNum
     if nb > avail
         throw(EOFError())
     end
-    GC.@preserve from begin
-        ptr::Ptr{T} = pointer(from.data, from.ptr)
-        x = unsafe_load(ptr)
-    end
-    return x
+    ref, offset = _memoryref_and_byteoffset(from.data)
+    return Core.unsafe_memoryrefload(ref, T, offset + from.ptr - 1, false)
 end
 
 function read(from::GenericIOBuffer, T::MultiByteBitNumberType)
@@ -642,7 +640,7 @@ end
         # If we can't fit all the requested data in the new buffer, we need to
         # fit as much as possible, so we must compact
         if !iszero(reclaimable_bytes)
-            desired_size -= compact!(io)
+            compact!(io)
         end
         # Max out the buffer size if we want more than the buffer size
         if length(io.data) < io.maxsize
@@ -714,7 +712,8 @@ isopen(io::GenericIOBuffer) = io.readable || io.writable || io.seekable || bytes
 """
     take!(b::IOBuffer)
 
-Obtain the contents of an `IOBuffer` as an array. Afterwards, the `IOBuffer` is reset to its initial state.
+Obtain the contents of an `IOBuffer` as an array. If the buffer is writable, it is then reset
+to its initial state.
 
 # Examples
 ```jldoctest
@@ -730,7 +729,7 @@ julia> String(take!(io))
 function take!(io::GenericIOBuffer)
     io.mark = -1
     if io.seekable
-        # If the buffer is seekable, then the previously consumed bytes from ptr+1:size
+        # If the buffer is seekable, then the previously consumed bytes from 1:ptr-1
         # must still be output, as they are not truly gone.
         # Hence, we output all bytes from 1:io.size
         offset = get_offset(io)
@@ -772,7 +771,7 @@ function take!(io::IOBuffer)
         elseif io.writable
             data = wrap(Array, memoryref(io.data, io.ptr), nbytes)
         else
-            error("Unreachable IOBuffer state")
+            data = read!(io, StringVector(nbytes))
         end
     end
     if io.writable
@@ -784,12 +783,15 @@ function take!(io::IOBuffer)
     return data
 end
 
-"Internal method. This method can be faster than takestring!, because it does not
+"""
+Internal method. This method can be faster than takestring!, because it does not
 reset the buffer to a usable state, and it does not check for io.reinit.
 Using the buffer after calling unsafe_takestring! may cause undefined behaviour.
 This function is meant to be used when the buffer is only used as a temporary
-string builder, which is discarded after the string is built."
+string builder, which is discarded after the string is built.
+"""
 function unsafe_takestring!(io::IOBuffer)
+    io.mark = -1
     used_span = get_used_span(io)
     nbytes = length(used_span)
     from = first(used_span)
@@ -806,7 +808,7 @@ function unsafe_takestring!(io::IOBuffer)
 end
 
 """
-    takestring!(io::IOBuffer) -> String
+    takestring!(io::IOBuffer)::String
 
 Return the content of `io` as a `String`, resetting the buffer to its initial
 state.
@@ -839,7 +841,6 @@ function takestring!(io::IOBuffer)
     return if io.writable
         s = unsafe_takestring!(io)
         io.reinit = true
-        io.mark = -1
         io.ptr = 1
         io.size = 0
         io.offset_or_compacted = 0
@@ -848,6 +849,7 @@ function takestring!(io::IOBuffer)
         # If the buffer is not writable, taking will NOT remove the buffer,
         # so if we just converted the buffer to a string, garbage collecting
         # the string would free the memory underneath the iobuffer
+        io.mark = -1
         used_span = get_used_span(io)
         mem = StringMemory(length(used_span))
         unsafe_copyto!(mem, 1, io.data, first(used_span), length(used_span))
@@ -893,7 +895,11 @@ function write(to::IO, from::GenericIOBuffer)
     return written
 end
 
-function unsafe_write(to::GenericIOBuffer, p::Ptr{UInt8}, nb::UInt)
+# writing to an in-memory buffer never blocks; accept (and entry-gate)
+# `cancel` so that explicit-token writes forwarded here (e.g.
+# `write(io, ::String; cancel=...)`) keep working
+function unsafe_write(to::GenericIOBuffer, p::Ptr{UInt8}, nb::UInt; cancel::CancelTokenArg=DEFAULT_CANCEL)
+    precheck_cancel_arg(cancel)
     ensureroom(to, nb)
     size = to.size
     append = to.append
@@ -911,6 +917,24 @@ function unsafe_write(to::GenericIOBuffer, p::Ptr{UInt8}, nb::UInt)
         to.ptr = ptr + to_write
     end
     return to_write
+end
+
+# Make room for `n` bytes at the end of `io`, to be filled in place and then passed to
+# `commit_reserved!`. Returns the index into `io.data` of the first of them, or 0 if `io`
+# is not positioned at its end or `maxsize` denies the room.
+function reserve_end!(io::IOBuffer, n::Int)
+    ensureroom(io, n % UInt)
+    ptr = io.append ? io.size + 1 : io.ptr
+    start_offset = ptr - 1
+    room = min(length(io.data) - start_offset, io.maxsize - (start_offset - get_offset(io)))
+    return (start_offset == io.size && room >= n) ? ptr : 0
+end
+
+# Count the bytes before index `pos` as written, after `reserve_end!`.
+function commit_reserved!(io::IOBuffer, pos::Int)
+    io.size = pos - 1
+    io.append || (io.ptr = pos)
+    return nothing
 end
 
 @inline function _unsafe_write(data::AbstractVector{UInt8}, p::Ptr{UInt8}, from::Int, nb::UInt)
@@ -978,7 +1002,13 @@ function occursin(delim::UInt8, buf::GenericIOBuffer)
     return in(delim, view(buf.data, buf.ptr:buf.size))
 end
 
-function copyuntil(out::IO, io::GenericIOBuffer, delim::UInt8; keep::Bool=false)
+# Reading from an in-memory buffer never blocks, but the write to `out`
+# may: an explicit token (or `nothing` shield) is forwarded to it, so
+# shielded chains (e.g. `readline(stream; cancel=nothing)`, which lands
+# here through the stream's copyuntil) compose; the sentinel keeps the
+# plain call, which any IO's write supports.
+function copyuntil(out::IO, io::GenericIOBuffer, delim::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+    io.readable || _throw_not_readable()
     data = view(io.data, io.ptr:io.size)
     # note: findfirst + copyto! is much faster than a single loop
     #       except for nout ≲ 20.  A single loop is 2x faster for nout=5.
@@ -986,12 +1016,17 @@ function copyuntil(out::IO, io::GenericIOBuffer, delim::UInt8; keep::Bool=false)
     if !keep && nout > 0 && data[nout] == delim
         nout -= 1
     end
-    write(out, view(io.data, io.ptr:io.ptr+nout-1))
+    if cancel === DEFAULT_CANCEL
+        write(out, view(io.data, io.ptr:io.ptr+nout-1))
+    else
+        write(out, view(io.data, io.ptr:io.ptr+nout-1); cancel)
+    end
     io.ptr += nread
     return out
 end
 
-function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false)
+function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+    tok = check_cancel_arg(cancel)
     # If the data is copied into the middle of the buffer of `out` instead of appended to the end,
     # and !keep, and the line copied ends with \r\n, then the copyuntil (even if keep=false)
     # will overwrite one too many bytes with the new \r byte.
@@ -999,7 +1034,8 @@ function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false)
     # Could perhaps be done better
     if !out.append && out.ptr < out.size + 1
         newbuf = IOBuffer()
-        copyuntil(newbuf, s, 0x0a, keep=true)
+        cancel === DEFAULT_CANCEL ? copyuntil(newbuf, s, 0x0a; keep=true) :
+                                    copyuntil(newbuf, s, 0x0a; keep=true, cancel=tok)
         v = take!(newbuf)
         # Remove \r\n or \n if present
         if !keep
@@ -1010,17 +1046,24 @@ function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false)
                 pop!(v)
             end
         end
-        write(out, v)
+        # `tok` is resolved above: the write to `out` runs under it (or its
+        # explicit shield), not the ambient scope
+        write(out, v; cancel=tok)
         return out
     else
         # Else, we can just copy the data directly into the buffer, and then
         # subtract the last one or two bytes depending on `keep`.
-        copyuntil(out, s, 0x0a, keep=true)
+        # Virtual size of `out`, which compaction during the copy does not change
+        vsize = out.size - out.offset_or_compacted
+        cancel === DEFAULT_CANCEL ? copyuntil(out, s, 0x0a; keep=true) :
+                                    copyuntil(out, s, 0x0a; keep=true, cancel=tok)
         line = out.data
         i = out.size
-        if keep || i == out.offset_or_compacted || line[i] != 0x0a
+        # Only strip bytes after `start`, the index of the last byte before the copied line
+        start = vsize + out.offset_or_compacted
+        if keep || i == start || line[i] != 0x0a
             return out
-        elseif i < 2 || line[i-1] != 0x0d
+        elseif i - 1 == start || line[i-1] != 0x0d
             i -= 1
         else
             i -= 2
@@ -1033,7 +1076,8 @@ function copyline(out::GenericIOBuffer, s::IO; keep::Bool=false)
     end
 end
 
-function _copyline(out::IO, io::GenericIOBuffer; keep::Bool=false)
+function _copyline(out::IO, io::GenericIOBuffer; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+    io.readable || _throw_not_readable()
     data = view(io.data, io.ptr:io.size)
     # note: findfirst + copyto! is much faster than a single loop
     #       except for nout ≲ 20.  A single loop is 2x faster for nout=5.
@@ -1043,13 +1087,20 @@ function _copyline(out::IO, io::GenericIOBuffer; keep::Bool=false)
         nout -= 1
         nout > 0 && data[nout] == 0x0d && (nout -= 1)
     end
-    write(out, view(io.data, io.ptr:io.ptr+nout-1))
+    if cancel === DEFAULT_CANCEL
+        write(out, view(io.data, io.ptr:io.ptr+nout-1))
+    else
+        write(out, view(io.data, io.ptr:io.ptr+nout-1); cancel)
+    end
     io.ptr += nread
     return out
 end
 
-copyline(out::IO, io::GenericIOBuffer; keep::Bool=false) = _copyline(out, io; keep)
-copyline(out::GenericIOBuffer, io::GenericIOBuffer; keep::Bool=false) = _copyline(out, io; keep)
+# reading from an in-memory buffer never blocks, but the write to `out`
+# may; an explicit token (or shield) is forwarded to it (see copyuntil
+# above)
+copyline(out::IO, io::GenericIOBuffer; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL) = _copyline(out, io; keep, cancel)
+copyline(out::GenericIOBuffer, io::GenericIOBuffer; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL) = _copyline(out, io; keep, cancel)
 
 
 # copy-free crc32c of IOBuffer:

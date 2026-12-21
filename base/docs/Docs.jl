@@ -65,8 +65,7 @@ function.
 
 include("bindings.jl")
 
-import .Base.Meta: quot, isexpr, unblock, unescape, uncurly
-import .Base: Callable, with_output_color
+import .Base.Meta: quot, isexpr, unblock, unescape
 using .Base: RefValue, mapany
 import ..CoreDocs: lazy_iterpolate
 
@@ -113,8 +112,11 @@ function signature!(tv::Vector{Any}, expr::Expr)
         if isexpr(expr.args[1], :curly) && isempty(tv)
             append!(tv, mapany(tvar, (expr.args[1]::Expr).args[2:end]))
         end
+        allargs = sig.args[end]
         for i = length(tv):-1:1
-            push!(sig.args, :(Tuple{$((tv[i]::Expr).args[1])}))
+            # keep type parameters that no argument uses, e.g. in `S{T}(x) where T`, in the signature (#21016)
+            T = (tv[i]::Expr).args[1]
+            occurs(T, allargs) || push!(sig.args, :(Tuple{$T}))
         end
         for i = length(tv):-1:1
             sig = Expr(:where, sig, tv[i])
@@ -146,6 +148,7 @@ argtype(@nospecialize other) = :Any
 
 tvar(x::Expr)   = x
 tvar(s::Symbol) = :($s <: Any)
+occurs(s, @nospecialize ex) = ex === s || (ex isa Expr && any(a -> occurs(s, a), ex.args))
 
 # Docsystem types.
 # ================
@@ -159,7 +162,7 @@ Both the raw text, `.text`, and the parsed markdown, `.object`, are tracked by t
 Parsing of the raw text is done lazily when a request is made to render the docstring,
 which helps to reduce total precompiled image size.
 
-The `.data` fields stores several values related to the docstring, such as: path,
+The `.data` field stores several values related to the docstring, such as: path,
 linenumber, source code, and fielddocs.
 """
 mutable struct DocStr
@@ -305,6 +308,10 @@ elseif head === :call && length(x.args) >= 1 && isexpr(x.args[1], :(::))
         # for documenting (x::y)(args...), extract the name from y
         # otherwise, for documenting `x::y`, it will be extracted from x
         astname((x.args[1]::Expr).args[end], ismacro)
+    elseif head === :overlay
+        # for documenting `Base.Experimental.@overlay mt f(args...)`, the callee is
+        # `Expr(:overlay, mt, f)`: extract the name from f
+        astname(x.args[end], ismacro)
     else
         n = if isexpr(x, (:module, :struct))
             2
@@ -366,10 +373,15 @@ function metadata(__source__, __module__, expr, ismodule)
         last_docstr = nothing
         for each in (expr.args[3]::Expr).args
             eachex = unescape(each)
-            if isa(eachex, Symbol) || isexpr(eachex, :(::))
+            # look through `const` and `@atomic` (already expanded by `docm`) field modifiers
+            fieldex = eachex
+            while isexpr(fieldex, (:const, :atomic), 1)
+                fieldex = unescape(fieldex.args[1])
+            end
+            if isa(fieldex, Symbol) || isexpr(fieldex, :(::))
                 # a field declaration
                 if last_docstr !== nothing
-                    push!(fields, P(namify(eachex), last_docstr))
+                    push!(fields, P(namify(fieldex)::Symbol, last_docstr))
                     last_docstr = nothing
                 end
             elseif isexpr(eachex, :function) || isexpr(eachex, :(=))
@@ -396,8 +408,28 @@ function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
     @nospecialize str def expr sig
     binding = esc(bindingexpr(namify(expr)))
     docstr  = esc(docexpr(__source__, __module__, lazy_iterpolate(str), metadata(__source__, __module__, expr, false)))
-    # Note: we want to avoid introducing line number nodes here (issue #24468)
-    return Expr(:block, esc(def), :($(doc!)($__module__, $binding, $docstr, $(esc(sig)))))
+    # Store the result of the definition and return it after documenting
+    docex = :($(doc!)($__module__, $binding, $docstr, $(esc(sig))))
+    if def === nothing
+        return Expr(:block, docex)
+    else
+        exdef = esc(def)
+        if isexpr(def, :global, 1) && def.args[1] isa Union{Symbol,GlobalRef}
+            # Special case: `global x` should return nothing to avoid syntax errors with assigning to a value
+            val = nothing
+        else
+            if isexpr(def, :(=), 2) && isexpr(def.args[1], :curly)
+                # workaround for lowering bug #60001
+                exdef = Expr(:block, exdef)
+            end
+            val = :val
+            # if-true hack: val should not be recognized as a struct field,
+            # including by @kwdef
+            exdef = Expr(:if, true, Expr(:(=), val, exdef))
+        end
+        # Note: we want to avoid introducing line number nodes here (issue #24468) for def
+        return Expr(:block, exdef, docex, Expr(:if, true, val))
+    end
 end
 
 function calldoc(__source__, __module__, str, def::Expr)
@@ -431,7 +463,9 @@ function moduledoc(__source__, __module__, meta, def, def′::Expr)
     end
 end
 
-# Shares a single doc, `meta`, between several expressions from the tuple expression `ex`.
+# Shares a single doc, `meta`, between several expressions from the tuple expression `ex`
+# (but don't actually create the tuple for the result and just return the final one,
+# as if this was a C++ comma operator or a block separated by `;` instead of `,`).
 function multidoc(__source__, __module__, meta, ex::Expr, define::Bool)
     @nospecialize meta
     out = Expr(:block)
@@ -553,8 +587,10 @@ end
 # Walk expression tree `def` and call `λ` when any `@__doc__` markers are found. Returns
 # `true` to signify that at least one `@__doc__` has been found, and `false` otherwise.
 function finddoc(λ, mod::Module, def::Expr; expand_toplevel::Bool=false)
-    if isexpr(def, :block, 2) && isexpr(def.args[1], :meta, 1) && (def.args[1]::Expr).args[1] === :doc
+    args = isexpr(def, :block) ? filter(x -> !isa(x, LineNumberNode), def.args) : def.args
+    if isexpr(def, :block) && length(args) == 2 && isexpr(args[1], :meta, 1) && (args[1]::Expr).args[1] === :doc
         # Found the macroexpansion of an `@__doc__` expression.
+        def.args = args
         λ(def)
         true
     else
@@ -648,7 +684,6 @@ function docm(source::LineNumberNode, mod::Module, ex)
     else
         return simple_lookup_doc(ex)
     end
-    return nothing
 end
 # Drop incorrect line numbers produced by nested macro calls.
 docm(source::LineNumberNode, mod::Module, _, _, x...) = docm(source, mod, x...)
@@ -657,7 +692,7 @@ docm(source::LineNumberNode, mod::Module, _, _, x...) = docm(source, mod, x...)
 # also part of a :where expression, so it unwraps the :where layers until it reaches the
 # "actual" expression
 iscallexpr(ex::Expr) = isexpr(ex, :where) ? iscallexpr(ex.args[1]) : isexpr(ex, :call)
-iscallexpr(ex) = false
+iscallexpr(@nospecialize ex) = false
 
 function docm(source::LineNumberNode, mod::Module, meta, ex, define::Bool = true)
     @nospecialize meta ex
@@ -722,7 +757,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     #   f(::T, ::U) where T where U
     #
     isexpr(x, FUNC_HEADS) && is_signature((x::Expr).args[1]) ? objectdoc(source, mod, meta, def, x::Expr, signature(x::Expr)) :
-    isexpr(x, [:function, :macro])  && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
+    (isexpr(x, :function) || isexpr(x, :macro)) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
     iscallexpr(x) ? calldoc(source, mod, meta, x::Expr) :
 
     # Type definitions.
@@ -742,7 +777,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     isexpr(x, BINDING_HEADS) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
 
     # Quoted macrocall syntax. `:@time` / `:(Base.@time)`.
-    isquotedmacrocall(x) ? objectdoc(source, mod, meta, def, x) :
+    isquotedmacrocall(x) ? objectdoc(source, mod, meta, nothing, x) :
     # Modules and baremodules.
     isexpr(x, :module) ? moduledoc(source, mod, meta, def, x::Expr) :
     # Document several expressions with the same docstring. `a, b, c`.
@@ -856,7 +891,7 @@ Return a sorted vector of undocumented symbols in `module` (that is, lacking doc
 `export`, whereas `private=true` returns all symbols in the module (excluding
 compiler-generated hidden symbols starting with `#`).
 
-See also: [`names`](@ref), [`Docs.hasdoc`](@ref), [`Base.ispublic`](@ref).
+See also [`names`](@ref), [`Docs.hasdoc`](@ref), [`Base.ispublic`](@ref).
 """
 function undocumented_names(mod::Module; private::Bool=false)
     filter!(names(mod; all=true)) do sym

@@ -2,6 +2,8 @@
 
 using Test, InteractiveUtils
 
+@test isempty(Test.detect_closure_boxes(InteractiveUtils))
+
 @testset "highlighting" begin
     include("highlighting.jl")
 end
@@ -58,7 +60,7 @@ for u in Any[
     Union{Tuple{Int, Int}, Tuple{Char, Int}, Nothing},
     Union{Missing, Nothing}
 ]
-    @test InteractiveUtils.is_expected_union(u)
+    @test Base.Compiler.IRShow.is_expected_union(u)
 end
 
 for u in Any[
@@ -66,7 +68,7 @@ for u in Any[
     Union{Missing, Array},
     Union{Int, Tuple{Any, Int}}
 ]
-    @test !InteractiveUtils.is_expected_union(u)
+    @test !Base.Compiler.IRShow.is_expected_union(u)
 end
 mutable struct Stable{T,N}
     A::Array{T,N}
@@ -109,6 +111,16 @@ Base.setproperty!(t::T1234321, ::Symbol, ::Symbol) = "foo"
 # Make sure `do` block works with `@code_...` macros
 @test (@code_typed map(1:1) do x; x; end).second == Vector{Int}
 @test (@code_typed open(`cat`; read=true) do _; 1; end).second == Int
+do_kw(g::Function, x::Int; k::Int=0) = :function_first
+do_kw(x::Int, g::Function; k::Int=0) = 0
+let m = @which do_kw(identity, 10; k=1)
+    @test (@which do_kw(10, k=1) do y; y; end) === m
+    @test (@which do_kw(10, k=1;) do y; y; end) === m
+    @test (@which do_kw(10; k=1) do y; y; end) === m
+    @test (@which do_kw(10; (k=1,)...) do y; y; end) === m
+    @test (@which do_kw(10) do y; y; end) === @which do_kw(identity, 10)
+    @test (@code_typed do_kw(10, k=1) do y; y; end).second == Symbol
+end
 
 module ImportIntrinsics15819
 # Make sure changing the lookup path of an intrinsic doesn't break
@@ -251,13 +263,21 @@ end
         versioninfo(buf, verbose=true)
         ver = read(buf, String)
         @test startswith(ver, "Julia Version $VERSION")
+        @test startswith(ver, "Julia Version $(Base.version_with_build_variant())\n")
         @test occursin("Environment:", ver)
-    end
-    let exename = `$(Base.julia_cmd()) --startup-file=no`
-        @test !occursin("Environment:", read(setenv(`$exename -e 'using InteractiveUtils; versioninfo()'`,
-                                                    String[]), String))
-        @test  occursin("Environment:", read(setenv(`$exename -e 'using InteractiveUtils; versioninfo()'`,
-                                                    String["JULIA_CPU_THREADS=1"]), String))
+
+        let exename = `$(Base.julia_cmd()) --startup-file=no`,
+            home = Sys.iswindows() ? "USERPROFILE=$dir" : "HOME=$dir"
+            @test !occursin("Environment:", read(setenv(
+                `$exename -e 'using InteractiveUtils; versioninfo()'`, [home]), String))
+            @test occursin("Environment:", read(setenv(
+                `$exename -e 'using InteractiveUtils; versioninfo()'`,
+                [home, "JULIA_CPU_THREADS=1"]), String))
+            # when Sys.EFFECTIVE_CPU_THREADS < Sys.CPU_THREADS, both counts are reported
+            @test occursin(r"99999 virtual cores; \d+ effective\)", read(setenv(
+                `$exename -e 'using InteractiveUtils; versioninfo()'`,
+                [home, "JULIA_CPU_THREADS=99999"]), String))
+        end
     end
 end
 
@@ -268,6 +288,18 @@ const curmod_str = curmod === Main ? "Main" : join(curmod_name, ".")
 @test_throws ErrorException("\"this_is_not_defined\" is not defined in module $curmod_str") @which this_is_not_defined
 # issue #13264
 @test (@which vcat(1...)).name === :vcat
+
+@testset "@methods" begin
+    ms = @methods sort(::AbstractVector)
+    @test ms isa Base.MethodList
+    @test ms == methods(sort, (AbstractVector,))
+    # arguments are interpreted as values, like `@which`
+    @test (@methods sort([1, 2, 3])) == methods(sort, (Vector{Int},))
+    # qualified callable
+    @test (@methods Base.sort(::AbstractVector)) == methods(sort, (AbstractVector,))
+    # unlike `@which`, lists every matching method when types are abstract
+    @test length(@methods +(::Integer, ::Integer)) > 1
+end
 
 # PR #28122, issue #25474
 @test (@which [1][1]).name === :getindex
@@ -529,15 +561,12 @@ end
 
 # manually generate a broken function, which will break codegen
 # and make sure Julia doesn't crash (when using a non-asserts build)
-is_asserts() = ccall(:jl_is_assertsbuild, Cint, ()) == 1
+is_asserts() = !iszero(ccall(:jl_is_assertsbuild, Int8, ()))
 if !is_asserts()
 @eval @noinline Base.@constprop :none f_broken_code() = 0
 let m = which(f_broken_code, ())
    let src = Base.uncompressed_ast(m)
-       src.code = Any[
-           Expr(:meta, :noinline)
-           Core.ReturnNode(Expr(:invalid))
-       ]
+       src.code[end] = Core.ReturnNode(Expr(:invalid))
        m.source = src
    end
 end
@@ -574,16 +603,14 @@ let errf = tempname(),
             @test startswith(errstr, """start
                 Internal error: encountered unexpected error during compilation of f_broken_code:
                 ErrorException(\"unsupported or misplaced expression \\\"invalid\\\" in function f_broken_code\")
-                """) || errstr
+                """) context=errstr
             @test occursin("""\nmiddle
                 Internal error: encountered unexpected error during compilation of f_broken_code:
                 ErrorException(\"unsupported or misplaced expression \\\"invalid\\\" in function f_broken_code\")
-                """, errstr) || errstr
-            @test occursin("""\nlater
-                Internal error: encountered unexpected error during compilation of f_broken_code:
-                ErrorException(\"unsupported or misplaced expression \\\"invalid\\\" in function f_broken_code\")
-                """, errstr) || errstr
-            @test endswith(errstr, "\nend\n") || errstr
+                """, errstr) context=errstr
+            # `g_broken_code` might not call `h_broken_code`, so that is compiled only if it does
+            @test occursin("\nlater\nend\n", errstr) context=errstr
+            @test endswith(errstr, "\nend\n") context=errstr
         end
         rm(errf)
     end
@@ -632,7 +659,7 @@ expansion = string(@macroexpand @code_typed optimize=false max.(Ref.([5, 6])...)
 # Make sure broadcasts in nested arguments are not processed.
 v = Any[1]
 expansion = string(@macroexpand @code_typed v[1] = rand.(Ref(1)))
-@test contains(expansion, "Typeof(rand.(Ref(1)))")
+@test contains(expansion, "Core.Typeof(rand.(Ref(1)))")
 @test !contains(expansion, "(x1) =")
 
 # Issue # 45889
@@ -724,6 +751,8 @@ if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
     code_native(buf, linear_foo, (), debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test !occursin(rgx, output)
+    @test_throws "'debuginfo' must be either :source or :none" code_native(buf, linear_foo, (), debuginfo = :bad)
+    @test_throws "'syntax' must be either :intel or :att" code_native(buf, linear_foo, (), syntax = :bad)
 
     @testset "binary" begin
         # check the RET instruction (opcode: C3)
@@ -743,6 +772,14 @@ if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
     end
 end
 
+# `Type{T}` is not a dispatch slot, make sure we still disassemble the method rather than
+# the lazy JIT placeholder
+native_type_arg(::Type{T}) where {T} = sizeof(T)
+let output = sprint(io -> code_native(io, native_type_arg, (Type{Int},); dump_module=false))
+    @test occursin("within `native_type_arg`", output)
+    @test !occursin("jl_fptr_wait_for_compiled", output)
+end
+
 @testset "error message" begin
     err = ErrorException("expression is not a function call or symbol")
     @test_throws err @code_lowered ""
@@ -750,19 +787,31 @@ end
     @test_throws err @code_lowered 1.0
 
     @test_throws "dot expressions are not lowered to a single function call" @which a .= 1 + 2
-    @test_throws "invalid keyword argument syntax" @eval @which round(1; digits(3))
+    @test_throws "syntax:" @eval @which round(1; digits(3))
 end
 
-using InteractiveUtils: editor
+using InteractiveUtils: editor, editor_matches, define_editor, find_source, EDITOR_CALLBACKS
 
 # Issue #13032
 withenv("JULIA_EDITOR" => nothing, "VISUAL" => nothing, "EDITOR" => nothing) do
     # Make sure editor doesn't error when no ENV editor is set.
     @test isa(editor(), Cmd)
+    (Sys.iswindows() || Sys.isapple()) && @test editor() == `open`
 
     # Invalid editor
     ENV["JULIA_EDITOR"] = ""
-    @test_throws ErrorException editor()
+    @test_throws ErrorException("invalid editor \$JULIA_EDITOR: \"\"") editor()
+    ENV["JULIA_EDITOR"] = " "
+    @test_throws ErrorException("invalid editor \$JULIA_EDITOR: \" \"") editor()
+
+    # Precedence
+    ENV["JULIA_EDITOR"], ENV["VISUAL"], ENV["EDITOR"] = "a", "b", "c"
+    @test editor() == `a`
+    delete!(ENV, "JULIA_EDITOR")
+    @test editor() == `b`
+    delete!(ENV, "VISUAL")
+    @test editor() == `c`
+    delete!(ENV, "EDITOR")
 
     # Note: The following testcases should work regardless of whether these editors are
     # installed or not.
@@ -792,6 +841,188 @@ withenv("JULIA_EDITOR" => nothing, "VISUAL" => nothing, "EDITOR" => nothing) do
 
     ENV["JULIA_EDITOR"] = "\"/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl\" -w"
     @test editor() == `'/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -w`
+end
+
+function with_editor_callbacks(f, callbacks...)
+    saved = copy(EDITOR_CALLBACKS)
+    copy!(EDITOR_CALLBACKS, Function[callbacks...])
+    try
+        f()
+    finally
+        copy!(EDITOR_CALLBACKS, saved)
+    end
+end
+
+@testset "define_editor" begin
+    @test editor_matches("vi", `vi`)
+    @test editor_matches("vi", `/usr/bin/vi -m`)
+    @test editor_matches("vi", `vi.exe`)
+    @test !editor_matches("vi", `vim -g`)
+    @test editor_matches(r"^'/a b/vi' -m$", `'/a b/vi' -m`)
+    @test editor_matches(["vim", r"^vi\b"], `vi -m`)
+    @test !editor_matches(["vim", r"^vim\b"], `vi -m`)
+
+    calls = []
+    fallback = (cmd, path, line, column) -> (push!(calls, (:fallback, line, column)); true)
+    failing = `$(Base.julia_cmd()) -e 'exit(1)'`
+    withenv("JULIA_EDITOR" => "myed --flag") do
+        with_editor_callbacks(fallback) do
+            # The newest match runs first, and declining passes to the next callback.
+            define_editor((cmd, path, line) -> (push!(calls, (:legacy, cmd, path, line)); nothing), "myed")
+            define_editor((cmd, path, line, column) -> (push!(calls, (:new, cmd, path, line, column)); nothing), r"--flag$")
+            define_editor((cmd, path, line, column) -> error("should not match"), "other")
+            @test edit("a.txt", 2, 3) === nothing
+            @test calls == [(:new, `myed --flag`, "a.txt", 2, 3), (:legacy, `myed --flag`, "a.txt", 2), (:fallback, 2, 3)]
+            empty!(calls)
+            define_editor((cmd, path, line, column) -> "not a command", "myed")
+            @test_logs (:warn, "invalid editor value returned") edit("a.txt")
+            @test last(calls) == (:fallback, 1, 1)
+        end
+        # A failing editor can only raise an error if julia waits for it.
+        with_editor_callbacks() do
+            define_editor((cmd, path, line, column) -> failing, "myed"; wait=true)
+            @test_throws ProcessFailedException edit("a.txt")
+        end
+        with_editor_callbacks() do
+            define_editor((cmd, path, line, column) -> failing, "myed"; wait=false)
+            @test edit("a.txt") === nothing
+        end
+        # Callbacks pushed directly may decline, and may omit the column.
+        empty!(calls)
+        with_editor_callbacks((cmd, path, line, column) -> false,
+                              (cmd, path, line) -> (push!(calls, (cmd, path, line)); true)) do
+            edit("a.txt", 5)
+        end
+        @test calls == [(`myed --flag`, "a.txt", 5)]
+        with_editor_callbacks((cmd, path, line, column) -> false) do
+            @test_throws ErrorException("no editor found") edit("a.txt")
+        end
+    end
+end
+
+@testset "find_source" begin
+    # Run from an empty directory, because the test directory has its own files.
+    mktempdir() do dir
+        cd(dir) do
+            @test find_source("missing_file.txt") == "missing_file.txt"
+            @test find_source("missing_file.jl") == "missing_file.jl"
+            @test find_source(SubString("missing_file.txt", 1)) isa String
+            base_file = find_source("int.jl")
+            @test isabspath(base_file) && isfile(base_file) && basename(base_file) == "int.jl"
+            @test find_source(base_file) == base_file
+        end
+    end
+end
+
+edit_test_one_method(x::Int) = x
+"first"
+edit_test_two_methods(x::Int) = x
+"second"
+edit_test_two_methods(x::Float64) = x
+edit_test_doc_line = @__LINE__() + 1
+"documented"
+const edit_test_documented = 1
+const edit_test_undocumented = 1
+function edit_test_no_methods end
+
+@testset "edit locations" begin
+    file, line = functionloc(edit_test_one_method, (Int,))
+    edits(f) = let calls = []
+        with_editor_callbacks(f, (cmd, path, line, column) -> (push!(calls, (path, line, column)); true))
+        calls
+    end
+    for f in (() -> edit(edit_test_one_method),
+              () -> edit(edit_test_one_method, (Int,)),
+              () -> edit(edit_test_one_method, 1),
+              () -> edit(which(edit_test_one_method, (Int,))),
+              () -> edit(Tuple{typeof(edit_test_one_method), Int}),
+              () -> edit((typeof(edit_test_one_method), Int)),
+              () -> @edit edit_test_one_method(1))
+        @test edits(f) == [(file, line, 1)]
+    end
+    @test edits(() -> edit("a.txt")) == [("a.txt", 1, 1)]
+    @test edits(() -> edit("a.txt", 2)) == [("a.txt", 2, 1)]
+    @test edits(() -> edit("a.txt", 2, 3)) == [("a.txt", 2, 3)]
+    @test edits(() -> edit(InteractiveUtils)) == [(pathof(InteractiveUtils), 1, 1)]
+    @test edits(() -> edit(@__MODULE__, :edit_test_documented)) == [(@__FILE__, edit_test_doc_line, 1)]
+    @test edits(() -> @edit edit_test_documented) == [(@__FILE__, edit_test_doc_line, 1)]
+
+    @test isempty(edits() do
+        @test length(edit(edit_test_two_methods)) == 2
+    end)
+    @test_throws "could not determine location" edit(@__MODULE__, :edit_test_undocumented)
+    @test_throws "could not determine location" edit(@__MODULE__, :edit_test_two_methods)
+    @test_throws "could not find source file" edit(nothing, 1)
+    @test_throws "function has no definitions" edit(edit_test_no_methods)
+    @test_throws "object is not callable" edit(1)
+end
+
+# Run the commands for real, but find them in a directory of fake ones.
+Sys.iswindows() || @testset "editor and pager commands" begin
+    mktempdir() do dir
+        script = joinpath(dir, "fake")
+        write(script, "#!/bin/sh\nprintf '%s\\n' \"\${0##*/}\" \"\$@\" >&2\nexit 1\n")
+        chmod(script, 0o755)
+        function spawned(f, command, env...)
+            name = joinpath(dir, first(Base.shell_split(command)))
+            islink(name) || symlink(script, name)
+            pipe = Pipe()
+            Base.link_pipe!(pipe; reader_supports_async=true, writer_supports_async=true)
+            stderr_txt = @async readlines(pipe)
+            waited = withenv("PATH" => dir, env...) do
+                try
+                    redirect_stderr(f, pipe)
+                    false
+                catch e
+                    e isa ProcessFailedException || rethrow()
+                    true
+                end
+            end
+            close(pipe.in)
+            return fetch(stderr_txt), waited
+        end
+        function edited(args...; editor)
+            return spawned(() -> edit(args...), editor, "JULIA_EDITOR" => editor)
+        end
+
+        p = "a.txt"
+        for (editors, wait, args) in [
+                (["vim", "vi", "nvim", "mvim"], true, ["+normal 3G4|", p]),
+                (["gvim", "gvim -f"], false, ["+normal 3G4|", p]),
+                (["nano"], true, ["+3,4", p]),
+                (["emacs", "emacs -Q", "emacsclient", "emacsclient -c"], false, ["+3:4", p]),
+                (["emacs -nw", "emacs -Q --no-window-system", "emacsclient -nw", "emacsclient -t",
+                  "emacsclient --tty", "emacsclient -a '' -t", "emacsclient -c -nw"], true, ["+3:4", p]),
+                (["gedit"], false, ["+3:4", p]),
+                (["micro", "kak"], true, ["+3", p]),
+                (["hx", "helix"], true, ["$p:3:4"]),
+                (["textmate", "mate", "kate"], false, [p, "-l", "3"]),
+                (["subl", "subl -w", "atom", "pycharm", "bbedit"], false, ["$p:3"]),
+                (["code", "code-insiders"], false, ["-g", "$p:3:4"]),
+                (["notepad++"], false, [p, "-n3"]),
+                (["notepad", "unknown-editor --flag"], false, [p]),
+            ], editor in editors
+            @test edited(p, 3, 4; editor) == ([Base.shell_split(editor)..., args...], wait)
+        end
+        @test edited(p, 3, 4; editor="open") == (Sys.isapple() ? ["open", "-t", p] : ["open", p], false)
+
+        for (editor, wait) in (("vim", true), ("gvim", false))
+            @test edited(p, 0, 0; editor) == ([editor, p], wait)
+            @test edited(p, 3, 0; editor) == ([editor, "+3", p], wait)
+            @test edited(p; editor) == ([editor, "+normal 1G1|", p], wait)
+        end
+
+        file, line = functionloc(edit_test_one_method, (Int,))
+        for (pager, env) in (("less", "PAGER" => nothing), ("mypager", "PAGER" => "mypager"))
+            paged(f) = spawned(f, pager, env)
+            @test paged(() -> less(p, 3)) == ([pager, "+3g", p], true)
+            @test paged(() -> less(p)) == ([pager, "+1g", p], true)
+            @test paged(() -> less("int.jl", 3)) == ([pager, "+3g", find_source("int.jl")], true)
+            @test paged(() -> less(edit_test_one_method)) == ([pager, "+$(line)g", file], true)
+            @test paged(() -> @less edit_test_one_method(1)) == ([pager, "+$(line)g", file], true)
+        end
+        @test spawned(() -> less(p, 3), "mypager", "PAGER" => "mypager -R") == (["mypager", "-R", "+3g", p], true)
+    end
 end
 
 # clipboard functionality
@@ -825,6 +1056,23 @@ end
         ccall((:CloseClipboard, "user32"), stdcall, Cint, ()) == 0 && Base.windowserror("CloseClipboard")
     end
     @test clipboard() == ""
+    # clipboard without text (julia#47913)
+    let fmt = ccall((:RegisterClipboardFormatW, "user32"), stdcall, Cuint, (Cwstring,), "Julia InteractiveUtils test")
+        fmt == 0 && Base.windowserror("RegisterClipboardFormatW")
+        ccall((:OpenClipboard, "user32"), stdcall, Cint, (Ptr{Cvoid},), C_NULL) == 0 && Base.windowserror("OpenClipboard")
+        try
+            ccall((:EmptyClipboard, "user32"), stdcall, Cint, ()) == 0 && Base.windowserror("EmptyClipboard")
+            h = ccall((:GlobalAlloc, "kernel32"), stdcall, Ptr{Cvoid}, (Cuint, Csize_t), 2 #=GMEM_MOVEABLE=#, 1)
+            h == C_NULL && Base.windowserror("GlobalAlloc")
+            if ccall((:SetClipboardData, "user32"), stdcall, Ptr{Cvoid}, (Cuint, Ptr{Cvoid}), fmt, h) == C_NULL
+                ccall((:GlobalFree, "kernel32"), stdcall, Ptr{Cvoid}, (Ptr{Cvoid},), h)
+                Base.windowserror("SetClipboardData")
+            end
+        finally
+            ccall((:CloseClipboard, "user32"), stdcall, Cint, ()) == 0 && Base.windowserror("CloseClipboard")
+        end
+        @test clipboard() == ""
+    end
     # nul error (unsupported data)
     @test_throws ArgumentError("Windows clipboard strings cannot contain NUL character") clipboard("abc\0")
 end
@@ -834,6 +1082,10 @@ file, ln = functionloc(versioninfo, Tuple{})
 @test isfile(file)
 @test isfile(pathof(InteractiveUtils))
 @test isdir(pkgdir(InteractiveUtils))
+
+module ModuleWithoutPathForEdit
+end
+@test_throws ErrorException("could not find source file for module: $(ModuleWithoutPathForEdit)") edit(ModuleWithoutPathForEdit)
 
 # compiler stdlib path updating
 file, ln = functionloc(Core.Compiler.tmeet, Tuple{Int, Float64})
@@ -860,7 +1112,8 @@ file, ln = functionloc(Core.Compiler.tmeet, Tuple{Int, Float64})
     end
     @test e isa Exception
     s = sprint(showerror, e, bt)
-    m = match(r"(\S*InteractiveUtils[\/\\]src\S*):", s)
+    # the frame may print as `file:line:col`
+    m = match(r"(\S*InteractiveUtils[\/\\]src[^\s:]*):", s)
     @test isfile(expanduser(m.captures[1]))
 end
 
@@ -908,6 +1161,7 @@ end
                         bar(1)
                     end
                     bar(x) = x
+                    __init__() = nothing
                     end
                     """)
 
@@ -922,7 +1176,7 @@ end
                 buf = read(fname)
                 rm(fname)
 
-                @test occursin("ms  Foo3242", String(buf))
+                @test occursin(r"┌ [\d.]+ ms Foo3242\.__init__\(\)[^\n]*\n\s+[\d.]+ ms  Foo3242", String(buf))
 
                 fname = tempname()
                 f = open(fname, "w")
@@ -1053,4 +1307,155 @@ end # module
 @testset "Subtypes and deprecations" begin
     using .OuterModule
     @test_nowarn subtypes(Integer);
+end
+
+# PR #45399
+# Values of the arguments of the call that a reflection macro analyzes for `ex`
+function which_call_args(ex)
+    args = Any[]
+    function walk(x)
+        x isa Expr || return
+        if x.head === :call && (x.args[1] == :(Core.Typeof) || x.args[1] === GlobalRef(Core, :Typeof))
+            push!(args, Core.eval(@__MODULE__, x.args[2]))
+        else
+            foreach(@__FUNCTION__, x.args)
+        end
+    end
+    walk(macroexpand(@__MODULE__, :(@which $ex)))
+    return args
+end
+
+const hvncat_x, hvncat_y, hvncat_z, hvncat_w = 1, 2.0, 0x3, 4//1
+const hvncat_v = [1, 2]
+
+@testset "hvncat/typed_hvncat" begin
+    # one-dimensional
+    @test which_call_args(:([1;;;])) == [hvncat, 3, 1]
+    @test which_call_args(:([1 ;;;; 3;;;; 9])) == [hvncat, 4, 1, 3, 9]
+    @test which_call_args(:(Int64[1;;;])) == [Base.typed_hvncat, Int64, 3, 1]
+    @test which_call_args(:(Int64[1 ;;;; 3;;;; 9])) == [Base.typed_hvncat, Int64, 4, 1, 3, 9]
+    @test which_call_args(:([string() ;;; string()])) == [hvncat, 3, "", ""]
+
+    # balanced
+    @test which_call_args(:([1 4 ;;; 3 4 ;;; 1 9])) == [hvncat, (1, 2, 3), true, 1, 4, 3, 4, 1, 9]
+    @test which_call_args(:([1 ;; 4 ;;;; 3;; 9])) == [hvncat, (1, 2, 1, 2), false, 1, 4, 3, 9]
+    @test which_call_args(:(Int64[1 4 ;;; 3 4 ;;; 1 9])) == [Base.typed_hvncat, Int64, (1, 2, 3), true, 1, 4, 3, 4, 1, 9]
+    @test which_call_args(:(Int64[1 ;; 4 ;;;; 3;; 9])) == [Base.typed_hvncat, Int64, (1, 2, 1, 2), false, 1, 4, 3, 9]
+
+    # ragged
+    @test which_call_args(:([1 4 ;;; 3 4 ;;;; 4])) ==
+        [hvncat, ((2, 2, 1), (2, 2, 1), (4, 1), (5,)), true, 1, 4, 3, 4, 4]
+    @test which_call_args(:([1; 4 ;;; 3; 4 ;;;; 4])) ==
+        [hvncat, ((2, 2, 1), (2, 2, 1), (4, 1), (5,)), false, 1, 4, 3, 4, 4]
+    @test which_call_args(:([1 2 3 ;;; 4 5; 6 ;;; 7 8; 9])) ==
+        [hvncat, ((3, 2, 1, 2, 1), (3, 3, 3), (9,)), true, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    # row lengths whose deviations from the first row cancel out
+    @test which_call_args(:([1 2; 3; 4 5 6 ;;; 7 8; 9; 10 11 12])) ==
+        [hvncat, ((2, 1, 3, 2, 1, 3), (6, 6), (12,)), true, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    @test which_call_args(:(Int64[1; 2 ;; 3 ;; 4; 5; 6])) ==
+        [Base.typed_hvncat, Int64, ((2, 1, 3), (6,)), false, 1, 2, 3, 4, 5, 6]
+    @test which_call_args(:(Int64[1 4 ;;; 3 4 ;;;; 4])) ==
+        [Base.typed_hvncat, Int64, ((2, 2, 1), (2, 2, 1), (4, 1), (5,)), true, 1, 4, 3, 4, 4]
+    @test which_call_args(:(Int64[1; 4 ;;; 3; 4 ;;;; 4])) ==
+        [Base.typed_hvncat, Int64, ((2, 2, 1), (2, 2, 1), (4, 1), (5,)), false, 1, 4, 3, 4, 4]
+
+    # elements that are not expressions
+    @test which_call_args(:([hvncat_x hvncat_y ;;; hvncat_z hvncat_w])) ==
+        [hvncat, (1, 2, 2), true, hvncat_x, hvncat_y, hvncat_z, hvncat_w]
+    @test which_call_args(:([hvncat_x ;;; hvncat_y])) == [hvncat, 3, hvncat_x, hvncat_y]
+    @test which_call_args(:(["ab" "cd" ;;; "e" "f"])) == [hvncat, (1, 2, 2), true, "ab", "cd", "e", "f"]
+    @test which_call_args(:(["ab" ;;; "cd"])) == [hvncat, 3, "ab", "cd"]
+    @test which_call_args(:([:a ;; :b ;;; :c ;; :d])) == [hvncat, (1, 2, 2), false, :a, :b, :c, :d]
+    @test which_call_args(:([nothing ;;; nothing])) == [hvncat, 3, nothing, nothing]
+
+    # the analyzed call must build the same array as the literal
+    for ex in (:([1 4 ;;; 3 4 ;;; 1 9]), :([1 ;; 4 ;;;; 3;; 9]), :(Int64[1 ;; 4 ;;;; 3;; 9]),
+               :([[1 2] 3 ;;; 4 5 6]), :([[1 2] 3; 4 5 6 ;;; 7 8 9; [10 11] 12]),
+               :([hvncat_x hvncat_y ;;; hvncat_z hvncat_w]), :(["ab" "cd" ;;; "e" "f"]))
+        f, args... = which_call_args(ex)
+        @test f(args...) == Core.eval(@__MODULE__, ex)
+    end
+
+    @test (@which [1 2 ;;; 3 4]) == which(hvncat, (Tuple{Int,Int,Int}, Bool, Int, Int, Int, Int))
+    @test (@which [hvncat_x ;;; hvncat_y]) == which(hvncat, (Int, Int, Float64))
+
+    # splatting is only supported by lowering in the one-dimensional case
+    @test (@which [hvncat_v... ;;; hvncat_v...]) == which(hvncat, (Int, Int, Int, Int, Int))
+    @test_throws "Splatting ... in an hvncat with multiple dimensions is not supported" @which [hvncat_v... 1 ;;; 2 3]
+    @test_throws "Splatting ... in an hvncat with multiple dimensions is not supported" @which [hvncat_v... ;; 1 ;;; 2 ;; 3]
+end
+
+let code = """
+        using InteractiveUtils
+        @activate Compiler[:codegen, :reflection]
+        println("done compiling")
+    """
+    orig_compiler = realpath(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "Compiler"))
+    mktempdir() do dir
+        new_compiler = joinpath(dir, "Compiler")
+        cp(orig_compiler, new_compiler)
+        output = read(`$(Base.julia_cmd()) -g0 -O0 --startup-file=no --project=$(new_compiler) -e $code`, String)
+        @test occursin("done compiling", output)
+    end
+end
+
+var_line = @__LINE__()+1
+"""
+    docs for a global variable
+"""
+const _interactiveutils_some_var_ = 0
+
+@test InteractiveUtils.varloc(@__MODULE__, :_interactiveutils_some_var_) == (@__FILE__, var_line)
+
+@testset "code_llvm and code_warntype run the compiler in the typeinf world" begin
+    # Methods with broad signatures invalidate compiler code that normal inference never
+    # notices, because it runs in the frozen typeinf world. `code_llvm`, `code_native` and
+    # `code_warntype` used to run `typeinf_code` in the current world instead, so the first
+    # call after such a definition recompiled the invalidated compiler.
+    script = """
+        using InteractiveUtils
+        struct Displacement <: Integer; val::Int; end
+        Base.convert(::Type{Int64}, x::Displacement) = x.val
+        Base.Int64(x::Displacement) = x.val
+        struct NotReal; val; end
+        Base.isless(x, y::NotReal) = isless(x, y.val)
+        code_llvm(devnull, sin, (Float64,))
+        code_native(devnull, sin, (Float64,))
+        code_warntype(devnull, sin, (Float64,))
+        """
+    trace = mktemp() do path, io
+        run(pipeline(`$(Base.julia_cmd()) --startup-file=no --trace-compile=$path -e $script`, stderr=devnull))
+        read(path, String)
+    end
+    # Printing the code (`Base.Compiler.IRShow`) runs in the current world, so what the
+    # definitions invalidated in it is compiled again: only the compiler itself must not be
+    recompiled = filter(split(trace, '\n')) do l
+        occursin("# recompile", l) && occursin("Base.Compiler.", l) &&
+            !occursin(r"^precompile\(Tuple\{(typeof\()?Base\.Compiler\.IRShow\.", l)
+    end
+    @test isempty(recompiled)
+end
+
+@testset "world argument for varinfo and subtypes" begin
+    # varinfo: a non-const binding added after the recorded world should not
+    # appear when querying that older world (its partition does not yet exist
+    # at world_no_var, so `isdefined` in that world returns false).
+    M_varinfo = @eval module $(gensym()) end
+    world_no_var = Base.get_world_counter()
+    @eval M_varinfo begin
+        export tracked_var
+        tracked_var = 42
+    end
+    @test occursin("tracked_var", repr(varinfo(M_varinfo)))
+    @test !occursin("tracked_var", repr(varinfo(M_varinfo; world=world_no_var)))
+
+    # subtypes: subtype added after the recorded world should not appear when
+    # querying that older world.
+    M_sub = @eval module $(gensym())
+        abstract type MyAbstractParent end
+    end
+    world_no_subtype = Base.get_world_counter()
+    @eval M_sub struct MyConcreteChild <: MyAbstractParent end
+    @test length(subtypes(M_sub, M_sub.MyAbstractParent)) == 1
+    @test isempty(subtypes(M_sub, M_sub.MyAbstractParent; world=world_no_subtype))
 end

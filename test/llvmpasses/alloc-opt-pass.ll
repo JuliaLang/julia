@@ -1,6 +1,6 @@
 ; This file is a part of Julia. License is MIT: https://julialang.org/license
 
-; RUN: opt --load-pass-plugin=libjulia-codegen%shlibext -passes='function(AllocOpt)' -S %s | FileCheck %s --check-prefixes=CHECK,OPAQUE
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -S %s | FileCheck %s --check-prefixes=CHECK,OPAQUE
 
 @tag = external addrspace(10) global {}
 
@@ -77,10 +77,28 @@ declare void @external_function()
 
 declare ptr addrspace(10) @external_function2()
 
+; Keep forwarding the tag through `julia.typeof` when an escaping allocation cannot be eliminated.
+; CHECK-LABEL: @typeof_escaping_alloc(
+; CHECK: %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) %tag)
+; CHECK: call void @escape_alloc(ptr addrspace(10) %obj)
+; CHECK-NOT: @julia.typeof
+; CHECK-NEXT: ret ptr addrspace(10) %tag
+define ptr addrspace(10) @typeof_escaping_alloc(ptr %ptls, ptr addrspace(10) %tag) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) %tag)
+  call void @escape_alloc(ptr addrspace(10) %obj)
+  %type = call ptr addrspace(10) @julia.typeof(ptr addrspace(10) %obj)
+  ret ptr addrspace(10) %type
+}
+
+declare void @escape_alloc(ptr addrspace(10))
+
+declare ptr addrspace(10) @julia.typeof(ptr addrspace(10))
+
 
 ; CHECK-LABEL: @legal_int_types
-; CHECK: alloca [12 x i8]
-; CHECK-NOT: alloca i96
+; Test that allocations use i64 chunks (capped at 64 bits for backend compatibility)
+; A 12-byte allocation rounds up to 16 bytes, giving [2 x i64]
+; CHECK: alloca [2 x i64], align 16
 ; CHECK: call void @llvm.memset.p0.i64(ptr align 16 %var1,
 ; CHECK: ret void
 define void @legal_int_types() {
@@ -151,11 +169,10 @@ define void @lifetime_no_preserve_end(ptr noalias nocapture noundef nonnull sret
 
 
 ; CHECK-LABEL: @initializers
-; CHECK: alloca [1 x i8]
-; CHECK-DAG: alloca [2 x i8]
-; CHECK-DAG: alloca [3 x i8]
-; CHECK-DAG: call void @llvm.memset.p0.i64(ptr align 1 %var1,
-; CHECK-DAG: call void @llvm.memset.p0.i64(ptr align 4 %var7,
+; Small allocations (1, 2, 3 bytes) all round up to 8 bytes, giving i64
+; CHECK-DAG: alloca i64, align 16
+; CHECK-DAG: call void @llvm.memset.p0.i64(ptr align 16 %var1,
+; CHECK-DAG: call void @llvm.memset.p0.i64(ptr align 16 %var7,
 ; CHECK: ret void
 define void @initializers() {
   %pgcstack = call ptr @julia.get_pgcstack()
@@ -268,6 +285,182 @@ define swiftcc i64 @"atomicrmw"(ptr nonnull swiftself "gcstack" %0) #0 {
   ret i64 %19
 }
 
+; Test that an allocation used as the value operand of atomicrmw escapes
+; CHECK-LABEL: @atomicrmw_obj_val_escape
+; CHECK: call{{.*}}@julia.gc_alloc_obj
+; CHECK: ret void
+define void @atomicrmw_obj_val_escape(ptr addrspace(10) %holder) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) null, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %holder_derived = addrspacecast ptr addrspace(10) %holder to ptr addrspace(11)
+  %old = atomicrmw xchg ptr addrspace(11) %holder_derived, ptr addrspace(10) %v seq_cst, align 8, !tbaa !20
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that an objref field is not falsely marked as multiloc on first access
+; CHECK-LABEL: @objref_no_multiloc
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: ret ptr addrspace(10) %val
+define ptr addrspace(10) @objref_no_multiloc(ptr addrspace(10) %val) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %val, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %loaded = load ptr addrspace(10), ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret ptr addrspace(10) %loaded
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that an allocation with ref fields and an escaped address stays on the heap.
+; pointer_from_objref sets addrescaped; the ref store sets has_ref.
+; moveToStack with has_ref would create alloca T_prjlvalue[], causing the GC to
+; scan all slots as pointers, but non-ref data may be written through the escaped address.
+; CHECK-LABEL: @ref_with_addrescaped_no_stack
+; CHECK: call{{.*}}@julia.gc_alloc_obj
+; CHECK: ret void
+define void @ref_with_addrescaped_no_stack(ptr addrspace(10) %val) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %val, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %raw = call ptr @julia.pointer_from_objref(ptr addrspace(11) %v_derived)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that higher alignment from the original allocation is inherited
+; 8 bytes with 32-byte alignment uses i64 (element size capped at 64 bits)
+; CHECK-LABEL: @align_inherit
+; CHECK: alloca i64, align 32
+; CHECK: ret void
+define void @align_inherit() {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %ptls_i8 = bitcast ptr %ptls to ptr
+  %var1 = call align 32 ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls_i8, i64 8, ptr addrspace(10) @tag)
+  %var2 = addrspacecast ptr addrspace(10) %var1 to ptr addrspace(11)
+  %var3 = call ptr @julia.pointer_from_objref(ptr addrspace(11) %var2)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that 8-byte allocation uses i64 with GC alignment
+; CHECK-LABEL: @legal_int_i64
+; CHECK: alloca i64, align 16
+; CHECK: ret void
+define void @legal_int_i64() {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %ptls_i8 = bitcast ptr %ptls to ptr
+  %var1 = call ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls_i8, i64 8, ptr addrspace(10) @tag)
+  %var2 = addrspacecast ptr addrspace(10) %var1 to ptr addrspace(11)
+  %var3 = call ptr @julia.pointer_from_objref(ptr addrspace(11) %var2)
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that atomicrmw on a non-escaping ref field is lowered to load+store
+; CHECK-LABEL: @atomicrmw_ref_split
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK-NOT: atomicrmw
+; CHECK: ret ptr addrspace(10)
+define ptr addrspace(10) @atomicrmw_ref_split(ptr addrspace(10) %val) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) null, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %old = atomicrmw xchg ptr addrspace(11) %v_derived, ptr addrspace(10) %val seq_cst, align 8, !tbaa !20
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret ptr addrspace(10) %old
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that two disjoint objref fields (offsets 0 and 8) stay separate fields.
+; Regression test for the buggy version of AllocUseInfo::getField that would
+; merge these into a single multiloc=1 field and fail to promote the allocation
+; to an alloca.
+; CHECK-LABEL: @two_objref_fields_no_merge
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: ret ptr addrspace(10)
+define ptr addrspace(10) @two_objref_fields_no_merge(ptr addrspace(10) %a, ptr addrspace(10) %b) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %a, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %f1 = getelementptr inbounds i8, ptr addrspace(11) %v_derived, i64 8
+  store ptr addrspace(10) %b, ptr addrspace(11) %f1, align 8, !tbaa !20
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %l0 = load ptr addrspace(10), ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %l1 = load ptr addrspace(10), ptr addrspace(11) %f1, align 8, !tbaa !20
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret ptr addrspace(10) %l1
+}
+; CHECK-LABEL: }{{$}}
+
+; An object whose fields are all references, read at an unknown offset, is moved to the
+; stack whole. Its slots are cleared where it was allocated, every time, since the fields
+; it leaves undefined are otherwise only cleared when the GC lowers the allocation.
+; CHECK-LABEL: @refs_unknown_offset
+; CHECK: %v = alloca ptr addrspace(10), i64 2, align 16
+; CHECK: loop:
+; CHECK: call void @llvm.lifetime.start.p0({{.*}}ptr %v)
+; CHECK-NEXT: call void @llvm.memset.p0.i64(ptr align 16 %v, i8 0, i64 16, i1 false)
+; CHECK: load atomic ptr addrspace(10), ptr %fld unordered, align 8
+; CHECK-LABEL: }{{$}}
+define void @refs_unknown_offset(i64 %i) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  br label %loop
+loop:
+  %k = phi i64 [ 0, %top ], [ %k1, %loop ]
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0, i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %fld = getelementptr [8 x i8], ptr addrspace(11) %v_derived, i64 %i
+  %ref = load atomic ptr addrspace(10), ptr addrspace(11) %fld unordered, align 8
+  call void @escape_alloc(ptr addrspace(10) %ref)
+  %k1 = add i64 %k, 1
+  %done = icmp eq i64 %k1, 2
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; Unless the allocation is marked uninitialized (all fields are stored right after it).
+; CHECK-LABEL: @refs_unknown_offset_uninitialized
+; CHECK: %v = alloca ptr addrspace(10), i64 2, align 16
+; CHECK-NOT: @llvm.memset
+; CHECK: load atomic ptr addrspace(10), ptr %fld unordered, align 8
+; CHECK-NOT: @llvm.memset
+; CHECK-LABEL: }{{$}}
+define void @refs_unknown_offset_uninitialized(i64 %i, ptr addrspace(10) %a, ptr addrspace(10) %b) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 0, i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic ptr addrspace(10) %a, ptr addrspace(11) %v_derived release, align 8
+  %f1 = getelementptr inbounds i8, ptr addrspace(11) %v_derived, i64 8
+  store atomic ptr addrspace(10) %b, ptr addrspace(11) %f1 release, align 8
+  %fld = getelementptr [8 x i8], ptr addrspace(11) %v_derived, i64 %i
+  %ref = load atomic ptr addrspace(10), ptr addrspace(11) %fld unordered, align 8
+  call void @escape_alloc(ptr addrspace(10) %ref)
+  ret void
+}
+
 declare ptr @julia.ptls_states()
 
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
@@ -344,3 +537,43 @@ attributes #8 = { nounwind willreturn memory(inaccessiblemem: readwrite) }
 !25 = !{!26, !26, i64 0}
 !26 = !{!"jtbaa_mutab", !21, i64 0}
 
+
+; Eliminating a child allocation must preserve the barrier for other written fields.
+declare void @julia.field_write_barrier.p11(ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...)
+declare void @julia.object_write_barrier(ptr addrspace(10), ...)
+
+; CHECK-LABEL: @field_barrier_elided_child(
+; CHECK-NOT: call {{.*}}@julia.gc_alloc_obj
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) null, ptr addrspace(11) %slot2, ptr addrspace(10) %child)
+; CHECK-NEXT: store ptr addrspace(10) %child, ptr addrspace(11) %slot2
+; CHECK-NEXT: ret void
+define void @field_barrier_elided_child(ptr %ptls, ptr addrspace(10) %parent, ptr addrspace(10) %child) {
+  %tmp = call ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  %slot2 = getelementptr i8, ptr addrspace(11) %slot, i64 8
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %tmp, ptr addrspace(11) %slot2, ptr addrspace(10) %child)
+  store ptr addrspace(10) %child, ptr addrspace(11) %slot2
+  ret void
+}
+
+; CHECK-LABEL: @object_barrier_elided_child(
+; CHECK-NOT: call {{.*}}@julia.gc_alloc_obj
+; CHECK: call void {{.*}}@julia.object_write_barrier(ptr addrspace(10) %parent, ptr addrspace(10) null, ptr addrspace(10) %child)
+; CHECK-NEXT: store ptr addrspace(10) %child, ptr addrspace(10) %parent
+; CHECK-NEXT: ret void
+define void @object_barrier_elided_child(ptr %ptls, ptr addrspace(10) %parent, ptr addrspace(10) %child) {
+  %tmp = call ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %parent, ptr addrspace(10) %tmp, ptr addrspace(10) %child)
+  store ptr addrspace(10) %child, ptr addrspace(10) %parent
+  ret void
+}
+
+; CHECK-LABEL: @field_barrier_elided_parent(
+; CHECK-NEXT: ret void
+define void @field_barrier_elided_parent(ptr %ptls, ptr addrspace(10) %child) {
+  %parent = call ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  store ptr addrspace(10) %child, ptr addrspace(11) %slot
+  ret void
+}

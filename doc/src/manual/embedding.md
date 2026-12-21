@@ -6,8 +6,9 @@ calling Julia functions from C code. This can be used to integrate Julia code in
 C/C++ project, without the need to rewrite everything in C/C++. Julia has a C API to make
 this possible. As almost all programming languages have some way to call C functions, the
 Julia C API can also be used to build further language bridges (e.g. calling Julia from
-Python, Rust or C#). Even though Rust and C++ can use the C embedding API directly, both
-have packages helping with it, for C++ [Jluna](https://github.com/Clemapfel/jluna) is useful.
+Python, Rust or C#). Even though C++ can use the C embedding API directly, libraries that
+provide a more convenient API, like [Jluna](https://github.com/Clemapfel/jluna), are available.
+For Rust, the [jlrs](https://github.com/Taaitaaiger/jlrs) crate provides bindings to the C API.
 
 ## High-Level Embedding
 
@@ -48,7 +49,7 @@ gcc -o test -fPIC -I$JULIA_DIR/include/julia -L$JULIA_DIR/lib -Wl,-rpath,$JULIA_
 ```
 
 Alternatively, look at the `embedding.c` program in the Julia source tree in the `test/embedding/` folder.
-The file `cli/loader_exe.c` program is another simple example of how to set `jl_options` options while
+The `cli/loader_exe.c` program is another simple example of how to set `jl_options` options while
 linking against `libjulia`.
 
 The first thing that must be done before calling any other Julia C function is to
@@ -113,7 +114,7 @@ Usage: julia-config [--cflags|--ldflags|--ldlibs]
 
 If the above example source is saved in the file `embed_example.c`, then the following
 command will compile it into an executable program on Linux and Windows (MSYS2 environment).
-On macOS, substitute `clang` for `gcc`.:
+On macOS, substitute `clang` for `gcc`:
 
 ```
 /usr/local/julia/share/julia/julia-config.jl --cflags --ldflags --ldlibs | xargs gcc embed_example.c
@@ -145,8 +146,8 @@ Now the build command is simply `make`.
 If the `JULIA_DIR` environment variable hasn't been setup, add it using the System panel before
 starting Visual Studio. The `bin` folder under JULIA_DIR should be on the system PATH.
 
-We start by opening Visual Studio and creating a new Console Application project. Open the
-'stdafx.h' header file, and add the following lines at the end:
+We start by opening Visual Studio and creating a new Console Application project. Add the following
+line at the top of the project's main source file (e.g. `MyApp.cpp`):
 
 ```c
 #include <julia.h>
@@ -177,12 +178,17 @@ The next step is to set up the project to find the Julia include files and the l
 know whether the Julia installation is 32- or 64-bit. Remove any platform configuration that doesn't correspond
 to the Julia installation before proceeding.
 
-Using the project Properties dialog, go to `C/C++` | `General` and add `$(JULIA_DIR)\include\julia\` to the
-Additional Include Directories property. Then, go to the `Linker` | `General` section and add `$(JULIA_DIR)\lib`
-to the Additional Library Directories property. Finally, under `Linker` | `Input`, add `libjulia.dll.a;libopenlibm.dll.a;`
-to the list of libraries.
+In the project Properties dialog, select `All Configurations` and the platform that matches the Julia
+installation. Go to `C/C++` | `General` and add `$(JULIA_DIR)\include\julia\` to the Additional Include
+Directories property. Then, go to the `Linker` | `General` section and add
+`$(JULIA_DIR)\lib;$(JULIA_DIR)\lib\julia` to the Additional Library Directories property. Finally, under
+`Linker` | `Input`, add `libjulia.dll.a;` to the list of libraries.
 
 At this point, the project should build and run.
+
+!!! compat "Julia 1.13"
+    MSVC can include `julia.h` as of Julia 1.13. On older versions, add `#define __attribute__(x)`
+    before the include.
 
 ## Converting Types
 
@@ -275,7 +281,7 @@ but allocation might also happen at any point in running Julia code.
 When writing code that embeds Julia, it is generally safe to use `jl_value_t*` values in between `jl_...` calls
 (as GC will only get triggered by those calls). But in order to make sure that values can survive
 `jl_...` calls, we have to tell Julia that we still hold a reference to Julia
-[root](https://www.cs.purdue.edu/homes/hosking/690M/p611-fenichel.pdf) values, a process
+[root](https://doi.org/10.1145/363269.363280) values, a process
 called "GC rooting". Rooting a value will ensure that the garbage collector does not accidentally
 identify this value as unused and free the memory backing that value. This can be done using the
 `JL_GC_PUSH` macros:
@@ -420,29 +426,45 @@ jl_checked_assignment(bp, mod, var, val);
 
 The garbage collector also operates under the assumption that it is aware of every
 older-generation object pointing to a younger-generation one. Any time a pointer is updated
-breaking that assumption, it must be signaled to the collector with the `jl_gc_wb` (write
-barrier) function like so:
+breaking that assumption, it must be signaled to the collector with a write barrier.
+
+Prefer the `jl_gc_write` macro, which performs the barrier and the store together, in the
+correct order:
 
 ```c
 jl_value_t *parent = some_old_value, *child = some_young_value;
-((some_specific_type*)parent)->field = child;
-jl_gc_wb(parent, child);
+jl_gc_write(parent, ((some_specific_type*)parent)->field, jl_value_t, child);
+jl_gc_write_atomic(parent, ((some_specific_type*)parent)->atomic_field, jl_value_t, child, release);
 ```
 
-It is in general impossible to predict which values will be old at runtime, so the write
-barrier must be inserted after all explicit stores. One notable exception is if the `parent`
+`type` is the pointed-to type of the field; the atomic variant takes the memory ordering
+(`relaxed` or `release`) last.
+
+Use the underlying `jl_gc_wb` (write barrier) function directly only when the update is not a
+single assignment — a compare-and-swap, a bulk copy over several fields, or a destination
+that is not a plain lvalue. It must be issued **before** the store, because a collector may
+need to read the reference the store is about to displace:
+
+```c
+jl_value_t *parent = some_old_value, *child = some_young_value;
+jl_gc_wb(parent, &((some_specific_type*)parent)->field, child);
+((some_specific_type*)parent)->field = child;
+```
+
+It is in general impossible to predict which values will be old at runtime, so a write
+barrier is needed for all explicit stores. One notable exception is if the `parent`
 object has just been allocated and no garbage collection has run since then. Note that most
 `jl_...` functions can sometimes invoke garbage collection.
 
-The write barrier is also necessary for arrays of pointers when updating their data directly.
+A write barrier is also necessary for arrays of pointers when updating their data directly.
 Calling `jl_array_ptr_set` is usually much preferred. But direct updates can be done. For example:
 
 ```c
 jl_array_t *some_array = ...; // e.g. a Vector{Any}
 void **data = jl_array_data(some_array, void*);
 jl_value_t *some_value = ...;
+jl_gc_wb(jl_array_owner(some_array), &data[0], some_value);
 data[0] = some_value;
-jl_gc_wb(jl_array_owner(some_array), some_value);
 ```
 
 ### Controlling the Garbage Collector
