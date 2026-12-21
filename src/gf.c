@@ -2116,6 +2116,17 @@ struct matches_env {
     jl_value_t *shadowed;
     jl_typemap_entry_t *replaced;
     size_t image; // the image an entry filter may restrict to, or -1
+    int want_subtypes; // collect `subtypes`
+    jl_array_t *subtypes; // the SCAN_* bits of each method added to `shadowed`, as boxed UInt8s
+};
+
+// What the scan for the methods intersecting a new signature finds out about the
+// subtyping of the two signatures, for each method it adds to `shadowed`: whether the
+// new signature is a subtype of the old one, and then whether the old one is a subtype
+// of the new one too.
+enum {
+    SCAN_NEW_SUBTYPE = 1, // new <: old
+    SCAN_OLD_SUBTYPE = 2, // old <: new, known when SCAN_NEW_SUBTYPE is
 };
 
 static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0) JL_CANSAFEPOINT
@@ -2127,15 +2138,24 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     //assert(jl_atomic_load_relaxed(&oldentry->max_world) != jl_atomic_load_relaxed(&closure->newentry->min_world) && "method cannot be added at the same time as method deleted");
     assert((jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0));
     // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
-    if (closure->match.issubty // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
-        && jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
-        if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
-            closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
+    uint8_t subtypes = 0;
+    if (closure->match.issubty) { // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
+        subtypes = SCAN_NEW_SUBTYPE;
+        if (jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
+            subtypes |= SCAN_OLD_SUBTYPE;
+            if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
+                closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
+        }
     }
     if (closure->shadowed == NULL)
         closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
     // Record every intersecting method so the interference relation is complete.
     jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldmethod);
+    if (closure->want_subtypes) {
+        if (closure->subtypes == NULL)
+            closure->subtypes = jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push(closure->subtypes, jl_box_uint8(subtypes));
+    }
     typemap_bottom_search(oldentry, &closure->match);
     return 1;
 }
@@ -2160,7 +2180,7 @@ static int intersect_entry_uncovered(jl_typemap_entry_t *ml, struct typemap_inte
 }
 
 static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection_visitor_fptr visitor, jl_typemap_entry_t *entry,
-        jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed) JL_CANSAFEPOINT
+        jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     jl_tupletype_t *type = entry->sig;
     jl_value_t *va = sig_vararg_type((jl_value_t*)type);
@@ -2169,24 +2189,28 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
             /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
             /* .emptiness_only = */ 1,
             /* .entry_filter = */ image == (size_t)-1 ? NULL : intersect_entry_uncovered},
-        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, image};
-    JL_GC_PUSH3(&env.match.env, &env.match.ti, &env.shadowed);
+        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, image,
+        /* .want_subtypes = */ subtypes != NULL, /* .subtypes = */ NULL};
+    JL_GC_PUSH4(&env.match.env, &env.match.ti, &env.shadowed, &env.subtypes);
     jl_typemap_intersection_visitor(defs, 0, &env.match);
     env.match.env = NULL;
     env.match.ti = NULL;
     if (replaced)
         *replaced = env.replaced;
+    if (subtypes)
+        *subtypes = env.subtypes;
     JL_GC_POP();
     return env.shadowed;
 }
 
 // the methods intersecting `newentry` in `world`, appended to `shadowed` (or a new
 // array), with the method of equal signature it replaces in `*replaced`; given an
-// `image` (not -1), only the methods of images outside its dependencies
-static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed) JL_CANSAFEPOINT
+// `image` (not -1), only the methods of images outside its dependencies. For each method
+// appended, its SCAN_* bits are in `*subtypes` (NULL if none was).
+static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     // search for all intersecting methods active in the previous world, to determine the changes needed to be made for the next world
-    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, image, shadowed);
+    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, image, shadowed, subtypes);
 }
 
 void print_func_loc(JL_STREAM *s, jl_method_t *m)
@@ -3867,15 +3891,19 @@ static void invalidate_method_dispatch(struct activate_env *env, jl_method_t *m,
 // interference set, `interferences` extended.
 static jl_genericmemory_t *activate_against_methods(struct activate_env *env, jl_method_t *method, jl_value_t *type,
                                                      jl_method_t *const *d, size_t n, char *morespec, char *ambigs, size_t nknown,
-                                                     jl_genericmemory_t *interferences, jl_array_t *oldmi, jl_array_t *newrecord) JL_CANSAFEPOINT
+                                                     jl_array_t *subtypes, jl_genericmemory_t *interferences, jl_array_t *oldmi,
+                                                     jl_array_t *newrecord) JL_CANSAFEPOINT
 {
     JL_GC_PUSH1(&interferences);
     size_t j;
     // Compute the morespec and ambig values not given upfront: is old m more specific than
     // the new method, and if not, is there an ambiguity between them (neither is more specific)?
+    // The scan that found m has tested whether the new signature is a subtype of m's.
     for (j = nknown; j < n; j++) {
+        uint8_t sub = jl_unbox_uint8(jl_array_ptr_ref(subtypes, j - nknown));
         int newmore;
-        morespec[j] = (char)jl_type_morespecific_both(d[j]->sig, type, &newmore);
+        morespec[j] = (char)jl_type_morespecific_both(d[j]->sig, type, (sub & SCAN_NEW_SUBTYPE) != 0,
+                (sub & SCAN_NEW_SUBTYPE) ? (sub & SCAN_OLD_SUBTYPE) != 0 : -1, &newmore);
         ambigs[j] = !morespec[j] && !newmore;
     }
     // `d` has no duplicates, so a duplicate key can only be one of the entries
@@ -3960,7 +3988,7 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     jl_method_t *method = deleted->func.method;
     jl_value_t *type = method->sig;
     jl_array_t *shadowed = (jl_array_t*)intersect_matches(jl_atomic_load_relaxed(&jl_method_get_table(method)->defs),
-            collect_intersect_visitor, deleted, NULL, max_world, (size_t)-1, NULL);
+            collect_intersect_visitor, deleted, NULL, max_world, (size_t)-1, NULL, NULL);
     if (shadowed == NULL)
         return 0;
     struct spec_filter filter;
@@ -4006,7 +4034,8 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     jl_value_t *isect2 = NULL;
     jl_genericmemory_t *interferences = NULL;
     jl_array_t *newrecord = NULL; // the record being made, when recording
-    JL_GC_PUSH8(&newentry, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord);
+    jl_array_t *subtypes = NULL; // the SCAN_* bits of the methods the scan appends to `oldvalue`
+    JL_GC_PUSH9(&newentry, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &newrecord, &subtypes);
     newentry = jl_typemap_alloc((jl_tupletype_t*)type, jl_emptysvec, (jl_value_t*)method, world, ~(size_t)0);
     // only a method of no image can be saved with its record (as an extext method of
     // the image being generated); an image's method is replayed or scanned, not recorded
@@ -4059,7 +4088,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         // no other image has a method on these typenames, so the scan would find nothing
     }
     else {
-        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? image : (size_t)-1, oldvalue);
+        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? image : (size_t)-1, oldvalue, &subtypes);
     }
     recording = recording && !replaying && replaced == NULL;
     jl_method_t *const *d;
@@ -4160,7 +4189,8 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
             morespec[j] = j >= nrec;
             ambigs[j] = j < nrec && has_key(interferences, (jl_value_t*)d[j]);
         }
-        interferences = activate_against_methods(&env, method, type, d, n, morespec, ambigs, rn, interferences, oldmi, newrecord);
+        assert(subtypes == NULL ? n == rn : jl_array_nrows(subtypes) == n - rn);
+        interferences = activate_against_methods(&env, method, type, d, n, morespec, ambigs, rn, subtypes, interferences, oldmi, newrecord);
     }
 
     // the method joins the contributors of its typenames as it is activated

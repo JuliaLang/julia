@@ -7336,12 +7336,19 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, 
     else {
         subtype_ba = 3;
     }
-    // finally, do full subtyping for any inconclusive test
+#ifdef NDEBUG
+    if (subtype_ab == 1 && subtype_ba == 1)
+        return 1;
+#endif
+    // finally, do full subtyping for any inconclusive test, of `a` and `b` wrapped in the
+    // variables of `env` (none occurs in a type whose count of missing wraps is 0)
     JL_GC_PUSH2(&a, &b);
     jl_typeenv_t *env2 = env;
     while (env2 != NULL) {
-        a = jl_type_unionall(env2->var, a);
-        b = jl_type_unionall(env2->var, b);
+        if (wrapa)
+            a = jl_type_unionall(env2->var, a);
+        if (wrapb)
+            b = jl_type_unionall(env2->var, b);
         env2 = env2->prev;
     }
     // with assertions, every obvious answer is still checked, but a test whose answer
@@ -7408,11 +7415,13 @@ static int sub_msp(jl_value_t *x, jl_value_t *y, jl_value_t *y0, jl_typeenv_t *e
     else {
         obvious_sub = 3;
     }
+    // wrap `x` and `y` in the variables of `env` (none occurs in a type whose count of
+    // missing wraps is 0)
     JL_GC_PUSH2(&x, &y);
     while (env != NULL) {
-        if (jl_is_type(x) || jl_is_typevar(x))
+        if (wrapx && (jl_is_type(x) || jl_is_typevar(x)))
             x = jl_type_unionall(env->var, x);
-        if (jl_is_type(y) || jl_is_typevar(y))
+        if (wrapy && (jl_is_type(y) || jl_is_typevar(y)))
             y = jl_type_unionall(env->var, y);
         env = env->prev;
     }
@@ -8069,8 +8078,9 @@ JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b)
 
 // `jl_type_morespecific(a, b)`, and in `*ba`, when that is false, `jl_type_morespecific(b, a)`
 // (else 0: specificity is antisymmetric). The same answers as those two calls, but the
-// subtype tests they would both make are made once.
-int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int *ba)
+// subtype tests they would both make are made once, and not at all when the caller
+// knows the answer: `sub_ba` is whether `b <: a`, and `sub_ab` whether `a <: b`, or -1.
+int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int sub_ba, int sub_ab, int *ba)
 {
     *ba = 0;
     if (obviously_disjoint(a, b, 1)) {
@@ -8079,12 +8089,16 @@ int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int *ba)
     }
     if (jl_has_free_typevars(a) || jl_has_free_typevars(b))
         return 0; // both directions
-    if (jl_subtype(b, a)) {
+    if (sub_ba < 0)
+        sub_ba = jl_subtype(b, a);
+    if (sub_ba) {
         // `jl_type_morespecific(b, a)` would test `a <: b` next, then return 1
-        *ba = !obviously_disjoint(b, a, 1) && !jl_subtype(a, b);
+        *ba = !obviously_disjoint(b, a, 1) && !(sub_ab < 0 ? jl_subtype(a, b) : sub_ab);
         return 0;
     }
-    if (jl_subtype(a, b))
+    if (sub_ab < 0)
+        sub_ab = jl_subtype(a, b);
+    if (sub_ab)
         return 1;
     // neither is a subtype of the other: the two walks share a memo
     msp_memo_t memo;
