@@ -170,17 +170,31 @@ void classifyType(Classification& accum, jl_datatype_t *dt, uint64_t offset) con
             if (jl_field_size(dt, i) == 0)
                 continue;
             jl_value_t *ty = jl_field_type(dt, i);
+            uint64_t fieldoffset = offset + jl_field_offset(dt, i);
             if (jl_field_isptr(dt, i))
                 ty = (jl_value_t*)jl_voidpointer_type;
             else if (!jl_is_datatype(ty)) { // inline union
-                accum.addField(offset, Memory);
+                classifyUnion(accum, ty, fieldoffset);
+                accum.addField(fieldoffset + jl_field_size(dt, i) - 1, Integer); // selector byte
                 continue;
             }
-            classifyType(accum, (jl_datatype_t*)ty, offset + jl_field_offset(dt, i));
+            classifyType(accum, (jl_datatype_t*)ty, fieldoffset);
         }
     }
     else {
         accum.addField(offset, Memory);
+    }
+}
+
+void classifyUnion(Classification& accum, jl_value_t *ty, uint64_t offset) const JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(ty)) {
+        classifyUnion(accum, ((jl_uniontype_t*)ty)->a, offset);
+        classifyUnion(accum, ((jl_uniontype_t*)ty)->b, offset);
+    }
+    else {
+        assert(jl_is_datatype(ty) && jl_is_pointerfree(ty));
+        classifyType(accum, (jl_datatype_t*)ty, offset);
     }
 }
 

@@ -1607,6 +1607,7 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
     let su = ABI_SU(abi_val(Float64, 7), Int32(-123456)), sa = ABI_SA(abi_val(Float64, 8), abi_cb_got)
         @test ccall((:test_abi_union, libccalltest), Float64, (ABI_SU,), su) === su.x
         @test unsafe_load(abi_buf_ptr(Float64)) === su.x
+        @test unsafe_load(Ptr{Int32}(abi_buf_ptr(Float64) + fieldoffset(ABI_SU, 2))) === su.y
         @test ccall((:test_abi_boxed, libccalltest), Float64, (ABI_SA,), sa) === sa.x
         @test abi_probe().s1 === Int64(pointer_from_objref(sa.y))
     end
@@ -1930,6 +1931,25 @@ let ptr = @cfunction(identity, Base.RefValue{NonBits46786}, (Base.RefValue{NonBi
     @test obj1 !== obj2
     @test obj1.x === obj2.x
 end
+
+# the above only round-trip through Julia's own @cfunction wrappers, so also check
+# that structs with inline union fields follow the platform C ABI.
+# (if they do not, the results can have an invalid union selector byte, which `show`
+# can crash on, so the comparisons are wrapped to keep @test from printing them)
+let obj = NonBits46786((0x01,0x02,0x03))
+    @test (ccall((:test_union_field4, libccalltest), NonBits46786, (NonBits46786,), obj) ===
+           NonBits46786((0x02,0x02,0x03)))::Bool
+    @test (ccall((:test_union_field4, libccalltest), NonBits46786, (NonBits46786,), NonBits46786(Int16(7))) ===
+           NonBits46786(Int16(8)))::Bool
+    cb = @cfunction(x -> NonBits46786(reverse(x.x::NTuple{3,UInt8})), NonBits46786, (NonBits46786,))
+    @test (ccall((:test_union_field4_cb, libccalltest), NonBits46786, (Ptr{Cvoid}, NonBits46786), cb, obj) ===
+           NonBits46786((0x03,0x02,0x01)))::Bool
+end
+struct UnionFieldF64
+    x::Union{Float64,Nothing}
+end
+@test (ccall((:test_union_field_f64, libccalltest), UnionFieldF64, (UnionFieldF64,), UnionFieldF64(1.5)) ===
+       UnionFieldF64(3.0))::Bool
 
 mutable struct MutNonBits46786
     x::Union{Int16,NTuple{3,UInt8}}

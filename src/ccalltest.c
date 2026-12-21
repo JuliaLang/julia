@@ -1217,3 +1217,33 @@ DLLEXPORT int abi_probe_float16 = 0;
 
 // global variable for cglobal testing
 DLLEXPORT const int global_var = 1;
+
+// Structs with an inline isbits-Union field, passed by value. The C side mirrors
+// Julia's layout: the union payload followed by the UInt8 selector byte.
+
+// struct NonBits46786; x::Union{Int16,NTuple{3,UInt8}}; end (size 4)
+typedef struct {
+    uint8_t payload[3];
+    uint8_t sel;
+} union_field4_t;
+
+DLLEXPORT union_field4_t test_union_field4(union_field4_t a) {
+    a.payload[0] += 1;
+    return a;
+}
+
+DLLEXPORT union_field4_t test_union_field4_cb(union_field4_t (*f)(union_field4_t), union_field4_t a) {
+    return f(a);
+}
+
+// struct UnionFieldF64; x::Union{Float64,Nothing}; end (size 16)
+// (the payload is a C union, since e.g. RISC-V never passes unions in FP registers)
+typedef struct {
+    union { double d; } payload;
+    uint8_t sel;
+} union_field_f64_t;
+
+DLLEXPORT union_field_f64_t test_union_field_f64(union_field_f64_t a) {
+    a.payload.d *= 2;
+    return a;
+}
