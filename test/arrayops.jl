@@ -3594,3 +3594,25 @@ end
     @test parent(ref) === mem
     @test Base.memoryindex(ref) === 8
 end
+
+@testset "array arithmetic specializes on the operator (#65904)" begin
+    x = [1.0, 2.0]
+    v = view([1.0, 2.0, 3.0, 4.0], 3:4)
+    add(a, b) = a + b
+    sub(a, b) = a - b
+    mul(a, b) = a * b
+    div(a, b) = a / b
+    bcast(a, b) = a .+ b
+    @test add(x, v) == [4.0, 6.0]
+    @test sub(x, v) == [-2.0, -2.0]
+    @test mul(2.0, v) == [6.0, 8.0]
+    @test div(v, 2.0) == [1.5, 2.0]
+    @test add(x, x) == [2.0, 4.0]
+    bcast(x, v)
+    nalloc = @allocated bcast(x, v)
+    for (f, a, b) in ((add, x, v), (add, v, x), (sub, x, v), (mul, 2.0, v), (div, v, 2.0),
+                      (add, x, x), (mul, 2.0, x), (div, x, 2.0))
+        f(a, b)
+        @test (@allocated f(a, b)) <= nalloc
+    end
+end
