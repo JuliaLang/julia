@@ -952,3 +952,19 @@ const cases = Any[
     end
 end
 end
+
+# A new method on `Type{T}` with `T` bounded by an unrelated type meets a specialization on
+# `Type{S}` (`S` bounded likewise) only at the calls that pass `Union{}`, which a method for
+# those calls takes, and so changes none of its calls, unlike a method that takes some.
+struct BottomCoverA end
+struct BottomCoverB end
+bottomcover_f(::Type{T}, x) where {T} = 1
+bottomcover_f(::Type{Union{}}, @nospecialize(x)) = 0
+bottomcover_g(v) = bottomcover_f(v[1], 1)
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 1
+bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverA} = 2
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 1
+@test bottomcover_g(Type{<:BottomCoverA}[BottomCoverA]) === 2
+bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverB} = 3
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 3
+@test bottomcover_f(Union{}, 1) === 0

@@ -3123,6 +3123,126 @@ FORCE_INLINE int spec_filter_rejects(const struct spec_filter *f, jl_value_t *sp
     return 0;
 }
 
+// Calls that pass `Union{}` (an argument of type `Type{Union{}}`) are dispatched to the
+// methods of a function written for them, such as `convert(::Type{Union{}}, _...)`, which
+// are more specific than any other method on them. A new signature with a `Type{T}`
+// parameter (`T <: X`) often meets another signature (a specialization, or a missing
+// backedge) only at such calls: where the other has a `Type{S}` (`S <: Y`) with `X` and
+// `Y` of unrelated names (neither among the other's supertypes, so that only `Union{}` is
+// below both). Their intersection then lies within such a method, if the intersecting
+// methods hold one, and the new method changes no dispatch there; whatever that
+// intersection is, which can cost far more to compute than to tell.
+#define BOTTOM_COVER_MAXPOS 8
+struct bottom_cover {
+    int state; // 0: not computed yet; 1: computed
+    uint8_t mask; // the positions at which a method covers the `Union{}` calls
+    jl_datatype_t *bound[BOTTOM_COVER_MAXPOS]; // `X` at those positions
+};
+
+// For a parameter `Type{T}` with `T` (or the upper bound of the typevar `T`) a `DataType`
+// other than `Any` and outside `AnyType`, that `DataType`; else NULL.
+static jl_datatype_t *bottom_cover_bound(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    if (!jl_is_some_Type(t))
+        return NULL;
+    t = spec_filter_unwrap(jl_some_Type_T(t));
+    return spec_filter_ordinary(t) ? (jl_datatype_t*)t : NULL;
+}
+
+// The position, among the bits of `candidates`, of the one `Type{Union{}}` parameter of the
+// method signature `sig` when `sig` matches every call of the tuple type `tt` that passes
+// `Union{}` there (it has `Any` everywhere else but in the function's position, where it
+// has what `tt` has), else 0.
+static size_t bottom_cover_pos(jl_value_t *sig, jl_datatype_t *tt, unsigned candidates) JL_NOTSAFEPOINT
+{
+    if (!jl_is_datatype(sig))
+        return 0; // a signature with typevars
+    jl_datatype_t *s = (jl_datatype_t*)sig;
+    size_t nt = jl_nparams(tt), ns = jl_nparams(s);
+    if (nt == 0 || ns == 0)
+        return 0;
+    int tva = jl_is_vararg(jl_tparam(tt, nt - 1));
+    int sva = jl_is_vararg(jl_tparam(s, ns - 1));
+    size_t sfixed = sva ? ns - 1 : ns;
+    if (sva) {
+        jl_value_t *va = jl_tparam(s, ns - 1);
+        if (jl_unwrap_vararg(va) != (jl_value_t*)jl_any_type || jl_unwrap_vararg_num(va) != NULL)
+            return 0;
+    }
+    // every number of arguments of the calls of `tt` is one that `s` takes
+    if (tva ? !sva || sfixed > nt - 1 : (sva ? sfixed > nt : sfixed != nt))
+        return 0;
+    jl_value_t *f = jl_tparam(s, 0);
+    if (f != (jl_value_t*)jl_any_type && !jl_egal(f, jl_tparam(tt, 0)))
+        return 0;
+    size_t pos = 0;
+    for (size_t i = 1; i < sfixed; i++) {
+        jl_value_t *x = jl_tparam(s, i);
+        if (x == (jl_value_t*)jl_any_type)
+            continue;
+        if (pos == 0 && i < BOTTOM_COVER_MAXPOS && ((candidates >> i) & 1) &&
+                !jl_is_typevar(x) && !jl_is_uniontype(x) && jl_is_typeofbottom_param(x)) {
+            pos = i;
+            continue;
+        }
+        return 0;
+    }
+    return pos;
+}
+
+// Fill `bc` for the new signature `type` and its intersecting methods `d`: a method
+// counts that is more specific than `type`, as `morespec` tells, or, without `morespec`,
+// one that `type` is not more specific than.
+static void bottom_cover_init(struct bottom_cover *bc, jl_value_t *type, jl_method_t *const *d, size_t n,
+                              const char *morespec) JL_CANSAFEPOINT
+{
+    bc->state = 1;
+    bc->mask = 0;
+    jl_value_t *tt = jl_unwrap_unionall(type);
+    if (n == 0 || !jl_is_datatype(tt))
+        return;
+    size_t nt = jl_nparams((jl_datatype_t*)tt);
+    unsigned candidates = 0;
+    for (size_t p = 1; p < nt && p < BOTTOM_COVER_MAXPOS; p++) {
+        jl_datatype_t *b = bottom_cover_bound(jl_tparam(tt, p));
+        bc->bound[p] = b;
+        if (b != NULL)
+            candidates |= 1u << p;
+    }
+    if (candidates == 0)
+        return;
+    for (size_t k = 0; k < n && bc->mask != candidates; k++) {
+        if (morespec != NULL && !morespec[k])
+            continue;
+        size_t p = bottom_cover_pos(d[k]->sig, (jl_datatype_t*)tt, candidates & ~bc->mask);
+        if (p == 0)
+            continue;
+        if (morespec == NULL && jl_type_morespecific(type, d[k]->sig))
+            continue;
+        bc->mask |= 1u << p;
+    }
+}
+
+// Whether every call that both `type` (whose cover `bc` is) and `other` match passes
+// `Union{}` at a position where a method covers those calls.
+static int bottom_cover_covers(const struct bottom_cover *bc, jl_value_t *other) JL_NOTSAFEPOINT
+{
+    jl_value_t *ot = jl_unwrap_unionall(other);
+    if (!jl_is_datatype(ot) || ((jl_datatype_t*)ot)->name != jl_tuple_typename)
+        return 0;
+    size_t no = jl_nparams((jl_datatype_t*)ot);
+    for (size_t p = 1; p < no && p < BOTTOM_COVER_MAXPOS; p++) {
+        if (!((bc->mask >> p) & 1))
+            continue;
+        jl_datatype_t *y = bottom_cover_bound(jl_tparam(ot, p));
+        jl_datatype_t *x = bc->bound[p];
+        if (y != NULL && !spec_filter_has_supername(x, y->name) && !spec_filter_has_supername(y, x->name))
+            return 1;
+    }
+    return 0;
+}
+
 struct _typename_invalidate_backedge {
     jl_value_t *type;
     jl_value_t **isect;
@@ -3132,7 +3252,21 @@ struct _typename_invalidate_backedge {
     size_t max_world;
     int invalidated;
     const struct spec_filter *filter; // of `type`
+    struct bottom_cover bottom; // of `type`, by the methods of `d` it is not more specific than
 };
+
+// Whether the intersection of the new signature with the missing backedge `sig` lies
+// within a method it is not more specific than.
+static int backedge_bottom_covered(struct _typename_invalidate_backedge *env, jl_value_t *sig) JL_CANSAFEPOINT
+{
+    if (env->n == 0)
+        return 0;
+    if (!env->bottom.state)
+        bottom_cover_init(&env->bottom, env->type, env->d, env->n, NULL);
+    if (!env->bottom.mask || !bottom_cover_covers(&env->bottom, sig))
+        return 0;
+    return 1;
+}
 
 static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *env0) JL_CANSAFEPOINT
 {
@@ -3154,8 +3288,14 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
         JL_GC_PROMISE_ROOTED(backedgetyp);
         JL_GC_PROMISE_ROOTED(callers);
         int missing = 0;
-        if (!spec_filter_rejects(env->filter, backedgetyp) &&
-            jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2)) {
+        if (spec_filter_rejects(env->filter, backedgetyp)) {
+            // no intersection
+        }
+        else if (backedge_bottom_covered(env, backedgetyp)) {
+            // the intersection lies within a method the new one is not more specific than,
+            // which makes the edge not missing (see below)
+        }
+        else if (jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2)) {
             // See if the intersection was actually already fully
             // covered, but that the new method is ambiguous.
             //  -> no previous method: now there is one, need to update the missing edge
@@ -3828,6 +3968,7 @@ struct activate_env {
     int invalidated;
     const char *why; // the `_jl_debug_method_invalidation` tag
     const struct spec_filter *filter; // of the new or deleted signature
+    struct bottom_cover bottom; // of the new signature, by the intersecting methods more specific than it
 };
 
 // The specializations of `m`: `*specs` receives `m->specializations`, which keeps
@@ -3874,6 +4015,16 @@ static NOINLINE void invalidate_specialization_dispatch(struct activate_env *env
                                                         jl_method_t *const *d, size_t n, char ambig, char *morespec,
                                                         jl_array_t *oldmi) JL_CANSAFEPOINT
 {
+    if (n > 0 && morespec != NULL) {
+        if (!env->bottom.state)
+            bottom_cover_init(&env->bottom, type, d, n, morespec);
+        if (env->bottom.mask && bottom_cover_covers(&env->bottom, mi->specTypes)) {
+            // the intersection lies within a method more specific than the new one, which
+            // `is_replacing` finds, so the new method replaces no dispatch of `mi`
+            invalidate_specialization(env, mi, type, m, d, n, 0, ambig, morespec, oldmi);
+            return;
+        }
+    }
     jl_value_t *isect = NULL;
     jl_value_t *isect2 = NULL;
     JL_GC_PUSH2(&isect, &isect2);
