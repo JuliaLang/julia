@@ -815,6 +815,35 @@ static jl_datatype_t *super_named(jl_datatype_t *dt JL_PROPAGATES_ROOT, jl_typen
     return dt;
 }
 
+// Whether the bound `ub` is a datatype, or a union of them, with typenames all unrelated
+// to that of the datatype `dt`, so that no type of the name of `dt` is below `ub`.
+static int bound_names_unrelated(jl_value_t *ub, jl_datatype_t *dt) JL_CANSAFEPOINT
+{
+    ub = jl_unwrap_unionall(ub);
+    if (jl_is_uniontype(ub))
+        return bound_names_unrelated(((jl_uniontype_t*)ub)->a, dt) &&
+               bound_names_unrelated(((jl_uniontype_t*)ub)->b, dt);
+    if (!jl_is_datatype(ub) || ub == (jl_value_t*)jl_any_type)
+        return 0;
+    jl_datatype_t *du = (jl_datatype_t*)ub;
+    return du->name != dt->name && super_named(du, dt->name, 1) == jl_any_type &&
+           super_named(dt, du->name, 1) == jl_any_type;
+}
+
+// Whether the type `t` (not a typevar) has a component (itself, or a member of a union)
+// that is a datatype which is never below the bound `ub`: then `t` is never equal to a
+// typevar of that upper bound.
+static int some_component_never_below(jl_value_t *t, jl_value_t *ub) JL_CANSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    if (jl_is_uniontype(t))
+        return some_component_never_below(((jl_uniontype_t*)t)->a, ub) ||
+               some_component_never_below(((jl_uniontype_t*)t)->b, ub);
+    if (!jl_is_datatype(t) || t == (jl_value_t*)jl_any_type)
+        return 0;
+    return bound_names_unrelated(ub, (jl_datatype_t*)t);
+}
+
 // Whether the type parameters `x` and `y` (in the same invariant position) can never be
 // equal, as their bounds (a typevar's upper bound) have unrelated typenames.
 static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
@@ -825,10 +854,9 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
     if (tvx || tvy) {
         if (!jl_is_type(tvx ? y : x))
             return 0; // a typevar may stand for a value
-        if (tvx)
-            x = ((jl_tvar_t*)x)->ub;
-        else
-            y = ((jl_tvar_t*)y)->ub;
+        // the typevar's value is below its bound, so the other type must be too
+        return tvx ? some_component_never_below(y, ((jl_tvar_t*)x)->ub) :
+                     some_component_never_below(x, ((jl_tvar_t*)y)->ub);
     }
     x = jl_unwrap_unionall(x);
     y = jl_unwrap_unionall(y);
@@ -901,29 +929,40 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
         }
         int istuple = (ad->name == jl_tuple_typename);
         size_t np;
+        // the element type of the trailing `Vararg` of `ad` (`bd`), when the elements past
+        // its fixed parameters are compared too, else NULL
+        jl_value_t *vaa = NULL, *vab = NULL;
+        size_t na = 0, nb = 0;
         if (istuple) {
-            size_t na = jl_nparams(ad), nb = jl_nparams(bd);
-            if (jl_is_va_tuple(ad)) {
-                na -= 1;
-                if (jl_is_va_tuple(bd))
-                    nb -= 1;
+            na = jl_nparams(ad);
+            nb = jl_nparams(bd);
+            int isvaa = jl_is_va_tuple(ad), isvab = jl_is_va_tuple(bd);
+            na -= isvaa;
+            nb -= isvab;
+            if (specificity) {
+                np = na < nb ? na : nb;
             }
-            else if (jl_is_va_tuple(bd)) {
-                nb -= 1;
+            else {
+                // note: some disjoint types (e.g. tuples of different lengths) can be more specific,
+                // so the lengths are only compared here when not asked for specificity
+                if (isvaa ? (!isvab && nb < na) : (isvab ? na < nb : na != nb))
+                    return 1; // one has fewer elements than the other requires
+                // A common tuple has at least `max(na, nb)` elements, so where only one of
+                // them still has fixed parameters, the other's `Vararg` element must meet them
+                np = na < nb ? nb : na;
+                if (na < np)
+                    vaa = jl_unwrap_vararg(jl_tparam(ad, na));
+                if (nb < np)
+                    vab = jl_unwrap_vararg(jl_tparam(bd, nb));
             }
-            else if (!specificity && na != nb) {
-                // note: some disjoint types (e.g. tuples of different lengths) can be more specific
-                return 1;
-            }
-            np = na < nb ? na : nb;
         }
         else {
             np = jl_nparams(ad);
         }
         size_t i;
         for (i = 0; i < np; i++) {
-            jl_value_t *ai = jl_tparam(ad, i);
-            jl_value_t *bi = jl_tparam(bd, i);
+            jl_value_t *ai = vaa && i >= na ? vaa : jl_tparam(ad, i);
+            jl_value_t *bi = vab && i >= nb ? vab : jl_tparam(bd, i);
             if (istuple && covariant) {
                 while (jl_is_typevar(ai))
                     ai = ((jl_tvar_t*)ai)->ub;
