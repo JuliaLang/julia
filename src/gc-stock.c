@@ -229,6 +229,10 @@ static int64_t kept_by_last_full_sweep = 0;
 static int64_t old_live_after_full_sweep = 0;
 static int prev_sweep_full_auto = 0; // the last collection did a full sweep chosen by the heuristics
 static int prev_collection_forced = 0; // the last collection was a `JL_GC_FULL` request
+// Package images restored since the last collection (see `jl_gc_notify_image_load`).
+static _Atomic(uint32_t) gc_loading_events = 0;
+// The backoff used for a decision that follows a collection interval in which packages were loaded.
+#define LOADING_FULL_SWEEP_BACKOFF 8
 static int64_t last_live_bytes = 0; // live_bytes at last collection
 #if defined(__GLIBC__) || defined(MIMALLOC_ENABLED)
 // maxrss when freed memory was last forced back to the OS
@@ -4104,14 +4108,27 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     // reclaims old memory resets the backoff.
     if (jl_options.hard_heap_limit != 0)
         full_sweep_backoff = 1;
+    // Loading packages allocates mostly data that stays live: the methods, types,
+    // specializations and backedges it adds. It is promoted, so the promotion-rate trigger
+    // fires every few collections, and each such full sweep makes the next collection re-mark
+    // the whole growing heap while reclaiming little of it. So when package images were
+    // restored since the last collection, the backoff is raised to `LOADING_FULL_SWEEP_BACKOFF`,
+    // at which the promotion-rate trigger effectively never fires and the heap may grow by that
+    // many times the growth allowance. The first decision after an interval without loading
+    // uses the normal backoff again, so the garbage left by the load is reclaimed soon after it
+    // ends.
+    int backoff = full_sweep_backoff;
+    int loading = jl_atomic_exchange_relaxed(&gc_loading_events, 0) != 0;
+    if (loading && jl_options.hard_heap_limit == 0 && backoff < LOADING_FULL_SWEEP_BACKOFF)
+        backoff = LOADING_FULL_SWEEP_BACKOFF;
     double old_ratio = (double)promoted_bytes/(double)heap_size;
-    double expected_heap_size = full_sweep_backoff * (double)overallocation(heap_size_after_last_full_gc, 0, UINT64_MAX) + heap_size_after_last_full_gc;
+    double expected_heap_size = backoff * (double)overallocation(heap_size_after_last_full_gc, 0, UINT64_MAX) + heap_size_after_last_full_gc;
     double last_full_gc_heap_ratio = (double)heap_size/expected_heap_size;
     if (heap_size > user_max) {
         next_sweep_full = 1;
         gc_record_full_sweep_reason(FULL_SWEEP_REASON_USER_MAX_EXCEEDED);
     }
-    else if (old_ratio > 0.15 * full_sweep_backoff) {
+    else if (old_ratio > 0.15 * backoff) {
         next_sweep_full = 1;
         gc_record_full_sweep_reason(FULL_SWEEP_REASON_LARGE_PROMOTION_RATE);
     }
@@ -5036,7 +5053,7 @@ JL_DLLEXPORT void jl_gc_schedule_foreign_sweepfunc(jl_ptls_t ptls, jl_value_t *o
 
 void jl_gc_notify_image_load(const char* img_data, size_t len)
 {
-    // Do nothing
+    jl_atomic_fetch_add_relaxed(&gc_loading_events, 1);
 }
 
 void jl_gc_notify_image_alloc(const char* img_data, size_t len)
