@@ -1009,7 +1009,6 @@ JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow) JL_CANSAFEPOINT;
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rewrap_unionall(jl_value_t *t, jl_value_t *u) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rewrap_unionall_(jl_value_t *t, jl_value_t *u) JL_CANSAFEPOINT;
 jl_value_t* jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype_t * y) JL_CANSAFEPOINT;
@@ -1601,6 +1600,31 @@ STATIC_INLINE int jl_is_known_closed(jl_value_t *t) JL_NOTSAFEPOINT
     return jl_is_unionall(t) &&
         jl_unionall_flag((jl_unionall_t*)t, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS) == 0;
 }
+
+// The common cases of `jl_has_free_typevars` and `jl_has_typevar` inline, as subtyping
+// calls them tens of millions of times in a large session, mostly on a datatype or a typevar.
+// (Declared under their `ijl_` names here too, for code that includes this header without
+// the library-export renames, such as the static-analyzer tests.)
+JL_DLLEXPORT int ijl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int ijl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
+STATIC_INLINE int jl_has_free_typevars_(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(v))
+        return ((jl_datatype_t*)v)->hasfreetypevars;
+    return jl_is_typevar(v) || ijl_has_free_typevars(v);
+}
+STATIC_INLINE int jl_has_typevar_(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(t))
+        return t == (jl_value_t*)v; // its bounds are not entered
+    if (jl_is_datatype(t) && !((jl_datatype_t*)t)->hasfreetypevars)
+        return 0;
+    return ijl_has_typevar(t, v);
+}
+#undef jl_has_free_typevars
+#define jl_has_free_typevars(v) jl_has_free_typevars_(v)
+#undef jl_has_typevar
+#define jl_has_typevar(t, v) jl_has_typevar_(t, v)
 
 // define `static int name(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx)`,
 // the walk with the visitor `visit`; start it as `name(t, 0, NULL, ctx)`
