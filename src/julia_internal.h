@@ -12,6 +12,7 @@
 #include "support/utils.h"
 #include "support/hashing.h"
 #include "support/ptrhash.h"
+#include "support/bitvector.h"
 #include "support/strtod.h"
 #include "gc-alloc-profiler.h"
 #include "support/rle.h"
@@ -1907,6 +1908,33 @@ JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image) JL_CANSAFEPOINT;
+// Which methods are of the image at linkage blob `image`, one of its dependencies, or
+// the sysimage, told without a lookup of the image of each: see jl_image_cover_init.
+typedef struct {
+    size_t image;
+    const uint32_t *deps; // of `image`: a bitvector over the blobs 0..image
+    size_t require_world; // the sysimage's methods are active from this world, or earlier
+    const int32_t *world_blobs; // per world, the blob whose methods it activated, or -1
+    size_t nworlds;
+} jl_image_cover_t;
+// Fill `c` for `image`, which is loaded. Valid while world_counter_lock is held.
+void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT;
+// Is the active method `m` of the image, one of its dependencies, or the sysimage? A package
+// image activates all of its methods in a world of its own (their primary world), and
+// the sysimage's are active from `jl_require_world`.
+STATIC_INLINE int jl_image_cover_active_method(const jl_image_cover_t *c, jl_method_t *m) JL_NOTSAFEPOINT
+{
+    size_t world = jl_atomic_load_relaxed(&m->primary_world);
+    if (world <= c->require_world)
+        return 1;
+    if (world >= c->nworlds)
+        return 0;
+    int32_t blob = c->world_blobs[world];
+    return blob >= 0 && (size_t)blob <= c->image && bitvector_get(c->deps, blob);
+}
+// For any object `v`: the linkage blob of its image if that is covered, else -1 (one
+// lookup of its image).
+size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_NOTSAFEPOINT;
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;

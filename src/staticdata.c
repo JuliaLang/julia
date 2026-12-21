@@ -300,6 +300,49 @@ JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTS
     return world;
 }
 
+// The linkage blob of the package image whose methods each world activated, or -1: a
+// package image activates its methods in a world of its own. Indexed by world up to
+// the latest such world, 4 bytes for each: it grows with the world counter, that is
+// with the definitions made. Written and read with world_counter_lock held.
+static int32_t *world_blobs = NULL;
+static size_t world_blobs_len = 0;
+
+static void image_world_register(size_t world, size_t idx) JL_NOTSAFEPOINT
+{
+    if (world >= world_blobs_len) {
+        size_t newlen = world_blobs_len ? world_blobs_len : 1024;
+        while (newlen <= world)
+            newlen *= 2;
+        world_blobs = (int32_t*)realloc_s(world_blobs, newlen * sizeof(int32_t));
+        for (size_t w = world_blobs_len; w < newlen; w++)
+            world_blobs[w] = -1;
+        world_blobs_len = newlen;
+    }
+    world_blobs[world] = (int32_t)idx;
+}
+
+void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = (image_metadata_t*)eyt_tree_range_data(&image_tree, image);
+    assert(meta != EYT_NOTFOUND && meta->deps != NULL);
+    c->image = image;
+    c->deps = meta->deps;
+    c->require_world = jl_require_world == ~(size_t)0 ? 0 : jl_require_world;
+    c->world_blobs = world_blobs;
+    c->nworlds = world_blobs_len;
+}
+
+size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (!jl_astaggedvalue(v)->bits.perm)
+        return (size_t)-1; // not in an image
+    image_metadata_t *meta = external_blob_metadata(v);
+    if (meta == NULL)
+        return (size_t)-1;
+    size_t blob = meta->idx;
+    return blob <= c->image && bitvector_get(c->deps, blob) ? blob : (size_t)-1;
+}
+
 // Record a binding replacement or new `using` in `m`. Requires world_counter_lock.
 // Return whether `m` belongs to an image; dependent images now require full validation.
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT
@@ -4771,6 +4814,8 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         if (new_methods)
             world += 1;
         jl_atomic_store_relaxed(&meta->world, world); // before activation, which asks about this image's dependencies
+        if (new_methods)
+            image_world_register(world, meta->idx);
         jl_activate_methods(pkg.extext_methods, pkg.extext_records, internal_methods, world, pkgname, meta->idx);
         // TODO: inject internal_methods into caches here, so the system can see them immediately as potential candidates (before validation)
         // allow users to start running in this updated world

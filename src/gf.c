@@ -2115,7 +2115,7 @@ struct matches_env {
     jl_typemap_entry_t *newentry;
     jl_value_t *shadowed;
     jl_typemap_entry_t *replaced;
-    size_t image; // the image an entry filter may restrict to, or -1
+    const jl_image_cover_t *cover; // the methods an entry filter skips, or NULL
     int want_subtypes; // collect `subtypes`
     jl_array_t *subtypes; // the SCAN_* bits of each method added to `shadowed`, as boxed UInt8s
 };
@@ -2160,7 +2160,9 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     return 1;
 }
 
+#ifndef NDEBUG
 static int method_covered_by_record(jl_method_t *m, size_t image) JL_NOTSAFEPOINT;
+#endif
 
 // the element type of the vararg tail of the signature `type`, or NULL (for setting `va` of
 // a `typemap_intersection_env` struct)
@@ -2172,15 +2174,19 @@ static jl_value_t *sig_vararg_type(jl_value_t *type JL_PROPAGATES_ROOT) JL_NOTSA
     return va && jl_is_vararg(va) ? jl_unwrap_vararg(va) : NULL;
 }
 
-// the entries of images outside the dependencies of `image`
+// the entries of the methods the cover does not cover: methods of images outside the
+// dependencies of the image it is for, and of no image
 static int intersect_entry_uncovered(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
 {
     struct matches_env *closure = container_of(closure0, struct matches_env, match);
-    return !method_covered_by_record(ml->func.method, closure->image);
+    // the entry is active in the scanned world, so its method was activated
+    int covered = jl_image_cover_active_method(closure->cover, ml->func.method);
+    assert(covered == method_covered_by_record(ml->func.method, closure->cover->image));
+    return !covered;
 }
 
 static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection_visitor_fptr visitor, jl_typemap_entry_t *entry,
-        jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
+        jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     jl_tupletype_t *type = entry->sig;
     jl_value_t *va = sig_vararg_type((jl_value_t*)type);
@@ -2188,8 +2194,8 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
             /* .min_valid = */ world, /* .max_valid = */ world,
             /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
             /* .emptiness_only = */ 1,
-            /* .entry_filter = */ image == (size_t)-1 ? NULL : intersect_entry_uncovered},
-        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, image,
+            /* .entry_filter = */ cover == NULL ? NULL : intersect_entry_uncovered},
+        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, cover,
         /* .want_subtypes = */ subtypes != NULL, /* .subtypes = */ NULL};
     JL_GC_PUSH4(&env.match.env, &env.match.ti, &env.shadowed, &env.subtypes);
     jl_typemap_intersection_visitor(defs, 0, &env.match);
@@ -2204,13 +2210,13 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
 }
 
 // the methods intersecting `newentry` in `world`, appended to `shadowed` (or a new
-// array), with the method of equal signature it replaces in `*replaced`; given an
-// `image` (not -1), only the methods of images outside its dependencies. For each method
-// appended, its SCAN_* bits are in `*subtypes` (NULL if none was).
-static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, size_t image, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
+// array), with the method of equal signature it replaces in `*replaced`; given a
+// `cover` (not NULL), only the methods it does not cover. For each method appended,
+// its SCAN_* bits are in `*subtypes` (NULL if none was).
+static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     // search for all intersecting methods active in the previous world, to determine the changes needed to be made for the next world
-    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, image, shadowed, subtypes);
+    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, cover, shadowed, subtypes);
 }
 
 void print_func_loc(JL_STREAM *s, jl_method_t *m)
@@ -2761,14 +2767,16 @@ static int recording_ext_backinterferences(void) JL_NOTSAFEPOINT
     return jl_generating_output() && jl_options.incremental;
 }
 
+#ifndef NDEBUG
 // Is `m` a method of an image that the record of a method of the image at linkage blob
-// `image` covers, that image's dependencies?
+// `image` covers, that image's dependencies? (What `jl_image_cover_t` tells faster.)
 static int method_covered_by_record(jl_method_t *m, size_t image) JL_NOTSAFEPOINT
 {
     if (!jl_object_in_image((jl_value_t*)m))
         return 0;
     return jl_linkage_blob_dep_world(image, jl_external_blob_index((jl_value_t*)m)) != 0;
 }
+#endif
 
 static void record_ext_backinterferences(jl_method_t *method, jl_array_t *record) JL_CANSAFEPOINT
 {
@@ -2787,13 +2795,14 @@ JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NO
     return record == NULL ? jl_nothing : record;
 }
 
-// Is `m`, in the interference set of a method of the image at linkage blob `image`
-// activating with its record, a method of another image the record covers? The
-// methods of the activating image itself are not replayed: the image carries
-// their interaction.
-static int interference_covered_by_record(jl_method_t *m, size_t image) JL_NOTSAFEPOINT
+// Is `m`, in the interference set of a method of the image `cover` is for, activating
+// with its record, a method of another image the record covers? The methods of the
+// activating image itself are not replayed: the image carries their interaction.
+static int interference_covered_by_record(jl_method_t *m, const jl_image_cover_t *cover) JL_NOTSAFEPOINT
 {
-    return method_covered_by_record(m, image) && jl_external_blob_index((jl_value_t*)m) != image;
+    size_t blob = jl_image_cover_object_blob(cover, (jl_value_t*)m);
+    assert((blob != (size_t)-1) == method_covered_by_record(m, cover->image));
+    return blob != (size_t)-1 && blob != cover->image;
 }
 
 // A necessary condition for a specialization's `specTypes` to intersect a method
@@ -3988,7 +3997,7 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     jl_method_t *method = deleted->func.method;
     jl_value_t *type = method->sig;
     jl_array_t *shadowed = (jl_array_t*)intersect_matches(jl_atomic_load_relaxed(&jl_method_get_table(method)->defs),
-            collect_intersect_visitor, deleted, NULL, max_world, (size_t)-1, NULL, NULL);
+            collect_intersect_visitor, deleted, NULL, max_world, NULL, NULL, NULL);
     if (shadowed == NULL)
         return 0;
     struct spec_filter filter;
@@ -4041,6 +4050,9 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     // the image being generated); an image's method is replayed or scanned, not recorded
     int recording = recording_ext_backinterferences() && mt == jl_method_table && !jl_object_in_image((jl_value_t*)method);
     int replaying = record != NULL && image != (size_t)-1 && mt == jl_method_table;
+    jl_image_cover_t cover; // the methods the record covers, when replaying
+    if (replaying)
+        jl_image_cover_init(&cover, image);
     // does every contributor to this signature's typenames lie in an image the record
     // covers? Then its scan saw every method on them.
     int all_covered = replaying && jl_sig_contributors_world(type, mt, image) != 0;
@@ -4062,7 +4074,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         size_t nint = jl_idset_max(interferences);
         for (size_t i = 0; i < nint; i++) {
             jl_method_t *m = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
-            if (m == NULL || !interference_covered_by_record(m, image))
+            if (m == NULL || !interference_covered_by_record(m, &cover))
                 continue;
             size_t j = 0;
             while (j < nrec && jl_array_ptr_ref(oldvalue, j) != (jl_value_t*)m)
@@ -4088,7 +4100,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         // no other image has a method on these typenames, so the scan would find nothing
     }
     else {
-        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? image : (size_t)-1, oldvalue, &subtypes);
+        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? &cover : NULL, oldvalue, &subtypes);
     }
     recording = recording && !replaying && replaced == NULL;
     jl_method_t *const *d;
@@ -4193,8 +4205,10 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         interferences = activate_against_methods(&env, method, type, d, n, morespec, ambigs, rn, subtypes, interferences, oldmi, newrecord);
     }
 
-    // the method joins the contributors of its typenames as it is activated
-    contributor_tag_method(mt, method, contributor_tag_for(method));
+    // the method joins the contributors of its typenames as it is activated (a method
+    // activated for an image is of that image)
+    assert(image == (size_t)-1 || (size_t)contributor_tag_for(method) == image);
+    contributor_tag_method(mt, method, image != (size_t)-1 ? (int32_t)image : contributor_tag_for(method));
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
     struct _typename_invalidate_backedge typename_env = {type, &isect, &isect2, d, n, max_world, env.invalidated, &filter};
