@@ -299,7 +299,7 @@ function merge_fallback(a::NamedTuple, b::NamedTuple,
     _new_NamedTuple(NamedTuple{names, types}, (A...,))
 end
 
-# This is `Experimental.@max_methods 4 function merge end`, which is not
+# This is `@max_methods 4 function merge end`, which is not
 # defined at this point in bootstrap.
 typeof(function merge end).name.max_methods = UInt8(4)
 

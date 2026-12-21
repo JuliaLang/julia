@@ -332,6 +332,9 @@ Base.@simd
 Base.@polly
 Base.@generated
 Base.@assume_effects
+Base.@optlevel
+Base.@max_methods
+Base.@compiler_options
 ```
 
 ## Managing deprecations

@@ -2006,3 +2006,12 @@ if !Sys.iswindows() && !running_under_rr()
         end
     end
 end
+
+@testset "compiler option macros are public in Base" begin
+    for name in (Symbol("@optlevel"), Symbol("@max_methods"), Symbol("@compiler_options"))
+        @test Base.ispublic(Base, name)
+        @test getglobal(Base.Experimental, name) === getglobal(Base, name)
+    end
+    m = Module()
+    @test Core.eval(m, :(Base.@compiler_options optimize=1 max_methods=1)) === nothing
+end

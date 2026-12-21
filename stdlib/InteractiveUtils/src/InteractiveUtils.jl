@@ -10,7 +10,7 @@ automatically in interactive sessions.
 """
 module InteractiveUtils
 
-Base.Experimental.@optlevel 1
+Base.@optlevel 1
 
 export apropos, edit, less, code_warntype, code_llvm, code_native, methodswith, varinfo,
     versioninfo, subtypes, supertypes, @which, @methods, @edit, @less, @functionloc, @code_warntype,

@@ -122,9 +122,12 @@ public
 
 # Macros
     @assume_effects,
+    @compiler_options,
     @constprop,
     @cpu_supports,
     @locals,
+    @max_methods,
+    @optlevel,
     @propagate_inbounds,
     @__doc__,
     @nospecializeinfer,

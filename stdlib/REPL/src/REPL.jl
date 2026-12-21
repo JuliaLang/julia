@@ -16,8 +16,8 @@ REPL.run_repl(repl)
 """
 module REPL
 
-Base.Experimental.@optlevel 1
-Base.Experimental.@max_methods 1
+Base.@optlevel 1
+Base.@max_methods 1
 
 function UndefVarError_REPL_hint(io::IO, ex::UndefVarError)
     var = ex.var

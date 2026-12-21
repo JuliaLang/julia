@@ -306,7 +306,7 @@ Parameters that control abstract interpretation-based type inference operation.
   Type inference gives up analysis on a call when there are more than `max_methods` matching
   methods. This trades off between compiler latency and generated code performance.
   Typically, considering many methods means spending _lots_ of time obtaining poor type
-  information, so this option should be kept low. [`Base.Experimental.@max_methods`](@ref)
+  information, so this option should be kept low. [`Base.@max_methods`](@ref)
   can have a more fine-grained control on this configuration with per-module or per-method
   annotation basis.
 ---
@@ -348,7 +348,7 @@ Parameters that control abstract interpretation-based type inference operation.
 ---
 - `inf_params.force_enable_inference::Bool = false`\\
   If `true`, inference will be performed on functions regardless of whether it was disabled
-  at the module level via `Base.Experimental.@compiler_options`.
+  at the module level via `Base.@compiler_options`.
 ---
 """
 struct InferenceParams
