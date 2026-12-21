@@ -1191,7 +1191,19 @@ void _jl_mutex_lock(jl_task_t *self, jl_mutex_t *lock)
     __tsan_mutex_pre_lock(lock, __tsan_mutex_write_reentrant);
 #endif
     JL_SIGATOMIC_BEGIN_self();
-    _jl_mutex_wait(self, lock, 1);
+#ifndef _COMPILER_TSAN_ENABLED_
+    // The common case of `_jl_mutex_wait` without calling it: the lock is free.
+    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
+    if (__likely(owner == NULL && jl_atomic_cmpswap(&lock->owner, &owner, self))) {
+        lock->count = 1;
+        jl_profile_lock_start_wait(lock);
+        jl_profile_lock_acquired(lock);
+    }
+    else
+#endif
+    {
+        _jl_mutex_wait(self, lock, 1);
+    }
     jl_lock_frame_push(self, lock);
 #ifdef _COMPILER_TSAN_ENABLED_
     __tsan_mutex_post_lock(lock, __tsan_mutex_write_reentrant, 1);
