@@ -53,6 +53,14 @@ struct VerifyMethodLookup
     has_ambig::Int32
 end
 
+# For an image whose dependencies have replaced bindings: the bindings of each module that a
+# replacement can have made stale at `world` (see `stale_binding_names`)
+mutable struct StaleBindings
+    world::UInt
+    const modules::IdDict{Module,Any}
+    StaleBindings() = new(UInt(0), IdDict{Module,Any}())
+end
+
 # Container for all the work arrays
 struct VerifyMethodWorkspace
     # Arrays of different state categories
@@ -74,11 +82,13 @@ struct VerifyMethodWorkspace
     lookups::IdDict{Any,VerifyMethodLookup}
     backedge_scratch::IdSet{Any}
 
+    stale::StaleBindings
+
     function VerifyMethodWorkspace()
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0), RefValue{Cint}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
+            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}(), StaleBindings())
     end
 end
 
@@ -130,13 +140,17 @@ function insert_backedges(internal_methods::Vector{Any})
     # before their world is published, so the check covers all replacements in `world`.
     world = get_world_counter()
     backedges_only = image_deps_unreplaced(image)
-    if backedges_only && !generating_output()
-        defer_image_scans!(internal_methods, image, world)
-    else
+    workspace = VerifyMethodWorkspace()
+    if generating_output()
         # Install backedges before serializing an image.
         scan_new_methods!(internal_methods, world, backedges_only)
+    elseif backedges_only
+        defer_image_scans!(internal_methods, image, world)
+    else
+        # Scan in full only the code that can name a binding a replacement made stale.
+        defer_image_scans!(internal_methods, image, world, workspace.stale)
     end
-    scan_new_code!(internal_methods, VerifyMethodWorkspace())
+    scan_new_code!(internal_methods, workspace)
     nothing
 end
 
@@ -279,7 +293,8 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
             # Check for invalidation of GlobalRef edges
             if (initial.def.did_scan_source & 0x1) == 0x0
-                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image))
+                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image) ||
+                    (!generating_output() && !names_stale_binding(initial.def, validation_world, workspace.stale)))
             end
             if (initial.def.did_scan_source & 0x4) != 0x0
                 maxworld = UInt(0)
@@ -562,7 +577,8 @@ function verify_leaf_method(codeinst::CodeInstance, validation_world::UInt, work
     needs_instrumentation(codeinst, mi, def, validation_world) && return true # left unvalidated
     minworld, maxworld = get_require_world(), validation_world
     if (def.did_scan_source & 0x1) == 0x0
-        scan_new_method!(def, validation_world, image_deps_unreplaced(image))
+        scan_new_method!(def, validation_world, image_deps_unreplaced(image) ||
+            (!generating_output() && !names_stale_binding(def, validation_world, workspace.stale)))
     end
     if (def.did_scan_source & 0x4) != 0x0
         maxworld = UInt(0)

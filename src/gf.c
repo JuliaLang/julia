@@ -56,6 +56,16 @@ JL_DLLEXPORT size_t jl_get_world_counter(void) JL_NOTSAFEPOINT
     return jl_atomic_load_acquire(&jl_world_counter);
 }
 
+// The world counter, once any ongoing replacement has finished invalidation and published
+// its world.
+JL_DLLEXPORT size_t jl_get_world_counter_locked(void) JL_CANSAFEPOINT
+{
+    JL_LOCK(&world_counter_lock);
+    size_t world = jl_atomic_load_acquire(&jl_world_counter);
+    JL_UNLOCK(&world_counter_lock);
+    return world;
+}
+
 JL_DLLEXPORT size_t jl_get_tls_world_age(void) JL_NOTSAFEPOINT
 {
     return jl_current_task->world_age;

@@ -494,6 +494,62 @@ let test_code =
     @test success(pipeline(`$(Base.julia_cmd()) -e $test_code`; stderr))
 end
 
+# An image loaded after a binding of a dependency was replaced scans in full only the code
+# that can name the binding: here through an import of it under another name, and through
+# a GlobalRef to that import from another image (written by a macro: `M.x` lowers to
+# `getproperty`, which only the binding edges of its code cover). Code that names nothing
+# replaced is left as in an image whose dependencies are unchanged.
+let test_code =
+    """
+    using Test
+    include("precompile_utils.jl")
+
+    precompile_test_harness("restricted scans after a replacement") do load_path
+        write(joinpath(load_path, "RestrictedScanA.jl"),
+              "module RestrictedScanA
+                 const c = 1
+               end")
+        write(joinpath(load_path, "RestrictedScanB.jl"),
+              "module RestrictedScanB
+                 import RestrictedScanA: c as renamed_c
+                 read_renamed() = renamed_c
+                 nothing_replaced() = 3
+                 macro renamed() :(renamed_c) end
+                 precompile(read_renamed, ())
+               end")
+        write(joinpath(load_path, "RestrictedScanC.jl"),
+              "module RestrictedScanC
+                 import RestrictedScanB
+                 read_other() = RestrictedScanB.@renamed
+                 read_property() = RestrictedScanB.renamed_c
+                 precompile(read_other, ())
+                 precompile(read_property, ())
+               end")
+        for name in ("RestrictedScanA", "RestrictedScanB", "RestrictedScanC")
+            Base.compilecache(Base.PkgId(name))
+        end
+        a = Base.require(Main, :RestrictedScanA)
+        Core.eval(a, :(const c = 2))
+        b = Base.require(Main, :RestrictedScanB)
+        c = Base.require(Main, :RestrictedScanC)
+        invokelatest() do
+            RU = Base.Compiler.ReinferUtils
+            @test !RU.image_deps_unreplaced(RU.external_blob_index(b))
+            @test invokelatest(b.read_renamed) == 2
+            @test invokelatest(c.read_other) == 2
+            @test invokelatest(c.read_property) == 2
+            @test (only(methods(b.read_renamed)).did_scan_source & 0x4) != 0
+            @test (only(methods(c.read_other)).did_scan_source & 0x4) != 0
+            @test (only(methods(b.nothing_replaced)).did_scan_source & 0x5) == 0
+            @test invokelatest(b.nothing_replaced) == 3
+        end
+    end
+
+    finish_precompile_test!()
+    """
+    @test success(pipeline(`$(Base.julia_cmd()) -e $test_code`; stderr))
+end
+
 # Code cached in one image for the methods of another must be invalidated, before its
 # first call, when a dependency binding or a directly referenced `Main` binding changes.
 # The scans belong to the image that defines the methods: its load defers the one of
