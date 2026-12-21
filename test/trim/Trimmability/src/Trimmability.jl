@@ -68,6 +68,8 @@ fin_inline_escaping(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 @noinline fin_call_local(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 @noinline fin_call_escaping(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 fin_throws_escaping(x::Base.RefValue{Int}) = (push!(fin_log, x[]); nothing)
+# only compiled for its declared (abstract) signature, which the finalizer has to use
+@noinline fin_nospecialize(@nospecialize(x::Base.RefValue)) = (fin_total[] += x[]::Int; nothing)
 
 @noinline function local_finalizers()
     a = Base.RefValue{Int}(1)
@@ -91,6 +93,10 @@ const escapee = Base.RefValue{Any}(nothing)
     finalizer(fin_throws_escaping, t)
     escapee[] = t
     finalize(t)
+    u = Base.RefValue{Int}(64)
+    finalizer(fin_nospecialize, u)
+    escapee[] = u
+    finalize(u)
     escapee[] = nothing
     return nothing
 end
