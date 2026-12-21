@@ -7235,6 +7235,51 @@ JL_DLLEXPORT jl_value_t *jl_widen_diagonal(jl_value_t *t, jl_unionall_t *ua) JL_
 
 // specificity comparison
 
+// the free variables of a type, up to 16 (`full` when there are more)
+struct free_vars {
+    size_t n;
+    int full;
+    jl_tvar_t *vars[16];
+};
+
+static int collect_free_var_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(v)) {
+        for (jl_typeenv_t *b = binders; b != NULL; b = b->prev) {
+            if (b->var == (jl_tvar_t*)v)
+                return 0;
+        }
+        struct free_vars *fv = (struct free_vars*)ctx;
+        for (size_t i = 0; i < fv->n; i++) {
+            if (fv->vars[i] == (jl_tvar_t*)v)
+                return 0;
+        }
+        if (fv->n == sizeof(fv->vars) / sizeof(fv->vars[0])) {
+            fv->full = 1;
+            return 1;
+        }
+        fv->vars[fv->n++] = (jl_tvar_t*)v;
+        return 0;
+    }
+    if (jl_is_known_closed(v))
+        return -1;
+    return 0;
+}
+
+JL_TYPE_WALKER(collect_free_vars_walk, collect_free_var_visit)
+
+// `jl_has_typevar(x, v)`, given the free variables `fv` of `x`
+static int has_free_var(jl_value_t *x, struct free_vars *fv, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (fv->full)
+        return jl_has_typevar(x, v);
+    for (size_t i = 0; i < fv->n; i++) {
+        if (fv->vars[i] == v)
+            return 1;
+    }
+    return 0;
+}
+
 // The number of the variables of `env` that `x` needs to be wrapped in: those that occur in
 // `x`, and those that occur in the bounds of those. Bit `i` of `*mask` is set when the `i`-th
 // variable of `env` (from the innermost, for `i` < 64) is one of them: the others do not
@@ -7244,6 +7289,11 @@ static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env, uint64_t *mask)
     *mask = 0;
     if (!jl_has_free_typevars(x))
         return 0;
+    // one walk of `x` for all the variables of `env`
+    struct free_vars fv;
+    fv.n = 0;
+    fv.full = 0;
+    collect_free_vars_walk(x, 0, NULL, &fv);
     jl_typeenv_t *wrapped = NULL;
     int count = 0;
     int i = 0;
@@ -7255,7 +7305,7 @@ static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env, uint64_t *mask)
             else if (jl_has_typevar(env3->var->lb, env2->var) || jl_has_typevar(env3->var->ub, env2->var))
                 need_wrap = 1;
         }
-        need_wrap = need_wrap == 0 ? jl_has_typevar(x, env2->var) :
+        need_wrap = need_wrap == 0 ? has_free_var(x, &fv, env2->var) :
                     need_wrap == -1 ? 0 : 1;
         if (need_wrap) {
             count++;
