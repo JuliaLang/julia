@@ -5921,6 +5921,10 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
         }
         closure->lim--;
     }
+    if (closure->match.env == JL_ENV_DEFERRED && (jl_value_t*)ml->sig != meth->sig) {
+        // ml_matches completes a deferred env against the method's signature
+        closure->match.env = jl_type_intersection_env_finish(closure->match.ti, (jl_value_t*)ml->sig);
+    }
     closure->matc = make_method_match((jl_tupletype_t*)closure->match.ti,
         closure->match.env, meth,
         closure->match.issubty);
@@ -6444,7 +6448,10 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
             /* .max_valid = */ *max_valid,
             /* .ti = */ NULL,
             /* .env = */ jl_emptysvec,
-            /* .issubty = */ 0
+            /* .issubty = */ 0,
+            /* .emptiness_only = */ 0,
+            /* .entry_filter = */ NULL,
+            /* .lazy_env = */ 1, // only the matches returned need their sparams
         },
         /* inputs */
         intersections,
@@ -6535,11 +6542,21 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
         }
         len = (size_t)sorted;
     }
+    // compute the sparams that the scan deferred (`lazy_env`), for the matches returned
+    for (size_t i = 0; i < len && !(lim >= 0 && len > lim); i++) {
+        env.matc = (jl_method_match_t*)jl_array_ptr_ref(env.t, i);
+        if (env.matc->sparams == JL_ENV_DEFERRED) {
+            jl_svec_t *sparams = jl_type_intersection_env_finish((jl_value_t*)env.matc->spec_types, env.matc->method->sig);
+            jl_gc_write(env.matc, env.matc->sparams, jl_svec_t, sparams);
+        }
+    }
     if (mc && cache_result_recursion && ((jl_datatype_t*)unw)->isdispatchtuple) { // cache_result_recursion prevents lock confusion and unnecessary work
         if (len == 1 && !has_ambiguity) {
             env.matc = (jl_method_match_t*)jl_array_ptr_ref(env.t, 0);
             jl_method_t *meth = env.matc->method;
             jl_svec_t *tpenv = env.matc->sparams;
+            if (tpenv == JL_ENV_DEFERRED) // not completed above when over `lim`
+                tpenv = env.match.env = jl_type_intersection_env_finish((jl_value_t*)env.matc->spec_types, meth->sig);
             JL_LOCK(&mc->writelock);
             // a matching entry may already be present here (e.g. ml_matches fell
             // through the full-cache check above to recompute min_world exactly),

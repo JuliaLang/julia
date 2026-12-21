@@ -6824,8 +6824,38 @@ static int might_intersect_concrete(jl_value_t *a) JL_NOTSAFEPOINT
     return 0;
 }
 
+// The env of an intersection with `b`: the values `env[0:szb]` found for the typevars of `b`,
+// if `found` (as `jl_subtype_env` gives them), or else, as also when one of them is missing,
+// each typevar of `b` itself (wrapped to mark whether it is constrained).
+static jl_svec_t *intersection_env(jl_value_t *b, jl_value_t **env, int szb, int found) JL_CANSAFEPOINT
+{
+    int i;
+    for (i = 0; found && i < szb; i++) {
+        if (!env[i])
+            found = 0;
+    }
+    if (!found) {
+        jl_unionall_t *ub = (jl_unionall_t*)b;
+        i = 0;
+        while (jl_is_unionall(ub)) {
+            int constrained = constrains_param_static(ub->var, ub->body, 1);
+            env[i++] = wrap_tvar_env((jl_value_t*)ub->var, constrained);
+            ub = (jl_unionall_t*)ub->body;
+        }
+    }
+    jl_svec_t *e = jl_alloc_svec(szb);
+    for (i = 0; i < szb; i++) {
+        assert(env[i]);
+        jl_svecset(e, i, env[i]);
+    }
+    return e;
+}
+
 // sets *issubty to 1 iff `a` is a subtype of `b`
-jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
+// With `lazy`, an env that needs its own subtype query (of the intersection against `b`,
+// which can cost far more than the intersection) is not computed: `*penv` is set to
+// `JL_ENV_DEFERRED` instead, for `jl_type_intersection_env_finish` to complete.
+static jl_value_t *type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty, int lazy) JL_CANSAFEPOINT
 {
     if (issubty) *issubty = 0;
     if (obviously_disjoint(a, b, 0)) {
@@ -6835,7 +6865,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     if (jl_is_typeapp(a) || jl_is_typeapp(b))
         jl_error("internal error: TypeApp in type intersection");
     int szb = penv ? jl_subtype_env_size(b) : 0;
-    int sz = 0, i = 0;
+    int sz = 0;
     jl_value_t **env, **ans;
     JL_GC_PUSHARGS(env, szb+1);
     ans = &env[szb];
@@ -6902,39 +6932,47 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         // TODO: compute better `env` directly during intersection.
         // for now, we attempt to compute env by using subtype on the intersection result
         if (szb > 0 && !jl_types_equal(b, (jl_value_t*)jl_type_type)) {
+            if (lazy) {
+                // the env depends on `*ans` and `b` alone (`jl_subtype_env` overwrites
+                // what `intersect_all` left in `env`), so it can be computed later
+                *penv = JL_ENV_DEFERRED;
+                JL_GC_POP();
+                return *ans;
+            }
             if (!jl_subtype_env(*ans, b, env, szb)) {
                 sz = 0;
             }
         }
     }
-    if (sz > 0 && szb > 0) {
-        for (i = 0; i < sz; i++) {
-            if (!env[i]) {
-                sz = 0;
-                break;
-            }
-        }
-    }
-    if (sz == 0 && szb > 0) {
-        jl_unionall_t *ub = (jl_unionall_t*)b;
-        while (jl_is_unionall(ub)) {
-            int constrained = constrains_param_static(ub->var, ub->body, 1);
-            env[i++] = wrap_tvar_env((jl_value_t*)ub->var, constrained);
-            ub = (jl_unionall_t*)ub->body;
-        }
-        sz = szb;
-    }
-    if (penv) {
-        jl_svec_t *e = jl_alloc_svec(sz);
-        for (i = 0; i < sz; i++) {
-            assert(env[i]);
-            jl_svecset(e, i, env[i]);
-        }
-        *penv = e;
-    }
+    if (penv)
+        *penv = intersection_env(b, env, szb, sz != 0);
  bot:
     JL_GC_POP();
     return *ans;
+}
+
+jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
+{
+    return type_intersection_env_s(a, b, penv, issubty, 0);
+}
+
+// `jl_type_intersection_env_s` that may leave `*penv` as `JL_ENV_DEFERRED`
+jl_value_t *jl_type_intersection_env_lazy(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
+{
+    return type_intersection_env_s(a, b, penv, issubty, 1);
+}
+
+// The env that `jl_type_intersection_env_lazy` deferred for its result `ti` with `b`: what
+// `jl_type_intersection_env_s` would have computed.
+jl_svec_t *jl_type_intersection_env_finish(jl_value_t *ti, jl_value_t *b)
+{
+    int szb = jl_subtype_env_size(b);
+    jl_value_t **env;
+    JL_GC_PUSHARGS(env, szb);
+    int found = jl_subtype_env(ti, b, env, szb);
+    jl_svec_t *e = intersection_env(b, env, szb, found);
+    JL_GC_POP();
+    return e;
 }
 
 jl_value_t *jl_type_intersection_env(jl_value_t *a, jl_value_t *b, jl_svec_t **penv)

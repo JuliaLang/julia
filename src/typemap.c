@@ -780,7 +780,9 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
                 closure->env = jl_emptysvec;
                 penv = &closure->env;
             }
-            closure->ti = jl_type_intersection_env_s(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty);
+            closure->ti = closure->lazy_env ?
+                jl_type_intersection_env_lazy(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty) :
+                jl_type_intersection_env_s(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty);
             nonempty = closure->ti != (jl_value_t*)jl_bottom_type;
         }
         if (nonempty) {
