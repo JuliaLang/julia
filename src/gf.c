@@ -2466,9 +2466,10 @@ static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **is
     // An intersection that lies within both types is exact: the reversed one, which
     // contains the exact intersection too, is then not empty, and could only be a
     // wider type, which is a subtype of no type that `*isect` is not a subtype of.
-    // (Not tested for an intersection with many unions: those subtype tests can cost
-    // far more than the reversed intersection.)
+    // (Not tested for an intersection, or a first type, with many unions: those subtype
+    // tests can cost far more than the reversed intersection.)
     if (!jl_has_free_typevars(*isect) && type_union_count(*isect, 17, 0) <= 16 &&
+            type_union_count(t1, 17, 0) <= 16 &&
             jl_subtype(*isect, t1) && jl_subtype(*isect, t2)) {
         return 1;
     }
