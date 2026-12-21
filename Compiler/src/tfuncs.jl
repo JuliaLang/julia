@@ -1922,20 +1922,20 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     return Core.TypeEgal
 end
 
-# Whether `ai` is known to be a valid non-`Vararg` parameter of `Tuple`: a type other
+# Whether `arg` is known to be a valid non-`Vararg` parameter of `Tuple`: a type other
 # than `Union{}`, or a `TypeVar`.
-function tuple_tparam_nothrow(𝕃::AbstractLattice, @nospecialize(ai))
-    if isa(ai, Const)
-        v = ai.val
+function tuple_tparam_nothrow(𝕃::AbstractLattice, @nospecialize(arg))
+    if isa(arg, Const)
+        v = arg.val
         return isa(v, TypeVar) || (isa(v, Type) && v !== Union{})
-    elseif isa(ai, PartialTypeVar)
+    elseif isa(arg, PartialTypeVar)
         return true
-    elseif isTypeEgal(ai) || isTypeEq(ai)
+    elseif isTypeEgal(arg) || isTypeEq(arg)
         # every value `==` to a type that is not empty is a type other than `Union{}`
-        T = type_parameter(ai)
+        T = type_parameter(arg)
         return isa(T, Type) && !has_free_typevars(T) && !(T <: Union{})
     end
-    return ⊑(𝕃, ai, Union{DataType, UnionAll, Union, TypeVar})
+    return ⊑(𝕃, arg, Union{DataType, UnionAll, Union, TypeVar})
 end
 
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
