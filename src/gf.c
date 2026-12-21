@@ -2116,6 +2116,7 @@ struct matches_env {
     jl_value_t *shadowed;
     jl_typemap_entry_t *replaced;
     const jl_image_cover_t *cover; // the methods an entry filter skips, or NULL
+    const struct spec_filter *filter; // of the new signature, which an entry filter applies, or NULL
     int want_subtypes; // collect `subtypes`
     jl_array_t *subtypes; // the SCAN_* bits of each method added to `shadowed`, as boxed UInt8s
 };
@@ -2185,8 +2186,13 @@ static int intersect_entry_uncovered(jl_typemap_entry_t *ml, struct typemap_inte
     return !covered;
 }
 
+static int intersect_entry_unfiltered(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT;
+
+// The methods intersecting `entry`, appended to `shadowed` (see `get_intersect_matches`);
+// given `filter`, the filter of `entry`'s signature, the entries that it rejects are skipped.
 static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection_visitor_fptr visitor, jl_typemap_entry_t *entry,
-        jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
+        jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover, const struct spec_filter *filter,
+        jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     jl_tupletype_t *type = entry->sig;
     jl_value_t *va = sig_vararg_type((jl_value_t*)type);
@@ -2194,8 +2200,8 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
             /* .min_valid = */ world, /* .max_valid = */ world,
             /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
             /* .emptiness_only = */ 1,
-            /* .entry_filter = */ cover == NULL ? NULL : intersect_entry_uncovered},
-        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, cover,
+            /* .entry_filter = */ filter != NULL ? intersect_entry_unfiltered : cover != NULL ? intersect_entry_uncovered : NULL},
+        /* .newentry = */ entry, /* .shadowed */ shadowed, /* .replaced */ NULL, cover, filter,
         /* .want_subtypes = */ subtypes != NULL, /* .subtypes = */ NULL};
     JL_GC_PUSH4(&env.match.env, &env.match.ti, &env.shadowed, &env.subtypes);
     jl_typemap_intersection_visitor(defs, 0, &env.match);
@@ -2212,11 +2218,13 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
 // the methods intersecting `newentry` in `world`, appended to `shadowed` (or a new
 // array), with the method of equal signature it replaces in `*replaced`; given a
 // `cover` (not NULL), only the methods it does not cover. For each method appended,
-// its SCAN_* bits are in `*subtypes` (NULL if none was).
-static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
+// its SCAN_* bits are in `*subtypes` (NULL if none was). `filter` is the filter of
+// `newentry`'s signature.
+static jl_value_t *get_intersect_matches(jl_typemap_t *defs, jl_typemap_entry_t *newentry, jl_typemap_entry_t **replaced, size_t world, const jl_image_cover_t *cover,
+                                         const struct spec_filter *filter, jl_value_t *shadowed, jl_array_t **subtypes) JL_CANSAFEPOINT
 {
     // search for all intersecting methods active in the previous world, to determine the changes needed to be made for the next world
-    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, cover, shadowed, subtypes);
+    return intersect_matches(defs, get_intersect_visitor, newentry, replaced, world, cover, filter, shadowed, subtypes);
 }
 
 void print_func_loc(JL_STREAM *s, jl_method_t *m)
@@ -3132,6 +3140,17 @@ FORCE_INLINE int spec_filter_rejects(const struct spec_filter *f, jl_value_t *sp
             return 1;
     }
     return 0;
+}
+
+// The entries of the methods that the filter of the new signature does not reject, among
+// those of the cover, if any, that it does not cover: a method that the filter rejects has
+// an empty intersection with the new signature.
+static int intersect_entry_unfiltered(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
+{
+    struct matches_env *closure = container_of(closure0, struct matches_env, match);
+    if (closure->cover != NULL && !intersect_entry_uncovered(ml, closure0))
+        return 0;
+    return !spec_filter_rejects(closure->filter, (jl_value_t*)ml->sig);
 }
 
 // Calls that pass `Union{}` (an argument of type `Type{Union{}}`) are dispatched to the
@@ -4202,7 +4221,7 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     jl_method_t *method = deleted->func.method;
     jl_value_t *type = method->sig;
     jl_array_t *shadowed = (jl_array_t*)intersect_matches(jl_atomic_load_relaxed(&jl_method_get_table(method)->defs),
-            collect_intersect_visitor, deleted, NULL, max_world, NULL, NULL, NULL);
+            collect_intersect_visitor, deleted, NULL, max_world, NULL, NULL, NULL, NULL);
     if (shadowed == NULL)
         return 0;
     struct spec_filter filter;
@@ -4305,12 +4324,14 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
             rn = 0;
         }
     }
+    struct spec_filter filter;
+    spec_filter_init(&filter, type);
     // scan only the methods of other images; the checks below still see every intersecting method
     if (replaying && all_covered) {
         // no other image has a method on these typenames, so the scan would find nothing
     }
     else {
-        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? &cover : NULL, oldvalue, &subtypes);
+        oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, replaying ? &cover : NULL, &filter, oldvalue, &subtypes);
     }
     recording = recording && !replaying && replaced == NULL;
     jl_method_t *const *d;
@@ -4329,8 +4350,6 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         newrecord = jl_alloc_vec_any(0);
 
     int precompiled_status = jl_atomic_load_relaxed(&method->dispatch_status);
-    struct spec_filter filter;
-    spec_filter_init(&filter, type);
     struct activate_env env = {
         max_world,
         jl_idset_max(interferences),
