@@ -316,6 +316,7 @@ const TOML_CACHE = TOMLCache(TOML.Parser{nothing}())
 
 function uninit_toml_cache()
     empty!(TOML_CACHE.d)
+    empty!(MANIFEST_DEPS_INDEX)
     TOML.reinit!(TOML_CACHE.p, "")
     nothing
 end
@@ -1244,72 +1245,164 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
     manifest_file = project_file_manifest_path(project_file)
     manifest_file === nothing && return nothing # manifest not found--keep searching LOAD_PATH
     d = get_deps(parsed_toml(manifest_file))
+    index = manifest_deps_index(manifest_file, d)
+    if index !== nothing
+        i = manifest_deps_index_find(index, where)
+        # We did not find `where` in this environment, either as a package or as an extension.
+        # The caller should continue searching the environment stack.
+        i == 0 && return nothing
+        dep_name, entry = index.entries[i]
+        return manifest_entry_deps_get(d, dep_name, entry, where, name, project_file)::PkgId
+    end
     for (dep_name, entries) in d
         entries = entries::Vector{Any}
         for entry in entries
-            entry = entry::Dict{String, Any}
-            uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
-            uuid === nothing && continue
-            # deps is either a list of names (deps = ["DepA", "DepB"]) or
-            # a table of entries (deps = {"DepA" = "6ea...", "DepB" = "55d..."}
-            deps = manifest_dep_names(get(entry, "deps", nothing))::Union{Vector{String}, Dict{String, Any}, Nothing}
-            local dep::Union{Nothing, PkgId}
-            @label resolved begin
-                if UUID(uuid) === where.uuid
-                    dep = dep_stanza_get(deps, name)
+            dep = manifest_entry_deps_get(d, dep_name, entry::Dict{String, Any}, where, name, project_file)
+            dep === missing || return dep
+        end
+    end
+    return nothing
+end
 
-                    # We found `where` in this environment, but it did not have a deps entry for
-                    # `name`. This is likely because the dependency was modified without a corresponding
-                    # change to dependency's Project or our Manifest. Return a sentinel here indicating
-                    # that we know the package, but do not know its UUID. The caller will terminate the
-                    # search and provide an appropriate error to the user.
-                    dep === nothing && return PkgId(name)
-                else
-                    # Check if we're trying to load into an extension of this package
-                    extensions = get(entry, "extensions", nothing)::Union{Nothing, Dict{String, Any}}
-                    if extensions !== nothing
-                        if haskey(extensions, where.name) && where.uuid == uuid5(UUID(uuid), where.name)
-                            if name == dep_name
-                                # Extension loads its base package
-                                return PkgId(UUID(uuid), name)
-                            end
-                            exts = extensions[where.name]::Union{String, Vector{String}}
-                            # Extensions are allowed to load:
-                            # 1. Any ordinary dep of the parent package
-                            # 2. Any weakdep of the parent package declared as an extension trigger
-                            for deps′ in (ext_may_load_weakdep(exts, name) ?
-                                    (manifest_dep_names(get(entry, "weakdeps", nothing))::Union{Vector{String}, Dict{String, Any}, Nothing}, deps) :
-                                    (deps,))
-                                dep = dep_stanza_get(deps′, name)
-                                dep === nothing && continue
-                                break resolved
-                            end
-                            return PkgId(name)
-                        end
+# The dependency `name` of `where` according to the manifest entry `entry` (listed under
+# `dep_name` in the manifest's deps `d`), or `missing` if `entry` is neither the entry of
+# `where` nor that of a package of which `where` is an extension.
+function manifest_entry_deps_get(d::Dict{String, Any}, dep_name::String, entry::Dict{String, Any},
+                                 where::PkgId, name::String, project_file::String)::Union{Missing,PkgId}
+    uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
+    uuid === nothing && return missing
+    # deps is either a list of names (deps = ["DepA", "DepB"]) or
+    # a table of entries (deps = {"DepA" = "6ea...", "DepB" = "55d..."}
+    deps = manifest_dep_names(get(entry, "deps", nothing))::Union{Vector{String}, Dict{String, Any}, Nothing}
+    local dep::Union{Nothing, PkgId}
+    @label resolved begin
+        if UUID(uuid) === where.uuid
+            dep = dep_stanza_get(deps, name)
+
+            # We found `where` in this environment, but it did not have a deps entry for
+            # `name`. This is likely because the dependency was modified without a corresponding
+            # change to dependency's Project or our Manifest. Return a sentinel here indicating
+            # that we know the package, but do not know its UUID. The caller will terminate the
+            # search and provide an appropriate error to the user.
+            dep === nothing && return PkgId(name)
+        else
+            # Check if we're trying to load into an extension of this package
+            extensions = get(entry, "extensions", nothing)::Union{Nothing, Dict{String, Any}}
+            if extensions !== nothing
+                if haskey(extensions, where.name) && where.uuid == uuid5(UUID(uuid), where.name)
+                    if name == dep_name
+                        # Extension loads its base package
+                        return PkgId(UUID(uuid), name)
                     end
-                    continue
+                    exts = extensions[where.name]::Union{String, Vector{String}}
+                    # Extensions are allowed to load:
+                    # 1. Any ordinary dep of the parent package
+                    # 2. Any weakdep of the parent package declared as an extension trigger
+                    for deps′ in (ext_may_load_weakdep(exts, name) ?
+                            (manifest_dep_names(get(entry, "weakdeps", nothing))::Union{Vector{String}, Dict{String, Any}, Nothing}, deps) :
+                            (deps,))
+                        dep = dep_stanza_get(deps′, name)
+                        dep === nothing && continue
+                        break resolved
+                    end
+                    return PkgId(name)
                 end
             end
-
-            dep.uuid !== nothing && return dep
-
-            # We have the dep, but it did not specify a UUID. In this case,
-            # it must be that the name is unique in the manifest - so lookup
-            # the UUID at the top level by name
-            name_deps = get(d, name, nothing)::Union{Nothing, Vector{Any}}
-            if name_deps === nothing || length(name_deps) != 1
-                error("expected a single entry for $(repr(name)) in $(repr(project_file))")
-            end
-            entry = first(name_deps::Vector{Any})::Dict{String, Any}
-            uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
-            uuid === nothing && return PkgId(name)
-            return PkgId(UUID(uuid), name)
+            return missing
         end
     end
 
-    # We did not find `where` in this environment, either as a package or as an extension.
-    # The caller should continue searching the environment stack.
-    return nothing
+    dep.uuid !== nothing && return dep
+
+    # We have the dep, but it did not specify a UUID. In this case,
+    # it must be that the name is unique in the manifest - so lookup
+    # the UUID at the top level by name
+    name_deps = get(d, name, nothing)::Union{Nothing, Vector{Any}}
+    if name_deps === nothing || length(name_deps) != 1
+        error("expected a single entry for $(repr(name)) in $(repr(project_file))")
+    end
+    entry = first(name_deps::Vector{Any})::Dict{String, Any}
+    uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
+    uuid === nothing && return PkgId(name)
+    return PkgId(UUID(uuid), name)
+end
+
+# Where `explicit_manifest_deps_get` finds the entry of a package in a manifest's deps.
+# Scanning them would parse the UUID of every entry ahead of it, once for every dependency
+# that loading looks up (each dependency of each package image it checks).
+struct ManifestDepsIndex
+    entries::Vector{Tuple{String, Dict{String, Any}}} # those with a "uuid", in the order of the deps
+    uuids::Vector{UUID} # their UUIDs
+    by_uuid::Dict{UUID, Int} # the first entry with this UUID
+    by_extension::Dict{String, Vector{Int}} # the entries with this extension, in order
+end
+
+# By manifest file; the index is kept as long as the parsed manifest is (`TOML_CACHE`).
+# Protected by `require_lock`.
+const MANIFEST_DEPS_INDEX = Dict{String, Tuple{Dict{String, Any}, Union{Nothing, ManifestDepsIndex}}}()
+
+# The index of the manifest deps `d`, or `nothing` if some entry would make the scan in
+# `explicit_manifest_deps_get` throw (a malformed manifest): then that scan has to run, so
+# that it throws or not where it always did.
+function manifest_deps_index(manifest_file::String, d::Dict{String, Any})
+    @lock require_lock begin
+        cached = get(MANIFEST_DEPS_INDEX, manifest_file, nothing)
+        cached !== nothing && cached[1] === d && return cached[2]
+        index = build_manifest_deps_index(d)
+        MANIFEST_DEPS_INDEX[manifest_file] = (d, index)
+        return index
+    end
+end
+
+function build_manifest_deps_index(d::Dict{String, Any})
+    entries = Tuple{String, Dict{String, Any}}[]
+    uuids = UUID[]
+    by_uuid = Dict{UUID, Int}()
+    by_extension = Dict{String, Vector{Int}}()
+    for (dep_name, dep_entries) in d
+        dep_entries isa Vector{Any} || return nothing
+        for entry in dep_entries
+            entry isa Dict{String, Any} || return nothing
+            uuid = get(entry, "uuid", nothing)
+            uuid === nothing && continue
+            uuid isa String || return nothing
+            u = tryparse(UUID, uuid)
+            u === nothing && return nothing
+            manifest_dep_names(get(entry, "deps", nothing)) isa Union{Vector{String}, Dict{String, Any}, Nothing} ||
+                return nothing
+            extensions = get(entry, "extensions", nothing)
+            extensions isa Union{Nothing, Dict{String, Any}} || return nothing
+            push!(entries, (dep_name, entry))
+            push!(uuids, u)
+            i = length(entries)
+            get!(by_uuid, u, i)
+            if extensions !== nothing
+                for ext in keys(extensions)
+                    push!(get!(Vector{Int}, by_extension, ext), i)
+                end
+            end
+        end
+    end
+    return ManifestDepsIndex(entries, uuids, by_uuid, by_extension)
+end
+
+# The first entry that is either the entry of `where` or that of a package of which `where`
+# is an extension, as the scan in `explicit_manifest_deps_get` would find it, or 0.
+function manifest_deps_index_find(index::ManifestDepsIndex, where::PkgId)
+    uuid = where.uuid
+    uuid === nothing && return 0
+    i = get(index.by_uuid, uuid, 0)
+    exts = get(index.by_extension, where.name, nothing)
+    if exts !== nothing
+        for j in exts
+            i != 0 && j > i && break
+            if uuid == uuid5(index.uuids[j], where.name)
+                i = j
+                break
+            end
+        end
+    end
+    return i
 end
 
 function manifest_deps_entry(d::Dict{String, Any}, pkg::PkgId)::Union{Nothing, Dict{String, Any}}
@@ -1338,6 +1431,18 @@ function explicit_manifest_uuid_load_spec(project_file::String, pkg::PkgId)::Uni
     entry = manifest_deps_entry(d, pkg)
     entry === nothing || return explicit_manifest_entry_load_spec(manifest_file, pkg, entry)
     # Extensions
+    index = manifest_deps_index(manifest_file, d)
+    if index !== nothing
+        exts = pkg.uuid === nothing ? nothing : get(index.by_extension, pkg.name, nothing)
+        exts === nothing && return nothing
+        for i in exts
+            if uuid5(index.uuids[i], pkg.name) == pkg.uuid
+                parent_name, parent_entry = index.entries[i]
+                return manifest_ext_load_spec(manifest_file, pkg, parent_name, parent_entry)
+            end
+        end
+        return nothing
+    end
     for (name, entries) in d
         entries = entries::Vector{Any}
         for entry in entries
@@ -1345,17 +1450,24 @@ function explicit_manifest_uuid_load_spec(project_file::String, pkg::PkgId)::Uni
             uuid = get(entry, "uuid", nothing)::Union{Nothing, String}
             extensions = get(entry, "extensions", nothing)::Union{Nothing, Dict{String, Any}}
             if extensions !== nothing && haskey(extensions, pkg.name) && uuid !== nothing && uuid5(UUID(uuid), pkg.name) == pkg.uuid
-                parent_load_spec = explicit_manifest_entry_load_spec(manifest_file, PkgId(UUID(uuid), name), entry)
-                if parent_load_spec === nothing || parent_load_spec === missing
-                    error("failed to find source of parent package: \"$name\"")
-                end
-                parent_path = parent_load_spec.path
-                p = normpath(dirname(parent_path), "..")
-                return PkgLoadSpec(find_ext_path(p, pkg.name), parent_load_spec.julia_edition)
+                return manifest_ext_load_spec(manifest_file, pkg, name, entry)
             end
         end
     end
     return nothing
+end
+
+# The load spec of the extension `ext` of the package with manifest entry `entry` (listed
+# under `name`)
+function manifest_ext_load_spec(manifest_file::String, ext::PkgId, name::String, entry::Dict{String, Any})
+    uuid = entry["uuid"]::String
+    parent_load_spec = explicit_manifest_entry_load_spec(manifest_file, PkgId(UUID(uuid), name), entry)
+    if parent_load_spec === nothing || parent_load_spec === missing
+        error("failed to find source of parent package: \"$name\"")
+    end
+    parent_path = parent_load_spec.path
+    p = normpath(dirname(parent_path), "..")
+    return PkgLoadSpec(find_ext_path(p, ext.name), parent_load_spec.julia_edition)
 end
 
 function explicit_manifest_entry_load_spec(manifest_file::String, pkg::PkgId, entry::Dict{String,Any})::Union{Nothing, Missing, PkgLoadSpec}
@@ -1899,6 +2011,12 @@ function insert_extension_triggers(env::String, pkg::PkgId)::Union{Nothing,Missi
         manifest_file = project_file_manifest_path(project_file)
         manifest_file === nothing && return
         d = get_deps(parsed_toml(manifest_file))
+        index = manifest_deps_index(manifest_file, d)
+        if index !== nothing
+            i = pkg.uuid === nothing ? 0 : get(index.by_uuid, pkg.uuid, 0)
+            i == 0 && return nothing
+            return insert_manifest_extension_triggers(pkg, index.entries[i][2], d, project_file)
+        end
         for (dep_name, entries) in d
             entries = entries::Vector{Any}
             for entry in entries
@@ -1906,46 +2024,52 @@ function insert_extension_triggers(env::String, pkg::PkgId)::Union{Nothing,Missi
                 uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
                 uuid === nothing && continue
                 if UUID(uuid) == pkg.uuid
-                    if get(entry, "path", nothing) === nothing && get(entry, "git-tree-sha1", nothing) === nothing
-                        # a stdlib entry is loaded from Sys.STDLIB (see `explicit_manifest_uuid_path`), and
-                        # the manifest may have been resolved by a Julia version whose copy of the stdlib
-                        # had different extensions, so take them from the stdlib's own Project.toml
-                        return insert_extension_triggers(Sys.STDLIB, pkg)
-                    end
-                    extensions = get(entry, "extensions", nothing)::Union{Nothing, Dict{String, Any}}
-                    extensions === nothing && return
-                    weakdeps = manifest_dep_names(get(Dict{String, Any}, entry, "weakdeps"))::Union{Vector{String}, Dict{String,Any}}
-                    deps = manifest_dep_names(get(Dict{String, Any}, entry, "deps"))::Union{Vector{String}, Dict{String,Any}}
-
-                    function expand_deps_list(deps′::Vector{String})
-                        deps′_expanded = Dict{String, Any}()
-                        for (dep_name, entries) in d
-                            dep_name in deps′ || continue
-                            entries = entries::Vector{Any}
-                            if length(entries) != 1
-                                error("expected a single entry for $(repr(dep_name)) in $(repr(project_file))")
-                            end
-                            local entry = first(entries)::Dict{String, Any}
-                            local uuid = entry["uuid"]::String
-                            deps′_expanded[dep_name] = uuid
-                        end
-                        return deps′_expanded
-                    end
-
-                    if weakdeps isa Vector{String}
-                        weakdeps = expand_deps_list(weakdeps)
-                    end
-                    if deps isa Vector{String}
-                        deps = expand_deps_list(deps)
-                    end
-
-                    total_deps = merge(weakdeps, deps)
-                    return _insert_extension_triggers(pkg, extensions, total_deps)
+                    return insert_manifest_extension_triggers(pkg, entry, d, project_file)
                 end
             end
         end
     end
     return nothing
+end
+
+# `insert_extension_triggers` for the package `pkg` whose manifest entry is `entry`, in the
+# deps `d` of the manifest of `project_file`
+function insert_manifest_extension_triggers(pkg::PkgId, entry::Dict{String, Any}, d::Dict{String, Any}, project_file::String)
+    if get(entry, "path", nothing) === nothing && get(entry, "git-tree-sha1", nothing) === nothing
+        # a stdlib entry is loaded from Sys.STDLIB (see `explicit_manifest_uuid_path`), and
+        # the manifest may have been resolved by a Julia version whose copy of the stdlib
+        # had different extensions, so take them from the stdlib's own Project.toml
+        return insert_extension_triggers(Sys.STDLIB, pkg)
+    end
+    extensions = get(entry, "extensions", nothing)::Union{Nothing, Dict{String, Any}}
+    extensions === nothing && return
+    weakdeps = manifest_dep_names(get(Dict{String, Any}, entry, "weakdeps"))::Union{Vector{String}, Dict{String,Any}}
+    deps = manifest_dep_names(get(Dict{String, Any}, entry, "deps"))::Union{Vector{String}, Dict{String,Any}}
+
+    function expand_deps_list(deps′::Vector{String})
+        deps′_expanded = Dict{String, Any}()
+        for (dep_name, entries) in d
+            dep_name in deps′ || continue
+            entries = entries::Vector{Any}
+            if length(entries) != 1
+                error("expected a single entry for $(repr(dep_name)) in $(repr(project_file))")
+            end
+            local entry = first(entries)::Dict{String, Any}
+            local uuid = entry["uuid"]::String
+            deps′_expanded[dep_name] = uuid
+        end
+        return deps′_expanded
+    end
+
+    if weakdeps isa Vector{String}
+        weakdeps = expand_deps_list(weakdeps)
+    end
+    if deps isa Vector{String}
+        deps = expand_deps_list(deps)
+    end
+
+    total_deps = merge(weakdeps, deps)
+    return _insert_extension_triggers(pkg, extensions, total_deps)
 end
 
 function _insert_extension_triggers(parent::PkgId, extensions::Dict{String, Any}, totaldeps::Dict{String, Any})
