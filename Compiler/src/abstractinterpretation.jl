@@ -1474,6 +1474,51 @@ function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInf
     return SimpleArgtypes(arginfo.argtypes)
 end
 
+# An inline wrapper can pass constants straight through to a non-inlined call.
+# If the call's result is unused and the wrapper returns an unrefined argument,
+# inlining already substitutes the constants without re-inferring the wrapper.
+function forwards_constants(interp::NativeInterpreter, mi::MethodInstance,
+                            result::MethodCallResult, argtypes::Vector{Any}, overridden::BitVector)
+    method = mi.def::Method
+    is_declared_inline(method) && !method.isva || return false
+    rt = result.rt
+    rt isa DataType && isconcretetype(rt) || return false
+    # Avoid decompressing IR when the wrapper cannot return an argument unchanged.
+    any(@nospecialize(x)->x === rt, argtypes) || return false
+    argtypes[1] isa Const && !force_const_prop(interp, argtypes[1].val, method) || return false
+    edge = result.edge
+    edge isa CodeInstance && get_ci_mi(edge) === mi || return false
+    src = ci_get_source(interp, edge)
+    src isa CodeInfo && length(src.code) == 2 && src.nargs == length(argtypes) || return false
+    call, ret = src.code[1], src.code[2]
+    isa(ret, ReturnNode) && isdefined(ret, :val) && isa(ret.val, Argument) || return false
+    idx = ret.val.n
+    !overridden[idx] && argtypes[idx] === rt || return false
+    isexpr(call, :invoke) && call.args[1] isa CodeInstance || return false
+    target = get_ci_mi(call.args[1]).def
+    target isa Method && is_declared_noinline(target) && !is_aggressive_constprop(target) || return false
+    is_stmt_inline(src.ssaflags[1]) && return false
+    # Require a runtime operand as well, so the kernel is not a constant call.
+    # Every refined argument must be a literal passed directly to the kernel.
+    for i in 1:length(argtypes)
+        if overridden[i]
+            argtypes[i] isa Const || return false
+        elseif i != idx
+            continue
+        end
+        found = false
+        for j in 3:length(call.args)
+            arg = call.args[j]
+            if isa(arg, Argument) && arg.n == i
+                found = true
+                break
+            end
+        end
+        found || return false
+    end
+    return true
+end
+
 function const_prop_call(interp::AbstractInterpreter,
     mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
     concrete_eval_result::Union{Nothing,ConstCallResult}=nothing)
@@ -1513,6 +1558,11 @@ function const_prop_call(interp::AbstractInterpreter,
     end
     if !any(overridden_by_const)
         add_remark!(interp, sv, "[constprop] Could not handle constant info in matching_cache_argtypes")
+        return nothing
+    end
+    if interp isa NativeInterpreter && concrete_eval_result === nothing &&
+       forwards_constants(interp, mi, result, argtypes, overridden_by_const)
+        add_remark!(interp, sv, "[constprop] Constants forwarded to a non-inlined call")
         return nothing
     end
     # perform fresh constant prop'

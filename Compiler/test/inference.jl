@@ -9265,4 +9265,37 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# Inlining forwards constants to a non-inlined kernel without a second inference pass (#65912).
+@noinline function kernel65912!(a, x, b)
+    x[] = a + b
+    return nothing
+end
+@inline function forward65912!(b, a, x)
+    kernel65912!(a, x, b)
+    return x
+end
+caller65912!(x) = forward65912!(2.5, 1, x)
+@inline function returned65912!(b, a, x)
+    kernel65912!(a, x, b)
+    return a
+end
+constant65912!(x) = returned65912!(2.5, 1, x)
+let interp = Compiler.NativeInterpreter(), T = Base.RefValue{Float64}
+    src, rt = only(code_typed(caller65912!, (T,); interp))
+    @test rt === T
+    @test Meta.isexpr(src.code[1], :invoke)
+    @test src.code[1].args[3] === 1
+    @test src.code[1].args[5] === 2.5
+    m = only(methods(forward65912!))
+    @test !any(Compiler.get_inference_cache(interp).results) do entry
+        entry isa Compiler.LocalInferenceResult && entry.result.linfo.def === m &&
+            entry.result.overridden_by_const !== nothing
+    end
+    src, _ = only(code_typed(constant65912!, (T,); optimize=false))
+    @test Const(1) in src.ssavaluetypes
+    x = Ref(0.0)
+    @test caller65912!(x) === x
+    @test x[] === 3.5
+end
+
 end # module inference
