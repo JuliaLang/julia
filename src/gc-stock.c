@@ -1123,12 +1123,71 @@ STATIC_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
     return jl_valueof(v);
 }
 
-// Instrumented version of jl_gc_small_alloc_inner, called into by LLVM-generated code.
-JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize, jl_value_t* type)
+// The common case of `jl_gc_small_alloc_inner`: no collection is due, and the next cell of
+// the free list or of the new pages is on the current page. Returns NULL, having changed
+// nothing, in every other case, which `jl_gc_small_alloc_inner` then handles from the start.
+// It needs no call and no callee-saved register, so that its callers, which fall back with a
+// tail call, need no stack frame either.
+FORCE_INLINE jl_value_t *jl_gc_small_alloc_fast(jl_ptls_t ptls, int offset, int osize) JL_CANSAFEPOINT
+{
+#ifdef MEMDEBUG
+    return NULL;
+#endif
+    if (GC_DEBUG_ENV_ENABLED ||
+        jl_atomic_load_relaxed(&gc_heap_stats.heap_size) >= jl_atomic_load_relaxed(&gc_heap_stats.heap_target))
+        return NULL;
+    assert(jl_atomic_load_relaxed(&ptls->gc_state) == 0);
+    jl_gc_safepoint_(ptls);
+    jl_gc_pool_t *p = (jl_gc_pool_t*)((char*)ptls + offset);
+    jl_taggedvalue_t *v = p->freelist;
+    if (v != NULL) {
+        jl_taggedvalue_t *next = v->next;
+        if (__unlikely(gc_page_data(v) != gc_page_data(next)))
+            return NULL; // the page's metadata must be updated
+        p->freelist = next;
+    }
+    else {
+        v = p->newpages;
+        jl_taggedvalue_t *next = (jl_taggedvalue_t*)((char*)v + osize);
+        char *cur_page = gc_page_data((char*)v - 1);
+        if (__unlikely(v == NULL || cur_page + GC_PAGE_SZ < (char*)next))
+            return NULL;
+        p->newpages = next;
+    }
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + osize);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes) + osize);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.poolalloc) + 1);
+    msan_allocated_memory(v, osize);
+    return jl_valueof(v);
+}
+
+// Record `val` in the allocation profile and return it, out of the way of the fast paths.
+static NOINLINE jl_value_t *jl_gc_record_alloc(jl_value_t *val, size_t size, jl_datatype_t *typ) JL_NOTSAFEPOINT
+{
+    _maybe_record_alloc_to_profile(val, size, typ);
+    return val;
+}
+
+static NOINLINE jl_value_t *jl_gc_small_alloc_slow(jl_ptls_t ptls, int offset, int osize, jl_value_t* type) JL_CANSAFEPOINT
 {
     jl_value_t *val = jl_gc_small_alloc_inner(ptls, offset, osize);
     jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, osize, (jl_datatype_t*)type);
+    return val;
+}
+
+// Instrumented version of jl_gc_small_alloc_inner, called into by LLVM-generated code.
+JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize, jl_value_t* type)
+{
+    jl_value_t *val = jl_gc_small_alloc_fast(ptls, offset, osize);
+    if (__unlikely(val == NULL))
+        return jl_gc_small_alloc_slow(ptls, offset, osize, type);
+    jl_set_typeof(val, type);
+    if (__unlikely(jl_atomic_load_relaxed(&g_alloc_profile_enabled)))
+        return jl_gc_record_alloc(val, osize, (jl_datatype_t*)type);
     return val;
 }
 
@@ -1140,7 +1199,7 @@ jl_value_t *jl_gc_small_alloc_noinline(jl_ptls_t ptls, int offset, int osize) {
 }
 
 // Size does NOT include the type tag!!
-inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
+static NOINLINE jl_value_t *jl_gc_alloc_slow(jl_ptls_t ptls, size_t sz, void *ty) JL_CANSAFEPOINT
 {
     jl_value_t *v;
     const size_t allocsz = sz + sizeof(jl_taggedvalue_t);
@@ -1160,6 +1219,24 @@ inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
     jl_set_typeof(v, ty);
     maybe_record_alloc_to_profile(v, sz, (jl_datatype_t*)ty);
     return v;
+}
+
+// Size does NOT include the type tag!!
+inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
+{
+    if (sz <= GC_MAX_SZCLASS) {
+        int pool_id = jl_gc_szclass(sz + sizeof(jl_taggedvalue_t));
+        jl_gc_pool_t *p = &ptls->gc_tls.heap.norm_pools[pool_id];
+        int osize = jl_gc_sizeclasses[pool_id];
+        jl_value_t *v = jl_gc_small_alloc_fast(ptls, (char*)p - (char*)ptls, osize);
+        if (__likely(v != NULL)) {
+            jl_set_typeof(v, ty);
+            if (__unlikely(jl_atomic_load_relaxed(&g_alloc_profile_enabled)))
+                return jl_gc_record_alloc(v, sz, (jl_datatype_t*)ty);
+            return v;
+        }
+    }
+    return jl_gc_alloc_slow(ptls, sz, ty);
 }
 
 int jl_gc_classify_pools(size_t sz, int *osize)
