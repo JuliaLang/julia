@@ -465,8 +465,7 @@ mutable struct LazyLibrary
     on_load_callback
     const lock::Base.ReentrantLock
 
-    # Pointer that we eventually fill out upon first `dlopen()` (`STATIC_HANDLE` if linked
-    # statically)
+    # Pointer that we eventually fill out upon first `dlopen()`
     @atomic handle::Ptr{Cvoid}
 
     # How the library is linked into this image: `:lazy` (default), `:dynamic` or `:static`
@@ -537,7 +536,7 @@ end
 # how to call `dlopen()`.
 Base.unsafe_store!(cglobal(:jl_libdl_dlopen_func, Any), dlopen)
 
-# `handle` of a library linked statically, which has none (reset in an image, unlike -1)
+# Special sentinel to mark a library with `:static` linkage as "opened"
 const STATIC_HANDLE = Ptr{Cvoid}(1)
 
 # Load the library itself, or find the copy that was loaded with this image
