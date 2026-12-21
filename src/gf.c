@@ -2487,8 +2487,12 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
     size_t k;
     for (k = 0; k < n; k++) {
         jl_method_t *m2 = d[k];
+        // without an ambiguity, a method m2 that covers the intersection too matters only if
+        // it is more specific than the new method (below): skip the subtype tests otherwise
+        if (m == m2 || (!ambig && !morespec[k]))
+            continue;
         // see if m2 also fully covered this intersection
-        if (m == m2 || !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
+        if (!(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
         if (morespec[k])
             // not actually shadowing this--m2 will still be better
