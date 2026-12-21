@@ -1115,11 +1115,40 @@ function collect_const_args(argtypes::Vector{Any}, start::Int)
                 end for i = start:length(argtypes) ]
 end
 
+# Avoid compiling a method just to evaluate a constant call that returns an argument.
+# Only inspect the source certified by this call's proof, before it has native code.
+function constant_returned_argument(interp::AbstractInterpreter, ci::CodeInstance,
+                                    @nospecialize(rt), argtypes::Vector{Any})
+    ci_has_invoke(ci) && return nothing
+    for i in 2:length(argtypes)
+        arg = argtypes[i]
+        isa(arg, Const) && typeof(arg.val) === rt || continue
+        isdefined(ci, :inferred, :acquire) || return nothing
+        src = @atomic :monotonic ci.inferred
+        # Filter compressed sources before paying to decompress them.
+        isa(src, String) && inlining_cost(src) != MIN_INLINE_COST && return nothing
+        code = ci_get_source(interp, ci, src)
+        isa(code, CodeInfo) && !code.isva && length(code.code) == 1 || return nothing
+        stmt = code.code[1]
+        isa(stmt, ReturnNode) && isdefined(stmt, :val) || return nothing
+        val = stmt.val
+        isa(val, Argument) && 2 <= val.n <= length(argtypes) || return nothing
+        ret = argtypes[val.n]
+        return isa(ret, Const) ? ret : nothing
+    end
+    return nothing
+end
+
 function concrete_eval_call(
         interp::AbstractInterpreter, @nospecialize(f), result::MethodCallResult,
         arginfo::ArgInfo, sv::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing
     )
     proof = result.call_result === nothing ? result.edge : inference_proof(result.call_result)
+    if invokecall === nothing && proof isa CodeInstance && proof === result.edge &&
+       is_nothrow(result.effects) && is_nonoverlayed(interp)
+        rt = constant_returned_argument(interp, proof, result.rt, arginfo.argtypes)
+        rt === nothing || return concrete_eval_success(proof, result.effects, rt, proof)
+    end
     return _concrete_eval_call(
         interp, f, result.edge, result.effects, arginfo, sv, invokecall; proof)
 end
@@ -1144,14 +1173,18 @@ function _concrete_eval_call(
         concrete_result = ConcreteResult(edge, effects; proof)
         return ConstCallResult(Bottom, Any, concrete_result, effects)
     end
-    rt = Const(value)
+    return concrete_eval_success(edge, effects, Const(value), proof)
+end
+
+function concrete_eval_success(edge::Union{Nothing,CodeInstance}, effects::Effects,
+                               rt::Const, proof::Union{Nothing,InferenceProof})
     # A non-mutation-free value obtained by concrete evaluation may refer to global
     # memory (e.g. a const global `Ref`), so preserve the `:inaccessiblememonly` taint
     # of the call: otherwise the caller may access the value's memory and still be
     # refined to be `:inaccessiblememonly` (and thus `:consistent`)
     concrete_effects = is_mutation_free_argtype(rt) ? EFFECTS_TOTAL :
         Effects(EFFECTS_TOTAL; inaccessiblememonly=effects.inaccessiblememonly)
-    concrete_result = ConcreteResult(edge, concrete_effects, value; proof)
+    concrete_result = ConcreteResult(edge, concrete_effects, rt.val; proof)
     return ConstCallResult(rt, Bottom, concrete_result, concrete_effects)
 end
 

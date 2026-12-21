@@ -9265,4 +9265,20 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# Folding a constant argument returned unchanged should not compile the callee (#65919).
+@inline pass65919(::Type{T}, x::T) where {T} = x
+change65919(::Type{T}, x::T) where {T} = -x
+const z65919 = ComplexF64(0.5, 0.25)
+caller65919() = pass65919(ComplexF64, z65919)
+changed65919() = change65919(ComplexF64, z65919)
+let m = only(methods(pass65919))
+    for opt in (false, true)
+        src, rt = only(code_typed(caller65919, Tuple{}; optimize=opt))
+        @test rt === ComplexF64
+        @test opt ? only(src.code).val === z65919 : Const(z65919) in src.ssavaluetypes
+        @test !any(mi -> isdefined(mi, :cache) && mi.cache.invoke != C_NULL, Base.specializations(m))
+    end
+    src, _ = only(code_typed(changed65919, Tuple{}))
+    @test only(src.code).val === -z65919
+end
 end # module inference
