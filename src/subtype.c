@@ -762,26 +762,39 @@ static int in_union(jl_value_t *u, jl_value_t *x) JL_NOTSAFEPOINT
     return in_union(((jl_uniontype_t*)u)->a, x) || in_union(((jl_uniontype_t*)u)->b, x);
 }
 
-static int obviously_in_union(jl_value_t *u, jl_value_t *x)
+// `obviously_egal(a, b)`, with its cheapest rejections inline
+STATIC_INLINE int obviously_egal_quick(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 {
-    jl_value_t *a = NULL, *b = NULL;
-    if (jl_is_uniontype(x)) {
-        a = ((jl_uniontype_t*)x)->a;
-        b = ((jl_uniontype_t*)x)->b;
-        JL_GC_PUSH2(&a, &b);
-        int res = obviously_in_union(u, a) && obviously_in_union(u, b);
-        JL_GC_POP();
-        return res;
+    if (a == b)
+        return 1;
+    if (jl_typeof(a) != jl_typeof(b))
+        return 0;
+    if (jl_is_datatype(a) && ((jl_datatype_t*)a)->name != ((jl_datatype_t*)b)->name)
+        return 0;
+    return obviously_egal(a, b);
+}
+
+// whether `x`, not a union, is obviously egal to some member of `u`
+static int obviously_member_of_union(jl_value_t *u, jl_value_t *x) JL_NOTSAFEPOINT
+{
+    while (jl_is_uniontype(u)) {
+        jl_value_t *a = ((jl_uniontype_t*)u)->a;
+        if (jl_is_uniontype(a) ? obviously_member_of_union(a, x) : obviously_egal_quick(a, x))
+            return 1;
+        u = ((jl_uniontype_t*)u)->b;
     }
-    if (jl_is_uniontype(u)) {
-        a = ((jl_uniontype_t*)u)->a;
-        b = ((jl_uniontype_t*)u)->b;
-        JL_GC_PUSH2(&a, &b);
-        int res = obviously_in_union(a, x) || obviously_in_union(b, x);
-        JL_GC_POP();
-        return res;
+    return obviously_egal_quick(u, x);
+}
+
+// whether every member of `x` is obviously egal to some member of `u`
+static int obviously_in_union(jl_value_t *u, jl_value_t *x) JL_NOTSAFEPOINT
+{
+    while (jl_is_uniontype(x)) {
+        if (!obviously_in_union(u, ((jl_uniontype_t*)x)->a))
+            return 0;
+        x = ((jl_uniontype_t*)x)->b;
     }
-    return obviously_egal(u, x);
+    return obviously_member_of_union(u, x);
 }
 
 // the types whose instances are all themselves types: the concrete kinds plus the
