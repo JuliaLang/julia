@@ -787,7 +787,7 @@ STATIC_INLINE int is_kind_or_anytype(jl_value_t *t) JL_NOTSAFEPOINT
 }
 
 // whether instances of `d` may be type objects, i.e. `d` is `Any` or at or below `AnyType`
-static int datatype_may_contain_types(jl_datatype_t *d) JL_NOTSAFEPOINT
+int jl_datatype_may_contain_types(jl_datatype_t *d) JL_NOTSAFEPOINT
 {
     if (d == jl_any_type)
         return 1;
@@ -903,7 +903,7 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
         }
         // the members are type objects, which only a supertype of some kind can hold
         jl_value_t *d = jl_is_some_Type(a) ? b : a;
-        return jl_is_datatype(d) && !datatype_may_contain_types((jl_datatype_t*)d);
+        return jl_is_datatype(d) && !jl_datatype_may_contain_types((jl_datatype_t*)d);
     }
     if (jl_is_datatype(a) && jl_is_datatype(b)) {
         jl_datatype_t *ad = (jl_datatype_t*)a, *bd = (jl_datatype_t*)b;

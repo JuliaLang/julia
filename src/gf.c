@@ -2772,6 +2772,281 @@ static int interference_covered_by_record(jl_method_t *m, size_t image) JL_NOTSA
     return method_covered_by_record(m, image) && jl_external_blob_index((jl_value_t*)m) != image;
 }
 
+// A necessary condition for a specialization's `specTypes` to intersect a method
+// signature, derived once per signature: the lengths, and for some parameter
+// positions of the signature a test on the specialization's parameter there that
+// costs a few loads and compares. A specialization is nearly always a dispatch tuple
+// (concrete types and `Type{X}`), against which these tests are sharp; what they do
+// not reject is left to the type intersection. They reject only what has an empty
+// intersection with the signature at that position, using that there is no multiple
+// inheritance (two `DataType`s intersect only if one has the name of the other among
+// its supertypes) and that the values of `Type{X}` are types, which are the instances
+// of the kinds (concrete types whose supertype is `AnyType`), and not of a concrete or
+// abstract type outside `AnyType`.
+enum spec_filter_kind {
+    // the concrete type `v`, neither a `Tuple` nor a kind
+    SPEC_FILTER_EXACT,
+    // a subtype of the `DataType` `v` (with free typevars, perhaps), which is not `Any` and
+    // outside `AnyType`
+    SPEC_FILTER_SUB,
+    // a `Type{Y}`: a type
+    SPEC_FILTER_TYPE,
+    // a `Type{v}` (as for `SPEC_FILTER_SUB`)
+    SPEC_FILTER_TYPE_EQ,
+    // a `Type{T}` with `T <: v` (as for `SPEC_FILTER_SUB`)
+    SPEC_FILTER_TYPE_SUB,
+};
+#define SPEC_FILTER_MAXTESTS 6
+#define SPEC_FILTER_MAXALTS 8
+struct spec_filter_test {
+    size_t pos; // of the parameter
+    int nalts; // the parameter is a union of these alternatives (or just the one)
+    struct {
+        enum spec_filter_kind kind;
+        jl_datatype_t *v; // rooted by the signature
+    } alts[SPEC_FILTER_MAXALTS];
+};
+struct spec_filter {
+    size_t nfixed; // the signature's parameters before its `Vararg`, if any
+    int va; // whether it ends in a `Vararg`
+    int ntests;
+    // when the first test is for a concrete type alone, that type and its position, for a
+    // quick check of a concrete parameter there
+    jl_value_t *exact;
+    size_t exact_pos;
+    struct spec_filter_test tests[SPEC_FILTER_MAXTESTS];
+};
+// rejects nothing
+static const struct spec_filter spec_filter_none = {0, 1, 0, NULL, 0};
+
+// The supertype of `dt`, or one with the same type-name if it is not computed yet, or
+// NULL while its definition is in progress.
+STATIC_INLINE jl_datatype_t *spec_filter_super(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    jl_datatype_t *super = jl_atomic_load_relaxed(&dt->super);
+    return super != NULL ? super : jl_typename_super(dt->name);
+}
+
+// Whether a supertype of `dt` (or `dt` itself) may be named `tn`.
+STATIC_INLINE int spec_filter_has_supername(jl_datatype_t *dt, jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    while (1) {
+        if (dt->name == tn)
+            return 1;
+        if (dt == jl_any_type)
+            return 0;
+        dt = spec_filter_super(dt);
+        if (dt == NULL)
+            return 1;
+    }
+}
+
+// Whether `dt` is a concrete type whose instances are not types (not a kind).
+STATIC_INLINE int spec_filter_concrete_nonkind(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (!dt->isconcretetype)
+        return 0;
+    jl_datatype_t *super = spec_filter_super(dt);
+    return super != NULL && super != jl_anytype_type;
+}
+
+// `t` without its outer typevars: the upper bound of what it stands for
+static jl_value_t *spec_filter_unwrap(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    while (jl_is_typevar(t) || jl_is_unionall(t))
+        t = jl_is_typevar(t) ? ((jl_tvar_t*)t)->ub : ((jl_unionall_t*)t)->body;
+    return t;
+}
+
+// Whether `t` is a `DataType` other than `Any`, outside `AnyType`.
+static int spec_filter_ordinary(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    return jl_is_datatype(t) && !jl_datatype_may_contain_types((jl_datatype_t*)t);
+}
+
+// The test for `a`, a parameter of a signature or a member of a union there, if any.
+static int spec_filter_alt(jl_value_t *a, enum spec_filter_kind *kind, jl_datatype_t **v) JL_NOTSAFEPOINT
+{
+    if (jl_is_concrete_type(a) && ((jl_datatype_t*)a)->name != jl_tuple_typename) {
+        if (!spec_filter_concrete_nonkind((jl_datatype_t*)a))
+            return 0;
+        *kind = SPEC_FILTER_EXACT;
+        *v = (jl_datatype_t*)a;
+        return 1;
+    }
+    a = spec_filter_unwrap(a);
+    if (jl_is_typeeq(a)) {
+        jl_value_t *y = jl_typeeq_T(a);
+        *kind = SPEC_FILTER_TYPE;
+        if (jl_is_typevar(y) || jl_is_datatype(y)) {
+            jl_value_t *b = spec_filter_unwrap(y);
+            if (spec_filter_ordinary(b)) {
+                *kind = jl_is_typevar(y) ? SPEC_FILTER_TYPE_SUB : SPEC_FILTER_TYPE_EQ;
+                *v = (jl_datatype_t*)b;
+            }
+        }
+        return 1;
+    }
+    if (spec_filter_ordinary(a)) {
+        *kind = SPEC_FILTER_SUB;
+        *v = (jl_datatype_t*)a;
+        return 1;
+    }
+    return 0;
+}
+
+// The tests for the members of the union `u`, appended to `t`, if every member has one.
+static int spec_filter_union(jl_value_t *u, struct spec_filter_test *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(u))
+        return spec_filter_union(((jl_uniontype_t*)u)->a, t) && spec_filter_union(((jl_uniontype_t*)u)->b, t);
+    if (t->nalts == SPEC_FILTER_MAXALTS || !spec_filter_alt(u, &t->alts[t->nalts].kind, &t->alts[t->nalts].v))
+        return 0;
+    t->nalts++;
+    return 1;
+}
+
+static void spec_filter_init(struct spec_filter *f, jl_value_t *type) JL_NOTSAFEPOINT
+{
+    *f = spec_filter_none;
+    jl_value_t *sig = jl_unwrap_unionall(type);
+    if (!jl_is_tuple_type(sig))
+        return;
+    size_t np = jl_nparams(sig);
+    f->va = jl_is_va_tuple((jl_datatype_t*)sig);
+    f->nfixed = np - f->va;
+    // the first parameter, usually the type of the function and so the same for every
+    // specialization of its methods, last
+    for (size_t k = 1; k <= f->nfixed && f->ntests < SPEC_FILTER_MAXTESTS; k++) {
+        size_t i = k == f->nfixed ? 0 : k;
+        jl_value_t *a = jl_tparam(sig, i);
+        struct spec_filter_test *t = &f->tests[f->ntests];
+        t->pos = i;
+        t->nalts = 0;
+        if (!jl_is_concrete_type(a) && jl_is_uniontype(spec_filter_unwrap(a))) {
+            if (!spec_filter_union(spec_filter_unwrap(a), t))
+                continue;
+        }
+        else if (spec_filter_alt(a, &t->alts[0].kind, &t->alts[0].v)) {
+            t->nalts = 1;
+        }
+        else {
+            continue;
+        }
+        f->ntests++;
+    }
+    if (f->ntests > 0 && f->tests[0].nalts == 1 && f->tests[0].alts[0].kind == SPEC_FILTER_EXACT) {
+        f->exact = (jl_value_t*)f->tests[0].alts[0].v;
+        f->exact_pos = f->tests[0].pos;
+    }
+}
+
+// Whether a member of the union `x` (or `x` itself) is a `DataType` not named `tn`
+// among its supertypes, so that `x` is not a subtype of a type named `tn`.
+static int spec_filter_member_lacks(jl_value_t *x, jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    while (jl_is_unionall(x))
+        x = ((jl_unionall_t*)x)->body;
+    if (jl_is_uniontype(x))
+        return spec_filter_member_lacks(((jl_uniontype_t*)x)->a, tn) ||
+            spec_filter_member_lacks(((jl_uniontype_t*)x)->b, tn);
+    return jl_is_datatype(x) && !spec_filter_has_supername((jl_datatype_t*)x, tn);
+}
+
+// Whether `s`, a parameter of a specialization without its outer typevars, cannot
+// intersect the alternative `k` with `v`.
+FORCE_INLINE int spec_filter_alt_rejects(enum spec_filter_kind k, jl_datatype_t *v, jl_value_t *s) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(s)) {
+        jl_datatype_t *dt = (jl_datatype_t*)s;
+        switch (k) {
+        case SPEC_FILTER_EXACT:
+            // two concrete types other than tuples are equal only if identical
+            if (dt->isconcretetype)
+                return s != (jl_value_t*)v;
+            return !spec_filter_has_supername(v, dt->name);
+        case SPEC_FILTER_SUB:
+            return !spec_filter_has_supername(dt, v->name) &&
+                (dt->isconcretetype || !spec_filter_has_supername(v, dt->name));
+        default:
+            // all but `Any`, `AnyType` and the kinds have no instance that is a type
+            if (dt->isconcretetype)
+                return spec_filter_concrete_nonkind(dt);
+            return !jl_datatype_may_contain_types(dt);
+        }
+    }
+    if (jl_is_some_Type(s)) {
+        // its values (a single one for `TypeEgal{X}`) are types equal to `X`
+        jl_value_t *x = jl_some_Type_T(s);
+        switch (k) {
+        case SPEC_FILTER_EXACT:
+        case SPEC_FILTER_SUB:
+            return 1;
+        case SPEC_FILTER_TYPE_EQ:
+        case SPEC_FILTER_TYPE_SUB:
+            // `X` must be a subtype of `v` (equal to an instance of it for `SPEC_FILTER_TYPE_EQ`,
+            // and so named alike if it is a `DataType` too)
+            while (jl_is_unionall(x))
+                x = ((jl_unionall_t*)x)->body;
+            if (jl_is_datatype(x))
+                return k == SPEC_FILTER_TYPE_EQ ? ((jl_datatype_t*)x)->name != v->name
+                                                : !spec_filter_has_supername((jl_datatype_t*)x, v->name);
+            if (jl_is_uniontype(x))
+                return spec_filter_member_lacks(x, v->name);
+            if (jl_is_typevar(x) && k == SPEC_FILTER_TYPE_EQ && v->name != jl_tuple_typename) {
+                // one of the types within the bounds of `X`, but not `Union{}`, as an instance of `v` is
+                // not (a `Tuple` may be), so the upper bound of `X` is a supertype of that instance
+                x = spec_filter_unwrap(x);
+                return jl_is_datatype(x) && !spec_filter_has_supername(v, ((jl_datatype_t*)x)->name);
+            }
+            return 0;
+        default:
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Whether the parameter `s` of a specialization fails the test `t`.
+FORCE_INLINE int spec_filter_param_rejects(const struct spec_filter_test *t, jl_value_t *s) JL_NOTSAFEPOINT
+{
+    while (jl_is_unionall(s))
+        s = ((jl_unionall_t*)s)->body;
+    for (int j = 0; j < t->nalts; j++) {
+        if (!spec_filter_alt_rejects(t->alts[j].kind, t->alts[j].v, s))
+            return 0;
+    }
+    return 1;
+}
+
+// Whether `spec` cannot intersect the signature of the filter `f`.
+FORCE_INLINE int spec_filter_rejects(const struct spec_filter *f, jl_value_t *spec) JL_NOTSAFEPOINT
+{
+    if (jl_is_unionall(spec))
+        spec = jl_unwrap_unionall(spec);
+    if (!jl_is_datatype(spec) || ((jl_datatype_t*)spec)->name != jl_tuple_typename)
+        return 0;
+    jl_svec_t *p = ((jl_datatype_t*)spec)->parameters;
+    size_t n = jl_svec_len(p);
+    if (f->va ? n < f->nfixed : n != f->nfixed) {
+        // unless a `Vararg` at the end of `spec` makes up the difference
+        if (n == 0 || !jl_is_vararg(jl_svecref(p, n - 1)) || (!f->va && n - 1 > f->nfixed))
+            return 1;
+    }
+    // that `Vararg` may be a parameter tested here: it passes every test
+    if (f->exact != NULL && f->exact_pos < n) {
+        jl_value_t *s = jl_svecref(p, f->exact_pos);
+        if (s != f->exact && jl_is_concrete_type(s))
+            return 1;
+    }
+    for (int k = 0; k < f->ntests; k++) {
+        const struct spec_filter_test *t = &f->tests[k];
+        if (t->pos < n && spec_filter_param_rejects(t, jl_svecref(p, t->pos)))
+            return 1;
+    }
+    return 0;
+}
+
 struct _typename_invalidate_backedge {
     jl_value_t *type;
     jl_value_t **isect;
@@ -2780,6 +3055,7 @@ struct _typename_invalidate_backedge {
     size_t n;
     size_t max_world;
     int invalidated;
+    const struct spec_filter *filter; // of `type`
 };
 
 static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *env0) JL_CANSAFEPOINT
@@ -2802,7 +3078,8 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
         JL_GC_PROMISE_ROOTED(backedgetyp);
         JL_GC_PROMISE_ROOTED(callers);
         int missing = 0;
-        if (jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2)) {
+        if (!spec_filter_rejects(env->filter, backedgetyp) &&
+            jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2)) {
             // See if the intersection was actually already fully
             // covered, but that the new method is ambiguous.
             //  -> no previous method: now there is one, need to update the missing edge
@@ -3029,7 +3306,7 @@ static void jl_method_table_invalidate(jl_method_t *replaced, size_t max_world, 
         JL_GC_PUSH2(&isect, &isect2);
         jl_methcache_t *mc = jl_method_table->cache;
         JL_LOCK(&mc->writelock);
-        struct _typename_invalidate_backedge typename_env = {(jl_value_t*)replaced->sig, &isect, &isect2, NULL, 0, max_world, 0};
+        struct _typename_invalidate_backedge typename_env = {(jl_value_t*)replaced->sig, &isect, &isect2, NULL, 0, max_world, 0, &spec_filter_none};
         invalidate_missing_backedges(&typename_env);
         JL_UNLOCK(&mc->writelock);
         JL_GC_POP();
@@ -3474,6 +3751,7 @@ struct activate_env {
     int dispatch_bits; // of the new method
     int invalidated;
     const char *why; // the `_jl_debug_method_invalidation` tag
+    const struct spec_filter *filter; // of the new or deleted signature
 };
 
 // The specializations of `m`: `*specs` receives `m->specializations`, which keeps
@@ -3514,50 +3792,66 @@ static void invalidate_specialization(struct activate_env *env, jl_method_instan
     env->invalidated |= invalidatedmi;
 }
 
+// Invalidate what the new or deleted method `type` changes for `mi`, a specialization of
+// the not more specific `m`, if they intersect.
+static NOINLINE void invalidate_specialization_dispatch(struct activate_env *env, jl_method_instance_t *mi, jl_value_t *type, jl_method_t *m,
+                                                        jl_method_t *const *d, size_t n, char ambig, char *morespec,
+                                                        jl_array_t *oldmi) JL_CANSAFEPOINT
+{
+    jl_value_t *isect = NULL;
+    jl_value_t *isect2 = NULL;
+    JL_GC_PUSH2(&isect, &isect2);
+    if (jl_type_intersection2(type, mi->specTypes, &isect, &isect2)) {
+        // Replacing a method--see if this really was the selected method previously
+        // over the intersection (not ambiguous) and the new method will be selected now (morespec).
+        // TODO: this only checks pair-wise for ambiguities, but the ambiguities could arise from the interaction of multiple methods
+        // and thus might miss a case where we introduce an ambiguity between`.u two existing methods
+        // We could instead work to sort this into 3 groups `morespecific .. ambiguous .. lesspecific`, with `type` in ambiguous,
+        // such that everything in `morespecific` dominates everything in `ambiguous`, and everything in `ambiguous` dominates everything in `lessspecific`
+        // And then compute where each isect falls, and whether it changed group--necessitating invalidation--or not.
+        int replaced_dispatch = is_replacing(ambig, type, m, d, n, isect, isect2, morespec);
+        invalidate_specialization(env, mi, type, m, d, n, replaced_dispatch, ambig, morespec, oldmi);
+    }
+    // TODO: do we have any interesting cases left where isect3 is useful
+    //jl_value_t *isect3 = NULL;
+    //jl_value_t *isect4 = NULL;
+    //jl_value_t *isect5 = NULL;
+    //JL_GC_PUSH3(&isec3, &isect4, &isect5);
+    //isect3 = jl_type_intersection(m->sig, (jl_value_t*)mi->specTypes);
+    //jl_type_intersection2(type, isect3, &isect4, &isect5);
+    //if (!jl_types_equal(isect, isect4) && (!isect2 || !jl_types_equal(isect2, isect4)) &&
+    //    (!isect5 || (!jl_types_equal(isect, isect5) && (!isect2 || !jl_types_equal(isect2, isect5))))) {
+    //    jl_(type);
+    //    jl_(mi->specTypes);
+    //    jl_(m->sig);
+    //}
+    //JL_GC_POP();
+    JL_GC_POP();
+}
+
 // Invalidate the specializations of `m`, not more specific than `type`, whose dispatch
 // the new or deleted method `type` changes, given the other intersecting methods `d`
 // (none for a deletion, so that every specialization within `type` counts as replaced).
+// Most do not intersect `type`, which the filter of `type` tells for most of those.
 static void invalidate_method_dispatch(struct activate_env *env, jl_method_t *m, jl_value_t *type,
                                        jl_method_t *const *d, size_t n, char ambig, char *morespec,
                                        jl_array_t *oldmi) JL_CANSAFEPOINT
 {
     jl_value_t *specs = NULL;
-    jl_value_t *isect = NULL;
-    jl_value_t *isect2 = NULL;
-    JL_GC_PUSH3(&specs, &isect, &isect2);
+    jl_method_instance_t *intersecting = NULL;
+    JL_GC_PUSH2(&specs, &intersecting);
     _Atomic(jl_method_instance_t*) *data;
     size_t l = method_specializations(m, &specs, &data);
+    const struct spec_filter *filter = env->filter;
+    jl_value_t *nothing = jl_nothing;
     for (size_t i = 0; i < l; i++) {
         jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[i]);
-        if ((jl_value_t*)mi == jl_nothing)
+        if ((jl_value_t*)mi == nothing)
             continue;
-        if (jl_type_intersection2(type, mi->specTypes, &isect, &isect2)) {
-            // Replacing a method--see if this really was the selected method previously
-            // over the intersection (not ambiguous) and the new method will be selected now (morespec).
-            // TODO: this only checks pair-wise for ambiguities, but the ambiguities could arise from the interaction of multiple methods
-            // and thus might miss a case where we introduce an ambiguity between`.u two existing methods
-            // We could instead work to sort this into 3 groups `morespecific .. ambiguous .. lesspecific`, with `type` in ambiguous,
-            // such that everything in `morespecific` dominates everything in `ambiguous`, and everything in `ambiguous` dominates everything in `lessspecific`
-            // And then compute where each isect falls, and whether it changed group--necessitating invalidation--or not.
-            int replaced_dispatch = is_replacing(ambig, type, m, d, n, isect, isect2, morespec);
-            invalidate_specialization(env, mi, type, m, d, n, replaced_dispatch, ambig, morespec, oldmi);
+        if (!spec_filter_rejects(filter, mi->specTypes)) {
+            intersecting = mi;
+            invalidate_specialization_dispatch(env, intersecting, type, m, d, n, ambig, morespec, oldmi);
         }
-        // TODO: do we have any interesting cases left where isect3 is useful
-        //jl_value_t *isect3 = NULL;
-        //jl_value_t *isect4 = NULL;
-        //jl_value_t *isect5 = NULL;
-        //JL_GC_PUSH3(&isec3, &isect4, &isect5);
-        //isect3 = jl_type_intersection(m->sig, (jl_value_t*)mi->specTypes);
-        //jl_type_intersection2(type, isect3, &isect4, &isect5);
-        //if (!jl_types_equal(isect, isect4) && (!isect2 || !jl_types_equal(isect2, isect4)) &&
-        //    (!isect5 || (!jl_types_equal(isect, isect5) && (!isect2 || !jl_types_equal(isect2, isect5))))) {
-        //    jl_(type);
-        //    jl_(mi->specTypes);
-        //    jl_(m->sig);
-        //}
-        //JL_GC_POP();
-        isect = NULL;
-        isect2 = NULL;
     }
     JL_GC_POP();
 }
@@ -3668,7 +3962,9 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
             collect_intersect_visitor, deleted, NULL, max_world, (size_t)-1, NULL);
     if (shadowed == NULL)
         return 0;
-    struct activate_env env = {max_world, 0, 0, /* .invalidated = */ 0, /* .why = */ "jl_method_table_disable"};
+    struct spec_filter filter;
+    spec_filter_init(&filter, type);
+    struct activate_env env = {max_world, 0, 0, /* .invalidated = */ 0, /* .why = */ "jl_method_table_disable", &filter};
     JL_GC_PUSH1(&shadowed);
     for (size_t j = 0, n = jl_array_nrows(shadowed); j < n; j++) {
         jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(shadowed, j);
@@ -3781,6 +4077,8 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         newrecord = jl_alloc_vec_any(0);
 
     int precompiled_status = jl_atomic_load_relaxed(&method->dispatch_status);
+    struct spec_filter filter;
+    spec_filter_init(&filter, type);
     struct activate_env env = {
         max_world,
         jl_idset_max(interferences),
@@ -3788,6 +4086,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         METHOD_SIG_LATEST_WHICH | (precompiled_status & METHOD_SIG_NO_LOSERS),
         /* .invalidated = */ 0,
         /* .why = */ "jl_method_table_insert",
+        /* .filter = */ &filter,
     };
     if (oldvalue && replaced) {
         jl_method_t *m = replaced->func.method;
@@ -3867,7 +4166,7 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     contributor_tag_method(mt, method, contributor_tag_for(method));
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
-    struct _typename_invalidate_backedge typename_env = {type, &isect, &isect2, d, n, max_world, env.invalidated};
+    struct _typename_invalidate_backedge typename_env = {type, &isect, &isect2, d, n, max_world, env.invalidated, &filter};
     invalidate_missing_backedges(&typename_env);
     env.invalidated |= typename_env.invalidated;
     if (oldmi && jl_array_nrows(oldmi)) {
