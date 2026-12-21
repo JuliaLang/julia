@@ -1983,6 +1983,97 @@ precompile_test_harness("Issue #46558") do load_path
     @test (@eval $Foo.foo(1)) == 2
 end
 
+# An `__init__` whose image code is stale when it runs (a method loaded since then changed what
+# its calls dispatch to) is compiled without inference when many of its callees are stale too,
+# unless its own body has a loop (`jl_compile_initializer_noinfer` in src/toplevel.c).
+precompile_test_harness("stale __init__ compiled without inference") do load_path
+    write(joinpath(load_path, "StaleInitC.jl"),
+        """
+        module StaleInitC
+        foo(x) = 1
+        const BOX = Any[1]
+        end
+        """)
+    gs(n) = join(["@noinline g$i() = StaleInitC.foo(StaleInitC.BOX[1]) + $i" for i in 1:n], "\n")
+    calls(n) = join(["g$i()" for i in 1:n], " + ")
+    write(joinpath(load_path, "StaleInitMany.jl"),
+        """
+        module StaleInitMany
+        import StaleInitC
+        const R = Ref(0)
+        $(gs(20))
+        __init__() = (R[] = $(calls(20)); nothing)
+        precompile(__init__, ())
+        end
+        """)
+    write(joinpath(load_path, "StaleInitFew.jl"),
+        """
+        module StaleInitFew
+        import StaleInitC
+        const R = Ref(0)
+        $(gs(3))
+        __init__() = (R[] = $(calls(3)); nothing)
+        precompile(__init__, ())
+        end
+        """)
+    write(joinpath(load_path, "StaleInitLoop.jl"),
+        """
+        module StaleInitLoop
+        import StaleInitC
+        const R = Ref(0)
+        const S = Ref(0.0)
+        $(gs(20))
+        function __init__()
+            if R[] == -1
+                R[] = $(calls(20))
+            end
+            R[] = g1()
+            s = 0.0
+            for i in 1:1000
+                s += sqrt(Float64(i))
+            end
+            S[] = s
+            return s
+        end
+        precompile(__init__, ())
+        end
+        """)
+    for pkg in ("StaleInitC", "StaleInitMany", "StaleInitFew", "StaleInitLoop")
+        Base.compilecache(Base.PkgId(pkg))
+    end
+    C = (@eval (using StaleInitC; StaleInitC))
+    @eval ($C.foo)(x::Int) = 2 # invalidates the image code of each `g` and of `__init__`
+    Many = (@eval (using StaleInitMany; StaleInitMany))
+    Few = (@eval (using StaleInitFew; StaleInitFew))
+    Loop = (@eval (using StaleInitLoop; StaleInitLoop))
+    @test Many.R[] == 250
+    @test Few.R[] == 12
+    @test Loop.R[] == 3
+    @test Loop.S[] == foldl((s, i) -> s + sqrt(Float64(i)), 1:1000; init=0.0)
+    world = Base.get_world_counter()
+    init_mi(M) = only(Base.specializations(only(methods(M.__init__, ()))))
+    function valid_ci(mi)
+        ci = isdefined(mi, :cache) ? mi.cache : nothing
+        while ci !== nothing
+            ci.min_world <= world <= ci.max_world && ci.owner === nothing && return ci
+            ci = isdefined(ci, :next) ? ci.next : nothing
+        end
+        return nothing
+    end
+    # many stale callees and no loop: compiled without inference
+    ci = valid_ci(init_mi(Many))
+    @test ci !== nothing && ci.rettype === Any
+    # few stale callees, or a loop of its own: inferred as usual
+    ci = valid_ci(init_mi(Few))
+    @test ci !== nothing && ci.rettype === Nothing
+    ci = valid_ci(init_mi(Loop))
+    @test ci !== nothing && ci.rettype === Float64
+    # the flag that turns inference off is set only while the initializer is compiled
+    for M in (Many, Few, Loop)
+        @test ccall(:jl_mi_noinfer, Cint, (Any,), init_mi(M)) == 0
+    end
+end
+
 # TODO: Decide if we need to keep supporting this.
 precompile_test_harness("issue #46296") do load_path
     write(joinpath(load_path, "CodeInstancePrecompile.jl"),
