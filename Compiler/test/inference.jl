@@ -9271,8 +9271,11 @@ end
     return nothing
 end
 @inline function forward65912!(b, a, x)
-    kernel65912!(a, x, b)
-    return x
+    if x isa Ref
+        kernel65912!(a, x, b)
+        return x
+    end
+    error("expected a reference")
 end
 caller65912!(x) = forward65912!(2.5, 1, x)
 @inline function returned65912!(b, a, x)

@@ -1489,15 +1489,21 @@ function forwards_constants(interp::NativeInterpreter, mi::MethodInstance,
     edge = result.edge
     edge isa CodeInstance && get_ci_mi(edge) === mi || return false
     src = ci_get_source(interp, edge)
-    src isa CodeInfo && length(src.code) == 2 && src.nargs == length(argtypes) || return false
-    call, ret = src.code[1], src.code[2]
+    src isa CodeInfo && src.nargs == length(argtypes) || return false
+    # Folding a branch can leave empty statement slots before the invoke.
+    pc = 1
+    while pc <= length(src.code) && src.code[pc] === nothing
+        pc += 1
+    end
+    pc + 1 == length(src.code) || return false
+    call, ret = src.code[pc], src.code[pc+1]
     isa(ret, ReturnNode) && isdefined(ret, :val) && isa(ret.val, Argument) || return false
     idx = ret.val.n
     !overridden[idx] && argtypes[idx] === rt || return false
     isexpr(call, :invoke) && call.args[1] isa CodeInstance || return false
     target = get_ci_mi(call.args[1]).def
     target isa Method && is_declared_noinline(target) && !is_aggressive_constprop(target) || return false
-    is_stmt_inline(src.ssaflags[1]) && return false
+    is_stmt_inline(src.ssaflags[pc]) && return false
     # Require a runtime operand as well, so the kernel is not a constant call.
     # Every refined argument must be a literal passed directly to the kernel.
     for i in 1:length(argtypes)
