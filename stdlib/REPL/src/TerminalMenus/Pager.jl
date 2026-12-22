@@ -16,7 +16,7 @@ end
 function header(p::Pager)
     total = length(p.lines)
     current = min(p.pageoffset + p.pagesize, total)
-    percent = round(Int, (current / total) * 100)
+    percent = iszero(total) ? 100 : round(Int, (current / total) * 100)
     return "($(lpad(current, ndigits(total))) / $total) $(lpad(percent, 3))%"
 end
 
