@@ -498,8 +498,11 @@ function readuntil_string(s::IOStream, delim::UInt8, keep::Bool)
 end
 function readuntil(s::IOStream, delim::AbstractChar; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = check_cancel_arg(cancel)
+    # one call per token type, so that the keyword arguments have a concrete type
     return isascii(delim) ? readuntil_string(s, delim % UInt8, keep) :
-        takestring!(copyuntil(IOBuffer(sizehint=70), s, delim; keep, cancel=tok))
+        takestring!(tok === nothing ?
+            copyuntil(IOBuffer(sizehint=70), s, delim; keep, cancel=nothing) :
+            copyuntil(IOBuffer(sizehint=70), s, delim; keep, cancel=tok))
 end
 
 function readline(s::IOStream; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
