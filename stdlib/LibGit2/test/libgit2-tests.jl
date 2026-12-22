@@ -2054,6 +2054,9 @@ mktempdir() do dir
                     LibGit2.set!(cfg, "credential.useHttpPath", value)
                     @test !LibGit2.use_http_path(cfg, mygit_cred)
                 end
+                # Values git rejects as booleans raise, rather than defaulting
+                LibGit2.set!(cfg, "credential.useHttpPath", "maybe")
+                @test_throws LibGit2.GitError LibGit2.use_http_path(cfg, mygit_cred)
 
                 Base.shred!(github_cred)
                 Base.shred!(mygit_cred)

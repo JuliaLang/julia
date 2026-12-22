@@ -274,12 +274,13 @@ function default_username(cfg::GitConfig, cred::GitCredential)
 end
 
 # Read a configuration value as a boolean the way git does, so that "yes", "on" and "1"
-# (in any case) mean true as well. A value git rejects is treated as false.
+# (in any case) mean true as well. An empty string is false. A value git rejects raises
+# a GitError, matching `LibGit2.get(::Type{Bool}, ...)` and `git config --type=bool`.
 function parse_config_bool(value::AbstractString)
     ensure_initialized()
     out = Ref{Cint}(0)
-    err = ccall((:git_config_parse_bool, libgit2), Cint, (Ptr{Cint}, Cstring), out, value)
-    return err == 0 && out[] != 0
+    @check ccall((:git_config_parse_bool, libgit2), Cint, (Ptr{Cint}, Cstring), out, value)
+    return Bool(out[])
 end
 
 function use_http_path(cfg::GitConfig, cred::GitCredential)
