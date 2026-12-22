@@ -129,6 +129,10 @@ end
         for name in ("fast-gather", "prefer-256-bit", "invpcid", "xsaves")
             @test_throws "neither a hardware feature nor a CPU model" expand(:(Base.@cpu_supports x86_64 $name))
         end
+        # 16-byte atomics need this, and Julia requires it by default
+        for cpu in ("generic", "x86-64")
+            @test :cx16 in CPUID._cpu_model_features(cpu)
+        end
     elseif Sys.ARCH === :aarch64
         # CPU names that LLVM also uses for tuning features resolve as CPU models
         for cpu in ("apple-a14", "cortex-x1", "a64fx")

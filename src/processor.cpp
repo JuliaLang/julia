@@ -344,6 +344,32 @@ extern "C" char *jl_expand_sysimage_keyword(const char *cpu_target)
     return strdup(expand_sysimage_keyword(cpu_target).c_str());
 }
 
+// Resolve a target string, after applying the defaults that Julia has for some targets.
+static std::vector<tp::LLVMTargetSpec> resolve_targets(const std::string &targets) JL_NOTSAFEPOINT
+{
+#if defined(_CPU_X86_64_)
+    // LLVM's baseline for x86-64 does not have cx16, and calls libatomic for 16-byte atomics
+    // without it, which macOS does not have. Require it by default, like the documentation says.
+    // This comes before the features in the string, so that `-cx16` can still disable it.
+    std::string with_defaults;
+    for (size_t pos = 0; pos <= targets.size();) {
+        size_t end = std::min(targets.find(';', pos), targets.size());
+        size_t name_end = std::min(targets.find(',', pos), end);
+        std::string name = targets.substr(pos, name_end - pos);
+        if (pos != 0)
+            with_defaults += ';';
+        with_defaults += name;
+        if (name == "generic" || name == "x86-64")
+            with_defaults += ",+cx16";
+        with_defaults.append(targets, name_end, end - name_end);
+        pos = end + 1;
+    }
+    return tp::resolve_targets_for_llvm(with_defaults);
+#else
+    return tp::resolve_targets_for_llvm(targets);
+#endif
+}
+
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
 // LLVM selects vcvtneps2bf16 for f32-to-bf16 conversions despite the
 // instruction unconditionally flushing subnormal inputs. Until LLVM provides
@@ -437,7 +463,7 @@ static void finalize_codegen_target(tp::LLVMTargetSpec &spec) JL_NOTSAFEPOINT
 
 static std::vector<tp::LLVMTargetSpec> resolve_codegen_targets(const std::string &targets) JL_NOTSAFEPOINT
 {
-    auto specs = tp::resolve_targets_for_llvm(targets);
+    auto specs = resolve_targets(targets);
     for (auto &spec : specs)
         finalize_codegen_target(spec);
     return specs;
@@ -551,7 +577,7 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     auto target_str = expand_sysimage_keyword(cpu_target);
     auto semi = target_str.find(';');
     auto first = semi != std::string::npos ? target_str.substr(0, semi) : target_str;
-    auto host_specs = tp::resolve_targets_for_llvm(first);
+    auto host_specs = resolve_targets(first);
     if (host_specs.empty())
         jl_error("No targets specified");
 
@@ -783,7 +809,7 @@ extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
         exit(0);
     }
 
-    auto specs = tp::resolve_targets_for_llvm(target_str);
+    auto specs = resolve_targets(target_str);
 
     for (auto &s : specs) {
         if (s.flags & tp::TF_UNKNOWN_NAME) {
