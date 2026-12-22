@@ -170,7 +170,7 @@ function tryparse(::Type{VersionNumber}, v::AbstractString)
     plus = findfirst('+', s)
     if plus !== nothing
         build_str = s[plus+1:end]
-        s = s[1:plus-1]
+        s = s[1:prevind(s, plus)]
         if isempty(build_str)
             build = ("",)
         elseif is_version_idents(build_str)
