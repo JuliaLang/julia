@@ -3696,6 +3696,50 @@ end
     @test typeintersect(Type{Union{Int,String}}, Union) == Type{Union{Int,String}}
     @test typeintersect(Type{Union{Int,String}}, DataType) == Union{}
     @test typeintersect(Type{Int}, Core.AnyType) == Type{Int}
+    # `Type{S}` as an invariant parameter, matched with a variable bounded by kinds. `Type{Int}` is
+    # below `Union{DataType,UnionAll}` but below neither kind alone, so the intersection has to
+    # compare it with the whole bound.
+    let A = Ref{T} where T<:Union{DataType,UnionAll}, B = Ref{Type{S}} where S
+        fkind(::Ref{Type{S}}) where S = 1
+        gkind(::Ref{Union{DataType,Type{S}}}) where S = 1
+        # `w` is an instance of both types and `f(w)` returns, so the intersection has to contain
+        # `w`, and method lookup and inference for an argument of type `A` have to find `f`
+        for (f, X, w) in Any[
+                (fkind, B, Ref{Type{Int}}(Int)),
+                (gkind, Ref{Union{DataType,Type{S}}} where S, Ref{Union{DataType,Type{Int}}}(Int))]
+            @test w isa A && w isa X
+            @test w isa typeintersect(A, X)
+            @test w isa typeintersect(X, A)
+            @test f(w) == 1
+            @test !isempty(methods(f, Tuple{A}))
+            @test Int <: Core.Compiler.return_type(f, Tuple{A})
+        end
+
+        # `W` is below both `X` and `Y`, so it has to be below their intersection
+        for (X, Y, W) in Any[
+                (Ref{<:UnionAll}, B, Ref{Type{Vector}}),
+                (A, Ref{Union{UnionAll,Type{S}}} where S, Ref{Union{UnionAll,Type{Int}}}),
+                (Ref{<:Tuple{UnionAll}}, Ref{Tuple{Type{S}}} where S, Ref{Tuple{Type{Vector}}}),
+                # here `Type{S}` is in the bound and `UnionAll` in the parameter
+                (Tuple{Int,Ref{T}} where T<:(Tuple{Type{S}} where S),
+                 Tuple{Any,Ref{Tuple{Q}}} where Q<:UnionAll, Tuple{Int,Ref{Tuple{UnionAll}}})]
+            @test W <: X && W <: Y
+            @test W <: typeintersect(X, Y)
+            @test W <: typeintersect(Y, X)
+        end
+        # No type is below both. `DataType` contains no `Type{S}`, and `Missing` is not below the
+        # bound of `A`. In the last three `Ref{S}` requires `S == Union{}`, and `Type{Union{}}` is
+        # not below `Union{DataType,UnionAll}`.
+        for (X, Y) in Any[
+                (Ref{<:DataType}, B),
+                (A, Ref{Union{Missing,Type{S}}} where S),
+                (Tuple{A,Ref{Union{}}}, Tuple{Ref{Type{S}},Ref{S}} where S),
+                (Tuple{A,Ref{Union{}}}, Tuple{Ref{Union{DataType,Type{S}}},Ref{S}} where S),
+                (Tuple{Ref{Union{}},A}, Tuple{Ref{S},Ref{Type{S}}} where S)]
+            @test typeintersect(X, Y) === Union{}
+            @test typeintersect(Y, X) === Union{}
+        end
+    end
     # union construction must not absorb `Type{T}` into a kind
     @test Union{Type{Int},DataType} isa Union
     @test (Union{Type{Vector{T}},DataType} where T) isa UnionAll
