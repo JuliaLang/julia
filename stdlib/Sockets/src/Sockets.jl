@@ -483,7 +483,7 @@ function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg;
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
-    src = Base.cancel_source(Base.resolve_cancel_token(cancel))
+    src = Base.resolve_cancel_token(cancel).source
     # entry check: throw before handing anything to libuv
     Base._iolocked_checkcancel(src)
     uvw = _send_async(sock, ipaddr, UInt16(port), msg)
@@ -549,7 +549,7 @@ end
 
 connect!(sock::TCPSocket, addr::InetAddr) = connect!(sock, addr.host, addr.port)
 
-function wait_connected(x::LibuvStream, tok::Base.MaybeToken=Base.default_cancel_token())
+function wait_connected(x::LibuvStream, tok::Base.CancellationToken=Base.default_cancel_token())
     iolock_begin()
     check_open(x)
     isopen(x) || x.readerror === nothing || throw(x.readerror)

@@ -186,7 +186,7 @@ function close(s::SignalCondition)
     nothing
 end
 
-function _trywait(s::SignalCondition, tok::MaybeToken)
+function _trywait(s::SignalCondition, tok::CancellationToken)
     lock(s.cond)
     locked = true
     try
@@ -335,7 +335,7 @@ unsafe_convert(::Type{Ptr{Cvoid}}, async::AsyncCondition) = async.handle
 # a cancellation of the governing token is thrown as a CancellationRequest
 _trywait(t::Union{Timer, AsyncCondition, SignalCondition}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     _trywait(t, resolve_cancel_token(cancel))
-function _trywait(t::Union{Timer, AsyncCondition}, tok::MaybeToken)
+function _trywait(t::Union{Timer, AsyncCondition}, tok::CancellationToken)
     set = t.set
     if set
         # full barrier now for AsyncCondition
@@ -395,7 +395,7 @@ waitqueue(t::Union{Timer, AsyncCondition, SignalCondition}) = waitqueue(t.cond)
 
 wait(t::Union{Timer, AsyncCondition, SignalCondition}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     wait(t, check_cancel_arg(cancel))
-function wait(t::Union{Timer, AsyncCondition, SignalCondition}, tok::MaybeToken)
+function wait(t::Union{Timer, AsyncCondition, SignalCondition}, tok::CancellationToken)
     ok = _trywait(t, tok)
     @cancel_check(tok)
     ok || throw(EOFError())
@@ -431,7 +431,7 @@ function close(t::Union{Timer, AsyncCondition})
                 # close is the cleanup primitive: its (bounded) completion
                 # wait is shielded from cancellation
                 locked = false
-                wait(t.cond, nothing)
+                wait(t.cond, CancellationToken())
                 locked = true
                 unlock(t.cond)
                 locked = false

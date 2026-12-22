@@ -395,12 +395,13 @@ to the scoped token) and is interrupted by that token like any other
 blocking operation. Waiting on the token that also governs the wait is
 refused with an `ArgumentError`, since completing and interrupting the wait
 would be the same event; pass `cancel = nothing` to wait for `tok`
-unconditionally.
+unconditionally. Waiting for a token without a source (`CancellationToken()`)
+also throws an `ArgumentError`, since it is never cancelled.
 """
 function wait(tok::CancellationToken; cancel::CancelTokenArg=DEFAULT_CANCEL)
     src = tok.source
-    gov = resolve_cancel_token(cancel)
-    govsrc = gov === nothing ? nothing : gov.source
+    src === nothing && throw(ArgumentError("cannot wait for the cancellation of a token without a source"))
+    govsrc = resolve_cancel_token(cancel).source
     if govsrc === src
         throw(ArgumentError(
             "cannot wait for a token's cancellation under the same governing token; " *

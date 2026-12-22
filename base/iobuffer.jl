@@ -1003,7 +1003,7 @@ function occursin(delim::UInt8, buf::GenericIOBuffer)
 end
 
 # Reading from an in-memory buffer never blocks, but the write to `out`
-# may: an explicit token (or `nothing` shield) is forwarded to it, so
+# may: an explicit token or shield is forwarded to it, so
 # shielded chains (e.g. `readline(stream; cancel=nothing)`, which lands
 # here through the stream's copyuntil) compose; the sentinel keeps the
 # plain call, which any IO's write supports.

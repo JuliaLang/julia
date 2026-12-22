@@ -362,10 +362,25 @@ end
                                           CANCEL_TOKEN => CancellationToken(qchild))
 end
 
+@testset "token without a source" begin
+    none = CancellationToken()
+    @test Base.resolve_cancel_token(nothing) === none
+    @test !Base.iscancelled(none)
+    @test Base.cancel_severity(none) === nothing
+    @test Base.checkcancel(none) === nothing
+    @test !Base.iscancelled(CancellationTokenSource(none))
+    src = CancellationTokenSource()
+    child = CancellationTokenSource(none, CancellationToken(src))
+    cancel!(src)
+    @test Base.iscancelled(child)
+    @test_throws ArgumentError wait(none; cancel=nothing)
+end
+
 @testset "scoped-default token cache" begin
     # The per-task cache (Task.bound_cancel_default over bound_cancel_token)
-    # must be invisible: default_cancel_token() always resolves to what the
-    # CANCEL_TOKEN scoped lookup would return under the current scope.
+    # must be invisible: default_cancel_token() always resolves to the token
+    # of the CANCEL_TOKEN scoped lookup under the current scope
+    # (`CancellationToken()` for a scoped `nothing`).
     src = CancellationTokenSource()
     tok = CancellationToken(src)
 
@@ -423,7 +438,7 @@ end
         end
         @test Base.default_cancel_token() === tok
         with(CANCEL_TOKEN => nothing) do
-            @test Base.default_cancel_token() === nothing
+            @test Base.default_cancel_token() === CancellationToken()
         end
         @test Base.default_cancel_token() === tok
     end
@@ -488,7 +503,7 @@ end
         # `inner` observes the cancellation at its own cancellation point;
         # the assertion is about `inner`'s own observation, so wait for its
         # completion shielded.
-        Base._wait(inner, nothing)
+        Base._wait(inner, CancellationToken())
         inner_result[] = inner.result
     end
     spin_started = timedwait(() -> istaskstarted(t2), 30.0)
@@ -1514,7 +1529,7 @@ end
         drained = @async read(p.out)
         accepted = GC.@preserve data begin
             Base.iolock_begin()
-            Base._uv_write_wait(p.in, pointer(data), UInt(n), nothing, data, false, UInt(4096))
+            Base._uv_write_wait(p.in, pointer(data), UInt(n), CancellationToken(), data, false, UInt(4096))
         end
         @test accepted == n
         close(p.in)

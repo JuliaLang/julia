@@ -215,9 +215,9 @@ Each `lock` must be matched by an [`unlock`](@ref).
                     # Mirror the park path's refusal (see wait_no_relock): a
                     # token that got cancelled while we were spinning must
                     # not hand out the lock - release it and deliver.
-                    if tok !== nothing && iscancelled(tok.source)
+                    if iscancelled(tok)
                         unlock(rl)
-                        checkcancel(tok.source)
+                        checkcancel(tok)
                     end
                     return
                 end
@@ -259,27 +259,27 @@ Each `lock` must be matched by an [`unlock`](@ref).
 end
 
 # ReentrantLock-backed conditions (Threads.Condition) forward `cancel` into
-# the lock acquisition, so operations that resolved a token (or an explicit
-# `nothing` shield) can make their preliminary lock honor it instead of the
+# the lock acquisition, so operations that resolved a token (`CancellationToken()`
+# for an explicit shield) can make their preliminary lock honor it instead of the
 # ambient scope - see e.g. the Channel operations.
 lock(c::GenericCondition{ReentrantLock}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     lock(c.lock; cancel)
 
-function wait_no_relock(c::GenericCondition, tok::MaybeToken)
+function wait_no_relock(c::GenericCondition, tok::CancellationToken)
     # relock=false: a normal wake returns without retaking the lock (the
     # notifier's handoff popped our entry), the refusal releases before
     # throwing (e.g. a token cancelled while we were still spinning and
     # thus not interruptibly waiting), and the interrupted cleanup retakes
     # the lock only for its unlink
     ct = current_task()
-    src = cancel_source(tok)
+    src = tok.source
     ws = src === nothing ? (c,) : (c, SourceWait(src, 0x00))
     local w::WaitEntry, parked::Bool
     try
         w = src === nothing ? _cached_wait_entry(ct) : _cancel_wait_entry(ct, src, 0x00)
         parked = park!(ws, w, false)
     catch
-        # Release on error, as in `wait(::GenericCondition, ::MaybeToken)`.
+        # Release on error, as in `wait(::GenericCondition, ::CancellationToken)`.
         if @isdefined(w)
             disarm!(ct, w)
             withdraw!(ws, w, WAKE_FIRED)
