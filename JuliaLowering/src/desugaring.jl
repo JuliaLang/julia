@@ -2825,6 +2825,9 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     # sig: (kwcall_self::typeof(Core.kwcall) kw_namedtuple pargl...)
     mdefs3 = let
         arg2_name = newsym(ctx, kws, "kws")
+        # The type of `kws` includes the type of every keyword
+        any(d->getmeta(d[1], :nospecialize, false), [kw_decls; restkw]) &&
+            setmeta!(arg2_name, :nospecialize, true)
             # If kwargs don't depend on each other, and their defaults don't contain
             # assignments, then we can use ssavalues instead of slots
             use_ssa_kw_temps = !ordered_defaults &&

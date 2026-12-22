@@ -298,6 +298,13 @@ end
     @test_throws UndefKeywordError f34516(1)
     g34516(@nospecialize(x); k=0) = 0
     @test only(methods(Core.kwcall, (Any, typeof(g34516), Vararg))).nospecialize != 0
+    # issue #65901: a nospecialized keyword applies to the NamedTuple argument
+    h34516(a; j=0, @nospecialize(k=0)) = 0
+    @test only(methods(Core.kwcall, (Any, typeof(h34516), Vararg))).nospecialize == 0b001
+    i34516(a; j=0, k=0) = (@nospecialize k; 0)
+    @test only(methods(Core.kwcall, (Any, typeof(i34516), Vararg))).nospecialize == 0b001
+    j34516(a; j=0, k=0) = (@nospecialize a k; 0)
+    @test only(methods(Core.kwcall, (Any, typeof(j34516), Vararg))).nospecialize == 0b101
 end
 @testset "issue #21518" begin
     a = 0
