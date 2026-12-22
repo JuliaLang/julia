@@ -84,7 +84,7 @@ struct SubString{T<:AbstractString} <: AbstractString
     end
 
     global function raw_substring(s::T, first_index::Int, n_codeunits::Int) where {T <: AbstractString}
-        @boundscheck if n_codeunits < 0 || first_index < 1 || (n_codeunits > ncodeunits(s) - first_index + 1)
+        @boundscheck if n_codeunits < 0 || first_index < 1 || (n_codeunits > ncodeunits(s)::Int - first_index + 1)
             throw(BoundsError(s, first_index:(first_index+n_codeunits-1)))
         end
         new{T}(s, first_index - 1, n_codeunits)

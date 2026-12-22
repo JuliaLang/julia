@@ -283,9 +283,15 @@ function Base.isempty(trie::HAMT)
 end
 
 # DFS
+struct HAMTIterationState{K, V}
+    parent::Union{Nothing, HAMTIterationState{K, V}}
+    trie::HAMT{K, V}
+    i::Int
+end
+
 function Base.iterate(trie::HAMT, state=nothing)
     if state === nothing
-        state = (;parent=nothing, trie, i=1)
+        state = HAMTIterationState(nothing, trie, 1)
     end
     while state !== nothing
         i = state.i
@@ -294,12 +300,12 @@ function Base.iterate(trie::HAMT, state=nothing)
             continue
         end
         trie = state.trie.data[i]
-        state = (;parent=state.parent, trie=state.trie, i=i+1)
+        state = HAMTIterationState(state.parent, state.trie, i+1)
         if trie isa Leaf
             return (trie.key => trie.val, state)
         else
             # we found a new level
-            state = (;parent=state, trie, i=1)
+            state = HAMTIterationState(state, trie, 1)
             continue
         end
     end

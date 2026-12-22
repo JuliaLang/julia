@@ -364,7 +364,7 @@ function is_stdlib(pkgid::PkgId)
     project_file = locate_project_file(stdlib_root)
     if project_file isa String
         d = parsed_toml(project_file)
-        uuid = get(d, "uuid", nothing)
+        uuid = get(d, "uuid", nothing)::Union{String, Nothing}
         if uuid !== nothing
             return UUID(uuid) == pkgid.uuid
         end
