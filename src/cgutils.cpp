@@ -2835,6 +2835,13 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
         return mark_julia_slot(intcast, jltype, NULL, ctx.alias().stack);
 }
 
+// Load the references in the box `x`, so that they are stored one at a time where other threads may see them
+static jl_cgval_t split_box(jl_codectx_t &ctx, const jl_cgval_t &x) JL_CANSAFEPOINT
+{
+    auto [val, roots, ai] = split_value(ctx, x, Align(julia_alignment(x.typ)), /*copy_required*/false);
+    return mark_julia_slot(val, x.typ, NULL, ai, std::move(roots));
+}
+
 static Function *emit_modifyhelper(jl_codectx_t &ctx2, const jl_cgval_t &op, const jl_cgval_t &modifyop, jl_value_t *jltype, Type *elty, jl_cgval_t rhs, const Twine &fname, bool gcstack_arg) JL_CANSAFEPOINT;
 static void emit_unionmove(jl_codectx_t &ctx, Value *dest, jl_value_t *desttype,
         const jl_aliasinfo_t &dst_ai, const jl_cgval_t &src, Value *tindex, Value *skip, bool isVolatile=false) JL_CANSAFEPOINT;
@@ -2903,6 +2910,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     unsigned nb = 0;
     bool tracked_pointers = false;
     Value *r = nullptr;
+    const jl_cgval_t origrhs = rhs;
+    bool split_rhs = !is_union && !isboxed && Order == AtomicOrdering::NotAtomic && !aliasscope && prefers_box(jltype);
     if (!is_union) {
         if (isboxed)
             alignment = sizeof(void*);
@@ -2966,6 +2975,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         }
         if (op != StoreKind::Modify) {
             assert(isboxed || rhs.typ == jltype);
+            if (split_rhs && rhs.typ == jltype && rhs.inline_roots.empty())
+                rhs = split_box(ctx, rhs);
             if (isboxed) {
                 r = boxed(ctx, rhs);
             }
@@ -3029,7 +3040,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     Value *Compare = nullptr;
     Value *Success = nullptr;
     BasicBlock *DoneBB = nullptr;
-    jl_cgval_t oldval = rhs;
+    jl_cgval_t oldval = origrhs;
     // TODO: we should do Release ordering for anything with CountTrackedPointers(elty).count > 0, instead of just isboxed
     if (op == StoreKind::Set || (Order == AtomicOrdering::NotAtomic && op == StoreKind::Swap)) {
         if (op == StoreKind::Swap) {
@@ -3224,6 +3235,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             // Compute new value
             rhs = newval(oldval);
             // Convert rhs to storable form
+            if (split_rhs && rhs.typ == jltype && rhs.inline_roots.empty())
+                rhs = split_box(ctx, rhs);
             if (is_union) {
                 rhs_union = convert_julia_type_to_union(ctx, rhs, jltype, false);
                 if (rhs_union.typ == jl_bottom_type)

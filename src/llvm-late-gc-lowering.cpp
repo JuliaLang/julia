@@ -8,6 +8,10 @@
 
 #define DEBUG_TYPE "late_lower_gcroot"
 
+// New objects with at least this many references are initialized with one memset instead of
+// one store for each reference.
+static const size_t MIN_PTRS_FOR_MEMSET = 16;
+
 static unsigned getValueAddrSpace(Value *V) {
     return V->getType()->getPointerAddressSpace();
 }
@@ -2239,9 +2243,27 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     Value *derived = builder.CreateAddrSpaceCast(newI,
                         PointerType::get(newI->getContext(), AddressSpace::Derived));
                     Constant *null_ptr = ConstantPointerNull::get(cast<PointerType>(T_prjlvalue));
-                    for (Value *offset_val : ptr_offsets_bundle->Inputs) {
-                        if (auto *CI_offset = dyn_cast<ConstantInt>(offset_val)) {
-                            uint64_t offset = CI_offset->getZExtValue();
+                    auto &offsets = ptr_offsets_bundle->Inputs;
+                    if (offsets.size() >= MIN_PTRS_FOR_MEMSET) {
+                        // Zero the whole span that holds the references. Nothing has been written
+                        // to the object yet, so it doesn't matter that this covers other fields too.
+                        uint64_t first = UINT64_MAX, last = 0;
+                        for (Value *offset_val : offsets) {
+                            uint64_t offset = cast<ConstantInt>(offset_val)->getZExtValue();
+                            first = std::min(first, offset);
+                            last = std::max(last, offset);
+                        }
+                        unsigned ptr_size = F.getDataLayout().getPointerSize(AddressSpace::Tracked);
+                        Value *ptr = builder.CreateInBoundsGEP(
+                            Type::getInt8Ty(newI->getContext()), derived,
+                            ConstantInt::get(T_size, first));
+                        builder.CreateMemSet(ptr,
+                            ConstantInt::get(Type::getInt8Ty(newI->getContext()), 0),
+                            ConstantInt::get(T_size, last + ptr_size - first), Align(ptr_size));
+                    }
+                    else {
+                        for (Value *offset_val : offsets) {
+                            uint64_t offset = cast<ConstantInt>(offset_val)->getZExtValue();
                             Value *ptr = builder.CreateInBoundsGEP(
                                 Type::getInt8Ty(newI->getContext()), derived,
                                 ConstantInt::get(T_size, offset));

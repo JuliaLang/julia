@@ -1927,3 +1927,136 @@ end
         @test !occursin("julia.gather_roots", get_llvm(bulk_roots_field, Tuple{Vector{BulkRootsInner},Int}))
     end
 end
+
+# Large structs that hold references are boxed where they are passed on.
+# The GC still has to find every reference, and never see half of one.
+struct LargeWithRefs{N,R}
+    bits::NTuple{N,UInt}
+    ref::Base.RefValue{Int}
+    refs::NTuple{R,Base.RefValue{Int}}
+end
+LargeWithRefs{N,R}(i::Int) where {N,R} =
+    LargeWithRefs{N,R}(ntuple(_ -> UInt(i), Val(N)), Ref(i), ntuple(_ -> Ref(i), Val(R)))
+mutable struct LargeHolder{T}
+    x::T
+    tag::Int
+    y::T
+end
+struct LargeMaybeUndef{T}
+    tag::Int
+    x::T
+    LargeMaybeUndef{T}(tag) where {T} = new{T}(tag)
+    LargeMaybeUndef{T}(tag, x) where {T} = new{T}(tag, x)
+end
+large_isvalid(x, i) = x.bits[1] == x.bits[end] == i && x.ref[] == i && all(r -> r[] == i, x.refs)
+@noinline large_make(::Type{T}, i) where {T} = T(i)
+@noinline large_hold(x, y) = LargeHolder(x, 1, y)
+@noinline large_getx(h) = h.x
+@noinline large_setx!(h, x) = (h.x = x; nothing)
+@noinline large_setx_value!(h, x) = setfield!(h, :x, x)
+@noinline large_swapx!(h, x) = swapfield!(h, :x, x)
+@noinline large_replacex!(h, x, y) = replacefield!(h, :x, x, y)
+@noinline large_modifyx!(h, f, x) = modifyfield!(h, :x, f, x)
+@noinline large_second(a, b) = b
+@noinline large_wrongtype(a, b) = 1
+@noinline large_index(v, i) = v[i]
+@noinline large_load(p, i) = unsafe_load(p, i)
+@noinline large_store!(p, x) = (unsafe_store!(p, x); nothing)
+@noinline large_egal(a, b) = a === b
+@noinline large_egal_allocated(a, b) = @allocated Base.donotdelete(large_egal(a, b))
+@noinline large_use(x) = x.bits[1]
+@noinline large_read(v) = v[1].bits[2]
+@noinline large_copy!(d, v) = (d[1] = v[1]; nothing)
+@noinline function large_pass_loop(v, n)
+    x = v[1]
+    s = UInt(0)
+    for _ in 1:n
+        s += large_use(x)
+    end
+    return s
+end
+large_allocated(f::F, args...) where {F} = (f(args...); @allocated f(args...))
+# only the loaded copy keeps the references alive
+@noinline function large_load_and_replace(h, new)
+    x = h.x
+    w = WeakRef(x.ref)
+    h.x = new
+    GC.@preserve x begin
+        GC.gc()
+        return w.value !== nothing
+    end
+end
+# only the new object, which doesn't escape, keeps the references alive
+@noinline function large_local(::Type{T}, i) where {T}
+    h = LargeHolder(large_make(T, i), 3, large_make(T, i + 1))
+    w = WeakRef(h.x.ref)
+    GC.@preserve h begin
+        GC.gc()
+        return w.value !== nothing && large_isvalid(h.x, i) && large_isvalid(h.y, i + 1)
+    end
+end
+# the largest struct that is not boxed has 2048 bytes
+const large_limit = div(2048, sizeof(UInt)) - 1
+# with 40 references they are also moved with calls
+@testset "large structs with $(R + 1) references ($(sizeof(LargeWithRefs{N,R})) bytes)" for R in (8, 40), N in (8, large_limit - R, large_limit - R + 1, large_limit + 50)
+    T = LargeWithRefs{N,R}
+    a, b = large_make(T, 1), large_make(T, 2)
+    h = large_hold(a, b)
+    GC.gc()
+    @test h.x === a && h.y === b && h.tag == 1
+    @test large_isvalid(large_getx(h), 1)
+    @test large_load_and_replace(LargeHolder(T(3), 1, b), a)
+    @test large_local(T, 4)
+
+    # stores into old objects need a write barrier
+    GC.gc()
+    large_setx!(h, large_make(T, 5))
+    GC.gc(false)
+    @test large_isvalid(large_getx(h), 5)
+
+    c, d = T(6), T(7)
+    @test large_setx_value!(h, a) === a === h.x
+    @test large_swapx!(h, b) === a && h.x === b
+    @test large_replacex!(h, a, c) === (old=b, success=false) && h.x === b
+    @test large_replacex!(h, b, c) === (old=b, success=true) && h.x === c
+    @test large_modifyx!(h, large_second, d) === (c => d) && h.x === d
+    @test_throws TypeError large_modifyx!(h, large_wrongtype, d)
+
+    v = [T(i) for i in 1:4]
+    @test all(i -> large_isvalid(large_index(v, i), i), 1:4)
+    GC.@preserve v begin
+        @test all(i -> large_isvalid(large_load(pointer(v), i), i), 1:4)
+        large_store!(pointer(v), a)
+        @test v[1] === a
+    end
+    # reading a field or copying does not need a box, and passing it on needs only one
+    @test large_read(v) == v[1].bits[2]
+    @test large_allocated(large_read, v) == 0
+    @test large_allocated(large_copy!, copy(v), v) == 0
+    @test large_pass_loop(v, 3) == 3 * v[1].bits[1]
+    @test large_allocated(large_pass_loop, v, 100) < 2 * sizeof(T)
+    @test_throws UndefRefError large_index(Vector{T}(undef, 1), 1)
+    @test_throws UndefRefError LargeMaybeUndef{T}(1).x
+
+    U = LargeMaybeUndef{T}
+    @test large_egal(U(1, a), U(1, a))
+    @test !large_egal(U(1, a), U(1, b))
+    large_egal_allocated(U(1, a), U(1, a))
+    @test large_egal_allocated(U(1, a), U(1, a)) == 0
+end
+let T = LargeWithRefs{large_limit + 50,8}, H = LargeHolder{T}
+    # another thread may access the shared object at the same time: only copy whole references
+    ir = get_llvm(large_getx, Tuple{H}, true, false, false)
+    @test count(r"load atomic ptr addrspace\(10\), .* unordered", ir) == 9
+    # swapping, replacing and modifying also store the references of the values they return
+    for (f, argtypes, nstores) in ((large_setx!, Tuple{H,T}, 9), (large_store!, Tuple{Ptr{T},T}, 9),
+                                   (large_swapx!, Tuple{H,T}, 9), (large_replacex!, Tuple{H,T,T}, 18),
+                                   (large_modifyx!, Tuple{H,typeof(large_second),T}, 27))
+        ir = get_llvm(f, argtypes, true, false, false)
+        @test count(r"store atomic ptr addrspace\(10\) .* unordered", ir) == nstores
+    end
+    ir = get_llvm(large_load, Tuple{Ptr{T},Int}, true, false, false)
+    @test count(r"load atomic ptr addrspace\(10\), .* unordered", ir) == 9
+    ir = get_llvm(large_setx!, Tuple{H,T}, true, false, false)
+    @test occursin("@julia.field_write_barrier", ir)
+end
