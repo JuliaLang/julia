@@ -1564,25 +1564,32 @@ JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t 
 
     jl_binding_partition_t *btopart = jl_get_binding_partition(bto, new_world);
     enum jl_partition_kind btokind = jl_binding_kind(btopart);
-    if (jl_bkind_is_some_implicit(btokind) && jl_is_imported_from(b, bpart, bto, new_world)) {
-        // Importing a binding on top of itself by way of another module. This is as harmless as
-        // doing so directly, but must not be recorded, since walking a cycle of imports would
-        // never end.
-    }
-    else if (jl_bkind_is_some_implicit(btokind)) {
-        jl_binding_partition_t *new_bpart = jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, (explici != 0) ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT, new_world);
-        if (jl_atomic_load_relaxed(&new_bpart->max_world) == ~(size_t)0)
-            jl_add_binding_backedge(b, (jl_value_t*)bto);
-        jl_atomic_store_release(&jl_world_counter, new_world);
+    // If `from` gets the binding from `to` in the first place, this imports it on top of itself.
+    // That is harmless, but `b` must not become the source of `bto`, since following a cycle of
+    // imports would never end.
+    int is_cycle = jl_is_imported_from(b, bpart, bto, new_world);
+    if (jl_bkind_is_some_implicit(btokind)) {
+        if (!is_cycle) {
+            jl_binding_partition_t *new_bpart = jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, (explici != 0) ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT, new_world);
+            if (jl_atomic_load_relaxed(&new_bpart->max_world) == ~(size_t)0)
+                jl_add_binding_backedge(b, (jl_value_t*)bto);
+            jl_atomic_store_release(&jl_world_counter, new_world);
+        }
     }
     else {
         if (eq_bindings(bpart, bto, new_world)) {
-            // already imported - potentially upgrade _EXPLICIT to _IMPORTED
-            // This keeps the existing source of the import, which already has a backedge to `bto`.
-            // `b` does not have one, and may even be imported from `bto`.
-            if (btokind == PARTITION_KIND_EXPLICIT && explici != 0) {
-                jl_replace_binding_locked(bto, btopart, btopart->restriction, PARTITION_KIND_IMPORTED, new_world);
-                jl_atomic_store_release(&jl_world_counter, new_world);
+            // If this is already imported, the latest import determines the source. It can also
+            // upgrade _EXPLICIT to _IMPORTED, but not the other way around.
+            if (jl_bkind_is_some_explicit_import(btokind)) {
+                jl_value_t *source = is_cycle ? btopart->restriction : (jl_value_t*)b;
+                enum jl_partition_kind new_kind = (explici != 0) ? PARTITION_KIND_IMPORTED : btokind;
+                int new_source = source != btopart->restriction;
+                if (new_source || new_kind != btokind) {
+                    jl_replace_binding_locked(bto, btopart, source, new_kind, new_world);
+                    if (new_source)
+                        jl_add_binding_backedge(b, (jl_value_t*)bto);
+                    jl_atomic_store_release(&jl_world_counter, new_world);
+                }
             }
         }
         else if (jl_bkind_is_some_import(btokind)) {

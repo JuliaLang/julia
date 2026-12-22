@@ -1301,19 +1301,31 @@ module ImportCycle
     @test Base.binding_kind(Upgraded, :a) == Base.PARTITION_KIND_IMPORTED
 end
 
-# Extending `using M: x` to `import M: x` by way of another module keeps the source of the import
-module ImportUpgrade
+# Importing a binding again, from somewhere else that has the same one, changes the source
+module ReimportSource
     using Test
+    const PARTITION_KIND_EXPLICIT = Base.PARTITION_KIND_EXPLICIT
+    const PARTITION_KIND_IMPORTED = Base.PARTITION_KIND_IMPORTED
     module Source; const a = 1; end
     module Reexporter; import ..Source: a; end
-    module User; using ..Source: a; import ..Reexporter: a; end
-    f() = User.a
-    @test f() === 1
-    @test Base.binding_kind(User, :a) == Base.PARTITION_KIND_IMPORTED
+    module UsingImport; using ..Source: a; import ..Reexporter: a; end
+    module ImportImport; import ..Source: a; import ..Reexporter: a; end
+    module UsingUsing; using ..Source: a; using ..Reexporter: a; end
+    module ImportUsing; import ..Source: a; using ..Reexporter: a; end
+    fs = (() -> UsingImport.a, () -> ImportImport.a, () -> UsingUsing.a, () -> ImportUsing.a)
+    ms = (UsingImport, ImportImport, UsingUsing, ImportUsing)
+    @test map(f -> f(), fs) === (1, 1, 1, 1)
+    @test map(m -> Base.binding_kind(m, :a), ms) ==
+        (PARTITION_KIND_IMPORTED, PARTITION_KIND_IMPORTED, PARTITION_KIND_EXPLICIT, PARTITION_KIND_IMPORTED)
+    # Changes of the new source must reach compiled code, those of the old one must not
     Base.delete_binding(Reexporter, :a)
     Core.eval(Reexporter, :(const a = 2))
-    @test f() === User.a === 1
+    @test map(f -> f(), fs) === map(m -> m.a, ms) === (2, 2, 2, 2)
     Base.delete_binding(Source, :a)
     Core.eval(Source, :(const a = 3))
-    @test f() === User.a === 3
+    @test map(f -> f(), fs) === map(m -> m.a, ms) === (2, 2, 2, 2)
+    # Repeating the same import changes nothing
+    world = Base.get_world_counter()
+    Core.eval(ImportImport, :(import ..Reexporter: a))
+    @test Base.get_world_counter() == world
 end
