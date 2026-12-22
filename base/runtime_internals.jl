@@ -316,7 +316,10 @@ binding_kind(m::Module, s::Symbol) = binding_kind(lookup_binding_partition(tls_w
 """
     delete_binding(mod::Module, sym::Symbol)
 
-Force the binding `mod.sym` to be undefined again, allowing it be redefined.
+Delete the definition or explicit import of `mod.sym`, allowing it to be redefined.
+Unless a module that `mod` is `using` provides a binding of the same name, this makes
+`mod.sym` undefined.
+
 Note that this operation is very expensive, requiring a full scan of all code in the system,
 as well as potential recompilation of any methods that (may) have used binding
 information.

@@ -93,6 +93,63 @@ module Rebinding
     @test_throws UndefVarError f_return_delete_me_implicit()
 end
 
+# After deleting its own definition, a module gets the name from the modules it is `using` again
+module RebindingDeleteImplicit
+    using Test
+
+    module Source; export x, y; const x = 1; const y = 2; end
+    module Other; const x = 3; end
+    module Reexporter; Base.Experimental.@reexport using ..Source; end
+    module Before; using ..Reexporter; get() = x; has() = @isdefined(x); end
+    module After; using ..Reexporter; get() = x; has() = @isdefined(x); end
+    module Importer; using ..Source; using ..Other: x; get() = x; end
+
+    @test Before.get() == 1
+    Core.eval(Reexporter, :(const x = 4))
+    get_reexporter() = Reexporter.x
+    @test get_reexporter() == 4
+    @test_throws UndefVarError Before.get() # `x` itself is not exported
+    Base.delete_binding(Reexporter, :x)
+    @test get_reexporter() == 1
+    for M in (Before, After) # whether or not the name was looked up before
+        @test M.get() == getglobal(M, :x) == 1
+        @test M.has()
+    end
+
+    # Deleting an explicit import
+    @test Importer.get() == 3
+    Base.delete_binding(Importer, :x)
+    @test Importer.get() == 1
+
+    # A deprecation of the deleted definition does not apply to the imported name
+    Core.eval(Reexporter, :(const x = 6))
+    Base.deprecate(Reexporter, :x)
+    @test Base.isdeprecated(Reexporter, :x)
+    Base.delete_binding(Reexporter, :x)
+    @test !Base.isdeprecated(Reexporter, :x)
+
+    # The deleted definition is not found again through modules that are `using` each other
+    module Circular1; export x; const x = 1; module Circular2; using ..Circular1; export x; end; using .Circular2; end
+    module Circular3; export x; import ..Other: x; module Circular4; using ..Circular3; export x; end; using .Circular4; end
+    @test (Circular1.Circular2.x, Circular3.Circular4.x) == (1, 3)
+    Base.delete_binding(Circular1, :x)
+    Base.delete_binding(Circular3, :x)
+    for M in (Circular1, Circular1.Circular2, Circular3, Circular3.Circular4)
+        @test !isdefinedglobal(M, :x)
+    end
+
+    # There is nothing to delete if the module does not define the name itself
+    world = Base.get_world_counter()
+    @test Importer.y == 2
+    Base.delete_binding(Importer, :y)
+    @test Importer.y == 2
+    @test Base.get_world_counter() == world
+
+    # The name can be defined again
+    Core.eval(Importer, :(const x = 5))
+    @test Importer.get() == 5
+end
+
 # Retracting an `export` with `set_binding_visibility!` makes a name stop
 # resolving through `using`, and re-exporting restores it.
 module RebindingVisibility
