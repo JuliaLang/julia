@@ -26,7 +26,7 @@ const TESTNAMES = [
         "enums", "cmdlineargs", "int", "interpreter",
         "checked", "bitset", "floatfuncs", "precompile", "precompile_distributed",
         "relocatedepot",
-        "boundscheck", "error", "ambiguous", "cartesian", "osutils",
+        "boundscheck", "error", "ambiguous", "cartesian", "osutils", "windows",
         "channels", "cancellation", "iostream", "secretbuffer", "specificity",
         "reinterpretarray", "syntax", "corelogging", "missing", "asyncmap",
         "smallarrayshrink", "opaque_closure", "filesystem", "download",
