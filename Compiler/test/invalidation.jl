@@ -258,6 +258,17 @@ begin
         Core.Compiler.store_backedges(ci, long_edges)
         N″ = length(callee_mi.backedges)
         @test N″ - N′ == 3
+
+        # Missing-method edges all have the same target, so only their signatures differ.
+        missing_edges = Any[]
+        for i in 1:40
+            push!(missing_edges, Tuple{typeof(deduped_callee), Val{i}}, Core.methodtable)
+        end
+        @test Core.Compiler.store_backedges(ci, Core.svec(missing_edges...))
+        @test !Core.Compiler.store_backedges(ci, Core.svec(missing_edges..., missing_edges[1:2]...))
+        @test ci.max_world == typemax(UInt)
+        @eval deduped_callee(::Val{40}) = 40
+        @test ci.max_world != typemax(UInt)
     end
 end
 
