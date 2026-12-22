@@ -843,6 +843,15 @@ x = MockGPUArray(copy(x0))
     @test view(x0, :, 1) .+ 1 isa Vector{Float64}
     @test sum(x0) == 10.0 && sum(x0; dims=1) == [4.0 6.0]
 end
+
+# The loop over method guards must not make printing a method depend on
+# arbitrary range constructors, such as those added by Static.jl.
+struct LastIndex end
+sprint(show, first(methods(sum)))
+show_mi = Base.method_instance(show, (IOBuffer, Method))
+@test show_mi.cache.max_world == typemax(UInt)
+Base.:(:)(start::Integer, step::Integer, stop::LastIndex) = nothing
+@test show_mi.cache.max_world == typemax(UInt)
 """
 
 @testset "Base integration" begin
