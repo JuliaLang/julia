@@ -232,7 +232,21 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             _Atomic(jl_method_instance_t*) *data = (_Atomic(jl_method_instance_t*)*)jl_svec_data(specializations);
             JL_GC_PUSH1(&specializations); // clang-sa doesn't realize this loop uses specializations
             // the last lastcl-i-1 elements are already checked when locked, so start search with the new elements only
-            for (i += cl - lastcl; i > 0; i--) {
+            i += cl - lastcl;
+            if (!locked) {
+                // Nearly every successful lookup is for an identical type. Look for one first,
+                // since testing equality with each other entry on the way there may need full subtyping.
+                for (size_t j = i; j > 0; j--) {
+                    jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[j]);
+                    if ((jl_value_t*)mi == jl_nothing)
+                        break;
+                    if (jl_types_struct_equiv(mi->specTypes, type)) {
+                        JL_GC_POP();
+                        return mi;
+                    }
+                }
+            }
+            for (; i > 0; i--) {
                 jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[i]);
                 if ((jl_value_t*)mi == jl_nothing)
                     break;
