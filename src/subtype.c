@@ -5007,8 +5007,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     }
     // TODO: `vb.occurs_cov == 1`, we could also substitute Tuple{<:X} => Tuple{X},
     // but it may change some ambiguity errors so we don't need to do it yet.
-    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub)) {
+    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub) &&
+             !(vb->body_occurs_inv && jl_is_kind(vb->ub))) {
         // replace T<:x with x in covariant position when possible
+        //
+        // If the variable occurs invariantly in the body, x must not be a kind. A kind is
+        // concrete, but other types are below it (`Type{Vector} <: UnionAll`), so replacing `Q`
+        // in `Ref{Tuple{Q}} where Q<:UnionAll` would lose `Ref{Tuple{Type{Vector}}}`. `cov_count`
+        // can be nonzero for such a `Q`: matching `Ref{Tuple{Q}}` with `Ref{<:Tuple{Type}}`
+        // intersects `Tuple{Q}` with the bound `Tuple{Type}`, where `Q` is in covariant position.
         varval = vb->ub;
     }
 

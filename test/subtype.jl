@@ -3701,6 +3701,17 @@ end
     @test (Union{Type{Vector{T}},DataType} where T) isa UnionAll
     # dispatch: methods on `Type{Int}` still beat methods on kinds
     @test Base.morespecific(Tuple{Type{Int}}, Tuple{DataType})
+    # `Q` can be any type below `UnionAll` here, not only `UnionAll` itself, since the tuple is an
+    # invariant parameter: `Ref{Tuple{Type{Vector}}}` is not a subtype of `Ref{Tuple{UnionAll}}`.
+    # Each `W` is below both `X` and `Y`, so it has to be below their intersection.
+    let X = Tuple{Int,Ref{T}} where T<:Tuple{Type},
+        Y = Tuple{Any,Ref{Tuple{Q}}} where Q<:UnionAll
+        for W in (Tuple{Int,Ref{Tuple{Type{Vector}}}}, Tuple{Int,Ref{Tuple{UnionAll}}})
+            @test W <: X && W <: Y
+            @test W <: typeintersect(X, Y)
+            @test W <: typeintersect(Y, X)
+        end
+    end
     # the equal spellings from the original #33136 report behave alike, also on
     # queries only the kind cover can answer (a typevar pinned by equal bounds
     # ranges over one `==`-class)
