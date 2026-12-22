@@ -49,7 +49,7 @@ index 9693f08..bf69895 100644
  
  /** @brief Statistics for a database in the environment */
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index cff8140..96c429a 100644
+index c9179ad..8924b96 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -686,8 +686,10 @@ static txnid_t mdb_debug_start;
