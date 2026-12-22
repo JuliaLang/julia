@@ -4,7 +4,7 @@ using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generat
     PARTITION_MASK_KIND, PARTITION_KIND_GUARD, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
     BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction, is_some_imported,
     is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, binding_access_key, userefs,
-    MaybeCompressed
+    MaybeCompressed, PARTITION_KIND_FAILED
 using .Core: SimpleVector, CodeInfo
 
 function foreachgr(visit, src::CodeInfo)
@@ -97,7 +97,10 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     # `binding_access_key` captures everything inference/codegen accesses about a binding partition.
     # If this information does not change, we do not need to invalidate any code that inference created
     # because we know that the result will not change.
-    need_to_invalidate_code = binding_access_key(ileaf) !== binding_access_key(nleaf)
+    # It does not distinguish undefined from ambiguous names, since accessing either throws the same error.
+    # But an ambiguous name also makes that name ambiguous in modules that are `using` this one.
+    need_to_invalidate_code = binding_access_key(ileaf) !== binding_access_key(nleaf) ||
+        (binding_kind(ileaf.partition) == PARTITION_KIND_FAILED) != (binding_kind(nleaf.partition) == PARTITION_KIND_FAILED)
 
     need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart) !==
                                 export_affecting_partition_flags(new_bpart)
