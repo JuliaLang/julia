@@ -414,6 +414,10 @@ end
     @test_throws Printf.InvalidFormatStringError Printf.Format("%+")
     @test_throws Printf.InvalidFormatStringError Printf.Format("%.")
     @test_throws Printf.InvalidFormatStringError Printf.Format("%.0")
+    @test_throws Printf.InvalidFormatStringError Printf.Format("%1")
+    @test_throws Printf.InvalidFormatStringError Printf.Format("%10")
+    @test_throws Printf.InvalidFormatStringError Printf.Format("%*")
+    @test_throws Printf.InvalidFormatStringError Printf.Format("%10.")
     @test isempty(Printf.Format("%%").formats)
     @test Printf.@sprintf("%d%d", 1, 2) == "12"
     @test (Printf.@sprintf "%d%d" [1 2]...) == "12"
