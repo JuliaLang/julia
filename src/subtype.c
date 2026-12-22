@@ -690,10 +690,6 @@ static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
         if (jl_is_datatype(b)) {
             jl_datatype_t *ad = (jl_datatype_t*)a;
             jl_datatype_t *bd = (jl_datatype_t*)b;
-            if (a == (jl_value_t*)jl_typeofbottom_type && jl_is_typeeq(b))
-                return obviously_unequal(jl_bottom_type, jl_tparam(bd, 0));
-            if (jl_is_typeeq(a) && b == (jl_value_t*)jl_typeofbottom_type)
-                return obviously_unequal(jl_tparam(ad, 0), jl_bottom_type);
             if (ad->name != bd->name)
                 return 1;
             int istuple = (ad->name == jl_tuple_typename);
@@ -729,6 +725,15 @@ static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     else if (a == jl_bottom_type && jl_is_datatype(b)) {
         return 1;
     }
+    // `Type{X}` is invariant in `X`: its instances are the types `== X`, so
+    // `Type{X} == Type{Y}` only if `X == Y`. `Type{Union{}}` was normalized to
+    // `TypeofBottom` above: compare that as `Type{Union{}}`.
+    if (jl_is_typeeq(a) && jl_is_typeeq(b))
+        return obviously_unequal(jl_typeeq_T(a), jl_typeeq_T(b));
+    if (a == (jl_value_t*)jl_typeofbottom_type && jl_is_typeeq(b))
+        return obviously_unequal(jl_bottom_type, jl_typeeq_T(b));
+    if (jl_is_typeeq(a) && b == (jl_value_t*)jl_typeofbottom_type)
+        return obviously_unequal(jl_typeeq_T(a), jl_bottom_type);
     if (jl_is_typeegal(a) && jl_is_typeegal(b))
         return obviously_unequal(jl_typeegal_T(a), jl_typeegal_T(b));
     if (jl_is_typevar(a) && jl_is_typevar(b) && obviously_unequal(((jl_tvar_t*)a)->ub, ((jl_tvar_t*)b)->ub))
@@ -745,7 +750,7 @@ static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     return 0;
 }
 
-int jl_obviously_unequal(jl_value_t *a, jl_value_t *b)
+JL_DLLEXPORT int jl_obviously_unequal(jl_value_t *a, jl_value_t *b)
 {
     return obviously_unequal(a, b);
 }
