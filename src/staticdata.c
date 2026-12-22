@@ -93,8 +93,8 @@ typedef struct {
     int coverage_compatible; // counters support the requested coverage mode
     uint32_t *deps;          // bitvector over blobs 0..idx: the sysimage, the images
                              // this one was loaded against, and itself
-    _Atomic(size_t) world;   // the world in which the image's methods were activated
-                             // (0 until then)
+    _Atomic(size_t) world;   // the last world of the image's own history, which sees all of
+                             // its methods (see world.c)
     _Atomic(uint8_t) binding_replaced; // a binding of one of its modules has been replaced
     _Atomic(size_t) deps_unreplaced;   // n_images_replaced at the last check that found
                                      // no replaced bindings in `deps`
@@ -227,8 +227,8 @@ static uint32_t *image_deps_new(size_t idx, jl_array_t *depmods) JL_NOTSAFEPOINT
 }
 
 // If linkage blob `blob` is a dependency of linkage blob `image` (or the
-// sysimage, or `image` itself), the world in which the methods of `blob` were
-// activated, else 0. A dependency has been loaded in full, so its world is set.
+// sysimage, or `image` itself), the last world of its history, which sees all of
+// its methods, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT
 {
     if (blob > image)
@@ -432,6 +432,11 @@ typedef struct {
     jl_query_cache *query_cache;
     jl_ptls_t ptls;
     int8_t incremental;
+    // incremental only: whether the image keeps its world history (see
+    // "World histories of package images")
+    int8_t world_table_mode;
+    uint8_t *saved_world_segs;   // if so, whether the image refers to each world segment (malloc'd)
+    arraylist_t pruned_bparts;   // if not, the binding partitions whose replaced predecessors were left out
 } jl_serializer_state;
 
 typedef struct {
@@ -801,7 +806,7 @@ static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
         return 1;
     if (incremental)
         return 0;
-    return jl_atomic_load_relaxed(&ci->min_world) <= jl_typeinf_world && jl_typeinf_world <= max_world;
+    return jl_world_in_range(jl_typeinf_world, jl_atomic_load_relaxed(&ci->min_world), max_world);
 }
 
 static int should_store_source(jl_code_instance_t *ci, jl_value_t *inferred, int incremental, int has_native) JL_CANSAFEPOINT
@@ -982,16 +987,21 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             }
         }
     }
-    if (s->incremental && jl_is_binding_partition(v)) {
+    if (s->incremental && !s->world_table_mode && jl_is_binding_partition(v)) {
         // Drop binding partitions that have been replaced. Their world ages
         // are only meaningful in the current session. The worlds they refer to
         // will not exist after loading this image, so drop them from the chain.
+        // (If the image turns out to keep its world history, this is undone by
+        // jl_queue_pruned_bparts.)
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
         jl_value_t *next = (jl_value_t*)jl_atomic_load_relaxed(&bpart->next);
         while (next && jl_is_binding_partition(next) &&
                jl_atomic_load_relaxed(&((jl_binding_partition_t*)next)->max_world) != ~(size_t)0)
             next = (jl_value_t*)jl_atomic_load_relaxed(&((jl_binding_partition_t*)next)->next);
-        record_field_change((jl_value_t*)bpart, (jl_value_t**)&bpart->next, next);
+        if (next != (jl_value_t*)jl_atomic_load_relaxed(&bpart->next)) {
+            record_field_change((jl_value_t*)bpart, (jl_value_t**)&bpart->next, next);
+            arraylist_push(&s->pruned_bparts, bpart);
+        }
     }
     if (jl_is_typename(v)) {
         jl_typename_t *tn = (jl_typename_t*)v;
@@ -1263,6 +1273,12 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
     // check early from errors, so we have a little bit of contextual state for debugging them
     if (t == jl_task_type) {
         jl_error("Task cannot be serialized");
+    }
+    if (s->incremental && (jl_value_t*)t == (jl_value_t*)jl_worldtoken_type &&
+        !jl_world_reaches(((jl_worldtoken_t*)v)->world, jl_require_world)) {
+        // A world of this process escapes into the image, so the image has to
+        // keep its world history (see write_world_table).
+        s->world_table_mode = 1;
     }
     if (s->incremental && needs_uniquing(v, s->query_cache) && t == jl_binding_type) {
         jl_binding_t *b = (jl_binding_t*)v;
@@ -1629,6 +1645,26 @@ static void write_pointerfield(jl_serializer_state *s, jl_value_t *fld) JL_CANSA
 }
 
 
+// Record that the image refers to the world `w`, so that write_world_table
+// keeps its segment.
+static void note_saved_world(jl_serializer_state *s, size_t w) JL_NOTSAFEPOINT
+{
+    if (w == ~(size_t)0 || !s->world_table_mode)
+        return;
+    if (s->saved_world_segs == NULL)
+        s->saved_world_segs = (uint8_t*)calloc_s(JL_WORLD_MAX_SEGMENTS);
+    s->saved_world_segs[jl_world_seg(w)] = 1;
+}
+
+// The same for the last world of a definition's lifetime. What matters is the
+// event that ended it: if that was a merge (at index 0 of a segment), then
+// `max_world` itself, the integer before it, is not a meaningful world.
+static void note_saved_max_world(jl_serializer_state *s, size_t max_world) JL_NOTSAFEPOINT
+{
+    if (max_world != ~(size_t)0)
+        note_saved_world(s, max_world + 1);
+}
+
 // Special handling from `jl_write_values` for modules
 static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
 {
@@ -1686,7 +1722,11 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
         newdata->min_world = data->min_world;
         newdata->max_world = data->max_world;
         newdata->flags = data->flags;
-        if (s->incremental) {
+        if (s->world_table_mode) {
+            note_saved_world(s, data->min_world);
+            note_saved_max_world(s, data->max_world);
+        }
+        else if (s->incremental) {
             // TODO: Drop dead ones entirely?
             if (data->max_world != ~(size_t)0)
                 newdata->max_world = 0;
@@ -2116,7 +2156,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 jl_typemap_entry_t *newentry = (jl_typemap_entry_t*)&s->s->buf[reloc_offset];
                 if (jl_atomic_load_relaxed(&newentry->max_world) == ~(size_t)0) {
                     if (jl_atomic_load_relaxed(&newentry->min_world) > 1) {
-                        jl_atomic_store_relaxed(&newentry->min_world, ~(size_t)0);
+                        if (s->world_table_mode)
+                            note_saved_world(s, jl_atomic_load_relaxed(&newentry->min_world));
+                        else
+                            jl_atomic_store_relaxed(&newentry->min_world, ~(size_t)0);
                         jl_atomic_store_relaxed(&newentry->max_world, WORLD_AGE_REVALIDATION_SENTINEL);
                         arraylist_push(&s->fixup_objs, (void*)reloc_offset);
                     }
@@ -2126,6 +2169,11 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                     jl_atomic_store_relaxed(&newentry->min_world, 1);
                     jl_atomic_store_relaxed(&newentry->max_world, 0);
                 }
+            }
+            else if (s->incremental && s->world_table_mode && jl_is_binding_partition(v)) {
+                jl_binding_partition_t *bpart = (jl_binding_partition_t*)v;
+                note_saved_world(s, jl_atomic_load_relaxed(&bpart->min_world));
+                note_saved_max_world(s, jl_atomic_load_relaxed(&bpart->max_world));
             }
             else if (s->incremental && jl_is_binding_partition(v)) {
                 jl_binding_partition_t *newbpart = (jl_binding_partition_t*)&s->s->buf[reloc_offset];
@@ -2145,6 +2193,16 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                     jl_atomic_store_relaxed(&newbpart->max_world, 0);
                 }
             }
+            else if (s->incremental && jl_typetagis(v, jl_worldtoken_type)) {
+                assert(f == s->s);
+                jl_worldtoken_t *newtok = (jl_worldtoken_t*)&f->buf[reloc_offset];
+                if (!jl_world_reaches(newtok->world, jl_require_world)) {
+                    assert(s->world_table_mode);
+                    note_saved_world(s, newtok->world);
+                    arraylist_push(&s->fixup_objs, (void*)reloc_offset);
+                }
+                // else: a world of the system image, which means the same in every process
+            }
             else if (jl_is_unionall(v)) {
                 assert(f == s->s);
                 // hidden field: the memoized facts are structural, so they stay valid
@@ -2159,7 +2217,11 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 jl_method_t *newm = (jl_method_t*)&f->buf[reloc_offset];
                 if (s->incremental) {
                     if (jl_atomic_load_relaxed(&newm->primary_world) > 1) {
-                        jl_atomic_store_relaxed(&newm->primary_world, ~(size_t)0); // min-world
+                        // (methods of opaque closures have no world, which ~(size_t)0 stands for)
+                        if (!s->world_table_mode)
+                            jl_atomic_store_relaxed(&newm->primary_world, ~(size_t)0); // min-world
+                        else if (jl_atomic_load_relaxed(&newm->primary_world) != ~(size_t)0)
+                            note_saved_world(s, jl_atomic_load_relaxed(&newm->primary_world));
                         // Keep METHOD_SIG_NO_LOSERS across serialization, but re-derive other bits on activation
                         int dispatch_status = jl_atomic_load_relaxed(&newm->dispatch_status);
                         jl_atomic_store_relaxed(&newm->dispatch_status, dispatch_status & METHOD_SIG_NO_LOSERS);
@@ -2188,7 +2250,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 if (s->incremental) {
                     if (jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0) {
                         //assert(jl_atomic_load_relaxed(&ci->edges) != jl_emptysvec); // some code (such as !==) might add a method lookup restriction but not keep the edges
-                        jl_atomic_store_release(&newci->min_world, ~(size_t)0);
+                        if (s->world_table_mode)
+                            note_saved_world(s, jl_atomic_load_relaxed(&newci->min_world));
+                        else
+                            jl_atomic_store_release(&newci->min_world, ~(size_t)0);
                         jl_atomic_store_release(&newci->max_world, WORLD_AGE_REVALIDATION_SENTINEL);
                         arraylist_push(&s->fixup_objs, (void*)reloc_offset);
                     }
@@ -3184,6 +3249,243 @@ static void write_relocs_section(ios_t *f, size_t payload, jl_image_section_t *o
     write_section(f, payload, out, use_gaps ? &gaps : bitmap, name);
 }
 
+// ----- World histories of package images -----
+//
+// Most images have no use for the worlds at which their contents were created:
+// their methods all become visible at once when the image is loaded. Such an
+// image gets a single world segment on loading (image_world_from_depmods).
+//
+// An image that contains a world token above the system image's worlds has to
+// preserve what was visible at that world. Saving it switches the serializer to
+// world_table_mode: every world in the image is written as is, followed by a
+// table of the segments of the saving process. The loader recreates the
+// segments that made up the saving process's spine as segments of the image,
+// finds those that came from other images by their identity, and translates
+// all worlds in the image accordingly (world_remap). System image segments
+// have the same ids in every process.
+
+// Translate a world of the process that saved an image, given the map from
+// read_world_table.
+static size_t world_remap(size_t w, size_t *segmap, uint32_t maplen)
+{
+    size_t seg = jl_world_seg(w);
+    if (seg >= maplen || segmap[seg] == ~(size_t)0)
+        jl_error("package image refers to a world that it did not save");
+    return JL_WORLD_PACK(segmap[seg], jl_world_idx(w));
+}
+
+// The same for the last world of a definition's lifetime (see note_saved_max_world)
+static size_t max_world_remap(size_t max_world, size_t *segmap, uint32_t maplen)
+{
+    return max_world == ~(size_t)0 ? max_world : world_remap(max_world + 1, segmap, maplen) - 1;
+}
+
+// Translate the worlds of all binding partitions in the module `mod`.
+static void remap_binding_worlds(jl_module_t *mod, size_t *segmap, uint32_t maplen)
+{
+    jl_svec_t *table = jl_atomic_load_relaxed(&mod->bindings);
+    for (size_t i = 0; i < jl_svec_len(table); i++) {
+        jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
+        if ((jl_value_t*)b == jl_nothing)
+            continue;
+        jl_binding_partition_t *p = jl_atomic_load_relaxed(&b->partitions);
+        for (; p != NULL && jl_is_binding_partition((jl_value_t*)p); p = jl_atomic_load_relaxed(&p->next)) {
+            jl_atomic_store_relaxed(&p->min_world,
+                world_remap(jl_atomic_load_relaxed(&p->min_world), segmap, maplen));
+            jl_atomic_store_relaxed(&p->max_world,
+                max_world_remap(jl_atomic_load_relaxed(&p->max_world), segmap, maplen));
+        }
+    }
+}
+
+// While queueing, the replaced partitions of a binding are left out of an image
+// that has no use for them. Queue those that were left out before it turned out
+// that the image has to keep its world history.
+static void jl_queue_pruned_bparts(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    assert(!queueing_done);
+    while (s->world_table_mode && s->pruned_bparts.len > 0) {
+        jl_binding_partition_t *bpart = (jl_binding_partition_t*)arraylist_pop(&s->pruned_bparts);
+        ptrhash_remove(&field_replace, (void*)&bpart->next);
+        jl_queue_for_serialization(s, (jl_value_t*)jl_atomic_load_relaxed(&bpart->next));
+        jl_serialize_reachable(s);
+    }
+}
+
+// Append the parents to save for the spine run `seg` to `parents`. A run that
+// the image does not refer to is left out of the table; its successor takes
+// over its parents.
+static void saved_world_parents(jl_serializer_state *s, jl_world_segment_t *seg, arraylist_t *parents) JL_NOTSAFEPOINT
+{
+    jl_world_segment_t *trunk = jl_world_get_segment(jl_world_seg(seg->parents[0]));
+    if (trunk && trunk->kind == JL_WORLD_SEG_RUN && !s->saved_world_segs[trunk->id])
+        saved_world_parents(s, trunk, parents);
+    else
+        arraylist_push(parents, (void*)seg->parents[0]);
+    for (uint32_t p = 1; p < seg->nparents; p++)
+        arraylist_push(parents, (void*)seg->parents[p]);
+}
+
+static void write_world_table(jl_serializer_state *s, ios_t *f)
+{
+    size_t counter = jl_atomic_load_relaxed(&jl_world_counter);
+    note_saved_world(s, counter); // the image's final world
+    arraylist_t parents;
+    arraylist_new(&parents, 0);
+    write_uint64(f, s->worklist_key);
+    uint32_t nsegs = jl_world_nsegments();
+    write_uint32(f, nsegs);
+    for (uint32_t i = 0; i < nsegs; i++) {
+        jl_world_segment_t *seg = jl_world_get_segment(i);
+        // (a system image can have segments of any kind)
+        uint8_t kind = i <= jl_world_seg(jl_require_world) ? JL_WORLD_SEG_BOOT : seg->kind;
+        if (kind == JL_WORLD_SEG_RUN && !s->saved_world_segs[i])
+            kind = JL_WORLD_SEG_OTHER;
+        write_uint8(f, kind);
+        if (kind == JL_WORLD_SEG_RUN) {
+            write_uint(f, i == jl_world_seg(counter) ? jl_world_idx(counter) : jl_atomic_load_relaxed(&seg->end_idx));
+            parents.len = 0;
+            saved_world_parents(s, seg, &parents);
+            write_uint32(f, parents.len);
+            for (size_t p = 0; p < parents.len; p++)
+                write_uint(f, (size_t)parents.items[p]);
+        }
+        else if (kind == JL_WORLD_SEG_IMAGE) {
+            write_uint64(f, seg->image_id);
+            write_uint32(f, seg->run);
+        }
+    }
+    arraylist_free(&parents);
+    free(s->saved_world_segs);
+    s->saved_world_segs = NULL;
+}
+
+// Save the world segments of this process in a system image. All of its worlds
+// become part of the boot prefix of the processes that load the image. As long
+// as every segment just continues the previous one, comparing segment ids is
+// enough to order them, and nothing needs to be saved. That is no longer the
+// case from the first package image on that was loaded into this process.
+static void write_boot_world_table(ios_t *f)
+{
+    size_t counter = jl_atomic_load_relaxed(&jl_world_counter);
+    uint32_t nsegs = jl_world_nsegments();
+    uint32_t first = 0;
+    for (; first < nsegs; first++) {
+        jl_world_segment_t *seg = jl_world_get_segment(first);
+        if (seg && (!jl_world_on_spine(JL_WORLD_PACK(first, 0)) ||
+                    seg->nparents != 1 || jl_world_seg(seg->parents[0]) + 1 != first))
+            break;
+    }
+    write_uint32(f, first);
+    write_uint32(f, nsegs);
+    for (uint32_t i = first; i < nsegs; i++) {
+        jl_world_segment_t *seg = jl_world_get_segment(i);
+        assert(seg);
+        write_uint8(f, seg->kind);
+        write_uint8(f, seg->keeps_history);
+        write_uint32(f, seg->run);
+        write_uint64(f, seg->image_id);
+        write_uint(f, seg->image_final);
+        write_uint(f, i == jl_world_seg(counter) ? jl_world_idx(counter) : jl_atomic_load_relaxed(&seg->end_idx));
+        write_uint(f, jl_atomic_load_relaxed(&seg->spine_merge));
+        write_uint32(f, seg->nparents);
+        for (uint32_t p = 0; p < seg->nparents; p++)
+            write_uint(f, seg->parents[p]);
+    }
+}
+
+static void read_boot_world_table(ios_t *f) JL_CANSAFEPOINT
+{
+    uint32_t first = read_uint32(f);
+    uint32_t nsegs = read_uint32(f);
+    for (uint32_t i = first; i < nsegs; i++) {
+        jl_world_segment_t seg;
+        memset(&seg, 0, sizeof(seg));
+        seg.id = i;
+        seg.kind = read_uint8(f);
+        seg.keeps_history = read_uint8(f);
+        seg.run = read_uint32(f);
+        seg.image_id = read_uint64(f);
+        seg.image_final = read_uint(f);
+        jl_atomic_store_relaxed(&seg.end_idx, read_uint(f));
+        jl_atomic_store_relaxed(&seg.spine_merge, read_uint(f));
+        seg.nparents = read_uint32(f);
+        seg.parents = (size_t*)malloc_s(seg.nparents * sizeof(size_t));
+        for (uint32_t p = 0; p < seg.nparents; p++)
+            seg.parents[p] = read_uint(f);
+        jl_world_restore_boot_segment(&seg);
+        free(seg.parents);
+    }
+}
+
+// Recreate the world history written by write_world_table. Returns a map from
+// the saving process's segment ids to this process's (~(size_t)0 for those
+// that the image cannot refer to), to be freed by the caller, and the last
+// world of the image's history in `final_world`.
+static size_t *read_world_table(ios_t *f, uint32_t *maplen, size_t *final_world) JL_CANSAFEPOINT
+{
+    uint64_t self_id = read_uint64(f);
+    uint32_t nsegs = read_uint32(f);
+    size_t *segmap = (size_t*)malloc_s(nsegs * sizeof(size_t));
+    uint32_t nruns = 0;
+    for (uint32_t i = 0; i < nsegs; i++) {
+        uint8_t kind = read_uint8(f);
+        if (kind == JL_WORLD_SEG_BOOT) {
+            segmap[i] = i;
+        }
+        else if (kind == JL_WORLD_SEG_RUN) {
+            size_t end = read_uint(f);
+            uint32_t np = read_uint32(f);
+            size_t *parents = (size_t*)malloc_s(np * sizeof(size_t));
+            for (uint32_t p = 0; p < np; p++)
+                parents[p] = world_remap(read_uint(f), segmap, i);
+            size_t base = jl_world_new_image_run(self_id, nruns++, end, parents, np);
+            free(parents);
+            segmap[i] = jl_world_seg(base);
+            *final_world = base + end;
+        }
+        else if (kind == JL_WORLD_SEG_IMAGE) {
+            uint64_t image_id = read_uint64(f);
+            uint32_t run = read_uint32(f);
+            size_t w = jl_world_image_run(image_id, run);
+            if (w == ~(size_t)0)
+                jl_error("the world history of a dependency image is missing (dependency image mismatch?)");
+            segmap[i] = jl_world_seg(w);
+        }
+        else {
+            segmap[i] = ~(size_t)0;
+        }
+    }
+    assert(nruns > 0);
+    jl_world_finish_image(self_id, nruns, *final_world, /*keeps_history*/1);
+    *maplen = nsegs;
+    return segmap;
+}
+
+// Create the world segment of an image that did not save its world history, and
+// return the world for all of its definitions. The segment's parents are the
+// system image and the images in `depmods`, which is everything that was
+// loaded in the saving process.
+static size_t image_world_from_depmods(jl_array_t *depmods, uint64_t image_id) JL_CANSAFEPOINT
+{
+    size_t ndeps = jl_array_nrows(depmods);
+    size_t *parents = (size_t*)malloc_s((ndeps + 1) * sizeof(size_t));
+    size_t np = 0;
+    parents[np++] = jl_require_world;
+    for (size_t i = 0; i < ndeps; i++) {
+        image_metadata_t *meta = external_blob_metadata(jl_array_ptr_ref(depmods, i));
+        if (meta == NULL || meta->idx == 0)
+            continue; // the system image
+        size_t world = jl_atomic_load_relaxed(&meta->world);
+        if (world != parents[np - 1]) // (modules in the same image are consecutive)
+            parents[np++] = world;
+    }
+    size_t world = jl_world_new_image_run(image_id, 0, 1, parents, np) + 1;
+    free(parents);
+    jl_world_finish_image(image_id, 1, world, /*keeps_history*/0);
+    return world;
+}
+
 // In addition to the system image (where `worklist = NULL`), this can also save incremental images with external linkage
 static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array_t *mod_array,
                                            jl_array_t *module_init_order,
@@ -3307,7 +3609,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_new(&nullptrs, 0);
     arraylist_new(&object_worklist, 0);
     arraylist_new(&serialization_queue, 0);
-    ios_t sysimg, bits, symbols, imports, fptr_record, specials, gvar_refs, auxdata;
+    ios_t sysimg, bits, symbols, imports, fptr_record, specials, gvar_refs, auxdata, worlds;
     ios_mem(&sysimg, 0);
     ios_mem(&bits, 0);
     ios_mem(&symbols, 0);
@@ -3316,6 +3618,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     ios_mem(&gvar_refs, 0);
     ios_mem(&auxdata, 0);
     ios_mem(&fptr_record, 0);
+    ios_mem(&worlds, 0);
     jl_serializer_state s = {0};
     s.preferred_base = h->preferred_base;
     s.query_cache = query_cache;
@@ -3327,6 +3630,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     s.fptr_record = &fptr_record;
     s.ptls = jl_current_task->ptls;
     arraylist_new(&s.memref_list, 0);
+    arraylist_new(&s.pruned_bparts, 0);
     arraylist_new(&s.symtab, 0);
     arraylist_new(&s.relocs_list, 0);
     arraylist_new(&s.fixup_types, 0);
@@ -3378,15 +3682,27 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         if (image_options.trim)
             record_gvars(&s, &MIs);
         jl_serialize_reachable(&s);
+        // step 1.3: keep the replaced binding partitions if the image needs them. The new
+        // roots of external methods, which are otherwise only queued below, can hold the
+        // world token which decides that.
+        if (s.incremental) {
+            size_t nroots = 0;
+            do {
+                for (; nroots < jl_array_nrows(s.method_roots_list); nroots++)
+                    jl_queue_for_serialization(&s, jl_array_ptr_ref(s.method_roots_list, nroots));
+                jl_serialize_reachable(&s);
+                jl_queue_pruned_bparts(&s);
+            } while (nroots < jl_array_nrows(s.method_roots_list));
+        }
         // Beyond this point, all content should already have been visited, so now we can prune
         // the rest and add some internal root arrays.
-        // step 1.3: include some other special roots
+        // step 1.4: include some other special roots
         if (s.incremental) {
             // Queue the new roots array
             jl_queue_for_serialization(&s, s.method_roots_list);
             jl_serialize_reachable(&s);
         }
-        // step 1.4: prune (garbage collect) special weak references from the jl_global_roots_list
+        // step 1.5: prune (garbage collect) special weak references from the jl_global_roots_list
         if (worklist == NULL) {
             global_roots_list = jl_alloc_memory_any(0);
             global_roots_keyset = jl_alloc_memory_any(0);
@@ -3406,7 +3722,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
 #ifndef NDEBUG
         queueing_done = 1;
 #endif
-        // step 1.5: prune (garbage collect) some special weak references known caches
+        // step 1.6: prune (garbage collect) some special weak references known caches
         for (i = 0; i < serialization_queue.len; i++) {
             jl_value_t *v = (jl_value_t*)serialization_queue.items[i];
             if (jl_is_method(v)) {
@@ -3447,7 +3763,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             }
         }
         assert(deferred_fields.live == 0 && "deferred field left without a value");
-        // step 1.6: link the symbols of a system image into its symbol table
+        // step 1.7: link the symbols of a system image into its symbol table
         if (worklist == NULL)
             jl_build_symtab(&s);
     }
@@ -3483,6 +3799,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             h->world = jl_atomic_load_acquire(&jl_world_counter);
             h->typeinf_world = jl_typeinf_world;
             h->gensym_counter = jl_get_gs_ctr();
+            write_boot_world_table(&worlds);
         }
         else {
             size_t i, l = jl_array_len(module_init_order);
@@ -3494,6 +3811,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             for (i = 0; i < sizeof(pkg) / sizeof(void*); i++)
                 write_reloc(&s, &specials, ((jl_value_t**)&pkg)[i]);
         }
+        if (s.world_table_mode)
+            write_world_table(&s, &worlds);
         h->gvar_objects = write_gvars(&s, &gvar_refs, &gvars, &external_fns);
 
         // At this point we've assigned offsets for every auxdata record (see
@@ -3577,6 +3896,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         write_section(f, payload_start, &h->fixup_types, &fixup_types, "fixup_types");
         write_section(f, payload_start, &h->fixup_objs, &fixup_objs, "fixup_objs");
         write_section(f, payload_start, &h->fptrs, &fptr_record, "fptrs");
+        write_section(f, payload_start, &h->worlds, &worlds, "worlds");
     }
 
     assert(object_worklist.len == 0);
@@ -3587,6 +3907,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     arraylist_free(&s.fixup_types);
     arraylist_free(&s.fixup_objs);
     arraylist_free(&s.memref_list);
+    arraylist_free(&s.pruned_bparts);
     arraylist_free(&s.symtab);
     arraylist_free(&s.relocs_list);
     arraylist_free(&gvars);
@@ -4220,18 +4541,14 @@ JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle)
 int IMAGE_NATIVE_CODE_TAINTED = 0;
 
 // TODO: This should possibly be in Julia
-static int jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t *bpart, size_t mod_idx, int unchanged_implicit, int no_replacement) JL_CANSAFEPOINT
+static int jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t *bpart, size_t mod_idx, int unchanged_implicit, int no_replacement, size_t final_world, size_t resolve_world) JL_CANSAFEPOINT
 {
     if (jl_atomic_load_relaxed(&bpart->max_world) != ~(size_t)0)
         return 1;
     size_t raw_kind = bpart->kind;
     enum jl_partition_kind kind = (enum jl_partition_kind)(raw_kind & PARTITION_MASK_KIND);
     if (!unchanged_implicit && jl_bkind_is_some_implicit(kind)) {
-        // TODO: Should we actually update this in place or delete it from the partitions list
-        // and allocate a fresh bpart?
-        jl_update_loaded_bpart(b, bpart);
-        bpart->kind |= (raw_kind & PARTITION_MASK_FLAG);
-        if (jl_atomic_load_relaxed(&bpart->min_world) > jl_require_world)
+        if (!jl_reresolve_loaded_bpart(b, bpart, final_world, resolve_world))
             goto invalidated;
     }
     {
@@ -4243,8 +4560,7 @@ static int jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t
             goto add_backedge;
         if (!latest_imported_bpart)
             return 1;
-        if (jl_atomic_load_relaxed(&latest_imported_bpart->min_world) <=
-            jl_atomic_load_relaxed(&bpart->min_world)) {
+        if (jl_world_reaches(jl_atomic_load_relaxed(&latest_imported_bpart->min_world), final_world)) {
     add_backedge:
             // Imported binding is still valid
             if ((kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED) &&
@@ -4254,10 +4570,10 @@ static int jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t
             return 1;
         }
         else {
-            // Binding partition was invalidated
-            assert(jl_atomic_load_relaxed(&bpart->min_world) == jl_require_world);
-            jl_atomic_store_relaxed(&bpart->min_world,
-                jl_atomic_load_relaxed(&latest_imported_bpart->min_world));
+            // The imported binding changed since the image was compiled. Nothing
+            // changes for this binding as such, but starting a new partition
+            // lets users of it notice (see binding_changed_since).
+            jl_supersede_loaded_bpart(b, bpart, bpart->restriction, bpart->kind);
         }
     }
 invalidated:
@@ -4273,7 +4589,7 @@ invalidated:
             if (!jl_atomic_load_relaxed(&bedge->partitions))
                 continue;
             JL_UNLOCK(&b->globalref->mod->lock);
-            jl_validate_binding_partition(bedge, jl_atomic_load_relaxed(&bedge->partitions), mod_idx, 0, 0);
+            jl_validate_binding_partition(bedge, jl_atomic_load_relaxed(&bedge->partitions), mod_idx, 0, 0, final_world, resolve_world);
             JL_LOCK(&b->globalref->mod->lock);
         }
         JL_UNLOCK(&b->globalref->mod->lock);
@@ -4292,7 +4608,7 @@ invalidated:
                 if (!jl_atomic_load_relaxed(&importee->partitions))
                     continue;
                 JL_UNLOCK(&mod->lock);
-                jl_validate_binding_partition(importee, jl_atomic_load_relaxed(&importee->partitions), mod_idx, 0, 0);
+                jl_validate_binding_partition(importee, jl_atomic_load_relaxed(&importee->partitions), mod_idx, 0, 0, final_world, resolve_world);
                 JL_LOCK(&mod->lock);
             }
         }
@@ -4420,7 +4736,13 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_require_world = h->world;
         jl_atomic_store_release(&jl_world_counter, jl_require_world);
         jl_typeinf_world = h->typeinf_world;
+        ios_t worlds;
+        ios_static_buffer(&worlds, image_section(buf, h->worlds), h->worlds.size);
+        read_boot_world_table(&worlds);
         jl_set_gs_ctr((uint32_t)h->gensym_counter);
+        // the image's worlds become the closed, shared boot prefix; this
+        // process's own history starts in a fresh spine run
+        jl_world_init_runs();
     }
     else {
         *pkg = *(jl_incremental_specials_t*)specials;
@@ -4512,13 +4834,47 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     arraylist_free(&s.waiting);
     free(s.first_waiting);
     free(s.pending);
+    // The image's world history, if it was saved with one: `world_segmap` then
+    // translates the segment ids in the image's worlds to those of this process.
+    size_t *world_segmap = NULL;
+    uint32_t world_segmap_len = 0;
+    size_t image_final_world = 0; // the last world of the image's own history
+    if (pkg) {
+        assert(depmods);
+        if (h->worlds.size) {
+            ios_t worlds;
+            ios_static_buffer(&worlds, image_section(buf, h->worlds), h->worlds.size);
+            world_segmap = read_world_table(&worlds, &world_segmap_len, &image_final_world);
+        }
+        else {
+            image_final_world = image_world_from_depmods(depmods, jl_worklist_key(pkg->worklist));
+        }
+    }
     // Perform fixups: things like updating world ages, inserting methods & specializations, etc.
     for (size_t i = 0; i < nfixup_objs; i++) {
         uintptr_t item = fixup_objs[i];
         jl_value_t *obj = (jl_value_t*)(image_base + item);
         if (jl_typetagis(obj, jl_typemap_entry_type) || jl_is_method(obj) || jl_is_code_instance(obj)) {
-            jl_array_ptr_1d_push(*internal_methods, obj);
             assert(pkg);
+            if (world_segmap) {
+                if (jl_typetagis(obj, jl_typemap_entry_type)) {
+                    jl_typemap_entry_t *entry = (jl_typemap_entry_t*)obj;
+                    jl_atomic_store_relaxed(&entry->min_world,
+                        world_remap(jl_atomic_load_relaxed(&entry->min_world), world_segmap, world_segmap_len));
+                }
+                else if (jl_is_method(obj)) {
+                    jl_method_t *m = (jl_method_t*)obj;
+                    size_t primary_world = jl_atomic_load_relaxed(&m->primary_world);
+                    jl_atomic_store_relaxed(&m->primary_world, primary_world == ~(size_t)0 ? image_final_world :
+                        world_remap(primary_world, world_segmap, world_segmap_len));
+                }
+                else {
+                    jl_code_instance_t *ci = (jl_code_instance_t*)obj;
+                    jl_atomic_store_relaxed(&ci->min_world,
+                        world_remap(jl_atomic_load_relaxed(&ci->min_world), world_segmap, world_segmap_len));
+                }
+            }
+            jl_array_ptr_1d_push(*internal_methods, obj);
         }
         else if (jl_is_method_instance(obj)) {
             jl_method_instance_t *newobj = jl_specializations_get_or_insert((jl_method_instance_t*)obj);
@@ -4542,6 +4898,10 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
                 // Rebuild cross-image usings backedges
                 for (size_t i = 0; i < module_usings_length(mod); ++i) {
                     struct _jl_module_using *data = module_usings_getidx(mod, i);
+                    if (world_segmap) {
+                        data->min_world = world_remap(data->min_world, world_segmap, world_segmap_len);
+                        data->max_world = max_world_remap(data->max_world, world_segmap, world_segmap_len);
+                    }
                     if (external_blob_index((jl_value_t*)data->mod) != mod_idx) {
                         jl_add_usings_backedge(data->mod, mod);
                     }
@@ -4553,12 +4913,35 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             // child links were dropped at serialization)
             jl_cancel_source_relink((jl_cancel_source_t*)obj);
         }
+        else if (jl_typetagis(obj, jl_worldtoken_type)) {
+            assert(pkg && world_segmap);
+            jl_worldtoken_t *tok = (jl_worldtoken_t*)obj;
+            tok->world = world_remap(tok->world, world_segmap, world_segmap_len);
+        }
         else {
             abort();
         }
     }
     if (pkg) {
         int no_replacement = !depmods_binding_replaced(depmods);
+        // The world for resolving the image's implicit imports again, if that is
+        // necessary. The `using`s of an image that keeps its history are not
+        // visible at the current world, since the image is not merged yet.
+        size_t resolve_world = jl_atomic_load_acquire(&jl_world_counter);
+        if (world_segmap && !no_replacement) {
+            size_t parents[2] = { resolve_world, image_final_world };
+            resolve_world = jl_world_new_segment(parents, 2);
+        }
+        for (size_t i = 0; i < nfixup_objs; i++) {
+            uintptr_t item = fixup_objs[i];
+            jl_value_t *obj = (jl_value_t*)(image_base + item);
+            if (jl_is_module(obj)) {
+                // Validating a binding can add partitions to others, so no
+                // partition may be left to translate by then.
+                if (world_segmap)
+                    remap_binding_worlds((jl_module_t*)obj, world_segmap, world_segmap_len);
+            }
+        }
         for (size_t i = 0; i < nfixup_objs; i++) {
             uintptr_t item = fixup_objs[i];
             jl_value_t *obj = (jl_value_t*)(image_base + item);
@@ -4574,13 +4957,15 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
                     if (!bpart)
                         continue;
-                    if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
+                    if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement, image_final_world, resolve_world)) {
                         unchanged_implicit = all_usings_unchanged_implicit(mod);
                     }
                 }
             }
         }
     }
+
+    free(world_segmap);
 
     jl_update_all_gvars(image, gvars, h->gvars.size / sizeof(void*), h->gvar_objects, pkg != NULL);
 
@@ -4596,8 +4981,8 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     meta->base = (uintptr_t)image_base;
     meta->deps = NULL; // until the blob index is known
     // the sysimage's methods are active by jl_require_world; a package image's
-    // are activated by the caller, which records the world
-    jl_atomic_store_relaxed(&meta->world, pkg ? 0 : jl_require_world);
+    // are activated by the caller
+    jl_atomic_store_relaxed(&meta->world, pkg ? image_final_world : jl_require_world);
     jl_atomic_store_relaxed(&meta->binding_replaced, 0);
     jl_atomic_store_relaxed(&meta->deps_unreplaced, 0);
     if (meta_out)
@@ -4705,29 +5090,14 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
             jl_printf(JL_STDERR, "Error copying roots to methods from Module: %s\n", pkgname);
             abort();
         }
-        // Insert method extensions and handle edges
-        int new_methods = jl_array_nrows(pkg.extext_methods) > 0;
-        if (!new_methods) {
-            size_t i, l = jl_array_nrows(internal_methods);
-            for (i = 0; i < l; i++) {
-                jl_value_t *obj = jl_array_ptr_ref(internal_methods, i);
-                if (jl_is_method(obj)) {
-                    new_methods = 1;
-                    break;
-                }
-            }
-        }
+        // Insert method extensions, invalidating content as needed
         JL_LOCK(&world_counter_lock);
-        // allocate a world for the new methods, and insert them there, invalidating content as needed
-        size_t world = jl_atomic_load_relaxed(&jl_world_counter);
-        if (new_methods)
-            world += 1;
-        jl_atomic_store_relaxed(&meta->world, world); // before activation, which asks about this image's dependencies
-        jl_activate_methods(pkg.extext_methods, pkg.extext_records, internal_methods, world, pkgname, meta->idx);
+        size_t final_world = jl_atomic_load_relaxed(&meta->world);
+        jl_activate_methods(pkg.extext_methods, pkg.extext_records, internal_methods, final_world, pkgname, meta->idx);
         // TODO: inject internal_methods into caches here, so the system can see them immediately as potential candidates (before validation)
-        // allow users to start running in this updated world
-        if (new_methods)
-            jl_atomic_store_release(&jl_world_counter, world);
+        // Continue the spine after merging the image, which allows users to
+        // start running with its methods.
+        jl_world_advance_into_segment(&final_world, 1);
         // now permit more methods to be added again
         JL_UNLOCK(&world_counter_lock);
 

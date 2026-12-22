@@ -70,7 +70,7 @@ function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalid
         ci = mi.cache
         invalidated = false
         while true
-            if ci.max_world > new_max_world && (invalidate_all || scan_edge_list(ci, binding))
+            if ci.max_world == typemax(UInt) && (invalidate_all || scan_edge_list(ci, binding))
                 ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), ci, new_max_world)
                 invalidated = true
             end
@@ -168,11 +168,18 @@ end
 invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt) =
     invalidate_code_for_globalref!(convert(Core.Binding, gr), invalidated_bpart, new_bpart, new_max_world)
 
+# The last world of the image that an object with the given world is from
+function image_final_world(world::UInt)
+    final_world = ccall(:jl_world_image_final, Csize_t, (Csize_t,), world) % UInt
+    # 0 if this is not a package image, but the system image
+    return iszero(final_world) ? get_require_world() : final_world
+end
+
 # Reconstruct, for a method whose source this process has not scanned yet, the invalidation
 # that a binding change would have triggered had this code been present when it happened.
 # Not every access records an edge (one inference left on the runtime path does not), so this
 # source scan is what covers them, and it must ask the same question the edge check asks:
-# `binding_changed_since_require_world`, not just "was this binding repartitioned".
+# `binding_changed_since`, not just "was this binding repartitioned".
 function scan_new_method!(method::Method, world::UInt, image_backedges_only::Bool)
     isdefined(method, :source) || return
     isa(method.source, MaybeCompressed) || return
@@ -296,9 +303,10 @@ end
 
 function _scan_method_source!(method::Method, world::UInt, image_backedges_only::Bool)
     src = _uncompressed_ir(method)
+    final_world = image_final_world(method.primary_world)
     foreachgr(src) do gr::GlobalRef
         b = convert(Core.Binding, gr)
-        if binding_changed_since_require_world(b, world)
+        if binding_changed_since(b, final_world, world)
             # TODO: We could turn this into an additional if condition. For now, use it as a reasonably cheap
             # additional consistency check
             @assert !image_backedges_only

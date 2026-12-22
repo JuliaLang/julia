@@ -78,7 +78,7 @@ using Base
 using Base.Order
 
 import Base: ==, _topmod, append!, convert, copy, copy!, findall, first, get, get!,
-    getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world, merge,
+    getindex, haskey, in, isempty, isready, issubset, iterate, iterate, last, length, max_world, merge,
     min_world, popfirst!, push!, resize!, setindex!, size, intersect
 
 # Needs to match UUID defined in Project.toml

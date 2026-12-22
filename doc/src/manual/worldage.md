@@ -286,10 +286,48 @@ julia> fetch(t)
 
 In addition to tasks, opaque closures also capture their world age at creation. See [`Base.Experimental.@opaque`](@ref).
 
+## [World tokens](@id man-world-tokens)
+
+A raw world age is only meaningful in the session that produced it. If a package stores one in
+a constant, it is of no use after precompilation, because the session that loads the package
+counts its world ages differently. Use [`Base.world_token`](@ref) instead. It returns an opaque
+token for the current world age, which [`Base.invoke_in_world`](@ref) accepts in place of a raw
+world age:
+
+```julia
+module MyPackage
+    f(x) = "original"
+    const token = Base.world_token()
+    f(x::Int) = "added later"
+end
+```
+
+```julia-repl
+julia> using MyPackage
+
+julia> MyPackage.f(1)
+"added later"
+
+julia> Base.invoke_in_world(MyPackage.token, MyPackage.f, 1)
+"original"
+```
+
+A call at a token sees the methods that were visible where the token was created: those that
+the package had defined up to that point, and those of the packages that were loaded at the
+time. It does not see any other methods, such as those defined in the session, or in packages
+that `MyPackage` did not load. This does not depend on whether they were defined before or
+after `MyPackage` was loaded.
+
+Constants, which include types and functions, behave as in any other call in an earlier world.
+If a constant is replaced, then the token keeps seeing the old value. But if a constant did not
+exist yet where the token was created, then accessing it gives the value that it was later
+defined with, and prints a warning.
+
 ```@docs
 Base.@world
 Base.get_world_counter
 Base.tls_world_age
 Base.invoke_in_world
+Base.world_token
 Base.Experimental.@opaque
 ```

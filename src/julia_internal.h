@@ -493,6 +493,197 @@ static inline jl_callptr_t jl_invoke_api_callptr(jl_invoke_api_t type) JL_NOTSAF
 // useful constants
 extern JL_DLLEXPORT _Atomic(size_t) jl_world_counter;
 
+// === world age segments ===
+//
+// A package image is compiled in a process whose history is not part of the
+// history of the process that loads it. World ages are therefore only partially
+// ordered: a world is a packed (segment, index) pair with the segment id in the
+// high bits. A segment is a run of consecutive worlds, and the segments form a
+// directed acyclic graph. With a single segment, segment 0, worlds are just
+// consecutive integers.
+//
+// A segment's parents are fixed when it is created, and all of their worlds are
+// part of its history. (Normally the parents are complete by then. Any world
+// that is added to one later becomes part of that history as well.) This gives
+// the central predicate, jl_world_reaches: code running at world (sb, ib) can
+// see what happened at world (sa, ia)
+//
+//    iff  sa == sb ? ia <= ib : sa is an ancestor of sb
+//
+// We write this a <= b below. The ancestors of a segment are stored in an
+// immutable bitset, so readers need no locks. Segment ids are assigned in order
+// of creation, so ancestors have smaller ids. Segments that are not materialized,
+// i.e. have no such bitset, are ordered by their ids alone. This is the case for
+// most of the boot prefix (see jl_world_seg_kind) and for the reserved last
+// segment, which contains sentinels such as ~(size_t)0.
+//
+// The spine is the chain of segments that the world counter has traversed.
+// Loading a package image adds a side branch: a segment for the image's
+// definitions, whose parents are the boot prefix and the image's dependencies
+// but not the spine. The spine then continues in a new segment that merges the
+// branch. Definitions made in the session are therefore invisible from an
+// image's own worlds, which is what gives a world token (Core.WorldToken) the
+// same meaning in every process. An image that contains tokens keeps one
+// segment per run of its precompilation history, and any other image has a
+// single segment with all of its definitions at index 1.
+//
+// Two kinds of objects carry a [min_world, max_world] pair, and the upper bound
+// means something different for each:
+//
+//  - Definitions (method table entries, binding partitions, `using` records)
+//    exist from the event `min_world` until the event `max_world + 1`. They are
+//    visible at w iff  min_world <= w  and not  max_world + 1 <= w. A world on a
+//    branch that never saw the deletion still sees the definition.
+//    See jl_world_in_lifetime.
+//
+//  - Derived results (CodeInstances, method cache entries, inference's world
+//    ranges) are facts about a set of definitions. They hold at w iff
+//    min_world <= w <= max_world, where ~(size_t)0 is above every world. If
+//    max_world is an actual world, then branches that do not lead up to it are
+//    not covered, because their definitions were never considered. See
+//    jl_world_in_range.
+//
+// The two agree as long as all worlds involved are on the spine. A result with
+// max_world == ~(size_t)0 also covers branches that do not exist yet. Backedges
+// make sure of that: any event that affects the result, including the loading of
+// an image, caps it at the last world before that event.
+//
+// Merging is not symmetric. A segment and its first parent, that segment's first
+// parent, and so on, make up its trunk. The other parents are side branches, and
+// everything in them counts as happening at the merge point: after everything
+// already on the trunk, and before everything that follows. This gives each
+// world a total order on the history that it can see
+// (jl_world_ordered_before). Worlds on different branches have no maximum under
+// <=, so combining lower bounds takes an observer and uses that order
+// (jl_world_join), and combining upper bounds takes one as well (jl_world_meet).
+//
+// Two worlds on the same trunk, and so any two worlds on the spine, compare
+// exactly as integers.
+
+// The segment id takes 16 bits on every platform, since a single image can take
+// up several segments. This leaves only 16 bits for the index on 32-bit
+// platforms. When a segment runs out of indices, the spine continues in a new
+// one (see jl_world_next_locked).
+#define JL_WORLD_IDX_BITS (8 * sizeof(size_t) - 16)
+#define JL_WORLD_IDX_MASK ((~(size_t)0) >> 16)
+// The number of segments that can be created. The last segment id is reserved
+// for sentinel worlds (~(size_t)0 and values near it).
+#define JL_WORLD_MAX_SEGMENTS ((size_t)0xffff)
+#define JL_WORLD_PACK(seg, idx) ((((size_t)(seg)) << JL_WORLD_IDX_BITS) | (size_t)(idx))
+
+STATIC_INLINE size_t jl_world_seg(size_t world) JL_NOTSAFEPOINT
+{
+    return world >> JL_WORLD_IDX_BITS;
+}
+STATIC_INLINE size_t jl_world_idx(size_t world) JL_NOTSAFEPOINT
+{
+    return world & JL_WORLD_IDX_MASK;
+}
+
+// Segment kinds. The spine starts with the boot prefix: the worlds that the
+// system image was built at, which are the same in every process that loads it.
+// Its segments are BOOT segments. Normally each of them just continues the
+// previous one, and they are not materialized. RUN segments make up the rest of
+// the spine. IMAGE segments hold the worlds of a package image and are
+// identified by (image id, run ordinal), which is the same in every process
+// that loads the image. If a system image is saved after loading package images,
+// their segments are among those that it restores. OTHER segments have no such
+// identity, so package images cannot refer to them.
+enum jl_world_seg_kind {
+    JL_WORLD_SEG_BOOT = 0,
+    JL_WORLD_SEG_RUN = 1,
+    JL_WORLD_SEG_IMAGE = 2,
+    JL_WORLD_SEG_OTHER = 3,
+};
+
+typedef struct _jl_world_segment_t {
+    uint32_t id;
+    uint32_t anc_nbits;         // number of valid bits in anc_row (== id)
+    _Atomic(size_t) end_idx;    // index of the last world once closed; JL_WORLD_IDX_MASK while open
+    _Atomic(size_t) spine_merge; // first world of the spine run that merged this side branch; 0 if none
+    uint8_t kind;               // enum jl_world_seg_kind
+    uint8_t keeps_history;      // IMAGE: the image contains world tokens, so its objects keep their own worlds
+    uint32_t run;               // RUN: spine run ordinal; IMAGE: run ordinal within the image
+    uint64_t image_id;          // IMAGE: build id of the image; 0 otherwise
+    size_t image_final;         // IMAGE: last world of the image's last run
+    struct _jl_world_segment_t *image_next; // IMAGE: next segment in the same hash bucket
+    uint32_t nparents;
+    size_t *parents;            // parent worlds; parents[0] continues the trunk
+#ifdef __cplusplus
+    uint64_t anc_row[1];        // ancestor segment bitset, immutable after publication
+#else
+    uint64_t anc_row[];         // ancestor segment bitset, immutable after publication
+#endif
+} jl_world_segment_t;
+
+JL_DLLEXPORT int jl_world_seg_reaches(size_t sa, size_t sb) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_new_segment(size_t *parent_worlds, size_t nparents) JL_CANSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_advance_into_segment(size_t *extra_parent_worlds, size_t nextra) JL_CANSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_next_locked(void) JL_CANSAFEPOINT;
+void jl_world_restore_boot_segment(const jl_world_segment_t *saved) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_world_init_runs(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_new_image_run(uint64_t image_id, uint32_t run, size_t end_idx, size_t *parent_worlds, size_t nparents) JL_CANSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_image_run(uint64_t image_id, uint32_t run) JL_NOTSAFEPOINT;
+void jl_world_finish_image(uint64_t image_id, uint32_t nruns, size_t final_world, int keeps_history) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_image_final(size_t w) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_world_image_keeps_history(size_t w) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_generator_age(size_t primary_world, size_t world) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_world_in_session(size_t w) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_world_segment_t *jl_world_get_segment(size_t seg) JL_NOTSAFEPOINT;
+JL_DLLEXPORT uint32_t jl_world_nsegments(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_world_on_spine(size_t w) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_branch_end(size_t w) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_cap_before(size_t event, size_t observer) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_spine_before(size_t event) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_join(size_t a, size_t b, size_t observer) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_world_meet(size_t a, size_t b, size_t observer) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_world_ordered_before(size_t a, size_t b, size_t observer) JL_NOTSAFEPOINT;
+
+// mirror of Core.WorldToken
+typedef struct {
+    size_t world;
+} jl_worldtoken_t;
+
+// a <= b: is the state of the world as of `a` part of the history of `b`?
+STATIC_INLINE int jl_world_reaches(size_t a, size_t b) JL_NOTSAFEPOINT
+{
+    if (jl_world_seg(a) == jl_world_seg(b))
+        return a <= b;
+    return jl_world_seg_reaches(jl_world_seg(a), jl_world_seg(b));
+}
+
+// The world to run at when asked for `world`: worlds that do not exist yet
+// stand for the latest one.
+STATIC_INLINE size_t jl_world_clamp(size_t world) JL_NOTSAFEPOINT
+{
+    size_t latest = jl_atomic_load_acquire(&jl_world_counter);
+    return jl_world_reaches(latest, world) ? latest : world;
+}
+
+// Is a definition with these bounds visible at `world`? It was created at
+// `min_world` and, unless `max_world` is ~(size_t)0, deleted or replaced at
+// `max_world + 1`.
+STATIC_INLINE int jl_world_in_lifetime(size_t world, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
+{
+    return jl_world_reaches(min_world, world) &&
+        (max_world == ~(size_t)0 || !jl_world_reaches(max_world + 1, world));
+}
+
+// Does a derived result with these bounds hold at `world`?
+STATIC_INLINE int jl_world_in_range(size_t world, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
+{
+    return jl_world_reaches(min_world, world) &&
+        (max_world == ~(size_t)0 || jl_world_reaches(world, max_world));
+}
+
+// Does a derived result with bounds [min_world, max_world] hold at every world
+// in the range [query_min, query_max]?
+STATIC_INLINE int jl_world_range_in_range(size_t query_min, size_t query_max, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
+{
+    return jl_world_reaches(min_world, query_min) &&
+        (max_world == ~(size_t)0 || jl_world_reaches(query_max, max_world));
+}
+
 typedef void (*tracer_cb)(jl_value_t *tracee);
 extern tracer_cb jl_newmeth_tracer;
 void jl_call_tracer(tracer_cb callback, jl_value_t *tracee) JL_CANSAFEPOINT;
@@ -1222,10 +1413,12 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked(jl_binding_t *b J
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, enum jl_partition_kind kind, size_t new_world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b JL_PROPAGATES_ROOT,
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, size_t kind, size_t new_world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
-JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_supersede_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart, jl_value_t *restriction, size_t kind) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_reresolve_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart, size_t final_world, size_t resolve_world) JL_CANSAFEPOINT;
 extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
+extern jl_genericmemory_t *jl_off_spine_partitions JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT extern size_t jl_require_world;
@@ -1290,8 +1483,8 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_if_newest(jl_bind
 {
     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
     if (bpart != NULL && jl_is_binding_partition((jl_value_t*)bpart) &&
-            world >= jl_atomic_load_relaxed(&bpart->min_world) &&
-            world <= jl_atomic_load_relaxed(&bpart->max_world))
+            jl_world_in_range(world, jl_atomic_load_relaxed(&bpart->min_world),
+                              jl_atomic_load_relaxed(&bpart->max_world)))
         return bpart;
     return NULL;
 }

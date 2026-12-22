@@ -2484,8 +2484,9 @@ void JuliaOJIT::linkDeferredStubs(jl_code_instance_t *CI)
          C = jl_atomic_load_relaxed(&C->next)) {
         if (C != CI && !(jl_egal(C->def, CI->def) && jl_egal(C->owner, CI->owner) &&
                          jl_egal(C->rettype, CI->rettype) &&
-                         jl_atomic_load_relaxed(&C->min_world) <= MinWorld &&
-                         jl_atomic_load_relaxed(&C->max_world) >= MaxWorld))
+                         jl_world_range_in_range(MinWorld, MaxWorld,
+                                                 jl_atomic_load_relaxed(&C->min_world),
+                                                 jl_atomic_load_relaxed(&C->max_world))))
             continue;
         jl_callptr_t Invoke = jl_atomic_load_acquire(&C->invoke);
         if (Invoke == NULL || Invoke == jl_fptr_wait_for_compiled_addr)

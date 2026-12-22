@@ -184,7 +184,7 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         # No caller can reach a tombstoned CodeInstance (they copy its edges instead),
         # and each new caller infers it again, so its backedges would only pile up.
         unique_backedges = false
-        if max_world >= validation_world && !result.tombstone
+        if world_reaches(validation_world, max_world) && !result.tombstone
             # if we can record all of the backedges in the global reverse-cache,
             # we can now widen our applicability in the global cache too
             unique_backedges = store_backedges(ci, edges)
@@ -290,7 +290,7 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     ipo_effects = zero(UInt32)
     min_world = src.min_world
     max_world = src.max_world
-    if max_world >= get_world_counter()
+    if world_reaches(get_world_counter(), max_world)
         max_world = typemax(UInt)
     end
     unique_backedges = false
@@ -325,9 +325,9 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
     if opt isa OptimizationState # implies `may_optimize(interp) === true`
         optimize(interp::I, opt::OptimizationState{I}, frame.result)
         # check the valid_worlds hasn't been narrowed by added :invoke edges or resolving a global access
-        valid_worlds = intersect(frame.valid_worlds, world_range(opt.src))
-        valid_worlds = intersect(valid_worlds, compute_recursive_worlds(opt.inlining.edges))
-        update_valid_age!(frame, get_inference_world(interp::I), valid_worlds)
+        world = get_inference_world(interp::I)
+        update_valid_age!(frame, world, world_range(opt.src))
+        update_valid_age!(frame, world, compute_recursive_worlds(opt.inlining.edges, world))
     end
     empty!(opt_cache)
     validation_world = get_world_counter()
@@ -440,7 +440,7 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
         # all frames in the cycle should have the same `valid_worlds`, which is simply the
         # intersection of each partial computation, without having dependencies on each
         # other (unlike rt and exct)
-        cycle_valid_worlds = intersect(cycle_valid_worlds, caller.valid_worlds)
+        cycle_valid_worlds = intersect(cycle_valid_worlds, caller.valid_worlds, world)
     end
     converge_cycle_effects!(frames, cycleid)
     for frameid = cycleid:length(frames)
@@ -461,8 +461,8 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
         opt = caller.result.src
         if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
             optimize(caller.interp::I, opt::OptimizationState{I}, caller.result)
-            cycle_valid_worlds = intersect(cycle_valid_worlds, world_range(opt.src))
-            cycle_valid_worlds = intersect(cycle_valid_worlds, compute_recursive_worlds(opt.inlining.edges))
+            cycle_valid_worlds = intersect(cycle_valid_worlds, world_range(opt.src), world)
+            cycle_valid_worlds = intersect(cycle_valid_worlds, compute_recursive_worlds(opt.inlining.edges, world), world)
             time_now = _time_ns()
             caller.time_self_ns += (time_now - time_before)
             time_before = time_now
@@ -1108,15 +1108,15 @@ function compute_edges!(sv::InferenceState)
     nothing
 end
 
-function compute_recursive_worlds(edges::Vector{Any})
+function compute_recursive_worlds(edges::Vector{Any}, world::UInt)
     range = WorldRange(typemin(UInt), typemax(UInt))
     for edge in edges
         if edge isa CodeInstance
             wr = WorldRange(edge.min_world, edge.max_world)
             iszero(last(wr.max_world)) && continue # part of the current cycle, not yet valid
-            range = intersect(range, wr)
+            range = intersect(range, wr, world)
         elseif edge isa LocalInferenceProof
-            range = intersect(range, edge.valid_worlds)
+            range = intersect(range, edge.valid_worlds, world)
         end
     end
     return range
@@ -1888,7 +1888,7 @@ end
 function ci_worlds_cover(code::CodeInstance, valid_worlds::WorldRange)
     min_world = @atomic :acquire code.min_world
     max_world = @atomic :acquire code.max_world
-    return min_world <= first(valid_worlds) && last(valid_worlds) <= max_world
+    return issubset(valid_worlds, WorldRange(min_world, max_world))
 end
 
 function ci_cache_head(mi::MethodInstance)
@@ -2662,7 +2662,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             # if this method is generally visible to the current compilation world,
             # and this is either the primary world, or not applicable in the primary world
             # then we want to compile and emit this
-            if item.def.primary_world <= world
+            if world_reaches(item.def.primary_world, world)
                 ci = typeinf_ext(interp, item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
             end

@@ -265,18 +265,19 @@ Each entry in the section table has this format:
 The section table describes the sections that follow the heap in the payload, in
 order:
 
-| Section        | Notes                         |
-|:---------------|:------------------------------|
-| `imports`      |                               |
-| `auxdata`      |                               |
-| `strtab`       |                               |
-| `binds`        |                               |
-| `slides`       |                               |
-| `specials`     |                               |
-| `gvars`        |                               |
-| `fixup_types`  | Empty in system images        |
-| `fixup_objs`   |                               |
-| `fptrs`        | Only present in native images |
+| Section        | Notes                             |
+|:---------------|:----------------------------------|
+| `imports`      |                                   |
+| `auxdata`      |                                   |
+| `strtab`       |                                   |
+| `binds`        |                                   |
+| `slides`       |                                   |
+| `specials`     |                                   |
+| `gvars`        |                                   |
+| `fixup_types`  | Empty in system images            |
+| `fixup_objs`   |                                   |
+| `fptrs`        | Only present in native images     |
+| `worlds`       | Often empty in incremental images |
 
 The heap itself consists of two parts: the ordinary heap, which can contain
 relocations, and the pointer-free region, which contains no relocations and can
@@ -452,7 +453,7 @@ Unless `JI_FLAG_SPLIT` is set, the `data_size` will be zero.  The format of the
 The payload begins with the heap, which is used after the image is loaded.  It
 is followed by the sections that are used only while the image is loaded
 (imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types,
-fixup_objs and fptrs), in the order of the section table, which gives the offset
+fixup_objs, fptrs and worlds), in the order of the section table, which gives the offset
 of each from `payload_start`, and its size.
 
 The heap contains Julia data structures in a form that is suitable for use
@@ -737,6 +738,7 @@ The action for an object in the fixup_objs section depends on its type:
 | `Module`s                                                              | Set the high 64 bits of the build ID to the `checksum`, and, in incremental images, register its `using`s |
 | `MethodInstance`s of methods owned by another image (incremental only) | Insert into the method's specializations                                                                  |
 | `CancellationTokenSource`s                                             | Attach to its parents, and take on their cancellation state                                               |
+| `Core.WorldToken`s (incremental only)                                  | Translate the world to one of the loading process                                                         |
 | `Method`s, `TypeMapEntry`s and `CodeInstance`s (incremental only)      | Activate once the image is loaded                                                                         |
 
 ##### Fptrs section
@@ -748,6 +750,17 @@ function belongs to no `CodeInstance`.  Functions that are invoke wrappers have
 their lowest bit (`FPTR_INVOKE`) set, as opposed to functions with the specptr
 calling convention.  Invoke wrappers must come before the corresponding specptr
 function in the fptrs table.
+
+##### Worlds section
+
+The worlds section describes the world age segments of the process that saved the
+image (see the overview of world ages in `src/julia_internal.h`).  In a system
+image, it lists the segments that do not just continue the previous one.
+
+An incremental image only has this section if it contains a `Core.WorldToken`.
+Its objects then keep the worlds in which they were created, and the loader uses
+the section to translate those to worlds of the loading process.  Otherwise, all
+definitions in the image become visible in one world.
 
 #### Source text
 

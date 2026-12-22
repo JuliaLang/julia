@@ -4342,6 +4342,7 @@ struct JIHeader
     fixup_types::JIImageSection
     fixup_objs::JIImageSection
     fptrs::JIImageSection
+    worlds::JIImageSection
 end
 
 function read_cache_header(f::IOStream)

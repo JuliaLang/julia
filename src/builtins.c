@@ -1114,12 +1114,16 @@ JL_CALLABLE(jl_f_invoke_in_world)
     JL_NARGSV(invoke_in_world, 2);
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
-    JL_TYPECHK(invoke_in_world, ulong, args[0]);
-    size_t world = jl_unbox_ulong(args[0]);
+    size_t world;
+    if (jl_typetagis(args[0], jl_worldtoken_type)) {
+        world = ((jl_worldtoken_t*)args[0])->world;
+    }
+    else {
+        JL_TYPECHK(invoke_in_world, ulong, args[0]);
+        world = jl_unbox_ulong(args[0]);
+    }
     if (!ct->ptls->in_pure_callback) {
-        ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-        if (ct->world_age > world)
-            ct->world_age = world;
+        ct->world_age = jl_world_clamp(world);
     }
     jl_value_t *ret = jl_apply(&args[1], nargs - 1);
     ct->world_age = last_age;
@@ -1129,17 +1133,18 @@ JL_CALLABLE(jl_f_invoke_in_world)
 JL_CALLABLE(jl_f__call_in_world_total)
 {
     JL_NARGSV(_call_in_world_total, 2);
-    JL_TYPECHK(_call_in_world_total, ulong, args[0]);
+    if (!jl_typetagis(args[0], jl_worldtoken_type)) {
+        JL_TYPECHK(_call_in_world_total, ulong, args[0]);
+    }
     jl_task_t *ct = jl_current_task;
     int last_in = ct->ptls->in_pure_callback;
     jl_value_t *ret = NULL;
     size_t last_age = ct->world_age;
     JL_TRY {
         ct->ptls->in_pure_callback = 1;
-        size_t world = jl_unbox_ulong(args[0]);
-        ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-        if (ct->world_age > world)
-            ct->world_age = world;
+        size_t world = jl_typetagis(args[0], jl_worldtoken_type) ?
+            ((jl_worldtoken_t*)args[0])->world : jl_unbox_ulong(args[0]);
+        ct->world_age = jl_world_clamp(world);
         ret = jl_apply(&args[1], nargs - 1);
         ct->world_age = last_age;
         ct->ptls->in_pure_callback = last_in;
@@ -2193,8 +2198,8 @@ JL_CALLABLE(jl_f_invoke)
                 jl_type_error("invoke: argument type error", mi->specTypes, arg_tuple(args[0], &args[2], nargs - 1));
             }
         }
-        if (jl_atomic_load_relaxed(&codeinst->min_world) > jl_current_task->world_age ||
-            jl_current_task->world_age > jl_atomic_load_relaxed(&codeinst->max_world)) {
+        if (!jl_world_in_range(jl_current_task->world_age, jl_atomic_load_relaxed(&codeinst->min_world),
+                               jl_atomic_load_relaxed(&codeinst->max_world))) {
             jl_error("invoke: CodeInstance not valid for this world");
         }
         if (!invoke) {

@@ -345,6 +345,18 @@ static inline int sig_match_simple(jl_value_t *arg1, jl_value_t **args, size_t n
 
 // ----- MethodCache helper functions ----- //
 
+// Does this entry apply at `world`? Method tables hold definitions, while
+// method caches hold results derived from them (see jl_world_in_lifetime and
+// jl_world_in_range).
+STATIC_INLINE int typemap_entry_applies(jl_typemap_entry_t *ml, size_t world) JL_NOTSAFEPOINT
+{
+    size_t min_world = jl_atomic_load_relaxed(&ml->min_world);
+    size_t max_world = jl_atomic_load_relaxed(&ml->max_world);
+    if (max_world != ~(size_t)0 && jl_is_method(ml->func.value))
+        return jl_world_in_lifetime(world, min_world, max_world);
+    return jl_world_in_range(world, min_world, max_world);
+}
+
 // predicate to fast-test if this type is a leaf type that can exist in the cache
 // and does not need a more expensive linear scan to find all intersections
 // we try not to put non-leaf types or DataType/UnionAll/Union in the
@@ -756,10 +768,13 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
     int ret = 1;
     JL_GC_PUSH1(&ml);
     for (;  ml != (void*)jl_nothing; ml = jl_atomic_load_relaxed(&ml->next)) {
-        if (closure->max_valid < jl_atomic_load_relaxed(&ml->min_world))
-            continue;
-        if (closure->min_valid > jl_atomic_load_relaxed(&ml->max_world))
-            continue;
+        // Skip definitions that cannot affect the result anywhere in the range
+        // [min_valid, max_valid] that is still under consideration.
+        if (!jl_world_reaches(jl_atomic_load_relaxed(&ml->min_world), closure->max_valid))
+            continue; // created after (or apart from) the whole range
+        size_t max_world = jl_atomic_load_relaxed(&ml->max_world);
+        if (max_world != ~(size_t)0 && jl_world_reaches(max_world + 1, closure->min_valid))
+            continue; // deleted before the whole range
         if (closure->entry_filter && !closure->entry_filter(ml, closure))
             continue;
         int nonempty;
@@ -1188,7 +1203,7 @@ static jl_typemap_entry_t *jl_typemap_entry_assoc_by_type(
     int typesisva = n == 0 ? 0 : jl_is_vararg(jl_tparam(unw, n-1));
     JL_GC_PUSH1(&ml);
     for (; ml != (void*)jl_nothing; ml = jl_atomic_load_relaxed(&ml->next)) {
-        if (search->world < jl_atomic_load_relaxed(&ml->min_world) || search->world > jl_atomic_load_relaxed(&ml->max_world))
+        if (!typemap_entry_applies(ml, search->world))
             continue;
         size_t lensig = jl_nparams(jl_unwrap_unionall((jl_value_t*)ml->sig));
         if (lensig == n || (ml->va && lensig <= n+1)) {
@@ -1231,7 +1246,7 @@ static jl_typemap_entry_t *jl_typemap_entry_lookup_by_type(
 {
     JL_GC_PUSH1(&ml);
     for (; ml != (void*)jl_nothing; ml = jl_atomic_load_relaxed(&ml->next)) {
-        if (search->world < jl_atomic_load_relaxed(&ml->min_world) || search->world > jl_atomic_load_relaxed(&ml->max_world))
+        if (!typemap_entry_applies(ml, search->world))
             continue;
         // unroll the first few cases here, to the extent that is possible to do fast and easily
         jl_value_t *types = search->types;
@@ -1448,7 +1463,7 @@ jl_typemap_entry_t *jl_typemap_entry_assoc_exact(jl_typemap_entry_t *ml, jl_valu
     // some manually-unrolled common special cases
     while (ml->guardsigs == jl_emptysvec && ml->isleafsig) {
         // use a tight loop for as long as possible
-        if (world >= jl_atomic_load_relaxed(&ml->min_world) && world <= jl_atomic_load_relaxed(&ml->max_world)) {
+        if (typemap_entry_applies(ml, world)) {
             if (n == jl_nparams(ml->sig) && jl_typeof(arg1) == jl_tparam(ml->sig, 0)) {
                 if (n == 1)
                     return ml;
@@ -1473,7 +1488,7 @@ jl_typemap_entry_t *jl_typemap_entry_assoc_exact(jl_typemap_entry_t *ml, jl_valu
     }
 
     for (; ml != (void*)jl_nothing; ml = jl_atomic_load_relaxed(&ml->next)) {
-        if (world < jl_atomic_load_relaxed(&ml->min_world) || world > jl_atomic_load_relaxed(&ml->max_world))
+        if (!typemap_entry_applies(ml, world))
             continue; // ignore replaced methods
         size_t lensig = jl_nparams(ml->sig);
         if (lensig == n || (ml->va && lensig <= n+1)) {

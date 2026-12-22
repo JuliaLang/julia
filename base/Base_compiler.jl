@@ -283,13 +283,15 @@ as they existed at the given `world` age. In a sense, this is like the opposite
 of [`invokelatest`](@ref).
 
 !!! note
-    It is not valid to store world ages obtained in precompilation for later use.
-    This is because precompilation generates a "parallel universe" where the
-    world age refers to system state unrelated to the main Julia session.
+    It is not valid to store raw world ages obtained in precompilation for later
+    use. This is because precompilation generates a "parallel universe" where the
+    world age refers to system state unrelated to the main Julia session. Store the
+    result of [`Base.world_token`](@ref) instead, which `invoke_in_world` accepts in
+    place of a raw world age.
 """
 const invoke_in_world = Core.invoke_in_world
 
-function Core.kwcall(kwargs::NamedTuple, ::typeof(invoke_in_world), world::UInt, f, args...)
+function Core.kwcall(kwargs::NamedTuple, ::typeof(invoke_in_world), world::Union{UInt,Core.WorldToken}, f, args...)
     @inline
     return Core.invoke_in_world(world, Core.kwcall, kwargs, f, args...)
 end

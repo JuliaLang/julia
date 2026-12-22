@@ -1302,6 +1302,15 @@ const _apply_pure = _apply
 const _call_latest = invokelatest
 const _call_in_world = invoke_in_world
 
+# A world age that can be saved in a package image (see `Base.world_token`). This is
+# mutable so that a token is always an object of its own and never stored inline in
+# another one: loading an image has to find its tokens, to translate their worlds to
+# those of the current process.
+mutable struct WorldToken
+    const world::UInt
+    WorldToken(world::UInt) = new(world)
+end
+
 struct Pair{A, B}
     first::A
     second::B

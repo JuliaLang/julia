@@ -1689,6 +1689,24 @@ Return the world the [`current_task`](@ref) is executing within.
 """
 tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
 
+"""
+    Base.world_token()
+
+Return an opaque `Core.WorldToken` for the current world age, which can be passed to
+[`invoke_in_world`](@ref Base.invoke_in_world) in place of a raw world age.
+
+Unlike a raw world age, a token can be stored in a constant of a package and used after
+the package was precompiled. A call at the token sees the methods that were visible where
+the token was created: those that the package had defined up to that point, and those of
+the packages that were loaded at the time. It does not see methods that were added or
+changed later, or that belong to packages which the package did not load.
+
+Like any call in an earlier world, it can access constants that were defined later,
+including types and functions, but this prints a warning. See the
+[manual section on world tokens](@ref man-world-tokens) for an example.
+"""
+world_token() = Core.WorldToken(tls_world_age())
+
 get_require_world() = unsafe_load(cglobal(:jl_require_world, UInt))
 
 """

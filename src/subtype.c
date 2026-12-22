@@ -7875,7 +7875,7 @@ JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b)
 }
 
 // Equivalent to `jl_type_morespecific` of the signatures, except that more recent
-// methods are more specific, iff the methods signatures are type-equal
+// methods (at the latest world) are more specific, iff the methods signatures are type-equal
 JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
 {
     jl_value_t *a = (jl_value_t*)ma->sig;
@@ -7886,7 +7886,8 @@ JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
         return 0;
     if (jl_subtype(b, a)) {
         if (jl_types_equal(a, b))
-            return jl_atomic_load_relaxed(&ma->primary_world) > jl_atomic_load_relaxed(&mb->primary_world);
+            return !jl_world_ordered_before(jl_atomic_load_relaxed(&ma->primary_world), jl_atomic_load_relaxed(&mb->primary_world),
+                                            jl_atomic_load_acquire(&jl_world_counter));
         return 0;
     }
     if (jl_subtype(a, b))

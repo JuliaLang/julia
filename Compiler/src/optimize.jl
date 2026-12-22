@@ -1362,7 +1362,10 @@ end
 # the frame after optimization.
 function narrow_valid_worlds!(sv::OptimizationState, world::UInt, valid_worlds::WorldRange)
     src = sv.src
-    valid_worlds = intersect(world_range(src), valid_worlds)
+    if !(world in valid_worlds)
+        error("invalid age range update")
+    end
+    valid_worlds = intersect(world_range(src), valid_worlds, world)
     if !(world in valid_worlds)
         error("invalid age range update")
     end

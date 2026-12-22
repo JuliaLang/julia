@@ -405,7 +405,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         if thismatches === nothing
             return FailedMethodMatch("For one of the union split cases, too many methods matched")
         end
-        valid_worlds = intersect(valid_worlds, thismatches.valid_worlds)
+        valid_worlds = intersect(valid_worlds, thismatches.valid_worlds, get_inference_world(interp))
         thisfullmatch = any(match::MethodMatch->match.fully_covers, thismatches)
         mt = Core.methodtable
         thisinfo = MethodMatchInfo(thismatches, mt, sig_n, thisfullmatch)
@@ -1448,6 +1448,7 @@ return_localcache_result(::AbstractInterpreter, local_result::LocalInferenceResu
 function const_prop_inference_proof(frame::InferenceState, result::MethodCallResult,
                                     concrete_eval_result::Union{Nothing,ConstCallResult})
     proof_edges = Any[]
+    world = get_inference_world(frame.interp)
     valid_worlds = frame.valid_worlds
     # This proof is cached independently of the executable target chosen at a
     # particular call site, so it must remain self-contained. Pairing/elision is
@@ -1455,12 +1456,12 @@ function const_prop_inference_proof(frame::InferenceState, result::MethodCallRes
     add_result_proof!(proof_edges, result.call_result)
     if result.call_result !== nothing
         valid_worlds = intersect(valid_worlds,
-            proof_worlds(inference_proof(result.call_result)))
+            proof_worlds(inference_proof(result.call_result)), world)
     end
     if concrete_eval_result !== nothing
         add_result_proof!(proof_edges, concrete_eval_result.const_result)
         valid_worlds = intersect(valid_worlds,
-            proof_worlds(inference_proof(concrete_eval_result.const_result)))
+            proof_worlds(inference_proof(concrete_eval_result.const_result)), world)
     end
     append!(proof_edges, frame.edges)
     return LocalInferenceProof(valid_worlds, Core.svec(proof_edges...))
@@ -2559,11 +2560,15 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             end
             callee_valid_range = WorldRange(method_or_ci.min_world, method_or_ci.max_world)
             if !(our_world in callee_valid_range)
-                if our_world < first(callee_valid_range)
-                    update_valid_age!(sv, our_world, WorldRange(first(sv.valid_worlds), first(callee_valid_range)-1))
+                if !world_reaches(first(callee_valid_range), our_world)
+                    before = ccall(:jl_world_cap_before, Csize_t, (Csize_t, Csize_t), first(callee_valid_range), our_world) % UInt
+                    invalid_range = WorldRange(typemin(UInt), before)
+                elseif world_reaches(last(callee_valid_range)+UInt(1), our_world)
+                    invalid_range = WorldRange(last(callee_valid_range)+UInt(1), typemax(UInt))
                 else
-                    update_valid_age!(sv, our_world, WorldRange(last(callee_valid_range)+1, last(sv.valid_worlds)))
+                    invalid_range = WorldRange(our_world)
                 end
+                update_valid_age!(sv, our_world, invalid_range)
                 return Future(CallMeta(Bottom, ErrorException, EFFECTS_THROWS, NoCallInfo()))
             end
             # a foreign CodeInstance throws if its owner has not added code for it to the JIT
@@ -4175,7 +4180,7 @@ globalref_singleton(g::GlobalRef, src::Union{CodeInfo, IRCode, IncrementalCompac
 function lookup_binding_partition!(interp::AbstractInterpreter, g::Union{GlobalRef, Core.Binding}, sv::AbsIntState)
     world = get_inference_world(interp)
     partition = lookup_binding_partition(world, g)
-    update_valid_age!(sv, world, WorldRange(partition.min_world, partition.max_world))
+    update_valid_age!(sv, world, partition_worlds(partition, world))
     partition
 end
 
@@ -4183,7 +4188,7 @@ end
 # of a store (`write=true`), which never follows them, along with the world range over which
 # every partition on the walk is the one looked up.
 function walk_binding_partition(b::Core.Binding, partition::Core.BindingPartition, world::UInt, write::Bool)
-    valid_worlds = WorldRange(partition.min_world, partition.max_world)
+    valid_worlds = partition_worlds(partition, world)
     depwarn = (partition.kind & PARTITION_FLAG_DEPWARN) != 0
     if !write
         passed_explicit = false
@@ -4191,7 +4196,7 @@ function walk_binding_partition(b::Core.Binding, partition::Core.BindingPartitio
             is_some_explicit_imported(binding_kind(partition)) && (passed_explicit = true)
             b = partition_restriction(partition)::Core.Binding
             partition = lookup_binding_partition(world, b)
-            valid_worlds = intersect(valid_worlds, WorldRange(partition.min_world, partition.max_world))
+            valid_worlds = intersect(valid_worlds, partition_worlds(partition, world), world)
             passed_explicit || (depwarn |= (partition.kind & PARTITION_FLAG_DEPWARN) != 0)
         end
     end
@@ -4296,6 +4301,13 @@ end
 binding_access_range(g::GlobalRef, wwr::WorldWithRange, write::Bool) =
     binding_access_range(convert(Core.Binding, g), wwr, write)
 function binding_access_range(binding::Core.Binding, wwr::WorldWithRange, write::Bool)
+    if !world_on_spine(wwr.this)
+        # Code for such a world does not get used in many others, so it is not worth
+        # looking for a range of worlds beyond what a single partition provides.
+        partition = lookup_binding_partition(wwr.this, binding)
+        validity, leaf = walk_binding_partition(binding, partition, wwr.this, write)
+        return validity, leaf
+    end
     lookup_world = max_world(wwr.valid_worlds)
     wwr_min = min_world(wwr.valid_worlds)
     binding_partition = lookup_binding_partition(lookup_world, binding)
@@ -4310,7 +4322,7 @@ function binding_access_range(binding::Core.Binding, wwr::WorldWithRange, write:
     # materializing a key that is never compared would dominate the cost of the query.
     total_min <= wwr_min && return total_validity, leaf
     key = binding_access_key(leaf)
-    lookup_world = total_min - 1
+    lookup_world = world_spine_before(total_min)
 
     # Scan backwards to find the largest sub-range of valid_worlds that
     # gives a consistent key and contains wwr.this.
@@ -4322,18 +4334,20 @@ function binding_access_range(binding::Core.Binding, wwr::WorldWithRange, write:
             this_partition_validity, this_leaf = walk_binding_partition(binding, binding_partition, lookup_world, write)
             @assert lookup_world in this_partition_validity
             this_key = binding_access_key(this_leaf)
-            if this_key === key
+            # If the range starts where a package image was merged, then a longer
+            # range would include worlds of that image, which may have a different answer.
+            if this_key === key && lookup_world == total_min - 1
                 total_validity = union(total_validity, this_partition_validity)
             else
                 # Key changed: if we already cover wwr.this, return current range
-                total_min <= wwr.this && @goto out
+                wwr.this in total_validity && @goto out
                 # Otherwise the old key wasn't for our world, start fresh
                 total_validity = this_partition_validity
                 leaf = this_leaf
                 key = this_key
             end
             total_min = min_world(total_validity)
-            lookup_world = total_min - 1
+            lookup_world = world_spine_before(total_min)
         end
     end
 @label out

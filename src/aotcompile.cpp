@@ -839,8 +839,8 @@ static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPA
     while (codeinst) {
         if (codeinst != ci &&
             jl_atomic_load_relaxed(&codeinst->inferred) != NULL &&
-            jl_atomic_load_relaxed(&codeinst->min_world) <= target_min &&
-            jl_atomic_load_relaxed(&codeinst->max_world) >= target_max &&
+            jl_world_range_in_range(target_min, target_max, jl_atomic_load_relaxed(&codeinst->min_world),
+                                    jl_atomic_load_relaxed(&codeinst->max_world)) &&
             jl_egal(codeinst->def, def) &&
             jl_egal(codeinst->owner, owner) &&
             jl_egal(codeinst->rettype, rettype)) {

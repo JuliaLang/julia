@@ -894,3 +894,730 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+## World age segments, see the overview above JL_WORLD_IDX_BITS in julia_internal.h
+module WorldAgeSegments
+using Test
+
+const WORLD_IDX_BITS = Sys.WORD_SIZE == 64 ? 48 : 16
+wseg(w::UInt) = w >> WORLD_IDX_BITS
+widx(w::UInt) = w & ((UInt(1) << WORLD_IDX_BITS) - UInt(1))
+seg_reaches(sa::UInt, sb::UInt) = ccall(:jl_world_seg_reaches, Cint, (Csize_t, Csize_t), sa, sb) != 0
+# The same as the inline functions jl_world_reaches, jl_world_in_lifetime and jl_world_in_range
+reaches(a::UInt, b::UInt) = wseg(a) == wseg(b) ? a <= b : seg_reaches(wseg(a), wseg(b))
+in_lifetime(w::UInt, minw::UInt, maxw::UInt) =
+    reaches(minw, w) && (maxw == typemax(UInt) || !reaches(maxw + UInt(1), w))
+in_range(w::UInt, minw::UInt, maxw::UInt) = reaches(minw, w) && reaches(w, maxw)
+world_join(a::UInt, b::UInt, obs::UInt) = ccall(:jl_world_join, Csize_t, (Csize_t, Csize_t, Csize_t), a, b, obs) % UInt
+world_meet(a::UInt, b::UInt, obs::UInt) = ccall(:jl_world_meet, Csize_t, (Csize_t, Csize_t, Csize_t), a, b, obs) % UInt
+cap_before(event::UInt, obs::UInt) = ccall(:jl_world_cap_before, Csize_t, (Csize_t, Csize_t), event, obs) % UInt
+branch_end(w::UInt) = ccall(:jl_world_branch_end, Csize_t, (Csize_t,), w) % UInt
+new_segment(parents::Vector{UInt}) =
+    ccall(:jl_world_new_segment, Csize_t, (Ptr{Csize_t}, Csize_t), parents, length(parents)) % UInt
+advance_into_segment(extra::Vector{UInt}) =
+    ccall(:jl_world_advance_into_segment, Csize_t, (Ptr{Csize_t}, Csize_t), extra, length(extra)) % UInt
+mt_entry(@nospecialize(ft), w::UInt) = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, Csize_t), ft, nothing, w)
+
+@testset "world segment reachability algebra" begin
+    w0 = Base.get_world_counter()
+    @test widx(w0) > UInt(16) # plenty of room below the current index
+    a = new_segment([w0]) # branch A off the current spine segment
+    b = new_segment([w0]) # branch B, sibling of A
+    m = new_segment([a + UInt(9), b + UInt(9)]) # merge of A and B
+    @test reaches(w0, a) && reaches(w0, b) && reaches(w0, m)
+    @test !reaches(a, b) && !reaches(b, a) # siblings are unordered
+    @test reaches(a, m) && reaches(b, m) # a merge sees both parents
+    @test !reaches(m, a) && !reaches(m, b) && !reaches(m, w0)
+    @test !reaches(a, w0) && !reaches(b, w0) # nothing reaches back in time
+    # worlds in the same segment are ordered by index
+    @test reaches(a + UInt(5), a + UInt(9)) && !reaches(a + UInt(9), a + UInt(5))
+    @test reaches(a + UInt(5), a + UInt(5)) && reaches(w0, w0) # reflexivity
+    @test reaches(a + UInt(5), m) # parent segments are ancestors at full extent
+    # ancestors of ancestors
+    c = new_segment([m])
+    @test reaches(w0, c) && reaches(a, c) && reaches(b, c) && reaches(m, c)
+    @test !reaches(c, m)
+    # ~0 comes after every world
+    @test reaches(w0, typemax(UInt)) && reaches(m, typemax(UInt))
+    @test !reaches(typemax(UInt), m)
+end
+
+@testset "validity bounds across branches" begin
+    w0 = Base.get_world_counter()
+    x = new_segment([w0])
+    y = new_segment([w0])
+    # something created on X and never invalidated is visible on X and its
+    # descendants, but not on the sibling branch Y
+    xy = new_segment([x + UInt(3), y + UInt(3)])
+    for valid in (in_lifetime, in_range)
+        @test valid(x + UInt(2), x + UInt(1), typemax(UInt))
+        @test !valid(y + UInt(2), x + UInt(1), typemax(UInt))
+        @test valid(xy, x + UInt(1), typemax(UInt))
+    end
+    # something created before the fork and invalidated on X, by an event at x+5
+    minw = w0 - UInt(5)
+    capw = x + UInt(4)
+    for valid in (in_lifetime, in_range)
+        @test valid(w0, minw, capw)
+        @test valid(x + UInt(2), minw, capw)
+        @test !valid(x + UInt(6), minw, capw)
+        @test !valid(xy, minw, capw) # sees the event through the merge
+    end
+    # the sibling branch never sees that event, so a definition still exists there,
+    # but nothing is known about a result that was only checked along X
+    @test in_lifetime(y + UInt(6), minw, capw)
+    @test !in_range(y + UInt(6), minw, capw)
+    for valid in (in_lifetime, in_range)
+        # deleted (max_world = 0) and not yet activated (min=~0, max=1) objects
+        # are not valid anywhere
+        @test !valid(x + UInt(2), minw, UInt(0))
+        @test !valid(x + UInt(2), typemax(UInt), UInt(1))
+    end
+end
+
+@testset "combining validity bounds" begin
+    w0 = Base.get_world_counter()
+    x = new_segment([w0])
+    y = new_segment([w0])
+    z = new_segment([w0, x, y]) # merges X, then Y
+    # comparable bounds: the later or the earlier one
+    @test world_join(w0, x + UInt(1), z) == world_join(x + UInt(1), w0, z) == x + UInt(1)
+    @test world_meet(w0, x + UInt(1), w0) == world_meet(x + UInt(1), w0, w0) == w0
+    @test world_meet(x + UInt(3), typemax(UInt), x) == world_meet(typemax(UInt), x + UInt(3), x) == x + UInt(3)
+    # nothing before the merge has both events in its history
+    @test world_join(x + UInt(1), y + UInt(1), z + UInt(7)) == z
+    # an event in the observer's own future
+    @test cap_before(x + UInt(5), x + UInt(1)) == x + UInt(4)
+    @test cap_before(x + UInt(5), w0) == x + UInt(4)
+    @test cap_before(z, w0) == w0 # a merge is an event at the start of its segment
+    # events on another branch: whatever merges them is not covered
+    @test cap_before(y + UInt(5), x + UInt(1)) == branch_end(x + UInt(1))
+    @test wseg(branch_end(x + UInt(1))) == wseg(x)
+    @test !in_range(z, w0, cap_before(y + UInt(5), x + UInt(1)))
+    # two futures of the observer: only its own segment is common to both
+    capm = world_meet(x + UInt(4), y + UInt(4), w0)
+    @test in_range(w0, w0, capm) && !in_range(x, w0, capm) && !in_range(y, w0, capm)
+    # bounds that do not cover the observer
+    @test world_meet(x + UInt(4), y + UInt(4), x + UInt(1)) == 0
+end
+
+# Continuing the spine in a new segment must not make a difference for running code
+f_before_advance() = 1
+fresh_branch_fn(x) = 2x # deliberately not called (or inferred) until the branch tests
+g_frozen() = 1
+@test f_before_advance() == 1
+const w_preadvance = Base.get_world_counter()
+const w_postadvance = advance_into_segment(UInt[])
+@testset "spine advance is transparent" begin
+    # declaring `w_postadvance` advanced the counter, so only compare the segments
+    @test wseg(Base.get_world_counter()) == wseg(w_postadvance)
+    @test reaches(w_postadvance, Base.get_world_counter())
+    @test wseg(w_postadvance) != wseg(w_preadvance)
+    @test widx(w_postadvance) == UInt(0)
+    @test reaches(w_preadvance, w_postadvance)
+    @test f_before_advance() == 1 # pre-advance code still dispatches
+    @test Base.invoke_in_world(w_preadvance, f_before_advance) == 1
+    @test invokelatest(f_before_advance) == 1
+end
+f_after_advance() = 2
+g_redefined() = 1
+g_frozen() = 2 # redefinition on the spine, invisible to branches forked before it
+@test f_after_advance() == 2
+@test g_redefined() == 1
+const w_mid = Base.get_world_counter()
+g_redefined() = 2
+@testset "definitions and invalidations after the advance" begin
+    @test g_redefined() == 2
+    @test Base.invoke_in_world(w_mid, g_redefined) == 1
+    @test mt_entry(Tuple{typeof(f_after_advance)}, Base.get_world_counter()) !== nothing
+end
+@testset "sibling branches of the spine" begin
+    # On a branch from the spine before it advanced, everything defined before that is
+    # visible, and nothing that was defined later
+    sib = new_segment([w_preadvance]) + UInt(1)
+    @test reaches(w_preadvance, sib) && !reaches(w_postadvance, sib) && !reaches(sib, w_postadvance)
+    @test mt_entry(Tuple{typeof(f_before_advance)}, sib) !== nothing
+    @test mt_entry(Tuple{typeof(f_after_advance)}, sib) === nothing
+    # (method lookup at typemax(UInt) is not supported)
+    @test mt_entry(Tuple{typeof(f_after_advance)}, Base.get_world_counter()) !== nothing
+    # call code that is already compiled from the branch
+    @test Base.invoke_in_world(sib, f_before_advance) == 1
+    @test Base.invoke_in_world(sib, +, 1, 2) == 3
+end
+@testset "run rollover on index exhaustion" begin
+    # When a segment runs out of indices, the spine continues in a new one. This happens in
+    # practice on 32-bit platforms, where the index has 16 bits. Set the counter close to the
+    # end, in a subprocess since that affects everything after it.
+    code = """
+        const IDXBITS = $(WORLD_IDX_BITS)
+        IDXMASK = (UInt(1) << IDXBITS) - UInt(1)
+        w0 = Base.get_world_counter()
+        unsafe_store!(cglobal(:jl_world_counter, UInt), (w0 & ~IDXMASK) | (IDXMASK - UInt(8)))
+        seg0 = Base.get_world_counter() >> IDXBITS
+        for i in 1:8
+            Core.eval(Main, :(\$(Symbol(:rollfn, i))() = \$i))
+        end
+        seg1 = Base.get_world_counter() >> IDXBITS
+        @assert seg1 > seg0
+        for i in 1:8
+            @assert Base.invokelatest(getglobal(Main, Symbol(:rollfn, i))) == i
+        end
+        println("ROLLOVER OK")
+        """
+    out = read(`$(Base.julia_cmd()) --startup-file=no -e $code`, String)
+    @test occursin("ROLLOVER OK", out)
+end
+
+@testset "three-point total order (asymmetric joins)" begin
+    ordered(x, y, obs) = ccall(:jl_world_ordered_before, Cint, (Csize_t, Csize_t, Csize_t), x, y, obs) != 0
+    w_pre = Base.get_world_counter()
+    t1 = advance_into_segment(UInt[]) # close w_pre's run; the trunk continues
+    a = new_segment([w_pre]) + UInt(1)          # side branch A forked at w_pre
+    b = new_segment([w_pre]) + UInt(1)          # side branch B forked at w_pre
+    t2 = advance_into_segment([a - UInt(1)])    # spine merges A
+    t3 = advance_into_segment([b - UInt(1)])    # spine merges B
+    obs = Base.get_world_counter()
+    @test !reaches(a, b) && !reaches(b, a)
+    # if one world sees the other, then it comes later
+    @test ordered(w_pre, a, obs) && !ordered(a, w_pre, obs)
+    @test ordered(a, t2, obs) && ordered(b, t3, obs)
+    # otherwise, a side branch comes after everything on the trunk before the point where it was
+    # merged, and before everything after that
+    @test ordered(t1, a, obs) && !ordered(a, t1, obs)
+    @test ordered(a, b, obs) && !ordered(b, a, obs) # A merged before B
+    @test ordered(a, t3, obs) && !ordered(t3, a, obs)
+    # worlds that were merged at the same point are ordered as they are on their side branch
+    x1 = new_segment([w_pre]) + UInt(1)
+    x2 = new_segment([w_pre]) + UInt(1)
+    z = new_segment([x1, x2]) # z's trunk is x1's branch; x2 is its side branch
+    advance_into_segment([z])
+    obs2 = Base.get_world_counter()
+    @test !reaches(x1, x2) && !reaches(x2, x1)
+    @test ordered(x1, x2, obs2) && !ordered(x2, x1, obs2)
+    @test ordered(x2, z, obs2) && !ordered(z, x1, obs2)
+end
+
+@testset "inference and compilation at branch worlds" begin
+    sib2 = new_segment([w_preadvance]) + UInt(1)
+    # calling a function on a branch for the first time also infers, compiles and caches it there
+    @test Base.invoke_in_world(sib2, fresh_branch_fn, 21) == 42
+    # the CodeInstance is valid at sib2
+    mi = only(Base.specializations(only(methods(fresh_branch_fn))))
+    found_ci = false
+    ci = isdefined(mi, :cache) ? mi.cache : nothing
+    while ci !== nothing
+        if in_range(sib2, ci.min_world, ci.max_world)
+            found_ci = true
+        end
+        ci = isdefined(ci, :next) ? ci.next : nothing
+    end
+    @test found_ci
+    # the function still works on the spine
+    @test fresh_branch_fn(21) == 42
+    @test Base.infer_return_type(fresh_branch_fn, (Int,); world=sib2) == Int
+    # replacing a method on the spine has no effect on the branch
+    @test g_frozen() == 2
+    @test Base.invoke_in_world(sib2, g_frozen) == 1
+end
+
+# World tokens, which can be used in place of a raw world age
+wt_f() = 1
+const wt_tok1 = Base.world_token()
+wt_f() = 2
+@testset "WorldToken (in-process)" begin
+    @test wt_tok1 isa Core.WorldToken
+    @test wt_f() == 2
+    @test Base.invoke_in_world(wt_tok1, wt_f) == 1
+    @test Base.invoke_in_world(wt_tok1.world, wt_f) == 1
+    @test Base.invoke_in_world(wt_tok1, sort, [3, 1, 2]; rev=true) == [3, 2, 1] # kwargs path accepts tokens
+end
+
+include("precompile_utils.jl")
+precompile_test_harness("WorldToken precompilation") do load_path
+    write(joinpath(load_path, "WTokenPkg.jl"),
+          """
+          module WTokenPkg
+          wfn() = 1
+          sfn(::Any) = 1
+          cfn(x) = sfn(x)
+          const tok = Base.world_token()
+          gfn() = 1
+          sfn(::Int) = 2
+          const tok2 = Base.world_token()
+          precompile(cfn, (Int,))
+          end
+          """)
+    @test !isa(Base.compilecache(Base.PkgId("WTokenPkg")), Base.PrecompilableError)
+    @eval using WTokenPkg
+    invokelatest() do
+        @test WTokenPkg.tok isa Core.WorldToken
+        # the worlds of the tokens were translated to segments of the image
+        @test wseg(WTokenPkg.tok.world) != wseg(unsafe_load(cglobal(:jl_require_world, UInt)))
+        @test wseg(WTokenPkg.tok.world) != wseg(Base.get_world_counter())
+        # `gfn` was defined after tok, but before tok2
+        @test Base.invoke_in_world(WTokenPkg.tok, WTokenPkg.wfn) == 1
+        @test_throws MethodError Base.invoke_in_world(WTokenPkg.tok, WTokenPkg.gfn)
+        @test Base.invoke_in_world(WTokenPkg.tok2, WTokenPkg.wfn) == 1
+        @test Base.invoke_in_world(WTokenPkg.tok2, WTokenPkg.gfn) == 1
+        # the precompiled code uses a method that was added after tok, so it does not apply
+        # there and the caller gets inferred again
+        @test invokelatest(WTokenPkg.cfn, 1) == 2
+        @test Base.invoke_in_world(WTokenPkg.tok2, WTokenPkg.cfn, 1) == 2
+        @test Base.invoke_in_world(WTokenPkg.tok, WTokenPkg.cfn, 1) == 1
+        # tokens do not see methods that were replaced after loading
+        @eval WTokenPkg wfn() = 42
+        @test invokelatest(WTokenPkg.wfn) == 42
+        @test Base.invoke_in_world(WTokenPkg.tok, WTokenPkg.wfn) == 1
+        @test Base.invoke_in_world(WTokenPkg.tok2, WTokenPkg.wfn) == 1
+    end
+    # A package with a token that depends on another one. Its world history refers to the
+    # segments of that package's image.
+    write(joinpath(load_path, "WTokenNested.jl"),
+          """
+          module WTokenNested
+          using WTokenPkg
+          nfn() = WTokenPkg.wfn() + 100
+          const ntok = Base.world_token()
+          end
+          """)
+    @test !isa(Base.compilecache(Base.PkgId("WTokenNested")), Base.PrecompilableError)
+    @eval using WTokenNested
+    invokelatest() do
+        @test WTokenNested.ntok isa Core.WorldToken
+        # in the latest world, nfn sees the wfn that was redefined in this session, so its
+        # precompiled code is invalid
+        @test invokelatest(WTokenNested.nfn) == 142
+        # at the token, nfn sees the original wfn
+        @test Base.invoke_in_world(WTokenNested.ntok, WTokenNested.nfn) == 101
+        # the code for that is valid at the token, but not in the latest world
+        nmi = only(Base.specializations(only(methods(WTokenNested.nfn))))
+        found_token_ci = false
+        nci = isdefined(nmi, :cache) ? nmi.cache : nothing
+        while nci !== nothing
+            if in_range(WTokenNested.ntok.world, nci.min_world, nci.max_world) &&
+               !in_range(Base.get_world_counter(), nci.min_world, nci.max_world)
+                found_token_ci = true
+            end
+            nci = isdefined(nci, :next) ? nci.next : nothing
+        end
+        @test found_token_ci
+        # the token of the dependency still works and does not see WTokenNested
+        @test Base.invoke_in_world(WTokenPkg.tok, WTokenPkg.wfn) == 1
+        @test_throws MethodError Base.invoke_in_world(WTokenPkg.tok2, WTokenNested.nfn)
+    end
+    # Bindings and `using`s of the package also keep the worlds at which they changed
+    write(joinpath(load_path, "WTokenBind.jl"),
+          """
+          module WTokenBind
+          module Sub
+          export subname
+          const subname = 7
+          end
+          const cv = 1
+          const cw = 10
+          const tokb = Base.world_token()
+          Base.delete_binding(@__MODULE__, :cv) # replacing it directly is an error here
+          const cv = 2
+          using .Sub
+          end
+          """)
+    @test !isa(Base.compilecache(Base.PkgId("WTokenBind")), Base.PrecompilableError)
+    @eval using WTokenBind
+    invokelatest() do
+        # a constant that was replaced after the token was created
+        @test invokelatest(getglobal, WTokenBind, :cv) == 2
+        @test Base.invoke_in_world(WTokenBind.tokb, getglobal, WTokenBind, :cv) == 1
+        # a name from a package that was only used after the token was created
+        @test invokelatest(getglobal, WTokenBind, :subname) == 7
+        @test_throws UndefVarError Base.invoke_in_world(WTokenBind.tokb, getglobal, WTokenBind, :subname)
+        # a constant that was replaced after loading
+        @eval WTokenBind const cw = 20
+        @test invokelatest(getglobal, WTokenBind, :cw) == 20
+        @test Base.invoke_in_world(WTokenBind.tokb, getglobal, WTokenBind, :cw) == 10
+    end
+    # Code that uses an imported name which was deleted before its package is loaded is only
+    # valid at the token
+    write(joinpath(load_path, "WTokenExport.jl"),
+          """
+          module WTokenExport
+          export exported
+          const exported = 1
+          const other = 2
+          end
+          """)
+    write(joinpath(load_path, "WTokenImport.jl"),
+          """
+          module WTokenImport
+          using WTokenExport
+          using WTokenExport: other
+          get() = exported
+          get_other() = other
+          precompile(get, ())
+          precompile(get_other, ())
+          const tok = Base.world_token()
+          end
+          """)
+    @test !isa(Base.compilecache(Base.PkgId("WTokenExport")), Base.PrecompilableError)
+    @test !isa(Base.compilecache(Base.PkgId("WTokenImport")), Base.PrecompilableError)
+    @eval using WTokenExport
+    invokelatest() do
+        Base.delete_binding(WTokenExport, :exported)
+        Base.delete_binding(WTokenExport, :other)
+    end
+    @eval using WTokenImport
+    invokelatest() do
+        @test !isdefined(WTokenImport, :exported)
+        for (f, val) in ((WTokenImport.get, 1), (WTokenImport.get_other, 2))
+            @test_throws UndefVarError f()
+            @test Base.invoke_in_world(WTokenImport.tok, f) == val
+            @test_throws UndefVarError f()
+        end
+    end
+end
+
+# Packages that share a function which is defined in one of them, and tokens that
+# must see the methods of their own dependencies, and only those
+precompile_test_harness("WorldToken and other packages") do load_path
+    function write_package(name, body)
+        write(joinpath(load_path, "$name.jl"), "module $name\n$body\nend\n")
+        @test !isa(Base.compilecache(Base.PkgId(name)), Base.PrecompilableError)
+    end
+    # the world tokens' view of `f(x)`, without and with a compiled caller
+    at(tok, f, args...) = Base.invoke_in_world(tok, f, args...)
+
+    write_package("WTBase", """
+        f(::Any) = 0
+        call(x) = f(x)
+        g(::Any) = 0
+        callg(x) = g(x)
+        k(::Any) = 0
+        callk(x) = k(x)
+        const tok = Base.world_token()""")
+    write_package("WTExt", """
+        using WTBase
+        WTBase.f(::Int) = 1
+        WTBase.g(::Int) = 1
+        precompile(WTBase.call, (Int,))
+        const tok = Base.world_token()""")
+    write_package("WTPlain", """
+        using WTBase
+        plain() = 17
+        WTBase.g(::Integer) = 2""")
+    write_package("WTPlainUser", """
+        using WTPlain
+        user() = WTPlain.plain() + 1
+        precompile(user, ())
+        const tok = Base.world_token()""")
+
+    @eval using WTBase
+    @eval session_call(x) = WTBase.f(x)
+    invokelatest() do
+        @test WTBase.f(1) == WTBase.call(1) == 0
+        @eval WTBase.f(::Number) = 2 # not visible to any token
+    end
+    invokelatest() do
+        @test WTBase.f(1) == WTBase.call(1) == session_call(1) == 2
+    end
+    @testset "loading a package with tokens updates existing code" begin
+        @eval using WTExt
+        invokelatest() do
+            @test WTBase.f(1) == WTBase.call(1) == session_call(1) == 1
+            @test WTBase.f(1.0) == WTBase.call(1.0) == session_call(1.0) == 2
+            @test at(WTExt.tok, WTBase.f, 1) == at(WTExt.tok, WTBase.call, 1) == 1
+            @test at(WTExt.tok, WTBase.f, 1.0) == at(WTExt.tok, WTBase.call, 1.0) == 0
+            @test at(WTBase.tok, WTBase.f, 1) == at(WTBase.tok, WTBase.call, 1) == 0
+        end
+    end
+    @testset "dependencies without tokens" begin
+        @eval using WTPlainUser, WTPlain
+        invokelatest() do
+            @test WTPlainUser.user() == 18
+            @test at(WTPlainUser.tok, WTPlain.plain) == 17
+            @test at(WTPlainUser.tok, WTPlainUser.user) == 18
+            @test at(WTPlainUser.tok, WTBase.callg, 1) == at(WTPlainUser.tok, WTBase.g, 1) == 2
+            @test at(WTExt.tok, WTBase.callg, 1) == at(WTExt.tok, WTBase.g, 1) == 1
+            @test WTBase.callg(1) == WTBase.g(1) == 1 # more specific
+            @test_throws MethodError at(WTExt.tok, WTPlain.plain)
+        end
+    end
+    @testset "loading an unrelated package does not affect tokens" begin
+        write_package("WTFloat", """
+            using WTBase
+            WTBase.k(::AbstractFloat) = 10
+            const tok = Base.world_token()""")
+        write_package("WTFloat64", """
+            using WTBase
+            WTBase.k(::Float64) = 20
+            const tok = Base.world_token()""")
+        @eval using WTFloat
+        invokelatest() do
+            @test at(WTFloat.tok, WTBase.k, 1.0) == at(WTFloat.tok, WTBase.callk, 1.0) == 10
+        end
+        @eval using WTFloat64
+        invokelatest() do
+            @test at(WTFloat.tok, WTBase.k, 1.0) == at(WTFloat.tok, WTBase.callk, 1.0) == 10
+            @test at(WTFloat64.tok, WTBase.k, 1.0) == at(WTFloat64.tok, WTBase.callk, 1.0) == 20
+            @test at(WTFloat64.tok, WTBase.k, 1f0) == at(WTFloat64.tok, WTBase.callk, 1f0) == 0
+            @test at(WTBase.tok, WTBase.k, 1.0) == at(WTBase.tok, WTBase.callk, 1.0) == 0
+            @test WTBase.k(1.0) == WTBase.callk(1.0) == 20
+            @test WTBase.k(1f0) == WTBase.callk(1f0) == 10
+        end
+    end
+end
+
+precompile_test_harness("WorldToken and load order") do load_path
+    function write_package(name, body)
+        write(joinpath(load_path, "$name.jl"), "module $name\n$body\nend\n")
+        @test !isa(Base.compilecache(Base.PkgId(name)), Base.PrecompilableError)
+    end
+    at(tok, f, args...) = Base.invoke_in_world(tok, f, args...)
+
+    # `f`: Two packages define the same method, and the later one to be loaded wins.
+    # `g`: One package defines a method that is more specific than that of the other.
+    write_package("WTOBase", """
+        f(::Any) = 0
+        call(x) = f(x)
+        g(::Any) = 0
+        callg(x) = g(x)""")
+    write_package("WTOne", "using WTOBase\nWTOBase.f(::Int) = 1\nconst tok = Base.world_token()")
+    write_package("WTTwo", "using WTOBase\nWTOBase.f(::Int) = 2\nconst tok = Base.world_token()")
+    write_package("WTInt", "using WTOBase\nWTOBase.g(::Int) = 1")
+    write_package("WTInteger", "using WTOBase\nWTOBase.g(::Integer) = 2")
+    write_package("WTOUser", """
+        using WTOBase, WTInteger, WTInt
+        const tok = Base.world_token()""")
+    @eval using WTOBase, WTTwo
+    invokelatest() do
+        @test WTOBase.f(1) == WTOBase.call(1) == 2
+    end
+    @eval using WTOne, WTInt, WTInteger
+    invokelatest() do
+        @test WTOBase.f(1) == WTOBase.call(1) == 1
+        @test at(WTOne.tok, WTOBase.f, 1) == at(WTOne.tok, WTOBase.call, 1) == 1
+        @test at(WTTwo.tok, WTOBase.f, 1) == at(WTTwo.tok, WTOBase.call, 1) == 2
+        # deleted and shadowed methods still exist for tokens
+        @eval WTOBase.g(::Signed) = 3
+        Base.delete_method(which(WTOBase.g, (Int,)))
+    end
+    @eval using WTOUser
+    invokelatest() do
+        @test WTOBase.g(1) == WTOBase.callg(1) == 3
+        @test at(WTOUser.tok, WTOBase.g, 1) == at(WTOUser.tok, WTOBase.callg, 1) == 1
+        @test at(WTOUser.tok, WTOBase.g, 0x1) == at(WTOUser.tok, WTOBase.callg, 0x1) == 2
+        @test at(WTOne.tok, WTOBase.g, 1) == at(WTOne.tok, WTOBase.callg, 1) == 0
+        # deleting the method that won does not affect the token that saw it, either
+        Base.delete_method(which(WTOBase.f, (Int,)))
+    end
+    invokelatest() do
+        @test at(WTOne.tok, WTOBase.f, 1) == at(WTOne.tok, WTOBase.call, 1) == 1
+        @test at(WTTwo.tok, WTOBase.f, 1) == at(WTTwo.tok, WTOBase.call, 1) == 2
+    end
+end
+
+precompile_test_harness("WorldToken and bindings of other packages") do load_path
+    function write_package(name, body)
+        write(joinpath(load_path, "$name.jl"), "module $name\n$body\nend\n")
+        @test !isa(Base.compilecache(Base.PkgId(name)), Base.PrecompilableError)
+    end
+    at(tok, f, args...) = Base.invoke_in_world(tok, f, args...)
+
+    write_package("WTBNames", """
+        export name1, name2, name3
+        const name1 = 1
+        const name2 = 2
+        global name3::Int = 3""")
+    write_package("WTBOther", "export name4\nconst name4 = 4")
+    write_package("WTBUser", """
+        using WTBNames
+        using WTBNames: name2 as explicit2
+        uses1() = name1
+        uses2() = explicit2
+        uses3() = name3
+        uses4() = name4
+        uses5() = explicit2 + name1
+        precompile(uses5, ())
+        const tok = Base.world_token()""")
+    write_package("WTBDependent", """
+        using WTBUser, WTBNames
+        dependent() = WTBUser.uses1() + name2
+        const tok = Base.world_token()""")
+    @eval using WTBNames, WTBUser, WTBOther
+    invokelatest() do
+        Core.eval(WTBUser, :(const WTBOther = $WTBOther))
+        Core.eval(WTBUser, :(using .WTBOther))
+        @eval WTBNames const name1 = 100
+        @eval WTBNames const name2 = 200
+    end
+    invokelatest() do
+        @test (WTBUser.uses1(), WTBUser.uses2(), WTBUser.uses3(), WTBUser.uses4(), WTBUser.uses5()) == (100, 200, 3, 4, 300)
+        @test at(WTBUser.tok, WTBUser.uses1) == 1
+        @test at(WTBUser.tok, WTBUser.uses2) == 2
+        @test at(WTBUser.tok, WTBUser.uses3) == 3
+        @test at(WTBUser.tok, WTBUser.uses5) == 3
+        # imports that were added to the package in this session
+        @test_throws UndefVarError at(WTBUser.tok, WTBUser.uses4)
+        @test !at(WTBUser.tok, isdefined, WTBUser, :name4)
+        @test at(WTBUser.tok, getglobal, WTBUser, :name1) == 1
+        @test at(WTBUser.tok, getglobal, WTBUser, :explicit2) == 2
+    end
+    # this package is loaded with its dependencies already changed
+    @eval using WTBDependent
+    invokelatest() do
+        @test WTBDependent.dependent() == 300
+        @test at(WTBDependent.tok, WTBDependent.dependent) == 3
+        @test at(WTBUser.tok, WTBUser.uses1) == 1
+    end
+end
+
+precompile_test_harness("Precompiled code is used at a WorldToken") do load_path
+    write(joinpath(load_path, "WTCode.jl"), """
+        module WTCode
+        const K = 3
+        callee(x) = x + K
+        f(x) = callee(x) * 2
+        precompile(f, (Int,))
+        const tok = Base.world_token()
+        end""")
+    @test !isa(Base.compilecache(Base.PkgId("WTCode")), Base.PrecompilableError)
+    @eval using WTCode
+    invokelatest() do
+        mi = only(Base.specializations(only(methods(WTCode.f))))
+        function ncodes(mi)
+            isdefined(mi, :cache) || return 0
+            n, code = 1, mi.cache
+            while isdefined(code, :next)
+                n, code = n + 1, code.next
+            end
+            return n
+        end
+        @test ncodes(mi) == 1
+        ci = mi.cache
+        @test in_range(WTCode.tok.world, ci.min_world, ci.max_world)
+        @test in_range(Base.get_world_counter(), ci.min_world, ci.max_world)
+        @test Base.invoke_in_world(WTCode.tok, WTCode.f, 1) == WTCode.f(1) == 8
+        @test ncodes(mi) == 1
+        # a change in this session does not affect the code's use at the token
+        @eval WTCode callee(x) = 0
+        @test invokelatest(WTCode.f, 1) == 0
+        @test Base.invoke_in_world(WTCode.tok, WTCode.f, 1) == 8
+        @test in_range(WTCode.tok.world, ci.min_world, ci.max_world)
+        @test !in_range(Base.get_world_counter(), ci.min_world, ci.max_world)
+        @test ncodes(mi) == 2
+    end
+end
+
+precompile_test_harness("WorldToken and methods of other packages") do load_path
+    function write_package(name, body)
+        write(joinpath(load_path, "$name.jl"), "module $name\n$body\nend\n")
+        @test !isa(Base.compilecache(Base.PkgId(name)), Base.PrecompilableError)
+    end
+    at(tok, f, args...) = Base.invoke_in_world(tok, f, args...)
+
+    # `amb` becomes ambiguous for `Int` when WTMAmbiguous is loaded.
+    write_package("WTMBase", """
+        amb(::Union{Int, Float64}) = 5
+        callamb(@nospecialize(x)) = amb(x)
+        printamb(x) = string("<", callamb(x), ">")
+        del(::Any) = 0
+        calldel(x) = del(x)
+        helper(x) = 1
+        const tok = Base.world_token()""")
+    write_package("WTMAmbiguous", "using WTMBase\nWTMBase.amb(::Union{Int, String}) = 6")
+    write_package("WTMDeleted", "using WTMBase\nWTMBase.del(::Integer) = 1")
+    write_package("WTMLessSpecific", "using WTMBase\nWTMBase.del(::Number) = 2")
+    write_package("WTMGenerated", """
+        using WTMBase
+        @generated gen(x) = WTMBase.helper(x)
+        @generated own(x) = later(x)
+        later(x) = 7""")
+    write_package("WTMUser", """
+        using WTMBase, WTMDeleted, WTMLessSpecific, WTMGenerated
+        @generated own(x) = later(x)
+        later(x) = 8
+        opaque() = Base.Experimental.@opaque x -> x + 1
+        callopaque(x) = opaque()(x)
+        const tok = Base.world_token()""")
+    @eval using WTMBase, WTMDeleted, WTMAmbiguous
+    invokelatest() do
+        @test_throws MethodError WTMBase.callamb(1)
+        @test_throws MethodError WTMBase.printamb(1)
+        @test at(WTMBase.tok, WTMBase.callamb, 1) == 5
+        @test at(WTMBase.tok, WTMBase.printamb, 1) == "<5>"
+        @eval WTMBase helper(x) = 2
+        Base.delete_method(which(WTMBase.del, (Integer,)))
+    end
+    # WTMUser sees a method that was deleted before the less specific one was loaded
+    @eval using WTMLessSpecific, WTMGenerated, WTMUser
+    invokelatest() do
+        @test WTMBase.calldel(1) == 2
+        @test at(WTMUser.tok, WTMBase.del, 1) == at(WTMUser.tok, WTMBase.calldel, 1) == 1
+        @test at(WTMBase.tok, WTMBase.del, 1) == at(WTMBase.tok, WTMBase.calldel, 1) == 0
+        # The body of a generated function comes from the world of the caller's branch
+        @test at(WTMUser.tok, WTMGenerated.gen, 1) == 1
+        @test WTMGenerated.gen(1) == 2
+        @test at(WTMUser.tok, WTMGenerated.gen, 1) == 1
+        # The generator can use everything in its own package once that is loaded, whether or
+        # not the package has tokens. A token taken in that same package predates its loading.
+        @test WTMGenerated.own(1) == at(WTMUser.tok, WTMGenerated.own, 1) == 7
+        @test WTMUser.own(1) == 8
+        @test_throws UndefVarError at(WTMUser.tok, WTMUser.own, 1)
+        @test WTMUser.callopaque(1) == at(WTMUser.tok, WTMUser.callopaque, 1) == 2
+    end
+end
+
+precompile_test_harness("WorldToken and import resolution") do load_path
+    function write_package(name, body)
+        write(joinpath(load_path, "$name.jl"), "module $name\n$body\nend\n")
+        @test !isa(Base.compilecache(Base.PkgId(name)), Base.PrecompilableError)
+    end
+    at(tok, f, args...) = Base.invoke_in_world(tok, f, args...)
+
+    write_package("WTINames", "export x\nconst x = 1")
+    # Validating the imports of one module resolves those of the other
+    write_package("WTITwoModules", """
+        module A; using WTINames; export x; end
+        module B; using ..A: x; getx() = x; end
+        const tok = Base.world_token()""")
+    # Exporting an undefined name after a token
+    write_package("WTIUndefined", """
+        isdef() = @isdefined(undefined_name)
+        const tok = Base.world_token()
+        export undefined_name
+        Base.invoke_in_world(tok, isdef)""")
+    write_package("WTICycle", """
+        import WTINames
+        module Inner end
+        isdef() = @isdefined(x)
+        Core.eval(Inner, :(Base.Experimental.@reexport using WTINames))
+        using .Inner
+        Core.eval(Inner, :(import ..WTICycle: x))
+        const tok = Base.world_token()
+        const isdef_at_tok = Base.invoke_in_world(tok, isdef)""")
+    # Uses names from Base, whose resolution is the same at each of the tokens
+    write_package("WTIMany", """
+        usesbase(x) = iseven(x) ? string(x) : ""
+        const tok1 = Base.world_token()
+        f1() = 1
+        const tok2 = Base.world_token()
+        f2() = 2
+        const tok3 = Base.world_token()""")
+    @eval using WTINames, WTIUndefined, WTICycle, WTIMany
+    invokelatest(() -> @eval WTINames const x = 100)
+    @eval using WTITwoModules
+    invokelatest() do
+        @test GC.enable(true)
+        @test WTITwoModules.B.getx() == 100
+        @test at(WTITwoModules.tok, WTITwoModules.B.getx) == 1
+        @test !WTIUndefined.isdef()
+        @test !at(WTIUndefined.tok, WTIUndefined.isdef)
+        @test at(WTICycle.tok, WTICycle.isdef) == WTICycle.isdef_at_tok
+        for tok in (WTIMany.tok1, WTIMany.tok2, WTIMany.tok3)
+            @test at(tok, WTIMany.usesbase, 2) == "2"
+        end
+        @test WTIMany.usesbase(2) == "2"
+        mi = only(Base.specializations(only(methods(WTIMany.usesbase))))
+        @test !isdefined(mi.cache, :next)
+    end
+end
+
+end # module WorldAgeSegments
