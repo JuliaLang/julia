@@ -378,6 +378,13 @@ function exec_options(opts)
     # remove filename from ARGS
     global PROGRAM_FILE = arg_is_program ? popfirst!(ARGS) : ""
 
+    interactiveinput = (repl || is_interactive::Bool) && isa(stdin, TTY) && opts.worker != 1
+    is_interactive::Bool |= interactiveinput
+
+    # TODO: this comes before the workers start only so that CI tests the cache more. Probably
+    # move it back below them before merging.
+    CodeCache.enabled() && CodeCache.start(interactiveinput)
+
     # Load Distributed module only if any of the Distributed options have been specified.
     distributed_mode = (opts.worker == 1) || (opts.nprocs > 0) || (opts.machine_file != C_NULL)
     if distributed_mode
@@ -387,11 +394,6 @@ function exec_options(opts)
             @invokelatest Distributed.process_opts(opts)
         end
     end
-
-    interactiveinput = (repl || is_interactive::Bool) && isa(stdin, TTY)
-    is_interactive::Bool |= interactiveinput
-
-    CodeCache.enabled() && CodeCache.start(interactiveinput)
 
     # load ~/.julia/config/startup.jl file
     if startup

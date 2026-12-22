@@ -854,6 +854,27 @@ end
         @test session(no_copies; JULIA_OBJCACHE_PATH = together)[1] == "true"
         @test session(no_copies; JULIA_OBJCACHE_PATH = more)[1] == "true"
 
+        # a worker saves what it inferred, and a later one loads it
+        worker() = split(session("""
+            using Distributed
+            w = only(addprocs(1; exeflags = `--startup-file=no --code-coverage=none`))
+            out = Distributed.remotecall_eval(Main, w, quote
+                using CodeCachePkg
+                out = CodeCachePkg.report(50)
+                s = Base.CodeCache.session[]
+                string(out, "|", length(s.loaded), "|", length(s.inferred))
+            end)
+            rmprocs(w)
+            print(out)
+            """; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-worker"),
+            JULIA_LOAD_PATH = join((dir, "@stdlib"), Sys.iswindows() ? ";" : ":"))[1], '|')
+        out, nloaded, ninferred = worker()
+        @test out == expected
+        out, nloaded2, ninferred2 = worker()
+        @test out == expected
+        @test parse(Int, nloaded2) > parse(Int, nloaded)
+        @test parse(Int, ninferred2) < parse(Int, ninferred) / 2
+
         # code with a huge type isn't saved, as looking through the type is slow
         uses = zeros(UInt8, ccall(:jl_live_image_nimages, Csize_t, ()))
         @test Base.CodeCache.can_save(NTuple{100,UInt8}, uses)
@@ -1277,6 +1298,8 @@ kept_caller(x::Int) = x > 0 ? kept_outer(x) : 0
 kept_dep_caller(x::Int) = x > 0 ? kept_uses_dep(x) : 0
 code_instance(f, argtypes) = (@nospecialize; Base.method_instance(f, argtypes).cache)
 
+keeps_source() = ccall(:jl_saving_live_image, Cint, ()) != 0 # the code cache saves it at exit
+
 @testset "callees that might not run keep their source until compiled" begin
     @test kept_caller(0) == 0
     # inferred along with their caller, and not compiled yet
@@ -1286,14 +1309,14 @@ code_instance(f, argtypes) = (@nospecialize; Base.method_instance(f, argtypes).c
     # compiled from that source rather than inferred again, which then goes
     @test kept_caller(2) == 7
     @test code_instance(kept_outer, (Int,)) === outer && code_instance(kept_inner, (Int,)) === inner
-    @test outer.inferred === nothing && inner.inferred === nothing
+    @test keeps_source() || (outer.inferred === nothing && inner.inferred === nothing)
 
     # a callee invalidated before it is called no longer needs it
     @test kept_dep_caller(0) == 0
     uses = code_instance(kept_uses_dep, (Int,))
     @test uses.inferred isa String
     @eval kept_dep() = Base.inferencebarrier(2)::Int
-    @test uses.inferred === nothing
+    @test keeps_source() || uses.inferred === nothing
     @test kept_dep_caller(1) == 3
 end
 
