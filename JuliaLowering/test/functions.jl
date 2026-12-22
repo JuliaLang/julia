@@ -593,7 +593,7 @@ end
     # 0-arg @nospecialize sets all bits (-1 == typemax(Int32) for nospecialize)
     @test only(methods(test_mod.f_nospecialize_zero_body)).nospecialize == -1
 
-    # @nospecialize with exceptions: what should this do?
+    # @nospecialize with exceptions
     @test JuliaLowering.include_string(test_mod, """
     begin
         function f_nospecialize_body_exceptions(a, @specialize(b), c)
@@ -604,7 +604,20 @@ end
         f_nospecialize_body_exceptions(1, 2, 3)
     end
     """) == (1, 2, 3)
-    @test_broken only(methods(test_mod.f_nospecialize_body_exceptions)).nospecialize == 0b100
+    @test only(methods(test_mod.f_nospecialize_body_exceptions)).nospecialize & 0b111 == 0b001
+
+    # Annotations in the body apply in order
+    @testset for (body, flags) in [
+            :(@nospecialize; @specialize a) => 0b10
+            :(@specialize a; @nospecialize) => 0b11
+            :(@specialize; @nospecialize a) => 0b01
+            :(@nospecialize a; @specialize) => 0b00
+        ]
+        f = jl_eval(test_mod, :(function (a, b); $(body.args...); a; end);
+                    edition=JL_NEW_EDITION)
+        Core.@latestworld
+        @test only(methods(f)).nospecialize & 0b11 == flags
+    end
 
     # @nospecialize with default value in signature
     @test JuliaLowering.include_string(test_mod, """
