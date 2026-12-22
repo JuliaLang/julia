@@ -94,6 +94,21 @@ export_affecting_partition_flags(bpart::Core.BindingPartition, leaf::LeafAccess)
 function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt,
                                          visited::Union{Nothing, IdSet{Core.BindingPartition}}=nothing)
     gr = b.globalref
+    queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
+
+    if new_bpart !== invalidated_bpart && is_some_explicit_imported(binding_kind(new_bpart))
+        # The source of a new import may itself have been found in `b` through `using`. Neither
+        # provides a value for the other, so resolve the source again before checking what `b` is now.
+        source_binding, source = b, new_bpart
+        while is_some_explicit_imported(binding_kind(source))
+            source_binding = partition_restriction(source)::Core.Binding
+            source = lookup_binding_partition(new_max_world+1, source_binding)
+        end
+        if is_some_implicit(binding_kind(source)) && source.min_world <= new_max_world
+            new_source = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), source_binding, new_max_world)::Core.BindingPartition
+            new_source === source || push!(queued_bindings, (source_binding, source, new_source))
+        end
+    end
 
     (_, ileaf) = walk_binding_partition(b, invalidated_bpart, new_max_world, false)
     (_, nleaf) = walk_binding_partition(b, new_bpart, new_max_world+1, false)
@@ -114,7 +129,6 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                                 export_affecting_partition_flags(new_bpart, nleaf)
 
     invalidated_any = false
-    queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
     if need_to_invalidate_code
         scan_pending_images!(b)
         if (b.flags & BINDING_FLAG_ANY_IMPLICIT_EDGES) != 0

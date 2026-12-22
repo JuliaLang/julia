@@ -455,9 +455,9 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_max_world+1, 0);
         int resolution_unchanged = bpart->restriction == resolution.binding_or_const && jl_binding_kind(bpart) == resolution.ultimate_kind &&
                                    (bpart->kind & DEPWARN_FLAGS) == resolution.deprecation_flags;
-        if (resolution_unchanged) {
-            // If the resolution is unchanged, we can still keep the bpart
-            assert(resolution.min_world >= jl_atomic_load_relaxed(&bpart->min_world));
+        if (resolution_unchanged || resolution.min_world < jl_atomic_load_relaxed(&bpart->min_world)) {
+            // If the resolution is unchanged, or nothing that it depends on changed since the bpart was created, we
+            // can still keep the bpart. It starts later than the resolution if it replaced a definition that was deleted.
             return bpart;
         }
         assert(resolution.min_world == new_max_world+1 && "Missed an invalidation or bad resolution bounds");

@@ -1435,6 +1435,45 @@ module ImportBack
     @test !isdefined(NewEdition, :f)
 end
 
+# If the binding that is imported comes from the destination through `using`, both are undefined
+# as well, but like with any other circular `using`, there is no warning
+module ImplicitImportCycle
+    using Test
+    using Base: binding_kind, PARTITION_KIND_IMPORTED as IMPORTED
+    module Source; export a; const a = 1; end
+    module Direct; module Inner; using ...Source; export a; end; using .Inner; end
+    module ImportFirst; module Inner; using ...Source; export a; import ..ImportFirst: a; end; using .Inner; end
+    module Indirect
+        module Inner1; using ...Source; export a; end
+        module Inner2; using ..Inner1; export a; end
+        module Inner3; using ..Inner2: a; end
+        using .Inner2
+    end
+    module Grounded; module Inner; using ...Source; export a; end; using .Inner, ..Source; end
+    module User; using ..Direct.Inner; end
+    getters = (() -> Direct.a, () -> Direct.Inner.a, () -> User.a, () -> ImportFirst.a, () -> ImportFirst.Inner.a,
+               () -> Indirect.a, () -> Indirect.Inner1.a, () -> Indirect.Inner2.a, () -> Indirect.Inner3.a,
+               () -> Grounded.a, () -> Grounded.Inner.a)
+    values() = map(g -> try g() catch err; err isa UndefVarError ? nothing : rethrow() end, getters)
+    @test values() === (1, 1, 1, nothing, nothing, 1, 1, 1, 1, 1, 1)
+    @test_nowarn Core.eval(Direct.Inner, :(import ..Direct: a))
+    @test_nowarn Core.eval(Indirect.Inner1, :(import ..Indirect: a))
+    @test_nowarn Core.eval(Grounded.Inner, :(import ..Grounded: a))
+    @test values() === (nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, 1, 1)
+    @test binding_kind(Direct.Inner, :a) == IMPORTED
+    @test !isdefinedglobal(Direct, :a) && !isdefinedglobal(Direct.Inner, :a)
+
+    # They get a value as soon as there is one, and follow it
+    Core.eval(Direct, :(using ..Source))
+    Core.eval(ImportFirst, :(const a = 2))
+    Core.eval(Indirect.Inner2, :(using ...Source))
+    @test values() === (1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1)
+    Core.eval(Source, :(const a = 3))
+    @test values() === (3, 3, 3, 2, 2, 3, 3, 3, 3, 3, 3)
+    Base.delete_binding(Source, :a)
+    @test values() === (nothing, nothing, nothing, 2, 2, nothing, nothing, nothing, nothing, nothing, nothing)
+end
+
 # Importing a binding again, from somewhere else that has the same one, changes the source
 module ReimportSource
     using Test
