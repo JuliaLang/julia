@@ -8719,7 +8719,7 @@ static Function *gen_cfun_wrapper(
             }
             else if (static_at || (!jl_is_typevar(jargty) && (!jl_is_datatype(jargty) || jl_is_abstracttype(jargty) || jl_is_mutable_datatype(jargty)))) {
                 // must be a jl_value_t* (because it is mutable or abstract)
-                inputarg = mark_julia_type(ctx, maybe_decay_untracked(ctx, val), true, jargty_proper);
+                inputarg = mark_julia_type(ctx, emit_pointer_to_objref(ctx, val), true, jargty_proper);
             }
             else {
                 // allocate val into a new box, if it might not be boxed
@@ -8747,7 +8747,7 @@ static Function *gen_cfun_wrapper(
                 Value *isrtboxed = ctx.builder.CreateIsNull(runtime_dt);
                 ctx.builder.CreateCondBr(isrtboxed, boxedBB, unboxedBB);
                 ctx.builder.SetInsertPoint(boxedBB);
-                Value *p2 = track_pjlvalue(ctx, val);
+                Value *p2 = emit_pointer_to_objref(ctx, val);
                 ctx.builder.CreateBr(afterBB);
                 boxedBB = ctx.builder.GetInsertBlock(); // could have changed
                 ctx.builder.SetInsertPoint(unboxedBB);
