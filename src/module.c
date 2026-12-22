@@ -2076,7 +2076,7 @@ static void jl_push_binding_partition(jl_binding_t *b, jl_binding_partition_t *o
 // Called during invalidation for an import from `b->partitions->restriction` that was cyclic, after
 // one of the imports it leads to was replaced in `new_max_world+1`. If they no longer lead back to
 // `b`, make it a regular import. Returns the latest partition.
-JL_DLLEXPORT jl_binding_partition_t *jl_resolve_import_cycle(jl_binding_t *b, size_t new_max_world)
+JL_DLLEXPORT jl_binding_partition_t *jl_resolve_import_cycle(jl_binding_t *b, size_t new_max_world) JL_CANSAFEPOINT
 {
     size_t new_world = new_max_world + 1;
     jl_binding_partition_t *old_bpart = jl_atomic_load_relaxed(&b->partitions);
