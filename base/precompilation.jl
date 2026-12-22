@@ -2796,6 +2796,11 @@ end
 # Loading asks only after rejecting a cache, so its requests always read the files.
 unverified_set(s::PrecompileSession, from_loading::Bool) = from_loading ? nothing : s.unverified
 
+# Cache files in the order `require` tries them, so that a dependency is validated
+# against the same build that loading picks.
+cachefile_candidates(pkg::PkgId, sourcespec::Base.PkgLoadSpec) =
+    collect(String, Base.lazy_cachefile_candidates(pkg, sourcespec.path))
+
 function spawn_precompile_tasks!(s::PrecompileSession;
         direct_deps, was_processed, configs, circular_deps,
         requested_pkgids, pkg_names, requested_pkgs, from_loading)
@@ -2804,10 +2809,10 @@ function spawn_precompile_tasks!(s::PrecompileSession;
     priorities = SchedulePriorities(direct_deps, sourcespecs)
     @lock s.cache_lock merge!(s.sourcespecs, sourcespecs)
     for (pkg, deps) in direct_deps
-        cachepaths = Base.find_all_in_cache_path(pkg)
+        sourcespec = sourcespecs[pkg]
+        cachepaths = sourcespec === nothing ? String[] : cachefile_candidates(pkg, sourcespec)
         freshpaths = String[]
         @lock s.cache_lock s.cachepath_cache[pkg] = freshpaths
-        sourcespec = sourcespecs[pkg]
         single_requested_pkg = length(requested_pkgs) == 1 &&
             (pkg in requested_pkgids || pkg.name in pkg_names)
         for config in configs
@@ -2857,7 +2862,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     # after the dep waits above, so dependency cachefiles are
                     # in place for the hook to key against
                     if Base.maybe_fetch_cache(pkg, sourcespec.path)
-                        local fetched_cachepaths = Base.find_all_in_cache_path(pkg)
+                        local fetched_cachepaths = cachefile_candidates(pkg, sourcespec)
                         freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
                             stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache,
                             cachepaths=fetched_cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
@@ -2947,7 +2952,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                                 if should_stop(s)
                                     return ErrorException("canceled")
                                 end
-                                local cachepaths = Base.find_all_in_cache_path(pkg)
+                                local cachepaths = cachefile_candidates(pkg, sourcespec)
                                 local freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
                                     stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
                                 local is_stale = forced || freshpath === nothing
