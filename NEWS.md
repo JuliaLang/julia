@@ -118,6 +118,10 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+* `replace` with a pattern that can match the empty string now also replaces an empty match
+  directly after a non-empty one, as `findall` and `count` report it and as Perl, Python and
+  JavaScript do, so `replace("abxd", r"x*" => "-")` returns `"-a-b--d-"` instead of `"-a-b-d-"`
+  ([#64524]).
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.

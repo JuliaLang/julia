@@ -336,10 +336,15 @@ end
 
     @test replace("abcd", "" => "^") == "^a^b^c^d^"
     @test replace("abcd", "b" => "^") == "a^cd"
-    @test replace("abcd", r"b?" => "^") == "^a^c^d^"
+    @test replace("abcd", r"b?" => "^") == "^a^^c^d^"
     @test replace("abcd", r"b+" => "^") == "a^cd"
-    @test replace("abcd", r"b?c?" => "^") == "^a^d^"
-    @test replace("abcd", r"[bc]?" => "^") == "^a^^d^"
+    @test replace("abcd", r"b?c?" => "^") == "^a^^d^"
+    @test replace("abcd", r"[bc]?" => "^") == "^a^^^d^"
+    # an empty match right after a non-empty match is replaced too (#64524)
+    @test replace("abxd", r"x*" => "-") == "-a-b--d-"
+    @test replace("abxd", r"x*" => "-"; count=4) == "-a-b--d"
+    @test replace("abxd", r"x*" => s -> "<$s>") == "<>a<>b<x><>d<>"
+    @test replace("hello world", r"\s*" => "_") == "_h_e_l_l_o__w_o_r_l_d_"
 
     @test replace("foobarfoo", r"(fo|ba)" => "xx") == "xxoxxrxxo"
     @test replace("foobarfoo", r"(foo|ba)" => "bar") == "barbarrbar"
@@ -390,10 +395,10 @@ end
 
     @test replace("äƀçđ", "" => "π") == "πäπƀπçπđπ"
     @test replace("äƀçđ", "ƀ" => "π") == "äπçđ"
-    @test replace("äƀçđ", r"ƀ?" => "π") == "πäπçπđπ"
+    @test replace("äƀçđ", r"ƀ?" => "π") == "πäππçπđπ"
     @test replace("äƀçđ", r"ƀ+" => "π") == "äπçđ"
-    @test replace("äƀçđ", r"ƀ?ç?" => "π") == "πäπđπ"
-    @test replace("äƀçđ", r"[ƀç]?" => "π") == "πäππđπ"
+    @test replace("äƀçđ", r"ƀ?ç?" => "π") == "πäππđπ"
+    @test replace("äƀçđ", r"[ƀç]?" => "π") == "πäπππđπ"
 
     @test replace("foobarfoo", r"(fo|ba)" => "ẍẍ") == "ẍẍoẍẍrẍẍo"
 
@@ -500,10 +505,10 @@ end
 
     @test replace("abcd", "" => "^", "" => "") == "^a^b^c^d^"
     @test replace("abcd", "b" => "^", "" => "") == "a^cd"
-    @test replace("abcd", r"b?" => "^", "" => "") == "^a^c^d^"
+    @test replace("abcd", r"b?" => "^", "" => "") == "^a^^c^d^"
     @test replace("abcd", r"b+" => "^", "" => "") == "a^cd"
-    @test replace("abcd", r"b?c?" => "^", "" => "") == "^a^d^"
-    @test replace("abcd", r"[bc]?" => "^", "" => "") == "^a^^d^"
+    @test replace("abcd", r"b?c?" => "^", "" => "") == "^a^^d^"
+    @test replace("abcd", r"[bc]?" => "^", "" => "") == "^a^^^d^"
 
     @test replace("foobarfoo", r"(fo|ba)" => "xx", "" => "") == "xxoxxrxxo"
     @test replace("foobarfoo", r"(foo|ba)" => "bar", "" => "") == "barbarrbar"
@@ -554,10 +559,10 @@ end
 
     @test replace("äƀçđ", "" => "π", "" => "") == "πäπƀπçπđπ"
     @test replace("äƀçđ", "ƀ" => "π", "" => "") == "äπçđ"
-    @test replace("äƀçđ", r"ƀ?" => "π", "" => "") == "πäπçπđπ"
+    @test replace("äƀçđ", r"ƀ?" => "π", "" => "") == "πäππçπđπ"
     @test replace("äƀçđ", r"ƀ+" => "π", "" => "") == "äπçđ"
-    @test replace("äƀçđ", r"ƀ?ç?" => "π", "" => "") == "πäπđπ"
-    @test replace("äƀçđ", r"[ƀç]?" => "π", "" => "") == "πäππđπ"
+    @test replace("äƀçđ", r"ƀ?ç?" => "π", "" => "") == "πäππđπ"
+    @test replace("äƀçđ", r"[ƀç]?" => "π", "" => "") == "πäπππđπ"
 
     @test replace("foobarfoo", r"(fo|ba)" => "ẍẍ", "" => "") == "ẍẍoẍẍrẍẍo"
 
