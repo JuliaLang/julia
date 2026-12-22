@@ -1171,6 +1171,9 @@ static SmallSetVector<AllocaInst *, 1> FindAllocaBases(Value *V) {
                 if (visited.insert(SI->getFalseValue()).second)
                     worklist.push_back(SI->getFalseValue());
             }
+            else if (isa<Argument>(W->stripInBoundsOffsets())) {
+                // a return slot of this function, which its caller keeps rooted
+            }
             else {
                 allocas.clear();
                 return allocas;
@@ -1244,10 +1247,11 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     if (RetRootsAttr.isValid()) {
                         size_t return_roots = atol(RetRootsAttr.getValueAsString().data());
                         assert(return_roots);
+                        // This may be the return slot of the function itself, which its caller keeps rooted
+                        if (isa<Argument>(CI->getArgOperand(i)->stripInBoundsOffsets()))
+                            continue;
                         HasDefBefore = true;
                         auto gc_allocas = FindAllocaBases(CI->getArgOperand(i)->stripInBoundsOffsets());
-                        // We know that with the right optimizations we can forward a sret directly from an argument
-                        // This hasn't been seen without adding IPO effects to julia functions but it's possible we need to handle that too
                         if (gc_allocas.size() == 0) {
                             llvm_dump(&F);
                             abort();
