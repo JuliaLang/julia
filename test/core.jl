@@ -9749,22 +9749,19 @@ pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}
 @generated pinned_gg_62001(::Type{<:Type{Val{S}}}) where {S} = QuoteNode(S)
 @test pinned_gg_62001(Type{Val{pinned_schema_62001}}) === pinned_schema_62001
 
-# A catch block must see the last value the `try` assigned to a variable whose type is a
-# union of singletons, for which the PhiC slot holds only a selector
-@noinline throw_in_try() = error()
-for a in (missing, Union{})
-    f = @eval @noinline function (c1, c2)
-        y = c1 ? $a : nothing
-        try
-            y = c2 ? $a : nothing
-            throw_in_try()
-        catch
-        end
-        return y
+# The PhiC slot for a union of singletons can hold just the selector.
+# The catch block must reload it after the last assignment in the try block.
+@noinline function catch_selector(a::T, c1, c2) where {T}
+    y = c1 ? a : nothing
+    try
+        y = c2 ? a : nothing
+        error()
+    catch
     end
-    for c1 in (true, false), c2 in (true, false)
-        @test invokelatest(f, c1, c2) === (c2 ? a : nothing)
-    end
+    return y
+end
+for a in (missing, Union{}), c1 in (true, false), c2 in (true, false)
+    @test catch_selector(a, c1, c2) === (c2 ? a : nothing)
 end
 
 # issue #52533: an unrelated try/catch should not keep values rooted in its PhiC

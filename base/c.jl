@@ -175,7 +175,7 @@ computation unwinds `f`: it is observed at the first cancellation point after
 External functions that do not call julia code or julia runtime
 automatically disable sigint during their execution.
 """
-function disable_sigint(f::Function)
+function disable_sigint(f::F) where {F<:Function}
     sigatomic_begin()
     res = ScopedValues.with(f, CANCEL_TOKEN => nothing, _sigint_shielded_token => CANCEL_TOKEN[])
     # Exception unwind sigatomic automatically

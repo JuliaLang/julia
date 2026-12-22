@@ -270,6 +270,14 @@ function _test_threads()
     println(Core.stdout, "threads: ", sum(v), " ", sum(w))
 end
 
+# Test that the functions passed to `disable_sigint` and `reenable_sigint` are specialized on
+@noinline function _test_sigint(x::Int)
+    y = disable_sigint() do
+        reenable_sigint(() -> x + 1)
+    end
+    println(Core.stdout, "sigint: ", y)
+end
+
 function @main(args::Vector{String})::Cint
     println(Core.stdout, str())
     println(Core.stdout, PROGRAM_FILE)
@@ -332,6 +340,7 @@ function @main(args::Vector{String})::Cint
     _test_gmp()
     _test_mpfr()
     _test_regex()
+    _test_sigint(length(args))
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 
