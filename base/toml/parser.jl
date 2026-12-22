@@ -1404,8 +1404,11 @@ function parse_string_continue(l::Parser, multiline::Bool, quoted::Bool)::Err{St
         end
         next_slash = peek(l) == '\\'
         if !next_slash
-            # TODO: Doesn't handle values with e.g. format `""""str""""`
             if accept(l, q) && (!multiline || (accept(l, q) && accept(l, q)))
+                # A multiline string may end with one or two quotes right before
+                # the closing delimiter, e.g. `""""str""""`. These belong to the
+                # content, so the delimiter is the last three quotes.
+                multiline && accept(l, q) && accept(l, q)
                 push!(l.chunks, start_chunk:(l.prevpos-offset-1))
                 return take_chunks(l, contains_backslash)
             end
