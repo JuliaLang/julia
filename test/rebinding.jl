@@ -1270,3 +1270,50 @@ module InvalidateReplacedImports
     Base.delete_binding(S, :y)
     @test !isdefined(E, :y)
 end
+
+# Importing a binding on top of itself by way of another module is harmless, and must not make
+# the imports a cycle.
+module ImportCycle
+    using Test
+    module Source; a = 1; end
+    module Undeclared
+        module Inner; import ..Undeclared: x; end
+        import .Inner: x
+    end
+    module Upgraded
+        using ..Source: a
+        module Inner; import ..Upgraded: a; end
+        import .Inner: a
+    end
+    module Longer
+        module Inner1; import ..Longer: x; end
+        module Inner2; using ..Inner1: x as y; end
+        using .Inner2: y as x
+    end
+    f_undeclared() = Undeclared.x
+    @test_throws UndefVarError(:x, Undeclared) f_undeclared()
+    @test_throws UndefVarError(:x, Undeclared.Inner) Undeclared.Inner.x
+    Core.eval(Undeclared, :(x = 1))
+    @test f_undeclared() === Undeclared.Inner.x === 1
+    Core.eval(Longer, :(const x = 2))
+    @test Longer.x === Longer.Inner1.x === Longer.Inner2.y === 2
+    @test Upgraded.a === Upgraded.Inner.a === 1
+    @test Base.binding_kind(Upgraded, :a) == Base.PARTITION_KIND_IMPORTED
+end
+
+# Extending `using M: x` to `import M: x` by way of another module keeps the source of the import
+module ImportUpgrade
+    using Test
+    module Source; const a = 1; end
+    module Reexporter; import ..Source: a; end
+    module User; using ..Source: a; import ..Reexporter: a; end
+    f() = User.a
+    @test f() === 1
+    @test Base.binding_kind(User, :a) == Base.PARTITION_KIND_IMPORTED
+    Base.delete_binding(Reexporter, :a)
+    Core.eval(Reexporter, :(const a = 2))
+    @test f() === User.a === 1
+    Base.delete_binding(Source, :a)
+    Core.eval(Source, :(const a = 3))
+    @test f() === User.a === 3
+end
