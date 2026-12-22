@@ -486,7 +486,7 @@ Run `command` and return the resulting output as an array of bytes.
 """
 function read(cmd::AbstractCmd)
     procs = open(cmd, "r", devnull)
-    bytes = read(procs.out)
+    bytes = read(procs.out::PipeEndpoint)
     success(procs) || pipeline_error(procs)
     return bytes::Vector{UInt8}
 end
