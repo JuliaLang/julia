@@ -494,3 +494,16 @@ end
         @test a == probe()
     end
 end
+
+# Adding an `Int(::Integer)` method does not invalidate hashing an array of unknown dimensions.
+# In a new process, so that the methods of the test suite do not interfere.
+let script = """
+    f(x) = hash(x[]::Array, UInt(0))
+    f(Ref{Any}([1 2]))
+    ci = Base.method_instance(f, (Base.RefValue{Any},)).cache
+    struct MyInt <: Integer end
+    Base.Int(::MyInt) = 1
+    print(ci.max_world == typemax(UInt))
+    """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "true"
+end
