@@ -5220,9 +5220,9 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     return mfunc;
 }
 
-STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                       uint32_t callsite, size_t world, int for_call,
-                                                       jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+                                                      uint32_t callsite, size_t world, int for_call,
+                                                      jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
 {
 #ifdef JL_GF_PROFILE
     ncalls++;
@@ -5245,28 +5245,16 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
       if no generic match, use the concrete one even if inexact
       otherwise instantiate the generic method and use it
     */
-    uint32_t cache_idx[4];
-    call_cache_indices(callsite, cache_idx);
     jl_typemap_entry_t *entry;
     jl_method_instance_t *mfunc;
-    // check each cache entry to see if it matches
-    //#pragma unroll
-    //for (i = 0; i < 4; i++) {
-    //    LOOP_BODY(i);
-    //}
-#define LOOP_BODY(_i) do { \
-            entry = jl_atomic_load_relaxed(&call_cache[cache_idx[_i]]); \
-            if (entry && nargs == jl_svec_len(entry->sig->parameters) && \
-                sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) && \
-                world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) { \
-                goto have_entry; \
-            } \
-        } while (0);
-    LOOP_BODY(0);
-    LOOP_BODY(1);
-    LOOP_BODY(2);
-    LOOP_BODY(3);
-#undef LOOP_BODY
+    // check each cache entry to see if it matches, in the slots of `call_cache_indices`
+    for (uint32_t i = 0, h = callsite; i < 4; i++, h = h >> 8 | h << 24) {
+        entry = jl_atomic_load_relaxed(&call_cache[h & (N_CALL_CACHE - 1)]);
+        if (entry && nargs == jl_svec_len(entry->sig->parameters) &&
+            sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) &&
+            world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world))
+            goto have_entry;
+    }
     mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
     goto done;
 have_entry:
