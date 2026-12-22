@@ -522,14 +522,14 @@ let RU = Compiler.ReinferUtils
     b = convert(Core.Binding, gr)
     @test !isdefined(b, :partitions)
     @eval BindingRevalidationTest.Consumer using ..Provider
-    @test RU.binding_changed_since_require_world(b, Base.get_world_counter())
+    @test RU.binding_changed_since(b, Base.get_require_world(), Base.get_world_counter())
 end
 
 # A binding untouched since the require world is unchanged, via the cheap fast path.
 let RU = Compiler.ReinferUtils
     b = convert(Core.Binding, GlobalRef(Base, :sin))
     @test b.partitions.min_world <= Base.get_require_world()
-    @test !RU.binding_changed_since_require_world(b, Base.get_world_counter())
+    @test !RU.binding_changed_since(b, Base.get_require_world(), Base.get_world_counter())
 end
 
 # A method defined after a loaded code instance was activated, but before its edges are

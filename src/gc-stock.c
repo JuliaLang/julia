@@ -3496,6 +3496,10 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_typecache_region_list, "typecache_region_list");
     gc_try_claim_and_push(mq, jl_global_roots_list, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_global_roots_list, "global_roots_list");
+    if (jl_off_spine_partitions != NULL) {
+        gc_try_claim_and_push(mq, jl_off_spine_partitions, NULL);
+        gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_off_spine_partitions, "off_spine_partitions");
+    }
     gc_try_claim_and_push(mq, jl_global_roots_keyset, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_global_roots_keyset, "global_roots_keyset");
     gc_try_claim_and_push(mq, precompile_field_replace, NULL);

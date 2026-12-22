@@ -97,9 +97,7 @@ function findall(@nospecialize(sig::Type), table::OverlayMethodTable;
     end
     return MethodLookupResult(
         vcat(overlay_matches, filtered),
-        WorldRange(
-            max(result.valid_worlds.min_world, fallback_result.valid_worlds.min_world),
-            min(result.valid_worlds.max_world, fallback_result.valid_worlds.max_world)),
+        intersect(result.valid_worlds, fallback_result.valid_worlds, table.world),
         result.ambig | fallback_result.ambig)
 end
 
@@ -153,11 +151,7 @@ function findsup(@nospecialize(sig::Type), table::OverlayMethodTable)
     match !== nothing && return match, valid_worlds
     # fall back to the internal method table
     fallback_match, fallback_valid_worlds = _findsup(sig, nothing, table.world)
-    return (
-        fallback_match,
-        WorldRange(
-            max(valid_worlds.min_world, fallback_valid_worlds.min_world),
-            min(valid_worlds.max_world, fallback_valid_worlds.max_world)))
+    return fallback_match, intersect(valid_worlds, fallback_valid_worlds, table.world)
 end
 
 function _findsup(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt)

@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
+import ..Compiler: NativeInterpreter, WorldRange, argtypes_to_type, compileable_specialization_for_call,
     threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table
 
 using ..Compiler:
@@ -499,7 +499,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any})
             # Trim inference caches its results under the `:trim` symbol as the owner (see
             # `typeinf_ext_toplevel`), so the `CodeInstance`s handed to us here carry that
             # owner rather than `nothing`.
-            if item.owner === :trim && item.min_world <= this_world <= item.max_world
+            if item.owner === :trim && this_world in WorldRange(item.min_world, item.max_world)
                 mi = get_ci_mi(item)
                 if mi === item.def
                     caches[mi] = item

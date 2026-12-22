@@ -628,7 +628,7 @@ static void jl_init_git_commit(void) JL_CANSAFEPOINT
 
 
 // "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 19;
+static const int JI_FORMAT_VERSION = 20;
 static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
 static const uint16_t BOM = 0xFEFF; // byte-order marker
 
@@ -656,7 +656,7 @@ typedef struct _jl_ji_header_t {
     uint64_t pointer_free_offset;
     uint64_t gvar_objects;
     uint64_t world, typeinf_world, gensym_counter;
-    jl_image_section_t imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types, fixup_objs, fptrs;
+    jl_image_section_t imports, auxdata, strtab, binds, slides, specials, gvars, fixup_types, fixup_objs, fptrs, worlds;
 } jl_ji_header_t;
 
 // This .ji is for an incremental image and not a system image.
@@ -837,32 +837,37 @@ static void write_dependency_list(ios_t *s, jl_array_t* worklist, jl_array_t **u
 
 extern _Atomic(int) allow_new_worlds;
 
-// Add the methods in `external` to their tables. `records` holds, in parallel with
-// `external`, each method's activation record (or `nothing`); `image` is the linkage blob of
-// the loading image
-static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_array_t *internal, size_t world, const char *pkgname, size_t image) JL_CANSAFEPOINT
+// Add the methods in `external` to their tables, and make the contents of an image visible as of
+// its last world, `final_world`, or as of the worlds that they already have, if the image keeps
+// its history. `records` holds, in parallel with `external`, each method's activation record (or
+// `nothing`); `image` is the linkage blob of the loading image
+static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_array_t *internal, size_t final_world, const char *pkgname, size_t image) JL_CANSAFEPOINT
 {
+    size_t world = jl_world_image_keeps_history(final_world) ? 0 : final_world;
     size_t i, l = jl_array_nrows(internal);
     for (i = 0; i < l; i++) {
         // allow_new_worlds doesn't matter here, since we aren't actually changing anything external
         jl_value_t *obj = jl_array_ptr_ref(internal, i);
         if (jl_typetagis(obj, jl_typemap_entry_type)) {
             jl_typemap_entry_t *entry = (jl_typemap_entry_t*)obj;
-            assert(jl_atomic_load_relaxed(&entry->min_world) == ~(size_t)0);
+            assert((jl_atomic_load_relaxed(&entry->min_world) == ~(size_t)0) == (world != 0));
             assert(jl_atomic_load_relaxed(&entry->max_world) == WORLD_AGE_REVALIDATION_SENTINEL);
-            jl_atomic_store_release(&entry->min_world, world);
+            if (world)
+                jl_atomic_store_release(&entry->min_world, world);
             jl_atomic_store_release(&entry->max_world, ~(size_t)0);
         }
         else if (jl_is_method(obj)) {
             jl_method_t *m = (jl_method_t*)obj;
-            assert(jl_atomic_load_relaxed(&m->primary_world) == ~(size_t)0);
-            jl_atomic_store_release(&m->primary_world, world);
+            assert((jl_atomic_load_relaxed(&m->primary_world) == ~(size_t)0) == (world != 0));
+            if (world)
+                jl_atomic_store_release(&m->primary_world, world);
         }
         else if (jl_is_code_instance(obj)) {
             jl_code_instance_t *ci = (jl_code_instance_t*)obj;
-            assert(jl_atomic_load_relaxed(&ci->min_world) == ~(size_t)0);
+            assert((jl_atomic_load_relaxed(&ci->min_world) == ~(size_t)0) == (world != 0));
             assert(jl_atomic_load_relaxed(&ci->max_world) == WORLD_AGE_REVALIDATION_SENTINEL);
-            jl_atomic_store_relaxed(&ci->min_world, world);
+            if (world)
+                jl_atomic_store_relaxed(&ci->min_world, world);
             // n.b. ci->max_world is not updated until edges are verified
         }
         else {
@@ -876,7 +881,7 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_ar
             return;
         }
         assert(jl_array_nrows(records) == l);
-        // These methods all activate in the same world, so their dispatch cache invalidations
+        // These methods all become visible on the spine at once, so their dispatch cache invalidations
         // can be applied together afterwards. The invalidation log wants them per method.
         jl_array_t *deferred = _jl_debug_method_invalidation ? NULL : jl_alloc_vec_any(0);
         JL_GC_PUSH1(&deferred);
@@ -892,7 +897,7 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_ar
             //jl_printf(JL_STDERR, "\n");
         }
         if (deferred)
-            jl_method_table_invalidate_deferred(deferred, world - 1);
+            jl_method_table_invalidate_deferred(deferred, jl_atomic_load_relaxed(&jl_world_counter));
         JL_GC_POP();
     }
 }

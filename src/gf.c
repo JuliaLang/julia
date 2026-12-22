@@ -446,7 +446,7 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (codeinst->owner != jl_nothing)
             continue;
-        if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
+        if (jl_world_in_range(world, jl_atomic_load_relaxed(&codeinst->min_world), jl_atomic_load_relaxed(&codeinst->max_world))) {
             if (emit_codeinst_and_edges(codeinst) && jl_atomic_load_relaxed(&codeinst->invoke) != NULL)
                 return codeinst;
         }
@@ -652,8 +652,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
     jl_value_t *owner = jl_nothing; // TODO: owner should be arg
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
-        if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
-            jl_atomic_load_relaxed(&codeinst->max_world) >= max_world &&
+        if (jl_world_range_in_range(min_world, max_world, jl_atomic_load_relaxed(&codeinst->min_world), jl_atomic_load_relaxed(&codeinst->max_world)) &&
             jl_egal(codeinst->owner, owner) &&
             jl_egal(codeinst->rettype, rettype)) {
             if (di == NULL)
@@ -697,7 +696,7 @@ static int jl_codeinst_edges_sub(jl_code_instance_t *ci, size_t min_world2, size
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
     jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
     // n.b.: edges matching is implied sufficiently by the matching worlds for min_world, but not max_world == ~0 (which couldn't compute that)
-    return min_world >= min_world2 && max_world <= max_world2 && edges; // TODO: && jl_egal((jl_value_t*)edges, (jl_value_t*)edges2);
+    return jl_world_range_in_range(min_world, max_world, min_world2, max_world2) && edges; // TODO: && jl_egal((jl_value_t*)edges, (jl_value_t*)edges2);
 }
 
 // return whether the codeinst can be substituted in place of ci for an invoke target in target_world
@@ -748,7 +747,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst(
         uint32_t effects, jl_value_t *analysis_results,
         jl_debuginfo_t *di, jl_svec_t *edges /*, int absolute_max*/)
 {
-    assert(min_world <= max_world && "attempting to set invalid world constraints");
+    assert(jl_world_reaches(min_world, max_world) && "attempting to set invalid world constraints");
     //assert((!jl_is_method(mi->def.value) || max_world != ~(size_t)0 || min_world <= 1 || edges == NULL || jl_svec_len(edges) != 0) && "missing edges");
     jl_task_t *ct = jl_current_task;
     jl_code_instance_t *codeinst = (jl_code_instance_t*)jl_gc_alloc(ct->ptls, sizeof(jl_code_instance_t),
@@ -795,7 +794,7 @@ JL_DLLEXPORT void jl_fill_codeinst(
         double time_infer_total, double time_infer_cache_saved, double time_infer_self,
         jl_debuginfo_t *di, jl_svec_t *edges /* , int absolute_max*/)
 {
-    assert(min_world <= max_world && "attempting to set invalid world constraints");
+    assert(jl_world_reaches(min_world, max_world) && "attempting to set invalid world constraints");
     //assert((!jl_is_method(codeinst->def->def.value) || max_world != ~(size_t)0 || min_world <= 1 || jl_svec_len(edges) != 0) && "missing edges");
     jl_gc_write(codeinst, codeinst->rettype, jl_value_t, rettype);
     jl_gc_write(codeinst, codeinst->exctype, jl_value_t, exctype);
@@ -1706,7 +1705,10 @@ static void cache_insert(
     // exact-dispatch lookups (`jl_typemap_entry_assoc_exact`) require datatype sigs
     assert(jl_is_datatype(cachett));
     int unconstrained_max = max_valid == ~(size_t)0;
-    if (max_valid > current_world)
+    // The lookup may have missed definitions added after `current_world`, so do
+    // not claim validity beyond it. An unconstrained bound is restored below if
+    // the world has not advanced in the meantime.
+    if (jl_world_reaches(current_world, max_valid))
         max_valid = current_world;
     jl_typemap_entry_t *newentry = NULL;
     JL_GC_PUSH1(&newentry);
@@ -1716,25 +1718,23 @@ static void cache_insert(
         jl_method_cache_inserted();
         JL_UNLOCK(&mc->writelock); // before acquiring world_counter_lock
 
-        // Only set METHOD_SIG_LATEST_ONLY on method instance if the method-level fact
-        // (an empty interference set) does not already cover it, no guards are required,
-        // and min_valid == primary_world
-        int should_set_dispatch_status = jl_atomic_load_relaxed(&definition->interferences)->length != 0 &&
+        // Only set METHOD_SIG_LATEST_ONLY on method instance if this result holds at the
+        // latest world, the method-level fact (an empty interference set) does not already
+        // cover it, no guards are required, and min_valid == primary_world
+        int should_set_dispatch_status = unconstrained_max &&
+            jl_atomic_load_relaxed(&definition->interferences)->length != 0 &&
             (jl_value_t*)cachett == newmeth->specTypes && jl_svec_len(guardsigs) == 0 &&
             min_valid == jl_atomic_load_relaxed(&definition->primary_world) &&
             !(jl_atomic_load_relaxed(&newmeth->dispatch_status) & METHOD_SIG_LATEST_ONLY);
 
         // Combined trylock for both dispatch_status setting and max_world restoration
-        if ((should_set_dispatch_status || unconstrained_max) &&
-            jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
+        if (unconstrained_max && jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
             JL_LOCK(&world_counter_lock);
             if (jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
                 if (should_set_dispatch_status) {
                     jl_atomic_store_relaxed(&newmeth->dispatch_status, METHOD_SIG_LATEST_ONLY);
                 }
-                if (unconstrained_max) {
-                    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
-                }
+                jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
             }
             JL_UNLOCK(&world_counter_lock);
         }
@@ -1804,7 +1804,8 @@ static int need_copy_to_mi_cache(jl_svec_t *sparams, jl_method_instance_t *mi2,
         !jl_egal((jl_value_t*)sparams, (jl_value_t*)mi2->sparam_vals);
 }
 
-static int method_morespecific_recorded(jl_method_t *target_method, jl_method_t *start_method) JL_CANSAFEPOINT;
+struct ml_interferences;
+static int method_morespecific_recorded(struct ml_interferences *env, jl_method_t *target_method, jl_method_t *start_method) JL_CANSAFEPOINT;
 
 static void recache_method(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
@@ -1894,7 +1895,7 @@ static void recache_method(
             for (i = 0; i < l; i++) {
                 jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(matches, i);
                 // `definition` covers all of `compilationsig`, so it beats any method it is more specific than
-                if (matc->method == definition || method_morespecific_recorded(definition, matc->method))
+                if (matc->method == definition || method_morespecific_recorded(NULL, definition, matc->method))
                     continue;
                 if (matc->fully_covers) {
                     // another method covers all of `compilationsig`, so only `tt` can dispatch to `definition`
@@ -2137,13 +2138,15 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     struct matches_env *closure = container_of(closure0, struct matches_env, match);
     jl_method_t *oldmethod = oldentry->func.method;
     assert(oldentry != closure->newentry && "entry already added");
-    assert(jl_atomic_load_relaxed(&oldentry->min_world) <= jl_atomic_load_relaxed(&closure->newentry->min_world) && "old method cannot be newer than new method");
+    assert(jl_world_reaches(jl_atomic_load_relaxed(&oldentry->min_world), jl_atomic_load_relaxed(&jl_world_counter)) && "old method must already be visible on the spine");
     //assert(jl_atomic_load_relaxed(&oldentry->max_world) != jl_atomic_load_relaxed(&closure->newentry->min_world) && "method cannot be added at the same time as method deleted");
     assert((jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0));
     // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
     if (closure->match.issubty // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
         && jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
-        if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
+        if (closure->replaced == NULL ||
+            jl_world_ordered_before(jl_atomic_load_relaxed(&closure->replaced->min_world), jl_atomic_load_relaxed(&oldentry->min_world),
+                                    jl_atomic_load_relaxed(&jl_world_counter)))
             closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
     }
     if (closure->shadowed == NULL)
@@ -2311,7 +2314,9 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
     JL_LOCK(&replaced_mi->def.method->writelock);
     size_t replacedmaxworld = jl_atomic_load_relaxed(&replaced->max_world);
     if (replacedmaxworld == ~(size_t)0) {
-        assert(jl_atomic_load_relaxed(&replaced->min_world) - 1 <= max_world && "attempting to set illogical world constraints (probable race condition)");
+        assert((jl_world_reaches(jl_atomic_load_relaxed(&replaced->min_world), max_world) ||
+                max_world + 1 == jl_atomic_load_relaxed(&replaced->min_world)) &&
+               "attempting to set illogical world constraints (probable race condition)");
         jl_atomic_store_release(&replaced->max_world, max_world);
         // it will not be compiled for the worlds it was kept for
         jl_drop_deferred_source(replaced);
@@ -2319,9 +2324,8 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
         _invalidate_backedges(replaced_mi, replaced, max_world, depth + 1);
         // TODO: should we visit all forward edges now and delete ourself from all of those lists too?
     }
-    else {
-        assert(jl_atomic_load_relaxed(&replaced->max_world) <= max_world);
-    }
+    // else: already capped, either by an earlier event or because it only ever
+    // applied to another branch
     JL_UNLOCK(&replaced_mi->def.method->writelock);
 }
 
@@ -2688,7 +2692,7 @@ static void _typename_tag_contributor(jl_typename_t *tn, int explct, void *env0)
 struct _typename_check_contributor_env {
     jl_methtable_t *mt;
     size_t image; // the linkage blob whose dependencies bound the contributors
-    size_t min_world; // the world since which the contributors seen so far have all been active
+    size_t min_world; // the first world, from the point of view of `image`, with all of the contributors seen so far
     int clean;
 };
 
@@ -2710,8 +2714,7 @@ static void _typename_check_contributor(jl_typename_t *tn, int explct, void *env
             env->clean = 0;
             return;
         }
-        if (world > env->min_world)
-            env->min_world = world;
+        env->min_world = jl_world_join(env->min_world, world, jl_linkage_blob_dep_world(env->image, env->image));
     }
 }
 
@@ -2727,8 +2730,8 @@ static int32_t contributor_tag_for(jl_method_t *method) JL_NOTSAFEPOINT
 }
 
 // If every contributor to the typenames of `sig` in `mt` is the image at
-// linkage blob `image` or one of its dependencies, the world in which the
-// youngest of them was activated, else 0.
+// linkage blob `image` or one of its dependencies, the first world that has
+// all of them (see jl_world_join), else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT
 {
     if (image == (size_t)-1)
@@ -3104,6 +3107,9 @@ JL_DLLEXPORT void jl_disable_new_worlds(void) JL_CANSAFEPOINT
     JL_GC_POP();
 }
 
+// Whether any method was ever deleted; protected by world_counter_lock
+static int any_method_deleted = 0;
+
 JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
 {
     // The image being generated cannot carry a deletion: the method's own image
@@ -3120,20 +3126,22 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
     int enabled = jl_atomic_load_relaxed(&methodentry->max_world) == ~(size_t)0;
     if (enabled) {
         // Narrow the world age on the method to make it uncallable
-        size_t world = jl_atomic_load_relaxed(&jl_world_counter);
+        size_t new_world = jl_world_next_locked();
+        size_t world = new_world - 1;
         assert(method == methodentry->func.method);
         jl_atomic_store_relaxed(&method->dispatch_status, 0);
         jl_atomic_store_relaxed(&methodentry->max_world, world);
+        any_method_deleted = 1;
         jl_method_table_invalidate(method, world, methodentry);
         contributor_tag_method(mt, method, -1); // a deletion is a contributor of no image
-        jl_atomic_store_release(&jl_world_counter, world + 1);
+        jl_atomic_store_release(&jl_world_counter, new_world);
     }
     JL_UNLOCK(&world_counter_lock);
     if (!enabled)
         jl_errorf("Method of %s already disabled", jl_symbol_name(method->name));
 }
 
-static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
+static int has_key(jl_genericmemory_t *keys, jl_value_t *key) JL_NOTSAFEPOINT
 {
     for (size_t l = keys->length, i = 0; i < l; i++) {
         jl_value_t *k = jl_genericmemory_ptr_ref(keys, i);
@@ -3148,13 +3156,13 @@ static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
 // Check if m2 is in m1's interferences set, which means !morespecific(m1, m2)
 // for two methods that were at any point live in the same table at the same time
 // over some type-intersection
-static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
+static int method_in_interferences(jl_method_t *m2, jl_method_t *m1) JL_NOTSAFEPOINT
 {
     return has_key(jl_atomic_load_relaxed(&m1->interferences), (jl_value_t*)m2);
 }
 
 // Find the index of a method in the method match array
-static int find_method_in_matches(jl_array_t *t, jl_method_t *method)
+static int find_method_in_matches(jl_array_t *t, jl_method_t *method) JL_NOTSAFEPOINT
 {
     size_t len = jl_array_nrows(t);
     for (size_t i = 0; i < len; i++) {
@@ -3165,19 +3173,98 @@ static int find_method_in_matches(jl_array_t *t, jl_method_t *method)
     return -1;
 }
 
+// The interference sets that apply to the method matches `t` of one lookup.
+// The sets stored on the methods relate all methods that were ever on the spine
+// at the same time. A lookup on another branch may also see a method that was
+// deleted before some other match of it was added to the spine, so it computes
+// the sets for its own matches instead (`local`, parallel to `t`; see
+// ml_local_interferences).
+struct ml_interferences {
+    jl_array_t *t;
+    jl_array_t *local; // NULL to use the sets stored on the methods
+};
+
+static jl_genericmemory_t *ml_interferences_of(struct ml_interferences *env, jl_method_t *m JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (env != NULL && env->local != NULL) {
+        int idx = find_method_in_matches(env->t, m);
+        if (idx >= 0)
+            return (jl_genericmemory_t*)jl_array_ptr_ref(env->local, idx);
+    }
+    return jl_atomic_load_relaxed(&m->interferences);
+}
+
+// Like method_in_interferences, for this lookup
+static int ml_in_interferences(struct ml_interferences *env, jl_method_t *m2, jl_method_t *m1) JL_NOTSAFEPOINT
+{
+    return has_key(ml_interferences_of(env, m1), (jl_value_t*)m2);
+}
+
+// Whether `m` is known not to be strictly morespecific than any other match of
+// this lookup. METHOD_SIG_NO_LOSERS says so for the methods in the stored sets.
+static int ml_has_no_losers(struct ml_interferences *env, jl_method_t *m) JL_NOTSAFEPOINT
+{
+    return (env == NULL || env->local == NULL) && (jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_NO_LOSERS);
+}
+
+// Compute the interference sets among the methods of the matches `t` (see
+// struct ml_interferences). No two of them have equal signatures: replacing a
+// method is an error in a process that generates a package image, so there is no
+// image history in which that happened.
+static jl_array_t *ml_local_interferences(jl_array_t *t) JL_CANSAFEPOINT
+{
+    size_t i, j, len = jl_array_nrows(t);
+    jl_array_t *local = jl_alloc_vec_any(len);
+    jl_genericmemory_t *set = NULL;
+    JL_GC_PUSH2(&local, &set);
+    for (i = 0; i < len; i++)
+        jl_array_ptr_set(local, i, jl_an_empty_memory_any);
+    for (i = 0; i < len; i++) {
+        jl_method_t *mi = ((jl_method_match_t*)jl_array_ptr_ref(t, i))->method;
+        for (j = i + 1; j < len; j++) {
+            jl_method_t *mj = ((jl_method_match_t*)jl_array_ptr_ref(t, j))->method;
+            // the sets on the methods are incomplete, but not wrong
+            int not_ij = method_in_interferences(mj, mi); // !morespecific(mi, mj)
+            int not_ji = method_in_interferences(mi, mj); // !morespecific(mj, mi)
+            if (!not_ij && !not_ji) {
+                if (jl_has_empty_intersection(mi->sig, mj->sig))
+                    continue;
+                not_ij = !jl_type_morespecific(mi->sig, mj->sig);
+                not_ji = !jl_type_morespecific(mj->sig, mi->sig);
+            }
+            ssize_t idx;
+            size_t max;
+            if (not_ij) {
+                set = (jl_genericmemory_t*)jl_array_ptr_ref(local, i);
+                max = jl_idset_max(set);
+                set = jl_idset_put_key(set, (jl_value_t*)mj, &max, &idx);
+                jl_array_ptr_set(local, i, set);
+            }
+            if (not_ji) {
+                set = (jl_genericmemory_t*)jl_array_ptr_ref(local, j);
+                max = jl_idset_max(set);
+                set = jl_idset_put_key(set, (jl_value_t*)mi, &max, &idx);
+                jl_array_ptr_set(local, j, set);
+            }
+        }
+    }
+    JL_GC_POP();
+    return local;
+}
+
 // Whether `target_method` is morespecific than `start_method`, and has an type-intersection
-static int method_morespecific_recorded(jl_method_t *target_method, jl_method_t *start_method) JL_CANSAFEPOINT
+static int method_morespecific_recorded(struct ml_interferences *env, jl_method_t *target_method, jl_method_t *start_method) JL_CANSAFEPOINT
 {
     if (target_method == start_method)
         return 0;
-    int result = method_in_interferences(target_method, start_method) &&
-                 !method_in_interferences(start_method, target_method);
+    int result = ml_in_interferences(env, target_method, start_method) &&
+                 !ml_in_interferences(env, start_method, target_method);
     //// Expensive cross-check: the recorded relation must agree with ground truth
     //// for every intersecting pair.
     //assert(result == jl_method_morespecific(target_method, start_method) ||
     //       jl_has_empty_intersection(target_method->sig, start_method->sig) ||
     //       jl_has_empty_intersection(start_method->sig, target_method->sig));
-    assert(!result || !(jl_atomic_load_relaxed(&target_method->dispatch_status) & METHOD_SIG_NO_LOSERS));
+    assert(!result || !(ml_has_no_losers(env, target_method)));
     return result;
 }
 
@@ -3185,16 +3272,16 @@ static int method_morespecific_recorded(jl_method_t *target_method, jl_method_t 
 // strictly morespecific than `m` (a one-directional recorded edge), and
 // already finalized by the sort, so that a method still tangled in the cycle
 // being resolved cannot serve as a cover.
-static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arraylist_t *visited)
+static int admissible_cover(struct ml_interferences *env, jl_method_t *m, jl_method_t *m2, arraylist_t *visited)
 {
     if (m2 == NULL)
         return 0;
-    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+    if (ml_has_no_losers(env, m2))
         return 0; // not strictly morespecific than anything
-    int idx = find_method_in_matches(t, m2);
+    int idx = find_method_in_matches(env->t, m2);
     if (idx < 0)
         return 0;
-    if (method_in_interferences(m, m2))
+    if (ml_in_interferences(env, m, m2))
         return 0; // mutually ambiguous, so not a dominator
     if (visited->items[idx] != (void*)1)
         return 0; // not finalized yet (part of the same SCC cycle, handled by ambiguity later)
@@ -3240,11 +3327,11 @@ static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n) JL_C
 // itself: its own removal was subject to this same check against covers
 // finalized before it, so by induction a reported blocker exists at every
 // point it took over.
-static int check_blocker_transfer(jl_value_t *ti, jl_value_t *ti_S, jl_method_t *S, jl_method_t **covers, size_t ncovers) JL_CANSAFEPOINT
+static int check_blocker_transfer(struct ml_interferences *env, jl_value_t *ti, jl_value_t *ti_S, jl_method_t *S, jl_method_t **covers, size_t ncovers) JL_CANSAFEPOINT
 {
     size_t j;
     for (j = 0; j < ncovers; j++) {
-        if (method_morespecific_recorded(S, covers[j]))
+        if (method_morespecific_recorded(env, S, covers[j]))
             break;
     }
     if (j == ncovers)
@@ -3263,7 +3350,7 @@ static int check_blocker_transfer(jl_value_t *ti, jl_value_t *ti_S, jl_method_t 
         for (j = 0; j < ncovers; j++) {
             // a cover that S does not beat blocks S, whether it is strictly
             // morespecific than S or merely unordered with it
-            if (method_in_interferences(covers[j], S))
+            if (ml_in_interferences(env, covers[j], S))
                 arraylist_push(&blockers, (void*)covers[j]);
         }
         result = union_of_sigs_covers(region, (jl_method_t**)blockers.items, blockers.len);
@@ -3283,7 +3370,7 @@ static int check_blocker_transfer(jl_value_t *ti, jl_value_t *ti_S, jl_method_t 
 // selection requires beating every applicable match, the removal would turn
 // an ambiguous call into apparently a resolved one (test `AmbigNoBeatAll`).
 // Both obligations transfer to the covers under the same pointwise rule.
-static int check_dominance_transfer(jl_method_t *D, jl_value_t *ti, jl_method_t **covers, size_t ncovers, jl_array_t *t) JL_CANSAFEPOINT
+static int check_dominance_transfer(struct ml_interferences *env, jl_method_t *D, jl_value_t *ti, jl_method_t **covers, size_t ncovers) JL_CANSAFEPOINT
 {
     // First, the matches D was unordered with. Both members of such a pair
     // record each other, so D's own interference set is enough to enumerate
@@ -3294,19 +3381,19 @@ static int check_dominance_transfer(jl_method_t *D, jl_value_t *ti, jl_method_t 
     // exempt from that scan -- notably when S is the minmax method, which the
     // sort never visits -- leaving this check as the only witness of the pair
     // when D's only cover is a match that S beats (test `AmbigMinmaxPartner`))
-    jl_genericmemory_t *interferences = jl_atomic_load_relaxed(&D->interferences);
+    jl_genericmemory_t *interferences = ml_interferences_of(env, D);
     JL_GC_PUSH1(&interferences);
     for (size_t i = 0; i < interferences->length; i++) {
         jl_method_t *S = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
         if (S == NULL)
             continue;
-        if (!method_in_interferences(D, S))
+        if (!ml_in_interferences(env, D, S))
             continue; // S is morespecific than D, so D was not blocking it
-        int idx = find_method_in_matches(t, S);
+        int idx = find_method_in_matches(env->t, S);
         if (idx < 0)
             continue;
-        jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(t, idx);
-        if (!check_blocker_transfer(ti, (jl_value_t*)matc->spec_types, S, covers, ncovers)) {
+        jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(env->t, idx);
+        if (!check_blocker_transfer(env, ti, (jl_value_t*)matc->spec_types, S, covers, ncovers)) {
             JL_GC_POP();
             return 0;
         }
@@ -3318,21 +3405,21 @@ static int check_dominance_transfer(jl_method_t *D, jl_value_t *ti, jl_method_t 
     // If D is not strictly morespecific than anything it intersects
     // (METHOD_SIG_NO_LOSERS), it was beating nobody and there is nothing more to
     // transfer: the removal is silent (as a fast-path).
-    if (jl_atomic_load_relaxed(&D->dispatch_status) & METHOD_SIG_NO_LOSERS)
+    if (ml_has_no_losers(env, D))
         return 1;
-    size_t len = jl_array_nrows(t);
+    size_t len = jl_array_nrows(env->t);
     for (size_t i = 0; i < len; i++) {
-        jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(t, i);
+        jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(env->t, i);
         jl_method_t *S = matc->method;
         if (S == D)
             continue;
         // An S that beats nothing can never strictly beat a cover, so its
         // blocking transfers automatically (as a fast-path)
-        if (jl_atomic_load_relaxed(&S->dispatch_status) & METHOD_SIG_NO_LOSERS)
+        if (ml_has_no_losers(env, S))
             continue;
-        if (!method_morespecific_recorded(D, S))
+        if (!method_morespecific_recorded(env, D, S))
             continue;
-        if (!check_blocker_transfer(ti, (jl_value_t*)matc->spec_types, S, covers, ncovers))
+        if (!check_blocker_transfer(env, ti, (jl_value_t*)matc->spec_types, S, covers, ncovers))
             return 0;
     }
     return 1;
@@ -3348,7 +3435,7 @@ static int check_dominance_transfer(jl_method_t *D, jl_value_t *ti, jl_method_t 
 // ambiguity-reporting consumers still see it.
 //
 // The return value certifies whether to drop m from the reported matches.
-static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t *t, arraylist_t *visited, jl_method_t *minmaxm, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
+static int check_interferences_covers(struct ml_interferences *env, jl_method_t *m, jl_value_t *ti, arraylist_t *visited, jl_method_t *minmaxm, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
 {
     // Outcome of the cover analysis for one match `m` over its region `ti`, in
     // increasing strength -- each step of the analysis only ever raises it:
@@ -3367,7 +3454,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     // and is pre-finalized, so whenever it strictly beats `m` it is an admissible cover:
     // probe it directly before scanning the interference set in storage order.
     int probed_minmax = 0;
-    if (minmaxm != NULL && method_morespecific_recorded(minmaxm, m) &&
+    if (minmaxm != NULL && method_morespecific_recorded(env, minmaxm, m) &&
         jl_subtype(ti, (jl_value_t*)minmaxm->sig)) {
         probed_minmax = 1;
         // m can never win dispatch here.
@@ -3375,7 +3462,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
         // a specificity cycle may lead back from a cover to a method that only
         // m beat, or m may be the last match blocking another one, and either
         // way the apparent ambiguity is real.
-        if (prove_transfer && !check_dominance_transfer(m, ti, &minmaxm, 1, t))
+        if (prove_transfer && !check_dominance_transfer(env, m, ti, &minmaxm, 1))
             status = COVER_AMBIGUOUS;
         else
             return 1; // COVER_CERTIFIED
@@ -3387,18 +3474,18 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     // above.)
     arraylist_t covers;
     arraylist_new(&covers, 0);
-    jl_genericmemory_t *interferences = jl_atomic_load_relaxed(&m->interferences);
+    jl_genericmemory_t *interferences = ml_interferences_of(env, m);
     JL_GC_PUSH1(&interferences);
     for (size_t i = 0; status != COVER_CERTIFIED && i < interferences->length; i++) {
         jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
-        if (!admissible_cover(m, m2, t, visited))
+        if (!admissible_cover(env, m, m2, visited))
             continue;
         arraylist_push(&covers, (void*)m2);
         if (probed_minmax && m2 == minmaxm)
             continue; // its transfer already failed above
         if (!jl_subtype(ti, (jl_value_t*)m2->sig))
             continue;
-        status = (prove_transfer && !check_dominance_transfer(m, ti, &m2, 1, t)) ?
+        status = (prove_transfer && !check_dominance_transfer(env, m, ti, &m2, 1)) ?
                  COVER_AMBIGUOUS : COVER_CERTIFIED;
     }
     JL_GC_POP();
@@ -3411,7 +3498,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     if (status != COVER_CERTIFIED && covers.len > 1 &&
         union_of_sigs_covers(ti, (jl_method_t**)covers.items, covers.len)) {
         status = (prove_transfer &&
-                  !check_dominance_transfer(m, ti, (jl_method_t**)covers.items, covers.len, t)) ?
+                  !check_dominance_transfer(env, m, ti, (jl_method_t**)covers.items, covers.len)) ?
                  COVER_AMBIGUOUS : COVER_CERTIFIED;
     }
     arraylist_free(&covers);
@@ -3427,25 +3514,25 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     return status == COVER_CERTIFIED;
 }
 
-static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
+static int check_fully_ambiguous(struct ml_interferences *env, jl_method_t *m, jl_value_t *ti, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
 {
     if (include_ambiguous && *has_ambiguity)
         return 0; // this can only compute *has_ambiguity, which is already known
     int result = 0;
     jl_value_t *region = NULL;
-    jl_genericmemory_t *interferences = jl_atomic_load_relaxed(&m->interferences);
+    jl_genericmemory_t *interferences = ml_interferences_of(env, m);
     JL_GC_PUSH2(&interferences, &region);
     for (size_t i = 0; i < interferences->length; i++) {
         jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
         if (m2 == NULL)
             continue;
-        int idx = find_method_in_matches(t, m2);
+        int idx = find_method_in_matches(env->t, m2);
         if (idx < 0)
             continue;
-        if (!method_in_interferences(m, m2))
+        if (!ml_in_interferences(env, m, m2))
             continue;
         if (!*has_ambiguity) {
-            jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(t, idx);
+            jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(env->t, idx);
             // A match's region can lose a constraint its signature imposes
             // (the diagonal `T` of `(::Type{T}, ::T) where T`), so intersect
             // both regions with both signatures to try to eliminate the
@@ -3693,6 +3780,67 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     return env.invalidated;
 }
 
+struct deleted_env {
+    struct typemap_intersection_env match;
+    size_t world; // primary world of the new method
+    jl_array_t *deleted;
+};
+
+// Whether some world sees both the new method and the one of the entry `ml`,
+// although the latter was deleted. That is the case unless it was defined in this
+// session, or its deletion is part of the new method's history.
+static int deleted_entry_filter(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0) JL_NOTSAFEPOINT
+{
+    struct deleted_env *closure = container_of(closure0, struct deleted_env, match);
+    size_t max_world = jl_atomic_load_relaxed(&ml->max_world);
+    return max_world != ~(size_t)0 && !jl_world_reaches(max_world + 1, closure->world) &&
+        !jl_world_in_session(jl_atomic_load_relaxed(&ml->min_world));
+}
+
+static int get_deleted_visitor(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0) JL_CANSAFEPOINT
+{
+    struct deleted_env *closure = container_of(closure0, struct deleted_env, match);
+    if (closure->deleted == NULL)
+        closure->deleted = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(closure->deleted, oldentry->func.value);
+    return 1;
+}
+
+// Compare `method`, which is from an image that is being loaded, with the methods
+// that were deleted before that. They have no effect on the spine, but another
+// image may see both of them, so that they limit where the results of lookups on
+// the spine hold. Adds those that `method` is not more specific than to its
+// interference set, whose number of entries is `*interferences_max`.
+static void add_deleted_interferences(jl_methtable_t *mt, jl_method_t *method, jl_genericmemory_t **interferences, size_t *interferences_max) JL_CANSAFEPOINT
+{
+    if (!any_method_deleted)
+        return;
+    jl_value_t *type = method->sig;
+    struct deleted_env env = {{get_deleted_visitor, type, sig_vararg_type(type), /* .search_bottom = */ 0,
+            /* .min_valid = */ 1, /* .max_valid = */ jl_atomic_load_relaxed(&jl_world_counter),
+            /* .ti = */ NULL, /* .env = */ NULL, /* .issubty = */ 0,
+            /* .emptiness_only = */ 1, /* .entry_filter = */ deleted_entry_filter},
+        /* .world = */ jl_atomic_load_relaxed(&method->primary_world),
+        /* .deleted = */ NULL};
+    JL_GC_PUSH3(&env.match.env, &env.match.ti, &env.deleted);
+    jl_typemap_intersection_visitor(jl_atomic_load_relaxed(&mt->defs), 0, &env.match);
+    for (size_t i = 0; env.deleted && i < jl_array_nrows(env.deleted); i++) {
+        jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(env.deleted, i);
+        if (jl_type_morespecific(type, m->sig))
+            continue;
+        ssize_t idx;
+        if (!has_key(*interferences, (jl_value_t*)m))
+            *interferences = jl_idset_put_key(*interferences, (jl_value_t*)m, interferences_max, &idx);
+        jl_genericmemory_t *m_interferences = jl_atomic_load_relaxed(&m->interferences);
+        if (!jl_type_morespecific(m->sig, type) && !has_key(m_interferences, (jl_value_t*)method)) {
+            size_t m_max = jl_idset_max(m_interferences);
+            m_interferences = jl_idset_put_key(m_interferences, (jl_value_t*)method, &m_max, &idx);
+            jl_gc_write_atomic(m, m->interferences, jl_genericmemory_t, m_interferences, release);
+        }
+    }
+    JL_GC_POP();
+}
+
 void jl_method_table_activate(jl_method_t *method)
 {
     jl_method_table_activate_with_record(method, NULL, (size_t)-1, NULL);
@@ -3715,9 +3863,15 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     jl_value_t *oldvalue = NULL;
     jl_array_t *oldmi = NULL;
     size_t world = jl_atomic_load_relaxed(&method->primary_world);
-    assert(world == jl_atomic_load_relaxed(&jl_world_counter) + 1); // min-world
+    // The method becomes visible on the spine right after `max_world`: either
+    // it is itself the next spine event, or it belongs to an image that the
+    // spine is about to merge. In both cases the caller holds world_counter_lock
+    // and advances the counter afterwards. What the method affects is thus
+    // determined by the current end of the spine and not by `world`, whose own
+    // history does not include definitions made in this session.
+    size_t max_world = jl_atomic_load_relaxed(&jl_world_counter);
+    assert(world == max_world + 1 || jl_world_image_final(world) != 0);
     assert((jl_atomic_load_relaxed(&method->dispatch_status) & METHOD_SIG_LATEST_WHICH) == 0);
-    size_t max_world = world - 1;
     jl_value_t *loctag = NULL;  // debug info for invalidation
     jl_value_t *isect = NULL;
     jl_value_t *isect2 = NULL;
@@ -3877,6 +4031,9 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
         interferences = activate_against_methods(&env, method, type, d, n, morespec, ambigs, rn, interferences, oldmi, newrecord);
     }
 
+    if (world != max_world + 1)
+        add_deleted_interferences(mt, method, &interferences, &env.interferences_max);
+
     // the method joins the contributors of its typenames as it is activated
     contributor_tag_method(mt, method, contributor_tag_for(method));
     jl_methcache_t *mc = jl_method_table->cache;
@@ -3924,7 +4081,7 @@ JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method
     JL_LOCK(&world_counter_lock);
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
         jl_error("Method changes have been disabled via a call to disable_new_worlds.");
-    size_t world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
+    size_t world = jl_world_next_locked();
     jl_atomic_store_relaxed(&method->primary_world, world);
     jl_method_table_activate(method);
     jl_atomic_store_release(&jl_world_counter, world);
@@ -4057,8 +4214,7 @@ STATIC_INLINE jl_value_t *_jl_rettype_inferred(jl_value_t *owner, jl_method_inst
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst) {
-        if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
-            max_world <= jl_atomic_load_relaxed(&codeinst->max_world) &&
+        if (jl_world_range_in_range(min_world, max_world, jl_atomic_load_relaxed(&codeinst->min_world), jl_atomic_load_relaxed(&codeinst->max_world)) &&
             jl_egal(codeinst->owner, owner)) {
 
             jl_value_t *code = jl_atomic_load_relaxed(&codeinst->inferred);
@@ -4088,7 +4244,7 @@ STATIC_INLINE jl_callptr_t jl_method_compiled_callptr(jl_method_instance_t *mi, 
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (codeinst->owner != jl_nothing)
             continue;
-        if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
+        if (jl_world_in_range(world, jl_atomic_load_relaxed(&codeinst->min_world), jl_atomic_load_relaxed(&codeinst->max_world))) {
             jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
             if (!invoke)
                 continue;
@@ -4327,7 +4483,7 @@ static jl_code_instance_t *copy_to_mi_cache(jl_method_instance_t *mi JL_PROPAGAT
     jl_code_instance_t *codeinst = jl_get_method_uninferred(
             mi, codeinst2->rettype,
             jl_atomic_load_relaxed(&codeinst2->min_world),
-            max_world2 < current_world ? max_world2 : current_world,
+            max_world2 == ~(size_t)0 ? current_world : max_world2,
             jl_atomic_load_relaxed(&codeinst2->debuginfo),
             copy_edge);
     JL_GC_POP();
@@ -5013,8 +5169,8 @@ jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, j
         return jl_invoke(F, args, nargs, (jl_method_instance_t*)target);
     assert(jl_is_code_instance(target));
     jl_code_instance_t *codeinst = (jl_code_instance_t*)target;
-    assert(jl_atomic_load_relaxed(&codeinst->min_world) <= jl_current_task->world_age &&
-           jl_current_task->world_age <= jl_atomic_load_relaxed(&codeinst->max_world));
+    assert(jl_world_in_range(jl_current_task->world_age, jl_atomic_load_relaxed(&codeinst->min_world),
+                             jl_atomic_load_relaxed(&codeinst->max_world)));
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
     if (!invoke) {
         jl_compile_codeinst(codeinst);
@@ -5240,7 +5396,7 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
             entry = jl_atomic_load_relaxed(&call_cache[cache_idx[_i]]); \
             if (entry && nargs == jl_svec_len(entry->sig->parameters) && \
                 sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) && \
-                world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) { \
+                jl_world_in_range(world, jl_atomic_load_relaxed(&entry->min_world), jl_atomic_load_relaxed(&entry->max_world))) { \
                 goto have_entry; \
             } \
         } while (0);
@@ -5328,8 +5484,8 @@ jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t n
                 break;
         }
         jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_svecref(site, 0);
-        if (j == nargs && world >= jl_atomic_load_relaxed(&entry->min_world) &&
-                world <= jl_atomic_load_relaxed(&entry->max_world)) {
+        if (j == nargs && jl_world_in_range(world, jl_atomic_load_relaxed(&entry->min_world),
+                                            jl_atomic_load_relaxed(&entry->max_world))) {
             jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
             // owned by its method, not by `site`, which another thread may replace
             JL_GC_PROMISE_ROOTED(mfunc);
@@ -5542,6 +5698,7 @@ struct ml_matches_env {
     struct typemap_intersection_env match;
     int intersections;
     size_t world;
+    int on_spine; // whether `world` is on the spine, which the stored interference sets describe
     int lim;
     int include_ambiguous;
     // results:
@@ -5577,27 +5734,30 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
     // excluding it from the results is valid for the full span.
     size_t min_world = jl_atomic_load_relaxed(&ml->min_world);
     size_t max_world = jl_atomic_load_relaxed(&ml->max_world);
-    if (closure->world < min_world) {
-        // exclude method table entries that are part of a later world
-        if (closure->match.max_valid >= min_world)
-            closure->match.max_valid = min_world - 1;
+    if (!jl_world_reaches(min_world, closure->world)) {
+        // exclude method table entries that are part of a later or unrelated world
+        closure->match.max_valid = jl_world_meet(closure->match.max_valid,
+            jl_world_cap_before(min_world, closure->world), closure->world);
         return 1;
     }
-    else if (closure->world > max_world) {
-        // exclude method table entries that have been replaced in the current world
-        if (closure->match.min_valid <= max_world)
-            closure->match.min_valid = max_world + 1;
-        return 1;
+    if (max_world != ~(size_t)0) {
+        if (jl_world_reaches(max_world + 1, closure->world)) {
+            // exclude method table entries that have been replaced in the current world
+            closure->match.min_valid = jl_world_join(closure->match.min_valid, max_world + 1, closure->world);
+            return 1;
+        }
+        closure->match.max_valid = jl_world_meet(closure->match.max_valid,
+            jl_world_cap_before(max_world + 1, closure->world), closure->world);
     }
     // Every entry possibly matched here may affect the final answer,
     // whether directly or through ambiguity. Whether it affects the answer can be tricky to compute,
-    // and unlikely to be profitable to be exact, so just use the range of every method intersected.
-    if (closure->match.min_valid < min_world)
-        closure->match.min_valid = min_world;
-    if (closure->match.max_valid > max_world)
-        closure->match.max_valid = max_world;
+    // and unlikely to be profitable to be exact, so just require every method intersected to be visible.
+    closure->match.min_valid = jl_world_join(closure->match.min_valid, min_world, closure->world);
     jl_method_t *meth = ml->func.method;
-    int only = jl_atomic_load_relaxed(&meth->interferences)->length == 0;
+    // An empty set promises that every method on the spine that intersects this one
+    // is less specific, but another branch may still see a method that was deleted
+    // on the spine.
+    int only = closure->on_spine && jl_atomic_load_relaxed(&meth->interferences)->length == 0;
     if (closure->lim >= 0 && only) {
         if (closure->lim == 0) {
             closure->t = jl_an_empty_vec_any;
@@ -5635,7 +5795,7 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
 // intersection with but is not partly ambiguous with (ambiguity is not transitive, since morespecific is not transitive).
 // Implements Tarjan's SCC (strongly connected components) algorithm, simplified to remove the count variable
 // Inputs:
-//  * `t`: the array of vertexes (method matches)
+//  * `env`: the array of vertexes (method matches) `env->t`, and the edges between them
 //  * `idx`: the next vertex to add to the output
 //  * `visited`: the state of the algorithm for each vertex in `t`: either 1 if we visited it already or 1+depth if we are visiting it now
 //  * `stack`: the state of the algorithm for the current vertex (up to length equal to `t`): the list of all vertexes currently in the depth-first path or in the current SCC
@@ -5670,8 +5830,9 @@ typedef struct {
 //  * -1: too many matches for lim, other outputs are undefined
 //  *  0: the child(ren) have been added to the output
 //  * 1+: the children are part of this SCC (up to this depth)
-static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, arraylist_t *stack, arraylist_t *result, int lim, int include_ambiguous, jl_method_t *minmaxm, int *has_ambiguity) JL_CANSAFEPOINT
+static int sort_mlmatches(struct ml_interferences *env, size_t idx, arraylist_t *visited, arraylist_t *stack, arraylist_t *result, int lim, int include_ambiguous, jl_method_t *minmaxm, int *has_ambiguity) JL_CANSAFEPOINT
 {
+    jl_array_t *t = env->t;
     // Use arraylist_t for explicit stack of processing frames
     arraylist_t frame_stack;
     arraylist_new(&frame_stack, 0);
@@ -5713,7 +5874,7 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
                 current->m = current->matc->method;
                 current->ti = (jl_value_t*)current->matc->spec_types;
                 current->cycle = current->depth;
-                current->interference_count = jl_atomic_load_relaxed(&current->m->interferences)->length;
+                current->interference_count = ml_interferences_of(env, current->m)->length;
                 current->interference_index = 0;
                 current->state = STATE_PROCESSING_INTERFERENCES;
                 break;
@@ -5734,13 +5895,13 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 
                 // Process interferences iteratively.
                 while (current->interference_index < current->interference_count) {
-                    jl_genericmemory_t *interferences = jl_atomic_load_relaxed(&current->m->interferences);
+                    jl_genericmemory_t *interferences = ml_interferences_of(env, current->m);
                     jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, current->interference_index);
                     current->interference_index++;
 
                     if (m2 == NULL)
                         continue;
-                    if (jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_NO_LOSERS)
+                    if (ml_has_no_losers(env, m2))
                         continue; // not strictly morespecific than anything
 
                     int childidx = find_method_in_matches(t, m2);
@@ -5752,7 +5913,7 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
                         continue; // already handled
                     if (child_cycle != 0 && child_cycle - 1 >= current->cycle)
                         continue; // already part of this cycle
-                    if (method_in_interferences(current->m, m2))
+                    if (ml_in_interferences(env, current->m, m2))
                         continue;
 
                     // m2 is morespecific, so attempt to visit it first
@@ -5792,10 +5953,10 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
             case STATE_CHECK_COVERS: {
                 // There is some probability that this method is already fully covered
                 // now, and we can delete this vertex now without anyone noticing.
-               if (check_interferences_covers(current->m, current->ti, t, visited, minmaxm, include_ambiguous, has_ambiguity)) {
+               if (check_interferences_covers(env, current->m, current->ti, visited, minmaxm, include_ambiguous, has_ambiguity)) {
                     visited->items[current->idx] = (void*)1;
                 }
-                else if (check_fully_ambiguous(current->m, current->ti, t, include_ambiguous, has_ambiguity)) {
+                else if (check_fully_ambiguous(env, current->m, current->ti, include_ambiguous, has_ambiguity)) {
                     visited->items[current->idx] = (void*)1;
                 }
 
@@ -5876,14 +6037,14 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 }
 
 
-// Sort the intersecting matches in `t` (a Vector{Any} of MethodMatch, as
+// Sort the intersecting matches in `env->t` (a Vector{Any} of MethodMatch, as
 // collected for a single query type) into dispatch order, removing every match
 // that can never be the dispatch target over its intersection with the query
 // (being fully covered by more specific methods). When `approximate_ambig`
 // is set, the caller does not need *has_ambiguity computed accurately and it
 // is pessimistically set to 1 without attempting to prove otherwise.
-// Returns the new length of `t`, or -1 if `lim` was exceeded (in which case
-// the contents of `t` are left in an unspecified state).
+// Returns the new length of that array, or -1 if `lim` was exceeded (in which case
+// its contents are left in an unspecified state).
 //
 // Dispatch selects a match only when it is morespecific than every other
 // applicable match, so a call is ambiguous whenever no match beats all the
@@ -5895,8 +6056,9 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 // and include_ambiguous is set -- dominance alone therefore justifies removing
 // it from the selection answer, while `sort_method_matches` separately keeps
 // enough blockers to witness each ambiguity it reports.
-static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous, int approximate_ambig, int *has_ambiguity_out) JL_CANSAFEPOINT
+static ssize_t sort_method_matches(struct ml_interferences *env, int lim, int include_ambiguous, int approximate_ambig, int *has_ambiguity_out) JL_CANSAFEPOINT
 {
+    jl_array_t *t = env->t;
     int has_ambiguity = 0;
     size_t i, j, len = jl_array_nrows(t);
     size_t len_in = len;
@@ -5927,7 +6089,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
                 // strictly morespecific than every method it intersects
                 // meaning it is already proven to be the `minmax` choice
                 // without exploring the list any further.
-                if (jl_atomic_load_relaxed(&m->interferences)->length == 0) {
+                if (ml_interferences_of(env, m)->length == 0) {
                     minmax = matc;
                     minmax_idx = i;
                     minmax_dominates = 1;
@@ -5939,7 +6101,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
                     jl_method_match_t *matc2 = (jl_method_match_t*)jl_array_ptr_ref(t, j);
                     if (matc2->fully_covers) {
                         jl_method_t *m2 = matc2->method;
-                        if (!method_morespecific_recorded(m, m2))
+                        if (!method_morespecific_recorded(env, m, m2))
                             break;
                     }
                 }
@@ -5968,7 +6130,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
                 jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(t, i);
                 if (!matc->fully_covers) {
                     jl_method_t *m = matc->method;
-                    if (minmaxm != NULL && method_morespecific_recorded(minmaxm, m))
+                    if (minmaxm != NULL && method_morespecific_recorded(env, minmaxm, m))
                         continue; // minmax dominates this match too
                     all_subtypes = 0;
                     break;
@@ -6025,7 +6187,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
             has_ambiguity = 1;
         for (i = 0; i < len; i++) {
             assert(visited.items[i] == (void*)0 || visited.items[i] == (void*)1);
-            int child_cycle = sort_mlmatches(t, i, &visited, &stack, &result, lim == -1 || minmax == NULL ? lim : lim - 1, include_ambiguous, minmaxm, &has_ambiguity);
+            int child_cycle = sort_mlmatches(env, i, &visited, &stack, &result, lim == -1 || minmax == NULL ? lim : lim - 1, include_ambiguous, minmaxm, &has_ambiguity);
             if (child_cycle == -1) {
                 arraylist_free(&visited);
                 arraylist_free(&stack);
@@ -6086,7 +6248,8 @@ JL_DLLEXPORT int jl_sort_method_matches(jl_array_t *t, int include_ambiguous) JL
 {
     JL_TYPECHK(sort_method_matches, array_any, (jl_value_t*)t);
     int has_ambiguity = 0;
-    ssize_t sorted = sort_method_matches(t, -1, include_ambiguous, 0, &has_ambiguity);
+    struct ml_interferences interf = { t, NULL }; // the caller looks these up at the latest world
+    ssize_t sorted = sort_method_matches(&interf, -1, include_ambiguous, 0, &has_ambiguity);
     assert(sorted != -1); (void)sorted; // lim == -1 cannot be exceeded
     return has_ambiguity;
 }
@@ -6106,8 +6269,8 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                               size_t *min_valid, size_t *max_valid, int *ambig)
 {
     size_t current_world = jl_atomic_load_acquire(&jl_world_counter);
-    if (world > current_world)
-        return jl_nothing; // the future is not enumerable
+    if (jl_world_reaches(current_world + 1, world))
+        return jl_nothing; // the future is not enumerable (but other branches are)
     JL_TIMING(METHOD_MATCH, METHOD_MATCH);
     int has_ambiguity = 0;
     jl_value_t *unw = jl_unwrap_unionall((jl_value_t*)type);
@@ -6133,6 +6296,7 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
         /* inputs */
         intersections,
         world,
+        jl_world_on_spine(world),
         lim,
         include_ambiguous,
 
@@ -6143,8 +6307,8 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
         /* .matc = */ NULL
     };
     struct jl_typemap_assoc search = {(jl_value_t*)type, world, jl_emptysvec};
-    jl_value_t *isect2 = NULL;
-    JL_GC_PUSH6(&env.t, &env.matc, &env.match.env, &search.env, &env.match.ti, &isect2);
+    struct ml_interferences interf = { NULL, NULL };
+    JL_GC_PUSH6(&env.t, &env.matc, &env.match.env, &search.env, &env.match.ti, &interf.local);
 
     if (mc) {
         // first check the cache, for a dispatch tuple
@@ -6183,10 +6347,8 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
                         env.match.env, meth, 1);
                     env.t = (jl_value_t*)jl_alloc_vec_any(1);
                     jl_array_ptr_set(env.t, 0, env.matc);
-                    if (*min_valid < min_world)
-                        *min_valid = min_world;
-                    if (*max_valid > max_world)
-                        *max_valid = max_world;
+                    *min_valid = jl_world_join(*min_valid, min_world, world);
+                    *max_valid = jl_world_meet(*max_valid, max_world, world);
                     JL_GC_POP();
                     return env.t;
                 }
@@ -6212,7 +6374,10 @@ static jl_value_t *ml_matches(jl_methtable_t *mt, jl_methcache_t *mc,
     // these and apply specificity to determine a list of dispatch-possible call targets
     size_t len;
     {
-        ssize_t sorted = sort_method_matches((jl_array_t*)env.t, lim, include_ambiguous, ambig == NULL, &has_ambiguity);
+        interf.t = (jl_array_t*)env.t;
+        if (!env.on_spine && jl_array_nrows(interf.t) > 1)
+            interf.local = ml_local_interferences(interf.t);
+        ssize_t sorted = sort_method_matches(&interf, lim, include_ambiguous, ambig == NULL, &has_ambiguity);
         if (sorted == -1) {
             JL_GC_POP();
             return jl_nothing;
@@ -6367,12 +6532,12 @@ JL_DLLEXPORT void jl_drop_all_caches(void)
     JL_LOCK(&world_counter_lock);
 
     // Get current world age - we'll invalidate everything at this world
-    size_t current_world = jl_atomic_load_relaxed(&jl_world_counter);
+    size_t new_world = jl_world_next_locked();
+    size_t current_world = new_world - 1;
 
     invalidate_all_caches(jl_method_table, current_world);
 
     // Increment world age - this forces all subsequent compilation to happen in the new world
-    size_t new_world = current_world + 1;
     jl_atomic_store_release(&jl_world_counter, new_world);
 
     JL_UNLOCK(&world_counter_lock);

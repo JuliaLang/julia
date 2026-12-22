@@ -161,19 +161,19 @@ mutable struct LocalInferenceProof
         # Inference states cap their range at the current world counter, and exact-world
         # local-cache reuse relies on that cap to keep an unregistered proof from
         # claiming validity in a future world.
-        @assert first(valid_worlds) <= last(valid_worlds) <= get_world_counter()
+        @assert !isempty(valid_worlds)
+        @assert !world_reaches(get_world_counter() + UInt(1), last(valid_worlds))
         for edge in edges
             edge_worlds = if edge isa LocalInferenceProof
                 edge.valid_worlds
-            elseif edge isa CodeInstance && edge.min_world <= edge.max_world
+            elseif edge isa CodeInstance && !isempty(WorldRange(edge.min_world, edge.max_world))
                 # Skip a provisional CI (`min_world > max_world`); an SCC fills it
                 # before any proof containing it can escape.
                 WorldRange(edge.min_world, edge.max_world)
             else
                 continue
             end
-            @assert (first(edge_worlds) <= first(valid_worlds) &&
-                last(valid_worlds) <= last(edge_worlds))
+            @assert issubset(valid_worlds, edge_worlds)
         end
         return new(valid_worlds, edges)
     end
@@ -203,7 +203,7 @@ struct LocalInferenceResult <: InferredCallResult
         if proof isa CodeInstance
             @assert proof.def === result.linfo "CodeInstance proof does not match InferenceResult"
         else
-            @assert first(proof.valid_worlds) <= last(proof.valid_worlds)
+            @assert !isempty(proof.valid_worlds)
         end
         return new(result, proof)
     end
@@ -565,8 +565,9 @@ function NativeInterpreter(world::UInt = get_world_counter();
         world = curr_max_world
     end
     # If they didn't pass typemax(UInt) but passed something more subtly
-    # incorrect, fail out loudly.
-    @assert world <= curr_max_world
+    # incorrect, fail out loudly. (Any world that already exists is fine, including
+    # those of package images, which need not be on the spine.)
+    @assert !world_reaches(curr_max_world + UInt(1), world)
     method_table = CachedMethodTable(InternalMethodTable(world))
     inf_cache = InferenceCache() # Initially empty cache
     return NativeInterpreter(world, method_table, inf_cache, codegen, inf_params, opt_params)

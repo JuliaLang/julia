@@ -63,7 +63,7 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition__(jl_binding_t *b
     // resolution if necessary.
     while (is_some_partition(gap->replace)) {
         size_t replace_min_world = jl_atomic_load_relaxed(&gap->replace->min_world);
-        if (world >= replace_min_world)
+        if (jl_world_reaches(replace_min_world, world))
             break;
         gap->insert = &gap->replace->next;
         gap->max_world = replace_min_world - 1;
@@ -72,7 +72,8 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition__(jl_binding_t *b
         // `gap->replace` becomes that binding (not a partition) at end-of-chain.
         gap->replace = jl_atomic_load_relaxed(gap->insert);
     }
-    if (is_some_partition(gap->replace) && world <= jl_atomic_load_relaxed(&gap->replace->max_world)) {
+    if (is_some_partition(gap->replace) &&
+        jl_world_in_lifetime(world, jl_atomic_load_relaxed(&gap->replace->min_world), jl_atomic_load_relaxed(&gap->replace->max_world))) {
         return gap->replace;
     }
     gap->min_world = is_some_partition(gap->replace) ? jl_atomic_load_relaxed(&gap->replace->max_world) + 1 : 0;
@@ -131,13 +132,26 @@ size_t jl_carried_binding_flags(jl_binding_partition_t *bpart) JL_NOTSAFEPOINT
     return flags;
 }
 
-static size_t WORLDMAX(size_t a, size_t b) { return a > b ? a : b; }
-static size_t WORLDMIN(size_t a, size_t b) { return a > b ? b : a; }
-
-static void update_implicit_resolution(struct implicit_search_resolution *to_update, struct implicit_search_resolution resolution)
+// Narrow the range [min_world, max_world] of an implicit resolution at `world`
+// to where another fact holds as well, which is so from the event `start` until
+// the event `end + 1`. Both events may belong to an image that `world` merged,
+// or, in the case of `end + 1`, to one that it does not see.
+static void resolution_starts_at(size_t *min_world, size_t start, size_t world) JL_NOTSAFEPOINT
 {
-    to_update->min_world = WORLDMAX(to_update->min_world, resolution.min_world);
-    to_update->max_world = WORLDMIN(to_update->max_world, resolution.max_world);
+    *min_world = jl_world_join(*min_world, start, world);
+}
+static void resolution_ends_at(size_t *max_world, size_t end, size_t world) JL_NOTSAFEPOINT
+{
+    if (jl_world_on_spine(world)) // events on the spine are ordered as integers
+        *max_world = *max_world < end ? *max_world : end;
+    else if (end != ~(size_t)0)
+        *max_world = jl_world_meet(*max_world, jl_world_cap_before(end + 1, world), world);
+}
+
+static void update_implicit_resolution(struct implicit_search_resolution *to_update, struct implicit_search_resolution resolution, size_t world)
+{
+    resolution_starts_at(&to_update->min_world, resolution.min_world, world);
+    resolution_ends_at(&to_update->max_world, resolution.max_world, world);
     to_update->saw_cycle |= resolution.saw_cycle;
     to_update->should_be_reexported |= resolution.should_be_reexported;
     if (resolution.ultimate_kind == PARTITION_FAKE_KIND_CYCLE) {
@@ -275,8 +289,14 @@ retry:
 }
 
 // find a binding from a module's `usings` list
+//
+// Implicit partitions in `b->partitions` are a cache of these resolutions for
+// worlds on the spine. For any other world, `trust_cache` must be 0 (see
+// jl_implicit_partition_off_spine).
 static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, modstack_t *st, size_t world, int trust_cache) JL_CANSAFEPOINT
 {
+    int on_spine = jl_world_on_spine(world);
+    assert(on_spine || !trust_cache);
     // First check if we've hit a cycle in this resolution
     {
         modstack_t *tmp = st;
@@ -304,17 +324,17 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
         JL_LOCK(&m->lock);
         struct _jl_module_using data = *module_usings_getidx(m, i);
         JL_UNLOCK(&m->lock);
-        if (data.min_world > world) {
-            max_world = WORLDMIN(max_world, data.min_world - 1);
+        if (!jl_world_reaches(data.min_world, world)) {
+            resolution_ends_at(&max_world, data.min_world - 1, world);
             continue;
         }
-        if (data.max_world < world) {
-            min_world = WORLDMAX(min_world, data.max_world + 1);
+        if (!jl_world_in_lifetime(world, data.min_world, data.max_world)) {
+            resolution_starts_at(&min_world, data.max_world + 1, world);
             continue;
         }
 
-        min_world = WORLDMAX(min_world, data.min_world);
-        max_world = WORLDMIN(max_world, data.max_world);
+        resolution_starts_at(&min_world, data.min_world, world);
+        resolution_ends_at(&max_world, data.max_world, world);
 
         jl_module_t *imp = data.mod;
         uint8_t has_reexports = jl_atomic_load_relaxed(&imp->has_reexports);
@@ -336,8 +356,8 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
         size_t tempbpart_flags = tempbpart ? (tempbpart->kind & PARTITION_MASK_FLAG) : gap.inherited_flags;
 
         while (tempbpart && jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart))) {
-            max_world = WORLDMIN(max_world, jl_atomic_load_relaxed(&tempbpart->max_world));
-            min_world = WORLDMAX(min_world, jl_atomic_load_relaxed(&tempbpart->min_world));
+            resolution_ends_at(&max_world, jl_atomic_load_relaxed(&tempbpart->max_world), world);
+            resolution_starts_at(&min_world, jl_atomic_load_relaxed(&tempbpart->min_world), world);
 
             tempb = (jl_binding_t*)tempbpart->restriction;
             tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
@@ -345,10 +365,10 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
 
         int tempbpart_valid = tempbpart && (trust_cache || !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart)));
         size_t tembppart_max_world = tempbpart_valid ? jl_atomic_load_relaxed(&tempbpart->max_world) : gap.max_world;
-        size_t tembppart_min_world = tempbpart ? WORLDMAX(jl_atomic_load_relaxed(&tempbpart->min_world), gap.min_world) : gap.min_world;
+        size_t tembppart_min_world = tempbpart ? jl_atomic_load_relaxed(&tempbpart->min_world) : gap.min_world;
 
-        max_world = WORLDMIN(max_world, tembppart_max_world);
-        min_world = WORLDMAX(min_world, tembppart_min_world);
+        resolution_ends_at(&max_world, tembppart_max_world, world);
+        resolution_starts_at(&min_world, tembppart_min_world, world);
 
         uint8_t is_any_exported = jl_bpart_is_exported(tempbpart_flags);
         if (!is_any_exported && (tempbpart_valid || !has_reexports)) {
@@ -377,8 +397,12 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
             // imp_resolution is the resolution for import into tempb (which may have been cached for tempb
             // if we're not in a cycle). `imp_resolution.should_be_reexported` indicates whether the binding
             // should be reexported from `imp`, not `m`, so check here.
-            if (!(tempbpart_flags & PARTITION_FLAG_EXPORTED) && !imp_resolution.should_be_reexported)
+            if (!(tempbpart_flags & PARTITION_FLAG_EXPORTED) && !imp_resolution.should_be_reexported) {
+                // If this ran into a cycle, `tempb` might be exported after all.
+                if (imp_resolution.saw_cycle || imp_resolution.ultimate_kind == PARTITION_FAKE_KIND_CYCLE)
+                    impstate.saw_cycle = depimpstate.saw_cycle = 1;
                 continue;
+            }
             imp_resolution.should_be_reexported = 0;
         } else {
             enum jl_partition_kind kind = jl_binding_kind(tempbpart);
@@ -411,9 +435,9 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
             imp_resolution.should_be_reexported = 1;
         }
         imp_resolution.debug_only_import_from = imp;
-        update_implicit_resolution(comparison, imp_resolution);
+        update_implicit_resolution(comparison, imp_resolution, world);
 
-        if (!tempbpart && !imp_resolution.saw_cycle) {
+        if (!tempbpart && !imp_resolution.saw_cycle && on_spine) {
             // Independent of whether or not we trust the cache, we have independently computed the implicit resolution
             // for this import, so we can put it in the cache.
             jl_implicit_import_resolved(tempb, gap, imp_resolution);
@@ -421,13 +445,85 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
     }
 
     if (impstate.ultimate_kind == PARTITION_KIND_GUARD && depimpstate.ultimate_kind != PARTITION_KIND_GUARD) {
-        depimpstate.min_world = WORLDMAX(depimpstate.min_world, min_world);
-        depimpstate.max_world = WORLDMIN(depimpstate.max_world, max_world);
+        resolution_starts_at(&depimpstate.min_world, min_world, world);
+        resolution_ends_at(&depimpstate.max_world, max_world, world);
         return depimpstate;
     }
-    impstate.min_world = WORLDMAX(impstate.min_world, min_world);
-    impstate.max_world = WORLDMIN(impstate.max_world, max_world);
+    resolution_starts_at(&impstate.min_world, min_world, world);
+    resolution_ends_at(&impstate.max_world, max_world, world);
     return impstate;
+}
+
+// The implicit partition of `b` at a world that is not on the spine. That is
+// normally the one in `b->partitions` whose range covers `world`. But those
+// partitions are ordered along the spine, so there is no place among them for a
+// resolution that only holds on another branch, because the spine has seen a
+// change that `world` has not. Such partitions are kept in a separate table,
+// which maps a binding to its list of partitions (linked through `next`).
+jl_genericmemory_t *jl_off_spine_partitions JL_GLOBALLY_ROOTED;
+static jl_mutex_t off_spine_partitions_lock;
+
+// Requires off_spine_partitions_lock
+static jl_binding_partition_t *find_off_spine_partition(jl_binding_t *b, size_t world) JL_NOTSAFEPOINT JL_GLOBALLY_ROOTED
+{
+    if (jl_off_spine_partitions == NULL)
+        return NULL;
+    jl_value_t *p = jl_eqtable_get(jl_off_spine_partitions, (jl_value_t*)b, NULL);
+    for (; p != NULL && jl_is_binding_partition(p); p = (jl_value_t*)jl_atomic_load_relaxed(&((jl_binding_partition_t*)p)->next)) {
+        jl_binding_partition_t *bpart = (jl_binding_partition_t*)p;
+        if (jl_world_in_range(world, jl_atomic_load_relaxed(&bpart->min_world), jl_atomic_load_relaxed(&bpart->max_world)))
+            return bpart;
+    }
+    return NULL;
+}
+
+// `bpart` is the implicit partition in `b->partitions` that was found for
+// `world`, if any, and `flags` are the flags that a new one inherits.
+static jl_binding_partition_t *jl_implicit_partition_off_spine(jl_binding_t *b, jl_binding_partition_t *bpart, size_t world, size_t flags) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
+{
+    JL_LOCK(&off_spine_partitions_lock);
+    jl_binding_partition_t *found = find_off_spine_partition(b, world);
+    JL_UNLOCK(&off_spine_partitions_lock);
+    if (found)
+        return found;
+
+    struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 0);
+    size_t kind = resolution.ultimate_kind | (flags & ~DEPWARN_FLAGS) | resolution.deprecation_flags;
+    if (resolution.should_be_reexported)
+        kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
+    jl_binding_partition_t *newp = NULL;
+    JL_GC_PUSH2(&resolution.binding_or_const, &newp);
+    size_t latest = jl_atomic_load_acquire(&jl_world_counter);
+    if (bpart == NULL && jl_world_reaches(world, latest))
+        bpart = jl_get_binding_partition(b, latest); // maybe just not needed on the spine so far
+    if (bpart != NULL && jl_bkind_is_some_implicit(jl_binding_kind(bpart)) &&
+        jl_world_in_range(world, jl_atomic_load_relaxed(&bpart->min_world), jl_atomic_load_relaxed(&bpart->max_world)) &&
+        // (the resolution is incomplete if it ran into a cycle of imports)
+        (resolution.saw_cycle || (bpart->kind == kind && bpart->restriction == resolution.binding_or_const))) {
+        JL_GC_POP();
+        return bpart;
+    }
+    newp = new_binding_partition(b);
+    jl_atomic_store_relaxed(&newp->min_world, resolution.min_world);
+    // Nothing invalidates this partition, so do not claim anything beyond the
+    // branch. This also tells it apart from those in `b->partitions`.
+    jl_atomic_store_relaxed(&newp->max_world, jl_world_meet(resolution.max_world, jl_world_branch_end(world), world));
+    newp->kind = kind;
+    jl_gc_write(newp, newp->restriction, jl_value_t, resolution.binding_or_const);
+    JL_LOCK(&off_spine_partitions_lock);
+    found = find_off_spine_partition(b, world);
+    if (found == NULL) {
+        found = newp;
+        if (jl_off_spine_partitions == NULL)
+            jl_off_spine_partitions = (jl_genericmemory_t*)jl_an_empty_memory_any;
+        jl_value_t *list = jl_eqtable_get(jl_off_spine_partitions, (jl_value_t*)b, NULL);
+        if (list != NULL)
+            jl_gc_write_atomic(newp, newp->next, jl_binding_partition_t, (jl_binding_partition_t*)list, relaxed);
+        jl_off_spine_partitions = jl_eqtable_put(jl_off_spine_partitions, (jl_value_t*)b, (jl_value_t*)newp, NULL);
+    }
+    JL_UNLOCK(&off_spine_partitions_lock);
+    JL_GC_POP();
+    return found;
 }
 
 JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b, size_t new_max_world) JL_CANSAFEPOINT
@@ -463,13 +559,45 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
     }
 }
 
-JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart)
+// End the partition `bpart`, which is the latest one of `b` and was just loaded
+// from an image, at the current world and put a new one in front of it. Worlds
+// of the image do not see this change (unlike an update of `bpart` in place).
+JL_DLLEXPORT void jl_supersede_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart, jl_value_t *restriction, size_t kind)
 {
-    struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_atomic_load_acquire(&jl_world_counter), 0);
+    size_t cur = jl_atomic_load_acquire(&jl_world_counter);
+    JL_GC_PUSH1(&restriction);
+    jl_binding_partition_t *newp = new_binding_partition(b);
+    jl_gc_write(newp, newp->restriction, jl_value_t, restriction);
+    newp->kind = kind;
+    jl_atomic_store_relaxed(&newp->min_world, cur);
+    jl_gc_write_atomic(newp, newp->next, jl_binding_partition_t, bpart, relaxed);
+    jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, newp, release);
+    jl_atomic_store_release(&bpart->max_world, cur - 1);
+    JL_GC_POP();
+}
+
+// Recompute the implicit partition `bpart`, which is the latest one of `b` and
+// was just loaded from an image, for this process. `final_world` is the last
+// world of the image, and `resolve_world` one that sees both the image and the
+// current state of this process. Returns 0 if the resolution differs from the
+// one that code in the image was compiled with.
+JL_DLLEXPORT int jl_reresolve_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart, size_t final_world, size_t resolve_world)
+{
+    struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, resolve_world, 0);
+    if (resolution.ultimate_kind == jl_binding_kind(bpart) && resolution.binding_or_const == bpart->restriction) {
+        bpart->kind |= resolution.deprecation_flags;
+        return 1;
+    }
+    size_t new_kind = resolution.ultimate_kind | resolution.deprecation_flags | (bpart->kind & PARTITION_MASK_FLAG);
+    if (jl_world_image_keeps_history(final_world) || !jl_world_reaches(resolution.min_world, final_world)) {
+        jl_supersede_loaded_bpart(b, bpart, resolution.binding_or_const, new_kind);
+        return 0;
+    }
     jl_atomic_store_relaxed(&bpart->min_world, resolution.min_world);
     jl_atomic_store_relaxed(&bpart->max_world, resolution.max_world);
     jl_gc_write(bpart, bpart->restriction, jl_value_t, resolution.binding_or_const);
-    bpart->kind = resolution.ultimate_kind | resolution.deprecation_flags;
+    bpart->kind = new_kind;
+    return 1;
 }
 
 static void jl_walk_binding_inplace(jl_binding_t **bnd, jl_binding_partition_t **pbpart, size_t world) JL_CANSAFEPOINT
@@ -542,6 +670,8 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b 
     while (1) {
         gap.replace = jl_atomic_load_relaxed(gap.insert);
         jl_binding_partition_t *bpart = jl_get_binding_partition__(b, world, &gap);
+        if ((bpart == NULL || jl_bkind_is_some_implicit(jl_binding_kind(bpart))) && !jl_world_on_spine(world))
+            return jl_implicit_partition_off_spine(b, bpart, world, bpart ? bpart->kind & PARTITION_MASK_FLAG : gap.inherited_flags);
         if (bpart)
             return bpart;
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 1);
@@ -569,6 +699,8 @@ jl_binding_partition_t *jl_get_binding_partition_with_hint(jl_binding_t *b, jl_b
     // Helper for getting a binding partition for an older world after we've already looked up the partition for a newer world
     assert(b);
     size_t prev_min_world = jl_atomic_load_relaxed(&prev->min_world);
+    if (!jl_world_on_spine(jl_atomic_load_relaxed(&prev->max_world)))
+        return jl_get_binding_partition(b, world); // `prev` may be from jl_off_spine_partitions
     return jl_get_binding_partition_(b, (jl_value_t*)prev, &prev->next, world, prev_min_world-1, NULL);
 }
 
@@ -734,7 +866,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
                 size_t prev_bpart_min_world = jl_atomic_load_relaxed(&prev_bpart->min_world);
                 if (prev_bpart_min_world == 0)
                     break;
-                prev_bpart = jl_get_binding_partition(b, prev_bpart_min_world - 1);
+                prev_bpart = jl_get_binding_partition(b, jl_world_spine_before(prev_bpart_min_world));
             }
         }
         // If backdate is required, replace each existing partition by a new one.
@@ -1225,7 +1357,7 @@ static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
         return ((jl_binding_t*)bpart->restriction)->globalref->mod;
     }
     if (kind == PARTITION_KIND_IMPLICIT_CONST) {
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_current_task->world_age, 1);
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_current_task->world_age, jl_world_on_spine(jl_current_task->world_age));
         return resolution.debug_only_import_from;
     }
     return b->globalref->mod;
@@ -1374,7 +1506,7 @@ static int jl_print_using_dep_messages(jl_module_t *m, jl_sym_t *name, jl_sym_t 
         JL_LOCK(&m->lock);
         struct _jl_module_using data = *module_usings_getidx(m, i);
         JL_UNLOCK(&m->lock);
-        if (data.min_world > world || data.max_world < world)
+        if (!jl_world_in_lifetime(world, data.min_world, data.max_world))
             continue;
         jl_module_t *imp = data.mod;
         JL_GC_PROMISE_ROOTED(imp); // rooted via `m->usings`
@@ -1528,7 +1660,7 @@ JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t 
     }
 
     JL_LOCK(&world_counter_lock);
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
     // The world may have changed since the check above
     bpart = jl_get_binding_partition(b, new_world);
     if (jl_import_skipped(b, bpart, new_world)) {
@@ -1635,7 +1767,7 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
         }
     }
 
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
 
     if (existing_idx == (size_t)-1) {
         // Add new using entry
@@ -1764,7 +1896,7 @@ JL_DLLEXPORT void jl_module_public(jl_module_t *from, jl_value_t **symbols, size
 {
     volatile int any_new = 0;
     JL_LOCK(&world_counter_lock);
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
     JL_TRY {
         for (size_t i = 0; i < nsymbols; i++) {
             jl_sym_t *name = (jl_sym_t*)symbols[i];
@@ -2097,7 +2229,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding(jl_binding_t *b,
         return NULL;
     }
 
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
     jl_binding_partition_t *bpart = jl_replace_binding_locked(b, old_bpart, restriction_val, kind, new_world);
     if (bpart && jl_atomic_load_relaxed(&bpart->min_world) == new_world)
         jl_atomic_store_release(&jl_world_counter, new_world);
@@ -2121,7 +2253,7 @@ JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr) JL_CANSAFEPOINT
     assert(b);
 
     JL_LOCK(&world_counter_lock);
-    size_t new_world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
+    size_t new_world = jl_world_next_locked();
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, new_world);
 
     if (jl_binding_kind(bpart) == PARTITION_KIND_GUARD) {
@@ -2153,7 +2285,7 @@ JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag) 
                        flag == 2 ? PARTITION_FLAG_DEPRECATED :
                                    0;
     JL_LOCK(&world_counter_lock);
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
     jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
     if ((old_bpart->kind & DEPWARN_FLAGS) == new_flags) {
         JL_UNLOCK(&world_counter_lock);
@@ -2179,7 +2311,7 @@ JL_DLLEXPORT void jl_module_set_visibility(jl_module_t *m, jl_sym_t *var, int st
     int want_public = state >= 1;
     jl_binding_t *b = jl_get_module_binding(m, var, 1);
     JL_LOCK(&world_counter_lock);
-    size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
+    size_t new_world = jl_world_next_locked();
     jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
     int was_exported = (old_bpart->kind & PARTITION_FLAG_EXPORTED) != 0;
     if (was_exported != want_exported) {
@@ -2372,7 +2504,7 @@ static void _materialize_reexported_bindings(jl_module_t *m, size_t world, jl_ar
         struct _jl_module_using data = *module_usings_getidx(m, i);
         JL_UNLOCK(&m->lock);
 
-        if (data.min_world > world || data.max_world < world)
+        if (!jl_world_in_lifetime(world, data.min_world, data.max_world))
             continue;
 
         if (data.flags & JL_MODULE_USING_REEXPORT) {

@@ -2714,7 +2714,7 @@ function detect_closure_boxes(mods::Module...)
     matches = Any[]
     function is_active_method(m::Method)
         minworld, maxworld = Core.Compiler.ReinferUtils.verify_invokesig(m.sig, m, world, matches, #=image=#typemax(UInt))
-        return minworld <= world <= maxworld
+        return world in Core.Compiler.WorldRange(minworld, maxworld)
     end
 
     function scan_method!(m::Method)

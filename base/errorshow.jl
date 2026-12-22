@@ -842,7 +842,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
                     end
                 end
             end
-            if ex.world < reinterpret(UInt, method.primary_world)
+            if !Compiler.world_reaches(reinterpret(UInt, method.primary_world), ex.world)
                 print(iob, " (method too new to be called from this world context.)")
             end
             println(iob)

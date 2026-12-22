@@ -269,7 +269,7 @@ struct WorldWithRange
 end
 
 intersect(world::WorldWithRange, valid_worlds::WorldRange) =
-    WorldWithRange(world.this, intersect(world.valid_worlds, valid_worlds))
+    WorldWithRange(world.this, intersect(world.valid_worlds, valid_worlds, world.this))
 
 # `InferenceState` and `IRInterpretationState` are defined together in a `typegroup`
 # block so each can reference the other in its `callstack` field type. They are not
@@ -412,7 +412,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
         tasks = WorkThunk[]
 
-        valid_worlds = WorldRange(1, get_world_counter())
+        valid_worlds = WorldRange(UInt(1), world_latest(world))
         bestguess = Bottom
         exc_bestguess = Bottom
         ipo_effects = EFFECTS_TOTAL
@@ -500,7 +500,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         tpdum = TwoPhaseDefUseMap(length(ir.stmts))
         ssa_refined = BitSet()
         lazyreachability = LazyCFGReachability(ir)
-        valid_worlds = WorldRange(min_world, max_world == typemax(UInt) ? get_world_counter() : max_world)
+        valid_worlds = WorldRange(min_world, max_world == typemax(UInt) ? world_latest(get_inference_world(interp)) : max_world)
         if !(get_inference_world(interp) in valid_worlds)
             error("invalid age range update")
         end
@@ -1363,7 +1363,10 @@ has_mustalias(::AbstractLattice, ::IRInterpretationState) = false
 
 # work towards converging the valid age range for sv
 function update_valid_age!(sv::AbsIntState, world, valid_worlds::WorldRange)
-    valid_worlds = intersect(sv.valid_worlds, valid_worlds)
+    if !(world in valid_worlds)
+        error("invalid age range update")
+    end
+    valid_worlds = intersect(sv.valid_worlds, valid_worlds, UInt(world))
     if !(world in valid_worlds)
         error("invalid age range update")
     end
