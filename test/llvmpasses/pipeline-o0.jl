@@ -39,6 +39,18 @@ function objref_root(r::Base.RefValue{Any}, c::Bool)
     return nothing
 end
 
+# COM: a @cfunction Ref argument is rooted in a GC slot before jl_get_abi_converter
+# CHECK-LABEL: define internal {{.*}}@jlcapi_cfunc_ref_cb
+# CHECK-SAME: (ptr [[ARG:%.*]])
+# CHECK: guard_pass:
+# CHECK-NOT: jl_get_abi_converter
+# CHECK: store ptr [[ARG]], ptr
+# CHECK: call ptr @{{.*}}jl_get_abi_converter
+mutable struct CFuncBox; x::Int; end
+@noinline cfunc_ref_cb(b::CFuncBox) = b.x
+cfunc_ref_root() = @cfunction(cfunc_ref_cb, Int, (Ref{CFuncBox},))
+
 emit(simple)
 emit(buildarray)
 emit(objref_root, Base.RefValue{Any}, Bool)
+emit(cfunc_ref_root)
