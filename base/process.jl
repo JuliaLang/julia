@@ -527,7 +527,7 @@ function read(cmd::AbstractCmd; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
     @cancel_check tok
     procs = open(cmd, "r", devnull; cancel=tok)
-    bytes = read(procs.out; cancel=tok)
+    bytes = read(procs.out::PipeEndpoint; cancel=tok)
     success(procs; cancel=tok) || pipeline_error(procs)
     return bytes::Vector{UInt8}
 end
