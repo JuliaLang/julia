@@ -1539,6 +1539,7 @@ static std::pair<ssize_t,ssize_t> split_value_field(jl_datatype_t *typ, unsigned
 // The declared type of the field held in the `i`th root of a split value of type `typ`
 static jl_value_t *split_root_type(jl_datatype_t *typ, size_t i)
 {
+    assert(i < typ->layout->npointers && "root index out of range for this split value");
     size_t nfields = jl_datatype_nfields(typ);
     for (size_t idx = 0; idx < nfields; idx++) {
         jl_value_t *ft = jl_field_type(typ, idx);
@@ -1548,6 +1549,7 @@ static jl_value_t *split_root_type(jl_datatype_t *typ, size_t i)
             return isptr ? ft : split_root_type((jl_datatype_t*)ft, i);
         i -= nroots;
     }
+    assert(false && "roots of the fields of this split value disagree with its layout");
     jl_unreachable();
 }
 
