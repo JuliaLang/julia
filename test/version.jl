@@ -94,6 +94,11 @@ using Random
 @test tryparse(VersionNumber, "1.2.3-+") === nothing
 @test tryparse(VersionNumber, "1.2.3-\u212a") === nothing # KELVIN SIGN is not an ASCII letter
 @test tryparse(VersionNumber, "1.\u0662") === nothing # nor is ARABIC-INDIC DIGIT TWO a digit
+# a multi-byte character just before the `+`
+@test tryparse(VersionNumber, "1.2.3-\u212a+1") === nothing
+@test tryparse(VersionNumber, "1.\u0662+1") === nothing
+@test tryparse(VersionNumber, "é+") === nothing
+@test_throws ArgumentError VersionNumber("1.0-α+1")
 
 # show
 io = IOBuffer()
