@@ -177,6 +177,8 @@ function compile(pattern::AbstractString, options::Integer)
 end
 
 function jit_compile(regex::Ptr{Cvoid})
+    # MSAN doesn't see what the code from PCRE's JIT writes, such as the match offsets
+    Base.JLOptions().target_sanitize_memory != 0 && return false
     errno = ccall((:pcre2_jit_compile_8, PCRE_LIB), Cint,
                   (Ptr{Cvoid}, UInt32), regex, JIT_COMPLETE)
     errno == 0 && return true
