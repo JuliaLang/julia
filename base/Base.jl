@@ -586,6 +586,10 @@ precompile(Tuple{typeof(maybe_dispatch_sigint)})
 precompile(Tuple{typeof(_sigint_dispatch_pass)})
 precompile(Tuple{typeof(cancel!), CancellationTokenSource, CancellationRequest})
 precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
+# The same for the error report of a scheduler task and of an `errormonitor`ed one: they are
+# called only through `invokelatest`, so nothing else compiles them into the image.
+precompile(Tuple{typeof(wait_forever_handle_error), Any})
+precompile(Tuple{typeof(report_task_failure), Task})
 
 function start_sigint_listener()
     cond = AsyncCondition()

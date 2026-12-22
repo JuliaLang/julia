@@ -1026,36 +1026,43 @@ function errormonitor(t::Task)
     # scope's cancellation so a cancelled scope still gets its report
     t2 = ScopedValues.with(CANCEL_TOKEN => nothing) do
         Task() do
-        if istaskfailed(t)
-            local errs = stderr
-            try # try to display the failure atomically
-                errio = IOContext(PipeBuffer(), errs::IO)
-                emphasize(errio, "Unhandled Task ")
-                display_error(errio, scrub_repl_backtrace(current_exceptions(t)))
-                write(errs, errio)
-            catch
-                try # try to display the secondary error atomically
-                    errio = IOContext(PipeBuffer(), errs::IO)
-                    print(errio, "\nSYSTEM: caught exception while trying to print a failed Task notice: ")
-                    display_error(errio, scrub_repl_backtrace(current_exceptions()))
-                    write(errs, errio)
-                    flush(errs)
-                    # and then the actual error, as best we can
-                    Core.print(Core.stderr, "while handling: ")
-                    Core.println(Core.stderr, current_exceptions(t)[end][1])
-                catch e
-                    # give up
-                    Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", typeof(e).name.name,
-                            " while trying to print a failed Task notice; giving up\n")
-                end
-            end
+            # Through `invokelatest`: the body of this task is inferred with the code that
+            # creates it, so its edges into the error display (`write(::IO, ...)`, `show`, ...)
+            # would otherwise let methods that packages add there invalidate every caller
+            # of `errormonitor`.
+            istaskfailed(t) && invokelatest(report_task_failure, t)
+            nothing
         end
-        nothing
-    end
     end
     t2.sticky = false
     schedule_on_notify!(t, t2)
     return t
+end
+
+function report_task_failure(t::Task)
+    local errs = stderr
+    try # try to display the failure atomically
+        errio = IOContext(PipeBuffer(), errs::IO)
+        emphasize(errio, "Unhandled Task ")
+        display_error(errio, scrub_repl_backtrace(current_exceptions(t)))
+        write(errs, errio)
+    catch
+        try # try to display the secondary error atomically
+            errio = IOContext(PipeBuffer(), errs::IO)
+            print(errio, "\nSYSTEM: caught exception while trying to print a failed Task notice: ")
+            display_error(errio, scrub_repl_backtrace(current_exceptions()))
+            write(errs, errio)
+            flush(errs)
+            # and then the actual error, as best we can
+            Core.print(Core.stderr, "while handling: ")
+            Core.println(Core.stderr, current_exceptions(t)[end][1])
+        catch e
+            # give up
+            Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", typeof(e).name.name,
+                    " while trying to print a failed Task notice; giving up\n")
+        end
+    end
+    return nothing
 end
 
 # Capture interpolated variables in $() and move them to let-block
@@ -1559,42 +1566,52 @@ function wait_forever()
                 wait()
             end
         catch e
-            if Threads.threadid() == 1 && isa(e, InterruptException) && isempty(Workqueue)
-                # An InterruptException landed on this internal scheduler task while
-                # the thread was idle (it parked here after running a completed task).
-                # N.B.: SIGINT no longer force-throws InterruptException on any
-                # platform (it cancels the ^C episode source instead), so this
-                # branch is reachable only via an explicit user/library throw
-                # (`throwto`, `schedule(..., error=...)`) into a scheduler
-                # task; kept as defense in depth.
-                # Forward it to a task that can observe it: the REPL backend if it is
-                # evaluating user code; nothing at an idle REPL prompt (drop it); the
-                # root task otherwise, e.g. a non-interactive script blocked in wait
-                # (#58689).
-                victim = repl_backend_task()
-                if !(victim isa Task)
-                    at_repl_prompt = @isdefined(active_repl_backend) && active_repl_backend !== nothing
-                    victim = (at_repl_prompt || istaskdone(roottask)) ? nothing : roottask
-                end
-                if victim isa Task
-                    try
-                        throwto(victim, e)
-                    catch
-                        # delivery is best-effort: the victim may have been
-                        # rescheduled concurrently, or a second interrupt may arrive
-                        # while this task is suspended in the switch
-                    end
-                end
-            else
-                local errs = stderr
-                # try to display the failure atomically
-                errio = IOContext(PipeBuffer(), errs::IO)
-                emphasize(errio, "Internal Task ")
-                display_error(errio, current_exceptions())
-                write(errs, errio)
-            end
+            # Through `invokelatest`, so that this task's body has no edges into the error
+            # display: the code of everything that can block reaches that body (`wait()` ->
+            # `_new_sched_task()` -> the inferred body of the task it creates), and a method
+            # that a package adds to `write`, `show`, `getproperty`, ... would invalidate all
+            # of it, every lock and IO operation included.
+            invokelatest(wait_forever_handle_error, e)
         end
     end
+end
+
+function wait_forever_handle_error(@nospecialize e)
+    if Threads.threadid() == 1 && isa(e, InterruptException) && isempty(Workqueue)
+        # An InterruptException landed on this internal scheduler task while
+        # the thread was idle (it parked here after running a completed task).
+        # N.B.: SIGINT no longer force-throws InterruptException on any
+        # platform (it cancels the ^C episode source instead), so this
+        # branch is reachable only via an explicit user/library throw
+        # (`throwto`, `schedule(..., error=...)`) into a scheduler
+        # task; kept as defense in depth.
+        # Forward it to a task that can observe it: the REPL backend if it is
+        # evaluating user code; nothing at an idle REPL prompt (drop it); the
+        # root task otherwise, e.g. a non-interactive script blocked in wait
+        # (#58689).
+        victim = repl_backend_task()
+        if !(victim isa Task)
+            at_repl_prompt = @isdefined(active_repl_backend) && active_repl_backend !== nothing
+            victim = (at_repl_prompt || istaskdone(roottask)) ? nothing : roottask
+        end
+        if victim isa Task
+            try
+                throwto(victim, e)
+            catch
+                # delivery is best-effort: the victim may have been
+                # rescheduled concurrently, or a second interrupt may arrive
+                # while this task is suspended in the switch
+            end
+        end
+    else
+        local errs = stderr
+        # try to display the failure atomically
+        errio = IOContext(PipeBuffer(), errs::IO)
+        emphasize(errio, "Internal Task ")
+        display_error(errio, current_exceptions())
+        write(errs, errio)
+    end
+    return nothing
 end
 
 function _new_sched_task()
