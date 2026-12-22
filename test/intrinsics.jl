@@ -668,6 +668,10 @@ end
 
 struct GhostStruct end
 @test unsafe_load(Ptr{GhostStruct}(rand(Int))) === GhostStruct()
+mutable struct EmptyMutable end
+let load_atomic(p) = unsafe_load(p, :sequentially_consistent)
+    @test load_atomic(Ptr{EmptyMutable}(0)) isa EmptyMutable
+end
 
 # macro to verify and compare the compiled output of an intrinsic with its runtime version
 macro test_intrinsic(intr, args...)
