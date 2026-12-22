@@ -58,4 +58,5 @@ outdir = ARGS[1]
     @test lines[37] == "gmp: 9089550548388247689321329483805318386103845145761114528861229177897852125190 10 110529 18ee90ff6c373e0ee4e3f0ad2"
     @test lines[38] == "mpfr: 1.4142135623730951 2.718281828459045 33333333333333333333"
     @test lines[39] == "regex: 12 beta one,two,three a#b#c# true"
+    @test lines[40] == "sigint: 3"
 end
