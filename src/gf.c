@@ -5260,8 +5260,7 @@ FORCE_INLINE int call_cache_match(jl_typemap_entry_t *entry, jl_value_t *F, jl_v
 // The lookup beyond the call-site cache, kept out of line so that the frame of
 // every dynamic call (`jl_apply_generic`) stays small
 static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                             uint32_t callsite, size_t world, int for_call,
-                                                             jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                             uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
     jl_typemap_entry_t *entry = NULL;
     jl_tupletype_t *tt = NULL;
@@ -5308,10 +5307,8 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
     if (entry) {
         mfunc = typemap_entry_linfo(entry);
         // mfunc was found in slow path, so log --trace-dispatch
-        if (for_call && record_dispatch_statement_on_first_dispatch(mfunc))
-            entry = NULL; // not rooted
-        if (entry_out)
-            *entry_out = entry;
+        if (for_call)
+            record_dispatch_statement_on_first_dispatch(mfunc);
     }
     else {
         assert(tt);
@@ -5340,8 +5337,7 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
 // The probes of the shared slots, once the call site's have missed, out of line so that the
 // inlined probe of a site's slots stays small. A hit is copied into one of the site's slots.
 static NOINLINE jl_method_instance_t *jl_lookup_generic_shared(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                               uint32_t callsite, size_t world, int for_call,
-                                                               jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                               uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
     jl_value_t *FT = jl_typeof(F);
     uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->dispatch_hint);
@@ -5352,36 +5348,29 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_shared(jl_value_t *F, jl
     if (!call_cache_match(entry, F, FT, args, nargs, world, nonleaf)) {
         entry = jl_atomic_load_relaxed(&call_cache[(x >> 16) & (N_CALL_CACHE - 1)]);
         if (!call_cache_match(entry, F, FT, args, nargs, world, nonleaf))
-            return jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
+            return jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call);
     }
     call_cache_store_site(callsite, entry);
-    if (entry_out)
-        *entry_out = entry;
     return typemap_entry_linfo(entry);
 }
 
 // The probes of the call site's slots for a callee with `DISPATCH_HINT_NONLEAF`, out of line
 // so that the matching by the call to `===` costs the other callees no stack spills
 static NOINLINE jl_method_instance_t *jl_lookup_generic_nonleaf(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                                uint32_t callsite, size_t world, int for_call,
-                                                                jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                                uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
     jl_value_t *FT = jl_typeof(F);
     for (uint32_t i = 0, h = callsite; i < CALL_CACHE_SITE_SLOTS; i++, h = call_cache_next_site(h)) {
         jl_typemap_entry_t *entry = jl_atomic_load_relaxed(&call_cache[h & (N_CALL_CACHE - 1)]);
-        if (call_cache_match(entry, F, FT, args, nargs, world, 1)) {
-            if (entry_out)
-                *entry_out = entry;
+        if (call_cache_match(entry, F, FT, args, nargs, world, 1))
             return typemap_entry_linfo(entry);
-        }
     }
-    return jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call, entry_out);
+    return jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call);
 }
 
 // Returns NULL for a call when F is a builtin: see `call_builtin`
 FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                      uint32_t callsite, size_t world, int for_call,
-                                                      jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
+                                                      uint32_t callsite, size_t world, int for_call) JL_CANSAFEPOINT
 {
 #ifdef JL_GF_PROFILE
     ncalls++;
@@ -5409,7 +5398,7 @@ FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t 
     uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->dispatch_hint);
     if (__unlikely(hint != 0)) {
         if (!(hint & DISPATCH_HINT_BUILTIN)) {
-            mfunc = jl_lookup_generic_nonleaf(F, args, nargs, callsite, world, for_call, entry_out);
+            mfunc = jl_lookup_generic_nonleaf(F, args, nargs, callsite, world, for_call);
             goto done;
         }
         if (for_call) {
@@ -5428,15 +5417,13 @@ FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t 
         if (call_cache_match(entry, F, FT, args, nargs, world, 0))
             goto have_entry;
     }
-    mfunc = jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call, entry_out);
+    mfunc = jl_lookup_generic_shared(F, args, nargs, callsite, world, for_call);
     goto done;
 lookup:
-    mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
+    mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call);
     goto done;
 have_entry:
     mfunc = typemap_entry_linfo(entry);
-    if (entry_out)
-        *entry_out = entry;
 done:
 
 #ifdef JL_TRACE
@@ -5454,7 +5441,7 @@ jl_method_instance_t *jl_apply_lookup(jl_value_t **args, size_t nargs, size_t wo
 {
     assert(nargs);
     return jl_lookup_generic_(args[0], &args[1], nargs - 1,
-            jl_int32hash_fast(jl_return_address()), world, 0, NULL);
+            jl_int32hash_fast(jl_return_address()), world, 0);
 }
 
 // A builtin needs no dispatch: no method can be added to one (see `jl_method_def`), and its
@@ -5471,7 +5458,7 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint
     size_t world = jl_current_task->world_age;
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
                                                      jl_int32hash_fast(jl_return_address()),
-                                                     world, 1, NULL);
+                                                     world, 1);
     if (__unlikely(mfunc == NULL))
         return call_builtin(F, args, nargs);
     JL_GC_PROMISE_ROOTED(mfunc);
@@ -5483,79 +5470,9 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint
 jl_value_t *jl_apply_generic_site(jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite)
 {
     size_t world = jl_current_task->world_age;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, NULL);
+    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1);
     if (__unlikely(mfunc == NULL))
         return call_builtin(F, args, nargs);
-    JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
-}
-
-// What a call site's cache matches an argument on: its type, or TypeEgal{T} for an argument
-// that is the type T, on whose value dispatch can depend (NULL for a T with free typevars,
-// which is not cached). No argument has a TypeEgal{T} as its type, so the two cannot be confused.
-static jl_value_t *site_key(jl_value_t *a) JL_CANSAFEPOINT
-{
-    jl_value_t *t = jl_typeof(a);
-    if (!jl_is_kind(t))
-        return t;
-    return jl_has_free_typevars(a) ? NULL : jl_wrap_TypeEgal(a);
-}
-
-STATIC_INLINE int site_key_matches(jl_value_t *k, jl_value_t *a) JL_NOTSAFEPOINT
-{
-    return jl_typeof(a) == k || (jl_is_typeegal(k) && jl_egal(jl_typeegal_T(k), a));
-}
-
-// jl_apply_generic for an interpreted call site with a cache of one dispatch, `sites[i]`:
-// svec(typemap entry, key of F, key of each argument), or NULL. A hit costs a comparison
-// per argument and a world check; on a miss the call is dispatched as usual, and replaces
-// what the site holds when its lookup found a method cache entry.
-jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                    jl_genericmemory_t *sites, size_t i, uint32_t callsite,
-                                    size_t world)
-{
-    _Atomic(jl_value_t*) *slot = &((_Atomic(jl_value_t*)*)jl_genericmemory_ptr_data(sites))[i];
-    jl_svec_t *site = (jl_svec_t*)jl_atomic_load_acquire(slot);
-    // (the interpreter keeps other things at a site, which are never a typemap entry)
-    if (site != NULL && jl_svec_len(site) == nargs + 2 && site_key_matches(jl_svecref(site, 1), F) &&
-            jl_typetagis(jl_svecref(site, 0), jl_typemap_entry_type)) {
-        uint32_t j;
-        for (j = 0; j < nargs; j++) {
-            if (!site_key_matches(jl_svecref(site, j + 2), args[j]))
-                break;
-        }
-        jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_svecref(site, 0);
-        if (j == nargs && world >= jl_atomic_load_relaxed(&entry->min_world) &&
-                world <= jl_atomic_load_relaxed(&entry->max_world)) {
-            jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
-            // owned by its method, not by `site`, which another thread may replace
-            JL_GC_PROMISE_ROOTED(mfunc);
-            return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
-        }
-    }
-    jl_typemap_entry_t *entry = NULL;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, &entry);
-    if (__unlikely(mfunc == NULL))
-        return call_builtin(F, args, nargs);
-    if (entry != NULL) {
-        jl_value_t *k = NULL;
-        site = NULL;
-        JL_GC_PUSH4(&entry, &mfunc, &site, &k);
-        site = jl_alloc_svec(nargs + 2);
-        jl_svecset(site, 0, (jl_value_t*)entry);
-        uint32_t j;
-        for (j = 0; j <= nargs; j++) {
-            k = site_key(j == 0 ? F : args[j - 1]);
-            if (k == NULL)
-                break;
-            jl_svecset(site, j + 1, k);
-        }
-        if (j > nargs) {
-            jl_atomic_store_release(slot, (jl_value_t*)site);
-            jl_gc_wb(sites, slot, site);
-        }
-        JL_GC_POP();
-    }
     JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
