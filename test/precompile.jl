@@ -5358,6 +5358,70 @@ precompile_test_harness("Type{Union{}} inline field") do dir
     @test (@eval $TypeBottomField.X.t) === Union{}
 end
 
+# A `MemoryRef` stored inline in an object, or in an element of a `Memory`, must refer to the
+# loaded `Memory` after loading (which may be in another image), and can also be undefined.
+precompile_test_harness("inline MemoryRef") do dir
+    write(joinpath(dir, "InlineMemoryRefDep.jl"),
+          """
+          module InlineMemoryRefDep
+              const mem = Memory{Int16}([1, 2, 3])
+          end
+          """)
+    write(joinpath(dir, "InlineMemoryRef.jl"),
+          """
+          module InlineMemoryRef
+              using InlineMemoryRefDep
+              struct Inner{T}
+                  a::Int8
+                  ref::MemoryRef{T}
+                  b::Int8
+              end
+              struct Outer{T}
+                  a::Tuple{Int8, Inner{T}}
+                  b::Any
+                  ref::MemoryRef{T}
+              end
+              mutable struct Holder{T}
+                  a::Int8
+                  plain::T
+                  @atomic atomic::T
+                  Holder{T}() where {T} = new(1)
+                  Holder{T}(x) where {T} = new(1, x, x)
+              end
+              function values(mem::Memory{T}) where {T}
+                  ref = memoryref(mem, 2)
+                  inner = Inner{T}(1, ref, 2)
+                  return (ref, inner, Outer{T}((1, inner), ref, ref))
+              end
+              # the middle element of each `Memory` is left undefined
+              function hold(x::T) where {T}
+                  elts = Memory{T}(undef, 3)
+                  elts[1] = elts[3] = x
+                  atomicelts = AtomicMemory{T}(undef, 3)
+                  @atomic atomicelts[1] = x
+                  @atomic atomicelts[3] = x
+                  return (Holder{T}(x), Holder{T}(), elts, atomicelts)
+              end
+              const mems = (Memory{Int16}([1, 2, 3]), InlineMemoryRefDep.mem, Memory{Any}([1, 2, 3]),
+                            Memory{Union{Int8, Int16}}(undef, 3), Memory{Nothing}(undef, 3))
+              const held = map(mem -> map(hold, values(mem)), mems)
+          end
+          """)
+    @test Base.compilecache(Base.PkgId("InlineMemoryRef")) isa Tuple
+    @eval using InlineMemoryRef
+    invokelatest() do
+        for (mem, held) in zip(InlineMemoryRef.mems, InlineMemoryRef.held)
+            for (x, (holder, undefholder, elts, atomicelts)) in zip(InlineMemoryRef.values(mem), held)
+                @test holder.plain === holder.atomic === x
+                @test !isdefined(undefholder, :plain) && !isdefined(undefholder, :atomic)
+                @test elts[1] === elts[3] === x
+                @test (@atomic atomicelts[1]) === (@atomic atomicelts[3]) === x
+                @test !isassigned(elts, 2) && !isassigned(atomicelts, 2)
+            end
+        end
+    end
+end
+
 # A package image activates all its methods in one world, so the dispatch cache entries
 # they shadow are invalidated in one pass afterwards. When several of its methods shadow
 # the same specialization, that pass must check each of their signatures.
