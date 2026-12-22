@@ -27,7 +27,7 @@ for (T, c) in (
         (Core.MethodInstance, [#=:def, :specTypes, :sparam_vals=#]),
         (Core.MethodTable, [:cache, :module, :name]),
         (Core.MethodCache, []),
-        (Core.TypeMapEntry, [:sig, :guardsigs, :func, :isleafsig, :issimplesig, :va]),
+        (Core.TypeMapEntry, [:sig, :guardsigs, :func, :isleafsig, :issimplesig, :va, :isegalsig]),
         (Core.TypeMapLevel, []),
         (Core.TypeName, [:name, :module, :names, :wrapper, :hash, :n_uninitialized, :flags]),
         (DataType, [:name, :parameters, :instance, :hash]),
@@ -51,7 +51,7 @@ for (T, c) in (
         (Core.TypeMapEntry, [:next, :min_world, :max_world]),
         (Core.TypeMapLevel, [:arg1, :targ, :name1, :tname, :list, :any]),
         (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args]),
-        (DataType, [:super, :types, :layout]),
+        (DataType, [:super, :types, :layout, :dispatch_hint]),
         (Core.Memory, []),
         (Core.GenericMemoryRef, []),
         (Task, [:_state, :preempt_request, :running_time_ns, :finished_at, :first_enqueued_at, :last_started_running_at, :waiting_on, :bound_cancel_token]),
@@ -10046,4 +10046,14 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
+end
+# a `TypeEgal{T}` entry serves every object `===` to `T`, for a function and a constructor
+egal_f(::Type{T}, x::Int) where {T} = (T, x)
+struct EgalCtor{T}; x::T; end
+EgalCtor{T}(::Type{S}) where {T,S} = (T, S)
+new_uall(@nospecialize(ub)) = (T = TypeVar(:T, ub); UnionAll(T, Ref{T}))
+for i in 1:3, ub in (Integer, Real)
+    T = new_uall(ub)
+    @test Base.inferencebarrier(egal_f)(T, i) === (T, i)
+    @test Base.inferencebarrier(EgalCtor{Int})(T) === (Int, T)
 end
