@@ -118,13 +118,16 @@ namespace {
         if (options.sanitize_memory) {
             auto MSanPass = [&](/*SanitizerMask Mask, */bool CompileKernel) JL_NOTSAFEPOINT {
                 // if (LangOpts.Sanitize.has(Mask)) {
-                // int TrackOrigins = CodeGenOpts.SanitizeMemoryTrackOrigins;
                 // bool Recover = CodeGenOpts.SanitizeRecover.has(Mask);
 
-                // MemorySanitizerOptions options(TrackOrigins, Recover, CompileKernel,{
-                //                             CodeGenOpts.SanitizeMemoryParamRetval);
-                MemorySanitizerOptions options;
-                MPM.addPass(MemorySanitizerPass(options));
+                // As for clang's `-fsanitize-memory-track-origins`
+                int TrackOrigins = options.sanitize_memory_origins ? 2 : 0;
+                // The equivalent of clang's `-fsanitize-memory-param-retval`, which is its
+                // default. It must match the C code that we call and that calls us, as must
+                // codegen's use of `noundef` (see `is_c_noundef`).
+                bool EagerChecks = true;
+                MPM.addPass(MemorySanitizerPass(MemorySanitizerOptions(
+                    TrackOrigins, /*Recover*/false, CompileKernel, EagerChecks)));
                 FunctionPassManager FPM;
                 if (O != OptimizationLevel::O0) {
                     // MemorySanitizer inserts complex instrumentation that mostly
@@ -1122,6 +1125,7 @@ static std::optional<std::pair<OptimizationLevel, OptimizationOptions>> parseJul
             OPTION(cleanup),
             OPTION(warn_missed_transformations),
             OPTION(sanitize_memory),
+            OPTION(sanitize_memory_origins),
             OPTION(sanitize_thread),
             OPTION(sanitize_address),
 #undef OPTION

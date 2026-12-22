@@ -164,6 +164,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // compress_sysimage
                         0, // alert_on_critical_error
                         0, // target_sanitize_memory
+                        0, // target_sanitize_memory_origins
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude
@@ -375,6 +376,8 @@ static const char opts_hidden[] =
     "                                               or T (tebibytes).\n"
     " --gc-sweep-always-full                        Makes the GC always do a full sweep of the heap\n"
     " --target-sanitize=memory                      Instrument generated code for MemorySanitizer.\n"
+    " --target-sanitize=memory_origins              Instrument generated code for MemorySanitizer,\n"
+    "                                               with origin tracking.\n"
     " --target-sanitize=thread                      Instrument generated code for ThreadSanitizer.\n"
     " --target-sanitize=address                     Instrument generated code for AddressSanitizer.\n"
     "                                               The above options control the instrumentation of\n"
@@ -1139,12 +1142,14 @@ restart_switch:
         case opt_target_sanitize:
             if (!strcmp(optarg, "memory"))
                 jl_options.target_sanitize_memory = 1;
+            else if (!strcmp(optarg, "memory_origins"))
+                jl_options.target_sanitize_memory = jl_options.target_sanitize_memory_origins = 1;
             else if (!strcmp(optarg, "thread"))
                 jl_options.target_sanitize_thread = 1;
             else if (!strcmp(optarg, "address"))
                 jl_options.target_sanitize_address = 1;
             else
-                jl_errorf("julia: invalid argument to --target-sanitize={memory|thread|address} (%s)", optarg);
+                jl_errorf("julia: invalid argument to --target-sanitize={memory|memory_origins|thread|address} (%s)", optarg);
             break;
         default:
             jl_errorf("julia: unhandled option -- %c\n"

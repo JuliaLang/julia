@@ -9,7 +9,7 @@
 @tag = external global {}
 
 ; CHECK-LABEL: @inline_zeroed
-; CHECK: %mem = call noalias nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
+; CHECK: %mem = call noalias noundef nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
 ; CHECK: [[DERIVED:%.*]] = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
 ; CHECK: [[OBJ:%.*]] = addrspacecast ptr addrspace(11) [[DERIVED]] to ptr
 ; CHECK: [[DATA:%.*]] = getelementptr inbounds i8, ptr [[OBJ]], i64 16
@@ -27,7 +27,7 @@ top:
 }
 
 ; CHECK-LABEL: @inline
-; CHECK: %mem = call noalias nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
+; CHECK: %mem = call noalias noundef nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
 ; CHECK-NOT: memset
 ; CHECK: store i64 4,
 ; CHECK: ret ptr addrspace(10) %mem
@@ -40,7 +40,7 @@ top:
 
 ; Zero-sized elements have no data to zero.
 ; CHECK-LABEL: @inline_empty
-; CHECK: %mem = call noalias nonnull dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 16,
+; CHECK: %mem = call noalias noundef nonnull dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 16,
 ; CHECK-NOT: memset
 ; CHECK: store i64 4,
 ; CHECK: ret ptr addrspace(10) %mem
@@ -52,7 +52,7 @@ top:
 }
 
 ; CHECK-LABEL: @runtime_zeroed
-; CHECK: %mem = call noalias nonnull align 16 dereferenceable(16) ptr addrspace(10) @{{i?}}jl_alloc_genericmemory_unchecked(ptr %ptls_load, i64 %nbytes, ptr @tag)
+; CHECK: %mem = call noalias noundef nonnull align 16 dereferenceable(16) ptr addrspace(10) @{{i?}}jl_alloc_genericmemory_unchecked(ptr %ptls_load, i64 %nbytes, ptr @tag)
 ; CHECK: [[DERIVED:%.*]] = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
 ; CHECK: [[PTR:%.*]] = getelementptr inbounds i8, ptr addrspace(11) [[DERIVED]], i64 {{4|8}}
 ; CHECK: [[DATA:%.*]] = load ptr, ptr addrspace(11) [[PTR]]
@@ -80,7 +80,7 @@ top:
 
 ; LLVM may merge allocations of different types, which makes the zeroing flag a variable.
 ; CHECK-LABEL: @inline_maybe_zeroed
-; CHECK: %mem = call noalias nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
+; CHECK: %mem = call noalias noundef nonnull dereferenceable(48) ptr addrspace(10) @julia.gc_alloc_bytes(ptr %ptls_load, i64 48,
 ; CHECK: [[SIZE:%.*]] = select i1 %zeroinit, i64 32, i64 0
 ; CHECK: call void @llvm.memset.p0.i64(ptr align {{4|8}} {{%.*}}, i8 0, i64 [[SIZE]], i1 false)
 ; CHECK: store i64 4,

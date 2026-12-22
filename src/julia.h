@@ -3020,6 +3020,7 @@ typedef struct {
 
     // These options control the sanitizer passes and are used to AOT compile instrumented sysimages
     int sanitize_memory;
+    int sanitize_memory_origins;
     int sanitize_thread;
     int sanitize_address;
 

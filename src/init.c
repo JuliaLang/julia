@@ -684,6 +684,11 @@ JL_DLLEXPORT jl_cgparams_t jl_default_cgparams = {
 #else
         /* sanitize_memory */ 0,
 #endif
+#ifdef _COMPILER_MSAN_ORIGINS_ENABLED_
+        /* sanitize_memory_origins */ 1,
+#else
+        /* sanitize_memory_origins */ 0,
+#endif
 #ifdef _COMPILER_TSAN_ENABLED_
         /* sanitize_thread */ 1,
 #else

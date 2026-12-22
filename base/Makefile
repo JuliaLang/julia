@@ -18,8 +18,10 @@ JULIA_BUILD_VARIANT :=
 # (if any) this build uses, so that `HostPlatform()` selects matching sanitized artifacts
 BUILD_EXT_TAGS :=
 ifeq ($(SANITIZE),1)
-ifeq ($(SANITIZE_MEMORY),1)
-BUILD_EXT_TAGS := -sanitize+memory
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+BUILD_EXT_TAGS := -sanitize+memory_retval_origins
+else ifeq ($(SANITIZE_MEMORY),1)
+BUILD_EXT_TAGS := -sanitize+memory_retval
 else ifeq ($(SANITIZE_ADDRESS),1)
 BUILD_EXT_TAGS := -sanitize+address
 else ifeq ($(SANITIZE_THREAD),1)
