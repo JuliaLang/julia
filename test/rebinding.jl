@@ -936,6 +936,31 @@ module RedirectTypedGlobal
     end
 end
 
+# A name is no longer ambiguous if one of its sources becomes undefined instead of ambiguous
+module RebindingAmbiguousSource
+    using Test
+
+    module A; export x; const x = 1; end
+    module B; export x; const x = 2; end
+    module Undefined end
+    module Ambiguous; export x; using ..A, ..B; get() = x; end
+    module Importer; import ..Ambiguous: x; export x; end
+    module User; using ..Ambiguous, ..B; end
+    module ImporterUser; using ..Importer, ..B; end
+
+    @test !isdefined(User, :x)
+    @test !isdefined(ImporterUser, :x)
+    @test_throws UndefVarError Ambiguous.get()
+    const get_ci = only(methods(Ambiguous.get)).specializations.cache
+    @test get_ci.max_world == typemax(UInt)
+    @test_warn "undeclared at import time" Core.eval(Ambiguous, :(import ..Undefined: x))
+    @test User.x == 2
+    @test ImporterUser.x == 2
+    # Accessing `x` still throws the same error, so code that does that stays valid
+    @test get_ci.max_world == typemax(UInt)
+    @test_throws UndefVarError Ambiguous.get()
+end
+
 # Test @reexport
 module ReexportTests
     using Test
