@@ -1771,7 +1771,7 @@ WIN_LD_DLL_ENTRY := _DllMainCRTStartup
 WIN_LD_EXE_ENTRY := _mainCRTStartup
 endif
 WIN_LD_SHARED_FLAGS := -m $(WIN_LD_EMULATION) -shared -Bdynamic -e $(WIN_LD_DLL_ENTRY) --enable-auto-image-base --allow-multiple-definition
-WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console -e $(WIN_LD_EXE_ENTRY)
+WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console --tsaware -e $(WIN_LD_EXE_ENTRY)
 WIN_CRT_LIB := -lmsvcrt-os
 # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
 # libmingw32.a/libmingwex.a; keep the selected CRT last.
