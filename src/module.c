@@ -274,18 +274,21 @@ retry:
     return new_bpart;
 }
 
+static int in_modstack(modstack_t *st, jl_binding_t *b) JL_NOTSAFEPOINT
+{
+    for (; st != NULL; st = st->prev) {
+        if (st->b == b)
+            return 1;
+    }
+    return 0;
+}
+
 // find a binding from a module's `usings` list
 static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, modstack_t *st, size_t world, int trust_cache) JL_CANSAFEPOINT
 {
     // First check if we've hit a cycle in this resolution
-    {
-        modstack_t *tmp = st;
-        for (; tmp != NULL; tmp = tmp->prev) {
-            if (tmp->b == b) {
-                return (struct implicit_search_resolution){ PARTITION_FAKE_KIND_CYCLE, NULL, 0, ~(size_t)0, 1, 0, NULL, NULL, 0 };
-            }
-        }
-    }
+    if (in_modstack(st, b))
+        return (struct implicit_search_resolution){ PARTITION_FAKE_KIND_CYCLE, NULL, 0, ~(size_t)0, 1, 0, NULL, NULL, 0 };
 
     jl_module_t *m = b->globalref->mod;
     jl_sym_t *var = b->globalref->name;
@@ -335,12 +338,24 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
         tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
         size_t tempbpart_flags = tempbpart ? (tempbpart->kind & PARTITION_MASK_FLAG) : gap.inherited_flags;
 
-        while (tempbpart && jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart))) {
+        int is_deleted = 0;
+        while (tempbpart && !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart))) {
+            // If we got back to a binding that is being resolved, this is the definition that
+            // `jl_disable_binding` is about to delete.
+            is_deleted = in_modstack(&top, tempb);
+            if (is_deleted || !jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart)))
+                break;
             max_world = WORLDMIN(max_world, jl_atomic_load_relaxed(&tempbpart->max_world));
             min_world = WORLDMAX(min_world, jl_atomic_load_relaxed(&tempbpart->min_world));
 
             tempb = (jl_binding_t*)tempbpart->restriction;
             tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
+        }
+
+        if (is_deleted) {
+            // Ignored like any other cycle
+            impstate.saw_cycle = depimpstate.saw_cycle = 1;
+            continue;
         }
 
         int tempbpart_valid = tempbpart && (trust_cache || !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart)));
@@ -2024,7 +2039,8 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     // `binding_const_world1` in codegen). Flag-only repartitioning (e.g. `export`, depwarn)
     // keeps the kind and value and is permitted; any replacement or deletion that changes
     // them must error here rather than let stale values be embedded.
-    if ((kind & PARTITION_MASK_KIND) != PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE &&
+    // n.b. an implicit import that is resolved again is never primordial.
+    if (!jl_bkind_is_some_implicit(jl_binding_kind(old_bpart)) &&
         (((kind ^ old_bpart->kind) & PARTITION_MASK_KIND) != 0 ||
          restriction_val != old_bpart->restriction)) {
         if (jl_binding_primordial_const(b))
@@ -2124,13 +2140,14 @@ JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr) JL_CANSAFEPOINT
     size_t new_world = jl_atomic_load_relaxed(&jl_world_counter) + 1;
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, new_world);
 
-    if (jl_binding_kind(bpart) == PARTITION_KIND_GUARD) {
-        // Already guard
+    if (jl_bkind_is_some_implicit(jl_binding_kind(bpart))) {
+        // Nothing to delete: the module neither defines nor explicitly imports this name
         JL_UNLOCK(&world_counter_lock);
         return;
     }
 
-    jl_replace_binding_locked(b, bpart, NULL, PARTITION_KIND_GUARD, new_world);
+    // Without the definition, the name is again whatever the module's `using`s provide
+    jl_replace_binding_locked(b, bpart, NULL, PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE, new_world);
     jl_atomic_store_release(&jl_world_counter, new_world);
     JL_UNLOCK(&world_counter_lock);
 }
