@@ -2045,6 +2045,19 @@ mktempdir() do dir
                 @test !LibGit2.use_http_path(cfg, github_cred)
                 @test LibGit2.use_http_path(cfg, mygit_cred)
 
+                # The value is a git boolean, so every spelling git accepts works (#65703)
+                for value in ("yes", "on", "1", "True", "TRUE")
+                    LibGit2.set!(cfg, "credential.useHttpPath", value)
+                    @test LibGit2.use_http_path(cfg, mygit_cred)
+                end
+                for value in ("no", "off", "0", "False", "")
+                    LibGit2.set!(cfg, "credential.useHttpPath", value)
+                    @test !LibGit2.use_http_path(cfg, mygit_cred)
+                end
+                # Values git rejects as booleans raise, rather than defaulting
+                LibGit2.set!(cfg, "credential.useHttpPath", "maybe")
+                @test_throws LibGit2.GitError LibGit2.use_http_path(cfg, mygit_cred)
+
                 Base.shred!(github_cred)
                 Base.shred!(mygit_cred)
             end
