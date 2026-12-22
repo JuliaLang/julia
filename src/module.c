@@ -757,13 +757,31 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
     }
 }
 
-JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart)
+// Resolve an implicit import again after loading it from a package image. As when it is replaced
+// at runtime, a different result goes in a new partition. The old one is how the binding resolved
+// for the code in the image, which is compared to the new one to see if that code is still valid.
+JL_DLLEXPORT void jl_reresolve_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart)
 {
+    assert(bpart == jl_atomic_load_relaxed(&b->partitions));
     struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, bpart->kind, 0, jl_atomic_load_acquire(&jl_world_counter), 0);
-    jl_atomic_store_relaxed(&bpart->min_world, resolution.min_world);
-    jl_atomic_store_relaxed(&bpart->max_world, resolution.max_world);
-    jl_gc_write(bpart, bpart->restriction, jl_value_t, resolution.binding_or_const);
-    bpart->kind = resolution.ultimate_kind | resolution.deprecation_flags;
+    assert(resolution.max_world == ~(size_t)0);
+    size_t new_kind = resolution.ultimate_kind | (bpart->kind & PARTITION_MASK_FLAG & ~IMPLICIT_FLAGS) | resolution.deprecation_flags;
+    if (resolution.should_be_reexported)
+        new_kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
+    // The flags matter as well, since code has to warn when it accesses a deprecated name
+    if (bpart->kind == new_kind && bpart->restriction == resolution.binding_or_const)
+        return;
+    // The new partition has to start after the old one for the difference to be noticed
+    size_t new_min_world = WORLDMAX(resolution.min_world, jl_atomic_load_relaxed(&bpart->min_world) + 1);
+    JL_GC_PUSH1(&resolution.binding_or_const);
+    jl_binding_partition_t *new_bpart = new_binding_partition(b);
+    JL_GC_POP();
+    new_bpart->kind = new_kind;
+    jl_gc_write_fresh(new_bpart, new_bpart->restriction, jl_value_t, resolution.binding_or_const);
+    jl_atomic_store_relaxed(&new_bpart->min_world, new_min_world);
+    jl_gc_write_atomic_fresh(new_bpart, new_bpart->next, jl_binding_partition_t, bpart, relaxed);
+    jl_atomic_store_release(&bpart->max_world, new_min_world - 1);
+    jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, new_bpart, release);
 }
 
 static void jl_walk_binding_inplace(jl_binding_t **bnd, jl_binding_partition_t **pbpart, size_t world) JL_CANSAFEPOINT
@@ -913,7 +931,6 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent) JL_CANS
     m->infer = -1;
     m->max_methods = -1;
     jl_atomic_store_relaxed(&m->has_reexports, 0);
-    jl_atomic_store_relaxed(&m->export_set_changed_since_require_world, 0);
     m->file = jl_empty_sym;
     m->line = 0;
     m->hash = parent == NULL ? bitmix(name->hash, jl_module_type->hash) :
@@ -2412,10 +2429,6 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     }
     jl_atomic_store_release(&old_bpart->max_world, new_world-1);
     jl_gc_write_atomic(new_bpart, new_bpart->next, jl_binding_partition_t, old_bpart, relaxed);
-
-    if ((jl_bpart_is_exported(old_bpart->kind) || jl_bpart_is_exported(kind)) && jl_require_world != ~(size_t)0) {
-        jl_atomic_store_release(&b->globalref->mod->export_set_changed_since_require_world, 1);
-    }
 
     jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, new_bpart, release);
     JL_GC_POP();

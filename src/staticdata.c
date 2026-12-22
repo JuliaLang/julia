@@ -1664,7 +1664,6 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
 
     // After reload, everything that has happened in this process happened semantically at
     // (for .incremental) or before jl_require_world, so reset this flag.
-    jl_atomic_store_relaxed(&newm->export_set_changed_since_require_world, 0);
 
     // write out the usings list: in `usings._space`, or after the module if it does not fit there
     memset(&newm->usings._space, 0, sizeof(newm->usings._space));
@@ -4220,96 +4219,39 @@ JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle)
 int IMAGE_NATIVE_CODE_TAINTED = 0;
 
 // TODO: This should possibly be in Julia
-static int jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t *bpart, size_t mod_idx, int unchanged_implicit, int no_replacement) JL_CANSAFEPOINT
+static void jl_validate_binding_partition(jl_binding_t *b, jl_binding_partition_t *bpart, size_t mod_idx, int unchanged_implicit) JL_CANSAFEPOINT
 {
     if (jl_atomic_load_relaxed(&bpart->max_world) != ~(size_t)0)
-        return 1;
-    size_t raw_kind = bpart->kind;
-    enum jl_partition_kind kind = (enum jl_partition_kind)(raw_kind & PARTITION_MASK_KIND);
-    if (!unchanged_implicit && jl_bkind_is_some_implicit(kind)) {
-        // TODO: Should we actually update this in place or delete it from the partitions list
-        // and allocate a fresh bpart?
-        jl_update_loaded_bpart(b, bpart);
-        bpart->kind |= (raw_kind & PARTITION_MASK_FLAG);
-        if (jl_atomic_load_relaxed(&bpart->min_world) > jl_require_world)
-            goto invalidated;
+        return;
+    enum jl_partition_kind kind = jl_binding_kind(bpart);
+    if (jl_bkind_is_some_implicit(kind)) {
+        // This may resolve differently now if any binding or `using` it depends on was
+        // replaced, which can be in a module that is reached through several others.
+        if (!unchanged_implicit)
+            jl_reresolve_loaded_bpart(b, bpart);
     }
-    {
-        if (!jl_bkind_is_some_explicit_import(kind) && kind != PARTITION_KIND_IMPLICIT_GLOBAL)
-            return 1;
+    else if (jl_bkind_is_some_explicit_import(kind)) {
+        // The import itself is still valid even if the imported binding was replaced. Lookups
+        // continue into that binding, and so notice.
         jl_binding_t *imported_binding = (jl_binding_t*)bpart->restriction;
-        jl_binding_partition_t *latest_imported_bpart = jl_atomic_load_relaxed(&imported_binding->partitions);
-        if (no_replacement)
-            goto add_backedge;
-        if (!latest_imported_bpart)
-            return 1;
-        if (jl_atomic_load_relaxed(&latest_imported_bpart->min_world) <=
-            jl_atomic_load_relaxed(&bpart->min_world)) {
-    add_backedge:
-            // Imported binding is still valid
-            if ((kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED) &&
-                    external_blob_index((jl_value_t*)imported_binding) != mod_idx) {
-                jl_add_binding_backedge(imported_binding, (jl_value_t*)b);
-            }
-            return 1;
-        }
-        else {
-            // Binding partition was invalidated
-            assert(jl_atomic_load_relaxed(&bpart->min_world) == jl_require_world);
-            jl_atomic_store_relaxed(&bpart->min_world,
-                jl_atomic_load_relaxed(&latest_imported_bpart->min_world));
-        }
+        // Check where the module is from, since the binding itself is not in any image if it
+        // did not exist yet when the module was compiled.
+        if (external_blob_index((jl_value_t*)imported_binding->globalref->mod) != mod_idx)
+            jl_add_binding_backedge(imported_binding, (jl_value_t*)b);
     }
-invalidated:
-    // We need to go through and re-validate any bindings in the same image that
-    // may have imported us.
-    if (b->backedges) {
-        JL_LOCK(&b->globalref->mod->lock);
-        for (size_t i = 0; i < jl_array_len(b->backedges); i++) {
-            jl_value_t *edge = jl_array_ptr_ref(b->backedges, i);
-            if (!jl_is_binding(edge))
-                continue;
-            jl_binding_t *bedge = (jl_binding_t*)edge;
-            if (!jl_atomic_load_relaxed(&bedge->partitions))
-                continue;
-            JL_UNLOCK(&b->globalref->mod->lock);
-            jl_validate_binding_partition(bedge, jl_atomic_load_relaxed(&bedge->partitions), mod_idx, 0, 0);
-            JL_LOCK(&b->globalref->mod->lock);
-        }
-        JL_UNLOCK(&b->globalref->mod->lock);
-    }
-    if (bpart->kind & PARTITION_FLAG_EXPORTED) {
-        jl_module_t *mod = b->globalref->mod;
-        jl_sym_t *name = b->globalref->name;
-        JL_LOCK(&mod->lock);
-        jl_atomic_store_release(&mod->export_set_changed_since_require_world, 1);
-        if (mod->usings_backedges != jl_nothing) {
-            for (size_t i = 0; i < jl_array_len(mod->usings_backedges); i++) {
-                jl_module_t *edge = (jl_module_t*)jl_array_ptr_ref(mod->usings_backedges, i);
-                jl_binding_t *importee = jl_get_module_binding(edge, name, 0);
-                if (!importee)
-                    continue;
-                if (!jl_atomic_load_relaxed(&importee->partitions))
-                    continue;
-                JL_UNLOCK(&mod->lock);
-                jl_validate_binding_partition(importee, jl_atomic_load_relaxed(&importee->partitions), mod_idx, 0, 0);
-                JL_LOCK(&mod->lock);
-            }
-        }
-        JL_UNLOCK(&mod->lock);
-        return 0;
-    }
-    return 1;
 }
 
-static int all_usings_unchanged_implicit(jl_module_t *mod)
+// Whether nothing was replaced that the modules which `mod` is `using` could get a name from.
+// That can be any dependency of their images. The dependencies of the image that is being loaded
+// are not known yet, so its own modules never count as unchanged.
+static int all_usings_unchanged(jl_module_t *mod)
 {
-    int unchanged_implicit = 1;
-    for (size_t i = 0; unchanged_implicit && i < module_usings_length(mod); i++) {
+    for (size_t i = 0; i < module_usings_length(mod); i++) {
         jl_module_t *usee = module_usings_getmod(mod, i);
-        unchanged_implicit &= !jl_atomic_load_acquire(&usee->export_set_changed_since_require_world);
+        if (jl_linkage_blob_deps_replaced(external_blob_index((jl_value_t*)usee)))
+            return 0;
     }
-    return unchanged_implicit;
+    return 1;
 }
 
 static char *image_section(const jl_image_buf_t *buf, jl_image_section_t sec) JL_NOTSAFEPOINT
@@ -4566,7 +4508,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
                 jl_module_t *mod = (jl_module_t*)obj;
                 size_t mod_idx = external_blob_index((jl_value_t*)mod);
                 jl_svec_t *table = jl_atomic_load_relaxed(&mod->bindings);
-                int unchanged_implicit = no_replacement || all_usings_unchanged_implicit(mod);
+                int unchanged_implicit = no_replacement || all_usings_unchanged(mod);
                 for (size_t i = 0; i < jl_svec_len(table); i++) {
                     jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
                     if ((jl_value_t*)b == jl_nothing)
@@ -4574,9 +4516,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
                     jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
                     if (!bpart)
                         continue;
-                    if (!jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit, no_replacement)) {
-                        unchanged_implicit = all_usings_unchanged_implicit(mod);
-                    }
+                    jl_validate_binding_partition(b, bpart, mod_idx, unchanged_implicit);
                 }
             }
         }
