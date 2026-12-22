@@ -353,7 +353,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
             pos += 1
         end
     end
-    if hash
+    if hash && p > 0
         if arg isa Symbol
             buf[pos] = UInt8(':')
             pos += 1
