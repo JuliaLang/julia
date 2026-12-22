@@ -853,7 +853,7 @@ static jl_cgval_t emit_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerref(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerref(ctx, argv);
     if (!is_valid_intrinsic_elptr(ety)) {
@@ -930,7 +930,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerset(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerset(ctx, argv);
     if (align.constant == NULL || !jl_is_long(align.constant))
@@ -1044,7 +1044,7 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty) || !ord.constant || !jl_is_symbol(ord.constant))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, true, false);
@@ -1079,6 +1079,11 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
         assert(jl_is_datatype(ety));
         Value *strct = emit_allocobj(ctx, (jl_datatype_t*)ety, true);
         setName(ctx.emission_context, strct, "atomic_pointerref_box");
+        if (nb == 0) { // there is nothing to load
+            if (order > jl_memory_order_monotonic)
+                ctx.builder.CreateFence(llvm_order);
+            return mark_julia_type(ctx, strct, true, ety);
+        }
         Value *thePtr = emit_unbox(ctx, getPointerTy(ctx.builder.getContext()), e);
         Type *loadT = Type::getIntNTy(ctx.builder.getContext(), nb * 8);
         LoadInst *load = ctx.builder.CreateAlignedLoad(loadT, thePtr, Align(nb));
@@ -1141,7 +1146,7 @@ static bool emit_atomic_pointerop(jl_codectx_t &ctx, jl_cgval_t *ret, intrinsic 
         if (!failord.constant || !jl_is_symbol(failord.constant))
             return false;
     }
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return false;
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, op != StoreKind::Set, true);

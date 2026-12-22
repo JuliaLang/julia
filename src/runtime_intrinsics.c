@@ -458,7 +458,7 @@ jl_value_t *jl_pointerref(jl_value_t *p, jl_value_t *i, jl_value_t *align)
     JL_TYPECHK(pointerref, pointer, p);
     JL_TYPECHK(pointerref, long, i)
     JL_TYPECHK(pointerref, long, align);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (ety == (jl_value_t*)jl_any_type) {
         jl_value_t **pp = (jl_value_t**)(jl_unbox_long(p) + (jl_unbox_long(i)-1)*sizeof(void*));
         return *pp;
@@ -478,7 +478,7 @@ jl_value_t *jl_pointerset(jl_value_t *p, jl_value_t *x, jl_value_t *i, jl_value_
     JL_TYPECHK(pointerset, pointer, p);
     JL_TYPECHK(pointerset, long, i);
     JL_TYPECHK(pointerset, long, align);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (ety == (jl_value_t*)jl_any_type) {
         jl_value_t **pp = (jl_value_t**)(jl_unbox_long(p) + (jl_unbox_long(i)-1)*sizeof(void*));
         *pp = x;
@@ -501,7 +501,7 @@ jl_value_t *jl_atomic_pointerref(jl_value_t *p, jl_value_t *order)
     JL_TYPECHK(atomic_pointerref, pointer, p);
     JL_TYPECHK(atomic_pointerref, symbol, order)
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 0);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
         return jl_atomic_load((_Atomic(jl_value_t*)*)pp);
@@ -521,7 +521,7 @@ jl_value_t *jl_atomic_pointerset(jl_value_t *p, jl_value_t *x, jl_value_t *order
     JL_TYPECHK(atomic_pointerset, pointer, p);
     JL_TYPECHK(atomic_pointerset, symbol, order);
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 0, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
         jl_atomic_store((_Atomic(jl_value_t*)*)pp, x);
@@ -544,7 +544,7 @@ jl_value_t *jl_atomic_pointerswap(jl_value_t *p, jl_value_t *x, jl_value_t *orde
     JL_TYPECHK(atomic_pointerswap, pointer, p);
     JL_TYPECHK(atomic_pointerswap, symbol, order);
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     jl_value_t *y;
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
@@ -568,7 +568,7 @@ jl_value_t *jl_atomic_pointermodify_invoke(jl_value_t *p, jl_value_t *f, jl_valu
     JL_TYPECHK(atomic_pointermodify, pointer, p);
     JL_TYPECHK(atomic_pointermodify, symbol, order)
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     jl_value_t *expected;
     if (ety == (jl_value_t*)jl_any_type) {
@@ -629,7 +629,7 @@ jl_value_t *jl_atomic_pointerreplace(jl_value_t *p, jl_value_t *expected, jl_val
     if (failure_order > success_order)
         jl_atomic_error("atomic_pointerreplace: invalid atomic ordering");
     // TODO: filter other invalid orderings
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (!is_valid_intrinsic_elptr(ety))
         jl_error("atomic_pointerreplace: invalid pointer");
     char *pp = (char*)jl_unbox_long(p);
