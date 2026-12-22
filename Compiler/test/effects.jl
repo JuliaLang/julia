@@ -36,6 +36,21 @@ splat_undef_unused() = (splat_any(Vector{Any}(undef, 1)...); nothing)
 const SPLAT_GLOBAL = Any[1]
 @test !Compiler.is_consistent(Base.infer_effects(() -> splat_one(SPLAT_GLOBAL...), ()))
 
+# `memoryrefget` throws `UndefRefError` for an `#undef` element: atomic memory boxes isbits
+# unions, so they can be `#undef` there
+for (T, order) in ((MemoryRef{Any}, :not_atomic), (MemoryRef{Some{Any}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Any}, :monotonic),
+                   (Core.AtomicMemoryRef{Union{Int,Nothing}}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Int}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+@test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()

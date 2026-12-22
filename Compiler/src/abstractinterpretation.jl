@@ -1790,12 +1790,10 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
         return Future(AbstractIterationResult(Any[Vararg{Any}], nothing, Effects()))
     elseif tti0 <: Array || tti0 <: GenericMemory
         # Reading the elements has the effects of `memoryrefget`: the result depends on
-        # mutable memory, and an `#undef` element throws `UndefRefError`. Only isbits
-        # elements can't be `#undef`, and isbits unions only outside atomic memory,
-        # which boxes them.
+        # mutable memory, and an `#undef` element throws `UndefRefError`.
         T = eltype(tti0)
-        nothrow = isbitstype(T) || (T isa Union && isbitsunion(T) &&
-            (tti0 <: Array || tti0 <: GenericMemory{:not_atomic}))
+        maybe_atomic = !(tti0 <: Array || tti0 <: GenericMemory{:not_atomic})
+        nothrow = !element_undefable(T, maybe_atomic)
         effects = Effects(EFFECTS_TOTAL; consistent=CONSISTENT_IF_INACCESSIBLEMEMONLY,
             inaccessiblememonly=INACCESSIBLEMEM_OR_ARGMEMONLY, nothrow)
         cti = T === Union{} ? Any[] : Any[Vararg{T}]
