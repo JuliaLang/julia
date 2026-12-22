@@ -2,6 +2,7 @@
 
 #include "llvm-gc-interface-passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/Casting.h"
@@ -2574,42 +2575,49 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
          else
              pushGcframe->insertAfter(cast<Instruction>(pgcstack));
 
-        // we don't run memsetopt after this, so run a basic approximation of it
-        // that removes any redundant memset calls in the prologue since getGCFrameSlot already includes the null store
-        Instruction *toerase = nullptr;
-        for (auto &I : F->getEntryBlock()) {
-            if (toerase)
-                toerase->eraseFromParent();
-            toerase = nullptr;
+        // The slots of the new frame are null already, so remove any stores that clear them again
+        // before anything else may have been stored there (memcpyopt doesn't run after this).
+        auto may_store_to_slots = [&](Instruction &I) {
+            if (!I.mayWriteToMemory() || I.isLifetimeStartOrEnd() || &I == pgcstack || &I == pushGcframe)
+                return false;
+            // these only count as writes because of their ordering
+            if (auto *LI = dyn_cast<LoadInst>(&I))
+                return isStrongerThanMonotonic(LI->getOrdering());
+            if (auto *FI = dyn_cast<FenceInst>(&I))
+                return FI->getSyncScopeID() != SyncScope::SingleThread;
+            if (auto *CI = dyn_cast<CallInst>(&I))
+                return CI->getCalledOperand() != getOrNull(jl_intrinsics::safepoint);
+            return true;
+        };
+        for (auto &I : make_early_inc_range(make_range(std::next(gcframe->getIterator()), F->getEntryBlock().end()))) {
+            if (!may_store_to_slots(I))
+                continue;
             Value *ptr;
             Value *value;
-            bool isvolatile;
+            bool issimple;
             if (auto *SI = dyn_cast<StoreInst>(&I)) {
                 ptr = SI->getPointerOperand();
                 value = SI->getValueOperand();
-                isvolatile = SI->isVolatile();
+                issimple = SI->isSimple();
             }
             else if (auto *MSI = dyn_cast<MemSetInst>(&I)) {
                 ptr = MSI->getDest();
                 value = MSI->getValue();
-                isvolatile = MSI->isVolatile();
+                issimple = !MSI->isVolatile();
             }
             else {
-                continue;
-            }
-            ptr = ptr->stripInBoundsOffsets();
-            AllocaInst *AI = dyn_cast<AllocaInst>(ptr);
-            if (isa<GetElementPtrInst>(ptr))
                 break;
-            if (!S.ArrayAllocas.count(AI))
+            }
+            // stores to the task (such as to `reset_ctx`) or to another alloca are not to the slots
+            Value *base = getUnderlyingObject(ptr);
+            if (base == pgcstack || (isa<AllocaInst>(base) && !S.ArrayAllocas.count(cast<AllocaInst>(base))))
                 continue;
-            if (isvolatile || !isa<Constant>(value) || !cast<Constant>(value)->isNullValue())
-                break; // stop once we reach a pointer operation that couldn't be analyzed or isn't a null store
-            toerase = &I;
+            auto *AI = dyn_cast<AllocaInst>(ptr->stripInBoundsOffsets());
+            if (!AI || !S.ArrayAllocas.count(AI) || !issimple || !isa<Constant>(value) || !cast<Constant>(value)->isNullValue())
+                break;
+            erase_if(S.TrackedStores, [&](auto &Store) { return Store.first == &I; });
+            I.eraseFromParent();
         }
-        if (toerase)
-            toerase->eraseFromParent();
-        toerase = nullptr;
 
         // Replace Allocas
         unsigned AllocaSlot = 2; // first two words are metadata
