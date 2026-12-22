@@ -1845,7 +1845,8 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
     @test occursin(r"call noundef i32 [%@]\"?msan_abi_scalars\"?\(i32 noundef [^,]+, double noundef [^,]+, ptr noundef [^,]+\)",
                    msan_ir(msan_abi_scalars, scalars))
     @test !occursin(r"call noundef i32 [%@]\"?msan_abi_scalars", msan_ir(msan_abi_scalars, scalars; sanitize_memory=false))
-    @test occursin(r"call noundef i32 \(i64, \.\.\.\) [^(]+\(i64 noundef [^,]+, i32 noundef [^,]+\)",
+    cstring = "i$(Sys.WORD_SIZE)"
+    @test occursin(Regex("call noundef i32 \\($cstring, \\.\\.\\.\\) [^(]+\\($cstring noundef [^,]+, i32 noundef [^,]+\\)"),
                    msan_ir(msan_abi_vararg, (Int32,)))
     if Sys.ARCH === :x86_64 && !Sys.iswindows()
         # Structs may have padding, so they are never `noundef`
