@@ -820,8 +820,44 @@ static jl_datatype_t *super_named(jl_datatype_t *dt JL_PROPAGATES_ROOT, jl_typen
     return dt;
 }
 
-// Whether the type parameters `x` and `y` (in the same invariant position) can never be
-// equal, as their bounds (a typevar's upper bound) have unrelated typenames.
+// Whether the typenames alone show that `t` is not below `ub`. If it is below, every datatype in
+// the union `t` has a supertype (possibly itself) with the name of some member of `ub`, taking a
+// typevar for its upper bound. A `Type` in `ub` is an exception, as it has no name:
+// `DataType <: Type`.
+static int never_below_by_name(jl_value_t *t, jl_value_t *ub) JL_CANSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    while (jl_is_typevar(ub))
+        ub = ((jl_tvar_t*)ub)->ub;
+    ub = jl_unwrap_unionall(ub);
+    if (ub == (jl_value_t*)jl_any_type)
+        return 0;
+    if (jl_is_uniontype(t))
+        return never_below_by_name(((jl_uniontype_t*)t)->a, ub) ||
+               never_below_by_name(((jl_uniontype_t*)t)->b, ub);
+    if (jl_is_uniontype(ub))
+        return never_below_by_name(t, ((jl_uniontype_t*)ub)->a) &&
+               never_below_by_name(t, ((jl_uniontype_t*)ub)->b);
+    if (!jl_is_datatype(t) || !jl_is_datatype(ub) || t == (jl_value_t*)jl_any_type)
+        return 0;
+    jl_datatype_t *dt = (jl_datatype_t*)t, *du = (jl_datatype_t*)ub;
+    return dt->name != du->name && super_named(dt, du->name, 1) == jl_any_type;
+}
+
+// Whether the type `a`, or a member of the union `a`, can never be below `ub`, so that no
+// type below `ub` is equal to `a`. If there are free typevars, only typenames are compared.
+static int member_never_below(jl_value_t *a, jl_value_t *ub) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(a))
+        return member_never_below(((jl_uniontype_t*)a)->a, ub) ||
+               member_never_below(((jl_uniontype_t*)a)->b, ub);
+    if (jl_has_free_typevars(a) || jl_has_free_typevars(ub))
+        return never_below_by_name(a, ub);
+    return !jl_subtype(a, ub);
+}
+
+// Whether the typenames alone show that the type parameters `x` and `y` (in the same
+// invariant position) can never be equal. A typevar is known to be below its upper bound.
 static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
 {
     int tvx = jl_is_typevar(x), tvy = jl_is_typevar(y);
@@ -830,10 +866,8 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
     if (tvx || tvy) {
         if (!jl_is_type(tvx ? y : x))
             return 0; // a typevar may stand for a value
-        if (tvx)
-            x = ((jl_tvar_t*)x)->ub;
-        else
-            y = ((jl_tvar_t*)y)->ub;
+        return tvx ? never_below_by_name(y, ((jl_tvar_t*)x)->ub) :
+                     never_below_by_name(x, ((jl_tvar_t*)y)->ub);
     }
     x = jl_unwrap_unionall(x);
     y = jl_unwrap_unionall(y);
@@ -4763,6 +4797,12 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                 ub = a;
             }
             else {
+                // Every member of a union `a` must be below the bound. Check this first, as
+                // intersect_aside just drops the members that are not.
+                if (member_never_below(a, bb->ub)) {
+                    JL_GC_POP();
+                    return jl_bottom_type;
+                }
                 int old_triangular = e->triangular;
                 // Memorize the side we meet the triangular intersection on.
                 e->triangular = R + 1;
