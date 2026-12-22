@@ -1848,6 +1848,12 @@ bulk_roots_ref(x) = finalizer(r -> (r[] = -1), Ref(x))
 const BulkRootsOnly = NTuple{30,Base.RefValue{Int}}
 @noinline bulk_roots_only(x) = ntuple(i -> bulk_roots_ref(x + i), Val(30))::BulkRootsOnly
 @noinline bulk_roots_only_install(v, x) = (v[1] = bulk_roots_only(x); nothing)
+# 1 to 10 adjacent references, each followed by data
+@eval struct BulkRootsRuns
+    $([:($(Symbol(:x, i, :_, j))::$(j <= i ? Any : Int)) for i in 1:10 for j in 1:i+1]...)
+end
+@eval @noinline bulk_roots_runs(x) = BulkRootsRuns($([j <= i ? :(bulk_roots_ref(x + $(100i + j))) : :(x + $(100i + j)) for i in 1:10 for j in 1:i+1]...))
+@noinline bulk_roots_runs_install(v, x) = (v[1] = bulk_roots_runs(x); nothing)
 @noinline bulk_roots_load(v, i) = v[i]
 @noinline bulk_roots_store(v, s, i) = (v[i] = s; nothing)
 @noinline bulk_roots_field(v, i) = v[i].x2
@@ -1913,6 +1919,26 @@ end
         bulk_roots_only_install(v2, x)
         GC.gc(false)
         @test all(i -> bulk_roots_load(v2, 1)[i][] == x + i, 1:30)
+    end
+    v3 = Vector{BulkRootsRuns}(undef, 2)
+    GC.gc(); GC.gc()
+    for x in 1:5
+        bulk_roots_runs_install(v3, x)
+        GC.gc(false)
+        bulk_roots_store(v3, bulk_roots_load(v3, 1), 2)
+        s = bulk_roots_load(v3, 2)
+        @test [y isa Int ? y : y[] for y in (getfield(s, k) for k in 1:fieldcount(BulkRootsRuns))] ==
+            [x + 100i + j for i in 1:10 for j in 1:i+1]
+    end
+    if Base.USING_STOCK_GC
+        # adjacent references are moved together, here those in the runs of 8, 9 and 10
+        vec8 = "<8 x i$(Sys.WORD_SIZE)>"
+        ir = get_llvm(bulk_roots_load, Tuple{Vector{BulkRootsRuns},Int}, true, true)
+        gather = match(r"^define [^\n]*julia\.gather_roots.*?^}"ms, ir).match
+        @test count("load $vec8", gather) == count("store $vec8", gather) == 3
+        ir = get_llvm(bulk_roots_store, Tuple{Vector{BulkRootsRuns},BulkRootsRuns,Int}, true, true)
+        scatter = match(r"^define [^\n]*julia\.scatter_roots.*?^}"ms, ir).match
+        @test count("load $vec8", scatter) == count("store $vec8", scatter) == 3
     end
     ir = get_llvm(bulk_roots_load, Tuple{Vector{BulkRootsInner},Int})
     @test occursin("julia.gather_roots", ir)

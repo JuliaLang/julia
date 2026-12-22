@@ -582,24 +582,47 @@ static Function *layout_roots_function(jl_codectx_t &ctx, jl_datatype_t *typ, bo
     Type *I8 = getInt8Ty(C), *T = ctx.types().T_prjlvalue;
     Align wordalign(sizeof(void*));
     auto at = [&] (Value *base, size_t off) { return builder.CreateConstInBoundsGEP1_64(I8, base, off); };
-    if (!scatter) {
-        for (size_t i = 0; i < npointers; i++) {
-            auto *load = builder.CreateAlignedLoad(T, at(F->getArg(1), offsets[i]), wordalign);
+    // Move up to 8 adjacent references together. LLVM has no vector loads and stores with atomic
+    // elements, but in practice each element is still moved at once, so racing tasks do not see a
+    // part of a reference. The stock GC does not mark during this, as there is no safepoint, but
+    // others may.
+#ifdef WITH_THIRD_PARTY_HEAP
+    const size_t maxrun = 1;
+#else
+    const size_t maxrun = 8;
+#endif
+    auto run = [&] (size_t i) {
+        size_t n = 1;
+        while (n < maxrun && i + n < npointers && offsets[i + n] == offsets[i] + n * sizeof(void*))
+            n++;
+        return (size_t)llvm::bit_floor(n);
+    };
+    auto move = [&] (Value *dst, Value *src, size_t n) {
+        Type *Ty = n == 1 ? T : (Type*)FixedVectorType::get(ctx.types().T_size, n);
+        auto *load = builder.CreateAlignedLoad(Ty, src, wordalign);
+        auto *store = builder.CreateAlignedStore(load, dst, wordalign);
+        if (n == 1 && scatter)
+            store->setOrdering(AtomicOrdering::Unordered);
+        else if (n == 1)
             load->setOrdering(AtomicOrdering::Unordered);
-            builder.CreateAlignedStore(load, at(F->getArg(0), i * sizeof(void*)), wordalign);
+    };
+    if (!scatter) {
+        for (size_t i = 0, n; i < npointers; i += n) {
+            n = run(i);
+            move(at(F->getArg(0), i * sizeof(void*)), at(F->getArg(1), offsets[i]), n);
         }
     }
     else {
         size_t off = 0;
-        for (size_t i = 0; i <= npointers; i++) {
+        for (size_t i = 0, n; i <= npointers; i += n) {
             size_t end = i == npointers ? nbits : std::min((size_t)offsets[i], nbits);
             if (end > off)
                 builder.CreateMemCpy(at(F->getArg(0), off), wordalign, at(F->getArg(1), off), wordalign, end - off);
             if (i == npointers)
                 break;
-            auto *root = builder.CreateAlignedLoad(T, at(F->getArg(2), i * sizeof(void*)), wordalign);
-            builder.CreateAlignedStore(root, at(F->getArg(0), offsets[i]), wordalign)->setOrdering(AtomicOrdering::Unordered);
-            off = offsets[i] + sizeof(void*);
+            n = run(i);
+            move(at(F->getArg(0), offsets[i]), at(F->getArg(2), i * sizeof(void*)), n);
+            off = offsets[i] + n * sizeof(void*);
         }
     }
     builder.CreateRetVoid();
