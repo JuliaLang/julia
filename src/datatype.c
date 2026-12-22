@@ -3288,6 +3288,25 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
     return result;
 }
 
+// For values that codegen keeps split into their bits and an array of their references.
+// Copy `n` references between such arrays.
+JL_DLLEXPORT void jl_copy_root_slots(void **dst, void **src, size_t n)
+{
+    memcpy(dst, src, n * sizeof(void*));
+}
+
+// Write barrier for storing a value of type `dt` with the references `roots` to `dst`, which is a part
+// of `parent`. LLVM needs a separate function for each address space of `dst`.
+JL_DLLEXPORT void jl_gc_wb_roots_p11(const jl_value_t *parent, char *dst, void **roots, jl_datatype_t *dt)
+{
+    jl_gc_multi_wb_roots(parent, dst, roots, dt);
+}
+
+JL_DLLEXPORT void jl_gc_wb_roots_p13(const jl_value_t *parent, char *dst, void **roots, jl_datatype_t *dt)
+{
+    jl_gc_multi_wb_roots(parent, dst, roots, dt);
+}
+
 #ifdef __cplusplus
 }
 #endif

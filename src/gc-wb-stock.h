@@ -77,6 +77,20 @@ STATIC_INLINE void jl_gc_multi_wb(const void *parent, void *dest, const jl_value
         jl_gc_multi_wb_cold((jl_value_t*)parent, dest, ptr, dt);
 }
 
+STATIC_INLINE void jl_gc_multi_wb_roots(const void *parent, void *dest JL_UNUSED, void *const *roots,
+                                        struct _jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (__likely(jl_astaggedvalue(parent)->bits.gc != 3 /* GC_OLD_MARKED */))
+        return; // parent is young or in remset
+    size_t npointers = dt->layout->npointers;
+    for (size_t i = 0; i < npointers; i++) {
+        if (jl_gc_wb_must_remember(parent, roots[i])) {
+            jl_gc_queue_root((jl_value_t*)parent);
+            return;
+        }
+    }
+}
+
 STATIC_INLINE void jl_gc_wb_module_usings(const void *mod, const void *from) JL_NOTSAFEPOINT
 {
     if (__unlikely(jl_astaggedvalue(mod)->bits.gc == 3 /* GC_OLD_MARKED */) && jl_gc_wb_must_remember(mod, from))

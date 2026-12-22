@@ -1165,6 +1165,11 @@ static SmallSetVector<AllocaInst *, 1> FindAllocaBases(Value *V) {
                         worklist.push_back(Incoming);
                 }
             }
+            else if (auto *GEP = dyn_cast<GEPOperator>(W)) {
+                // not stripped above if a pass removed the inbounds flag
+                if (visited.insert(GEP->getPointerOperand()).second)
+                    worklist.push_back(GEP->getPointerOperand());
+            }
             else if (SelectInst *SI = dyn_cast<SelectInst>(W)) {
                 if (visited.insert(SI->getTrueValue()).second)
                     worklist.push_back(SI->getTrueValue());
@@ -1259,10 +1264,19 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                                 auto &live_roots = S.ArrayAllocas[SRet_gc];
                                 if (live_roots < return_roots)
                                     live_roots = return_roots;
+                                // the call may fill only a part of the buffer, whose type may have changed
+                                if (auto size = SRet_gc->getAllocationSize(F.getParent()->getDataLayout())) {
+                                    size_t all_roots = size->getFixedValue() / sizeof(void*);
+                                    if (live_roots < all_roots)
+                                        live_roots = all_roots;
+                                }
                             }
                         }
                     }
                 }
+                // This is updated below if the call is a safepoint itself
+                if (HasDefBefore && BBS.FirstSafepoint != -1)
+                    BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
                 NoteOperandUses(S, BBS, I);
                 // Calls tagged "julia.safepoint" by codegen are Julia calls
                 // whose memory effects were narrowed from inferred effects.
@@ -1304,6 +1318,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                             callee->getName() == XSTR(jl_lock_value) || callee->getName() == XSTR(jl_unlock_value) ||
                             callee->getName() == XSTR(jl_lock_field) || callee->getName() == XSTR(jl_unlock_field) ||
                             isWriteBarrierFunc(callee) || callee == gc_loaded_func || callee == pop_handler_noexcept_func ||
+                            callee->getName() == XSTR(jl_gc_wb_roots_p11) || callee->getName() == XSTR(jl_gc_wb_roots_p13) ||
                             callee->getName() == "memcmp") {
                             continue;
                         }

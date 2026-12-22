@@ -1424,6 +1424,47 @@ static const auto memcmp_func = new JuliaFunction<TypeFnContextAndSizeT>{
             {}); },
     // TODO: inferLibFuncAttributes(*memcmp_func, TLI);
 };
+// Not a memcpy, since LLVM would expand that
+static const auto jl_copy_root_slots_func = new JuliaFunction<TypeFnContextAndSizeT>{
+    XSTR(jl_copy_root_slots),
+    [](LLVMContext &C, Type *T_size) { return FunctionType::get(getVoidTy(C),
+            {getPointerTy(C), getPointerTy(C), T_size}, false); },
+    [](LLVMContext &C) {
+        AttrBuilder FnAttrs(C);
+        FnAttrs.addMemoryAttr(MemoryEffects::argMemOnly());
+        FnAttrs.addAttribute(Attribute::NoUnwind);
+        FnAttrs.addAttribute(Attribute::WillReturn);
+        return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(),
+            {Attributes(C, {Attribute::WriteOnly}, {NoCaptureAttr(C)}),
+             Attributes(C, {Attribute::ReadOnly}, {NoCaptureAttr(C)}),
+             AttributeSet()}); },
+};
+// Unlike the intrinsics for write barriers, these are calls until the end, so that the attributes must
+// include that they read the headers of the references and write the header of the parent.
+static AttributeList bulkWriteBarrierAttributes(LLVMContext &C)
+{
+    AttrBuilder FnAttrs(C);
+    FnAttrs.addMemoryAttr(MemoryEffects::readOnly() | MemoryEffects::argMemOnly() | MemoryEffects::inaccessibleMemOnly());
+    FnAttrs.addAttribute(Attribute::NoUnwind);
+    return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(), {});
+}
+// The variants are for a field in AddressSpace::Derived (p11) and AddressSpace::Loaded (p13)
+static const auto jl_gc_wb_roots_p11_func = new JuliaFunction<>{
+    XSTR(jl_gc_wb_roots_p11),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C),
+            {JuliaType::get_prjlvalue_ty(C), PointerType::get(C, AddressSpace::Derived), getPointerTy(C),
+             JuliaType::get_pjlvalue_ty(C)}, false); },
+    [](LLVMContext &C) {
+        return bulkWriteBarrierAttributes(C); },
+};
+static const auto jl_gc_wb_roots_p13_func = new JuliaFunction<>{
+    XSTR(jl_gc_wb_roots_p13),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C),
+            {JuliaType::get_prjlvalue_ty(C), PointerType::get(C, AddressSpace::Loaded), getPointerTy(C),
+             JuliaType::get_pjlvalue_ty(C)}, false); },
+    [](LLVMContext &C) {
+        return bulkWriteBarrierAttributes(C); },
+};
 static const auto jldlsym_func = new JuliaFunction<>{
     XSTR(jl_load_and_lookup),
     [](LLVMContext &C) { return FunctionType::get(getPointerTy(C),
@@ -2000,6 +2041,9 @@ public:
 
     // Check if empty
     bool empty() const { return size() == 0; }
+
+    // The buffer that already holds the roots, if there is one
+    Value *buffer() const { return ptr; }
 
     // Get a pointer to roots (gcframe region)
     Value *get_ptr(jl_codectx_t &ctx) const;
@@ -10718,7 +10762,7 @@ static jl_llvm_functions_t
                 assert(jl_is_concrete_type(jlrettype) && jlrettype == retvalinfo.typ);
                 auto npointers = jl_datatype_layout(jt)->npointers;
                 if (npointers)
-                    inline_roots = jl_gc_roots_t(extract_gc_roots(ctx, retvalinfo, npointers));
+                    inline_roots = get_gc_roots(ctx, retvalinfo, npointers);
                 break;
             }
             case jl_returninfo_t::Union: {
@@ -11511,6 +11555,9 @@ static void init_jit_functions(void)
     add_named_global(jlsplatnew_func, &jl_new_structt);
     add_named_global(setjmp_func, &jl_setjmp_f);
     add_named_global(memcmp_func, &memcmp);
+    add_named_global(jl_copy_root_slots_func, &jl_copy_root_slots);
+    add_named_global(jl_gc_wb_roots_p11_func, &jl_gc_wb_roots_p11);
+    add_named_global(jl_gc_wb_roots_p13_func, &jl_gc_wb_roots_p13);
     add_named_global(jltypeerror_func, &jl_type_error);
     add_named_global(jltypeerror_global_func, &jl_type_error_global);
     add_named_global(jlcheckassign_func, &jl_checked_assignment);
