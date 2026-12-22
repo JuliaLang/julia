@@ -766,11 +766,12 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
         if (closure->emptiness_only) {
             // The callback consumes only the match verdict and `issubty`; skip
             // materializing the intersection type and the typevar environment.
-            // (`issubty` matches the full path: jl_type_intersection_env_s
-            // reports `type <: ml->sig`; the emptiness verdict is the same
-            // conservative one the full intersection would give.)
-            closure->issubty = jl_subtype(closure->type, (jl_value_t*)ml->sig);
-            nonempty = closure->issubty || !jl_has_empty_intersection(closure->type, (jl_value_t*)ml->sig);
+            // Most entries a scan visits are disjoint from `type`: decide that first, as the
+            // subtype test would fail for those anyway. (`issubty` is then what the full
+            // path, jl_type_intersection_env_s, reports, as long as the emptiness test does
+            // not find a pair with `type <: ml->sig` disjoint.)
+            nonempty = !jl_has_empty_intersection_witnessed(closure->type, (jl_value_t*)ml->sig);
+            closure->issubty = nonempty && jl_subtype(closure->type, (jl_value_t*)ml->sig);
             closure->ti = nonempty ? (jl_value_t*)jl_any_type : jl_bottom_type;
         }
         else {
@@ -779,7 +780,9 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
                 closure->env = jl_emptysvec;
                 penv = &closure->env;
             }
-            closure->ti = jl_type_intersection_env_s(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty);
+            closure->ti = closure->lazy_env ?
+                jl_type_intersection_env_lazy(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty) :
+                jl_type_intersection_env_s(closure->type, (jl_value_t*)ml->sig, penv, &closure->issubty);
             nonempty = closure->ti != (jl_value_t*)jl_bottom_type;
         }
         if (nonempty) {

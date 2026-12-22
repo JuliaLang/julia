@@ -53,6 +53,27 @@ struct VerifyMethodLookup
     has_ambig::Int32
 end
 
+# A memoized `verify_call`: the code of one image calls the same signature from many callers,
+# with the same expected methods, and every such edge has the same answer
+struct VerifyCallMemo
+    callees::Core.SimpleVector # the edges list whose items `i:i+n-1` were the expected ones
+    i::Int
+    n::Int
+    world::UInt
+    image::UInt
+    flags::UInt8 # `fully_covers | possibly_ambiguous << 1`
+    min_valid::UInt
+    max_valid::UInt
+end
+
+# For an image whose dependencies have replaced bindings: the bindings of each module that a
+# replacement can have made stale at `world` (see `stale_binding_names`)
+mutable struct StaleBindings
+    world::UInt
+    const modules::IdDict{Module,Any}
+    StaleBindings() = new(UInt(0), IdDict{Module,Any}())
+end
+
 # Container for all the work arrays
 struct VerifyMethodWorkspace
     # Arrays of different state categories
@@ -70,14 +91,18 @@ struct VerifyMethodWorkspace
     minworld::RefValue{UInt}
     maxworld::RefValue{UInt}
     has_ambig::RefValue{Int32}
+    changed::RefValue{Cint}
     lookups::IdDict{Any,VerifyMethodLookup}
+    calls::IdDict{Any,Vector{VerifyCallMemo}}
     backedge_scratch::IdSet{Any}
+
+    stale::StaleBindings
 
     function VerifyMethodWorkspace()
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
-            Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
+            Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0), RefValue{Cint}(0),
+            IdDict{Any,VerifyMethodLookup}(), IdDict{Any,Vector{VerifyCallMemo}}(), IdSet{Any}(), StaleBindings())
     end
 end
 
@@ -129,13 +154,17 @@ function insert_backedges(internal_methods::Vector{Any})
     # before their world is published, so the check covers all replacements in `world`.
     world = get_world_counter()
     backedges_only = image_deps_unreplaced(image)
-    if backedges_only && !generating_output()
-        defer_image_scans!(internal_methods, image, world)
-    else
+    workspace = VerifyMethodWorkspace()
+    if generating_output()
         # Install backedges before serializing an image.
         scan_new_methods!(internal_methods, world, backedges_only)
+    elseif backedges_only
+        defer_image_scans!(internal_methods, image, world)
+    else
+        # Scan in full only the code that can name a binding a replacement made stale.
+        defer_image_scans!(internal_methods, image, world, workspace.stale)
     end
-    scan_new_code!(internal_methods, VerifyMethodWorkspace())
+    scan_new_code!(internal_methods, workspace)
     nothing
 end
 
@@ -147,9 +176,10 @@ function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWo
         # codeinst.owner === nothing || continue
         validation_world = get_world_counter()
         if validation_world != lookup_world
-            # a method was added or deleted since the memoized lookups were made (an open-ended
-            # `max_world` in them is no longer trustworthy)
+            # a method was added or deleted since the memoized lookups and calls were made (an
+            # open-ended `max_world` in them is no longer trustworthy)
             empty!(workspace.lookups)
+            empty!(workspace.calls)
             lookup_world = validation_world
         end
         verify_method_graph(codeinst, validation_world, workspace)
@@ -166,8 +196,10 @@ function verify_method_graph(codeinst::CodeInstance, validation_world::UInt, wor
     @assert isempty(workspace.initial_states) "workspace corrupted"
     @assert isempty(workspace.work_states) "workspace corrupted"
     @assert isempty(workspace.result_states) "workspace corrupted"
-    child_cycle, _minworld, _maxworld = verify_method(codeinst, validation_world, workspace)
-    @assert child_cycle == 0
+    if !verify_leaf_method(codeinst, validation_world, workspace)
+        child_cycle, _minworld, _maxworld = verify_method(codeinst, validation_world, workspace)
+        @assert child_cycle == 0
+    end
     @assert isempty(workspace.stack) "workspace corrupted"
     @assert isempty(workspace.visiting) "workspace corrupted"
     @assert isempty(workspace.initial_states) "workspace corrupted"
@@ -276,10 +308,11 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
             # Check for invalidation of GlobalRef edges
             if (initial.def.did_scan_source & 0x1) == 0x0
-                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image))
+                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image) ||
+                    (!generating_output() && !names_stale_binding(initial.def, validation_world, workspace.stale)))
             end
             if (initial.def.did_scan_source & 0x4) != 0x0
-                maxworld = 0
+                maxworld = UInt(0)
                 invalidations = _jl_debug_method_invalidation[]
                 if invalidations !== nothing
                     push!(invalidations, initial.def, "method_globalref", initial.codeinst, nothing)
@@ -288,90 +321,8 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
             # Process all non-CodeInstance edges
             if !isempty(initial.callees) && maxworld != get_require_world()
-                matches = workspace.matches
-                empty!(matches)
-                j = 1
-                while j <= length(initial.callees)
-                    local min_valid2::UInt, max_valid2::UInt
-                    edge = initial.callees[j]
-                    @assert !(edge isa Method) "unexpected Method edge indicates corrupt edges list creation"
-                    possibly_ambiguous = edge isa Core.PossiblyAmbiguous
-                    if possibly_ambiguous
-                        j += 1
-                        edge = initial.callees[j]
-                    end
-
-                    if edge isa CodeInstance
-                        # Convert CodeInstance to MethodInstance for validation (like original)
-                        edge = get_ci_mi(edge)
-                    end
-
-                    if edge isa MethodInstance
-                        sig = edge.specTypes
-                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, possibly_ambiguous, workspace, initial.image)
-                        j += 1
-                    elseif edge isa Int
-                        sig = initial.callees[j+1]
-                        nmatches = abs(edge)
-                        fully_covers = edge > 0
-                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, possibly_ambiguous, workspace, initial.image)
-                        j += 2 + nmatches
-                        edge = sig
-                    elseif edge isa Core.Binding
-                        j += 1
-                        if isdefined(edge, :partitions)
-                            # The usual case: the binding still has the leaf partition it had at
-                            # the require world. The access range is then that partition's, which
-                            # constrains neither end of the range found so far.
-                            let p = edge.partitions
-                                if p.min_world <= get_require_world() && p.max_world == typemax(UInt) && is_leaf_partition(p)
-                                    continue
-                                end
-                            end
-                        end
-                        # Check that what of and how this code accessed the leaf partition is still valid.
-                        wr = binding_access_range_at(edge, validation_world)
-                        if min_world(wr) > get_require_world()
-                            # Nothing can be backdated before the require world, so an access
-                            # whose range does not reach it cannot be shown valid at all.
-                            min_valid2 = 1
-                            max_valid2 = 0
-                        else
-                            min_valid2 = min_world(wr)
-                            max_valid2 = max_world(wr)
-                        end
-                    else
-                        callee = initial.callees[j+1]
-                        if callee isa Core.MethodTable
-                            j += 2
-                            continue
-                        end
-                        if callee isa CodeInstance
-                            callee = get_ci_mi(callee)
-                        end
-                        if callee isa MethodInstance
-                            meth = callee.def::Method
-                        else
-                            meth = callee::Method
-                        end
-                        min_valid2, max_valid2 = verify_invokesig(edge, meth, world, matches, initial.image)
-                        j += 2
-                    end
-
-                    if minworld < min_valid2
-                        minworld = min_valid2
-                    end
-                    if maxworld > max_valid2
-                        maxworld = max_valid2
-                    end
-                    invalidations = _jl_debug_method_invalidation[]
-                    if max_valid2 ≠ typemax(UInt) && invalidations !== nothing
-                        push!(invalidations, edge, "insert_backedges_callee", initial.codeinst, copy(matches))
-                    end
-                    if max_valid2 == 0 && invalidations === nothing
-                        break
-                    end
-                end
+                minworld, maxworld = verify_callees(initial.codeinst, initial.callees, world, validation_world,
+                                                    initial.image, minworld, maxworld, workspace)
             end
 
             # Store computed minworld/maxworld in result state and transition to recursive phase
@@ -388,6 +339,15 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
                 if edge isa CodeInstance
                     max_valid2 = edge.max_world
+                    if max_valid2 == WORLD_AGE_REVALIDATION_SENTINEL && verify_leaf_method(edge, validation_world, workspace)
+                        # A callee none of whose own callees awaits validation is a component by
+                        # itself: verified now, as its child state would be, it is folded in below
+                        # like the validated callees.
+                        max_valid2 = edge.max_world
+                        if max_valid2 == WORLD_AGE_REVALIDATION_SENTINEL
+                            max_valid2 = UInt(0) # left unvalidated: it needs instrumentation
+                        end
+                    end
                     if max_valid2 ≠ WORLD_AGE_REVALIDATION_SENTINEL
                         # This callee is already validated, like most (those of the images loaded
                         # before this one): fold its range into this one's here, as
@@ -511,6 +471,172 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
     end
 end
 
+# Narrow `minworld:maxworld` to the worlds in which all non-CodeInstance edges in `callees`,
+# the edges list of `codeinst`, are still valid.
+function verify_callees(codeinst::CodeInstance, callees::Core.SimpleVector, world::UInt, validation_world::UInt,
+                        image::UInt, minworld::UInt, maxworld::UInt, workspace::VerifyMethodWorkspace)
+    matches = workspace.matches
+    empty!(matches)
+    j = 1
+    while j <= length(callees)
+        local min_valid2::UInt, max_valid2::UInt
+        edge = callees[j]
+        @assert !(edge isa Method) "unexpected Method edge indicates corrupt edges list creation"
+        possibly_ambiguous = edge isa Core.PossiblyAmbiguous
+        if possibly_ambiguous
+            j += 1
+            edge = callees[j]
+        end
+
+        if edge isa CodeInstance
+            # Convert CodeInstance to MethodInstance for validation (like original)
+            edge = get_ci_mi(edge)
+        end
+
+        if edge isa MethodInstance
+            def = edge.def
+            if def isa Method && method_is_latest_which(def) && expected_dominates_sig(def, edge)
+                # the first fast path of `verify_call`, which nearly all of these edges take
+                min_valid2 = def.primary_world
+                @assert min_valid2 ≤ world "expected method not present in verification world"
+                max_valid2 = typemax(UInt)
+            else
+                sig = edge.specTypes
+                min_valid2, max_valid2 = verify_call_memoized(sig, callees, j, 1, world, true, possibly_ambiguous, workspace, image)
+            end
+            j += 1
+        elseif edge isa Int
+            sig = callees[j+1]
+            nmatches = abs(edge)
+            fully_covers = edge > 0
+            min_valid2, max_valid2 = verify_call_memoized(sig, callees, j+2, nmatches, world, fully_covers, possibly_ambiguous, workspace, image)
+            j += 2 + nmatches
+            edge = sig
+        elseif edge isa Core.Binding
+            j += 1
+            if isdefined(edge, :partitions)
+                # The usual case: the binding still has the leaf partition it had at
+                # the require world. The access range is then that partition's, which
+                # constrains neither end of the range found so far.
+                let p = edge.partitions
+                    if p.min_world <= get_require_world() && p.max_world == typemax(UInt) && is_leaf_partition(p)
+                        continue
+                    end
+                end
+            end
+            # Check that what of and how this code accessed the leaf partition is still valid.
+            wr = binding_access_range_at(edge, validation_world)
+            if min_world(wr) > get_require_world()
+                # Nothing can be backdated before the require world, so an access
+                # whose range does not reach it cannot be shown valid at all.
+                min_valid2 = 1
+                max_valid2 = 0
+            else
+                min_valid2 = min_world(wr)
+                max_valid2 = max_world(wr)
+            end
+        else
+            callee = callees[j+1]
+            if callee isa Core.MethodTable
+                j += 2
+                continue
+            end
+            if callee isa CodeInstance
+                callee = get_ci_mi(callee)
+            end
+            if callee isa MethodInstance
+                meth = callee.def::Method
+            else
+                meth = callee::Method
+            end
+            min_valid2, max_valid2 = verify_invokesig(edge, meth, world, matches, image)
+            j += 2
+        end
+
+        if minworld < min_valid2
+            minworld = min_valid2
+        end
+        if maxworld > max_valid2
+            maxworld = max_valid2
+        end
+        invalidations = _jl_debug_method_invalidation[]
+        if max_valid2 ≠ typemax(UInt) && invalidations !== nothing
+            push!(invalidations, edge, "insert_backedges_callee", codeinst, copy(matches))
+        end
+        if max_valid2 == 0 && invalidations === nothing
+            break
+        end
+    end
+    return minworld, maxworld
+end
+
+# `verify_method` for the usual code instance, as a root or as a callee met in the search: one
+# none of whose edges is a code instance still awaiting validation. It is then a strongly
+# connected component by itself, and all its edges can be checked without the state of the
+# depth-first search. Returns false, having done nothing, for any other code instance.
+function verify_leaf_method(codeinst::CodeInstance, validation_world::UInt, workspace::VerifyMethodWorkspace)
+    _jl_debug_method_invalidation[] === nothing || return false
+    # as `verify_method` does when it starts at `codeinst`:
+    world = codeinst.min_world
+    codeinst.max_world ≠ WORLD_AGE_REVALIDATION_SENTINEL && return true # validated already
+    callees = codeinst.edges
+    for k = 1:length(callees)
+        edge = callees[k]
+        if edge isa CodeInstance && edge.max_world == WORLD_AGE_REVALIDATION_SENTINEL
+            return false # including `codeinst` itself: it would be visited as a child
+        end
+    end
+    mi = get_ci_mi(codeinst)
+    def = mi.def::Method
+    image = external_blob_index(codeinst)
+    needs_instrumentation(codeinst, mi, def, validation_world) && return true # left unvalidated
+    minworld, maxworld = get_require_world(), validation_world
+    if (def.did_scan_source & 0x1) == 0x0
+        scan_new_method!(def, validation_world, image_deps_unreplaced(image) ||
+            (!generating_output() && !names_stale_binding(def, validation_world, workspace.stale)))
+    end
+    if (def.did_scan_source & 0x4) != 0x0
+        maxworld = UInt(0)
+    end
+    if !isempty(callees) && maxworld != get_require_world()
+        minworld, maxworld = verify_callees(codeinst, callees, world, validation_world, image, minworld, maxworld, workspace)
+    end
+    # the validated code instances among the edges, as the recursive phase folds them in
+    # (once `maxworld` is 0, nothing more is stored than that)
+    k = 1
+    while maxworld ≠ 0 && k ≤ length(callees)
+        edge = callees[k]
+        k += 1
+        edge isa CodeInstance || continue
+        max_valid2 = edge.max_world
+        min_valid2 = edge.min_world
+        if min_valid2 ≤ minworld ≤ max_valid2 && maxworld ≤ max_valid2
+            continue # it constrains nothing
+        end
+        if minworld < min_valid2
+            minworld = min_valid2
+        end
+        if minworld > max_valid2
+            max_valid2 = UInt(0)
+        end
+        if maxworld > max_valid2
+            maxworld = max_valid2
+        end
+    end
+    # the cleanup of the component, `codeinst` alone
+    if maxworld ≠ 0
+        @atomic :monotonic codeinst.min_world = minworld
+        if codeinst.flags & CI_FLAGS_NATIVE_CACHE_VALID == CI_FLAGS_NATIVE_CACHE_VALID
+            @ccall jl_mi_cache_insert(mi::Any, codeinst::Any)::Cvoid
+        end
+    end
+    @atomic :monotonic codeinst.max_world = maxworld
+    if maxworld == validation_world && validation_world == get_world_counter() && isdefined(codeinst, :edges)
+        store_backedges(codeinst, codeinst.edges, workspace.backedge_scratch)
+    end
+    return true
+end
+
 # fast-path dispatch_status bit definitions (false indicates unknown)
 # true indicates this method would be returned as the result from `which` when invoking `method.sig` in the current latest world
 const METHOD_SIG_LATEST_WHICH = 0x1
@@ -612,6 +738,29 @@ function sig_contributors_world(@nospecialize(sig), mt::Core.MethodTable, image:
     _jl_debug_method_invalidation[] === nothing || return UInt(0)
     image == typemax(UInt) && return UInt(0)
     return ccall(:jl_sig_contributors_world, Csize_t, (Any, Any, Csize_t), sig, mt, image)
+end
+
+# Whether the methods that intersect `sig` in the worlds `minworld` to `world` are all present
+# in those worlds and were present when `image` was precompiled: `sig_contributors_world`
+# decided per method instead of per typename. It skips, without intersecting them, the methods
+# of `image`, of its dependencies and of the sysimage, and intersects `sig` with the others
+# that a lookup would visit.
+function sig_matches_covered(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt,
+                             changed::RefValue{Cint})
+    return sig_matches_covered_world(sig, mt, image, minworld, world, changed) != 0
+end
+
+# `sig_matches_covered`, with the newest world in which a method that the check skipped
+# (one of `image`, of its dependencies or of the sysimage) was activated, at least `minworld`,
+# or 0 if the check fails. If it fails because it met a method that a lookup returns and
+# `image` was not compiled against, it sets `changed[]`: the edge has changed.
+function sig_matches_covered_world(@nospecialize(sig), mt::Core.MethodTable, image::UInt, minworld::UInt, world::UInt,
+                                   changed::RefValue{Cint})
+    changed[] = 0
+    _jl_debug_method_invalidation[] === nothing || return UInt(0)
+    image == typemax(UInt) && return UInt(0)
+    return ccall(:jl_sig_matches_covered_or_changed, Csize_t, (Any, Any, Csize_t, UInt, UInt, Ptr{Cint}),
+                 sig, mt, image, minworld, world, changed)
 end
 
 function promote_mi_to_current(mi::Union{Nothing,MethodInstance}, minworld::UInt, world::UInt)
@@ -776,6 +925,41 @@ function verify_call_lookup(@nospecialize(sig), lim::Int, world::UInt, workspace
     return result, minworld[], maxworld[], has_ambig[]
 end
 
+# `verify_call`, memoized in `workspace` for the edges of one image (unless the debug log is
+# on: then the calls fill `workspace.matches`). The answer depends only on `sig`, the expected
+# edges (by identity), the flags, `world`, `image` and the method table, which does not change
+# while the memo lives (`scan_new_code!` empties it when the world moves). Its side effect, the
+# promotion of the single expected method instance, is the same for the same edges.
+function verify_call_memoized(@nospecialize(sig), callees::Core.SimpleVector, i::Int, n::Int, world::UInt,
+                              fully_covers::Bool, possibly_ambiguous::Bool, workspace::VerifyMethodWorkspace,
+                              image::UInt)
+    _jl_debug_method_invalidation[] === nothing ||
+        return verify_call(sig, callees, i, n, world, fully_covers, possibly_ambiguous, workspace, image)
+    flags = UInt8(fully_covers) | (UInt8(possibly_ambiguous) << 1)
+    memos = get(workspace.calls, sig, nothing)
+    if memos !== nothing
+        for memo in memos
+            (memo.n == n && memo.world == world && memo.image == image && memo.flags == flags) || continue
+            same = true
+            for k = 0:n-1
+                if memo.callees[memo.i+k] !== callees[i+k]
+                    same = false
+                    break
+                end
+            end
+            same && return memo.min_valid, memo.max_valid
+        end
+    end
+    min_valid, max_valid = verify_call(sig, callees, i, n, world, fully_covers, possibly_ambiguous, workspace, image)
+    memo = VerifyCallMemo(callees, i, n, world, image, flags, min_valid, max_valid)
+    if memos === nothing
+        workspace.calls[sig] = VerifyCallMemo[memo]
+    else
+        push!(memos, memo)
+    end
+    return min_valid, max_valid
+end
+
 # Return true if a call to `sig` was the same matches as `expecteds` when run in `world` as it was in `image`.
 # `image` is the linkage blob owning the code instance for the caller of this edge
 function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, possibly_ambiguous::Bool, workspace::VerifyMethodWorkspace, image::UInt)
@@ -787,6 +971,7 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
     empty!(expected)
     mi = nothing
     expected_deleted = false
+    new_isect = false # a method that `image` was not compiled against intersects `sig`
     for j = 1:n
         meth = get_method_from_edge(expecteds[i+j-1])
         push!(expected, meth)
@@ -877,6 +1062,14 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                             # falls through to the full lookup.
                             if !newmethod_removed_silently(meth, interference_method, ti, sig, expected)
                                 interference_fast_path_success = false
+                                new_isect = true
+                                # No method is more specific than or ambiguous with one without
+                                # interferences, so a lookup that meets it keeps it (`ml_matches`
+                                # counts it against `lim` as such): the result has changed.
+                                if isempty(interference_method.interferences) &&
+                                        _jl_debug_method_invalidation[] === nothing
+                                    return UInt(1), UInt(0)
+                                end
                                 break
                             end
                         end
@@ -891,6 +1084,33 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                 @assert interference_minworld ≤ world "expected method not present in verification world"
                 return interference_minworld, typemax(UInt)
             end
+        end
+        # The typename check above is coarse (a typename such as that of `getproperty` has
+        # contributors in hundreds of images): if no method from outside `image`'s
+        # dependencies intersects `sig` at all, the lookup would still find what it found
+        # when `image` was precompiled. That costs a lookup's scan without the
+        # intersections of the methods of the dependencies, the bulk of them.
+        if !possibly_ambiguous && n != 0 && !new_isect
+            minworld = UInt(1)
+            for meth in expected
+                minworld = max(minworld, meth.primary_world)
+            end
+            if sig_matches_covered(sig, Core.methodtable, image, minworld, world, workspace.changed)
+                promote_mi_to_current(mi, minworld, world)
+                return minworld, typemax(UInt)
+            end
+            workspace.changed[] == 0 || return UInt(1), UInt(0)
+        elseif !new_isect
+            # An empty or ambiguous result is the same too, but a lookup can drop an ambiguous
+            # pair of which one was the sole match in an older world: as on the contributors
+            # path, date it from the newest of the methods the check skipped. Those include every
+            # method that intersects `sig`, and all of them are active from that world on.
+            minworld = sig_matches_covered_world(sig, Core.methodtable, image, get_require_world(), world, workspace.changed)
+            if minworld != 0
+                @assert minworld ≤ world "covered method activated after the verification world"
+                return minworld, typemax(UInt)
+            end
+            workspace.changed[] == 0 || return UInt(1), UInt(0)
         end
    end
     # next, compare the current result of ml_matches to the old result

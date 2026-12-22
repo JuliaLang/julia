@@ -114,6 +114,9 @@ false
 """
 any(f, itr) = _any(f, itr, :)
 
+# The predicate's result is compared with `missing` by `===`, so that new methods of `ismissing`
+# do not invalidate the code below where that result is not inferred.
+
 for ItrT = (Tuple,Any)
     # define a generic method and a specialized version for `Tuple`,
     # whose method bodies are identical, while giving better effects to the later
@@ -122,7 +125,7 @@ for ItrT = (Tuple,Any)
         anymissing = false
         for x in itr
             v = f(x)
-            if ismissing(v)
+            if v === missing
                 anymissing = true
             else
                 v && return true
@@ -158,7 +161,7 @@ end
 
 @inline function _any_tuple(f, anymissing::Bool, x, rest...)
     v = f(x)
-    if ismissing(v)
+    if v === missing
         anymissing = true
     elseif v
         return true
@@ -209,7 +212,7 @@ for ItrT = (Tuple,Any)
         anymissing = false
         for x in itr
             v = f(x)
-            if ismissing(v)
+            if v === missing
                 anymissing = true
             else
                 v || return false
@@ -244,7 +247,7 @@ end
 
 @inline function _all_tuple(f, anymissing::Bool, x, rest...)
     v = f(x)
-    if ismissing(v)
+    if v === missing
         anymissing = true
     # this syntax allows throwing a TypeError for non-Bool, for consistency with any
     elseif v

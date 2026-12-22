@@ -1709,6 +1709,13 @@ JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m)
     return m->usings_backedges;
 }
 
+// The table of the bindings of `m`: the bindings come first, then `nothing` fills the rest.
+// Bindings created later are in a new table.
+JL_DLLEXPORT jl_svec_t *jl_module_bindings_table(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_acquire(&m->bindings);
+}
+
 JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m) JL_CANSAFEPOINT
 {
     JL_LOCK(&m->lock);

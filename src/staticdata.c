@@ -88,6 +88,7 @@ static arraylist_t object_worklist;  // used to mimic recursion by jl_serialize_
 static eyt_tree_t image_tree;
 typedef struct {
     uintptr_t base;          // base address of the image
+    size_t size;             // its heap holds the objects in (base, base + size]
     jl_module_t *top_mod;    // owning top-level module
     size_t idx;              // range index in image_tree (for serialization)
     int coverage_compatible; // counters support the requested coverage mode
@@ -182,11 +183,65 @@ static size_t n_linkage_blobs(void) JL_NOTSAFEPOINT
     return eyt_tree_nranges(&image_tree);
 }
 
+// Finding the image of an address without searching `image_tree`, which takes about a
+// hundred instructions with a thousand images. The sysimage is recognized by its range,
+// and a package image in the reserved range by the granules it was allocated: every
+// `PKGIMAGE_RANGE_ALIGN` granule of the range belongs to at most one image. Both are set
+// after the image is in `image_tree`, and an address is only answered from them when it
+// lies in that image's range (ranges are disjoint), so the answer is always the tree's.
+static image_metadata_t *sysimage_metadata;
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+#define PKGIMAGE_RANGE_NGRANULES (PKGIMAGE_RANGE_RESERVE / PKGIMAGE_RANGE_ALIGN)
+static _Atomic(image_metadata_t*) pkgimage_granules[PKGIMAGE_RANGE_NGRANULES];
+#endif
+
 static image_metadata_t *external_blob_metadata(jl_value_t *v) JL_NOTSAFEPOINT
 {
     assert((uintptr_t) v % 4 == 0 && "Object not 4-byte aligned!");
-    void *data = eyt_tree_find_data(&image_tree, (uintptr_t)v);
+    uintptr_t addr = (uintptr_t)v;
+    // an image holds the objects in (base, base + size]
+    if (addr - jl_sysimage_start - 1 < jl_sysimage_size)
+        return sysimage_metadata;
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+    uintptr_t off = addr - jl_pkgimage_range_start;
+    if (off < jl_pkgimage_range_size) {
+        image_metadata_t *meta = jl_atomic_load_acquire(&pkgimage_granules[off / PKGIMAGE_RANGE_ALIGN]);
+        if (meta != NULL && addr - meta->base - 1 < meta->size)
+            return meta;
+    }
+#endif
+    void *data = eyt_tree_find_data(&image_tree, addr);
     return data == EYT_NOTFOUND ? NULL : (image_metadata_t*)data;
+}
+
+#ifndef NDEBUG
+// check the shortcuts against the tree
+static image_metadata_t *external_blob_metadata_checked(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = external_blob_metadata(v);
+    void *data = eyt_tree_find_data(&image_tree, (uintptr_t)v);
+    assert(meta == (data == EYT_NOTFOUND ? NULL : (image_metadata_t*)data));
+    return meta;
+}
+#define external_blob_metadata(v) external_blob_metadata_checked(v)
+#endif
+
+// Make `meta`, which is in `image_tree` already, findable without the tree.
+static void image_metadata_publish(image_metadata_t *meta, int is_sysimage) JL_NOTSAFEPOINT
+{
+    if (is_sysimage) {
+        sysimage_metadata = meta; // before jl_sysimage_size enables the check
+        return;
+    }
+#if defined(_P64) && !defined(_OS_WINDOWS_)
+    uintptr_t off = meta->base - jl_pkgimage_range_start;
+    if (meta->size == 0 || off >= jl_pkgimage_range_size || meta->size > jl_pkgimage_range_size - off)
+        return; // not in the reserved range
+    for (uintptr_t g = off / PKGIMAGE_RANGE_ALIGN, last = (off + meta->size - 1) / PKGIMAGE_RANGE_ALIGN; g <= last; g++) {
+        assert(jl_atomic_load_relaxed(&pkgimage_granules[g]) == NULL && "a granule of the package image range was allocated twice");
+        jl_atomic_store_release(&pkgimage_granules[g], meta);
+    }
+#endif
 }
 
 static size_t external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT
@@ -243,6 +298,58 @@ JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTS
     size_t world = jl_atomic_load_relaxed(&blobmeta->world);
     assert(world != 0);
     return world;
+}
+
+// The linkage blob of the package image whose methods each world activated, or -1: a
+// package image activates its methods in a world of its own. Indexed by world up to
+// the latest such world, 4 bytes for each: it grows with the world counter, that is
+// with the definitions made. Written and read with world_counter_lock held.
+static int32_t *world_blobs = NULL;
+static size_t world_blobs_len = 0;
+
+static void image_world_register(size_t world, size_t idx) JL_NOTSAFEPOINT
+{
+    if (world >= world_blobs_len) {
+        size_t newlen = world_blobs_len ? world_blobs_len : 1024;
+        while (newlen <= world)
+            newlen *= 2;
+        world_blobs = (int32_t*)realloc_s(world_blobs, newlen * sizeof(int32_t));
+        for (size_t w = world_blobs_len; w < newlen; w++)
+            world_blobs[w] = -1;
+        world_blobs_len = newlen;
+    }
+    world_blobs[world] = (int32_t)idx;
+}
+
+void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = (image_metadata_t*)eyt_tree_range_data(&image_tree, image);
+    assert(meta != EYT_NOTFOUND && meta->deps != NULL);
+    c->image = image;
+    c->deps = meta->deps;
+    c->require_world = jl_require_world == ~(size_t)0 ? 0 : jl_require_world;
+    c->world_blobs = world_blobs;
+    c->nworlds = world_blobs_len;
+}
+
+int jl_image_cover_try_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT
+{
+    image_metadata_t *meta = (image_metadata_t*)eyt_tree_range_data(&image_tree, image);
+    if (meta == EYT_NOTFOUND || meta == NULL || meta->deps == NULL)
+        return 0;
+    jl_image_cover_init(c, image);
+    return 1;
+}
+
+size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (!jl_astaggedvalue(v)->bits.perm)
+        return (size_t)-1; // not in an image
+    image_metadata_t *meta = external_blob_metadata(v);
+    if (meta == NULL)
+        return (size_t)-1;
+    size_t blob = meta->idx;
+    return blob <= c->image && bitvector_get(c->deps, blob) ? blob : (size_t)-1;
 }
 
 // Record a binding replacement or new `using` in `m`. Requires world_counter_lock.
@@ -315,6 +422,23 @@ JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image)
     return replaced;
 }
 
+// What can have changed a binding of module `m` since the require world. Bits: 0x1, `m` is
+// `Main` or a module of no image (`jl_image_binding_replaced` does not record either); 0x2,
+// a binding of its image was replaced or a `using` was added to a module of it; 0x4, the
+// same for its image or one of the image's dependencies; 0x8, it has reexporting `using`s.
+JL_DLLEXPORT int jl_module_binding_changes(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    int changes = jl_atomic_load_relaxed(&m->has_reexports) ? 0x8 : 0;
+    image_metadata_t *meta = m == jl_main_module ? NULL : external_blob_metadata((jl_value_t*)m);
+    if (meta == NULL)
+        return changes | 0x1 | 0x2 | 0x4;
+    if (image_binding_replaced(meta))
+        return changes | 0x2 | 0x4;
+    if (meta->deps == NULL || jl_linkage_blob_deps_replaced(meta->idx))
+        changes |= 0x4;
+    return changes;
+}
+
 JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t *obj) JL_NOTSAFEPOINT
 {
     if (obj == NULL)
@@ -322,7 +446,7 @@ JL_DLLEXPORT uint8_t jl_object_in_image(jl_value_t *obj) JL_NOTSAFEPOINT
     assert((uintptr_t) obj % 4 == 0 && "Object not 4-byte aligned!");
     // the `perm` bit marks every permanent object, so it only rules objects out
     uint8_t in_image = jl_astaggedvalue(obj)->bits.perm != 0 &&
-                       eyt_tree_is_in_range(&image_tree, (uintptr_t)obj);
+                       external_blob_metadata(obj) != NULL;
 #ifndef NDEBUG
     if (!jl_astaggedvalue(obj)->bits.perm && eyt_tree_is_in_range(&image_tree, (uintptr_t)obj)) {
         // print enough context to identify the object before aborting
@@ -2400,8 +2524,8 @@ static void jl_apply_bind(jl_loader_state *s, uintptr_t *pv) JL_NOTSAFEPOINT
     size_t idx = BIND_PAYLOAD(bind);
     *pv = s->imports_resolved[idx] | (bind & BIND_LOW_MASK);
     if (s->pending[idx]) {
-        arraylist_push(&s->waiting, pv);
-        arraylist_push(&s->waiting, (void*)s->first_waiting[idx]);
+        arraylist_push_inline(&s->waiting, pv);
+        arraylist_push_inline(&s->waiting, (void*)s->first_waiting[idx]);
         s->first_waiting[idx] = s->waiting.len / 2;
     }
 }
@@ -4521,9 +4645,10 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             assert(pkg);
         }
         else if (jl_is_method_instance(obj)) {
-            jl_method_instance_t *newobj = jl_specializations_get_or_insert((jl_method_instance_t*)obj);
-            assert(newobj == (jl_method_instance_t*)obj); // strict insertion expected
-            (void)newobj;
+            // Its specTypes mentions a type of this image's worklist (see `caching_tag`), so none `==` to it
+            // exists. (Bar degenerate types like `Union{W,T} where T`: this then adds it beside its equal, which
+            // lookups still find first, as they would if this one were left out.)
+            jl_specializations_insert_new((jl_method_instance_t*)obj);
         }
         else if (jl_is_module(obj)) {
             // rebuild the usings table for module v
@@ -4594,6 +4719,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     // Also sets up images for protection against garbage collection
     image_metadata_t *meta = (image_metadata_t*)malloc_s(sizeof(image_metadata_t));
     meta->base = (uintptr_t)image_base;
+    meta->size = sizeof_sysimg;
     meta->deps = NULL; // until the blob index is known
     // the sysimage's methods are active by jl_require_world; a package image's
     // are activated by the caller, which records the world
@@ -4625,6 +4751,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         (uintptr_t)image_base + sizeof_sysimg,
         (void*)meta);
     meta->deps = image_deps_new(meta->idx, depmods);
+    image_metadata_publish(meta, !pkg);
     if (!pkg) {
         jl_sysimage_start = (uintptr_t)image_base;
         jl_sysimage_size = sizeof_sysimg;
@@ -4723,6 +4850,8 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         if (new_methods)
             world += 1;
         jl_atomic_store_relaxed(&meta->world, world); // before activation, which asks about this image's dependencies
+        if (new_methods)
+            image_world_register(world, meta->idx);
         jl_activate_methods(pkg.extext_methods, pkg.extext_records, internal_methods, world, pkgname, meta->idx);
         // TODO: inject internal_methods into caches here, so the system can see them immediately as potential candidates (before validation)
         // allow users to start running in this updated world

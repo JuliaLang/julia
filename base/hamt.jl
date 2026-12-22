@@ -283,17 +283,20 @@ function Base.isempty(trie::HAMT)
 end
 
 # DFS
-function Base.iterate(trie::HAMT, state=nothing)
+function Base.iterate(trie::HAMT{K, V}, state=nothing) where {K, V}
     if state === nothing
         state = (;parent=nothing, trie, i=1)
     end
     while state !== nothing
-        i = state.i
-        if i > Base.length(state.trie.data)
+        # (the type of `state` nests, so inference widens it: assert what is read from it, so
+        # that this code calls `>` and `length` on known types, not on `Any`)
+        i = state.i::Int
+        data = (state.trie::HAMT{K, V}).data
+        if i > Base.length(data)
             state = state.parent
             continue
         end
-        trie = state.trie.data[i]
+        trie = data[i]
         state = (;parent=state.parent, trie=state.trie, i=i+1)
         if trie isa Leaf
             return (trie.key => trie.val, state)

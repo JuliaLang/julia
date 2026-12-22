@@ -935,7 +935,8 @@ end
 
 # Iterate a series of back-edges that need registering, based on the provided forward edge list.
 # Back-edges are returned as (invokesig, item), where the item is a Binding, MethodInstance, or
-# MethodTable.
+# MethodTable. `jl_code_instance_add_backedges` (src/gf.c) walks an edges list in the same way for
+# `store_backedges`: the two must change together.
 struct ForwardToBackedgeIterator
     forward_edges::SimpleVector
 end
@@ -1032,13 +1033,12 @@ end
 function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Union{Nothing,IdSet{Any}}=nothing)
     isa(get_ci_mi(caller).def, Method) || return false # don't add backedges to toplevel method instance
 
-    backedges = ForwardToBackedgeIterator(edges)
     if (@atomic :monotonic caller.flags) & CI_FLAGS_UNIQUE_BACKEDGES != 0 && edges === caller.edges
-        for (invokesig, item) in backedges
-            add_backedge!(caller, invokesig, item)
-        end
+        # the loop below without the duplicate checks, in one call for the whole list
+        ccall(:jl_code_instance_add_backedges, Cvoid, (Any, Any), caller, edges)
         return true
     end
+    backedges = ForwardToBackedgeIterator(edges)
     # Nearly all edge lists are short (a median of three backedges), so a quadratic rescan
     # avoids allocating any hash table for them. Longer lists key plain dispatch edges in an
     # `IdSet` and `invoke`/`MethodTable` edges by their signatures: almost every such item is
@@ -2042,7 +2042,9 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
         end
     end
     if !InferenceParams(interp).force_enable_inference
-        if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
+        # (`jl_mi_noinfer`: the runtime compiles this one instance without inference, src/toplevel.c)
+        if isa(def, Method) && (ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0 ||
+                                ccall(:jl_mi_noinfer, Cint, (Any,), mi) != 0)
             src = retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)

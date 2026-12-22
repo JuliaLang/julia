@@ -586,6 +586,16 @@ precompile(Tuple{typeof(maybe_dispatch_sigint)})
 precompile(Tuple{typeof(_sigint_dispatch_pass)})
 precompile(Tuple{typeof(cancel!), CancellationTokenSource, CancellationRequest})
 precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
+# The same for the error reports of a scheduler task, of an `errormonitor`ed one and of an
+# `atexit` hook: they are called only through `invokelatest`, so that nothing else compiles
+# them into the image.
+precompile(Tuple{typeof(wait_forever_handle_error), Any})
+precompile(Tuple{typeof(report_task_failure), Task})
+precompile(Tuple{typeof(show_hook_error), Any, Vector{Union{Ptr{Nothing}, InterpreterIP}}})
+# Reading the output of a command through a `Pipe`, as package initializers that probe the
+# system do: nothing else compiles it into the image.
+precompile(Tuple{typeof(readlines), Pipe})
+precompile(Tuple{typeof(read), Pipe, Type{String}})
 
 function start_sigint_listener()
     cond = AsyncCondition()

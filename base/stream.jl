@@ -101,15 +101,17 @@ end
 
 bytesavailable(s::LibuvStream) = bytesavailable(s.buffer)::Int
 
+# The result of `bytesavailable` (`max_methods = 1`) is not inferred for a `LibuvStream` of
+# unknown type: asserted below, so that new methods of `>` do not invalidate all stream reading.
 function eof(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     cancel = precheck_cancel_arg(cancel)
-    bytesavailable(s) > 0 && return false
+    bytesavailable(s)::Int > 0 && return false
     wait_readnb(s, 1, resolve_cancel_token(cancel))
     # This function is race-y if used from multiple threads, but we guarantee
     # it to never return true until the stream is definitively exhausted
     # and that we won't return true if there's a readerror pending (it'll instead get thrown).
     # This requires some careful ordering here (TODO: atomic loads)
-    bytesavailable(s) > 0 && return false
+    bytesavailable(s)::Int > 0 && return false
     open = isreadable(s) # must precede readerror check
     s.readerror === nothing || throw(s.readerror)
     return !open
@@ -266,7 +268,7 @@ show(io::IO, stream::LibuvStream) = print(io, typeof(stream), "(",
 # Shared LibuvStream object interface
 
 function isreadable(io::LibuvStream)
-    bytesavailable(io) > 0 && return true
+    bytesavailable(io)::Int > 0 && return true
     isopen(io) || return false
     io.status == StatusEOF && return false
     return ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), io.handle) != 0

@@ -894,3 +894,96 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+# A new method takes the calls that its signature matches from code compiled before it, whatever
+# its parameters are: its activation tells most specializations and missing edges that it does
+# not concern by a quick test of a few parameters
+module NewMethodFilter
+using Test
+abstract type A{T} end
+struct B{T} <: A{T} end
+struct C end
+# (the new signature, calls that it takes, calls that it does not take)
+const cases = Any[
+    (:((::Int,)), [:((1,))], [:((1.0,)), :((Int,))]),
+    (:((::A,)), [:((B{Int}(),))], [:((C(),)), :((B,))]),
+    (:((::A{Int},)), [:((B{Int}(),))], [:((B{Any}(),)), :((C(),))]),
+    (:((::(A{T} where T<:Real),)), [:((B{Int}(),))], [:((B{String}(),))]),
+    (:((::Type,)), [:((Int,)), :((Union{Int,C},)), :((B,)), :((Union{},))], [:((1,)), :((C(),))]),
+    (:((::DataType,)), [:((Int,))], [:((Union{Int,C},)), :((B,)), :((1,))]),
+    (:((::Type{B{Int}},)), [:((B{Int},))], [:((B{Any},)), :((C,)), :((B{Int}(),))]),
+    (:((::Type{B},)), [:((B,))], [:((B{Int},)), :((A,))]),
+    (:((::Type{<:A},)), [:((B{Int},)), :((B,)), :((A,)), :((Union{A{Int},B{Any}},))],
+     [:((C,)), :((Union{C,B{Int}},)), :((B{Int}(),))]),
+    (:((::Type{<:Tuple},)), [:((Tuple{Int},)), :((NTuple{2,Any},))], [:((Int,))]),
+    (:((::Union{Int,A,Type{<:Real}},)), [:((1,)), :((B{Int}(),)), :((Int,))], [:((1.0,)), :((C,)), :((C(),))]),
+    (:((::Tuple{Int,Any},)), [:(((1, 2),))], [:(((1.0, 2),)), :(((1,),))]),
+    (:((::Int, ::A)), [:((1, B{Int}()))], [:((1, C())), :((1,)), :((1, B{Int}(), 1))]),
+    (:((::Int, ::A...)), [:((1,)), :((1, B{Int}())), :((1, B{Int}(), B{Any}()))], [:(()), :((1, C())), :((B{Int}(),))]),
+    (:((::Function,)), [:((sin,))], [:((1,))]),
+]
+@testset "new method $sig" for (i, (sig, hits, misses)) in enumerate(cases)
+    # `f` has a method for every call, `h` has none until the new one
+    f, h = Symbol(:f, i), Symbol(:h, i)
+    @eval $f(@nospecialize(args...)) = 1
+    @eval function $h end
+    calls = Any[]
+    for (hit, args) in Iterators.flatten((((true, c) for c in hits), ((false, c) for c in misses)))
+        fcall, hcall = gensym(:fcall), gensym(:hcall)
+        # calls inferred with exact argument types, and one found at run time
+        @eval $fcall() = $f($(args.args...))
+        @eval $hcall() = $h($(args.args...))
+        dyn = @eval (@noinline (args -> $f(args...)))
+        push!(calls, (hit, args, fcall, hcall, dyn))
+        @test @eval($fcall()) === 1
+        @test @eval($dyn(Base.inferencebarrier($args))) === 1
+        @test_throws MethodError @eval($hcall())
+    end
+    @eval $f($(sig.args...)) = 2
+    @eval $h($(sig.args...)) = 2
+    for (hit, args, fcall, hcall, dyn) in calls
+        @test @eval($fcall()) === (hit ? 2 : 1)
+        @test @eval($dyn(Base.inferencebarrier($args))) === (hit ? 2 : 1)
+        if hit
+            @test @eval($hcall()) === 2
+        else
+            @test_throws MethodError @eval($hcall())
+        end
+    end
+end
+end
+
+# A new method on `Type{T}` with `T` bounded by an unrelated type meets a specialization on
+# `Type{S}` (`S` bounded likewise) only at the calls that pass `Union{}`, which a method for
+# those calls takes, and so changes none of its calls, unlike a method that takes some.
+struct BottomCoverA end
+struct BottomCoverB end
+bottomcover_f(::Type{T}, x) where {T} = 1
+bottomcover_f(::Type{Union{}}, @nospecialize(x)) = 0
+bottomcover_g(v) = bottomcover_f(v[1], 1)
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 1
+bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverA} = 2
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 1
+@test bottomcover_g(Type{<:BottomCoverA}[BottomCoverA]) === 2
+bottomcover_f(::Type{T}, x::Int) where {T<:BottomCoverB} = 3
+@test bottomcover_g(Type{<:BottomCoverB}[BottomCoverB]) === 3
+@test bottomcover_f(Union{}, 1) === 0
+
+# Methods that intersect only at calls which pass `Union{}` interfere, in whichever order they
+# are defined
+module BottomInterference
+using Test
+abstract type A{T} end
+struct B end
+struct C{T} <: A{T} end
+let sigf = :((::C, ::AbstractVector{<:B}, ::Type{V} where V<:Vector{String}, ::Vararg{A{Nothing}, N}) where {N}),
+    sigg = :((::T, ::Union{A, Type{<:T}, AbstractVector{<:Integer}, T}, ::T, ::Vararg{A{T}}) where {T})
+    method(f, sig, r) = Expr(:(=), Expr(:where, Expr(:call, f, sig.args[1].args...), sig.args[2]), r)
+    @eval $(method(:f, sigf, 1))
+    @eval $(method(:f, sigg, 2))
+    @eval $(method(:g, sigg, 2))
+    @eval $(method(:g, sigf, 1))
+end
+@test f(C{Union{}}(), Union{}[], Union{}) === 1
+@test g(C{Union{}}(), Union{}[], Union{}) === 1
+end

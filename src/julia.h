@@ -14,6 +14,7 @@
 #undef jl_longjmp
 #undef jl_egal
 #undef jl_genericmemory_owner
+#undef jl_unwrap_unionall
 #endif
 #include "jl_exported_data.inc"
 
@@ -530,6 +531,7 @@ struct JL_GC_TRACKED_TYPE _jl_method_instance_t {
     //   bit 1: dispatched
     //   bit 2: The ->backedges field is currently being walked higher up the stack - entries may be deleted, but not moved
     //   bit 3: The ->backedges field was modified and should be compacted when clearing bit 2
+    //   bit 4: being compiled without inference (an `__init__` with stale code, see src/toplevel.c)
     _Atomic(uint8_t) flags;
     _Atomic(uint8_t) dispatch_status; // bits defined in julia_internal.h or staticdata.jl
     _Atomic(uint8_t) precompile; // if set, this will be added to the output system image
@@ -1910,6 +1912,15 @@ static inline int jl_field_isconst(jl_datatype_t *st, int i) JL_NOTSAFEPOINT
 JL_DLLEXPORT int jl_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 
 int is_leaf_bound(jl_value_t *v) JL_NOTSAFEPOINT;
+
+// inline, as it is on the hot paths of subtyping and method lookup
+STATIC_INLINE jl_value_t *jl_unwrap_unionall_(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    while (jl_is_unionall(v))
+        v = ((jl_unionall_t*)v)->body;
+    return v;
+}
+#define jl_unwrap_unionall(v) jl_unwrap_unionall_(v)
 
 STATIC_INLINE int jl_is_kind(jl_value_t *v) JL_NOTSAFEPOINT
 {

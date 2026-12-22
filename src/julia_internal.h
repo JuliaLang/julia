@@ -12,6 +12,7 @@
 #include "support/utils.h"
 #include "support/hashing.h"
 #include "support/ptrhash.h"
+#include "support/bitvector.h"
 #include "support/strtod.h"
 #include "gc-alloc-profiler.h"
 #include "support/rle.h"
@@ -905,6 +906,8 @@ JL_DLLEXPORT void jl_add_binding_backedge(jl_binding_t *b, jl_value_t *edge) JL_
 static const uint8_t MI_FLAG_BACKEDGES_INUSE = 0b0100;
 static const uint8_t MI_FLAG_BACKEDGES_DIRTY = 0b1000;
 static const uint8_t MI_FLAG_BACKEDGES_ALL = 0b1100;
+// set only while the instance is compiled without inference (see `jl_compile_initializer_noinfer`)
+static const uint8_t MI_FLAG_NOINFER = 0b10000;
 
 STATIC_INLINE jl_array_t *jl_mi_get_backedges_mutate(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t *flags) {
     *flags = jl_atomic_load_relaxed(&mi->flags) & (MI_FLAG_BACKEDGES_ALL);
@@ -992,6 +995,7 @@ void jl_method_table_activate(jl_method_t *method) JL_CANSAFEPOINT;
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT;
 jl_method_t *jl_mk_builtin_func(jl_datatype_t *dt, jl_sym_t *name, jl_fptr_args_t fptr) JL_CANSAFEPOINT JL_GC_DISABLED;
 int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
+int jl_datatype_may_contain_types(jl_datatype_t *d) JL_NOTSAFEPOINT;
 int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_array_t *jl_find_free_typevars(jl_value_t *v) JL_CANSAFEPOINT;
 int jl_has_fixed_layout(jl_datatype_t *t) JL_CANSAFEPOINT;
@@ -999,17 +1003,25 @@ JL_DLLEXPORT int jl_struct_try_layout(jl_datatype_t *dt) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_type_mappable_to_c(jl_value_t *ty) JL_CANSAFEPOINT;
 jl_svec_t *jl_outer_unionall_vars(jl_value_t *u) JL_CANSAFEPOINT;
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty) JL_CANSAFEPOINT;
+jl_value_t *jl_type_intersection_exact(jl_value_t *a, jl_value_t *b, int *issubty, int *exact) JL_CANSAFEPOINT;
+// marks an env that `jl_type_intersection_env_lazy` left for `jl_type_intersection_env_finish`
+#define JL_ENV_DEFERRED ((jl_svec_t*)jl_nothing)
+jl_value_t *jl_type_intersection_env_lazy(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty) JL_CANSAFEPOINT;
+jl_svec_t *jl_type_intersection_env_finish(jl_value_t *ti, jl_value_t *b) JL_CANSAFEPOINT;
 jl_value_t *jl_type_intersection_env(jl_value_t *a, jl_value_t *b, jl_svec_t **penv) JL_CANSAFEPOINT;
 int jl_subtype_matching(jl_value_t *a, jl_value_t *b, jl_svec_t **penv) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+int jl_has_empty_intersection_witnessed(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT;
 // specificity comparison assuming !(a <: b) and !(b <: a)
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
+// jl_type_morespecific(a, b), and in *ba, when that is false, jl_type_morespecific(b, a),
+// given whether b <: a and a <: b where known (-1: not known)
+int jl_type_morespecific_both(jl_value_t *a, jl_value_t *b, int sub_ba, int sub_ab, int *ba) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow) JL_CANSAFEPOINT;
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rewrap_unionall(jl_value_t *t, jl_value_t *u) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rewrap_unionall_(jl_value_t *t, jl_value_t *u) JL_CANSAFEPOINT;
 jl_value_t* jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype_t * y) JL_CANSAFEPOINT;
@@ -1602,6 +1614,31 @@ STATIC_INLINE int jl_is_known_closed(jl_value_t *t) JL_NOTSAFEPOINT
         jl_unionall_flag((jl_unionall_t*)t, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS) == 0;
 }
 
+// The common cases of `jl_has_free_typevars` and `jl_has_typevar` inline, as subtyping
+// calls them tens of millions of times in a large session, mostly on a datatype or a typevar.
+// (Declared under their `ijl_` names here too, for code that includes this header without
+// the library-export renames, such as the static-analyzer tests.)
+JL_DLLEXPORT int ijl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int ijl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
+STATIC_INLINE int jl_has_free_typevars_(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(v))
+        return ((jl_datatype_t*)v)->hasfreetypevars;
+    return jl_is_typevar(v) || ijl_has_free_typevars(v);
+}
+STATIC_INLINE int jl_has_typevar_(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(t))
+        return t == (jl_value_t*)v; // its bounds are not entered
+    if (jl_is_datatype(t) && !((jl_datatype_t*)t)->hasfreetypevars)
+        return 0;
+    return ijl_has_typevar(t, v);
+}
+#undef jl_has_free_typevars
+#define jl_has_free_typevars(v) jl_has_free_typevars_(v)
+#undef jl_has_typevar
+#define jl_has_typevar(t, v) jl_has_typevar_(t, v)
+
 // define `static int name(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx)`,
 // the walk with the visitor `visit`; start it as `name(t, 0, NULL, ctx)`
 #define JL_TYPE_WALKER(name, visit) \
@@ -1875,9 +1912,40 @@ JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image) JL_CANSAFEPOINT;
+// Which methods are of the image at linkage blob `image`, one of its dependencies, or
+// the sysimage, told without a lookup of the image of each: see jl_image_cover_init.
+typedef struct {
+    size_t image;
+    const uint32_t *deps; // of `image`: a bitvector over the blobs 0..image
+    size_t require_world; // the sysimage's methods are active from this world, or earlier
+    const int32_t *world_blobs; // per world, the blob whose methods it activated, or -1
+    size_t nworlds;
+} jl_image_cover_t;
+// Fill `c` for `image`, which is loaded. Valid while world_counter_lock is held.
+void jl_image_cover_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT;
+// `jl_image_cover_init` if `image` is a loaded package image (which has its dependencies), else 0.
+int jl_image_cover_try_init(jl_image_cover_t *c, size_t image) JL_NOTSAFEPOINT;
+// Is the active method `m` of the image, one of its dependencies, or the sysimage? A package
+// image activates all of its methods in a world of its own (their primary world), and
+// the sysimage's are active from `jl_require_world`.
+STATIC_INLINE int jl_image_cover_active_method(const jl_image_cover_t *c, jl_method_t *m) JL_NOTSAFEPOINT
+{
+    size_t world = jl_atomic_load_relaxed(&m->primary_world);
+    if (world <= c->require_world)
+        return 1;
+    if (world >= c->nworlds)
+        return 0;
+    int32_t blob = c->world_blobs[world];
+    return blob >= 0 && (size_t)blob <= c->image && bitvector_get(c->deps, blob);
+}
+// For any object `v`: the linkage blob of its image if that is covered, else -1 (one
+// lookup of its image).
+size_t jl_image_cover_object_blob(const jl_image_cover_t *c, jl_value_t *v) JL_NOTSAFEPOINT;
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
+// The same decided per method: whether every method intersecting `sig` in the worlds `min_world` to `world` is active in them and of `image`, a dependency of it, or the sysimage (then nonzero); also telling whether it fails at a method that `ml_matches` returns and the image was not compiled against.
+JL_DLLEXPORT size_t jl_sig_matches_covered_or_changed(jl_value_t *sig, jl_methtable_t *mt, size_t image, size_t min_world, size_t world, int *changed) JL_CANSAFEPOINT;
 void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
 // The ext_backinterferences of a method: It is the back direction of `interferences`, computed for external methods during incremental precompile.
 JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NOTSAFEPOINT;
@@ -1908,8 +1976,9 @@ JL_DLLEXPORT jl_code_instance_t *jl_method_compiled(jl_method_instance_t *mi JL_
 JL_DLLEXPORT jl_value_t *jl_methtable_lookup(jl_value_t *type, size_t world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT jl_method_instance_t *jl_specializations_get_linfo(
     jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams) JL_CANSAFEPOINT;
-jl_method_instance_t *jl_specializations_get_or_insert(jl_method_instance_t *mi_ins JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
+void jl_specializations_insert_new(jl_method_instance_t *mi_ins) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_method_instance_add_backedge(jl_method_instance_t *callee, jl_value_t *invokesig, jl_code_instance_t *caller) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_code_instance_add_backedges(jl_code_instance_t *caller, jl_svec_t *edges) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance_t *caller) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
                                      jl_code_instance_t *ci JL_ROOTED_BY_ARG(0) JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;
@@ -2545,6 +2614,8 @@ struct JL_GC_TRACKED_TYPE typemap_intersection_env {
                         // the match verdict and `issubty`
     int (*entry_filter)(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure) JL_NOTSAFEPOINT;
                         // if set, entries for which this returns 0 are skipped before any intersection
+    int lazy_env;       // if set, `env` may be left as `JL_ENV_DEFERRED` (see
+                        // `jl_type_intersection_env_lazy`), for the callback's owner to complete
 };
 int jl_typemap_intersection_visitor(jl_typemap_t *a, int offs, struct typemap_intersection_env *closure) JL_CANSAFEPOINT;
 void typemap_bottom_search(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure) JL_CANSAFEPOINT;

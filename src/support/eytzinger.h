@@ -76,6 +76,8 @@ typedef struct {
     uintptr_t *idxs; // per tree entry: the range's data for a start boundary, EYT_NOTFOUND for an end or the sentinel
     size_t nranges;
     eyt_range_t *ranges; // one entry per registered range, in insertion order
+    uintptr_t *sorted; // the n encoded boundaries in increasing order
+    uintptr_t *sorted_data; // per sorted boundary: as in `idxs`
 } eyt_snapshot_t;
 
 typedef struct eyt_tree_t {

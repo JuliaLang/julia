@@ -218,10 +218,17 @@ end
 # Publish the pending scans before validating code or marking methods as scanned,
 # so binding replacement finds them. Recheck for replacements after publishing;
 # if a replacement already occurred, scan in full.
-function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::UInt)
+# With `stale`, the image's dependencies have replaced bindings: a method whose code can name a
+# binding that this made stale is scanned in full (now, or for a method of another image when
+# its code instance is validated), the others are deferred as above.
+function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::UInt,
+                            stale::Union{Nothing,StaleBindings}=nothing)
     deferred = Method[]
     for item in internal_methods
-        if item isa Method && defers_image_scan(item, world)
+        item isa Method || continue
+        if stale !== nothing && names_stale_binding(item, world, stale)
+            scan_new_method!(item, world, false)
+        elseif defers_image_scan(item, world)
             push!(deferred, item)
         end
     end
@@ -232,6 +239,10 @@ function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::U
         method isa Method || continue
         (method.did_scan_source & 0x1) == 0x0 || continue
         external_blob_index(method) == image && continue
+        # Verification scans such a method in full, in the world in which it validates the code
+        # instance. Scanned here, in `world`, it could miss a replacement made before that world
+        # that did not find its backedges yet, and the recheck below does not scan it again.
+        stale !== nothing && names_stale_binding(method, world, stale) && continue
         defers_image_scan(method, world) || continue
         earlier === nothing && (earlier = IdSet{Method}())
         method in earlier && continue
@@ -243,7 +254,12 @@ function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::U
     for method in deferred
         @atomic method.did_scan_source |= 0x1
     end
-    ccall(:jl_linkage_blob_deps_replaced_locked, Cint, (Csize_t,), image) == 0 && return
+    if stale === nothing
+        ccall(:jl_linkage_blob_deps_replaced_locked, Cint, (Csize_t,), image) == 0 && return
+    else
+        # the methods were found clean in `world`: a replacement since then makes a new world
+        ccall(:jl_get_world_counter_locked, Csize_t, ()) == world && return
+    end
     world = get_world_counter()
     for method in deferred
         _scan_method_source!(method, world, false)
@@ -292,6 +308,104 @@ function scan_pending_images!(b::Core.Binding)
         unrelated = next
     end
     nothing
+end
+
+# What `jl_module_binding_changes` reports of a module
+const MODULE_CHANGES_NO_IMAGE = Cint(0x1)  # `Main`, or a module of no image
+const MODULE_CHANGES_REPLACED = Cint(0x2)  # its image had a binding replaced or a `using` added
+const MODULE_CHANGES_DEPS = Cint(0x4)      # ... its image or a dependency of the image
+const MODULE_CHANGES_REEXPORTS = Cint(0x8) # it has reexporting `using`s
+
+module_binding_changes(m::Module) = ccall(:jl_module_binding_changes, Cint, (Any,), m)
+
+function add_stale_bindings!(names::Vector{Symbol}, m::Module, world::UInt)
+    table = ccall(:jl_module_bindings_table, Any, (Any,), m)::SimpleVector
+    for i = 1:length(table)
+        b = table[i]
+        b isa Core.Binding || break
+        isdefined(b, :partitions) || continue
+        binding_changed_since_require_world(b, world) && push!(names, b.globalref.name)
+    end
+    return names
+end
+
+# The bindings of module `m` that a replacement can have made stale at `world`
+# (`binding_changed_since_require_world`): `nothing` for none, `true` for possibly any, else
+# their names.
+function stale_binding_names(m::Module, world::UInt)
+    changes = module_binding_changes(m)
+    changes & (MODULE_CHANGES_NO_IMAGE | MODULE_CHANGES_REPLACED) == 0 || return true
+    # A module of an image that neither it nor a dependency of it replaced holds the bindings it
+    # was serialized with, which import only from those dependencies: importing from `Main` and
+    # defining globals in other modules are errors during precompilation.
+    changes & MODULE_CHANGES_DEPS == 0 && return nothing
+    # Here the bindings are as serialized, but validated against changed dependencies, and those
+    # they import from can be stale: check each one that has partitions. One without partitions
+    # yet will resolve through the `using`s, which are as serialized too: check the bindings of
+    # those whose dependencies changed (any of them if they reexport other modules).
+    names = add_stale_bindings!(Symbol[], m, world)
+    for u in ccall(:jl_module_usings, Any, (Any,), m)::Vector{Any}
+        u = u::Module
+        uchanges = module_binding_changes(u)
+        uchanges & MODULE_CHANGES_NO_IMAGE == 0 || return true
+        uchanges & MODULE_CHANGES_DEPS == 0 && continue
+        uchanges & MODULE_CHANGES_REEXPORTS == 0 || return true
+        add_stale_bindings!(names, u, world)
+    end
+    return isempty(names) ? nothing : names
+end
+
+function stale_binding_names(stale::StaleBindings, m::Module, world::UInt)
+    if stale.world != world
+        empty!(stale.modules)
+        stale.world = world
+    end
+    names = get(stale.modules, m, stale)
+    if names === stale
+        names = stale.modules[m] = stale_binding_names(m, world)
+    end
+    return names::Union{Nothing,Bool,Vector{Symbol}}
+end
+
+# Add the names of the bindings of `m` that a replacement can have made stale at `world` to
+# `wanted`; return false if that can be any of them.
+function add_stale_binding_names!(wanted::Vector{Symbol}, stale::StaleBindings, m::Module, world::UInt)
+    names = stale_binding_names(stale, m, world)
+    names === true && return false
+    names === nothing || append!(wanted, names::Vector{Symbol})
+    return true
+end
+
+# Whether the code of `method` can name a binding that a replacement made stale at `world`,
+# without decompressing it. The IR encodes the module of a GlobalRef inline only if it is
+# `method.module`, `Core` or `Base`, and its name only if it is a common symbol: any other
+# module or name is among the roots of the method.
+function names_stale_binding(method::Method, world::UInt, stale::StaleBindings)
+    isdefined(method, :source) || return false
+    src = method.source
+    src isa String || return src isa CodeInfo # uncompressed code: scan it
+    wanted = Symbol[]
+    for m in (method.module, Core, Base)
+        add_stale_binding_names!(wanted, stale, m, world) || return true
+    end
+    roots = isdefined(method, :roots) ? method.roots : Any[]
+    for i = 1:length(roots)
+        r = roots[i]
+        r isa Module || continue
+        add_stale_binding_names!(wanted, stale, r, world) || return true
+    end
+    isempty(wanted) && return false
+    for name in wanted
+        ccall(:jl_ir_symbol_inline, Cint, (Any,), name) == 0 || return true
+    end
+    for i = 1:length(roots)
+        r = roots[i]
+        r isa Symbol || continue
+        for name in wanted
+            r === name && return true
+        end
+    end
+    return false
 end
 
 function _scan_method_source!(method::Method, world::UInt, image_backedges_only::Bool)

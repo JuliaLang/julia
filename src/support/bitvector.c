@@ -51,11 +51,6 @@ void bitvector_set(uint32_t *b, uint64_t n, uint32_t c) JL_NOTSAFEPOINT
         b[n>>5] &= ~(1<<(n&31));
 }
 
-uint32_t bitvector_get(uint32_t *b, uint64_t n) JL_NOTSAFEPOINT
-{
-    return b[n>>5] & (1<<(n&31));
-}
-
 #ifdef __cplusplus
 }
 #endif
