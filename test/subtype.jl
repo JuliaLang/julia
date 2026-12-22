@@ -3875,7 +3875,20 @@ end
             (Tuple{f, T, T} where T<:AbstractString, Tuple{f, Int, Nothing}, true),
             (Tuple{f, Union{T, Nothing}} where T<:AbstractString, Tuple{f, Int}, true),
             (Tuple{f, Union{T, Nothing}} where T<:Integer, Tuple{f, Int}, false),
-            (Tuple{f, Ref{T}} where T<:AbstractString, Tuple{f, Ref{S}} where S<:Integer, false)]
+            (Tuple{f, Ref{T}} where T<:AbstractString, Tuple{f, Ref{S}} where S<:Integer, false),
+            # An invariant typevar can only be equal to a union if its bound covers every member.
+            # The bound can be another typevar.
+            (Ref{T} where {R<:Union{Char, Number}, T<:R}, Ref{Union{Missing, UInt8, S}} where S, true),
+            # The first slot makes `T` equal to `Union{Char, S}`, where `S` has no bound.
+            (Tuple{Ref{T}, Ref{T}} where T<:Union{Char, Int8},
+             Tuple{Ref{Union{Char, S}}, Ref{Union{Char, Integer}}} where S, true),
+            # The typenames alone don't show that this is empty.
+            (Ref{T} where T<:Union{Nothing, AbstractVector{Int}}, Ref{Union{Nothing, Vector{String}, S}} where S, true),
+            (Ref{T} where T<:Union{Nothing, AbstractVector{Int}}, Ref{Union{Nothing, Vector{S}, R}} where {S, R}, false),
+            # `T` can be `Ref{Union{Missing, Int}}`. The intersection replaces `Q` by its bound
+            # `Integer` before it compares `T` with the members of `Union{Ref{S}, Nothing}`.
+            (Tuple{Vector{T}, Union{Ref{S}, Nothing}} where {T, S<:Union{Missing, Int}},
+             Tuple{Vector{T}, T} where {R, T<:(Ref{Union{R, Q}} where Q<:Integer)}, false)]
         @test (typeintersect(a, b) === Union{}) == empty
         @test (typeintersect(b, a) === Union{}) == empty
     end
