@@ -9274,9 +9274,10 @@ let 𝕃 = Compiler.fallback_lattice
     @test tnothrow(Type{AbstractVector{<:Real}}, Const(Int))
     @test tnothrow(Type{Union{Nothing,AbstractVector{<:Real}}})
     @test tnothrow(DataType, UnionAll)
-    @test tnothrow(Union{DataType,Type{Type{Int}}})
+    @test tnothrow(Type{Int}, Const(Vararg{Int}))
+    @test tnothrow(Union{UnionAll,Type{Type{Int}}})
     @test tnothrow(Core.TypeEq, Core.TypeEgal)
-    @test tnothrow(Core.TypeEgal{Int})
+    @test tnothrow(Core.TypeEgal{Integer})
     @test tnothrow(Const(1), Const(:x), Const(Base), Const((1, :x)))
     @test tnothrow(Compiler.PartialTypeVar(TypeVar(:T), true, true))
     @test tnothrow(Type{AbstractVector{<:Real}}, Const(Vararg{Int}))
@@ -9308,6 +9309,17 @@ for f in (issue65904_h, issue65904_k, issue65904_va)
     @test !any(@nospecialize(x) -> isexpr(x, :foreigncall), src.code)
     @test f([1.0, 2.0]) === 1.0
 end
-@test Base.infer_effects(x::DataType -> Tuple{x, Int}, (DataType,)) |> Compiler.is_nothrow
+@test Base.infer_effects(x::DataType -> Tuple{x, Integer}, (DataType,)) |> Compiler.is_nothrow
+# the layout of a concrete `Tuple` can throw
+primitive type Issue65904Wide 524288 end
+issue65904_tuple(x::DataType) = (Tuple{x}; 42)
+@test !Compiler.is_nothrow(Base.infer_effects(issue65904_tuple, (DataType,)))
+@test_throws ErrorException issue65904_tuple(VecElement{Issue65904Wide})
+let 𝕃 = Compiler.fallback_lattice
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Int)], Type{<:Tuple})
+    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Integer)], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Vararg{Int,0})], Type{<:Tuple})
+end
 
 end # module inference

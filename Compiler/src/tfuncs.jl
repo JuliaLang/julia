@@ -1948,6 +1948,23 @@ function tuple_tparam_nothrow(𝕃::AbstractLattice, @nospecialize(arg), islast:
     return ⊑(𝕃, arg, TUPLE_TPARAM_KINDS)
 end
 
+# Whether `arg` is known not to be a concrete type, so that a `Tuple` with it as a
+# parameter is not concrete either and has no layout to compute (which can throw)
+function tuple_tparam_nonconcrete(𝕃::AbstractLattice, @nospecialize(arg))
+    if isa(arg, Const)
+        v = arg.val
+        # `Tuple{..., Vararg{T,0}}` is `Tuple{...}`
+        isvarargtype(v) && return !(isdefined(v, :N) && v.N === 0)
+        return !(isa(v, DataType) && isconcretetype(v))
+    elseif isa(arg, PartialTypeVar)
+        return true
+    elseif isTypeEq(arg) || isTypeEgal(arg)
+        T = type_parameter(arg)
+        return isa(T, Type) && !has_free_typevars(T) && !isconcretetype(T)
+    end
+    return ⊑(𝕃, arg, Union{UnionAll, Union, TypeEq, Core.TypeEgal, TypeVar})
+end
+
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
     rt === Type && return false
     length(argtypes) >= 1 || return false
@@ -1967,10 +1984,14 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     isa(rt, Const) && return true
     if headtype === Tuple
         n = length(argtypes)
+        nonconcrete = false
         for i = 2:n
-            tuple_tparam_nothrow(𝕃, widenslotwrapper(argtypes[i]), i == n) || return false
+            arg = widenslotwrapper(argtypes[i])
+            tuple_tparam_nothrow(𝕃, arg, i == n) || return false
+            nonconcrete |= tuple_tparam_nonconcrete(𝕃, arg)
         end
-        return true
+        # computing the layout of a concrete `Tuple` can throw (e.g. for a too large alignment)
+        return nonconcrete
     end
     u = headtype
     # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
