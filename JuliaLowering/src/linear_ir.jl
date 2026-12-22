@@ -1366,6 +1366,10 @@ function compile_lambda(outer_ctx, ex)
         slot_rewrites[id] = i
     end
     let ns_slots = SyntaxList(), s_slots = SyntaxList()
+        # Must come after any bare `@[no]specialize`, which resets every arg
+        is_bare(e) = head(e) === :meta && numchildren(e) == 1 &&
+            head(e[1]) === :symbol && syntax_name(e[1]) in ("nospecialize", "specialize")
+        pos = 1 + something(findlast(is_bare, ctx.code), 0)
         for (i, s) in enumerate(slots)
             if s.is_nospecialize
                 s.kind === :argument || throw(LoweringError(
@@ -1384,10 +1388,10 @@ function compile_lambda(outer_ctx, ex)
             @jl_assert(length(ns_slots) < nargs, ex)
             # all args but self
             length(ns_slots) == nargs - 1 && empty!(ns_slots)
-            pushfirst!(ctx.code,
+            insert!(ctx.code, pos,
                   @ast ctx lambda_args [:meta "nospecialize"::symbol ns_slots...])
         end
-        isempty(s_slots) || pushfirst!(ctx.code,
+        isempty(s_slots) || insert!(ctx.code, pos,
             @ast ctx lambda_args [:meta "specialize"::symbol s_slots...])
     end
     code = renumber_body(ctx, ctx.code, slot_rewrites)
