@@ -53,6 +53,18 @@ let infos = typeinf_ext_toplevel(
     @test isempty(errors)
 end
 
+# hashing a vector resolves every call, those for large arrays included
+for T in (Vector{Int}, Vector{String}, UnitRange{Int})
+    infos = typeinf_ext_toplevel(
+        Any[Base.method_instance(hash, (T, UInt))],
+        [Base.get_world_counter()],
+        true,
+        false,
+    )[1]
+    errors, _ = get_verify_typeinf_trim(infos)
+    @test isempty(errors)
+end
+
 finalizer(@nospecialize(f), @nospecialize(o)) = Core.finalizer(f, o)
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer), typeof(identity), Any})], [Base.get_world_counter()], true, false)[1]

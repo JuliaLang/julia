@@ -490,3 +490,19 @@ end
         @test a == probe()
     end
 end
+
+# The code that hashes an array of unknown dimensions does not depend on the integer types
+struct HashInvalidationInt <: Integer end
+hash_any_array(x::Ref{Any}) = (A = x[]; A isa Array ? hash(A, UInt(0)) : UInt(0))
+@testset "a new integer type does not invalidate array hashing" begin
+    @test hash_any_array(Ref{Any}([1 2])) == hash([1 2], UInt(0))
+    ci = Base.method_instance(hash_any_array, (Base.RefValue{Any},)).cache
+    @test ci.max_world == typemax(UInt)
+    @eval (::Type{T})(::HashInvalidationInt) where {T<:Union{Signed,Unsigned}} = T(1)
+    @test Int(HashInvalidationInt()) === 1
+    @test ci.max_world == typemax(UInt)
+    # large arrays hash alike whatever their type
+    A = collect(1:40000)
+    @test hash(A) == hash(1:40000) == hash(view(A, :)) == hash(Any[A...])
+    @test hash(reshape(A, 200, 200)) == hash(reshape(1:40000, 200, 200)) != hash(A)
+end
