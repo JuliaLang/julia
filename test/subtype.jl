@@ -3912,6 +3912,155 @@ end
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
 
+@testset "intersection where trailing `Vararg`s are empty" begin
+    X = Tuple{T, Vararg{Ref{T}}} where T
+    @testintersect(X, Tuple{Int, Vararg{Ref{Nothing}}}, Tuple{Int})
+    @testintersect(X, Tuple{Int, Vararg{Ref{Nothing}, N}} where N, Tuple{Int})
+    @testintersect(Tuple{X, Int}, Tuple{Tuple{Int, Vararg{Ref{Nothing}}}, Any}, Tuple{Tuple{Int}, Int})
+    # in addition to nonempty ones
+    let Y = Tuple{Integer, Vararg{Ref{Int}}}
+        @testintersect(X, Y, Union{Tuple{Int, Vararg{Ref{Int}}}, Tuple{Integer}})
+        @test typeintersect(X, Y) == typeintersect(Y, X) == Y
+    end
+    @test Tuple{Val{Int}} <: typeintersect(Tuple{S, Vararg{Val{String}}} where S, NTuple{N, Val{T}} where {N, T})
+    # no extra alternative if the elements do not constrain a variable
+    let U = Union{Number, AbstractVecOrMat}
+        @testintersect(Tuple{U, Vararg{U}}, Tuple{Vararg{Vector{T}}} where T,
+                       Tuple{Vector{T}, Vararg{Vector{T}}} where T)
+    end
+
+    # inside an invariant parameter
+    @testintersect(Ref{NTuple{K, Real}} where K, Ref{NTuple{K, Int}} where K, Ref{Tuple{}})
+    @testintersect(Tuple{Ref{NTuple{K, V}} where K, Vector{V}} where V,
+                   Tuple{Ref{NTuple{K, String}} where K, Vector{Int}},
+                   Tuple{Ref{Tuple{}}, Vector{Int}})
+    let U = Union{Int, String}
+        @testintersect(Tuple{Ref{NTuple{K, U}} where K, Ref{NTuple{K, U}} where K},
+                       Tuple{Ref{Tuple{U}}, Ref{NTuple{K, Union{String, V}}} where K} where V,
+                       Tuple{Ref{Tuple{U}}, Ref{NTuple{K, U}} where K})
+        @testintersect(Tuple{Ref{Tuple{Vararg{U}}}, Ref{Float64}},
+                       Tuple{Ref{Tuple{Vararg{Union{String, V}}}}, Ref{V}} where V,
+                       Union{})
+    end
+
+    # the lengths still have to agree
+    @testintersect(Tuple{T, Vararg{Ref{T}, N}} where {T, N},
+                   Tuple{Int, Ref{Nothing}, Vararg{Ref{Nothing}}}, Union{})
+    @testintersect(Tuple{Ref{Val{N}}, T, Vararg{Ref{T}, N}} where {T, N},
+                   Tuple{Ref{Val{1}}, Int, Vararg{Ref{Nothing}}}, Union{})
+    @testintersect(Tuple{Ref{Val{N}}, Vararg{Int, N}} where N,
+                   Tuple{Ref{Val{M}}, Vararg{String, M}} where M, Tuple{Ref{Val{0}}})
+    # a variable that is a type is not a length
+    @testintersect(Tuple{T, Vararg{Int, T}} where T, Tuple{Int, Vararg{Int}}, Union{})
+    @testintersect(Tuple{T, Vararg{Int, T}} where T, Tuple{Int, Vararg{String}}, Union{})
+
+    # The first tail may be empty even if trying its elements changed only
+    # the occurrence counts. In that case N can be 0 and T can be Bottom.
+    @testintersect(Tuple{Tuple{Vararg{N}}, Vararg{Int,N}} where N,
+                   Tuple{Tuple, Vararg{String}}, Tuple{Tuple{}})
+    @testintersect(Tuple{Tuple{Vararg{T}}, Vector{T}} where T,
+                   Tuple{Tuple{Vararg{Int}}, Vector{Union{}}}, Tuple{Tuple{}, Vector{Union{}}})
+
+    # Replaying the first tail and the union must leave the empty last
+    # tail available, even if the replay takes fewer decisions.
+    let A = Tuple{Tuple{Vararg{Val{T}}}, Val{Int}, Tuple{Vararg{Val{T}}}} where T,
+        B = Tuple{Tuple{Vararg{Val{T}}}, Union{Val{R}, Val{T}}, Tuple{Vararg{Val{Int}}}} where {T,R},
+        W = Tuple{Tuple{Val{String}}, Val{Int}, Tuple{}}
+        @test W <: A && W <: B
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+
+    # Val equates the two lengths. In the second case the fixed prefixes
+    # differ in length, so no common arity exists.
+    let A = Tuple{Val{N}, T, Vararg{Ref{T},N}} where {N,T}
+        @testintersect(A, Tuple{Val{M}, Int, Vararg{Ref{Nothing}}} where M, Tuple{Val{0}, Int})
+        @testintersect(A, Tuple{Val{M}, Int, Any, Vararg{Ref{Nothing},M}} where M, Union{})
+    end
+
+    # Widening must not capture T as the length N of the other branch.
+    let A = Tuple{Union{Val{S}, Val{T}}, T, Vararg{S,N}} where {S,T,N},
+        B = Tuple{Any, Int, Vararg}, W = Tuple{Val{Int}, Int, String}
+        @test W <: A && W <: B
+        @test W <: _type_intersect(A, B)
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+
+    # The elements can be a match although they could not be repeated: with one element
+    # `T` can be `Real`, with two it is diagonal and would have to be concrete.
+    let A = Tuple{Vector{<:T}, Vararg{T}} where T
+        for B in (Tuple{Vector{Real}, Vararg{Real}}, Tuple{Vector{Real}, Vararg{Real,N}} where N)
+            @test Tuple{Vector{Real}, Int} <: A && Tuple{Vector{Real}, Int} <: B
+            @testintersect(A, B, Union{Tuple{Vector{Real}}, Tuple{Vector{Real}, Real}})
+            @test Tuple{Vector{Real}, Real} <: typeintersect(A, B)
+            @test Tuple{Vector{Real}, Real} <: typeintersect(B, A)
+        end
+        @testintersect(A, Tuple{Vector{Real}, Real, Vararg{Real}}, Tuple{Vector{Real}, Real})
+        @testintersect(A, Tuple{Vector{Real}, Real, Real, Vararg{Real}}, Union{})
+        @testintersect(A, Tuple{Vector{Int}, Vararg{Int}}, Tuple{Vector{Int}, Vararg{Int}})
+        # an upper bound on T has the same effect
+        for (a, b) in ((A, Tuple{Vector, Vararg{Int}}), (Tuple{Vector, Vararg{Int}}, A))
+            @test Tuple{Vector{Real}, Int} <: _type_intersect(a, b)
+            @test Tuple{Vector{Real}, Int} <: typeintersect(a, b)
+            @test !(Tuple{Vector{Real}, Int, Int} <: _type_intersect(a, b))
+        end
+    end
+    @testintersect(Tuple{Vector{<:T}, T, Vararg{T}} where T, Tuple{Vector{Real}, Real, Vararg{Real}},
+                   Tuple{Vector{Real}, Real})
+    @testintersect(Tuple{T, Vector{<:T}, Vararg{T}} where T, Tuple{Real, Vector{Real}, Vararg{Real}},
+                   Tuple{Real, Vector{Real}})
+    @testintersect(Tuple{Val{N}, Vector{<:T}, Vararg{T,N}} where {T,N}, Tuple{Any, Vector{Real}, Vararg{Real}},
+                   Union{Tuple{Val{0}, Vector{Real}}, Tuple{Val{1}, Vector{Real}, Real}})
+    @testintersect(Tuple{Val{2}, Vector{<:T}, Vararg{T,N}} where {T,N}, Tuple{Val{N}, Vector{Real}, Vararg{Real,N}} where N,
+                   Union{})
+    @testintersect(Tuple{Tuple{Vararg{T}}, Tuple{Vararg{T}}, Vector{<:T}} where T,
+                   Tuple{Tuple{Vararg{Real}}, Tuple{Vararg{Real}}, Vector{Real}},
+                   Union{Tuple{Tuple{}, Tuple{}, Vector{Real}}, Tuple{Tuple{Real}, Tuple{}, Vector{Real}},
+                         Tuple{Tuple{}, Tuple{Real}, Vector{Real}}})
+    @testintersect(Type{Tuple{Vector{<:T}, Vararg{T}}} where T, Type{Tuple{Vector{Real}, Vararg{Real}}}, Union{})
+
+    # The first tail constrains T only if the second one makes it diagonal.
+    let A = Tuple{Tuple{Vararg{Ref{<:T}}}, T, Vararg{T,N}} where {T,N},
+        B = Tuple{Tuple{Vararg{Ref{<:Int}}}, Vararg{String}}, W = Tuple{Tuple{}, String, String}
+        @test W <: A && W <: B
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+
+    # a length variable with a bound was never supported, but `Tuple{}` is a subtype
+    @testintersect(Tuple{Vararg{Int,N}} where {M,N<:M}, Tuple{Vararg{String}}, Tuple{})
+
+    # Not one alternative for each combination of lengths, if the rest is disjoint.
+    let vars = [TypeVar(Symbol(:T, i)) for i in 1:40], S = TypeVar(:S)
+        A = Tuple{(Tuple{Vector{<:T}, Vararg{T}} for T in vars)..., Ref{S}, Ref{S}}
+        A = UnionAll(S, foldr(UnionAll, vars; init=A))
+        B = Tuple{(Tuple{Vector, Vararg{Int}} for _ in vars)..., Ref{Int}, Ref{String}}
+        @testintersect(A, B, Union{})
+    end
+    # Nor should the empty tails count more than once, and exhaust the enumeration limit.
+    # They are the only choice here, but that shows only after the elements were matched.
+    let vars = [TypeVar(Symbol(:T, i)) for i in 1:4]
+        A = Tuple{(Tuple{Vector{<:T}, Vararg{T}} for T in vars)..., (Vector{T} for T in vars)...}
+        A = foldr(UnionAll, vars; init=A)
+        B = Tuple{(Tuple{Vector, Vararg{Int}} for _ in vars)..., (Vector{Bool} for _ in vars)...}
+        C = Tuple{(Tuple{Vector{<:Bool}} for _ in vars)..., (Vector{Bool} for _ in vars)...}
+        @testintersect(A, B, C)
+    end
+    # The same if the elements can be matched, but not repeated.
+    let T = TypeVar(:T), S = TypeVar(:S)
+        A = UnionAll(S, UnionAll(T, Tuple{Tuple{Vector{<:T}, Vararg{T}}, Tuple{Vector{<:S}, Vararg{S}}}))
+        B = Tuple{Tuple{Vector{Real}, Vararg{Real}}, Tuple{Vector{Real}, Vararg{Real}}}
+        C = Union{Tuple{Vector{Real}}, Tuple{Vector{Real}, Real}}
+        @testintersect(A, B, Tuple{C, C})
+    end
+    # Circular bounds: nested intersections must not enumerate without limit.
+    let A = Tuple{Tuple{T, Vararg{Int}}, Ref{S}, Tuple{Ref{<:S}, Vararg{Ref{M},N}}, Tuple{Vararg{Ref{M},M}}} where {M,N,T,S},
+        B = Tuple{Tuple{Vararg{Int,M}}, Ref{Tuple{Ref{<:R}, Vararg{T}}}, Tuple{Vararg{Ref{R},M}}, Tuple{Any, Vararg{Ref{T},N}}} where {N,R,T,M}
+        @test typeintersect(A, B) isa Type
+    end
+end
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end

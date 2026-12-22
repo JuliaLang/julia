@@ -1228,7 +1228,7 @@ false
 """
 function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
     m1 === m2 && return false
-    ti = typeintersect(m1.sig, m2.sig)
+    (ti, parts) = ccall(:jl_type_intersection_with_union, Any, (Any, Any), m1.sig, m2.sig)::SimpleVector
     ti === Bottom && return false
     function inner(ti)
         ti === Bottom && return false
@@ -1279,9 +1279,15 @@ function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
         # When type-intersection fails, it's often also not commutative. Thus
         # checking the reverse may allow detecting ambiguity solutions
         # correctly in more cases (and faster).
-        ti2 = typeintersect(m2.sig, m1.sig)
+        (ti2, parts2) = ccall(:jl_type_intersection_with_union, Any, (Any, Any), m2.sig, m1.sig)::SimpleVector
         if ti2 <: m1.sig && ti2 <: m2.sig
             ti = ti2
+        elseif parts isa Union || parts2 isa Union
+            # Only one direction may have preserved a shared variable.
+            # Check both unions before ruling out an ambiguity.
+            checkpart(@nospecialize(p)) = p <: m1.sig && p <: m2.sig && inner(p)
+            return (parts isa Union && any(checkpart, uniontypes(parts))) ||
+                   (parts2 isa Union && parts2 !== parts && any(checkpart, uniontypes(parts2)))
         elseif ti != ti2
             # TODO: this would be the more correct way to handle this case, but
             #       people complained so we don't do it
