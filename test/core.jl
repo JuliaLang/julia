@@ -8766,6 +8766,41 @@ let vnull1 = NullableHomogeneousPointerImmutable(),
     @test !opt_jl_egal(vnull2, v2)
 end
 
+# A field or union component declared `Type{Union{}}` is laid out as `typeof(Union{})`,
+# but is not itself a DataType. Check `===` and `objectid` on such fields.
+struct BottomFieldPadded
+    a::Int8
+    t::Type{Union{}}
+    b::Int
+end
+struct BottomFieldPointer
+    a::Any
+    t::Type{Union{}}
+end
+struct BottomFieldUnion{A,B}
+    a::Union{A,B}
+end
+struct BottomFieldNested
+    a::BottomFieldPadded
+    b::Union{BottomFieldPadded,Nothing}
+end
+let make(T, args...) = invokelatest(T, args...), # allocates, so pointer equality cannot hide a failure
+    p1 = make(BottomFieldPadded, 1, Union{}, 2),
+    p2 = make(BottomFieldPadded, 1, Union{}, 3)
+    for (T, args, other_args) in (
+            (BottomFieldPadded, (Int8(1), Union{}, 2), (Int8(1), Union{}, 3)),
+            (BottomFieldPointer, (1.0, Union{}), (2.0, Union{})),
+            (BottomFieldNested, (p1, p1), (p1, p2)),
+            (BottomFieldUnion{Type{Union{}},Int8}, (Union{},), (Int8(1),)),
+            (BottomFieldUnion{typeof(Union{}),Int8}, (Union{},), (Int8(1),)),
+            (BottomFieldUnion{Type{Union{}},Nothing}, (Union{},), (nothing,)))
+        x, y, z = make(T, args...), make(T, args...), make(T, other_args...)
+        @test unopt_jl_egal(x, y)
+        @test objectid(x) === objectid(y)
+        @test !unopt_jl_egal(x, z)
+    end
+end
+
 # #62095 - egal on large structs (> 512 bytes) with both ptrs and bits has
 # incorrect alias info
 struct MixedGC
