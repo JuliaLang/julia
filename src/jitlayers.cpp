@@ -2400,6 +2400,7 @@ uint64_t JuliaOJIT::getFunctionAddress(StringRef Name)
 void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
 {
     orc::SymbolLookupSet Exports;
+    SmallVector<std::pair<jl_code_instance_t *, CISymbolPtr>, 1> Pending;
     {
         std::unique_lock Lock{LinkerMutex};
         for (auto CI : CIs) {
@@ -2407,6 +2408,7 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
             if (It == CISymbols.end())
                 return;
             auto CISym = It->second;
+            Pending.push_back({CI, CISym});
             if (CISym.invoke)
                 Exports.add(CISym.invoke);
             if (CISym.specptr)
@@ -2415,7 +2417,7 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
     }
 
     JuliaTaskDispatcher::future<void> F;
-    auto Callback = [this, CIs = SmallVector<jl_code_instance_t *, 1>(CIs),
+    auto Callback = [this, Pending = std::move(Pending),
                      P = Wait ? std::optional(F.get_promise()) :
                                 std::nullopt](Expected<SymbolMap> SymsE) JL_NOTSAFEPOINT {
         std::unique_lock Lock{LinkerMutex};
@@ -2426,9 +2428,14 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
             abort();
         }
         auto Syms = std::move(*SymsE);
-        for (auto [i, CI] : llvm::enumerate(CIs)) {
+        for (const auto &[CI, S] : Pending) {
+            // Each CI is looked up both when it is linked and by the threads that wait for it.
+            // Once one of these has published it, it may be unregistered (jl_invoke_oneshot) and
+            // freed before the others get here, so don't access it unless it is still registered.
+            auto It = CISymbols.find(CI);
+            if (It == CISymbols.end() || It->second.invoke != S.invoke || It->second.specptr != S.specptr)
+                continue;
             jl_codeinst_funcs_t<void *> Addrs{};
-            const auto &S = CISymbols.at(CIs[i]);
             Addrs.invoke_api = S.invoke_api;
             if (S.invoke)
                 Addrs.invoke = (void *)Syms.at(S.invoke).getAddress().getValue();
