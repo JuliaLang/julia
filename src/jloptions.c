@@ -163,8 +163,17 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // gc_sweep_always_full
                         0, // compress_sysimage
                         0, // alert_on_critical_error
+// Code in images must also track what is initialized, or using what it writes gives false reports
+#ifdef _COMPILER_MSAN_ENABLED_
+                        1, // target_sanitize_memory
+#else
                         0, // target_sanitize_memory
+#endif
+#ifdef _COMPILER_MSAN_ORIGINS_ENABLED_
+                        1, // target_sanitize_memory_origins
+#else
                         0, // target_sanitize_memory_origins
+#endif
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude

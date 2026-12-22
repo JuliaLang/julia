@@ -2304,12 +2304,16 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
     if (TheTriple.isRISCV())
         Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
+    TargetOptions Options = jl_ExecutionEngine->getTargetOptions();
+#ifdef _COMPILER_MSAN_ENABLED_
+    Options.EmulatedTLS = false; // a workaround for the JIT; the linker and loader support TLS
+#endif
     std::unique_ptr<TargetMachine> SourceTM(
         jl_ExecutionEngine->getTarget().createTargetMachine(
             TheTriple,
             jl_ExecutionEngine->getTargetCPU(),
             Features,
-            jl_ExecutionEngine->getTargetOptions(),
+            Options,
             RelocModel,
             CMModel,
             CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag

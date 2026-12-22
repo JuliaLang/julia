@@ -3467,6 +3467,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             htable_free(&visited);
         }
         jl_write_values(&s);
+        // values that were never assigned are written as they are, and LLVM hashes the image
+        msan_unpoison(sysimg.buf, sysimg.size);
+        msan_unpoison(bits.buf, bits.size);
 
         write_padding(&sysimg, LLT_ALIGN(sysimg.size, JL_CACHE_BYTE_ALIGNMENT) - sysimg.size);
         s.bits_start = sysimg.size;
