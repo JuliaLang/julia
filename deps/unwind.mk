@@ -7,6 +7,13 @@ LIBUNWIND_CFLAGS := -U_FORTIFY_SOURCE $(fPIC) $(SANITIZE_OPTS)
 LIBUNWIND_CPPFLAGS := -I$(build_includedir)
 LIBUNWIND_LDFLAGS := -L$(build_shlibdir)
 
+ifeq ($(SANITIZE_MEMORY),1)
+# libunwind reads registers and stack memory that msan can't track. Only the link is
+# sanitized, for the msan runtime that the libraries it uses need.
+LIBUNWIND_CFLAGS += -fno-sanitize=memory
+LIBUNWIND_LDFLAGS += $(SANITIZE_LDFLAGS)
+endif
+
 ifeq ($(USE_SYSTEM_ZLIB),0)
 $(BUILDDIR)/libunwind-$(UNWIND_VER)/build-configured: | $(build_prefix)/manifest/zlib
 endif
