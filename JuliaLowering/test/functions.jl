@@ -1740,6 +1740,9 @@ end
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(1)") == (1,2)
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(;b=3)") == (0,3)
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(1;b=3)") == (1,3)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b=2))->(a,b))(1)") == (1,2)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b))->(a,b))(1;b=3)") == (1,3)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b...))->(a,b[:c]))(1;c=3)") == (1,3)
     @test_throws LoweringError JL.include_string(test_mod, "(a=0;b=2;c=3)->nothing")
 
     # try again with `where`
