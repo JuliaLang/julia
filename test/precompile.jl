@@ -7271,6 +7271,45 @@ end
     end
 end
 
+# #65831: reexported constant invalidated when package loads after redefinition
+for (variant, make_b) in (
+    ("implicit export", A -> "using $A\nexport X"),
+    ("explicit import export", A -> "using $A: X\nexport X"),
+    ("@reexport", A -> "Base.Experimental.@reexport using $A"),
+)
+    precompile_test_harness("reexported constant invalidation on load ($variant, #65831)") do load_path
+        A = Symbol("ReexpA65831_", replace(variant, r"[^A-Za-z0-9]" => ""))
+        B = Symbol("ReexpB65831_", replace(variant, r"[^A-Za-z0-9]" => ""))
+        C = Symbol("ReexpC65831_", replace(variant, r"[^A-Za-z0-9]" => ""))
+        write(joinpath(load_path, "$A.jl"), """
+            module $A
+            export X
+            const X = 1
+            end
+            """)
+        write(joinpath(load_path, "$B.jl"), """
+            module $B
+            $(make_b(A))
+            end
+            """)
+        write(joinpath(load_path, "$C.jl"), """
+            module $C
+            using $B
+            getx() = X
+            precompile(getx, ())
+            end
+            """)
+        Base.compilecache(Base.PkgId(String(C)))
+        x = @eval begin
+            using $A, $B
+            @eval $A const X = 2
+            using $C
+            $C.getx()
+        end
+        @test x == 2
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
