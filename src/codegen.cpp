@@ -4293,7 +4293,7 @@ static Value *emit_bits_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, const
     jl_value_t *argty = (arg1.constant ? jl_typeof(arg1.constant) : arg1.typ);
     bool isboxed;
     Type *at = julia_type_to_llvm(ctx, arg1.typ, &isboxed);
-    assert(jl_is_datatype(arg1.typ) && arg1.typ == (arg2.constant ? jl_typeof(arg2.constant) : arg2.typ) && !isboxed);
+    assert(jl_is_datatype(argty) && argty == (arg2.constant ? jl_typeof(arg2.constant) : arg2.typ) && !isboxed);
 
     if (type_is_ghost(at))
         return ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 1);
@@ -5288,7 +5288,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                                     : get_llvm_atomic_order(order);
             bool maybenull = true;
             if (!isboxed && !isunion && elsz == 0) {
-                assert(jl_is_datatype(ety) && jl_is_datatype_singleton((jl_datatype_t*)ety));
+                assert(jl_is_datatype_singleton((jl_datatype_t*)normalize_typeofbottom_layout_alias(ety)));
                 *ret = ghostValue(ctx, ety);
                 if (isStrongerThanMonotonic(Order))
                     ctx.builder.CreateFence(Order);
