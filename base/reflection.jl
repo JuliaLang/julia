@@ -72,17 +72,59 @@ function method_instances(@nospecialize(f), @nospecialize(t), world::UInt)
     return method_instances(tt, world)
 end
 
+"""
+    Base.method_instance(f, types; world=Base.get_world_counter(), method_table=nothing)
+    Base.method_instance(signature; world=Base.get_world_counter(), method_table=nothing)
+
+Return the `MethodInstance` that dispatch uses for a call of `f` with arguments of the given
+`types`, or `nothing` if no method applies or the call is ambiguous.
+
+`types` is a tuple of types or a tuple type, and `signature` also has the type of the
+function in front, as in `Tuple{typeof(f), Int}`. The types must be ones that the arguments
+of a call can have (see [`isdispatchtuple`](@ref)). For an argument that is itself a type
+`T`, use `Type{T}`, not `typeof(T)`. For any others, such as abstract types or `DataType`,
+this throws an `ArgumentError`, because calls with them may run different instances. Use
+[`which`](@ref) to find the method that applies to all of those calls, or
+`Base.method_instances(f, types, world)` to get an instance for each method that they may
+run.
+
+The result can change when the call is made. Before that, it is usually the specialization
+for exactly `types`. The compiler may then choose wider types, because of `@nospecialize` or
+its heuristics for functions, types and varargs, and dispatch uses that instance from then
+on. The lookup does not infer or compile anything, so the instance may have no code yet.
+
+The method is looked up in the world age `world`, and in the method table `method_table`
+instead of the global one if it is given. In the generator of a generated function, pass
+the world that the generator was called with: the default does not work there, and the
+result can be `nothing` for a call that has a method.
+
+# Examples
+```jldoctest
+julia> f(@nospecialize(x)) = 1;
+
+julia> Base.method_instance(f, (Int8,))
+MethodInstance for f(::Int8)
+
+julia> f(Int8(1));
+
+julia> Base.method_instance(f, (Int8,))
+MethodInstance for f(::Any)
+```
+"""
 function method_instance(@nospecialize(argtypes::Union{Tuple,Type{<:Tuple}});
                          world=Base.get_world_counter(), method_table=nothing)
     tt = to_tuple_type(argtypes)
+    # dispatch looks up an argument `T` as `TypeEgal{T}`, not `Type{T}`
+    isdispatchtuple(tt) || (tt = hint_call_signature(tt))
     mi = ccall(:jl_method_lookup_by_tt, Any,
                 (Any, Csize_t, Any),
                 tt, world, method_table)
     return mi::Union{Nothing, MethodInstance}
 end
 
-function method_instance(@nospecialize(f), @nospecialize(t);
-                         world=Base.get_world_counter(), method_table=nothing)
+# inlined so that the signature is a constant if `f` and `t` are: 30 ns instead of 1 μs
+@inline function method_instance(@nospecialize(f), @nospecialize(t);
+                                 world=Base.get_world_counter(), method_table=nothing)
     tt = signature_type(f, t)
     return method_instance(tt; world, method_table)
 end
