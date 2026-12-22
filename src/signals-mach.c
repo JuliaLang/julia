@@ -493,7 +493,7 @@ kern_return_t catch_mach_exception_raise_state_identity(
     host_exception_state_t exc_state;
     kern_return_t ret = thread_get_state(thread, HOST_EXCEPTION_STATE, (thread_state_t)&exc_state, &exc_count);
     HANDLE_MACH_ERROR("thread_get_state", ret);
-    if (jl_addr_is_safepoint(fault_addr) && !is_write_fault(exc_state)) {
+    if (jl_addr_is_safepoint(ptls2, fault_addr) && !is_write_fault(exc_state)) {
         // Save FP/SIMD state from the faulting thread
         mach_msg_type_number_t float_count = jl_mach_float_state_info.count;
         natural_t float_state[JL_MACH_FLOAT_STATE_MAX_COUNT];
