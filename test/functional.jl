@@ -374,6 +374,8 @@ end
         @testset "Zero arguments" begin
             f = Fix{1}(x -> x, 'a')
             @test f() == 'a'
+            @test @inferred(Fix{1}(identity, 1)()) === 1
+            @test Fix{1}((x; k=0) -> x + k, 1)(; k=2) == 3
         end
         @testset "Dummy-proofing" begin
             @test_throws ArgumentError("expected `N` in `Fix{N}` to be integer greater than 0, but got 0") Fix{0}(>, 1)
