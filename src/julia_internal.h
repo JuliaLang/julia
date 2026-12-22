@@ -509,6 +509,7 @@ extern JL_DLLEXPORT jl_value_t *jl_libdl_dlopen_func JL_GLOBALLY_ROOTED;
 extern _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
 // values of `jl_datatype_t.dispatch_hint` for the type of a callee
 #define DISPATCH_HINT_NONLEAF 0x02     // the call-site cache may have an `isegalsig` entry for it
+#define DISPATCH_HINT_BUILTIN 0x80     // a builtin, whose index in `jl_builtin_f_addrs` is in the low bits
 
 void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 

@@ -12,6 +12,7 @@
 #include <string.h>
 #include "julia.h"
 #include "julia_internal.h"
+#include "builtin_proto.h"
 #ifndef _OS_WINDOWS_
 #include <unistd.h>
 #endif
@@ -5222,6 +5223,7 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_slow(jl_value_t *F, jl_v
             // update that hint on F that `jl_lookup_generic_nonleaf` is needed to match it
             jl_datatype_t *ft = (jl_datatype_t*)jl_typeof(F);
             uint8_t hint = jl_atomic_load_relaxed(&ft->dispatch_hint);
+            assert(!(hint & DISPATCH_HINT_BUILTIN)); // whose entry has an `Any` tail
             if (!(hint & DISPATCH_HINT_NONLEAF))
                 jl_atomic_store_relaxed(&ft->dispatch_hint, hint | DISPATCH_HINT_NONLEAF);
         }
@@ -5286,6 +5288,7 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_nonleaf(jl_value_t *F, j
     return jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
 }
 
+// Returns NULL for a call when F is a builtin: see `call_builtin`
 FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
                                                       uint32_t callsite, size_t world, int for_call,
                                                       jl_typemap_entry_t **entry_out) JL_CANSAFEPOINT
@@ -5315,8 +5318,18 @@ FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t 
     jl_method_instance_t *mfunc;
     uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->dispatch_hint);
     if (__unlikely(hint != 0)) {
-        mfunc = jl_lookup_generic_nonleaf(F, args, nargs, callsite, world, for_call, entry_out);
-        goto done;
+        if (!(hint & DISPATCH_HINT_BUILTIN)) {
+            mfunc = jl_lookup_generic_nonleaf(F, args, nargs, callsite, world, for_call, entry_out);
+            goto done;
+        }
+        if (for_call) {
+#ifdef JL_TRACE
+            if (traceen)
+                jl_printf(JL_STDOUT, " (builtin)\n");
+#endif
+            return NULL; // compiles as a jump to call_builtin
+        }
+        goto lookup;
     }
     // check each cache entry to see if it matches, in the slots of `call_cache_indices`
     // (the hint above implies that all entries that could match qualify for sig_match_fast)
@@ -5327,6 +5340,7 @@ FORCE_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t 
             world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world))
             goto have_entry;
     }
+lookup:
     mfunc = jl_lookup_generic_slow(F, args, nargs, callsite, world, for_call, entry_out);
     goto done;
 have_entry:
@@ -5340,6 +5354,8 @@ done:
         jl_printf(JL_STDOUT, " at %s:%d\n", jl_symbol_name(mfunc->def.method->file), mfunc->def.method->line);
 #endif
 
+    // `jl_lookup_generic_slow` throws rather than return NULL for a call, so skip over the call_builtin branch
+    jl_assume(!for_call || mfunc != NULL);
     return mfunc;
 }
 
@@ -5351,12 +5367,23 @@ jl_method_instance_t *jl_apply_lookup(jl_value_t **args, size_t nargs, size_t wo
             jl_int32hash_fast(jl_return_address()), world, 0, NULL);
 }
 
+// A builtin needs no dispatch: no method can be added to one (see `jl_method_def`), and its
+// method is valid from the first world on, so its `DataType` holds the index of the function to call.
+static NOINLINE jl_value_t *call_builtin(jl_value_t *F, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
+{
+    uint8_t hint = jl_atomic_load_relaxed(&((jl_datatype_t*)jl_typeof(F))->dispatch_hint);
+    assert(hint & DISPATCH_HINT_BUILTIN);
+    return verify_type(jl_builtin_f_addrs[hint & ~DISPATCH_HINT_BUILTIN](F, args, nargs));
+}
+
 JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 {
     size_t world = jl_current_task->world_age;
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
                                                      jl_int32hash_fast(jl_return_address()),
                                                      world, 1, NULL);
+    if (__unlikely(mfunc == NULL))
+        return call_builtin(F, args, nargs);
     JL_GC_PROMISE_ROOTED(mfunc);
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
@@ -5367,6 +5394,8 @@ jl_value_t *jl_apply_generic_site(jl_value_t *F, jl_value_t **args, uint32_t nar
 {
     size_t world = jl_current_task->world_age;
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, NULL);
+    if (__unlikely(mfunc == NULL))
+        return call_builtin(F, args, nargs);
     JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
     return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
@@ -5416,6 +5445,8 @@ jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t n
     }
     jl_typemap_entry_t *entry = NULL;
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, &entry);
+    if (__unlikely(mfunc == NULL))
+        return call_builtin(F, args, nargs);
     if (entry != NULL) {
         jl_value_t *k = NULL;
         site = NULL;
