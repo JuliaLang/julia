@@ -2240,6 +2240,20 @@ function same_super_check(@nospecialize(e), @nospecialize(f))
     return true
 end
 
+# A `Tuple` takes any valid parameter as a field, save `Union{}`; only the last may be a `Vararg`.
+function tuple_apply_type_nothrow(argtypes::Vector{Any})
+    for i = 2:length(argtypes)
+        ai = widenconditional(argtypes[i])
+        if isa(ai, Const) && isvarargtype(ai.val)
+            i == length(argtypes) && unwrapva(ai.val) !== Union{} || return false
+            continue
+        end
+        ai = widenconst(ai)
+        valid_tparam_type(ai) && !(Union{} isa ai) || return false
+    end
+    return true
+end
+
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
     rt === Type && return false
     length(argtypes) >= 1 || return false
@@ -2257,7 +2271,8 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     isa(rt, Const) && return true
-    # TODO: a head that is not a `UnionAll`, such as `Tuple` itself
+    headtype === Tuple && return tuple_apply_type_nothrow(argtypes)
+    # TODO: `Vararg`, which is not a `UnionAll` either
     isa(headtype, UnionAll) || return false
     s = TParamSubst()
     u = headtype

@@ -1158,6 +1158,16 @@ const UnionTuple{A, B} = Tuple{Union{A, B}}
 const BottomVarargTuple = Tuple{X, Vararg{Union{}, N}} where {X, N}
 @test !apply_nothrow(x -> BottomVarargTuple{x, 1}, DataType)
 @test apply_nothrow(x -> BottomVarargTuple{x, 0}, DataType)
+# `Tuple` itself, whose fields may be any parameter but `Union{}`
+@test apply_nothrow(x -> Tuple{x, Vararg{Int}}, Union{DataType, Int})
+@test !apply_nothrow(x -> Tuple{x}, Type{<:Integer})        # `Union{}`
+@test !apply_nothrow(x -> Tuple{x}, String)
+@test !apply_nothrow(x -> Tuple{Vararg{Int}, x}, DataType)
+# a signature that `invoke` has resolved is not built again at run time (#65904)
+invoke_unionall_sig(v) = invoke(first, Tuple{AbstractVector{<:Real}}, v)
+let ci = only(code_typed(invoke_unionall_sig, (Vector{Float64},)))[1]
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :apply_type), ci.code)
+end
 abstract type AbstractOfComplex{T} end
 struct OfComplex{T} <: AbstractOfComplex{Complex{T}} end # restricts `T` only in its supertype
 @test !apply_nothrow(x -> OfComplex{x}, Type{<:AbstractString})
