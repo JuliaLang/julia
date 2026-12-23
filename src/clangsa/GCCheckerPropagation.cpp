@@ -239,6 +239,7 @@ void GCChecker::checkEndFunction(const clang::ReturnStmt *RS,
   if (State->get<SafepointDisabledAt>() == CurrentHeight) {
     if (!isFDAnnotatedNotSafepoint(FD, getSM(C)) &&
         !(FD && (declHasAnnotation(FD, "julia_notsafepoint_enter") ||
+                 declHasAnnotation(FD, "julia_can_callback") ||
                  declHasIndexedAnnotation(FD, "julia_notsafepoint_enter_conditional:")))) {
       report_error(C, "Safepoints disabled at end of function");
     }
@@ -1378,7 +1379,11 @@ void GCChecker::checkPreCall(const CallEvent &Call, CheckerContext &C) const {
       C.addTransition(State);
     }
   }
-  if (!safepointEnabledHere(State) && isCalleeSafepoint) {
+  // A JL_CANCALLBACK function may be called from a gc-safe region. This state
+  // doesn't distinguish that from holding a no-gc lock, which is left for the
+  // thread safety analysis to report.
+  if (!safepointEnabledHere(State) && isCalleeSafepoint &&
+      !(FD && declHasAnnotation(FD, "julia_can_callback"))) {
     // Suppress this warning if the function is noreturn.
     // We could separate out "not safepoint, except for noreturn functions",
     // but that seems like a lot of effort with little benefit.

@@ -740,7 +740,7 @@ static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
     }
 }
 
-JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n)
+JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n) JL_NO_SAFEPOINT_ANALYSIS
 {
     assert(stream);
     static_assert(offsetof(uv_stream_t,type) == offsetof(ios_t,bm) &&
@@ -791,11 +791,14 @@ JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n)
         buf[0].base = data;
         buf[0].len = n;
         req->data = NULL;
+        jl_ptls_t ptls = jl_current_task->ptls;
+        int8_t gc_state = jl_gc_unsafe_enter(ptls); // releasing the iolock may run finalizers
         jl_iolock_begin();
         JL_SIGATOMIC_BEGIN();
         int status = uv_write(req, stream, buf, 1, (uv_write_cb)jl_uv_writecb);
         jl_iolock_end();
         JL_SIGATOMIC_END();
+        jl_gc_unsafe_leave(ptls, gc_state);
         if (status < 0) {
             jl_uv_writecb(req, status);
         }
