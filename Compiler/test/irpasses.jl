@@ -2208,6 +2208,81 @@ let code = Any[
     @test phinode.values[2] == phinode.values[3] == SSAValue(5)
 end
 
+# A block that may fall through has to be followed by the next one, also if a jump reaches that one
+# first.
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 7),
+        # block 2
+        GotoNode(8),
+        # block 3 (dominates block 5, but only blocks 6 and 7 lead to it)
+        Expr(:call, :opaque),
+        GotoIfNot(Argument(2), 6),
+        # block 4
+        ReturnNode(nothing),
+        # block 5 (falls through to block 6, which is reached before block 3)
+        Expr(:call, :opaque, SSAValue(3)),
+        # block 6
+        GotoIfNot(Argument(2), 3),
+        # block 7
+        Expr(:call, :opaque),
+        GotoNode(3),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    @test Compiler.verify_ir(ir) === nothing
+end
+# The blocks are sorted again if one comes before a block that dominates it, which can happen when a
+# branch is folded
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 6),
+        # block 2
+        ReturnNode(0),
+        # block 3 (the handler for block 5, which dominates it)
+        PhiCNode(Any[SSAValue(6), SSAValue(9)]),
+        Expr(:pop_exception, SSAValue(7)),
+        ReturnNode(SSAValue(3)),
+        # block 4
+        UpsilonNode(1),
+        # block 5
+        EnterNode(3),
+        # block 6 (throws, and has no successor)
+        Expr(:call, throw, 1),
+        # block 7 (unreachable)
+        UpsilonNode(2),
+        GotoNode(9),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool], verify=false)
+    ir[SSAValue(8)][:type] = Union{}
+    Compiler.kill_edge!(ir, 6, 7)
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    idoms = Compiler.construct_domtree(ir).idoms_bb
+    @test all(bb -> idoms[bb] < bb, eachindex(idoms))
+    @test Core.OpaqueClosure(ir)(false) === 1
+end
+# A statement of type `Union{}` doesn't end the control flow if its block still has a successor.
+# irinterp leaves such a block behind if it finds that a call after a loop throws.
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 3),
+        # block 2
+        GotoNode(5),
+        # block 3
+        Expr(:call, :opaque),
+        GotoNode(6),
+        # block 4 (merged into block 2, and has to be followed by block 5)
+        Expr(:call, throw, 1),
+        # block 5
+        ReturnNode(nothing),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool])
+    ir[SSAValue(5)][:type] = Union{}
+    ir = Compiler.cfg_simplify!(ir)
+    @test Compiler.verify_ir(ir) === nothing
+end
+
 # https://github.com/JuliaLang/julia/issues/54596
 # finalized object's uses have no postdominator
 let f = (x)->nothing, mi = Base.method_instance(f, (Base.RefValue{Nothing},)), code = Any[

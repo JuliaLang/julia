@@ -326,11 +326,10 @@ function rename_phinode_edges(node::PhiNode, bb::Int, result_order::Vector{Int},
 end
 
 """
-Sort the basic blocks in `ir` into domtree order (i.e. if `bb1` is higher in
-the domtree than `bb2`, it will come first in the linear order). The resulting
-`ir` has the property that a linear traversal of basic blocks will also be a
-RPO traversal and in particular, any use of an SSA value must come after
-(by linear order) its definition.
+Sort the basic blocks in `ir` into domtree order (i.e. each block comes after the
+blocks that dominate it). In particular, any use of an SSA value, other than in a
+`PhiNode` or `PhiCNode`, comes after (by linear order) its definition. Unreachable
+blocks are dropped.
 """
 function domsort_ssa!(ir::IRCode, domtree::DomTree)
     # Mapping from new → old BB index
@@ -351,7 +350,8 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         push!(result_order, node_to_schedule)
         bb_rename[node_to_schedule] = length(result_order)
         cs = domtree.nodes[node_to_schedule].children
-        terminator = ir[SSAValue(last(ir.cfg.blocks[node_to_schedule].stmts))][:stmt]
+        old_bb = ir.cfg.blocks[node_to_schedule]
+        terminator = ir[SSAValue(last(old_bb.stmts))][:stmt]
         fallthrough = node_to_schedule + 1
         node_to_schedule = -1
 
@@ -372,7 +372,9 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         end
         # If a fallthrough successor is no longer the fallthrough after sorting, we need to
         # add a GotoNode (and either extend or split the basic block as necessary)
-        if node_to_schedule != fallthrough && !isa(terminator, Union{GotoNode, ReturnNode})
+        # (a block without successors needs no goto: it ends in a `ReturnNode`, or in a statement of
+        # type `Union{}`)
+        if node_to_schedule != fallthrough && !isa(terminator, Union{GotoNode, ReturnNode}) && !isempty(old_bb.succs)
             if isa(terminator, GotoIfNot)
                 # Need to break the critical edge
                 push!(result_order, 0)
@@ -450,7 +452,7 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
             else
                 @assert isexpr(terminator, :leave)
             end
-        elseif !isa(terminator, ReturnNode)
+        elseif !isa(terminator, ReturnNode) && !isempty(ir.cfg.blocks[bb].succs)
             if bb_rename[bb + 1] != new_bb + 1
                 # Add an explicit goto node
                 nidx = inst_range[end] + 1
@@ -468,7 +470,12 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         new_bbs[new_bb] = BasicBlock(inst_range, new_preds, new_succs)
     end
     for i in 1:length(result)
-        result[i][:stmt] = renumber_ssa!(result[i][:stmt], inst_rename, true)
+        stmt = result[i][:stmt]
+        if isa(stmt, PhiCNode)
+            # Values stored in an unreachable block can't get to the handler
+            stmt = PhiCNode(Any[val for val in stmt.values if inst_rename[(val::SSAValue).id].id != -1])
+        end
+        result[i][:stmt] = renumber_ssa!(stmt, inst_rename, true)
     end
     cfg = CFG(new_bbs, Int[first(bb.stmts) for bb in new_bbs[2:end]])
     new_new_nodes = NewNodeStream(length(ir.new_nodes))

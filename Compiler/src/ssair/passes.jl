@@ -2449,6 +2449,34 @@ end
 
 function cfg_simplify!(ir::IRCode)
     bbs = ir.cfg.blocks
+
+    # Find the reachable blocks, the others are dropped. The numbering below doesn't sort the
+    # blocks, so each one already has to come after the blocks that dominate it. Folding a branch
+    # can break that. The first block out of order then has no edge from an earlier reachable
+    # one: the later block that dominates it would dominate that one, too, and put it out of
+    # order already.
+    reachable = BitSet(1)
+    check_order = false
+    for bb in 1:length(bbs)
+        bb in reachable || continue
+        for succ in bbs[bb].succs
+            check_order |= succ < bb && succ ∉ reachable
+            push!(reachable, succ)
+        end
+    end
+    if check_order
+        domtree = construct_domtree(ir)
+        if any(bb::Int -> domtree.idoms_bb[bb] > bb, 1:length(bbs))
+            ir = domsort_ssa!(ir, domtree)
+            bbs = ir.cfg.blocks
+            reachable = BitSet(1:length(bbs))
+        else
+            for bb in 1:length(bbs)
+                bb_unreachable(domtree, bb) || push!(reachable, bb)
+            end
+        end
+    end
+
     merge_into = zeros(Int, length(bbs))
     merged_succ = zeros(Int, length(bbs))
     dropped_bbs = Vector{Int}() # sorted
@@ -2465,9 +2493,9 @@ function cfg_simplify!(ir::IRCode)
                 if !isa(terminator, GotoNode) && isterminator(terminator)
                     continue
                 end
-                # Prevent cycles by making sure we don't end up back at `idx`
-                # by following what is to be merged into `succ`
-                if follow_map(merged_succ, succ) != idx
+                # Prevent cycles by only going forward. A reachable `succ` does come after `idx`, its
+                # only predecessor, since blocks come after those that dominate them (see above).
+                if succ > idx
                     merge_into[succ] = idx
                     merged_succ[idx] = succ
                 end
@@ -2507,78 +2535,35 @@ function cfg_simplify!(ir::IRCode)
         end
     end
 
-    # Assign new BB numbers in DFS order, dropping unreachable blocks
+    # Assign new BB numbers. A block that may fall through has to be followed by the next one, so keep
+    # the order that the blocks already have. For some irreducible loops, no DFS order does that.
     max_bb_num = 1
     bb_rename_succ = zeros(Int, length(bbs))
-    worklist = BitSetBoundedMinPrioritySet(length(bbs))
-    push!(worklist, 1)
-    while !isempty(worklist)
-        i = popfirst!(worklist)
-        # Drop blocks that will be merged away
-        if merge_into[i] != 0
-            bb_rename_succ[i] = typemin(Int)
-        end
-        # Mark dropped blocks for fixup
+    for i in reachable
         if !isempty(searchsorted(dropped_bbs, i))
-            succ = bbs[i].succs[1]
-            push!(worklist, succ)
-            bb_rename_succ[i] = -succ
-        end
-
-        if bb_rename_succ[i] == 0
+            # Mark dropped blocks for fixup
+            bb_rename_succ[i] = -bbs[i].succs[1]
+        elseif merge_into[i] != 0
+            # Drop blocks that will be merged away
+            bb_rename_succ[i] = typemin(Int)
+        elseif bb_rename_succ[i] == 0
             curr = i
             while true
                 @assert bb_rename_succ[curr] == 0
                 bb_rename_succ[curr] = max_bb_num
                 max_bb_num += 1
-                # Now walk the chain of blocks we merged.
-                # If we end in something that may fall through,
-                # we have to schedule that block next
+                # Now walk the chain of blocks we merged. If it ends in something that may
+                # fall through, the next block has to follow.
                 while merged_succ[curr] != 0
-                    if bb_rename_succ[curr] == 0
-                        bb_rename_succ[curr] = typemin(Int)
-                    end
                     curr = merged_succ[curr]
                 end
-                terminator = ir[SSAValue(bbs[curr].stmts[end])][:stmt]
-
-                if isa(terminator, GotoIfNot)
-                    if bb_rename_succ[terminator.dest] == 0
-                        push!(worklist, terminator.dest)
-                    end
-                elseif isa(terminator, EnterNode)
-                    catchbb = terminator.catch_dest
-                    if catchbb ≠ 0
-                        if bb_rename_succ[catchbb] == 0
-                            push!(worklist, catchbb)
-                        end
-                    end
-                elseif isa(terminator, GotoNode) || isa(terminator, ReturnNode)
-                    # No implicit fall through. Schedule from work list.
+                terminator = ir[SSAValue(last(bbs[curr].stmts))][:stmt]
+                if isa(terminator, GotoNode) || isempty(bbs[curr].succs)
                     break
-                else
-                    is_bottom = ir[SSAValue(bbs[curr].stmts[end])][:type] === Union{}
-                    if is_bottom && !isa(terminator, PhiNode) && terminator !== nothing
-                        # If this is a regular statement (not PhiNode/GotoNode/GotoIfNot
-                        # or the `nothing` special case deletion marker),
-                        # and the type is Union{}, then this may be a terminator.
-                        # Ordinarily we normalize with ReturnNode(), but this is not
-                        # required. In any case, we do not fall through, so we
-                        # do not need to schedule the fall-through block.
-                        break
-                    end
                 end
-                ncurr = curr + 1
-                while !isempty(searchsorted(dropped_bbs, ncurr))
-                    bb_rename_succ[ncurr] = -bbs[ncurr].succs[1]
-                    ncurr += 1
-                end
-                curr = ncurr
-            end
-
-            for succ in bbs[curr].succs
-                if bb_rename_succ[succ] == 0
-                    push!(worklist, succ)
+                curr += 1
+                while !isempty(searchsorted(dropped_bbs, curr))
+                    curr += 1
                 end
             end
         end
