@@ -1291,6 +1291,121 @@ static int rc_args_smaller(jl_value_t *newf, jl_value_t **newargs, uint32_t nnew
     return 0;
 }
 
+// --- re-entry at other types ---
+//
+// Generic code re-enters a method for an unrelated purpose: `convert(Int, 3.0)`
+// converts a `0` to `Float64` on the way, and the function given to `map` or any
+// other higher-order function may call that same function again. Such a call need
+// not decrease, but it happens at other types than the calls it is nested in, and
+// that can be repeated only so often. So, if the arguments do not decrease, the
+// re-entry is still permitted provided that
+//  (1) no active frame of the method has the same key, where the key of a call
+//      consists of the types of the callable and of the arguments (or for those that
+//      are types, the types themselves), and
+//  (2) the key is not larger than that of the outermost active frame of the method.
+//
+// This preserves termination: suppose that infinitely many frames of a method nest.
+// Their outermost frame is fixed, and so is the bound of (2). `rc_key_term_size` is
+// such that there are only finitely many keys up to any size, since a program cannot
+// create type names or symbols under the mode. By (1) each of them justifies at most one
+// frame, so from some frame on all are justified by the well-founded order, which has
+// no infinite descending chain.
+
+#define RC_KEY_INFINITE (SIZE_MAX / 4)
+
+static size_t rc_key_add(size_t a, size_t b) JL_NOTSAFEPOINT
+{
+    return a >= RC_KEY_INFINITE || b >= RC_KEY_INFINITE - a ? RC_KEY_INFINITE : a + b;
+}
+
+// Like `rc_type_size`, but of a value among the parameters, count the type as well (there are
+// infinitely many `Val{x}` with a tuple `x`), and give up on what has no useful bound.
+static size_t rc_key_term_size(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    size_t sz = 1;
+    if (jl_is_datatype(t)) {
+        jl_svec_t *p = ((jl_datatype_t*)t)->parameters;
+        for (size_t i = 0; i < jl_svec_len(p) && sz < RC_KEY_INFINITE; i++)
+            sz = rc_key_add(sz, rc_key_term_size(jl_svecref(p, i)));
+    }
+    else if (jl_is_uniontype(t)) {
+        sz = rc_key_add(sz, rc_key_term_size(((jl_uniontype_t*)t)->a));
+        sz = rc_key_add(sz, rc_key_term_size(((jl_uniontype_t*)t)->b));
+    }
+    else if (jl_is_unionall(t)) {
+        jl_unionall_t *ua = (jl_unionall_t*)t;
+        sz = rc_key_add(sz, rc_key_term_size(ua->var->lb));
+        sz = rc_key_add(sz, rc_key_term_size(ua->var->ub));
+        sz = rc_key_add(sz, rc_key_term_size(ua->body));
+    }
+    else if (jl_is_vararg(t)) {
+        jl_vararg_t *v = (jl_vararg_t*)t;
+        if (v->T)
+            sz = rc_key_add(sz, rc_key_term_size(v->T));
+        if (v->N)
+            sz = rc_key_add(sz, rc_key_term_size(v->N));
+    }
+    else if (jl_is_some_Type(t)) {
+        sz = rc_key_add(sz, rc_key_term_size(jl_some_Type_T(t)));
+    }
+    else if (jl_is_typevar(t) || jl_is_symbol(t) || t == jl_bottom_type) {
+        // a bound type variable (types with free ones are excluded below)
+    }
+    else if (jl_isbits(jl_typeof(t))) {
+        sz = rc_key_add(sz, rc_key_term_size(jl_typeof(t)));
+    }
+    else if (jl_is_tuple(t)) { // of symbols among others, as in `NamedTuple{(:a, :b)}`
+        jl_svec_t *p = ((jl_datatype_t*)jl_typeof(t))->parameters;
+        for (size_t i = 0; i < jl_svec_len(p); i++) {
+            jl_value_t *pt = jl_svecref(p, i);
+            if (pt != (jl_value_t*)jl_symbol_type && !jl_isbits(pt))
+                return RC_KEY_INFINITE;
+            sz = rc_key_add(sz, rc_key_term_size(pt));
+        }
+    }
+    else {
+        return RC_KEY_INFINITE;
+    }
+    return sz;
+}
+
+static jl_value_t *rc_key_of(jl_value_t *a) JL_NOTSAFEPOINT
+{
+    return jl_is_type(a) ? a : jl_typeof(a);
+}
+
+static size_t rc_key_size(jl_value_t *f, jl_value_t **args, uint32_t nargs) JL_NOTSAFEPOINT
+{
+    size_t sz = 0;
+    for (uint32_t i = 0; i <= nargs && sz < RC_KEY_INFINITE; i++) {
+        jl_value_t *k = rc_key_of(i == 0 ? f : args[i - 1]);
+        // type variables have identity, so there is no end of types with free ones
+        sz = rc_key_add(sz, jl_has_free_typevars(k) ? RC_KEY_INFINITE : rc_key_term_size(k));
+    }
+    return sz;
+}
+
+static int rc_key_is_new(jl_method_t *method, jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                         jl_rc_frame_t *frames) JL_NOTSAFEPOINT
+{
+    jl_rc_frame_t *outermost = NULL;
+    for (jl_rc_frame_t *pf = frames; pf != NULL; pf = pf->prev) {
+        if (pf->method != method)
+            continue;
+        outermost = pf;
+        int same = pf->nargs == nargs;
+        for (uint32_t i = 0; same && i <= nargs; i++) {
+            jl_value_t *a = i == 0 ? f : args[i - 1], *b = i == 0 ? pf->f : pf->args[i - 1];
+            same = jl_is_type(a) == jl_is_type(b) && jl_egal(rc_key_of(a), rc_key_of(b));
+        }
+        if (same)
+            return 0;
+    }
+    size_t sz = rc_key_size(f, args, nargs);
+    return sz < RC_KEY_INFINITE &&
+           sz <= rc_key_size(outermost->f, outermost->args, outermost->nargs);
+}
+
 // Apply `args` (with args[0] the callable) under RCJulia mode.
 // Builtins and intrinsics carry their traps in their C implementations, so
 // they may run their (native) fptrs; generic methods are forced through the
@@ -1382,10 +1497,12 @@ static jl_value_t *NOINLINE interpret_call(jl_method_instance_t *mi, jl_value_t 
         if (method != NULL) {
             // well-founded recursion: compare against the innermost active
             // frame of the same method (adjacent decreases suffice for
-            // well-foundedness; no transitivity needed)
+            // well-foundedness; no transitivity needed), unless this is an
+            // unrelated use of the method at other types
             for (jl_rc_frame_t *pf = ct->rc_frames; pf != NULL; pf = pf->prev) {
                 if (pf->method == method) {
-                    if (!rc_args_smaller(f, args, nargs, pf->f, pf->args, pf->nargs))
+                    if (!rc_args_smaller(f, args, nargs, pf->f, pf->args, pf->nargs) &&
+                        !rc_key_is_new(method, f, args, nargs, pf))
                         jl_capability_error("recursion");
                     break;
                 }

@@ -4384,9 +4384,15 @@ Termination is structural: loop backedges are rejected, and re-entering a
 method that is already executing is permitted only when its arguments
 strictly decrease in a built-in well-founded order — structurally smaller
 types are smaller, and at equal types, smaller values interpreted as
-bitstypes are smaller. Since the order admits no infinite descending chains
-and the method table is frozen, every call chain is finite; a fixed
-platform-independent frame cap additionally bounds physical stack use.
+bitstypes are smaller. An unrelated use of the method, at types that none of its
+active calls has and that are not larger than those of the outermost one, is
+permitted too. Since the order admits no infinite descending chains, there are
+finitely many types of a given size, and the method table is frozen, every call
+chain is finite; a fixed platform-independent frame cap additionally bounds
+physical stack use. The types include the values of type parameters, so recursion
+such as `f(::Val{n}) = f(Val(n + 1))` is not rejected at the first call, and in
+practice ended by the frame cap. That there are finitely many types presumes that
+no symbols are created meanwhile, which only a generator could do.
 
 !!! warning
     This is an internal interface primarily intended as runtime

@@ -541,3 +541,32 @@ rc_swap(x, y) = rc_swap(y, x)
         @test egal_in_mode(x, y) === (x === y)
     end
 end
+
+rc_apply1(f, x) = f(x)
+rc_twice_nested() = rc_apply1(y -> rc_apply1(z -> z + 1, y), 1)
+rc_map_nested(t) = map(x -> map(y -> y + 1, x), t)
+rc_ping_types(::Type{T}, x) where {T} = rc_ping_types(T === Int ? Float64 : Int, x)
+rc_grow_types(::Type{T}) where {T} = rc_grow_types(Tuple{T})
+rc_grow_val(::Val{x}) where {x} = rc_grow_val(Val((x, 1)))
+rc_reset(n, x) = n == 0 ? rc_reset(100, (x,)) : rc_reset(n - 1, x)
+rc_sideways(n, x) = x isa Int ? rc_sideways(n, 1.0) : rc_sideways(n + 1, 1)
+rc_visit_one(::Type{T}) where {T} = T === Int ? rc_visit_one(Float64) : T === Float64 ? rc_visit_one(Int8) : :done
+@testset "re-entering a method at other types" begin
+    # `convert` is re-entered to make a `Float64` zero
+    @test pcall(convert, Int, 3.0) === 3
+    @test_throws InexactError pcall(convert, Int, 3.5)
+    @test pcall(convert, Float32, 1//2) === 0.5f0
+    @test pcall(floor, Int, 3.5) === 3
+    @test pcall(isqrt, 17) === 4
+    @test pcall(rc_twice_nested) === 2
+    @test pcall(rc_map_nested, ((1, 2), (3, 4))) === ((2, 3), (4, 5))
+    @test pcall(rc_visit_one, Int) === :done
+    # but not at the types of an active frame, or at ever larger types
+    @test rc_trapped_op(rc_ping_types, Int, 1) === :recursion
+    @test rc_trapped_op(rc_grow_types, Int) === :recursion
+    @test rc_trapped_op(rc_grow_val, Val(1)) === :recursion
+    @test rc_trapped_op(rc_reset, 3, 1) === :recursion
+    @test rc_trapped_op(rc_sideways, 1, 1) === :recursion
+    @test rc_trapped_op(rc_countup, 0) === :recursion
+    @test rc_trapped_op(rc_same, 1) === :recursion
+end
