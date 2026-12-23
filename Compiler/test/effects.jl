@@ -1186,6 +1186,20 @@ end
 @eval new_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:new, :T, :x)); nothing)
 @eval splatnew_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:splatnew, :T, :((x,)))); nothing)
 @eval splatnew_const_typeeq_rep(T::Type{NewTypeEqRep{Int}}) = ($(Expr(:splatnew, :T, :((1,)))); nothing)
+# `Tuple` itself, whose fields may be any parameter but `Union{}`
+tuple_apply_nothrow(f, @nospecialize(argtypes...)) = Compiler.is_nothrow(Base.infer_effects(x -> (f(x); nothing), argtypes))
+@test tuple_apply_nothrow(x -> Tuple{x, Vararg{Int}}, Type{AbstractVector{<:Real}})
+@test tuple_apply_nothrow(x -> Tuple{x}, Union{Symbol, Int})
+@test !tuple_apply_nothrow(x -> Tuple{x}, Type{<:Integer})        # `Union{}`
+@test !tuple_apply_nothrow(x -> Tuple{x}, Core.TypeofBottom)
+@test !tuple_apply_nothrow(x -> Tuple{x}, String)
+@test !tuple_apply_nothrow(x -> Tuple{Vararg{Int}, x}, Type{AbstractVector{<:Real}})
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{Union{}, 1}}, Type{AbstractVector{<:Real}})
+# a signature that `invoke` has resolved is not built again at run time (#65904)
+invoke_unionall_sig(v) = invoke(first, Tuple{AbstractVector{<:Real}}, v)
+let ci = only(code_typed(invoke_unionall_sig, (Vector{Float64},)))[1]
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :apply_type), ci.code)
+end
 # `Core.apply_type(Union, T)` returns `T` itself, which is not necessarily a `DataType`
 @eval Base.@nospecializeinfer apply_union_typeeq_rep(@nospecialize(T::Type{NewTypeEqRep{Int}}), x::Int) =
     ($(Expr(:new, :(Core.apply_type(Union, T)), :x)); nothing)
