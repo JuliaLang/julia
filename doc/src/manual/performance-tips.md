@@ -865,10 +865,10 @@ The following examples may help you interpret expressions marked as containing n
 Consider the following example that defines an inner function:
 ```julia
 function abmult(r::Int)
+    f = x -> x * r
     if r < 0
         r = -r
     end
-    f = x -> x * r
     return f
 end
 ```
@@ -895,8 +895,7 @@ as opposed to the later phase when it is first invoked. The parser does not "kno
 The magic of type inference takes place in the later phase of compilation.
 
 Thus, the parser does not know that `r` has a fixed type (`Int`).
-Nor that `r` does not change value once the inner function is created (so that
-the box is unneeded). Therefore, the parser emits code for
+Therefore, the parser emits code for
 box that holds an object with an abstract type such as `Any`, which
 requires run-time type dispatch for each occurrence of `r`. This can be
 verified by applying `@code_warntype` to the above function. Both the boxing
@@ -910,6 +909,20 @@ right-hand side):
 ```julia
 function abmult2(r0::Int)
     r::Int = r0
+    f = x -> x * r
+    if r < 0
+        r = -r
+    end
+    return f
+end
+```
+The type annotation partially recovers lost performance due to capturing because
+the parser can associate a concrete type to the object in the box.
+Going further, the captured variable does not need to be boxed at all if it
+is always assigned before the closure is created, and neither reassigned
+afterwards nor by a closure. Here, it is enough to create the closure later:
+```julia
+function abmult3(r::Int)
     if r < 0
         r = -r
     end
@@ -917,32 +930,32 @@ function abmult2(r0::Int)
     return f
 end
 ```
-The type annotation partially recovers lost performance due to capturing because
-the parser can associate a concrete type to the object in the box.
-Going further, if the captured variable does not need to be boxed at all (because it
-will not be reassigned after the closure is created), this can be indicated
-with `let` blocks as follows.
+If the variable has to be reassigned later, but the closure only needs the value it had
+before, use a `let` block:
 ```julia
-function abmult3(r::Int)
-    if r < 0
-        r = -r
-    end
-    f = let r = r
+function abmult4(r::Int)
+    f = let r = abs(r)
             x -> x * r
     end
-    return f
+    r = 0
+    return f, r
 end
 ```
 The `let` block creates a new variable `r` whose scope is only the
-inner function. The second technique recovers full language performance
+inner function. The last two techniques recover full language performance
 in the presence of captured variables.
+
+In a loop, "afterwards" includes the next iterations. A variable that is declared outside
+of the loop, but assigned and captured in it, therefore needs a box as well if a later
+iteration can assign it again. Declare it in the loop if possible, so that each iteration
+has its own variable, or use a `let` block.
 
 This is a rapidly
 evolving aspect of the compiler, and it is likely that future releases
 will not require this degree of programmer annotation to attain performance.
 In the meantime, some user-contributed packages like
 [FastClosures](https://github.com/c42f/FastClosures.jl) automate the
-insertion of `let` statements as in `abmult3`. [`Test.detect_closure_boxes`]
+insertion of `let` statements as in `abmult4`. [`Test.detect_closure_boxes`]
 allows finding boxing automatically in lowered code.
 
 #### Use `@__FUNCTION__` for recursive closures

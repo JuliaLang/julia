@@ -453,8 +453,10 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         elseif is_boxed(b)
             access = is_self_captured(ctx, ex[1]) ? captured_var_access(ctx, ex[1]) : ex[1]
             @ast ctx ex [:call "isdefined"::core access "contents"::symbol]
-        else
+        elseif b.is_always_defined || is_self_captured(ctx, ex[1])
             @ast ctx ex true::value
+        else
+            ex
         end
     elseif k == :decl
         @jl_assert head(ex[1]) == :bindingid ex

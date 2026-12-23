@@ -591,12 +591,12 @@ end
             g(s) = ccall(:strlen, Csize_t, (a,), s)
             g("asdfg")
         end""")
-    # A *reassigned* (boxed) top-level local can't be baked in as a constant.
+    # A *boxed* top-level local (reassigned later) can't be baked in as a constant.
     @test_throws LoweringError cc("""
         begin
             local t = Csize_t
-            t = Csize_t
             g() = ccall(:strlen, t, (Cstring,), "asdfg")
+            t = Csize_t
             g()
         end""")
     # cfunction rejects the same shapes.
