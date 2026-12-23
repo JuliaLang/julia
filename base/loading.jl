@@ -1733,6 +1733,8 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String; i
     # up looking at the cache path during the init callback.
     get!(PkgOrigin, pkgorigins, pkg).cachepath = path
 
+    CodeCache.on_load() # before `__init__` runs, which may use saved code
+
     inits = sv[2]::Vector{Any}
     if !isempty(inits)
         unlock(require_lock) # temporarily _unlock_ during these callbacks

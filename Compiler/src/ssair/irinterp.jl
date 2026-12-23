@@ -31,6 +31,7 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
         # Code of another owner must never run; with the interpreter's consent,
         # the native code of the same method stands in for it.
         target = ci.owner === nothing ? ci : method
+        note_run(frame_instance(parent), ci)
         value = try
             Core._call_in_world_total(world, invoke, callee, target, args...)
         catch

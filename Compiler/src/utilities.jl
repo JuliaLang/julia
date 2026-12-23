@@ -84,11 +84,23 @@ function get_staged(mi::MethodInstance, world::UInt)
     may_invoke_generator(mi) || return nothing
     cache_ci = (mi.def::Method).generator isa Core.CachedGenerator ?
         RefValue{CodeInstance}() : nothing
+    note_run(mi, mi)
     try
         return call_get_staged(mi, world, cache_ci)
     catch # user code might throw errors – ignore them
         return nothing
     end
+end
+
+# Note that inference of `mi` ran `code`: the `CodeInstance` of a call if known, or `mi` for its
+# generator. What that gave became part of what was inferred, and no edge says that it depends
+# on no global state. Code from the system image is trusted.
+function note_run(mi::MethodInstance, @nospecialize(code))
+    ccall(:jl_saving_live_image, Cint, ()) == 0 && return
+    ran = code isa MethodInstance ? code.def : code
+    ran === nothing || ccall(:jl_external_blob_index, Csize_t, (Any,), ran) != 0 || return
+    ccall(:jl_push_newly_inferred, Cvoid, (Any,), Core.svec(mi, code))
+    nothing
 end
 
 # enable caching of unoptimized generated code if the generator is `CachedGenerator`
