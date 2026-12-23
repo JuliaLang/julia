@@ -700,13 +700,36 @@ prod(x::Tuple{}) = 1
 prod(x::Tuple{Int, Vararg{Int}}) = *(x...)
 
 # a version of `in` esp. for NamedTuple, to make it pure, and not compiled for each tuple length
+# (written as unrolled recursion, since loops do not run in RCJulia mode)
 function sym_in(x::Symbol, itr::Tuple{Vararg{Symbol}})
     @noinline
     @_total_meta
-    for y in itr
-        y === x && return true
+    return _sym_in(nfields(itr), 1, x, itr)
+end
+# whether `x` is among the `n` elements of `itr` that start at index `i`
+function _sym_in(n::Int, i::Int, x::Symbol, itr::Tuple{Vararg{Symbol}})
+    @inline # into `sym_in`, where `n` is constant
+    @_total_meta
+    if n > 128 # keep the recursion shallow
+        half = n ÷ 2
+        return _sym_in(half, i, x, itr) || _sym_in(n - half, i + half, x, itr)
+    elseif n > 16
+        return _sym_in8(8, i, x, itr) || _sym_in8(8, i + 8, x, itr) || _sym_in(n - 16, i + 16, x, itr)
     end
-    return false
+    return _sym_in8(n, i, x, itr) || (n > 8 && _sym_in8(n - 8, i + 8, x, itr))
+end
+# the same for the first 8 of them
+function _sym_in8(n::Int, i::Int, x::Symbol, itr::Tuple{Vararg{Symbol}})
+    @inline
+    @_total_meta
+    return n >= 1 && (getfield(itr, i, false) === x ||
+           n >= 2 && (getfield(itr, i + 1, false) === x ||
+           n >= 3 && (getfield(itr, i + 2, false) === x ||
+           n >= 4 && (getfield(itr, i + 3, false) === x ||
+           n >= 5 && (getfield(itr, i + 4, false) === x ||
+           n >= 6 && (getfield(itr, i + 5, false) === x ||
+           n >= 7 && (getfield(itr, i + 6, false) === x ||
+           n >= 8 && getfield(itr, i + 7, false) === x)))))))
 end
 in(x::Symbol, itr::Tuple{Vararg{Symbol}}) = sym_in(x, itr)
 

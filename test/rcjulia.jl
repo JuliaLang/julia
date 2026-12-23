@@ -431,3 +431,42 @@ rc_rethrow_after_handled() = (try div(1, 0) catch; end; rethrow())
     @test rc_trapped_op(rc_rethrow_nested_entry, Base.tls_world_age()) === :_rethrow
     @test rc_trapped_op(rc_rethrow_same, rc_reads_global) === :getglobal
 end
+
+rc_kw(x; by=1, scale=1) = (x + by) * scale
+rc_kw_required(x; by) = x + by
+rc_kw_slurp(x; by=1, kws...) = (x, by, values(kws))
+rc_kw_typed(x; by::Int=1) = x + by
+rc_kw_callers() = (rc_kw(1), rc_kw(1; by=2), rc_kw(1; scale=5, by=2), rc_kw(1; (by=3,)...),
+                   rc_kw(1; (by=3,)..., scale=2))
+@testset "keyword arguments" begin
+    @test pcall(rc_kw_callers) === rc_kw_callers() === (2, 3, 15, 4, 8)
+    @test pcall(() -> rc_kw_required(1; by=2)) === 3
+    @test_throws UndefKeywordError pcall(rc_kw_required, 1)
+    @test pcall(() -> rc_kw_slurp(1; by=2, a=3, b=4)) === (1, 2, (a=3, b=4))
+    @test pcall(() -> rc_kw_slurp(1; a=3)) === (1, 1, (a=3,))
+    @test_throws TypeError pcall(() -> rc_kw_typed(1; by=2.0))
+    # an unsupported keyword argument is a MethodError, as outside of the mode
+    unsupported() = rc_kw(1; other=2)
+    err = try pcall(unsupported) catch e; e end
+    @test err isa MethodError
+    @test err.f === Core.kwcall && err.args === ((other=2,), rc_kw, 1)
+    # the helpers themselves
+    for an in ((), (:a,), (:a, :b, :c)), bn in ((), (:a,), (:b,), (:c, :a), (:a, :b, :c), (:x,))
+        @test pcall(Base.diff_names, an, bn) === Base.diff_names(an, bn) === Tuple(n for n in an if !any(==(n), bn))
+        @test pcall(in, :b, an) === in(:b, an) === any(==(:b), an)
+    end
+    # neither the native stack nor the frame cap limits the number of names
+    many = [Symbol(:n, i) for i in 1:1500]
+    for n in (7, 8, 9, 16, 17, 24, 33, 129, 1500)
+        an = (many[1:n]...,)
+        for x in (:other, many[1], many[(n + 1) ÷ 2], many[n])
+            @test pcall(in, x, an) === in(x, an) === (x in many[1:n])
+        end
+        for bn in ((:other,), (:n1, :n3), (many[n], :n2))
+            @test pcall(Base.diff_names, an, bn) === Base.diff_names(an, bn) === (setdiff(many[1:n], bn)...,)
+        end
+        @test pcall(Base.diff_names, an, an) === Base.diff_names(an, an) === ()
+    end
+    @test Base.diff_names((:a, :b, :a, :c, :c), (:b,)) === (:a, :a, :c, :c)
+    @test Base.infer_return_type(Base.diff_names, Tuple{Tuple{Vararg{Symbol}}, Tuple{Vararg{Symbol}}}) === Tuple{Vararg{Symbol}}
+end

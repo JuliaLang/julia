@@ -191,7 +191,7 @@ end
 ## keyword arg lowering generates calls to this ##
 function kwerr(kw, args::Vararg{Any,N}) where {N}
     @noinline
-    throw(MethodError(Core.kwcall, (kw, args...), tls_world_age()))
+    Core.throw_methoderror(Core.kwcall, kw, args...)
 end
 
 ## system error handling ##
