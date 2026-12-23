@@ -3,7 +3,7 @@
 using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generating_output, has_image_globalref,
     PARTITION_KIND_FAILED, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
     BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction, is_some_imported,
-    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, binding_access_key, userefs,
+    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, lookup_binding_partition, walk_binding_partition, binding_access_key, userefs,
     MaybeCompressed, LeafAccess, is_some_guard
 using .Core: SimpleVector, CodeInfo
 
@@ -153,13 +153,15 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 latest_bpart = user_binding.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
                 is_some_implicit(binding_kind(latest_bpart)) || continue
-                # A partition starting past `new_max_world` was created during this invalidation:
-                # either this binding was already re-resolved (it reaches `b` through more than one
-                # `using`) and queued then with its partitions on both sides of the change, or a
-                # resolution materialized it just now and nothing compiled depends on it yet. Either
-                # way there is nothing left to do here, and `latest_bpart` is not the old partition.
-                latest_bpart.min_world > new_max_world && continue
                 new_bpart = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), user_binding, new_max_world)
+                if latest_bpart.min_world > new_max_world
+                    # Either this binding was already re-resolved in this world and queued then, because it
+                    # reaches `b` through more than one `using` or because of another change in the same
+                    # world, or a resolution materialized it just now and nothing compiled depends on it yet.
+                    # Unless this change affects it as well, there is nothing left to do here.
+                    new_bpart === latest_bpart && continue
+                    latest_bpart = lookup_binding_partition(new_max_world, user_binding)
+                end
                 if need_to_invalidate_code || new_bpart !== latest_bpart
                     push!(queued_bindings, (convert(Core.Binding, user_binding), latest_bpart, new_bpart))
                 end

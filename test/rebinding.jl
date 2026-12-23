@@ -964,3 +964,24 @@ module CompiledStoreTypeError
     end
     @test T.ix === 11
 end
+
+# `export x, y` is the same as `export x; export y`, even if it changes one import twice
+module ExportSeveralNames
+    using Test
+    for exports in ((:(export x, y),), (:(export x), :(export y)), (:(export y, x),))
+        m = Module()
+        for def in (:(module M; const x = 1; const y = 2; end), :(module Z; using ..M; end),
+                    :(module N; import ..Z: x as y; export y; end), :(module U; using ..N, ..M; gety() = y; end))
+            Core.eval(m, def)
+        end
+        M, U = invokelatest(getglobal, m, :M), invokelatest(getglobal, m, :U)
+        gety = invokelatest(getglobal, U, :gety)
+        @test_throws UndefVarError invokelatest(gety)
+        for def in exports
+            Core.eval(M, def)
+        end
+        # It is 1 through `N` and 2 through `M`
+        @test_throws UndefVarError invokelatest(gety)
+        @test_throws UndefVarError invokelatest(getglobal, U, :y)
+    end
+end
