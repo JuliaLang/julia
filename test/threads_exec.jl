@@ -2152,6 +2152,7 @@ module NetpollTest
     const WAITER = Ref{Union{Nothing, Task}}(nothing)
     const WAITER_LOCK = Threads.SpinLock()
     const SELF_UNREGISTER = Threads.Atomic{Int}(0)
+    const UV_SIGNAL = Ref{Union{Nothing,Base.AsyncCondition}}(nothing)
     const UV_EVENTS = Threads.Atomic{Int}(0)
     const POLL_CALLS = Threads.Atomic{Int}(0)
     const IN_BLOCKING_POLL = Threads.Atomic{Int}(0)
@@ -2182,6 +2183,11 @@ module NetpollTest
         timer_task = TIMER_TASK[]
         if blocking && timer_task !== nothing && (timeout_ms < 0 || timeout_ms > 10)
             timeout_ms = Cint(10)
+        end
+        # Make libuv ready only once the worker is about to poll its descriptor.
+        signal = UV_SIGNAL[]
+        if blocking && backend_fd >= 0 && signal !== nothing && UV_EVENTS[] == 0
+            @ccall uv_async_send(signal::Ptr{Cvoid})::Cint
         end
         blocking && Threads.atomic_add!(IN_BLOCKING_POLL, 1)
         n = @ccall gc_safe=true poll(POLLFDS::Ptr{PollFD}, 3::Nfds, timeout_ms::Cint)::Cint
@@ -2252,8 +2258,8 @@ end
                 decline = @cfunction(NetpollTest.decline_cb, Cint, (Cint, Cint, Ptr{Cvoid}))
                 @test NetpollTest.register(decline, wake, ptr) == 0
                 try
-                    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e "print(1)"`) == "1"
-                    @test NetpollTest.DECLINED[] > 0
+                    # A ready pipe can be serviced by process_events() before the worker goes idle.
+                    @test timedwait(() -> NetpollTest.DECLINED[] > 0, 10) == :ok
                     @test NetpollTest.BLOCKED[] == 0
                 finally
                     @test NetpollTest.unregister() == 0
@@ -2304,7 +2310,16 @@ end
                 @test chomp(read(`$(Base.julia_cmd()) --startup-file=no -e "println(42)"`, String)) == "42"
 
                 if Threads.threadpoolsize(:default) == 1 && Threads.threadpoolsize(:interactive) == 0
-                    @test NetpollTest.UV_EVENTS[] > 0
+                    received = Ref(false)
+                    signal = Base.AsyncCondition(_ -> (received[] = true))
+                    NetpollTest.UV_EVENTS[] = 0
+                    NetpollTest.UV_SIGNAL[] = signal
+                    try
+                        @test timedwait(() -> received[] && NetpollTest.UV_EVENTS[] > 0, 10) == :ok
+                    finally
+                        NetpollTest.UV_SIGNAL[] = nothing
+                        close(signal)
+                    end
                 end
                 if Threads.threadpoolsize(:default) == 2 && Threads.threadpoolsize(:interactive) == 0
                     # Only the second worker can run the timer while the I/O thread is busy.
