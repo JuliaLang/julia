@@ -3324,6 +3324,164 @@ precompile_test_harness("ConstRedefineDisallow") do load_path
     @test occursin("ERROR: Redefinition of constant `ConstRedefineUncaught.Sub` is not permitted", String(take!(err)))
 end
 
+# Names that packages get from each other must resolve to the current definitions, and code that
+# was compiled against others must notice, no matter how the names are passed on, and whether they
+# change before or after the packages in between are loaded
+precompile_test_harness("Changes to imported bindings") do load_path
+    changes = (:delete, :redefine, :define)
+    # `x_delete_2` is deleted after loading the second of the packages, and so on
+    names = [Symbol(:x_, change, :_, i) for change in changes, i in 1:3]
+    all_names = join([:x_keep; vec(names)], ", ")
+    getters = join(("get_$x() = $x; has_$x() = @isdefined($x); precompile(get_$x, ()); precompile(has_$x, ())"
+                    for x in [:x_keep; vec(names)]), "\n")
+    reexport = "Base.Experimental.@reexport using"
+    routes = (:Explicit, :Implicit, :Reexport, :Mutual)
+    packages = ("ImportChangeA", "ImportChangeB", "ImportChangeC", "ImportChangeD")
+    write(joinpath(load_path, "ImportChangeA.jl"),
+        """
+        module ImportChangeA
+            const x_keep = 1
+            export x_keep
+            $(join(("const $x = 1; export $x" for x in names[1:2, :]), "\n"))
+        end
+        """)
+    write(joinpath(load_path, "ImportChangeB.jl"),
+        """
+        module ImportChangeB
+            module Explicit
+                using ImportChangeA: $all_names
+                export $all_names
+                $getters
+            end
+            module Implicit
+                using ImportChangeA
+                export $all_names
+                $getters
+            end
+            module Reexport
+                $reexport ImportChangeA
+                $getters
+            end
+            module Mutual
+                module Inner
+                    using ImportChangeA
+                    using ..Mutual
+                    export $all_names
+                end
+                using .Inner
+                export $all_names
+                $getters
+            end
+        end
+        """)
+    write(joinpath(load_path, "ImportChangeC.jl"),
+        """
+        module ImportChangeC
+            $(join(("module $route; $reexport ImportChangeB.$route; $getters; end" for route in routes), "\n"))
+        end
+        """)
+    write(joinpath(load_path, "ImportChangeD.jl"),
+        """
+        module ImportChangeD
+            $(join(("module $route; using ImportChangeC.$route; $getters; end" for route in routes), "\n"))
+        end
+        """)
+    for name in packages
+        # (warns about explicit imports of undefined names)
+        Base.compilecache(Base.PkgId(name), IOBuffer())
+    end
+    for (i, name) in enumerate(packages)
+        @eval using $(Symbol(name))
+        i <= 3 && invokelatest() do
+            A = getglobal(@__MODULE__, :ImportChangeA)
+            Base.delete_binding(A, names[1, i])
+            Core.eval(A, :(const $(names[2, i]) = 2))
+            Core.eval(A, :(export $(names[3, i]); const $(names[3, i]) = 2))
+        end
+    end
+    invokelatest() do
+        for name in packages[2:end], route in routes
+            M = getglobal(getglobal(@__MODULE__, Symbol(name)), route)
+            @testset "$M" begin
+                get(x) = getglobal(M, Symbol(:get_, x))()
+                has(x) = getglobal(M, Symbol(:has_, x))()
+                @test get(:x_keep) == getglobal(M, :x_keep) == 1
+                for i in 1:3
+                    deleted, redefined, defined = names[:, i]
+                    @test_throws UndefVarError get(deleted)
+                    @test !has(deleted) && !isdefined(M, deleted)
+                    @test get(redefined) == getglobal(M, redefined) == 2
+                    @test get(defined) == getglobal(M, defined) == 2
+                    @test has(defined)
+                    # what a later `using` of the module can see
+                    exported = name != "ImportChangeD"
+                    @test Base.isexported(M, defined) == Base.isexported(M, redefined) == exported
+                end
+            end
+        end
+    end
+end
+
+precompile_test_harness("Changes to flags of imported bindings") do load_path
+    # Whether a name is deprecated or reexported can change what other modules see, even with the same value
+    write(joinpath(load_path, "ImportFlagsA.jl"),
+        """
+        module ImportFlagsA
+            export unchanged, deprecated
+            const unchanged = 1
+            const deprecated = 1
+            module Other
+                export deprecated
+                const deprecated = 2
+            end
+        end
+        """)
+    write(joinpath(load_path, "ImportFlagsB.jl"),
+        """
+        module ImportFlagsB
+            Base.Experimental.@reexport using ImportFlagsA
+        end
+        """)
+    write(joinpath(load_path, "ImportFlagsC.jl"),
+        """
+        module ImportFlagsC
+            using ImportFlagsB
+            get_unchanged() = unchanged
+            get_deprecated() = deprecated
+            precompile(get_unchanged, ())
+            precompile(get_deprecated, ())
+            module Outer
+                using ImportFlagsA
+                export deprecated
+                module Inner # `deprecated` is ambiguous here, unless one of the two actually is
+                    using ..Outer, ImportFlagsA.Other
+                    get_deprecated() = deprecated
+                    precompile(get_deprecated, ())
+                end
+            end
+        end
+        """)
+    script = """
+        import ImportFlagsA, ImportFlagsB
+        Base.deprecate(ImportFlagsA, :deprecated)
+        import ImportFlagsC
+        module Later
+            using ImportFlagsB
+        end
+        try_get(f) = try invokelatest(f) catch e; nameof(typeof(e)) end
+        println(ImportFlagsC.get_unchanged())
+        println(Base.isexported(ImportFlagsB, :unchanged))
+        println(try_get(() -> Later.unchanged))
+        println(try_get(ImportFlagsC.get_deprecated))
+        println(try_get(ImportFlagsC.Outer.Inner.get_deprecated))
+        """
+    Base.compilecache(Base.PkgId("ImportFlagsC"))
+    pathsep = Sys.iswindows() ? ';' : ':'
+    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --depwarn=error -e $script`,
+                 "JULIA_LOAD_PATH" => join(LOAD_PATH, pathsep), "JULIA_DEPOT_PATH" => join(DEPOT_PATH, pathsep))
+    @test readlines(cmd) == ["1", "true", "1", "ErrorException", "2"]
+end
+
 precompile_test_harness("MainImportDisallow") do load_path
     write(joinpath(load_path, "MainImportDisallow.jl"),
         """
