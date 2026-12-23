@@ -99,7 +99,6 @@ struct implicit_search_resolution {
     jl_value_t *binding_or_const;
     size_t min_world;
     size_t max_world;
-    int saw_cycle;
     int should_be_reexported;  // Set if resolved through a using with JL_MODULE_USING_REEXPORT
     //// Not semantic, but used for reflection.
     // If non-null, the unique module from which this binding was imported
@@ -119,37 +118,40 @@ struct implicit_search_resolution {
 };
 
 static const size_t DEPWARN_FLAGS = PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED;
+// Flags that implicit resolution determines
+static const size_t IMPLICIT_FLAGS = DEPWARN_FLAGS | PARTITION_FLAG_IMPLICITLY_EXPORTED;
 
-// Flags to carry over when replacing a partition. Deprecation set by implicit resolution
-// belongs to the imported binding, so it does not survive replacement; explicitly set
-// deprecation does.
+// Whether the deprecation comes from the imported binding. If it was removed from an implicit import again, only
+// _IMPLICITLY_DEPRECATED is set, to not restore it when the import is resolved again.
+static int is_implicitly_deprecated(size_t flags) JL_NOTSAFEPOINT
+{
+    return (flags & PARTITION_FLAG_IMPLICITLY_DEPRECATED) && (flags & PARTITION_FLAG_DEPRECATED);
+}
+
+// Flags to carry over when replacing a partition. Deprecation and reexports set by implicit
+// resolution belong to the imported binding, so they do not survive replacement; explicitly
+// set deprecation and exports do.
 size_t jl_carried_binding_flags(jl_binding_partition_t *bpart) JL_NOTSAFEPOINT
 {
-    size_t flags = bpart->kind & PARTITION_MASK_FLAG;
-    if (flags & PARTITION_FLAG_IMPLICITLY_DEPRECATED)
+    size_t flags = bpart->kind & PARTITION_MASK_FLAG & ~(size_t)PARTITION_FLAG_IMPLICITLY_EXPORTED;
+    if (is_implicitly_deprecated(flags))
         flags &= ~DEPWARN_FLAGS;
     return flags;
 }
 
-static size_t WORLDMAX(size_t a, size_t b) { return a > b ? a : b; }
-static size_t WORLDMIN(size_t a, size_t b) { return a > b ? b : a; }
+static size_t WORLDMAX(size_t a, size_t b) JL_NOTSAFEPOINT { return a > b ? a : b; }
+static size_t WORLDMIN(size_t a, size_t b) JL_NOTSAFEPOINT { return a > b ? b : a; }
 
 static void update_implicit_resolution(struct implicit_search_resolution *to_update, struct implicit_search_resolution resolution)
 {
-    to_update->min_world = WORLDMAX(to_update->min_world, resolution.min_world);
-    to_update->max_world = WORLDMIN(to_update->max_world, resolution.max_world);
-    to_update->saw_cycle |= resolution.saw_cycle;
-    to_update->should_be_reexported |= resolution.should_be_reexported;
-    if (resolution.ultimate_kind == PARTITION_FAKE_KIND_CYCLE) {
-        // Cycles get ignored. This causes the resolution to only be partial, so we can't
-        // cache it. This gets tracked in saw_cycle;
-        to_update->saw_cycle = 1;
-        return;
-    }
     if (resolution.ultimate_kind == PARTITION_KIND_GUARD) {
         // Ignore guard imports
         return;
     }
+    // If only deprecated imports are ambiguous, others still take precedence over them, so that stays deprecated.
+    // But there is no access to warn about.
+    if (resolution.ultimate_kind == PARTITION_KIND_FAILED)
+        resolution.deprecation_flags &= ~(size_t)PARTITION_FLAG_DEPWARN;
     if (to_update->ultimate_kind == PARTITION_KIND_GUARD) {
         to_update->ultimate_kind = resolution.ultimate_kind;
         to_update->binding_or_const = resolution.binding_or_const;
@@ -184,7 +186,7 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
     }
     to_update->ultimate_kind = PARTITION_KIND_FAILED;
     to_update->binding_or_const = NULL;
-    to_update->deprecation_flags = 0;
+    to_update->deprecation_flags &= ~(size_t)PARTITION_FLAG_DEPWARN;
     to_update->debug_only_import_from = NULL;
     to_update->debug_only_ultimate_binding = NULL;
 }
@@ -194,7 +196,7 @@ static jl_binding_partition_t *jl_implicit_import_resolved(jl_binding_t *b, stru
     // The deprecation flags come from the resolution (the imported binding), not from the
     // importer's own inherited flags, so a stale deprecation from a prior resolution of this
     // binding does not persist across a re-resolution (e.g. after the source is un-deprecated).
-    size_t new_kind = resolution.ultimate_kind | (gap.inherited_flags & ~DEPWARN_FLAGS) | resolution.deprecation_flags;
+    size_t new_kind = resolution.ultimate_kind | (gap.inherited_flags & ~IMPLICIT_FLAGS) | resolution.deprecation_flags;
     // If the resolution indicates this should be reexported, add the implicit export flag
     if (resolution.should_be_reexported) {
         new_kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
@@ -274,50 +276,217 @@ retry:
     return new_bpart;
 }
 
-static int in_modstack(modstack_t *st, jl_binding_t *b) JL_NOTSAFEPOINT
-{
-    for (; st != NULL; st = st->prev) {
-        if (st->b == b)
-            return 1;
-    }
-    return 0;
-}
+// What `settle_implicit_imports` has found out about an implicit import
+enum {
+    IMPORT_IGNORES_DEPRECATED = 0x1, // it has sources that are not deprecated
+    IMPORT_RESOLVES = 0x2,
+    IMPORT_HAS_SOURCE = 0x4, // even if it is not known yet what that resolves to
+    IMPORT_IS_REEXPORTED = 0x8
+};
+enum { MAX_ESTIMATE, MIN_ESTIMATE };
 
-// find a binding from a module's `usings` list
-static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, modstack_t *st, size_t world, int trust_cache) JL_CANSAFEPOINT
-{
-    // First check if we've hit a cycle in this resolution
-    if (in_modstack(st, b))
-        return (struct implicit_search_resolution){ PARTITION_FAKE_KIND_CYCLE, NULL, 0, ~(size_t)0, 1, 0, NULL, NULL, 0 };
-
-    jl_module_t *m = b->globalref->mod;
-    jl_sym_t *var = b->globalref->name;
-
-    modstack_t top = { b, st };
+// An implicit import that is being resolved. It can depend on implicit imports into the modules that its own
+// module is `using`, if those reexport names or are not resolved yet. The dependencies can form cycles, so this
+// collects all of them first, and then passes on what they resolve to until nothing changes anymore.
+typedef struct _implicit_import_t {
+    jl_binding_t *b;
+    struct implicit_search_gap gap; // where to cache the resolution, unless there is a partition
+    int has_partition;
+    size_t deprecation_flags; // if they were set for this import, independently of what it resolves to
+    // What it gets from sources that are not deprecated, and from those that are
     struct implicit_search_resolution impstate;
     struct implicit_search_resolution depimpstate;
-    size_t min_world = 0;
-    size_t max_world = ~(size_t)0;
-    impstate = depimpstate = (struct implicit_search_resolution){ PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, 0, NULL, NULL, 0 };
+    // The same without other imports that are being resolved
+    struct implicit_search_resolution known_impstate;
+    struct implicit_search_resolution known_depimpstate;
+    int has_source; // even if it is not known yet what that resolves to
+    int use_depimpstate; // whether to pass on `depimpstate`
+    int in_sink_component; // see `settle_implicit_imports`, also for `estimates`
+    int estimates[2];
+    int is_queued;
+    size_t visited;
+    size_t nreachable;
+    struct _implicit_dependency_t *dependencies;
+    struct _implicit_dependency_t *users;
+} implicit_import_t;
+
+// The way in which an implicit import gets a name from a module that it is `using`
+typedef struct {
+    jl_module_t *mod;
+    int is_reexport; // whether it is `@reexport using`
+    int is_explicit; // whether it leads through an explicit import in `mod`
+    size_t flags; // of the partition in `mod`
+} implicit_import_source_t;
+
+typedef struct _implicit_dependency_t {
+    implicit_import_source_t source;
+    implicit_import_t *import;
+    implicit_import_t *user;
+    struct _implicit_dependency_t *next_dependency; // of `user`
+    struct _implicit_dependency_t *next_user; // of `import`
+} implicit_dependency_t;
+
+typedef struct {
+    size_t world;
+    int trust_cache;
+    size_t root_flags; // those of the partition of the first import, or of the one that will replace that
+    // The worlds in which all of this is the same
+    size_t min_world;
+    size_t max_world;
+    arraylist_t imports;
+    htable_t import_for_binding; // if there is more than one
+} implicit_resolver_t;
+
+static implicit_import_t *find_implicit_import(implicit_resolver_t *resolver, jl_binding_t *b) JL_NOTSAFEPOINT
+{
+    implicit_import_t *root = (implicit_import_t*)resolver->imports.items[0];
+    if (b == root->b)
+        return root;
+    if (resolver->imports.len == 1)
+        return NULL;
+    void *import = ptrhash_get(&resolver->import_for_binding, b);
+    return import == HT_NOTFOUND ? NULL : (implicit_import_t*)import;
+}
+
+static implicit_import_t *add_implicit_import(implicit_resolver_t *resolver, jl_binding_t *b, size_t flags) JL_NOTSAFEPOINT
+{
+    implicit_import_t *import = (implicit_import_t*)calloc_s(sizeof(implicit_import_t));
+    import->b = b;
+    if ((flags & DEPWARN_FLAGS) != 0 && !is_implicitly_deprecated(flags))
+        import->deprecation_flags = flags & DEPWARN_FLAGS;
+    import->known_impstate.ultimate_kind = import->known_depimpstate.ultimate_kind = PARTITION_KIND_GUARD;
+    if (resolver->imports.len == 1)
+        htable_new(&resolver->import_for_binding, 0);
+    if (resolver->imports.len > 0)
+        ptrhash_put(&resolver->import_for_binding, b, import);
+    arraylist_push(&resolver->imports, import);
+    return import;
+}
+
+static void restrict_worlds(implicit_resolver_t *resolver, size_t min_world, size_t max_world) JL_NOTSAFEPOINT
+{
+    resolver->min_world = WORLDMAX(resolver->min_world, min_world);
+    resolver->max_world = WORLDMIN(resolver->max_world, max_world);
+}
+
+// Add what an import gets from `source` to `impstate` or `depimpstate`. Returns whether that changed anything.
+static int add_implicit_source(struct implicit_search_resolution *impstate, struct implicit_search_resolution *depimpstate,
+                               implicit_import_source_t source, struct implicit_search_resolution resolution) JL_CANSAFEPOINT
+{
+    if (source.is_explicit)
+        resolution.deprecation_flags = source.flags & DEPWARN_FLAGS;
+    // Copy the imported binding's deprecation onto the importer's partition, marked implicit so it is
+    // dropped again if the partition is replaced.
+    int is_deprecated = (resolution.deprecation_flags & PARTITION_FLAG_DEPRECATED) != 0;
+    resolution.deprecation_flags = is_deprecated ? resolution.deprecation_flags | PARTITION_FLAG_IMPLICITLY_DEPRECATED : 0;
+    resolution.debug_only_import_from = source.mod;
+    struct implicit_search_resolution *state = is_deprecated ? depimpstate : impstate;
+    struct implicit_search_resolution old = *state;
+    update_implicit_resolution(state, resolution);
+    if (source.is_reexport)
+        state->should_be_reexported = 1;
+    return state->ultimate_kind != old.ultimate_kind || state->binding_or_const != old.binding_or_const ||
+           state->deprecation_flags != old.deprecation_flags ||
+           state->should_be_reexported != old.should_be_reexported ||
+           state->debug_only_import_from != old.debug_only_import_from ||
+           state->debug_only_ultimate_binding != old.debug_only_ultimate_binding;
+}
+
+static int is_reexported_import(implicit_import_t *import) JL_NOTSAFEPOINT
+{
+    return import->impstate.should_be_reexported || (import->use_depimpstate && import->depimpstate.should_be_reexported);
+}
+
+// Whether the user of `dep` can see the name in the module that it is `using`
+static int is_visible_dependency(implicit_dependency_t *dep) JL_NOTSAFEPOINT
+{
+    return (dep->source.flags & PARTITION_FLAG_EXPORTED) || (!dep->source.is_explicit && is_reexported_import(dep->import));
+}
+
+// The same as `add_implicit_source` for another import that is being resolved
+static int add_implicit_dependency(implicit_dependency_t *dep) JL_CANSAFEPOINT
+{
+    implicit_import_t *import = dep->import;
+    if (!is_visible_dependency(dep) || !import->has_source)
+        return 0;
+    int changed = import != dep->user && !dep->user->has_source;
+    dep->user->has_source |= changed;
+    // Whether this is deprecated can depend on what it resolves to. If not, it is already known that it is a source.
+    int is_known_source = dep->source.is_explicit || import->deprecation_flags;
+    for (int deprecated = 0; deprecated <= import->use_depimpstate; deprecated++) {
+        struct implicit_search_resolution resolution = deprecated ? import->depimpstate : import->impstate;
+        if (resolution.ultimate_kind == PARTITION_KIND_GUARD && !is_known_source)
+            continue;
+        if (import->deprecation_flags)
+            resolution.deprecation_flags = import->deprecation_flags;
+        // An explicit import that leads back here is not another source for the name, but can still reexport it
+        if (import == dep->user)
+            resolution.ultimate_kind = PARTITION_KIND_GUARD;
+        changed |= add_implicit_source(&dep->user->impstate, &dep->user->depimpstate, dep->source, resolution);
+    }
+    return changed;
+}
+
+static struct implicit_search_resolution current_implicit_resolution(implicit_import_t *import) JL_NOTSAFEPOINT
+{
+    int is_deprecated = import->impstate.ultimate_kind == PARTITION_KIND_GUARD &&
+                        import->depimpstate.ultimate_kind != PARTITION_KIND_GUARD;
+    struct implicit_search_resolution resolution = is_deprecated ? import->depimpstate : import->impstate;
+    resolution.should_be_reexported = resolution.ultimate_kind != PARTITION_KIND_GUARD && is_reexported_import(import);
+    if (import->deprecation_flags)
+        resolution.deprecation_flags = import->deprecation_flags;
+    return resolution;
+}
+
+// What an implicit import of `b` resolves to if that has the partition `bpart`
+static struct implicit_search_resolution resolution_for_partition(jl_binding_t *b, jl_binding_partition_t *bpart) JL_NOTSAFEPOINT
+{
+    struct implicit_search_resolution resolution = { PARTITION_KIND_GUARD, NULL, 0, ~(size_t)0, 0, NULL, NULL, 0 };
+    enum jl_partition_kind kind = jl_binding_kind(bpart);
+    resolution.deprecation_flags = bpart->kind & DEPWARN_FLAGS;
+    if (kind == PARTITION_KIND_IMPLICIT_GLOBAL) {
+        resolution.binding_or_const = bpart->restriction;
+        resolution.debug_only_ultimate_binding = (jl_binding_t*)bpart->restriction;
+        resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_GLOBAL;
+    } else if (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED || kind == PARTITION_KIND_BACKDATED_CONST) {
+        resolution.binding_or_const = (jl_value_t *)b;
+        resolution.debug_only_ultimate_binding = b;
+        resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_GLOBAL;
+    } else if (jl_bkind_is_defined_constant(kind)) {
+        assert(bpart->restriction);
+        resolution.binding_or_const = bpart->restriction;
+        resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_CONST;
+        resolution.debug_only_ultimate_binding = b;
+    } else if (kind == PARTITION_KIND_FAILED) {
+        resolution.debug_only_ultimate_binding = b;
+        resolution.ultimate_kind = PARTITION_KIND_FAILED;
+    }
+    return resolution;
+}
+
+// Go through the modules that the one of `import` is `using`, and add the dependencies of `import` to `resolver`
+static void collect_implicit_sources(implicit_resolver_t *resolver, implicit_import_t *import) JL_CANSAFEPOINT
+{
+    jl_module_t *m = import->b->globalref->mod;
+    jl_sym_t *var = import->b->globalref->name;
+    size_t world = resolver->world;
 
     JL_LOCK(&m->lock);
     int i = (int)module_usings_length(m) - 1;
     JL_UNLOCK(&m->lock);
-    for (; i >= 0 && impstate.ultimate_kind != PARTITION_KIND_FAILED; --i) {
+    for (; i >= 0; --i) {
         JL_LOCK(&m->lock);
         struct _jl_module_using data = *module_usings_getidx(m, i);
         JL_UNLOCK(&m->lock);
         if (data.min_world > world) {
-            max_world = WORLDMIN(max_world, data.min_world - 1);
+            restrict_worlds(resolver, 0, data.min_world - 1);
             continue;
         }
         if (data.max_world < world) {
-            min_world = WORLDMAX(min_world, data.max_world + 1);
+            restrict_worlds(resolver, data.max_world + 1, ~(size_t)0);
             continue;
         }
-
-        min_world = WORLDMAX(min_world, data.min_world);
-        max_world = WORLDMIN(max_world, data.max_world);
+        restrict_worlds(resolver, data.min_world, data.max_world);
 
         jl_module_t *imp = data.mod;
         uint8_t has_reexports = jl_atomic_load_relaxed(&imp->has_reexports);
@@ -334,115 +503,224 @@ static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t
         }
 
         struct implicit_search_gap gap;
-        jl_binding_partition_t *tempbpart;
-        tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
-        size_t tempbpart_flags = tempbpart ? (tempbpart->kind & PARTITION_MASK_FLAG) : gap.inherited_flags;
+        jl_binding_partition_t *tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
+        implicit_import_source_t source = { imp, (data.flags & JL_MODULE_USING_REEXPORT) != 0, 0,
+            tempbpart ? (tempbpart->kind & PARTITION_MASK_FLAG) : gap.inherited_flags };
 
-        int is_deleted = 0;
-        while (tempbpart && !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart))) {
-            // If we got back to a binding that is being resolved, this is the definition that
-            // `jl_disable_binding` is about to delete.
-            is_deleted = in_modstack(&top, tempb);
-            if (is_deleted || !jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart)))
-                break;
-            max_world = WORLDMIN(max_world, jl_atomic_load_relaxed(&tempbpart->max_world));
-            min_world = WORLDMAX(min_world, jl_atomic_load_relaxed(&tempbpart->min_world));
-
+        // Look for an import that is being resolved first, since that can still have the partition of a definition
+        // or explicit import that `jl_disable_binding` is about to delete.
+        implicit_import_t *dependency = find_implicit_import(resolver, tempb);
+        if (dependency == resolver->imports.items[0])
+            source.flags = resolver->root_flags;
+        while (!dependency && tempbpart && jl_bkind_is_some_explicit_import(jl_binding_kind(tempbpart))) {
+            restrict_worlds(resolver, jl_atomic_load_relaxed(&tempbpart->min_world), jl_atomic_load_relaxed(&tempbpart->max_world));
+            source.is_explicit = 1;
             tempb = (jl_binding_t*)tempbpart->restriction;
             tempbpart = jl_get_binding_partition_if_present(tempb, world, &gap);
+            dependency = find_implicit_import(resolver, tempb);
         }
 
-        if (is_deleted) {
-            // Ignored like any other cycle
-            impstate.saw_cycle = depimpstate.saw_cycle = 1;
+        if (!dependency && tempbpart && (resolver->trust_cache || !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart)))) {
+            restrict_worlds(resolver, jl_atomic_load_relaxed(&tempbpart->min_world), jl_atomic_load_relaxed(&tempbpart->max_world));
+            struct implicit_search_resolution resolution = resolution_for_partition(tempb, tempbpart);
+            if (jl_bpart_is_exported(source.flags) && resolution.ultimate_kind != PARTITION_KIND_GUARD)
+                add_implicit_source(&import->known_impstate, &import->known_depimpstate, source, resolution);
             continue;
         }
 
-        int tempbpart_valid = tempbpart && (trust_cache || !jl_bkind_is_some_implicit(jl_binding_kind(tempbpart)));
-        size_t tembppart_max_world = tempbpart_valid ? jl_atomic_load_relaxed(&tempbpart->max_world) : gap.max_world;
-        size_t tembppart_min_world = tempbpart ? WORLDMAX(jl_atomic_load_relaxed(&tempbpart->min_world), gap.min_world) : gap.min_world;
-
-        max_world = WORLDMIN(max_world, tembppart_max_world);
-        min_world = WORLDMAX(min_world, tembppart_min_world);
-
-        uint8_t is_any_exported = jl_bpart_is_exported(tempbpart_flags);
-        if (!is_any_exported && (tempbpart_valid || !has_reexports)) {
-            // Partition not exported - skip.
+        restrict_worlds(resolver, tempbpart ? jl_atomic_load_relaxed(&tempbpart->min_world) : gap.min_world, gap.max_world);
+        if (!(source.flags & PARTITION_FLAG_EXPORTED) && (source.is_explicit || !has_reexports)) {
+            // Not exported - skip. `jl_module_using` takes care of it if `imp` gets its first reexport.
             continue;
         }
 
-        struct implicit_search_resolution *comparison = &impstate;
-        if (impstate.ultimate_kind != PARTITION_KIND_GUARD) {
-            if (tempbpart_flags & PARTITION_FLAG_DEPRECATED) {
-                // Deprecated, but we already have a non-deprecated binding for this - skip.
-                continue;
-            }
-        } else if (tempbpart_flags & PARTITION_FLAG_DEPRECATED) {
-            if (depimpstate.ultimate_kind == PARTITION_KIND_FAILED) {
-                // We've already decided that the deprecated bindings are ambiguous, so skip this, but
-                // keep going to look for non-deprecated bindings.
-                continue;
-            }
-            comparison = &depimpstate;
+        if (!dependency) {
+            dependency = add_implicit_import(resolver, tempb, tempbpart ? tempbpart->kind : gap.inherited_flags);
+            dependency->gap = gap;
+            dependency->has_partition = tempbpart != NULL;
         }
+        implicit_dependency_t *dep = (implicit_dependency_t*)malloc_s(sizeof(implicit_dependency_t));
+        dep->source = source;
+        dep->import = dependency;
+        dep->user = import;
+        dep->next_dependency = import->dependencies;
+        import->dependencies = dep;
+        dep->next_user = dependency->users;
+        dependency->users = dep;
+    }
+}
 
-        struct implicit_search_resolution imp_resolution = { PARTITION_KIND_GUARD, NULL, min_world, max_world, 0, 0, NULL, NULL, 0 };
-        if (!tempbpart_valid) {
-            imp_resolution = jl_resolve_implicit_import(tempb, &top, world, trust_cache);
-            // imp_resolution is the resolution for import into tempb (which may have been cached for tempb
-            // if we're not in a cycle). `imp_resolution.should_be_reexported` indicates whether the binding
-            // should be reexported from `imp`, not `m`, so check here.
-            if (!(tempbpart_flags & PARTITION_FLAG_EXPORTED) && !imp_resolution.should_be_reexported)
-                continue;
-            imp_resolution.should_be_reexported = 0;
-        } else {
-            enum jl_partition_kind kind = jl_binding_kind(tempbpart);
-            // Copy the imported binding's deprecation onto the importer's partition,
-            // marked implicit so it is dropped again if the partition is replaced.
-            imp_resolution.deprecation_flags = tempbpart_flags & DEPWARN_FLAGS;
-            if (imp_resolution.deprecation_flags)
-                imp_resolution.deprecation_flags |= PARTITION_FLAG_IMPLICITLY_DEPRECATED;
-            if (kind == PARTITION_KIND_IMPLICIT_GLOBAL) {
-                imp_resolution.binding_or_const = tempbpart->restriction;
-                imp_resolution.debug_only_ultimate_binding = (jl_binding_t*)tempbpart->restriction;
-                imp_resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_GLOBAL;
-            } else if (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED || kind == PARTITION_KIND_BACKDATED_CONST) {
-                imp_resolution.binding_or_const = (jl_value_t *)tempb;
-                imp_resolution.debug_only_ultimate_binding = tempb;
-                imp_resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_GLOBAL;
-            } else if (jl_bkind_is_defined_constant(kind)) {
-                assert(tempbpart->restriction);
-                imp_resolution.binding_or_const = tempbpart->restriction;
-                imp_resolution.ultimate_kind = PARTITION_KIND_IMPLICIT_CONST;
-                imp_resolution.debug_only_ultimate_binding = tempb;
-            } else if (kind == PARTITION_KIND_FAILED) {
-                imp_resolution.binding_or_const = NULL;
-                imp_resolution.debug_only_ultimate_binding = tempb;
-                imp_resolution.ultimate_kind = PARTITION_KIND_FAILED;
+// Pass on what the imports resolve to until nothing changes anymore. This only ever adds to that, so it ends, and
+// the order does not matter. Which imports ignore deprecated sources is taken from the estimate `from`, or none if
+// that is negative. Returns whether the result differs from the estimate `to`, which it replaces.
+static int propagate_implicit_imports(implicit_resolver_t *resolver, int from, int to) JL_CANSAFEPOINT
+{
+    arraylist_t queue;
+    arraylist_new(&queue, 0);
+    for (size_t i = resolver->imports.len; i-- > 0;) {
+        implicit_import_t *import = (implicit_import_t*)resolver->imports.items[i];
+        import->impstate = import->known_impstate;
+        import->depimpstate = import->known_depimpstate;
+        import->has_source = import->impstate.ultimate_kind != PARTITION_KIND_GUARD ||
+                           import->depimpstate.ultimate_kind != PARTITION_KIND_GUARD;
+        import->use_depimpstate = from < 0 || !(import->estimates[from] & IMPORT_IGNORES_DEPRECATED) || import->in_sink_component;
+        import->is_queued = 1;
+        arraylist_push(&queue, import);
+    }
+    while (queue.len > 0) {
+        implicit_import_t *import = (implicit_import_t*)arraylist_pop(&queue);
+        import->is_queued = 0;
+        for (implicit_dependency_t *dep = import->users; dep; dep = dep->next_user) {
+            if (add_implicit_dependency(dep) && !dep->user->is_queued) {
+                dep->user->is_queued = 1;
+                arraylist_push(&queue, dep->user);
             }
-        }
-        // If this using has the reexport flag, mark that the binding should be reexported
-        if (data.flags & JL_MODULE_USING_REEXPORT) {
-            imp_resolution.should_be_reexported = 1;
-        }
-        imp_resolution.debug_only_import_from = imp;
-        update_implicit_resolution(comparison, imp_resolution);
-
-        if (!tempbpart && !imp_resolution.saw_cycle) {
-            // Independent of whether or not we trust the cache, we have independently computed the implicit resolution
-            // for this import, so we can put it in the cache.
-            jl_implicit_import_resolved(tempb, gap, imp_resolution);
         }
     }
-
-    if (impstate.ultimate_kind == PARTITION_KIND_GUARD && depimpstate.ultimate_kind != PARTITION_KIND_GUARD) {
-        depimpstate.min_world = WORLDMAX(depimpstate.min_world, min_world);
-        depimpstate.max_world = WORLDMIN(depimpstate.max_world, max_world);
-        return depimpstate;
+    arraylist_free(&queue);
+    int changed = 0;
+    for (size_t i = 0; i < resolver->imports.len; i++) {
+        implicit_import_t *import = (implicit_import_t*)resolver->imports.items[i];
+        int estimate = 0;
+        if (import->impstate.ultimate_kind != PARTITION_KIND_GUARD)
+            estimate |= IMPORT_IGNORES_DEPRECATED | IMPORT_RESOLVES;
+        if (import->depimpstate.ultimate_kind != PARTITION_KIND_GUARD)
+            estimate |= IMPORT_RESOLVES;
+        if (import->has_source)
+            estimate |= IMPORT_HAS_SOURCE;
+        if (is_reexported_import(import))
+            estimate |= IMPORT_IS_REEXPORTED;
+        changed |= (estimate ^ import->estimates[to]) & IMPORT_IGNORES_DEPRECATED;
+        import->estimates[to] = estimate;
     }
-    impstate.min_world = WORLDMAX(impstate.min_world, min_world);
-    impstate.max_world = WORLDMIN(impstate.max_world, max_world);
-    return impstate;
+    return changed;
+}
+
+// Count the imports that are reachable from `import` in the graph of those whose estimates differ, including itself
+static size_t count_reachable_unsettled(implicit_import_t *import, size_t visited) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    arraylist_t queue;
+    arraylist_new(&queue, 0);
+    arraylist_push(&queue, import);
+    import->visited = visited;
+    for (; n < queue.len; n++) {
+        import = (implicit_import_t*)queue.items[n];
+        for (implicit_dependency_t *dep = import->dependencies; dep; dep = dep->next_dependency) {
+            implicit_import_t *other = dep->import;
+            int estimate = other->estimates[MAX_ESTIMATE];
+            int differs = estimate ^ other->estimates[MIN_ESTIMATE];
+            if (other->visited == visited || !differs || !is_visible_dependency(dep))
+                continue;
+            int is_deprecated = dep->source.is_explicit ? (dep->source.flags & PARTITION_FLAG_DEPRECATED) != 0 :
+                                other->deprecation_flags ? (other->deprecation_flags & PARTITION_FLAG_DEPRECATED) != 0 :
+                                !(estimate & IMPORT_IGNORES_DEPRECATED);
+            // If it is ignored, all that matters is whether it is a source at all
+            if (is_deprecated && !import->in_sink_component && (import->estimates[MAX_ESTIMATE] & IMPORT_IGNORES_DEPRECATED)) {
+                if (dep->source.is_explicit || (dep->source.flags & PARTITION_FLAG_EXPORTED))
+                    differs &= ~IMPORT_IS_REEXPORTED;
+                if (!(differs & (IMPORT_HAS_SOURCE | IMPORT_IS_REEXPORTED)))
+                    continue;
+            }
+            other->visited = visited;
+            arraylist_push(&queue, other);
+        }
+    }
+    arraylist_free(&queue);
+    return n;
+}
+
+// Find out what the imports resolve to. An import ignores deprecated sources if it has others, which depends on what
+// those resolve to. So this computes an alternating fixpoint: it starts from an upper estimate for which imports have
+// others. If all of those ignore the deprecated ones, some may turn out to not have others, which provides a lower
+// estimate, and so on. Usually, both soon agree. If not, there is a cycle like this, where `Dep.x` is deprecated:
+//
+//     module A; using Dep; module B; import ..A: x; export x; end; module C; using ..B; export x; end; using .C; end
+//
+// `B.x` is not deprecated, since explicit imports are not (see `jl_walk_binding_inplace_depwarn`). So `A` would ignore
+// `Dep.x`, but then nothing provides `x`. Deprecating a name should not break that, so `A` has to use it after all.
+//
+// This only applies to the cycle itself. Something that depends on it can have a deprecated source as well, and has to
+// ignore that. Otherwise, the result would be different from when `A.x` had been looked up before. So this looks for
+// the sink components (strongly connected components that do not depend on another one) of the graph of the imports
+// for which the estimates differ, and then continues with the others.
+static void settle_implicit_imports(implicit_resolver_t *resolver) JL_CANSAFEPOINT
+{
+    implicit_import_t **imports = (implicit_import_t**)resolver->imports.items;
+    size_t n = resolver->imports.len;
+    propagate_implicit_imports(resolver, -1, MAX_ESTIMATE);
+    int any_deprecated = 0;
+    for (size_t i = 0; i < n; i++)
+        any_deprecated |= imports[i]->depimpstate.ultimate_kind != PARTITION_KIND_GUARD || imports[i]->depimpstate.should_be_reexported;
+    size_t visited = 0;
+    while (any_deprecated) {
+        propagate_implicit_imports(resolver, MAX_ESTIMATE, MIN_ESTIMATE);
+        int settled = 1;
+        for (size_t i = 0; i < n; i++)
+            settled &= !((imports[i]->estimates[MAX_ESTIMATE] ^ imports[i]->estimates[MIN_ESTIMATE]) & IMPORT_IGNORES_DEPRECATED);
+        if (settled)
+            break;
+        if (propagate_implicit_imports(resolver, MIN_ESTIMATE, MAX_ESTIMATE))
+            continue;
+        // The imports from which the fewest others are reachable are in a sink component
+        size_t fewest = ~(size_t)0;
+        for (size_t i = 0; i < n; i++) {
+            imports[i]->nreachable = 0;
+            if (!imports[i]->in_sink_component && (imports[i]->estimates[MAX_ESTIMATE] & IMPORT_IGNORES_DEPRECATED) &&
+                !(imports[i]->estimates[MIN_ESTIMATE] & IMPORT_IGNORES_DEPRECATED)) {
+                imports[i]->nreachable = count_reachable_unsettled(imports[i], ++visited);
+                fewest = WORLDMIN(fewest, imports[i]->nreachable);
+            }
+        }
+        assert(fewest != ~(size_t)0);
+        for (size_t i = 0; i < n; i++)
+            imports[i]->in_sink_component |= imports[i]->nreachable == fewest;
+    }
+}
+
+// find a binding from a module's `usings` list. `flags` are those of its partition, which matter
+// if the modules in that list get the name from this module. `min_world` is the first world in which it
+// has those flags, unless they are already on its current partition.
+static struct implicit_search_resolution jl_resolve_implicit_import(jl_binding_t *b, size_t flags, size_t min_world, size_t world, int trust_cache) JL_CANSAFEPOINT
+{
+    implicit_resolver_t resolver;
+    resolver.world = world;
+    resolver.trust_cache = trust_cache;
+    resolver.root_flags = flags & PARTITION_MASK_FLAG;
+    resolver.min_world = min_world;
+    resolver.max_world = ~(size_t)0;
+    arraylist_new(&resolver.imports, 0);
+    implicit_import_t *root = add_implicit_import(&resolver, b, flags);
+    for (size_t i = 0; i < resolver.imports.len; i++)
+        collect_implicit_sources(&resolver, (implicit_import_t*)resolver.imports.items[i]);
+    settle_implicit_imports(&resolver);
+    struct implicit_search_resolution resolution = current_implicit_resolution(root);
+    resolution.min_world = resolver.min_world;
+    resolution.max_world = resolver.max_world;
+    if (resolver.imports.len > 1)
+        htable_free(&resolver.import_for_binding);
+    for (size_t i = 0; i < resolver.imports.len; i++) {
+        implicit_import_t *import = (implicit_import_t*)resolver.imports.items[i];
+        // Independent of whether or not we trust the cache, we have independently computed the implicit resolution,
+        // so we can put it in the cache. Invalidation relies on this for everything that `b` depends on, including
+        // what turned out not to be exported. The caller does the same for `b`.
+        if (import != root && !import->has_partition) {
+            struct implicit_search_resolution import_resolution = current_implicit_resolution(import);
+            import_resolution.min_world = resolver.min_world;
+            import_resolution.max_world = resolver.max_world;
+            jl_implicit_import_resolved(import->b, import->gap, import_resolution);
+        }
+        implicit_dependency_t *dep = import->dependencies;
+        while (dep) {
+            implicit_dependency_t *next = dep->next_dependency;
+            free(dep);
+            dep = next;
+        }
+    }
+    for (size_t i = 0; i < resolver.imports.len; i++)
+        free(resolver.imports.items[i]);
+    arraylist_free(&resolver.imports);
+    return resolution;
 }
 
 JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b, size_t new_max_world) JL_CANSAFEPOINT
@@ -452,9 +730,10 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
         jl_binding_partition_t *bpart = jl_get_binding_partition_if_present(b, new_max_world+1, &gap);
         assert(bpart == jl_atomic_load_relaxed(&b->partitions));
         assert(bpart);
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_max_world+1, 0);
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, bpart->kind, 0, new_max_world+1, 0);
         int resolution_unchanged = bpart->restriction == resolution.binding_or_const && jl_binding_kind(bpart) == resolution.ultimate_kind &&
-                                   (bpart->kind & DEPWARN_FLAGS) == resolution.deprecation_flags;
+                                   (bpart->kind & DEPWARN_FLAGS) == resolution.deprecation_flags &&
+                                   ((bpart->kind & PARTITION_FLAG_IMPLICITLY_EXPORTED) != 0) == resolution.should_be_reexported;
         size_t bpart_min_world = jl_atomic_load_relaxed(&bpart->min_world);
         if (resolution.min_world == bpart_min_world) {
             // The resolution has the same world bounds - it must be unchanged
@@ -480,7 +759,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
 
 JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t *bpart)
 {
-    struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_atomic_load_acquire(&jl_world_counter), 0);
+    struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, bpart->kind, 0, jl_atomic_load_acquire(&jl_world_counter), 0);
     jl_atomic_store_relaxed(&bpart->min_world, resolution.min_world);
     jl_atomic_store_relaxed(&bpart->max_world, resolution.max_world);
     jl_gc_write(bpart, bpart->restriction, jl_value_t, resolution.binding_or_const);
@@ -545,7 +824,7 @@ static jl_binding_partition_t *walk_to_leaf_depwarn(jl_binding_t *b, jl_binding_
     return bpart;
 }
 
-STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b JL_PROPAGATES_ROOT, jl_value_t *parent, _Atomic(jl_binding_partition_t *)*insert, size_t world, size_t max_world, modstack_t *st) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
+STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b JL_PROPAGATES_ROOT, jl_value_t *parent, _Atomic(jl_binding_partition_t *)*insert, size_t world, size_t max_world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
 {
     assert(jl_is_binding(b));
     struct implicit_search_gap gap;
@@ -559,7 +838,7 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b 
         jl_binding_partition_t *bpart = jl_get_binding_partition__(b, world, &gap);
         if (bpart)
             return bpart;
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 1);
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, gap.inherited_flags, 0, world, 1);
         jl_binding_partition_t *new_bpart = jl_implicit_import_resolved(b, gap, resolution);
         if (new_bpart)
             return new_bpart;
@@ -569,7 +848,7 @@ STATIC_INLINE jl_binding_partition_t *jl_get_binding_partition_(jl_binding_t *b 
 static NOINLINE jl_binding_partition_t *jl_get_binding_partition_slow(jl_binding_t *b JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
 {
     // Duplicate the code for the entry frame for branch prediction
-    return jl_get_binding_partition_(b, (jl_value_t*)b, &b->partitions, world, ~(size_t)0, NULL);
+    return jl_get_binding_partition_(b, (jl_value_t*)b, &b->partitions, world, ~(size_t)0);
 }
 
 jl_binding_partition_t *jl_get_binding_partition(jl_binding_t *b, size_t world) {
@@ -584,7 +863,7 @@ jl_binding_partition_t *jl_get_binding_partition_with_hint(jl_binding_t *b, jl_b
     // Helper for getting a binding partition for an older world after we've already looked up the partition for a newer world
     assert(b);
     size_t prev_min_world = jl_atomic_load_relaxed(&prev->min_world);
-    return jl_get_binding_partition_(b, (jl_value_t*)prev, &prev->next, world, prev_min_world-1, NULL);
+    return jl_get_binding_partition_(b, (jl_value_t*)prev, &prev->next, world, prev_min_world-1);
 }
 
 JL_DLLEXPORT size_t jl_binding_backedges_length(jl_binding_t *b) JL_CANSAFEPOINT
@@ -1011,7 +1290,7 @@ JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
     jl_walk_binding_inplace(&b, &bpart, world);
     if (jl_binding_kind(bpart) == PARTITION_KIND_IMPLICIT_CONST) {
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 0);
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, bpart->kind, 0, world, 0);
         if (!resolution.debug_only_ultimate_binding)
             jl_error("Constant binding was imported from multiple modules");
         b = resolution.debug_only_ultimate_binding;
@@ -1240,7 +1519,7 @@ static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
         return ((jl_binding_t*)bpart->restriction)->globalref->mod;
     }
     if (kind == PARTITION_KIND_IMPLICIT_CONST) {
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_current_task->world_age, 1);
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, bpart->kind, 0, jl_current_task->world_age, 1);
         return resolution.debug_only_import_from;
     }
     return b->globalref->mod;
@@ -1555,9 +1834,9 @@ JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t 
     jl_binding_partition_t *btopart = jl_get_binding_partition(bto, new_world);
     enum jl_partition_kind btokind = jl_binding_kind(btopart);
     if (jl_bkind_is_some_implicit(btokind)) {
-        jl_binding_partition_t *new_bpart = jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, (explici != 0) ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT, new_world);
-        if (jl_atomic_load_relaxed(&new_bpart->max_world) == ~(size_t)0)
-            jl_add_binding_backedge(b, (jl_value_t*)bto);
+        // If `b` gets the name from `bto`, this import already changes it
+        jl_add_binding_backedge(b, (jl_value_t*)bto);
+        jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, (explici != 0) ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT, new_world);
         jl_atomic_store_release(&jl_world_counter, new_world);
     }
     else {
@@ -1633,6 +1912,27 @@ void jl_module_initial_using(jl_module_t *to, jl_module_t *from)
     jl_add_usings_backedge(from, to);
 }
 
+// Resolve `b` again if it is an implicit import that was looked up in the latest world
+static void recompute_implicit_import(jl_binding_t *b, size_t new_world) JL_CANSAFEPOINT
+{
+    jl_binding_partition_t *bpart = jl_atomic_load_relaxed(&b->partitions);
+    if (bpart && jl_bkind_is_some_implicit(jl_binding_kind(bpart)) &&
+        jl_atomic_load_relaxed(&bpart->max_world) == ~(size_t)0)
+        jl_replace_binding_locked(b, bpart, NULL, PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE, new_world);
+}
+
+static void recompute_implicit_imports(jl_module_t *m, size_t new_world) JL_CANSAFEPOINT
+{
+    jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
+    for (size_t i = 0; i < jl_svec_len(table); i++) {
+        jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
+        if ((void*)b == jl_nothing)
+            break;
+        recompute_implicit_import(b, new_world);
+        table = jl_atomic_load_relaxed(&m->bindings);
+    }
+}
+
 JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t flags)
 {
     if (to == from)
@@ -1676,7 +1976,9 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
     }
 
     // Set has_reexports flag if this is a reexport using
+    int is_first_reexport = 0;
     if (flags & JL_MODULE_USING_REEXPORT) {
+        is_first_reexport = !jl_atomic_load_relaxed(&to->has_reexports);
         jl_atomic_store_relaxed(&to->has_reexports, 1);
     }
 
@@ -1689,26 +1991,33 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
     // Go through all exported bindings. If we have a binding for this in the
     // importing module and it is some import or guard, we need to recompute
     // it.
-    jl_svec_t *table = jl_atomic_load_relaxed(&from->bindings);
-    for (size_t i = 0; i < jl_svec_len(table); i++) {
-        jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
-        if ((void*)b == jl_nothing)
-            break;
-        jl_binding_partition_t *frombpart = jl_get_binding_partition(b, new_world);
-        if (jl_bpart_is_exported(frombpart->kind)) {
-            jl_sym_t *var = b->globalref->name;
-            jl_binding_t *tob = jl_get_module_binding(to, var, 0);
-            if (tob) {
-                jl_binding_partition_t *tobpart = jl_atomic_load_relaxed(&tob->partitions);
-                if (tobpart) {
-                    enum jl_partition_kind kind = jl_binding_kind(tobpart);
-                    if (jl_bkind_is_some_implicit(kind)) {
-                        jl_replace_binding_locked(tob, tobpart, NULL, PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE, new_world);
-                    }
-                }
+    if (jl_atomic_load_relaxed(&from->has_reexports)) {
+        // `from` only has bindings for the reexported names that were looked up in it before,
+        // so go through the bindings of the importing module instead.
+        recompute_implicit_imports(to, new_world);
+    }
+    else {
+        jl_svec_t *table = jl_atomic_load_relaxed(&from->bindings);
+        for (size_t i = 0; i < jl_svec_len(table); i++) {
+            jl_binding_t *b = (jl_binding_t*)jl_svecref(table, i);
+            if ((void*)b == jl_nothing)
+                break;
+            jl_binding_partition_t *frombpart = jl_get_binding_partition(b, new_world);
+            if (jl_bpart_is_exported(frombpart->kind)) {
+                jl_binding_t *tob = jl_get_module_binding(to, b->globalref->name, 0);
+                if (tob)
+                    recompute_implicit_import(tob, new_world);
             }
+            table = jl_atomic_load_relaxed(&from->bindings);
         }
-        table = jl_atomic_load_relaxed(&from->bindings);
+    }
+
+    // Before the first reexport, a lookup through the importing module did not create a binding
+    // there, so the modules that are `using` it do not find out through the above.
+    if (is_first_reexport && to->usings_backedges != jl_nothing) {
+        jl_array_t *users = (jl_array_t*)to->usings_backedges;
+        for (size_t i = 0; i < jl_array_nrows(users); i++)
+            recompute_implicit_imports((jl_module_t*)jl_array_ptr_ref(users, i), new_world);
     }
 
     jl_add_usings_backedge(from, to);
@@ -1751,6 +2060,24 @@ JL_DLLEXPORT jl_value_t *jl_get_module_binding_or_nothing(jl_module_t *m, jl_sym
     return (jl_value_t*)b;
 }
 
+static void jl_replace_binding_flags(jl_binding_t *b, jl_binding_partition_t *bpart, size_t flags, size_t new_world) JL_CANSAFEPOINT
+{
+    size_t kind = flags | jl_binding_kind(bpart);
+    jl_value_t *restriction = bpart->restriction;
+    if (jl_bkind_is_some_implicit(jl_binding_kind(bpart))) {
+        // If a module that this one is `using` gets the name from here, the flags can change the resolution
+        kind = flags | PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE;
+        restriction = NULL;
+    }
+    jl_replace_binding_locked2(b, bpart, restriction, kind, new_world);
+}
+
+static void jl_set_binding_exported(jl_binding_t *b, jl_binding_partition_t *bpart, int exported, size_t new_world) JL_CANSAFEPOINT
+{
+    size_t flags = bpart->kind & PARTITION_MASK_FLAG & ~(size_t)PARTITION_FLAG_EXPORTED;
+    jl_replace_binding_flags(b, bpart, flags | (exported ? PARTITION_FLAG_EXPORTED : 0), new_world);
+}
+
 int jl_module_public_(jl_module_t *from, jl_sym_t *s, int exported, size_t new_world)
 {
     // caller must hold world_counter_lock
@@ -1768,7 +2095,7 @@ int jl_module_public_(jl_module_t *from, jl_sym_t *s, int exported, size_t new_w
     }
     jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_PUBLICP);
     if (was_exported != exported) {
-        jl_replace_binding_locked2(b, bpart, bpart->restriction, bpart->kind | PARTITION_FLAG_EXPORTED, new_world);
+        jl_set_binding_exported(b, bpart, 1, new_world);
         return 1;
     }
     return 0;
@@ -1819,7 +2146,8 @@ JL_DLLEXPORT int jl_boundp(jl_module_t *m, jl_sym_t *var, int allow_import) // u
 #ifndef __clang_gcanalyzer__ // this method is unsound due to mutating behavior of jl_get_binding_partition
 JL_DLLEXPORT int jl_module_exports_p(jl_module_t *m, jl_sym_t *var) JL_NO_SAFEPOINT_ANALYSIS
 {
-    jl_binding_t *b = jl_get_module_binding(m, var, 0);
+    // A reexported name only has a binding once it was looked up
+    jl_binding_t *b = jl_get_module_binding(m, var, jl_atomic_load_relaxed(&m->has_reexports));
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     return b && jl_bpart_is_exported(bpart->kind);
 }
@@ -2063,10 +2391,10 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
     jl_atomic_store_relaxed(&new_bpart->min_world, new_world);
     if ((kind & PARTITION_MASK_KIND) == PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE) {
         assert(!restriction_val);
-        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_world, 0);
-        // Deprecation comes fresh from the resolution (see `jl_implicit_import_resolved`), so
-        // mask any prior deprecation out of the carried flags before OR-ing the new one in.
-        new_bpart->kind = resolution.ultimate_kind | ((kind & PARTITION_MASK_FLAG) & ~DEPWARN_FLAGS) | resolution.deprecation_flags;
+        struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, kind, new_world, new_world, 0);
+        // Deprecation and reexports come fresh from the resolution (see `jl_implicit_import_resolved`),
+        // so mask any prior ones out of the carried flags before OR-ing the new ones in.
+        new_bpart->kind = resolution.ultimate_kind | ((kind & PARTITION_MASK_FLAG) & ~IMPLICIT_FLAGS) | resolution.deprecation_flags;
         // If the resolution indicates this should be reexported, add the implicit export flag
         if (resolution.should_be_reexported) {
             new_bpart->kind |= PARTITION_FLAG_IMPLICITLY_EXPORTED;
@@ -2146,8 +2474,10 @@ JL_DLLEXPORT void jl_disable_binding(jl_globalref_t *gr) JL_CANSAFEPOINT
         return;
     }
 
-    // Without the definition, the name is again whatever the module's `using`s provide
-    jl_replace_binding_locked(b, bpart, NULL, PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE, new_world);
+    // Without the definition, the name is again whatever the module's `using`s provide. If the definition was
+    // deprecated, that does not apply anymore.
+    jl_replace_binding_locked2(b, bpart, NULL,
+        PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE | (jl_carried_binding_flags(bpart) & ~DEPWARN_FLAGS), new_world);
     jl_atomic_store_release(&jl_world_counter, new_world);
     JL_UNLOCK(&world_counter_lock);
 }
@@ -2172,12 +2502,15 @@ JL_DLLEXPORT void jl_deprecate_binding(jl_module_t *m, jl_sym_t *var, int flag) 
     JL_LOCK(&world_counter_lock);
     size_t new_world = jl_atomic_load_acquire(&jl_world_counter)+1;
     jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
-    if ((old_bpart->kind & DEPWARN_FLAGS) == new_flags) {
+    // To remove the deprecation that an implicit import gets from what it resolves to, that has to be recorded
+    if (new_flags == 0 && (old_bpart->kind & PARTITION_FLAG_DEPRECATED) && jl_bkind_is_some_implicit(jl_binding_kind(old_bpart)))
+        new_flags = PARTITION_FLAG_IMPLICITLY_DEPRECATED;
+    if ((old_bpart->kind & DEPWARN_FLAGS) == new_flags ||
+        (new_flags == 0 && !(old_bpart->kind & PARTITION_FLAG_DEPRECATED))) {
         JL_UNLOCK(&world_counter_lock);
         return;
     }
-    jl_replace_binding_locked2(b, old_bpart, old_bpart->restriction,
-        (old_bpart->kind & ~DEPWARN_FLAGS) | new_flags, new_world);
+    jl_replace_binding_flags(b, old_bpart, (old_bpart->kind & PARTITION_MASK_FLAG & ~DEPWARN_FLAGS) | new_flags, new_world);
     jl_atomic_store_release(&jl_world_counter, new_world);
     JL_UNLOCK(&world_counter_lock);
 }
@@ -2200,9 +2533,7 @@ JL_DLLEXPORT void jl_module_set_visibility(jl_module_t *m, jl_sym_t *var, int st
     jl_binding_partition_t *old_bpart = jl_get_binding_partition(b, new_world);
     int was_exported = (old_bpart->kind & PARTITION_FLAG_EXPORTED) != 0;
     if (was_exported != want_exported) {
-        size_t new_kind = want_exported ? (old_bpart->kind | PARTITION_FLAG_EXPORTED) :
-                                          (old_bpart->kind & ~(size_t)PARTITION_FLAG_EXPORTED);
-        jl_replace_binding_locked2(b, old_bpart, old_bpart->restriction, new_kind, new_world);
+        jl_set_binding_exported(b, old_bpart, want_exported, new_world);
         jl_atomic_store_release(&jl_world_counter, new_world);
     }
     JL_UNLOCK(&world_counter_lock);

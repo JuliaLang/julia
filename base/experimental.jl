@@ -723,6 +723,9 @@ end
 
 Automatically re-export all exported names from a module when using it.
 
+This only applies to names that the current module gets from `Module`. If it has its own
+definition or an explicit import of a name, that is only exported if there is an `export` for it.
+
 # Examples
 
 ```jldoctest
