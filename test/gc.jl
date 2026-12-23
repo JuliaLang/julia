@@ -398,9 +398,22 @@ end
     @test last(parse.(Int, readlines(`$both -e $prog`))) >= 2
 
     if Sys.isunix()
-        interval = "println(Base.gc_num().interval)"
-        aot = addenv(`$cmd -e $interval`, "JULIA_LOAD_CODEGEN_LIB" => "0")
-        @test parse(Int, readchomp(aot)) == 4 * 1024^2
+        # Repeat the same allocation loop with 8 MiB of live buffers.
+        # On 64-bit builds the floor can double that heap and still fit
+        # below the usual collection interval.
+        aot_prog = """
+            println(Base.gc_num().interval)
+            $prog
+            const keep = [fill(UInt8(1), 4096) for _ in 1:2048]
+            println(churn(20000))
+        """
+        aot = addenv(`$cmd -e $aot_prog`, "JULIA_LOAD_CODEGEN_LIB" => "0")
+        interval, startup, empty_heap, live_heap = parse.(Int, readlines(aot))
+        @test interval == 4 * 1024^2
+        @test startup > 0
+        if Sys.WORD_SIZE == 64
+            @test live_heap < empty_heap
+        end
     end
 end
 end
