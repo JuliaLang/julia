@@ -4645,6 +4645,25 @@ static jl_cgval_t emit_setfield(jl_codectx_t &ctx,
         ptindex, strct.aliasinfo);
 }
 
+// Whether a struct stored inline as `ty` (or as a component of the union `ty`) has a field, at
+// any depth, that is a union stored inline
+static bool contains_union_field(jl_value_t *ty) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(ty))
+        return contains_union_field(((jl_uniontype_t*)ty)->a) || contains_union_field(((jl_uniontype_t*)ty)->b);
+    if (!jl_is_datatype(ty) || !((jl_datatype_t*)ty)->zeroinit) // set for all types with such a field
+        return false;
+    jl_datatype_t *sty = (jl_datatype_t*)ty;
+    for (size_t i = 0; i < jl_datatype_nfields(sty); i++) {
+        if (jl_field_isptr(sty, i))
+            continue;
+        jl_value_t *ft = jl_field_type(sty, i);
+        if (jl_is_uniontype(ft) || contains_union_field(ft))
+            return true;
+    }
+    return false;
+}
+
 static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t nargs, ArrayRef<jl_cgval_t> argv, bool is_promotable)
 {
     ++EmittedNewStructs;
@@ -4901,15 +4920,19 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
         jl_cgval_t strctinfo = mark_julia_type(ctx, strct, true, ty);
         strct = decay_derived(ctx, strct);
         undef_derived_strct(ctx, strct, sty);
+        // The selector of a union must be valid even if the field is not defined
         for (size_t i = nargs; i < nf; i++) {
-            if (!jl_field_isptr(sty, i) && jl_is_uniontype(jl_field_type(sty, i))) {
-                const jl_aliasinfo_t &ai = strctinfo.aliasinfo;
-                auto *store = ctx.builder.CreateAlignedStore(
-                        ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0),
-                        emit_ptrgep(ctx, strct, jl_field_offset(sty, i) + jl_field_size(sty, i) - 1),
-                        Align(1));
-                ai.decorateInst(store);
-            }
+            if (jl_field_isptr(sty, i))
+                continue;
+            jl_value_t *ft = jl_field_type(sty, i);
+            const jl_aliasinfo_t &ai = strctinfo.aliasinfo;
+            Constant *zero = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0);
+            size_t offset = jl_field_offset(sty, i);
+            size_t fsz = jl_field_size(sty, i);
+            if (contains_union_field(ft))
+                ai.decorateInst(ctx.builder.CreateMemSet(emit_ptrgep(ctx, strct, offset), zero, fsz, Align(1)));
+            else if (jl_is_uniontype(ft))
+                ai.decorateInst(ctx.builder.CreateAlignedStore(zero, emit_ptrgep(ctx, strct, offset + fsz - 1), Align(1)));
         }
         // TODO: verify that nargs <= nf (currently handled by front-end)
         for (size_t i = 0; i < nargs; i++) {
