@@ -90,6 +90,12 @@ function rst(io::IO, md::Admonition)
     println(io)
 end
 
+function rst(io::IO, md::HTMLBlock)
+    for line in md.content
+        println(io, line)
+    end
+end
+
 function rst(io::IO, ::HorizontalRule)
     println(io, "-" ^ 5)
 end
@@ -138,9 +144,14 @@ rstinline(io::IO, md::Bold) = rstinline(io, "**", md.text, "**")
 
 rstinline(io::IO, md::Italic) = rstinline(io, "*", md.text, "*")
 
+# reStructuredText has no strikethrough markup, so only the content is rendered
+rstinline(io::IO, md::Strikethrough) = rstinline(io, md.text)
+
 rstinline(io::IO, md::Code) = print(io, "``", md.code, "``")
 
 rstinline(io::IO, ::LineBreak) = println(io)
+
+rstinline(io::IO, md::HTMLInline) = print(io, md.content)
 
 rstinline(io::IO, l::LaTeX) = print(io, ":math:`", l.formula, "`")
 

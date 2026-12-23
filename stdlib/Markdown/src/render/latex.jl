@@ -67,6 +67,13 @@ function latex(io::IO, md::Paragraph)
     println(io)
 end
 
+function latex(io::IO, md::HTMLBlock)
+    for line in md.content
+        println(io, latexesc(line))
+    end
+    println(io)
+end
+
 function latex(io::IO, md::BlockQuote)
     wrapblock(io, "quote") do
         latex(io, md.content)
@@ -142,6 +149,9 @@ function latexinline(io::IO, md::Italic)
         latexinline(io, md.text)
     end
 end
+
+# Raw HTML has no LaTeX equivalent, so it is kept as escaped literal text
+latexinline(io::IO, md::HTMLInline) = latexesc(io, md.content)
 
 function latexinline(io::IO, md::Strikethrough)
     wrapinline(io, "sout") do  # requires the ulem package
