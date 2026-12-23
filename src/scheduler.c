@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -8,6 +9,9 @@
 #include "julia.h"
 #include "julia_internal.h"
 #include "threading.h"
+#ifndef _OS_WINDOWS_
+#include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -241,6 +245,125 @@ static void wake_libuv(void) JL_NOTSAFEPOINT
     JULIA_DEBUG_SLEEPWAKE( io_wakeup_leave = cycleclock() );
 }
 
+// Only the control thread changes registrations. Publish both callbacks
+// together and reject attempts to reuse a context while it is draining.
+enum { NP_IDLE, NP_PUBLISHING, NP_ACTIVE, NP_DRAINING };
+static _Atomic(int) netpoll_state = NP_IDLE;
+static _Atomic(int) netpoll_suspended = 0;
+static _Atomic(jl_task_t *) netpoll_owner = NULL;
+static _Atomic(int32_t) netpoll_wake_inflight = 0;
+static _Atomic(jl_netpoll_wake_fn_t) netpoll_wake_fn = NULL;
+static jl_netpoll_poll_fn_t netpoll_poll_fn;
+static void *netpoll_poll_ctx;
+static void *netpoll_wake_ctx;
+
+#ifndef _OS_WINDOWS_
+static void wake_fd(jl_netpoll_fd_wake_t *w, const void *one, size_t size) JL_NOTSAFEPOINT
+{
+    uint32_t expected = 0;
+    if (!w || w->fd < 0 || !jl_atomic_cmpswap(&w->sig, &expected, 1))
+        return;
+    int saved_errno = errno;
+    ssize_t r;
+    do {
+        r = write(w->fd, one, size);
+    } while (r < 0 && errno == EINTR);
+    // A full nonblocking pipe or eventfd already holds a wakeup.
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        jl_atomic_store_release(&w->sig, 0);
+    errno = saved_errno;
+}
+#endif
+
+JL_DLLEXPORT void jl_netpoll_wake_eventfd(void *ctx) JL_NOTSAFEPOINT
+{
+#ifdef _OS_LINUX_
+    const uint64_t one = 1;
+    wake_fd((jl_netpoll_fd_wake_t *)ctx, &one, sizeof(one));
+#else
+    (void)ctx;
+#endif
+}
+
+JL_DLLEXPORT void jl_netpoll_wake_pipe(void *ctx) JL_NOTSAFEPOINT
+{
+#ifndef _OS_WINDOWS_
+    const uint8_t one = 1;
+    wake_fd((jl_netpoll_fd_wake_t *)ctx, &one, sizeof(one));
+#else
+    (void)ctx;
+#endif
+}
+
+static void wake_netpoll(void) JL_NOTSAFEPOINT
+{
+    // Either the wake is counted before unregister drains, or the load
+    // observes a disabled (or newly published) callback. Keep both seq_cst.
+    jl_atomic_fetch_add(&netpoll_wake_inflight, 1);
+    jl_netpoll_wake_fn_t wfn = jl_atomic_load(&netpoll_wake_fn);
+    if (wfn)
+        wfn(netpoll_wake_ctx);
+    jl_atomic_fetch_add(&netpoll_wake_inflight, -1);
+}
+
+JL_DLLEXPORT int jl_register_netpoll(jl_netpoll_poll_fn_t poll_fn, jl_netpoll_wake_fn_t wake_fn,
+                                     void *poll_ctx, void *wake_ctx) JL_NOTSAFEPOINT
+{
+    int expected = NP_IDLE;
+    if (!poll_fn || !wake_fn || !jl_atomic_cmpswap(&netpoll_state, &expected, NP_PUBLISHING))
+        return -1;
+    netpoll_poll_fn = poll_fn;
+    netpoll_poll_ctx = poll_ctx;
+    netpoll_wake_ctx = wake_ctx;
+    jl_atomic_store(&netpoll_wake_fn, wake_fn);
+    jl_atomic_store(&netpoll_state, NP_ACTIVE);
+    // A worker already parked before registration has no other reason to
+    // check the new event source while the caller continues doing work.
+    jl_wakeup_thread(-1);
+    return 0;
+}
+
+JL_DLLEXPORT int jl_unregister_netpoll(void) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    if (jl_atomic_load(&netpoll_owner) == ct)
+        return -1;
+    int expected = NP_ACTIVE;
+    if (!jl_atomic_cmpswap(&netpoll_state, &expected, NP_DRAINING))
+        return expected == NP_IDLE ? 0 : -1;
+    // After the state change, a new owner cannot enter the old callback.
+    // A wake is sticky even if the owner has not entered the kernel yet.
+    jl_ptls_t ptls = ct->ptls;
+    int8_t gc_state = jl_gc_safe_enter(ptls);
+    if (jl_atomic_load(&netpoll_owner) != NULL) {
+        wake_netpoll();
+        while (jl_atomic_load(&netpoll_owner) != NULL)
+            jl_cpu_pause();
+    }
+    jl_atomic_store(&netpoll_wake_fn, NULL);
+    while (jl_atomic_load(&netpoll_wake_inflight) != 0)
+        jl_cpu_pause();
+    netpoll_poll_fn = NULL;
+    netpoll_poll_ctx = NULL;
+    netpoll_wake_ctx = NULL;
+    jl_atomic_store(&netpoll_state, NP_IDLE);
+    jl_gc_safe_leave(ptls, gc_state);
+    return 0;
+}
+
+// Called after a successful sleep-state transition. Pair the fence with
+// may_sleep after an event-loop owner publishes itself.
+static void wake_event_loops(int16_t tid, int notify_uv) JL_NOTSAFEPOINT
+{
+    jl_fence();
+    jl_ptls_t other = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
+    jl_task_t *task = jl_atomic_load_relaxed(&other->current_task);
+    if (notify_uv && task && jl_atomic_load_relaxed(&jl_uv_mutex.owner) == task)
+        wake_libuv();
+    if (task && jl_atomic_load_relaxed(&netpoll_owner) == task)
+        wake_netpoll();
+}
+
 // Returns 1 if a sleeping thread was transitioned to running (i.e. the wake
 // added a running thread), 0 if the target was already awake or is the caller.
 static int wakeup_thread(jl_task_t *ct, int16_t tid) JL_NOTSAFEPOINT { // Pass in ptls when we have it already available to save a lookup
@@ -268,17 +391,7 @@ static int wakeup_thread(jl_task_t *ct, int16_t tid) JL_NOTSAFEPOINT { // Pass i
         // something added to the sticky-queue: notify that thread
         if (wake_thread(tid)) {
             woke = 1;
-            if (uvlock != ct) {
-                // check if we need to notify uv_run too
-                jl_fence();
-                jl_ptls_t other = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
-                jl_task_t *tid_task = jl_atomic_load_relaxed(&other->current_task);
-                // now that we have changed the thread to not-sleeping, ensure that
-                // either it has not yet acquired the libuv lock, or that it will
-                // observe the change of state to not_sleeping
-                if (jl_atomic_load_relaxed(&jl_uv_mutex.owner) == tid_task)
-                    wake_libuv();
-            }
+            wake_event_loops(tid, uvlock != ct);
         }
     }
     if (tid == -1) {
@@ -290,11 +403,13 @@ static int wakeup_thread(jl_task_t *ct, int16_t tid) JL_NOTSAFEPOINT { // Pass i
                 anysleep |= wake_thread(tid);
         }
         woke = anysleep;
-        // check if we need to notify uv_run too
-        if (uvlock != ct && anysleep) {
+        // check if we need to notify uv_run or netpoll too
+        if (anysleep) {
             jl_fence();
-            if (jl_atomic_load_relaxed(&jl_uv_mutex.owner) != NULL)
+            if (uvlock != ct && jl_atomic_load_relaxed(&jl_uv_mutex.owner) != NULL)
                 wake_libuv();
+            if (jl_atomic_load_relaxed(&netpoll_owner) != NULL)
+                wake_netpoll();
         }
     }
     JULIA_DEBUG_SLEEPWAKE( wakeup_leave = cycleclock() );
@@ -316,14 +431,8 @@ JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT
     if (tid < 0)
         return;
     jl_fence(); // [^store_buffering_1]
-    if (wake_thread(tid)) {
-        // check if we need to notify uv_run too
-        jl_fence();
-        jl_ptls_t other = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
-        jl_task_t *tid_task = jl_atomic_load_relaxed(&other->current_task);
-        if (jl_atomic_load_relaxed(&jl_uv_mutex.owner) == tid_task)
-            wake_libuv();
-    }
+    if (wake_thread(tid))
+        wake_event_loops(tid, 1);
 }
 
 // Called by a thread that is leaving work in the event loop while nobody runs it.
@@ -333,10 +442,15 @@ void jl_wake_io_loop_thread(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     int16_t tid = jl_atomic_load_relaxed(&io_loop_tid);
-    if (tid == jl_atomic_load_relaxed(&ct->tid))
-        return; // it runs uv_run itself before it sleeps
-    jl_fence(); // [^store_buffering_1]
-    wake_thread(tid);
+    if (tid != jl_atomic_load_relaxed(&ct->tid)) {
+        jl_fence(); // [^store_buffering_1]
+        wake_thread(tid);
+    }
+    // A worker in a threaded region may be waiting on libuv's behalf.
+    // A new timer can race the interval between dropping the I/O lock and
+    // publishing the poll owner, so leave a wake even in that interval.
+    if (__unlikely(jl_atomic_load_relaxed(&netpoll_state) == NP_ACTIVE))
+        wake_netpoll();
 }
 
 // Round-robin start hint for jl_wakeup_threadpool, sharded across cache-line-padded
@@ -393,14 +507,7 @@ JL_DLLEXPORT void jl_wakeup_threadpool(int8_t tpid)
                 continue;
             if (wake_thread(tid)) {
                 woke = 1;
-                if (uvlock != ct) {
-                    jl_fence();
-                    jl_ptls_t other = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
-                    jl_task_t *tid_task = jl_atomic_load_relaxed(&other->current_task);
-                    // if the woken thread is the one blocked in uv_run, kick uv too
-                    if (jl_atomic_load_relaxed(&jl_uv_mutex.owner) == tid_task)
-                        wake_libuv();
-                }
+                wake_event_loops(tid, uvlock != ct);
                 break;
             }
         }
@@ -441,6 +548,11 @@ void jl_task_wait_empty(void)
         int finalizers_inhibited = ct->ptls->finalizers_inhibited;
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         jl_value_t *f = jl_get_global_value(jl_base_module, jl_symbol("wait"), ct->world_age);
+        // A blocked external poller counts as a running thread. Stop polling
+        // while draining the scheduler; only the first thread owns wait_empty.
+        jl_atomic_store(&netpoll_suspended, 1);
+        if (jl_atomic_load(&netpoll_owner) != NULL)
+            wake_netpoll();
         wait_empty = ct;
         if (f) {
             JL_GC_PUSH1(&f);
@@ -456,6 +568,7 @@ void jl_task_wait_empty(void)
         // our back during the function return
         JL_UV_LOCK();
         jl_wait_empty_end();
+        jl_atomic_store(&netpoll_suspended, 0);
         JL_UV_UNLOCK();
         // finalizers are inhibited when this task is woken up (see jl_task_get_next)
         ct->ptls->finalizers_inhibited = finalizers_inhibited;
@@ -470,6 +583,91 @@ static int may_sleep(jl_ptls_t ptls) JL_NOTSAFEPOINT
     // modification order of the fences.
     jl_fence(); // [^store_buffering_1] [^store_buffering_2]
     return jl_atomic_load_relaxed(&ptls->sleep_check_state) == sleeping;
+}
+
+
+static int netpoll_available(void) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&netpoll_state) == NP_ACTIVE &&
+           !jl_atomic_load_relaxed(&netpoll_suspended) &&
+           jl_atomic_load_relaxed(&netpoll_owner) == NULL;
+}
+
+// Return -1 to use the ordinary sleep path, or the callback's result.
+// Both calls run under JL_TRY so an exception cannot strand ownership.
+static int run_netpoll(jl_task_t *ct, int timeout, int backend_fd) JL_CANSAFEPOINT
+{
+    jl_task_t *expected = NULL;
+    if (!jl_atomic_cmpswap(&netpoll_owner, &expected, ct))
+        return -1;
+    int ready = -1;
+    // Recheck after claiming ownership. A concurrent unregister or shutdown
+    // must see us as owner or prevent us from entering the callback.
+    if (jl_atomic_load(&netpoll_state) == NP_ACTIVE &&
+        !jl_atomic_load(&netpoll_suspended) && (!timeout || may_sleep(ct->ptls))) {
+        ready = netpoll_poll_fn(timeout, backend_fd, netpoll_poll_ctx);
+    }
+    jl_atomic_store(&netpoll_owner, NULL);
+    return ready;
+}
+
+// The I/O thread can hand off the external poll to a sleeping sibling.
+// Inside a threaded region the I/O thread may be busy running user code,
+// so any worker may need to service both event loops.
+static int wait_netpoll(jl_task_t *ct, jl_value_t *checkempty) JL_CANSAFEPOINT
+{
+    jl_ptls_t ptls = ct->ptls;
+    int timeout = -1;
+    int backend_fd = -1;
+    int io_thread = ptls->tid == jl_atomic_load_relaxed(&io_loop_tid);
+    if (io_thread || jl_atomic_load_relaxed(&_threadedregion)) {
+        if (!jl_mutex_trylock_nogc(&jl_uv_mutex))
+            return io_thread ? -1 : run_netpoll(ct, -1, -1);
+        uv_loop_t *loop = jl_global_event_loop();
+        int alive = uv_loop_alive(loop);
+        if (!alive)
+            jl_uv_loop_unwatched = 1;
+        jl_mutex_unlock_nogc(&jl_uv_mutex);
+        if (alive) {
+            if (io_thread) {
+                int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+                for (int16_t t = 0; t < nthreads; t++) {
+                    if (t != ptls->tid && wakeup_thread(ct, t))
+                        return -1;
+                }
+            }
+            if (jl_atomic_load_relaxed(&jl_uv_n_waiters) || !jl_mutex_trylock(&jl_uv_mutex))
+                return -1;
+            // The threaded region could have ended before we took the lock.
+            if (!jl_atomic_load_relaxed(&_threadedregion) &&
+                ptls->tid != jl_atomic_load_relaxed(&io_loop_tid)) {
+                JL_UV_UNLOCK();
+                return -1;
+            }
+            loop->stop_flag = 0;
+            jl_uv_loop_unwatched = 0;
+            (void)uv_run(loop, UV_RUN_NOWAIT);
+            alive = uv_loop_alive(loop);
+            if (alive) {
+                timeout = uv_backend_timeout(loop);
+#ifndef _OS_WINDOWS_
+                backend_fd = uv_backend_fd(loop);
+#endif
+                // A backend without a pollable descriptor (e.g. IOCP)
+                // still needs periodic servicing when no sibling is free.
+                if (backend_fd < 0 && (timeout < 0 || timeout > 10))
+                    timeout = 10;
+            }
+            // Adding a handle or shortening a timer while we are outside
+            // libuv must wake us so we can recompute the deadline.
+            jl_uv_loop_unwatched = 1;
+            JL_UV_UNLOCK();
+            jl_gc_safepoint();
+            if (!timeout || !may_sleep(ptls) || !check_empty(checkempty))
+                return 0;
+        }
+    }
+    return run_netpoll(ct, timeout, backend_fd);
 }
 
 
@@ -525,7 +723,9 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
         SwitchToThread();
 #endif
         jl_ptls_t ptls = ct->ptls;
-        if (sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
+        // Skip the spin threshold while the external poller is unclaimed.
+        int want_netpoll = __unlikely(netpoll_available());
+        if (want_netpoll || sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
             // acquire sleep-check lock
             assert(jl_atomic_load_relaxed(&ptls->sleep_check_state) == not_sleeping);
             jl_atomic_store_relaxed(&ptls->sleep_check_state, sleeping);
@@ -553,6 +753,22 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         JL_PROBE_RT_SLEEP_CHECK_TASK_WAKE(ptls);
                     }
                     continue; // jump to JL_CATCH
+                }
+
+                if (__unlikely(netpoll_available())) {
+                    // A negative result declines the whole wait. In particular,
+                    // don't call a second time with an indefinite timeout.
+                    int ready = run_netpoll(ct, 0, -1);
+                    if (ready == 0 && may_sleep(ptls))
+                        ready = wait_netpoll(ct, checkempty);
+                    jl_gc_safepoint();
+                    if (ready >= 0 || !may_sleep(ptls)) {
+                        if (set_not_sleeping(ptls)) {
+                            JL_PROBE_RT_SLEEP_CHECK_UV_WAKE(ptls);
+                        }
+                        start_cycles = 0;
+                        continue; // jump to JL_CATCH
+                    }
                 }
 
                 // IO is always permitted, but outside a threaded region, only
@@ -707,6 +923,8 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 }
             }
             JL_CATCH {
+                if (jl_atomic_load_relaxed(&netpoll_owner) == ct)
+                    jl_atomic_store(&netpoll_owner, NULL);
                 // probably SIGINT, but possibly a user mistake in trypoptask
                 if (!isrunning)
                     jl_atomic_fetch_add_relaxed(&n_threads_running, 1);

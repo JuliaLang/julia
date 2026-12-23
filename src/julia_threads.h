@@ -692,6 +692,43 @@ JL_DLLEXPORT int8_t jl_gc_is_in_finalizer(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_wakeup_thread(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_threadpool(int8_t tpid) JL_NOTSAFEPOINT;
 
+// Experimental process-wide external poller. Register and unregister from a Julia
+// thread. Serialize control operations and keep both callbacks and contexts
+// alive (rooted if managed) until unregister succeeds. Return 0 on success,
+// -1 for invalid callbacks, a busy registration, or self-unregistration.
+// Unregister waits for callbacks to return. Do not hold locks they need.
+// Unregistering an idle poller succeeds. No callbacks may yield or switch tasks.
+// `poll_fn(timeout_ms, backend_fd, poll_ctx)` runs on an idle Julia worker thread (JL_CANSAFEPOINT):
+//   - timeout_ms == 0: return > 0 for scheduled tasks, 0 to allow a blocking poll,
+//     or < 0 to use the ordinary scheduler wait without a second call.
+//   - timeout_ms <  0: block until an I/O event, internal timer, or `wake_fn` fires; return >= 0 or < 0 to fall back.
+//   - timeout_ms >  0: block for at most `timeout_ms` milliseconds.
+// If backend_fd >= 0, also return when it becomes readable. This borrowed
+// descriptor belongs to libuv. Never read, modify, close or retain it.
+// `poll_fn` must return promptly once ready tasks are scheduled (not loop indefinitely),
+// and any blocking wait inside `poll_fn` must enter a GC-safe region (e.g. `@ccall gc_safe=true`
+// or `jl_gc_safe_enter`/`jl_gc_safe_leave`).
+// A wake must interrupt a pending wait or the next wait if it races entry.
+// wake_fn must be nonblocking, allocation-free native code safe to call from
+// foreign threads without reaching a safepoint.
+typedef int (*jl_netpoll_poll_fn_t)(int timeout_ms, int backend_fd, void *poll_ctx) JL_CANSAFEPOINT;
+typedef void (*jl_netpoll_wake_fn_t)(void *wake_ctx) JL_NOTSAFEPOINT;
+
+// Nonblocking write descriptor for a Linux eventfd or POSIX pipe. These
+// helpers do nothing on unsupported platforms. Initialize sig to zero.
+// `wake` coalesces writes with `sig` (0 -> 1). The poller must drain `fd` before
+// resetting `sig` to 0 (release), so a concurrent wake cannot be drained while leaving `sig == 1`.
+typedef struct {
+    int32_t fd;
+    _Atomic(uint32_t) sig;
+} jl_netpoll_fd_wake_t;
+
+JL_DLLEXPORT int jl_register_netpoll(jl_netpoll_poll_fn_t poll_fn, jl_netpoll_wake_fn_t wake_fn,
+                                     void *poll_ctx, void *wake_ctx) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_unregister_netpoll(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_netpoll_wake_eventfd(void *ctx) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_netpoll_wake_pipe(void *ctx) JL_NOTSAFEPOINT;
+
 JL_DLLEXPORT int jl_getaffinity(int16_t tid, char *mask, int cpumasksize);
 JL_DLLEXPORT int jl_setaffinity(int16_t tid, char *mask, int cpumasksize);
 
