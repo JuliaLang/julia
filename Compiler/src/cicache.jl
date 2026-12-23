@@ -52,11 +52,14 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
 end
 
 function haskey(wvc::InternalCodeCache, mi::MethodInstance)
-    return ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds)) !== nothing
+    return get(wvc, mi, nothing) !== nothing
 end
 
 function get(wvc::InternalCodeCache, mi::MethodInstance, default)
     r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    if r === nothing && wvc.owner === nothing && ccall(:jl_load_saved_code, Cint, (Any,), mi) != 0
+        r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    end
     if r === nothing
         return default
     end

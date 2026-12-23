@@ -4851,6 +4851,22 @@ JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT
     return jl_atomic_load_relaxed(&jl_live_image_module) != NULL;
 }
 
+static _Atomic(jl_value_t*) saved_code_loader JL_GLOBALLY_ROOTED = NULL; // a function in Base
+
+JL_DLLEXPORT void jl_set_saved_code_loader(jl_value_t *f)
+{
+    jl_atomic_store_release(&saved_code_loader, f == jl_nothing ? NULL : f);
+}
+
+// Load the code that earlier sessions saved for `mi`. Returns whether anything was loaded.
+JL_DLLEXPORT int jl_load_saved_code(jl_method_instance_t *mi)
+{
+    jl_value_t *f = jl_atomic_load_acquire(&saved_code_loader);
+    if (f == NULL)
+        return 0;
+    return jl_apply_generic(f, (jl_value_t**)&mi, 1) == jl_true;
+}
+
 static int data_has_address(const char *data, jl_datatype_t *t) JL_NOTSAFEPOINT
 {
     if (jl_is_cpointer_type((jl_value_t*)t)) {

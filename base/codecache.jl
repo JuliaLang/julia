@@ -1,10 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# A cache, shared by every session, of what inference found for code that uses packages.
+# A cache, shared by every session, of what inference found for Base and package code.
 # At exit, a session saves the code it inferred as images in the database of the native code
 # cache, one for each group of code that refers to the same packages. A later session loads an
-# image once its packages are loaded. That code then needs no inference, and its native code
-# comes from the native code cache.
+# image once its packages are loaded, or if it needs no package, once its code is first needed.
+# That code then needs no inference, and its native code comes from the native code cache.
 module CodeCache
 
 using ..Base: IdSet, loaded_modules_order, module_build_id
@@ -17,23 +17,36 @@ struct SavedImage
     requires::Vector{UInt128}  # build ids of the modules to have loaded first, in order
 end
 
-# What the cache knows about this session. The package loading lock guards the last three fields.
-# The runtime adds to `inferred`, so saving reads it once that has stopped.
-struct Session
-    owner::Module                # owns what this session saves
-    inferred::Vector{Any}
-    waiting::Vector{SavedImage}  # the images in the database that are not loaded
-    loaded::Vector{Module}       # the images this session loaded, which later ones can refer to
-    failed::Set{UInt128}         # and those it couldn't
-    Session(owner::Module) = new(owner, Any[], SavedImage[], Module[], Set{UInt128}())
+# What the cache knows about this session. The package loading lock guards all but the first two
+# fields. The runtime adds to `inferred`, so saving reads it once that has stopped.
+mutable struct Session
+    const owner::Module                # owns what this session saves
+    const inferred::Vector{Any}
+    # the images in the database that need a module that is not loaded
+    const waiting::Vector{SavedImage}
+    # Images that need no package, and so would all load at start. Each is loaded once inference
+    # asks for code with one of its signatures.
+    const on_demand::Dict{UInt128,SavedImage}
+    const on_demand_for::Dict{UInt64,UInt128}
+    # the images this session loaded, which later ones can refer to, and those it couldn't
+    const loaded::Vector{Module}
+    const failed::Set{UInt128}
+    # how much code this session had inferred when each of the loaded modules was loaded
+    const inferred_at_load::Vector{Int}
+    loading::Bool                      # loading an image may need code that another one has
+    Session(owner::Module) = new(owner, Any[], SavedImage[], Dict{UInt128,SavedImage}(),
+        Dict{UInt64,UInt128}(), Module[], Set{UInt128}(), Int[], false)
 end
 const session = Ref{Union{Nothing,Session}}(nothing)
 
 const NAMESPACE = "julia-codecache"
 # Each costs startup about 0.01 ms. With too few, sessions keep replacing each other's code.
 const MAX_IMAGES = 256
-# Loading an image takes up to 1 ms, so code that took little time to compile is not worth one.
+# Loading an image takes up to 1 ms, so code that took little time to compile is only worth one
+# if it turns up again.
 const MIN_SECONDS = Ref(0.02)
+# how many signatures of such code are remembered, at 8 bytes each
+const MAX_DROPPED = 4096
 # how long the other threads get to stop when saving
 const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
 # After this long, saving skips what is left, so that a big session doesn't hold up the exit.
@@ -54,8 +67,26 @@ function kvput(key::Vector{UInt8}, val::Vector{UInt8}, stored...)
 end
 
 bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
+# the same in every session of a build
+sig_key(mi::MethodInstance) = objectid(mi.specTypes) % UInt64
+sig_keys(cis::Vector{Any}) = unique!(sort!(UInt64[sig_key((ci::CodeInstance).def::MethodInstance) for ci in cis]))
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
+
+# The signatures an image has code for, sorted. Its first word says if it loads on demand.
+struct Signatures
+    on_demand::Bool
+    code::Vector{UInt64}
+end
+sigs_key(id::UInt128) = push!(bytes(UInt128[id]), 0x02)
+function read_sigs(id::UInt128)
+    data = kvget(sigs_key(id))
+    data === nothing && return nothing
+    words = reinterpret(UInt64, data)
+    return Signatures(words[1] != 0, words[2:end])
+end
+write_sigs(id::UInt128, s::Signatures) =
+    kvput(sigs_key(id), collect(reinterpret(UInt8, UInt64[s.on_demand; s.code])))
 
 function read_index(data::Union{Nothing,Vector{UInt8}} = kvget(index_key()))
     images = SavedImage[]
@@ -70,21 +101,39 @@ function read_index(data::Union{Nothing,Vector{UInt8}} = kvget(index_key()))
     return images
 end
 
-# Replace the value under `key` by what `f` makes of it, unless other sessions keep changing it
+# Replace the value under `key` by what `f` makes of it (`nothing`: leave it), unless other
+# sessions keep changing it
 function update(f, key::Vector{UInt8})
     for _ in 1:10
         stored = kvget(key)
-        kvput(key, f(stored), stored) == -1 || return
+        val = f(stored)
+        val === nothing && return
+        kvput(key, val, stored) == -1 || return
     end
 end
 
-# Add `new` to the index, and drop the images in `failed`
-function add_to_index(new::Vector{SavedImage}, failed::Set{UInt128})
+# Whether `a` has all the code of `b`, and loads whenever `b` would. `sigs` holds the signatures
+# of the images looked at so far.
+function replaces(a::SavedImage, b::SavedImage, sigs::Dict{UInt128,Union{Nothing,Signatures}})
+    a.requires == b.requires || return false
+    have = get!(() -> read_sigs(a.id), sigs, a.id)
+    want = get!(() -> read_sigs(b.id), sigs, b.id)
+    return have !== nothing && want !== nothing && issubset(want.code, have.code)
+end
+
+# Add `new` to the index, and drop the images in `failed`. If one image replaces another, as
+# when sessions run at the same time, only keep that one.
+function add_to_index(new::Vector{SavedImage}, sigs::Dict{UInt128,Union{Nothing,Signatures}}, failed::Set{UInt128})
     update(index_key()) do data
-        images = drop_failed!(read_index(data), failed)
-        filter!(s -> !any(n -> n.id == s.id, new), images)
+        images = read_index(data)
+        nstored = length(images)
+        drop_failed!(images, failed) # or they would keep out what this session saved in their place
+        fresh = filter(n -> !any(s -> replaces(s, n, sigs), images), new)
+        isempty(fresh) && length(images) == nstored && return nothing
+        needed = Set{UInt128}(id for s in Iterators.flatten((images, new)) for id in s.requires)
+        filter!(s -> s.id in needed || !any(n -> replaces(n, s, sigs), fresh), images)
         words = UInt128[]
-        for s in prune!(append!(images, new))
+        for s in prune!(append!(images, fresh), fresh)
             push!(words, s.id, length(s.requires))
             append!(words, s.requires)
         end
@@ -92,13 +141,24 @@ function add_to_index(new::Vector{SavedImage}, failed::Set{UInt128})
     end
 end
 
-function start()
+# With `async`, what is ready now is left for `load_in_background`.
+function start(async::Bool)
     s = Session(Module(:CodeCacheImage, false, false))
     append!(s.waiting, read_index())
+    append!(s.inferred_at_load, zeros(Int, length(loaded_modules_order)))
     session[] = s
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), s.inferred)
     ccall(:jl_start_live_image, Cvoid, (Any,), s.owner)
+    ccall(:jl_set_saved_code_loader, Cvoid, (Any,), load_for)
+    async || load_ready(s)
     atexit(save)
+    nothing
+end
+
+# for a REPL, once it is loaded, since this holds up package loads
+function load_in_background()
+    s = session[]
+    s === nothing || errormonitor(Threads.@spawn load_ready(s))
     nothing
 end
 
@@ -107,49 +167,106 @@ function on_load()
     s = session[]
     s === nothing && return
     @lock Base.require_lock begin
+        new = UInt128[module_build_id(m) for m in loaded_modules_order[length(s.inferred_at_load)+1:end]]
+        append!(s.inferred_at_load, fill(length(s.inferred), length(new)))
         isempty(s.waiting) && return
         # in the loading world, so that loaded packages can't invalidate this code
         world = Base._require_world_age[]
         world == typemax(UInt) && (world = Base.get_world_counter())
-        Base.invoke_in_world(world, load_ready, s)
+        Base.invoke_in_world(world, load_ready, s, new)
     end
     nothing
 end
 
 available(s::Session) = Module[loaded_modules_order; s.loaded]
 
-# requires the package loading lock
-function load_ready(s::Session)
-    have = Dict{UInt128,Module}(module_build_id(m) => m for m in available(s))
-    while true
-        i = findfirst(image -> all(in(keys(have)), image.requires), s.waiting)
-        i === nothing && return
-        image = popat!(s.waiting, i)
-        try
-            m = restore(image, Any[have[id] for id in image.requires])
-            if m === nothing
-                push!(s.failed, image.id)
-            else
-                push!(s.loaded, m)
-                have[image.id] = m
-            end
-        catch err
-            # the session works without it
-            @debug "code cache: image not loaded" exception = err
-            push!(s.failed, image.id)
+# One image at a time, so that a load in the background holds up other loads little. With `new`,
+# only the images that need one of those modules, so that a package load doesn't wait for what
+# loads in the background.
+function load_ready(s::Session, new::Union{Nothing,Vector{UInt128}} = nothing)
+    while (id = load_next(s, new)) !== nothing
+        new === nothing || push!(new, id)
+    end
+    nothing
+end
+
+function load_next(s::Session, new::Union{Nothing,Vector{UInt128}})
+    @lock Base.require_lock begin
+        have = Set{UInt128}(module_build_id(m) for m in available(s))
+        i = findfirst(s.waiting) do image
+            all(id -> id in have || haskey(s.on_demand, id), image.requires) &&
+                (new === nothing || any(in(new), image.requires))
         end
+        i === nothing && return nothing
+        image = popat!(s.waiting, i)
+        sigs = read_sigs(image.id)
+        if sigs === nothing || !sigs.on_demand
+            load_image(s, image)
+        else
+            s.on_demand[image.id] = image
+            for k in sigs.code
+                s.on_demand_for[k] = image.id
+            end
+        end
+        return image.id
     end
 end
 
-# Returns the module of the image, or `nothing` if it was evicted or damaged
-function restore(image::SavedImage, deps::Vector{Any})
+# with the images it needs first; requires the package loading lock
+function load_image(s::Session, image::SavedImage)
+    for id in image.requires
+        r = pop!(s.on_demand, id, nothing)
+        r === nothing || load_image(s, r)
+    end
+    s.loading = true
+    try
+        restore(s, image) || push!(s.failed, image.id)
+    catch err
+        # the session works without it
+        @debug "code cache: image not loaded" exception = err
+        push!(s.failed, image.id)
+    finally
+        s.loading = false
+    end
+    nothing
+end
+
+# Called when no code is cached for `mi`. Returns whether an image was loaded.
+function load_for(mi::MethodInstance)
+    s = session[]::Session
+    isempty(s.on_demand) && return false
+    key = sig_key(mi)
+    # another thread that holds the lock may wait for this inference
+    trylock(Base.require_lock) || return false
+    try
+        s.loading && return false
+        id = get(s.on_demand_for, key, nothing)
+        id === nothing && return false
+        image = pop!(s.on_demand, id, nothing)
+        image === nothing && return false
+        load_image(s, image)
+        return true
+    finally
+        unlock(Base.require_lock)
+    end
+end
+
+# Returns whether the image could be loaded
+function restore(s::Session, image::SavedImage)
+    have = Dict{UInt128,Module}(module_build_id(m) => m for m in available(s))
+    deps = Any[]
+    for id in image.requires
+        haskey(have, id) || return false
+        push!(deps, have[id])
+    end
     data = kvget(bytes(UInt128[image.id]))
-    data === nothing && return nothing
+    data === nothing && return false # evicted or damaged
     sv = ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring), data, length(data), deps, "the code cache")
     sv isa Exception && throw(sv)
     images, edges = (sv::SimpleVector)[1]::Vector{Any}, sv[3]::Vector{Any}
     Base.ReinferUtils.insert_backedges_typeinf(edges)
-    return images[end]::Module
+    push!(s.loaded, images[end]::Module)
+    return true
 end
 
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0
@@ -365,34 +482,85 @@ seconds(t) = Float64(reinterpret(Float16, t))
 saved_seconds(cis::Vector{Any}) = sum(ci -> seconds((ci::CodeInstance).time_infer_self), cis; init = 0.0) +
     maximum(ci -> seconds((ci::CodeInstance).time_compile), cis; init = 0.0)
 
-# Serialize the code in groups, each as the bytes of an image and the build ids it requires.
-# Holds the package loading lock, so that no image loads meanwhile. The runtime suspends the
-# other threads while it writes the images, and checks first that the code is still valid.
+# How much code this session had inferred when it could have loaded a group with these uses
+function ready_at(s::Session, uses::Uses)
+    at = 0
+    for (m, n) in zip(loaded_modules_order, s.inferred_at_load)
+        in_image(m) && uses[image_index(m)] != 0 && (at = max(at, n))
+    end
+    return at
+end
+
+# Add each group that isn't worth an image to the next one that refers to all it does. Not to
+# one that loads only after the code was needed, as a package load would then always infer it
+# again. Keep it if there is none and an earlier session dropped all of its code; otherwise add
+# it to `dropped`.
+function merge_small!(s::Session, groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
+    sort!(groups; by = g -> sum(Int, g[1]))
+    ready = Int[ready_at(s, g[1]) for g in groups]
+    position = IdDict{Any,Int}()
+    for i in length(s.inferred):-1:1
+        position[s.inferred[i]] = i
+    end
+    i = 1
+    while i <= length(groups)
+        uses, cis = groups[i]
+        if saved_seconds(cis) >= MIN_SECONDS[]
+            i += 1
+            continue
+        end
+        first_needed = minimum(ci -> position[ci], cis)
+        j = findnext(eachindex(groups), i + 1) do j
+            ready[j] < first_needed && all(k -> uses[k] <= groups[j][1][k], eachindex(uses))
+        end
+        if j === nothing
+            keys = sig_keys(cis)
+            if all(in(seen), keys)
+                i += 1
+                continue
+            end
+            append!(dropped, Iterators.filter(!in(seen), keys))
+        else
+            append!(groups[j][2], cis)
+        end
+        deleteat!(groups, i)
+        deleteat!(ready, i)
+    end
+    return groups
+end
+
+# Serialize the code in groups, each as the bytes of an image, the build ids it requires, and
+# its signatures. Holds the package loading lock, so that no image loads meanwhile. The runtime
+# suspends the other threads while it writes the images, and checks first that the code is
+# still valid.
 function serialize(s::Session, deadline::UInt64)
-    images = Tuple{Vector{UInt8},Vector{UInt128}}[]
+    images = Tuple{Vector{UInt8},Vector{UInt128},Signatures}[]
+    dropped_key = append!(index_key(), 0x01)
+    earlier = Set{UInt64}(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
+    dropped = UInt64[]
     (islocked(Base.require_lock) || !trylock(Base.require_lock)) && return images
     try
-        required = Vector{Any}[]
-        work = Any[]
-        for (uses, cis) in sort!(collect(select(s, deadline - SAVE_TIMEOUT_NS ÷ 2)); by = g -> sum(Int, g[1]))
-            saved_seconds(cis) >= MIN_SECONDS[] || continue
-            mods = Any[m for m in available(s) if in_image(m) && uses[image_index(m)] != 0]
-            # TODO: code that needs no package would have to load at every start
-            all(m -> image_index(m) == image_index(Base), mods) && continue
-            push!(required, mods)
-            push!(work, Core.svec(cis, mods))
-        end
+        groups = merge_small!(s, collect(select(s, deadline - SAVE_TIMEOUT_NS ÷ 2)), earlier, dropped)
+        required = Vector{Any}[Any[m for m in available(s) if in_image(m) && uses[image_index(m)] != 0]
+                               for (uses, _) in groups]
+        work = Any[Core.svec(cis, mods) for ((_, cis), mods) in zip(groups, required)]
         saved = ccall(:jl_save_live_images, Any, (Any, Any, UInt64, UInt64), s.owner, work, SUSPEND_TIMEOUT_NS, deadline)
         saved === nothing && return images
-        for (data, mods) in zip(saved::Vector{Any}, required)
-            if data isa Vector{UInt8}
-                push!(images, (data, UInt128[module_build_id(m) for m in mods]))
-            else
+        for (i, data) in enumerate(saved::Vector{Any})
+            if !(data isa Vector{UInt8})
                 @debug "code cache: group not saved" cannot_save = data isa SimpleVector ? typeof(data[1]) : "timeout"
+                continue
             end
+            # code that needs a package loads with it
+            on_demand = !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
+            push!(images, (data, UInt128[module_build_id(m) for m in required[i]], Signatures(on_demand, sig_keys(groups[i][2]))))
         end
     finally
         unlock(Base.require_lock)
+    end
+    isempty(dropped) || update(dropped_key) do data
+        ids = append!(collect(reinterpret(UInt64, something(data, UInt8[]))), dropped)
+        collect(reinterpret(UInt8, ids[max(1, end - MAX_DROPPED + 1):end]))
     end
     return images
 end
@@ -408,11 +576,17 @@ function drop_failed!(images::Vector{SavedImage}, failed::Set{UInt128})
     end
 end
 
-# While there are too many images, drop the oldest that no other image needs
-function prune!(images::Vector{SavedImage})
+# While there are too many images, drop one that no other image needs
+function prune!(images::Vector{SavedImage}, new::Vector{SavedImage})
+    # drop first what was read longest ago, or never read since it was saved
+    atime(s) = ccall(:jl_objcache_kv_atime, Int64, (Cstring, Ptr{UInt8}, Csize_t),
+        NAMESPACE, bytes(UInt128[s.id]), 16)
     while length(images) > MAX_IMAGES
         needed = Set{UInt128}(id for s in images for id in s.requires)
-        deleteat!(images, findfirst(s -> !(s.id in needed), images)::Int)
+        old = findall(s -> !(s.id in needed) && !any(n -> n.id == s.id, new), images)
+        # what this session saved goes only if every older image is needed
+        isempty(old) && (old = findall(s -> !(s.id in needed), images))
+        deleteat!(images, argmin(i -> atime(images[i]), old))
     end
     return images
 end
@@ -423,19 +597,25 @@ stop() = ccall(:jl_stop_live_image, Cvoid, ())
 function save(code::Integer)
     s = session[]
     s === nothing && return
-    stop() # what the saving itself compiles is not part of the session
+    # what the saving itself compiles is not part of the session, and must load nothing
+    stop()
+    ccall(:jl_set_saved_code_loader, Cvoid, (Any,), nothing)
     code == 0 && !isempty(s.inferred) || return
     unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
     deadline = time_ns() + SAVE_TIMEOUT_NS
     try
         new = SavedImage[]
-        for (data, requires) in serialize(s, deadline)
+        sigs = Dict{UInt128,Union{Nothing,Signatures}}()
+        for (data, requires, signatures) in serialize(s, deadline)
             time_ns() < deadline || break # an image only needs earlier ones
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(s.owner) % UInt64)
-            kvput(bytes(UInt128[id]), data) == 1 && push!(new, SavedImage(id, requires))
+            kvput(bytes(UInt128[id]), data) == 1 || continue
+            write_sigs(id, signatures)
+            sigs[id] = signatures
+            push!(new, SavedImage(id, requires))
         end
-        isempty(new) && isempty(s.failed) || add_to_index(new, s.failed)
+        isempty(new) && isempty(s.failed) || add_to_index(new, sigs, s.failed)
     catch err
         @debug "code cache: not saved" exception = err
     end

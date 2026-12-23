@@ -60,6 +60,8 @@ public:
     int kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen, const uint8_t *Val,
                   size_t ValLen, bool Check = false, const uint8_t *Old = nullptr,
                   size_t OldLen = 0) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // When the entry was last used, as the eviction order sees it, or -1 if there is none
+    int64_t kvATime(const char *Ns, const uint8_t *Key, size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE;
     // Whether the cache is operational (initializes it if needed).  Lets KV
     // consumers fall back to their own storage when the objcache is disabled
     // (JULIA_OBJCACHE=0, network filesystem, ...).
@@ -85,6 +87,20 @@ protected:
     bool updateATime(MDBTxn &Txn, const Hash &H, int64_t Time, bool Fresh) JL_NOTSAFEPOINT;
     bool maybeEvictLRU(MDBTxn &Txn, size_t RoomFor) JL_NOTSAFEPOINT;
     size_t dbiSize(MDBTxn &Txn, MDB_dbi Dbi) JL_NOTSAFEPOINT;
+    size_t maxPieceSize() const JL_NOTSAFEPOINT;
+    struct StoredValue {
+        llvm::StringRef Data;             // in the memory map, or in Joined
+        llvm::SmallVector<char, 0> Joined; // the value, if it is stored in pieces
+        llvm::SmallVector<Hash, 0> Pieces; // their keys
+        StoredValue() JL_NOTSAFEPOINT {}
+        ~StoredValue() JL_NOTSAFEPOINT = default;
+    };
+    // Returns an LMDB error code
+    int readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFEPOINT;
+    // Queues access time updates
+    void enqueueHit(const Hash &H, const StoredValue &Val) JL_NOTSAFEPOINT;
+    bool canGrowBy(size_t Size) JL_NOTSAFEPOINT;
+    bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
     bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
     int putNow(const Hash &H, llvm::StringRef Val, std::optional<llvm::StringRef> Old) JL_NOTSAFEPOINT;
     void runSyncPuts() JL_NOTSAFEPOINT;

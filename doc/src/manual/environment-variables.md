@@ -212,8 +212,8 @@ recently and writes a smaller copy of the file, for example to save between CI j
 
 ### [`JULIA_CODE_CACHE`](@id JULIA_CODE_CACHE)
 
-When a session exits, Julia saves what type inference found for code that uses the loaded
-packages in the database of [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE). Later sessions that load
+When a session exits, Julia saves what type inference found for the code of Base and of the
+loaded packages in the database of [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE). Later sessions that load
 the same packages use it instead of inferring that code again. Code that refers to anything
 defined in `Main` is not saved. Setting `JULIA_CODE_CACHE` to `0` disables this, as does
 disabling the native code cache.
