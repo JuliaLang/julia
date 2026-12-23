@@ -374,7 +374,7 @@ static void *jit_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
 // call via a dynamic dispatch.
 // If `invokee` is non-NULL, it is set to the owner of the specptr, either the provided
 // `codeinst` or an ABIAdapter if one was required (NULL if the adapter was not cached).
-static void *jl_get_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+static void *jl_get_abi_adapter(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
                                 jl_value_t **invokee) JL_CANSAFEPOINT
 {
     void *target = nullptr;
@@ -384,17 +384,22 @@ static void *jl_get_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
     if (f != nullptr)
         return f;
 
-    // Compile outside the cache lock; insertion chooses a winner.
-    void *fptr = jit_adapter(from_abi, codeinst, target, target_specsig, invoke);
+    void *fptr = jit_adapter(jl_call_abi_desc(from_abi), codeinst, target, target_specsig, invoke);
     if (codeinst != nullptr && invoke == nullptr) {
         // Do not cache an adapter built while the target was unpublished.
         return fptr;
     }
-    return jl_insert_abi_adapter(from_abi, codeinst, fptr, invokee);
+    jl_abi_adapter_t *adapter = jl_new_abi_adapter(from_abi, codeinst, fptr);
+    JL_GC_PUSH1(&adapter);
+    jl_abi_adapter_insert(adapter);
+    if (invokee)
+        *invokee = (jl_value_t*)adapter;
+    JL_GC_POP();
+    return fptr;
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
+void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_call_abi_t *from_abi,
                                 jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT
 {
     (void)ct;

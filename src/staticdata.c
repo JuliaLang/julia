@@ -477,8 +477,8 @@ typedef uintptr_t reloc_t;
 
 typedef uint64_t import_t;
 typedef enum { IMPORT_IMAGE, IMPORT_SPECIAL, IMPORT_FUNCTION, IMPORT_SYMBOL, IMPORT_SINGLETON, IMPORT_DATATYPE,
-               IMPORT_METHOD_INSTANCE, IMPORT_BINDING, IMPORT_SPECPTR } import_type_t;
-#define IMPORT_HAS_RECORD(t) (IMPORT_DATATYPE <= (t) && (t) <= IMPORT_BINDING)
+               IMPORT_METHOD_INSTANCE, IMPORT_BINDING, IMPORT_CALL_ABI, IMPORT_SPECPTR } import_type_t;
+#define IMPORT_HAS_RECORD(t) (IMPORT_DATATYPE <= (t) && (t) <= IMPORT_CALL_ABI)
 // Only FUNCTION_BUILTIN and FUNCTION_RUNTIME are function import kinds.  We
 // only use FUNCTION_NATIVE and FUNCTION_NONE in the writer.
 typedef enum { FUNCTION_BUILTIN, FUNCTION_RUNTIME, FUNCTION_NATIVE, FUNCTION_NONE } function_kind_t;
@@ -506,9 +506,13 @@ typedef struct {
 typedef struct {
     reloc_t def, specTypes, sparam_vals;
 } jl_mi_record_t;
+typedef struct {
+    reloc_t sigt, rt;
+    uint32_t specsig, kind;
+} jl_call_abi_record_t;
 static_assert(sizeof(jl_type_record_t) == 6 * sizeof(reloc_t) + 8, "a type record has no implicit padding");
 static_assert(sizeof(jl_type_record_t) % sizeof(void*) == 0 && sizeof(jl_binding_record_t) % sizeof(void*) == 0 &&
-              sizeof(jl_mi_record_t) % sizeof(void*) == 0, "records are pointer-aligned without padding between them");
+              sizeof(jl_mi_record_t) % sizeof(void*) == 0 && sizeof(jl_call_abi_record_t) % sizeof(void*) == 0, "records are pointer-aligned without padding between them");
 static_assert(sizeof(jl_datatype_t) == offsetof(jl_datatype_t, hash) + 2 * sizeof(uint32_t), "the bit fields of jl_datatype_t fit in the 4 bytes after `hash`");
 #define TYPE_FLAGS(dt) ((char*)&(dt)->hash + sizeof((dt)->hash))
 
@@ -562,6 +566,8 @@ static int caching_tag(jl_value_t *v, jl_query_cache *query_cache) JL_NOTSAFEPOI
             return CACHING_NONE;
         return CACHING_UNIQUING;
     }
+    if (jl_is_call_abi(v))
+        return CACHING_UNIQUING;
     if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
         if (jl_is_tuple_type(dt) ? !dt->isconcretetype : dt->hasfreetypevars)
@@ -816,18 +822,17 @@ static jl_array_t *create_abi_adapters(void) JL_CANSAFEPOINT
     if (n)
         jl_get_llvm_adapters(native_functions, &n, records);
     jl_array_t *adapters = NULL;
-    jl_dispatch_trampoline_t *tr = NULL;
+    jl_call_abi_t *abi = NULL;
     jl_code_instance_t *ci = NULL;
     jl_value_t *invokee = NULL;
-    JL_GC_PUSH4(&adapters, &tr, &ci, &invokee);
+    JL_GC_PUSH4(&adapters, &abi, &ci, &invokee);
     adapters = jl_alloc_vec_any(n);
     for (size_t i = 0; i < n; i++) {
-        tr = records[i].trampoline;
+        abi = records[i].caller_abi;
         ci = records[i].ci;
         invokee = (jl_value_t*)ci;
         if (records[i].fptr_id) {
-            invokee = (jl_value_t*)jl_new_abi_adapter(tr->sigt, tr->rt, ci, tr->specsig,
-                                                      (jl_abi_kind_t)tr->kind, /*fptr*/NULL);
+            invokee = (jl_value_t*)jl_new_abi_adapter(abi, ci, /*fptr*/NULL);
             ptrhash_put(&adapter_fptr_ids, invokee,
                         (void*)((uintptr_t)records[i].fptr_id + ADAPTER_FPTR_ID_BIAS));
         }
@@ -1088,25 +1093,35 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             }
         }
     }
+    if (jl_is_call_abi(v)) {
+        jl_call_abi_t *abi = (jl_call_abi_t*)v;
+        if (s->incremental) {
+            // we only need 2 specific fields of this (the rest are not used)
+            assert(needs_uniquing(v, s->query_cache));
+            jl_queue_for_serialization(s, abi->sigt);
+            jl_queue_for_serialization(s, abi->rt);
+            goto done_fields;
+        }
+        // restored on load by inserting the CallABIs and ABIAdapters
+        record_field_change(v, (jl_value_t**)&abi->next, NULL);
+        record_field_change(v, (jl_value_t**)&abi->unspecialized, NULL);
+        record_field_change(v, (jl_value_t**)&abi->adapters, NULL);
+    }
     if (jl_typetagis(v, jl_abi_adapter_cache_type)) {
-        // rebuilt on load by reinserting its ABIAdapters
+        // rebuilt on load by inserting its CallABIs
         jl_abi_adapter_cache_t *c = (jl_abi_adapter_cache_t*)v;
-        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+        record_field_change(v, (jl_value_t**)&c->cache, jl_nothing);
     }
     if (jl_typetagis(v, jl_dispatch_trampoline_cache_type)) {
-        // rebuilt on load by reinserting its DispatchTrampolines
+        // rebuilt on load by inserting its DispatchTrampolines
         jl_dispatch_trampoline_cache_t *c = (jl_dispatch_trampoline_cache_t*)v;
-        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+        record_field_change(v, (jl_value_t**)&c->cache, jl_nothing);
     }
     if (jl_is_dispatch_trampoline(v)) {
         jl_dispatch_trampoline_t *tr = (jl_dispatch_trampoline_t*)v;
         record_field_change(v, (jl_value_t**)&tr->next, NULL); // don't follow cache-only edge
         // Invokee is resolved on first use after load.
         record_field_change(v, (jl_value_t**)&tr->last_invokee, NULL);
-    }
-    if (jl_is_abi_adapter(v)) {
-        jl_abi_adapter_t *ad = (jl_abi_adapter_t*)v;
-        record_field_change(v, (jl_value_t**)&ad->next, NULL); // don't follow cache-only edge
     }
     if (jl_is_code_instance(v)) {
         jl_code_instance_t *ci = (jl_code_instance_t*)v;
@@ -1602,12 +1617,14 @@ static uintptr_t _backref_id(jl_serializer_state *s, jl_value_t *v) JL_GC_DISABL
         // auxdata_size here and get the final import table entry now.
         import_type_t type = jl_is_datatype(w)        ? IMPORT_DATATYPE :
                              jl_is_method_instance(w) ? IMPORT_METHOD_INSTANCE :
+                             jl_is_call_abi(w)        ? IMPORT_CALL_ABI :
                                                         IMPORT_BINDING;
         int added;
         uintptr_t b = add_keyed_import(s, w, IMPORT_ENCODE(type, s->auxdata_size), &added);
         if (added) {
             s->auxdata_size += jl_is_datatype(w) ? sizeof(jl_type_record_t) :
                                jl_is_binding(w)  ? sizeof(jl_binding_record_t) :
+                               jl_is_call_abi(w) ? sizeof(jl_call_abi_record_t) :
                                                    sizeof(jl_mi_record_t);
             arraylist_push(&s->record_objects, w);
         }
@@ -1821,8 +1838,8 @@ static void write_ci_fptr(jl_serializer_state *s, uintptr_t ci_offset, size_t fi
 //     their invoke/specptr set, since these have randomized addresses (and
 //     ABIAdapters, for the same reason).
 //     CodeInstances in incremental images with max_world == ~0 are also placed
-//     here, since the loader has to activate them, as are DispatchTrampolines,
-//     which the loader adds to their cache.
+//     here, since the loader has to activate them, as are CallABIs and
+//     DispatchTrampolines, which the loader adds to their caches.
 //
 //   PASS_SYMBOLS
 //     It's good to have these packed together, since they're traversed together
@@ -1844,7 +1861,7 @@ static int write_pass(jl_serializer_state *s, jl_value_t *v)
         return PASS_WRITTEN;
     if (jl_is_symbol(v))
         return PASS_SYMBOLS;
-    if (jl_is_dispatch_trampoline(v) || (jl_is_abi_adapter(v) && abi_adapter_native_code(v)))
+    if (jl_is_call_abi(v) || jl_is_dispatch_trampoline(v) || (jl_is_abi_adapter(v) && abi_adapter_native_code(v)))
         return PASS_WRITTEN;
     if (!jl_is_code_instance(v))
         return PASS_OTHERS;
@@ -2277,6 +2294,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, invoke), FPTR_INVOKE, fptrs.invoke);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, specptr.fptr), 0, fptrs.specptr);
             }
+            else if (jl_is_call_abi(v)) {
+                assert(f == s->s);
+                arraylist_push(&s->fixup_objs, (void*)reloc_offset);
+            }
             else if (jl_is_dispatch_trampoline(v)) {
                 assert(f == s->s);
                 // The invokee is resolved on first use after load, so mark it as unresolved.
@@ -2289,7 +2310,7 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 assert(f == s->s);
                 jl_abi_adapter_t *newad = (jl_abi_adapter_t*)&f->buf[reloc_offset];
                 jl_atomic_store_relaxed(&newad->fptr, NULL);
-                // jl_update_all_fptrs restores `fptr`, then the adapter re-enters the cache.
+                // jl_update_all_fptrs restores `fptr`, then the adapter is inserted in the cache.
                 // An adapter with no thunk in this image (e.g. one created at runtime and
                 // reached through user data) is inert data, and is never cached.
                 uint32_t fptr_id = abi_adapter_native_code(v);
@@ -2478,6 +2499,7 @@ static uintptr_t jl_resolve_import(jl_loader_state *s, import_t imp, const char 
     case IMPORT_SINGLETON:
     case IMPORT_METHOD_INSTANCE:
     case IMPORT_BINDING:
+    case IMPORT_CALL_ABI:
         return 0;
     case IMPORT_SYMBOL: {
         const char *name = strtab + payload;
@@ -3632,6 +3654,12 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                                            reloc_for(&s, (jl_value_t*)b->globalref->name)};
                 ios_write(&auxdata, (char*)&rec, sizeof(rec));
             }
+            else if (jl_is_call_abi(v)) {
+                jl_call_abi_t *abi = (jl_call_abi_t*)v;
+                jl_call_abi_record_t rec = {reloc_for(&s, abi->sigt), reloc_for(&s, abi->rt),
+                                            abi->specsig, abi->kind};
+                ios_write(&auxdata, (char*)&rec, sizeof(rec));
+            }
             else {
                 jl_method_instance_t *mi = (jl_method_instance_t*)v;
                 jl_mi_record_t rec = {reloc_for(&s, mi->def.value),
@@ -4469,7 +4497,8 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     for (size_t i = 0; i < nimports; i++) {
         import_type_t type = IMPORT_TYPE(imports[i]);
         s.imports_resolved[i] = jl_resolve_import(&s, imports[i], strtab);
-        s.pending[i] = type == IMPORT_DATATYPE || type == IMPORT_SINGLETON || type == IMPORT_METHOD_INSTANCE;
+        s.pending[i] = type == IMPORT_DATATYPE || type == IMPORT_SINGLETON ||
+                       type == IMPORT_METHOD_INSTANCE || type == IMPORT_CALL_ABI;
     }
     arraylist_new(&s.waiting, 0);
     s.first_waiting = (size_t*)calloc_s(nimports * sizeof(size_t));
@@ -4604,9 +4633,16 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     // TODO: make the MethodInstance allocations below appear to other threads together with the types, but we would need to acquire all jl_specializations_get_linfo and jl_module_globalref locks, which is hard
     JL_UNLOCK(&typecache_lock);
     // Now that the types are all final, we can finalize the MethodInstances
-    // (which may refer to types we just finalized).
+    // and CallABIs (which may refer to types we just finalized).
     for (size_t i = 0; i < nimports; i++) {
-        if (IMPORT_TYPE(imports[i]) != IMPORT_METHOD_INSTANCE)
+        import_type_t type = IMPORT_TYPE(imports[i]);
+        if (type == IMPORT_CALL_ABI) {
+            jl_call_abi_record_t *rec = (jl_call_abi_record_t*)(records + IMPORT_PAYLOAD(imports[i]));
+            jl_apply_relocs(&s, (reloc_t*)rec, offsetof(jl_call_abi_record_t, specsig) / sizeof(reloc_t));
+            jl_finalize_import(&s, i, (uintptr_t)jl_get_call_abi((jl_value_t*)rec->sigt, (jl_value_t*)rec->rt, rec->specsig, (jl_abi_kind_t)rec->kind));
+            continue;
+        }
+        if (type != IMPORT_METHOD_INSTANCE)
             continue;
         jl_mi_record_t *rec = (jl_mi_record_t*)(records + IMPORT_PAYLOAD(imports[i]));
         jl_apply_relocs(&s, (reloc_t*)rec, sizeof(*rec) / sizeof(reloc_t));
@@ -4625,6 +4661,11 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     arraylist_free(&s.waiting);
     free(s.first_waiting);
     free(s.pending);
+
+    // Restore the native code first, since an ABIAdapter must have its `fptr` before it is cached.
+    jl_update_all_fptrs(image, image_base, (const uintptr_t*)image_section(buf, h->fptrs),
+                        h->fptrs.size / sizeof(uintptr_t));
+
     // Perform fixups: things like updating world ages, inserting methods & specializations, etc.
     for (size_t i = 0; i < nfixup_objs; i++) {
         uintptr_t item = fixup_objs[i];
@@ -4666,8 +4707,18 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             // child links were dropped at serialization)
             jl_cancel_source_relink((jl_cancel_source_t*)obj);
         }
-        else if (jl_is_dispatch_trampoline(obj) || jl_is_abi_adapter(obj)) {
-            // reinserted into their caches below, once the fptrs are restored
+        else if (jl_is_call_abi(obj)) {
+            assert(!pkg);
+            jl_call_abi_insert((jl_call_abi_t*)obj);
+        }
+        else if (jl_is_dispatch_trampoline(obj)) {
+            jl_dispatch_trampoline_insert((jl_dispatch_trampoline_t*)obj);
+        }
+        else if (jl_is_abi_adapter(obj)) {
+            // Skip ABIAdapters whose fptr was not restored (the JIT rebuilds them on demand)
+            jl_abi_adapter_t *adapter = (jl_abi_adapter_t*)obj;
+            if (jl_atomic_load_relaxed(&adapter->fptr) != NULL)
+                jl_abi_adapter_insert(adapter);
         }
         else {
             abort();
@@ -4699,9 +4750,6 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     }
 
     jl_update_all_gvars(image, gvars, h->gvars.size / sizeof(void*), h->gvar_objects, pkg != NULL);
-
-    jl_update_all_fptrs(image, image_base, (const uintptr_t*)image_section(buf, h->fptrs),
-                        h->fptrs.size / sizeof(uintptr_t));
 
     if (!pkg)
         jl_gc_reset_alloc_count();
@@ -4746,23 +4794,6 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_sysimage_size = sizeof_sysimg;
     }
     jl_timing_counter_inc(JL_TIMING_COUNTER_ImageSize, sizeof_sysimg);
-
-    if (!pkg) {
-        jl_reinit_abi_adapter_cache(jl_abi_adapters);
-        jl_reinit_dispatch_trampoline_cache(jl_dispatch_trampolines);
-    }
-    for (size_t i = 0; i < nfixup_objs; i++) {
-        jl_value_t *obj = (jl_value_t*)(image_base + fixup_objs[i]);
-        if (jl_is_dispatch_trampoline(obj)) {
-            jl_insert_dispatch_trampoline((jl_dispatch_trampoline_t*)obj);
-        }
-        else if (jl_is_abi_adapter(obj)) {
-            // Skip ABIAdapters whose fptr was not restored (the JIT rebuilds them on demand)
-            jl_abi_adapter_t *adapter = (jl_abi_adapter_t*)obj;
-            if (jl_atomic_load_relaxed(&adapter->fptr) != NULL)
-                jl_reinsert_abi_adapter(adapter);
-        }
-    }
 
     jl_gc_enable(en);
 }

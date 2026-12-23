@@ -3,72 +3,80 @@
 #include "julia.h"
 #include "julia_internal.h"
 
-// A jl_typemap_list_t cache keyed by `sigt`; ABIAdapters within a sigt bucket are
-// distinguished by (rt, ci, specsig, kind) and hash-indexed once a bucket grows.
-// An optimistic lookup miss is definitive only under the writelock.
+// ---- ABIAdapter cache ----
+// Holds each CallABI, in a list for each `sigt`. A CallABI holds its own ABIAdapters. Lookups are
+// lock-free, but a miss is definitive only under the writelock.
 
-#define MAX_ADAPTER_LIST_COUNT 6 // mirror MAX_METHLIST_COUNT: hash-index buckets above this
-
-typedef struct {
-    jl_value_t *rt;
-    jl_code_instance_t *ci;
-    int specsig;
-    jl_abi_kind_t kind;
-} abi_adapter_key_t;
-
-// Match `rt` by type equality, as the TypeMap does for `sigt`.
-static int abi_adapter_match(jl_value_t *item, void *keyv) JL_CANSAFEPOINT
+static jl_call_abi_t *call_abi_list(jl_value_t *sigt) JL_CANSAFEPOINT
 {
-    jl_abi_adapter_t *e = (jl_abi_adapter_t*)item;
-    abi_adapter_key_t *k = (abi_adapter_key_t*)keyv;
-    return e->ci == k->ci
-        && (int)e->specsig == (k->specsig ? 1 : 0)
-        && (jl_abi_kind_t)e->kind == k->kind
-        && (e->rt == k->rt || jl_types_equal(e->rt, k->rt));
+    return (jl_call_abi_t*)jl_typemap_get(jl_atomic_load_acquire(&jl_abi_adapters->cache), sigt);
 }
 
-static uintptr_t abi_adapter_hash_key(jl_code_instance_t *ci, int specsig, jl_abi_kind_t kind) JL_NOTSAFEPOINT
+static jl_call_abi_t *call_abi_lookup(jl_value_t *sigt, jl_value_t *rt, int specsig, jl_abi_kind_t kind) JL_CANSAFEPOINT
 {
-    // `rt` is compared by type-equality (no sound hash), so leave it out. Adapters sharing
-    // a `sigt` usually differ by `ci` anyway.
-    return int64hash((uintptr_t)ci ^ ((uintptr_t)(specsig ? 1 : 0) << 8) ^ (uintptr_t)kind);
+    for (jl_call_abi_t *abi = call_abi_list(sigt); abi != NULL; abi = jl_atomic_load_acquire(&abi->next)) {
+        // match `rt` by type equality, as the TypeMap does for `sigt`
+        if (abi->specsig == (specsig != 0) && (jl_abi_kind_t)abi->kind == kind &&
+            (abi->rt == rt || jl_types_equal(abi->rt, rt)))
+            return abi;
+    }
+    return NULL;
 }
 
-static uintptr_t abi_adapter_hash(jl_value_t *item) JL_NOTSAFEPOINT
+// Insert a new CallABI into the cache.
+void jl_call_abi_insert(jl_call_abi_t *abi)
 {
-    jl_abi_adapter_t *e = (jl_abi_adapter_t*)item;
-    return abi_adapter_hash_key(e->ci, e->specsig, (jl_abi_kind_t)e->kind);
+    JL_LOCK(&jl_abi_adapters->writelock);
+    assert(call_abi_lookup(abi->sigt, abi->rt, abi->specsig, (jl_abi_kind_t)abi->kind) == NULL); // CallABIs must be unique
+    jl_call_abi_t *head = call_abi_list(abi->sigt);
+    if (head != NULL)
+        jl_gc_write_atomic(abi, abi->next, jl_call_abi_t, head, relaxed);
+    jl_typemap_put(&jl_abi_adapters->cache, (jl_value_t*)jl_abi_adapters, abi->sigt, (jl_value_t*)abi);
+    JL_UNLOCK(&jl_abi_adapters->writelock);
 }
 
-static const jl_typemap_list_config_t abi_adapter_cache_config = {
-    offsetof(jl_abi_adapter_t, next),
-    MAX_ADAPTER_LIST_COUNT,
-    abi_adapter_hash,
-    abi_adapter_match,
-};
-
-JL_DLLEXPORT void jl_reinit_abi_adapter_cache(jl_abi_adapter_cache_t *c) JL_NOTSAFEPOINT
+// Return the CallABI for (sigt, rt, specsig, kind), creating it if needed.
+JL_DLLEXPORT jl_call_abi_t *jl_get_call_abi(jl_value_t *sigt, jl_value_t *rt, int specsig, jl_abi_kind_t kind) JL_CANSAFEPOINT
 {
-    c->cache.config = &abi_adapter_cache_config;
-    JL_MUTEX_INIT(&c->writelock, "jl_abi_adapters->writelock");
+    jl_call_abi_t *abi = NULL;
+    JL_GC_PUSH1(&abi);
+    abi = call_abi_lookup(sigt, rt, specsig, kind);
+    if (abi == NULL) {
+        JL_LOCK(&jl_abi_adapters->writelock);
+        abi = call_abi_lookup(sigt, rt, specsig, kind);
+        if (abi == NULL) {
+            abi = (jl_call_abi_t*)jl_gc_alloc(jl_current_task->ptls, sizeof(jl_call_abi_t), jl_call_abi_type);
+            abi->sigt = sigt;
+            abi->rt = rt;
+            abi->specsig = specsig ? 1 : 0;
+            abi->kind = kind;
+            jl_atomic_store_relaxed(&abi->unspecialized, (jl_abi_adapter_t*)NULL);
+            jl_atomic_store_relaxed(&abi->adapters, (jl_genericmemory_t*)NULL);
+            jl_atomic_store_relaxed(&abi->next, (jl_call_abi_t*)NULL);
+            jl_call_abi_insert(abi);
+        }
+        JL_UNLOCK(&jl_abi_adapters->writelock);
+    }
+    JL_GC_POP();
+    return abi;
 }
 
 // Return whether `ci`'s `api` entry point can be called directly with `from_abi`.
-JL_DLLEXPORT int jl_abi_matches_invoke_api(jl_abi_t from_abi, jl_invoke_api_t api,
+JL_DLLEXPORT int jl_abi_matches_invoke_api(jl_call_abi_t *from_abi, jl_invoke_api_t api,
         jl_code_instance_t *ci) JL_CANSAFEPOINT
 {
     // Non-standard kinds require their own frame conversion.
-    if (from_abi.kind != JL_ABI_STD)
+    if (from_abi->kind != JL_ABI_STD)
         return 0;
     if (api == JL_INVOKE_ARGS)
-        return !from_abi.specsig && jl_subtype(ci->rettype, from_abi.rt);
+        return !from_abi->specsig && jl_subtype(ci->rettype, from_abi->rt);
     if (api == JL_INVOKE_SPECSIG)
-        return from_abi.specsig && jl_egal(jl_get_ci_abi(ci), from_abi.sigt) && jl_egal(ci->rettype, from_abi.rt);
+        return from_abi->specsig && jl_egal(jl_get_ci_abi(ci), from_abi->sigt) && jl_egal(ci->rettype, from_abi->rt);
     return 0;
 }
 
 // Return a directly compatible specptr, or describe the target to create an adapter for.
-static void *abi_adapter_resolve_target(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+static void *abi_adapter_resolve_target(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
         void **target, int *target_specsig, jl_callptr_t *invoke) JL_CANSAFEPOINT
 {
     *target = NULL;
@@ -103,18 +111,17 @@ static void *abi_adapter_resolve_target(jl_abi_t from_abi, jl_code_instance_t *c
     return NULL;
 }
 
-// Fallible lock-free lookup; NULL indicates absence - or a concurrent write
-static jl_abi_adapter_t *abi_adapter_lookup(jl_value_t *sigt, jl_value_t *rt,
-        jl_code_instance_t *ci, int specsig, jl_abi_kind_t kind) JL_CANSAFEPOINT
+static jl_abi_adapter_t *abi_adapter_lookup(jl_call_abi_t *abi JL_PROPAGATES_ROOT, jl_code_instance_t *ci) JL_NOTSAFEPOINT
 {
-    abi_adapter_key_t key = { rt, ci, specsig, kind };
-    return (jl_abi_adapter_t*)jl_typemap_list_lookup(&jl_abi_adapters->cache, sigt,
-            abi_adapter_hash_key(ci, specsig, kind), &key);
+    if (ci == NULL)
+        return jl_atomic_load_acquire(&abi->unspecialized);
+    jl_genericmemory_t *adapters = jl_atomic_load_acquire(&abi->adapters);
+    return adapters == NULL ? NULL : (jl_abi_adapter_t*)jl_eqtable_get(adapters, (jl_value_t*)ci, NULL);
 }
 
 // Return a matching target entry point or cached adapter without compiling.
 // On a miss, the optional target outputs describe the adapter to compile.
-JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
         void **target, int *target_specsig, jl_callptr_t *invoke, jl_value_t **invokee) JL_CANSAFEPOINT
 {
     void *tgt = NULL;
@@ -134,12 +141,10 @@ JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *
             *invokee = (jl_value_t*)codeinst; // bare CI: no ABIAdapter required
         return shortcut;
     }
-    jl_abi_adapter_t *e = abi_adapter_lookup(from_abi.sigt, from_abi.rt, codeinst,
-            from_abi.specsig, from_abi.kind);
+    jl_abi_adapter_t *e = abi_adapter_lookup(from_abi, codeinst);
     if (e == NULL) {
         JL_LOCK(&jl_abi_adapters->writelock);
-        e = abi_adapter_lookup(from_abi.sigt, from_abi.rt, codeinst,
-                from_abi.specsig, from_abi.kind);
+        e = abi_adapter_lookup(from_abi, codeinst);
         JL_UNLOCK(&jl_abi_adapters->writelock);
     }
     if (e == NULL)
@@ -152,64 +157,32 @@ JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *
     return f;
 }
 
-// Caller holds the writelock and has confirmed that `entry` is absent.
-static void abi_adapter_insert(jl_abi_adapter_t *entry) JL_CANSAFEPOINT
-{
-    jl_typemap_list_insert(&jl_abi_adapters->cache, (jl_value_t*)jl_abi_adapters,
-            entry->sigt, (jl_value_t*)entry);
-}
-
-// Allocate an uncached ABIAdapter; the caller roots its key fields.
-JL_DLLEXPORT jl_abi_adapter_t *jl_new_abi_adapter(jl_value_t *sigt, jl_value_t *rt,
-        jl_code_instance_t *ci, int specsig, jl_abi_kind_t kind, void *fptr) JL_CANSAFEPOINT
+// Allocate an uncached ABIAdapter; the caller roots `abi` and `ci`.
+JL_DLLEXPORT jl_abi_adapter_t *jl_new_abi_adapter(jl_call_abi_t *abi, jl_code_instance_t *ci, void *fptr) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     jl_abi_adapter_t *e = (jl_abi_adapter_t*)jl_gc_alloc(ct->ptls, sizeof(jl_abi_adapter_t), jl_abi_adapter_type);
-    e->sigt = sigt;
-    e->rt = rt;
-    e->specsig = specsig ? 1 : 0;
-    e->kind = kind;
+    e->caller_abi = abi;
     e->ci = ci;
     jl_atomic_store_relaxed(&e->fptr, fptr);
-    jl_atomic_store_relaxed(&e->next, (jl_abi_adapter_t*)NULL);
     return e;
 }
 
-// Cache `fptr` as the adapter for `codeinst`, or return the already-cached one.
-JL_DLLEXPORT void *jl_insert_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
-        void *fptr, jl_value_t **invokee) JL_CANSAFEPOINT
-{
-    assert(fptr != NULL);
-    jl_abi_adapter_t *e = NULL;
-    JL_GC_PUSH1(&e);
-    JL_LOCK(&jl_abi_adapters->writelock);
-    e = abi_adapter_lookup(from_abi.sigt, from_abi.rt, codeinst,
-            from_abi.specsig, from_abi.kind);
-    if (e != NULL) {
-        // Cached ABIAdapters always carry a valid fptr; keep the winner.
-        fptr = jl_atomic_load_relaxed(&e->fptr);
-        assert(fptr != NULL);
-    }
-    else {
-        e = jl_new_abi_adapter(from_abi.sigt, from_abi.rt, codeinst,
-                from_abi.specsig, from_abi.kind, fptr);
-        abi_adapter_insert(e);
-    }
-    if (invokee)
-        *invokee = (jl_value_t*)e;
-    JL_UNLOCK(&jl_abi_adapters->writelock);
-    JL_GC_POP();
-    return fptr;
-}
-
-// Reinsert an ABIAdapter into the cache, unless an equivalent is already present.
-JL_DLLEXPORT void jl_reinsert_abi_adapter(jl_abi_adapter_t *e) JL_CANSAFEPOINT
+// Insert an ABIAdapter into the cache, in place of any existing one for the same ABI and target.
+JL_DLLEXPORT void jl_abi_adapter_insert(jl_abi_adapter_t *e)
 {
     assert(jl_atomic_load_relaxed(&e->fptr) != NULL);
-    JL_GC_PUSH1(&e);
+    jl_call_abi_t *abi = e->caller_abi;
     JL_LOCK(&jl_abi_adapters->writelock);
-    if (abi_adapter_lookup(e->sigt, e->rt, e->ci, e->specsig, (jl_abi_kind_t)e->kind) == NULL)
-        abi_adapter_insert(e);
+    if (e->ci == NULL) {
+        jl_gc_write_atomic(abi, abi->unspecialized, jl_abi_adapter_t, e, release);
+    }
+    else {
+        jl_genericmemory_t *adapters = jl_atomic_load_relaxed(&abi->adapters);
+        if (adapters == NULL)
+            adapters = (jl_genericmemory_t*)jl_an_empty_memory_any;
+        adapters = jl_eqtable_put(adapters, (jl_value_t*)e->ci, (jl_value_t*)e, NULL);
+        jl_gc_write_atomic(abi, abi->adapters, jl_genericmemory_t, adapters, release);
+    }
     JL_UNLOCK(&jl_abi_adapters->writelock);
-    JL_GC_POP();
 }

@@ -2708,31 +2708,41 @@ end
 # A fresh sysimage should contain fallback dynamic-dispatch adapters to be able to re-enter the
 # interpreter if invalidated + running without JIT available (#61949).
 @testset "eager-unspecialized adapters serialized into the sysimage" begin
-    countexpr = "print(Base._cache_item_count(Core.abi_adapters))"
+    # Every CallABI in the image should have one.
+    countexpr = """
+        n = total = 0
+        Base._foreach_cache_item(Core.abi_adapters) do abi
+            global n += isdefined(abi, :unspecialized, :acquire)
+            global total += 1
+        end
+        print(n, " ", total)
+        """
     out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $countexpr`)
-    @test parse(Int, out) > 0
+    n, total = parse.(Int, split(out))
+    @test n == total > 0
 end
 
 # Trampolines are shared by (sigt, rt, specsig, kind), compared by type-equality rather than identity
 @testset "dispatch trampoline cache" begin
     trampoline_target(x::Int) = x
     entries() = typemap_entry_count(getfield(Core.dispatch_trampolines, :cache))
+    get_abi(sigt, rt, specsig) = ccall(:jl_get_call_abi, Any, (Any, Any, Cint, Cint), sigt, rt, Cint(specsig), Cint(0))::Core.CallABI
     get_trampoline(sigt, rt, specsig=true) = ccall(:jl_get_dispatch_trampoline, Any,
-                             (Any, Any, Cint, Cint), sigt, rt, Cint(specsig), Cint(0))::Core.DispatchTrampoline
+                             (Any, Any), sigt, get_abi(sigt, rt, specsig))::Core.DispatchTrampoline
     sigt = Tuple{typeof(trampoline_target), Int}
     n0 = entries()
     a = get_trampoline(sigt, Int)
     b = get_trampoline(sigt, Int)
     @test a === b                            # same (sigt, rt, specsig) -> same DispatchTrampoline
     @test getfield(a, :sigt) === sigt
-    @test getfield(a, :rt) === Int
+    @test getfield(getfield(a, :caller_abi), :rt) === Int
     @test entries() == n0 + 1
     c = get_trampoline(sigt, Float64)        # same sigt, different rt -> distinct DispatchTrampoline, same entry
     @test c !== a
     @test entries() == n0 + 1
     s = get_trampoline(sigt, Int, false)     # same (sigt, rt), different specsig -> distinct DispatchTrampoline, same entry
     @test s !== a
-    @test getfield(s, :specsig) === UInt8(0)
+    @test getfield(getfield(s, :caller_abi), :specsig) === UInt8(0)
     @test entries() == n0 + 1
     @test get_trampoline(sigt, Int) === a    # original DispatchTrampoline still shared for specsig=true
     d = get_trampoline(Tuple{typeof(trampoline_target), Float64}, Int) # different sigt -> new entry

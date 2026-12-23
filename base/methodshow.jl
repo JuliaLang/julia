@@ -384,31 +384,34 @@ show(io::IO, ms::MethodList) = show_method_table(io, ms)
 show(io::IO, ::MIME"text/plain", ms::MethodList) = show_method_table(io, ms)
 show(io::IO, mt::Core.MethodTable) = print(io, mt.module, ".", mt.name, " is a Core.MethodTable with ", length(mt), " methods.")
 
-# Items in one `jl_typemap_list_t` bucket: an intrusive `next`-linked list, or, once
-# re-indexed, an open-addressed table holding one item per assigned slot (re-indexing
-# abandons the `next` links rather than relinking, so they must not be followed there).
-function _cache_bucket_count(@nospecialize b)
-    n = 0
-    if b isa Memory{Any}
-        for i in 1:length(b)
-            isassigned(b, i) && (n += 1)
+# Call `f` on each `CallABI` in an `ABIAdapterCache`, or on each `DispatchTrampoline` in a `DispatchTrampolineCache`
+function _foreach_cache_item(f, c::Union{Core.ABIAdapterCache, Core.DispatchTrampolineCache})
+    tm = getfield(c, :cache)
+    tm === nothing || visit(tm) do @nospecialize item
+        while true
+            f(item)
+            isdefined(item, :next, :acquire) || break
+            item = getfield(item, :next, :acquire)
         end
-        return n
     end
-    r = b
-    while true
-        n += 1
-        isdefined(r, :next, :acquire) || break
-        r = getfield(r, :next, :acquire)
-    end
-    return n
+    nothing
 end
 
-# Total ABIAdapters / DispatchTrampolines in an ABIAdapterCache / DispatchTrampolineCache
-function _cache_item_count(c)
+# Total `ABIAdapter`s or `DispatchTrampoline`s in a cache
+function _cache_item_count(c::Core.ABIAdapterCache)
     total = Ref(0)
-    tm = getfield(c, :cache)
-    tm === nothing || visit(b -> (total[] += _cache_bucket_count(b); nothing), tm)
+    _foreach_cache_item(c) do abi
+        total[] += isdefined(abi, :unspecialized, :acquire)
+        if isdefined(abi, :adapters, :acquire)
+            table = getfield(abi, :adapters, :acquire)::Memory{Any} # alternating keys and values
+            total[] += count(i -> isassigned(table, i), 2:2:length(table))
+        end
+    end
+    return total[]
+end
+function _cache_item_count(c::Core.DispatchTrampolineCache)
+    total = Ref(0)
+    _foreach_cache_item(_ -> (total[] += 1), c)
     return total[]
 end
 show(io::IO, c::Core.ABIAdapterCache) = print(io, "Core.ABIAdapterCache with ",

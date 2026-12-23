@@ -1408,6 +1408,34 @@ precompile_test_harness("cfunction adapter serialization") do dir
     end
 end
 
+precompile_test_harness("CallABI uniquing") do dir
+    for (name, dep) in ((:CallABIShared1, ""), (:CallABIShared2, ""), (:CallABIShared3, "using CallABIShared1"))
+        write(joinpath(dir, "$name.jl"),
+              """
+              module $name
+                  $dep
+                  struct Local end
+                  call_abi(rt) = ccall(:jl_get_call_abi, Any, (Any, Any, Cint, Cint),
+                                       Tuple{typeof(identity), Val{:CallABIShared}}, rt, Cint(1), Cint(0))
+                  const shared = call_abi(Vector{Val{:CallABIShared}})
+                  const unshared = call_abi(Vector{Local})
+              end
+              """)
+        Base.compilecache(Base.PkgId(string(name)))
+    end
+    Ms = [Base.require(Main, name) for name in (:CallABIShared1, :CallABIShared2, :CallABIShared3)]
+    invokelatest() do
+        @test all(M -> M.shared === Ms[1].shared, Ms)
+        @test allunique(M.unshared for M in Ms)
+        for M in Ms
+            @test M.shared === M.call_abi(Vector{Val{:CallABIShared}})
+            @test M.unshared === M.call_abi(Vector{M.Local})
+            @test M.unshared.rt === Vector{M.Local}
+            @test M.unshared.specsig == 1 && M.unshared.kind == 0
+        end
+    end
+end
+
 # Shared trampolines load unresolved and retarget through adapters from the composed images.
 precompile_test_harness("cross-image dispatch trampolines") do dir
     write(joinpath(dir, "CrossTrampolineA.jl"),
@@ -1419,8 +1447,8 @@ precompile_test_harness("cross-image dispatch trampolines") do dir
               GC.@preserve cf ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Cint, (Cint,), x)
           end
           # Canonical trampoline for `run`.
-          trampoline() = ccall(:jl_get_dispatch_trampoline, Any, (Any, Any, Cint, Cint),
-                          Tuple{typeof(target), Cint}, Cint, Cint(1), Cint(0))
+          trampoline() = ccall(:jl_get_dispatch_trampoline, Any, (Any, Any), Tuple{typeof(target), Cint},
+                          ccall(:jl_get_call_abi, Any, (Any, Any, Cint, Cint), Tuple{typeof(target), Cint}, Cint, Cint(1), Cint(0)))
           precompile(run, (Cint,))
           precompile(trampoline, ())
           # Ensure serialization sanitizes a previously resolved DispatchTrampoline.

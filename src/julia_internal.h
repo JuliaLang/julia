@@ -427,6 +427,7 @@ typedef enum {
     JL_ABI_OPAQUE_CLOSURE = 1,
 } jl_abi_kind_t;
 
+// A description of a calling convention (see `jl_call_abi_t` for the cache object)
 typedef struct _jl_abi_t {
     jl_value_t *sigt;
     jl_value_t *rt;
@@ -2279,22 +2280,19 @@ JL_DLLEXPORT jl_value_t *jl_get_cfunction_trampoline(
     void *(*init_trampoline)(void *tramp, void **nval),
     jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 
-JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT;
+JL_DLLIMPORT void *jl_jit_abi_converter(jl_task_t *ct, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_abi_adapter_cache_t *jl_new_abi_adapter_cache(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_dispatch_trampoline_cache_t *jl_new_dispatch_trampoline_cache(void) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_reinit_abi_adapter_cache(jl_abi_adapter_cache_t *c) JL_NOTSAFEPOINT;
-JL_DLLEXPORT void jl_reinit_dispatch_trampoline_cache(jl_dispatch_trampoline_cache_t *c) JL_NOTSAFEPOINT;
-JL_DLLEXPORT int jl_abi_matches_invoke_api(jl_abi_t from_abi, jl_invoke_api_t api,
+JL_DLLEXPORT int jl_abi_matches_invoke_api(jl_call_abi_t *from_abi, jl_invoke_api_t api,
         jl_code_instance_t *ci) JL_CANSAFEPOINT;
-JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+JL_DLLEXPORT void *jl_lookup_abi_adapter(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
         void **target, int *target_specsig, jl_callptr_t *invoke, jl_value_t **invokee) JL_CANSAFEPOINT;
-JL_DLLEXPORT void *jl_insert_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
-        void *fptr, jl_value_t **invokee) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_abi_adapter_t *jl_new_abi_adapter(jl_value_t *sigt, jl_value_t *rt,
-        jl_code_instance_t *ci, int specsig, jl_abi_kind_t kind, void *fptr) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_dispatch_trampoline_t *jl_get_dispatch_trampoline(jl_value_t *sigt, jl_value_t *rt, int specsig, jl_abi_kind_t kind) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_insert_dispatch_trampoline(jl_dispatch_trampoline_t *tr) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_reinsert_abi_adapter(jl_abi_adapter_t *e) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_call_abi_t *jl_get_call_abi(jl_value_t *sigt, jl_value_t *rt, int specsig, jl_abi_kind_t kind) JL_CANSAFEPOINT;
+void jl_call_abi_insert(jl_call_abi_t *abi) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_abi_adapter_t *jl_new_abi_adapter(jl_call_abi_t *abi, jl_code_instance_t *ci, void *fptr) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_abi_adapter_insert(jl_abi_adapter_t *e) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_dispatch_trampoline_t *jl_get_dispatch_trampoline(jl_value_t *sigt, jl_call_abi_t *abi) JL_CANSAFEPOINT;
+void jl_dispatch_trampoline_insert(jl_dispatch_trampoline_t *tr) JL_CANSAFEPOINT;
 JL_DLLEXPORT void *jl_update_dispatch_trampoline(jl_task_t *ct, jl_dispatch_trampoline_t *tr) JL_CANSAFEPOINT;
 
 
@@ -2541,10 +2539,8 @@ jl_typemap_entry_t *jl_typemap_assoc_by_type(
         struct jl_typemap_assoc *search,
         int8_t offs, uint8_t subtype) JL_CANSAFEPOINT;
 
-JL_DLLEXPORT jl_value_t *jl_typemap_list_lookup(jl_typemap_list_t *map JL_PROPAGATES_ROOT,
-        jl_value_t *sigt, uintptr_t hash, void *key) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_typemap_list_insert(jl_typemap_list_t *map, jl_value_t *owner,
-        jl_value_t *sigt, jl_value_t *item) JL_CANSAFEPOINT;
+jl_value_t *jl_typemap_get(jl_typemap_t *map JL_PROPAGATES_ROOT, jl_value_t *sigt) JL_CANSAFEPOINT;
+void jl_typemap_put(_Atomic(jl_typemap_t*) *pmap, jl_value_t *parent, jl_value_t *sigt, jl_value_t *val) JL_CANSAFEPOINT;
 
 jl_typemap_entry_t *jl_typemap_level_assoc_exact(jl_typemap_level_t *cache, jl_value_t *arg1, jl_value_t **args, size_t n, int8_t offs, size_t world) JL_CANSAFEPOINT;
 jl_typemap_entry_t *jl_typemap_entry_assoc_exact(jl_typemap_entry_t *mn, jl_value_t *arg1, jl_value_t **args, size_t n, size_t world) JL_CANSAFEPOINT;
@@ -2932,9 +2928,9 @@ JL_DLLIMPORT void jl_register_fptrs(uint64_t image_base, const struct _jl_image_
                                     jl_code_instance_t **linfos, size_t n);
 JL_DLLIMPORT void jl_get_llvm_cis(void *native_code, size_t *num_els,
                                   jl_code_instance_t **CIs);
-// An ABI thunk in native code, from the caller ABI of `trampoline` to `ci`
+// An ABI thunk in native code, from `caller_abi` to `ci`
 typedef struct {
-    jl_dispatch_trampoline_t *trampoline;
+    jl_call_abi_t *caller_abi;
     jl_code_instance_t *ci; // NULL for a thunk to dynamic dispatch (`jl_apply_generic`)
     uint32_t fptr_id;       // function index, or 0 if `ci` is called without a thunk
 } jl_emitted_adapter_t;

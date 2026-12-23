@@ -8546,9 +8546,11 @@ static jl_cgval_t emit_abi_call(jl_codectx_t &ctx, jl_value_t *declrt, jl_value_
         Type *T_size = ctx.types().T_size;
         Module *M = jl_Module;
         // Share one latest-world trampoline per sigt + ABI (return type, adapter kind, etc.)
+        jl_call_abi_t *abi = NULL;
         jl_dispatch_trampoline_t *tr = NULL;
-        JL_GC_PUSH1(&tr);
-        tr = jl_get_dispatch_trampoline(sigt, declrt, specsig, kind);
+        JL_GC_PUSH2(&abi, &tr);
+        abi = jl_get_call_abi(sigt, declrt, specsig, kind);
+        tr = jl_get_dispatch_trampoline(sigt, abi);
         jl_temporary_root(ctx, (jl_value_t*)tr); // keep alive through codegen + serialization
         JL_GC_POP();
         ctx.emission_context.cfuncs.push_back(tr);
