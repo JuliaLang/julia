@@ -19,13 +19,18 @@ struct SavedImage
 end
 
 # What the cache knows about this session. The package loading lock guards all but the first
-# three fields: the runtime adds to the vectors, and saving only reads them once it has stopped.
+# three fields. The runtime adds to the vectors, so saving reads them once it has stopped, or
+# reads a copy.
 mutable struct Session
     const owner::Module        # owns what this session saves
     const inferred::Vector{Any}
     # How each batch of code this session compiled was linked, so that a later session can link
     # its object without emitting it. An image keeps those of its code in `stash`.
-    const link_records::Vector{Any}
+    link_records::Vector{Any}
+    const earlier_link_records::Vector{Any} # those up to the last save
+    nsaved::Int                # how much of `inferred` there was then
+    const saved::Vector{SavedImage}
+    const dropped::Set{UInt64} # signatures of code this session didn't save, as it was too little
     # the images in the database that need a module that is not loaded
     const waiting::Vector{SavedImage}
     # Images that would all load at start, as they need no package, or that run package code.
@@ -44,7 +49,8 @@ mutable struct Session
     # how much code this session had inferred when each of the loaded modules was loaded
     const inferred_at_load::Vector{Int}
     loading::Bool              # loading an image may need code that another one has
-    Session(owner::Module) = new(owner, Any[], Any[], SavedImage[], Dict{UInt128,SavedImage}(),
+    Session(owner::Module) = new(owner, Any[], Any[], Any[], 0, SavedImage[], Set{UInt64}(),
+        SavedImage[], Dict{UInt128,SavedImage}(),
         Dict{Tuple{UInt64,Bool},UInt128}(), Module[], Module[], Set{UInt128}(),
         IdDict{SimpleVector,SimpleVector}(), 0, Int[], false)
 end
@@ -63,6 +69,11 @@ const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
 # After this long, saving skips what is left, so that a big session doesn't hold up the exit.
 # Distributed kills a worker that takes 15 s.
 const SAVE_TIMEOUT_NS = UInt64(5_000_000_000)
+# A REPL also saves once it has waited this long for input, if it compiled for long enough since
+# the last time. The user may start typing meanwhile, so that has less time.
+const IDLE_SECONDS = 3
+const IDLE_MIN_SECONDS = 0.25
+const IDLE_SAVE_TIMEOUT_NS = UInt64(1_000_000_000)
 
 enabled() = Base.get_bool_env("JULIA_CODE_CACHE", true) === true && !Base.generating_output() &&
     Base.JLOptions().code_coverage == 0 && Base.JLOptions().malloc_log == 0 &&
@@ -136,15 +147,23 @@ function replaces(a::SavedImage, b::SavedImage, sigs::Dict{UInt128,Union{Nothing
 end
 
 # Add `new` to the index, and drop the images in `failed`. If one image replaces another, as
-# when sessions run at the same time, only keep that one.
-function add_to_index(new::Vector{SavedImage}, sigs::Dict{UInt128,Union{Nothing,Signatures}}, failed::Set{UInt128})
+# when sessions run at the same time, only keep that one. Of the images this session `saved`
+# before, only keep those with code that is not in a new one.
+function add_to_index(new::Vector{SavedImage}, sigs::Dict{UInt128,Union{Nothing,Signatures}}, failed::Set{UInt128}, saved::Vector{SavedImage})
+    code = Set{UInt64}(k for n in new for k in (sigs[n.id]::Signatures).code)
+    old = Set{UInt128}()
+    for s in saved
+        have = read_sigs(s.id)
+        have !== nothing && issubset(have.code, code) && push!(old, s.id)
+    end
     update(index_key()) do data
         images = read_index(data)
         nstored = length(images)
         drop_failed!(images, failed) # or they would keep out what this session saved in their place
+        needed = Set{UInt128}(id for s in Iterators.flatten((images, new)) for id in s.requires)
+        filter!(s -> s.id in needed || !(s.id in old), images)
         fresh = filter(n -> !any(s -> replaces(s, n, sigs), images), new)
         isempty(fresh) && length(images) == nstored && return nothing
-        needed = Set{UInt128}(id for s in Iterators.flatten((images, fresh)) for id in s.requires)
         filter!(s -> s.id in needed || !any(n -> replaces(n, s, sigs), fresh), images)
         words = UInt128[]
         for s in prune!(append!(images, fresh), fresh)
@@ -550,8 +569,7 @@ new_callees(ci::CodeInstance) = (e::CodeInstance for e in ci.edges if e isa Code
 
 # The code to save, grouped by the images it refers to, so that any session that loads those
 # can use it. Leaves out what it didn't get to by `deadline`.
-function select(s::Session, notes::Notes, deadline::UInt64)
-    inferred = s.inferred
+function select(s::Session, inferred::Vector{Any}, notes::Notes, deadline::UInt64)
     known = Set{Int}(image_index(m) for m in available(s) if in_image(m))
     with_runs = Int[image_index(m) for m in s.loaded_with_runs]
     uses = IdDict{CodeInstance,Uses}()
@@ -627,12 +645,12 @@ end
 # one that loads only after the code was needed, as a package load would then always infer it
 # again. Keep it if there is none and an earlier session dropped all of its code; otherwise add
 # it to `dropped`.
-function merge_small!(s::Session, groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
+function merge_small!(s::Session, inferred::Vector{Any}, groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
     sort!(groups; by = g -> sum(Int, g[1]))
     ready = Int[ready_at(s, g[1]) for g in groups]
     position = IdDict{Any,Int}()
-    for i in length(s.inferred):-1:1
-        position[s.inferred[i]] = i
+    for i in length(inferred):-1:1
+        position[inferred[i]] = i
     end
     i = 1
     while i <= length(groups)
@@ -705,16 +723,40 @@ function save(code::Integer)
     # what the saving itself compiles is not part of the session, and must load nothing
     stop()
     ccall(:jl_set_saved_code_loader, Cvoid, (Any,), nothing)
-    (code == 0 && !isempty(s.inferred)) || return
-    unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
-    save_session(s)
+    code == 0 && save_session(s, s.inferred, SAVE_TIMEOUT_NS)
+    nothing
+end
+
+# Save what a REPL has so far if it stays idle, so that other sessions can use it before this one
+# exits. The caller closes the timer when there is input.
+function save_when_idle()
+    s = session[]
+    s === nothing && return nothing
+    return Timer(_ -> save_so_far(s), IDLE_SECONDS; spawn = true)
+end
+
+function save_so_far(s::Session, min_seconds::Float64 = IDLE_MIN_SECONDS)
+    # empty if the session no longer keeps what it infers
+    inferred = ccall(:jl_copy_newly_inferred, Any, (Csize_t,), 0)::Vector{Any}
+    new = Any[ci for ci in Iterators.drop(inferred, s.nsaved) if ci isa CodeInstance]
+    saved_seconds(new) >= min_seconds && save_session(s, inferred, IDLE_SAVE_TIMEOUT_NS)
+    nothing
+end
+
+# The link records so far. The runtime adds later ones to another vector.
+function take_link_records!(s::Session)
+    added = s.link_records
+    s.link_records = Any[]
+    saving = ccall(:jl_saving_live_image, Cint, ()) != 0
+    ccall(:jl_codecache_record, Cvoid, (Any,), saving ? s.link_records : nothing)
+    return append!(s.earlier_link_records, added)
 end
 
 # Serialize the code in groups, each as the bytes of an image, the build ids it requires, and
 # its signatures. Holds the package loading lock, so that no image loads meanwhile. The runtime
 # suspends the other threads while it writes the images, and checks first that the code is
 # still valid.
-function serialize(s::Session, stash::Vector{Any}, deadline::UInt64)
+function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeout::UInt64, deadline::UInt64)
     images = Tuple{Vector{UInt8},Vector{UInt128},Signatures}[]
     dropped_key = append!(index_key(), 0x01)
     earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
@@ -722,13 +764,15 @@ function serialize(s::Session, stash::Vector{Any}, deadline::UInt64)
     digest = ccall(:jl_codecache_env_digest, Any, ())
     (islocked(Base.require_lock) || !trylock(Base.require_lock)) && return images
     try
-        notes = Notes(s.inferred)
-        groups, init_groups = select(s, notes, deadline - SAVE_TIMEOUT_NS ÷ 2)
-        groups = merge_small!(s, collect(groups), Set(earlier), dropped)
+        notes = Notes(inferred)
+        groups, init_groups = select(s, inferred, notes, deadline - timeout ÷ 2)
+        groups = merge_small!(s, inferred, collect(groups), setdiff!(Set(earlier), s.dropped), dropped)
+        setdiff!(dropped, s.dropped)
+        union!(s.dropped, dropped)
         # init code runs on every load, and a bigger group would load after it runs
         append!(groups, init_groups)
         sort!(groups; by = g -> sum(Int, g[1]))
-        attached = attach_records(groups, s.link_records)
+        attached = attach_records(groups, take_link_records!(s))
         required = Vector{Any}[Any[m for m in available(s) if in_image(m) && uses[image_index(m)] != 0]
                                for (uses, _) in groups]
         runs = Vector{Any}[runs_to_check(cis, records, notes) for ((_, cis), records) in zip(groups, attached)]
@@ -784,14 +828,17 @@ function prune!(images::Vector{SavedImage}, new::Vector{SavedImage})
     return images
 end
 
-function save_session(s::Session)
-    deadline = time_ns() + SAVE_TIMEOUT_NS
+# Save all of `inferred`, also what an earlier save had, as new code may belong in the same image
+function save_session(s::Session, inferred::Vector{Any}, timeout::UInt64)
+    length(inferred) > s.nsaved || return
+    unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
+    deadline = time_ns() + timeout
     try
         stash = Any[nothing, nothing] # the link records of an image, and the code to run first
         Core.declare_const(s.owner, :stash, stash)
         new = SavedImage[]
         sigs = Dict{UInt128,Union{Nothing,Signatures}}()
-        for (data, requires, signatures) in serialize(s, stash, deadline)
+        for (data, requires, signatures) in serialize(s, inferred, stash, timeout, deadline)
             time_ns() < deadline || break # an image only needs earlier ones
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(s.owner) % UInt64)
@@ -800,7 +847,10 @@ function save_session(s::Session)
             sigs[id] = signatures
             push!(new, SavedImage(id, requires))
         end
-        isempty(new) && isempty(s.failed) || add_to_index(new, sigs, s.failed)
+        isempty(new) && isempty(s.failed) || add_to_index(new, sigs, s.failed, s.saved)
+        append!(s.saved, new)
+        # otherwise the next save tries again
+        isempty(new) || time_ns() >= deadline || (s.nsaved = length(inferred))
     catch err
         @debug "code cache: not saved" exception = err
     end

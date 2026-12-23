@@ -694,6 +694,38 @@ end
             @test out == "trueoneone"
         end
 
+        # a session that saves while it runs, and is then killed
+        idle_cache = joinpath(dir, "cache-idle")
+        out, nloaded, _ = session("""
+            s = Base.CodeCache.session[]
+            using CodeCachePkg
+            CodeCachePkg.report(50)
+            Base.CodeCache.save_so_far(s, 0.0)
+            first = [i.id for i in s.saved]
+            GC.gc()
+            using CodeCacheConstants
+            print(CodeCacheConstants.run(1), " ")
+            Base.CodeCache.save_so_far(s, 0.0)
+            GC.gc()
+            print(CodeCachePkg.report(50) == CodeCachePkg.report(50), " ")
+            # code of `Main` isn't saved, so this save has the same images again
+            in_main(x) = x + 1
+            in_main(1)
+            Base.CodeCache.save_so_far(s, 0.0)
+            stored =[i.id for i in Base.CodeCache.read_index()]
+            # the second save replaces images of the first, and none of the code is lost
+            code(ids) = Set(k for id in ids for k in Base.CodeCache.read_sigs(id).code)
+            print(length(s.saved) > length(first) > 0, " ", !issubset(first, stored), " ",
+                issubset(code(i.id for i in s.saved), code(stored)))
+            atexit(() -> (flush(stdout); flush(stderr); ccall(:_exit, Cvoid, (Cint,), 0)))
+            """; JULIA_OBJCACHE_PATH = idle_cache)
+        @test out == "trueoneone true true true true"
+        @test nloaded == 0
+        out, nloaded, ninferred3, _ = session(use; JULIA_OBJCACHE_PATH = idle_cache)
+        @test out == expected
+        @test nloaded > 0
+        @test ninferred3 < ninferred / 2
+
         # an address that a generated function finds in one session is not used in the next
         write(joinpath(dir, "CodeCacheAddress.jl"), """
             module CodeCacheAddress
