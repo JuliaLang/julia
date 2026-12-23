@@ -9567,6 +9567,8 @@ static jl_llvm_functions_t
     // First go through and collect all branch targets, so we know where to
     // split basic blocks.
     std::set<int> branch_targets; // 1-indexed, sorted
+    // 1-indexed, with only phi nodes and deleted statements (`nothing`) from here to `i`
+    size_t phis_start = 1;
     for (size_t i = 0; i < stmtslen; ++i) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
         if (jl_is_gotoifnot(stmt)) {
@@ -9598,13 +9600,17 @@ static jl_llvm_functions_t
                 branch_targets.insert(i + 2);
         }
         else if (jl_is_phinode(stmt)) {
+            // An edge names the last statement of its block. If that block falls through,
+            // nothing else shows where the block of the phi node starts.
             jl_array_t *edges = (jl_array_t*)jl_fieldref_noalloc(stmt, 0);
             for (size_t j = 0; j < jl_array_nrows(edges); ++j) {
                 size_t edge = jl_array_data(edges, int32_t)[j];
-                if (edge == i)
-                    branch_targets.insert(i + 1);
+                if (phis_start <= edge + 1 && edge <= i)
+                    branch_targets.insert(edge + 1);
             }
         }
+        if (stmt != jl_nothing && !jl_is_phinode(stmt))
+            phis_start = i + 2;
     }
 
     // step 2. process var-info lists to see what vars need boxing
