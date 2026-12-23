@@ -1361,6 +1361,12 @@ end
     @test tanh(8.0) ≈ tanh(big(8.0)) rtol=eps(Float32)
 end
 
+@testset "tanh Float32 monotonicity" begin
+    x, y = -4.99999046f-1, -4.99999017f-1
+    @test tanh(x) <= tanh(y)
+    @test tanh(-y) <= tanh(-x)
+end
+
 @testset "asinh" begin
     for T in (Float16, Float32, Float64)
         @test asinh(zero(T)) === zero(T)
