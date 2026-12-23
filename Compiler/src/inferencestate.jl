@@ -361,7 +361,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     function InferenceState{I}(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                                interp::I) where {I<:AbstractInterpreter}
         mi = result.linfo
-        world = get_inference_world(interp)
+        world = get_inference_world(interp)::UInt
         if world == typemax(UInt)
             error("Entering inference from a generated function with an invalid world")
         end
@@ -501,7 +501,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         ssa_refined = BitSet()
         lazyreachability = LazyCFGReachability(ir)
         valid_worlds = WorldRange(min_world, max_world == typemax(UInt) ? get_world_counter() : max_world)
-        if !(get_inference_world(interp) in valid_worlds)
+        if !(get_inference_world(interp)::UInt in valid_worlds)
             error("invalid age range update")
         end
         tasks = WorkThunk[]
@@ -1362,7 +1362,7 @@ has_mustalias(𝕃::AbstractLattice, ::InferenceState) = has_mustalias(𝕃)
 has_mustalias(::AbstractLattice, ::IRInterpretationState) = false
 
 # work towards converging the valid age range for sv
-function update_valid_age!(sv::AbsIntState, world, valid_worlds::WorldRange)
+function update_valid_age!(sv::AbsIntState, world::UInt, valid_worlds::WorldRange)
     valid_worlds = intersect(sv.valid_worlds, valid_worlds)
     if !(world in valid_worlds)
         error("invalid age range update")
