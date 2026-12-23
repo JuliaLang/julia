@@ -336,3 +336,62 @@ rc_quoted_sym() = :a_symbol
     @test_throws CapabilityError pcall(rc_quoted_expr)
     @test pcall(rc_quoted_sym) === :a_symbol
 end
+
+# A trap is not an exception of the program, so no code of the program may handle it
+rc_handle_catch(f) = try f() catch; -1 end
+rc_handle_catch_var(f) = try f() catch e; e end
+rc_handle_else(f) = try f() catch; -1 else 1 end
+rc_handle_finally(f) = try f() finally rc_add(1, 2) end
+rc_handle_finally_return(f) = try return f() finally return -1 end
+rc_handle_finally_throw(f) = try f() finally throw(DomainError(1)) end
+rc_handle_replace(f) = try (try f() catch; throw(DomainError(1)) end) catch; -1 end
+rc_handle_frames(f) = rc_handle_catch(() -> rc_handle_else(() -> rc_handle_catch_var(f)))
+rc_handle_nested_entry(w, f) = try Core._rcjulia_call(w, f) catch; -1 end
+rc_handle_nested_entries(w, f) =
+    try Core._rcjulia_call(w, rc_handle_nested_entry, w, f) catch; -1 end
+rc_measure_depth(n) = n == 0 ? 0 : (try 1 + rc_measure_depth(n - 1) catch; 0 end)
+rc_trap_backedge() = rc_loop(3)
+rc_trap_recursion() = rc_same(1)
+rc_trap_depth() = rc_val_descent(Val(2000))
+rc_trap_new() = Ref(1)
+rc_trap_foreigncall() = time_ns()
+rc_trap_builtin() = Core.current_scope()
+@generated function rc_gen_own_trap()
+    # a mode entry made by a generator is not nested in the mode that expands it
+    op = try
+        Core._rcjulia_call(Base.tls_world_age(), rc_loop, 3)
+    catch e
+        e.op
+    end
+    return QuoteNode(op)
+end
+rc_trapped_op(f, args...) = try pcall(f, args...); nothing catch e; e isa CapabilityError ? e.op : e end
+@testset "traps cannot be handled inside the mode" begin
+    world = Base.tls_world_age()
+    for (trap, op) in ((rc_reads_global, :getglobal), (rc_trap_backedge, :backedge),
+                       (rc_trap_recursion, :recursion), (rc_trap_depth, :depth_limit),
+                       (rc_trap_new, :new), (rc_trap_foreigncall, :foreigncall),
+                       (rc_trap_builtin, :current_scope))
+        @test rc_trapped_op(trap) === op
+        for handle in (rc_handle_catch, rc_handle_catch_var, rc_handle_else, rc_handle_finally,
+                       rc_handle_finally_return, rc_handle_finally_throw, rc_handle_replace,
+                       rc_handle_frames)
+            @test rc_trapped_op(handle, trap) === op
+        end
+        @test rc_trapped_op(rc_handle_nested_entry, world, trap) === op
+        @test rc_trapped_op(rc_handle_nested_entries, world, trap) === op
+        # the mode is exited completely
+        @test RCJULIA_NONCONST_GLOBAL === 1
+        @test Base.tls_world_age() === world
+        @test isempty(current_exceptions())
+    end
+    # so neither is the frame cap observable
+    @test pcall(rc_measure_depth, 100) === 100
+    @test rc_trapped_op(rc_measure_depth, 2000) === :depth_limit
+    # an exception that the program throws itself can be handled, whatever its type is
+    @test pcall(rc_handle_catch, () -> div(1, 0)) === -1
+    @test pcall(rc_handle_catch_var, () -> throw(CapabilityError(:x))) === CapabilityError(:x)
+    @test pcall(rc_gen_own_trap) === :backedge
+    # a condition of the machine is not reproducible
+    @test_throws StackOverflowError pcall(rc_handle_catch, () -> throw(StackOverflowError()))
+end

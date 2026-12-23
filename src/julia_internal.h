@@ -967,6 +967,7 @@ typedef struct _jl_rc_frame_t {
 #define JL_RC_MAX_DEPTH 1000
 
 JL_DLLEXPORT void JL_NORETURN jl_capability_error(const char *op) JL_CANSAFEPOINT;
+int jl_rc_uncatchable(jl_task_t *ct) JL_NOTSAFEPOINT;
 // Trap executed by builtins and runtime intrinsics whose semantics require a
 // capability RCJulia mode withholds. The trap is deterministic (a function
 // of the operation alone), which is what keeps even violating programs

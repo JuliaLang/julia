@@ -1162,6 +1162,12 @@ JL_CALLABLE(jl_f__rcjulia_call)
         jl_capability_error("_rcjulia_call");
     if (last_rc == UINT16_MAX)
         jl_capability_error("depth_limit");
+    // A trap is an outcome of the outermost entry: nested entries pass it on. An
+    // outermost entry can itself run while another one unwinds (from a finalizer
+    // or a generator, which are outside of the mode), so save the state of that.
+    jl_sym_t *last_trap = ct->rc_trap;
+    if (!last_rc)
+        ct->rc_trap = NULL;
     JL_TRY {
         ct->world_age = world;
         ct->rcjulia = last_rc + 1;
@@ -1172,7 +1178,20 @@ JL_CALLABLE(jl_f__rcjulia_call)
     JL_CATCH {
         ct->world_age = last_age;
         ct->rcjulia = last_rc;
+        jl_sym_t *trap = ct->rc_trap;
+        if (!last_rc)
+            ct->rc_trap = last_trap;
+        // throw the trap itself if a handler in the runtime replaced it
+        if (!last_rc && trap && !jl_typetagis(jl_current_exception(ct), jl_capabilityerror_type))
+            jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)trap));
         jl_rethrow();
+    }
+    if (!last_rc) {
+        jl_sym_t *trap = ct->rc_trap;
+        ct->rc_trap = last_trap;
+        // likewise if a handler in the runtime discarded it
+        if (__unlikely(trap != NULL))
+            jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)trap));
     }
     return ret;
 }

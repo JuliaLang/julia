@@ -163,6 +163,7 @@ typedef pthread_t jl_thread_t;
 #endif
 
 struct JL_GC_TRACKED_TYPE _jl_task_t;
+struct JL_GC_TRACKED_TYPE _jl_sym_t;
 
 // Recursive spin lock
 typedef struct {
@@ -569,6 +570,10 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // NULL; the chain (through the C stack) implements the recursion-cycle
     // and depth traps of the mode
     struct _jl_rc_frame_t *rc_frames;
+    // the operation that trapped first since the outermost RCJulia mode entry,
+    // or NULL. Once set, no code inside that entry handles an exception again,
+    // and the entry cannot be left except by throwing CapabilityError.
+    struct _jl_sym_t *rc_trap;
     // quick lookup for current ptls
     jl_ptls_t ptls; // == jl_all_tls_states[tid]
 #ifdef USE_TRACY

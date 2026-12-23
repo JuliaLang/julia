@@ -866,6 +866,12 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             }
             else { // a real exception
                 jl_eh_restore_state(ct, &__eh);
+                // A trap of RCJulia mode leaves through every handler, `finally`
+                // blocks included, without running any of their code: that code
+                // could replace or discard it, and has no permitted side effect
+                // that anyone could miss.
+                if (__unlikely(ct->rcjulia) && jl_rc_uncatchable(ct))
+                    jl_rethrow();
                 ip = catch_ip;
                 assert(jl_enternode_catch_dest(stmt) != 0);
                 continue;

@@ -191,7 +191,28 @@ JL_DLLEXPORT void JL_NORETURN jl_capability_error(const char *op)
     // The exception is constructed from the operation name alone so that the
     // trap is a deterministic function of the operation attempted, keeping
     // even violating programs `:consistent`.
-    jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)jl_symbol(op)));
+    jl_task_t *ct = jl_current_task;
+    jl_sym_t *opsym = jl_symbol(op);
+    assert(ct->rcjulia);
+    // Recording the trap on the task is what makes it uncatchable inside the
+    // mode: the interpreter resumes no handler while it is set, and
+    // `Core._rcjulia_call` throws it even if the exception itself got lost.
+    if (ct->rc_trap == NULL)
+        ct->rc_trap = opsym;
+    jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)opsym));
+}
+
+// Whether the exception being unwound must not be handled by code running under
+// RCJulia mode, because the unrestricted execution of the same program would not
+// (or not reproducibly) have thrown it there: the traps of the mode, and the
+// conditions of the machine rather than of the program. The latter are recognized by their
+// exceptions, which are singletons, so this includes one that the program throws itself.
+int jl_rc_uncatchable(jl_task_t *ct)
+{
+    if (ct->rc_trap != NULL)
+        return 1;
+    jl_value_t *e = jl_current_exception(ct);
+    return e == jl_stackovf_exception || e == jl_memory_exception || e == jl_interrupt_exception;
 }
 
 
