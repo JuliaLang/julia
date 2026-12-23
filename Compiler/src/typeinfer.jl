@@ -2529,6 +2529,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     push!(workqueue, ci)
     codeinsts, srcs, deferred = Any[], Any[], Any[]
     eager = IdSet{Any}()
+    stubbed = Any[] # what `eager` code from the code cache calls through a trampoline
     # Compile along with `ci` only the code likely to run when it does; a callee called only
     # where it might not run is compiled the first time it is called. Also when generating
     # a package image: what goes into it is decided by what was inferred, not by what the
@@ -2537,8 +2538,17 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
-        ci_has_invoke(callee) && continue
         isinspected(workqueue, callee) && continue
+        if ci_has_invoke(callee)
+            # code from the code cache is linked along with other code, which may have left
+            # its callees to be compiled when first called
+            if callee in eager
+                markinspected!(workqueue, callee)
+                r = ccall(:jl_codecache_link_record, Any, (Any,), callee)
+                r isa LinkRecord && push_linked!(workqueue, eager, stubbed, r, true)
+            end
+            continue
+        end
         if !has_valid_abi_sparams(get_ci_mi(callee))
             markinspected!(workqueue, callee)
             continue
@@ -2546,6 +2556,15 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp)::UInt)::CodeInstance
             if cached !== callee
                 markinspected!(workqueue, callee)
+                continue
+            end
+        end
+        # an earlier session may have left its object in the code cache
+        load_linked_code!(interp, callee)
+        let r = ccall(:jl_add_codeinst_from_cache, Any, (Any,), callee)
+            if r isa LinkRecord
+                markinspected!(workqueue, callee)
+                push_linked!(workqueue, eager, stubbed, r, callee in eager)
                 continue
             end
         end
@@ -2601,6 +2620,12 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     for callee in codeinsts
         ccall(:jl_drop_deferred_source, Cint, (Any,), callee)
     end
+    for callee in stubbed
+        # no code refers to it directly, so the JIT would only finish it when first called
+        cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(interp))::CodeInstance
+        ccall(:jl_compile_codeinst, Cint, (Any,), cached)
+        ccall(:jl_jit_link_deferred_stubs, Cvoid, (Any,), callee)
+    end
     keep_deferred_sources!(codegen, deferred)
     return ci
 end
@@ -2634,9 +2659,56 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
     end
 end
 
+# The JIT's record of how it linked a batch of code
+const LinkRecord = SimpleVector
+link_defines(r::LinkRecord) = r[2]::Vector{Any} # the code in the batch
+link_calls(r::LinkRecord) = r[3]::Vector{Any}   # the code it calls directly
+link_refs(r::LinkRecord) = r[4]::Vector{Any}    # other values, and code to compile when first called
+
+# Queue what linked code calls, and if `iseager` also what it left to be compiled when first called
+function push_linked!(workqueue::CompilationQueue, eager::IdSet{Any}, stubbed::Vector{Any},
+                      r::LinkRecord, iseager::Bool)
+    for x in link_calls(r)
+        x isa CodeInstance || continue
+        iseager && push!(eager, x)
+        push!(workqueue, x)
+    end
+    iseager || return
+    for x in link_refs(r)
+        x isa CodeInstance || continue
+        push!(eager, x)
+        push!(stubbed, x)
+        push!(workqueue, x)
+    end
+end
+
+# Load the saved code that `ci` was linked to when an earlier session compiled it
+function load_linked_code!(interp::AbstractInterpreter, ci::CodeInstance)
+    # a record is only used for code from an image
+    ccall(:jl_object_in_image, UInt8, (Any,), ci) == 0 && return
+    r = ccall(:jl_codecache_link_record, Any, (Any,), ci)
+    if r === nothing
+        ci.owner === nothing && load_saved(get_ci_mi(ci), true) || return
+        r = ccall(:jl_codecache_link_record, Any, (Any,), ci)
+        r === nothing && return
+    end
+    r = r::LinkRecord
+    cache = code_cache(interp)
+    for list in (link_defines(r), link_calls(r), link_refs(r)), x in list
+        x isa CodeInstance && get(cache, get_ci_mi(x), nothing)
+    end
+    nothing
+end
+
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
     mi2 = ccall(:jl_normalize_to_compilable_mi, Any, (Any,), mi)::MethodInstance
-    ci = typeinf_ext(interp, mi2, source_mode)
+    # code loaded from the code cache may have an object, which then needs no source
+    ci = source_mode == SOURCE_MODE_ABI ? find_typeinf_cached_ci(interp, mi2,
+        WorldRange(get_inference_world(interp)), SOURCE_MODE_NOT_REQUIRED) : nothing
+    if !(ci isa CodeInstance && !ci_has_invoke(ci) && ci.owner === nothing &&
+         !ci_meets_requirement(interp, ci, source_mode))
+        ci = typeinf_ext(interp, mi2, source_mode)
+    end
     ci = add_codeinsts_to_jit!(interp, ci, source_mode)
     return ci
 end

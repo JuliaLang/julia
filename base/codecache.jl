@@ -10,7 +10,7 @@ module CodeCache
 
 using ..Base: IdSet, loaded_modules_order, module_build_id
 using Core: CodeInfo, CodeInstance, MethodInstance, DebugInfo, SimpleVector
-using ..Compiler: InferenceRun, NUM_IR_FLAGS, frozen, _uncompressed_ir
+using ..Compiler: InferenceRun, LinkRecord, NUM_IR_FLAGS, frozen, link_defines, link_calls, link_refs, _uncompressed_ir
 using ..Compiler.ReinferUtils: anygr, binding_changed_since_require_world
 
 struct SavedImage
@@ -24,15 +24,20 @@ end
 mutable struct Session
     const owner::Module        # owns what this session saves
     const inferred::Vector{Any}
-    nsaved::Int                # how much of `inferred` there was at the last save
+    # How each batch of code this session compiled was linked, so that a later session can link
+    # its object without emitting it. An image keeps those of its code in `stash`.
+    link_records::Vector{Any}
+    const earlier_link_records::Vector{Any} # those up to the last save
+    nsaved::Int                # how much of `inferred` there was then
     const saved::Vector{SavedImage}
     const dropped::Set{UInt64} # signatures of code this session didn't save, as it was too little
     # the images in the database that need a module that is not loaded
     const waiting::Vector{SavedImage}
     # Images that would all load at start, as they need no package, or that run package code.
-    # Each is loaded once inference asks for its code.
+    # Each is loaded once inference or the JIT asks for its code.
     const on_demand::Dict{UInt128,SavedImage}
-    const on_demand_for::Dict{UInt64,UInt128} # which of those has the code for a signature
+    # which of those has the code for a signature, or with `true`, a record of how to link it
+    const on_demand_for::Dict{Tuple{UInt64,Bool},UInt128}
     # the images this session loaded, which later ones can refer to, and those it couldn't
     const loaded::Vector{Module}
     const loaded_with_runs::Vector{Module} # those that had to run package code first
@@ -44,9 +49,9 @@ mutable struct Session
     # how much code this session had inferred when each of the loaded modules was loaded
     const inferred_at_load::Vector{Int}
     loading::Bool              # loading an image may need code that another one has
-    Session(owner::Module) = new(owner, Any[], 0, SavedImage[], Set{UInt64}(),
+    Session(owner::Module) = new(owner, Any[], Any[], Any[], 0, SavedImage[], Set{UInt64}(),
         SavedImage[], Dict{UInt128,SavedImage}(),
-        Dict{UInt64,UInt128}(), Module[], Module[], Set{UInt128}(),
+        Dict{Tuple{UInt64,Bool},UInt128}(), Module[], Module[], Set{UInt128}(),
         IdDict{SimpleVector,SimpleVector}(), 0, Int[], false)
 end
 const session = Ref{Union{Nothing,Session}}(nothing)
@@ -90,20 +95,22 @@ sig_keys(cis::Vector{Any}) = unique!(sort!(UInt64[sig_key((ci::CodeInstance).def
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
 
-# The signatures an image has code for, sorted. Its first word says if it loads on demand.
+# The signatures an image has code for, and those it has link records for, both sorted
 struct Signatures
     on_demand::Bool
     code::Vector{UInt64}
+    link_records::Vector{UInt64}
 end
 sigs_key(id::UInt128) = push!(bytes(UInt128[id]), 0x02)
 function read_sigs(id::UInt128)
     data = kvget(sigs_key(id))
     data === nothing && return nothing
     words = reinterpret(UInt64, data)
-    return Signatures(words[1] != 0, words[2:end])
+    n = Int(words[2])
+    return Signatures(words[1] != 0, words[3:n+2], words[n+3:end])
 end
 write_sigs(id::UInt128, s::Signatures) =
-    kvput(sigs_key(id), collect(reinterpret(UInt8, UInt64[s.on_demand; s.code])))
+    kvput(sigs_key(id), collect(reinterpret(UInt8, UInt64[s.on_demand; length(s.code); s.code; s.link_records])))
 
 function read_index(data::Union{Nothing,Vector{UInt8}} = kvget(index_key()))
     images = SavedImage[]
@@ -174,6 +181,7 @@ function start(async::Bool)
     session[] = s
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), s.inferred)
     ccall(:jl_start_live_image, Cvoid, (Any,), s.owner)
+    ccall(:jl_codecache_record, Cvoid, (Any,), s.link_records)
     ccall(:jl_set_saved_code_loader, Cvoid, (Any,), load_for)
     async || load_ready(s)
     atexit(save)
@@ -230,7 +238,10 @@ function load_next(s::Session, new::Union{Nothing,Vector{UInt128}})
         else
             s.on_demand[image.id] = image
             for k in sigs.code
-                s.on_demand_for[k] = image.id
+                s.on_demand_for[(k, false)] = image.id
+            end
+            for k in sigs.link_records
+                s.on_demand_for[(k, true)] = image.id
             end
         end
         return image.id
@@ -265,11 +276,12 @@ function timed_load(f)
     end
 end
 
-# Called when no code is cached for `mi`. Returns whether an image was loaded.
-function load_for(mi::MethodInstance)
+# Called when no code is cached for `mi`, or with `records`, when there is no record of how to
+# link it. Returns whether an image was loaded.
+function load_for(mi::MethodInstance, records::Bool)
     s = session[]::Session
     isempty(s.on_demand) && return false
-    key = sig_key(mi)
+    key = (sig_key(mi), records)
     # another thread that holds the lock may wait for this inference
     trylock(Base.require_lock) || return false
     try
@@ -303,11 +315,12 @@ function restore(s::Session, image::SavedImage)
     images, edges = (sv::SimpleVector)[1]::Vector{Any}, sv[3]::Vector{Any}
     m = images[end]::Module
     # a load from inference runs in an older world, where the module's globals don't exist yet
-    runs = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)[1]::Vector{Any}
+    records, runs = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)::Vector{Any}
     # not timed as loading, since inference would run this too
-    isempty(runs) || note_results(s)
+    isempty(runs::Vector{Any}) || note_results(s)
     all(run -> same_result(s, run), runs) || return false
     timed_load(() -> Base.ReinferUtils.insert_backedges_typeinf(edges))
+    ccall(:jl_codecache_add_link_records, Cvoid, (Any,), records)
     push!(s.loaded, m)
     isempty(runs) || push!(s.loaded_with_runs, m)
     return true
@@ -504,11 +517,14 @@ function can_save_note(@nospecialize(note), uses::Uses, notes::Notes)
         can_save(note.f, uses) && can_save_parts(note.args, uses) && can_save_parts(note.result, uses)
 end
 
-# What to run again before `cis` can be used
-function runs_to_check(cis::Vector{Any}, notes::Notes)
+# What to run again before `cis` can be used, or the code that `records` name
+function runs_to_check(cis::Vector{Any}, records::Vector{Any}, notes::Notes)
     runs = IdDict{SimpleVector,InferenceRun}()
     seen = IdSet{CodeInstance}()
     work = copy(cis)
+    for r in records, list in (link_defines(r), link_calls(r), link_refs(r))
+        append!(work, Iterators.filter(@nospecialize(x) -> x isa CodeInstance && !in_image(x), list))
+    end
     while !isempty(work)
         ci = pop!(work)::CodeInstance
         ci in seen && continue
@@ -651,6 +667,48 @@ function merge_small!(s::Session, inferred::Vector{Any}, groups::Vector{Pair{Use
     return groups
 end
 
+# The link records to save with each group. A record goes with the smallest group that can refer
+# to all it does. The code it refers to may be saved with other groups; a session that uses
+# the record finds that code in its cache.
+function attach_records(groups::Vector{Pair{Uses,Vector{Any}}}, records::Vector{Any})
+    group_of = IdDict{CodeInstance,Int}()
+    for (i, (_, cis)) in enumerate(groups), ci in cis
+        group_of[ci::CodeInstance] = i
+    end
+    attached = Vector{Any}[Any[] for _ in groups]
+    isempty(groups) && return attached
+    nimages = length(groups[1][1])
+    for r in records
+        r = r::LinkRecord
+        u = zeros(UInt8, nimages)
+        ok = true
+        for list in (link_defines(r), link_calls(r), link_refs(r)), x in list
+            if x isa CodeInstance && !in_image(x)
+                g = get(group_of, x, 0)
+                ok = g != 0
+                ok && (u .|= groups[g][1])
+            else
+                ok = can_save(x, u)
+            end
+            ok || break # out of both loops
+        end
+        ok || continue
+        # groups are sorted by the number of images they refer to
+        i = findfirst(g -> all(k -> u[k] <= g[1][k], eachindex(u)), groups)
+        i === nothing || push!(attached[i], r)
+    end
+    return attached
+end
+
+# The link records so far. The runtime adds later ones to another vector.
+function take_link_records!(s::Session)
+    added = s.link_records
+    s.link_records = Any[]
+    saving = ccall(:jl_saving_live_image, Cint, ()) != 0
+    ccall(:jl_codecache_record, Cvoid, (Any,), saving ? s.link_records : nothing)
+    return append!(s.earlier_link_records, added)
+end
+
 # Serialize the code in groups, each as the bytes of an image, the build ids it requires, and
 # its signatures. Holds the package loading lock, so that no image loads meanwhile. The runtime
 # suspends the other threads while it writes the images, and checks first that the code is
@@ -660,6 +718,7 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
     dropped_key = append!(index_key(), 0x01)
     earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
     dropped = UInt64[]
+    digest = ccall(:jl_codecache_env_digest, Any, ())
     (islocked(Base.require_lock) || !trylock(Base.require_lock)) && return images
     try
         notes = Notes(inferred)
@@ -667,9 +726,12 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
         merge_small!(s, inferred, groups, setdiff!(Set(earlier), s.dropped), dropped)
         setdiff!(dropped, s.dropped)
         union!(s.dropped, dropped)
+        attached = attach_records(groups, take_link_records!(s))
         required = Vector{Any}[Any[m for m in available(s) if in_image(m) && uses[image_index(m)] != 0]
                                for (uses, _) in groups]
-        work = Any[Core.svec(cis, mods, runs_to_check(cis, notes)) for ((_, cis), mods) in zip(groups, required)]
+        runs = Vector{Any}[runs_to_check(cis, records, notes) for ((_, cis), records) in zip(groups, attached)]
+        work = Any[Core.svec(cis, mods, isempty(records) ? records : pushfirst!(records, digest), rs)
+                   for ((_, cis), mods, records, rs) in zip(groups, required, attached, runs)]
         saved = ccall(:jl_save_live_images, Any, (Any, Any, Any, UInt64, UInt64), s.owner, work, stash, SUSPEND_TIMEOUT_NS, deadline)
         saved === nothing && return images
         for (i, data) in enumerate(saved::Vector{Any})
@@ -679,7 +741,10 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
             end
             # code that needs a package loads with it, unless that takes running package code
             on_demand = groups[i][1][end] != 0 || !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
-            push!(images, (data, UInt128[module_build_id(m) for m in required[i]], Signatures(on_demand, sig_keys(groups[i][2]))))
+            records = (work[i]::SimpleVector)[3]::Vector{Any} # empty if the group was saved without them
+            defined = Any[ci for r in records if on_demand && r isa LinkRecord for ci in link_defines(r)]
+            push!(images, (data, UInt128[module_build_id(m) for m in required[i]],
+                Signatures(on_demand, sig_keys(groups[i][2]), sig_keys(defined))))
         end
     finally
         unlock(Base.require_lock)
@@ -752,7 +817,7 @@ function save_session(s::Session, inferred::Vector{Any}, timeout::UInt64)
     unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
     deadline = time_ns() + timeout
     try
-        stash = Any[nothing] # what to run before an image is used
+        stash = Any[nothing, nothing] # the link records of an image, and the code to run first
         Core.declare_const(s.owner, :stash, stash)
         new = SavedImage[]
         sigs = Dict{UInt128,Union{Nothing,Signatures}}()

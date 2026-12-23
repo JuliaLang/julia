@@ -364,12 +364,15 @@ struct jl_linker_info_t {
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
+    bool relinkable = true;
 };
 
 struct jl_emitted_output_t {
     std::unique_ptr<LLVMContext> ctx;
     std::unique_ptr<Module> module;
     std::unique_ptr<jl_linker_info_t> linker_info;
+    // compiled by an earlier session; replaces the module
+    std::unique_ptr<MemoryBuffer> object;
 
     jl_emitted_output_t() JL_NOTSAFEPOINT = default;
     jl_emitted_output_t(jl_emitted_output_t &&) JL_NOTSAFEPOINT = default;
@@ -421,6 +424,8 @@ public:
     // The GOT entries of the trampolines for deferred calls (see emitDeferredStub), with the
     // callee and API each is for.
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, GlobalVariable *>, 0> deferred_gots;
+    // whether another session could link the object from the linker info alone
+    bool relinkable = true;
     // Imaging-mode coverage counter globals keyed by (interned filename, line),
     // and whether the location is user code. Insertion-ordered so the emitted
     // image coverage table is reproducible.
@@ -792,6 +797,11 @@ public:
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    // returns false, adding nothing, if a CodeInstance has code the JIT didn't make
+    bool addCachedOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    std::unique_ptr<MemoryBuffer> objCacheGetByKey(const ObjCache::Hash &Key) JL_NOTSAFEPOINT {
+        return OCache.getByKey(Key);
+    }
 
     // Methods mainly for the C API
     Error addExternalModule(orc::JITDylib &JD, orc::ThreadSafeModule TSM, bool ShouldOptimize = false) JL_NOTSAFEPOINT;

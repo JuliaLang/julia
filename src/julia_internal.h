@@ -1239,6 +1239,7 @@ extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
 extern _Atomic(jl_module_t*) jl_live_image_module JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_has_address(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_codecache_record(jl_value_t *records) JL_CANSAFEPOINT;
 int jl_safepoint_try_suspend_all_threads(uint64_t timeout) JL_CANSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;

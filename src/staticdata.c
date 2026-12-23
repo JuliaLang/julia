@@ -4839,11 +4839,12 @@ JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod)
     jl_atomic_store_release(&jl_live_image_module, mod);
 }
 
-// Stop keeping what this session infers, and its source.
+// Stop keeping what this session infers, its source, and how it was linked.
 JL_DLLEXPORT void jl_stop_live_image(void)
 {
     jl_set_newly_inferred(jl_nothing);
     jl_atomic_store_relaxed(&jl_live_image_module, NULL);
+    jl_codecache_record(jl_nothing);
 }
 
 JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT
@@ -4858,13 +4859,15 @@ JL_DLLEXPORT void jl_set_saved_code_loader(jl_value_t *f)
     jl_atomic_store_release(&saved_code_loader, f == jl_nothing ? NULL : f);
 }
 
-// Load the code that earlier sessions saved for `mi`. Returns whether anything was loaded.
-JL_DLLEXPORT int jl_load_saved_code(jl_method_instance_t *mi)
+// Load the code that earlier sessions saved for `mi`, or with `records`, how they linked it.
+// Returns whether anything was loaded.
+JL_DLLEXPORT int jl_load_saved_code(jl_method_instance_t *mi, int records)
 {
     jl_value_t *f = jl_atomic_load_acquire(&saved_code_loader);
     if (f == NULL)
         return 0;
-    return jl_apply_generic(f, (jl_value_t**)&mi, 1) == jl_true;
+    jl_value_t *args[2] = {(jl_value_t*)mi, records ? jl_true : jl_false};
+    return jl_apply_generic(f, args, 2) == jl_true;
 }
 
 static int data_has_address(const char *data, jl_datatype_t *t) JL_NOTSAFEPOINT
@@ -5049,9 +5052,10 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
     return code;
 }
 
-// Save each of `groups`, a `svec(cis, mods, runs)`, as an image, with the last one in `stash`,
-// which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the other threads
-// could not be suspended within `timeout` ns. Those not started by `deadline` give `nothing`.
+// Save each of `groups`, a `svec(cis, mods, records, runs)`, as an image, with the last two in
+// `stash`, which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the
+// other threads could not be suspended within `timeout` ns. A group that can only be saved
+// without its records has them emptied. Those not started by `deadline` give `nothing`.
 JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout, uint64_t deadline)
 {
     jl_array_t *saved = NULL;
@@ -5072,11 +5076,18 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
         jl_svec_t *group = (jl_svec_t*)jl_array_ptr_ref(groups, i);
         jl_array_t *cis = (jl_array_t*)jl_svecref(group, 0);
         jl_array_t *mods = (jl_array_t*)jl_svecref(group, 1);
-        jl_array_ptr_set(stash, 0, jl_svecref(group, 2));
+        jl_array_t *records = (jl_array_t*)jl_svecref(group, 2);
+        jl_array_ptr_set(stash, 0, records);
+        jl_array_ptr_set(stash, 1, jl_svecref(group, 3));
         image = save_live_image(mod, cis, mods);
+        if (jl_is_svec(image) && jl_array_nrows(records)) {
+            jl_array_del_end(records, jl_array_nrows(records));
+            image = save_live_image(mod, cis, mods);
+        }
         jl_array_ptr_set(saved, i, image);
     }
     jl_array_ptr_set(stash, 0, jl_nothing);
+    jl_array_ptr_set(stash, 1, jl_nothing);
     jl_safepoint_resume_all_threads(jl_current_task);
     JL_GC_POP();
     return (jl_value_t*)saved;

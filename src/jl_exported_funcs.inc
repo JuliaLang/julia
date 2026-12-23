@@ -556,6 +556,11 @@
     YY(jl_objcache_kv_put_sync) \
     YY(jl_objcache_kv_atime) \
     YY(jl_objcache_kv_enabled) \
+    YY(jl_codecache_record) \
+    YY(jl_codecache_env_digest) \
+    YY(jl_codecache_add_link_records) \
+    YY(jl_add_codeinst_from_cache) \
+    YY(jl_codecache_link_record) \
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \
     YY(jl_create_native) \
