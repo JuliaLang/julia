@@ -455,17 +455,14 @@ JL_DLLEXPORT jl_binding_partition_t *jl_maybe_reresolve_implicit(jl_binding_t *b
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, new_max_world+1, 0);
         int resolution_unchanged = bpart->restriction == resolution.binding_or_const && jl_binding_kind(bpart) == resolution.ultimate_kind &&
                                    (bpart->kind & DEPWARN_FLAGS) == resolution.deprecation_flags;
-        size_t bpart_min_world = jl_atomic_load_relaxed(&bpart->min_world);
-        if (resolution.min_world == bpart_min_world) {
-            // The resolution has the same world bounds - it must be unchanged
-            assert(resolution_unchanged);
-            return bpart;
-        } else if (resolution_unchanged) {
+        if (resolution_unchanged) {
             // If the resolution is unchanged, we can still keep the bpart
-            assert(resolution.min_world > bpart_min_world);
+            assert(resolution.min_world >= jl_atomic_load_relaxed(&bpart->min_world));
             return bpart;
         }
         assert(resolution.min_world == new_max_world+1 && "Missed an invalidation or bad resolution bounds");
+        // Another change in the same world can already have replaced the partition, for example if one `export` has
+        // several names. That was not visible yet, so this leaves `bpart` without any worlds.
         size_t expected_max_world = ~(size_t)0;
         if (jl_atomic_cmpswap(&bpart->max_world, &expected_max_world, new_max_world))
         {

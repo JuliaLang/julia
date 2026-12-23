@@ -1168,7 +1168,6 @@ JL_DLLEXPORT double jl_gc_page_utilization_stats[JL_GC_N_MAX_POOLS];
 typedef struct {
     size_t n_freed_objs[JL_GC_N_POOLS];
     size_t n_pages_allocd[JL_GC_N_POOLS];
-    int64_t freed;
     size_t pool_live_bytes;
     // swept pages without free cells, most recently swept first
     jl_gc_pagemeta_t *full;
@@ -1225,7 +1224,6 @@ static void gc_sweep_flush(gc_sweep_acc_t *acc) JL_NOTSAFEPOINT
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes) + acc->pool_live_bytes);
-    jl_atomic_fetch_add_relaxed((_Atomic(int64_t) *)&gc_num.freed, acc->freed);
 }
 
 STATIC_INLINE void gc_reset_fragmentation_data_for_size_classes(void) JL_NOTSAFEPOINT
@@ -1377,7 +1375,6 @@ static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, gc_
     if (gc_page_data((char*)p->newpages - 1) == data) {
         lim_newpages = (char*)p->newpages;
     }
-    size_t old_nfree = pg->nfree;
     size_t nfree;
     // avoid loading a global variable in the hot path
     int page_profile_enabled = gc_page_profile_is_enabled();
@@ -1462,8 +1459,7 @@ done:
     gc_page_profile_write_to_file(s);
     if (GC_TIME_ENABLED)
         gc_time_count_page(freedall, pg_skpd);
-    acc->pool_live_bytes += GC_PAGE_SZ - GC_PAGE_OFFSET - nfree * osize;
-    acc->freed += ((int64_t)nfree - (int64_t)old_nfree) * osize;
+    acc->pool_live_bytes += ((GC_PAGE_SZ - GC_PAGE_OFFSET) / osize - nfree) * osize;
 }
 
 // the actual sweeping over all allocated pages in a memory pool
@@ -1649,22 +1645,6 @@ JL_DLLEXPORT void jl_gc_sweep_stack_pools_and_mtarraylist_buffers(jl_ptls_t ptls
 void jl_gc_notify_task_resume(jl_task_t *task) JL_NOTSAFEPOINT
 {
     // do nothing
-}
-
-static void gc_pool_sync_nfree(jl_gc_pagemeta_t *pg, jl_taggedvalue_t *last) JL_NOTSAFEPOINT
-{
-    assert(pg->fl_begin_offset != UINT16_MAX);
-    char *cur_pg = gc_page_data(last);
-    // Fast path for page that has no allocation
-    jl_taggedvalue_t *fl_beg = (jl_taggedvalue_t*)(cur_pg + pg->fl_begin_offset);
-    if (last == fl_beg)
-        return;
-    int nfree = 0;
-    do {
-        nfree++;
-        last = last->next;
-    } while (gc_page_data(last) == cur_pg);
-    pg->nfree = nfree;
 }
 
 // pre-scan pages to check whether there are enough pages so that's worth parallelizing
@@ -1902,13 +1882,14 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         if (ptls2 == NULL) {
             continue;
         }
-        jl_atomic_store_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes, 0);
+        // what the sweep adds back is still live, the rest was freed
+        gc_num.freed += jl_atomic_exchange_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes, 0);
         for (int i = 0; i < JL_GC_N_POOLS; i++) {
             jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
             jl_taggedvalue_t *last = p->freelist;
             if (last != NULL) {
                 jl_gc_pagemeta_t *pg = jl_assume(page_metadata_unsafe(last));
-                gc_pool_sync_nfree(pg, last);
+                // the sweep of the page counts its free cells again
                 pg->has_young = 1;
             }
             p->freelist = NULL;
@@ -1937,6 +1918,7 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
         gc_sweep_pool_parallel(ptls);
         gc_sweep_wait_for_all_pages();
+        gc_num.freed -= jl_gc_pool_live_bytes();
 
         // reset half-pages pointers
         for (int t_i = 0; t_i < n_threads; t_i++) {
