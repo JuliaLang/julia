@@ -3979,8 +3979,9 @@ static jl_cgval_t emit_globalref_partition(jl_codectx_t &ctx, jl_binding_partiti
         return mark_julia_type(ctx, v, true, jl_any_type);
     }
     if (!jl_bkind_is_some_global(kind)) {
-        // A constant (or, with a NULL restriction, a guard or undefined constant).
-        jl_value_t *constval = bpart->restriction;
+        // A constant (or, with a NULL restriction, a guard or undefined constant). The restriction
+        // of a cyclic import is not its value, since it has none.
+        jl_value_t *constval = jl_bkind_is_some_cyclic_import(kind) ? nullptr : bpart->restriction;
         if (!constval) {
             undef_var_error_ifnot(ctx, ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0), name, (jl_value_t*)mod);
             return jl_cgval_t();

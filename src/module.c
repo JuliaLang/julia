@@ -717,7 +717,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
                 check_safe_newbinding(b->globalref->mod, b->globalref->name);
                 check_precompile_const_redefinition(b);
             }
-        } else if (jl_bkind_is_some_explicit_import(kind)) {
+        } else if (jl_bkind_is_some_explicit_import(kind) || jl_bkind_is_some_cyclic_import(kind)) {
             jl_errorf("cannot declare %s.%s constant; it was already declared as an import",
                       jl_symbol_name(mod->name), jl_symbol_name(var));
         } else if (kind == PARTITION_KIND_GLOBAL) {
@@ -1047,7 +1047,7 @@ static jl_value_t *binding_leaf_value(jl_binding_t *b, jl_binding_partition_t *b
 {
     enum jl_partition_kind kind = jl_binding_kind(bpart);
     assert(!jl_bkind_is_some_binding_import(kind));
-    if (jl_bkind_is_some_guard(kind))
+    if (jl_bkind_is_some_guard(kind) || jl_bkind_is_some_cyclic_import(kind))
         return NULL;
     if (jl_bkind_is_some_constant(kind)) {
         if (__unlikely(kind == PARTITION_KIND_BACKDATED_CONST))
@@ -1077,7 +1077,7 @@ static int binding_leaf_boundp(jl_binding_t *b, jl_binding_partition_t *bpart) J
         // N.B.: No backdated admonition for isdefined
         return 1;
     }
-    // A guard, or a `const` declared without a value.
+    // A guard, a `const` declared without a value, or a cyclic import.
     return 0;
 }
 
@@ -1233,7 +1233,7 @@ static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
 {
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_explicit_import(kind) || kind == PARTITION_KIND_IMPLICIT_GLOBAL) {
+    if (jl_bkind_is_some_binding_import(kind) || jl_bkind_is_some_cyclic_import(kind)) {
         return ((jl_binding_t*)bpart->restriction)->globalref->mod;
     }
     if (kind == PARTITION_KIND_IMPLICIT_CONST) {
@@ -1324,7 +1324,7 @@ JL_DLLEXPORT jl_value_t *jl_get_binding_type(jl_module_t *m, jl_sym_t *var)
         return jl_nothing;
     jl_walk_binding_inplace(&b, &bpart, jl_current_task->world_age);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
-    if (jl_bkind_is_some_guard(kind) || kind == PARTITION_KIND_DECLARED)
+    if (jl_bkind_is_some_guard(kind) || kind == PARTITION_KIND_DECLARED || jl_bkind_is_some_cyclic_import(kind))
         return jl_nothing;
     if (jl_bkind_is_some_constant(kind)) {
         // TODO: We would like to return the type of the constant, but
@@ -1513,7 +1513,8 @@ static void jl_import_warnings(jl_module_t *to, jl_module_t *from, jl_sym_t *asn
     jl_binding_partition_t *ownerbpart = bpart;
     jl_walk_binding_inplace(&ownerb, &ownerbpart, world);
 
-    if (jl_bkind_is_some_guard(jl_binding_kind(ownerbpart))) {
+    enum jl_partition_kind ownerkind = jl_binding_kind(ownerbpart);
+    if (jl_bkind_is_some_guard(ownerkind) || jl_bkind_is_some_cyclic_import(ownerkind)) {
         jl_printf(JL_STDERR,
                   "WARNING: Imported binding %s.%s was undeclared at import time during import to %s.\n",
                   jl_symbol_name(from->name), jl_symbol_name(s),
@@ -1534,8 +1535,20 @@ static int jl_is_imported_from(jl_binding_t *b, jl_binding_partition_t *bpart, j
     return 1;
 }
 
+// Whether `b`, with partition `bpart` in `world`, is part of a cycle of imports.
+static int jl_is_in_import_cycle(jl_binding_t *b, jl_binding_partition_t *bpart, size_t world) JL_CANSAFEPOINT
+{
+    jl_binding_t *leaf = b;
+    jl_walk_binding_inplace(&leaf, &bpart, world);
+    if (!jl_bkind_is_some_cyclic_import(jl_binding_kind(bpart)))
+        return 0;
+    // `b` may also just be imported from a binding that is part of a cycle
+    jl_binding_t *source = (jl_binding_t*)bpart->restriction;
+    return jl_is_imported_from(source, jl_get_binding_partition(source, world), b, world);
+}
+
 // NOTE: we use explici since explicit is a C++ keyword
-JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici)
+JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici, size_t flags)
 {
     check_safe_import_from(from);
     jl_binding_t *b = jl_get_binding(from, s);
@@ -1564,35 +1577,37 @@ JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t 
 
     jl_binding_partition_t *btopart = jl_get_binding_partition(bto, new_world);
     enum jl_partition_kind btokind = jl_binding_kind(btopart);
-    // If `from` gets the binding from `to` in the first place, this imports it on top of itself.
-    // That is harmless, but `b` must not become the source of `bto`, since following a cycle of
-    // imports would never end.
-    int is_cycle = jl_is_imported_from(b, bpart, bto, new_world);
-    if (jl_bkind_is_some_implicit(btokind)) {
-        if (!is_cycle) {
-            jl_binding_partition_t *new_bpart = jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, (explici != 0) ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT, new_world);
+    if (jl_bkind_is_some_implicit(btokind) ||
+        ((jl_bkind_is_some_explicit_import(btokind) || jl_bkind_is_some_cyclic_import(btokind)) &&
+         (eq_bindings(bpart, bto, new_world) || jl_is_in_import_cycle(bto, btopart, new_world)))) {
+        // If this is already imported explicitly, the latest import determines the source. It can
+        // turn _EXPLICIT into _IMPORTED, but not the other way around.
+        int imported = explici != 0 || btokind == PARTITION_KIND_IMPORTED || btokind == PARTITION_KIND_CYCLIC_IMPORTED;
+        enum jl_partition_kind new_kind = imported ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT;
+        int leads_back = jl_is_imported_from(b, bpart, bto, new_world);
+        if (leads_back && !(flags & JL_MODULE_IMPORT_ALLOW_CYCLE) && jl_bkind_is_some_explicit_import(btokind) &&
+            !jl_is_in_import_cycle(bto, btopart, new_world)) {
+            // `from` got it from here, for example because it is a submodule that adds methods to it. So this
+            // refers to what is already imported. Keep the source of that, since `b` would not have one otherwise.
+            b = (jl_binding_t*)btopart->restriction;
+        }
+        else if (leads_back) {
+            new_kind = imported ? PARTITION_KIND_CYCLIC_IMPORTED : PARTITION_KIND_CYCLIC_EXPLICIT;
+            jl_printf(JL_STDERR,
+                      "WARNING: import of %s.%s into %s forms a cycle, since it is itself imported from %s.%s, which is now undefined.\n",
+                      jl_symbol_name(from->name), jl_symbol_name(s),
+                      jl_symbol_name(to->name),
+                      jl_symbol_name(to->name), jl_symbol_name(asname));
+        }
+        if (new_kind != btokind || (jl_value_t*)b != btopart->restriction) {
+            jl_binding_partition_t *new_bpart = jl_replace_binding_locked(bto, btopart, (jl_value_t*)b, new_kind, new_world);
             if (jl_atomic_load_relaxed(&new_bpart->max_world) == ~(size_t)0)
                 jl_add_binding_backedge(b, (jl_value_t*)bto);
             jl_atomic_store_release(&jl_world_counter, new_world);
         }
     }
-    else {
-        if (eq_bindings(bpart, bto, new_world)) {
-            // If this is already imported, the latest import determines the source. It can also
-            // upgrade _EXPLICIT to _IMPORTED, but not the other way around.
-            if (jl_bkind_is_some_explicit_import(btokind)) {
-                jl_value_t *source = is_cycle ? btopart->restriction : (jl_value_t*)b;
-                enum jl_partition_kind new_kind = (explici != 0) ? PARTITION_KIND_IMPORTED : btokind;
-                int new_source = source != btopart->restriction;
-                if (new_source || new_kind != btokind) {
-                    jl_replace_binding_locked(bto, btopart, source, new_kind, new_world);
-                    if (new_source)
-                        jl_add_binding_backedge(b, (jl_value_t*)bto);
-                    jl_atomic_store_release(&jl_world_counter, new_world);
-                }
-            }
-        }
-        else if (jl_bkind_is_some_import(btokind)) {
+    else if (!eq_bindings(bpart, bto, new_world)) {
+        if (jl_bkind_is_some_import(btokind)) {
             // already imported from somewhere else
             jl_printf(JL_STDERR,
                         "WARNING: ignoring conflicting import of %s.%s into %s\n",
@@ -2044,6 +2059,43 @@ JL_DLLEXPORT jl_value_t *jl_binding_primordial_const(jl_binding_t *b)
     return bpart->restriction;
 }
 
+// End `old_bpart`, the latest partition of `b`, and put `new_bpart` in front of it.
+static void jl_push_binding_partition(jl_binding_t *b, jl_binding_partition_t *old_bpart,
+    jl_binding_partition_t *new_bpart, size_t new_world) JL_CANSAFEPOINT
+{
+    jl_atomic_store_release(&old_bpart->max_world, new_world-1);
+    jl_gc_write_atomic(new_bpart, new_bpart->next, jl_binding_partition_t, old_bpart, relaxed);
+
+    if ((jl_bpart_is_exported(old_bpart->kind) || jl_bpart_is_exported(new_bpart->kind)) && jl_require_world != ~(size_t)0) {
+        jl_atomic_store_release(&b->globalref->mod->export_set_changed_since_require_world, 1);
+    }
+
+    jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, new_bpart, release);
+}
+
+// Called during invalidation for an import from `b->partitions->restriction` that was cyclic, after
+// one of the imports it leads to was replaced in `new_max_world+1`. If they no longer lead back to
+// `b`, make it a regular import. Returns the latest partition.
+JL_DLLEXPORT jl_binding_partition_t *jl_resolve_import_cycle(jl_binding_t *b, size_t new_max_world)
+{
+    size_t new_world = new_max_world + 1;
+    jl_binding_partition_t *old_bpart = jl_atomic_load_relaxed(&b->partitions);
+    enum jl_partition_kind kind = jl_binding_kind(old_bpart);
+    assert(jl_bkind_is_some_cyclic_import(kind));
+    jl_binding_t *source = (jl_binding_t*)old_bpart->restriction;
+    if (jl_is_imported_from(source, jl_get_binding_partition(source, new_world), b, new_world))
+        return old_bpart;
+    kind = kind == PARTITION_KIND_CYCLIC_IMPORTED ? PARTITION_KIND_IMPORTED : PARTITION_KIND_EXPLICIT;
+    jl_binding_partition_t *new_bpart = new_binding_partition(b);
+    JL_GC_PUSH1(&new_bpart);
+    jl_atomic_store_relaxed(&new_bpart->min_world, new_world);
+    new_bpart->kind = (size_t)kind | jl_carried_binding_flags(old_bpart);
+    jl_gc_write_fresh(new_bpart, new_bpart->restriction, jl_value_t, (jl_value_t*)source);
+    jl_push_binding_partition(b, old_bpart, new_bpart, new_world);
+    JL_GC_POP();
+    return new_bpart;
+}
+
 JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked(jl_binding_t *b,
     jl_binding_partition_t *old_bpart, jl_value_t *restriction_val, enum jl_partition_kind kind, size_t new_world)
 {
@@ -2106,14 +2158,7 @@ JL_DLLEXPORT jl_binding_partition_t *jl_replace_binding_locked2(jl_binding_t *b,
         new_bpart->kind = kind;
         jl_gc_write_fresh(new_bpart, new_bpart->restriction, jl_value_t, restriction_val);
     }
-    jl_atomic_store_release(&old_bpart->max_world, new_world-1);
-    jl_gc_write_atomic(new_bpart, new_bpart->next, jl_binding_partition_t, old_bpart, relaxed);
-
-    if ((jl_bpart_is_exported(old_bpart->kind) || jl_bpart_is_exported(kind)) && jl_require_world != ~(size_t)0) {
-        jl_atomic_store_release(&b->globalref->mod->export_set_changed_since_require_world, 1);
-    }
-
-    jl_gc_write_atomic(b, b->partitions, jl_binding_partition_t, new_bpart, release);
+    jl_push_binding_partition(b, old_bpart, new_bpart, new_world);
     JL_GC_POP();
 
     if (jl_typeinf_world != 1) {
@@ -2477,8 +2522,8 @@ static void append_module_names(jl_array_t* a, jl_module_t *m, int all, int impo
             enum jl_partition_kind kind = jl_binding_kind(bpart);
             if (!(jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP) &&
                 !jl_bpart_is_exported(bpart->kind) &&
-                !(imported && (kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPORTED)) &&
-                !(usings && kind == PARTITION_KIND_EXPLICIT) &&
+                !(imported && (kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPORTED || kind == PARTITION_KIND_CYCLIC_IMPORTED)) &&
+                !(usings && (kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_CYCLIC_EXPLICIT)) &&
                 !((kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_CONST || kind == PARTITION_KIND_DECLARED) && (all || main_public)))
                 continue;
             if (!all && ((bpart->kind & PARTITION_FLAG_DEPRECATED) || hidden))

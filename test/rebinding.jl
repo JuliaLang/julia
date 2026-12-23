@@ -1271,34 +1271,168 @@ module InvalidateReplacedImports
     @test !isdefined(E, :y)
 end
 
-# Importing a binding on top of itself by way of another module is harmless, and must not make
-# the imports a cycle.
+# An explicit import from a binding that is itself imported from the destination leaves nothing
+# that either could refer to, so both are undefined until one of the imports changes
 module ImportCycle
+    Core.set_edition(@__MODULE__, (1, 14)) # also applies to the modules in here
     using Test
-    module Source; a = 1; end
+    using Base: binding_kind, PARTITION_KIND_EXPLICIT as EXPLICIT, PARTITION_KIND_IMPORTED as IMPORTED,
+        PARTITION_KIND_CYCLIC_EXPLICIT as CYCLIC_EXPLICIT, PARTITION_KIND_CYCLIC_IMPORTED as CYCLIC_IMPORTED
+    module Source; export a; const a = 1; end
     module Undeclared
         module Inner; import ..Undeclared: x; end
         import .Inner: x
-    end
-    module Upgraded
-        using ..Source: a
-        module Inner; import ..Upgraded: a; end
-        import .Inner: a
     end
     module Longer
         module Inner1; import ..Longer: x; end
         module Inner2; using ..Inner1: x as y; end
         using .Inner2: y as x
     end
-    f_undeclared() = Undeclared.x
-    @test_throws UndefVarError(:x, Undeclared) f_undeclared()
-    @test_throws UndefVarError(:x, Undeclared.Inner) Undeclared.Inner.x
-    Core.eval(Undeclared, :(x = 1))
-    @test f_undeclared() === Undeclared.Inner.x === 1
-    Core.eval(Longer, :(const x = 2))
-    @test Longer.x === Longer.Inner1.x === Longer.Inner2.y === 2
-    @test Upgraded.a === Upgraded.Inner.a === 1
-    @test Base.binding_kind(Upgraded, :a) == Base.PARTITION_KIND_IMPORTED
+    # The latest import determines the source, also if that creates a cycle
+    module FromUsing; using ..Source: a; module Inner; import ..FromUsing: a; end; end
+    module FromImport; import ..Source: a; module Inner; import ..FromImport: a; end; end
+    module FromImplicit; using ..Source; module Inner; import ..FromImplicit: a; end; end
+    module Outside; import ..FromUsing: a; end # not part of the cycle
+    getters = (() -> FromUsing.a, () -> FromUsing.Inner.a, () -> Outside.a, () -> FromImport.a,
+               () -> FromImport.Inner.a, () -> FromImplicit.a, () -> FromImplicit.Inner.a)
+    values() = map(g -> try g() catch err; err isa UndefVarError ? nothing : rethrow() end, getters)
+    @test values() === (1, 1, 1, 1, 1, 1, 1)
+    @test_warn "forms a cycle" Core.eval(FromUsing, :(using .Inner: a))
+    @test_warn "forms a cycle" Core.eval(FromImport, :(using .Inner: a))
+    @test_warn "forms a cycle" Core.eval(FromImplicit, :(import .Inner: a))
+    @test values() === (nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+    kinds() = map(m -> binding_kind(m, :a), (FromUsing, FromImport, FromImplicit))
+    @test kinds() == (CYCLIC_EXPLICIT, CYCLIC_IMPORTED, CYCLIC_IMPORTED)
+    @test binding_kind(Undeclared, :x) == CYCLIC_IMPORTED
+    @test binding_kind(Longer, :x) == CYCLIC_EXPLICIT
+    @test !isdefinedglobal(Undeclared, :x) && !isdefinedglobal(Undeclared.Inner, :x)
+    @test_throws UndefVarError(:x, Undeclared) Undeclared.x
+    @test_throws UndefVarError(:y, Longer.Inner2) Longer.Inner2.y
+
+    # It is still an explicit import
+    @test_throws "already declared as an import" Core.eval(Undeclared, :(const x = 1))
+    @test_throws "cannot assign a value to imported variable" Core.eval(Undeclared, :(x = 1))
+    @test_throws "invalid method definition" Core.eval(Undeclared, :(x() = 1))
+    @test :x in names(Undeclared; imported=true) && !(:x in names(Undeclared))
+    @test :x in names(Longer; usings=true)
+    @test Core.get_binding_type(Undeclared, :x) === Any
+    @test occursin("explicit `import` from $(Undeclared.Inner).x, which forms a cycle",
+                   sprint(show, Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(Undeclared, :x))))
+    @test occursin("imported from `$(Undeclared.Inner).x`, which is itself imported from here",
+                   sprint(Base.UndefVarError_hint, try Undeclared.x catch err; err end))
+
+    # Repeating the import changes nothing
+    world = Base.get_world_counter()
+    @test_warn "forms a cycle" Core.eval(FromUsing, :(using .Inner: a))
+    @test Base.get_world_counter() == world
+    # `Outside` might get a value from `FromUsing` later, so this import conflicts
+    @test_warn "ignoring conflicting import" Core.eval(Outside, :(import ..Source: a))
+
+    # Any of the imports in a cycle can be replaced, after which the others apply
+    Base.delete_binding(FromUsing.Inner, :a)
+    @test kinds()[1] == EXPLICIT
+    @test values()[1:3] === (nothing, nothing, nothing)
+    Core.eval(FromUsing.Inner, :(const a = 2))
+    Core.eval(FromImport.Inner, :(import ...Source: a))
+    Core.eval(FromImplicit, :(using ..Source: a))
+    @test values() === (2, 2, 2, 1, 1, 1, 1)
+    @test kinds() == (EXPLICIT, IMPORTED, IMPORTED)
+    Base.delete_binding(Longer.Inner1, :x)
+    Core.eval(Longer.Inner1, :(const x = 3))
+    @test Longer.x === Longer.Inner2.y === Longer.Inner1.x === 3
+    @test binding_kind(Longer, :x) == EXPLICIT
+    # ... and it can become a cycle again, in another place
+    Base.delete_binding(Longer.Inner1, :x)
+    @test_warn "forms a cycle" Core.eval(Longer.Inner1, :(import ..Longer: x))
+    @test binding_kind(Longer.Inner1, :x) == CYCLIC_IMPORTED && binding_kind(Longer, :x) == EXPLICIT
+    @test !isdefinedglobal(Longer, :x)
+
+    # A binding that is imported from the same source twice, with another import in between
+    module Twice
+        module Inner; import ..Twice: a; end
+        module Other; import ..Inner: a; end
+    end
+    Core.eval(Twice, :(import .Inner: a))
+    Core.eval(Twice.Other, :(import ..Inner: a))
+    Core.eval(Twice, :(import ..Source: a))
+    Core.eval(Twice, :(import .Inner: a))
+    @test binding_kind(Twice, :a) == CYCLIC_IMPORTED
+    Core.eval(Twice.Inner, :(import ...Source: a))
+    @test Twice.a === Twice.Inner.a === Twice.Other.a === 1
+    @test binding_kind(Twice, :a) == IMPORTED
+
+    # `using` a module that exports such a binding does not provide it, until it has a value
+    module Exporter; export a; module Inner; import ..Exporter: a; end; import .Inner: a; end
+    module User; using ..Exporter, ..Source; end
+    @test User.a === 1
+    Base.delete_binding(Exporter.Inner, :a)
+    Core.eval(Exporter.Inner, :(const a = 4))
+    @test Exporter.a === 4
+    @test_throws UndefVarError User.a # ambiguous
+
+    # Importing a binding that the destination defines itself does not involve a cycle
+    module Owner; const a = 1; module Inner; import ..Owner: a; end; import .Inner: a; end
+    @test Owner.a === Owner.Inner.a === 1
+    @test binding_kind(Owner, :a) == Base.PARTITION_KIND_CONST
+end
+
+# In edition 1.13, a binding that already has a source keeps it if it is imported back from somewhere
+# that got it from here, such as a submodule that adds methods to it
+module ImportBack
+    Core.set_edition(@__MODULE__, (1, 13)) # also applies to the modules in here
+    using Test
+    using Base: binding_kind, PARTITION_KIND_EXPLICIT as EXPLICIT, PARTITION_KIND_IMPORTED as IMPORTED
+    module Source; f() = 1; end
+    module ImportImport; import ..Source: f; module Inner; import ..ImportImport: f; f(::Int) = 2; end; end
+    module ImportUsing; import ..Source: f; module Inner; import ..ImportUsing: f; end; end
+    module UsingUsing; using ..Source: f; module Inner; import ..UsingUsing: f; end; end
+    module UsingImport; using ..Source: f; module Inner; import ..UsingImport: f; end; end
+    module Longer # with another name in between
+        import ..Source: f
+        module Inner1; import ..Longer: f; end
+        module Inner2; using ..Inner1: f as g; end
+    end
+    ms = (ImportImport, ImportUsing, UsingUsing, UsingImport, Longer)
+    source(m) = Base.partition_restriction(Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(m, :f)))
+    world = Base.get_world_counter()
+    @test_nowarn Core.eval(ImportImport, :(import .Inner: f))
+    @test_nowarn Core.eval(ImportUsing, :(using .Inner: f))
+    @test_nowarn Core.eval(UsingUsing, :(using .Inner: f))
+    @test_nowarn Core.eval(Longer, :(import .Inner2: g as f))
+    @test Base.get_world_counter() == world # nothing changed
+    @test_nowarn Core.eval(UsingImport, :(import .Inner: f))
+    @test map(m -> binding_kind(m, :f), ms) == (IMPORTED, IMPORTED, EXPLICIT, IMPORTED, IMPORTED)
+    @test all(m -> source(m) === convert(Core.Binding, GlobalRef(Source, :f)), ms)
+
+    # The function is the same everywhere, and `import` allows adding methods to it
+    Core.eval(ImportImport, :(f(::String) = 3))
+    Core.eval(UsingImport, :(f(::Symbol) = 4))
+    @test_throws "must be explicitly imported" Core.eval(UsingUsing, :(f(::Char) = 5))
+    getters = (() -> ImportImport.f, () -> ImportUsing.f, () -> UsingUsing.f, () -> UsingImport.f, () -> Longer.f,
+               () -> ImportImport.Inner.f, () -> Longer.Inner2.g)
+    @test all(g -> g() === Source.f, getters)
+    @test (Source.f(), Source.f(1), Source.f(""), Source.f(:a)) == (1, 2, 3, 4)
+
+    # They still follow the source, but not what they were imported back from
+    Base.delete_binding(ImportImport.Inner, :f)
+    Core.eval(ImportImport.Inner, :(const f = 5))
+    @test ImportImport.f === getters[1]() === Source.f
+    @test ImportImport.Inner.f === getters[6]() === 5
+    Core.eval(Source, :(const f = 6))
+    @test map(g -> g(), getters) === (6, 6, 6, 6, 6, 5, 6)
+
+    # This also applies if the source is not declared yet
+    module Undeclared; import ..Source: x; module Inner; import ..Undeclared: x; end; import .Inner: x; end
+    @test binding_kind(Undeclared, :x) == IMPORTED
+    Core.eval(Source, :(const x = 7))
+    @test Undeclared.x === Undeclared.Inner.x === 7
+
+    # Newer editions do not make this exception
+    module NewEdition; import ..Source: f; module Inner; import ..NewEdition: f; end; end
+    Core.set_edition(NewEdition, (1, 14))
+    @test NewEdition.f === 6
+    @test_warn "forms a cycle" Core.eval(NewEdition, :(import .Inner: f))
+    @test !isdefined(NewEdition, :f)
 end
 
 # Importing a binding again, from somewhere else that has the same one, changes the source

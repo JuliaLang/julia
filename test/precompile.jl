@@ -6509,6 +6509,37 @@ precompile_test_harness("isprecompiled for several packages") do load_path
     @test Base.isprecompiled(pkgs) == [false, false, false, false]
 end
 
+# A cycle of imports remains undefined after precompilation, until one of the imports is replaced
+precompile_test_harness("import cycles") do load_path
+    write(joinpath(load_path, "ImportCyclePkg.jl"),
+          """
+          module ImportCyclePkg
+          export a
+          module Source; const a = 1; end
+          module Inner; import ..ImportCyclePkg: a; end
+          import .Inner: a
+          geta() = a
+          precompile(geta, ())
+          end
+          """)
+    write(joinpath(load_path, "ImportCycleUser.jl"),
+          """
+          module ImportCycleUser
+          using ImportCyclePkg: ImportCyclePkg, a
+          geta() = a
+          precompile(geta, ())
+          end
+          """)
+    @eval using ImportCycleUser: ImportCycleUser, ImportCyclePkg
+    invokelatest() do
+        @test Base.binding_kind(ImportCyclePkg, :a) == Base.PARTITION_KIND_CYCLIC_IMPORTED
+        @test_throws UndefVarError ImportCyclePkg.geta()
+        @test_throws UndefVarError ImportCycleUser.geta()
+        Core.eval(ImportCyclePkg.Inner, :(import ..Source: a))
+        @test invokelatest(ImportCyclePkg.geta) == invokelatest(ImportCycleUser.geta) == 1
+    end
+end
+
 # Loading marks the accepted cache file as recently used, but only in the depot that
 # `compilecache` writes to: other depots may be read-only, shared, or bundled with Julia.
 precompile_test_harness("cache files are only touched in the primary depot") do load_path

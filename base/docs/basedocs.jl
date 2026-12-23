@@ -2978,11 +2978,16 @@ See also [`function`](@ref).
 Core.define_method
 
 """
-   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool])
+   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool, [flags::UInt8]])
 
-With all five arguments, imports `sym` from module `from` into `to` with name
-`asname`.  `imported` is true for bindings created with `import` (set it to
+With at least five arguments, imports `sym` from module `from` into `to` with
+name `asname`.  `imported` is true for bindings created with `import` (set it to
 false for `using A: ...`).
+
+If `to` already imports the binding explicitly and `from` got it from there,
+this does not change where `to` imports it from. With `flags` set to
+`Base.JL_MODULE_IMPORT_ALLOW_CYCLE`, it does. The two imports then form a cycle,
+in which the binding is undefined.
 
 With only the first three arguments, creates a binding for the module `from`
 with name `asname` in `to`.
