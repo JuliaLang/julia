@@ -168,7 +168,7 @@ function InliningState(sv::InferenceState, interp::AbstractInterpreter,
 end
 function InliningState(interp::AbstractInterpreter,
                        opt_cache::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}())
-    return InliningState(Any[], get_inference_world(interp), interp, opt_cache)
+    return InliningState(Any[], get_inference_world(interp)::UInt, interp, opt_cache)
 end
 
 struct OptimizerCache{CodeCache}
