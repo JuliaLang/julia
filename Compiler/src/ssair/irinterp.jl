@@ -256,16 +256,16 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             end
             return false
         end
+        refined = !⊑(typeinf_lattice(interp), inst[:type], rt)
         if isa(rt, Const)
             inst[:type] = rt
             if is_inlineable_constant(rt.val) && has_flag(inst, IR_FLAGS_REMOVABLE)
                 inst[:stmt] = quoted(rt.val)
             end
-            return true
-        elseif !⊑(typeinf_lattice(interp), inst[:type], rt)
+        elseif refined
             inst[:type] = rt
-            return true
         end
+        return refined
     end
     return false
 end
@@ -469,12 +469,28 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
                 end
             end
         end
+        # A type can get more precise forever: if `x` is 1 before a loop with `x = (x,)`, its type
+        # goes from `Union{Int, Tuple{Any}}` to `Union{Int, Tuple{Union{Int, Tuple{Any}}}}`, and
+        # so on. So a `PhiNode` stops passing on refinements once one of its own has come back to
+        # it. The types are still valid then, since each one is computed from valid types. This
+        # terminates: every cycle of uses has a `PhiNode`, and each `PhiNode` passes on refinements
+        # only until one of its own comes back. (One that was replaced by its constant value is no
+        # `PhiNode` any more, but its type can't get more precise again.)
+        refined_phis = IdDict{Int,BitSet}() # statement => `PhiNode`s whose refinement reached it
         while !isempty(stmt_ip)
             idx = popfirst!(stmt_ip)
             irsv.curridx = idx
             inst = ir[SSAValue(idx)]
             if reprocess_instruction!(interp, inst, idx, nothing, irsv)
-                append!(stmt_ip, tpdum[idx])
+                phis = get!(BitSet, refined_phis, idx)
+                if isa(inst[:stmt], PhiNode)
+                    idx in phis && continue
+                    phis = push!(copy(phis), idx)
+                end
+                for use in tpdum[idx]
+                    union!(get!(BitSet, refined_phis, use), phis)
+                    push!(stmt_ip, use)
+                end
             end
         end
     end

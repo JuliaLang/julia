@@ -7285,6 +7285,26 @@ Base.@assume_effects :foldable _recur_irinterp2(x, y) = @noinline recur_irinterp
 end |> only === Tuple{Int,Symbol}
 @test last(recur_irinterp2(0, :y)) === :y
 
+# irinterp must terminate if a type in a loop can always be refined one level deeper (`x`), or if
+# constants depend on each other (`n`), but it must not stop before other refinements got
+# everywhere: `r` is refined for each of `c`, `b` and `a`
+Base.@assume_effects :foldable function irinterp_cycle(k, y)
+    x = nothing
+    n = 1
+    a = b = c = 0
+    r = ((a, b, c),)
+    for i in 1:y
+        x = (x, k)
+        n = (1, (n,))[k]
+        r = ((a, b, c),)
+        a = Core.ifelse(i > 1, b, 0)
+        b = Core.ifelse(i > 1, c, 0)
+        c = (i, :a)[k]
+    end
+    return x, n, r
+end
+@test Base.infer_return_type(y -> irinterp_cycle(1, y)[3], (Int,)) === Tuple{NTuple{3,Int}}
+
 # test Conditional Union splitting of info derived from fieldtype (e.g. in abstract setproperty! handling)
 @test only(Base.return_types((Int, Pair{Int,Nothing}, Symbol)) do a, x, s
     T = fieldtype(typeof(x), s)
