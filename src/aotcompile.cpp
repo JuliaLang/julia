@@ -546,7 +546,7 @@ static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots,
     }
 }
 
-static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Function *func, Function *specfunc, bool target_specsig) JL_CANSAFEPOINT
+static Function *aot_abi_converter(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, Function *func, Function *specfunc, bool target_specsig) JL_CANSAFEPOINT
 {
     std::string gf_thunk_name;
     if (specfunc)
@@ -561,13 +561,14 @@ static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, 
 // Resolve a trampoline's invokee at the build world: the compiled CodeInstance for the
 // current dispatch target, or NULL if calls must go through dynamic dispatch (no single
 // fully-covering method, or its target is not compiled in this image).
-static jl_code_instance_t *resolve_trampoline_invokee(jl_abi_t from_abi,
+static jl_code_instance_t *resolve_trampoline_invokee(jl_dispatch_trampoline_t *tr,
         DenseMap<jl_method_instance_t*, jl_code_instance_t*> &compiled_mi,
         size_t latestworld) JL_CANSAFEPOINT
 {
-    jl_value_t *sigt = from_abi.sigt;
+    JL_GC_PROMISE_ROOTED(tr);
+    jl_value_t *sigt = tr->sigt;
     JL_GC_PROMISE_ROOTED(sigt);
-    jl_value_t *declrt = from_abi.rt;
+    jl_value_t *declrt = tr->caller_abi->rt;
     JL_GC_PROMISE_ROOTED(declrt);
     jl_method_instance_t *mi = (jl_method_instance_t*)jl_get_specialization1((jl_tupletype_t*)sigt, latestworld);
     if ((jl_value_t*)mi == jl_nothing)
@@ -594,7 +595,7 @@ static jl_code_instance_t *resolve_trampoline_invokee(jl_abi_t from_abi,
 
 // Emit the ABI thunk for `codeinst`, or an "unspecialized" thunk to dynamic dispatch if
 // `codeinst` is NULL.
-static Function *emit_abi_adapter(jl_codegen_output_t &out, jl_abi_t from_abi,
+static Function *emit_abi_adapter(jl_codegen_output_t &out, jl_call_abi_t *from_abi,
         jl_code_instance_t *codeinst) JL_CANSAFEPOINT
 {
     if (codeinst) {
@@ -639,21 +640,21 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
     for (jl_dispatch_trampoline_t *tr : out.cfuncs) {
         if (!seen.insert(tr).second)
             continue; // another call site already emitted this trampoline's adapter
-        jl_abi_t abi = jl_trampoline_abi(tr);
+        jl_call_abi_t *abi = tr->caller_abi;
         jl_code_instance_t *codeinst = nullptr;
         JL_GC_PUSH1(&codeinst);
-        codeinst = resolve_trampoline_invokee(abi, compiled_mi, latestworld);
+        codeinst = resolve_trampoline_invokee(tr, compiled_mi, latestworld);
         // No adapter is needed if the target's compiled ABI already matches.
         if (codeinst && jl_abi_matches_invoke_api(abi, out.ci_funcs.find(codeinst)->second.invoke_api, codeinst))
-            out.adapters.push_back({tr, codeinst, nullptr});
+            out.adapters.push_back({abi, codeinst, nullptr});
         else
-            out.adapters.push_back({tr, codeinst, emit_abi_adapter(out, abi, codeinst)});
+            out.adapters.push_back({abi, codeinst, emit_abi_adapter(out, abi, codeinst)});
         // Images rely on having "unspecialized" ABIAdapters (which branch directly
         // to a dynamic dispatch) available in the cache. This is used to enter the interpreter
         // from a compiled ABI if the JIT is unavailable and the invokee is invalidated.
         // (If resolution failed above, the invokee adapter is already unspecialized.)
         if (codeinst != nullptr)
-            out.adapters.push_back({tr, nullptr, emit_abi_adapter(out, abi, nullptr)});
+            out.adapters.push_back({abi, nullptr, emit_abi_adapter(out, abi, nullptr)});
         JL_GC_POP();
     }
 }
@@ -1059,13 +1060,13 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
         data->jl_fvar_map[ci] = {invoke_id, specptr_id};
     }
-    for (auto &[tr, codeinst, F] : out.adapters) {
+    for (auto &[abi, codeinst, F] : out.adapters) {
         uint32_t fptr_id = 0;
         if (F) {
             data->jl_sysimg_fvars.push_back(F);
             fptr_id = data->jl_sysimg_fvars.size();
         }
-        data->jl_adapters.push_back({tr, codeinst, fptr_id});
+        data->jl_adapters.push_back({abi, codeinst, fptr_id});
     }
 }
 

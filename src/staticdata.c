@@ -816,18 +816,17 @@ static jl_array_t *create_abi_adapters(void) JL_CANSAFEPOINT
     if (n)
         jl_get_llvm_adapters(native_functions, &n, records);
     jl_array_t *adapters = NULL;
-    jl_dispatch_trampoline_t *tr = NULL;
+    jl_call_abi_t *abi = NULL;
     jl_code_instance_t *ci = NULL;
     jl_value_t *invokee = NULL;
-    JL_GC_PUSH4(&adapters, &tr, &ci, &invokee);
+    JL_GC_PUSH4(&adapters, &abi, &ci, &invokee);
     adapters = jl_alloc_vec_any(n);
     for (size_t i = 0; i < n; i++) {
-        tr = records[i].trampoline;
+        abi = records[i].caller_abi;
         ci = records[i].ci;
         invokee = (jl_value_t*)ci;
         if (records[i].fptr_id) {
-            invokee = (jl_value_t*)jl_new_abi_adapter(tr->sigt, tr->rt, ci, tr->specsig,
-                                                      (jl_abi_kind_t)tr->kind, /*fptr*/NULL);
+            invokee = (jl_value_t*)jl_new_abi_adapter(abi, ci, /*fptr*/NULL);
             ptrhash_put(&adapter_fptr_ids, invokee,
                         (void*)((uintptr_t)records[i].fptr_id + ADAPTER_FPTR_ID_BIAS));
         }
@@ -1088,25 +1087,28 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             }
         }
     }
+    if (jl_is_call_abi(v)) {
+        jl_call_abi_t *abi = (jl_call_abi_t*)v;
+        record_field_change(v, (jl_value_t**)&abi->next, NULL); // don't follow cache-only edge
+        // restored by reinserting the ABIAdapters
+        record_field_change(v, (jl_value_t**)&abi->unspecialized, NULL);
+        record_field_change(v, (jl_value_t**)&abi->adapters, NULL);
+    }
     if (jl_typetagis(v, jl_abi_adapter_cache_type)) {
         // rebuilt on load by reinserting its ABIAdapters
         jl_abi_adapter_cache_t *c = (jl_abi_adapter_cache_t*)v;
-        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+        record_field_change(v, (jl_value_t**)&c->cache, jl_nothing);
     }
     if (jl_typetagis(v, jl_dispatch_trampoline_cache_type)) {
         // rebuilt on load by reinserting its DispatchTrampolines
         jl_dispatch_trampoline_cache_t *c = (jl_dispatch_trampoline_cache_t*)v;
-        record_field_change(v, (jl_value_t**)&c->cache.root, jl_nothing);
+        record_field_change(v, (jl_value_t**)&c->cache, jl_nothing);
     }
     if (jl_is_dispatch_trampoline(v)) {
         jl_dispatch_trampoline_t *tr = (jl_dispatch_trampoline_t*)v;
         record_field_change(v, (jl_value_t**)&tr->next, NULL); // don't follow cache-only edge
         // Invokee is resolved on first use after load.
         record_field_change(v, (jl_value_t**)&tr->last_invokee, NULL);
-    }
-    if (jl_is_abi_adapter(v)) {
-        jl_abi_adapter_t *ad = (jl_abi_adapter_t*)v;
-        record_field_change(v, (jl_value_t**)&ad->next, NULL); // don't follow cache-only edge
     }
     if (jl_is_code_instance(v)) {
         jl_code_instance_t *ci = (jl_code_instance_t*)v;
@@ -1844,7 +1846,7 @@ static int write_pass(jl_serializer_state *s, jl_value_t *v)
         return PASS_WRITTEN;
     if (jl_is_symbol(v))
         return PASS_SYMBOLS;
-    if (jl_is_dispatch_trampoline(v) || (jl_is_abi_adapter(v) && abi_adapter_native_code(v)))
+    if (jl_is_call_abi(v) || jl_is_dispatch_trampoline(v) || (jl_is_abi_adapter(v) && abi_adapter_native_code(v)))
         return PASS_WRITTEN;
     if (!jl_is_code_instance(v))
         return PASS_OTHERS;

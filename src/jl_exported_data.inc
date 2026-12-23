@@ -5,6 +5,7 @@
     XX(abi_adapter_cache_type, jl_datatype_t*) \
     XX(abi_adapter_type, jl_datatype_t*) \
     XX(abi_adapters, jl_abi_adapter_cache_t*) \
+    XX(call_abi_type, jl_datatype_t*) \
     XX(abioverride_type, jl_datatype_t*) \
     XX(abstractarray_type, jl_unionall_t*) \
     XX(abstractstring_type, jl_datatype_t*) \

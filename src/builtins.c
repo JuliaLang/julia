@@ -3254,6 +3254,7 @@ void jl_init_primitives(void) JL_GC_DISABLED
     add_builtin("CodeInstance", (jl_value_t*)jl_code_instance_type);
     add_builtin("TypeMapEntry", (jl_value_t*)jl_typemap_entry_type);
     add_builtin("TypeMapLevel", (jl_value_t*)jl_typemap_level_type);
+    add_builtin("CallABI", (jl_value_t*)jl_call_abi_type);
     add_builtin("ABIAdapter", (jl_value_t*)jl_abi_adapter_type);
     add_builtin("ABIAdapterCache", (jl_value_t*)jl_abi_adapter_cache_type);
     add_builtin("DispatchTrampoline", (jl_value_t*)jl_dispatch_trampoline_type);

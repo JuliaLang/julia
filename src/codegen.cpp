@@ -8430,7 +8430,7 @@ static void emit_specsig_to_specsig(
     emit_specsig_to_specsig(gf_thunk, returninfo.cc, returninfo.return_roots, calltype, rettype, is_for_opaque_closure, out, target, targetsig, targetrt, targetspec, rettype_const);
 }
 
-std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig)
+std::string emit_abi_converter(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig)
 {
     // this builds a method that calls a method with the same arguments but a different specsig
     // build a specsig -> specsig converter thunk
@@ -8438,40 +8438,40 @@ std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_c
     // build a args1 -> specsig converter thunk (gen_invoke_wrapper)
     // build a args1 -> args1 converter thunk (to add typeassert on result)
     Module *M = &out.get_module();
-    bool is_opaque_closure = from_abi.kind == JL_ABI_OPAQUE_CLOSURE;
+    bool is_opaque_closure = from_abi->kind == JL_ABI_OPAQUE_CLOSURE;
     bool needsparams = false;
     bool target_is_opaque_closure = false;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
-    std::string gf_thunk_name = get_function_name(from_abi.specsig, needsparams, name_from_method_instance(mi), out.TargetTriple);
+    std::string gf_thunk_name = get_function_name(from_abi->specsig, needsparams, name_from_method_instance(mi), out.TargetTriple);
     raw_string_ostream(gf_thunk_name) << "_" << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1) << "_gfthunk";
     if (target_specsig) {
         jl_value_t *abi = jl_get_ci_abi(codeinst);
         jl_returninfo_t targetspec = get_specsig_function(out, M, target, "", abi, codeinst->rettype, target_is_opaque_closure);
-        if (from_abi.specsig)
-            emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, is_opaque_closure, out,
+        if (from_abi->specsig)
+            emit_specsig_to_specsig(M, gf_thunk_name, from_abi->sigt, from_abi->rt, is_opaque_closure, out,
                     target, mi->specTypes, codeinst->rettype, &targetspec, nullptr);
         else
-            gen_invoke_wrapper(mi, abi, codeinst->rettype, from_abi.rt, targetspec, -1, is_opaque_closure, gf_thunk_name, M, out);
+            gen_invoke_wrapper(mi, abi, codeinst->rettype, from_abi->rt, targetspec, -1, is_opaque_closure, gf_thunk_name, M, out);
     }
     else {
-        if (from_abi.specsig)
-            emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, is_opaque_closure, out,
+        if (from_abi->specsig)
+            emit_specsig_to_specsig(M, gf_thunk_name, from_abi->sigt, from_abi->rt, is_opaque_closure, out,
                     target, mi->specTypes, codeinst->rettype, nullptr, nullptr);
         else
-            emit_fptr1_wrapper(M, gf_thunk_name, target, nullptr, from_abi.rt, codeinst->rettype, out);
+            emit_fptr1_wrapper(M, gf_thunk_name, target, nullptr, from_abi->rt, codeinst->rettype, out);
     }
     return gf_thunk_name;
 }
 
 // TODO: Return LLVM function directly
-std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *invoke)
+std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, Value *invoke)
 {
     // this builds a method that calls a method with the same arguments but a different specsig
     // build a specsig -> args1 (apply_generic) or invoke (emit_tojlinvoke) call
     // build a args1 -> args1 call (emit_fptr1_wrapper)
     // build a args1 -> invoke call (emit_tojlinvoke)
     Module *M = &out.get_module();
-    bool is_opaque_closure = from_abi.kind == JL_ABI_OPAQUE_CLOSURE;
+    bool is_opaque_closure = from_abi->kind == JL_ABI_OPAQUE_CLOSURE;
     Value *target;
     if (!codeinst)
         target = prepare_call_in(M, jlapplygeneric_func);
@@ -8483,41 +8483,42 @@ std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_
     else
         raw_string_ostream(gf_thunk_name) << JL_SYM_PROTO_SPECSIG;
     raw_string_ostream(gf_thunk_name) << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1) << "_gfthunk";
-    if (from_abi.specsig)
-        emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, is_opaque_closure, out,
-                target, from_abi.sigt, codeinst ? codeinst->rettype : (jl_value_t*)jl_any_type, nullptr, nullptr);
+    if (from_abi->specsig)
+        emit_specsig_to_specsig(M, gf_thunk_name, from_abi->sigt, from_abi->rt, is_opaque_closure, out,
+                target, from_abi->sigt, codeinst ? codeinst->rettype : (jl_value_t*)jl_any_type, nullptr, nullptr);
     else
-        emit_fptr1_wrapper(M, gf_thunk_name, target, nullptr, from_abi.rt, codeinst ? codeinst->rettype : (jl_value_t*)jl_any_type, out);
+        emit_fptr1_wrapper(M, gf_thunk_name, target, nullptr, from_abi->rt, codeinst ? codeinst->rettype : (jl_value_t*)jl_any_type, out);
     return gf_thunk_name;
 }
 
-std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_abi_t from_abi, jl_value_t *rettype_const)
+static std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_value_t *sigt, jl_value_t *rt,
+        bool specsig, jl_abi_kind_t kind, jl_value_t *rettype_const) JL_CANSAFEPOINT
 {
     Module *M = &out.get_module();
-    bool is_opaque_closure = from_abi.kind == JL_ABI_OPAQUE_CLOSURE;
     std::string gf_thunk_name;
     raw_string_ostream(gf_thunk_name) << JL_SYM_SPECPTR_CONST << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
-    if (from_abi.specsig) {
-        emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, is_opaque_closure, out,
-                nullptr, from_abi.sigt, jl_typeof(rettype_const), nullptr, rettype_const);
+    if (specsig) {
+        emit_specsig_to_specsig(M, gf_thunk_name, sigt, rt, kind == JL_ABI_OPAQUE_CLOSURE, out,
+                nullptr, sigt, jl_typeof(rettype_const), nullptr, rettype_const);
     }
     else {
-        emit_fptr1_wrapper(M, gf_thunk_name, nullptr, rettype_const, from_abi.rt, jl_typeof(rettype_const), out);
+        emit_fptr1_wrapper(M, gf_thunk_name, nullptr, rettype_const, rt, jl_typeof(rettype_const), out);
     }
     return gf_thunk_name;
+}
+
+std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_value_t *rettype_const)
+{
+    return emit_abi_constreturn(out, from_abi->sigt, from_abi->rt, from_abi->specsig,
+                                (jl_abi_kind_t)from_abi->kind, rettype_const);
 }
 
 std::string emit_abi_constreturn(jl_codegen_output_t &out, bool specsig, jl_code_instance_t *codeinst)
 {
-    jl_value_t *sigt = jl_get_ci_abi(codeinst);
-    jl_value_t *rt = codeinst->rettype;
-
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
     bool is_opaque_closure = jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure;
-
-    jl_abi_t abi = {sigt, rt, specsig, is_opaque_closure ? JL_ABI_OPAQUE_CLOSURE : JL_ABI_STD};
-
-    return emit_abi_constreturn(out, abi, codeinst->rettype_const);
+    return emit_abi_constreturn(out, jl_get_ci_abi(codeinst), codeinst->rettype, specsig,
+                                is_opaque_closure ? JL_ABI_OPAQUE_CLOSURE : JL_ABI_STD, codeinst->rettype_const);
 }
 
 // (get_abi_converter / method table mutating thread)
@@ -8546,9 +8547,11 @@ static jl_cgval_t emit_abi_call(jl_codectx_t &ctx, jl_value_t *declrt, jl_value_
         Type *T_size = ctx.types().T_size;
         Module *M = jl_Module;
         // Share one latest-world trampoline per sigt + ABI (return type, adapter kind, etc.)
+        jl_call_abi_t *abi = NULL;
         jl_dispatch_trampoline_t *tr = NULL;
-        JL_GC_PUSH1(&tr);
-        tr = jl_get_dispatch_trampoline(sigt, declrt, specsig, kind);
+        JL_GC_PUSH2(&abi, &tr);
+        abi = jl_get_call_abi(sigt, declrt, specsig, kind);
+        tr = jl_get_dispatch_trampoline(sigt, abi);
         jl_temporary_root(ctx, (jl_value_t*)tr); // keep alive through codegen + serialization
         JL_GC_POP();
         ctx.emission_context.cfuncs.push_back(tr);

@@ -401,9 +401,8 @@ void *jl_update_dispatch_trampoline(jl_task_t *ct, jl_dispatch_trampoline_t *tr)
 {
     jl_value_t *sigt = tr->sigt;
     JL_GC_PROMISE_ROOTED(sigt);
-    jl_value_t *rt = tr->rt;
+    jl_value_t *rt = tr->caller_abi->rt;
     JL_GC_PROMISE_ROOTED(rt);
-    jl_abi_t from_abi = { sigt, rt, tr->specsig, (jl_abi_kind_t)tr->kind };
     jl_value_t *mi;
     jl_code_instance_t *codeinst;
     size_t world;
@@ -484,7 +483,7 @@ void *jl_update_dispatch_trampoline(jl_task_t *ct, jl_dispatch_trampoline_t *tr)
         codeinst = NULL;
     // Keep the CodeInstance or ABIAdapter used to derive fptr.
     jl_value_t *new_invokee = NULL;
-    f = jl_jit_abi_converter(ct, from_abi, codeinst, &new_invokee);
+    f = jl_jit_abi_converter(ct, tr->caller_abi, codeinst, &new_invokee);
     // Published fptrs always have an invokee for later validation.
     assert(new_invokee != NULL);
     jl_gc_write(tr, tr->last_invokee, jl_value_t, new_invokee);

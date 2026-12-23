@@ -57,7 +57,7 @@ JL_DLLEXPORT jl_abi_adapter_cache_t *jl_new_abi_adapter_cache(void)
     jl_abi_adapter_cache_t *c =
         (jl_abi_adapter_cache_t*)jl_gc_alloc(ct->ptls, sizeof(jl_abi_adapter_cache_t),
                                              jl_abi_adapter_cache_type);
-    jl_atomic_store_relaxed(&c->cache.root, (jl_typemap_t*)jl_nothing);
+    jl_atomic_store_relaxed(&c->cache, (jl_typemap_t*)jl_nothing);
     jl_reinit_abi_adapter_cache(c);
     return c;
 }
@@ -68,7 +68,7 @@ JL_DLLEXPORT jl_dispatch_trampoline_cache_t *jl_new_dispatch_trampoline_cache(vo
     jl_dispatch_trampoline_cache_t *c =
         (jl_dispatch_trampoline_cache_t*)jl_gc_alloc(ct->ptls, sizeof(jl_dispatch_trampoline_cache_t),
                                                    jl_dispatch_trampoline_cache_type);
-    jl_atomic_store_relaxed(&c->cache.root, (jl_typemap_t*)jl_nothing);
+    jl_atomic_store_relaxed(&c->cache, (jl_typemap_t*)jl_nothing);
     jl_reinit_dispatch_trampoline_cache(c);
     return c;
 }

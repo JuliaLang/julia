@@ -1419,8 +1419,8 @@ precompile_test_harness("cross-image dispatch trampolines") do dir
               GC.@preserve cf ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Cint, (Cint,), x)
           end
           # Canonical trampoline for `run`.
-          trampoline() = ccall(:jl_get_dispatch_trampoline, Any, (Any, Any, Cint, Cint),
-                          Tuple{typeof(target), Cint}, Cint, Cint(1), Cint(0))
+          trampoline() = ccall(:jl_get_dispatch_trampoline, Any, (Any, Any), Tuple{typeof(target), Cint},
+                          ccall(:jl_get_call_abi, Any, (Any, Any, Cint, Cint), Tuple{typeof(target), Cint}, Cint, Cint(1), Cint(0)))
           precompile(run, (Cint,))
           precompile(trampoline, ())
           # Ensure serialization sanitizes a previously resolved DispatchTrampoline.

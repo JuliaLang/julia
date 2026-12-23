@@ -329,7 +329,7 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
 }
 
 // JIT an adapter from `from_abi` to `target`, returning its specptr
-static void *jit_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+static void *jit_adapter(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
                          void *target, bool target_specsig, jl_callptr_t invoke) JL_CANSAFEPOINT
 {
     std::string gf_thunk_name;
@@ -374,7 +374,7 @@ static void *jit_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
 // call via a dynamic dispatch.
 // If `invokee` is non-NULL, it is set to the owner of the specptr, either the provided
 // `codeinst` or an ABIAdapter if one was required (NULL if the adapter was not cached).
-static void *jl_get_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
+static void *jl_get_abi_adapter(jl_call_abi_t *from_abi, jl_code_instance_t *codeinst,
                                 jl_value_t **invokee) JL_CANSAFEPOINT
 {
     void *target = nullptr;
@@ -394,7 +394,7 @@ static void *jl_get_abi_adapter(jl_abi_t from_abi, jl_code_instance_t *codeinst,
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
+void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_call_abi_t *from_abi,
                                 jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT
 {
     (void)ct;

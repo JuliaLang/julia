@@ -316,12 +316,6 @@ struct jl_codegen_call_target_t {
     // neither = unused
 };
 
-// The caller ABI of a DispatchTrampoline's `fptr`.
-inline jl_abi_t jl_trampoline_abi(jl_dispatch_trampoline_t *tr) JL_NOTSAFEPOINT
-{
-    return {tr->sigt, tr->rt, tr->specsig != 0, (jl_abi_kind_t)tr->kind};
-}
-
 std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &ctx,
                                               const DataLayout &DL, const Triple &triple,
                                               Module *source = nullptr) JL_NOTSAFEPOINT;
@@ -417,7 +411,7 @@ public:
     // Trampolines for reified @cfunction/@ccallable constructions.
     SmallVector<jl_dispatch_trampoline_t*,0> cfuncs;
     // The ABI thunks emitted for `cfuncs` (see jl_emitted_adapter_t)
-    SmallVector<std::tuple<jl_dispatch_trampoline_t*, jl_code_instance_t*, Function*>, 0> adapters;
+    SmallVector<std::tuple<jl_call_abi_t*, jl_code_instance_t*, Function*>, 0> adapters;
     std::map<void*, GlobalVariable*> global_targets;
     // Module-local coverage counter globals, keyed by their runtime slots.
     DenseMap<_Atomic(uint64_t) *, GlobalVariable*> coverage_counters;
@@ -510,9 +504,9 @@ enum CompilationPolicy {
     Extern = 1,
 };
 
-std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *invoke) JL_CANSAFEPOINT;
-std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig) JL_CANSAFEPOINT;
-std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_abi_t from_abi, jl_value_t *rettype_const) JL_CANSAFEPOINT;
+std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, Value *invoke) JL_CANSAFEPOINT;
+std::string emit_abi_converter(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig) JL_CANSAFEPOINT;
+std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_call_abi_t *from_abi, jl_value_t *rettype_const) JL_CANSAFEPOINT;
 std::string emit_abi_constreturn(jl_codegen_output_t &out, bool specsig, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
 
 Function *emit_tojlinvoke(jl_code_instance_t *codeinst, StringRef theFptrName, jl_codegen_output_t &out) JL_CANSAFEPOINT;
