@@ -1258,16 +1258,105 @@ static int rc_type_smaller(jl_value_t *t, jl_value_t *s)
     return 0; // egal
 }
 
+// How many fields `rc_is_part` looks at before it gives up. It looks at them in the order of
+// their depth, so this limits how far below `b` the part `a` may be, not how large `b` is.
+#define JL_RC_MAX_PARTS 1024
+
+// Whether `a` is egal to a value held, at any depth, by the fields of the immutable struct
+// `b`. What a mutable object refers to is not a part of it (it can change, or be cyclic).
+// The answer is a function of the values: sharing affects neither it nor what is counted. It
+// only makes the usual case fast, where `a` was read from `b` and is found by its address.
+// Otherwise this can take `JL_RC_MAX_PARTS` comparisons with `a`, each linear in the size of
+// `a`. The steps of these are not limited, because then sharing would affect the answer.
+static int rc_is_part(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    // queue of pairs: the data of an object, which can be inline in another, and its type
+    arraylist_t queue;
+    arraylist_new(&queue, 0);
+    arraylist_push(&queue, b);
+    arraylist_push(&queue, jl_typeof(b));
+    // pairs as well: what may be egal to `a` but is another object, to be compared last
+    arraylist_t candidates;
+    arraylist_new(&candidates, 0);
+    int found = 0;
+    size_t nparts = 0;
+    for (size_t next = 0; !found && next < queue.len && nparts < JL_RC_MAX_PARTS; next += 2) {
+        char *data = (char*)queue.items[next];
+        jl_datatype_t *dt = (jl_datatype_t*)queue.items[next + 1];
+        if (dt->name->mutabl || jl_is_layout_opaque(dt->layout))
+            continue;
+        size_t nf = jl_datatype_nfields(dt);
+        for (size_t i = 0; !found && i < nf && nparts < JL_RC_MAX_PARTS; i++) {
+            char *fld = data + jl_field_offset(dt, i);
+            jl_datatype_t *ft;
+            nparts++;
+            if (jl_field_isptr(dt, i)) {
+                fld = *(char**)fld;
+                if (fld == NULL)
+                    continue; // #undef
+                ft = (jl_datatype_t*)jl_typeof(fld);
+            }
+            else {
+                jl_value_t *fty = normalize_typeofbottom_layout_alias(jl_field_type_concrete(dt, i));
+                if (jl_is_uniontype(fty)) {
+                    uint8_t sel = ((uint8_t*)fld)[jl_field_size(dt, i) - 1];
+                    fty = normalize_typeofbottom_layout_alias(jl_nth_union_component(fty, sel));
+                }
+                ft = (jl_datatype_t*)fty;
+                if (ft->layout->first_ptr >= 0 && ((jl_value_t**)fld)[ft->layout->first_ptr] == NULL)
+                    continue; // #undef
+            }
+            if (jl_typeof(a) == (jl_value_t*)ft) {
+                if (fld == (char*)a) {
+                    found = 1;
+                    break;
+                }
+                arraylist_push(&candidates, fld);
+                arraylist_push(&candidates, ft);
+            }
+            if (!jl_isbits(ft) || jl_isbits(jl_typeof(a))) {
+                arraylist_push(&queue, fld);
+                arraylist_push(&queue, ft);
+            }
+        }
+    }
+    for (size_t i = 0; !found && i < candidates.len; i += 2)
+        found = jl_rc_egal_data(a, candidates.items[i], (jl_datatype_t*)candidates.items[i + 1]);
+    arraylist_free(&candidates);
+    arraylist_free(&queue);
+    return found;
+}
+
+// Order on values. The type decides first; what is left are values of types that
+// the order of types does not distinguish, where a part of an immutable struct is
+// smaller than the struct.
+//
+// The parts must not take precedence over the types: a type that is smaller could
+// have a field of a larger one, and then each would be smaller than the other.
+// To see that this has no infinite descending chain, follow the size of the type
+// of the value, which never increases, so from some point on is constant. From
+// there on the list of its parameters never increases in the lexicographic order:
+// a step to a smaller type of the same name decreases it, and a step to a part, or
+// to smaller bits, retains it (this is what `same_params` is for). That order is
+// well-founded at a given size, so from some point on the list is constant too, and
+// only the other two steps remain. A step to a part starts from a value that is
+// not isbits. Such values are finite trees, whose size it decreases. Once at an isbits
+// value, all further steps decrease the bits at a fixed type. A part can also be a type.
+// All further steps are then in the order of types, or one last step leads to the type
+// variable of a `UnionAll`.
 static int rc_value_smaller(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
 {
     if (jl_is_type(a) && jl_is_type(b))
         return rc_type_smaller(a, b);
-    jl_value_t *ta = jl_typeof(a);
-    if (ta != jl_typeof(b))
-        return rc_type_smaller(ta, jl_typeof(b));
-    if (jl_is_datatype(ta) && jl_isbits(ta))
-        return rc_bits_cmp((jl_datatype_t*)ta, (const char*)a, (const char*)b) == -1;
-    return 0; // same non-bits type, not egal: no order (v1)
+    jl_datatype_t *ta = (jl_datatype_t*)jl_typeof(a), *tb = (jl_datatype_t*)jl_typeof(b);
+    if (ta != tb && rc_type_smaller((jl_value_t*)ta, (jl_value_t*)tb))
+        return 1;
+    if (ta == tb && jl_isbits(ta))
+        return rc_bits_cmp(ta, (const char*)a, (const char*)b) == -1;
+    int same_params = ta == tb ||
+        (rc_type_size((jl_value_t*)ta) == rc_type_size((jl_value_t*)tb) &&
+         jl_egal((jl_value_t*)ta->parameters, (jl_value_t*)tb->parameters));
+    return same_params && !tb->name->mutabl && !jl_isbits(tb) && rc_is_part(a, b);
 }
 
 // shortlex over the argument list: fewer arguments is smaller (tuple

@@ -4384,7 +4384,9 @@ Termination is structural: loop backedges are rejected, and re-entering a
 method that is already executing is permitted only when its arguments
 strictly decrease in a built-in well-founded order — structurally smaller
 types are smaller, and at equal types, smaller values interpreted as
-bitstypes are smaller. An unrelated use of the method, at types that none of its
+bitstypes are smaller, and so is a value that is part of an immutable struct
+(directly or through other immutable structs) than the struct, unless its type is
+larger. An unrelated use of the method, at types that none of its
 active calls has and that are not larger than those of the outermost one, is
 permitted too. Since the order admits no infinite descending chains, there are
 finitely many types of a given size, and the method table is frozen, every call

@@ -570,3 +570,79 @@ rc_visit_one(::Type{T}) where {T} = T === Int ? rc_visit_one(Float64) : T === Fl
     @test rc_trapped_op(rc_countup, 0) === :recursion
     @test rc_trapped_op(rc_same, 1) === :recursion
 end
+
+abstract type RCJuliaTree end
+struct RCJuliaLeaf <: RCJuliaTree end
+struct RCJuliaNode <: RCJuliaTree
+    left::RCJuliaTree
+    value::Int
+    right::RCJuliaTree
+end
+struct RCJuliaNil{T} end
+struct RCJuliaCons{T}
+    head::T
+    tail::Union{RCJuliaCons{T},RCJuliaNil{T}}
+end
+struct RCJuliaHolder
+    node::RCJuliaPair # stored inline
+end
+struct RCJuliaVal{N}
+    x::Any
+end
+rc_mirror(t::RCJuliaTree) = t isa RCJuliaLeaf ? t : RCJuliaNode(rc_mirror(t.right), t.value, rc_mirror(t.left))
+rc_mirror2(t::RCJuliaLeaf) = t
+rc_mirror2(t::RCJuliaNode) = RCJuliaNode(rc_mirror2(t.right), t.value, rc_mirror2(t.left))
+rc_length(l) = l isa RCJuliaNil ? 0 : 1 + rc_length(l.tail)
+rc_lastpart(x) = x isa RCJuliaHolder ? rc_lastpart(x.node) : x isa RCJuliaPair ? rc_lastpart(x.b) : x
+rc_rebuild(t::RCJuliaTree) = rc_rebuild(t isa RCJuliaLeaf ? t : RCJuliaNode(t.left, t.value, t.right))
+rc_rotate(t) = rc_rotate(RCJuliaNode(t.right, t.value, t.left))
+rc_grow_tree(t) = rc_grow_tree(RCJuliaNode(t, 1, t))
+# descends by the size of the type, then into a field of a larger type
+rc_wrap_unwrap(x) = x isa RCJuliaPair ? rc_wrap_unwrap(x.a) : rc_wrap_unwrap(RCJuliaPair(x, 1))
+# descends by the parameter of the type, then into a field with a larger parameter
+rc_param_cycle(x::RCJuliaVal{N}) where {N} = N == 2 ? rc_param_cycle(x.x) : rc_param_cycle(RCJuliaVal{2}(x))
+rc_param_cycle(x::RCJuliaHolder) = rc_param_cycle(x.node.a)
+rc_through_mutable(r) = rc_through_mutable(r.a[])
+rc_far(x, y, done) = done ? 0 : rc_far(y, y, true)
+struct RCJuliaInlineHolder{T}
+    part::T
+    rest::Any
+end
+# the second re-entry is at the types of the first call, so only the order permits it
+rc_part_of(x, y, k) = k == 0 ? 0 : rc_part_of(y, x, k - 1)
+@testset "structural recursion" begin
+    full(d) = d == 0 ? RCJuliaLeaf() : RCJuliaNode(full(d - 1), d, full(d - 1))
+    mirror(t) = t isa RCJuliaLeaf ? t : RCJuliaNode(mirror(t.right), t.value, mirror(t.left))
+    t = RCJuliaNode(full(6), 0, RCJuliaNode(full(2), 1, full(5)))
+    @test pcall(rc_mirror, t) === mirror(t) !== t
+    @test pcall(rc_mirror2, t) === mirror(t)
+    list(n) = foldl((l, i) -> RCJuliaCons{Int}(i, l), 1:n; init=RCJuliaNil{Int}())
+    @test pcall(rc_length, list(300)) === 300
+    @test pcall(rc_lastpart, RCJuliaHolder(RCJuliaPair(1, RCJuliaHolder(RCJuliaPair(1, 7))))) === 7
+    # an egal re-entry, and one with another value that is not a part
+    @test rc_trapped_op(rc_rebuild, t) === :recursion
+    @test rc_trapped_op(rc_rebuild, RCJuliaLeaf()) === :recursion
+    @test rc_trapped_op(rc_rotate, t) === :recursion
+    @test rc_trapped_op(rc_grow_tree, t) === :recursion
+    # descending by types and by parts in turns must not be a cycle
+    @test rc_trapped_op(rc_wrap_unwrap, Val(1)) === :recursion
+    @test rc_trapped_op(rc_param_cycle, RCJuliaVal{3}(1)) === :recursion
+    @test rc_trapped_op(rc_param_cycle, RCJuliaVal{2}(RCJuliaHolder(RCJuliaPair(RCJuliaVal{3}(1), 1)))) === :recursion
+    # what a mutable object refers to is not a part (and cannot be read anyway)
+    @test rc_trapped_op(rc_through_mutable, RCJuliaPair(Ref{Any}(RCJuliaPair(1, 1)), 1)) === :getfield
+    # the search for a part is bounded, so one that is too far away is not found
+    far(n) = foldl((x, _) -> RCJuliaPair(x, x), 1:n; init=RCJuliaPair(1, 1))
+    @test pcall(rc_far, far(8), RCJuliaPair(1, 1), false) === 0
+    @test rc_trapped_op(rc_far, far(12), RCJuliaPair(1, 1), false) === :recursion
+    # it does not matter how the part is stored, or whether it is the same object
+    for x in (true, false, nothing, 1, 'a', 1.5, :a, "a", RCJuliaImmutable(1))
+        for holder in (RCJuliaInlineHolder(x, 0), RCJuliaPair(x, 0))
+            @test pcall(rc_part_of, x, RCJuliaPair(holder, 0), 2) === 0
+        end
+    end
+    @test rc_trapped_op(rc_part_of, true, RCJuliaPair(RCJuliaInlineHolder(false, 0), 0), 2) === :recursion
+    @test rc_trapped_op(rc_part_of, nothing, RCJuliaPair(RCJuliaInlineHolder(missing, 0), 0), 2) === :recursion
+    pairs(n) = foldl((x, i) -> RCJuliaPair(i, x), 1:n; init="end")
+    @test pcall(rc_far, RCJuliaPair(1, RCJuliaPair(pairs(4), pairs(5))), pairs(5), false) === 0
+    @test rc_trapped_op(rc_far, RCJuliaPair(1, RCJuliaPair(pairs(4), pairs(5))), RCJuliaPair(1, pairs(4)), false) === :recursion
+end
