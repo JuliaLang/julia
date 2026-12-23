@@ -1028,6 +1028,8 @@ module ReexportTests
         import ..@reexport
         @reexport using ..Source5
     end
+    @test Base.isexported(Reexporter5, :s5)
+    @test !Base.isexported(Reexporter5, :not_s5)
     module User5A
         using ..Reexporter5
     end
@@ -1077,6 +1079,29 @@ module ReexportTests
     @test !Base.isexported(Reexporter6, :s5)
     @test !isdefined(User6, :s5)
     @test_throws UndefVarError User6.get()
+
+    # Names that were looked up before `@reexport using` provides them
+    module Source7
+        export s7
+        const s7 = 7
+    end
+    module Reexporter7
+        import ..@reexport
+        using ..Source7
+    end
+    module User7
+        using ..Reexporter7
+        get() = s7
+    end
+    module LateUser7
+        get() = s7
+    end
+    @test_throws UndefVarError User7.get()
+    @test_throws UndefVarError LateUser7.get()
+    Core.eval(Reexporter7, :(@reexport using ..Source7))
+    @test User7.get() == User7.s7 == 7
+    Core.eval(LateUser7, :(using ..Reexporter7))
+    @test LateUser7.get() == LateUser7.s7 == 7
 
     # Modules can reexport each other. The results must not depend on the order of lookups.
     function reexport_cycle(body...)
