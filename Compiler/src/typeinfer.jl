@@ -264,7 +264,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
         if result.tombstone
             # Preserve rejected constant-propagation work as an internal marker. It is
             # never exposed as a completed call result.
-            result.cache_world = get_inference_world(interp)
+            result.cache_world = get_inference_world(interp)::UInt
             push!(get_inference_cache(interp), result)
         elseif result.result !== nothing && result.overridden_by_const === nothing
             # Local work is reusable only through its explicit dependency proof. Its
@@ -1398,7 +1398,7 @@ function lookup_limited_result(
     limited_results === nothing && return nothing
     limited = get(limited_results, mi, nothing)
     limited === nothing && return nothing
-    get_inference_world(interp) in proof_worlds(limited.proof) || return nothing
+    get_inference_world(interp)::UInt in proof_worlds(limited.proof) || return nothing
     cache_owner(caller.interp) === cache_owner(interp) || return nothing
     # The caller collects the limitation causes of the result, and only frames that finish
     # after the caller can resolve them.
@@ -2011,7 +2011,7 @@ function find_local_cached_ci(interp::AbstractInterpreter, mi::MethodInstance,
                               valid_worlds::WorldRange, source_mode::UInt8)
     cache = get_inference_cache(interp)
     indices = get_indices(cache, mi)
-    world = get_inference_world(interp)
+    world = get_inference_world(interp)::UInt
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]
         cached isa LocalInferenceResult || continue
@@ -2040,7 +2040,7 @@ end
 # compute (and cache) an inferred AST and return type
 function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
     start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
-    valid_worlds = WorldRange(get_inference_world(interp))
+    valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
         if code !== nothing
             ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
@@ -2130,7 +2130,7 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
     @assert root_owner !== nothing && root_owner !== cache_owner(interp) "`root_owner` must be dedicated to the root"
     mi = result.linfo
     start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
-    valid_worlds = WorldRange(get_inference_world(interp))
+    valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     cache = InternalCodeCache(root_owner, valid_worlds)
     let code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
         if code !== nothing
@@ -2463,7 +2463,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             markinspected!(workqueue, callee)
             continue
         end
-        let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp))::CodeInstance
+        let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp)::UInt)::CodeInstance
             if cached !== callee
                 markinspected!(workqueue, callee)
                 continue
@@ -2486,7 +2486,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         sptypes = sptypes_from_meth_instance(mi)
         collectinvokes!(workqueue, src, sptypes)
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-            valid_worlds = WorldRange(get_inference_world(workqueue.interp))
+            valid_worlds = WorldRange(get_inference_world(workqueue.interp)::UInt)
             cached = find_equivalent_cached_ci(
                 workqueue.interp, callee, valid_worlds)
             if cached === nothing
@@ -2529,7 +2529,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     emitted::IdSet{CodeInstance} = IdSet{CodeInstance}(),
 )
     interp = workqueue.interp
-    world = get_inference_world(interp)
+    world = get_inference_world(interp)::UInt
     while !isempty(workqueue)
         item = pop!(workqueue)
         # each item in this list is either a MethodInstance indicating something
