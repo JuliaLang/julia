@@ -30,7 +30,11 @@ char *jl_safepoint_pages = NULL;
 // so that both safepoint load and pending signal load falls in this page.
 // The initialization of the `safepoint` pointer is done `ti_initthread`
 // in `threading.c`.
-// The fourth page is the count of suspended threads
+// The fourth page is where the `safepoint` tls pointer of a suspended thread points.
+// Its count is the number of suspended threads, and one more while a collection runs.
+// A thread resumed from a fault here retries the load with this page's address still
+// in its register. Should a collection have begun before it left the handler, that
+// retry must fault again, or the thread runs Julia code through the collection.
 uint16_t jl_safepoint_enable_cnt[4] = {0, 0, 0, 0};
 
 // This lock should be acquired before enabling/disabling the safepoint
@@ -220,6 +224,7 @@ int jl_safepoint_start_gc(jl_task_t *ct)
     }
     jl_safepoint_enable(1);
     jl_safepoint_enable(2);
+    jl_safepoint_enable(3);
     uv_mutex_unlock(&safepoint_lock);
     return 1;
 }
@@ -243,6 +248,7 @@ void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT
     }
     jl_safepoint_enable(1);
     jl_safepoint_enable(2);
+    jl_safepoint_enable(3);
     uv_mutex_unlock(&safepoint_lock);
 }
 
@@ -253,6 +259,7 @@ void jl_safepoint_end_gc(void)
     // Need to reset the page protection before resetting the flag since
     // the thread will trigger a segfault immediately after returning from
     // the signal handler.
+    jl_safepoint_disable(3);
     jl_safepoint_disable(2);
     jl_safepoint_disable(1);
     jl_atomic_store_release(&jl_gc_running, 0);
@@ -414,6 +421,16 @@ int jl_safepoint_suspend_thread(int tid, int waitstate)
             jl_wake_libuv(); // our integration with libuv right now doesn't handle except by waking it
     }
     uv_mutex_unlock(&ptls2->sleep_lock);
+    if (suspend_count == 1) {
+        // The heavy half of an asymmetric fence, whose light half is the compiler-only
+        // fence between the `gc_state` store and the safepoint load in `jl_gc_state_set`:
+        // either that thread's next poll reads the new `safepoint`, or the loads below see
+        // its new `gc_state`. The `mprotect` above cannot serve, for it precedes the
+        // `safepoint` store and is skipped when page 3 is already protected. Without this,
+        // both sides may read the old values, and the wait below sleeps on a thread that
+        // has already passed into a gc-safe call.
+        jl_membarrier();
+    }
     if (waitstate) {
         // wait for suspend (or another thread to call resume)
         if (waitstate >= 2) {

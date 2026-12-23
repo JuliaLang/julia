@@ -1864,6 +1864,19 @@ let m = Memory{StaticShowUInt24}(undef, 1), m17 = Memory{StaticShowUInt17}(undef
     @test occursin("StaticShowUInt17(0x01ffff)", static_shown(m17))
 end
 
+# `Type{Union{}}` is stored inline as `typeof(Union{})`
+struct StaticShowBottom
+    a::Type{Union{}}
+    b::Union{Type{Union{}},Int16}
+end
+@test endswith(static_shown(StaticShowBottom(Union{}, Union{})), "StaticShowBottom(a=Union{}, b=Union{})")
+@test endswith(static_shown(StaticShowBottom(Union{}, Int16(1))), "StaticShowBottom(a=Union{}, b=Int16(1))")
+@test static_shown((Union{}, 1)) == "(Union{}, 1)"
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 2)), "[Union{}, Union{}]")
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 3)), "[Union{}, ...]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Nothing}}(undef, 3), Union{})), "[Union{}, Union{}, Union{}]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Int16}}(undef, 1), Union{})), "[Union{}]")
+
 # PR #22160
 @test static_shown(:aa) == ":aa"
 # (a name that is not an identifier is shown as `var"..."`, operators too)

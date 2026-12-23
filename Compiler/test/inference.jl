@@ -8138,7 +8138,7 @@ end == TypeError
     invoke(f_invoke_exct, Tuple{Number}, x)
 end == TypeError
 
-@test Base.infer_exception_type((Vector{Any},)) do args
+@test Base.infer_exception_type((Tuple{Vararg{Any}},)) do args
     Core.throw_methoderror(args...)
 end == Union{MethodError,ArgumentError}
 
