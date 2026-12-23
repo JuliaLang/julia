@@ -833,3 +833,25 @@ using REPL.REPLCompletions: completions
     Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
     true
 end
+
+# method lookups should be inferred as documented for `findall`, even if the type of the
+# method table view isn't known and packages have defined many views
+struct ViewInterp{V<:Compiler.MethodTableView} <: Compiler.AbstractInterpreter
+    view::V
+end
+Compiler.method_table(interp::ViewInterp) = interp.view
+for View in (:LookupView1, :LookupView2, :LookupView3)
+    @eval struct $View <: Compiler.MethodTableView end
+    @eval Compiler.findall(@nospecialize(sig::Type), ::$View; limit::Int=-1,
+                           include_ambiguous::Bool=false) = nothing
+end
+let f = Compiler.find_union_split_method_matches
+    body = Base.bodyfunction(only(methods(f)))
+    for (f, types, var) in (
+            (Compiler.find_simple_method_matches, (ViewInterp, Type, Int), :matches),
+            (body, (Nothing, typeof(f), ViewInterp, Vector{Any}, Int), :thismatches))
+        src = only(code_typed(f, types; optimize=false))[1]
+        matches = src.slottypes[findfirst(==(var), src.slotnames)]
+        @test Compiler.widenconst(matches) <: Union{Compiler.MethodLookupResult, Nothing}
+    end
+end

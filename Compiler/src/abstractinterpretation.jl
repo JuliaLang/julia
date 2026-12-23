@@ -401,7 +401,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         arg_n = split_argtypes[i]::Vector{Any}
         sig_n = argtypes_to_type(arg_n)
         sig_n === Bottom && continue
-        thismatches = findall(sig_n, method_table(interp); limit = max_methods)
+        thismatches = findall(sig_n, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
         if thismatches === nothing
             return FailedMethodMatch("For one of the union split cases, too many methods matched")
         end
@@ -422,7 +422,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
 end
 
 function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(atype), max_methods::Int)
-    matches = findall(atype, method_table(interp); limit = max_methods)
+    matches = findall(atype, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
     if matches === nothing
         # this means too many methods matched
         # (assume this will always be true, so we don't compute / update valid age in this case)
