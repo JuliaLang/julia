@@ -563,3 +563,44 @@ let src = code_typed((Int,); interp=CustomDataInterp()) do x
     @test count(isinvoke(:cos), src.code) == 1
     @test count(isinvoke(:+), src.code) == 0
 end
+
+# `get_inference_world` returns a `UInt`; asserting that avoids dynamic dispatch through
+# `WorldRange(::UnitRange)` and `InternalMethodTable` when `interp` is abstract and
+# packages have defined additional `AbstractInterpreter`s.
+for Interp in (:WorldAgeInterp1, :WorldAgeInterp2, :WorldAgeInterp3, :WorldAgeInterp4)
+    @eval struct $Interp <: CC.AbstractInterpreter
+        world::UInt
+    end
+    @eval CC.get_inference_world(interp::$Interp) = interp.world
+    @eval CC.cache_owner(::$Interp) = nothing
+end
+let
+    function has_call(src::Core.CodeInfo, target; include_invoke::Bool=false)
+        gr = GlobalRef(CC, nameof(target))
+        return any(src.code) do stmt
+            if Meta.isexpr(stmt, :call)
+                return stmt.args[1] === gr || stmt.args[1] === target
+            elseif include_invoke && Meta.isexpr(stmt, :invoke)
+                return stmt.args[2] === gr || stmt.args[2] === target
+            end
+            return false
+        end
+    end
+    typed = code_typed(CC.code_cache, (CC.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, CC.WorldRange)
+        @test !has_call(src, CC.InternalCodeCache)
+    end
+    typed = code_typed(CC.method_table, (CC.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, CC.InternalMethodTable)
+    end
+    @test CC.WorldRange(CC.UnitRange(UInt(1), UInt(5))) === CC.WorldRange(UInt(1), UInt(5))
+    @test CC.WorldRange(CC.UnitRange(1, 5)) === CC.WorldRange(UInt(1), UInt(5))
+    @test CC.WorldRange(CC.UnitRange(5, 3)) === CC.WorldRange(UInt(5), UInt(4))
+    src = only(code_typed(CC.WorldRange, (CC.UnitRange,)))[1]
+    @test !has_call(src, CC.first; include_invoke=true)
+    @test !has_call(src, CC.last; include_invoke=true)
+end

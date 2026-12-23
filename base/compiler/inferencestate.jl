@@ -277,7 +277,7 @@ mutable struct InferenceState
     function InferenceState(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                             interp::AbstractInterpreter)
         linfo = result.linfo
-        world = get_inference_world(interp)
+        world = get_inference_world(interp)::UInt
         if world == typemax(UInt)
             error("Entering inference from a generated function with an invalid world")
         end
