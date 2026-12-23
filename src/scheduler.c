@@ -250,7 +250,9 @@ static void wake_libuv(void) JL_NOTSAFEPOINT
 enum { NP_IDLE, NP_PUBLISHING, NP_ACTIVE, NP_DRAINING };
 static _Atomic(int) netpoll_state = NP_IDLE;
 static _Atomic(int) netpoll_suspended = 0;
-static _Atomic(jl_task_t *) netpoll_owner = NULL;
+// The poll callback cannot switch tasks. Identify the worker by its thread
+// state so that waking it never depends on a task pointer kept across a GC.
+static _Atomic(jl_ptls_t) netpoll_owner = NULL;
 static _Atomic(int32_t) netpoll_wake_inflight = 0;
 static _Atomic(jl_netpoll_wake_fn_t) netpoll_wake_fn = NULL;
 static jl_netpoll_poll_fn_t netpoll_poll_fn;
@@ -325,15 +327,14 @@ JL_DLLEXPORT int jl_register_netpoll(jl_netpoll_poll_fn_t poll_fn, jl_netpoll_wa
 
 JL_DLLEXPORT int jl_unregister_netpoll(void) JL_CANSAFEPOINT
 {
-    jl_task_t *ct = jl_current_task;
-    if (jl_atomic_load(&netpoll_owner) == ct)
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (jl_atomic_load(&netpoll_owner) == ptls)
         return -1;
     int expected = NP_ACTIVE;
     if (!jl_atomic_cmpswap(&netpoll_state, &expected, NP_DRAINING))
         return expected == NP_IDLE ? 0 : -1;
     // After the state change, a new owner cannot enter the old callback.
     // A wake is sticky even if the owner has not entered the kernel yet.
-    jl_ptls_t ptls = ct->ptls;
     int8_t gc_state = jl_gc_safe_enter(ptls);
     if (jl_atomic_load(&netpoll_owner) != NULL) {
         wake_netpoll();
@@ -357,10 +358,12 @@ static void wake_event_loops(int16_t tid, int notify_uv) JL_NOTSAFEPOINT
 {
     jl_fence();
     jl_ptls_t other = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
-    jl_task_t *task = jl_atomic_load_relaxed(&other->current_task);
-    if (notify_uv && task && jl_atomic_load_relaxed(&jl_uv_mutex.owner) == task)
-        wake_libuv();
-    if (task && jl_atomic_load_relaxed(&netpoll_owner) == task)
+    if (notify_uv) {
+        jl_task_t *task = jl_atomic_load_relaxed(&other->current_task);
+        if (task && jl_atomic_load_relaxed(&jl_uv_mutex.owner) == task)
+            wake_libuv();
+    }
+    if (jl_atomic_load_relaxed(&netpoll_owner) == other)
         wake_netpoll();
 }
 
@@ -595,16 +598,16 @@ static int netpoll_available(void) JL_NOTSAFEPOINT
 
 // Return -1 to use the ordinary sleep path, or the callback's result.
 // Both calls run under JL_TRY so an exception cannot strand ownership.
-static int run_netpoll(jl_task_t *ct, int timeout, int backend_fd) JL_CANSAFEPOINT
+static int run_netpoll(jl_ptls_t ptls, int timeout, int backend_fd) JL_CANSAFEPOINT
 {
-    jl_task_t *expected = NULL;
-    if (!jl_atomic_cmpswap(&netpoll_owner, &expected, ct))
+    jl_ptls_t expected = NULL;
+    if (!jl_atomic_cmpswap(&netpoll_owner, &expected, ptls))
         return -1;
     int ready = -1;
     // Recheck after claiming ownership. A concurrent unregister or shutdown
     // must see us as owner or prevent us from entering the callback.
     if (jl_atomic_load(&netpoll_state) == NP_ACTIVE &&
-        !jl_atomic_load(&netpoll_suspended) && (!timeout || may_sleep(ct->ptls))) {
+        !jl_atomic_load(&netpoll_suspended) && (!timeout || may_sleep(ptls))) {
         ready = netpoll_poll_fn(timeout, backend_fd, netpoll_poll_ctx);
     }
     jl_atomic_store(&netpoll_owner, NULL);
@@ -622,7 +625,7 @@ static int wait_netpoll(jl_task_t *ct, jl_value_t *checkempty) JL_CANSAFEPOINT
     int io_thread = ptls->tid == jl_atomic_load_relaxed(&io_loop_tid);
     if (io_thread || jl_atomic_load_relaxed(&_threadedregion)) {
         if (!jl_mutex_trylock_nogc(&jl_uv_mutex))
-            return io_thread ? -1 : run_netpoll(ct, -1, -1);
+            return io_thread ? -1 : run_netpoll(ptls, -1, -1);
         uv_loop_t *loop = jl_global_event_loop();
         int alive = uv_loop_alive(loop);
         if (!alive)
@@ -667,7 +670,7 @@ static int wait_netpoll(jl_task_t *ct, jl_value_t *checkempty) JL_CANSAFEPOINT
                 return 0;
         }
     }
-    return run_netpoll(ct, timeout, backend_fd);
+    return run_netpoll(ptls, timeout, backend_fd);
 }
 
 
@@ -758,7 +761,7 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 if (__unlikely(netpoll_available())) {
                     // A negative result declines the whole wait. In particular,
                     // don't call a second time with an indefinite timeout.
-                    int ready = run_netpoll(ct, 0, -1);
+                    int ready = run_netpoll(ptls, 0, -1);
                     if (ready == 0 && may_sleep(ptls))
                         ready = wait_netpoll(ct, checkempty);
                     jl_gc_safepoint();
@@ -923,7 +926,7 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 }
             }
             JL_CATCH {
-                if (jl_atomic_load_relaxed(&netpoll_owner) == ct)
+                if (jl_atomic_load_relaxed(&netpoll_owner) == ptls)
                     jl_atomic_store(&netpoll_owner, NULL);
                 // probably SIGINT, but possibly a user mistake in trypoptask
                 if (!isrunning)
