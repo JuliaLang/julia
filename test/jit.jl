@@ -564,6 +564,28 @@ end
     end
 end
 
+@testset "object-cache synchronous writes" begin
+    mktempdir() do dir
+        script = """
+            put(val, old...) = @ccall gc_safe=true jl_objcache_kv_put_sync("sync-test"::Cstring, "key"::Ptr{UInt8},
+                3::Csize_t, val::Ptr{UInt8}, sizeof(val)::Csize_t, (!isempty(old))::Cint,
+                something(old..., C_NULL)::Ptr{UInt8}, (isempty(old) ? 0 : sizeof(old[1]))::Csize_t)::Cint
+            get() = String(ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "sync-test", "key", 3))
+            if ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+                print(put("a", "x"), " ", put("a", ""), get(), " ", put("b"), get(), " ") # the first expects a value
+                print(put("c", "a"), get(), " ", put("c", "b"), get())
+            end
+            """
+        out = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                          "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir), String)
+        if isempty(out)
+            @test_skip false # the cache is disabled here
+        else
+            @test out == "-1 1a 1b -1b 1c"
+        end
+    end
+end
+
 # Callees called only where they might not run are compiled when first called (see
 # `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.
