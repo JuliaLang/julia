@@ -1,9 +1,9 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generating_output, has_image_globalref,
-    PARTITION_KIND_FAILED, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
-    BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction, is_some_imported,
-    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, binding_access_key, userefs,
+    PARTITION_KIND_FAILED, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_IMPLICITLY_EXPORTED, PARTITION_FLAG_DEPRECATED,
+    BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction,
+    is_some_explicit_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, lookup_binding_partition, walk_binding_partition, binding_access_key, userefs,
     MaybeCompressed, LeafAccess, is_some_guard
 using .Core: SimpleVector, CodeInfo
 
@@ -88,7 +88,7 @@ end
 export_affecting_partition_flags(bpart::Core.BindingPartition, leaf::LeafAccess) =
     (binding_kind(leaf.partition) == PARTITION_KIND_FAILED,
      is_some_guard(binding_kind(leaf.partition)),
-     (bpart.kind & PARTITION_FLAG_EXPORTED) != 0,
+     (bpart.kind & (PARTITION_FLAG_EXPORTED | PARTITION_FLAG_IMPLICITLY_EXPORTED)) != 0,
      (bpart.kind & PARTITION_FLAG_DEPRECATED) != 0)
 
 function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt)
@@ -127,11 +127,14 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 isdefined(edge, :partitions) || continue
                 latest_bpart = edge.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
-                is_some_imported(binding_kind(latest_bpart)) || continue
-                if is_some_binding_imported(binding_kind(latest_bpart))
-                    partition_restriction(latest_bpart) === b || continue
-                end
-                push!(queued_bindings, (edge, latest_bpart, latest_bpart))
+                # Backedges of imports that were replaced since are still there
+                is_some_explicit_imported(binding_kind(latest_bpart)) || continue
+                partition_restriction(latest_bpart) === b || continue
+                # If `b` gets the name from `edge` through `using`, then `edge` can be what was replaced in
+                # the first place, in which case `latest_bpart` is not the old partition.
+                old_bpart = latest_bpart.min_world > new_max_world ?
+                    lookup_binding_partition(new_max_world, edge) : latest_bpart
+                push!(queued_bindings, (edge, old_bpart, latest_bpart))
             elseif !need_to_invalidate_code
                 continue
             elseif isa(edge, CodeInstance)

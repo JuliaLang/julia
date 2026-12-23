@@ -1128,10 +1128,6 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
 int jl_module_public_(jl_module_t *from, jl_sym_t *s, int exported, size_t new_world) JL_CANSAFEPOINT;
 void jl_module_initial_using(jl_module_t *to, jl_module_t *from) JL_CANSAFEPOINT;
 void jl_add_usings_backedge(jl_module_t *from, jl_module_t *to) JL_CANSAFEPOINT;
-typedef struct _modstack_t {
-    jl_binding_t *b;
-    struct _modstack_t *prev;
-} modstack_t;
 
 #ifndef __clang_gcanalyzer__
 // The analyzer doesn't like looking through the arraylist, so just model the

@@ -898,7 +898,6 @@ enum jl_partition_kind {
     // This is not a real binding kind, but can be used to ask for a re-resolution
     // of the implicit binding kind
     PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE = 0xc,
-    PARTITION_FAKE_KIND_CYCLE = 0xd
 };
 
 static const uint8_t PARTITION_MASK_KIND = 0x0f;
@@ -922,7 +921,8 @@ static const uint8_t PARTITION_FLAG_IMPLICITLY_EXPORTED = 0x80;
 // _IMPLICITLY_DEPRECATED: The _DEPRECATED/_DEPWARN flags on this partition were set by
 // implicit resolution from the imported binding, rather than set explicitly on this binding.
 // Like _IMPLICITLY_EXPORTED, it is recomputed on re-resolution, and it does not survive
-// replacement of the partition by a definition or an explicit import.
+// replacement of the partition by a definition or an explicit import. Without _DEPRECATED, it
+// means that the deprecation was removed explicitly, so re-resolution does not restore it.
 static const uint16_t PARTITION_FLAG_IMPLICITLY_DEPRECATED = 0x100;
 
 #if defined(_COMPILER_MICROSOFT_)

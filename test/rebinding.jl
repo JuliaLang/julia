@@ -1018,6 +1018,318 @@ module ReexportTests
         using ..Reexporter3
     end
     @test User3.same_name == 42
+
+    # What a module reexports does not depend on whether another module has used it before
+    module Source5
+        export s5
+        const s5 = 5
+    end
+    module Reexporter5
+        import ..@reexport
+        @reexport using ..Source5
+    end
+    module User5A
+        using ..Reexporter5
+    end
+    module User5B
+        using ..Reexporter5
+    end
+    @test User5A.s5 == 5
+    @test User5B.s5 == 5
+    @test Base.isexported(Reexporter5, :s5)
+    @test :s5 in names(Reexporter5)
+
+    # Nor does it depend on lookups in older worlds
+    module OldUser5 end
+    let world = Base.get_world_counter()
+        Core.eval(OldUser5, :(using ..Reexporter5))
+        @test_throws UndefVarError Base.invoke_in_world(world, getglobal, OldUser5, :s5)
+        @test invokelatest(getglobal, OldUser5, :s5) == 5
+    end
+
+    # A module only reexports what it gets from the other module, not its own definitions
+    Core.eval(Reexporter5, :(const s5 = 6))
+    @test Reexporter5.s5 == 6
+    @test !Base.isexported(Reexporter5, :s5)
+    @test !isdefined(User5A, :s5)
+    @test !isdefined(User5B, :s5)
+    Base.delete_binding(Reexporter5, :s5)
+    @test Base.isexported(Reexporter5, :s5)
+    @test User5A.s5 == User5B.s5 == 5
+
+    # A name is no longer reexported if only another `using` still provides it
+    module Source6
+        export s5
+        const s5 = 5
+    end
+    module Reexporter6
+        import ..@reexport
+        using ..Source6
+        @reexport using ..Source5
+    end
+    module User6
+        using ..Reexporter6
+        get() = s5
+    end
+    @test User6.get() == 5
+    Base.set_binding_visibility!(Source5, :s5, :none)
+    @test Reexporter6.s5 == 5
+    @test !Base.isexported(Reexporter6, :s5)
+    @test !isdefined(User6, :s5)
+    @test_throws UndefVarError User6.get()
+
+    # Modules can reexport each other. The results must not depend on the order of lookups.
+    function reexport_cycle(body...)
+        m = Module(:ReexportCycle)
+        Core.eval(m, :(using Base.Experimental: @reexport))
+        for (name, def) in body
+            invokelatest(isdefined, m, name) || Core.eval(m, :(module $name; using Base.Experimental: @reexport; end))
+            Core.eval(invokelatest(getglobal, m, name), def)
+        end
+        return m
+    end
+    lookup(m, name) = try
+        getglobal(getglobal(m, name), :x)
+    catch e
+        e isa UndefVarError || rethrow()
+        nothing
+    end
+
+    # `x` is ambiguous in both `A` and `B`, since each also gets the one from the other
+    for order in ((:A, :B), (:B, :A)), using_source in (:(@reexport using ..SourceB), :(using ..SourceB))
+        m = reexport_cycle(:SourceA => :(export x; const x = 1), :SourceB => :(export x; const x = 2), :B => nothing,
+            :A => :(@reexport using ..SourceA), :A => :(using ..B), :B => using_source, :B => :(@reexport using ..A))
+        for name in order
+            @test invokelatest(lookup, m, name) === nothing
+        end
+        for name in order
+            @test invokelatest(Base.isexported, invokelatest(getglobal, m, name), :x)
+        end
+    end
+
+    # A change reaches all members of a cycle, whichever of them were looked up before
+    for names in ((:A,), (:B,), (:A, :B), (:B, :A), (:User,))
+        m = reexport_cycle(:S => :(export x; const x = 1), :A => nothing, :B => :(@reexport using ..S, ..A),
+            :A => :(@reexport using ..B), :User => :(using ..A))
+        getters = Pair{Symbol,Any}[name => Core.eval(m, :(() -> $name.x)) for name in names]
+        for (name, getter) in getters
+            @test invokelatest(getter) == invokelatest(lookup, m, name) == 1
+        end
+        Core.eval(invokelatest(getglobal, m, :S), :(const x = 2))
+        for (name, getter) in getters
+            @test invokelatest(getter) == 2
+        end
+        for name in (:A, :B, :User)
+            @test invokelatest(lookup, m, name) == 2
+        end
+        # Members of the cycle do not keep each other's exports alive
+        Base.set_binding_visibility!(invokelatest(getglobal, m, :S), :x, :none)
+        for name in (:A, :B, :User)
+            @test invokelatest(lookup, m, name) === nothing
+            @test !invokelatest(Base.isexported, invokelatest(getglobal, m, name), :x)
+        end
+    end
+
+    # Exporting a name can change what the module itself sees
+    let m = reexport_cycle(:S => :(export x; const x = 1), :T => :(export x; const x = 2), :B => nothing,
+            :A => :(using ..T, ..B), :B => :(using ..S), :B => :(@reexport using ..A))
+        A = invokelatest(getglobal, m, :A)
+        @test invokelatest(lookup, m, :A) == 2
+        @test invokelatest(lookup, m, :B) == 1
+        Core.eval(A, :(export x))
+        @test invokelatest(lookup, m, :A) === nothing
+        @test invokelatest(lookup, m, :B) === nothing
+        Base.set_binding_visibility!(A, :x, :none)
+        @test invokelatest(lookup, m, :A) == 2
+        @test invokelatest(lookup, m, :B) == 1
+    end
+
+    # A name is only reexported if the module gets it from there, not if other imports take precedence
+    let m = reexport_cycle(:S => :(export x; const x = 1), :T => :(export x; const x = 2), :R => :(@reexport using ..S),
+            :R => :(using ..T), :U => :(using ..R, ..S))
+        Base.deprecate(invokelatest(getglobal, m, :S), :x, 2)
+        @test invokelatest(lookup, m, :R) == 2
+        @test !invokelatest(Base.isexported, invokelatest(getglobal, m, :R), :x)
+        @test invokelatest(lookup, m, :U) == 1
+        Base.delete_binding(invokelatest(getglobal, m, :T), :x)
+        @test invokelatest(lookup, m, :R) == 1
+        @test invokelatest(Base.isexported, invokelatest(getglobal, m, :R), :x)
+    end
+
+    # Removing the deprecation from an import applies to all modules that are `using` it, and to later changes
+    let m = reexport_cycle(:S => :(export x; const x = 1), :T => :(export x; const x = 2), :R => :(export x; using ..S),
+            :U1 => :(using ..R, ..T), :U2 => :(using ..R, ..T))
+        R = invokelatest(getglobal, m, :R)
+        Base.deprecate(invokelatest(getglobal, m, :S), :x, 2)
+        @test invokelatest(Base.isdeprecated, R, :x)
+        @test invokelatest(lookup, m, :U1) == 2
+        Base.deprecate(R, :x, 0)
+        @test !invokelatest(Base.isdeprecated, R, :x)
+        @test invokelatest(lookup, m, :U1) === nothing
+        @test invokelatest(lookup, m, :U2) === nothing
+        Core.eval(invokelatest(getglobal, m, :S), :(const x = 2))
+        @test !invokelatest(Base.isdeprecated, R, :x)
+        @test invokelatest(lookup, m, :U1) == 2
+        Base.deprecate(R, :x, 2)
+        @test invokelatest(Base.isdeprecated, R, :x)
+    end
+
+    # An import can change what it imports, by way of a reexport, and thereby code that uses it
+    let m = reexport_cycle(:S => :(export x; const x = 1), :A => :(@reexport using ..S), :A => :(get() = x),
+            :B => :(@reexport using ..A))
+        A = invokelatest(getglobal, m, :A)
+        @test invokelatest(lookup, m, :B) == 1
+        @test invokelatest(invokelatest(getglobal, A, :get)) == 1
+        Core.eval(A, :(import ..B: x))
+        @test invokelatest(lookup, m, :A) === nothing
+        @test_throws UndefVarError invokelatest(invokelatest(getglobal, A, :get))
+    end
+
+    # An import that was deleted does not receive changes anymore
+    let m = reexport_cycle(:S => :(export x; const x = 1), :B => :(using ..S), :A => :(using ..S), :A => :(import ..B: x))
+        Base.delete_binding(invokelatest(getglobal, m, :A), :x)
+        Core.eval(invokelatest(getglobal, m, :B), :(import ..A: x))
+        Core.eval(invokelatest(getglobal, m, :S), :(const x = 2))
+        @test invokelatest(lookup, m, :A) == 2
+        @test invokelatest(lookup, m, :B) == 2
+    end
+
+    # Resolving a cycle ends if a name is ambiguous among the deprecated imports, both by itself and with another one
+    let m = reexport_cycle(:S1 => :(export x; const x = 1), :S2 => :(export x; const x = 2), :Empty => nothing,
+            :A => :(using ..S1), :B => :(using ..S1), :P => :(import ..A: x; export x), :Q => :(import ..B: x; export x))
+        for name in (:P, :Q)
+            Base.deprecate(invokelatest(getglobal, m, name), :x, 1)
+        end
+        A, B = invokelatest(getglobal, m, :A), invokelatest(getglobal, m, :B)
+        Core.eval(A, :(@reexport using ..Empty))
+        Core.eval(B, :(using ..A))
+        Core.eval(A, :(using ..P, ..Q))
+        @test invokelatest(lookup, m, :A) == 1
+        Core.eval(A, :(using ..S2))
+        @test invokelatest(lookup, m, :A) === nothing
+        @test invokelatest(lookup, m, :B) == 1
+    end
+
+    # Deprecated imports only count if there are no others, which depends on the whole cycle. `B` also gets the name from
+    # `A`, by way of `P`, which is not deprecated.
+    for order in ((:A, :B), (:B, :A)), lookup_before in (false, true)
+        m = reexport_cycle(:S1 => :(export x; const x = 1), :S2 => :(export x; const x = 2), :A => :(@reexport using ..S2),
+            :P => :(import ..A: x; export x), :B => :(using ..S1), :B => :(@reexport using ..P), :A => :(using ..B))
+        S1, S2, B = invokelatest(getglobal, m, :S1), invokelatest(getglobal, m, :S2), invokelatest(getglobal, m, :B)
+        lookups() = [invokelatest(lookup, m, name) for name in order]
+        Base.deprecate(S2, :x, 2)
+        lookup_before && @test lookups() == [1, 1]
+        # `A` now has only deprecated imports, which are ambiguous, and then so is what `B` gets from it
+        Base.deprecate(B, :x, 2)
+        @test lookups() == [nothing, nothing]
+        # If `S1.x` is deprecated as well, `B` ignores it
+        Base.deprecate(S1, :x, 2)
+        @test lookups() == [2, 2]
+        Base.deprecate(B, :x, 0)
+        Base.deprecate(S1, :x, 0)
+        @test lookups() == [1, 1]
+    end
+
+    # Deprecating a name does not break modules that get it from each other
+    for deprecated in (false, true), other_def in (:(using ..B), :(@reexport using ..B), :(using ..Dep, ..B))
+        m = reexport_cycle(:Dep => :(export x; const x = 1), :A => :(using ..Dep), :B => :(import ..A: x; export x),
+            :C => other_def)
+        deprecated && Base.deprecate(invokelatest(getglobal, m, :Dep), :x, 2)
+        Core.eval(invokelatest(getglobal, m, :C), :(export x))
+        Core.eval(invokelatest(getglobal, m, :A), :(using ..C))
+        for name in (:C, :B, :A)
+            @test invokelatest(lookup, m, name) == 1
+        end
+        Core.eval(invokelatest(getglobal, m, :Dep), :(const x = 2))
+        for name in (:A, :B, :C)
+            @test invokelatest(lookup, m, name) == 2
+        end
+    end
+
+    # `A` and `B` only get the name from each other and from the deprecated `S1`. This has to be known before resolving
+    # `C`, which then ignores the deprecated `S2`, even if there is a way back from `D` to `A`.
+    for way_back in (false, true), lookup_before in (false, true)
+        m = reexport_cycle(:S1 => :(export x; const x = 1), :S2 => :(export x; const x = 2), :Other => nothing)
+        for name in (:S1, :S2)
+            Base.deprecate(invokelatest(getglobal, m, name), :x, 2)
+        end
+        for (name, def) in (:A => :(using ..S1), :P => :(import ..A: x; export x), :B => :(using ..P; export x),
+                            :A => :(using ..B), :C => :(using ..S2, ..P), :Q => :(import ..C: x; export x), :D => :(using ..Q))
+            invokelatest(isdefined, m, name) || Core.eval(m, :(module $name end))
+            Core.eval(invokelatest(getglobal, m, name), def)
+        end
+        lookup_before && @test invokelatest(lookup, m, :D) == 1
+        if way_back
+            Core.eval(invokelatest(getglobal, m, :D), :(Base.Experimental.@reexport using ..Other))
+            Core.eval(invokelatest(getglobal, m, :A), :(using ..D))
+        end
+        for value in (1, 3)
+            value == 1 || Core.eval(invokelatest(getglobal, m, :S1), :(const x = $value))
+            for name in (:D, :C, :B, :A)
+                @test invokelatest(lookup, m, name) == value
+            end
+        end
+    end
+
+    # Older worlds are not affected if a cycle is first looked up while deleting a definition
+    let m = reexport_cycle(:A => :(export x; const x = 2), :B => :(@reexport using ..A), :A => :(using ..B))
+        world = Base.get_world_counter()
+        Base.delete_binding(invokelatest(getglobal, m, :A), :x)
+        for name in (:B, :A)
+            @test Base.invoke_in_world(world, lookup, m, name) == 2
+            @test invokelatest(lookup, m, name) === nothing
+        end
+    end
+
+    # If an import is deprecated itself, it remains so when it is resolved again
+    let m = reexport_cycle(:S => :(export x; const x = 1), :T => :(export x; const x = 3), :A => :(using ..S))
+        A = invokelatest(getglobal, m, :A)
+        Base.deprecate(A, :x, 2)
+        Core.eval(A, :(export x))
+        Core.eval(m, :(module User; using ..A, ..T; end))
+        @test invokelatest(Base.isdeprecated, A, :x)
+        @test invokelatest(lookup, m, :User) == 3
+        Core.eval(invokelatest(getglobal, m, :S), :(const x = 2))
+        @test invokelatest(Base.isdeprecated, A, :x)
+        @test invokelatest(lookup, m, :A) == 2
+        # but a deleted definition does not pass it on
+        Core.eval(A, :(const x = 4))
+        @test invokelatest(Base.isdeprecated, A, :x)
+        Base.delete_binding(A, :x)
+        @test !invokelatest(Base.isdeprecated, A, :x)
+        @test invokelatest(lookup, m, :A) == 2
+        @test invokelatest(lookup, m, :User) === nothing
+    end
+
+    # A module can explicitly import a name from one that is `using` it. That is not another source for the name, so it
+    # remains deprecated if the original one is.
+    for order in ((:A, :B), (:B, :A)), body in ((:A => :(using ..B),), (:C => :(@reexport using ..B), :A => :(using ..C)))
+        m = reexport_cycle(:S => :(export x; const x = 1), :A => :(using ..S), :B => :(import ..A: x), body...)
+        Base.deprecate(invokelatest(getglobal, m, :S), :x, 2)
+        B = invokelatest(getglobal, m, :B)
+        getter = Core.eval(B, :(() -> x))
+        @test invokelatest(getter) == 1
+        Core.eval(B, :(export x))
+        for name in order
+            @test invokelatest(lookup, m, name) == 1
+        end
+        length(body) == 1 && @test invokelatest(Base.isdeprecated, invokelatest(getglobal, m, :A), :x)
+        @test invokelatest(getter) == 1
+        # Whether an access warns can change for the module that is exporting the name
+        Base.deprecate(invokelatest(getglobal, m, :S), :x, 1)
+        Base.set_binding_visibility!(B, :x, :none)
+        Base.set_binding_visibility!(B, :x, :export)
+        Core.eval(invokelatest(getglobal, m, :S), :(const x = 2))
+        @test invokelatest(getter) == 2
+    end
+
+    # The number of paths through these modules is exponential in their number
+    let n = 60, mod(i) = i > n ? :M1 : Symbol(:M, i)
+        m = reexport_cycle(:S => :(export x; const x = 1), (mod(i) => nothing for i in 1:n)...,
+            (mod(i) => :(@reexport using ..$(mod(i+1)), ..$(mod(i+2))) for i in 1:n-1)...,
+            mod(n) => :(@reexport using ..M1, ..S))
+        @test invokelatest(lookup, m, :M1) == 1
+    end
 end
 
 # Test some edge cases of the `*global_partition` builtins:
