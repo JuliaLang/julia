@@ -120,11 +120,14 @@ static inline int primitive_bits_equal(const void *a, const void *b, jl_datatype
 }
 
 // See comment above for an explanation of NOINLINE.
-static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_datatype_t *dt) JL_NOTSAFEPOINT
+// Without `pointers`, this compares only what is not a pointer. The pointers inside of an
+// inline immutable are among those of the layout that contains it, so they are compared
+// along with the other pointers of the outermost object, once each.
+static int NOINLINE compare_fields_(const jl_value_t *a, const jl_value_t *b, jl_datatype_t *dt, int pointers) JL_NOTSAFEPOINT
 {
     size_t nf = jl_datatype_nfields(dt);
     // npointers is used at end, but fetched here for locality with nfields.
-    int npointers = ((jl_datatype_t*)dt)->layout->npointers;
+    int npointers = pointers ? dt->layout->npointers : 0;
     for (size_t f = 0; f < nf; f++) {
         size_t offs = jl_field_offset(dt, f);
         char *ao = (char*)a + offs;
@@ -170,7 +173,7 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
                     if (!primitive_bits_equal(ao, bo, ft))
                         return 0;
                 }
-                else if (!compare_fields((jl_value_t*)ao, (jl_value_t*)bo, ft))
+                else if (!compare_fields_((jl_value_t*)ao, (jl_value_t*)bo, ft, 0))
                     return 0;
             }
         }
@@ -190,6 +193,11 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
         }
     }
     return 1;
+}
+
+STATIC_INLINE int compare_fields(const jl_value_t *a, const jl_value_t *b, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    return compare_fields_(a, b, dt, 1);
 }
 
 static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT

@@ -10198,3 +10198,19 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end
+
+struct EgalInlineLink
+    next::Any
+    value::Any
+end
+struct EgalInlineNode
+    link::EgalInlineLink # stored inline
+end
+@testset "=== compares pointers in inline immutables once" begin
+    # this took a time exponential in the depth
+    chain(n, last) = foldl((x, i) -> EgalInlineNode(EgalInlineLink(x, i)), 1:n; init=last)
+    @test chain(100, "a") === chain(100, "a")
+    @test chain(100, "a") !== chain(100, "b")
+    @test EgalInlineNode(EgalInlineLink(1, "a")) !== EgalInlineNode(EgalInlineLink(1, "b"))
+    @test EgalInlineNode(EgalInlineLink(1.0, 1)) !== EgalInlineNode(EgalInlineLink(1, 1))
+end
