@@ -610,7 +610,7 @@ Returns a method table this `interp` uses for method lookup.
 External `AbstractInterpreter` can optionally return `OverlayMethodTable` here
 to incorporate customized dispatches for the overridden methods.
 """
-method_table(interp::AbstractInterpreter) = InternalMethodTable(get_inference_world(interp))
+method_table(interp::AbstractInterpreter) = InternalMethodTable(get_inference_world(interp)::UInt)
 method_table(interp::NativeInterpreter) = interp.method_table
 
 """
@@ -692,7 +692,7 @@ getindex(cache::OverlayCodeCache, mi::MethodInstance) = getindex(cache.globalcac
 code_cache(interp::AbstractInterpreter, #=extended_range=#::WorldRange) = code_cache(interp)
 
 function code_cache(interp::AbstractInterpreter)
-    return InternalCodeCache(cache_owner(interp), get_inference_world(interp))
+    return InternalCodeCache(cache_owner(interp), get_inference_world(interp)::UInt)
 end
 
 function code_cache(interp::NativeInterpreter, extended_range::WorldRange)
@@ -703,7 +703,7 @@ end
 function lookup_local_inference_result(interp::AbstractInterpreter, mi::MethodInstance)
     cache = get_inference_cache(interp)
     indices = get_indices(cache, mi)
-    world = get_inference_world(interp)
+    world = get_inference_world(interp)::UInt
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]
         cached isa LocalInferenceResult || continue
