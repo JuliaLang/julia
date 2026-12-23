@@ -2527,6 +2527,14 @@ end
     return PartialOpaque(t, tuple_tfunc(𝕃, env), mi, source.val)
 end
 
+# Whether a memory element of type `T` may be `#undef`, so that reading it throws
+# `UndefRefError`. This is never the case for isbits elements, which are stored inline.
+# Isbits unions are stored inline too, except in atomic memory, which boxes them.
+@nospecs function element_undefable(T, maybe_atomic::Bool)
+    isbitstype(T) && return false
+    return maybe_atomic || !(T isa Union && isbitsunion(T))
+end
+
 # whether getindex for the elements can potentially throw UndefRef
 @nospecs function array_type_undefable(arytype)
     arytype = unwrap_unionall(arytype)
@@ -2535,7 +2543,7 @@ end
     elseif arytype isa DataType
         elmtype = memoryref_elemtype(arytype)
         # TODO: use arraytype layout instead to derive this
-        return !((elmtype isa DataType && isbitstype(elmtype)) || (elmtype isa Union && isbitsunion(elmtype)))
+        return element_undefable(elmtype, !(arytype <: GenericMemoryRef{:not_atomic}))
     end
     return true
 end
