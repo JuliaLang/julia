@@ -9337,6 +9337,37 @@ Base.@assume_effects :terminates_locally @inline function irinterp_two_entry_loo
 end
 @test Base.infer_return_type(n -> irinterp_two_entry_loop(false, n), (Int,)) === Int
 
+# irinterp must handle the `UpsilonNode`s that store `v` for the `catch` block: with `flag = false`
+# and a constant `x`, `v` is undefined before the `try`, `v = 1` is dead code, and `v = x` stores a
+# constant
+@inline function irinterp_try(flag::Bool, x::Int, y::Int)
+    flag && (v = 0)
+    try
+        div(1, y)
+        flag && (v = 1)
+        v = x
+        div(1, y - 1)
+    catch
+        return @isdefined(v) ? v : -2
+    end
+    return -1
+end
+irinterp_try_caller(y) = irinterp_try(false, 41, y)
+# the same after a loop, for which irinterp needs more than one scan
+Base.@assume_effects :terminates_locally @inline function irinterp_try_loop(flag::Bool, x::Int, y::Int)
+    while y > 2
+        y -= 1
+    end
+    return irinterp_try(flag, x, y)
+end
+irinterp_try_loop_caller(y) = irinterp_try_loop(false, 41, y)
+for f in (irinterp_try_caller, irinterp_try_loop_caller)
+    ir = only(Base.code_ircode(f, (Int,)))[1]
+    @test any(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt) # inlined
+    Compiler.verify_ir(ir)
+    @test map(f, (0, 1, 2)) == (-2, 41, -1)
+end
+
 # irinterp must keep splats precise after the optimizer turns them into `Core.svec` calls
 const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)
 @inline splat_svec_inner(names, vals...) = NamedTuple{names}(vals)

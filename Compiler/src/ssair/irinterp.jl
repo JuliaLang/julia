@@ -109,6 +109,19 @@ function kill_block!(ir::IRCode, bb::Int)
 end
 kill_block!(ir::IRCode) = (bb::Int)->kill_block!(ir, bb)
 
+# Drop the values of the `PhiCNode`s at `phics` whose `UpsilonNode` was deleted because it is in dead code
+function prune_phic_nodes!(ir::IRCode, phics::Vector{Int})
+    stmts = ir.stmts.stmt
+    for idx in phics
+        stmt = stmts[idx]
+        isa(stmt, PhiCNode) || continue # deleted, too
+        filter!(stmt.values) do @nospecialize val
+            upsilon = stmts[(val::SSAValue).id]
+            return !(upsilon === nothing || isa(upsilon, ReturnNode)) # see `kill_block!`
+        end
+    end
+end
+
 function update_phi!(irsv::IRInterpretationState, from::Int, to::Int)
     ir = irsv.ir
     if length(ir.cfg.blocks[to].preds) == 0
@@ -261,7 +274,9 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
         if isa(rt, Const)
             inst[:type] = rt
             if is_inlineable_constant(rt.val) && has_flag(inst, IR_FLAGS_REMOVABLE)
-                inst[:stmt] = quoted(rt.val)
+                val = quoted(rt.val)
+                # the `PhiCNode` refers to the `UpsilonNode`, so that has to stay
+                inst[:stmt] = isa(stmt, UpsilonNode) ? UpsilonNode(val) : val
             end
         elseif refined
             inst[:type] = rt
@@ -371,9 +386,11 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
     @assert isempty(ir.new_nodes) "IRCode should be compacted before irinterp"
 
     all_rets = Int[]
+    all_phics = Int[]
     scanner = BBScanner(ir)
 
     check_ret!(@nospecialize(stmt), idx::Int) = isa(stmt, ReturnNode) && isdefined(stmt, :val) && push!(all_rets, idx)
+    check_phic!(@nospecialize(stmt), idx::Int) = isa(stmt, PhiCNode) && push!(all_phics, idx)
 
     # Fast path: Scan both use counts and refinement in one single pass of
     #            of the instructions. In the absence of backedges, this will
@@ -406,8 +423,11 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             delete!(ssa_refined, idx)
         end
         check_ret!(stmt, idx)
-        is_terminator_or_phi = (isa(stmt, PhiNode) || stmt === nothing || isterminator(stmt))
-        if typ === Bottom && !(idx == lstmt && is_terminator_or_phi)
+        check_phic!(stmt, idx)
+        # A `PhiNode` or `UpsilonNode` of type `Union{}` does not throw: it is what is left of a
+        # variable that is undefined here.
+        cannot_throw = (isa(stmt, PhiNode) || isa(stmt, UpsilonNode) || stmt === nothing || isterminator(stmt))
+        if typ === Bottom && !(idx == lstmt && cannot_throw)
             return true
         end
         if (any_refined && reprocess_instruction!(interp, inst, idx, bb, irsv)) ||
@@ -415,7 +435,7 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             push!(ssa_refined, idx)
             typ = inst[:type]
         end
-        if typ === Bottom && !is_terminator_or_phi
+        if typ === Bottom && !cannot_throw
             kill_terminator_edges!(irsv, lstmt, bb)
             if idx != lstmt
                 for idx2 in (idx+1:lstmt-1)
@@ -443,6 +463,7 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
                 push!(stmt_ip, idx)
             end
             check_ret!(stmt, idx)
+            check_phic!(stmt, idx)
             for ur in userefs(stmt)
                 val = ur[]
                 if isa(val, Argument)
@@ -495,6 +516,8 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             end
         end
     end
+
+    prune_phic_nodes!(ir, all_phics)
 
     ultimate_rt = Bottom
     for idx in all_rets
