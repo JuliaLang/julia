@@ -386,7 +386,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         arg_n = split_argtypes[i]::Vector{Any}
         sig_n = argtypes_to_type(arg_n)
         sig_n === Bottom && continue
-        thismatches = findall(sig_n, method_table(interp); limit = max_methods)
+        thismatches = findall(sig_n, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
         if thismatches === nothing
             return FailedMethodMatch("For one of the union split cases, too many methods matched")
         end
@@ -406,7 +406,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
 end
 
 function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(atype), max_methods::Int)
-    matches = findall(atype, method_table(interp); limit = max_methods)
+    matches = findall(atype, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
     if matches === nothing
         # this means too many methods matched
         # (assume this will always be true, so we don't compute / update valid age in this case)
@@ -3508,11 +3508,13 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, @nospecializ
             end
         else
             allow_import = allow_import_arg.val
+            isa(allow_import, Bool) || return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
         end
     end
     if order_arg !== nothing
-        exct = global_order_exct(order_arg, #=loading=#true, #=storing=#false)
-        if !(isa(order_arg, Const) && get_atomic_order(order_arg.val, #=loading=#true, #=storing=#false).x >= MEMORY_ORDER_UNORDERED.x)
+        exct = Union{exct, global_order_exct(order_arg, #=loading=#true, #=storing=#false)}
+        order = isa(order_arg, Const) ? order_arg.val : nothing
+        if !(isa(order, Symbol) && get_atomic_order(order, #=loading=#true, #=storing=#false).x >= MEMORY_ORDER_UNORDERED.x)
             exct = Union{exct, ConcurrencyViolationError}
         end
     end

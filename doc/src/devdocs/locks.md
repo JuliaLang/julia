@@ -55,7 +55,10 @@ exception frames, and taking/releasing locks.
 * `RLST_mutex` (`std::mutex`)
 * `llvm_printing_mutex` (`std::mutex`)
 * `jl_locked_stream.mutex` (`std::mutex`)
-* `debuginfo_asyncsafe` (`uv_rwlock_t`) (can still acquire `jl_in_stackwalk` (`uv_mutex_t`, Win32 only))
+* `debuginfo_asyncsafe` (`uv_rwlock_t`). On Windows, acquire this lock before `jl_in_stackwalk`
+  (`uv_mutex_t`) when both are needed. The i686 dbghelp callback can then nest the read lock; a
+  fresh read request under `jl_in_stackwalk` could block behind a queued writer while another
+  reader waits for `jl_in_stackwalk`.
 * `profile_show_peek_cond_lock` (`jl_mutex_t`)
 * `trampoline_lock` (`uv_mutex_t`)
 * `bt_data_prof_lock` (`uv_mutex_t`)

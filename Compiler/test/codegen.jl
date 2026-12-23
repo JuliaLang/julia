@@ -1149,3 +1149,25 @@ function loop_preserve_any_ea(n)
 end
 loop_preserve_any_ea(10)
 @test (@allocated loop_preserve_any_ea(10)) == 0
+
+# AllocOpt moves an object whose fields are all references, read at a runtime index, to the
+# stack as a whole; the fields that `new` left undefined must still read as undefined
+mutable struct UndefRefFields
+    a
+    b
+    UndefRefFields() = new()
+end
+undef_ref_fields_getfield(i) = getfield(UndefRefFields(), i, false)
+function undef_ref_fields_loop(i)
+    r = 0
+    for k in 1:2
+        s = UndefRefFields()
+        k == 1 && (s.a = k)
+        r += getfield(s, i)::Int
+    end
+    return r
+end
+@testset "undefined fields of an object moved to the stack" begin
+    @test_throws UndefRefError undef_ref_fields_getfield(1)
+    @test_throws UndefRefError undef_ref_fields_loop(1)
+end

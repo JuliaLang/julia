@@ -14,6 +14,8 @@
 #define JL_NOTSAFEPOINT __attribute__((annotate("julia_not_safepoint")))
 #define JL_NOTSAFEPOINT_ENTER __attribute__((annotate("julia_notsafepoint_enter")))
 #define JL_NOTSAFEPOINT_LEAVE __attribute__((annotate("julia_notsafepoint_leave")))
+// may safepoint, and may be called from a gc-safe or a gc-unsafe region
+#define JL_CANCALLBACK __attribute__((annotate("julia_can_callback")))
 #define JL_MAYBE_UNROOTED __attribute__((annotate("julia_maybe_unrooted")))
 #define JL_GLOBALLY_ROOTED __attribute__((annotate("julia_globally_rooted")))
 #define JL_ROOTING_ARGUMENT __attribute__((annotate("julia_rooting_argument")))
@@ -37,6 +39,7 @@ extern "C" {
 #define JL_NOTSAFEPOINT
 #define JL_NOTSAFEPOINT_ENTER
 #define JL_NOTSAFEPOINT_LEAVE
+#define JL_CANCALLBACK
 #define JL_MAYBE_UNROOTED
 #define JL_GLOBALLY_ROOTED
 #define JL_ROOTING_ARGUMENT
