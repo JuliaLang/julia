@@ -2149,24 +2149,27 @@ struct FixedNode
     FixedNode(@nospecialize(node), needs_fixup::Bool) = new(node, needs_fixup)
 end
 
-function fixup_phinode_values!(compact::IncrementalCompact, old_values::Vector{Any}, reify_new_nodes::Bool)
+function fixup_phinode_values!(compact::IncrementalCompact, old_values::Vector{Any}, reify_new_nodes::Bool,
+                               arg_replacements::Union{Nothing,Vector{Any}})
     values = Vector{Any}(undef, length(old_values))
     fixup = false
     for i = 1:length(old_values)
         isassigned(old_values, i) || continue
-        (; node, needs_fixup) = fixup_node(compact, old_values[i], reify_new_nodes)
+        (; node, needs_fixup) = fixup_node(compact, old_values[i], reify_new_nodes, arg_replacements)
         fixup |= needs_fixup
         values[i] = node
     end
     return (values, fixup)
 end
 
-function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_nodes::Bool)
+# `arg_replacements` are the values of the arguments of `compact.ir` if it is being inlined
+function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_nodes::Bool,
+                    arg_replacements::Union{Nothing,Vector{Any}})
     if isa(stmt, PhiNode)
-        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes)
+        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes, arg_replacements)
         return FixedNode(PhiNode(stmt.edges, node), needs_fixup)
     elseif isa(stmt, PhiCNode)
-        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes)
+        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes, arg_replacements)
         return FixedNode(PhiCNode(node), needs_fixup)
     elseif isa(stmt, NewSSAValue)
         @assert stmt.id < 0
@@ -2181,16 +2184,21 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
         if isa(node, Refined)
             node = node.val
         end
+        if isa(node, Argument) && arg_replacements !== nothing
+            # When the inliner substituted the arguments in the user of `stmt`,
+            # it was not known yet that compaction replaces `stmt` by one.
+            node = arg_replacements[node.n]
+        end
         needs_fixup = false
         if isa(node, NewSSAValue)
-            (;node, needs_fixup) = fixup_node(compact, node, reify_new_nodes)
+            (;node, needs_fixup) = fixup_node(compact, node, reify_new_nodes, arg_replacements)
         end
         if isa(node, SSAValue)
             compact.used_ssas[node.id] += 1
         elseif isa(node, NewSSAValue)
             compact.new_new_used_ssas[-node.id] += 1
         elseif isa(node, OldSSAValue)
-            return fixup_node(compact, node, reify_new_nodes)
+            return fixup_node(compact, node, reify_new_nodes, arg_replacements)
         end
         return FixedNode(node, needs_fixup)
     else
@@ -2199,7 +2207,7 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
         for ur in urs
             val = ur[]
             if isa(val, Union{NewSSAValue, OldSSAValue})
-                (;node, needs_fixup) = fixup_node(compact, val, reify_new_nodes)
+                (;node, needs_fixup) = fixup_node(compact, val, reify_new_nodes, arg_replacements)
                 fixup |= needs_fixup
                 ur[] = node
             end
@@ -2208,7 +2216,8 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
     end
 end
 
-function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{Int, Nothing} = nothing, late_fixup_offset::Union{Int, Nothing} = nothing)
+function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{Int, Nothing} = nothing, late_fixup_offset::Union{Int, Nothing} = nothing,
+                     arg_replacements::Union{Nothing,Vector{Any}} = nothing)
     if new_new_nodes_offset === late_fixup_offset === nothing # only do this appending in non_dce_finish!
         resize!(compact.used_ssas, length(compact.result))
         append!(compact.used_ssas, compact.new_new_used_ssas)
@@ -2219,7 +2228,7 @@ function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{In
     for i in off:length(compact.late_fixup)
         idx = compact.late_fixup[i]
         stmt = compact.result[idx][:stmt]
-        (;node, needs_fixup) = fixup_node(compact, stmt, late_fixup_offset === nothing)
+        (;node, needs_fixup) = fixup_node(compact, stmt, late_fixup_offset === nothing, arg_replacements)
         (stmt === node) || (compact.result[idx][:stmt] = node)
         if needs_fixup
             compact.late_fixup[set_off] = idx
@@ -2233,7 +2242,7 @@ function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{In
     for idx in off:length(compact.new_new_nodes)
         new_node = compact.new_new_nodes.stmts[idx]
         stmt = new_node[:stmt]
-        (;node) = fixup_node(compact, stmt, late_fixup_offset === nothing)
+        (;node) = fixup_node(compact, stmt, late_fixup_offset === nothing, arg_replacements)
         if node !== stmt
             new_node[:stmt] = node
         end

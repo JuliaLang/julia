@@ -386,7 +386,7 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
             end
             inline_compact[idx′] = stmt′
         end
-        just_fixup!(inline_compact, new_new_offset, late_fixup_offset)
+        just_fixup!(inline_compact, new_new_offset, late_fixup_offset, ssa_substitute.arg_replacements)
         compact.result_idx = inline_compact.result_idx
     else
         bb_offset, post_bb_id = popfirst!(todo_bbs)
@@ -425,7 +425,7 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
             end
             inline_compact[idx′] = stmt′
         end
-        just_fixup!(inline_compact, new_new_offset, late_fixup_offset)
+        just_fixup!(inline_compact, new_new_offset, late_fixup_offset, ssa_substitute.arg_replacements)
         compact.result_idx = inline_compact.result_idx
         compact.active_result_bb = inline_compact.active_result_bb
         if length(pn.edges) == 1

@@ -2680,4 +2680,20 @@ let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
     @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
 end
 
+# A φ-node can refer over the back edge to a statement that turns out to be just an argument
+Base.@assume_effects :foldable @inline function late_argument(n, k, c)
+    acc = w = 0
+    for i in 1:n
+        acc += w
+        w = c ? k : -acc # semi-concrete evaluation removes the branch
+    end
+    return acc
+end
+late_argument_caller(k, n) = late_argument(n, k, true)
+let ir = first(only(Base.code_ircode(late_argument_caller, (Int, Int))))
+    @test !any(isinvoke(:late_argument), ir.stmts.stmt)
+    ir.argtypes[1] = Tuple{}
+    @test Core.OpaqueClosure(ir)(100, 3) == 200
+end
+
 end # module inline_tests
