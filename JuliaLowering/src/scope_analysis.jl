@@ -23,6 +23,8 @@ struct ScopeInfo
     # See `LambdaBindings`. Nothing if not a lambda scope.  This is the final
     # collecting place for locals going in to closure conversion.
     locals_capt::Union{Nothing, Dict{IdTag,Bool}}
+    # The children of the `:block` that this scope is converted to
+    stmts::Vector{SyntaxTree}
 end
 
 function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
@@ -47,10 +49,14 @@ function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
     end
     s = ScopeInfo(
         id, parent_id, lambda_id, ex, is_permeable, is_lifted,
-        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings)
+        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings,
+        SyntaxList())
     push!(ctx.scopes, s)
     return s
 end
+
+# The children of a `:_while` or `:_do_while`
+const LoopStmts = Vector{SyntaxTree}
 
 mutable struct ScopeResolutionContext <: AbstractLoweringContext
     const layer::ScopeLayer
@@ -76,6 +82,12 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     # hack: if `thisfunction` appears in a lambda's body, generate a local `f`,
     # store it here, and assign `f = slot1` in lambda body resolution
     const thisfunction_var::Dict{ScopeId, IdTag}
+    # The scope of each `@label`, by name and lambda, and that of each `@goto`,
+    # with the loops around it, and whether the label of the `@goto` comes first
+    const label_scopes::Dict{Tuple{NameKey, ScopeId}, Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}}}
+    const goto_scopes::Vector{Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}, Bool}}
+    # The loops around the expression that is being resolved
+    const loops::Vector{LoopStmts}
 end
 
 function contains_softscope_marker(ex)
@@ -94,6 +106,12 @@ is_top_scope(scope::ScopeInfo) = scope.parent_id === 0
 enclosing_lambda(ctx, scope::ScopeInfo) = ctx.scopes[scope.lambda_id]
 parent(ctx, scope::ScopeInfo) = is_top_scope(scope) ? nothing :
     ctx.scopes[scope.parent_id]
+function encloses(ctx, outer::ScopeId, inner::ScopeId)
+    while inner > outer # scopes are numbered from the outside in
+        inner = ctx.scopes[inner].parent_id
+    end
+    inner == outer
+end
 
 _var_str(v) = v === :local ? "local variable" :
     v === :global ? "global variable" :
@@ -387,6 +405,10 @@ function add_local_decls!(ctx, stmts, srcref, scope)
     end
 end
 
+# This doesn't copy `scope.stmts`, because `handle_jumps_into_scopes!` may add to them
+scope_stmts_block(ex, scope) =
+    @mknode(;source=ex, context=ex.context, head=:block, children=scope.stmts)
+
 function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                          @nospecialize(scope::Union{Nothing, ScopeInfo}))
     k = head(ex)
@@ -409,6 +431,26 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         newleaf(ex, :bindingid, b.id)
     elseif k === :bindingid
         ex
+    elseif k === :symboliclabel
+        label = @mknode(ex)
+        ctx.label_scopes[(NameKey(ex), scope.lambda_id)] = (label, scope.id, copy(ctx.loops))
+        label
+    elseif k === :symbolicgoto
+        goto = @mknode(ex)
+        label = get(ctx.label_scopes, (NameKey(ex), scope.lambda_id), nothing)
+        # This jumps back, maybe from code that runs after a jump into a scope
+        isnothing(label) || mark_skipping_label!(label[1])
+        push!(ctx.goto_scopes, (goto, scope.id, copy(ctx.loops), !isnothing(label)))
+        goto
+    elseif k === :_while || k === :_do_while
+        # This doesn't copy `loop`, because `handle_jumps_into_scopes!` may change it
+        loop = SyntaxList()
+        push!(ctx.loops, loop)
+        for e in children(ex)
+            push!(loop, _resolve_scopes(ctx, e, scope))
+        end
+        pop!(ctx.loops)
+        @mknode(ex; children=loop)
     elseif k == :softscope
         newleaf(ex, :tombstone)
     elseif !needs_resolution(ex)
@@ -457,7 +499,7 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             syntax_id(arg_bindings[1])
         end
         body = _resolve_scopes(ctx, ex[3], newscope)
-        body_stmts = SyntaxList()
+        body_stmts = newscope.stmts
         add_local_decls!(ctx, body_stmts, ex, newscope)
         thisfunction = get(ctx.thisfunction_var, newscope.id, nothing)
         if thisfunction !== nothing
@@ -468,9 +510,10 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             end
             push!(body_stmts, @ast ctx ex [:(=) thisfunction::bindingid tfself])
         end
-        if head(body) == :block
+        if head(ex[3]) == :block
             append!(body_stmts, children(body))
         else
+            # `handle_jumps_into_scopes!` may add to this block, if `ex[3]` is a scope
             push!(body_stmts, body)
         end
         ret_var = numchildren(ex) == 4 ?
@@ -480,18 +523,18 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             LambdaBindings(self_id, newscope.id, newscope.locals_capt)::lambdabindings
             arg_bindings
             [:block sparam_bindings...]
-            [:block body_stmts...]
+            scope_stmts_block(ex, newscope)
             ret_var
         ]
     elseif k == :scope_block
         newscope = enter_scope!(ctx, ex)
-        stmts = SyntaxList()
+        stmts = newscope.stmts
         add_local_decls!(ctx, stmts, ex, newscope)
         for e in children(ex)[2:end]
             push!(stmts, _resolve_scopes(ctx, e, newscope))
         end
         pop!(ctx.scope_stack)
-        @ast ctx ex [:block stmts...]
+        scope_stmts_block(ex, newscope)
     elseif k == :method_defs
         newscope = enter_scope!(ctx, ex)
         mname = _resolve_scopes(ctx, ex[1], scope)
@@ -509,11 +552,11 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                 push!(tvs, @ast ctx tv [:(=) binding_ex(ctx, bid) rhs])
             end
         end
-        stmts = SyntaxList()
+        stmts = newscope.stmts
         add_local_decls!(ctx, stmts, ex, newscope)
         push!(stmts, _resolve_scopes(ctx, ex[3], newscope))
         pop!(ctx.scope_stack)
-        @ast ctx ex [:method_defs mname [:block tvs...] [:block stmts...]]
+        @ast ctx ex [:method_defs mname [:block tvs...] scope_stmts_block(ex, newscope)]
     elseif k == :islocal
         e1 = ex[1]
         islocal = head(e1) == :identifier &&
@@ -655,6 +698,67 @@ function _resolve_scopes(ctx::ScopeResolutionContext, exs::AbstractVector, scope
         push!(out, _resolve_scopes(ctx, e, scope))
     end
     out
+end
+
+# Code after such a label may run although the start of the scope around it was skipped
+mark_skipping_label!(label) = setmeta!(label, :skips_scope_start, true)
+
+# `@goto` can enter a scope from outside.  That skips the start of the scope, so what
+# happens there to its locals can't be relied on.  Also declare them at the start of the
+# scopes around it, up to the first one that `@goto` doesn't enter like that.  So they are
+# new if one of these scopes starts again, as in the next iteration of a loop, but not if
+# `@goto` leaves their scope and comes back.
+#
+# `@goto` can also enter a loop from outside.  Then the next iteration can start without
+# the assignments between the `@goto` and the loop, as if there was a `@label` at the start
+# of the loop.  The first such `@goto` gets the name of that label, unless one comes after
+# the loop, so that binding_analysis.jl can keep the variables that are assigned before all
+# of them.
+function handle_jumps_into_scopes!(ctx)
+    entered = Set{ScopeId}()
+    # with the first `@goto` that enters it, or `nothing` if one comes after the loop
+    entered_loops = Tuple{LoopStmts, Union{Nothing, SyntaxTree}}[]
+    for (goto, goto_scope, goto_loops, back) in ctx.goto_scopes
+        key = (NameKey(goto), ctx.scopes[goto_scope].lambda_id)
+        haskey(ctx.label_scopes, key) || continue # `linearize_ir` will throw an error
+        label, id, loops = ctx.label_scopes[key]
+        while !encloses(ctx, id, goto_scope)
+            mark_skipping_label!(label)
+            push!(entered, id)
+            id = ctx.scopes[id].parent_id
+        end
+        for loop in loops
+            any(l -> l === loop, goto_loops) && continue
+            i = findfirst(l -> l[1] === loop, entered_loops)
+            if isnothing(i)
+                push!(entered_loops, (loop, back ? nothing : goto))
+            elseif back
+                entered_loops[i] = (loop, nothing)
+            end
+        end
+    end
+    for id in sort!(collect(entered))
+        scope = ctx.scopes[id]
+        decls = SyntaxList()
+        for var in sort!(collect(values(scope.vars)))
+            b = get_binding(ctx, var)
+            b.kind === :local || continue
+            b.is_decl_skippable = true
+            push!(decls, @ast ctx scope.node_id [:local binding_ex(ctx, var) true::value])
+        end
+        while id in entered
+            id = ctx.scopes[id].parent_id
+            prepend!(ctx.scopes[id].stmts, decls)
+        end
+    end
+    for (i, (loop, goto)) in enumerate(entered_loops)
+        first = loop[1]
+        name = "#start of loop $i#"
+        label = newleaf(first, :symboliclabel, name)
+        mark_skipping_label!(label)
+        loop[1] = @ast ctx first [:block label first]
+        isnothing(goto) || setmeta!(goto, :starts, [getmeta(goto, :starts, String[]); name])
+    end
 end
 
 #-------------------------------------------------------------------------------
@@ -956,8 +1060,12 @@ enclosing lambda form and information about variables captured by closures.
                                   Dict(), Dict{IdTag, IdTag}(),
                                   Dict{IdTag, Vector{IdTag}}(),
                                   enable_soft_scopes,
-                                  world, Dict{ScopeId, IdTag}())
+                                  world, Dict{ScopeId, IdTag}(),
+                                  Dict{Tuple{NameKey, ScopeId}, Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}}}(),
+                                  Vector{Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}, Bool}}(),
+                                  LoopStmts[])
     ex2 = resolve_scopes(ctx2, ex)
+    handle_jumps_into_scopes!(ctx2)
     warn && !enable_soft_scopes && (Base.JLOptions().warn_scope == 1) &&
         for b in ctx2.bindings.info
             b.is_ambiguous_local && warn_ambiguous_local(ctx2, b)
