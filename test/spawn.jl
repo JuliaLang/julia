@@ -578,6 +578,23 @@ let out = Pipe(), echo = `$exename -e 'print(stdout, " 1\t", read(stdin, String)
     Base.wait(t)
 end
 
+# For a `LibuvStream` of unknown type, `isreadable` and `eof` compare `bytesavailable` with
+# zero; a package's `>` method for its own number type must not invalidate their code.
+# In a new process, so that the methods of the test suite do not interfere.
+let script = """
+    roots = ((isreadable, (Base.LibuvStream,)), (eof, (Base.LibuvStream,)),
+             (Base.start_reading, (Base.LibuvStream,)))
+    for (f, tt) in roots
+        precompile(f, tt, which(f, tt))
+    end
+    cis = [Base.specialize_method(which(f, tt), Base.signature_type(f, tt), Core.svec()).cache for (f, tt) in roots]
+    struct NotANumber <: Real end
+    Base.:(>)(::NotANumber, ::Real) = false
+    print(join((ci.max_world == typemax(UInt) for ci in cis), " "))
+    """
+    @test readchomp(`$exename -e $script`) == "true true true"
+end
+
 # issue #8529
 let fname = tempname()
     write(fname, "test\n")
