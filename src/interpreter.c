@@ -1251,7 +1251,7 @@ static int rc_type_smaller(jl_value_t *t, jl_value_t *s)
         return 0;
     for (size_t i = 0; i < np; i++) {
         jl_value_t *p = jl_svecref(pt, i), *q = jl_svecref(ps, i);
-        if (jl_egal(p, q))
+        if (jl_rc_egal(p, q))
             continue;
         return rc_param_smaller(p, q);
     }
@@ -1280,11 +1280,11 @@ static int rc_args_smaller(jl_value_t *newf, jl_value_t **newargs, uint32_t nnew
 {
     if (nnew != nold)
         return nnew < nold;
-    if (!jl_egal(newf, oldf))
+    if (!jl_rc_egal(newf, oldf))
         return rc_value_smaller(newf, oldf);
     for (uint32_t i = 0; i < nnew; i++) {
         jl_value_t *a = newargs[i], *b = oldargs[i];
-        if (jl_egal(a, b))
+        if (jl_rc_egal(a, b))
             continue;
         return rc_value_smaller(a, b);
     }

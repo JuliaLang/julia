@@ -200,6 +200,70 @@ STATIC_INLINE int compare_fields(const jl_value_t *a, const jl_value_t *b, jl_da
     return compare_fields_(a, b, dt, 1);
 }
 
+// `a === b` for objects of any depth: the pairs that remain to be compared are kept in a list
+// instead of on the C stack. RCJulia mode needs this, since a stack overflow depends on the
+// machine and on how much of the stack the caller has used. `pb` points to the data of a
+// value of type `dtb`, which may be stored inline in another object. The recursion that
+// remains is on types, including that into immutables that are stored inline, which nest as
+// deeply as their type does.
+int jl_rc_egal_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb)
+{
+    const jl_value_t *b = (const jl_value_t*)pb;
+    jl_datatype_t *dt = dtb;
+    if (a == b)
+        return 1;
+    if ((jl_datatype_t*)jl_typeof(a) != dt)
+        return 0;
+    arraylist_t work;
+    arraylist_new(&work, 0);
+    int eq = 1;
+    while (1) {
+        // here `a` and `b` are distinct objects of type `dt`
+        if (dt == jl_simplevector_type) {
+            size_t l = jl_svec_len(a);
+            eq = l == jl_svec_len(b);
+            for (size_t i = 0; eq && i < l; i++) {
+                arraylist_push(&work, jl_svecref((void*)a, i));
+                arraylist_push(&work, jl_svecref((void*)b, i));
+            }
+        }
+        else if (jl_isbits(dt)) {
+            // `jl_egal` could decide some of these by the address, but `b` may be stored inline
+            eq = jl_egal__bits(a, b, dt);
+        }
+        else if (dt->name->mutabl || jl_is_kind((jl_value_t*)dt) || jl_datatype_nfields(dt) == 0 ||
+                 dt->layout->npointers == 0) {
+            // no recursion, or (for types) none into the values that a program builds
+            uintptr_t dtag = dt->smalltag ? (uintptr_t)dt->smalltag << 4 : (uintptr_t)dt;
+            eq = jl_egal__unboxed_(a, b, dtag);
+        }
+        else {
+            eq = compare_fields_(a, b, dt, 0);
+            for (size_t p = 0; eq && p < dt->layout->npointers; p++) {
+                size_t offs = jl_ptr_offset(dt, p);
+                arraylist_push(&work, ((void**)a)[offs]);
+                arraylist_push(&work, ((void**)b)[offs]);
+            }
+        }
+        do {
+            if (!eq || work.len == 0) {
+                arraylist_free(&work);
+                return eq;
+            }
+            b = (const jl_value_t*)arraylist_pop(&work);
+            a = (const jl_value_t*)arraylist_pop(&work);
+            eq = a == b || (a != NULL && b != NULL && jl_typetagof(a) == jl_typetagof(b));
+        } while (!eq || a == b);
+        dt = (jl_datatype_t*)jl_typeof(a);
+    }
+}
+
+int jl_rc_egal(const jl_value_t *a, const jl_value_t *b)
+{
+    return a == b || (jl_typetagof(a) == jl_typetagof(b) &&
+                      jl_rc_egal_data(a, b, (jl_datatype_t*)jl_typeof(b)));
+}
+
 static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
 {
     if (a == b)
@@ -619,6 +683,8 @@ JL_DLLEXPORT uintptr_t jl_object_id(jl_value_t *v) JL_NOTSAFEPOINT
 JL_CALLABLE(jl_f_is)
 {
     JL_NARGS(===, 2, 2);
+    if (__unlikely(jl_current_task->rcjulia))
+        return jl_rc_egal(args[0], args[1]) ? jl_true : jl_false;
     return jl_egal(args[0], args[1]) ? jl_true : jl_false;
 }
 

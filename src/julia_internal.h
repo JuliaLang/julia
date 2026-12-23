@@ -977,6 +977,9 @@ STATIC_INLINE void jl_check_rc(const char *op) JL_CANSAFEPOINT
     if (__unlikely(jl_current_task->rcjulia))
         jl_capability_error(op);
 }
+// `===` that uses no C stack in proportion to the depth of its operands
+int jl_rc_egal(const jl_value_t *a, const jl_value_t *b) JL_NOTSAFEPOINT;
+int jl_rc_egal_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
 // classify binding (m.s) at `world` for RCJulia mode:
 // returns 1 if it is a defined constant (sets *val), 0 if it is undefined

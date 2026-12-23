@@ -509,3 +509,35 @@ end
         @test pcall(f, args...) === f(args...)
     end
 end
+
+struct RCJuliaPair
+    a::Any
+    b::Any
+end
+rc_swap(x, y) = rc_swap(y, x)
+@testset "comparing deeply nested values" begin
+    # a stack overflow would depend on the machine and on the caller
+    rightnested(n, x) = (for i in 1:n; x = RCJuliaPair(i, x); end; x)
+    leftnested(n, x) = (for i in 1:n; x = RCJuliaPair((x, i), Core.svec(i, "$i", Int)); end; x)
+    svecnested(n, x) = (for i in 1:n; x = Core.svec(x, i); end; x)
+    for nested in (rightnested, leftnested, svecnested)
+        a, b, c = nested(2 * 10^5, 1), nested(2 * 10^5, 1), nested(2 * 10^5, 2)
+        @test pcall(===, a, b)
+        @test !pcall(===, a, c)
+        # the check of the recursion order compares arguments, too
+        @test rc_trapped_op(rc_swap, a, b) === :recursion
+        @test rc_trapped_op(rc_swap, a, c) === :recursion
+    end
+    world = Base.tls_world_age()
+    egal_in_mode(@nospecialize(x), @nospecialize(y)) = Core._rcjulia_call(world, ===, x, y)
+    # the result is the same as that of `===` outside the mode
+    vals = Any[1, 1.0, 0.0, -0.0, NaN, "a", "ab", :a, nothing, missing, (), (1,), (1, 2), (1, "a"), (a=1,),
+               RCJuliaPair(1, 2), RCJuliaPair(1, (1, "a")), RCJuliaMutable(1), RCJuliaMutable(1), Some(1),
+               Core.svec(), Core.svec(1, "a"), Int, Vector, Vector{Int}, Tuple{Int}, Union{Int,Nothing},
+               QuoteNode(:a), QuoteNode((1, "a")), GlobalRef(Main, :x), Base, [1], big(1), 1 => "a",
+               Base.RefValue{Any}(1), Vararg{Int}, Some{Union{Int,Nothing}}(1), Some{Union{Int,Nothing}}(nothing)]
+    copies = map(x -> x isa Union{Module,Type,Symbol,Core.TypeofVararg} ? x : deepcopy(x), vals)
+    for x in vals, y in Iterators.flatten((vals, copies))
+        @test egal_in_mode(x, y) === (x === y)
+    end
+end
