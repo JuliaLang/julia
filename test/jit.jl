@@ -564,6 +564,68 @@ end
     end
 end
 
+@testset "object-cache synchronous writes" begin
+    mktempdir() do dir
+        script = """
+            put(val, old...) = @ccall gc_safe=true jl_objcache_kv_put_sync("sync-test"::Cstring, "key"::Ptr{UInt8},
+                3::Csize_t, val::Ptr{UInt8}, sizeof(val)::Csize_t, (!isempty(old))::Cint,
+                something(old..., C_NULL)::Ptr{UInt8}, (isempty(old) ? 0 : sizeof(old[1]))::Csize_t)::Cint
+            get() = String(ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "sync-test", "key", 3))
+            if ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+                print(put("a", "x"), " ", put("a", ""), get(), " ", put("b"), get(), " ") # the first expects a value
+                print(put("c", "a"), get(), " ", put("c", "b"), get())
+            end
+            """
+        out = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                          "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir), String)
+        if isempty(out)
+            @test_skip false # the cache is disabled here
+        else
+            @test out == "-1 1a 1b -1b 1c"
+        end
+    end
+end
+
+# A running session can save what it inferred as an image, which another one loads.
+@testset "images of a live session" begin
+    mktempdir() do dir
+        julia(script) = readchomp(`$(Base.julia_cmd()) --startup-file=no --code-coverage=none -e $script $(joinpath(dir, "image"))`)
+        out = julia("""
+            owner = Module(:LiveImage, false, false)
+            inferred = Any[]
+            ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
+            ccall(:jl_start_live_image, Cvoid, (Any,), owner)
+            precompile(nextpow, (Int8, UInt128))
+            in_main(x) = x + 1
+            precompile(in_main, (Int,))
+            ccall(:jl_stop_live_image, Cvoid, ())
+            can_save(x) = ccall(:jl_live_image_can_save, Cint, (Any, Ptr{UInt8}), x, C_NULL) != 0
+            cis = filter(ci -> ci isa Core.CodeInstance, inferred)
+            print(any(ci -> ci.def.def.name === :in_main, cis), " ")
+            filter!(ci -> can_save(ci.def), cis)
+            print(any(ci -> ci.def.def.name === :in_main, cis), " ")
+            save(cis) = only(ccall(:jl_save_live_images, Any, (Any, Any, UInt64, UInt64), owner,
+                Any[Core.svec(cis, Any[Base])], 10^10, typemax(UInt64)))
+            write(ARGS[1], save(cis)::Vector{UInt8})
+            # code that is no longer valid can't be saved
+            Base.delete_method(which(Base._nextpow2, (UInt128,)))
+            print(only(save(cis)).def.def.name === :nextpow)
+            """)
+        @test out == "true false true"
+        out = julia("""
+            code() = (mi = Base.method_instance(nextpow, (Int8, UInt128)); isdefined(mi, :cache) ? mi.cache : nothing)
+            print(code() === nothing, " ")
+            restore(data) = ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring), data, length(data), Any[Base], "test")
+            data = read(ARGS[1])
+            print(restore(data[1:end÷2]) isa ErrorException, " ")
+            Base.ReinferUtils.insert_backedges_typeinf(restore(data)[3])
+            print(ccall(:jl_object_in_image, UInt8, (Any,), code()) != 0 && code().max_world == typemax(UInt), " ")
+            print(nextpow(Int8(3), UInt128(10)))
+            """)
+        @test out == "true true true 27"
+    end
+end
+
 # Callees called only where they might not run are compiled when first called (see
 # `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.
