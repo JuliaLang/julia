@@ -294,6 +294,26 @@ end
     @test split("α β γ", "β") == rsplit("α β γ", "β") == ["α "," γ"]
 end
 
+@testset "split limits with non-Int integers" begin
+    # Integer limits should work in both directions, including outside the Int range.
+    @test split("a,b,c", ","; limit=Int32(2)) == ["a", "b,c"]
+    @test rsplit("a,b,c", ","; limit=Int32(2)) == ["a,b", "c"]
+    for f in (split, rsplit, eachsplit, eachrsplit)
+        for limit in (Int32(2), UInt(2), big(2))
+            for delimiter in (",", ',', isequal(','))
+                @test collect(f("a,,b,c", delimiter; limit, keepempty=false)) ==
+                      collect(f("a,,b,c", delimiter; limit=2, keepempty=false))
+            end
+            @test collect(f("a b c"; limit)) == collect(f("a b c"; limit=2))
+            @test collect(f("a,b,c", ","; limit=one(limit))) ==
+                  collect(f("a,b,c", ","; limit=1))
+        end
+        for limit in (big(2)^100, typemax(UInt), -big(2)^100, typemin(Int))
+            @test collect(f("a,b,c", ","; limit)) == collect(f("a,b,c", ","; limit=0))
+        end
+    end
+end
+
 @testset "eachrsplit" begin
     @test collect(eachrsplit("", 'a')) == [""]
     @test collect(eachrsplit("", isspace; limit=3)) == [""]
