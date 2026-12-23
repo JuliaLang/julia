@@ -650,7 +650,7 @@ STATIC_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/support/lib
 STATIC_DEBUG_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp-debug.a $(BUILDDIR)/support/libsupport-debug.a $(LIBUV) $(LIBUTF8PROC) $(MIMALLOC) $(LIBTARGET_PARSING))
 # $(1): objects, $(2): archives to fold in
 ifeq ($(OS),Darwin)
-static_archive = libtool -static -o $@ $(1) $(2)
+static_archive = /usr/bin/libtool -static -o $@ $(1) $(2)
 else
 # MSYS does not translate the paths that `ar -M` reads from its script
 static_archive = { echo "CREATE $(call cygpath_m,$@)"; $(foreach o,$(1),echo "ADDMOD $(call cygpath_m,$(o))";) $(foreach l,$(2),echo "ADDLIB $(call cygpath_m,$(l))";) echo "SAVE"; echo "END"; } | $(AR) -M
