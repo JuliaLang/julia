@@ -604,3 +604,19 @@ let
     @test !has_call(src, CC.first; include_invoke=true)
     @test !has_call(src, CC.last; include_invoke=true)
 end
+
+# method lookups should be inferred as documented for `findall`, even if the type of the
+# method table view isn't known and packages have defined many views
+for View in (:LookupView1, :LookupView2, :LookupView3)
+    @eval struct $View <: CC.MethodTableView end
+    @eval CC.findall(@nospecialize(sig::Type), ::$View; limit::Int=-1) = nothing
+end
+let src = only(code_typed(CC.find_matching_methods,
+                          (CC.InferenceLattice{CC.BaseInferenceLattice}, Vector{Any}, Type,
+                           CC.MethodTableView, Int, Int); optimize=false))[1]
+    idxs = findall(==(:matches), src.slotnames)
+    @test !isempty(idxs)
+    for idx in idxs
+        @test CC.widenconst(src.slottypes[idx]) <: Union{CC.MethodLookupResult, Nothing}
+    end
+end
