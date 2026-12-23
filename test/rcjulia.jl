@@ -234,6 +234,7 @@ end
     BUILTIN_CONDITIONAL = Set([
         "getfield", "getglobal", "getglobal_partition", "isdefined",
         "isdefinedglobal", "isdefinedglobal_partition", "_apply_iterate",
+        "_rethrow",
     ])
     # Builtins that always throw CapabilityError under the mode.
     BUILTIN_TRAPPED = Set([
@@ -394,4 +395,39 @@ rc_trapped_op(f, args...) = try pcall(f, args...); nothing catch e; e isa Capabi
     @test pcall(rc_gen_own_trap) === :backedge
     # a condition of the machine is not reproducible
     @test_throws StackOverflowError pcall(rc_handle_catch, () -> throw(StackOverflowError()))
+end
+
+rc_rethrow_same(f) = try f() catch; rethrow() end
+rc_rethrow_other(f) = try f() catch; rethrow(DomainError(2)) end
+rc_rethrow_callee(f) = try f() catch; rc_rethrow_now() end
+rc_rethrow_now() = rethrow()
+rc_rethrow_nested_entry(w) = try div(1, 0) catch; Core._rcjulia_call(w, rethrow) end
+rc_handled_rethrow(f) = try rc_rethrow_same(f) catch e; e end
+rc_handled_finally(f) = try rc_handle_finally(f) catch e; e end
+rc_rethrow_after_handled() = (try div(1, 0) catch; end; rethrow())
+@generated rc_gen_the_exception() = Expr(:the_exception)
+@testset "rethrowing" begin
+    throws() = div(1, 0)
+    @test_throws DivideError pcall(rc_rethrow_same, throws)
+    @test_throws DivideError pcall(rc_rethrow_callee, throws)
+    @test_throws DomainError(2) pcall(rc_rethrow_other, throws)
+    @test_throws DivideError pcall(rc_handle_finally, throws)
+    @test_throws DomainError(1) pcall(rc_handle_finally_throw, throws)
+    @test pcall(rc_handle_finally_return, throws) === -1
+    @test pcall(rc_handled_rethrow, throws) === DivideError()
+    @test pcall(rc_handled_finally, throws) === DivideError()
+    @test pcall(rc_handled_finally, () -> 1) === 1
+    # what the caller of the mode is handling is not visible
+    try
+        error("outside")
+    catch
+        @test rc_trapped_op(rethrow) === :_rethrow
+        @test rc_trapped_op(rethrow, DivideError()) === :_rethrow
+        @test rc_trapped_op(rc_gen_the_exception) === :the_exception
+        @test rc_trapped_op(rc_rethrow_after_handled) === :_rethrow
+        @test_throws DivideError pcall(rc_rethrow_same, throws)
+    end
+    @test rc_trapped_op(rethrow) === :_rethrow
+    @test rc_trapped_op(rc_rethrow_nested_entry, Base.tls_world_age()) === :_rethrow
+    @test rc_trapped_op(rc_rethrow_same, rc_reads_global) === :getglobal
 end

@@ -731,6 +731,22 @@ JL_CALLABLE(jl_f_throw)
     return jl_nothing;
 }
 
+// _rethrow([exc]) - continue the propagation of the exception being handled
+JL_CALLABLE(jl_f__rethrow)
+{
+    JL_NARGS(_rethrow, 0, 1);
+    jl_task_t *ct = jl_current_task;
+    // Under RCJulia mode only an exception caught since the mode was entered may
+    // be observed: what its caller was handling is not among the arguments of
+    // the call.
+    if (__unlikely(ct->rcjulia) && jl_excstack_state(ct) <= ct->rc_excstack)
+        jl_capability_error("_rethrow");
+    if (nargs == 1)
+        jl_rethrow_other(args[0]);
+    jl_rethrow();
+    return jl_nothing;
+}
+
 JL_CALLABLE(jl_f_throw_methoderror)
 {
     JL_NARGSV(throw_methoderror, 1);
@@ -1166,18 +1182,22 @@ JL_CALLABLE(jl_f__rcjulia_call)
     // outermost entry can itself run while another one unwinds (from a finalizer
     // or a generator, which are outside of the mode), so save the state of that.
     jl_sym_t *last_trap = ct->rc_trap;
+    size_t last_excstack = ct->rc_excstack;
     if (!last_rc)
         ct->rc_trap = NULL;
     JL_TRY {
         ct->world_age = world;
         ct->rcjulia = last_rc + 1;
+        ct->rc_excstack = jl_excstack_state(ct);
         ret = jl_rc_apply(&args[1], nargs - 1);
         ct->world_age = last_age;
         ct->rcjulia = last_rc;
+        ct->rc_excstack = last_excstack;
     }
     JL_CATCH {
         ct->world_age = last_age;
         ct->rcjulia = last_rc;
+        ct->rc_excstack = last_excstack;
         jl_sym_t *trap = ct->rc_trap;
         if (!last_rc)
             ct->rc_trap = last_trap;

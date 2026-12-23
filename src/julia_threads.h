@@ -574,6 +574,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // or NULL. Once set, no code inside that entry handles an exception again,
     // and the entry cannot be left except by throwing CapabilityError.
     struct _jl_sym_t *rc_trap;
+    // the state of the exception stack when the innermost RCJulia mode entry was
+    // made; what is below it was caught outside and is not visible inside
+    size_t rc_excstack;
     // quick lookup for current ptls
     jl_ptls_t ptls; // == jl_all_tls_states[tid]
 #ifdef USE_TRACY

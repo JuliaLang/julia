@@ -92,6 +92,7 @@ end
 
 add_tfunc(throw, 1, 1, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 add_tfunc(Core.throw_methoderror, 1, INT_INF, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
+add_tfunc(Core._rethrow, 0, 1, @nospecs((𝕃::AbstractLattice, x...)->Bottom), 0)
 
 # the inverse of typeof_tfunc
 # returns (type, isexact, isconcrete, istype)
@@ -3182,6 +3183,11 @@ Compute the effects of a builtin function call. `argtypes` should not include `f
 function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes::Vector{Any}, @nospecialize(rt))
     if isa(f, IntrinsicFunction)
         return intrinsic_effects(f, argtypes)
+    end
+
+    if f === Core._rethrow
+        # what this throws is state of the task, so do not treat it as `throw` below
+        return EFFECTS_UNKNOWN
     end
 
     if !contains_is(_EFFECTS_KNOWN_BUILTINS, f)

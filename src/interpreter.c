@@ -490,7 +490,11 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         return jl_copy_ast(eval_value(args[0], s));
     }
     else if (head == jl_exc_sym) {
-        return jl_current_exception(jl_current_task);
+        jl_task_t *ct = jl_current_task;
+        // front-end-lowered IR only has this in a `catch` block, generated IR may not
+        if (__unlikely(ct->rcjulia) && jl_excstack_state(ct) <= ct->rc_excstack)
+            jl_capability_error("the_exception");
+        return jl_current_exception(ct);
     }
     else if (head == jl_boundscheck_sym) {
         return jl_true;

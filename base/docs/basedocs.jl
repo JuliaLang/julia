@@ -4360,7 +4360,8 @@ on mutable state, or whose effects could be observed from outside, throws a
 outcome is a pure function of the arguments and `world` — with no requirement
 of `:nothrow`: "consistently throws" is a foldable outcome.
 
-Exceptions that the program itself throws can be handled as usual, but a trap cannot:
+Exceptions that the program itself throws can be handled and rethrown as usual (but
+`rethrow` traps if only the caller of the mode is handling an exception), but a trap cannot:
 it always ends the outermost call of the mode, without running the `catch` and `finally`
 blocks in between (a `finally` block could only replace the trap, since it has no side
 effects under the mode). Otherwise the program could complete with a result that the same
