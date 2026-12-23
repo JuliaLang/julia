@@ -2344,9 +2344,12 @@ function is_bb_empty(ir::IRCode, bb::BasicBlock)
 end
 
 # TODO: This is terrible, we should change the IR for GotoIfNot to gain an else case
-function is_legal_bb_drop(_ir::IRCode, bbidx::Int, _bb::BasicBlock)
+function is_legal_bb_drop(_ir::IRCode, bbidx::Int, bb::BasicBlock)
     # For the time being, don't drop the first bb, because it has special predecessor semantics.
     bbidx == 1 && return false
+    # The same holds for a catch block. Without it, the `:enter` would lead straight to the
+    # successor, whose φ nodes can't take a value from there, only `PhiCNode`s can.
+    0 in bb.preds && return false
     return true
 end
 
