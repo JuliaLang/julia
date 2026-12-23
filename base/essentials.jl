@@ -572,10 +572,13 @@ tail(::Tuple{}) = throw(ArgumentError("Cannot call tail on an empty tuple."))
 
 function unwrap_unionall(@nospecialize(a))
     @_foldable_meta
-    while isa(a,UnionAll)
-        a = a.body
-    end
-    return a
+    # recursion on the smaller type `body` instead of a loop, to run in RCJulia mode too,
+    # with two levels per call, as few types have more
+    isa(a, UnionAll) || return a
+    a = a.body
+    isa(a, UnionAll) || return a
+    a = a.body
+    return isa(a, UnionAll) ? unwrap_unionall(a) : a
 end
 
 function rewrap_unionall(@nospecialize(t), @nospecialize(u))

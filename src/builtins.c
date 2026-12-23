@@ -1335,6 +1335,35 @@ static inline size_t get_checked_fieldindex(const char *name, jl_datatype_t *st,
     return idx;
 }
 
+// Whether RCJulia mode may read field `idx` of `v`: a field of an immutable object, or one
+// that is declared `const`, never changes after construction.
+//
+// `DataType` memoizes facts that are determined by the type but computed at some point after
+// its construction, so its declaration cannot (and does not) make those fields `const`. Reading
+// `flags` is consistent once all of it is known to be computed, so make sure of that first:
+// most bits of `flags` are set on construction (`jl_precompute_memoized_dt`), but the rest
+// (`isbitstype`, `ismutationfree`, `isidentityfree`, `zeroinit`, `has_concrete_subtype`) along
+// with the layout. A type without a fixed layout never gets one. This is refused while the
+// definition of the type is incomplete. The other fields remain unreadable: `super` and
+// `types` may still be unset (and `types` may be computed without being kept), and `layout` is
+// a pointer, whose value is not consistent across sessions.
+static int rc_field_readable(jl_datatype_t *st, jl_value_t *v, size_t idx) JL_CANSAFEPOINT
+{
+    if (!st->name->mutabl || jl_field_isconst(st, idx))
+        return 1;
+    if (st != jl_datatype_type ||
+            jl_svecref(jl_field_names(st), idx) != (jl_value_t*)jl_symbol("flags"))
+        return 0;
+    jl_datatype_t *dt = (jl_datatype_t*)v;
+    if (dt->name->abstract || dt->isprimitivetype)
+        return 1;
+    jl_datatype_t *w = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
+    if (w->types == NULL)
+        return 0;
+    jl_struct_try_layout(dt);
+    return 1;
+}
+
 JL_CALLABLE(jl_f_getfield)
 {
     enum jl_memory_order order = jl_memory_order_unspecified;
@@ -1359,8 +1388,7 @@ JL_CALLABLE(jl_f_getfield)
     // RCJulia mode may read `const` fields of mutable objects — the language
     // already guarantees they never change after construction (this is what
     // admits set-once runtime metadata such as `DataType.parameters`)
-    if (__unlikely(jl_current_task->rcjulia) && st->name->mutabl &&
-            !jl_field_isconst(st, idx))
+    if (__unlikely(jl_current_task->rcjulia) && !rc_field_readable(st, v, idx))
         jl_capability_error("getfield");
     int isatomic = jl_field_isatomic(st, idx);
     if (!isatomic && order != jl_memory_order_notatomic && order != jl_memory_order_unspecified)
@@ -1656,8 +1684,7 @@ JL_CALLABLE(jl_f_isdefined)
             return jl_false;
         }
     }
-    if (__unlikely(jl_current_task->rcjulia) && vt->name->mutabl &&
-            !jl_field_isconst(vt, idx))
+    if (__unlikely(jl_current_task->rcjulia) && !rc_field_readable(vt, args[0], idx))
         jl_capability_error("isdefined");
     int isatomic = jl_field_isatomic(vt, idx);
     if (!isatomic && order != jl_memory_order_notatomic && order != jl_memory_order_unspecified)

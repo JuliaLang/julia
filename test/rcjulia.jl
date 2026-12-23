@@ -470,3 +470,42 @@ rc_kw_callers() = (rc_kw(1), rc_kw(1; by=2), rc_kw(1; scale=5, by=2), rc_kw(1; (
     @test Base.diff_names((:a, :b, :a, :c, :c), (:b,)) === (:a, :a, :c, :c)
     @test Base.infer_return_type(Base.diff_names, Tuple{Tuple{Vararg{Symbol}}, Tuple{Vararg{Symbol}}}) === Tuple{Vararg{Symbol}}
 end
+
+struct RCJuliaParametric{A,B}
+    x::Vector{A}
+    y::B
+end
+struct RCJuliaPhantom{A,B}
+    x::A
+end
+@testset "type queries" begin
+    queries = (isprimitivetype, isbitstype, isconcretetype, isabstracttype, isstructtype,
+               ismutabletype, Base.isdispatchtuple, Base.ismutationfree, Base.isidentityfree)
+    types = (Int, Float64, Bool, String, Symbol, Any, Number, Union{}, Union{Int,Nothing}, DataType,
+             Vector, Vector{Int}, Array, Complex, Complex{Int}, Val{1}, Tuple, Tuple{}, Tuple{Int,Int},
+             Tuple{Number}, NTuple{2}, @NamedTuple{a::Int}, NamedTuple, Ptr{Int}, Ref, Memory{Int},
+             RCJuliaMutable, RCJuliaImmutable, RCJuliaParametric, RCJuliaParametric{Int,Int},
+             RCJuliaParametric{Int}, Type, 1)
+    for T in types, q in queries
+        @test pcall(q, T) === q(T)
+    end
+    @test pcall(Base.unwrap_unionall, Dict) === Base.unwrap_unionall(Dict) === Dict.body.body
+    # some flags are set only once the layout is computed, which here was not needed before
+    @test pcall(Base.ismutationfree, RCJuliaPhantom{Int}) === true
+    @test sizeof(RCJuliaPhantom{Int}) == sizeof(Int)
+    @test pcall(Base.ismutationfree, RCJuliaPhantom{Int}) === true
+    # `layout` is an address, and `types` and `super` need not be there
+    @test rc_trapped_op(getfield, Int, :layout) === :getfield
+    @test rc_trapped_op(getfield, Int, :types) === :getfield
+    @test rc_trapped_op(getfield, Int, :super) === :getfield
+    @test rc_trapped_op(isdefined, Int, :types) === :isdefined
+end
+
+@testset "integer operations that query types" begin
+    for (f, args...) in ((>>, 1, 2), (<<, -5, 3), (>>>, -5, 3), (>>, 1, -2), (<, 1, 0x02), (<, -1, 0x02),
+                         (==, -1, 0xffffffffffffffff), (>=, 0x01, 2), (unsigned, 1), (signed, 0x01),
+                         (reinterpret, Float64, 1), (Char, 97), (codepoint, 'a'), (+, 'a', 1),
+                         (isless, 1.0, NaN))
+        @test pcall(f, args...) === f(args...)
+    end
+end

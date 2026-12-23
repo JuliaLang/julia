@@ -4372,10 +4372,12 @@ is so even if the program throws one of them itself, which cannot be told apart.
 
 The withheld capabilities include: reading fields of mutable objects (except
 fields declared `const`, which never change after construction — this is what
-admits set-once runtime metadata such as `DataType.parameters`), reading
-non-`const` globals, all mutation and all allocation of mutable memory,
-`ccall`/`cfunction`, task and scheduler operations, and method definition and
-other world-mutating reflection. Generic calls execute through the
+admits set-once runtime metadata such as `DataType.parameters`, and except
+for the memoized properties of a type that [`isbitstype`](@ref),
+[`isconcretetype`](@ref) and the like query), reading non-`const` globals, all
+mutation and all allocation of mutable memory, `ccall`/`cfunction`, task and
+scheduler operations, and method definition and other world-mutating
+reflection. Generic calls execute through the
 interpreter so that every primitive operation stays checked.
 
 Termination is structural: loop backedges are rejected, and re-entering a
