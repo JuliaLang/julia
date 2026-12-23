@@ -672,7 +672,7 @@ end
 if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     @test islink(dirlink) == true
     @test isdir(dirlink) == true
-    @test readlink(dirlink) == subdir * (Sys.iswindows() ? "\\" : "")
+    @test readlink(dirlink) == subdir
 end
 
 # rm recursive TODO add links
