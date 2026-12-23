@@ -6620,6 +6620,21 @@ end == Val{false}
 @test Base.infer_return_type() do
     Val(isdefined(StrictUndefXY2{Bool}(42), :y))
 end == Val{true}
+# `isdefined` on a variable whose field is never defined
+@test Base.infer_return_type() do
+    xy = StrictUndefXY2{Union{}}(42)
+    Val(isdefined(xy, :y))
+end == Val{false}
+struct StrictUndefXY3
+    x
+    y
+    StrictUndefXY3(x) = new(x)
+end
+const strict_undef_xy3 = (StrictUndefXY3(1), StrictUndefXY3(2))
+@test Base.infer_return_type((Bool,)) do b
+    xy = b ? strict_undef_xy3[1] : strict_undef_xy3[2]
+    Val(isdefined(xy, :y))
+end == Val{false}
 let rt = Base.infer_return_type((Bool,)) do b
         xy = StrictUndefXY2{Any}(42)
         if b

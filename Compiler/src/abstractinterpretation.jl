@@ -2460,6 +2460,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     fldidx === nothing && return nothing
     if isa(obj, PartialStruct)
         _getundefs(obj)[fldidx] === false && return nothing
+        obj.fields[fldidx] === Union{} && return nothing # `Union{}` field never transitions to be defined
         newundefs = copy(_getundefs(obj))
         newundefs[fldidx] = false
         return PartialStruct(𝕃ᵢ, obj.typ, newundefs, copy(obj.fields))
