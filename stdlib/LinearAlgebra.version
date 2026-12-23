@@ -1,4 +1,4 @@
 LINEARALGEBRA_BRANCH = release-1.13
-LINEARALGEBRA_SHA1 = 5482a0e18ecce98809ee89733805566cc2a1de7e
+LINEARALGEBRA_SHA1 = 14cd6bc33e3dce41be48bd7315e3d03ca4d3d6f8
 LINEARALGEBRA_GIT_URL := https://github.com/JuliaLang/LinearAlgebra.jl.git
 LINEARALGEBRA_TAR_URL = https://api.github.com/repos/JuliaLang/LinearAlgebra.jl/tarball/$1
