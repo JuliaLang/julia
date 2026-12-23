@@ -6009,7 +6009,7 @@ function let_Box2()
             x = 23
         end
         let x = x
-            # In the future, this may change to no-Box if lowering improves
+            # No Box, since this assignment is never reached
             return () -> x
             x = 43
         end
@@ -6061,7 +6061,7 @@ function let_Box5()
     end
 end
 @test any(contains_Box, code_lowered(let_Box1,())[1].code)
-@test any(contains_Box, code_lowered(let_Box2,())[1].code)
+@test !any(contains_Box, code_lowered(let_Box2,())[1].code)
 @test any(contains_Box, code_lowered(let_Box3,())[1].code)
 @test any(contains_Box, code_lowered(let_Box4,())[1].code)
 @test any(contains_Box, code_lowered(let_Box5,())[1].code)

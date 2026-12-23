@@ -471,26 +471,27 @@ let x = JuliaLowering.include_string(test_mod, """
     @test x.contents == 3
 end
 
-# Variable in while-true loop with post-dominated capture (not captured in a branch) - no Box
-let x = JuliaLowering.include_string(test_mod, """
+# Variable in while-true loop, captured right after the assignment - needs Box,
+# because the closures of earlier iterations see the assignment (issue #37690)
+let fs = JuliaLowering.include_string(test_mod, """
     begin
         function f_break_loop2()
-            local f
+            fs = []
             local x
             i = 1
             while true
                 x = i
-                f = ()->x
+                push!(fs, ()->x)
                 i >= 3 && break
                 i += 1
             end
-            f.x
+            fs
         end
         f_break_loop2()
     end
     """)
-    @test x isa Int
-    @test x === 3
+    @test all(f -> f.x isa Core.Box, fs)
+    @test [f() for f in fs] == [3, 3, 3]
 end
 
 let keep = JuliaLowering.include_string(test_mod, """
@@ -770,7 +771,7 @@ function f_let_capture_with_label()
         let x = x
             if false
                 @goto done
-                @label done # force the binding analysis to give up
+                @label done
             else
                 return (() -> x,)
             end
@@ -798,6 +799,146 @@ let (g, x) = test_mod.f_arg_reassign_with_label(42)
     @test g.x isa Core.Box
     @test g() == 1
     @test x == 1
+end
+
+# A captured variable doesn't need a box if no closure assigns it, and if it is always
+# assigned before the closure is created, and never after that.  Each program returns
+# closures which capture `x`.
+@testset "(AI) boxes depend on control flow: $code" for (is_boxed, results, code) in [
+        (false, [1], """
+            function f(x=nothing)
+                if x === nothing
+                    x = 1
+                end
+                [()->x]
+            end
+            f()""")
+        (false, [1, 2], """
+            f(c) = (c && (x = 1) == 1 || (x = 2); [()->x])
+            [f(true); f(false)]""")
+        # a new variable in each iteration
+        (false, [1, 20, 3], """
+            let fs = []
+                for i in 1:3
+                    x = i
+                    i == 2 && (x = 20)
+                    push!(fs, ()->x)
+                end
+                fs
+            end""")
+        # `break` is the only way out of the loop
+        (false, [3], """
+            let x, i = 0
+                while true
+                    x = (i += 1)
+                    i == 3 && break
+                end
+                [()->x]
+            end""")
+        # what leaves the `try` early doesn't get to the end
+        (false, [1, 2], """
+            function f(c)
+                local x
+                try
+                    if c
+                        x = 1
+                        return [()->x]
+                    end
+                    x = 2
+                finally
+                    c = false
+                end
+                [()->x]
+            end
+            [f(true); f(false)]""")
+        (true, [2], """
+            let x, g
+                try
+                    x = 1
+                    g = ()->x
+                    error()
+                catch
+                    x = 2
+                end
+                [g]
+            end""")
+        # The `break` is for the outer loop, and goes through both `finally` blocks
+        (true, [2], """
+            let fs = [], x = 1
+                while true
+                    for i in 1:2; end
+                    try
+                        try
+                            break
+                        finally
+                            sin(1)
+                        end
+                    finally
+                        push!(fs, ()->x)
+                    end
+                end
+                x = 2
+                fs
+            end""")
+        # The closure is created with its first method.  Closure conversion looks
+        # for that in `catch` before `else`.
+        (true, [2], """
+            function f()
+                local g
+                x = 1
+                try
+                    error()
+                catch
+                    g(::String) = 0
+                    x = 2
+                else
+                    g() = x
+                end
+                [g]
+            end
+            f()""")
+        # `@isdefined` doesn't evaluate the declared type of `y`, which would return
+        (true, [2], """
+            function f()
+                local y::(return)
+                () -> y
+                x = 1
+                g = ()->x
+                @isdefined(y)
+                x = 2
+                [g]
+            end
+            f()""")
+    ]
+    closures = jl_eval(@newmod(), code)
+    @test all(g -> (g.x isa Core.Box) == is_boxed, closures)
+    @test [g() for g in closures] == results
+end
+
+# The analysis is for 64 variables at a time
+let vars = ["x$i" for i in 1:100]
+    g = jl_eval(@newmod(), """
+        let
+            $(join(vars, " = ")) = 1
+            g = ()->($(join(vars, ", ")))
+            $(join(vars[1:2:end], " = ")) = 2
+            g
+        end""")
+    @test [getfield(g, Symbol(x)) isa Core.Box for x in vars] == isodd.(1:100)
+end
+
+# A labeled `break` can skip the assignment
+jl_eval(test_mod, """
+function f_maybe_undef_break(c)
+    @label l begin
+        c && break l
+        x = 1
+    end
+    ()->x
+end
+""")
+let g = test_mod.f_maybe_undef_break(true)
+    @test_throws UndefVarError g()
 end
 
 @test JuliaLowering.include_string(test_mod, """
