@@ -2516,7 +2516,7 @@ JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t *newly_inferred) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, uint64_t timeout, uint64_t deadline) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout, uint64_t deadline) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod);
 JL_DLLEXPORT void jl_stop_live_image(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT;

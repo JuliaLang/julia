@@ -1153,15 +1153,16 @@ function _concrete_eval_call(
         f = invoke
     end
     world = get_inference_world(interp)
-    note_run(frame_instance(sv), edge)
     value = try
         Core._call_in_world_total(world, f, args...)
     catch
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
         # However, at present, :consistency does not mandate the type of the exception
+        note_run(frame_instance(sv), f, Core.svec(args...), Core.svec(), edge)
         concrete_result = ConcreteResult(edge, effects; proof)
         return ConstCallResult(Bottom, Any, concrete_result, effects)
     end
+    note_run(frame_instance(sv), f, Core.svec(args...), Core.svec(value), edge)
     rt = Const(value)
     # A non-mutation-free value obtained by concrete evaluation may refer to global
     # memory (e.g. a const global `Ref`), so preserve the `:inaccessiblememonly` taint

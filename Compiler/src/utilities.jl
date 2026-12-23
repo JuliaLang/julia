@@ -84,24 +84,51 @@ function get_staged(mi::MethodInstance, world::UInt)
     may_invoke_generator(mi) || return nothing
     cache_ci = (mi.def::Method).generator isa Core.CachedGenerator ?
         RefValue{CodeInstance}() : nothing
-    note_run(mi, mi)
-    try
-        return call_get_staged(mi, world, cache_ci)
+    src = try
+        call_get_staged(mi, world, cache_ci)
     catch # user code might throw errors – ignore them
-        return nothing
+        nothing
     end
+    note_run(mi, mi, Core.svec(), src === nothing ? Core.svec() : Core.svec(frozen(src)), nothing)
+    return src
 end
 
-# Note that inference of `mi` ran `code`: the `CodeInstance` of a call if known, or `mi` for its
-# generator. What that gave became part of what was inferred, and no edge says that it depends
-# on no global state. Code from the system image is trusted.
-function note_run(mi::MethodInstance, @nospecialize(code))
+# Code that inference ran, where what it returned became part of what was inferred. Nothing
+# checks that it depends on no global state, so a session that uses what another one inferred
+# runs it again and compares the results.
+struct InferenceRun
+    f::Any                # or a `MethodInstance`, for its generator
+    args::SimpleVector
+    result::SimpleVector  # empty if it threw
+    code::Any             # the `CodeInstance` of a call, if known
+    InferenceRun(@nospecialize(f), args::SimpleVector, result::SimpleVector, @nospecialize(code)) = new(f, args, result, code)
+end
+
+# note it for the code of `mi`, unless it is from the system image
+function note_run(mi::MethodInstance, @nospecialize(f), args::SimpleVector, result::SimpleVector, @nospecialize(code))
     ccall(:jl_saving_live_image, Cint, ()) == 0 && return
-    ran = code isa MethodInstance ? code.def : code
+    ran = f isa MethodInstance ? f.def : code
     ran === nothing || ccall(:jl_external_blob_index, Csize_t, (Any,), ran) != 0 || return
-    ccall(:jl_push_newly_inferred, Cvoid, (Any,), Core.svec(mi, code))
+    ccall(:jl_push_newly_inferred, Cvoid, (Any,), Core.svec(mi, InferenceRun(f, args, result, code)))
     nothing
 end
+
+# What inference reads of generated code, in a form that `===` compares by content
+function frozen(@nospecialize x)
+    if x isa Expr
+        return Core.svec(Expr, x.head, frozen_all(x.args)...)
+    elseif x isa QuoteNode
+        return Core.svec(QuoteNode, frozen(x.value))
+    elseif x isa ReturnNode && isdefined(x, :val)
+        return Core.svec(ReturnNode, frozen(x.val))
+    elseif x isa CodeInfo
+        return Core.svec(CodeInfo, Core.svec(frozen_all(x.code)...), Core.svec(x.ssaflags...), Core.svec(x.slotflags...),
+            x.nargs, x.isva, x.propagate_inbounds, x.nospecializeinfer, x.inlining, x.constprop, x.purity,
+            x.method_for_inference_limit_heuristics)
+    end
+    return x
+end
+frozen_all(xs::Vector{Any}) = Any[frozen(xs[i]) for i in 1:length(xs)]
 
 # enable caching of unoptimized generated code if the generator is `CachedGenerator`
 function call_get_staged(mi::MethodInstance, world::UInt, cache_ci::RefValue{CodeInstance})

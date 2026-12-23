@@ -6282,12 +6282,16 @@ JL_DLLEXPORT int jl_has_concrete_subtype(jl_value_t *typ)
     return ((jl_datatype_t*)typ)->has_concrete_subtype;
 }
 
+// how many loads are being timed; compilation by any task meanwhile is not load time
+static _Atomic(int) loads_timed = 0;
+
 JL_DLLEXPORT uint64_t jl_typeinf_timing_begin(void)
 {
     jl_task_t *ct = jl_current_task;
     if (ct->reentrant_timing & 1)
         return 0;
-    ct->reentrant_timing |= 1;
+    ct->reentrant_timing = (ct->reentrant_timing & ~0b10000u) | 1;
+    ct->ptls->load_time_compiling = 0;
     return jl_hrtime();
 }
 
@@ -6297,13 +6301,41 @@ JL_DLLEXPORT void jl_typeinf_timing_end(uint64_t start, int is_recompile)
         return;
     jl_task_t *ct = jl_current_task;
     ct->reentrant_timing &= ~1u;
-    if (jl_atomic_load_relaxed(&jl_measure_compile_time_enabled)) {
+    if ((ct->reentrant_timing & 0b10000) && jl_atomic_load_relaxed(&jl_measure_compile_time_enabled)) {
         uint64_t inftime = jl_hrtime() - start;
+        uint64_t loadtime = ct->ptls->load_time_compiling; // XXX: wrong if the task changed thread
+        inftime -= loadtime < inftime ? loadtime : inftime;
         jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, inftime);
         if (is_recompile) {
             jl_atomic_fetch_add_relaxed(&jl_cumulative_recompile_time, inftime);
         }
+        if (jl_atomic_load_relaxed(&loads_timed) > 0) // the load will count this too
+            jl_atomic_fetch_add_relaxed(&jl_cumulative_load_time, -inftime);
     }
+}
+
+// loading is only timed while compile time is measured, and is not counted as compile time
+JL_DLLEXPORT uint64_t jl_load_timing_begin(void)
+{
+    jl_task_t *ct = jl_current_task;
+    if ((ct->reentrant_timing & 0b100000) || !jl_atomic_load_relaxed(&jl_measure_compile_time_enabled))
+        return 0;
+    ct->reentrant_timing |= 0b100000;
+    jl_atomic_fetch_add_relaxed(&loads_timed, 1);
+    return jl_hrtime();
+}
+
+JL_DLLEXPORT void jl_load_timing_end(uint64_t start)
+{
+    if (!start)
+        return;
+    jl_task_t *ct = jl_current_task;
+    ct->reentrant_timing &= ~0b100000u;
+    jl_atomic_fetch_add_relaxed(&loads_timed, -1);
+    uint64_t loadtime = jl_hrtime() - start;
+    jl_atomic_fetch_add_relaxed(&jl_cumulative_load_time, loadtime);
+    if (ct->reentrant_timing & 1)
+        ct->ptls->load_time_compiling += loadtime;
 }
 
 // declare a C-callable entry point; called during code loading from the toplevel

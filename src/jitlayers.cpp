@@ -2303,6 +2303,7 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
 {
     JL_TIMING(LLVM_JIT, JIT_Total);
     ++ModulesAdded;
+    jl_typeinf_timing_compiles();
 #ifdef ENABLE_TIMINGS
     timing_print_module_names(JL_TIMING_DEFAULT_BLOCK, *O.module);
 #endif

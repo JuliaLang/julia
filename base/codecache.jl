@@ -3,13 +3,14 @@
 # A cache, shared by every session, of what inference found for Base and package code.
 # At exit, a session saves the code it inferred as images in the database of the native code
 # cache, one for each group of code that refers to the same packages. A later session loads an
-# image once its packages are loaded, or if it needs no package, once its code is first needed.
+# image once its packages are loaded, or if it needs no package or has to run package code to
+# check that what was inferred holds, once its code is first needed.
 # That code then needs no inference, and its native code comes from the native code cache.
 module CodeCache
 
 using ..Base: IdSet, loaded_modules_order, module_build_id
 using Core: CodeInfo, CodeInstance, MethodInstance, DebugInfo, SimpleVector
-using ..Compiler: NUM_IR_FLAGS, _uncompressed_ir
+using ..Compiler: InferenceRun, NUM_IR_FLAGS, frozen, _uncompressed_ir
 using ..Compiler.ReinferUtils: anygr, binding_changed_since_require_world
 
 struct SavedImage
@@ -17,25 +18,36 @@ struct SavedImage
     requires::Vector{UInt128}  # build ids of the modules to have loaded first, in order
 end
 
-# What the cache knows about this session. The package loading lock guards all but the first two
-# fields. The runtime adds to `inferred`, so saving reads it once that has stopped.
+# What the cache knows about this session. The package loading lock guards all but the first
+# three fields. The runtime adds to the vectors, so saving reads them once it has stopped, or
+# reads a copy.
 mutable struct Session
-    const owner::Module                # owns what this session saves
+    const owner::Module        # owns what this session saves
     const inferred::Vector{Any}
+    nsaved::Int                # how much of `inferred` there was at the last save
+    const saved::Vector{SavedImage}
+    const dropped::Set{UInt64} # signatures of code this session didn't save, as it was too little
     # the images in the database that need a module that is not loaded
     const waiting::Vector{SavedImage}
-    # Images that need no package, and so would all load at start. Each is loaded once inference
-    # asks for code with one of its signatures.
+    # Images that would all load at start, as they need no package, or that run package code.
+    # Each is loaded once inference asks for its code.
     const on_demand::Dict{UInt128,SavedImage}
-    const on_demand_for::Dict{UInt64,UInt128}
+    const on_demand_for::Dict{UInt64,UInt128} # which of those has the code for a signature
     # the images this session loaded, which later ones can refer to, and those it couldn't
     const loaded::Vector{Module}
+    const loaded_with_runs::Vector{Module} # those that had to run package code first
     const failed::Set{UInt128}
+    # What the package code gave that inference ran in this session, or that an image had to run.
+    # Some generators count how often they run, so all the code has to agree on one result.
+    const results::IdDict{SimpleVector,SimpleVector}
+    nnoted::Int                # how much of `inferred` is in `results`
     # how much code this session had inferred when each of the loaded modules was loaded
     const inferred_at_load::Vector{Int}
-    loading::Bool                      # loading an image may need code that another one has
-    Session(owner::Module) = new(owner, Any[], SavedImage[], Dict{UInt128,SavedImage}(),
-        Dict{UInt64,UInt128}(), Module[], Set{UInt128}(), Int[], false)
+    loading::Bool              # loading an image may need code that another one has
+    Session(owner::Module) = new(owner, Any[], 0, SavedImage[], Set{UInt64}(),
+        SavedImage[], Dict{UInt128,SavedImage}(),
+        Dict{UInt64,UInt128}(), Module[], Module[], Set{UInt128}(),
+        IdDict{SimpleVector,SimpleVector}(), 0, Int[], false)
 end
 const session = Ref{Union{Nothing,Session}}(nothing)
 
@@ -51,6 +63,11 @@ const MAX_DROPPED = 4096
 const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
 # After this long, saving skips what is left, so that a big session doesn't hold up the exit.
 const SAVE_TIMEOUT_NS = UInt64(5_000_000_000)
+# A REPL also saves once it has waited this long for input, if it compiled for long enough since
+# the last time. The user may start typing meanwhile, so that has less time.
+const IDLE_SECONDS = 3
+const IDLE_MIN_SECONDS = 0.25
+const IDLE_SAVE_TIMEOUT_NS = UInt64(1_000_000_000)
 
 enabled() = Base.get_bool_env("JULIA_CODE_CACHE", true) === true && !Base.generating_output() &&
     Base.JLOptions().code_coverage == 0 && Base.JLOptions().malloc_log == 0 &&
@@ -122,15 +139,23 @@ function replaces(a::SavedImage, b::SavedImage, sigs::Dict{UInt128,Union{Nothing
 end
 
 # Add `new` to the index, and drop the images in `failed`. If one image replaces another, as
-# when sessions run at the same time, only keep that one.
-function add_to_index(new::Vector{SavedImage}, sigs::Dict{UInt128,Union{Nothing,Signatures}}, failed::Set{UInt128})
+# when sessions run at the same time, only keep that one. Of the images this session `saved`
+# before, only keep those with code that is not in a new one.
+function add_to_index(new::Vector{SavedImage}, sigs::Dict{UInt128,Union{Nothing,Signatures}}, failed::Set{UInt128}, saved::Vector{SavedImage})
+    code = Set{UInt64}(k for n in new for k in (sigs[n.id]::Signatures).code)
+    old = Set{UInt128}()
+    for s in saved
+        have = read_sigs(s.id)
+        have !== nothing && issubset(have.code, code) && push!(old, s.id)
+    end
     update(index_key()) do data
         images = read_index(data)
         nstored = length(images)
         drop_failed!(images, failed) # or they would keep out what this session saved in their place
+        needed = Set{UInt128}(id for s in Iterators.flatten((images, new)) for id in s.requires)
+        filter!(s -> s.id in needed || !(s.id in old), images)
         fresh = filter(n -> !any(s -> replaces(s, n, sigs), images), new)
         isempty(fresh) && length(images) == nstored && return nothing
-        needed = Set{UInt128}(id for s in Iterators.flatten((images, new)) for id in s.requires)
         filter!(s -> s.id in needed || !any(n -> replaces(n, s, sigs), fresh), images)
         words = UInt128[]
         for s in prune!(append!(images, fresh), fresh)
@@ -231,6 +256,15 @@ function load_image(s::Session, image::SavedImage)
     nothing
 end
 
+function timed_load(f)
+    t = ccall(:jl_load_timing_begin, UInt64, ())
+    try
+        return f()
+    finally
+        ccall(:jl_load_timing_end, Cvoid, (UInt64,), t)
+    end
+end
+
 # Called when no code is cached for `mi`. Returns whether an image was loaded.
 function load_for(mi::MethodInstance)
     s = session[]::Session
@@ -259,24 +293,71 @@ function restore(s::Session, image::SavedImage)
         haskey(have, id) || return false
         push!(deps, have[id])
     end
-    data = kvget(bytes(UInt128[image.id]))
-    data === nothing && return false # evicted or damaged
-    sv = ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring), data, length(data), deps, "the code cache")
+    sv = timed_load() do
+        data = kvget(bytes(UInt128[image.id]))
+        data === nothing && return nothing # evicted or damaged
+        ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring), data, length(data), deps, "the code cache")
+    end
+    sv === nothing && return false
     sv isa Exception && throw(sv)
     images, edges = (sv::SimpleVector)[1]::Vector{Any}, sv[3]::Vector{Any}
-    Base.ReinferUtils.insert_backedges_typeinf(edges)
-    push!(s.loaded, images[end]::Module)
+    m = images[end]::Module
+    # a load from inference runs in an older world, where the module's globals don't exist yet
+    runs = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)[1]::Vector{Any}
+    # not timed as loading, since inference would run this too
+    isempty(runs) || note_results(s)
+    all(run -> same_result(s, run), runs) || return false
+    timed_load(() -> Base.ReinferUtils.insert_backedges_typeinf(edges))
+    push!(s.loaded, m)
+    isempty(runs) || push!(s.loaded_with_runs, m)
     return true
 end
+
+run_key(run::InferenceRun) = Core.svec(run.f, run.args)
+
+function note_results(s::Session)
+    added = ccall(:jl_copy_newly_inferred, Any, (Csize_t,), s.nnoted)::Vector{Any}
+    s.nnoted += length(added)
+    for x in added
+        x isa SimpleVector || continue
+        for note in x
+            note isa InferenceRun && (s.results[run_key(note)] = note.result)
+        end
+    end
+end
+
+function run_again(run::InferenceRun)
+    (; f, args) = run
+    world = Base.get_world_counter()
+    return try
+        Core.svec(f isa MethodInstance ?
+            frozen(ccall(:jl_code_for_staged, Any, (Any, UInt, Ptr{Cvoid}), f, world, C_NULL)) :
+            Core._call_in_world_total(world, f, args...))
+    catch
+        Core.svec()
+    end
+end
+
+# Whether code that inference ran in another session gives the same here
+same_result(s::Session, run::InferenceRun) =
+    get!(() -> run_again(run), s.results, run_key(run)) === run.result
 
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0
 image_index(m::Module) = ccall(:jl_external_blob_index, Csize_t, (Any,), m) + 1
 
-# Which images some code refers to: a byte for each loaded image
+# Which images some code refers to: a byte for each loaded image, and a last one for whether
+# using it takes running package code again. Code for which that gives something else each time
+# gets its own images, as those are often dropped.
 const Uses = Vector{UInt8}
+const RUNS = 0x01
+const UNSTABLE_RUNS = 0x03
 
 # Whether other sessions can find or rebuild `x`. Adds the images it refers to to `uses`.
 can_save(@nospecialize(x), uses::Uses) = ccall(:jl_live_image_can_save, Cint, (Any, Ptr{UInt8}), x, uses) != 0
+
+# one part at a time, since generated code can be big
+can_save_parts(@nospecialize(x), uses::Uses) =
+    x isa SimpleVector ? all(@nospecialize(p) -> can_save_parts(p, uses), x) : can_save(x, uses)
 
 # Not a binding that this session gave a value, such as in an `__init__`. An implicit import
 # is only resolved on first use, so it is not in an image either.
@@ -366,21 +447,35 @@ end
 # a call, and the code it ran
 struct Notes
     of::IdDict{MethodInstance,Vector{Any}}
+    results::IdDict{SimpleVector,Any}      # of each run, or `missing` if they differ
+    order::IdDict{SimpleVector,Int}        # which run was first
+    stable::IdDict{SimpleVector,Bool}      # whether it gives the same again
     unproven::IdDict{CodeInstance,Bool}
 end
 
 function Notes(inferred::Vector{Any})
-    notes = Notes(IdDict{MethodInstance,Vector{Any}}(), IdDict{CodeInstance,Bool}())
+    notes = Notes(IdDict{MethodInstance,Vector{Any}}(), IdDict{SimpleVector,Any}(), IdDict{SimpleVector,Int}(),
+        IdDict{SimpleVector,Bool}(), IdDict{CodeInstance,Bool}())
     for x in inferred
         x isa SimpleVector && x[1] isa MethodInstance || continue
-        append!(get!(Vector{Any}, notes.of, x[1]), Iterators.drop(x, 1))
+        of = get!(Vector{Any}, notes.of, x[1])
+        for note in Iterators.drop(x, 1)
+            if note isa InferenceRun
+                key = run_key(note)
+                get!(notes.order, key, length(notes.order) + 1)
+                haskey(notes.results, key) && notes.results[key] !== note.result && (notes.results[key] = missing)
+                get!(notes.results, key, note.result)
+            end
+            push!(of, note)
+        end
     end
     return notes
 end
 
-# Whether only package code, or an assertion about it, says that a run of `code` always gives the
-# same. Otherwise inference proved it, and the edges cover that.
-function unproven(@nospecialize(code), notes::Notes)
+# Whether only package code, or an assertion about it, says that the result is always the same.
+# Otherwise inference proved it, and the edges cover that.
+function needs_rerun(run::InferenceRun, notes::Notes)
+    code = run.code
     code isa CodeInstance || return true
     return get!(notes.unproven, code) do
         any_method(code) do @nospecialize(x), m
@@ -400,9 +495,35 @@ function each_note(f, ci::CodeInstance, notes::Notes)
     end
 end
 
-# What package code gave when inference ran it may depend on the state of this session
-can_save_note(@nospecialize(note), uses::Uses, notes::Notes) =
-    note isa Method ? can_save(note, uses) : !unproven(note, notes)
+function can_save_note(@nospecialize(note), uses::Uses, notes::Notes)
+    note isa InferenceRun || return can_save(note, uses)
+    needs_rerun(note, notes) || return true
+    stable = get!(() -> run_again(note) === note.result, notes.stable, run_key(note))
+    uses[end] |= stable ? RUNS : UNSTABLE_RUNS
+    return notes.results[run_key(note)] !== missing &&
+        can_save(note.f, uses) && can_save_parts(note.args, uses) && can_save_parts(note.result, uses)
+end
+
+# What to run again before `cis` can be used
+function runs_to_check(cis::Vector{Any}, notes::Notes)
+    runs = IdDict{SimpleVector,InferenceRun}()
+    seen = IdSet{CodeInstance}()
+    work = copy(cis)
+    while !isempty(work)
+        ci = pop!(work)::CodeInstance
+        ci in seen && continue
+        push!(seen, ci)
+        append!(work, new_callees(ci))
+        each_note(ci, notes) do @nospecialize note
+            if note isa InferenceRun && needs_rerun(note, notes)
+                runs[run_key(note)] = InferenceRun(note.f, note.args, note.result, nothing)
+            end
+            true
+        end
+    end
+    # in the order inference ran them, so that a generator that counts gives the same
+    return sort!(collect(Any, values(runs)); by = run -> notes.order[run_key(run)])
+end
 
 # Whether `ci` refers to nothing that other sessions don't have, apart from the
 # `CodeInstance`s among its edges
@@ -432,16 +553,16 @@ new_callees(ci::CodeInstance) = (e::CodeInstance for e in ci.edges if e isa Code
 
 # The code to save, grouped by the images it refers to, so that any session that loads those
 # can use it. Leaves out what it didn't get to by `deadline`.
-function select(s::Session, deadline::UInt64)
+function select(s::Session, inferred::Vector{Any}, notes::Notes, deadline::UInt64)
     known = Set{Int}(image_index(m) for m in available(s) if in_image(m))
-    notes = Notes(s.inferred)
+    with_runs = Int[image_index(m) for m in s.loaded_with_runs]
     uses = IdDict{CodeInstance,Uses}()
     debuginfos = DebugInfoUses()
     nimages = ccall(:jl_live_image_nimages, Csize_t, ())
-    for ci in s.inferred
+    for ci in inferred
         ci isa CodeInstance && !haskey(uses, ci) || continue
         time_ns() < deadline || break
-        u = zeros(UInt8, nimages)
+        u = zeros(UInt8, nimages + 1)
         can_save_alone(ci, u, debuginfos, notes) && (uses[ci] = u)
     end
     # code refers to whatever its callees do, and can't be saved without them
@@ -464,13 +585,14 @@ function select(s::Session, deadline::UInt64)
         end
     end
     groups = Dict{Uses,Vector{Any}}()
-    for ci in s.inferred # in this order
+    for ci in inferred # in this order
         ci isa CodeInstance || continue
         u = pop!(uses, ci, nothing)
         u === nothing && continue
         ccall(:jl_live_image_close, Cvoid, (Ptr{UInt8}, Csize_t), u, nimages)
         # such as the types of an image that could not be used
         all(i -> u[i] == 0 || i in known, 1:nimages) || continue
+        any(i -> u[i] != 0, with_runs) && (u[end] |= RUNS)
         push!(get!(Vector{Any}, groups, u), ci)
     end
     return groups
@@ -495,12 +617,12 @@ end
 # one that loads only after the code was needed, as a package load would then always infer it
 # again. Keep it if there is none and an earlier session dropped all of its code; otherwise add
 # it to `dropped`.
-function merge_small!(s::Session, groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
+function merge_small!(s::Session, inferred::Vector{Any}, groups::Vector{Pair{Uses,Vector{Any}}}, seen::Set{UInt64}, dropped::Vector{UInt64})
     sort!(groups; by = g -> sum(Int, g[1]))
     ready = Int[ready_at(s, g[1]) for g in groups]
     position = IdDict{Any,Int}()
-    for i in length(s.inferred):-1:1
-        position[s.inferred[i]] = i
+    for i in length(inferred):-1:1
+        position[inferred[i]] = i
     end
     i = 1
     while i <= length(groups)
@@ -511,7 +633,7 @@ function merge_small!(s::Session, groups::Vector{Pair{Uses,Vector{Any}}}, seen::
         end
         first_needed = minimum(ci -> position[ci], cis)
         j = findnext(eachindex(groups), i + 1) do j
-            ready[j] < first_needed && all(k -> uses[k] <= groups[j][1][k], eachindex(uses))
+            ready[j] < first_needed && uses[end] == groups[j][1][end] && all(k -> uses[k] <= groups[j][1][k], eachindex(uses))
         end
         if j === nothing
             keys = sig_keys(cis)
@@ -533,26 +655,30 @@ end
 # its signatures. Holds the package loading lock, so that no image loads meanwhile. The runtime
 # suspends the other threads while it writes the images, and checks first that the code is
 # still valid.
-function serialize(s::Session, deadline::UInt64)
+function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeout::UInt64, deadline::UInt64)
     images = Tuple{Vector{UInt8},Vector{UInt128},Signatures}[]
     dropped_key = append!(index_key(), 0x01)
-    earlier = Set{UInt64}(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
+    earlier = collect(reinterpret(UInt64, something(kvget(dropped_key), UInt8[])))
     dropped = UInt64[]
     (islocked(Base.require_lock) || !trylock(Base.require_lock)) && return images
     try
-        groups = merge_small!(s, collect(select(s, deadline - SAVE_TIMEOUT_NS ÷ 2)), earlier, dropped)
+        notes = Notes(inferred)
+        groups = collect(select(s, inferred, notes, deadline - timeout ÷ 2))
+        merge_small!(s, inferred, groups, setdiff!(Set(earlier), s.dropped), dropped)
+        setdiff!(dropped, s.dropped)
+        union!(s.dropped, dropped)
         required = Vector{Any}[Any[m for m in available(s) if in_image(m) && uses[image_index(m)] != 0]
                                for (uses, _) in groups]
-        work = Any[Core.svec(cis, mods) for ((_, cis), mods) in zip(groups, required)]
-        saved = ccall(:jl_save_live_images, Any, (Any, Any, UInt64, UInt64), s.owner, work, SUSPEND_TIMEOUT_NS, deadline)
+        work = Any[Core.svec(cis, mods, runs_to_check(cis, notes)) for ((_, cis), mods) in zip(groups, required)]
+        saved = ccall(:jl_save_live_images, Any, (Any, Any, Any, UInt64, UInt64), s.owner, work, stash, SUSPEND_TIMEOUT_NS, deadline)
         saved === nothing && return images
         for (i, data) in enumerate(saved::Vector{Any})
             if !(data isa Vector{UInt8})
                 @debug "code cache: group not saved" cannot_save = data isa SimpleVector ? typeof(data[1]) : "timeout"
                 continue
             end
-            # code that needs a package loads with it
-            on_demand = !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
+            # code that needs a package loads with it, unless that takes running package code
+            on_demand = groups[i][1][end] != 0 || !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
             push!(images, (data, UInt128[module_build_id(m) for m in required[i]], Signatures(on_demand, sig_keys(groups[i][2]))))
         end
     finally
@@ -600,13 +726,37 @@ function save(code::Integer)
     # what the saving itself compiles is not part of the session, and must load nothing
     stop()
     ccall(:jl_set_saved_code_loader, Cvoid, (Any,), nothing)
-    code == 0 && !isempty(s.inferred) || return
+    code == 0 && save_session(s, s.inferred, SAVE_TIMEOUT_NS)
+    nothing
+end
+
+# Save what a REPL has so far if it stays idle, so that other sessions can use it before this one
+# exits. The caller closes the timer when there is input.
+function save_when_idle()
+    s = session[]
+    s === nothing && return nothing
+    return Timer(_ -> save_so_far(s), IDLE_SECONDS; spawn = true)
+end
+
+function save_so_far(s::Session, min_seconds::Float64 = IDLE_MIN_SECONDS)
+    # empty if the session no longer keeps what it infers
+    inferred = ccall(:jl_copy_newly_inferred, Any, (Csize_t,), 0)::Vector{Any}
+    new = Any[ci for ci in Iterators.drop(inferred, s.nsaved) if ci isa CodeInstance]
+    saved_seconds(new) >= min_seconds && save_session(s, inferred, IDLE_SAVE_TIMEOUT_NS)
+    nothing
+end
+
+# Save all of `inferred`, also what an earlier save had, as new code may belong in the same image
+function save_session(s::Session, inferred::Vector{Any}, timeout::UInt64)
+    length(inferred) > s.nsaved || return
     unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
-    deadline = time_ns() + SAVE_TIMEOUT_NS
+    deadline = time_ns() + timeout
     try
+        stash = Any[nothing] # what to run before an image is used
+        Core.declare_const(s.owner, :stash, stash)
         new = SavedImage[]
         sigs = Dict{UInt128,Union{Nothing,Signatures}}()
-        for (data, requires, signatures) in serialize(s, deadline)
+        for (data, requires, signatures) in serialize(s, inferred, stash, timeout, deadline)
             time_ns() < deadline || break # an image only needs earlier ones
             checksum = GC.@preserve data unsafe_load(Ptr{UInt32}(pointer(data, 21)))
             id = (UInt128(checksum) << 64) | (module_build_id(s.owner) % UInt64)
@@ -615,7 +765,10 @@ function save(code::Integer)
             sigs[id] = signatures
             push!(new, SavedImage(id, requires))
         end
-        isempty(new) && isempty(s.failed) || add_to_index(new, sigs, s.failed)
+        isempty(new) && isempty(s.failed) || add_to_index(new, sigs, s.failed, s.saved)
+        append!(s.saved, new)
+        # otherwise the next save tries again
+        isempty(new) || time_ns() >= deadline || (s.nsaved = length(inferred))
     catch err
         @debug "code cache: not saved" exception = err
     end

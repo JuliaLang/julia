@@ -31,12 +31,13 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
         # Code of another owner must never run; with the interpreter's consent,
         # the native code of the same method stands in for it.
         target = ci.owner === nothing ? ci : method
-        note_run(frame_instance(parent), ci)
         value = try
             Core._call_in_world_total(world, invoke, callee, target, args...)
         catch
+            note_run(frame_instance(parent), invoke, Core.svec(callee, method, args...), Core.svec(), ci)
             return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
         end
+        note_run(frame_instance(parent), invoke, Core.svec(callee, method, args...), Core.svec(value), ci)
         return Pair{Any,Tuple{Bool,Bool}}(Const(value), (true, true))
     else
         mi = get_ci_mi(ci)
