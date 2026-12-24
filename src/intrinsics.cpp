@@ -875,7 +875,7 @@ static jl_cgval_t emit_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         ai.decorateInst(load);
         return mark_julia_type(ctx, load, true, ety);
     }
-    else if (!deserves_stack(ety)) {
+    else if (!can_be_unboxed(ety)) {
         assert(jl_is_datatype(ety));
         uint64_t size = jl_datatype_size(ety);
         Value *strct = emit_allocobj(ctx, (jl_datatype_t*)ety, true);
@@ -966,6 +966,8 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         setName(ctx.emission_context, im1, "pointerset_offset");
         auto gep = emit_ptrgep(ctx, thePtr, im1);
         setName(ctx.emission_context, gep, "pointerset_ptr");
+        if (x.inline_roots.empty() && prefers_box(ety))
+            x = split_box(ctx, x);
         if (!x.inline_roots.empty())
             recombine_value(ctx, x, gep, jl_aliasinfo_t(), Align(align_nb), false);
         else

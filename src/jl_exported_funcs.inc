@@ -167,6 +167,9 @@
     XX(jl_gc_small_alloc) \
     XX(jl_gc_small_alloc_reset_safe) \
     XX(jl_gc_queue_root) \
+    XX(jl_copy_root_slots) \
+    XX(jl_gc_wb_roots_p11) \
+    XX(jl_gc_wb_roots_p13) \
     XX(jl_gc_queue_root_reset_safe) \
     XX(jl_gc_safepoint) \
     XX(jl_gc_schedule_foreign_sweepfunc) \

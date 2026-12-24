@@ -120,3 +120,17 @@ define {} addrspace(10)* @gc_alloc_zeroinit_indirect_zero_size({}* %ptls) {
     %v = call noalias {} addrspace(10)* @jl_alloc_genericmemory_unchecked({}* %ptls, i64 0, {} addrspace(10)* @tag) [ "julia.gc_alloc_zeroinit_indirect"(i64 8, i64 0) ]
     ret {} addrspace(10)* %v
 }
+
+; Many references are initialized with one memset, over the span that holds them
+define ptr addrspace(10) @gc_alloc_ptr_offsets_many(ptr %current_task) {
+; CHECK-LABEL: @gc_alloc_ptr_offsets_many
+; CHECK: [[V:%.*]] = call {{.*}}ptr addrspace(10) @julia.gc_alloc_bytes(
+; CHECK: [[D:%.*]] = addrspacecast ptr addrspace(10) {{.*}} to ptr addrspace(11)
+; CHECK-NEXT: [[P:%.*]] = getelementptr inbounds i8, ptr addrspace(11) [[D]], i64 8
+; CHECK-NEXT: call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 [[P]], i8 0, i64 136, i1 false)
+; CHECK-NOT: store ptr addrspace(10) null
+; CHECK: ret
+    %pgcstack = call ptr @julia.get_pgcstack()
+    %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %current_task, i64 160, ptr addrspace(10) @tag) [ "julia.gc_alloc_ptr_offsets"(i64 8, i64 16, i64 24, i64 32, i64 40, i64 48, i64 56, i64 64, i64 72, i64 80, i64 88, i64 96, i64 104, i64 112, i64 120, i64 136) ]
+    ret ptr addrspace(10) %v
+}

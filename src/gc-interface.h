@@ -343,6 +343,10 @@ STATIC_INLINE void jl_gc_wb_knownold(const void *parent, void *slot, const void 
 // after the lock, at the first byte of the payload.
 STATIC_INLINE void jl_gc_multi_wb(const void *parent, void *dest,
                                   const struct _jl_value_t *ptr) JL_NOTSAFEPOINT;
+// Same as `jl_gc_multi_wb`, for storing a value of type `dt` into `dest` whose references
+// are in the array `roots`, in the order of the pointer offsets in the layout of `dt`.
+STATIC_INLINE void jl_gc_multi_wb_roots(const void *parent, void *dest, void *const *roots,
+                                        struct _jl_datatype_t *dt) JL_NOTSAFEPOINT;
 // Write-barrier function that must be used before draining the finalizer queue.
 STATIC_INLINE void jl_gc_wb_finalizer_queue(arraylist_t *queue) JL_NOTSAFEPOINT;
 // Write-barrier function that must be used before storing a reference to module `from` in

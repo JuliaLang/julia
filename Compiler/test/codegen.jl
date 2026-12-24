@@ -1821,3 +1821,242 @@ end
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
+
+# Structs with many references are moved with calls
+@eval struct BulkRootsInner
+    $([:($(Symbol(:x, i))::$(isodd(i) ? Any : Int)) for i in 1:60]...)
+end
+struct BulkRootsOuter # each call fills only a part of the references
+    a::Any
+    b::BulkRootsInner
+    c::Int8
+    d::Any
+    e::BulkRootsInner
+end
+mutable struct BulkRootsBox
+    s::BulkRootsInner
+end
+# the references change if they are finalized, so that using them after that is detected
+bulk_roots_ref(x) = finalizer(r -> (r[] = -1), Ref(x))
+@eval @noinline bulk_roots_inner(x) = BulkRootsInner($([isodd(i) ? :(bulk_roots_ref(x + $i)) : :(x + $i) for i in 1:60]...))
+# not inlined, so that the caller does not also have the references in its frame
+@noinline bulk_roots_box(x) = BulkRootsBox(bulk_roots_inner(x))
+@noinline bulk_roots_outer(x) = BulkRootsOuter(bulk_roots_ref(x), bulk_roots_inner(x), x % Int8, bulk_roots_ref(x + 1), bulk_roots_inner(2x))
+@noinline bulk_roots_wrap(s, t, x) = BulkRootsOuter(bulk_roots_ref(x), s, x % Int8, bulk_roots_ref(x + 1), t)
+@noinline bulk_roots_wrap_loaded(b, c, x) = BulkRootsOuter(bulk_roots_ref(x), b.s, x % Int8, bulk_roots_ref(x + 1), c.s)
+# without any data besides the references
+const BulkRootsOnly = NTuple{30,Base.RefValue{Int}}
+@noinline bulk_roots_only(x) = ntuple(i -> bulk_roots_ref(x + i), Val(30))::BulkRootsOnly
+@noinline bulk_roots_only_install(v, x) = (v[1] = bulk_roots_only(x); nothing)
+@noinline bulk_roots_load(v, i) = v[i]
+@noinline bulk_roots_store(v, s, i) = (v[i] = s; nothing)
+@noinline bulk_roots_field(v, i) = v[i].x2
+@noinline bulk_roots_identity(s) = s
+@noinline bulk_roots_setfield(b, s) = (b.s = s; nothing)
+@noinline function bulk_roots_install(v, b, x)
+    bulk_roots_store(v, bulk_roots_inner(x), x % 3 + 1)
+    bulk_roots_setfield(b, bulk_roots_inner(-x))
+end
+@noinline bulk_roots_replace_gc(b, s) = (b.s = s; GC.gc(); nothing)
+@noinline function bulk_roots_snapshot(b, s) # the loaded references are only in the buffer of this function
+    old = b.s
+    bulk_roots_replace_gc(b, s)
+    return old
+end
+@noinline function bulk_roots_pair(b, c)
+    x = (b.s, c.s)
+    bulk_roots_replace_gc(b, bulk_roots_inner(0))
+    bulk_roots_replace_gc(c, bulk_roots_inner(0))
+    return x
+end
+@noinline function bulk_roots_loop(n)
+    s = t = bulk_roots_inner(0)
+    for i in 1:n
+        t = s
+        s = isodd(i) ? bulk_roots_inner(i) : BulkRootsBox(bulk_roots_inner(i)).s
+        GC.gc(false)
+    end
+    return s, t
+end
+@testset "structs with many references" begin
+    isinner(s, x) = all(i -> isodd(i) ? getfield(s, i)[] == x + i : getfield(s, i) == x + i, 1:60)
+    isouter(s, x) = s.a[] == x && isinner(s.b, x) && s.c == x % Int8 && s.d[] == x + 1 && isinner(s.e, 2x)
+    @test isinner(bulk_roots_identity(bulk_roots_inner(1)), 1)
+    for x in 1:5
+        s = bulk_roots_outer(x)
+        t = bulk_roots_wrap(bulk_roots_inner(x), bulk_roots_inner(2x), x)
+        u = bulk_roots_wrap_loaded(bulk_roots_box(x), bulk_roots_box(2x), x)
+        GC.gc()
+        @test isouter(s, x) && isouter(t, x) && isouter(u, x)
+        @test isinner(bulk_roots_snapshot(bulk_roots_box(x), bulk_roots_inner(0)), x)
+        p, q = bulk_roots_pair(bulk_roots_box(x), bulk_roots_box(2x))
+        @test isinner(p, x) && isinner(q, 2x)
+        p, q = bulk_roots_loop(x)
+        @test isinner(p, x) && isinner(q, x - 1)
+    end
+    # the write barrier must remember old parents of young references
+    v = Vector{BulkRootsInner}(undef, 3)
+    @test_throws UndefRefError bulk_roots_load(v, 1)
+    @test_throws UndefRefError bulk_roots_field(v, 1)
+    b = bulk_roots_box(0)
+    GC.gc(); GC.gc()
+    for x in 1:20
+        bulk_roots_install(v, b, x)
+        GC.gc(false)
+        @test isinner(bulk_roots_load(v, x % 3 + 1), x)
+        @test isinner(b.s, -x)
+        @test bulk_roots_field(v, x % 3 + 1) == x + 2
+    end
+    v2 = Vector{BulkRootsOnly}(undef, 1)
+    GC.gc(); GC.gc()
+    for x in 1:5
+        bulk_roots_only_install(v2, x)
+        GC.gc(false)
+        @test all(i -> bulk_roots_load(v2, 1)[i][] == x + i, 1:30)
+    end
+    ir = get_llvm(bulk_roots_load, Tuple{Vector{BulkRootsInner},Int})
+    @test occursin("julia.gather_roots", ir)
+    @test count("load atomic ptr", ir) < 10
+    ir = get_llvm(bulk_roots_store, Tuple{Vector{BulkRootsInner},BulkRootsInner,Int})
+    @test occursin("julia.scatter_roots", ir)
+    @test occursin("jl_gc_wb_roots", ir)
+    ir = get_llvm(bulk_roots_wrap, Tuple{BulkRootsInner,BulkRootsInner,Int})
+    @test count("jl_copy_root_slots", ir) >= 2
+    if opt_level > 0
+        # reading one field does not load the references
+        @test !occursin("julia.gather_roots", get_llvm(bulk_roots_field, Tuple{Vector{BulkRootsInner},Int}))
+    end
+end
+
+# Large structs that hold references are boxed where they are passed on.
+# The GC still has to find every reference, and never see half of one.
+struct LargeWithRefs{N,R}
+    bits::NTuple{N,UInt}
+    ref::Base.RefValue{Int}
+    refs::NTuple{R,Base.RefValue{Int}}
+end
+LargeWithRefs{N,R}(i::Int) where {N,R} =
+    LargeWithRefs{N,R}(ntuple(_ -> UInt(i), Val(N)), Ref(i), ntuple(_ -> Ref(i), Val(R)))
+mutable struct LargeHolder{T}
+    x::T
+    tag::Int
+    y::T
+end
+struct LargeMaybeUndef{T}
+    tag::Int
+    x::T
+    LargeMaybeUndef{T}(tag) where {T} = new{T}(tag)
+    LargeMaybeUndef{T}(tag, x) where {T} = new{T}(tag, x)
+end
+large_isvalid(x, i) = x.bits[1] == x.bits[end] == i && x.ref[] == i && all(r -> r[] == i, x.refs)
+@noinline large_make(::Type{T}, i) where {T} = T(i)
+@noinline large_hold(x, y) = LargeHolder(x, 1, y)
+@noinline large_getx(h) = h.x
+@noinline large_setx!(h, x) = (h.x = x; nothing)
+@noinline large_setx_value!(h, x) = setfield!(h, :x, x)
+@noinline large_swapx!(h, x) = swapfield!(h, :x, x)
+@noinline large_replacex!(h, x, y) = replacefield!(h, :x, x, y)
+@noinline large_modifyx!(h, f, x) = modifyfield!(h, :x, f, x)
+@noinline large_second(a, b) = b
+@noinline large_wrongtype(a, b) = 1
+@noinline large_index(v, i) = v[i]
+@noinline large_load(p, i) = unsafe_load(p, i)
+@noinline large_store!(p, x) = (unsafe_store!(p, x); nothing)
+@noinline large_egal(a, b) = a === b
+@noinline large_egal_allocated(a, b) = @allocated Base.donotdelete(large_egal(a, b))
+@noinline large_use(x) = x.bits[1]
+@noinline large_read(v) = v[1].bits[2]
+@noinline large_copy!(d, v) = (d[1] = v[1]; nothing)
+@noinline function large_pass_loop(v, n)
+    x = v[1]
+    s = UInt(0)
+    for _ in 1:n
+        s += large_use(x)
+    end
+    return s
+end
+large_allocated(f::F, args...) where {F} = (f(args...); @allocated f(args...))
+# only the loaded copy keeps the references alive
+@noinline function large_load_and_replace(h, new)
+    x = h.x
+    w = WeakRef(x.ref)
+    h.x = new
+    GC.@preserve x begin
+        GC.gc()
+        return w.value !== nothing
+    end
+end
+# only the new object, which doesn't escape, keeps the references alive
+@noinline function large_local(::Type{T}, i) where {T}
+    h = LargeHolder(large_make(T, i), 3, large_make(T, i + 1))
+    w = WeakRef(h.x.ref)
+    GC.@preserve h begin
+        GC.gc()
+        return w.value !== nothing && large_isvalid(h.x, i) && large_isvalid(h.y, i + 1)
+    end
+end
+# the largest struct that is not boxed has 2048 bytes
+const large_limit = div(2048, sizeof(UInt)) - 1
+# with 40 references they are also moved with calls
+@testset "large structs with $(R + 1) references ($(sizeof(LargeWithRefs{N,R})) bytes)" for R in (8, 40), N in (8, large_limit - R, large_limit - R + 1, large_limit + 50)
+    T = LargeWithRefs{N,R}
+    a, b = large_make(T, 1), large_make(T, 2)
+    h = large_hold(a, b)
+    GC.gc()
+    @test h.x === a && h.y === b && h.tag == 1
+    @test large_isvalid(large_getx(h), 1)
+    @test large_load_and_replace(LargeHolder(T(3), 1, b), a)
+    @test large_local(T, 4)
+
+    # stores into old objects need a write barrier
+    GC.gc()
+    large_setx!(h, large_make(T, 5))
+    GC.gc(false)
+    @test large_isvalid(large_getx(h), 5)
+
+    c, d = T(6), T(7)
+    @test large_setx_value!(h, a) === a === h.x
+    @test large_swapx!(h, b) === a && h.x === b
+    @test large_replacex!(h, a, c) === (old=b, success=false) && h.x === b
+    @test large_replacex!(h, b, c) === (old=b, success=true) && h.x === c
+    @test large_modifyx!(h, large_second, d) === (c => d) && h.x === d
+    @test_throws TypeError large_modifyx!(h, large_wrongtype, d)
+
+    v = [T(i) for i in 1:4]
+    @test all(i -> large_isvalid(large_index(v, i), i), 1:4)
+    GC.@preserve v begin
+        @test all(i -> large_isvalid(large_load(pointer(v), i), i), 1:4)
+        large_store!(pointer(v), a)
+        @test v[1] === a
+    end
+    # reading a field or copying does not need a box, and passing it on needs only one
+    @test large_read(v) == v[1].bits[2]
+    @test large_allocated(large_read, v) == 0
+    @test large_allocated(large_copy!, copy(v), v) == 0
+    @test large_pass_loop(v, 3) == 3 * v[1].bits[1]
+    @test large_allocated(large_pass_loop, v, 100) < 2 * sizeof(T)
+    @test_throws UndefRefError large_index(Vector{T}(undef, 1), 1)
+    @test_throws UndefRefError LargeMaybeUndef{T}(1).x
+
+    U = LargeMaybeUndef{T}
+    @test large_egal(U(1, a), U(1, a))
+    @test !large_egal(U(1, a), U(1, b))
+    large_egal_allocated(U(1, a), U(1, a))
+    @test large_egal_allocated(U(1, a), U(1, a)) == 0
+end
+let T = LargeWithRefs{large_limit + 50,8}, H = LargeHolder{T}
+    # another thread may access the shared object at the same time: only copy whole references
+    ir = get_llvm(large_getx, Tuple{H}, true, false, false)
+    @test count(r"load atomic ptr addrspace\(10\), .* unordered", ir) == 9
+    # swapping, replacing and modifying also store the references of the values they return
+    for (f, argtypes, nstores) in ((large_setx!, Tuple{H,T}, 9), (large_store!, Tuple{Ptr{T},T}, 9),
+                                   (large_swapx!, Tuple{H,T}, 9), (large_replacex!, Tuple{H,T,T}, 18),
+                                   (large_modifyx!, Tuple{H,typeof(large_second),T}, 27))
+        ir = get_llvm(f, argtypes, true, false, false)
+        @test count(r"store atomic ptr addrspace\(10\) .* unordered", ir) == nstores
+    end
+    ir = get_llvm(large_load, Tuple{Ptr{T},Int}, true, false, false)
+    @test count(r"load atomic ptr addrspace\(10\), .* unordered", ir) == 9
+    ir = get_llvm(large_setx!, Tuple{H,T}, true, false, false)
+    @test occursin("@julia.field_write_barrier", ir)
+end

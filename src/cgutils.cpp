@@ -530,6 +530,98 @@ static llvm::SmallVector<Value*,0> extract_gc_roots(jl_codectx_t &ctx, Value *da
     return gcroots;
 }
 
+// LLVM takes very long to compile functions that move many large structs one reference at a time, and
+// it also splits a memcpy of them into many loads and stores. With more references than this, move
+// them all with one call that is not inlined instead.
+static bool use_bulk_roots(size_t npointers)
+{
+    return npointers > 24;
+}
+
+// Tell late-gc-lowering that this call stores `npointers` roots to its first argument
+static void add_roots_dest_attr(jl_codectx_t &ctx, CallInst *call, size_t npointers)
+{
+    if (isa<AllocaInst>(call->getArgOperand(0)->stripInBoundsOffsets()))
+        call->addParamAttr(0, Attribute::get(ctx.builder.getContext(), "julia.return_roots", std::to_string(npointers)));
+}
+
+// Get the function that converts values with the layout of `typ` from or to the split representation:
+//   gather: void(ptr roots, ptr src)            load the references
+//  scatter: void(ptr dst, ptr bits, ptr roots)  store the references, and the `nbits` bytes of bits
+// This is one function for each layout in a module, so that LLVM needs to compile the many loads and
+// stores only once. They are simple enough that optimizing them is not worth the time.
+static Function *layout_roots_function(jl_codectx_t &ctx, jl_datatype_t *typ, bool scatter, bool loaded, size_t nbits=0)
+{
+    LLVMContext &C = ctx.builder.getContext();
+    size_t npointers = typ->layout->npointers;
+    std::vector<uint32_t> offsets(npointers + 2);
+    for (size_t i = 0; i < npointers; i++)
+        offsets[i] = jl_ptr_offset(typ, i) * sizeof(void*);
+    offsets[npointers] = nbits;
+    offsets[npointers + 1] = scatter << 1 | loaded;
+    Function *&F = ctx.emission_context.layout_roots_functions[offsets];
+    if (F)
+        return F;
+    Type *ptr = getPointerTy(C), *obj = PointerType::get(C, loaded ? AddressSpace::Loaded : AddressSpace::Derived);
+    Type *bitsptr = PointerType::get(C, AddressSpace::Derived);
+    auto *FT = scatter ? FunctionType::get(getVoidTy(C), {obj, bitsptr, ptr}, false) :
+                         FunctionType::get(getVoidTy(C), {ptr, obj}, false);
+    F = Function::Create(FT, Function::InternalLinkage,
+                         ctx.emission_context.make_name(scatter ? "julia.scatter_roots" : "julia.gather_roots"), jl_Module);
+    jl_init_function(F, ctx.emission_context);
+    F->addFnAttr(Attribute::NoInline);
+    F->addFnAttr(Attribute::OptimizeNone);
+    F->setDoesNotThrow();
+    F->addFnAttr(Attribute::WillReturn);
+    F->setMemoryEffects(MemoryEffects::argMemOnly());
+    for (unsigned i = 0; i < FT->getNumParams(); i++) {
+        F->addParamAttr(i, NoCaptureAttr(C));
+        F->addParamAttr(i, i == 0 ? Attribute::WriteOnly : Attribute::ReadOnly);
+    }
+    IRBuilder<> builder(BasicBlock::Create(C, "top", F));
+    Type *I8 = getInt8Ty(C), *T = ctx.types().T_prjlvalue;
+    Align wordalign(sizeof(void*));
+    auto at = [&] (Value *base, size_t off) { return builder.CreateConstInBoundsGEP1_64(I8, base, off); };
+    if (!scatter) {
+        for (size_t i = 0; i < npointers; i++) {
+            auto *load = builder.CreateAlignedLoad(T, at(F->getArg(1), offsets[i]), wordalign);
+            load->setOrdering(AtomicOrdering::Unordered);
+            builder.CreateAlignedStore(load, at(F->getArg(0), i * sizeof(void*)), wordalign);
+        }
+    }
+    else {
+        size_t off = 0;
+        for (size_t i = 0; i <= npointers; i++) {
+            size_t end = i == npointers ? nbits : std::min((size_t)offsets[i], nbits);
+            if (end > off)
+                builder.CreateMemCpy(at(F->getArg(0), off), wordalign, at(F->getArg(1), off), wordalign, end - off);
+            if (i == npointers)
+                break;
+            auto *root = builder.CreateAlignedLoad(T, at(F->getArg(2), i * sizeof(void*)), wordalign);
+            builder.CreateAlignedStore(root, at(F->getArg(0), offsets[i]), wordalign)->setOrdering(AtomicOrdering::Unordered);
+            off = offsets[i] + sizeof(void*);
+        }
+    }
+    builder.CreateRetVoid();
+    return F;
+}
+
+// Load the references of the value of type `typ` at `src` into the buffer `roots`
+static void emit_gather_roots(jl_codectx_t &ctx, Value *roots, Value *src, jl_datatype_t *typ, size_t npointers) JL_CANSAFEPOINT
+{
+    bool loaded = src->getType()->getPointerAddressSpace() == AddressSpace::Loaded;
+    auto *call = ctx.builder.CreateCall(layout_roots_function(ctx, typ, /*scatter*/false, loaded),
+        {roots, loaded ? src : decay_derived(ctx, src)});
+    add_roots_dest_attr(ctx, call, npointers);
+}
+
+// Whether to load the references of `x` with emit_gather_roots
+static bool use_gather_roots(jl_codectx_t &ctx, const jl_cgval_t &x, size_t npointers) JL_CANSAFEPOINT
+{
+    return use_bulk_roots(npointers) && x.inline_roots.empty() && x.ispointer() &&
+        !isa<AllocaInst>(data_pointer(ctx, x)->stripInBoundsOffsets());
+}
+
 static llvm::SmallVector<Value*,0> extract_gc_roots(jl_codectx_t &ctx, const jl_cgval_t &val, size_t npointers) JL_CANSAFEPOINT
 {
     SmallVector<Value*,0> gcroots;
@@ -1375,8 +1467,27 @@ static std::pair<size_t,size_t> split_value_size(jl_datatype_t *typ)
     return std::make_pair(size, npointers);
 }
 
+// Get the references of `x`, without loading them one by one if there are many
+static jl_gc_roots_t get_gc_roots(jl_codectx_t &ctx, const jl_cgval_t &x, size_t npointers) JL_CANSAFEPOINT
+{
+    if (use_bulk_roots(npointers) && x.inline_roots.buffer())
+        return x.inline_roots;
+    if (use_gather_roots(ctx, x, npointers)) {
+        Value *roots = emit_static_roots(ctx, npointers);
+        emit_gather_roots(ctx, roots, data_pointer(ctx, x), (jl_datatype_t*)x.typ, npointers);
+        return jl_gc_roots_t(roots, npointers, ctx.alias().gcframe);
+    }
+    return jl_gc_roots_t(extract_gc_roots(ctx, x, npointers));
+}
+
 static void store_all_roots(jl_codectx_t &ctx, const jl_gc_roots_t &inline_roots, Value *inline_roots_ptr, jl_aliasinfo_t const &roots_ai, bool isVolatileStore)
 {
+    if (use_bulk_roots(inline_roots.size()) && inline_roots.buffer() && !isVolatileStore) {
+        auto *call = ctx.builder.CreateCall(prepare_call(jl_copy_root_slots_func),
+            {inline_roots_ptr, inline_roots.buffer(), ConstantInt::get(ctx.types().T_size, inline_roots.size())});
+        add_roots_dest_attr(ctx, call, inline_roots.size());
+        return;
+    }
     // TODO: often we could skip stores of NULL
     for (size_t i = 0; i < inline_roots.size(); i++) {
         Value *unbox = inline_roots.get(ctx, i);
@@ -1413,6 +1524,14 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     bool hasptr = typ->layout->first_ptr >= 0;
     size_t npointers = hasptr ? typ->layout->npointers : 0;
     size_t shrunken_size = split_value_size(typ).first;
+    if (use_bulk_roots(npointers) && !isVolatileStore) {
+        // Also copy the references between the bits. They are not used, so it does not matter that
+        // this races with atomic stores of them.
+        if (shrunken_size > 0)
+            emit_memcpy(ctx, dst, dst_ai, src, src_ai, shrunken_size, align_dst, align_src, isVolatileStore);
+        store_all_roots(ctx, get_gc_roots(ctx, x, npointers), inline_roots_ptr, roots_ai, isVolatileStore);
+        return;
+    }
     size_t off = 0;
     for (size_t i = 0; true; i++) {
         bool last = i == npointers;
@@ -1469,6 +1588,13 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     bool hasptr = typ->layout->first_ptr >= 0;
     size_t npointers = hasptr ? typ->layout->npointers : 0;
     size_t shrunken_size = split_value_size(typ).first;
+    if (use_bulk_roots(npointers)) {
+        // Also copy the references between the bits. They are not used, so it does not matter that
+        // this races with atomic stores of them.
+        if (shrunken_size > 0)
+            emit_memcpy(ctx, dst, dst_ai, src, src_ai, shrunken_size, align_dst, align_src, isVolatileStore);
+        return;
+    }
     size_t off = 0;
     for (size_t i = 0; true; i++) {
         bool last = i == npointers;
@@ -1506,7 +1632,10 @@ static std::tuple<Value*, jl_gc_roots_t, jl_aliasinfo_t> split_value(jl_codectx_
     auto sizes = split_value_size(typ);
     jl_gc_roots_t roots;
     if (sizes.second) {
-        roots = copy_required || x.inline_roots.empty() ? jl_gc_roots_t(extract_gc_roots(ctx, x, sizes.second)) : x.inline_roots;
+        if (!x.inline_roots.empty())
+            roots = copy_required ? jl_gc_roots_t(extract_gc_roots(ctx, x, sizes.second)) : x.inline_roots;
+        else
+            roots = get_gc_roots(ctx, x, sizes.second);
         assert(roots.size() == sizes.second);
     }
     Value *bits = nullptr;
@@ -1551,6 +1680,23 @@ static std::pair<ssize_t,ssize_t> split_value_field(jl_datatype_t *typ, unsigned
     return std::make_pair((ssize_t)fldoff, (ssize_t)-1);
 }
 
+// Store the split value `x` to `dst` in its native layout. This does not emit a write barrier.
+static void emit_scatter_roots(jl_codectx_t &ctx, Value *dst, const jl_cgval_t &x) JL_CANSAFEPOINT
+{
+    jl_datatype_t *typ = (jl_datatype_t*)x.typ;
+    size_t nbits = split_value_size(typ).first;
+    Value *bits = nbits ? x.V : Constant::getNullValue(getPointerTy(ctx.builder.getContext()));
+    if (bits->getType()->getPointerAddressSpace() == AddressSpace::Loaded) {
+        Align align(julia_alignment(x.typ));
+        AllocaInst *copy = emit_static_alloca(ctx, nbits, align);
+        emit_memcpy(ctx, copy, ctx.alias().stack, bits, x.aliasinfo, nbits, align, align, false);
+        bits = copy;
+    }
+    bool loaded = dst->getType()->getPointerAddressSpace() == AddressSpace::Loaded;
+    ctx.builder.CreateCall(layout_roots_function(ctx, typ, /*scatter*/true, loaded, nbits),
+        {loaded ? dst : decay_derived(ctx, dst), decay_derived(ctx, bits), x.inline_roots.buffer()});
+}
+
 // Copy `x` to `dst`, where `x` was a split value and dst needs to have a native layout, copying any inlined roots back into their native location.
 // This does not emit a write barrier; callers must supply one when required.
 static void recombine_value(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dst, jl_aliasinfo_t const &dst_ai, Align alignment, bool isVolatileStore)
@@ -1565,6 +1711,10 @@ static void recombine_value(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dst, 
     jl_aliasinfo_t src_ai = x.aliasinfo;
     size_t npointers = typ->layout->npointers;
     size_t shrunken_size = split_value_size(typ).first;
+    if (use_bulk_roots(npointers) && inline_roots.buffer() && !isVolatileStore && !isa<AllocaInst>(dst->stripInBoundsOffsets())) {
+        emit_scatter_roots(ctx, dst, x);
+        return;
+    }
     bool isprivatemem = isa<AllocaInst>(dst->stripInBoundsOffsets()) || ai_is_private(dst_ai);
     size_t off = 0;
     for (size_t i = 0; true; i++) {
@@ -2590,8 +2740,18 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
     if (Order == AtomicOrdering::NotAtomic && !isboxed && !aliasscope && elty->isAggregateType() && !jl_is_genericmemoryref_type(jltype)) {
         // use split_value to do this load
         auto src = mark_julia_slot(ptr, jltype, NULL, ai);
+        size_t npointers = split_value_size((jl_datatype_t*)jltype).second;
+        bool check_first = maybe_null_if_boxed && use_bulk_roots(npointers);
+        if (check_first) {
+            // Check the original before copying it, so that LLVM can delete the copy if it is not used
+            Value *first = emit_ptrgep(ctx, maybe_decay_tracked(ctx, ptr), jl_ptr_offset((jl_datatype_t*)jltype, 0) * sizeof(void*));
+            LoadInst *load = ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, first, Align(sizeof(void*)));
+            load->setOrdering(AtomicOrdering::Unordered);
+            ai.decorateInst(load);
+            null_pointer_check(ctx, load, nullcheck);
+        }
         auto [val, roots, result_ai] = split_value(ctx, src, Align(alignment), /*copy_required*/true);
-        if (maybe_null_if_boxed && !roots.empty()) {
+        if (maybe_null_if_boxed && !roots.empty() && !check_first) {
             null_pointer_check(ctx, roots.get(ctx, 0), nullcheck);
         }
         return mark_julia_slot(val, jltype, NULL, result_ai, std::move(roots));
@@ -2675,6 +2835,13 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
         return mark_julia_slot(intcast, jltype, NULL, ctx.alias().stack);
 }
 
+// Load the references in the box `x`, so that they are stored one at a time where other threads may see them
+static jl_cgval_t split_box(jl_codectx_t &ctx, const jl_cgval_t &x) JL_CANSAFEPOINT
+{
+    auto [val, roots, ai] = split_value(ctx, x, Align(julia_alignment(x.typ)), /*copy_required*/false);
+    return mark_julia_slot(val, x.typ, NULL, ai, std::move(roots));
+}
+
 static Function *emit_modifyhelper(jl_codectx_t &ctx2, const jl_cgval_t &op, const jl_cgval_t &modifyop, jl_value_t *jltype, Type *elty, jl_cgval_t rhs, const Twine &fname, bool gcstack_arg) JL_CANSAFEPOINT;
 static void emit_unionmove(jl_codectx_t &ctx, Value *dest, jl_value_t *desttype,
         const jl_aliasinfo_t &dst_ai, const jl_cgval_t &src, Value *tindex, Value *skip, bool isVolatile=false) JL_CANSAFEPOINT;
@@ -2743,6 +2910,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     unsigned nb = 0;
     bool tracked_pointers = false;
     Value *r = nullptr;
+    const jl_cgval_t origrhs = rhs;
+    bool split_rhs = !is_union && !isboxed && Order == AtomicOrdering::NotAtomic && !aliasscope && prefers_box(jltype);
     if (!is_union) {
         if (isboxed)
             alignment = sizeof(void*);
@@ -2806,6 +2975,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         }
         if (op != StoreKind::Modify) {
             assert(isboxed || rhs.typ == jltype);
+            if (split_rhs && rhs.typ == jltype && rhs.inline_roots.empty())
+                rhs = split_box(ctx, rhs);
             if (isboxed) {
                 r = boxed(ctx, rhs);
             }
@@ -2869,7 +3040,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     Value *Compare = nullptr;
     Value *Success = nullptr;
     BasicBlock *DoneBB = nullptr;
-    jl_cgval_t oldval = rhs;
+    jl_cgval_t oldval = origrhs;
     // TODO: we should do Release ordering for anything with CountTrackedPointers(elty).count > 0, instead of just isboxed
     if (op == StoreKind::Set || (Order == AtomicOrdering::NotAtomic && op == StoreKind::Swap)) {
         if (op == StoreKind::Swap) {
@@ -3064,6 +3235,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             // Compute new value
             rhs = newval(oldval);
             // Convert rhs to storable form
+            if (split_rhs && rhs.typ == jltype && rhs.inline_roots.empty())
+                rhs = split_box(ctx, rhs);
             if (is_union) {
                 rhs_union = convert_julia_type_to_union(ctx, rhs, jltype, false);
                 if (rhs_union.typ == jl_bottom_type)
@@ -4591,6 +4764,14 @@ static void emit_write_multibarrier(jl_codectx_t &ctx, Value *parent, Value *dst
     auto *dt = (jl_datatype_t*)x.typ;
     const auto &roots = x.inline_roots;
     assert(jl_is_concrete_type(x.typ) && roots.size() == dt->layout->npointers);
+    if (use_bulk_roots(roots.size()) && roots.buffer()) {
+        ++EmittedWriteBarriers;
+        bool loaded = dst->getType()->getPointerAddressSpace() == AddressSpace::Loaded;
+        ctx.builder.CreateCall(prepare_call(loaded ? jl_gc_wb_roots_p13_func : jl_gc_wb_roots_p11_func),
+            {maybe_decay_untracked(ctx, parent), loaded ? dst : decay_derived(ctx, dst), roots.buffer(),
+             literal_pointer_val(ctx, (jl_value_t*)dt)});
+        return;
+    }
     SmallVector<unsigned, 4> perm_offsets;
 #ifndef GC_BARRIER_SNAPSHOT
     find_perm_offsets(dt, perm_offsets, 0);
@@ -4696,6 +4877,7 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
             const jl_aliasinfo_t strct_ai = best_aliasinfo(ctx, ty);
             assert(strct_ai.region == jl_aliasinfo_t::Region::immutdata);
             SmallVector<Value*,0> inline_roots;
+            Value *roots_buffer = nullptr; // used in place of inline_roots if there are many
             if (type_is_ghost(lt)) {
                 strct = nullptr;
             }
@@ -4712,6 +4894,11 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
             else if (tracked.second) {
                 inline_roots.resize(tracked.second, Constant::getNullValue(ctx.types().T_prjlvalue));
                 strct = nullptr;
+                if (use_bulk_roots(tracked.second)) {
+                    // structs with references that may be undefined are not stored inline
+                    assert(((jl_datatype_t*)ty)->name->n_uninitialized == 0);
+                    roots_buffer = emit_static_roots(ctx, tracked.second);
+                }
                 if (tracked.first) {
                     AllocaInst *bits = emit_static_alloca(ctx, tracked.first, Align(julia_alignment(ty)));
                     strct = bits;
@@ -4781,6 +4968,10 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
                     if (!init_as_value) {
                         if (dest) {
                             strct_ai.decorateInst(ctx.builder.CreateAlignedStore(fval, dest, Align(jl_field_align(sty, i))));
+                        }
+                        else if (roots_buffer) {
+                            ctx.alias().gcframe.decorateInst(ctx.builder.CreateAlignedStore(fval,
+                                emit_ptrgep(ctx, roots_buffer, ptrsoffs * sizeof(void*)), Align(sizeof(void*))));
                         }
                         else {
                             roots[0] = fval;
@@ -4856,7 +5047,14 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
                         if (!roots.empty() && fval_info.inline_roots.empty())
                             fval_info = value_to_pointer(ctx, fval_info);
                         split_value_into(ctx, fval_info, align_src, dest, align_dst, strct_ai, false);
-                        if (!roots.empty()) {
+                        if (!roots.empty() && roots_buffer) {
+                            Value *dest_roots = emit_ptrgep(ctx, roots_buffer, ptrsoffs * sizeof(void*));
+                            if (use_gather_roots(ctx, fval_info, roots.size()))
+                                emit_gather_roots(ctx, dest_roots, data_pointer(ctx, fval_info), (jl_datatype_t*)jtype, roots.size());
+                            else
+                                store_all_roots(ctx, get_gc_roots(ctx, fval_info, roots.size()), dest_roots, ctx.alias().gcframe, false);
+                        }
+                        else if (!roots.empty()) {
                             auto inline_roots = extract_gc_roots(ctx, fval_info, roots.size());
                             for (size_t i = 0; i < inline_roots.size(); i++)
                                 roots[i] = inline_roots[i];
@@ -4907,7 +5105,8 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
             else if (init_as_value)
                 return mark_julia_type(ctx, strct, false, ty);
             else {
-                jl_cgval_t ret = mark_julia_slot(strct, ty, NULL, strct_ai, jl_gc_roots_t(std::move(inline_roots)));
+                jl_cgval_t ret = mark_julia_slot(strct, ty, NULL, strct_ai, roots_buffer ?
+                    jl_gc_roots_t(roots_buffer, tracked.second, ctx.alias().gcframe) : jl_gc_roots_t(std::move(inline_roots)));
                 if (is_promotable && promotion_point) {
                     ret.promotion_point = promotion_point;
                     ret.promotion_ssa = promotion_ssa;

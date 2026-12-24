@@ -243,6 +243,26 @@ define swiftcc ptr addrspace(10) @insert_element(ptr swiftself "gcstack" %0) {
   ret ptr addrspace(10) null
 }
 
+; A call that is not a safepoint can fill a part of a buffer with roots. All of the buffer must be in
+; the GC frame, even if its type has changed.
+declare void @fill_roots(ptr nocapture writeonly, ptr addrspace(11) nocapture readonly) memory(argmem: readwrite)
+declare void @a_safepoint()
+
+define swiftcc void @partly_filled_roots(ptr swiftself "gcstack" %0, ptr addrspace(11) %1) {
+; CHECK-LABEL: @partly_filled_roots
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 60)
+; CHECK: call void @julia.push_gc_frame(ptr %gcframe, i32 60)
+; CHECK: call void @fill_roots
+; CHECK: call void @a_safepoint()
+; CHECK: call void @julia.pop_gc_frame(ptr %gcframe)
+  %roots = alloca [60 x i64], align 8
+  %second = getelementptr i8, ptr %roots, i64 240
+  call void @fill_roots(ptr "julia.return_roots"="30" %roots, ptr addrspace(11) %1)
+  call void @fill_roots(ptr "julia.return_roots"="30" %second, ptr addrspace(11) %1)
+  call void @a_safepoint()
+  ret void
+}
+
 ; Vectorization may give tracked-pointer allocas a larger alignment than the
 ; usual 16-byte GC frame alignment. Preserve it through both lowering passes.
 define void @overaligned_gc_alloca(<8 x ptr addrspace(10)> %values) {

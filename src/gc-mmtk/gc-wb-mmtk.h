@@ -94,6 +94,12 @@ STATIC_INLINE void jl_gc_multi_wb(const void *parent, void *dest JL_UNUSED, cons
     mmtk_gc_wb_fast(parent, (void*)0);
 }
 
+STATIC_INLINE void jl_gc_multi_wb_roots(const void *parent, void *dest JL_UNUSED, void *const *roots JL_UNUSED,
+                                        struct _jl_datatype_t *dt JL_UNUSED) JL_NOTSAFEPOINT
+{
+    mmtk_gc_wb_fast(parent, (void*)0);
+}
+
 STATIC_INLINE void jl_gc_wb_module_usings(const void *mod, const void *from) JL_NOTSAFEPOINT
 {
     // TODO: Use the written usings slot/span for GC_BARRIER_FIELD_PRECISE,

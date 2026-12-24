@@ -1424,6 +1424,47 @@ static const auto memcmp_func = new JuliaFunction<TypeFnContextAndSizeT>{
             {}); },
     // TODO: inferLibFuncAttributes(*memcmp_func, TLI);
 };
+// Not a memcpy, since LLVM would expand that
+static const auto jl_copy_root_slots_func = new JuliaFunction<TypeFnContextAndSizeT>{
+    XSTR(jl_copy_root_slots),
+    [](LLVMContext &C, Type *T_size) { return FunctionType::get(getVoidTy(C),
+            {getPointerTy(C), getPointerTy(C), T_size}, false); },
+    [](LLVMContext &C) {
+        AttrBuilder FnAttrs(C);
+        FnAttrs.addMemoryAttr(MemoryEffects::argMemOnly());
+        FnAttrs.addAttribute(Attribute::NoUnwind);
+        FnAttrs.addAttribute(Attribute::WillReturn);
+        return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(),
+            {Attributes(C, {Attribute::WriteOnly}, {NoCaptureAttr(C)}),
+             Attributes(C, {Attribute::ReadOnly}, {NoCaptureAttr(C)}),
+             AttributeSet()}); },
+};
+// Unlike the intrinsics for write barriers, these are calls until the end, so that the attributes must
+// include that they read the headers of the references and write the header of the parent.
+static AttributeList bulkWriteBarrierAttributes(LLVMContext &C)
+{
+    AttrBuilder FnAttrs(C);
+    FnAttrs.addMemoryAttr(MemoryEffects::readOnly() | MemoryEffects::argMemOnly() | MemoryEffects::inaccessibleMemOnly());
+    FnAttrs.addAttribute(Attribute::NoUnwind);
+    return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(), {});
+}
+// The variants are for a field in AddressSpace::Derived (p11) and AddressSpace::Loaded (p13)
+static const auto jl_gc_wb_roots_p11_func = new JuliaFunction<>{
+    XSTR(jl_gc_wb_roots_p11),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C),
+            {JuliaType::get_prjlvalue_ty(C), PointerType::get(C, AddressSpace::Derived), getPointerTy(C),
+             JuliaType::get_pjlvalue_ty(C)}, false); },
+    [](LLVMContext &C) {
+        return bulkWriteBarrierAttributes(C); },
+};
+static const auto jl_gc_wb_roots_p13_func = new JuliaFunction<>{
+    XSTR(jl_gc_wb_roots_p13),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C),
+            {JuliaType::get_prjlvalue_ty(C), PointerType::get(C, AddressSpace::Loaded), getPointerTy(C),
+             JuliaType::get_pjlvalue_ty(C)}, false); },
+    [](LLVMContext &C) {
+        return bulkWriteBarrierAttributes(C); },
+};
 static const auto jldlsym_func = new JuliaFunction<>{
     XSTR(jl_load_and_lookup),
     [](LLVMContext &C) { return FunctionType::get(getPointerTy(C),
@@ -1783,12 +1824,30 @@ static unsigned get_box_tindex(jl_datatype_t *jt, jl_value_t *ut) JL_CANSAFEPOIN
 // these queries are usually related, but we split them out here
 // for convenience and clarity (and because it changes the calling convention)
 // n.b. this must include jl_is_datatype_singleton (ghostType) and primitive types
-static bool deserves_stack(jl_value_t* t) JL_CANSAFEPOINT
+static bool can_be_unboxed(jl_value_t* t) JL_CANSAFEPOINT
 {
     if (!jl_is_concrete_immutable(t))
         return false;
     jl_datatype_t *dt = (jl_datatype_t*)t;
     return jl_is_datatype_singleton(dt) || jl_datatype_isinlinealloc(dt, /* (require) pointerfree */ 0);
+}
+
+// Structs that hold references and are larger than this are boxed where they are passed on,
+// including in the specialized calling convention, since every function that does so would
+// otherwise copy all of it. They can still be unboxed in between, such as after a load.
+static const size_t MAX_UNBOXED_SIZE_WITH_REFS = 2048;
+
+static bool prefers_box(jl_value_t* t) JL_CANSAFEPOINT
+{
+    if (!can_be_unboxed(t))
+        return false;
+    const jl_datatype_layout_t *layout = ((jl_datatype_t*)t)->layout;
+    return layout && layout->npointers > 0 && jl_datatype_size(t) > MAX_UNBOXED_SIZE_WITH_REFS;
+}
+
+static bool deserves_stack(jl_value_t* t) JL_CANSAFEPOINT
+{
+    return can_be_unboxed(t) && !prefers_box(t);
 }
 static bool deserves_argbox(jl_value_t* t) JL_CANSAFEPOINT
 {
@@ -2001,6 +2060,9 @@ public:
     // Check if empty
     bool empty() const { return size() == 0; }
 
+    // The buffer that already holds the roots, if there is one
+    Value *buffer() const { return ptr; }
+
     // Get a pointer to roots (gcframe region)
     Value *get_ptr(jl_codectx_t &ctx) const;
 
@@ -2158,7 +2220,7 @@ struct JL_GC_TRACKED_TYPE jl_cgval_t {
                 if (inline_roots_count > inline_roots.size())
                     inline_roots_count = inline_roots.size();
             }
-            else if (!deserves_stack(typ)) {
+            else if (!can_be_unboxed(typ)) {
                 inline_roots_count = 0;
                 allunbox = false;
             }
@@ -2263,6 +2325,7 @@ public:
     SmallVector<std::tuple<jl_cgval_t, BasicBlock *, AllocaInst *, PHINode *, SmallVector<PHINode*,0>, jl_value_t *>, 0> PhiNodes;
     SmallVector<bool, 0> ssavalue_assigned;
     SmallVector<int, 0> ssavalue_usecount;
+    SmallVector<bool, 0> ssavalue_passed_on; // has a use that needs a box if the type `prefers_box`
     jl_module_t *module = NULL;
     jl_typecache_t type_cache;
     jl_tbaacache_t tbaa_cache;
@@ -3887,6 +3950,20 @@ static void general_use_analysis(jl_codectx_t &ctx, jl_value_t *expr, callback &
                 general_use_analysis(ctx, v, f);
         }
     }
+}
+
+// Whether `stmt` only reads fields of its operands, or stores them inline in another object
+static bool only_accesses_fields(jl_codectx_t &ctx, jl_value_t *stmt) JL_CANSAFEPOINT
+{
+    if (!jl_is_expr(stmt))
+        return false;
+    jl_expr_t *e = (jl_expr_t*)stmt;
+    if (e->head == jl_new_sym || e->head == jl_gc_preserve_begin_sym)
+        return true;
+    if (e->head != jl_call_sym)
+        return false;
+    jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0));
+    return f && (f == BUILTIN(getfield) || f == BUILTIN(setfield) || f == BUILTIN(memoryrefset));
 }
 
 static void simple_use_analysis(jl_codectx_t &ctx, jl_value_t *expr)
@@ -7127,6 +7204,9 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
             }
         }
     }
+    // box it only once, instead of at each use
+    if (!slot.isboxed && !slot.constant && ctx.ssavalue_passed_on[ssaidx_0based] && prefers_box(slot.typ))
+        slot = mark_julia_type(ctx, boxed(ctx, slot), true, slot.typ);
     ctx.SAvalues[ssaidx_0based] = slot; // now SAvalues[ssaidx_0based] contains the SAvalue
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }
@@ -9624,6 +9704,7 @@ static jl_llvm_functions_t
     ctx.ssavalue_assigned.assign(n_ssavalues, false);
     ctx.SAvalues.assign(n_ssavalues, jl_cgval_t());
     ctx.ssavalue_usecount.assign(n_ssavalues, 0);
+    ctx.ssavalue_passed_on.assign(n_ssavalues, false);
 
     bool specsig, needsparams;
     std::tie(specsig, needsparams) = uses_specsig(abi, lam, jlrettype, out.params->prefer_specsig);
@@ -10111,6 +10192,7 @@ static jl_llvm_functions_t
     {
         for (size_t i = 0; i < jl_array_nrows(stmts); ++i) {
             jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
+            bool passes_on = !only_accesses_fields(ctx, stmt);
 
             auto scan_ssavalue = [&](jl_value_t *val) {
                 if (jl_is_ssavalue(val)) {
@@ -10123,6 +10205,7 @@ static jl_llvm_functions_t
                      */
                     if (ssa_idx < ctx.ssavalue_usecount.size()) {
                         ctx.ssavalue_usecount[ssa_idx] += 1;
+                        ctx.ssavalue_passed_on[ssa_idx] |= passes_on;
                     }
                     return true;
                 }
@@ -10721,7 +10804,7 @@ static jl_llvm_functions_t
                 assert(jl_is_concrete_type(jlrettype) && jlrettype == retvalinfo.typ);
                 auto npointers = jl_datatype_layout(jt)->npointers;
                 if (npointers)
-                    inline_roots = jl_gc_roots_t(extract_gc_roots(ctx, retvalinfo, npointers));
+                    inline_roots = get_gc_roots(ctx, retvalinfo, npointers);
                 break;
             }
             case jl_returninfo_t::Union: {
@@ -11514,6 +11597,9 @@ static void init_jit_functions(void)
     add_named_global(jlsplatnew_func, &jl_new_structt);
     add_named_global(setjmp_func, &jl_setjmp_f);
     add_named_global(memcmp_func, &memcmp);
+    add_named_global(jl_copy_root_slots_func, &jl_copy_root_slots);
+    add_named_global(jl_gc_wb_roots_p11_func, &jl_gc_wb_roots_p11);
+    add_named_global(jl_gc_wb_roots_p13_func, &jl_gc_wb_roots_p13);
     add_named_global(jltypeerror_func, &jl_type_error);
     add_named_global(jltypeerror_global_func, &jl_type_error_global);
     add_named_global(jlcheckassign_func, &jl_checked_assignment);
