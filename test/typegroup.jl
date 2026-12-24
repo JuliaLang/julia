@@ -1145,6 +1145,33 @@ using Test
         @test isbitstype(TG_OrderP) && sizeof(TG_OrderP) == 3 * sizeof(Int)
         @test isbitstype(TG_OrderS{Int8}) && isbitstype(TG_OrderU)
         @test sizeof(TG_OrderU) == 5 && fieldoffset(TG_OrderU, 2) == 3
+        # a field is stored inline although its type mentions the unfinished struct
+        @eval struct TG_Slice{P}; ptr::P; len::Int; end
+        @eval struct TG_SliceNode{T}
+            id::Int
+            children::TG_Slice{Ptr{TG_SliceNode{T}}}
+            TG_SliceNode{T}(id) where {T} = new{T}(id)
+        end
+        @test isbitstype(TG_SliceNode{Int}) && sizeof(TG_SliceNode{Int}) == 3 * sizeof(Int)
+        @test reinterpret(TG_SliceNode{Int}, (1, 16, 2)).children === TG_Slice(Ptr{TG_SliceNode{Int}}(16), 2)
+        haschildren(node) = isdefined(node, :children)
+        @test haschildren(TG_SliceNode{Int}(1)) ===
+              invokelatest(isdefined, Base.inferencebarrier(TG_SliceNode{Int}(1)), :children)
+        # the layout doesn't depend on the parameter, which can be unfinished, too
+        @eval struct TG_SliceNodeUser; node::TG_SliceNode{TG_SliceNodeUser}; end
+        @test isbitstype(TG_SliceNodeUser)
+        @eval typegroup
+            struct TG_EmbedA{T}; x::Some{Some{TG_EmbedB{T}}}; y::Union{Nothing, Some{TG_EmbedB{T}}}; end
+            struct TG_EmbedB{T}; x::Some{TG_EmbedC{T}}; end
+            struct TG_EmbedC{T}; x::Int; end
+        end
+        @test isbitstype(TG_EmbedB{Int}) && sizeof(TG_EmbedA{Int}) == 3 * sizeof(Int)
+        @eval typegroup
+            struct TG_EmbedD{T}; x::TG_EmbedE{T}; y::Int; end
+            struct TG_EmbedE{T}; x::Some{TG_EmbedE{T}}; end
+            struct TG_EmbedF{S, T}; x::TG_EmbedD{T}; end
+        end
+        @test sizeof(TG_EmbedF{Int, Int}) == sizeof(TG_EmbedD{Int}) == 2 * sizeof(Int)
         # a key without a stable hash is found among many deferred types
         @eval typegroup
             struct TG_ManyDeferred
