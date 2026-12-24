@@ -3568,6 +3568,17 @@ const DenseIdx = Union{IntRange,Integer}
 
 # Non uniformity in expressions with PartialTypeVar
 @test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), TypeVar)
+@test Compiler.:⊑(Compiler.PartialTypeVar(TypeVar(:N), true, true), Union{Nothing, TypeVar})
+@test Compiler.:⊑(Compiler.optimizer_lattice(Compiler.NativeInterpreter()),
+                  Compiler.PartialTypeVar(TypeVar(:N), true, true), Any)
+# a `TypeVar` assigned in two merge blocks of a loop
+function partialtypevar_merge_loop(q)
+    h = nothing
+    q && @goto a
+    @label b; h = TypeVar(:T)
+    @label a; h = TypeVar(:T); @goto b
+end
+@test Base.infer_return_type(partialtypevar_merge_loop, (Bool,)) === Union{}
 let N = TypeVar(:N)
     𝕃 = Compiler.SimpleInferenceLattice.instance
     argtypes = Any[Compiler.Const(NTuple),
@@ -3706,6 +3717,10 @@ end
 @test Compiler.typesubtract(Tuple{String,Vararg{Int}}, Tuple{String,Int}, 0) == Tuple{String,Vararg{Int}}
 @test Compiler.typesubtract(NTuple{3, Real}, NTuple{3, Char}, 0) == NTuple{3, Real}
 @test Compiler.typesubtract(NTuple{3, Union{Real, Char}}, NTuple{2, Char}, 0) == NTuple{3, Union{Real, Char}}
+# `T` is diagonal in the first member alone but not in the whole union
+abstract type TypeSubtractAbstract end
+abstract type TypeSubtractParam{T} <: TypeSubtractAbstract end
+@test (Int8(1), 2) isa Compiler.typesubtract(Union{Tuple{T,T}, TypeSubtractParam{T}} where T, TypeSubtractAbstract, 4)
 
 @test Compiler.compatible_vatuple(Tuple{String,Vararg{Int}}, Tuple{String,Vararg{Int}})
 @test !Compiler.compatible_vatuple(Tuple{String,Int}, Tuple{String,Vararg{Int}})
@@ -6256,6 +6271,10 @@ f57292(xs::Union{Tuple{String}, Int}...) = getfield(xs...)
 g57292(xs::String...) = getfield(("abc",), 1, :not_atomic, xs...)
 @test Base.infer_return_type(f57292) == String
 @test Base.infer_return_type(g57292) == String
+# a `Vararg` that may be empty, after fewer arguments than the most `getfield` takes
+getfield_maybe_empty_vararg(x, b::Bool...) = (getfield(x, 1, false, b...); :reached)
+@test Base.infer_return_type(getfield_maybe_empty_vararg, (Tuple{Int}, Vararg{Bool})) === Symbol
+@test getfield_maybe_empty_vararg((1,)) === :reached
 
 global invalid_setglobal!_exct_modeling::Int
 @test Base.infer_exception_type((Float64,)) do x
@@ -6356,4 +6375,11 @@ end
 let
     f() = 1; f(_, x...) = (0, f(x...))
     @test f(1, 2, 3) == (0, (0, (0, 1)))
+end
+
+# JuliaLang/julia#63351: merging vararg-tuple `PartialStruct`s must keep the trailing `Vararg`
+issue63351(c, xs) = c ? (1, :a, xs...) : (2, :a, xs...)
+@testset "tmerge of vararg-tuple `PartialStruct`s" begin
+    @test Base.infer_return_type(issue63351, (Bool, Vector{Any})) == Tuple{Int, Symbol, Vararg{Any}}
+    @test issue63351(true, Any[3]) === (1, :a, 3)
 end
