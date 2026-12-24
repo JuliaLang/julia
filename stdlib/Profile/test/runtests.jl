@@ -695,13 +695,19 @@ end
 @testset "PageProfile" begin
     fname = "$(getpid())_$(time_ns())"
     fpath = joinpath(tempdir(), fname)
-    Profile.take_page_profile(fpath)
+    # one name to escape, and one that fits into 4096 bytes only without its quotes and a comma
+    names = ["a\"b\\c", "m"^4094]
+    modules = [Module(Symbol(name), false) for name in names]
+    GC.@preserve modules Profile.take_page_profile(fpath)
     str = read(fpath, String)
     rm(fpath)
     @test str != ""
     # reading object names from freed memory gives bytes that are not valid UTF-8
     valid = isvalid(str)
     @test valid
+    # the names of the modules are elements of a JSON array
+    found = [occursin(Regex("[\\[,]\"\\Q$(escape_string(name))\\E\"[],]"), str) for name in names]
+    @test found == [true, true] skip=!Base.USING_STOCK_GC
 end
 
 include("allocs.jl")

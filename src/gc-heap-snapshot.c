@@ -13,11 +13,16 @@
 #include <string.h>
 
 // https://stackoverflow.com/a/33799784/751061
-static void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_NOTSAFEPOINT
+void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_NOTSAFEPOINT
 {
     ios_putc('"', stream);
+    size_t start = 0; // start of the characters that are not written yet
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
+        if (((unsigned char)c > '\x1f') & (c != '"') & (c != '\\'))
+            continue;
+        ios_write(stream, &s[start], i - start);
+        start = i + 1;
         switch (c) {
         case '"':  ios_write(stream, "\\\"", 2); break;
         case '\\': ios_write(stream, "\\\\", 2); break;
@@ -26,15 +31,10 @@ static void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_N
         case '\n': ios_write(stream, "\\n",  2); break;
         case '\r': ios_write(stream, "\\r",  2); break;
         case '\t': ios_write(stream, "\\t",  2); break;
-        default:
-            if (('\x00' <= c) & (c <= '\x1f')) {
-                ios_printf(stream, "\\u%04x", (int)(unsigned char)c);
-            }
-            else {
-                ios_putc(c, stream);
-            }
+        default:   ios_printf(stream, "\\u%04x", (int)(unsigned char)c);
         }
     }
+    ios_write(stream, &s[start], len - start);
     ios_putc('"', stream);
 }
 
