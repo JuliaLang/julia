@@ -1682,7 +1682,8 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
 
     # TODO: Should there be a special line number node for inlined finalizers?
     inline_at = ir[SSAValue(idx)][:line]
-    ssa_substitute = ir_prepare_inlining!(InsertBefore(ir, SSAValue(idx)), ir, src, spec_info, di, mi, inline_at, argexprs)
+    insert_node! = attach_after ? InsertAfter(ir, SSAValue(idx)) : InsertBefore(ir, SSAValue(idx))
+    ssa_substitute = ir_prepare_inlining!(insert_node!, ir, src, spec_info, di, mi, inline_at, argexprs)
 
     # TODO: Use the actual inliner here rather than open coding this special purpose inliner.
     ssa_rename = Vector{Any}(undef, length(src.stmts))
@@ -1693,10 +1694,9 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
         stmt′ = ssamap(stmt′) do ssa::SSAValue
             ssa_rename[ssa.id]
         end
-        stmt′ = ssa_substitute_op!(InsertBefore(ir, SSAValue(idx)), inst, stmt′, ssa_substitute)
-        ssa_rename[idx′] = insert_node!(ir, idx,
-            NewInstruction(inst; stmt=stmt′, line=(ssa_substitute.inlined_at[1], ssa_substitute.inlined_at[2], Int32(idx′))),
-            attach_after)
+        stmt′ = ssa_substitute_op!(insert_node!, inst, stmt′, ssa_substitute)
+        ssa_rename[idx′] = insert_node!(
+            NewInstruction(inst; stmt=stmt′, line=(ssa_substitute.inlined_at[1], ssa_substitute.inlined_at[2], Int32(idx′))))
     end
 
     return true
@@ -1704,22 +1704,17 @@ end
 
 is_nothrow(ir::IRCode, ssa::SSAValue) = has_flag(ir[ssa], IR_FLAG_NOTHROW)
 
+# The blocks that can run after `from_bb` before `to_bb` is reached (again). This does not
+# include `to_bb`, and `from_bb` only if it can be reached again.
 function reachable_blocks(cfg::CFG, from_bb::Int, to_bb::Int)
     worklist = Int[from_bb]
-    visited = BitSet(from_bb)
-    if to_bb == from_bb
-        return visited
-    else
-        push!(visited, to_bb)
-    end
-    function visit!(bb::Int)
-        if bb ∉ visited
-            push!(visited, bb)
-            push!(worklist, bb)
-        end
-    end
+    visited = BitSet()
     while !isempty(worklist)
-        foreach(visit!, cfg.blocks[pop!(worklist)].succs)
+        for succ in cfg.blocks[pop!(worklist)].succs
+            (succ == to_bb || succ in visited) && continue
+            push!(visited, succ)
+            push!(worklist, succ)
+        end
     end
     return visited
 end
@@ -1729,15 +1724,19 @@ function _update_finalizer_insert!(ir::IRCode, lazypostdomtree::LazyPostDomtree,
                                    insert_idx::Union{Int,Nothing}, x::Union{Int,SSAUse})
     defuse_idx = x isa SSAUse ? x.idx : x
     defuse_idx == finalizer_idx && return insert_bb, insert_idx
+    if defuse_idx > length(ir.stmts)
+        # A statement that is still to be inserted, e.g. a use in another inlined finalizer, has
+        # a larger number than all others. So compare the position where it will be.
+        defuse_idx = ir.new_nodes.info[defuse_idx - length(ir.stmts)].pos
+    end
     defuse_bb = block_for_inst(ir, defuse_idx)
     new_insert_bb = nearest_common_dominator(get!(lazypostdomtree),
         insert_bb, defuse_bb)
-    if new_insert_bb == insert_bb && insert_idx !== nothing
-        insert_idx = max(insert_idx::Int, defuse_idx)
-    elseif new_insert_bb == defuse_bb
-        insert_idx = defuse_idx
-    else
-        insert_idx = nothing
+    if new_insert_bb != insert_bb
+        insert_idx = nothing # none of the previous uses is in the new block
+    end
+    if new_insert_bb == defuse_bb
+        insert_idx = insert_idx === nothing ? defuse_idx : max(insert_idx::Int, defuse_idx)
     end
     insert_bb = new_insert_bb
     return insert_bb, insert_idx
@@ -1750,7 +1749,13 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     # 1. The allocation dominates the finalizer registration
     # 2. The insertion block for the finalizer is the post-dominator of all
     #    uses (including the finalizer registration).
-    # 3. The path from the finalizer registration to the finalizer inlining
+    # 3. The insertion block is reached at most once for each registration, also
+    #    if there are loops, and the object is not used after that. So the
+    #    registration dominates the insertion block, is not reached again before
+    #    it, and there is a new allocation before the insertion block or a use
+    #    is reached again. (If a loop before the insertion block never ends, the
+    #    finalizer doesn't run.)
+    # 4. The path from the finalizer registration to the finalizer inlining
     #    location is nothrow
     #
     # TODO: We could relax the check 2, by inlining the finalizer multiple times.
@@ -1772,12 +1777,38 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     end
     insert_bb != 0 || return nothing # verify post-dominator of all uses exists
 
-    if !OptimizationParams(inlining.interp).assume_fatal_throw
-        # Collect all reachable blocks between the finalizer registration and the
-        # insertion point
-        blocks = reachable_blocks(ir.cfg, finalizer_bb, insert_bb)
+    # Check #3: The finalizer runs at most once for each registration, after all uses
+    dominates(domtree, finalizer_bb, insert_bb) || return nothing
+    # Collect all reachable blocks between the finalizer registration and the
+    # insertion point
+    blocks = finalizer_bb == insert_bb ? BitSet() : reachable_blocks(ir.cfg, finalizer_bb, insert_bb)
+    finalizer_bb in blocks && return nothing
+    # Collect all blocks that are reachable after the insertion point, with the same object
+    after_blocks = reachable_blocks(ir.cfg, insert_bb, alloc_bb)
+    # An exception can also lead from the middle of a `try` block to its `catch` block. The CFG
+    # only has an edge from the `EnterNode`, so look at the `try` blocks around `insert_bb`.
+    handler_info = compute_trycatch(ir)
+    handler = gethandler(handler_info, first(ir.cfg.blocks[insert_bb].stmts))
+    while handler !== nothing
+        enter_idx = get_enter_idx(handler)
+        catch_dest = (ir[SSAValue(enter_idx)][:stmt]::EnterNode).catch_dest
+        if catch_dest ∉ (0, alloc_bb)
+            push!(after_blocks, catch_dest)
+            union!(after_blocks, reachable_blocks(ir.cfg, catch_dest, alloc_bb))
+        end
+        handler = gethandler(handler_info, enter_idx)
+    end
+    insert_bb in after_blocks && return nothing
+    for x in defuse.uses
+        block_for_inst(ir, x.idx) in after_blocks && return nothing
+    end
+    for x in defuse.defs
+        block_for_inst(ir, x) in after_blocks && return nothing
+    end
 
-        # Check #3
+    if !OptimizationParams(inlining.interp).assume_fatal_throw
+        # Check #4
+        push!(blocks, finalizer_bb, insert_bb)
         function check_range_nothrow(s::Int, e::Int)
             return all(s:e) do sidx::Int
                 sidx == finalizer_idx && return true
@@ -1801,8 +1832,19 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
 
     # Ok, legality check complete. Figure out the exact statement where we're
     # going to inline the finalizer.
-    loc = insert_idx === nothing ? first(ir.cfg.blocks[insert_bb].stmts) : insert_idx::Int
-    attach_after = insert_idx !== nothing
+    attach_after = true
+    if insert_idx === nothing
+        # Insert at the start of the block, but after its φ-nodes
+        for idx in ir.cfg.blocks[insert_bb].stmts
+            insert_idx = idx
+            stmt = ir[SSAValue(idx)][:stmt]
+            attach_after = stmt === nothing || isa(stmt, Union{PhiNode, PhiCNode})
+            attach_after || break
+        end
+    end
+    loc = insert_idx::Int
+    # a terminator has to stay last in its block
+    isterminator(ir[SSAValue(loc)][:stmt]) && (attach_after = false)
 
     finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]
     argexprs = Any[finalizer_stmt.args[2], finalizer_stmt.args[3]]
@@ -1832,6 +1874,7 @@ end
 function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}, used_ssas::Vector{Int}, lazydomtree::LazyDomtree, inlining::Union{Nothing,InliningState})
     𝕃ₒ = inlining === nothing ? SimpleInferenceLattice.instance : optimizer_lattice(inlining.interp)
     lazypostdomtree = LazyPostDomtree(ir)
+    finalizers = Tuple{Int,Int,SSADefUse,Bool}[]
     function find_finalizer_useidx(defuse::SSADefUse)
         finalizer_useidx = nothing
         for (useidx, use) in enumerate(defuse.uses)
@@ -1866,39 +1909,17 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
         end
         nuses_total = used_ssas[defidx] + nuses - length(intermediaries)
         all_eliminated = all_forwarded = true
-        if nleaves ≠ nuses_total
-            finalizer_useidx = find_finalizer_useidx(defuse)
-            if finalizer_useidx isa Int
-                nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
-                estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
-                # disable finalizer inlining when this allocation is aliased to somewhere,
-                # mostly likely to edges of `PhiNode`
-                hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
-                einfo = estate[SSAValue(defidx)]
-                if !hasaliases && EscapeAnalysis.has_no_escape(einfo)
-                    already = BitSet(use.idx for use in defuse.uses)
-                    for idx = einfo.Liveness
-                        if idx ∉ already
-                            push!(defuse.uses, SSAUse(:EALiveness, idx))
-                        end
-                    end
-                    finalizer_idx = defuse.uses[finalizer_useidx].idx
-                    try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
-                        lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
-                end
-            end
+        finalizer_useidx = find_finalizer_useidx(defuse)
+        if finalizer_useidx isa Int
+            finalizer_idx = defuse.uses[finalizer_useidx].idx
+            push!(finalizers, (defidx, finalizer_idx, defuse, nleaves ≠ nuses_total))
+        end
+        nleaves ≠ nuses_total && continue
+        if finalizer_useidx isa Int
+            deleteat!(defuse.uses, finalizer_useidx)
+            all_eliminated = all_forwarded = false # can't eliminate `setfield!` calls safely
+        elseif !finalizer_useidx
             continue
-        else
-            finalizer_useidx = find_finalizer_useidx(defuse)
-            if finalizer_useidx isa Int
-                finalizer_idx = defuse.uses[finalizer_useidx].idx
-                try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
-                    lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
-                deleteat!(defuse.uses, finalizer_useidx)
-                all_eliminated = all_forwarded = false # can't eliminate `setfield!` calls safely
-            elseif !finalizer_useidx
-                continue
-            end
         end
         # Partition defuses by field
         fielddefuse = SSADefUse[SSADefUse() for _ = 1:fieldcount(typ)]
@@ -2046,8 +2067,10 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                 # verify this statement won't throw, otherwise it can't be eliminated safely
                 setfield_ssa = SSAValue(didx)
                 if is_nothrow(ir, setfield_ssa)
-                    # `setfield!` returns the stored value, which may still be used
-                    ir[setfield_ssa][:stmt] = val_for_def_expr(ir, didx, fidx)
+                    # `setfield!` returns the stored value, which may still be used. If not, don't
+                    # leave a copy: if the value is an object with a finalizer, the copy would
+                    # count as an alias, and the finalizer would not be inlined below.
+                    ir[setfield_ssa][:stmt] = used_ssas[didx] == 0 ? nothing : val_for_def_expr(ir, didx, fidx)
                 else
                     # We can't eliminate this statement, because it might still
                     # throw an error, but we can mark it as effect-free since we
@@ -2072,6 +2095,26 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
         end
 
         @label skip
+    end
+    # Insert the finalizers only now, because they have to come after the φ-nodes inserted above
+    for (defidx, finalizer_idx, defuse, has_other_uses) in finalizers
+        if has_other_uses
+            nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
+            estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
+            # disable finalizer inlining when this allocation is aliased to somewhere,
+            # mostly likely to edges of `PhiNode`
+            hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
+            einfo = estate[SSAValue(defidx)]
+            (!hasaliases && EscapeAnalysis.has_no_escape(einfo)) || continue
+            already = BitSet(use.idx for use in defuse.uses)
+            for idx = einfo.Liveness
+                if idx ∉ already
+                    push!(defuse.uses, SSAUse(:EALiveness, idx))
+                end
+            end
+        end
+        try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
+            lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
     end
 end
 

@@ -2334,3 +2334,9 @@ struct InsertBefore{T<:Union{IRCode, IncrementalCompact}} <: Inserter
     pos::SSAValue
 end
 (i::InsertBefore)(newinst::NewInstruction) = insert_node!(i.src, i.pos, newinst)
+
+struct InsertAfter{T<:Union{IRCode, IncrementalCompact}} <: Inserter
+    src::T
+    pos::SSAValue
+end
+(i::InsertAfter)(newinst::NewInstruction) = insert_node!(i.src, i.pos, newinst, #=attach_after=#true)
