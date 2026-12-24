@@ -284,6 +284,7 @@ struct LoadingCache
     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
+    task::Task # that made it
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
 LoadingCache() = LoadingCache(
@@ -294,7 +295,8 @@ LoadingCache() = LoadingCache(
     Set{String}(),
     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
+    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
+    current_task()
 )
 # a precompile session's cache, seen by its own tasks only; also protected by require_lock
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
@@ -3242,7 +3244,11 @@ function require(uuidkey::PkgId)
 end
 function __require(uuidkey::PkgId)
     @lock require_lock begin
-    set_cache = loading_cache() === nothing
+    # Keep the cache of an outer `require` of this task, which uses it after this one. But replace the
+    # cache of another task, which can end while `__require_prelocked` waits. After the wait, the cache
+    # is put back, and no task would remove it.
+    cache = LOADING_CACHE[]
+    set_cache = SESSION_LOADING_CACHE[] === nothing && (cache === nothing || cache.task !== current_task())
     set_cache && (LOADING_CACHE[] = LoadingCache())
     try
         return _require_prelocked(uuidkey)
@@ -3455,7 +3461,20 @@ function __require_prelocked(pkg::PkgId, env)
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
-            if Precompilation.wait_for_pending_package(pkg)
+            if Precompilation.is_package_pending(pkg)
+                # Temporarily _unlock_, as the background task needs the lock to finish. It may have
+                # been started in another environment, so don't leave it the cache for this one.
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+                try
+                    # the monitor needs a clean line and the terminal in its normal mode
+                    undo_early_prompt()
+                    Precompilation.wait_for_pending_package(pkg)
+                finally
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
                 @goto load_from_cache
             end
             # spawn off a new incremental pre-compile task for recursive `require` calls

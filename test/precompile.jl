@@ -4083,6 +4083,69 @@ wait_until(f) = while !f(); sleep(0.05); end
     end
 end
 
+# Loading a package that is being precompiled in the background waits until that is done. The run goes
+# on meanwhile, and still precompiles for its own environment if another one is active now.
+# Runs in a subprocess so a regression can be timed out and killed.
+@testset "loading a package that is being precompiled in the background" begin
+    mkdepottempdir() do depot
+        started, signal, waited_started, waited_signal = joinpath.(depot, ("started", "signal", "waited_started", "waited_signal"))
+        waited = ("WaitedPkg", "c2100000-0000-0000-0000-000000000001", String[])
+        other_project_path = mv(write_precompile_env(depot, [waited]), joinpath(depot, "other_project"))
+        project_path = write_precompile_env(depot, [
+            waited,
+            ("BlockingPkg", "c2100000-0000-0000-0000-000000000002", String[]),
+            ("DependentPkg", "c2100000-0000-0000-0000-000000000003", ["BlockingPkg"]),
+        ])
+        write_blocking_pkg(depot, "WaitedPkg", String[], waited_started, waited_signal)
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        script = """
+            wait_until(f) = while !f(); sleep(0.05); end
+            waited, dependent = Base.identify_package.(["WaitedPkg", "DependentPkg"])
+            run = @async Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
+            wait_until(() -> isfile($(repr(started))) && isfile($(repr(waited_started))))
+            Base.set_active_project($(repr(other_project_path)))
+            # stands for the cache of another task that is loading; `require` must not put it back after the wait
+            Base.LOADING_CACHE[] = Base.LoadingCache()
+            t = @async Base.require(waited)
+            # `require` has the lock until it waits for the run
+            wait_until(() -> @lock Base.require_lock haskey(Base.package_locks, waited))
+            touch($(repr(signal)))
+            wait_until(() -> !Base.Precompilation.is_package_pending(dependent))
+            @assert !istaskdone(t)
+            touch($(repr(waited_signal)))
+            @assert Base.PkgId(fetch(t)) == waited
+            @assert Base.LOADING_CACHE[] === nothing
+            @assert length(fetch(run)) == 3
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`, "JULIA_DEPOT_PATH" => depot)
+        p = run(pipeline(cmd; stdout, stderr); wait=false)
+        timer = Timer(_ -> kill(p, Base.SIGKILL), 300)
+        passed = success(p)
+        close(timer)
+        @test passed
+    end
+end
+
+# Code that runs while a package is loaded can call `require`. The outer one still uses its environment.
+@testset "nested require keeps the environment of the outer one" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("OuterPkg", "c2100000-0000-0000-0000-000000000004", String[]),
+            ("OtherPkg", "c2100000-0000-0000-0000-000000000005", String[])])
+        write(joinpath(depot, "dev", "OuterPkg", "src", "OuterPkg.jl"), """
+            __precompile__(false)
+            module OuterPkg
+            Base.require(Base.PkgId(Base))
+            Base.set_active_project(nothing) # as another task can do at any time
+            const other = Base.identify_package(Main, "OtherPkg")
+            end
+            """)
+        with_precompile_env(depot, project_path) do
+            @test invokelatest(getglobal, Base.require(Main, :OuterPkg), :other) !== nothing
+        end
+    end
+end
+
 # Stopping a run kills its workers, or with `graceful` lets them finish, and starts no new ones
 @testset "stop_background_precompile (graceful=$graceful)" for graceful in (false, true)
     mkdepottempdir() do depot
