@@ -37,9 +37,33 @@ function rst(io::IO, code::Code)
     end
 end
 
+# reStructuredText images are block-level directives, so a block-level `Image` and a
+# paragraph consisting of a single image are both rendered as `.. image::`
+function rst(io::IO, md::Image)
+    println(io, ".. image:: ", md.url)
+    if !isempty(md.alt)
+        lines = split(md.alt, '\n')
+        if length(lines) == 1
+            println(io, "   :alt: ", md.alt)
+        else
+            # continuation lines of a directive option must be indented further than the
+            # option marker, and blank lines would end the option block, so they are dropped
+            start = something(findfirst(l -> !isempty(strip(l)), lines), 1)
+            println(io, "   :alt: ", rstrip(lines[start]))
+            for line in lines[start+1:end]
+                isempty(strip(line)) || println(io, "         ", strip(line))
+            end
+        end
+    end
+end
+
 function rst(io::IO, p::Paragraph)
-    rstinline(io, p.content)
-    println(io)
+    if length(p.content) == 1 && p.content[1] isa Image
+        rst(io, p.content[1])
+    else
+        rstinline(io, p.content)
+        println(io)
+    end
 end
 
 function rst(io::IO, list::List)
@@ -124,7 +148,9 @@ end
 
 rstinline(io::IO, md::Vector) = !isempty(md) && rstinline(io, md...)
 
-# rstinline(io::IO, md::Image) = rstinline(io, ".. image:: ", md.url)
+# reStructuredText has no inline image syntax without substitution definitions,
+# so keep the Markdown syntax when an image appears inline
+rstinline(io::IO, md::Image) = rstinline(io, "![", md.alt, "](", md.url, ")")
 
 function rstinline(io::IO, md::Link)
     if occursin(r":(func|obj|ref|exc|class|const|data):`\.*", md.url)
