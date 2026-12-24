@@ -152,23 +152,44 @@ void jl_safepoint_init(void)
     jl_safepoint_pages = addr;
 }
 
-// Sleep until a mutator makes progress or it is time to report a straggler.
-static int wait_for_safepoint(jl_ptls_t t) JL_NOTSAFEPOINT
+// Deadlines are in jl_hrtime() units, 0 for none.
+static int is_past(uint64_t deadline) JL_NOTSAFEPOINT
+{
+    return deadline && jl_hrtime() >= deadline;
+}
+
+// Called with safepoint_lock held. May return early.
+static void wait_for_progress(uint64_t deadline) JL_NOTSAFEPOINT
+{
+    if (!deadline) {
+        uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+        return;
+    }
+    uint64_t now = jl_hrtime();
+    if (now < deadline)
+        uv_cond_timedwait(&safepoint_cond_begin, &safepoint_lock, deadline - now);
+}
+
+// Sleep until a mutator makes progress, the deadline passes, or it is time to
+// report a straggler. Returns UV_ETIMEDOUT only for the last of these.
+static int wait_for_safepoint(jl_ptls_t t, uint64_t deadline) JL_NOTSAFEPOINT
 {
     int ret = 0;
     uv_mutex_lock(&safepoint_lock);
     if (jl_atomic_load_relaxed(&t->gc_state) == JL_GC_STATE_UNSAFE) {
         int timeout = jl_options.timeout_for_safepoint_straggler_s;
-        if (timeout == -1)
-            uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
-        else
+        uint64_t report = timeout == -1 ? 0 : jl_hrtime() + timeout * 1000000000LL;
+        if (report && (!deadline || report < deadline))
             ret = uv_cond_timedwait(&safepoint_cond_begin, &safepoint_lock, timeout * 1000000000LL);
+        else
+            wait_for_progress(deadline);
     }
     uv_mutex_unlock(&safepoint_lock);
     return ret;
 }
 
-static void wait_for_the_world(jl_ptls_t *gc_all_tls_states, int gc_n_threads, jl_ptls_t skip, int wake_uv) JL_CANSAFEPOINT
+// Returns 0 if the deadline passed first.
+static int wait_for_the_world(jl_ptls_t *gc_all_tls_states, int gc_n_threads, jl_ptls_t skip, int wake_uv, uint64_t deadline) JL_CANSAFEPOINT
 {
     JL_TIMING(GC, GC_Stop);
 #ifdef USE_TRACY
@@ -189,7 +210,9 @@ static void wait_for_the_world(jl_ptls_t *gc_all_tls_states, int gc_n_threads, j
             // (in jl_gc_state_set), but we may want to use signals to flush the
             // memory operations on those threads lazily instead.
             while (!jl_atomic_load_relaxed(&ptls2->gc_state) || !jl_atomic_load_acquire(&ptls2->gc_state)) {
-                if (wait_for_safepoint(ptls2) == UV_ETIMEDOUT) {
+                if (is_past(deadline))
+                    return 0;
+                if (wait_for_safepoint(ptls2, deadline) == UV_ETIMEDOUT) {
                     jl_safe_printf("===== Thread %d failed to reach safepoint after %d seconds, printing backtrace below =====\n", ptls2->tid + 1, jl_options.timeout_for_safepoint_straggler_s);
                     if (jl_get_pgcstack() == NULL) {
                         // Not a Julia thread (e.g. an MMTk GC worker) -- no ptls/bt_data to
@@ -209,11 +232,12 @@ static void wait_for_the_world(jl_ptls_t *gc_all_tls_states, int gc_n_threads, j
             }
         }
     }
+    return 1;
 }
 
 extern void jl_gc_wait_for_the_world(jl_ptls_t *threads, int n) JL_CANSAFEPOINT
 {
-    wait_for_the_world(threads, n, NULL, 1);
+    wait_for_the_world(threads, n, NULL, 1, 0);
 }
 
 // Called with safepoint_lock held and gc_state == WAITING. On return
@@ -332,10 +356,10 @@ static int pause_gc_enabled;
 enum unlock_result {
     NO_LOCKS_HELD,  // every mutator is stopped outside runtime locks
     LOCKS_RELEASED, // lock holders ran to their last unlock: handshake again
-    UNLOCK_BLOCKED, // an ordinary individual stop holds a lock holder
+    UNLOCK_BLOCKED, // an ordinary individual stop holds a lock holder, or the deadline passed
 };
 
-static enum unlock_result wait_for_unlocks(jl_ptls_t *threads, int n) JL_NOTSAFEPOINT
+static enum unlock_result wait_for_unlocks(jl_ptls_t *threads, int n, uint64_t deadline) JL_NOTSAFEPOINT
 {
     uv_mutex_lock(&safepoint_lock);
     assert(!pending_unlocks && !pause_conflict);
@@ -355,8 +379,11 @@ static enum unlock_result wait_for_unlocks(jl_ptls_t *threads, int n) JL_NOTSAFE
     if (!pause_conflict) {
         set_gc_poll_trap(0);
         uv_cond_broadcast(&safepoint_cond_end);
-        while (pending_unlocks && !pause_conflict)
-            uv_cond_wait(&safepoint_cond_begin, &safepoint_lock);
+        while (pending_unlocks && !pause_conflict) {
+            wait_for_progress(deadline);
+            if (pending_unlocks && is_past(deadline))
+                pause_conflict = 1;
+        }
         set_gc_poll_trap(1);
     }
     if (pause_conflict) {
@@ -376,7 +403,7 @@ static enum unlock_result wait_for_unlocks(jl_ptls_t *threads, int n) JL_NOTSAFE
 // releasing locks. Only marked waiters may leave the rendezvous.
 // A GC-safe thread can reenter while stops are deferred, so always
 // handshake again.
-int jl_safepoint_suspend_all_threads(jl_task_t *ct, int flags)
+int jl_safepoint_suspend_all_threads(jl_task_t *ct, int flags, uint64_t timeout)
 {
     if (flags & ~JL_SUSPEND_LOCK_AWARE)
         return 0;
@@ -391,20 +418,22 @@ int jl_safepoint_suspend_all_threads(jl_task_t *ct, int flags)
     while (!try_start_mutator_pause(self))
         jl_set_gc_and_wait(ct);
     pause_gc_enabled = gc_enabled;
+    uint64_t deadline = timeout ? jl_hrtime() + timeout : 0;
     // Don't let a thread with a deferred stop block in uv_run holding jl_uv_mutex.
     jl_atomic_fetch_add_relaxed(&jl_uv_n_waiters, 1);
     jl_fence();
     int n = jl_atomic_load_acquire(&jl_n_threads);
     jl_ptls_t *threads = jl_atomic_load_relaxed(&jl_all_tls_states);
+    int stopped;
     enum unlock_result unlocks;
     do {
-        wait_for_the_world(threads, n, self, wake_uv);
-        unlocks = lock_aware ? wait_for_unlocks(threads, n) : NO_LOCKS_HELD;
+        stopped = wait_for_the_world(threads, n, self, wake_uv, deadline);
+        unlocks = stopped && lock_aware ? wait_for_unlocks(threads, n, deadline) : NO_LOCKS_HELD;
         if (unlocks == LOCKS_RELEASED)
             jl_fence();
     } while (unlocks == LOCKS_RELEASED);
     jl_atomic_fetch_add_relaxed(&jl_uv_n_waiters, -1);
-    if (unlocks == UNLOCK_BLOCKED) {
+    if (!stopped || unlocks == UNLOCK_BLOCKED) {
         jl_safepoint_resume_all_threads(ct);
         return 0;
     }

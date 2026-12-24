@@ -1368,10 +1368,12 @@ JL_DLLEXPORT void jl_gc_safepoint(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_safepoint_suspend_thread(int tid, int waitstate) JL_CANSAFEPOINT;
 // Stop every other mutator at the GC rendezvous, with collection and
 // finalizers disabled on the caller. flags: 0 or JL_SUSPEND_LOCK_AWARE.
-// Returns 0, with nothing paused, if an ordinary individual stop holds a
-// thread whose stop was deferred. Do not yield or run Julia callbacks before
-// jl_safepoint_resume_all_threads.
-JL_DLLEXPORT int jl_safepoint_suspend_all_threads(struct _jl_task_t *ct, int flags) JL_CANSAFEPOINT;
+// timeout: how long to wait for the other mutators, in ns, or 0 for no limit.
+// Time the caller itself spends stopped by an earlier request does not count.
+// Returns 0, with nothing paused, on timeout or if an ordinary individual stop
+// holds a thread whose stop was deferred. Do not yield or run Julia callbacks
+// before jl_safepoint_resume_all_threads.
+JL_DLLEXPORT int jl_safepoint_suspend_all_threads(struct _jl_task_t *ct, int flags, uint64_t timeout) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT;
 

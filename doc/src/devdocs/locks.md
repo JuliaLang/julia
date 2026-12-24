@@ -190,7 +190,9 @@ to reach all mutators and shares the last-unlock and exception unwind paths
 with individual requests. An ordinary individual stop on a thread whose
 stop was deferred causes a lock-aware mutator pause to fail, since that
 thread cannot release its locks. Its caller must leave the individual stop
-in place for the original requester to release.
+in place for the original requester to release. The caller can also limit how
+long to wait for the other mutators to stop and release their locks. If time
+runs out, the pause fails in the same way, with nothing left paused.
 
 ## Updates to the world counter
 

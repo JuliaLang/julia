@@ -888,6 +888,51 @@ end
     close(t)
 end
 
+@testset "time limit for pausing all other threads" begin
+    script = """
+        const stage = Threads.Atomic{Int}(0)
+        const count = Threads.Atomic{Int}(0)
+        const mutex = zeros(UInt, 4) # a runtime lock
+        const lock_aware = Cint(4)
+        pause(timeout) = 0 != @ccall jl_safepoint_suspend_all_threads(
+            current_task()::Any, lock_aware::Cint, timeout::UInt64)::Cint
+        resume() = @ccall jl_safepoint_resume_all_threads(current_task()::Any)::Cvoid
+        spin_until(f) = while !f(); GC.safepoint(); end
+        function worker()
+            @ccall _jl_mutex_lock(current_task()::Any, mutex::Ptr{Cvoid})::Cvoid
+            stage[] = 1
+            spin_until(() -> stage[] == 2)
+            @ccall _jl_mutex_unlock(current_task()::Any, mutex::Ptr{Cvoid})::Cvoid
+            stage[] = 3
+            while stage[] == 3; end # without safepoints
+            spin_until(() -> (Threads.atomic_add!(count, 1); stage[] == 5))
+        end
+        function main()
+            t = Threads.@spawn worker()
+            spin_until(() -> stage[] == 1)
+            locked = pause(10^8)
+            stage[] = 2
+            spin_until(() -> stage[] == 3)
+            unsafe = pause(10^8)
+            stage[] = 4
+            GC.gc() # still works after giving up
+            paused = pause(60 * UInt64(10)^9)
+            n = count[]
+            start = time_ns()
+            while time_ns() - start < 10^7; end
+            stopped = count[] == n
+            paused && resume()
+            spin_until(() -> count[] > n)
+            stage[] = 5
+            wait(t)
+            print((; locked, unsafe, paused, stopped))
+        end
+        main()
+        """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no -t2,0 -e $script`
+    @test read(cmd, String) == "(locked = false, unsafe = false, paused = true, stopped = true)"
+end
+
 @testset "GC does not wait for another thread's LLVM run" begin
     # One thread compiles a large function while another keeps collecting. Every collection
     # waits for all threads to reach a safepoint, so if LLVM ran GC-unsafe, one collection
