@@ -39,6 +39,7 @@
 #include <llvm/DebugInfo/DIContext.h>
 #include "llvm/IR/DebugInfoMetadata.h"
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/AutoUpgrade.h>
@@ -2292,6 +2293,9 @@ public:
     // compiler inserts on its own (prologue, phi copies, error paths) can
     // never be tagged from a stale statement.
     ssize_t current_stmt_idx = -1;
+
+    // The `gc_preserve_begin` calls of this function, for `emit_gc_preserve_uses`
+    SmallVector<CallInst*, 0> gc_preserve_begins;
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
@@ -7362,6 +7366,150 @@ static Value *emit_condition(jl_codectx_t &ctx, jl_value_t *cond, const Twine &m
     return emit_condition(ctx, emit_expr(ctx, cond), msg);
 }
 
+static CallInst *emit_gc_preserve_begin(jl_codectx_t &ctx, ArrayRef<Value*> vals)
+{
+    CallInst *begin = ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), vals);
+    ctx.gc_preserve_begins.push_back(begin);
+    return begin;
+}
+
+// Add `roots` to the values that `call` keeps alive
+static void add_jl_roots(CallInst *call, ArrayRef<Value*> roots)
+{
+    SmallVector<Value*, 4> operands(roots);
+    SmallVector<OperandBundleDef, 2> bundles;
+    call->getOperandBundlesAsDefs(bundles);
+    // The passes expect at most one of these bundles
+    erase_if(bundles, [&] (OperandBundleDef &bundle) {
+        if (bundle.getTag() != "jl_roots")
+            return false;
+        append_range(operands, bundle.inputs());
+        return true;
+    });
+    bundles.emplace_back("jl_roots", operands);
+    CallInst *new_call = CallInst::Create(call, bundles, call->getIterator());
+    new_call->takeName(call);
+    new_call->copyMetadata(*call);
+    call->replaceAllUsesWith(new_call);
+    call->eraseFromParent();
+}
+
+// Lowering ends a `GC.@preserve` region where its body completes, but not where a `return`, `break`,
+// `continue`, `@goto` or an error leaves it. LLVM doesn't know that the calls on such a path have
+// to stay dominated by the `gc_preserve_begin`: it can sink the same call from two regions into a
+// common successor, or copy the `gc_preserve_begin` but not the calls after it. (A `gc_preserve_end`
+// after the call prevents both, as long as no pass removes it, since it needs the token of its
+// `gc_preserve_begin`, and a token can't be a phi. Marking the `gc_preserve_begin` as `noduplicate`
+// would only prevent the copies.)
+//
+// So use the values once more at the end of these paths, which is where control flow leaves the
+// blocks that the `gc_preserve_begin` dominates. Then they are live during the calls, wherever LLVM
+// moves those, like other values that are used after a call, unless LLVM finds out that the use is
+// never reached.
+static void emit_gc_preserve_uses(jl_codectx_t &ctx)
+{
+    SmallDenseMap<BasicBlock*, SmallVector<CallInst*, 1>, 8> begins, ends;
+    for (CallInst *begin : ctx.gc_preserve_begins) {
+        begins[begin->getParent()].push_back(begin);
+        for (User *end : begin->users())
+            ends[cast<Instruction>(end)->getParent()].push_back(begin);
+    }
+    // Find the regions that are open at the end of each block, from the innermost to the outermost.
+    // The immediate dominator has the same ones, except for those that begin or end in the block,
+    // so they can share the list. A region with several `gc_preserve_end`s, e.g. a scope with
+    // several exits, still counts as open where these paths join. Its values then live longer than
+    // needed.
+    struct OpenRegion {
+        CallInst *begin;
+        OpenRegion *next;
+    };
+    DominatorTree DT(*ctx.f);
+    SpecificBumpPtrAllocator<OpenRegion> alloc;
+    DenseMap<BasicBlock*, OpenRegion*> open;
+    SmallVector<BasicBlock*, 0> bbs;
+    for (DomTreeNode *node : depth_first(&DT)) {
+        BasicBlock *bb = node->getBlock();
+        bbs.push_back(bb);
+        OpenRegion *regions = node->getIDom() ? open.lookup(node->getIDom()->getBlock()) : nullptr;
+        for (CallInst *begin : begins.lookup(bb))
+            regions = new (alloc.Allocate()) OpenRegion{begin, regions};
+        for (CallInst *begin : ends.lookup(bb)) {
+            // Regions inside of this one can still be open, e.g. if a `break` has left them, or if
+            // they end later in this block. Put those back.
+            SmallVector<CallInst*, 0> inner;
+            for (; regions && regions->begin != begin; regions = regions->next)
+                inner.push_back(regions->begin);
+            regions = regions ? regions->next : nullptr;
+            for (CallInst *call : reverse(inner))
+                regions = new (alloc.Allocate()) OpenRegion{call, regions};
+        }
+        open[bb] = regions;
+    }
+    // Get the values of the regions that are open at the end of `bb`, but not in `succ`
+    auto get_roots = [&] (BasicBlock *bb, BasicBlock *succ) {
+        SmallVector<Value*, 4> roots;
+        for (OpenRegion *region = open.lookup(bb); region; region = region->next) {
+            if (succ && DT.properlyDominates(region->begin->getParent(), succ))
+                break;
+            append_range(roots, region->begin->args());
+        }
+        return roots;
+    };
+    auto emit_use = [&] (Instruction *before, ArrayRef<Value*> roots) {
+        ctx.builder.SetInsertPoint(before);
+        CallInst *begin = ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), roots);
+        ctx.builder.CreateCall(prepare_call(gc_preserve_end_func), {begin});
+        return begin;
+    };
+    df_iterator_default_set<BasicBlock*> returning;
+    for (BasicBlock *bb : bbs) {
+        if (succ_empty(bb))
+            for (BasicBlock *pred : inverse_depth_first_ext(bb, returning))
+                (void)pred;
+    }
+    for (BasicBlock *bb : bbs) {
+        if (!open.lookup(bb))
+            continue;
+        Instruction *term = bb->getTerminator();
+        if (!returning.count(bb)) {
+            // An infinite loop, or a block that leads to one, may never leave the region. JuliaLICM can
+            // move the use in front of the loop, and then removes its `end`, since the loop has no
+            // exit. So LLVM must not copy its `begin`, since the copies can't all dominate the loop.
+            emit_use(term, get_roots(bb, nullptr))->setCannotDuplicate();
+        }
+        else if (succ_empty(bb)) {
+            // Nothing can follow a call that LLVM knows not to return, so that has to use the values
+            CallInst *noreturn = nullptr;
+            for (Instruction &I : *bb) {
+                auto *call = dyn_cast<CallInst>(&I);
+                if (!call || isa<IntrinsicInst>(call))
+                    continue;
+                if (call->getType()->isTokenTy())
+                    noreturn = nullptr; // the values may not exist before this
+                else if (!noreturn && call->doesNotReturn())
+                    noreturn = call;
+            }
+            // Other calls that always throw have a trap after them, and LLVM removes what follows that
+            auto *trap = dyn_cast_or_null<IntrinsicInst>(term->getPrevNode());
+            if (noreturn)
+                add_jl_roots(noreturn, get_roots(bb, nullptr));
+            else if (trap && trap->getIntrinsicID() == Intrinsic::trap)
+                emit_use(trap, get_roots(bb, nullptr));
+            else
+                emit_use(term, get_roots(bb, nullptr));
+        }
+        else {
+            SmallVector<BasicBlock*, 2> succs(successors(bb));
+            for (BasicBlock *succ : succs) {
+                auto roots = get_roots(bb, succ);
+                if (!roots.empty())
+                    emit_use(succs.size() == 1 ? term : SplitEdge(bb, succ, &DT)->getTerminator(), roots);
+            }
+        }
+    }
+    ctx.builder.ClearInsertionPoint();
+}
+
 static void emit_stmtpos(jl_codectx_t &ctx, jl_value_t *expr, int ssaval_result) JL_CANSAFEPOINT
 {
     if (jl_is_ssavalue(expr) && ssaval_result == -1)
@@ -7903,7 +8051,7 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
         }
         Value *token = vals.empty()
             ? (Value*)ConstantTokenNone::get(ctx.builder.getContext())
-            : ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), vals);
+            : emit_gc_preserve_begin(ctx, vals);
         jl_cgval_t tok(token, (jl_value_t*)jl_nothing_type, NULL);
         return tok;
     }
@@ -10917,7 +11065,7 @@ static jl_llvm_functions_t
                     ctx.builder.CreateAlignedStore(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0), bcd_ptr, Align(1)));
                 // GC preserve the current_scope, since it is not rooted in the `jl_handler_t *`,
                 // the newly entered scope is preserved through the current_task.
-                Value *scope_token = ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), {current_scope});
+                Value *scope_token = emit_gc_preserve_begin(ctx, {current_scope});
                 ctx.scope_restore[cursor] = std::make_pair(scope_token, current_scope);
             }
         }
@@ -11239,6 +11387,9 @@ static jl_llvm_functions_t
         ctx.topalloca->eraseFromParent();
         ctx.topalloca = nullptr;
     }
+
+    if (!ctx.gc_preserve_begins.empty())
+        emit_gc_preserve_uses(ctx);
 
     JL_GC_POP();
     return declarations;

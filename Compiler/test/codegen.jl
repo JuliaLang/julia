@@ -790,6 +790,75 @@ end
 end
 @test !preserve_union_phi(Base.inferencebarrier(1)::Int, "s")
 
+# On a path that leaves a region without completing its body, LLVM can merge the calls of two
+# regions, or duplicate the start of the region without the calls
+@noinline function preserved_freed(p::Ptr{Cvoid})
+    GC.gc()
+    return preserved_weakref[].value === nothing
+end
+@noinline preserved_throw(p) = throw(preserved_freed(p))
+@noinline preserved_throw(p, x) = throw(preserved_freed(p))
+@noinline preserved_maybe_throw(p) = (Base.inferencebarrier(true) && preserved_throw(p); nothing)
+@noinline preserved_other(x) = Base.donotdelete(x)
+@noinline preserved_new(i) = PreservedObj(i)
+@testset "leaving a GC.@preserve region early" begin
+    # two regions that end with the same call
+    @noinline function merged(c)
+        if c
+            x = preserved_obj(1)
+            GC.@preserve x return preserved_freed(pointer_from_objref(x))
+        else
+            y = preserved_obj(2)
+            GC.@preserve y return preserved_freed(pointer_from_objref(y))
+        end
+    end
+    # inlined, they end with a jump instead of a `return`
+    @noinline merged_inlined(c) = !(@inline merged(c))
+    @test !merged(true)
+    @test merged_inlined(true)
+
+    # loop unrolling duplicates the start of the region
+    @noinline function unrolled(leave::F, k) where {F}
+        for i in 1:3
+            x = preserved_obj(i)
+            GC.@preserve x begin
+                i == k || continue
+                leave(pointer_from_objref(x))
+            end
+        end
+    end
+    # LLVM doesn't know that this call doesn't return
+    @inline throw_dynamic(p) = preserved_throw(p, Base.inferencebarrier(1))
+    # this one already has a value to keep alive
+    @inline throw_ccall(p) = ccall(@cfunction(preserved_throw, Union{}, (Ptr{Cvoid},)),
+                                   Union{}, (Ptr{Cvoid},), Ref(preserved_obj(4)))
+    for leave in (preserved_throw, throw_dynamic, throw_ccall)
+        @test !(try; unrolled(leave, 2); catch freed; freed; end)
+    end
+
+    # SimplifyCFG duplicates the block in front of an endless loop, after the loop passes changed it
+    @noinline function endless(c, k)
+        obj = preserved_obj(1)
+        p = pointer_from_objref(obj)
+        x = Ref(obj)
+        q = c ? (preserved_other(1); true) : k == 3
+        GC.@preserve x while true
+            q && preserved_other(preserved_new(2))
+            preserved_maybe_throw(p)
+        end
+    end
+    @test !(try; endless(true, 3); catch freed; freed; end)
+
+    # after the `break`, only the region of `y` still needs a use
+    function nested(x, y)
+        GC.@preserve x while true
+            GC.@preserve y break
+        end
+    end
+    @test count(r"gc_preserve_begin\(ptr addrspace\(10\) %[^,()]+\)",
+                get_llvm(nested, Tuple{PreservedObj, PreservedObj}, true, false, false)) == 3
+end
+
 # issue #32843
 function f32843(vals0, v)
     (length(vals0) > 1) && (vals = v[1])
