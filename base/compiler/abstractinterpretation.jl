@@ -273,7 +273,7 @@ function find_matching_methods(𝕃::AbstractLattice,
             mt = ccall(:jl_method_table_for, Any, (Any,), sig_n)
             mt === nothing && return FailedMethodMatch("Could not identify method table for call")
             mt = mt::MethodTable
-            matches = findall(sig_n, method_table; limit = max_methods)
+            matches = findall(sig_n, method_table; limit = max_methods)::Union{MethodLookupResult,Nothing}
             if matches === nothing
                 return FailedMethodMatch("For one of the union split cases, too many methods matched")
             end
@@ -309,7 +309,7 @@ function find_matching_methods(𝕃::AbstractLattice,
             return FailedMethodMatch("Could not identify method table for call")
         end
         mt = mt::MethodTable
-        matches = findall(atype, method_table; limit = max_methods)
+        matches = findall(atype, method_table; limit = max_methods)::Union{MethodLookupResult,Nothing}
         if matches === nothing
             # this means too many methods matched
             # (assume this will always be true, so we don't compute / update valid age in this case)
