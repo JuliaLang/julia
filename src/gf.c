@@ -5120,22 +5120,34 @@ STATIC_INLINE int sig_match_fast(jl_value_t *arg1t, jl_value_t **args, jl_value_
     return 1;
 }
 
-// Like `sig_match_fast`, but also matching a type value to a `TypeEgal{T}` slot
-STATIC_INLINE int sig_match_fast_type(jl_value_t *F, jl_value_t **args, jl_value_t **sig, size_t n) JL_NOTSAFEPOINT
+STATIC_INLINE int slot_match_fast_type(jl_value_t *a, jl_value_t *decl) JL_NOTSAFEPOINT
 {
-    for (size_t i = 0; i < n; i++) {
-        jl_value_t *decl = sig[i];
-        jl_value_t *a = i == 0 ? F : args[i - 1];
-        if (jl_is_typeegal(decl) ? !typeegal_match(jl_typeegal_T(decl), a) : jl_typeof(a) != decl)
+    return jl_is_typeegal(decl) ? typeegal_match(jl_typeegal_T(decl), a) : jl_typeof(a) == decl;
+}
+
+// Like `sig_match_fast`, but also matching a type value to a `TypeEgal{T}` slot, and the
+// arguments past `nfixed` to the element of the trailing unbound `Vararg`
+STATIC_INLINE int sig_match_fast_type(jl_value_t *F, jl_value_t **args, jl_value_t **sig, size_t nfixed, size_t n) JL_NOTSAFEPOINT
+{
+    size_t i;
+    for (i = 0; i < nfixed; i++) {
+        if (!slot_match_fast_type(i == 0 ? F : args[i - 1], sig[i]))
             return 0;
+    }
+    if (i < n) {
+        jl_value_t *decl = jl_unwrap_vararg(sig[nfixed]);
+        for (; i < n; i++) {
+            if (!slot_match_fast_type(i == 0 ? F : args[i - 1], decl))
+                return 0;
+        }
     }
     return 1;
 }
 
 // Whether `entry` can go in the call-site cache, which matches only by pointer comparison
-// (`isleafsig`), and `TypeEgal{T}` slots by egality (`isegalsig`). Not any other, since
-// rejecting one there would cost an `isa` on every probe of its slot, while the typemap already
-// splits those by typename more efficiently.
+// (`isleafsig`), and `TypeEgal{T}` slots and a `Vararg` tail by egality (`isegalsig`). Not any
+// other, since rejecting one there would cost an `isa` on every probe of its slot, while the
+// typemap already splits those by typename more efficiently.
 static int call_cache_admissible(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
 {
     return (entry->isleafsig || entry->isegalsig) && entry->guardsigs == jl_emptysvec;
@@ -5258,10 +5270,13 @@ static NOINLINE jl_method_instance_t *jl_lookup_generic_nonleaf(jl_value_t *F, j
     // the slots of `call_cache_indices`, each the next byte of `callsite`
     for (uint32_t i = 0, h = callsite; i < 4; i++, h = h >> 8 | h << 24) {
         jl_typemap_entry_t *entry = jl_atomic_load_relaxed(&call_cache[h & (N_CALL_CACHE - 1)]);
-        if (entry && nargs == jl_svec_len(entry->sig->parameters) &&
+        if (entry == NULL)
+            continue;
+        size_t nparams = jl_svec_len(entry->sig->parameters);
+        if ((entry->va ? nargs + 1 >= nparams : nargs == nparams) &&
             (entry->isleafsig ?
                 sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) :
-                sig_match_fast_type(F, args, jl_svec_data(entry->sig->parameters), nargs)) &&
+                sig_match_fast_type(F, args, jl_svec_data(entry->sig->parameters), nparams - entry->va, nargs)) &&
             world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) {
             if (entry_out)
                 *entry_out = entry;
