@@ -2001,6 +2001,9 @@ public:
     // Check if empty
     bool empty() const { return size() == 0; }
 
+    // The buffer that already holds the roots, if there is one
+    Value *buffer() const { return ptr; }
+
     // Get a pointer to roots (gcframe region)
     Value *get_ptr(jl_codectx_t &ctx) const;
 
@@ -6272,6 +6275,113 @@ static CallInst *emit_jlcall(jl_codectx_t &ctx, JuliaFunction<> *theFptr, Value 
                              ArrayRef<jl_cgval_t> argv, size_t nargs, JuliaFunction<> *trampoline)
 {
     return emit_jlcall(ctx, prepare_call(theFptr), theF, argv, nargs, trampoline);
+}
+
+// Whether `slot` is only filled in and read in the block `BB`, and its address does not escape.
+// This requires a write in `BB`: a value without any (it can be uninitialized) may be made in another
+// block, and then code that is not emitted yet can still use it.
+static bool slot_is_local_to(AllocaInst *slot, BasicBlock *BB, SmallVectorImpl<Instruction*> &unneeded)
+{
+    SmallVector<Value*, 8> worklist{slot};
+    bool is_roots = slot->getAllocatedType()->isPointerTy() && slot->getAllocatedType()->getPointerAddressSpace() == AddressSpace::Tracked;
+    MemSetInst *entry_memset = nullptr;
+    bool written = false;
+    while (!worklist.empty()) {
+        Value *V = worklist.pop_back_val();
+        for (Use &U : V->uses()) {
+            auto *I = cast<Instruction>(U.getUser());
+            if (I->isLifetimeStartOrEnd()) {
+                unneeded.push_back(I);
+                continue;
+            }
+            if (auto *MS = dyn_cast<MemSetInst>(I)) {
+                // emit_static_roots clears the slot at the start of the function, for the GC frame.
+                // Any other memset initializes the value.
+                if (is_roots && V == slot && MS->getParent() == slot->getParent() && (!entry_memset || MS->comesBefore(entry_memset)))
+                    entry_memset = MS;
+                if (MS->getParent() != BB && MS != entry_memset)
+                    return false;
+                written |= MS != entry_memset;
+                continue;
+            }
+            if (I->getParent() != BB && !isa<GetElementPtrInst>(I))
+                return false;
+            if (isa<GetElementPtrInst>(I)) {
+                worklist.push_back(I);
+                continue;
+            }
+            if (isa<LoadInst>(I))
+                continue;
+            if (auto *MT = dyn_cast<MemTransferInst>(I)) {
+                written |= &U == &MT->getRawDestUse();
+                continue;
+            }
+            if (auto *SI = dyn_cast<StoreInst>(I)) {
+                if (U.getOperandNo() != SI->getPointerOperandIndex())
+                    return false;
+                written = true;
+                continue;
+            }
+            if (auto *CI = dyn_cast<CallInst>(I)) {
+                if (CI->isArgOperand(&U)) {
+                    unsigned n = CI->getArgOperandNo(&U);
+                    if (CI->paramHasAttr(n, Attribute::StructRet) || CI->getAttributes().getParamAttr(n, "julia.return_roots").isValid()) {
+                        written = true;
+                        continue;
+                    }
+                    if (CI->doesNotCapture(n))
+                        continue;
+                }
+            }
+            return false;
+        }
+    }
+    if (entry_memset)
+        unneeded.push_back(entry_memset);
+    return written;
+}
+
+// If the returned value was made in slots that are only used in the returning block, make it directly
+// in the return slots of this function instead, so that it does not need to be copied there.
+// Everything must happen in the returning block, so that no other value can be in the return slots.
+static bool fuse_return_slots(jl_codectx_t &ctx, const jl_cgval_t &x, const jl_returninfo_t &returninfo) JL_CANSAFEPOINT
+{
+    if (x.TIndex || x.constant || x.isboxed || !x.V)
+        return false;
+    BasicBlock *BB = ctx.builder.GetInsertBlock();
+    auto *bits = dyn_cast<AllocaInst>(x.V);
+    auto sret = ctx.f->arg_begin();
+    // Code that uses the temporary may rely on its alignment
+    if (!bits || !bits->isStaticAlloca() || bits->getAlign() > Align(returninfo.union_align) ||
+            bits->getType() != sret->getType())
+        return false;
+    // The value may be the first field of something larger, which would not fit
+    auto bits_size = bits->getAllocationSize(jl_Module->getDataLayout());
+    if (!bits_size || bits_size->getFixedValue() > returninfo.union_bytes)
+        return false;
+    AllocaInst *roots = nullptr;
+    if (returninfo.return_roots) {
+        if (x.inline_roots.size() != returninfo.return_roots)
+            return false;
+        roots = dyn_cast_or_null<AllocaInst>(x.inline_roots.buffer());
+        if (!roots || cast<ConstantInt>(roots->getArraySize())->getZExtValue() != returninfo.return_roots)
+            return false;
+    }
+    else if (!x.inline_roots.empty()) {
+        return false;
+    }
+    SmallVector<Instruction*, 4> unneeded;
+    if (!slot_is_local_to(bits, BB, unneeded) || (roots && !slot_is_local_to(roots, BB, unneeded)))
+        return false;
+    for (Instruction *I : unneeded)
+        I->eraseFromParent();
+    bits->replaceAllUsesWith(sret);
+    bits->eraseFromParent();
+    if (roots) {
+        roots->replaceAllUsesWith(ctx.f->arg_begin() + 1);
+        roots->eraseFromParent();
+    }
+    return true;
 }
 
 static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_closure, jl_value_t *specTypes, jl_value_t *jlretty, jl_returninfo_t &returninfo, ArrayRef<jl_cgval_t> argv, size_t nargs, uint32_t effects = 0) JL_CANSAFEPOINT
@@ -10703,6 +10813,15 @@ static jl_llvm_functions_t
             Value *isboxed_union = NULL;
             Value *retval = NULL;
             Value *sret = has_sret ? f->arg_begin() : NULL;
+            if (returninfo.cc == jl_returninfo_t::SRet && fuse_return_slots(ctx, retvalinfo, returninfo)) {
+                // the value was made in the slots of our caller already
+                mallocVisitStmt(sync_bytes, have_dbg_update);
+                if (ctx.is_opaque_closure)
+                    emit_tls_world_age_store(ctx, last_age);
+                ctx.builder.CreateRetVoid();
+                find_next_stmt(-1);
+                continue;
+            }
             jl_gc_roots_t inline_roots;
             Type *retty = f->getReturnType();
             switch (returninfo.cc) {

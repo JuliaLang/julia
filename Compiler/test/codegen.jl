@@ -1821,3 +1821,105 @@ end
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
+
+# A returned value that is made in the returning block is made directly in the return slot of the caller
+struct ReturnSlotTest
+    a::Any; b::Int; c::Any; d::Float64
+end
+@noinline return_slot_make(x) = ReturnSlotTest(Ref(x), x, Ref(x + 1), x)
+@noinline return_slot_forward(x) = return_slot_make(x)
+@noinline return_slot_gc(x) = (y = return_slot_make(x); GC.gc(false); y)
+@noinline return_slot_select(x, c) = (y = return_slot_make(x); z = return_slot_make(-x); GC.gc(false); c ? y : z)
+@noinline function return_slot_branch(x, c)
+    y = return_slot_make(x)
+    z = return_slot_make(-x)
+    c && return y
+    return z
+end
+@noinline return_slot_throw(x) = x < 0 ? error() : return_slot_make(x)
+@noinline function return_slot_catch(x)
+    y = return_slot_make(x)
+    try
+        return return_slot_throw(-x)
+    catch
+        GC.gc(false)
+    end
+    return y
+end
+@noinline return_slot_bits(x) = (x, x + 1, x + 2, x + 3)
+@noinline return_slot_bits_forward(x) = return_slot_bits(x)
+# the first field of a larger struct has the same address, but the larger one does not fit in the return slot
+struct ReturnSlotOuter
+    x::ReturnSlotTest; y::NTuple{16,Int}
+end
+@noinline return_slot_outer(x) = ReturnSlotOuter(return_slot_make(x), ntuple(Returns(x), Val(16)))
+@noinline return_slot_first_field(x) = return_slot_outer(x).x
+@noinline return_slot_bits_outer(x) = ((x, x + 1, x + 2, x + 3), ntuple(Returns(x), Val(16)))
+@noinline return_slot_bits_first_field(x) = return_slot_bits_outer(x)[1]
+struct ReturnSlotUninitialized
+    a::Int; b::Union{Nothing,Int}
+    ReturnSlotUninitialized() = new()
+end
+@noinline function return_slot_uninitialized(c)
+    y = ReturnSlotUninitialized()
+    c && return y
+    GC.gc(false)
+    return y
+end
+# the selector of the uninitialized union must still be initialized
+struct ReturnSlotPartial
+    a::Int; b::Union{Nothing,Int}
+    ReturnSlotPartial(a) = new(a)
+end
+@noinline return_slot_partial(x) = ReturnSlotPartial(x)
+# an atomic load needs more alignment than the return slot has
+mutable struct ReturnSlotAtomic
+    @atomic x::NTuple{2 * sizeof(Int),UInt8}
+end
+@noinline return_slot_atomic(r) = @atomic r.x
+struct ReturnSlotAllRoots
+    a::Any; b::Any; c::Any; d::Any
+end
+@noinline return_slot_roots_make(x) = ReturnSlotAllRoots(Ref(x), Ref(x + 1), Ref(x + 2), Ref(x + 3))
+@noinline return_slot_roots(x) = (y = return_slot_roots_make(x); GC.gc(false); y)
+@noinline return_slot_throw_after(x) = (y = return_slot_make(x); x < 0 && error(); GC.gc(false); y)
+@noinline function return_slot_loop(n)
+    y = return_slot_make(0)
+    for i in 1:n
+        z = try
+            return_slot_throw_after(isodd(i) ? -i : i)
+        catch
+            y
+        end
+        y = return_slot_next(z)
+    end
+    return y
+end
+@noinline return_slot_next(y) = (z = return_slot_make(y.b + 1); y.c[] == y.b + 1 ? z : y)
+@testset "reuse of the return slot" begin
+    is_made_from(y, x) = y.a[] == x && y.b == x && y.c[] == x + 1 && y.d == x
+    for f in (return_slot_forward, return_slot_gc, return_slot_catch, return_slot_first_field)
+        @test all(x -> is_made_from(f(x), x), 1:20)
+    end
+    for f in (return_slot_select, return_slot_branch)
+        @test all(x -> is_made_from(f(x, true), x) && is_made_from(f(x, false), -x), 1:20)
+    end
+    @test all(c -> return_slot_uninitialized(c) isa ReturnSlotUninitialized, (true, false))
+    @test return_slot_partial(1).a == 1
+    @test occursin("llvm.memset", get_llvm(return_slot_partial, Tuple{Int}, true, false, false))
+    @test return_slot_atomic(ReturnSlotAtomic(ntuple(UInt8, 2 * sizeof(Int)))) == ntuple(UInt8, 2 * sizeof(Int))
+    @test occursin("alloca", get_llvm(return_slot_atomic, Tuple{ReturnSlotAtomic}, true, false, false))
+    y = return_slot_roots(1)
+    @test (y.a[], y.b[], y.c[], y.d[]) == (1, 2, 3, 4)
+    @test is_made_from(return_slot_loop(10), 11)
+    @test return_slot_bits_forward(1) == return_slot_bits_first_field(1) == (1, 2, 3, 4)
+    for f in (return_slot_first_field, return_slot_bits_first_field)
+        # the call must fill a slot of this function
+        @test occursin("alloca", get_llvm(f, Tuple{Int}, true, false, false))
+    end
+    for f in (return_slot_forward, return_slot_bits_forward)
+        ir = get_llvm(f, Tuple{Int}, true, false, false)
+        @test !occursin("alloca", ir)
+        @test !occursin("memcpy", ir)
+    end
+end
