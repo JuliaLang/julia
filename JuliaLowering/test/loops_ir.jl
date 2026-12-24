@@ -13,12 +13,8 @@ end
 6   TestMod.body2
 7   (goto label₁)
 8   (= slot₁/ core.nothing)
-9   (isdefined slot₁/)
-10  (gotoifnot %₉ label₁₂)
-11  (goto label₁₃)
-12  (= slot₁/ core.nothing)
-13  slot₁/
-14  (return %₁₃)
+9   slot₁/
+10  (return %₉)
 
 ########################################
 # While loop with short circuit condition
@@ -33,12 +29,8 @@ end
 5   TestMod.body
 6   (goto label₁)
 7   (= slot₁/ core.nothing)
-8   (isdefined slot₁/)
-9   (gotoifnot %₈ label₁₁)
-10  (goto label₁₂)
-11  (= slot₁/ core.nothing)
-12  slot₁/
-13  (return %₁₂)
+8   slot₁/
+9   (return %₈)
 
 ########################################
 # While loop with break and continue
@@ -60,12 +52,8 @@ end
 8   TestMod.body3
 9   (goto label₁)
 10  (= slot₁/ core.nothing)
-11  (isdefined slot₁/)
-12  (gotoifnot %₁₁ label₁₄)
-13  (goto label₁₅)
-14  (= slot₁/ core.nothing)
-15  slot₁/
-16  (return %₁₅)
+11  slot₁/
+12  (return %₁₁)
 
 ########################################
 # Basic for loop
@@ -94,12 +82,8 @@ end
 19  (= slot₄/ core.nothing)
 20  slot₄/
 21  (= slot₃/ %₂₀)
-22  (isdefined slot₃/)
-23  (gotoifnot %₂₂ label₂₅)
-24  (goto label₂₆)
-25  (= slot₃/ core.nothing)
-26  slot₃/
-27  (return %₂₆)
+22  slot₃/
+23  (return %₂₂)
 
 ########################################
 # Syntax sugar for nested for loop
@@ -145,12 +129,8 @@ end
 36  (= slot₇/ core.nothing)
 37  slot₇/
 38  (= slot₆/ %₃₇)
-39  (isdefined slot₆/)
-40  (gotoifnot %₃₉ label₄₂)
-41  (goto label₄₃)
-42  (= slot₆/ core.nothing)
-43  slot₆/
-44  (return %₄₃)
+39  slot₆/
+40  (return %₃₉)
 
 ########################################
 # Error: break outside for/while

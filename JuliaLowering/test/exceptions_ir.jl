@@ -284,12 +284,8 @@ end
 18  (goto label₂₁)
 19  (goto label₁)
 20  (= slot₁/ core.nothing)
-21  (isdefined slot₁/)
-22  (gotoifnot %₂₁ label₂₄)
-23  (goto label₂₅)
-24  (= slot₁/ core.nothing)
-25  slot₁/
-26  (return %₂₅)
+21  slot₁/
+22  (return %₂₁)
 
 ########################################
 # try/catch/finally
