@@ -8,7 +8,7 @@
 # That code then needs no inference, and its native code comes from the native code cache.
 module CodeCache
 
-using ..Base: IdSet, loaded_modules_order, module_build_id
+using ..Base: IdSet, JLOptions, fieldindex, loaded_modules_order, module_build_id
 using Core: CodeInfo, CodeInstance, MethodInstance, DebugInfo, SimpleVector
 using ..Compiler: InferenceRun, LinkRecord, NUM_IR_FLAGS, frozen, link_defines, link_calls, link_refs, _uncompressed_ir
 using ..Compiler.ReinferUtils: anygr, binding_changed_since_require_world
@@ -723,6 +723,11 @@ function save(code::Integer)
     # what the saving itself compiles is not part of the session, and must load nothing
     stop()
     ccall(:jl_set_saved_code_loader, Cvoid, (Any,), nothing)
+    # nor is it traced, as writing to a full pipe that nobody reads any more would block the exit
+    for option in (:trace_compile, :trace_dispatch)
+        p = cglobal(:jl_options) + fieldoffset(JLOptions, fieldindex(JLOptions, option))
+        unsafe_store!(Ptr{Ptr{UInt8}}(p), C_NULL)
+    end
     code == 0 && save_session(s, s.inferred, SAVE_TIMEOUT_NS)
     nothing
 end
@@ -786,9 +791,7 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
                 continue
             end
             # code that needs a package loads with it, unless that takes running package code
-            # (n.b. `any` could have to compile here)
-            on_demand = groups[i][1][end] != 0 ||
-                findfirst(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i]) === nothing
+            on_demand = groups[i][1][end] != 0 || !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
             records = (work[i]::SimpleVector)[3]::Vector{Any} # empty if the group was saved without them
             defined = Any[ci for r in records if on_demand && r isa LinkRecord for ci in link_defines(r)]
             push!(images, (data, UInt128[module_build_id(m) for m in required[i]],

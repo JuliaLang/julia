@@ -618,6 +618,24 @@ end
     @test length(C.prune!(copy(fresh), fresh)) == C.MAX_IMAGES
 end
 
+# What the save at exit compiles is not traced, as writing that could block the exit.
+@testset "code cache and --trace-compile" begin
+    mktempdir() do dir
+        trace = joinpath(dir, "trace")
+        script = """
+            @eval Base.CodeCache bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x)) # its callers compile again
+            f(x) = sum(sin, x) + length(string(x))
+            f(rand(3))
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --trace-compile=$trace -e $script`,
+            "JULIA_OBJCACHE" => "1", "JULIA_CODE_CACHE" => "1", "JULIA_OBJCACHE_PATH" => dir)
+        @test success(pipeline(cmd; stderr))
+        statements = read(trace, String)
+        @test occursin("typeof(Main.f)", statements)
+        @test !occursin("CodeCache.save_session", statements)
+    end
+end
+
 # Later sessions use what earlier ones inferred for the packages they load.
 @testset "code cache" begin
     mktempdir() do dir
