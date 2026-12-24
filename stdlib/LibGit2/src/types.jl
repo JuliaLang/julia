@@ -733,8 +733,8 @@ end
 Matches the [`git_index_time`](https://libgit2.org/libgit2/#HEAD/type/git_index_time) struct.
 """
 struct IndexTime
-    seconds::Int64
-    nanoseconds::Cuint
+    seconds::Int32
+    nanoseconds::UInt32
 end
 
 """
@@ -752,7 +752,7 @@ struct IndexEntry
     mode::UInt32
     uid::UInt32
     gid::UInt32
-    file_size::Int64
+    file_size::UInt32
 
     id::GitHash
 
@@ -1211,8 +1211,8 @@ The fields represent:
     * `orig_committer`: the signature of the committer who introduced this hunk. You will
        need to pass this to `Signature` to access its fields.
     * `summary`: a string summary.
-    * `boundary`: `'1'` if the original commit is a "boundary" commit (for instance, if it's
-       equal to an oldest commit set in `options`).
+    * `boundary`: `1` if the original commit is a "boundary" commit (for instance, if it's
+       equal to an oldest commit set in `options`), `0` otherwise.
 """
 @kwdef struct BlameHunk
     lines_in_hunk::Csize_t                = Csize_t(0)
@@ -1235,7 +1235,7 @@ The fields represent:
     @static if LibGit2.VERSION >= v"1.9.0"
         summary::Cstring                      = Cstring(C_NULL)
     end
-    boundary::Char                        = '\0'
+    boundary::Cchar                       = Cchar(0)
 end
 @assert Base.allocatedinline(BlameHunk)
 

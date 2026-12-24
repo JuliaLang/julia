@@ -935,6 +935,9 @@ mktempdir() do dir
                     @test show_strs[4] == "Final commit oid: $commit_oid1"
                     @test show_strs[6] == "Original commit oid: $commit_oid1"
                     @test length(show_strs) == 7
+
+                    blame = LibGit2.GitBlame(repo, test_file; options=LibGit2.BlameOptions(oldest_commit=commit_oid3))
+                    @test [blame[i].boundary for i in 1:LibGit2.counthunks(blame)] == [1, 0]
                 end
             finally
                 close(repo)
@@ -1650,6 +1653,9 @@ mktempdir() do dir
                 idx_entry_str = sprint(show, idx_entry)
                 @test idx_entry_str == "IndexEntry($(string(idx_entry.id)))"
                 @test LibGit2.stage(idx_entry) == 0
+                @test idx_entry.id == LibGit2.revparseid(repo, "HEAD:$test_file")
+                @test idx_entry.mode == 0o100644
+                @test unsafe_string(idx_entry.path) == test_file
 
                 i = findall("zzz", idx)
                 @test i === nothing
