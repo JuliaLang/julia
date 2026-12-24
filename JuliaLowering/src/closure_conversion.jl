@@ -675,12 +675,6 @@ function closure_convert_lambda(ctx, ex, sps)
     end
     push!(lambda_children, @ast ctx2 ex[4] [:block body_stmts...])
 
-    if numchildren(ex) > 4
-        # Convert return type
-        @jl_assert numchildren(ex) == 5 ex
-        push!(lambda_children, _convert_closures(ctx2, ex[5]))
-    end
-
     lam = @mknode(ex; children=lambda_children)
     if !isnothing(interpolations) && !isempty(interpolations)
         @ast ctx ex [:call

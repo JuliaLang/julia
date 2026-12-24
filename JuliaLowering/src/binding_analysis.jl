@@ -33,15 +33,15 @@ This is called on the outermost lambda, and recursively processes nested lambdas
 """
 function analyze_def_and_use!(ctx, ex)
     @stm ex begin
-        [:lambda _ _ _ body _...] -> begin
+        [:lambda _ _ _ body] -> begin
             _analyze_nested_lambdas!(ctx, body)
             _analyze_lambda_vars!(ctx, ex)
         end
-        [:toplevel_lambda _ _ _ body _...] -> begin
+        [:toplevel_lambda _ _ _ body] -> begin
             _analyze_nested_lambdas!(ctx, body)
             _analyze_lambda_vars!(ctx, ex)
         end
-        [:generated_lambda _ _ _ body _...] -> begin
+        [:generated_lambda _ _ _ body] -> begin
             _analyze_nested_lambdas!(ctx, body)
             _analyze_lambda_vars!(ctx, ex)
         end
@@ -385,8 +385,6 @@ function _analyze_lambda_vars!(ctx::VariableAnalysisContext, ex)
     state = DefUseState(lambda_bindings(ex[1]).scope_id, ctx, candidates)
     @stm ex begin
         [:lambda _ _ _ body] -> du_visit!(ctx, state, body)
-        [:lambda _ _ _ body rett] -> (du_visit!(ctx, state, body);
-                                      du_visit!(ctx, state, rett))
         [:toplevel_lambda _ _ _ body] -> du_visit!(ctx, state, body)
         [:generated_lambda _ _ _ body] -> du_visit!(ctx, state, body)
     end
