@@ -1048,6 +1048,35 @@ using Test
         @test !isdefined(@__MODULE__, :TG_BoundAppTVarField)
     end
 
+    @testset "redefinition" begin
+        m = Module()
+        function define(x, super)
+            Core.eval(m, :(typegroup
+                struct C <: $super{B}; end
+                struct B{T}; a::Union{Vector{T}, A}; b::Union{}; B() = 0; end
+                struct A <: Ref{B}; x::$x; end
+            end))
+            return invokelatest(() -> (m.A, m.B, m.C))
+        end
+        old = define(Int, Ref)
+        @test define(Int, Ref) === old
+        # only C changes, and refers to the B that is kept
+        A, B, C = define(Int, AbstractSet)
+        @test (A, B) === old[1:2] && supertype(C) === AbstractSet{B}
+        # B changes with A, and C with B
+        A2, B2, C2 = define(Int8, AbstractSet)
+        @test B2 !== B && supertype(C2) === AbstractSet{B2}
+        # the new type of a field can violate a bound with the old D
+        Core.eval(m, :(struct H{X<:Real} end))
+        for (super, x) in (Any => Int, Real => :(H{D}))
+            Core.eval(m, :(typegroup
+                struct D <: $super; end
+                struct E{T}; x::$x; end
+            end))
+        end
+        @test invokelatest(() -> fieldtype(m.E{Int}, 1) === m.H{m.D})
+    end
+
     @testset "type cache hygiene" begin
         # Count global Tuple-cache entries whose parameters reference a type
         # with the given name that is NOT the currently bound one (i.e.

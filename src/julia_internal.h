@@ -1067,7 +1067,7 @@ STATIC_INLINE jl_datatype_t *jl_typename_super(jl_typename_t *tn JL_PROPAGATES_R
     jl_value_t *wrapper = tn->wrapper;
     return wrapper == NULL ? NULL : jl_atomic_load_relaxed(&((jl_datatype_t*)jl_unwrap_unionall(wrapper))->super);
 }
-int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT;
+int equiv_type(jl_value_t *ta, jl_value_t *tb, int supers) JL_CANSAFEPOINT;
 int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int freevars) JL_NOTSAFEPOINT;
 jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt) JL_CANSAFEPOINT;

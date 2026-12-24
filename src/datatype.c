@@ -2801,9 +2801,9 @@ JL_TYPE_WALKER(type_references_any_walk, type_references_any_visit)
 
 // Whether `t` (a type, or an svec of them, nested as in `svec(type, types)`)
 // references any datatype in `set`, or an instantiation of a type-name in it,
-// also through typevar bounds. Used to drop the region's entries (a type, or
-// `svec(type, super or types)`) that reference a discarded duplicate type after
-// an equivalent redefinition.
+// also through typevar bounds. Used to find the members of a group that refer to
+// a changed one, and to drop the region's entries (a type, or `svec(type, super or
+// types)`) that reference a discarded duplicate type after an equivalent redefinition.
 static int type_references_any(jl_value_t *t, htable_t *set) JL_NOTSAFEPOINT
 {
     if (jl_is_svec(t)) {
@@ -2887,12 +2887,123 @@ void jl_check_field_types(jl_svec_t *ftypes, jl_sym_t *type_name)
     }
 }
 
+// Replace the references to the new types `datatypes[k]` in `t` by the types in
+// `old_types` that they redefine, for all `k` in `keep`
+static jl_value_t *substitute_members(jl_value_t *t, jl_datatype_t **datatypes, jl_svec_t *old_types, uint8_t *keep, size_t n) JL_CANSAFEPOINT
+{
+    JL_GC_PUSH1(&t);
+    for (size_t k = 0; k < n; k++) {
+        if (keep[k])
+            t = jl_substitute_datatype(t, datatypes[k], (jl_datatype_t*)jl_unwrap_unionall(jl_svecref(old_types, k)));
+    }
+    JL_GC_POP();
+    return t;
+}
+
+// `t`, a field type or the supertype of `dt`, as a type without free typevars: for `T` in
+// `X{T,S}` this is `Tuple{T,X{T,S}} where {T,S}`, which is not equal to the one for `S`
+static jl_value_t *close_over_params(jl_value_t *t, jl_datatype_t *dt) JL_CANSAFEPOINT
+{
+    if (jl_nparams(dt) == 0 || t == jl_bottom_type) // there is no `Tuple{Union{},...}`
+        return t;
+    jl_value_t *p[2] = {t, (jl_value_t*)dt};
+    t = jl_apply_tuple_type_v(p, 2);
+    JL_GC_PUSH1(&t);
+    t = jl_rewrap_unionall(t, dt->name->wrapper);
+    JL_GC_POP();
+    return t;
+}
+
+// Does the new type `datatypes[i]` declare the same supertype and field types as the
+// type that it redefines, if the members in `keep` are taken for their old types?
+static int equiv_member_types(size_t i, jl_datatype_t **datatypes, jl_svec_t *old_types, uint8_t *keep, size_t n) JL_CANSAFEPOINT
+{
+    jl_datatype_t *new_dt = datatypes[i];
+    jl_datatype_t *old_dt = (jl_datatype_t*)jl_unwrap_unionall(jl_svecref(old_types, i));
+    size_t nf = 0;
+    if (old_dt->types != NULL && new_dt->types != NULL) {
+        nf = jl_svec_len(new_dt->types);
+        if (jl_svec_len(old_dt->types) != nf)
+            return 0;
+    }
+    int equiv = 1;
+    jl_value_t *old_t = NULL, *new_t = NULL;
+    JL_GC_PUSH2(&old_t, &new_t);
+    for (size_t j = 0; equiv && j <= nf; j++) {
+        old_t = j == nf ? (jl_value_t*)jl_atomic_load_relaxed(&old_dt->super) : jl_svecref(old_dt->types, j);
+        new_t = j == nf ? (jl_value_t*)jl_atomic_load_relaxed(&new_dt->super) : jl_svecref(new_dt->types, j);
+        old_t = close_over_params(old_t, old_dt);
+        new_t = close_over_params(new_t, new_dt);
+        JL_TRY {
+            new_t = substitute_members(new_t, datatypes, old_types, keep, n);
+        }
+        JL_CATCH {
+            // the old type of a member that has changed may violate a bound
+            equiv = 0;
+        }
+        // unions of the same types may differ in order, which depends on whether the
+        // members were complete when the union was made, but they are equal
+        equiv = equiv && jl_types_equal(old_t, new_t);
+    }
+    JL_GC_POP();
+    return equiv;
+}
+
+// Set `keep[i]` if the new type `datatypes[i]` is equivalent to the one in `old_types`
+// that it redefines, and return how many are. The members of a group may refer to
+// each other, so a member is equivalent only if those that it refers to are.
+static size_t find_equiv_members(jl_datatype_t **datatypes, jl_svec_t *old_types, uint8_t *keep, size_t n) JL_CANSAFEPOINT
+{
+    size_t nkeep = 0;
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *old = jl_svecref(old_types, i);
+        keep[i] = old != jl_nothing && equiv_type(old, datatypes[i]->name->wrapper, 0);
+        nkeep += keep[i];
+    }
+    if (nkeep == 0)
+        return 0;
+    // Compare the types that they declare, assuming that all of them are equivalent
+    uint8_t *equiv = (uint8_t*)alloca(n);
+    for (size_t i = 0; i < n; i++)
+        equiv[i] = keep[i] && equiv_member_types(i, datatypes, old_types, keep, n);
+    // Where this was wrong, the members that refer to the changed one aren't equivalent either
+    htable_t changed;
+    htable_new(&changed, 0);
+    int again = 0;
+    for (size_t i = 0; i < n; i++) {
+        keep[i] = equiv[i];
+        if (!keep[i]) {
+            ptrhash_put(&changed, datatypes[i]->name, datatypes[i]->name);
+            again = 1;
+        }
+    }
+    while (again) {
+        again = 0;
+        for (size_t i = 0; i < n; i++) {
+            jl_datatype_t *dt = datatypes[i];
+            if (keep[i] && (type_references_any((jl_value_t*)jl_atomic_load_relaxed(&dt->super), &changed) ||
+                            type_references_any((jl_value_t*)dt->types, &changed))) {
+                keep[i] = 0;
+                ptrhash_put(&changed, dt->name, dt->name);
+                again = 1;
+            }
+        }
+    }
+    htable_free(&changed);
+    nkeep = 0;
+    for (size_t i = 0; i < n; i++)
+        nkeep += keep[i];
+    return nkeep;
+}
+
 // Resolve multiple typegroup types atomically into real DataTypes
 // Arguments: module, SimpleVector of TypeVars, SimpleVector of struct info SimpleVectors
 // Each struct info svec contains:
 //   (parameters, fieldnames, fieldattrs, mutabl, min_initialized, super, fieldtypes)
+// `kept` has the other members of the group that are defined already, each as its
+// TypeVar followed by the type
 // Returns: tuple of resolved types in the same order
-JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, jl_svec_t *struct_infos, jl_svec_t *old_types)
+static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, jl_svec_t *struct_infos, jl_svec_t *old_types, jl_svec_t *kept) JL_CANSAFEPOINT
 {
     size_t n = jl_svec_len(typevars);
     if (n == 0)
@@ -2918,6 +3029,8 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
 
     htable_t subst_map;
     htable_new(&subst_map, n);
+    for (size_t i = 0; i < jl_svec_len(kept); i += 2)
+        ptrhash_put(&subst_map, jl_svecref(kept, i), jl_svecref(kept, i + 1));
 
     // Steps 1-4: Create types, resolve references using subst_map
     { JL_TRY {
@@ -3090,6 +3203,9 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
     } }
     htable_free(&subst_map);
 
+    uint8_t *keep = (uint8_t*)alloca(n); // members that are equivalent to their old type
+    volatile size_t nkeep = 0;
+
     // Steps 5-6: Compute layouts and finalize types (subst_map no longer needed)
     { JL_TRY {
         // Step 5a: Compute mayinlinealloc for ALL types before computing layouts.
@@ -3105,8 +3221,9 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
                 size_t nf = jl_svec_len(dt->types);
                 int mayinlinealloc = 1;
                 if (n == 1) {
-                    // Single-struct group (ordinary struct definitions): only
-                    // self-references are possible, so mirror the field check
+                    // Single-struct group (an ordinary struct definition, or the
+                    // only member that changed in a redefinition of a larger group):
+                    // only self-references are possible, so mirror the field check
                     // of `_typebody!`. references_name has the precise affects_layout
                     // handling required for e.g. circular type parameters that
                     // do not affect the layout (issue #33954).
@@ -3192,67 +3309,20 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
 
     { JL_TRY {
         // Step 7: Check for equivalent type redefinitions.
-        // If old_types contains an existing type that is equivalent to the newly created one,
-        // reuse the old type (this is the _equiv_typedef optimization for type redefinition).
-        // We check both structural equivalence (equiv_type) and field type equivalence,
-        // since equiv_type was designed to run before field types are set.
-        if (old_types != NULL) {
-            for (size_t i = 0; i < n; i++) {
-                jl_value_t *old = jl_svecref(old_types, i);
-                if (old == jl_nothing)
-                    continue;
-                if (!equiv_type(old, results[i]))
-                    continue;
-                // Structural match; now verify field types match too
-                jl_datatype_t *old_dt = (jl_datatype_t*)jl_unwrap_unionall(old);
-                jl_datatype_t *new_dt = (jl_datatype_t*)jl_unwrap_unionall(results[i]);
-                if (old_dt->types == NULL || new_dt->types == NULL) {
-                    results[i] = old;
-                    continue;
-                }
-                size_t nf = jl_svec_len(new_dt->types);
-                if (jl_svec_len(old_dt->types) != nf)
-                    continue;
-                // For parametric types, substitute new TypeVars → old TypeVars
-                // so field type comparison works correctly
-                size_t np = jl_nparams(new_dt);
-                int fields_match = 1;
-                jl_value_t *new_ft = NULL;
-                JL_GC_PUSH1(&new_ft);
-                for (size_t j = 0; j < nf; j++) {
-                    jl_value_t *old_ft = jl_svecref(old_dt->types, j);
-                    new_ft = jl_svecref(new_dt->types, j);
-                    // Self-references in the new fields point at the new type; map
-                    // them to the old type so an identical redefinition compares
-                    // equal (issues #21816, #61789).
-                    new_ft = jl_substitute_datatype(new_ft, new_dt, old_dt);
-                    for (size_t k = 0; k < np; k++) {
-                        new_ft = jl_substitute_var(new_ft,
-                            (jl_tvar_t*)jl_svecref(new_dt->parameters, k),
-                            jl_svecref(old_dt->parameters, k));
-                    }
-                    if (jl_has_free_typevars(old_ft)) {
-                        if (!jl_has_free_typevars(new_ft) || !jl_types_struct_equiv(old_ft, new_ft)) {
-                            fields_match = 0;
-                            break;
-                        }
-                    }
-                    else if (jl_has_free_typevars(new_ft) || !jl_types_equal(old_ft, new_ft)) {
-                        fields_match = 0;
-                        break;
-                    }
-                }
-                JL_GC_POP();
-                if (fields_match)
-                    results[i] = old;
-            }
-        }
+        // If all members are equivalent to the types in `old_types`, reuse these (this is the
+        // _equiv_typedef optimization for type redefinition). If only some are, the other
+        // members are defined again below.
+        if (old_types != NULL)
+            nkeep = find_equiv_members(datatypes, old_types, keep, n);
+        for (size_t i = 0; nkeep == n && i < n; i++)
+            results[i] = jl_svecref(old_types, i);
 
         // Step 8: Publish what the region deferred: the types that reference the
         // group, and the lazily computed supertypes and field types that do.
         // Drop any that reference a discarded duplicate (equivalent redefinition
         // kept the old type), so no unpublished type ever leaks into the global
         // caches. The layouts of the rest may fail, so they precede publishing any.
+        // Nothing is published if some of the members are defined again below.
         {
             htable_t discarded;
             htable_new(&discarded, 0);
@@ -3280,12 +3350,44 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
         jl_rethrow();
     } }
 
-    jl_typecache_region_end(&dcache, 1);
+    // Some members are kept, but the other ones may refer to the duplicates of these that
+    // were made here. Define the other ones again, with the types that are kept.
+    int again = nkeep != 0 && nkeep != n;
+    jl_typecache_region_end(&dcache, !again);
+    if (again) {
+        size_t nkept = 0, nrest = 0;
+        jl_svec_t *rest_vars = NULL, *rest_infos = NULL, *now_kept = NULL;
+        jl_value_t *rest = NULL;
+        JL_GC_PUSH4(&rest_vars, &rest_infos, &now_kept, &rest);
+        rest_vars = jl_alloc_svec(n - nkeep);
+        rest_infos = jl_alloc_svec(n - nkeep);
+        now_kept = jl_alloc_svec(2 * nkeep);
+        for (size_t i = 0; i < n; i++) {
+            if (keep[i]) {
+                jl_svecset(now_kept, nkept++, jl_svecref(typevars, i));
+                jl_svecset(now_kept, nkept++, jl_svecref(old_types, i));
+            }
+            else {
+                jl_svecset(rest_vars, nrest, jl_svecref(typevars, i));
+                jl_svecset(rest_infos, nrest++, jl_svecref(struct_infos, i));
+            }
+        }
+        rest = resolve_typegroup(module, rest_vars, rest_infos, NULL, now_kept);
+        nrest = 0;
+        for (size_t i = 0; i < n; i++)
+            results[i] = keep[i] ? jl_svecref(old_types, i) : jl_fieldref(rest, nrest++);
+        JL_GC_POP();
+    }
 
     // Build result tuple
     jl_value_t *result = jl_f_tuple(NULL, results, n);
     JL_GC_POP();
     return result;
+}
+
+JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, jl_svec_t *struct_infos, jl_svec_t *old_types)
+{
+    return resolve_typegroup(module, typevars, struct_infos, old_types, jl_emptysvec);
 }
 
 #ifdef __cplusplus
