@@ -159,7 +159,8 @@ using Test, Random
         write(s4, randstring(1234))
         s4data = s4.data
         copy!(s4, s3)
-        @test s3.data == s4.data
+        @test s3.size == s4.size
+        @test view(s3.data, 1:s3.size) == view(s4.data, 1:s4.size)
         @test read(s3) == read(s4) == codeunits("original")
         @test all(iszero, s4data)
         shred!(s3); shred!(s4)

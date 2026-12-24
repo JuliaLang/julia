@@ -1415,6 +1415,9 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
     // dst must have the required alignment for an atomic of the given size
     // n.b.: this does not spuriously fail if there are padding bits
     int success;
+    // Whether `expected` can have bits that are not part of the value. The cmpswap compares those
+    // too, so retry it if only they differ, and MSAN should not report that they are undefined.
+    int undefbits = dt->layout->flags.haspadding || !dt->layout->flags.isbitsegal;
     jl_datatype_t *et = (jl_datatype_t*)jl_typeof(expected);
     if (nb == 0) {
         success = (dt == et);
@@ -1429,7 +1432,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
                 // A failure leaves the current bytes in `y`. If they differ from
                 // `expected` only in padding bits, the values are `===`: retry with
                 // them, here and for the larger sizes below.
-                if (success || (dt->layout->flags.isbitsegal && !dt->layout->flags.haspadding) || !jl_egal__bits(y, expected, dt))
+                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
                     break;
             }
         }
@@ -1442,10 +1445,12 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
         uint16_t *y16 = (uint16_t*)y;
         if (dt == et) {
             *y16 = *(uint16_t*)expected;
+            if (undefbits)
+                msan_unpoison(y16, sizeof(*y16));
             uint16_t z16 = *(uint16_t*)src;
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint16_t)*)dst, y16, z16);
-                if (success || (dt->layout->flags.isbitsegal && !dt->layout->flags.haspadding) || !jl_egal__bits(y, expected, dt))
+                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
                     break;
             }
         }
@@ -1458,10 +1463,12 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
         uint32_t *y32 = (uint32_t*)y;
         if (dt == et) {
             *y32 = zext_read32(expected, nb);
+            if (undefbits)
+                msan_unpoison(y32, sizeof(*y32));
             uint32_t z32 = zext_read32(src, nb);
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint32_t)*)dst, y32, z32);
-                if (success || (dt->layout->flags.isbitsegal && !dt->layout->flags.haspadding) || !jl_egal__bits(y, expected, dt))
+                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
                     break;
             }
         }
@@ -1475,10 +1482,12 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
         uint64_t *y64 = (uint64_t*)y;
         if (dt == et) {
             *y64 = zext_read64(expected, nb);
+            if (undefbits)
+                msan_unpoison(y64, sizeof(*y64));
             uint64_t z64 = zext_read64(src, nb);
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint64_t)*)dst, y64, z64);
-                if (success || (dt->layout->flags.isbitsegal && !dt->layout->flags.haspadding) || !jl_egal__bits(y, expected, dt))
+                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
                     break;
             }
         }
@@ -1492,11 +1501,13 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
     else if (nb <= 16) {
         if (dt == et) {
             jl_uint128_t y128 = zext_read128(expected, nb);
+            if (undefbits)
+                msan_unpoison(&y128, sizeof(y128));
             jl_uint128_t z128 = zext_read128(src, nb);
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(jl_uint128_t)*)dst, &y128, z128);
                 assign_uint128(y, y128, nb);
-                if (success || (dt->layout->flags.isbitsegal && !dt->layout->flags.haspadding) || !jl_egal__bits(y, expected, dt)) {
+                if (success || !undefbits || !jl_egal__bits(y, expected, dt)) {
                     break;
                 }
             }
