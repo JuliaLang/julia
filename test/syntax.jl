@@ -1948,6 +1948,84 @@ let x = 0
     @test x == 3
 end
 
+@testset "`@goto` into a scope" begin
+    # the variables are new in each iteration, although the start of all their scopes is skipped
+    function goto_captured()
+        r = []
+        i = 0
+        while i < 2
+            i += 1
+            @goto outside
+            let x = 0
+                let y = 0
+                    @label inside
+                    push!(r, @isdefined(x), @isdefined(y))
+                    x = y = i
+                    push!(r, () -> (x += 1; y += 2; (x, y)))
+                end
+            end
+        end
+        return [f isa Function ? f() : f for f in r]
+        @label outside
+        @goto inside
+    end
+    @test goto_captured() == [false, false, (2, 3), false, false, (3, 4)]
+
+    function goto_uncaptured(first)
+        for i in 1:2
+            i > 1 && @goto inside
+            let x = i
+                local y = i
+                @label inside
+                (first ? x : y) + 1
+            end
+        end
+    end
+    @test_throws UndefVarError(:x, :local) goto_uncaptured(true)
+    @test_throws UndefVarError(:y, :local) goto_uncaptured(false)
+
+    # a jump into a loop can skip the only assignment of a captured variable ...
+    function goto_into_loop(v)
+        f = nothing
+        @goto inside
+        @label again
+        x = v
+        while f === nothing
+            f = () -> x
+            @goto again
+            @label inside
+        end
+        return f()
+    end
+    @test goto_into_loop(1) == 1
+
+    # ... but if it doesn't, closures get the value itself
+    function goto_after_assignment(xs)
+        fs = []
+        for i in 1:3
+            x = xs[i]
+            first = true
+            if x == 0
+                @goto inside
+            end
+            while first
+                push!(fs, () -> x)
+                @label inside
+                first = false
+            end
+        end
+        return [getfield(f, 1) for f in fs]
+    end
+    @test goto_after_assignment([5, 6, 7]) == [5, 6, 7]
+end
+
+# the same in a signature, which is evaluated outside of the function
+function goto_in_signature()
+    f(x::(false && @goto inside; let T = Int; @label inside; (() -> T = Int)() end)) = x
+    return f(1)
+end
+@test goto_in_signature() == 1
+
 function captured_and_shadowed_sp(x::T) where T
     function g()
         (T,
