@@ -696,10 +696,12 @@ end
     fname = "$(getpid())_$(time_ns())"
     fpath = joinpath(tempdir(), fname)
     Profile.take_page_profile(fpath)
-    open(fpath) do fs
-        @test readline(fs) != ""
-    end
+    str = read(fpath, String)
     rm(fpath)
+    @test str != ""
+    # reading object names from freed memory gives bytes that are not valid UTF-8
+    valid = isvalid(str)
+    @test valid
 end
 
 include("allocs.jl")

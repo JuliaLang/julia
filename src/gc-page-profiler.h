@@ -12,6 +12,8 @@ extern "C" {
 #define GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY (4096)
 
 typedef struct {
+    // for each object of the page, the offset of its type name in `buffers` or one of the
+    // `GC_SERIALIZER_*` values below (not a pointer, since `buffers` moves when it grows)
     arraylist_t typestrs;
     char *data;
     int osize;
@@ -31,10 +33,10 @@ void gc_page_serializer_init(gc_page_profiler_serializer_t *serializer,
                              jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT;
 void gc_page_serializer_destroy(gc_page_profiler_serializer_t *serializer) JL_NOTSAFEPOINT;
 void gc_page_serializer_write(gc_page_profiler_serializer_t *serializer,
-                              const char *str) JL_NOTSAFEPOINT;
+                              size_t offset) JL_NOTSAFEPOINT;
 // Page profile functions
-#define GC_SERIALIZER_EMPTY ((const char *)0x1)
-#define GC_SERIALIZER_GARBAGE ((const char *)0x2)
+#define GC_SERIALIZER_EMPTY (SIZE_MAX)
+#define GC_SERIALIZER_GARBAGE (SIZE_MAX - 1)
 STATIC_INLINE void gc_page_profile_write_empty_page(gc_page_profiler_serializer_t *serializer,
                                  int enabled) JL_NOTSAFEPOINT
 {
@@ -127,7 +129,7 @@ STATIC_INLINE void gc_page_profile_write_live_obj(gc_page_profiler_serializer_t 
                 gc_page_profile_request_buffer(serializer, str_.size + 1);
             memcpy(type_name_in_serializer, type_name, str_.size);
         }
-        gc_page_serializer_write(serializer, type_name_in_serializer);
+        gc_page_serializer_write(serializer, type_name_in_serializer - serializer->buffers);
         if (ios_need_close) {
             ios_close(&str_);
         }
