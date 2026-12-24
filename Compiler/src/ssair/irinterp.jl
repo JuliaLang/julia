@@ -498,13 +498,10 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
 
     ultimate_rt = Bottom
     for idx in all_rets
-        bb = block_for_inst(ir.cfg, idx)
-        if bb != 1 && length(ir.cfg.blocks[bb].preds) == 0
-            # Could have discovered this block is dead after the initial scan
-            continue
-        end
-        inst = ir[SSAValue(idx)][:stmt]::ReturnNode
-        rt = argextype(inst.val, ir)
+        stmt = ir[SSAValue(idx)][:stmt]::ReturnNode
+        # Could have discovered that this block is dead after the initial scan, see `kill_block!`
+        isdefined(stmt, :val) || continue
+        rt = argextype(stmt.val, ir)
         ultimate_rt = tmerge(typeinf_lattice(interp), ultimate_rt, rt)
     end
 

@@ -7378,6 +7378,29 @@ let src = code_typed1((Bool,Base.RefValue{String}, Base.RefValue{Any},Int,)) do 
     @test count(@nospecialize(x)->isa(x, Core.PhiNode), src.code) == 0
 end
 
+# Test that irinterp ignores a `return` that turns out to be dead after a loop, also if it is
+# in a `catch` block
+Base.@assume_effects :terminates_locally @inline function irinterp_dead_return(y::Int, check::Bool)
+    while y > 100
+        y -= 100
+    end
+    if check
+        try
+            return y > 10 ? throw(DomainError(y)) : y
+        catch
+            return nothing
+        end
+    end
+    return "unchecked"
+end
+let checked = y -> irinterp_dead_return(y, true),
+    unchecked = y -> irinterp_dead_return(y, false)
+    @test Base.infer_return_type(checked, (Int,)) === Union{Int,Nothing}
+    @test Base.infer_return_type(unchecked, (Int,)) === String
+    @test map(checked, [101, 111]) == [1, nothing]
+    @test map(unchecked, [101, 111]) == ["unchecked", "unchecked"]
+end
+
 struct Issue49785{S, T<:S} end
 let 𝕃 = Compiler.SimpleInferenceLattice.instance
     argtypes = Any[Compiler.Const(Issue49785),
