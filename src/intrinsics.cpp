@@ -1395,30 +1395,25 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
                 tindex = ctx.builder.CreateSelect(isfalse, y_tindex, x_tindex);
             }
             else {
-                PHINode *ret = PHINode::Create(getInt8Ty(ctx.builder.getContext()), 2);
-                BasicBlock *post = BasicBlock::Create(ctx.builder.getContext(), "post", ctx.f);
-                BasicBlock *compute = BasicBlock::Create(ctx.builder.getContext(), "compute_tindex", ctx.f);
-                // compute tindex if we select the previously-boxed value
-                if (x_tindex) {
-                    assert(y.isboxed && y.V);
-                    ctx.builder.CreateCondBr(isfalse, compute, post);
-                    ret->addIncoming(x_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, y, t1);
-                }
-                else {
-                    assert(x.isboxed);
-                    ctx.builder.CreateCondBr(isfalse, post, compute);
-                    ret->addIncoming(y_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, x, t1);
-                }
-                compute = ctx.builder.GetInsertBlock(); // could have changed
-                ctx.builder.CreateBr(post);
-                ret->addIncoming(tindex, compute);
-                ctx.builder.SetInsertPoint(post);
-                ctx.builder.Insert(ret);
-                tindex = ret;
+                // one value is only a box: if it is selected, compute its tindex and load its roots
+                const jl_cgval_t &box = x_tindex ? y : x;
+                assert(box.isboxed && box.V);
+                bool allunbox;
+                size_t nbytes, align, min_align, union_roots;
+                union_alloca_type((jl_uniontype_t*)t1, allunbox, nbytes, align, min_align, union_roots);
+                assert(nroots <= union_roots);
+                ifelse_roots.resize(union_roots, Vnull);
+                ifelse_roots.push_back(x_tindex ? x_tindex : y_tindex);
+                Value *isbox = x_tindex ? isfalse : ctx.builder.CreateNot(isfalse);
+                emit_guarded_test(ctx, isbox, ifelse_roots, [&] () JL_CANSAFEPOINT {
+                    jl_cgval_t split = convert_julia_type_to_union(ctx, box, t1, false);
+                    SmallVector<Value *, 0> split_roots(union_roots, Vnull);
+                    for (size_t i = 0; i < split.inline_roots.size(); i++)
+                        split_roots[i] = split.inline_roots.get(ctx, i);
+                    split_roots.push_back(split.TIndex);
+                    return split_roots;
+                });
+                tindex = ifelse_roots.pop_back_val();
                 setName(ctx.emission_context, tindex, "ifelse_tindex");
             }
             jl_cgval_t ret = mark_julia_slot(ifelse_result, t1, tindex, ifelse_ai, jl_gc_roots_t(std::move(ifelse_roots)));

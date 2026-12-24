@@ -559,6 +559,23 @@ end
 @test f33590(true, (3,)) == (3,)
 @test f33590(false, (3,)) == (4,)
 
+# ifelse on two values of the same union with references, of which only one is boxed
+@noinline ifelse_load(r) = r[]
+function ifelse_split_box(c, r, s)
+    x = ifelse(c, ifelse_load(r), s[])
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+function ifelse_box_split(c, r, s)
+    x = ifelse(c, r[], ifelse_load(s))
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+let T = Union{Tuple{Symbol,Int},Missing,Nothing}, r = Ref{T}((:a, 1)), s = Ref{T}((:b, 2))
+    for c in (true, false)
+        @test ifelse_split_box(c, r, s)
+        @test ifelse_box_split(c, r, s)
+    end
+end
+
 # ifelse on two values of the same isbits union, with a wider result type.
 # Assigning y in a closure keeps its inferred type wider than its value's.
 function ifelse_union_narrow(c, v)
