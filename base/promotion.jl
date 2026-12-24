@@ -457,10 +457,6 @@ not_sametype(x, y) = nothing
 function sametype_error(input)
     @noinline
     n = length(input)
-    if n == 2
-        error(LazyString("promotion of types ", typeof(input[1]), " and ", typeof(input[2]),
-                         " failed to change any arguments"))
-    end
     parts = Any["promotion of types "]
     for i in 1:n
         if i > 1
