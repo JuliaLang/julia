@@ -17,6 +17,9 @@ extern "C" {
 #endif
 
 _Atomic(uint32_t) jl_gc_running = 0;
+// The GC pages are armed for a collection that nobody runs yet. Never set together with
+// `jl_gc_running`.
+static _Atomic(uint32_t) jl_gc_requested = 0;
 char *jl_safepoint_pages = NULL;
 // The number of safepoints enabled on the three pages.
 // The first page was the legacy SIGINT force-throw page; nothing arms it
@@ -41,6 +44,7 @@ uint16_t jl_safepoint_enable_cnt[4] = {0, 0, 0, 0};
 // or accessing one of the following variables:
 //
 // * jl_gc_running
+// * jl_gc_requested
 // * jl_safepoint_enable_cnt
 //
 // Additionally accessing `jl_gc_running` should use acquire/release
@@ -192,6 +196,69 @@ extern void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_thre
     }
 }
 
+// Arm the GC pages for a collection that is starting, unless a request already did.
+static void jl_safepoint_arm_gc(void) JL_NOTSAFEPOINT
+{
+    // safepoint_lock should be held
+    if (jl_atomic_load_relaxed(&jl_gc_requested)) {
+        jl_atomic_store_relaxed(&jl_gc_requested, 0);
+        return;
+    }
+    jl_safepoint_enable(1);
+    jl_safepoint_enable(2);
+}
+
+void jl_safepoint_request_gc(void)
+{
+    if (jl_safepoint_pages == NULL || !jl_gc_is_globally_enabled())
+        return;
+    int last_errno = errno;
+#ifdef _OS_WINDOWS_
+    DWORD last_error = GetLastError();
+#endif
+    // This runs inside malloc wrappers, so do not wait: the caller asks again when it next
+    // adds to the heap size.
+    if (uv_mutex_trylock(&safepoint_lock) == 0) {
+        // no collection can start while we hold the lock, even if we are in a gc-safe region
+        if (!jl_atomic_load_relaxed(&jl_gc_running) && jl_gc_is_globally_enabled()) {
+            // The thread that takes the request may never allocate, while this one likely does.
+            jl_task_t *ct = jl_get_current_task();
+            if (ct != NULL)
+                jl_gc_collect_at_next_alloc(ct->ptls);
+            // without signal handlers, which requires a single thread, nothing handles the fault
+            if (!jl_atomic_load_relaxed(&jl_gc_requested) &&
+                jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON) {
+                jl_safepoint_enable(1);
+                jl_safepoint_enable(2);
+                jl_atomic_store_relaxed(&jl_gc_requested, 1);
+            }
+        }
+        uv_mutex_unlock(&safepoint_lock);
+    }
+#ifdef _OS_WINDOWS_
+    SetLastError(last_error);
+#endif
+    errno = last_errno;
+}
+
+static int jl_safepoint_take_gc_request(void) JL_NOTSAFEPOINT
+{
+    // safepoint_lock should be held
+    if (!jl_atomic_load_relaxed(&jl_gc_requested))
+        return 0;
+    jl_atomic_store_relaxed(&jl_gc_requested, 0);
+    jl_safepoint_disable(2);
+    jl_safepoint_disable(1);
+    return 1;
+}
+
+void jl_safepoint_cancel_gc_request(void)
+{
+    uv_mutex_lock(&safepoint_lock);
+    jl_safepoint_take_gc_request();
+    uv_mutex_unlock(&safepoint_lock);
+}
+
 int jl_safepoint_start_gc(jl_task_t *ct)
 {
     // The thread should have just set this before entry
@@ -222,8 +289,7 @@ int jl_safepoint_start_gc(jl_task_t *ct)
         uv_mutex_unlock(&safepoint_lock);
         return 0;
     }
-    jl_safepoint_enable(1);
-    jl_safepoint_enable(2);
+    jl_safepoint_arm_gc();
     jl_safepoint_enable(3);
     uv_mutex_unlock(&safepoint_lock);
     return 1;
@@ -246,8 +312,7 @@ void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT
         jl_safe_printf("jl_safepoint_start_gc_from_gc_thread must have no concurrent caller\n");
         abort();
     }
-    jl_safepoint_enable(1);
-    jl_safepoint_enable(2);
+    jl_safepoint_arm_gc();
     jl_safepoint_enable(3);
     uv_mutex_unlock(&safepoint_lock);
 }
@@ -291,6 +356,10 @@ void jl_set_gc_and_wait(jl_task_t *ct)
     jl_atomic_store_release(&ct->ptls->gc_state, JL_GC_STATE_WAITING);
     uv_mutex_lock(&safepoint_lock);
     uv_cond_broadcast(&safepoint_cond_begin);
+    // No collection runs while there is a request, and none can start while we hold the lock.
+    // A thread that has to suspend leaves the request to the others.
+    if (!jl_atomic_load_relaxed(&ct->ptls->suspend_count) && jl_safepoint_take_gc_request())
+        jl_gc_collect_at_next_alloc(ct->ptls);
     uv_mutex_unlock(&safepoint_lock);
     jl_safepoint_wait_gc(ct);
     jl_gc_notify_task_resume(ct);

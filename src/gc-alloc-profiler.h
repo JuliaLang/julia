@@ -37,19 +37,22 @@ void jl_gc_foreach_alloc_profile_root(jl_alloc_profile_root_cb_t f, void *env) J
 // Functions to call from GC when alloc profiling is enabled
 // ---------------------------------------------------------------------
 
-void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *typ) JL_NOTSAFEPOINT;
+// Return the allocation so the allocator can tail-call the profiler. Keep the
+// definition out of line so Clang need not save val across the call.
+jl_value_t *_maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *typ) JL_NOTSAFEPOINT;
 
 extern _Atomic(int) g_alloc_profile_enabled;
 
 // This should only be used from _deprecated_ code paths. We shouldn't see UNKNOWN anymore.
 #define jl_gc_unknown_type_tag ((jl_datatype_t*)0xdeadaa03)
 
-static inline void maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *typ) JL_NOTSAFEPOINT {
+static inline jl_value_t *maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *typ) JL_NOTSAFEPOINT {
     // relaxed: the slow path re-checks the flag with the ordering needed to
     // synchronize with `jl_stop_alloc_profile`
     if (__unlikely(jl_atomic_load_relaxed(&g_alloc_profile_enabled))) {
-        _maybe_record_alloc_to_profile(val, size, typ);
+        return _maybe_record_alloc_to_profile(val, size, typ);
     }
+    return val;
 }
 
 #ifdef __cplusplus

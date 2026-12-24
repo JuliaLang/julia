@@ -513,8 +513,6 @@ void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 JL_DLLEXPORT extern _Atomic(int) jl_lineno;
 JL_DLLEXPORT extern _Atomic(const char *) jl_filename;
 
-jl_value_t *jl_gc_small_alloc_noinline(jl_ptls_t ptls, int offset,
-                                   int osize) JL_CANSAFEPOINT;
 jl_value_t *jl_gc_big_alloc_noinline(jl_ptls_t ptls, size_t allocsz) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_gc_classify_pools(size_t sz, int *osize) JL_NOTSAFEPOINT;
 extern arraylist_t image_remset;
@@ -1831,6 +1829,12 @@ void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT;
 // disables the safepoint (for GC) and wakes up waiting threads if there's any.
 // The caller should restore `gc_state` **AFTER** calling this function.
 void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
+// Ask for a collection where the caller cannot collect: this thread and the first one to hit the
+// GC safepoint, which this arms, collect at their next allocation. Does nothing if a collection
+// is running or the GC is disabled.
+void jl_safepoint_request_gc(void) JL_NOTSAFEPOINT;
+// Drop a request, disarming the safepoint. With the GC disabled, none is made after this.
+void jl_safepoint_cancel_gc_request(void) JL_NOTSAFEPOINT;
 // Wait for the GC to finish
 // This function does **NOT** modify the `gc_state` to inform the GC thread
 // The caller should set it **BEFORE** calling this function.
