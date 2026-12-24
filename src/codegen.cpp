@@ -6843,7 +6843,9 @@ static jl_cgval_t emit_isdefined(jl_codectx_t &ctx, jl_value_t *sym, int allow_i
     return mark_julia_type(ctx, isnull, false, jl_bool_type);
 }
 
-static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname) JL_CANSAFEPOINT {
+// `is_phic`: this is the slot of a PhiC node. If the value is undefined, it may hold a null box,
+// but there is no error for that here, since a PhiC node may copy a value that is never used.
+static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname, bool is_phic=false) JL_CANSAFEPOINT {
     jl_cgval_t v;
     Value *isnull = NULL;
     if (vi.boxroot == NULL || vi.pTIndex != NULL) {
@@ -6906,7 +6908,7 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
         Value *box_isnull = NULL;
         if (vi.usedUndef)
             box_isnull = ctx.builder.CreateICmpNE(boxed, Constant::getNullValue(ctx.types().T_prjlvalue));
-        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex, vi.value.typ);
+        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex || is_phic, vi.value.typ);
         if (vi.pTIndex) {
             // value is either boxed in the stack slot, or unboxed in value
             // as indicated by the box being NULL
@@ -7125,7 +7127,7 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
         if (it == ctx.phic_slots.end()) {
             it = ctx.phic_slots.emplace(ssaidx_0based, jl_varinfo_t(ctx.builder.getContext())).first;
         }
-        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"));
+        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"), /*is_phic*/true);
         // `emit_varinfo` copied the contents somewhere rooted independently of the
         // slot, and this is the only read of it, so the slot is now dead (#52533).
         emit_phic_slot_clear(ctx, it->second, /*dead*/true);
@@ -7148,6 +7150,15 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }
 
+// The tindex for storing a union to a place without a box. There, 0 is not valid, but `tindex` is 0
+// if the value is undefined (or has a type that is not in the union, and so is never read). Such a
+// value may still be copied or boxed, so it needs any inbounds tindex.
+static Value *inbounds_tindex(jl_codectx_t &ctx, Value *tindex)
+{
+    return ctx.builder.CreateSelect(ctx.builder.CreateIsNull(tindex),
+            ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x01), tindex);
+}
+
 static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, const jl_cgval_t &rhs, jl_value_t *l=NULL, bool allow_mismatch=false) JL_CANSAFEPOINT
 {
     if (!vi.used || vi.value.typ == jl_bottom_type)
@@ -7167,7 +7178,10 @@ static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, const jl_cg
         rval_info = convert_julia_type_to_union(ctx, rval_info, slot_type, allow_mismatch);
         if (rval_info.typ == jl_bottom_type)
             return;
-        ctx.builder.CreateStore(rval_info.TIndex, vi.pTIndex, vi.isVolatile);
+        Value *tindex = rval_info.TIndex;
+        if (allow_mismatch && !vi.boxroot)
+            tindex = inbounds_tindex(ctx, tindex);
+        ctx.builder.CreateStore(tindex, vi.pTIndex, vi.isVolatile);
     }
 
     // store boxed variables
@@ -11123,6 +11137,8 @@ static jl_llvm_functions_t
                     roots[nr]->addIncoming(lroots[nr], ctx.builder.GetInsertBlock());
                 if (VN)
                     VN->addIncoming(V, ctx.builder.GetInsertBlock());
+                else if (RTindex != val.TIndex)
+                    RTindex = inbounds_tindex(ctx, RTindex);
                 TindexN->addIncoming(RTindex, ctx.builder.GetInsertBlock());
             }
             // put the branch back at the end of our current basic block
@@ -11153,15 +11169,10 @@ static jl_llvm_functions_t
                 continue;
             ctx.builder.SetInsertPoint(FromBB->getTerminator());
             // PHI is undef on this branch. But still may need to put a valid pointer in place.
-            Value *RTindex = TindexN ? UndefValue::get(getInt8Ty(ctx.builder.getContext())) : NULL;
-            if (VN) {
-                Value *undef = undef_value_for_type(VN->getType());
-                VN->addIncoming(undef, FromBB);
-                if (TindexN) // let the runtime / optimizer know this is unknown / null, so that it won't try to union_move / copy it later
-                    RTindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0);
-            }
-            if (TindexN)
-                TindexN->addIncoming(RTindex, FromBB);
+            if (VN)
+                VN->addIncoming(undef_value_for_type(VN->getType()), FromBB);
+            if (TindexN) // 0 lets the runtime / optimizer know this is unknown / null, so that it won't try to union_move / copy it later
+                TindexN->addIncoming(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), VN ? 0x00 : 0x01), FromBB);
             if (dest)
                 ctx.builder.CreateLifetimeStart(dest);
             for (size_t nr = 0; nr < roots.size(); nr++)
