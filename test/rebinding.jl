@@ -1236,3 +1236,37 @@ module ExportSeveralNames
         @test_throws UndefVarError invokelatest(getglobal, U, :y)
     end
 end
+
+# Assigning a declared global for the first time invalidates code that uses it through a cycle of `using`
+module InvalidateCyclicImports
+    using Test
+    module S; export x; global x; end
+    module A; export x; end
+    module B; using ..S, ..A; export x; getx() = x; end
+    Core.eval(A, :(using ..B; getx() = x))
+    getters = (A.getx, B.getx)
+    for getx in getters
+        @test_throws UndefVarError invokelatest(getx)
+    end
+    Core.eval(S, :(x = 1))
+    for getx in getters
+        @test invokelatest(getx) == 1
+    end
+end
+
+# Imports that were replaced do not get in the way of invalidating the new ones
+module InvalidateReplacedImports
+    using Test
+    module S; export x, y; const x = 1; y = 1; end
+    module J; import ..S: x; end
+    module E; import ..J: x; import ..S: y; end
+    Base.delete_binding(E, :x)
+    Base.delete_binding(E, :y)
+    @eval E (using ..S; getx() = x)
+    @test E.getx() == 1
+    @test E.y == 1
+    @eval S const x = 2
+    @test E.getx() == 2
+    Base.delete_binding(S, :y)
+    @test !isdefined(E, :y)
+end
