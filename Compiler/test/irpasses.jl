@@ -2773,3 +2773,13 @@ end
     end
     return y
 end.code)
+
+# If `new` leaves the field undefined, SROA walks back through the catch block, which has the
+# virtual predecessor 0. The body of the `try` does not store to the object.
+@inline parse_in_try(s) = (try; parse(Int, s); catch; end; nothing)
+@test !any(isnew, code_typed1((String, Bool)) do s, c
+    r = Ref{Any}()
+    c ? (r[] = 5) : (r[] = 6)
+    parse_in_try(s)
+    return r[]
+end.code)

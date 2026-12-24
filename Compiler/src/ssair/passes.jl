@@ -140,6 +140,11 @@ function has_safe_def(
     isempty(worklist) && return false
     while !isempty(worklist)
         pred = pop!(worklist)
+        # The virtual predecessor 0 of a catch block stands for the exceptions that lead there.
+        # The block of the `:enter` is a predecessor, too, and a field that is defined there is
+        # still defined after an exception. (The walk ends at the `new` before it gets to the
+        # predecessor 0 of the entry block.)
+        pred == 0 && continue
         # if this block has already been examined, bail out to avoid infinite cycles
         pred in seen && return false
         idx = last(ir.cfg.blocks[pred].stmts)
