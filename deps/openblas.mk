@@ -22,7 +22,8 @@ OPENBLAS_BUILD_OPTS += NO_AFFINITY=1
 
 # Build for all architectures - required for distribution
 ifeq ($(SANITIZE_MEMORY),1)
-OPENBLAS_BUILD_OPTS += TARGET=GENERIC
+# gfortran doesn't support msan, so build the C translation of LAPACK
+OPENBLAS_BUILD_OPTS += TARGET=GENERIC NOFORTRAN=1
 else
 OPENBLAS_BUILD_OPTS += TARGET=$(OPENBLAS_TARGET_ARCH)
 ifeq ($(OPENBLAS_DYNAMIC_ARCH), 1)
