@@ -4035,16 +4035,23 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
     report_timing && (cmd = addenv(cmd, "JULIA_PRECOMP_REPORT_TIMING" => 1))
     io = open(pipeline(cmd, stderr = internal_stderr, stdout = internal_stdout),
               "w", stdout)
-    # write data over stdin to avoid the (unlikely) case of exceeding max command line size
-    write(io.in, """
-        empty!(Base.EXT_DORMITORY) # If we have a custom sysimage with `EXT_DORMITORY` prepopulated
-        Base.track_nested_precomp($(_pkg_str(push!(copy(precompilation_stack), pkg))))
-        Base.loadable_extensions = $(_pkg_str(loadable_exts))
-        Base.precompiling_extension = $(loading_extension)
-        Base.include_package_for_output($(_pkg_str(pkg)), $(repr(abspath(input.path))), $(repr(input.julia_edition)), $(repr(depot_path)), $(repr(dl_load_path)),
-            $(repr(load_path)), $(repr(source_path(nothing))), $(_preresolved_str(preresolved)))
-        """)
-    close(io.in)
+    try
+        # write data over stdin to avoid the (unlikely) case of exceeding max command line size
+        write(io.in, """
+            empty!(Base.EXT_DORMITORY) # If we have a custom sysimage with `EXT_DORMITORY` prepopulated
+            Base.track_nested_precomp($(_pkg_str(push!(copy(precompilation_stack), pkg))))
+            Base.loadable_extensions = $(_pkg_str(loadable_exts))
+            Base.precompiling_extension = $(loading_extension)
+            Base.include_package_for_output($(_pkg_str(pkg)), $(repr(abspath(input.path))), $(repr(input.julia_edition)), $(repr(depot_path)), $(repr(dl_load_path)),
+                $(repr(load_path)), $(repr(source_path(nothing))), $(_preresolved_str(preresolved)))
+            """)
+        close(io.in)
+    catch
+        # the caller doesn't get the process, so end it here
+        kill(io, SIGKILL)
+        wait(io, false; cancel=nothing)
+        rethrow()
+    end
     return io
 end
 
@@ -4163,7 +4170,8 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
         # Forward signals from the channel to the subprocess
         if signal_channel !== nothing
             let p = p
-                Base.errormonitor(Threads.@spawn :samepool begin
+                # not cancellable, as it ends when the channel is closed below
+                ScopedValues.@with CANCEL_TOKEN => nothing Base.errormonitor(Threads.@spawn :samepool begin
                     for sig in signal_channel
                         process_running(p) || break
                         try
@@ -4180,6 +4188,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
         local result
         try
             result = success(p)
+        catch
+            # Nobody needs the result any more, but the worker would go on compiling. Wait until it is
+            # gone, as it could still write to the files that are deleted below.
+            kill(p, SIGKILL)
+            wait(p, false; cancel=nothing)
+            rethrow()
         finally
             if signal_channel !== nothing
                 close(signal_channel)
@@ -4197,7 +4211,8 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             has_native = header_flags[] & JI_FLAG_SPLIT != 0
             if has_native
                 # Run linker over tmppath_o
-                Compiler.@zone "PRECOMPILE_LINK" Linking.link_image(tmppath_o, tmppath_so)
+                # (not cancellable, as the linker would go on and write to the deleted file)
+                Compiler.@zone "PRECOMPILE_LINK" ScopedValues.@with CANCEL_TOKEN => nothing Linking.link_image(tmppath_o, tmppath_so)
             end
 
             # append checksum for so to the end of the .ji file:
