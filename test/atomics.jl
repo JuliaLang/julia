@@ -154,6 +154,8 @@ mutable struct AtomicFields{T}
     AtomicFields{T}(x, y) where {T} = new{T}(x, y)
     AtomicFields{T}() where {T} = new{T}()
 end
+@test Base.datatype_haspadding(AtomicFields{NTuple{3,UInt8}})
+@test !Base.datatype_haspadding(AtomicFields{NTuple{4,UInt8}})
 mutable struct FilledBytes{N}
     x::NTuple{N,UInt8}
 end

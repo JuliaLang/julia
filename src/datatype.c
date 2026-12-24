@@ -830,8 +830,12 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             }
             if (isatomic && fsz > MAX_ATOMIC_SIZE)
                 needlock = 1;
-            if (isatomic && fsz <= MAX_ATOMIC_SIZE)
-                al = fsz = next_power_of_two(fsz);
+            if (isatomic && fsz <= MAX_ATOMIC_SIZE) {
+                al = next_power_of_two(fsz);
+                if (al != fsz)
+                    haspadding = 1; // the excess bytes of the field
+                fsz = al;
+            }
             if (al != 0) {
                 size_t alsz = LLT_ALIGN(sz, al);
                 if (alsz != sz)
