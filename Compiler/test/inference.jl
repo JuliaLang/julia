@@ -3067,6 +3067,17 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:foo)) === Union{}
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1.0)) === Union{}
     end
+    let 𝕃 = Compiler.fallback_lattice,
+        T = Type{Tuple{Union{Nothing, String}, Union{Nothing, String}}}
+        @test Compiler.getfield_tfunc(𝕃, T, Compiler.Const(:parameters)) === Core.SimpleVector
+        @test Compiler.getfield_tfunc(𝕃, T, Compiler.Const(:name)) === Core.TypeName
+        @test Compiler.getfield_tfunc(𝕃, T, Compiler.Const(:var)) === TypeVar
+        @test Compiler.getfield_tfunc(𝕃, T, Compiler.Const(:foo)) === Union{}
+        @test Compiler.getfield_tfunc(𝕃, T, Compiler.Const(1.0)) === Union{}
+        @test Compiler.getfield_tfunc(𝕃, Type{<:Tuple}, Compiler.Const(:parameters)) === Core.SimpleVector
+        @test Compiler.getfield_tfunc(𝕃, Type, Compiler.Const(:parameters)) === Core.SimpleVector
+        @test Base.infer_return_type(t -> t.parameters, (T,)) === Core.SimpleVector
+    end
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
 end
 
