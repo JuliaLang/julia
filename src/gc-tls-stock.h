@@ -34,6 +34,9 @@ typedef struct {
     // variables for allocating objects from pools
 #define JL_GC_N_MAX_POOLS 51 // conservative. must be kept in sync with `src/julia_internal.h`
     jl_gc_pool_t norm_pools[JL_GC_N_MAX_POOLS];
+    // the pools while `jl_gc_collect_at_next_alloc` has emptied `norm_pools`
+    int pools_set_aside;
+    jl_gc_pool_t set_aside_pools[JL_GC_N_MAX_POOLS];
 } jl_thread_heap_t;
 
 typedef struct {

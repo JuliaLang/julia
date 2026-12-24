@@ -380,9 +380,22 @@ STATIC_INLINE void gc_setmark_buf(jl_ptls_t ptls, void *o, uint8_t mark_mode, si
     }
 }
 
-STATIC_INLINE void maybe_collect(jl_ptls_t ptls) JL_CANSAFEPOINT
+// Whether the heap has reached its target, counting what this thread has not added to the
+// heap size yet.
+STATIC_INLINE int gc_heap_is_full(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
-    if (jl_atomic_load_relaxed(&gc_heap_stats.heap_size) >= jl_atomic_load_relaxed(&gc_heap_stats.heap_target) || (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
+    return jl_atomic_load_relaxed(&gc_heap_stats.heap_size) +
+           jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc) >=
+           jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+}
+
+// Called before requesting `sz` bytes from malloc. The heap size is only read when this
+// request makes the thread add to it.
+STATIC_INLINE void maybe_collect(jl_ptls_t ptls, size_t sz) JL_CANSAFEPOINT
+{
+    jl_thread_gc_num_common_t *num = &ptls->gc_tls_common.gc_num;
+    if ((__unlikely(jl_atomic_load_relaxed(&num->alloc_acc) + sz >= jl_atomic_load_relaxed(&num->alloc_acc_limit)) && gc_heap_is_full(ptls)) ||
+        (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
         jl_gc_collect(JL_GC_AUTO);
     }
     else {
@@ -583,14 +596,61 @@ static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 }
 
 
+#define GC_ALLOC_ACC_MIN ((uint64_t)16 * 1024)
+#define GC_ALLOC_ACC_MAX ((uint64_t)1024 * 1024)
+
+// Add what a thread has allocated to the heap size. It may then allocate a share of what
+// is left before the heap target until it has to do so again. Returns whether the heap has
+// reached its target.
+static NOINLINE int gc_flush_alloc_acc(jl_thread_gc_num_common_t *num) JL_NOTSAFEPOINT
+{
+    uint64_t acc = jl_atomic_exchange_relaxed(&num->alloc_acc, 0);
+    uint64_t heap_size = jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, acc) + acc;
+    uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+    uint64_t limit = GC_ALLOC_ACC_MIN;
+    if (heap_size < target) {
+        // Heuristic: all threads together may leave ~1/4 of what was left when they last
+        // flushed uncounted. The shares shrink as the heap nears its target, but a thread
+        // that stops allocating keeps up to its last share uncounted.
+        limit = (target - heap_size) / (4 * (uint64_t)jl_atomic_load_relaxed(&jl_n_threads) + 4);
+        if (limit < GC_ALLOC_ACC_MIN)
+            limit = GC_ALLOC_ACC_MIN;
+        if (limit > GC_ALLOC_ACC_MAX)
+            limit = GC_ALLOC_ACC_MAX;
+    }
+    jl_atomic_store_relaxed(&num->alloc_acc_limit, limit);
+    return heap_size >= target;
+}
+
 // The counted allocators call these from gc-safe regions too, concurrently with a
 // collector that takes each per-thread counter with an exchange, so every update is an atomic add.
-STATIC_INLINE void jl_batch_accum_heap_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
+// Returns whether this took the heap to its target.
+STATIC_INLINE int jl_batch_accum_heap_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
 {
     uint64_t alloc_acc = jl_atomic_fetch_add_relaxed(&num->alloc_acc, sz) + sz;
-    if (alloc_acc >= 16*1024)
-        jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size,
-            jl_atomic_exchange_relaxed(&num->alloc_acc, 0));
+    return alloc_acc >= jl_atomic_load_relaxed(&num->alloc_acc_limit) && gc_flush_alloc_acc(num);
+}
+
+// For the allocations that cannot collect: if the heap reaches its target, this thread and the
+// next one at a safepoint collect when they allocate.
+STATIC_INLINE void jl_batch_accum_heap_size_nocollect(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
+{
+    if (jl_batch_accum_heap_size(num, sz))
+        jl_safepoint_request_gc();
+}
+
+// For a buffer that `maybe_collect` let through: make the next request check the heap, even
+// one that does not reach `alloc_acc_limit` (malloc may give more than `maybe_collect` saw).
+// With a hard heap limit the next allocation of any kind checks.
+STATIC_INLINE void jl_batch_accum_buffer_size(jl_ptls_t ptls, uint64_t sz) JL_NOTSAFEPOINT
+{
+    jl_thread_gc_num_common_t *num = &ptls->gc_tls_common.gc_num;
+    if (jl_batch_accum_heap_size(num, sz) && !jl_atomic_load_relaxed(&jl_gc_disable_counter)) {
+        if (jl_options.hard_heap_limit != 0)
+            jl_gc_collect_at_next_alloc(ptls);
+        else
+            jl_atomic_store_relaxed(&num->alloc_acc_limit, 0);
+    }
 }
 
 STATIC_INLINE void jl_batch_accum_free_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
@@ -613,7 +673,6 @@ STATIC_INLINE jl_thread_gc_num_common_t *counted_gc_num(void) JL_NOTSAFEPOINT
 // Size includes the tag and the tag field is undefined on return (must be set before the next GC safepoint)
 STATIC_INLINE jl_value_t *jl_gc_big_alloc_inner(jl_ptls_t ptls, size_t sz) JL_CANSAFEPOINT
 {
-    maybe_collect(ptls);
     size_t offs = offsetof(bigval_t, header);
     assert(sz >= sizeof(jl_taggedvalue_t) && "sz must include tag");
     static_assert(offsetof(bigval_t, header) >= sizeof(void*), "Empty bigval header?");
@@ -621,6 +680,7 @@ STATIC_INLINE jl_value_t *jl_gc_big_alloc_inner(jl_ptls_t ptls, size_t sz) JL_CA
     size_t allocsz = LLT_ALIGN(sz + offs, JL_CACHE_BYTE_ALIGNMENT);
     if (allocsz < sz)  // overflow in adding offs, size was "negative"
         jl_throw(jl_memory_exception);
+    maybe_collect(ptls, allocsz);
     int last_errno = errno;
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
@@ -638,7 +698,7 @@ STATIC_INLINE jl_value_t *jl_gc_big_alloc_inner(jl_ptls_t ptls, size_t sz) JL_CA
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + allocsz);
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.bigalloc,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.bigalloc) + 1);
-    jl_batch_accum_heap_size(&ptls->gc_tls_common.gc_num, allocsz);
+    jl_batch_accum_buffer_size(ptls, allocsz);
 #ifdef MEMDEBUG
     memset(v, 0xee, allocsz);
 #endif
@@ -819,7 +879,7 @@ void jl_gc_count_allocd(size_t sz) JL_NOTSAFEPOINT
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + sz);
-    jl_batch_accum_heap_size(&ptls->gc_tls_common.gc_num, sz);
+    jl_batch_accum_heap_size_nocollect(&ptls->gc_tls_common.gc_num, sz);
 }
 
 // Read-only snapshot of the per-thread counters, safe to take at any time
@@ -861,6 +921,8 @@ static void consume_gc_num(jl_thread_gc_num_common_t *num) JL_NOTSAFEPOINT
     gc_num.freed += free_acc;
     freed_in_runtime += free_acc;
     jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, jl_atomic_exchange_relaxed(&num->alloc_acc, 0));
+    // the share was of what the last heap target left
+    jl_atomic_store_relaxed(&num->alloc_acc_limit, 0);
 }
 
 static void consume_thread_gc_counts(void) JL_NOTSAFEPOINT
@@ -1007,7 +1069,7 @@ static NOINLINE jl_taggedvalue_t *gc_add_page(jl_gc_pool_t *p) JL_NOTSAFEPOINT
     set_page_metadata(pg);
     push_lf_back(&ptls->gc_tls.page_metadata_allocd, pg);
     jl_taggedvalue_t *fl = gc_reset_page(ptls, p, pg);
-    jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, GC_PAGE_SZ);
+    jl_batch_accum_heap_size(&ptls->gc_tls_common.gc_num, GC_PAGE_SZ);
     p->newpages = fl;
     return fl;
 }
@@ -1045,25 +1107,10 @@ static NOINLINE jl_taggedvalue_t *gc_adopt_page(jl_gc_pool_t *p) JL_NOTSAFEPOINT
     return fl;
 }
 
-// Size includes the tag and the tag is not cleared!!
-STATIC_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
-                                          int osize) JL_CANSAFEPOINT
+// Take a cell from the free list or the current page of the pool. Returns NULL if the pool needs
+// a page.
+STATIC_INLINE jl_taggedvalue_t *gc_pool_try_alloc(jl_gc_pool_t *p, int osize) JL_NOTSAFEPOINT
 {
-    // Use the pool offset instead of the pool address as the argument
-    // to workaround a llvm bug.
-    // Ref https://llvm.org/bugs/show_bug.cgi?id=27190
-    jl_gc_pool_t *p = (jl_gc_pool_t*)((char*)ptls + offset);
-    assert(jl_atomic_load_relaxed(&ptls->gc_state) == 0);
-#ifdef MEMDEBUG
-    return jl_gc_big_alloc(ptls, osize, NULL);
-#endif
-    maybe_collect(ptls);
-    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
-        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + osize);
-    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes,
-        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes) + osize);
-    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc,
-        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.poolalloc) + 1);
     // first try to use the freelist
     jl_taggedvalue_t *v = p->freelist;
     if (v != NULL) {
@@ -1077,53 +1124,156 @@ STATIC_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
             pg->nfree = 0;
             pg->has_young = 1;
         }
-        msan_allocated_memory(v, osize);
-        return jl_valueof(v);
+        return v;
     }
     // if the freelist is empty we reuse empty but not freed pages
     v = p->newpages;
-    jl_taggedvalue_t *next = (jl_taggedvalue_t*)((char*)v + osize);
-    // If there's no pages left or the current page is used up,
-    // we need to use the slow path.
-    char *cur_page = gc_page_data((char*)v - 1);
-    if (__unlikely(v == NULL || cur_page + GC_PAGE_SZ < (char*)next)) {
-        if (v != NULL) {
-            // like the freelist case,
-            // but only update the page metadata when it is full
-            jl_gc_pagemeta_t *pg = jl_assume(page_metadata_unsafe((char*)v - 1));
-            assert(pg->osize == p->osize);
-            pg->nfree = 0;
-            pg->has_young = 1;
+    uintptr_t next = (uintptr_t)v + osize;
+    // the cell has to end on the page it starts on; this also fails if `v` is NULL, since
+    // `v - 1` then wraps around
+    if (__unlikely(gc_page_data((void*)((uintptr_t)v - 1)) != gc_page_data((void*)(next - 1))))
+        return NULL;
+    p->newpages = (jl_taggedvalue_t*)next;
+    return v;
+}
+
+void jl_gc_collect_at_next_alloc(jl_ptls_t ptls)
+{
+    // The allocation fast path only looks at the pools, so empty them to get to the slow path.
+    // Keep the pointers: the sweep needs them to know which cells were allocated, and if no
+    // collection happens (e.g. the GC gets disabled) the pools continue on the same pages.
+    jl_thread_heap_t *heap = &ptls->gc_tls.heap;
+    if (!heap->pools_set_aside) {
+        memcpy(heap->set_aside_pools, heap->norm_pools, sizeof(heap->norm_pools));
+        for (int i = 0; i < JL_GC_N_POOLS; i++) {
+            heap->norm_pools[i].freelist = NULL;
+            heap->norm_pools[i].newpages = NULL;
         }
-        // prefer the free cells of a page swept on any thread over a fresh page
-        jl_taggedvalue_t *adopted = gc_adopt_page(p);
-        if (adopted != NULL) {
-            p->newpages = NULL;
-            msan_allocated_memory(adopted, osize);
-            return jl_valueof(adopted);
-        }
-        v = gc_add_page(p);
-        next = (jl_taggedvalue_t*)((char*)v + osize);
+        heap->pools_set_aside = 1;
     }
-    p->newpages = next;
+    // the same for the larger allocations, see `maybe_collect`
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc_limit, 0);
+}
+
+static void gc_restore_pools(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    jl_thread_heap_t *heap = &ptls->gc_tls.heap;
+    if (heap->pools_set_aside) {
+        memcpy(heap->norm_pools, heap->set_aside_pools, sizeof(heap->norm_pools));
+        heap->pools_set_aside = 0;
+    }
+}
+
+// Allocate when the pool needs a page. Only this grows the heap, so the heap target is checked
+// here.
+static NOINLINE jl_taggedvalue_t *gc_pool_alloc_slow(jl_ptls_t ptls, jl_gc_pool_t *p, int osize) JL_CANSAFEPOINT
+{
+    jl_taggedvalue_t *v;
+    if (gc_heap_is_full(ptls)) {
+        // the cell is already counted, but a sweep would not find it
+        _Atomic(int64_t) *live = &ptls->gc_tls_common.gc_num.pool_live_bytes;
+        jl_atomic_store_relaxed(live, jl_atomic_load_relaxed(live) - osize);
+        jl_gc_collect(JL_GC_AUTO);
+        jl_atomic_store_relaxed(live, jl_atomic_load_relaxed(live) + osize);
+    }
+    // after the last safepoint, since the pools can be set aside at any of them
+    gc_restore_pools(ptls);
+    // this or the finalizers may have left the pool with free cells
+    if ((v = gc_pool_try_alloc(p, osize)) != NULL)
+        return v;
+    v = p->newpages;
+    if (v != NULL) {
+        // like the freelist case,
+        // but only update the page metadata when it is full
+        jl_gc_pagemeta_t *pg = jl_assume(page_metadata_unsafe((char*)v - 1));
+        assert(pg->osize == p->osize);
+        pg->nfree = 0;
+        pg->has_young = 1;
+    }
+    // prefer the free cells of a page swept on any thread over a fresh page
+    v = gc_adopt_page(p);
+    if (v != NULL) {
+        p->newpages = NULL;
+        return v;
+    }
+    v = gc_add_page(p);
+    p->newpages = (jl_taggedvalue_t*)((char*)v + osize);
+    return v;
+}
+
+// Allocate if the pool has a free cell. Otherwise returns NULL, and the caller has to use
+// `gc_pool_alloc_slow`. That should be a tail call, so that the caller needs no stack frame.
+STATIC_INLINE jl_taggedvalue_t *gc_small_alloc_fast(jl_ptls_t ptls, jl_gc_pool_t *p, int osize) JL_CANSAFEPOINT
+{
+    assert(jl_atomic_load_relaxed(&ptls->gc_state) == 0);
+    if (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())
+        jl_gc_collect(JL_GC_AUTO);
+    else
+        jl_gc_safepoint_(ptls);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + osize);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes) + osize);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.poolalloc) + 1);
+    return gc_pool_try_alloc(p, osize);
+}
+
+static NOINLINE jl_value_t *gc_small_alloc_slow(jl_ptls_t ptls, jl_gc_pool_t *p, int osize) JL_CANSAFEPOINT
+{
+    jl_taggedvalue_t *v = gc_pool_alloc_slow(ptls, p, osize);
     msan_allocated_memory(v, osize);
     return jl_valueof(v);
 }
 
-// Instrumented version of jl_gc_small_alloc_inner, called into by LLVM-generated code.
-JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize, jl_value_t* type)
+static NOINLINE jl_value_t *gc_record_alloc(jl_value_t *val, int osize, jl_value_t *type) JL_NOTSAFEPOINT
 {
-    jl_value_t *val = jl_gc_small_alloc_inner(ptls, offset, osize);
-    jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, osize, (jl_datatype_t*)type);
     return val;
 }
 
-// This wrapper exists only to prevent `jl_gc_small_alloc_inner` from being inlined into
-// its callers. We provide an external-facing interface for callers, and inline `jl_gc_small_alloc_inner`
-// into this. (See https://github.com/JuliaLang/julia/pull/43868 for more details.)
+static NOINLINE jl_value_t *gc_small_alloc_typed_slow(jl_ptls_t ptls, jl_gc_pool_t *p, int osize, jl_value_t *type) JL_CANSAFEPOINT
+{
+    jl_value_t *val = gc_small_alloc_slow(ptls, p, osize);
+    jl_set_typeof(val, type);
+    return gc_record_alloc(val, osize, type);
+}
+
+// Allocation from a pool, called into by LLVM-generated code. Size includes the tag.
+JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize, jl_value_t* type)
+{
+#ifdef MEMDEBUG
+    jl_value_t *val = jl_gc_big_alloc_noinline(ptls, osize);
+#else
+    // Use the pool offset instead of the pool address as the argument
+    // to workaround a llvm bug.
+    // Ref https://llvm.org/bugs/show_bug.cgi?id=27190
+    jl_gc_pool_t *p = (jl_gc_pool_t*)((char*)ptls + offset);
+    jl_taggedvalue_t *v = gc_small_alloc_fast(ptls, p, osize);
+    if (__unlikely(v == NULL))
+        return gc_small_alloc_typed_slow(ptls, p, osize, type);
+    msan_allocated_memory(v, osize);
+    jl_value_t *val = jl_valueof(v);
+#endif
+    jl_set_typeof(val, type);
+    if (__unlikely(jl_atomic_load_relaxed(&g_alloc_profile_enabled)))
+        return gc_record_alloc(val, osize, type);
+    return val;
+}
+
+// Like `jl_gc_small_alloc`, but does not set the tag or record the allocation in the profile.
+// It is not inlined into its callers, see https://github.com/JuliaLang/julia/pull/43868.
 jl_value_t *jl_gc_small_alloc_noinline(jl_ptls_t ptls, int offset, int osize) {
-    return jl_gc_small_alloc_inner(ptls, offset, osize);
+#ifdef MEMDEBUG
+    return jl_gc_big_alloc_noinline(ptls, osize);
+#else
+    jl_gc_pool_t *p = (jl_gc_pool_t*)((char*)ptls + offset);
+    jl_taggedvalue_t *v = gc_small_alloc_fast(ptls, p, osize);
+    if (__unlikely(v == NULL))
+        return gc_small_alloc_slow(ptls, p, osize);
+    msan_allocated_memory(v, osize);
+    return jl_valueof(v);
+#endif
 }
 
 // Size does NOT include the type tag!!
@@ -1881,6 +2031,7 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
             continue;
         }
         pool_before += jl_atomic_load_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes);
+        assert(!ptls2->gc_tls.heap.pools_set_aside);
         jl_atomic_store_relaxed(&ptls2->gc_tls_common.gc_num.pool_live_bytes, 0);
         for (int i = 0; i < JL_GC_N_POOLS; i++) {
             jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
@@ -4286,6 +4437,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
     jl_gc_wait_for_the_world(gc_all_tls_states, gc_n_threads);
     JL_PROBE_GC_STOP_THE_WORLD();
+    for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+        if (gc_all_tls_states[t_i] != NULL)
+            gc_restore_pools(gc_all_tls_states[t_i]);
+    }
 
     uint64_t t1 = jl_hrtime();
     uint64_t duration = t1 - t0;
@@ -4595,8 +4750,8 @@ JL_DLLEXPORT uint64_t jl_gc_get_max_memory(void)
     return max_total_memory;
 }
 
-// allocation wrappers that add to gc pressure; they never collect (the next allocation of a
-// Julia object will), and they may run in a gc-safe region concurrently with a collection
+// allocation wrappers that add to gc pressure; they never collect (the next thread at a
+// safepoint will, when it allocates), and they may run in a gc-safe region concurrently with a collection
 
 // The sized entry points count the size the caller passes, which balances as long as the
 // free passes the same size, and avoids looking up the block (slow on macOS).
@@ -4609,7 +4764,7 @@ void *jl_gc_counted_malloc_(size_t sz, int usable) JL_NOTSAFEPOINT
         jl_thread_gc_num_common_t *num = counted_gc_num();
         jl_atomic_fetch_add_relaxed(&num->allocd, sz);
         jl_atomic_fetch_add_relaxed(&num->malloc, 1);
-        jl_batch_accum_heap_size(num, sz);
+        jl_batch_accum_heap_size_nocollect(num, sz);
     }
     return data;
 }
@@ -4622,7 +4777,7 @@ void *jl_gc_counted_calloc_(size_t nm, size_t sz, int usable) JL_NOTSAFEPOINT
         jl_thread_gc_num_common_t *num = counted_gc_num();
         jl_atomic_fetch_add_relaxed(&num->allocd, sz);
         jl_atomic_fetch_add_relaxed(&num->malloc, 1);
-        jl_batch_accum_heap_size(num, sz);
+        jl_batch_accum_heap_size_nocollect(num, sz);
     }
     return data;
 }
@@ -4652,7 +4807,7 @@ void *jl_gc_counted_realloc_(void *p, size_t old, size_t sz, int usable) JL_NOTS
             jl_batch_accum_free_size(num, -diff);
         }
         else {
-            jl_batch_accum_heap_size(num, diff);
+            jl_batch_accum_heap_size_nocollect(num, diff);
         }
     }
     return data;
@@ -4686,10 +4841,10 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
-    maybe_collect(ptls);
     size_t allocsz = LLT_ALIGN(sz, JL_CACHE_BYTE_ALIGNMENT);
     if (allocsz < sz)  // overflow in adding offs, size was "negative"
         jl_throw(jl_memory_exception);
+    maybe_collect(ptls, allocsz);
 
     int last_errno = errno;
 #ifdef _OS_WINDOWS_
@@ -4732,7 +4887,7 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + allocated_bytes);
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
-    jl_batch_accum_heap_size(&ptls->gc_tls_common.gc_num, allocated_bytes);
+    jl_batch_accum_buffer_size(ptls, allocated_bytes);
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif

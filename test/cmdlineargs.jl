@@ -2077,6 +2077,11 @@ end
     cmd = `$(Base.julia_cmd()) --hard-heap-limit=30M -E "mutable struct ListNode; v::Int64; next::Union{ListNode, Nothing}; end\n
         l = ListNode(0, nothing); while true; l = ListNode(0, l); end"`
     @test !success(cmd)
+    # one buffer above the limit, and no request for memory after it
+    cmd = `$(Base.julia_cmd()) --startup-file=no --hard-heap-limit=30M -e "
+        f(n) = (x = Memory{UInt8}(undef, n); ccall(:_exit, Cvoid, (Cint,), 0); x)
+        precompile(f, (Int,)); f(parse(Int, ARGS[1]))" $(2^28)`
+    @test !success(cmd)
 end
 end
 

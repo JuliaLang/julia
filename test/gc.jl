@@ -309,6 +309,37 @@ end
     cmd = `$(Base.julia_cmd()) --depwarn=error --startup-file=no --gc-sweep-always-full -e $prog`
     @test success(cmd)
 end
+
+@testset "counted mallocs trigger a collection" begin
+    # Few enough small objects that the pools rarely need a page, which is when they check the
+    # heap target. The other thread takes requests at its safepoints but never allocates.
+    code = """
+        const sink = Ref{Any}()
+        const stop = Threads.Atomic{Bool}(false)
+        cmalloc(sz) = @ccall jl_gc_counted_malloc(sz::Csize_t)::Ptr{Cvoid}
+        cfree(p, sz) = @ccall jl_gc_counted_free_with_size(p::Ptr{Cvoid}, sz::Csize_t)::Cvoid
+        poll() = while !stop[]; GC.safepoint(); end
+        function count_gcs(sz, n)
+            pause = Base.gc_num().pause
+            for i in 1:n
+                cfree(cmalloc(sz), sz)
+                sink[] = Ref(i)
+            end
+            return Base.gc_num().pause - pause
+        end
+        count_gcs(1, 1)
+        GC.gc()
+        t = Threads.nthreads() > 1 ? Threads.@spawn(poll()) : nothing
+        n = count_gcs(2^24, 1000)
+        stop[] = true
+        t === nothing || wait(t)
+        n >= 20 || error("only \$n collections")
+        """
+    # without signal handlers the safepoint cannot be used
+    for flags in (`-t1`, `-t2`, `-t1 --handle-signals=no`)
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no $flags -e $code`; stderr))
+    end
+end
 end
 
 # The only pointer of an element is more than a batch of the array scan into it on 32-bit.
