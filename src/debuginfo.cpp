@@ -436,6 +436,8 @@ void JITDebugInfoRegistry::registerJITObject(
         uint64_t SectionAddr = Section->getAddress();
         StringRef secName = cantFail(Section->getName());
         uint64_t SectionLoadAddr = getLoadAddress(secName);
+        if (SectionLoadAddr == 0)
+            continue; // the linker dropped it, for example because nothing uses it
         Addr += SectionLoadAddr - SectionAddr;
         StringRef sName = cantFail(sym_iter.getName());
         uint64_t SectionSize = Section->getSize();
