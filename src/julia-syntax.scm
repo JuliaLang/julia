@@ -5133,7 +5133,7 @@ f(x) = yt(x)
                     (body (caddr e))
                     (endl (make-label))
                     (need-value (or value tail))
-                    (result-var (if need-value (new-mutable-var name) #f)))
+                    (result-var (if need-value (new-mutable-var) #f)))
                ;; Register the symbolic block to prevent mixing with @goto
                ;; Skip duplicate check for default-scope labels (loop-exit, loop-cont) which allow nesting
                (if (not (default-scope-label? name))
