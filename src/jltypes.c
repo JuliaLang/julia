@@ -60,12 +60,15 @@ static int free_typevars_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, voi
 
 // Is a field or union member of type `t` boxed, whatever is substituted for the typevars free
 // outside `env`? A name without `mayinlinealloc` is; so is a `Type{X}`, unless `X` may yet
-// become `Union{}`, whose class is stored as the `TypeofBottom` singleton.
+// become `Union{}`, whose class is stored as the `TypeofBottom` singleton; and a union with
+// such a member.
 static int layout_always_boxed(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
     t = normalize_typeofbottom_layout_alias(t);
     if (jl_is_datatype(t))
         return !((jl_datatype_t*)t)->name->mayinlinealloc;
+    if (jl_is_uniontype(t))
+        return layout_always_boxed(((jl_uniontype_t*)t)->a, env) || layout_always_boxed(((jl_uniontype_t*)t)->b, env);
     return jl_is_some_Type(t) && !free_typevars_walk(t, 0, env, NULL);
 }
 
@@ -118,11 +121,11 @@ static int union_members_may_coincide(jl_value_t *u, jl_typeenv_t *env) JL_NOTSA
 
 static int bottom_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
 
-// the type names whose declared supertypes `bottom_walk` is inside of
-typedef struct bottom_supers {
-    jl_typename_t *tn;
-    struct bottom_supers *prev;
-} bottom_supers_t;
+// Do all instantiations of the struct `tn` have the layout of its primary type?
+static int has_shared_layout(jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    return tn->layoutpending || ((jl_datatype_t*)jl_unwrap_unionall(tn->wrapper))->layout != NULL;
+}
 
 // is the bound `b` of a slot, over the `slots` before it as substituted, the type `t`?
 static int slot_bound_egal(jl_value_t *b, jl_typeenv_t *slots, jl_value_t *t) JL_NOTSAFEPOINT
@@ -134,9 +137,9 @@ static int slot_bound_egal(jl_value_t *b, jl_typeenv_t *slots, jl_value_t *t) JL
     return !jl_has_bound_typevars(b, slots) && jl_egal(b, t);
 }
 
-// Can substituting the typevars free outside `binders` turn `v` into `Union{}`? A free
-// typevar is safe in one place alone: directly in a parameter slot left unbounded, or
-// bounded exactly as the typevar is. Otherwise that could the layout of that field.
+// Can substituting the typevars free outside `binders` turn `v` into `Union{}`? (conservative) A
+// free typevar is safe in one place alone: directly in a parameter slot left unbounded, or
+// bounded exactly as the typevar is, if the size of the type does not depend on it.
 static int bottom_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
 {
     if (jl_is_typevar(v))
@@ -146,12 +149,22 @@ static int bottom_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx
     if (!jl_is_datatype(v) || jl_is_tuple_type(v))
         return 0; // walk its parts: a failure anywhere within makes the whole field `Union{}`
     jl_datatype_t *dt = (jl_datatype_t*)v;
-    jl_datatype_t *super = jl_typename_super(dt->name);
+    jl_typename_t *tn = dt->name;
+    jl_datatype_t *super = jl_typename_super(tn);
     if (super == NULL)
         return 1; // definition in progress
+    // the parameters of `GenericMemory` and `GenericMemoryRef` are also checked in other ways
+    // than by a bound (see `inst_datatype_inner`)
+    if ((tn == jl_genericmemory_typename || tn == jl_genericmemoryref_typename) &&
+        (free_typevars_walk(jl_tparam(dt, 0), 0, binders, NULL) || free_typevars_walk(jl_tparam(dt, 2), 0, binders, NULL)))
+        return 1;
+    // A type can also be too large. An array is not, whatever its elements are. Whether the size of an
+    // inline field or union member itself is fixed, `layout_uses_free_typevars` looks at next.
+    int fixedsize = tn->abstract || has_shared_layout(tn) || (pos == 0 && tn->mayinlinealloc) ||
+        (jl_is_array_type(dt) && !jl_is_typevar(jl_tparam1(dt)));
     // the bound of each slot, as `dt` has it, is the declared one over the parameters before it
     jl_typeenv_t *slots = NULL;
-    jl_value_t *w = dt->name->wrapper;
+    jl_value_t *w = tn->wrapper;
     size_t i, np = jl_nparams(dt);
     for (i = 0; i < np; i++, w = ((jl_unionall_t*)w)->body) {
         assert(jl_is_unionall(w)); // one typevar per parameter, but for `Tuple`
@@ -161,13 +174,20 @@ static int bottom_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx
         int ub_free = slot->ub == (jl_value_t*)jl_any_type;
         if (jl_is_typevar(p) && !typeenv_has(binders, (jl_tvar_t*)p)) {
             jl_tvar_t *tv = (jl_tvar_t*)p;
-            if (!(lb_free || slot_bound_egal(slot->lb, slots, tv->lb)) ||
+            if (!fixedsize || !(lb_free || slot_bound_egal(slot->lb, slots, tv->lb)) ||
                 !(ub_free || slot_bound_egal(slot->ub, slots, tv->ub)))
                 return 1;
         }
         else if (lb_free && ub_free ? bottom_walk(p, pos | JL_WALK_PARAM, binders, ctx) :
                                       free_typevars_walk(p, 0, binders, NULL)) {
             return 1;
+        }
+        else {
+            for (jl_typeenv_t *e = slots; e != NULL; e = e->prev) {
+                if ((jl_has_typevar(slot->lb, e->var) || jl_has_typevar(slot->ub, e->var)) &&
+                    free_typevars_walk(e->val, 0, binders, NULL))
+                    return 1; // the bound of `p` changes
+            }
         }
         jl_typeenv_t *e = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
         e->var = slot;
@@ -176,49 +196,76 @@ static int bottom_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx
         slots = e;
     }
     // Instantiation checks the supertype too, which may break a bound of its own: ask of the
-    // declared one, over the wrapper's typevars. A name met again within its own supertype adds
-    // nothing the outer walk does not already see.
-    for (bottom_supers_t *s = (bottom_supers_t*)ctx; s != NULL; s = s->prev) {
-        if (s->tn == dt->name)
-            return -1;
-    }
-    bottom_supers_t inner = { dt->name, (bottom_supers_t*)ctx };
-    return bottom_walk((jl_value_t*)super, 0, NULL, &inner) ? 1 : -1;
+    // declared one, over the wrapper's typevars. That is the same question for every type of this
+    // name, so asking it once is enough.
+    htable_t *supers = (htable_t*)ctx;
+    if (ptrhash_get(supers, tn) != HT_NOTFOUND)
+        return -1;
+    ptrhash_put(supers, tn, tn);
+    return bottom_walk((jl_value_t*)super, 0, NULL, supers) ? 1 : -1;
 }
 
 JL_TYPE_WALKER(bottom_walk, bottom_visit)
 
-static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, int unset) JL_CANSAFEPOINT;
-
-// Does a field in `types`, the fields of `dt`, have a layout that depends on the typevars
-// free outside `env`? A field that `new` may leave unset might hold no value (because it is
-// uninitialized or the unused arm of a union), so nothing stops its type from turning into
-// `Union{}` and yet the type still get created at runtime.
-static int fields_use_free_typevars(jl_datatype_t *dt, jl_svec_t *types, jl_typeenv_t *env, int unset) JL_CANSAFEPOINT
+static int may_become_bottom(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
-    size_t i, l = jl_svec_len(types), ninit = l - dt->name->n_uninitialized;
-    if (dt == (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper))
-        ninit = l, unset = 0;
+    htable_t supers; // the type names whose declared supertypes `bottom_walk` has looked at
+    htable_new(&supers, 0);
+    int r = bottom_walk(v, 0, env, &supers);
+    htable_free(&supers);
+    return r;
+}
+
+// What `layout_uses_free_typevars` assumes about a type that may turn into `Union{}`, which is
+// laid out unlike it
+typedef enum {
+    LAYOUT_SET, // it has not: the layout only has to be right where a value of the type is stored
+    LAYOUT_MAY_BE_UNSET, // it may have: the layout also has to be right where no value is stored
+    LAYOUT_IGNORE_BOTTOM, // leave this question out, at every level, and look for other dependencies
+} layout_mode_t;
+
+// The structs whose fields one question has followed, by `jl_egal`, for `LAYOUT_MAY_BE_UNSET` and
+// for the other modes: the fields of each only have to be looked at once. With `compute`, these
+// structs also get their layout. It is computed once for all that are `jl_egal`, since types with
+// free typevars can be equal without being the same object.
+typedef struct {
+    jl_genericmemory_t *unset;
+    jl_genericmemory_t *other;
+    int compute;
+} layout_seen_t;
+
+static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, layout_mode_t mode, layout_seen_t *seen) JL_CANSAFEPOINT;
+
+// Does the layout of a field in `types` depend on the typevars free outside `env`? For the
+// fields after the first `ninit`, this includes that their type may turn into `Union{}`, which
+// is stored as a pointer. The caller knows for which fields that matters. With `ignore_bottom`,
+// it matters for none.
+static int fields_use_free_typevars(jl_svec_t *types, size_t ninit, jl_typeenv_t *env, int ignore_bottom, layout_seen_t *seen) JL_CANSAFEPOINT
+{
+    size_t i, l = jl_svec_len(types);
     for (i = 0; i < l; i++) {
         jl_value_t *ft = jl_svecref(types, i);
-        int ft_unset = (unset || i >= ninit) && !layout_always_boxed(ft, env);
-        if (layout_uses_free_typevars(ft, env, ft_unset))
+        layout_mode_t mode = ignore_bottom ? LAYOUT_IGNORE_BOTTOM :
+            i >= ninit && !layout_always_boxed(ft, env) ? LAYOUT_MAY_BE_UNSET : LAYOUT_SET;
+        if (layout_uses_free_typevars(ft, env, mode, seen))
             return 1; // this might be inline-alloc, but we don't know the layout
     }
     return 0;
 }
 
 // Does the layout of a field or union member of type `v` depend on the typevars free outside
-// `env`? With `unset`, a live object may hold no value of `v` (a field `new` leaves unset, a
-// union member, a `Type{X}` parameter), so `v` may also turn into `Union{}`, laid out unlike it.
-static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, int unset) JL_CANSAFEPOINT
+// `env`? With `LAYOUT_MAY_BE_UNSET`, the layout is also used where no value of `v` exists, so `v`
+// may also turn into `Union{}`. That is so for a field that `new` leaves unset, a union member,
+// the parameter of a `Type{X}`, and every field of a struct in such a place. It is also so for any
+// field of a primary type, whose layout is also the one of instantiations without values.
+static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, layout_mode_t mode, layout_seen_t *seen) JL_CANSAFEPOINT
 {
     while (1) {
         if (jl_is_typevar(v))
             return !typeenv_has(env, (jl_tvar_t*)v);
         if (jl_is_typeapp(v))
             return 1;
-        if (unset && bottom_walk(v, 0, env, NULL))
+        if (mode == LAYOUT_MAY_BE_UNSET && may_become_bottom(v, env))
             return 1;
         // substituting into a `UnionAll` (as into its bounds) may fix its vars
         if (jl_is_unionall(v) && free_typevars_walk(v, 0, env, NULL))
@@ -237,14 +284,13 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, int unset
             if (dt->isconcretetype)
                 return 0;
             // A layout of its own presumes all fields of all subtypes must be set by `new` -- yet a type no value can have
-            // still has a layout, and a `Union` holding it (as under `unset`) can be sized by it.
-            jl_datatype_t *w = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
-            if (w->layout || (dt->layout && !unset) || layout_always_boxed(v, env))
+            // still has a layout, and a `Union` holding it (as under `LAYOUT_MAY_BE_UNSET`) can be sized by it.
+            if (has_shared_layout(dt->name) || (dt->layout && mode != LAYOUT_MAY_BE_UNSET) || layout_always_boxed(v, env))
                 return 0;
             if (dt->name == jl_namedtuple_typename) {
                 jl_value_t *names = jl_tparam0(dt);
                 jl_value_t *types = jl_tparam1(dt);
-                return layout_uses_free_typevars(names, env, unset) || layout_uses_free_typevars(types, env, unset);
+                return layout_uses_free_typevars(names, env, mode, seen) || layout_uses_free_typevars(types, env, mode, seen);
             }
             if (dt->name == jl_tuple_typename)
                 // conservative, since we don't want to inline an abstract tuple,
@@ -252,32 +298,51 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, int unset
                 // means we also won't be able to inline a tuple which is concrete
                 // except for the use of free type-vars
                 return 1;
-            jl_svec_t *types = jl_get_fieldtypes(dt);
-            JL_GC_PUSH1(&types);
-            int r = fields_use_free_typevars(dt, types, env, unset);
-            JL_GC_POP();
-            return r;
+            if (env != NULL || (mode == LAYOUT_IGNORE_BOTTOM && dt->name->layoutunlessbottom))
+                return 0; // (a `UnionAll` that `dt` is in has no free typevars, see above)
+            jl_genericmemory_t **followed = mode == LAYOUT_MAY_BE_UNSET ? &seen->unset : &seen->other;
+            jl_value_t *same = *followed == NULL ? NULL : jl_eqtable_get(*followed, v, NULL);
+            if (same != NULL) { // the answer was 0, else it would have ended the question
+                if (seen->compute && dt->layout == NULL)
+                    jl_copy_layout(dt, (jl_datatype_t*)same);
+                return 0;
+            }
+            jl_get_fieldtypes(dt);
+            jl_svec_t *types = dt->types;
+            if (types == NULL)
+                return 1; // not kept yet (see `compute_fieldtypes_`): `dt` can't get a layout now
+            size_t ninit = mode == LAYOUT_MAY_BE_UNSET ? 0 : jl_svec_len(types) - dt->name->n_uninitialized;
+            if (fields_use_free_typevars(types, ninit, env, mode == LAYOUT_IGNORE_BOTTOM, seen))
+                return 1;
+            if (seen->compute && dt->layout == NULL)
+                jl_compute_field_offsets(dt);
+            if (*followed == NULL)
+                *followed = jl_alloc_memory_any(32);
+            *followed = jl_eqtable_put(*followed, v, v, NULL);
+            return 0;
         }
         else if (jl_is_uniontype(v)) {
             if (union_members_may_coincide(v, env))
                 return 1;
-            unset = 1;
+            if (mode == LAYOUT_SET && !layout_always_boxed(v, env))
+                mode = LAYOUT_MAY_BE_UNSET;
             int i, n = jl_count_union_components(v);
             for (i = 0; i < n - 1; i++) {
-                if (layout_uses_free_typevars(jl_nth_union_component(v, i), env, unset))
+                if (layout_uses_free_typevars(jl_nth_union_component(v, i), env, mode, seen))
                     return 1;
             }
             v = jl_nth_union_component(v, n - 1);
         }
         else if (jl_is_intersecttype(v)) {
-            if (layout_uses_free_typevars(((jl_uniontype_t*)v)->a, env, unset))
+            if (layout_uses_free_typevars(((jl_uniontype_t*)v)->a, env, mode, seen))
                 return 1;
            v = ((jl_uniontype_t*)v)->b;
         }
         else if (jl_is_some_Type(v)) {
             if (layout_always_boxed(v, env))
                 return 0;
-            unset = 1;
+            if (mode == LAYOUT_SET)
+                mode = LAYOUT_MAY_BE_UNSET;
             v = jl_some_Type_T(v);
         }
         else if (jl_is_vararg(v)) {
@@ -285,7 +350,7 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, int unset
             if (!vm->T)
                 return 0;
             if (vm->N) {
-                if (layout_uses_free_typevars(vm->N, env, unset))
+                if (layout_uses_free_typevars(vm->N, env, mode, seen))
                     return 1;
             }
             v = vm->T;
@@ -457,6 +522,7 @@ JL_DLLEXPORT int jl_has_typevar_from_unionall(jl_value_t *t, jl_unionall_t *ua)
     return _jl_has_typevar_from_ua(t, ua, NULL);
 }
 
+// Can `dt` get a layout? The structs in its fields that have to be followed for this get theirs here.
 int jl_has_fixed_layout(jl_datatype_t *dt)
 {
     // A type with isconcretetype=1 but types=NULL is currently being instantiated
@@ -472,18 +538,66 @@ int jl_has_fixed_layout(jl_datatype_t *dt)
         return 1;
     if (dt->name->abstract)
         return 0;
-    if (dt->name == jl_namedtuple_typename) {
-        jl_value_t *names = jl_tparam0(dt);
-        jl_value_t *types = jl_tparam1(dt);
-        return !layout_uses_free_typevars(names, NULL, 0) && !layout_uses_free_typevars(types, NULL, 0);
-    }
     if (dt->name == jl_tuple_typename)
         return 0;
-    jl_get_fieldtypes(dt);
-    jl_svec_t *types = dt->types;
-    if (types == NULL)
-        return 0; // not kept yet (see `compute_fieldtypes_`): no layout can be computed from them
-    return !fields_use_free_typevars(dt, types, NULL, 0);
+    layout_seen_t seen = { NULL, NULL, 1 };
+    int fixed = 0;
+    JL_GC_PUSH2(&seen.unset, &seen.other);
+    if (dt->name == jl_namedtuple_typename) {
+        fixed = !layout_uses_free_typevars(jl_tparam0(dt), NULL, LAYOUT_SET, &seen) &&
+                !layout_uses_free_typevars(jl_tparam1(dt), NULL, LAYOUT_SET, &seen);
+    }
+    else if (has_shared_layout(dt->name)) {
+        fixed = 1;
+    }
+    else if (dt != (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper) || !jl_has_free_typevars((jl_value_t*)dt)) {
+        // No other type takes over the layout of a partial instantiation. So it only has to be right
+        // for instantiations with values, in which a field that `new` always sets is not `Union{}`.
+        // (Where a field of this type may hold no value, `LAYOUT_MAY_BE_UNSET` is asked for.)
+        jl_get_fieldtypes(dt);
+        jl_svec_t *types = dt->types; // NULL: not kept yet (see `compute_fieldtypes_`), no layout can be computed from them
+        fixed = types != NULL && !fields_use_free_typevars(types, jl_svec_len(types) - dt->name->n_uninitialized, NULL, 0, &seen);
+    } // else there is no shared layout, `jl_decide_shared_layouts` has decided that
+    JL_GC_POP();
+    return fixed;
+}
+
+// Decide for the new structs in `defs`, which one definition makes, on what their layouts depend.
+// This is done before the first of them is laid out, and never again, so that it doesn't depend on
+// what is asked first later. It doesn't depend on the order of `defs` either, unless that decides
+// which of them are stored inline (`mayinlinealloc`).
+void jl_decide_shared_layouts(jl_value_t **defs, size_t n)
+{
+    layout_seen_t seen = { NULL, NULL, 0 };
+    JL_GC_PUSH2(&seen.unset, &seen.other);
+    for (size_t i = 0; i < n; i++) {
+        jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(defs[i]);
+        assert(dt == (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper));
+        if (dt->types == NULL || !jl_has_free_typevars((jl_value_t*)dt))
+            continue;
+        seen.unset = seen.other = NULL;
+        // This follows the fields of the other `defs`, so it only saves time if one has its flag already
+        if (!fields_use_free_typevars(dt->types, 0, NULL, 1, &seen))
+            dt->name->layoutunlessbottom = dt->name->layoutpending = 1;
+    }
+    // All instantiations of a struct with a shared layout have it, also those without values, in
+    // which any field may be `Union{}`. Whether one can be may depend on the size of the structs
+    // themselves (behind a pointer), so assume that all of them share, until none is found that can't.
+    int changed;
+    do {
+        changed = 0;
+        for (size_t i = 0; i < n; i++) {
+            jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(defs[i]);
+            if (!dt->name->layoutpending)
+                continue;
+            seen.unset = seen.other = NULL;
+            if (fields_use_free_typevars(dt->types, 0, NULL, 0, &seen)) {
+                dt->name->layoutpending = 0;
+                changed = 1;
+            }
+        }
+    } while (changed && n > 1);
+    JL_GC_POP();
 }
 
 int jl_type_mappable_to_c(jl_value_t *ty)
@@ -2004,6 +2118,7 @@ static void region_init(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
 {
     r->list = jl_typecache_region_list;
     r->dirty = REGION_NONE;
+    r->complete = 0;
     r->index = NULL;
     r->indexsz = r->nindexed = r->indexgen = 0;
     arraylist_new(&r->lows, 0);
@@ -4121,19 +4236,22 @@ static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable,
 // The result is not always kept (in `st` or in the region): the caller roots it
 static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st, void *stack, int cacheable) JL_CANSAFEPOINT
 {
-    jl_value_t *held = region_pending_write(typecache_region_held(), st, 1);
+    jl_deferred_typecache_t *region = typecache_region_held();
+    // Then what these field types depend on is complete. They may be kept, although they mention the
+    // typegroup, since then `st` does too: nobody else has it before the typegroup is published.
+    int complete = region != NULL && region->complete && region->frames.len == 0;
+    jl_value_t *held = region_pending_write(region, st, 1);
     if (held != NULL)
-        return (jl_svec_t*)held;
+        return complete ? jl_publish_fieldtypes(st, (jl_svec_t*)held) : (jl_svec_t*)held;
     int failed = 0;
     jl_svec_t *types = inst_fieldtypes(st, stack, cacheable, &failed);
-    jl_deferred_typecache_t *region = typecache_region_held();
     // a field that failed in a region that is still building types may have
     // failed on its state (such as a supertype still being computed): it is not
     // kept, and the next query computes it again
-    if (failed && region != NULL && !region_clean(region))
+    if (failed && region != NULL && !region_clean(region) && !complete)
         return types;
     JL_GC_PUSH1(&types);
-    if (!region_hold_write(region, st, (jl_value_t*)types))
+    if (complete || !region_hold_write(region, st, (jl_value_t*)types))
         types = jl_publish_fieldtypes(st, types);
     JL_GC_POP();
     return types;
@@ -4446,7 +4564,7 @@ void jl_init_types(void) JL_GC_DISABLED
                                                     "names", "atomicfields", "constfields",
                                                     "wrapper", "Typeofwrapper", "cache", "linearcache",
                                                     "partial", "hash", "max_args", "n_uninitialized",
-                                                    "flags", // "abstract", "mutable", "mayinlinealloc", "hiddenfields",
+                                                    "flags", // "abstract", "mutable", "mayinlinealloc", "hiddenfields", "layoutunlessbottom", "layoutpending",
                                                     "max_methods", "constprop_heuristic",
                                                     "concrete_only");
     const static uint32_t typename_constfields[1]  = { 0b000110100001001011 }; // TODO: put back atomicfields and constfields in this list

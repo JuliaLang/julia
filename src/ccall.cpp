@@ -1264,6 +1264,12 @@ static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, boo
         Value *runtime_dt = runtime_apply_type_env(ctx, rt);
         // TODO: skip this check if rt is not a Tuple
         emit_concretecheck(ctx, runtime_dt, "ccall: return type must be a concrete DataType");
+        if (((jl_datatype_t*)jl_unwrap_unionall(((jl_datatype_t*)rt)->name->wrapper))->layout == NULL) {
+            // a field type that turned into `Union{}` is stored as a reference, although there is none in `rt`
+            Value *npointers = emit_datatype_npointers(ctx, runtime_dt);
+            error_unless(ctx, ctx.builder.CreateICmpEQ(npointers, ConstantInt::get(npointers->getType(), 0)),
+                         "ccall: return type struct fields cannot contain a reference");
+        }
         Value *strct = box_ccall_result(ctx, result, runtime_dt, rt);
         return mark_julia_type(ctx, strct, true, rt); // TODO: jl_rewrap_unionall(rt, unionall)
     }
@@ -1602,6 +1608,9 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
             rt = jl_instantiate_type_in_env(rt, unionall_env, jl_svec_data(sparam_vals));
             // `rt` is gc-rooted by the caller
             static_rt = true;
+            // a field type that turned into `Union{}` is stored as a reference, although there is none in `lrt`
+            if (jl_is_concrete_type(rt) && ((jl_datatype_t*)rt)->layout->npointers != 0)
+                return "return type struct fields cannot contain a reference";
         }
     }
 

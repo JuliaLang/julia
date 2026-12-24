@@ -1744,6 +1744,17 @@ static Value *emit_datatype_size(jl_codectx_t &ctx, Value *dt, bool add_isunion=
     return Size;
 }
 
+static Value *emit_datatype_npointers(jl_codectx_t &ctx, Value *dt)
+{
+    jl_aliasinfo_t ai = ctx.alias().constant;
+    Value *Ptr = emit_ptrgep(ctx, decay_derived(ctx, dt), offsetof(jl_datatype_t, layout));
+    Ptr = ai.decorateInst(ctx.builder.CreateAlignedLoad(getPointerTy(ctx.builder.getContext()), Ptr, Align(sizeof(int32_t*))));
+    Ptr = emit_ptrgep(ctx, Ptr, offsetof(jl_datatype_layout_t, npointers));
+    Value *npointers = ai.decorateInst(ctx.builder.CreateAlignedLoad(getInt32Ty(ctx.builder.getContext()), Ptr, Align(sizeof(int32_t))));
+    setName(ctx.emission_context, npointers, "datatype_npointers");
+    return npointers;
+}
+
 static Value *emit_datatype_isprimitivetype(jl_codectx_t &ctx, Value *typ)
 {
     Value *isprimitive;
