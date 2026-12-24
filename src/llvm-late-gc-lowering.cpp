@@ -936,7 +936,8 @@ static bool isLoadFromConstGV(LoadInst *LI, bool &task_local, PhiSet *seen)
     auto load_base = LI->getPointerOperand()->stripInBoundsOffsets();
     assert(load_base); // Static analyzer
     auto gv = dyn_cast<GlobalVariable>(load_base);
-    if (isLoadFromRootedRegion(LI)) {
+    // A load from a constant argument may have lost its `!invariant.load` when hoisted
+    if (isLoadFromRootedRegion(LI) || isConstantArgument(load_base)) {
         if (gv)
             return true;
         return isLoadFromConstGV(load_base, task_local, seen);
@@ -2004,7 +2005,7 @@ CallInst *LateLowerGCFrame::EmitGCAllocBytes(IRBuilder<> &builder, CallInst *CI,
         // Restore the alignment of a type loaded from a constant global, which LLVM may have
         // dropped. Other loads may not produce a type on paths that don't reach here.
         bool task_local = false;
-        if (isLoadFromConstGV(LI, task_local) && getLoadValueAlign(LI) < 16) {
+        if (isLoadFromConstGV(LI, task_local) && !task_local && getLoadValueAlign(LI) < 16) {
             Type *T_int64 = Type::getInt64Ty(LI->getContext());
             auto op = ConstantAsMetadata::get(ConstantInt::get(T_int64, 16));
             LI->setMetadata(LLVMContext::MD_align, MDNode::get(LI->getContext(), { op }));

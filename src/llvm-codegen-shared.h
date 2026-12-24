@@ -258,6 +258,14 @@ static inline bool isLoadFromRootedRegion(llvm::LoadInst *LI)
     return found;
 }
 
+// Codegen passes arguments by pointer as `noalias readonly`: constant memory, which the
+// caller roots for the whole call.
+static inline bool isConstantArgument(const llvm::Value *V)
+{
+    auto arg = llvm::dyn_cast<llvm::Argument>(V);
+    return arg && arg->hasNoAliasAttr() && arg->onlyReadsMemory();
+}
+
 // A call-only helper is a local llvmcall body or alwaysinline function.
 // Every use must be a direct call. Only llvmcall bodies may have noinline calls.
 static inline bool isCallOnlyHelper(const llvm::Function &F)

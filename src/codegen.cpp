@@ -1967,6 +1967,9 @@ private:
     Value *ptr = nullptr;
     size_t count = 0;
     jl_aliasinfo_t ai;
+    // The type of the split value, if known, and the index of its first root here
+    jl_datatype_t *typ = nullptr;
+    size_t first = 0;
 
 public:
     // Default constructor - empty roots
@@ -1980,8 +1983,8 @@ public:
     explicit jl_gc_roots_t(SmallVector<Value*,0> &&values) : roots(std::move(values)) {}
 
     // Constructor for lazy loading
-    jl_gc_roots_t(Value *ptr, size_t count, const jl_aliasinfo_t &ai)
-        : ptr(ptr), count(count), ai(ai) {}
+    jl_gc_roots_t(Value *ptr, size_t count, const jl_aliasinfo_t &ai, jl_datatype_t *typ, size_t first=0)
+        : ptr(ptr), count(count), ai(ai), typ(typ), first(first) {}
 
     // Copy constructor
     jl_gc_roots_t(const jl_gc_roots_t &other) = default;
@@ -2002,10 +2005,10 @@ public:
     bool empty() const { return size() == 0; }
 
     // Get a pointer to roots (gcframe region)
-    Value *get_ptr(jl_codectx_t &ctx) const;
+    Value *get_ptr(jl_codectx_t &ctx) const JL_CANSAFEPOINT;
 
     // Get a single root at index i, loading lazily if needed
-    Value *get(jl_codectx_t &ctx, size_t i) const;
+    Value *get(jl_codectx_t &ctx, size_t i) const JL_CANSAFEPOINT;
 
     // Truncate to n roots
     void truncate(size_t n) {
@@ -2019,7 +2022,7 @@ public:
 
     // Extract roots from [first, first+numel), lazily
     jl_gc_roots_t slice(jl_codectx_t &ctx, size_t first, size_t numel) const;
-    jl_gc_roots_t slice(jl_codectx_t &ctx, Value *first, size_t numel) const;
+    jl_gc_roots_t slice(jl_codectx_t &ctx, Value *first, size_t numel) const JL_CANSAFEPOINT;
 };
 }  // anonymous namespace
 
@@ -2944,6 +2947,9 @@ static inline jl_cgval_t update_julia_type(jl_codectx_t &ctx, const jl_cgval_t &
     return jl_cgval_t(v, typ, NULL);
 }
 
+static jl_value_t *split_root_type(jl_datatype_t *typ, size_t i) JL_CANSAFEPOINT;
+static inline Instruction *maybe_mark_load_dereferenceable(Instruction *LI, bool can_be_null, jl_value_t *jt) JL_CANSAFEPOINT;
+
 Value *jl_gc_roots_t::get(jl_codectx_t &ctx, size_t i) const
 {
     if (ptr) {
@@ -2951,6 +2957,9 @@ Value *jl_gc_roots_t::get(jl_codectx_t &ctx, size_t i) const
         Type *T_prjlvalue = ctx.types().T_prjlvalue;
         LoadInst *load = ctx.builder.CreateAlignedLoad(T_prjlvalue, emit_ptrgep(ctx, ptr, i * sizeof(jl_value_t*)), Align(sizeof(void*)));
         ai.decorateInst(load);
+        // A type whose pointers may be undefined is not stored inline, and so never split
+        if (typ)
+            maybe_mark_load_dereferenceable(load, /*can_be_null*/false, split_root_type(typ, first + i));
         return load;
     }
     return roots[i];
@@ -2973,7 +2982,7 @@ jl_gc_roots_t jl_gc_roots_t::slice(jl_codectx_t &ctx, size_t first, size_t numel
     if (numel == 0)
         return jl_gc_roots_t();
     else if (ptr)
-        return jl_gc_roots_t(emit_ptrgep(ctx, ptr, first * sizeof(void*)), numel, ai);
+        return jl_gc_roots_t(emit_ptrgep(ctx, ptr, first * sizeof(void*)), numel, ai, typ, this->first + first);
     else
         return jl_gc_roots_t(ArrayRef(roots).slice(first, numel));
 }
@@ -2984,7 +2993,7 @@ jl_gc_roots_t jl_gc_roots_t::slice(jl_codectx_t &ctx, Value *first, size_t numel
     // selecting roots with a runtime index requires them to be in memory
     Value *base = get_ptr(ctx);
     Value *slot = ctx.builder.CreateInBoundsGEP(ctx.types().T_prjlvalue, base, first);
-    return jl_gc_roots_t(slot, numel, ptr ? ai : ctx.alias().gcframe);
+    return jl_gc_roots_t(slot, numel, ptr ? ai : ctx.alias().gcframe, /*typ*/nullptr);
 }
 
 // --- allocating local variables ---
@@ -6405,7 +6414,7 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
                                      jlretty,
                                      NULL,
                                      sret_aliasinfo(ctx, jlretty, returninfo.all_roots),
-                                     make_lazy_gc_roots(return_roots, returninfo.return_roots, ctx.alias().gcframe));
+                                     make_lazy_gc_roots(return_roots, returninfo.return_roots, ctx.alias().gcframe, (jl_datatype_t*)jlretty));
             break;
         case jl_returninfo_t::Union: {
             Value *box = ctx.builder.CreateExtractValue(call, 0);
@@ -6419,7 +6428,7 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
                                      jlretty,
                                      tindex,
                                      sret_aliasinfo(ctx, jlretty, returninfo.all_roots),
-                                     make_lazy_gc_roots(return_roots, returninfo.return_roots, ctx.alias().gcframe));
+                                     make_lazy_gc_roots(return_roots, returninfo.return_roots, ctx.alias().gcframe, /*typ*/nullptr));
             retval.Vboxed = box;
             break;
         }
@@ -8258,7 +8267,7 @@ static void emit_specsig_to_specsig(
                 auto tracked = CountTrackedPointers(et);
                 jl_gc_roots_t roots;
                 if (tracked.count && !tracked.all) {
-                    roots = make_lazy_gc_roots(&*AI, tracked.count, ctx.alias().constant);
+                    roots = make_lazy_gc_roots(&*AI, tracked.count, ctx.alias().constant, (jl_datatype_t*)jt);
                     ++AI;
                 }
                 myargs[i] = mark_julia_slot(arg_v, jt, NULL, ctx.alias().constant, std::move(roots));
@@ -9350,6 +9359,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         if (et == nullptr || et->isAggregateType()) { // aggregate types are passed by pointer
             addNoCaptureAttr(param);
             param.addAttribute(Attribute::ReadOnly);
+            param.addAttribute(Attribute::NoAlias); // nothing writes to it during the call
             ty = PointerType::get(M->getContext(), AddressSpace::Derived);
         }
         else if (isboxed && jl_may_be_immutable_datatype(jt) && !jl_is_abstracttype(jt)) {
@@ -10166,7 +10176,7 @@ static jl_llvm_functions_t
             auto tracked = CountTrackedPointers(llvmArgType);
             if (tracked.count && !tracked.all) {
                 Argument *RootArg = &*AI;
-                roots = make_lazy_gc_roots(RootArg, tracked.count, ctx.alias().constant);
+                roots = make_lazy_gc_roots(RootArg, tracked.count, ctx.alias().constant, (jl_datatype_t*)argType);
                 AttrBuilder param(ctx.builder.getContext(), f->getAttributes().getParamAttrs(Arg->getArgNo()));
                 param.addAttribute(Attribute::NonNull);
                 param.addAttribute(Attribute::NoUndef);

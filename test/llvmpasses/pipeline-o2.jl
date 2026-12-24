@@ -347,3 +347,44 @@ emit(fill_fresh_similar, Array{Float32, 3})
 emit(sum_if_egal, Vector{Int64}, Any, Any)
 emit(small_column_copy, Matrix{Float64}, Matrix{Float64})
 emit(reversed_range_copy, DimsArray{Float64,1}, DimsArray{Float64,1})
+
+# COM: An immutable array wrapping a `Memory` next to its dimensions, like `DimsArray`
+# COM: above, is passed as separate bits and roots. The loads of its GC pointers must be
+# COM: marked dereferenceable, and remain so when hoisted, or loops which use the array
+# COM: only conditionally, or whose bounds checks LLVM must prove redundant, are not
+# COM: vectorized.
+
+# UNOPT-LABEL: @julia_split_roots_conditional
+# UNOPT: load ptr addrspace(10), ptr %.roots.a, {{.*}}!nonnull {{.*}}!dereferenceable
+# ALL-LABEL: @julia_split_roots_conditional
+# ALL: vector.body
+function split_roots_conditional(a, b, c)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a)); checkbounds(c, 1:length(a))
+    @inbounds for i in 1:length(a)
+        if b[i] > 0
+            a[i] += b[i] * c[i]
+        end
+    end
+end
+
+# ALL-LABEL: @julia_split_roots_offset
+# ALL: vector.body
+function split_roots_offset(a, b, k)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a)-k)
+    for i in 1:length(a)-k
+        a[i] = a[i+k] + b[i]
+    end
+end
+
+# ALL-LABEL: @julia_split_roots_linear
+# ALL: vector.body
+function split_roots_linear(a, b)
+    checkbounds(a, 1:length(a)); checkbounds(b, 1:length(a))
+    for i in 1:length(a)
+        a[i] = b[i] + 1
+    end
+end
+
+emit(split_roots_conditional, DimsArray{Float64,1}, DimsArray{Float64,1}, DimsArray{Float64,1})
+emit(split_roots_offset, DimsArray{Float64,1}, DimsArray{Float64,1}, Int)
+emit(split_roots_linear, DimsArray{Float64,2}, DimsArray{Float64,2})
