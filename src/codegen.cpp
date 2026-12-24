@@ -39,6 +39,7 @@
 #include <llvm/DebugInfo/DIContext.h>
 #include "llvm/IR/DebugInfoMetadata.h"
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/AutoUpgrade.h>
@@ -46,6 +47,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Analysis/InstructionSimplify.h>
+#include <llvm/Analysis/ValueTracking.h>
 
 // support
 #include <llvm/ADT/BitmaskEnum.h>
@@ -2266,6 +2268,7 @@ public:
     std::map<int, SmallVector<int, 0>> phic_slots_for_catch; // catch_dest (1-based) -> PhiC statement indices
     std::map<int, std::pair<Value*, Value*> > scope_restore;
     std::map<jl_value_t*, AllocaInst*> eh_buffers;
+    SmallVector<std::pair<CallInst*, BasicBlock*>, 0> eh_setjmps; // setjmp of each handler, and where its second return goes
     SmallVector<jl_cgval_t, 0> SAvalues;
     SmallVector<std::tuple<jl_cgval_t, BasicBlock *, AllocaInst *, PHINode *, SmallVector<PHINode*,0>, jl_value_t *>, 0> PhiNodes;
     SmallVector<bool, 0> ssavalue_assigned;
@@ -9542,6 +9545,126 @@ static DIFile *get_difile(jl_codectx_t &ctx, DIBuilder &dbuilder, StringRef file
     return dbuilder.createFile(file, ".");
 }
 
+// An exception in the body of a `try` carries every write made there to the handler, but LLVM
+// sees no edge from the call that throws to the second return of `setjmp`. While it can prove
+// that nobody else knows an object allocated in this function, it therefore deletes such a
+// write, moves it down past the call, or splits the object into registers. To prevent that, let
+// everything that is live into a handler escape at the handler's `setjmp`: a call captures and
+// may access the operands of an operand bundle that LLVM does not know. (Except for arguments:
+// the caller has them too, so LLVM assumes anyway that a call may access them.)
+//
+// Naming a pointer that already escaped (a loaded value) can cost a slot in the GC frame, but
+// the optimizer may yet find out that it is one of our objects, so do not try to tell them
+// apart. An object that is only reachable through another one escapes with it, and what is live
+// through a PhiC node was stored by a volatile store, which is an escape too. The GC pointers
+// of a tuple that is indexed by a variable are in a stack slot, and are loaded only where they
+// are used. So name such a slot, too: what was stored in it escapes with it.
+//
+// LateLowerGCFrame drops the bundle. By then, an object that the handler uses has a root in the
+// GC frame, because it is live at a call that returns twice, and is captured there.
+static void escape_live_into_handlers(jl_codectx_t &ctx)
+{
+    SmallVector<SmallSetVector<Value*, 8>, 0> escapes(ctx.eh_setjmps.size());
+    auto has_gc_pointer = [](Value *V) {
+        if (isa<Constant>(V))
+            return false;
+        if (CountTrackedPointers(V->getType()).count != 0)
+            return true;
+        auto *slot = V->getType()->isPointerTy() ?
+            dyn_cast<AllocaInst>(getUnderlyingObject(V, /*MaxLookup*/0)) : nullptr;
+        return slot && CountTrackedPointers(slot->getAllocatedType()).count != 0;
+    };
+    DominatorTree DT(*ctx.f);
+    // `emit_static_roots` and `value_to_pointer` fill a slot with null in the entry block.
+    auto is_null_init = [&](Instruction *I) {
+        if (I->getParent() != &ctx.f->getEntryBlock())
+            return false;
+        auto stores_null = [](User *U) {
+            auto *SI = dyn_cast<StoreInst>(U);
+            return SI && isa<ConstantPointerNull>(SI->getValueOperand());
+        };
+        return isa<MemSetInst>(I) || stores_null(I) ||
+            (isa<GetElementPtrInst>(I) && all_of(I->users(), stores_null));
+    };
+    // The block from which on `I` is needed. A stack slot is allocated in the entry block, but
+    // filled by the statement that computes its value, and only read after that statement. So
+    // what it holds at the start of the nearest common dominator of its users is never read,
+    // even if that block is in a loop: the statement fills the slot again first. Only the slot of
+    // a variable or a PhiC node can be read without that, but then it is volatile (see
+    // `mark_volatile_vars`), and what is stored there escapes anyway.
+    auto def_block = [&](Instruction *I) -> BasicBlock* {
+        if (!isa<AllocaInst>(I))
+            return I->getParent();
+        BasicBlock *def = nullptr;
+        for (User *U : I->users()) {
+            auto *user = cast<Instruction>(U);
+            BasicBlock *BB = user->getParent();
+            if (user->isLifetimeStartOrEnd() || is_null_init(user) || !DT.isReachableFromEntry(BB))
+                continue;
+            def = def ? DT.findNearestCommonDominator(def, BB) : BB;
+        }
+        return def ? def : I->getParent();
+    };
+    SmallVector<CallInst*, 0> preserves;
+    SmallPtrSet<BasicBlock*, 32> live_in;
+    SmallVector<BasicBlock*, 32> worklist;
+    for (BasicBlock &BB : *ctx.f) {
+        for (Instruction &I : BB) {
+            if (I.getType()->isTokenTy())
+                preserves.push_back(cast<CallInst>(&I));
+            if (!has_gc_pointer(&I))
+                continue;
+            // Find the blocks that `I` is live into, going backwards from its uses.
+            live_in.clear();
+            BasicBlock *def = def_block(&I);
+            for (Use &U : I.uses()) {
+                auto *user = cast<Instruction>(U.getUser());
+                auto *phi = dyn_cast<PHINode>(user);
+                worklist.push_back(phi ? phi->getIncomingBlock(U) : user->getParent());
+            }
+            while (!worklist.empty()) {
+                BasicBlock *live = worklist.pop_back_val();
+                if (live != def && live_in.insert(live).second)
+                    append_range(worklist, predecessors(live));
+            }
+            if (live_in.empty())
+                continue;
+            for (size_t i = 0; i < escapes.size(); i++) {
+                if (live_in.contains(ctx.eh_setjmps[i].second))
+                    escapes[i].insert(&I);
+            }
+        }
+    }
+    // Between a `gc_preserve_begin` and its ends, objects can be used through raw pointers.
+    // As in AllocOpt and LateLowerGCFrame, it holds wherever it dominates and no end does:
+    // there need not be any end, for instance if the preserved code returns.
+    if (!preserves.empty()) {
+        for (CallInst *begin : preserves) {
+            for (size_t i = 0; i < escapes.size(); i++) {
+                CallInst *sj = ctx.eh_setjmps[i].first;
+                if (!DT.dominates(begin, sj) ||
+                        any_of(begin->users(), [&](User *end) { return DT.dominates(cast<Instruction>(end), sj); }))
+                    continue;
+                for (Value *arg : begin->args()) {
+                    if (has_gc_pointer(arg))
+                        escapes[i].insert(arg);
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < escapes.size(); i++) {
+        if (escapes[i].empty())
+            continue;
+        CallInst *sj = ctx.eh_setjmps[i].first;
+        OperandBundleDef bundle("julia.live_into_handler", escapes[i].getArrayRef());
+        CallInst *newsj = CallInst::Create(sj, bundle, sj->getIterator());
+        newsj->copyMetadata(*sj);
+        newsj->takeName(sj);
+        sj->replaceAllUsesWith(newsj);
+        sj->eraseFromParent();
+    }
+}
+
 // Compile to LLVM IR, using a specialized signature if applicable.
 static jl_llvm_functions_t
     emit_function(
@@ -10940,6 +11063,7 @@ static jl_llvm_functions_t
                 workstack.push_back(lname - 1);
                 come_from_bb[cursor + 1] = ctx.builder.GetInsertBlock();
                 ctx.builder.CreateCondBr(isz, tryblk, catchpop);
+                ctx.eh_setjmps.push_back({sj, catchpop});
                 ctx.builder.SetInsertPoint(catchpop);
                 {
                     ctx.builder.CreateCall(prepare_call(jlleave_func), {get_current_task(ctx), ConstantInt::get(getInt32Ty(ctx.builder.getContext()), 1)});
@@ -11300,6 +11424,9 @@ static jl_llvm_functions_t
         ctx.topalloca->eraseFromParent();
         ctx.topalloca = nullptr;
     }
+
+    if (!ctx.eh_setjmps.empty())
+        escape_live_into_handlers(ctx);
 
     JL_GC_POP();
     return declarations;
