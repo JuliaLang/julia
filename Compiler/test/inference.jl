@@ -6608,6 +6608,36 @@ end == Val{true}
     Val(isdefined(StrictUndefXY1(42,nothing), :y))
 end == Val{true}
 
+# a field that isn't stored inline can be undefined, even if its type contains no references
+struct StrictUndefSelfRef{N} # not stored inline since it refers to itself
+    x::Int
+    y::NTuple{N,StrictUndefSelfRef{0}}
+end
+struct StrictUndefBoxed{Y}
+    x
+    y::Y
+    StrictUndefBoxed{Y}(x) where Y = new{Y}(x)
+end
+isdefined_strict_undef(::Type{Y}, x) where Y = Val(isdefined(StrictUndefBoxed{Y}(x), :y))
+getfield_strict_undef(::Type{Y}, x) where Y = StrictUndefBoxed{Y}(x).y
+for Y in (Base.RefValue{Int}, BigInt, StrictUndefSelfRef{0})
+    @test Base.datatype_pointerfree(Y) && !Base.allocatedinline(Y)
+    @test Base.infer_return_type(isdefined_strict_undef, (Type{Y},Int)) >: Val{false}
+    @test !Compiler.is_nothrow(Base.infer_effects(getfield_strict_undef, (Type{Y},Int)))
+    @test isdefined_strict_undef(Y, 42) === Val(false)
+    @test (try; getfield_strict_undef(Y, 42); catch; :caught; end) === :caught
+end
+mutable struct StrictUndefLazy
+    const f
+    value::BigInt
+    StrictUndefLazy(f) = new(f)
+end
+function make_strict_undef_lazy(f)
+    l = StrictUndefLazy(f)
+    return isdefined(l, :value) ? l.value : (l.value = f())
+end
+@test make_strict_undef_lazy(() -> big(42)) == 42
+
 mutable struct StrictUndefXY2{X,Y}
     const x::X
     y::Y
