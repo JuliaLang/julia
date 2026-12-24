@@ -2664,6 +2664,8 @@ static jl_tvar_t *find_typegroup_ref(jl_value_t *t, htable_t *subst_map) JL_NOTS
             return found;
         return vm->N ? find_typegroup_ref(vm->N, subst_map) : NULL;
     }
+    if (jl_is_some_Type(t))
+        return find_typegroup_ref(jl_some_Type_T(t), subst_map);
     if (jl_is_datatype(t)) {
         jl_svec_t *params = ((jl_datatype_t*)t)->parameters;
         size_t n = jl_svec_len(params);
@@ -2784,6 +2786,17 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
             return t;
         }
         jl_value_t *result = (jl_value_t*)jl_wrap_vararg(T, N, 1, 0);
+        JL_GC_POP();
+        return result;
+    }
+
+    // Type or TypeEgal -> resolve the parameter if needed
+    if (jl_is_some_Type(t)) {
+        jl_value_t *T = resolve_type_refs(jl_some_Type_T(t), subst_map);
+        if (T == jl_some_Type_T(t))
+            return t;
+        JL_GC_PUSH1(&T);
+        jl_value_t *result = jl_is_typeegal(t) ? jl_wrap_TypeEgal(T) : (jl_value_t*)jl_wrap_Type(T);
         JL_GC_POP();
         return result;
     }

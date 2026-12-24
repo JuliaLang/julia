@@ -610,6 +610,16 @@ using Test
         @test_throws TypeError @eval struct TG_BadParam{T}; x::Tuple{TG_BadParam{T}, "a"}; end
     end
 
+    @testset "references inside of `Type`" begin
+        struct TG_TypeSelf
+            a::Type{TG_TypeSelf}
+            b::Core.TypeEgal{Vector{TG_TypeSelf}}
+        end
+        @test fieldtypes(TG_TypeSelf) ===
+            (Type{TG_TypeSelf}, Core.TypeEgal{Vector{TG_TypeSelf}})
+        @test_throws "bound of T references TG_TypeBound" @eval struct TG_TypeBound{T<:Type{TG_TypeBound}} end
+    end
+
     @testset "TypeApp reflection" begin
         ta = Core.TypeApp(Vector, Int)
         @test ta isa Core.TypeApp
