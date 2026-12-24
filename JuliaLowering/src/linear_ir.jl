@@ -26,7 +26,7 @@ struct JumpTarget
     label::SyntaxTree
     handler_token_stack::Vector{SyntaxTree}
     catch_token_stack::Vector{SyntaxTree}
-    result_var::Union{SyntaxTree, Nothing}  # for symbolicblock valued breaks
+    result_var::Union{SyntaxTree, Nothing}  # variable for the value of a symbolicblock, if that is used
 end
 
 function JumpTarget(label::SyntaxTree, ctx, result_var=nothing)
@@ -323,14 +323,24 @@ function emit_break(ctx, ex)
             end
         end
     end
-    # Handle valued break (break name val)
+    # The value of the block is that of the break (break name val), or `nothing`
     if numchildren(ex) >= 2
         if isnothing(target.result_var)
             throw(LoweringError(ex, "break with value not allowed for label `$(nk.name)`"))
         end
         val = compile(ctx, ex[2], true, false)
         emit_assignment(ctx, ex, target.result_var, val)
+    elseif !isnothing(target.result_var)
+        emit_assignment(ctx, ex, target.result_var, nothing_(ctx, ex))
     end
+    emit_break_jump(ctx, ex, target)
+end
+
+# The jump of a `break`, after `emit_break` has assigned the value.  If it leaves a
+# `try` with a `finally` block, it goes there first, and `compile_try` calls this
+# again after that code.  The `break` recorded for that has no value, so `emit_break`
+# would replace the value by `nothing` there.
+function emit_break_jump(ctx, ex, target)
     if (!isempty(ctx.finally_handlers) && length(target.handler_token_stack) <
         length(last(ctx.finally_handlers).target.handler_token_stack))
         enter_finally_block(ctx, ex, :break, @ast ctx ex [:break ex[1]])
@@ -667,7 +677,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             if on_exit === :return
                 emit_return(ctx, value)
             elseif on_exit === :break
-                emit_break(ctx, value)
+                emit_break_jump(ctx, value, ctx.break_targets[NameKey(value[1])])
             else
                 @jl_assert false finally_block
             end

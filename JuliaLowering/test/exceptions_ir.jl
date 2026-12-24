@@ -264,31 +264,32 @@ while true
     end
 end
 #---------------------
-1   (gotoifnot true label₁₉)
-2   (enter label₁₀)
+1   (gotoifnot true label₂₀)
+2   (enter label₁₁)
 3   (= slot₂/ -1)
 4   TestMod.a
-5   (= slot₂/ 1)
-6   (leave %₂)
-7   (goto label₁₄)
-8   (leave %₂)
-9   (goto label₁₄)
-10  TestMod.b
-11  (call top.rethrow)
-12  (pop_exception %₂)
-13  (return core.nothing)
-14  TestMod.b
-15  (call core.=== slot₂/ 1)
-16  (gotoifnot %₁₅ label₁₈)
-17  (goto label₂₀)
-18  (goto label₁)
-19  (= slot₁/ core.nothing)
-20  (isdefined slot₁/)
-21  (gotoifnot %₂₀ label₂₃)
-22  (goto label₂₄)
-23  (= slot₁/ core.nothing)
-24  slot₁/
-25  (return %₂₄)
+5   (= slot₁/ core.nothing)
+6   (= slot₂/ 1)
+7   (leave %₂)
+8   (goto label₁₅)
+9   (leave %₂)
+10  (goto label₁₅)
+11  TestMod.b
+12  (call top.rethrow)
+13  (pop_exception %₂)
+14  (return core.nothing)
+15  TestMod.b
+16  (call core.=== slot₂/ 1)
+17  (gotoifnot %₁₆ label₁₉)
+18  (goto label₂₁)
+19  (goto label₁)
+20  (= slot₁/ core.nothing)
+21  (isdefined slot₁/)
+22  (gotoifnot %₂₁ label₂₄)
+23  (goto label₂₅)
+24  (= slot₁/ core.nothing)
+25  slot₁/
+26  (return %₂₅)
 
 ########################################
 # try/catch/finally

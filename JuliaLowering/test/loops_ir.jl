@@ -51,20 +51,21 @@ while cond
 end
 #---------------------
 1   TestMod.cond
-2   (gotoifnot %₁ label₉)
+2   (gotoifnot %₁ label₁₀)
 3   TestMod.body1
-4   (goto label₁₀)
-5   TestMod.body2
-6   (goto label₈)
-7   TestMod.body3
-8   (goto label₁)
-9   (= slot₁/ core.nothing)
-10  (isdefined slot₁/)
-11  (gotoifnot %₁₀ label₁₃)
-12  (goto label₁₄)
-13  (= slot₁/ core.nothing)
-14  slot₁/
-15  (return %₁₄)
+4   (= slot₁/ core.nothing)
+5   (goto label₁₁)
+6   TestMod.body2
+7   (goto label₉)
+8   TestMod.body3
+9   (goto label₁)
+10  (= slot₁/ core.nothing)
+11  (isdefined slot₁/)
+12  (gotoifnot %₁₁ label₁₄)
+13  (goto label₁₅)
+14  (= slot₁/ core.nothing)
+15  slot₁/
+16  (return %₁₅)
 
 ########################################
 # Basic for loop

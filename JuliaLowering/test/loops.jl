@@ -310,6 +310,11 @@ let
 end
 """) == [3, 3]
 
+# `break` without a value gives `nothing`, also after a `break` with one
+for run in (jl_eval, fl_eval)
+    @test run(test_mod, "@label l begin; try; break l 1; finally; break l; end; end") === nothing
+end
+
 end
 
 
