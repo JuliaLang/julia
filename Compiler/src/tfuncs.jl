@@ -1311,33 +1311,32 @@ end
             end
             s = typeof(sv)
         else
+            # A non-const `Type{sv}` value may be a `DataType`, `UnionAll`, `Union`, or
+            # `Core.TypeofBottom` rep at runtime (#61323). `TypeofBottom` has no fields
+            # (always throws), so compute each of the three remaining reps and merge them.
             sv = type_parameter(s)
-            if isa(sv, DataType) && isa(name, Const) && name.val === :super &&
-               # read without forcing: on a deferred instantiation whose slot
-               # is still unset the modeled `getfield` throws, so no precision
-               # is lost by falling through (see issue #61347)
-               isdefined(sv, :super) &&
-               (svsuper = getfield(sv, :super); !has_free_typevars(svsuper))
-                # only `DataType` reps reach `.super` without throwing, and the
-                # `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
-                return Type{svsuper}
-            end
-            if isa(name, Const)
+            rt = if isa(sv, DataType) && isa(name, Const)
                 nv = _getfield_fieldindex(DataType, name)
-                # neither a `Symbol` nor an `Int`, so the access throws for any rep
-                nv === nothing && return Bottom
-                if isTypeDataType(sv) && nv == DATATYPE_NAME_FIELDINDEX
+                if nv === DATATYPE_NAME_FIELDINDEX && isTypeDataType(sv)
                     # N.B. This only works for fields that do not depend on type
                     # parameters (which we do not know here).
-                    rt = Const(sv.name)
+                    Const(sv.name)
+                elseif nv === DATATYPE_SUPER_FIELDINDEX &&
+                       # read without forcing: on a deferred instantiation whose slot
+                       # is still unset the modeled `getfield` throws, so no precision
+                       # is lost by falling through (see issue #61347)
+                       isdefined(sv, :super) &&
+                       (svsuper = getfield(sv, :super); !has_free_typevars(svsuper))
+                    # the `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
+                    Type{svsuper}
                 else
-                    rt = _getfield_tfunc(𝕃, DataType, name, setfield)
+                    _getfield_tfunc(𝕃, DataType, name, false)
                 end
-                # the value may also be a `UnionAll` or `Union` rep that is `==` to `sv`
-                # (#61323), which reaches the fields of its own type instead
-                rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, setfield))
-                return tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
+            else
+                _getfield_tfunc(𝕃, DataType, name, false)
             end
+            rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, false))
+            return tmerge(rt, _getfield_tfunc(𝕃, Union, name, false))
         end
     end
     isa(s, DataType) || return Any
