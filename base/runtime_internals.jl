@@ -1844,8 +1844,9 @@ end
 hasgenerator(m::Method) = isdefined(m, :generator)
 hasgenerator(m::Core.MethodInstance) = hasgenerator(m.def::Method)
 
-function _uncompressed_ir(m::Method)
-    s = m.source
+# The result must not be modified: it can be the method's own source, since the interpreter
+# replaces `m.source` by the uncompressed code (see `jl_code_or_ci_for_interpreter`).
+function _uncompressed_ir(m::Method, @nospecialize(s = m.source))
     if s isa String
         s = ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Ptr{Cvoid}, Any), m, C_NULL, s)
     end
@@ -2141,8 +2142,15 @@ function length(mt::Core.MethodTable)
 end
 isempty(mt::Core.MethodTable) = (mt.defs === nothing)
 
-uncompressed_ir(m::Method) = isdefined(m, :source) ? _uncompressed_ir(m) :
-                             isdefined(m, :generator) ? error("Method is @generated; try `code_lowered` instead.") :
-                             error("Code for this Method is not available.")
+# This is always a new object. The caller may modify it and its statements, but not the
+# constants in them (such as quoted expressions), which the method still uses.
+function uncompressed_ir(m::Method)
+    if isdefined(m, :source)
+        s = m.source
+        return s isa CodeInfo ? copy(s) : _uncompressed_ir(m, s)
+    end
+    isdefined(m, :generator) && error("Method is @generated; try `code_lowered` instead.")
+    error("Code for this Method is not available.")
+end
 
 has_image_globalref(m::Method) = ccall(:jl_ir_flag_has_image_globalref, Bool, (Any,), m.source)
