@@ -3335,8 +3335,9 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
             ret.inline_roots = jl_gc_roots_t(extract_gc_roots(ctx, v, npointers));
     }
 
-    if (!computed_new_index_early && isa<Constant>(new_tindex)) {
-        // no new tindex (it is constant), so the new value must be something boxed in the new union
+    if (!computed_new_index_early && isa<ConstantInt>(new_tindex) && cast<ConstantInt>(new_tindex)->isZero()) {
+        // The new index is always 0: if the type of the value is part of the new union, the value is boxed there.
+        // (Another constant names a type that the new union can hold unboxed, so the roots must be kept.)
         // TODO: use ret.Vboxed or box_union directly to set skip instead of emitting a trap?
         return jl_cgval_t(boxed(ctx, v), true, typ, new_tindex, best_aliasinfo(ctx, typ), jl_gc_roots_t());
     }

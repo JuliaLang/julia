@@ -576,6 +576,14 @@ let T = Union{Tuple{Symbol,Int},Missing,Nothing}, r = Ref{T}((:a, 1)), s = Ref{T
     end
 end
 
+# ifelse on a condition that only codegen knows, so that the type index of the result can be a constant
+function ifelse_known_cond(x, r)
+    y = Ref{Union{Int,String}}(x)[] # a union for inference, but codegen sees that it is `x`
+    z = ifelse(y isa Int, 0, r[])
+    return z isa Tuple{Symbol,Int} && z[1] === :a
+end
+@test ifelse_known_cond("", Ref{Union{Tuple{Symbol,Int},Missing,Nothing}}((:a, 1)))
+
 # ifelse on two values of the same isbits union, with a wider result type.
 # Assigning y in a closure keeps its inferred type wider than its value's.
 function ifelse_union_narrow(c, v)
