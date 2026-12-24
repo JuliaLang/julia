@@ -92,7 +92,7 @@ end
 bytes(x::Vector{UInt128}) = collect(reinterpret(UInt8, x))
 # the same in every session of a build
 sig_key(mi::MethodInstance) = objectid(mi.specTypes) % UInt64
-sig_keys(cis::Vector{Any}) = unique!(sort!(UInt64[sig_key((ci::CodeInstance).def::MethodInstance) for ci in cis]))
+sig_keys(cis::Vector{Any}) = sort!(collect(Set{UInt64}(sig_key((ci::CodeInstance).def::MethodInstance) for ci in cis)))
 # everything that all the sessions that can share images have in common
 index_key() = bytes(UInt128[module_build_id(Base), module_build_id(Core), ccall(:jl_cache_flags, UInt8, ())])
 
@@ -500,7 +500,7 @@ end
 
 # The notes for `ci`. Inference may have looked into a callee again, with the constants passed
 # to it, so those of its callees count too.
-function each_note(f, ci::CodeInstance, notes::Notes)
+function each_note(f::F, ci::CodeInstance, notes::Notes) where {F}
     all(f, get(notes.of, ci.def, ())) || return false
     return all(ci.edges) do @nospecialize e
         callee = e isa CodeInstance ? Base.get_ci_mi(e) : e
@@ -786,7 +786,9 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
                 continue
             end
             # code that needs a package loads with it, unless that takes running package code
-            on_demand = groups[i][1][end] != 0 || !any(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i])
+            # (n.b. `any` could have to compile here)
+            on_demand = groups[i][1][end] != 0 ||
+                findfirst(m -> m in loaded_modules_order && image_index(m) != image_index(Base), required[i]) === nothing
             records = (work[i]::SimpleVector)[3]::Vector{Any} # empty if the group was saved without them
             defined = Any[ci for r in records if on_demand && r isa LinkRecord for ci in link_defines(r)]
             push!(images, (data, UInt128[module_build_id(m) for m in required[i]],
