@@ -859,6 +859,61 @@ end
                 get_llvm(nested, Tuple{PreservedObj, PreservedObj}, true, false, false)) == 3
 end
 
+@testset "GC.@preserve region that ends only on some paths" begin
+    @noinline function count_until(x)
+        n = 0
+        while n < 2
+            buf = read(IOBuffer("abc"))
+            GC.@preserve buf begin
+                unsafe_load(pointer(buf)) == x && break
+            end
+            n += 1
+            GC.gc()
+        end
+        GC.gc() # the `break` leads here, but the last `buf` may be freed already
+        return n
+    end
+    @test count_until(0x00) == 2
+
+    # LLVM copies the end of the region into both branches
+    @noinline function every_exit_ends(c)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        GC.@preserve x (c && preserved_other(p))
+        c && GC.gc()
+        return preserved_freed(p)
+    end
+    @test every_exit_ends(false)
+
+    # LLVM leaves the loop from inside of the region
+    @noinline function exit_in_region(codes)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        freed = false
+        for code in codes
+            ok = GC.@preserve x begin
+                code == 0 || (freed = preserved_freed(p))
+                code == 0
+            end
+            ok || break
+        end
+        return freed
+    end
+    @test !exit_in_region([0, 0, 5])
+
+    # JuliaLICM removes the end of a region in an endless loop. Then LLVM must not copy its start
+    @noinline function no_exit_after_region(c, k)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        q = c ? (preserved_other(1); true) : k == 3
+        while true
+            q && preserved_other(preserved_new(2))
+            GC.@preserve x preserved_maybe_throw(p)
+        end
+    end
+    @test !(try; no_exit_after_region(true, 3); catch freed; freed; end)
+end
+
 # issue #32843
 function f32843(vals0, v)
     (length(vals0) > 1) && (vals = v[1])

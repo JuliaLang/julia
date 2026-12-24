@@ -7566,17 +7566,6 @@ static void emit_stmtpos(jl_codectx_t &ctx, jl_value_t *expr, int ssaval_result)
             if (enter_stmt == jl_nothing)
                 continue;
             if (ctx.scope_restore.count(enter_idx)) {
-                // TODO: The semantics of `gc_preserve` are not perfect here. An `Expr(:enter, ...)` block may
-                //       have multiple exits, but effects of `preserve_end` are only extended to the end of the
-                //       dominance of each `Expr(:leave, ...)`.
-                //
-                //       That means that a scope object can suddenly end up preserved again outside of an
-                //       `Expr(:enter, ...)` region where it ought to be dead. It'd be preferable if the effects
-                //       of gc_preserve_end propagated through a control-flow joins as long as all incoming
-                //       agree about the preserve state.
-                //
-                //       This is correct as-is anyway - it just means the scope lives longer than it needs to
-                //       if the `Expr(:enter, ...)` has multiple exits.
                 std::tie(token, scope_to_restore) = ctx.scope_restore[enter_idx];
                 ctx.builder.CreateCall(prepare_call(gc_preserve_end_func), {token});
             }

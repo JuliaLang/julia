@@ -419,9 +419,11 @@ void @llvm.julia.gc_preserve_end(token)
 ```
 (The `llvm.` in the name is required in order to be able to use the `token`
 type). The semantics of these intrinsics are as follows:
-At any safepoint that is dominated by a `gc_preserve_begin` call, but that is not dominated by a corresponding `gc_preserve_end` call (i.e. a call whose argument
-is the token returned by a `gc_preserve_begin` call), the values passed as
-arguments to that `gc_preserve_begin` will be kept live. Note that the
+At any safepoint that is dominated by a `gc_preserve_begin` call, and that can be
+reached from it without passing a corresponding `gc_preserve_end` call (i.e. a call whose argument
+is the token returned by the `gc_preserve_begin` call), the values passed as
+arguments to that `gc_preserve_begin` will be kept live. If another path to such a
+safepoint does pass a `gc_preserve_end`, they will also be kept live between the two. Note that the
 `gc_preserve_begin` still counts as a regular use of those values, so the
 standard lifetime semantics will ensure that the values will be kept alive
 before entering the preserve region.
