@@ -1384,9 +1384,11 @@ function statement_cost(ex::Expr, line::Int, src::Union{CodeInfo, IRCode}, sptyp
                     end
                     aty2 = widenconditional(argextype(ex.args[2], src, sptypes))
                     nconst = Int(aty2 isa Const)
+                    wt2 = widenconst(aty2)
                     for i = 3:nargs
                         aty = widenconditional(argextype(ex.args[i], src, sptypes))
-                        if widenconst(aty) != widenconst(aty2)
+                        wt = widenconst(aty)
+                        if !(wt === wt2 || (wt isa Type && wt2 isa Type && wt == wt2))
                             nconst = 0
                             break
                         end
