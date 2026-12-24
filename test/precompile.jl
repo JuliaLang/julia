@@ -4756,6 +4756,32 @@ end
     end
 end
 
+# A run keeps the cache files of another environment that is active when a package has been compiled
+@testset "precompilepkgs while another environment is active" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        pkgs = [("BlockingPkg", "c1200000-0000-0000-0000-000000000001", String[]),
+                ("DependentPkg", "c1200000-0000-0000-0000-000000000002", ["BlockingPkg"])]
+        project_path = write_precompile_env(depot, pkgs)
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), pkgs)
+        with_precompile_env(depot, other_project_path) do
+            dependent = only(Base.Precompilation.precompilepkgs(["DependentPkg"]; io=devnull))
+            Base.set_active_project(project_path)
+            t = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+            finally
+                touch(signal)
+            end
+            wait(t)
+            @test isfile(dependent)
+        end
+    end
+end
+
 # TypeEq payloads that mention package-image datatypes must be restored as new
 # before restore-side type-cache lookup compares them to cached types.
 @testset "precompile TypeEq references to new datatypes" begin

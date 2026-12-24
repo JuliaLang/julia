@@ -4148,6 +4148,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     @nospecialize internal_stderr internal_stdout
     # decide where to put the resulting cache file
     cachepath = compilecache_dir(pkg)
+    # The name of that file contains a hash of the project. Another one can be activated while the package
+    # is compiled, and `prune_cachefiles` would then delete the files of that one.
+    project = @lock require_lock begin
+        cache = loading_cache()
+        something(cache === nothing ? active_project() : cache.active_project, "")
+    end
 
     # the modules that we want the precompile process to preserve
     preresolved = pin_loaded_modules(preresolved, keep_loaded_modules)
@@ -4210,7 +4216,7 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             # actually know what the list of compile-time preferences are without compiling)
             header_flags = Ref{UInt32}()
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
-            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
+            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags, project)
 
             # an image with no native code is not split, and gets no object to link
             has_native = header_flags[] & JI_FLAG_SPLIT != 0
