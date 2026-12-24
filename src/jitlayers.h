@@ -416,6 +416,8 @@ public:
 
     SmallVector<cfunc_decl_t,0> cfuncs;
     std::map<void*, GlobalVariable*> global_targets;
+    // Functions to convert split values, by layout. See layout_roots_function.
+    std::map<std::vector<uint32_t>, Function*> layout_roots_functions;
     // Module-local coverage counter globals, keyed by their runtime slots.
     DenseMap<_Atomic(uint64_t) *, GlobalVariable*> coverage_counters;
     // The GOT entries of the trampolines for deferred calls (see emitDeferredStub), with the

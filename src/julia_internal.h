@@ -2904,6 +2904,10 @@ JL_DLLIMPORT void jl_jit_link_deferred_stubs(jl_code_instance_t *ci) JL_NOTSAFEP
 JL_DLLEXPORT int jl_drop_deferred_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
 
+JL_DLLEXPORT void jl_copy_root_slots(void **dst, void **src, size_t n) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_gc_wb_roots_p11(const jl_value_t *parent, char *dst, void **roots, jl_datatype_t *dt) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_gc_wb_roots_p13(const jl_value_t *parent, char *dst, void **roots, jl_datatype_t *dt) JL_NOTSAFEPOINT;
+
 #ifdef __cplusplus
 }
 #endif
