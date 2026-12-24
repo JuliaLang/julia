@@ -321,8 +321,12 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
         assert(sharedmodules.empty());
     }
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
-    jl_ExecutionEngine->addModule(std::move(result_m));
-    uintptr_t Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    uintptr_t Addr;
+    {
+        jl_llvm_region LLVM;
+        jl_ExecutionEngine->addModule(std::move(result_m));
+        Addr = jl_ExecutionEngine->getFunctionAddress(gf_thunk_name);
+    }
     jl_gc_safe_leave(ct->ptls, gc_state);
     assert(Addr);
     return (void*)Addr;
@@ -331,28 +335,30 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
 
   // lock for places where only single threaded behavior is implemented, so we need GC support
 static jl_mutex_t jitlock;
+  // The state below is leaked: at exit, threads can be left parked or blocked on it while
+  // exit() runs static destructors.
   // locks and barriers for this state
-static std::mutex engine_lock;
-static std::condition_variable engine_wait;
+static std::mutex &engine_lock = *new std::mutex;
+static std::condition_variable &engine_wait = *new std::condition_variable;
 static int threads_in_compiler_phase;
   // the TSM for each codeinst
-static SmallVector<orc::ThreadSafeModule,0> sharedmodules;
-static DenseMap<jl_code_instance_t*, orc::ThreadSafeModule> emittedmodules;
+static SmallVector<orc::ThreadSafeModule,0> &sharedmodules = *new SmallVector<orc::ThreadSafeModule,0>;
+static DenseMap<jl_code_instance_t*, orc::ThreadSafeModule> &emittedmodules = *new DenseMap<jl_code_instance_t*, orc::ThreadSafeModule>;
   // the invoke and specsig function names in the JIT
-static DenseMap<jl_code_instance_t*, jl_llvm_functions_t> invokenames;
+static DenseMap<jl_code_instance_t*, jl_llvm_functions_t> &invokenames = *new DenseMap<jl_code_instance_t*, jl_llvm_functions_t>;
   // everything that any thread wants to compile right now
-static DenseSet<jl_code_instance_t*> compileready;
+static DenseSet<jl_code_instance_t*> &compileready = *new DenseSet<jl_code_instance_t*>;
   // everything that any thread has compiled recently
-static DenseSet<jl_code_instance_t*> linkready;
+static DenseSet<jl_code_instance_t*> &linkready = *new DenseSet<jl_code_instance_t*>;
   // a map from a codeinst to the outgoing edges needed before linking it
-static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> complete_graph;
+static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> &complete_graph = *new DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>>;
   // the state for each codeinst and the number of unresolved edges (we don't
   // really need this once JITLink is available everywhere, since every module
   // is automatically complete, and we can emit any required fixups later as a
   // separate module)
-static DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>> incompletemodules;
+static DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>> &incompletemodules = *new DenseMap<jl_code_instance_t*, std::tuple<jl_codegen_params_t, int>>;
   // the set of incoming unresolved edges resolved by a codeinstance
-static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> incomplete_rgraph;
+static DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>> &incomplete_rgraph = *new DenseMap<jl_code_instance_t*, SmallVector<jl_code_instance_t*,0>>;
 
 // Lock hierarchy here:
 //   jitlock is outermost, can contain others and allows GC
@@ -643,23 +649,30 @@ static void complete_emit(jl_code_instance_t *edge) JL_NOTSAFEPOINT_LEAVE JL_NOT
 
 
 // set the invoke field for codeinst (and all deps, and assist with other pending work from other threads) now
+// n.b. this waits for engine_lock and engine_wait outside LLVM regions, as a thread may park in one holding engine_lock
 static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
 {
     jl_unique_gcsafe_lock lock(engine_lock);
     if (!invokenames.count(codeinst))
         return;
     threads_in_compiler_phase++;
-    prepare_compile(codeinst); // may safepoint
+    {
+        jl_llvm_region LLVM;
+        prepare_compile(codeinst); // may safepoint
+    }
     while (1) {
         // TODO: split up this work by ThreadSafeContext, so two threads don't need to get the same locks and stall
         if (!sharedmodules.empty()) {
             auto TSM = sharedmodules.pop_back_val();
             lock.native.unlock();
             {
-                auto Lock = TSM.getContext().getLock();
-                jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                jl_llvm_region LLVM;
+                {
+                    auto Lock = TSM.getContext().getLock();
+                    jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                }
+                jl_ExecutionEngine->addModule(std::move(TSM));
             }
-            jl_ExecutionEngine->addModule(std::move(TSM));
             lock.native.lock();
         }
         else if (!compileready.empty()) {
@@ -675,10 +688,13 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
             lock.native.unlock();
             uint64_t start_time = jl_hrtime();
             {
-                auto Lock = TSM.getContext().getLock();
-                jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                jl_llvm_region LLVM;
+                {
+                    auto Lock = TSM.getContext().getLock();
+                    jl_ExecutionEngine->optimizeDLSyms(*TSM.getModuleUnlocked()); // may safepoint
+                }
+                jl_ExecutionEngine->addModule(std::move(TSM)); // may safepoint
             }
-            jl_ExecutionEngine->addModule(std::move(TSM)); // may safepoint
             // If logging of the compilation stream is enabled,
             // then dump the method-instance specialization type to the stream
             jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
@@ -703,6 +719,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
     codeinst = nullptr;
     // barrier until all threads have finished calling addModule
     if (--threads_in_compiler_phase == 0) {
+        jl_llvm_region LLVM;
         // the last thread out will finish linking everything
         // then release all of the other threads
         // move the function pointers out from invokenames to the codeinst
@@ -829,6 +846,7 @@ void jl_emit_codeinst_to_jit_impl(
         auto release = std::move(params.tsctx_lock);
     }
     jl_unique_gcsafe_lock lock(engine_lock);
+    jl_llvm_region LLVM;
     if (invokenames.count(codeinst) || jl_is_compiled_codeinst(codeinst))
         return; // destroy everything
     const std::string &specf = decls.specFunctionObject;
@@ -1754,15 +1772,18 @@ struct JuliaOJIT::DLSymOptimizer {
     void *lookup(const char *libname, const char *fname) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER {
         StringRef lib(libname);
         StringRef f(fname);
-        std::lock_guard<std::mutex> lock(symbols_mutex);
+        std::unique_lock<std::mutex> lock(symbols_mutex);
         auto uit = user_symbols.find(lib);
         if (uit == user_symbols.end()) {
+            // not across a safepoint: a thread suspended there (at exit) would keep the lock
+            lock.unlock();
             jl_task_t *ct = jl_current_task;
             int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
             void *handle = jl_get_library_(libname, 0);
             jl_gc_unsafe_leave(ct->ptls, gc_state);
             if (!handle)
                 return nullptr;
+            lock.lock();
             uit = user_symbols.insert(std::make_pair(lib, std::make_pair(handle, StringMap<void*>()))).first;
         }
         auto &symmap = uit->second.second;

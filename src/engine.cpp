@@ -45,12 +45,13 @@ template<> struct llvm::DenseMapInfo<InferKey> {
   }
 };
 
-static std::mutex engine_lock; // n.b. this lock is only ever held briefly
-static std::condition_variable engine_wait; // but it may be waiting a while in this state
+// leaked, since threads can be left waiting here while exit() runs static destructors
+static std::mutex &engine_lock = *new std::mutex; // n.b. this lock is only ever held briefly
+static std::condition_variable &engine_wait = *new std::condition_variable; // but it may be waiting a while in this state
 // map from MethodInstance to threadid that owns it currently for inference
-static DenseMap<InferKey, ReservationInfo> Reservations;
+static DenseMap<InferKey, ReservationInfo> &Reservations = *new DenseMap<InferKey, ReservationInfo>;
 // vector of which threads are blocked and which lease they need
-static SmallVector<InferKey, 0> Awaiting; // (this could be merged into ptls also)
+static SmallVector<InferKey, 0> &Awaiting = *new SmallVector<InferKey, 0>; // (this could be merged into ptls also)
 
 
 #ifdef __cplusplus
