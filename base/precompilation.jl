@@ -2124,7 +2124,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
     local req = nothing
     # A request from loading is for the environment in which `require` looks the package up: that of
     # the cache that it installed, or the active one if there is none. Other requests are for the
-    # active one, although they also see the cache that `require` installed in another task.
+    # active one, also if a package makes them while it is loaded.
     loading_cache = @lock Base.require_lock _from_loading ? Base.LoadingCache() : Base.LoadingCache(nothing)
     live_display = false
     local run_task
