@@ -432,7 +432,7 @@ let
 end
 """) isa Core.Box
 
-@testset "`@goto` into a scope" for run in (jl_eval,)
+@testset "`@goto` into a scope" for run in (jl_eval, fl_eval)
     # The variables are new in each iteration, also if `@goto` enters the loop from outside
     @test run(@newmod(), """
     function f()
@@ -471,9 +471,9 @@ end
         """)
     end
 
-    # The code around the scope is only a `let`, or a signature
+    # The code around the scope is only a `let`, or a signature (not fixed in flisp)
     @test run(@newmod(), "let; @goto inside; let x = 1; @label inside; x = 2; (() -> x)(); end; end") == 2
-    @test run(@newmod(), """
+    run === jl_eval && @test run(@newmod(), """
     f(x::(@goto inside; let T = 1; @label inside; T = Int; (() -> T)() end)) = x
     f(2)
     """) == 2
