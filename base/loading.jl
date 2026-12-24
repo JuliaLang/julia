@@ -277,6 +277,7 @@ end
 
 struct LoadingCache
     load_path::Vector{String}
+    active_project::Union{Nothing, String}
     dummy_uuid::Dict{String, UUID}
     env_project_file::Dict{String, Union{Bool, String}}
     project_file_manifest_path::Dict{String, Union{Nothing, String}}
@@ -286,8 +287,10 @@ struct LoadingCache
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
-LoadingCache() = LoadingCache(
-    load_path(),
+# for the environment of `parent`, or for the active one if that is `nothing`
+LoadingCache(parent=loading_cache()) = LoadingCache(
+    load_path(parent),
+    parent === nothing ? active_project() : parent.active_project,
     Dict{String, UUID}(),
     Dict{String, Union{Bool, String}}(),
     Dict{String, Union{Nothing, String}}(),
@@ -296,12 +299,13 @@ LoadingCache() = LoadingCache(
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
 )
-# a precompile session's cache, seen by its own tasks only; also protected by require_lock
+# the cache of a request to a precompile session, seen only by tasks of that session; also protected by
+# require_lock
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
 function loading_cache()
-    cache = LOADING_CACHE[]
+    cache = SESSION_LOADING_CACHE[]
     cache === nothing || return cache
-    return SESSION_LOADING_CACHE[]
+    return LOADING_CACHE[]
 end
 
 

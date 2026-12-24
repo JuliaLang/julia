@@ -478,8 +478,7 @@ packages.
     `load_path` may return a reference to a cached value so it is not safe to modify the
     returned vector.
 """
-function load_path()
-    cache = loading_cache()
+function load_path(cache=loading_cache())
     cache !== nothing && return cache.load_path
     paths = String[]
     for env in LOAD_PATH
