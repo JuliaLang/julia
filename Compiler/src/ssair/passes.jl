@@ -1742,6 +1742,45 @@ function _update_finalizer_insert!(ir::IRCode, lazypostdomtree::LazyPostDomtree,
     return insert_bb, insert_idx
 end
 
+# An object is preserved from a `gc_preserve_begin` to its `gc_preserve_end`. But a path that leaves
+# `GC.@preserve` early, e.g. by `return` or `break`, has no `gc_preserve_end`, and nothing shows
+# where it leaves. So the object counts as used until that path gets to a block that the
+# `gc_preserve_begin` doesn't dominate (codegen doesn't preserve the object there either), or else
+# until the function exits. Add the end of the last block before that to `uses`. A block that can
+# also be reached from the `gc_preserve_end` isn't known to be outside, since a `@goto` can jump
+# back into the `GC.@preserve`.
+# Returns `false` if there is no way out of the `GC.@preserve`.
+function add_preserve_exits!(ir::IRCode, domtree::DomTree, uses::Vector{SSAUse}, begin_idx::Int)
+    begin_bb = block_for_inst(ir, begin_idx)
+    visited = BitSet() # including the blocks with a `gc_preserve_end`, where the search ends
+    for use in uses
+        stmt = ir[SSAValue(use.idx)][:stmt]
+        if isexpr(stmt, :gc_preserve_end) && stmt.args[1] === SSAValue(begin_idx)
+            push!(visited, block_for_inst(ir, use.idx))
+        end
+    end
+    begin_bb in visited && return true
+    has_exit = !isempty(visited)
+    worklist = Int[begin_bb]
+    while !isempty(worklist)
+        bb = ir.cfg.blocks[pop!(worklist)]
+        if isempty(bb.succs)
+            push!(uses, PreserveUse(last(bb.stmts)))
+            has_exit = true
+        end
+        for succ in bb.succs
+            if !dominates(domtree, begin_bb, succ)
+                push!(uses, PreserveUse(last(bb.stmts)))
+                has_exit = true
+            elseif !(succ in visited)
+                push!(visited, succ)
+                push!(worklist, succ)
+            end
+        end
+    end
+    return has_exit
+end
+
 function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, defuse::SSADefUse,
         inlining::InliningState, lazydomtree::LazyDomtree,
         lazypostdomtree::LazyPostDomtree, @nospecialize(info::CallInfo))
@@ -1767,6 +1806,11 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     dominates(domtree, alloc_bb, finalizer_bb) || return nothing
 
     # Check #2: The insertion block for the finalizer is the post-dominator of all uses
+    for i = 1:length(defuse.uses)
+        idx = defuse.uses[i].idx
+        isexpr(ir[SSAValue(idx)][:stmt], :gc_preserve_begin) || continue
+        add_preserve_exits!(ir, domtree, defuse.uses, idx) || return nothing
+    end
     insert_bb::Int = finalizer_bb
     insert_idx::Union{Int,Nothing} = finalizer_idx
     for x in defuse.uses

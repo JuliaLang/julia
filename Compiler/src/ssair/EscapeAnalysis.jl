@@ -618,7 +618,10 @@ function analyze_escapes(ir::IRCode, nargs::Int, 𝕃ₒ::AbstractLattice, get_e
                     # and so escape information imposed on `:the_exception` isn't computed
                     continue
                 elseif head === :gc_preserve_begin
-                    # GC preserve is handled by `escape_gc_preserve!`
+                    # The objects are live until the `gc_preserve_end` (see `escape_gc_preserve!`).
+                    # A path that leaves early has none, and `Liveness` doesn't tell how long they
+                    # are live there. `add_preserve_exits!` finds that out from this statement.
+                    add_liveness_changes!(astate, pc, stmt.args)
                 elseif head === :gc_preserve_end
                     escape_gc_preserve!(astate, pc, stmt.args)
                 elseif head === :static_parameter ||  # this exists statically, not interested in its escape
