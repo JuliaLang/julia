@@ -78,10 +78,25 @@ protected:
     MDBTxn beginTxn(unsigned Flags = 0) JL_NOTSAFEPOINT;
     // Finds the value of an entry. Returns MDB_NOTFOUND if it does not match its
     // checksum, so that the caller writes the entry again.
-    int lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT;
+    int lookup(MDBTxn &Txn, const Hash &H, llvm::StringRef &Data) JL_NOTSAFEPOINT;
+    struct StoredValue {
+        llvm::StringRef Data;              // in the memory map, or in Joined
+        llvm::SmallVector<char, 0> Joined; // the whole value, if it is stored in pieces
+        llvm::SmallVector<Hash, 0> Pieces; // the keys of the pieces
+        StoredValue() JL_NOTSAFEPOINT {}
+        ~StoredValue() JL_NOTSAFEPOINT = default;
+    };
+    // Finds a whole value, which may be stored in pieces. MDB_NOTFOUND if any is missing.
+    int readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFEPOINT;
+    bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Data, int64_t Time);
+    bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time);
+    size_t maxPieceSize() const;
+    bool canGrowBy(size_t Size);
     // Queues an object write or, for a null object, an access time update. Returns
     // false if a fatal error disabled the cache.
     bool enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) JL_NOTSAFEPOINT;
+    // Queues the access time updates for a value that was read
+    void enqueueHit(const Hash &H, const StoredValue &Val) JL_NOTSAFEPOINT;
 
 private:
     std::atomic<bool> Initialized = false;
