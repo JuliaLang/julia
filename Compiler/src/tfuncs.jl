@@ -1323,7 +1323,8 @@ end
                 # `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
                 return Type{svsuper}
             end
-            # `Core.TypeofBottom` is also `==` to `Type{Union{}}`, which is a `TypeEq`
+            # `isconstType` is true for `Type{Union{}}`, but not for `Type{Core.TypeofBottom}`.
+            # Its value may also be `Type{Union{}}`, which is a `TypeEq` with the field `T`.
             if isa(sv, DataType) && sv !== Core.TypeofBottom && isa(name, Const)
                 nv = _getfield_fieldindex(DataType, name)
                 # neither a `Symbol` nor an `Int`, so the access throws for any rep

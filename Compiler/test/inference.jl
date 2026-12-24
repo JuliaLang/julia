@@ -2563,6 +2563,9 @@ g23024(TT::Tuple{DataType}) = f23024(TT[1], v23024)
 
 @test !Compiler.isconstType(Type{typeof(Union{})}) # could be Core.TypeofBottom or Type{Union{}} at runtime
 @test !isa(Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:name)), Compiler.Const)
+@test Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:T)) !== Union{}
+@noinline call_type_bottom(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type{Core.TypeofBottom})
+@test call_type_bottom(x -> getfield(x, :T), Type{Union{}}) === Union{}
 # values of `Type{typeof(Union{})}` include `UnionAll` spellings (#33136) and the
 # `TypeEq` `Type{Union{}}`, so `supertype(::UnionAll)` and `supertype(::TypeEq)` are
 # applicable too; the egal-pinned type stays precise
