@@ -46,6 +46,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
 @inline function basic_blocks_starts(stmts::Vector{Any})
     jump_dests = BitSet()
     push!(jump_dests, 1) # function entry point
+    phis_start = 1 # with only φ-nodes and deleted statements (`nothing`) from here to `idx`
     # First go through and compute jump destinations
     for idx in 1:length(stmts)
         stmt = stmts[idx]
@@ -74,11 +75,13 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
             end
         end
         if isa(stmt, PhiNode)
+            # An edge names the last statement of its block. If that block falls through, nothing
+            # else shows where the block of the φ-node starts.
             for edge in stmt.edges
-                if edge == idx - 1
-                    push!(jump_dests, idx)
-                end
+                phis_start <= edge+1 <= idx && push!(jump_dests, Int(edge)+1)
             end
+        elseif stmt !== nothing
+            phis_start = idx+1
         end
     end
     # and add one more basic block start after the last statement
