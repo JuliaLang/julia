@@ -864,6 +864,26 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Nodes attached after the last statement of a dead block are deleted with it, whether they were
+# inserted before or during the compaction
+for during_compaction in (false, true)
+    ir = make_ircode(Any[
+        # block 1
+        GotoIfNot(false, 3),
+        # block 2 (dead)
+        Expr(:call, println),
+        # block 3
+        ReturnNode(nothing),
+    ])
+    inst = NewInstruction(Expr(:call, print), Nothing)
+    during_compaction || insert_node!(ir, SSAValue(2), inst, #=attach_after=#true)
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    during_compaction && insert_node!(compact, SSAValue(2), inst, #=attach_after=#true)
+    for _ in compact; end
+    ir = Compiler.finish(compact)
+    @test !any(iscall((ir, print)), ir.stmts.stmt)
+end
+
 # compact constant PiNode
 let code = Any[
         PiNode(0.0, Const(0.0))
