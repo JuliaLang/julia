@@ -1442,6 +1442,72 @@ function union_phi_inline_roots(x::Bool)
 end
 @test union_phi_inline_roots(true) === ("Q8", 1)
 
+# A union of a type with several references and an abstract type, narrowed so that a subtype
+# of the latter with fewer references is unboxed too, must keep the references of the former
+@noinline pair_or_abstract(c, a, b, v) = c ? (a, b) : v[1]
+@noinline function narrow_union_return(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    return x isa Union{Tuple{String,String},SubString{String}} ? x : nothing
+end
+@noinline function narrow_union_phi(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    y = 0
+    if x isa Union{Tuple{String,String},SubString{String}}
+        y = x
+    end
+    GC.gc(false)
+    return y
+end
+@noinline function narrow_union_ifelse(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    x isa Union{Tuple{String,String},SubString{String}} || return nothing
+    return Core.ifelse(a == "a", x, 1)
+end
+# here the type with more references is not part of the narrower union
+abstract type AbstractNarrowed end
+struct NarrowedBits <: AbstractNarrowed
+    a::Int
+    b::Int
+end
+struct NarrowedRef <: AbstractNarrowed
+    a::String
+    b::UInt8
+end
+@noinline narrow_union_throw(c) = c && error()
+@noinline function narrow_union_phic(c, a, b, v)
+    x = Base.inferencebarrier(NarrowedRef("x", 0x01))::NarrowedRef
+    try
+        x = pair_or_abstract(c, a, b, v)
+        x isa NarrowedBits || return nothing
+        narrow_union_throw(x.a == 1)
+    catch
+    end
+    return x
+end
+# the narrower union is only the type of the `PhiCNode`, whose value the `catch` block returns
+@noinline function narrow_union_catch(c, r, s)
+    x = c ? s : r[]
+    try
+        x isa Union{typeof(s), Pair{String,Int}} || return
+        error()
+    catch
+        return x
+    end
+end
+@testset "narrowing a union with inline roots" begin
+    for f in (narrow_union_return, narrow_union_phi, narrow_union_ifelse)
+        @test f(true, "a", "b", AbstractString[]) === ("a", "b")
+        @test f(false, "a", "b", AbstractString[SubString("abc", 2)]) === SubString("abc", 2)
+    end
+    @test narrow_union_ifelse(true, "b", "a", AbstractString[]) === 1
+    @test narrow_union_phic(true, "a", "b", AbstractNarrowed[]) === nothing
+    @test narrow_union_phic(false, "a", "b", AbstractNarrowed[NarrowedBits(1, 2)]) === NarrowedBits(1, 2)
+    let s = (Ref(1), Ref(2)), r = Ref{Pair}("ok" => 1)
+        @test narrow_union_catch(true, r, s) === s
+        @test narrow_union_catch(false, r, s) === r[]
+    end
+end
+
 # issue #64090
 function filter_singleton_types(t)
     out = Any[]
