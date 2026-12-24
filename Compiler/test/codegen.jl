@@ -1821,3 +1821,47 @@ end
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
+
+# MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
+# along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
+# values `noundef` as Clang does.
+struct MSanABIPair
+    a::Cint
+    b::Cdouble
+end
+msan_abi_scalars(x::Int32, y::Float64, p::Ptr{Cvoid}) =
+    ccall(:msan_abi_scalars, Cint, (Cint, Cdouble, Ptr{Cvoid}), x, y, p)
+msan_abi_struct(s::MSanABIPair) = ccall(:msan_abi_struct, MSanABIPair, (MSanABIPair,), s)
+msan_abi_vararg(n::Int32) = ccall(:printf, Cint, (Cstring, Cint...), "%d", n)
+msan_abi_callback(x::Cint, s::MSanABIPair) = x + s.b
+msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair))
+@testset "msan parameter and return value ABI" begin
+    function msan_ir(f, t; sanitize_memory=true, sanitize_memory_origins=false, optimize=false)
+        params = Base.CodegenParams(; sanitize_memory, sanitize_memory_origins, debug_info_level=Cint(0))
+        return sprint(io -> code_llvm(io, f, t; raw=true, dump_module=true, optimize, params, debuginfo=:none))
+    end
+
+    scalars = (Int32, Float64, Ptr{Cvoid})
+    @test occursin(r"call noundef i32 [%@]\"?msan_abi_scalars\"?\(i32 noundef [^,]+, double noundef [^,]+, ptr noundef [^,]+\)",
+                   msan_ir(msan_abi_scalars, scalars))
+    @test !occursin(r"call noundef i32 [%@]\"?msan_abi_scalars", msan_ir(msan_abi_scalars, scalars; sanitize_memory=false))
+    cstring = "i$(Sys.WORD_SIZE)"
+    @test occursin(Regex("call noundef i32 \\($cstring, \\.\\.\\.\\) [^(]+\\($cstring noundef [^,]+, i32 noundef [^,]+\\)"),
+                   msan_ir(msan_abi_vararg, (Int32,)))
+    if Sys.ARCH === :x86_64 && !Sys.iswindows()
+        # Structs may have padding, so they are never `noundef`
+        @test occursin(r"call \{ i64, double \} [%@]\"?msan_abi_struct\"?\(\{ i64, double \} %", msan_ir(msan_abi_struct, (MSanABIPair,)))
+        @test occursin(r"define [^\n]*noundef double @\"?jlcapi_msan_abi_callback[^\n]*\(i32 noundef %0, \{ i64, double \} %1\)",
+                       msan_ir(msan_abi_cfunction, ()))
+    end
+
+    if Sys.islinux() && Sys.ARCH === :x86_64
+        # Origins are only tracked for `sanitize_memory_origins`
+        branch(p::Ptr{Int}) = unsafe_load(p) == 1 ? 1.0 : 2.0
+        ir = msan_ir(branch, (Ptr{Int},); optimize=true)
+        @test occursin("call void @__msan_warning_noreturn", ir)
+        @test !occursin("call void @__msan_warning_with_origin_noreturn", ir)
+        ir = msan_ir(branch, (Ptr{Int},); sanitize_memory_origins=true, optimize=true)
+        @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
+    end
+end

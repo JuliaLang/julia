@@ -621,6 +621,10 @@ public:
                          name, m);
         if (_attrs)
             F->setAttributes(_attrs(m->getContext()));
+        // The runtime's C functions never return an undefined scalar. MemorySanitizer needs
+        // to know this, as they then don't return a shadow (see `is_c_noundef`).
+        if (!name.starts_with("julia.") && F->getReturnType()->isSingleValueType())
+            F->addRetAttr(llvm::Attribute::NoUndef);
         return F;
     }
 };
@@ -3416,6 +3420,18 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
     if (JL_FEAT_TEST(params, sanitize_memory))
         attr.addAttribute(Attribute::SanitizeMemory);
     F->addFnAttrs(attr);
+}
+
+// Like `jl_init_function`, for a function with the signature of a `jl_fptr_args_t` or
+// `jl_fptr_sparam_t`, which the runtime may call from C.
+static void jl_init_jlfunc(Function *F, const jl_codegen_output_t &params) JL_NOTSAFEPOINT
+{
+    jl_init_function(F, params);
+    if (JL_FEAT_TEST(params, sanitize_memory)) {
+        // C callers don't pass a shadow for these parameters (see `is_c_noundef`)
+        for (Argument &A : F->args())
+            A.addAttr(Attribute::NoUndef);
+    }
 }
 
 static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
@@ -7527,7 +7543,7 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
         F = Function::Create(get_func_sig(ctx.builder.getContext()),
                              Function::ExternalLinkage,
                              proto_oc, jl_Module);
-        jl_init_function(F, ctx.emission_context);
+        jl_init_jlfunc(F, ctx.emission_context);
         jl_name_jlfunc_args(ctx.emission_context, F);
         F->setAttributes(AttributeList::get(ctx.builder.getContext(), {get_func_attrs(ctx.builder.getContext()), F->getAttributes()}));
     }
@@ -8141,7 +8157,7 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
     Function *f = Function::Create(ctx.types().T_jlfunc,
             GlobalVariable::InternalLinkage,
             name, out.get_module());
-    jl_init_function(f, out);
+    jl_init_jlfunc(f, out);
     jl_name_jlfunc_args(out, f);
     //f->setAlwaysInline();
     ctx.f = f; // for jl_Module
@@ -8381,7 +8397,7 @@ Function *emit_specsig_to_fptr1(jl_codegen_output_t &out, jl_code_instance_t *ci
 static void emit_fptr1_wrapper(Module *M, StringRef gf_thunk_name, Value *target, jl_value_t *rettype_const, jl_value_t *declrt, jl_value_t *jlrettype, jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, gf_thunk_name, M);
-    jl_init_function(w, out);
+    jl_init_jlfunc(w, out);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
     w->addFnAttr(Attribute::NoInline);
@@ -8627,7 +8643,7 @@ static Function *gen_cfun_wrapper(
         SmallVector<AttributeSet, 0> paramattrs;
         for (size_t i = 0; i < sig.fargt_sig.size(); i++)
             paramattrs.push_back(attributes.getParamAttrs(i));
-        paramattrs.insert(paramattrs.begin() + sig.sret, Attributes(M->getContext(), {Attribute::Nest}));
+        paramattrs.insert(paramattrs.begin() + sig.sret, Attributes(M->getContext(), {Attribute::Nest, Attribute::NoUndef}));
         attributes = AttributeList::get(M->getContext(), attributes.getFnAttrs(), attributes.getRetAttrs(), paramattrs);
         functype = FunctionType::get(sig.sret ? getVoidTy(M->getContext()) : sig.prt, fargt_sig, /*isVa*/false);
     }
@@ -9131,7 +9147,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
 {
     ++GeneratedInvokeWrappers;
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
-    jl_init_function(w, out);
+    jl_init_jlfunc(w, out);
     jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
@@ -9784,7 +9800,7 @@ static jl_llvm_functions_t
         f = Function::Create(
             needsparams ? ctx.types().T_jlfuncparams : ctx.types().T_jlfunc,
             GlobalVariable::ExternalLinkage, specptr_name, M);
-        jl_init_function(f, ctx.emission_context);
+        jl_init_jlfunc(f, ctx.emission_context);
         if (needsparams)
             jl_name_jlfuncparams_args(ctx.emission_context, f);
         else

@@ -907,6 +907,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 {
     jl_cgparams_t target_cgparams = *cgparams;
     target_cgparams.sanitize_memory = jl_options.target_sanitize_memory;
+    target_cgparams.sanitize_memory_origins = jl_options.target_sanitize_memory_origins;
     target_cgparams.sanitize_thread = jl_options.target_sanitize_thread;
     target_cgparams.sanitize_address = jl_options.target_sanitize_address;
     auto &out = *data->out;
@@ -1698,6 +1699,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         fixupTM(*PMTM);
         auto options = OptimizationOptions::defaults(true, true);
         options.sanitize_memory = jl_options.target_sanitize_memory;
+        options.sanitize_memory_origins = jl_options.target_sanitize_memory_origins;
         options.sanitize_thread = jl_options.target_sanitize_thread;
         options.sanitize_address = jl_options.target_sanitize_address;
         NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
@@ -2302,12 +2304,16 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
     if (TheTriple.isRISCV())
         Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
+    TargetOptions Options = jl_ExecutionEngine->getTargetOptions();
+#ifdef _COMPILER_MSAN_ENABLED_
+    Options.EmulatedTLS = false; // a workaround for the JIT; the linker and loader support TLS
+#endif
     std::unique_ptr<TargetMachine> SourceTM(
         jl_ExecutionEngine->getTarget().createTargetMachine(
             TheTriple,
             jl_ExecutionEngine->getTargetCPU(),
             Features,
-            jl_ExecutionEngine->getTargetOptions(),
+            Options,
             RelocModel,
             CMModel,
             CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag
@@ -2792,6 +2798,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                 if (optimize) {
                     auto opts = OptimizationOptions::defaults();
                     opts.sanitize_memory = params.sanitize_memory;
+                    opts.sanitize_memory_origins = params.sanitize_memory_origins;
                     opts.sanitize_thread = params.sanitize_thread;
                     opts.sanitize_address = params.sanitize_address;
                     PrintOptions print_opts;

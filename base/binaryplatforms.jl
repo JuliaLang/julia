@@ -1185,7 +1185,7 @@ only available in macOS `v"10.11"` and later, or an artifact can state that it r
 a libstdc++ that is at least `v"3.4.22"`, etc...
 
 Keys present in only one of `a` or `b` are normally ignored, with the exception of the
-`sanitize` tag: a sanitized platform (e.g. `x86_64-linux-gnu-sanitize+memory`) never
+`sanitize` tag: a sanitized platform (e.g. `x86_64-linux-gnu-sanitize+memory_retval`) never
 matches a platform without a `sanitize` tag, since instrumented and uninstrumented
 binaries cannot be mixed.
 """

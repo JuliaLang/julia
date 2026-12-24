@@ -994,9 +994,11 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     unw_word_t reg;
     if (unw_get_reg(cursor, UNW_REG_IP, &reg) < 0)
         return 0;
+    msan_unpoison(&reg, sizeof(reg)); // libunwind isn't instrumented for msan
     *ip = reg;
     if (unw_get_reg(cursor, UNW_REG_SP, &reg) < 0)
         return 0;
+    msan_unpoison(&reg, sizeof(reg));
     *sp = reg;
     return unw_step(cursor) > 0;
 }
@@ -1282,6 +1284,8 @@ static NOINLINE uintptr_t probe_mangled_sp(uintptr_t *sp) JL_NOTSAFEPOINT
     asm volatile ("movq %%rsp, %0" : "=r" (*sp));
 #endif
 #endif
+    // libc isn't instrumented for msan
+    msan_unpoison(&env, sizeof(env));
     return ((uintptr_t*)&env)[LONG_JMP_SP_ENV_SLOT];
 }
 
