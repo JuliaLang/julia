@@ -1323,9 +1323,7 @@ end
                 # `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
                 return Type{svsuper}
             end
-            # `isconstType` is true for `Type{Union{}}`, but not for `Type{Core.TypeofBottom}`.
-            # Its value may also be `Type{Union{}}`, which is a `TypeEq` with the field `T`.
-            if isa(sv, DataType) && sv !== Core.TypeofBottom && isa(name, Const)
+            if isa(sv, DataType) && isa(name, Const)
                 nv = _getfield_fieldindex(DataType, name)
                 # neither a `Symbol` nor an `Int`, so the access throws for any rep
                 nv === nothing && return Bottom
@@ -1340,7 +1338,14 @@ end
                 # the value may also be a `UnionAll` or `Union` rep that is `==` to `sv`
                 # (#61323), which reaches the fields of its own type instead
                 rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, setfield))
-                return tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
+                rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
+                if sv === Core.TypeofBottom
+                    # `Type{TypeofBottom} == Type{Type{Union{}}}`, so the value may also be the
+                    # `TypeEq` `Type{Union{}}`. (N.B. this is one more layer than the
+                    # `Type{Union{}}` that `isconstType` handles above.)
+                    rt = tmerge(rt, _getfield_tfunc(𝕃, Core.TypeEgal{Type{Union{}}}, name, setfield))
+                end
+                return rt
             end
         end
     end

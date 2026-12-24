@@ -2562,10 +2562,24 @@ g23024(TT::Tuple{DataType}) = f23024(TT[1], v23024)
 @test g23024((UInt8,)) === 2
 
 @test !Compiler.isconstType(Type{typeof(Union{})}) # could be Core.TypeofBottom or Type{Union{}} at runtime
-@test !isa(Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:name)), Compiler.Const)
-@test Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:T)) !== Union{}
+let 𝕃 = Compiler.fallback_lattice, t = Type{Core.TypeofBottom}
+    # only `Core.TypeofBottom` has a `name`, and only `Type{Union{}}` has a `T`
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Compiler.Const(Core.TypeofBottom.name)
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Compiler.Const(Union{})
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:name), true)
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:T), true)
+end
 @noinline call_type_bottom(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type{Core.TypeofBottom})
-@test call_type_bottom(x -> getfield(x, :T), Type{Union{}}) === Union{}
+let getT(x) = getfield(x, :T), getname(x) = getfield(x, :name), getfield1(x) = getfield(x, 1)
+    @test call_type_bottom(getT, Type{Union{}}) === Union{}
+    @test call_type_bottom(getfield1, Type{Union{}}) === Union{}
+    @test_throws FieldError call_type_bottom(getname, Type{Union{}})
+    @test_throws FieldError call_type_bottom(getT, Core.TypeofBottom)
+    @test call_type_bottom(getfield1, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getname, Core.TypeofBottom) === Core.TypeofBottom.name
+end
 # values of `Type{typeof(Union{})}` include `UnionAll` spellings (#33136) and the
 # `TypeEq` `Type{Union{}}`, so `supertype(::UnionAll)` and `supertype(::TypeEq)` are
 # applicable too; the egal-pinned type stays precise
