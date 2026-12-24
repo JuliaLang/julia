@@ -2627,7 +2627,7 @@ static int is_typename_reachable(jl_value_t *t, jl_typename_t *target, htable_t 
 }
 
 // Forward declaration
-static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map) JL_CANSAFEPOINT;
+static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map, jl_array_t *roots) JL_CANSAFEPOINT;
 
 // Return the first typegroup placeholder TypeVar referenced by `t`, or NULL.
 // Used to reject group-member references in positions where they cannot be
@@ -2679,8 +2679,9 @@ static jl_tvar_t *find_typegroup_ref(jl_value_t *t, htable_t *subst_map) JL_NOTS
 }
 
 
-// Resolve type references, substituting TypeVars/TypeApps with their resolved DataTypes
-static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
+// Resolve type references, substituting TypeVars/TypeApps with their resolved DataTypes.
+// The results that are added to `subst_map` for later occurrences are rooted by `roots`.
+static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map, jl_array_t *roots)
 {
     // TypeVar -> look up in substitution map
     if (jl_is_typevar(t)) {
@@ -2692,15 +2693,16 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
         // the TypeVar if so, and record the mapping so that occurrences of
         // the old var (e.g. in a UnionAll body) resolve to the same new var.
         jl_tvar_t *tv = (jl_tvar_t*)t;
-        jl_value_t *lb = NULL, *ub = NULL;
-        JL_GC_PUSH2(&lb, &ub);
-        lb = resolve_type_refs(tv->lb, subst_map);
-        ub = resolve_type_refs(tv->ub, subst_map);
+        jl_value_t *lb = NULL, *ub = NULL, *result = NULL;
+        JL_GC_PUSH3(&lb, &ub, &result);
+        lb = resolve_type_refs(tv->lb, subst_map, roots);
+        ub = resolve_type_refs(tv->ub, subst_map, roots);
         if (lb == tv->lb && ub == tv->ub) {
             JL_GC_POP();
             return t;
         }
-        jl_value_t *result = (jl_value_t*)jl_new_typevar(tv->name, lb, ub);
+        result = (jl_value_t*)jl_new_typevar(tv->name, lb, ub);
+        jl_array_ptr_1d_push(roots, result);
         ptrhash_put(subst_map, t, result);
         JL_GC_POP();
         return result;
@@ -2726,14 +2728,16 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
         jl_value_t *cur = t;
         for (size_t i = n - 1; i > 0; i--) {
             jl_typeapp_t *ta = (jl_typeapp_t*)cur;
-            args[i] = resolve_type_refs(ta->param, subst_map);
+            args[i] = resolve_type_refs(ta->param, subst_map, roots);
             cur = ta->head;
         }
-        args[0] = resolve_type_refs(head, subst_map);
+        args[0] = resolve_type_refs(head, subst_map, roots);
         // Unlike `jl_apply_type`, this checks the parameters and can apply a `Vararg`.
         // (`X{A}{B}` has the same `TypeApp`s as `X{A,B}`, and is applied like it.)
         jl_value_t *result = jl_f_apply_type(NULL, args, n);
+        args[0] = result; // keep it rooted
         // Cache the result
+        jl_array_ptr_1d_push(roots, result);
         ptrhash_put(subst_map, t, result);
         JL_GC_POP();
         return result;
@@ -2746,8 +2750,8 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
         JL_GC_PUSH2(&var, &body);
         // Resolve the var first so that occurrences of the old var in the
         // body get substituted with the rebuilt one.
-        var = resolve_type_refs((jl_value_t*)ua->var, subst_map);
-        body = resolve_type_refs(ua->body, subst_map);
+        var = resolve_type_refs((jl_value_t*)ua->var, subst_map, roots);
+        body = resolve_type_refs(ua->body, subst_map, roots);
         if (var == (jl_value_t*)ua->var && body == ua->body) {
             JL_GC_POP();
             return t;
@@ -2761,9 +2765,9 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
     // Regular Union -> resolve each member if needed
     if (jl_is_uniontype(t)) {
         jl_uniontype_t *u = (jl_uniontype_t*)t;
-        jl_value_t *a = resolve_type_refs(u->a, subst_map);
+        jl_value_t *a = resolve_type_refs(u->a, subst_map, roots);
         JL_GC_PUSH1(&a);
-        jl_value_t *b = resolve_type_refs(u->b, subst_map);
+        jl_value_t *b = resolve_type_refs(u->b, subst_map, roots);
         if (a == u->a && b == u->b) {
             JL_GC_POP();
             return t;
@@ -2777,10 +2781,10 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
     // Vararg -> resolve T and N if needed
     if (jl_is_vararg(t)) {
         jl_vararg_t *vm = (jl_vararg_t*)t;
-        jl_value_t *T = vm->T ? resolve_type_refs(vm->T, subst_map) : NULL;
+        jl_value_t *T = vm->T ? resolve_type_refs(vm->T, subst_map, roots) : NULL;
         jl_value_t *N = NULL;
         JL_GC_PUSH2(&T, &N);
-        N = vm->N ? resolve_type_refs(vm->N, subst_map) : NULL;
+        N = vm->N ? resolve_type_refs(vm->N, subst_map, roots) : NULL;
         if (T == vm->T && N == vm->N) {
             JL_GC_POP();
             return t;
@@ -2792,7 +2796,7 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
 
     // Type or TypeEgal -> resolve the parameter if needed
     if (jl_is_some_Type(t)) {
-        jl_value_t *T = resolve_type_refs(jl_some_Type_T(t), subst_map);
+        jl_value_t *T = resolve_type_refs(jl_some_Type_T(t), subst_map, roots);
         if (T == jl_some_Type_T(t))
             return t;
         JL_GC_PUSH1(&T);
@@ -2813,7 +2817,7 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
         JL_GC_PUSHARGS(resolved, n);
         for (size_t i = 0; i < n; i++) {
             jl_value_t *orig = jl_svecref(params, i);
-            resolved[i] = resolve_type_refs(orig, subst_map);
+            resolved[i] = resolve_type_refs(orig, subst_map, roots);
             if (resolved[i] != orig)
                 changed = 1;
         }
@@ -2968,6 +2972,9 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
 
     // Steps 1-4: Create types, resolve references using subst_map
     { JL_TRY {
+        jl_array_t *roots = jl_alloc_vec_any(0); // see `resolve_type_refs`
+        JL_GC_PUSH1(&roots);
+
         // Step 1: Create empty DataTypes for each type in the typegroup
         for (size_t i = 0; i < n; i++) {
             jl_tvar_t *tv = (jl_tvar_t*)jl_svecref(typevars, i);
@@ -3029,7 +3036,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
                     // TypeVar is applied (e.g. the `F{Int}` in `T<:F{Int}`),
                     // and resolving it raises the error that would have been
                     // raised without the deferral.
-                    if (resolve_type_refs(p, &subst_map) != p)
+                    if (resolve_type_refs(p, &subst_map, roots) != p)
                         jl_errorf("invalid type parameter bound in definition of %s: "
                                   "bound of %s is not a type",
                                   jl_symbol_name(tv->name),
@@ -3092,7 +3099,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
                 const char *type_name = jl_symbol_name(tv->name);
                 jl_value_t *resolved_super = NULL;
                 JL_GC_PUSH3(&tv, &super, &resolved_super);
-                resolved_super = resolve_type_refs(super, &subst_map);
+                resolved_super = resolve_type_refs(super, &subst_map, roots);
                 // Check self-subtyping before jl_check_valid_supertype, which
                 // calls jl_subtype and would crash on types with super == NULL.
                 if (jl_is_datatype(resolved_super) &&
@@ -3119,7 +3126,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
             ftypes = jl_alloc_svec(nf);
             for (size_t j = 0; j < nf; j++) {
                 jl_value_t *ft = jl_svecref(is_types, j);
-                jl_value_t *resolved = resolve_type_refs(ft, &subst_map);
+                jl_value_t *resolved = resolve_type_refs(ft, &subst_map, roots);
                 jl_svecset(ftypes, j, resolved);
             }
             jl_tvar_t *tv = (jl_tvar_t*)jl_svecref(typevars, i);
@@ -3128,6 +3135,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
             jl_gc_write(dt, dt->types, jl_svec_t, ftypes);
             JL_GC_POP();
         }
+        JL_GC_POP();
     }
     JL_CATCH {
         htable_free(&subst_map);
