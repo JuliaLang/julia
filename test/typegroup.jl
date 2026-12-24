@@ -829,6 +829,15 @@ using Test
         end))
     end
 
+    @testset "tuple of members with a free length" begin
+        typegroup
+            struct TG_NTupleSelf{N}; x::NTuple{N, TG_NTupleSelf{N}}; end
+            struct TG_NTuplePtr{N}; x::NTuple{N, Ptr{TG_NTuplePtr{N}}}; end
+        end
+        @test !Base.allocatedinline(TG_NTupleSelf{1})
+        @test isbitstype(TG_NTuplePtr{1})
+    end
+
     @testset "inner constructors" begin
         # Basic inner constructor with no arguments
         typegroup

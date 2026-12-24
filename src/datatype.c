@@ -2586,6 +2586,9 @@ static int is_typename_reachable(jl_value_t *t, jl_typename_t *target, htable_t 
         // Direct match
         if (dt->name == target)
             return 1;
+        // The layout of a `Ptr` doesn't depend on what it points to
+        if (jl_is_cpointer_type(t))
+            return 0;
         // Check type parameters
         jl_svec_t *params = dt->parameters;
         size_t np = jl_svec_len(params);
@@ -2623,6 +2626,8 @@ static int is_typename_reachable(jl_value_t *t, jl_typename_t *target, htable_t 
         jl_unionall_t *ua = (jl_unionall_t*)t;
         return is_typename_reachable(ua->body, target, visited);
     }
+    if (jl_is_vararg(t))
+        return is_typename_reachable(((jl_vararg_t*)t)->T, target, visited);
     return 0;
 }
 
