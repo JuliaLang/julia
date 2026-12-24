@@ -1603,6 +1603,29 @@ static Value *emit_tagfrom(jl_codectx_t &ctx, jl_datatype_t *dt) JL_CANSAFEPOINT
     return tag;
 }
 
+// the base for loads from `box` that rely on it being a `typ` (see `narrowed_objref_func`)
+static Value *emit_narrowed_objref(jl_codectx_t &ctx, Value *box, jl_value_t *typ)
+{
+    assert(box && box->getType() == ctx.types().T_prjlvalue);
+    if (is_uniquerep_Type(typ))
+        typ = jl_typeof(jl_some_Type_T(typ)); // `getfield` can load from the type that `box` is
+    jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(typ);
+    if (!jl_is_datatype(dt))
+        return box;
+    if (jl_struct_try_layout(dt)) {
+        if (dt->layout && dt->layout->npointers == 0)
+            return box; // no references in it
+    }
+    else if (!jl_is_tuple_type(dt) || !is_tupletype_homogeneous(dt->parameters, true)) {
+        return box; // without a layout, codegen only loads from homogeneous tuples, in `getfield`
+    }
+    // in the same form as for an allocation, so that `removeNarrowing` in llvm-alloc-opt.cpp finds it equal
+    Value *tag = jl_is_concrete_type(typ) ?
+        ctx.builder.CreateIntToPtr(emit_tagfrom(ctx, dt), ctx.types().T_pjlvalue) :
+        literal_pointer_val(ctx, typ);
+    return ctx.builder.CreateCall(prepare_call(narrowed_objref_func), {box, maybe_decay_untracked(ctx, tag)});
+}
+
 // Returns justtag ? ctx.types.T_size : ctx.types().T_prjlvalue
 static Value *emit_typeof(jl_codectx_t &ctx, const jl_cgval_t &p, bool maybenull, bool justtag)
 {
@@ -2292,7 +2315,15 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
 // declare that the pointer is legal (for zero bytes) even though it might be undef.
 static Value *emit_isa_and_defined(jl_codectx_t &ctx, const jl_cgval_t &val, jl_value_t *typ) JL_CANSAFEPOINT
 {
-    return emit_nullcheck_guard(ctx, val.inline_roots.empty() && val.ispointer() ? val.V : nullptr, [&] () JL_CANSAFEPOINT {
+    Value *ptr = val.inline_roots.empty() && val.ispointer() ? val.V : nullptr;
+    // `julia.narrowed_objref` returns its first argument. LLVM may know that this isn't null, but not that
+    // the result isn't. A check of the result would then keep a branch where LLVM could use a select.
+    if (auto call = dyn_cast_or_null<CallInst>(ptr)) {
+        Function *callee = call->getCalledFunction();
+        if (callee && callee->getName() == narrowed_objref_func->name)
+            ptr = call->getArgOperand(0);
+    }
+    return emit_nullcheck_guard(ctx, ptr, [&] () JL_CANSAFEPOINT {
         return emit_isa(ctx, val, typ, Twine()).first;
     });
 }

@@ -94,6 +94,23 @@ declare void @escape_alloc(ptr addrspace(10))
 
 declare ptr addrspace(10) @julia.typeof(ptr addrspace(10))
 
+; Only a load that relies on another type than the one of the allocation needs `julia.narrowed_objref`.
+; CHECK-LABEL: @narrowed_objref(
+; CHECK-NEXT: %obj = call
+; CHECK-NEXT: %x = load i64, ptr addrspace(10) %obj
+; CHECK-NEXT: %other = call ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %obj, ptr addrspace(10) %tag)
+define i64 @narrowed_objref(ptr %ptls, ptr addrspace(10) %tag) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %own = call ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %obj, ptr addrspace(10) @tag)
+  %x = load i64, ptr addrspace(10) %own, align 8
+  %other = call ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %obj, ptr addrspace(10) %tag)
+  %y = load i64, ptr addrspace(10) %other, align 8
+  %sum = add i64 %x, %y
+  ret i64 %sum
+}
+
+declare ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10), ptr addrspace(10))
+
 
 ; CHECK-LABEL: @legal_int_types
 ; Test that allocations use i64 chunks (capped at 64 bits for backend compatibility)

@@ -2720,24 +2720,31 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
     LLVM_DEBUG(dbgs() << "GC ROOT PLACEMENT: Processing function " << F.getName() << "\n");
 
     pgcstack = getPGCstack(F);
+    for (auto &BB : F) {
+        for (auto &I : make_early_inc_range(BB)) {
+            auto *CI = dyn_cast<CallInst>(&I);
+            if (!CI)
+                continue;
+            if (narrowed_objref_func && CI->getCalledOperand() == narrowed_objref_func) {
+                CI->replaceAllUsesWith(CI->getArgOperand(0));
+                CI->eraseFromParent();
+                continue;
+            }
+            // Drop the optimistic memory effects codegen put on "julia.safepoint"
+            // calls (see add_fn_attrs_for_effects). They were only valid while the
+            // GC frame was implicit: once this pass makes the frame stores
+            // explicit, a callee that claims not to read them would let DSE/GVN
+            // delete or forward the roots it actually scans through pgcstack.
+            if (!pgcstack || !CI->hasFnAttr("julia.safepoint"))
+                continue;
+            CI->removeFnAttr(Attribute::Memory);
+            for (unsigned i = 0; i < CI->arg_size(); i++) {
+                if (CI->getParamAttr(i, "gcstack").isValid())
+                    CI->removeParamAttr(i, Attribute::ReadNone);
+            }
+        }
+    }
     if (pgcstack) {
-      // Drop the optimistic memory effects codegen put on "julia.safepoint"
-      // calls (see add_fn_attrs_for_effects). They were only valid while the
-      // GC frame was implicit: once this pass makes the frame stores
-      // explicit, a callee that claims not to read them would let DSE/GVN
-      // delete or forward the roots it actually scans through pgcstack.
-      for (auto &BB : F) {
-          for (auto &I : BB) {
-              auto *CI = dyn_cast<CallInst>(&I);
-              if (!CI || !CI->hasFnAttr("julia.safepoint"))
-                  continue;
-              CI->removeFnAttr(Attribute::Memory);
-              for (unsigned i = 0; i < CI->arg_size(); i++) {
-                  if (CI->getParamAttr(i, "gcstack").isValid())
-                      CI->removeParamAttr(i, Attribute::ReadNone);
-              }
-          }
-      }
       State S = LocalScan(F);
       ElideFreshWriteBarriers(F, S);
       // If there is no safepoint after the first reachable def, then we don't need any roots (even those for allocas)

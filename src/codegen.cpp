@@ -1653,6 +1653,32 @@ static const auto pointer_to_objref_func = new JuliaFunction<>{
             AttributeSet(),
             {}); },
 };
+// Returns its first argument, an object that codegen now takes for a more specific type, usually
+// because of a check at run time. The second argument is this type (for `Type{T}`, the type of the
+// object `T`). Loads of the object's fields use the result as their base: LLVM can move a load in front
+// of a check if it knows that the memory can be read, for example from the size of an allocation. If the
+// object has another type, a value loaded as a reference may be anything, and the GC would mark it if it
+// is still alive at a safepoint. LLVM only learns that the memory behind the result can be read from
+// another access through an equal call, so from one that is only done if the object has the same type.
+// That is why the type is an argument. AllocOpt replaces the call by the object if it sees that the
+// object was allocated with this type. The other calls are replaced right before the GC roots are placed.
+static const auto narrowed_objref_func = new JuliaFunction<>{
+    "julia.narrowed_objref",
+    [](LLVMContext &C) { return FunctionType::get(JuliaType::get_prjlvalue_ty(C),
+            {JuliaType::get_prjlvalue_ty(C), JuliaType::get_prjlvalue_ty(C)}, false); },
+    [](LLVMContext &C) {
+        AttrBuilder FnAttrs(C);
+        FnAttrs.addMemoryAttr(MemoryEffects::none());
+        FnAttrs.addAttribute(Attribute::NoUnwind);
+        FnAttrs.addAttribute(Attribute::Speculatable);
+        FnAttrs.addAttribute(Attribute::WillReturn);
+        FnAttrs.addAttribute(Attribute::NoRecurse);
+        FnAttrs.addAttribute(Attribute::NoSync);
+        return AttributeList::get(C,
+            AttributeSet::get(C, FnAttrs),
+            AttributeSet(),
+            {}); },
+};
 static const auto gc_loaded_func = new JuliaFunction<>{
     "julia.gc_loaded",
     // # memory(none) nosync nounwind speculatable willreturn norecurse
@@ -2879,6 +2905,7 @@ static inline jl_cgval_t mark_julia_type(jl_codectx_t &ctx, Value *v, bool isbox
 
 static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_datatype_t *dt, bool could_be_null=false) JL_CANSAFEPOINT;
 static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_t &v, jl_value_t *typ, bool allow_mismatch) JL_CANSAFEPOINT;
+static Value *emit_narrowed_objref(jl_codectx_t &ctx, Value *box, jl_value_t *typ) JL_CANSAFEPOINT;
 
 // see if it might be profitable (and cheap) to change the type of v to typ,
 static inline jl_cgval_t update_julia_type(jl_codectx_t &ctx, const jl_cgval_t &v, jl_value_t *typ, bool allow_mismatch=false) JL_CANSAFEPOINT
@@ -2920,7 +2947,7 @@ static inline jl_cgval_t update_julia_type(jl_codectx_t &ctx, const jl_cgval_t &
                 return jl_cgval_t();
             }
             if (v.Vboxed && (v.isboxed || alwaysboxed)) {
-                return jl_cgval_t(v.Vboxed, true, typ, NULL, best_aliasinfo(ctx, typ), jl_gc_roots_t());
+                return jl_cgval_t(emit_narrowed_objref(ctx, v.Vboxed, typ), true, typ, NULL, best_aliasinfo(ctx, typ), jl_gc_roots_t());
             }
         }
         if (!jl_is_concrete_type(typ))
@@ -2940,6 +2967,11 @@ static inline jl_cgval_t update_julia_type(jl_codectx_t &ctx, const jl_cgval_t &
             ret.Vboxed = ctx.builder.CreateSelect(istyp, v.Vboxed, Constant::getNullValue(ctx.types().T_prjlvalue));
             return ret;
         }
+    }
+    if (v.isboxed) {
+        Value *box = emit_narrowed_objref(ctx, v.V, typ);
+        if (box != v.V)
+            return jl_cgval_t(box, true, typ, NULL, best_aliasinfo(ctx, typ), jl_gc_roots_t());
     }
     return jl_cgval_t(v, typ, NULL);
 }
@@ -3276,7 +3308,7 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                 }
                 ret.inline_roots = jl_gc_roots_t(std::move(new_roots));
                 ctx.builder.SetInsertPoint(post_union_isaBB);
-                Value *Vboxed = v.Vboxed ? decay_derived(ctx, v.Vboxed) : nullptr;
+                Value *Vboxed = v.Vboxed;
                 SwitchInst *SW = ctx.builder.CreateSwitch(union_box_tindex, postBB, add_roots_count);
                 unsigned counter = 0;
                 for_each_uniontype_small(
@@ -3292,7 +3324,7 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                                 BasicBlock *splitunboxBB = BasicBlock::Create(ctx.builder.getContext(), "split_unbox_union", ctx.f);
                                 SW->addCase(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), idx), splitunboxBB);
                                 ctx.builder.SetInsertPoint(splitunboxBB);
-                                auto newroots = Vboxed ? extract_gc_roots(ctx, Vboxed, jt, npointers, v.aliasinfo) : extract_gc_roots(ctx, v, npointers);
+                                auto newroots = Vboxed ? extract_gc_roots(ctx, decay_derived(ctx, emit_narrowed_objref(ctx, Vboxed, (jl_value_t*)jt)), jt, npointers, v.aliasinfo) : extract_gc_roots(ctx, v, npointers);
                                 ctx.builder.CreateBr(postBB);
                                 splitunboxBB = ctx.builder.GetInsertBlock();
                                 if (tindex_phi)
@@ -11019,6 +11051,8 @@ static jl_llvm_functions_t
                     else if (VN->getType() == ctx.types().T_prjlvalue) {
                         // TODO: if emit_isa_and_defined says it is wasted effort and to skip it, is it worth using Constant::getNullValue(ctx.types().T_prjlvalue) (dynamically)?
                         V = boxed(ctx, val);
+                        if (!jl_subtype(val.typ, phiType)) // the branch that leads here can imply the type, without a PiNode
+                            V = emit_narrowed_objref(ctx, V, phiType);
                     }
                     else {
                         // must be careful to emit undef here (rather than a bitcast or
@@ -11562,6 +11596,7 @@ static void init_jit_functions(void)
     add_named_global(gc_preserve_end_func, (void*)NULL);
     add_named_global(pointer_from_objref_func, (void*)NULL);
     add_named_global(pointer_to_objref_func, (void*)NULL);
+    add_named_global(narrowed_objref_func, (void*)NULL);
     add_named_global(julia_call, (void*)NULL);
     add_named_global(julia_call2, (void*)NULL);
     add_named_global(jllockvalue_func, &jl_lock_value);

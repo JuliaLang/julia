@@ -594,6 +594,40 @@ const c29864 = VecElement{Union{Int,Nothing}}(2)
 @test f29864().value === 2
 @test g29864().value === 3
 
+# LLVM must not load a reference before the check that shows that the object has one there,
+# in a subprocess because the GC crashed
+let str = """
+    abstract type Some end
+    mutable struct Num <: Some; n::Int; end
+    mutable struct Obj <: Some; o::Num; end
+    mutable struct Two; n::Int; o::Num; end
+    struct Par{T}; o::Num; end
+    function load(f::F, r, x, z, b) where F
+        r[] = x # LLVM knows the size of this object
+        y = f(r, z)
+        GC.gc()
+        return b ? y : 1
+    end
+    r, z = Ref{Any}(), Obj(Num(1))
+    # two types for one object
+    @assert load((r, z) -> (n = (r[]::Two).n; y = r[]; (ifelse(y isa Obj, y, z).o, n)), r, Two(4096, z.o), z, true) === (z.o, 4096)
+    # a type without a layout
+    @assert load((r, z) -> (y = r[]; y isa Tuple{Vararg{Num}} ? (@inbounds y[1]) : nothing), r, 4096, z, true) === nothing
+    # a known type object
+    @assert load((r, z) -> (y = r[]; y === Vector{Int} && isdefined(y, :types) ? y.types : nothing), r, Ref((1, 2, 3, 4096)), z, true) === nothing
+    # only the branch shows the type
+    @assert load((r, z) -> (y = r[]; y isa Obj || (y = z); y.o), r, Num(4096), z, true) === z.o
+    # the boxed part of a split union
+    @assert load((r, z) -> (y = r[]; w = y isa Some ? y : 1.0; w isa Obj ? w.o : nothing), r, Num(4096), z, true) === nothing
+    # the conversion of a box to a split union
+    @assert load((r, z) -> (u = r[]::Float64; y = r[]; w = y isa Union{Float64,Tuple{Num}} ? y : z; w isa Tuple{Num} ? w[1] : u), r, 2.0e-320, (z.o,), true) === 2.0e-320
+    # `ifelse` of a split union and a type that isn't concrete
+    @assert load((r, z) -> (y = z.o.n & 1 < 2 ? r[]::Union{Num,Par} : 1.0; Core.ifelse(y isa Par, y, z).o), r, Num(4096), Par{Int}(z.o), true) === z.o
+    """
+    # `--check-bounds=yes` would ignore the `@inbounds`, and then LLVM leaves the load where it is
+    @test success(`$(Base.julia_cmd()) -O2 --check-bounds=auto --startup-file=no -e $str`)
+end
+
 # test sret pointing into a struct containing a tracked pointer
 # reduced from TerminalLoggers/ProgressLogging
 const _PROGRESS_LOGGING_UUID_NS_test = Base.UUID("1e962757-ea70-431a-b9f6-aadf988dcb7f")

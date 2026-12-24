@@ -147,6 +147,7 @@ private:
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
     bool forwardMemoryData(CallInst *orig_inst, Value *data);
     void splitOnStack(CallInst *orig_inst);
+    void removeNarrowing(CallInst *orig_inst);
     void optimizeTag(CallInst *orig_inst);
 
     Function &F;
@@ -226,6 +227,8 @@ void Optimizer::optimizeAll()
         auto orig = item.first;
         size_t sz = item.second;
         bool is_memory = orig->getCalledOperand() == pass.alloc_memory_func;
+        if (!is_memory)
+            removeNarrowing(orig);
         checkInst(orig);
         // Escape analysis does not follow the data pointer of a Memory, so keep the layout of
         // one that is loaded from. `moveToStack` forwards the data pointer, which lets SROA
@@ -361,6 +364,7 @@ bool Optimizer::isSafepoint(Instruction *inst)
         // Known functions emitted in codegen that are not safepoints
         if (callee == pass.pointer_from_objref_func
             || callee == pass.pointer_to_objref_func
+            || callee == pass.narrowed_objref_func
             || callee == pass.gc_loaded_func
             || callee->getName() == "memcmp") {
             return false;
@@ -1079,6 +1083,24 @@ void Optimizer::removeAlloc(CallInst *orig_inst)
             cur = replace_stack.back();
             replace_stack.pop_back();
         }
+    }
+}
+
+// Loads that rely on the object having the type that it was allocated with are always valid,
+// so they don't need `julia.narrowed_objref`, which would escape the object.
+void Optimizer::removeNarrowing(CallInst *orig_inst)
+{
+    if (!pass.narrowed_objref_func)
+        return;
+    auto tag = orig_inst->getArgOperand(2);
+    for (auto user: make_early_inc_range(orig_inst->users())) {
+        auto call = dyn_cast<CallInst>(user);
+        if (!call || call->getCalledOperand() != pass.narrowed_objref_func ||
+            call->getArgOperand(0) != orig_inst || call->getArgOperand(1) != tag)
+            continue;
+        call->replaceAllUsesWith(orig_inst);
+        call->setArgOperand(0, UndefValue::get(orig_inst->getType()));
+        removed.push_back(call);
     }
 }
 

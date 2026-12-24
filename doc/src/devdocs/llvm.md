@@ -406,6 +406,24 @@ of the intrinsic. The caller remains responsible for the object being alive when
 Note that in particular `@julia.pointer_to_objref(@julia.pointer_from_objref(%obj))` is not
 legal without additional external rooting.
 
+### Loading references after a type check
+
+Often, an object is only known to contain a reference after a check of its type:
+```julia
+y isa Tuple{String} ? y[1] : nothing
+```
+LLVM can move the load of `y[1]` in front of the check if it knows that the memory can be read, for
+example because it sees the allocation of `y`. If `y` has another type, the loaded value may be anything.
+It is not used, but it can still be alive at a safepoint, and then the GC would mark it.
+Therefore, codegen loads through the result of another intrinsic:
+```llvm
+declare ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %obj, ptr addrspace(10) %type)
+```
+It returns the object, but LLVM does not know that. LLVM can only conclude that the memory behind the
+result can be read if there was an access through an equal call before. The type is an argument so that this
+access relied on the same type. The GC root placement pass replaces the call by the object before it looks
+for roots.
+
 ### Keeping values alive in the absence of uses
 
 In certain cases it is necessary to keep an object alive, even though there is
