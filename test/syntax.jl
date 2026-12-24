@@ -2013,6 +2013,174 @@ f30656(T) = (t, _)::Pair -> t >= T
 f30656(10)(11=>1)
 @test !isdefined(@__MODULE__, :_)
 
+# `@goto` into a loop or call skips values that the code after the label uses
+let lowerings = Any[Meta.lower]
+    if isdefined(Base, :fl_lower) && Core._lower !== Base.fl_lower
+        push!(lowerings, (m, ex) -> Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0))[1])
+    end
+    @testset "`@goto` into a loop or call" for lower in lowerings, interpret in (false, true)
+        m = Module()
+        Core.eval(m, :(using Test))
+        interpret && Core.eval(m, :(Base.Experimental.@compiler_options compile=min))
+        Core.eval(m, lower(m, quote
+            function into_for(skip, stop)
+                r = []
+                skip && @goto inside
+                str = "ab"
+                for c in str
+                    push!(r, c)
+                    @label inside
+                    length(r) == stop && return r
+                end
+                return r
+            end
+            @test into_for(false, -1) == ['a', 'b']
+            # No value is needed if the function returns before the next iteration
+            @test into_for(true, 0) == []
+            @test (try
+                into_for(true, -1)
+            catch e
+                (typeof(e), stacktrace(catch_backtrace())[1].func)
+            end) == (UndefVarError, :into_for)
+
+            # The value from the first iteration is not used in the second one
+            function into_call()
+                for i in 1:2
+                    i == 2 && @goto inside
+                    x = (i == 1 ? "a" : "b", begin
+                        @label inside
+                        i
+                    end)
+                    i == 2 && return x
+                end
+            end
+            @test_throws UndefVarError into_call()
+
+            # `x` is always defined where it is evaluated
+            function into_call_after_assignment(skip)
+                skip && @goto inside
+                x = "a"
+                (x, begin
+                    @label inside
+                    2
+                end)
+            end
+            @test_throws UndefVarError(:x, :local) into_call_after_assignment(true)
+
+            # Only an error leads to the use of the skipped value
+            function into_call_before_catch(skip)
+                skip && @goto inside
+                ("a" * "b", begin
+                    @label inside
+                    try
+                        return error()
+                    catch
+                    end
+                    2
+                end)
+            end
+            @test into_call_before_catch(false) == ("ab", 2)
+
+            # An `else` block is outside of the `try`. The assignment to `x` never completes.
+            function into_else(skip)
+                skip && @goto inside
+                try
+                    error()
+                catch
+                    1
+                else
+                    @label inside
+                    x = return 2
+                end
+            end
+            @test into_else(false) == 1
+            @test into_else(true) == 2
+
+            # Variables and globals are read at the jump instead
+            function into_update(xs)
+                s = 0
+                for x in xs
+                    x > 1 && @goto inside
+                    s += begin
+                        x = 10
+                        @label inside
+                        x
+                    end
+                end
+                return s
+            end
+            @test into_update([1, 2, 1, 3]) == 25
+
+            # Jumping back into the loop continues with its values
+            function out_of_and_into_for(skip, xs)
+                n = 0
+                skip && @goto back
+                @goto start
+                @label before
+                xs = nothing
+                @goto back
+                @label start
+                for x in xs
+                    @goto after
+                    @label back
+                    n += 1
+                end
+                return n
+                @label after
+                @goto before
+            end
+            @test out_of_and_into_for(false, 1:3) == 3
+
+            # No value is ever skipped here, although the `while` loop ends in between
+            function back_into_for(xs)
+                n = 0
+                @goto start
+                while true
+                    @goto back
+                    @label start
+                    for x in xs
+                        @goto outside
+                        @label back
+                        n += 1
+                    end
+                    return n
+                    @label outside
+                end
+            end
+            @test back_into_for(1:3) == 3
+
+            # `x` is preserved in the whole block, also if its end is not reached. There is no way
+            # around the start of the block: the second `@goto outside` is dead code, and
+            # `while true` is only left by a jump.
+            function into_preserve(skip)
+                try
+                    if skip
+                        @goto inside
+                        @goto outside
+                    end
+                    x = [1]
+                    w = WeakRef(x)
+                    while true
+                        GC.@preserve x begin
+                            @label inside
+                            @goto outside
+                            @label back
+                            GC.gc()
+                            return w.value !== nothing
+                        end
+                    end
+                    @label outside
+                    @goto back
+                catch e
+                    return e
+                end
+            end
+            @test into_preserve(false) === true
+            @test into_preserve(true) isa ErrorException
+        end))
+    end
+end
+
 # issue #30772
 function f30772(a::T) where T
     function ()
