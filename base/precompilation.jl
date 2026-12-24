@@ -1348,8 +1348,7 @@ when those packages and the extensions' other triggers are already precompiled.
   package loading system. When `true` (not default): returns early instead of
   throwing when packages are not found; suppresses progress messages when not
   in an interactive session; allows packages outside the current environment to
-  be added as serial precompilation jobs; skips the session's loading cache;
-  and changes cachefile locking behavior.
+  be added as serial precompilation jobs; and skips the session's loading cache.
 
 - `_reasons::Dict{Symbol,Int}`: Internal, with `_from_loading`: why the loader rejected
   the requested packages' caches (see `Base.list_reasons`). The reasons a user can act
@@ -1411,7 +1410,10 @@ precompilation:
 
 # Return
 - `Vector{String}`: Paths to cache files for the requested packages.
-- `Nothing`: precompilation should be skipped
+- `Nothing`: there are no packages to precompile outside of the system image, or the call was
+  detached or interrupted. With `_from_loading`, also if another request was already precompiling
+  the package. The caller then searches the caches again, and compiles the package itself if it
+  finds no usable file.
 
 # Notes
 - Packages in circular dependency cycles are skipped with a warning.
@@ -2674,6 +2676,8 @@ end
 #   - `nothing`: cache already existed
 #   - `Tuple{String, Union{Nothing, String}}`: this process just compiled
 #   - `Exception`: compilation failed
+#   - `missing`: the session was stopped before `f` compiled. If that was during the wait for the
+#     lock file, `f` was not called.
 function precompile_pkgs_maybe_cachefile_lock(f, s::PrecompileSession, pkg_config, job::PrecompileJob, fullname)
     if !(isdefined(Base, :mkpidlock_hook) && isdefined(Base, :trymkpidlock_hook) && Base.isdefined(Base, :parse_pidfile_hook))
         return f()
@@ -2694,18 +2698,32 @@ function precompile_pkgs_maybe_cachefile_lock(f, s::PrecompileSession, pkg_confi
         else
             "another machine (hostname: $hostname, pid: $pid, pidfile: $pidfile)"
         end
-        !s.fancyprint && BG.monitoring && @lock s.print_lock begin
-            println(s.io, "    ", fullname, color_string(" Being precompiled by $(job.lock_holder)", Base.info_color(), s.hascolor))
+        !s.fancyprint && !s.brief && BG.monitoring && @lock s.print_lock begin
+            println(s.logio, "    ", fullname, color_string(" Being precompiled by $(job.lock_holder)", Base.info_color(), s.hascolor))
+        end
+        # `using` in a script leaves out the line above: `brief`, or `logcalls` is `Debug` with `-q`
+        (s.brief || s.logcalls === CoreLogging.Debug) && @lock s.print_lock begin
+            @debug "$fullname is being precompiled by $(job.lock_holder)" _group=:loading
         end
         Base.release(s.parallel_limiter) # release so other work can be done while waiting
         try
-            # wait until the lock is available
-            cachefile = @invokelatest Base.mkpidlock_hook(() -> begin
-                    job.lock_holder = ""
-                    # this worker already had a slot before it waited for the lock, so take the next one
-                    Base.acquire(f, s.parallel_limiter; priority=Inf, cancel=() -> should_stop(s))
-                end,
-                pidfile; stale_age)
+            # wait until the lock is available or this session is stopped
+            started = next = time_ns() # monotonic, unlike time()
+            while cachefile === false
+                should_stop(s) && return missing
+                sleep(0.1)
+                # if the depot is on a network file system, each attempt goes to its server, so try
+                # less often the longer it takes
+                now = time_ns()
+                now < next && continue
+                next = now + clamp((now - started) ÷ 10, 200_000_000, 5_000_000_000)
+                cachefile = @invokelatest Base.trymkpidlock_hook(() -> begin
+                        job.lock_holder = ""
+                        # this worker already had a slot before it waited for the lock, so take the next one
+                        Base.acquire(f, s.parallel_limiter; priority=Inf, cancel=() -> should_stop(s))
+                    end,
+                    pidfile; stale_age)
+            end
         finally
             Base.acquire(s.parallel_limiter; priority=Inf, cancel=() -> should_stop(s)) # re-acquire so the outer release is balanced
         end
@@ -2927,50 +2945,35 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                         end
 
                         pid_ch = Channel{Int32}(1)
-                        if from_loading && pkg in requested_pkgids
-                            Base.errormonitor(Threads.@spawn :samepool begin
-                                pid = try; take!(pid_ch); catch; Int32(0); end
-                                pid > 0 && @lock s.print_lock set_pid!(job, pid)
-                            end)
-                            t = @elapsed ret = begin
-                                Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
-                                                  flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
-                                                  pid_channel=pid_ch, report_timing=true,
-                                                  preresolved=preresolved_closure(s, pkg))
+                        fullname = full_name(s.ext_to_parent, pkg)
+                        Base.errormonitor(Threads.@spawn :samepool begin
+                            pid = try; take!(pid_ch); catch; Int32(0); end
+                            pid > 0 && @lock s.print_lock set_pid!(job, pid)
+                        end)
+                        t = @elapsed ret = precompile_pkgs_maybe_cachefile_lock(s, pkg_config, job, fullname) do
+                            should_stop(s) && return missing
+                            local cachepaths = cachefile_candidates(pkg, sourcespec)
+                            local freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
+                                stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
+                            local is_stale = forced || freshpath === nothing
+                            if !is_stale
+                                @lock s.cache_lock push!(freshpaths, freshpath)
+                                return nothing
                             end
-                        else
-                            fullname = full_name(s.ext_to_parent, pkg)
-                            Base.errormonitor(Threads.@spawn :samepool begin
-                                pid = try; take!(pid_ch); catch; Int32(0); end
-                                pid > 0 && @lock s.print_lock set_pid!(job, pid)
-                            end)
-                            t = @elapsed ret = precompile_pkgs_maybe_cachefile_lock(s, pkg_config, job, fullname) do
-                                if should_stop(s)
-                                    return ErrorException("canceled")
-                                end
-                                local cachepaths = cachefile_candidates(pkg, sourcespec)
-                                local freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
-                                    stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
-                                local is_stale = forced || freshpath === nothing
-                                if !is_stale
-                                    @lock s.cache_lock push!(freshpaths, freshpath)
-                                    return nothing
-                                end
-                                s.logcalls === CoreLogging.Debug && @lock s.print_lock begin
-                                    @debug "Precompiling $(repr(MIME"text/plain"(), pkg))"
-                                end
-                                Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
-                                                  flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
-                                                  pid_channel=pid_ch, report_timing=true,
-                                                  preresolved=preresolved_closure(s, pkg))
+                            s.logcalls === CoreLogging.Debug && @lock s.print_lock begin
+                                @debug "Precompiling $(repr(MIME"text/plain"(), pkg))"
                             end
+                            Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
+                                              flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
+                                              pid_channel=pid_ch, report_timing=true,
+                                              preresolved=preresolved_closure(s, pkg))
                         end
                         if ret isa Exception
                             mark_soft_error!(job)
                             !s.fancyprint && !s.brief && BG.monitoring && @lock s.print_lock begin
                                 println(s.logio, timing_string(t), color_string("  ? ", Base.warn_color(), s.hascolor), name)
                             end
-                        else
+                        elseif ret !== missing # `missing` if the run was stopped before the job got to compile
                             cache_bytes = Int64(0)
                             if ret !== nothing
                                 cf_jl, cf_so = ret::Tuple{String, Union{Nothing, String}}
@@ -3144,11 +3147,14 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 for pkgid in skip_pkgs
                     delete!(new_dd, pkgid)
                 end
-                if isempty(new_dd)
+                # If another request has an unfinished job for one of these packages, that job may use
+                # other flags. So have loading search the caches again rather than use the result.
+                recheck = request._from_loading && any(in(skip_pkgs), effective_pkgids)
+                if isempty(new_dd) && !recheck
                     try; put!(request.result, String[]); catch; end
                     continue
                 end
-                @lock s.print_lock begin
+                isempty(new_dd) || @lock s.print_lock begin
                     s.n_total += length(new_dd) * length(request.configs)
                     s.n_batches += 1
                 end
@@ -3165,6 +3171,10 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                         foreach(wait, values(new_wp))
                         paths = @lock s.cache_lock collect(String, Iterators.flatten((v for (pkgid, v) in s.cachepath_cache if pkgid in effective_pkgids)))
                         request._from_loading && filter!(p -> checked_now!(s, p), paths)
+                        if recheck
+                            # after a stop, `nothing` could make loading compile the package itself
+                            paths = should_stop(s) ? PkgPrecompileError("Precompilation was canceled, so the package was not loaded.") : nothing
+                        end
                         try; put!(request.result, paths); catch; end
                     finally
                         isready(request.result) || try; put!(request.result, String[]); catch; end
