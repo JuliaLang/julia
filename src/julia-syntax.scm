@@ -3294,14 +3294,15 @@
 (define (pop-var! tab var) (put! tab var (cdr (get tab var))))
 
 (define (make-scope (lam #f) (args '()) (locals '()) (globals '()) (sp '()) (renames '()) (prev #f)
-                    (soft? #f) (hard? #f) (implicit-globals '()) (warn-vars #f))
+                    (soft? #f) (hard? #f) (implicit-globals '()) (warn-vars #f) (jumps #f))
   (let ((tab (if prev (scope:table prev) (table))))
     (for-each (lambda (v) (push-var! tab v v)) sp)
     (for-each (lambda (v) (push-var! tab v v)) locals)
     (for-each (lambda (pair) (push-var! tab (car pair) (cdr pair))) renames)
     (for-each (lambda (v) (push-var! tab v `(globalref (thismodule) ,v))) globals)
     (for-each (lambda (v) (push-var! tab v v)) args)
-    (vector lam args locals globals sp renames prev soft? hard? implicit-globals warn-vars tab)))
+    (vector lam args locals globals sp renames prev soft? hard? implicit-globals warn-vars tab
+            jumps '() #f)))
 
 (define (pop-scope! scope)
   (let ((tab (scope:table scope)))
@@ -3323,6 +3324,16 @@
 (define (scope:implicit-globals s) (aref s 9))
 (define (scope:warn-vars s) (aref s 10))
 (define (scope:table s)   (aref s 11))
+;; see `make-jumps`
+(define (scope:jumps s)   (aref s 12))
+;; the declarations of the scope, and the `block` that it is converted to
+(define (scope:decls s)   (aref s 13))
+(define (scope:block s)   (aref s 14))
+(define (scope:set-jumps! s jumps) (aset! s 12 jumps))
+(define (scope:set-block! s decls blk)
+  (aset! s 13 decls)
+  (aset! s 14 blk)
+  blk)
 
 (define (var-kind var scope (exclude-top-level-globals #f))
   (if scope
@@ -3357,6 +3368,84 @@
         '()))
   (apply append (all-lists scope)))
 
+;; The `@label`s and `@goto`s of a lambda: a table from the name of each label to
+;; (expr scope . loops), and a list of (expr back? scope . loops) for each `@goto`, last one
+;; first, where `loops` are the loops around it and `back?` is whether the label comes first.
+;; The last element is `loops` for the current expression.
+(define (make-jumps) (vector (table) '() '()))
+(define (jumps:label j name) (get (aref j 0) name #f))
+(define (jumps:gotos j) (aref j 1))
+(define (jumps:loops j) (aref j 2))
+(define (jumps:set-loops! j loops) (aset! j 2 loops))
+(define (jumps:add-label! j e scope)
+  (put! (aref j 0) (cadr e) (list* e scope (jumps:loops j))))
+(define (jumps:add-goto! j e scope)
+  (let ((label (jumps:label j (cadr e))))
+    ;; this jumps back, maybe from code that runs after a jump into a scope
+    (if label (mark-skipping-label! (car label)))
+    (aset! j 1 (cons (list* e (pair? label) scope (jumps:loops j)) (jumps:gotos j)))))
+
+;; code after such a label may run although the start of the scope around it was skipped
+(define (mark-skipping-label! e) (set-cdr! (cdr e) '(#t)))
+
+;; `@goto` can enter a scope from outside. That skips the start of the scope, so what
+;; happens there to its locals can't be relied on. Also declare them at the start of the
+;; scopes around it, up to the first one that `@goto` doesn't enter like that. So they are
+;; new if one of these scopes starts again, as in the next iteration of a loop, but not if
+;; `@goto` leaves their scope and comes back.
+;;
+;; `@goto` can also enter a loop from outside. Then the next iteration can start without
+;; the assignments between the `@goto` and the loop, as if there was a `@label` at the start
+;; of the loop. The first such `@goto` gets the name of that label, unless one comes after
+;; the loop, so that `lambda-optimize-vars!` can keep the variables that are assigned before
+;; all of them.
+(define (handle-jumps-into-scopes! jumps)
+  (define scopes '())
+  ;; pairs of a loop and the first `@goto` that enters it, or #f if one comes after the loop
+  (define loops '())
+  (define (encloses? outer inner)
+    (and inner (or (eq? outer inner) (encloses? outer (scope:prev inner)))))
+  (define (enter! label g)
+    (let loop ((s (cadr label)))
+      (if (not (encloses? s (caddr g)))
+          (begin (mark-skipping-label! (car label))
+                 (if (not (memq s scopes))
+                     (set! scopes (cons s scopes)))
+                 (loop (scope:prev s)))))
+    (for-each (lambda (l)
+                (if (not (memq l (cdddr g)))
+                    (let ((entered (assq l loops)))
+                      (cond ((not entered)
+                             (set! loops (cons (cons l (and (not (cadr g)) (car g))) loops)))
+                            ((cdr entered)
+                             (set-cdr! entered (car g)))))))
+              (cddr label)))
+  (for-each (lambda (g)
+              (let ((label (jumps:label jumps (cadar g))))
+                ;; without an entry, either the label doesn't exist and `linearize` will
+                ;; throw an error, or the `@goto` enters or leaves a method signature,
+                ;; which is left as it is
+                (if label (enter! label g))))
+            (jumps:gotos jumps))
+  (for-each (lambda (s)
+              (let ((decls (map (lambda (d) `(local ,(cadr d) #t)) (scope:decls s))))
+                (for-each (lambda (d)
+                            (if (eq? (car d) 'local-def)
+                                (set-cdr! (cdr d) '(#t))))
+                          (scope:decls s))
+                (let loop ((s s))
+                  (if (memq s scopes)
+                      (let ((blk (scope:block (scope:prev s))))
+                        (set-cdr! blk (cdr (insert-after-meta blk decls)))
+                        (loop (scope:prev s)))))))
+            scopes)
+  (for-each (lambda (l)
+              (let ((start (gensy)) (loop (car l)) (goto (cdr l)))
+                (set-car! (cdr loop) `(block (symboliclabel ,start #t) ,(cadr loop)))
+                (if goto
+                    (set-cdr! (cdr goto) (cons start (cddr goto))))))
+            loops))
+
 ;; returns lambdas in the form (lambda (args...) (locals...) body)
 (define (resolve-scopes- e scope (sp '()) (loc #f))
   (cond ((and (pair? e) (eq? (car e) 'break))
@@ -3369,8 +3458,22 @@
            (cond (val (car val))
                  ((underscore-symbol? e) e)
                  (else `(globalref (thismodule) ,e)))))
-        ((or (not (pair? e)) (quoted? e) (memq (car e) '(toplevel symbolicgoto symboliclabel toplevel-only)))
+        ((or (not (pair? e)) (quoted? e) (memq (car e) '(toplevel toplevel-only)))
          e)
+        ((eq? (car e) 'symboliclabel)
+         (jumps:add-label! (scope:jumps scope) e scope)
+         e)
+        ((eq? (car e) 'symbolicgoto)
+         (jumps:add-goto! (scope:jumps scope) e scope)
+         e)
+        ((memq (car e) '(_while _do_while))
+         (let* ((jumps (scope:jumps scope))
+                (outer (jumps:loops jumps))
+                (loop  (list (car e))))
+           (jumps:set-loops! jumps (cons loop outer))
+           (set-cdr! loop (map (lambda (x) (resolve-scopes- x scope '() loc)) (cdr e)))
+           (jumps:set-loops! jumps outer)
+           loop))
         ((eq? (car e) 'isglobal)
          (let ((val (and scope (get (scope:table scope) (cadr e) #f))))
            (cond (val `(false))
@@ -3426,9 +3529,12 @@
              '(true)))
         ((eq? (car e) 'lambda)
          (let* ((args (lam:argnames e))
-                (new-scope (make-scope e args '() '() sp '() scope))
-                (body (resolve-scopes- (lam:body e) new-scope)))
+                (jumps (make-jumps))
+                (new-scope (make-scope e args '() '() sp '() scope #f #f '() #f jumps))
+                (body (blockify (resolve-scopes- (lam:body e) new-scope))))
            (pop-scope! new-scope)
+           (scope:set-block! new-scope '() body)
+           (handle-jumps-into-scopes! jumps)
            `(lambda ,(cadr e) ,(caddr e) ,body)))
         ((eq? (car e) 'scope-block)
          (let* ((blok            (cadr e)) ;; body of scope-block expression
@@ -3504,8 +3610,8 @@
            (if lam
                (set-car! (cddr lam)
                          (append (caddr lam) newnames newnames-def)))
-           (insert-after-meta ;; return the new, expanded scope-block
-            (blockify
+           (let ((decls (append (map (lambda (v) `(local ,v)) newnames)
+                                (map (lambda (v) `(local-def ,v)) newnames-def))))
              (let ((new-scope (make-scope lam
                                           '()
                                           (append locals-nondef locals-def)
@@ -3519,13 +3625,17 @@
                                           (if toplevel?
                                               implicit-globals
                                               (scope:implicit-globals scope))
-                                          warn-vars)))
-               (begin0
-                (resolve-scopes- blok new-scope '() loc)
-                (pop-scope! new-scope))))
-            (append! (map (lambda (v) `(local ,v)) newnames)
-                     (map (lambda (v) `(local-def ,v)) newnames-def)))
-           ))
+                                          warn-vars
+                                          (scope:jumps scope))))
+               (scope:set-block! ;; return the new, expanded scope-block
+                new-scope
+                decls
+                (insert-after-meta
+                 (blockify
+                  (begin0
+                   (resolve-scopes- blok new-scope '() loc)
+                   (pop-scope! new-scope)))
+                 decls))))))
         ((eq? (car e) 'module)
          (error "\"module\" expression not at top level"))
         ((eq? (car e) 'symbolicblock)
@@ -3538,7 +3648,13 @@
         ((and (eq? (car e) 'method) (length> e 2))
          `(method
            ,(resolve-scopes- (cadr   e) scope)
-           ,(resolve-scopes- (caddr  e) scope)
+           ;; closure conversion can move the signature out of `lam`, so the locals of
+           ;; scopes in it can't be declared elsewhere in `lam`
+           ,(let ((jumps (scope:jumps scope)))
+              (scope:set-jumps! scope (make-jumps))
+              (begin0
+               (resolve-scopes- (caddr e) scope)
+               (scope:set-jumps! scope jumps)))
            ,(resolve-scopes- (cadddr e) scope (method-expr-static-parameters e))))
         (else
          (if (and (memq (car e) '(= const)) (symbol? (cadr e))
@@ -3665,9 +3781,13 @@
                 (vinfo:set-nospecialize! vi #t)))))
         e)
       (case (car e)
-        ((local-def) ;; a local that we know has an assignment that dominates all usages
-         (let ((vi (get tab (cadr e) #f)))
-              (vinfo:set-never-undef! vi #t)))
+        ((local)
+         (if (length> e 2) ;; added by `handle-jumps-into-scopes!`
+             (vinfo:set-decl-skippable! (get tab (cadr e) #f) #t))
+         (analyze-vars (cadr e) env captvars sp tab))
+        ((local-def) ;; a local with an assignment that dominates all usages, if `@goto` can't skip it
+         (if (length= e 2) ;; if `@goto` might skip it, `lambda-optimize-vars!` checks the usages
+             (vinfo:set-never-undef! (get tab (cadr e) #f) #t)))
         ((= const)
          (let ((vi (and (symbol? (cadr e)) (get tab (cadr e) #f))))
            (if vi ; if local or captured
@@ -4054,6 +4174,14 @@ f(x) = yt(x)
         (outer-decl (table))
         (unused (table))  ;; variables not (yet) used (read from) in the current block
         (live   (table))  ;; variables that have been set in the current block
+        ;; `local-def` variables of the scopes that `@goto` enters from outside, from the start
+        ;; of the scope up to the next label with `mark-skipping-label!`. Until then, the
+        ;; assignment still comes before all uses, so a use or capture doesn't remove the
+        ;; variable from `unused`.
+        (skippable (table))
+        ;; for the label at the start of a loop that `@goto` enters, but only from before the
+        ;; loop, `seen` at the first such `@goto`
+        (seen-at-goto (table))
         (seen   (table))) ;; all variables we've seen assignments to
     ;; Collect candidate variables: those that are only assigned once.
     ;; This populates the initial `unused` table.
@@ -4083,10 +4211,10 @@ f(x) = yt(x)
       ;; remove variable from the unused table
       ;; Note arguments are only "used" for purposes of this analysis when
       ;; they are captured, since they are never undefined.
-      (if (and (has? unused var) (not (memq var args)))
+      (if (and (has? unused var) (not (memq var args)) (not (has? skippable var)))
           (del! unused var)))
     (define (mark-captured var)
-      (if (has? unused var)
+      (if (and (has? unused var) (not (has? skippable var)))
           (del! unused var)))
     (define (assign! var)
       (if (has? unused var)
@@ -4117,6 +4245,9 @@ f(x) = yt(x)
       ;; returns whether e contained a symboliclabel
       (cond ((atom? e) (if (symbol? e) (mark-used e))
              #f)
+            ((and (eq? (car e) 'local-def) (length> e 2))
+             (put! skippable (cadr e) #t)
+             #f)
             ((lambda-opt-ignored-exprs (car e))
              #f)
             ((eq? (car e) 'scope-block)
@@ -4128,11 +4259,26 @@ f(x) = yt(x)
             ((eq? (car e) 'return)
              (begin0 (visit (cadr e))
                      (kill)))
-            ((memq (car e) '(break label symbolicgoto))
+            ((eq? (car e) 'break)
+             (begin0 (and (length> e 2) (visit (caddr e)))
+                     (kill)))
+            ((memq (car e) '(label symbolicgoto))
+             (if (eq? (car e) 'symbolicgoto)
+                 (for-each (lambda (start) (put! seen-at-goto start (table.clone seen)))
+                           (cddr e)))
              (kill)
              #f)
             ((eq? (car e) 'symboliclabel)
-             (kill)
+             (if (length> e 2) ;; see `mark-skipping-label!`
+                 (set! skippable (table)))
+             ;; `seen-at-goto` has an entry if this is the start of a loop that `@goto` only enters
+             ;; from before it. If a live variable was seen at the first of these `@goto`s, its
+             ;; single assignment comes before all of them, without a `@label` between it and the
+             ;; loop. So it runs before the loop is entered, also by `@goto`, and stays live.
+             (let ((old live) (seen (get seen-at-goto (cadr e) (table))))
+               (set! live (table))
+               (table.foreach (lambda (k v) (put! (if (has? seen k) live unused) k v))
+                              old))
              #t)
             ((memq (car e) '(&& |\|\||))
              (let* ((first? #t)
@@ -4177,7 +4323,9 @@ f(x) = yt(x)
              (begin0 (visit (caddr e))
                      (assign! (cadr e))))
             ((eq? (car e) 'local)
-             (declare! (cadr e))
+             ;; ignore declarations added to outer scopes by `handle-jumps-into-scopes!`
+             (if (length= e 2)
+                 (declare! (cadr e)))
              #f)
             ((eq? (car e) 'method)
              (if (length> e 2)
@@ -5542,7 +5690,8 @@ f(x) = yt(x)
                    (cdr e)))))
 
 ;; Find newvar nodes that are unnecessary because (1) the variable is not
-;; captured, and (2) the variable is assigned before any branches.
+;; captured, and `@goto` can't enter its scope, and (2) the variable is assigned
+;; before any branches.
 ;; This is used to remove newvar nodes that are not needed for re-initializing
 ;; variables to undefined (see issue #11065).
 ;; It doesn't look for variable *uses*, because any variables used-before-def
@@ -5550,6 +5699,8 @@ f(x) = yt(x)
 ;; to be *re*-initialized.
 ;; The one exception to that is `@isdefined`, which can observe an undefined
 ;; variable without throwing an error.
+;; If `@goto` enters the scope from outside, it can skip such a use or the
+;; assignment, and a use in a later iteration of a loop would then see the old value.
 (define (definitely-initialized-vars stmts vi)
   (let ((vars (table))
         (di   (table)))
@@ -5562,7 +5713,7 @@ f(x) = yt(x)
                                   e)
               (cond ((and (pair? e) (eq? (car e) 'newvar))
                      (let ((vinf (var-info-for (cadr e) vi)))
-                       (if (and vinf (not (vinfo:capt vinf)))
+                       (if (and vinf (not (vinfo:capt vinf)) (not (vinfo:decl-skippable vinf)))
                            (put! vars (cadr e) #t))))
                     ((and (pair? e) (or (memq (car e) '(goto gotoifnot))
                                         (and (eq? (car e) '=) (pair? (caddr e))

@@ -511,6 +511,10 @@
 (define (vinfo:set-called! v a)  (set-car! (cddr v) (set-bit (caddr v) 64 a)))
 (define (vinfo:set-nospecialize! v c)  (set-car! (cddr v) (set-bit (caddr v) 128 c)))
 
+;; whether `@goto` can enter the scope of var without passing its start
+(define (vinfo:decl-skippable v) (< 0 (logand (caddr v) 512)))
+(define (vinfo:set-decl-skippable! v s) (set-car! (cddr v) (set-bit (caddr v) 512 s)))
+
 (define var-info-for assq)
 
 (define (assignment-like? e)
