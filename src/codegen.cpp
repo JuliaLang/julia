@@ -3261,16 +3261,17 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                 Value *Vnull = Constant::getNullValue(ctx.types().T_prjlvalue);
                 // Load existing roots into a local SmallVector - must be done at currBB
                 // so the loaded values dominate the incoming edges for the PHI nodes
-                assert(ret.inline_roots.size() <= (size_t)add_roots_inline);
-                SmallVector<Value*,0> new_roots(add_roots_inline, Vnull);
-                if (add_roots_inline) {
+                // n.b. the types that already were unboxed may have more roots than the new ones
+                size_t nroots = std::max(ret.inline_roots.size(), (size_t)add_roots_inline);
+                SmallVector<Value*,0> new_roots(nroots, Vnull);
+                if (!ret.inline_roots.empty()) {
                     ctx.builder.SetInsertPoint(currBB->getTerminator());
                     for (size_t i = 0; i < ret.inline_roots.size(); i++)
                         new_roots[i] = ret.inline_roots.get(ctx, i);
                     ctx.builder.SetInsertPoint(postBB);
                 }
                 // replace new ret.inline_roots with PHI
-                for (size_t i = 0; i < add_roots_inline; i++) {
+                for (size_t i = 0; i < nroots; i++) {
                     Value *rooti = new_roots[i];
                     PHINode *phi = ctx.builder.CreatePHI(rooti->getType(), 2 + add_roots_count);
                     if (v.TIndex)
@@ -3301,7 +3302,7 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                                 splitunboxBB = ctx.builder.GetInsertBlock();
                                 if (tindex_phi)
                                     tindex_phi->addIncoming(union_box_tindex, splitunboxBB);
-                                for (size_t i = 0; i < add_roots_inline; i++) {
+                                for (size_t i = 0; i < nroots; i++) {
                                     Value *rooti = i < newroots.size() ? newroots[i] : Vnull;
                                     cast<PHINode>(ret.inline_roots.get(ctx, i))->addIncoming(rooti, splitunboxBB);
                                 }
