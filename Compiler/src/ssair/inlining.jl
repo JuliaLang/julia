@@ -1611,8 +1611,8 @@ function handle_finalizer_call!(ir::IRCode, idx::Int, stmt::Expr, info::Finalize
         return nothing
     end
 
-    # Only inline finalizers that are known nothrow and notls.
-    # This avoids having to set up state for finalizer isolation
+    # Only inline finalizers that are known nothrow and notls, which avoids having to set up state
+    # for finalizer isolation, and that are known to terminate (see `is_finalizer_inlineable`).
     is_finalizer_inlineable(info.effects) || return nothing
 
     ft = argextype(stmt.args[2], ir)

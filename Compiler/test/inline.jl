@@ -1641,7 +1641,7 @@ end
 let src = code_typed1((Int,)) do x
         xs = finalizer(Ref(x)) do obj
             @noinline
-            Base.@assume_effects :nothrow :notaskstate
+            Base.@assume_effects :nothrow :notaskstate :terminates_globally
             Core.println("finalizing: ", obj[])
         end
         Base.@assume_effects :nothrow @noinline println("xs[] = ", @inline xs[])
@@ -1652,7 +1652,7 @@ end
 let src = code_typed1((Int,)) do x
         xs = finalizer(Ref(x)) do obj
             @noinline
-            Base.@assume_effects :nothrow :notaskstate
+            Base.@assume_effects :nothrow :notaskstate :terminates_globally
             Core.println("finalizing: ", obj[])
         end
         Base.@assume_effects :nothrow @noinline println("xs[] = ", @inline xs[])
@@ -1862,6 +1862,13 @@ end
         @test count(iscall((src, Core.finalizer)), src.code) == 1
     end
 end
+# A finalizer that may not terminate could wait for what the function does after the last use.
+function finalizer_with_loop(n)
+    o = DoAllocWithFieldInter(n)
+    finalizer(o -> while o.x > 0; o.x -= 1; add_finalization_count!(1); end, o)
+    return
+end
+@test count_inlined_finalizers(finalizer_with_loop, 3) == 0
 
 # optimize `[push!|pushfirst!](::Vector{Any}, x...)`
 @testset "optimize `$f(::Vector{Any}, x...)`" for f = Any[push!, pushfirst!]
@@ -2676,7 +2683,7 @@ function foreign_alloc(::Type{T}, length) where T
     ptr = Base.unsafe_convert(Ptr{T}, ptr)
     obj = ForeignBuffer{T}(ptr)
     return finalizer(obj) do obj
-        Base.@assume_effects :notaskstate :nothrow
+        Base.@assume_effects :notaskstate :nothrow :terminates_globally
         @atomic foreign_buffer_checker.finalized = true
         Libc.free(obj.ptr)
     end
