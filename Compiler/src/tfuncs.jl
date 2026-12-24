@@ -1335,15 +1335,18 @@ end
                 else
                     rt = _getfield_tfunc(𝕃, DataType, name, setfield)
                 end
-                # the value may also be a `UnionAll` or `Union` rep that is `==` to `sv`
-                # (#61323), which reaches the fields of its own type instead
+                # the value may also be a rep of another kind that is `==` to `sv` (#61323),
+                # which reaches the fields of its own type instead (cf. `typeeq_kind_mask`)
                 rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, setfield))
-                rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
                 if sv === Core.TypeofBottom
-                    # `Type{TypeofBottom} == Type{Type{Union{}}}`, so the value may also be the
-                    # `TypeEq` `Type{Union{}}`. (N.B. this is one more layer than the
-                    # `Type{Union{}}` that `isconstType` handles above.)
+                    # `Type{TypeofBottom} == Type{Type{Union{}}}` (and the latter is normalized
+                    # to the former), so the value may also be the `TypeEq` `Type{Union{}}`.
+                    # (N.B. this is one more layer than the `Type{Union{}}` that `isconstType`
+                    # handles above.)
                     rt = tmerge(rt, _getfield_tfunc(𝕃, Core.TypeEgal{Type{Union{}}}, name, setfield))
+                elseif sv.name === Tuple.name
+                    # only tuples may be `==` to a `Union`, since they are covariant
+                    rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
                 end
                 return rt
             end

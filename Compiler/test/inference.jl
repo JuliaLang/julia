@@ -2567,6 +2567,7 @@ let 𝕃 = Compiler.fallback_lattice, t = Type{Core.TypeofBottom}
     @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Compiler.Const(Core.TypeofBottom.name)
     @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Compiler.Const(Union{})
     @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Union{}
     @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
     @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:name), true)
     @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:T), true)
@@ -2579,6 +2580,7 @@ let getT(x) = getfield(x, :T), getname(x) = getfield(x, :name), getfield1(x) = g
     @test_throws FieldError call_type_bottom(getT, Core.TypeofBottom)
     @test call_type_bottom(getfield1, Core.TypeofBottom) === Core.TypeofBottom.name
     @test call_type_bottom(getname, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getfield1, Type{S} where S<:Union{}) isa TypeVar
 end
 # values of `Type{typeof(Union{})}` include `UnionAll` spellings (#33136) and the
 # `TypeEq` `Type{Union{}}`, so `supertype(::UnionAll)` and `supertype(::TypeEq)` are
@@ -3082,6 +3084,10 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:name)) === Compiler.Const(Int.name)
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:super)) === Type{Signed}
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:foo)) === Union{}
+        # only tuples may be `==` to a `Union`
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:a)) === Union{}
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1)) == Union{Core.TypeName, TypeVar}
+        @test Compiler.getfield_tfunc(𝕃, Type{Tuple{Any}}, Compiler.Const(:a)) === Any
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1.0)) === Union{}
     end
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
