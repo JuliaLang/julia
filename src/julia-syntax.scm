@@ -4703,6 +4703,7 @@ f(x) = yt(x)
         (arg-map #f)          ;; map arguments to new names if they are assigned
         (label-counter 0)     ;; counter for generating label addresses
         (label-map (table))   ;; maps label names to generated addresses
+        (user-labels 0)       ;; the number of `@label`s so far
         (label-nesting (table)) ;; exception handler and catch block nesting of each label
         (finally-handler #f)  ;; Current finally block info: `(var label map level tokens)`
                               ;; `map` is a list of `(tag . action)` which will
@@ -4860,11 +4861,22 @@ f(x) = yt(x)
         (let ((simple? (every (lambda (x) (or (simple-atom? x) (symbol? x)
                                               (and (pair? x)
                                                    (memq (car x) '(quote inert top core globalref)))))
-                              lst)))
+                              lst))
+              (labels  user-labels))
           (let loop ((lst  lst)
                      (vals '()))
             (if (null? lst)
-                (reverse! vals)
+                (reverse!
+                 (if (eq? labels user-labels) vals
+                     ;; `@goto` to a label in a later argument can skip the assignment of a
+                     ;; variable that is always defined where it's evaluated, so check that again
+                     (map (lambda (v)
+                            (if (and (symbol? v) (not (memq v (lam:args lam))))
+                                (let ((tmp (make-ssavalue)))
+                                  (emit `(= ,tmp ,v))
+                                  tmp)
+                                v))
+                          vals)))
                 (let* ((arg (car lst))
                        (aval (or (compile arg break-labels #t #f)
                                  ;; TODO: argument exprs that don't yield a value?
@@ -4931,6 +4943,149 @@ f(x) = yt(x)
                 (emit-assignment-or-setglobal lhs rr op)))
           (emit-assignment-or-setglobal lhs `(null) op)) ; in unreachable code (such as after return), still emit the assignment so that the structure of those uses is preserved
       #f)
+    ;; A `@goto` into a loop or call skips the assignments of ssavalues that are used after the
+    ;; label. If such a use can be reached without the assignment, keep the ssavalue in a slot.
+    ;; Using it then throws an error if the slot was never assigned or has been cleared since. If
+    ;; it is just the value of a variable or global, the `@goto` reads that instead. The token of
+    ;; `GC.@preserve` can't be in a slot, so there the `@goto` itself throws.
+    (define (use-slots-for-skipped-ssavalues)
+      ;; A tail `l` of `code` stands for the statement `(car l)`, and `(cdr l)` has the ones before it
+      (let ((defs     (table)) ;; the statement that assigns each ssavalue
+            (uses     (table)) ;; tails for the statements that use it
+            (jumps    (table)) ;; tails for the statements that jump to each label
+            (live     '())     ;; ssavalues assigned before and used after the current statement
+            (live-at  (table)) ;; `live` at each label
+            (fixups   handler-goto-fixups) ;; for the `@goto`s before the current statement
+            (gotos    '())     ;; `(tail . live)` for each `@goto`
+            (errors   '())     ;; `@goto` statements to replace by an error
+            (slots    (table)) ;; slot of each ssavalue that needs one
+            (assigned '())     ;; these ssavalues, if assigned before the current statement
+            (assigned-at (table))) ;; `assigned` at each label before the current statement
+        (define (ssavalues e)
+          (expr-find-all ssavalue? e cadr (lambda (x) (not (and (pair? x) (eq? (car x) 'lambda))))))
+        (define (assigned-ssavalue e)
+          (and (pair? e) (eq? (car e) '=) (ssavalue? (cadr e)) (cadr (cadr e))))
+        (define (jump-target e)
+          (case (and (pair? e) (car e))
+            ((goto)      (cadr e))
+            ((gotoifnot) (and (not (equal? (cadr e) '(true))) (caddr e))) ;; not for `while true`
+            ((=)         (and (pair? (caddr e)) (eq? (car (caddr e)) 'enter) (cadr (caddr e))))
+            (else        #f)))
+        (define (delete v lst) ;; `v` is usually the first element
+          (cond ((null? lst) lst)
+                ((eq? v (car lst)) (cdr lst))
+                (else (cons (car lst) (delete v (cdr lst))))))
+        (define (find-live l) ;; from the last statement to the first
+          (let* ((e (car l)) (v (assigned-ssavalue e)) (target (jump-target e)))
+            (if target
+                (put! jumps target (cons l (get jumps target '()))))
+            (cond (v (put! defs v e)
+                     (set! live (delete v live)))
+                  ((and (pair? fixups) (eq? l (caar fixups)))
+                   (set! gotos (cons (cons l live) gotos))
+                   (set! fixups (cdr fixups)))
+                  ((and (pair? e) (eq? (car e) 'label))
+                   (put! live-at (cadr e) live)))
+            (for-each (lambda (v)
+                        (if (not (has? uses v))
+                            (set! live (cons v live)))
+                        (put! uses v (cons l (get uses v '()))))
+                      (ssavalues (if v (caddr e) e)))
+            (if (pair? (cdr l)) (find-live (cdr l)))))
+        (define (skipped goto)
+          (filter (lambda (v) (not (memv v (cdr goto))))
+                  (get live-at (cadr (caar goto)))))
+        ;; Can `(car l)` be reached from the start of the function without passing one of `stops`?
+        (define (reachable? l stops)
+          (let ((seen (table)))
+            (let loop ((l (cdr l)) (todo '()))
+              (cond ((null? l) #t)
+                    ((or (memq (car l) stops)
+                         (and (pair? (car l)) (memq (caar l) '(goto return))))
+                     (and (pair? todo) (loop (car todo) (cdr todo))))
+                    ((and (pair? (car l)) (eq? (caar l) 'label) (not (has? seen (cadar l))))
+                     (put! seen (cadar l) #t)
+                     (loop (cdr l)
+                           (append (map cdr (filter (lambda (l) (not (memq (car l) stops)))
+                                                    (get jumps (cadar l) '())))
+                                   todo)))
+                    (else (loop (cdr l) todo))))))
+        (define (variable? val)
+          (and (symbol? val) (not (memq val *gensyms*))))
+        (define (check v)
+          (let* ((def (get defs v)) (val (caddr def)))
+            (if (and (pair? val) (eq? (car val) 'gc_preserve_begin))
+                ;; The objects are only preserved where every path has passed this statement, so
+                ;; a `@goto` must not enter the block without it
+                (let* ((skips (filter (lambda (goto) (memv v (skipped goto))) gotos))
+                       (stops (cons def (map caar skips))))
+                  (for-each (lambda (goto)
+                              (if (reachable? (car goto) stops)
+                                  (set! errors (cons (caar goto) errors))))
+                            skips))
+                (if (any (lambda (l) (reachable? l (list def))) (get uses v))
+                    (put! slots v (new-mutable-var (if (variable? val) val "#value skipped by @goto#")))))))
+        (define (emit-tmp e) (cadr (emit `(= ,(make-ssavalue) ,e))))
+        ;; Emitted before a `@goto` that skips `v`. If `v` is just the value of a variable or global,
+        ;; read it now, unless the slot already has a value. That is right if the jump goes back into
+        ;; the loop or call, but in a loop made of `@goto` it may be a value from an earlier iteration.
+        (define (emit-skip v)
+          (let ((val  (caddr (get defs v)))
+                (slot (get slots v #f))
+                (skip (make-label))
+                (done (make-label)))
+            (if (and slot (or (globalref? val) (variable? val)))
+                (begin
+                  (emit `(gotoifnot ,(emit-tmp `(isdefined ,slot)) ,skip))
+                  (emit `(goto ,done))
+                  (mark-label skip)
+                  (emit `(gotoifnot ,(emit-tmp (if (symbol? val)
+                                                   `(isdefined ,val)
+                                                   `(call (core isdefinedglobal) ,(cadr val) (inert ,(caddr val)))))
+                                    ,done))
+                  (emit `(= ,slot ,(emit-tmp val)))
+                  (mark-label done)))))
+        (define (compile-stmt e)
+          (let* ((op   (and (pair? e) (car e)))
+                 (goto (and (pair? gotos) (eq? (caaar gotos) e) (car gotos)))
+                 (v    (assigned-ssavalue e))
+                 (slot (and v (get slots v #f))))
+            (cond (goto
+                   (for-each emit-skip (skipped goto))
+                   (set! gotos (cdr gotos)))
+                  ;; The end of a `while` or `for` loop: clear the slots that are assigned in the
+                  ;; code of the loop. A `@goto` backwards doesn't clear any, since it may be on the
+                  ;; way back into a loop or call.
+                  ((and (eq? op 'goto) (has? assigned-at (cadr e)))
+                   (let loop ((l assigned))
+                     (if (not (eq? l (get assigned-at (cadr e))))
+                         (begin (emit `(newvar ,(get slots (car l))))
+                                (loop (cdr l)))))))
+            (if (memq e errors)
+                (let ((l (make-label)))
+                  (emit '(call (top error) "attempt to jump into `GC.@preserve` block"))
+                  (mark-label l)
+                  (emit `(goto ,l))) ;; never reached
+                (let ((rhs (expr-replace (lambda (x) (and (ssavalue? x) (has? slots (cadr x))))
+                                         (if v (caddr e) e)
+                                         (lambda (x) (emit-tmp (get slots (cadr x)))))))
+                  (emit (if v `(= ,(cadr e) ,rhs) rhs))))
+            (if slot
+                (begin (emit `(= ,slot ,(cadr e)))
+                       (set! assigned (cons v assigned))))
+            (if (eq? op 'label)
+                (put! assigned-at (cadr e) assigned))))
+        (find-live code)
+        (let ((vs (delete-duplicates (apply append (map skipped gotos)))))
+          (for-each check vs)
+          (if (or (pair? errors) (any (lambda (v) (has? slots v)) vs))
+              ;; Keep the line of the function first, for stack traces
+              (let* ((stmts (reverse code))
+                     (head  (take-while (lambda (e) (and (pair? e) (memq (car e) '(line meta)))) stmts)))
+                (set! code '())
+                (for-each emit head)
+                (for-each (lambda (v) (if (has? slots v) (emit `(newvar ,(get slots v))))) vs)
+                (for-each compile-stmt (list-tail stmts (length head))))))))
     ;; the interpreter loop. `break-labels` keeps track of the labels to jump to
     ;; for all currently closing symbolicblocks.
     ;; `value` means we are in a context where a value is required; a meaningful
@@ -5213,7 +5368,8 @@ f(x) = yt(x)
              (if (eq? (car e) 'symboliclabel)
                  (if (has? label-nesting (cadr e))
                      (error (string "label \"" (cadr e) "\" defined multiple times"))
-                     (put! label-nesting (cadr e) (list handler-token-stack catch-token-stack))))
+                     (begin (set! user-labels (+ 1 user-labels))
+                            (put! label-nesting (cadr e) (list handler-token-stack catch-token-stack)))))
              (let ((m (get label-map (cadr e) #f)))
                (if m
                    (emit `(label ,m))
@@ -5309,7 +5465,9 @@ f(x) = yt(x)
                                             (else ;; assumed to be a rethrow
                                              (emit ac))))
                                     (if skip (mark-label skip))
-                                    (loop (cdr actions))))))
+                                    (loop (cdr actions)))))
+                            (if (and tail (null? (caddr my-finally-handler)))
+                                (emit-return tail '(null)))) ; unreachable, nothing leaves the `try` block
                      (begin (set! catch-token-stack (cons handler-token catch-token-stack))
                             (let ((v2 (compile catchcode break-labels value tail)))
                               (if val (emit-assignment val v2))
@@ -5520,6 +5678,8 @@ f(x) = yt(x)
                       (let ((pexc (pop-exc-expr src-catch-tokens target-catch-tokens)))
                         (if pexc (set-cdr! point (cons pexc (cdr point)))))))))
               handler-goto-fixups)
+    (if (pair? handler-goto-fixups)
+        (use-slots-for-skipped-ssavalues))
     (let* ((stmts (reverse! code))
            (di    (definitely-initialized-vars stmts vi))
            (body  (cons 'block (filter (lambda (e)
