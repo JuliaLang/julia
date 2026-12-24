@@ -1949,13 +1949,18 @@ end
     # Strikethrough and raw HTML are parsed into their own nodes, which the rst and
     # LaTeX renderers must handle instead of throwing a MethodError
     for (input, output) in (
-        "a ~~b~~ c"                  => "a b c\n",
-        "~~a *b*~~"                  => "a *b*\n",
-        "a ~s~ b"                    => "a s b\n",
-        "~~a\\\\b~~"             => "a\\\\b\n",
+        "a ~~b~~ c"                  => "a ~~\\ b\\ ~~ c\n",
+        "~~a *b*~~"                  => "~~\\ a *b*\\ ~~\n",
+        "a ~s~ b"                    => "a ~~\\ s\\ ~~ b\n",
+        "~~a\\\\b~~"             => "~~\\ a\\\\b\\ ~~\n",
+        # markup nested directly inside strikethrough is still recognized
+        "~~*b*~~"                    => "~~\\ *b*\\ ~~\n",
+        "~~**b**~~"                  => "~~\\ **b**\\ ~~\n",
+        "~~`c`~~"                    => "~~\\ ``c``\\ ~~\n",
+        "~~[l](http://x)~~"           => "~~\\ `l <http://x>`_\\ ~~\n",
         "text <span>x</span> end"    => "text <span>x</span> end\n",
         "<div>\nblock\n</div>"      => "<div>\nblock\n</div>\n",
-        "# head ~~s~~ <i>x</i>"      => "head s <i>x</i>\n***************\n\n",
+        "# head ~~s~~ <i>x</i>"      => "head ~~\\ s\\ ~~ <i>x</i>\n***********************\n\n",
         )
         @test Markdown.rst(Markdown.parse(input)) == output
     end
@@ -1969,7 +1974,7 @@ end
     end
     # nested in other blocks, such as tables
     table = Markdown.parse("| a | b |\n|---|---|\n| ~~s~~ | <b>x</b> |")
-    @test Markdown.rst(table) == "+-----+----------+\n| a   | b        |\n+=====+==========+\n| s   | <b>x</b> |\n+-----+----------+\n"
+    @test Markdown.rst(table) == "+-----------+----------+\n| a         | b        |\n+===========+==========+\n| ~~\\ s\\ ~~ | <b>x</b> |\n+-----------+----------+\n"
     @test Markdown.latex(table) == "\\begin{tabular}\n{l | l}\na & b \\\\\n\\hline\n\\sout{s} & <b>x</b> \\\\\n\\end{tabular}\n"
 end
 

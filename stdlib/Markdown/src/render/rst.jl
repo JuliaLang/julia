@@ -144,8 +144,13 @@ rstinline(io::IO, md::Bold) = rstinline(io, "**", md.text, "**")
 
 rstinline(io::IO, md::Italic) = rstinline(io, "*", md.text, "*")
 
-# reStructuredText has no strikethrough markup, so only the content is rendered
-rstinline(io::IO, md::Strikethrough) = rstinline(io, md.text)
+# reStructuredText has no built-in strikethrough markup, so approximate it with literal
+# `~~`, using escaped spaces so that any markup nested directly inside is still recognized
+function rstinline(io::IO, md::Strikethrough)
+    print(io, "~~\\ ")
+    rstinline(io, md.text)
+    print(io, "\\ ~~")
+end
 
 rstinline(io::IO, md::Code) = print(io, "``", md.code, "``")
 
