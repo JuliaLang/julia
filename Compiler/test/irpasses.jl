@@ -2228,6 +2228,25 @@ let src = code_typed1(()) do
     @test count(iscall((src, setfield!)), src.code) == 1
 end
 
+# the same if an unused load is deleted with the `PiNode` that it goes through
+function unused_load_of_pi(v)
+    ref = Ref{Any}()
+    ref[] = v
+    _, isset = isassigned(ref) ? (ref[], true) : (nothing, false)
+    return isset ? ref : nothing
+end
+@test unused_load_of_pi(1)[] == 1
+
+# the same if another `setfield!` is deleted
+let src = code_typed1((Int,)) do v
+        ref = Ref(0)
+        ref[] = v
+        t = Base.@assume_effects :removable (setfield!(ref, :x, v), v)
+        return ref, t[2]
+    end
+    @test count(iscall((src, setfield!)), src.code) == 1
+end
+
 module _Partials_irpasses
     mutable struct Partial
         x::String

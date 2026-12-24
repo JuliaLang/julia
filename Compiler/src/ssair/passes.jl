@@ -1626,28 +1626,19 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         should_delete_node && delete_inst_here!(compact)
     end
 
-    non_dce_finish!(compact)
+    ir = finish(compact)
     if defuses !== nothing
         # now go through analyzed mutable structs and see which ones we can eliminate
-        # NOTE copy the use count here, because `simple_dce!` may modify it and we need it
-        # consistent with the state of the IR here (after tracking `PhiNode` arguments,
-        # but before the DCE) for our predicate within `sroa_mutables!`, but we also
-        # try an extra effort using a callback so that reference counts are updated
-        used_ssas = copy(compact.used_ssas)
-        simple_dce!(compact) do x::SSAValue
-            used_ssas[x.id] -= 1
-        end
-        ir = complete(compact)
-        # remove any use that has been optimized away by the DCE
-        for (_, defuse) in values(defuses)
+        # NOTE `compact.used_ssas` doesn't include the uses that the DCE in `finish` has
+        # optimized away, so remove any such use, definition and intermediary here as well
+        for (intermediaries, defuse) in values(defuses)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
+            filter!(x -> ir[SSAValue(x)][:stmt] !== nothing, defuse.defs)
+            filter!(x -> ir[SSAValue(x)][:stmt] !== nothing, intermediaries)
         end
-        sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
-        return ir
-    else
-        simple_dce!(compact)
-        return complete(compact)
+        sroa_mutables!(ir, defuses, compact.used_ssas, lazydomtree, inlining)
     end
+    return ir
 end
 
 # NOTE we resolve the inlining source here as we don't want to serialize `Core.Compiler`
