@@ -23,6 +23,7 @@ gc_page_profiler_serializer_t gc_page_serializer_create(void) JL_NOTSAFEPOINT
         arraylist_new(&serializer.typestrs, GC_PAGE_SZ);
         serializer.buffers = (char *)malloc_s(GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY);
         serializer.cursor = 0;
+        serializer.capacity = GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY;
     }
     else {
         serializer.typestrs.len = 0;
@@ -38,7 +39,6 @@ void gc_page_serializer_init(gc_page_profiler_serializer_t *serializer,
         serializer->data = (char *)pg->data;
         serializer->osize = pg->osize;
         serializer->cursor = 0;
-        serializer->capacity = GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY;
     }
 }
 
@@ -51,10 +51,10 @@ void gc_page_serializer_destroy(gc_page_profiler_serializer_t *serializer) JL_NO
 }
 
 void gc_page_serializer_write(gc_page_profiler_serializer_t *serializer,
-                              const char *str) JL_NOTSAFEPOINT
+                              size_t offset) JL_NOTSAFEPOINT
 {
     if (__unlikely(page_profile_enabled)) {
-        arraylist_push(&serializer->typestrs, (void *)str);
+        arraylist_push(&serializer->typestrs, (void *)offset);
     }
 }
 
@@ -116,14 +116,15 @@ void gc_page_profile_write_to_file(gc_page_profiler_serializer_t *serializer)
         gc_page_profile_write_preamble(serializer);
         char *str = (char *)malloc_s(large_enough_str_size);
         for (size_t i = 0; i < serializer->typestrs.len; i++) {
-            const char *name = (const char *)serializer->typestrs.items[i];
-            if (name == GC_SERIALIZER_EMPTY) {
+            size_t offset = (size_t)serializer->typestrs.items[i];
+            if (offset == GC_SERIALIZER_EMPTY) {
                 snprintf(str, large_enough_str_size, "\"empty\",");
             }
-            else if (name == GC_SERIALIZER_GARBAGE) {
+            else if (offset == GC_SERIALIZER_GARBAGE) {
                 snprintf(str, large_enough_str_size, "\"garbage\",");
             }
             else {
+                const char *name = &serializer->buffers[offset];
                 while ((strlen(name) + 1) > large_enough_str_size) {
                     large_enough_str_size *= 2;
                     str = (char *)realloc_s(str, large_enough_str_size);
