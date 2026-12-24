@@ -2375,6 +2375,18 @@ end
     @test all(m -> foreign_ids(Base.uncompressed_ir(m).code) == [(m, 1), (m, 2)], methods(loop_foreign_calls))
 end
 
+for (T, f) in ((Signed, identity), (Unsigned, ~)) # both methods are defined from the same lowered `CodeInfo`
+    global loop_cfunction_callee = f
+    global loop_cfunction(x::S) where {S<:T} =
+        ccall(@cfunction(loop_cfunction_callee, Ref{S}, (Ref{S},)), Ref{S}, (Ref{S},), x)
+    global loop_cfunction_opaque(x::T) =
+        (Base.Experimental.@opaque y -> ccall(@cfunction(loop_cfunction_callee, Int, (Int,)), Int, (Int,), y))(x)
+end
+@testset "cfunction in methods with the same lowered code" begin
+    @test (loop_cfunction(1), loop_cfunction(0x01)) === (1, ~0x01)
+    @test (loop_cfunction_opaque(1), loop_cfunction_opaque(0x01)) === (1, ~1)
+end
+
 # Explicit IDs from copied IR are preserved and validated at method definition.
 id_ccall_expr(meta) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:jl_object_id)), UInt, Core.svec(Any), 0, QuoteNode(meta), 1)
 id_cglobal_expr(id) = Expr(:foreignglobal, Expr(:tuple, QuoteNode(:jl_n_threads)), QuoteNode(id))
