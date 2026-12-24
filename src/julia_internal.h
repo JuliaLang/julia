@@ -1041,6 +1041,7 @@ typedef struct {
     int dirty;          // the shallowest level of an uncommitted type handed out, or
                         // `INT_MAX` if none was: nothing can depend on one
 } jl_deferred_typecache_t;
+void jl_typecache_lock(void) JL_CANSAFEPOINT;
 void jl_typecache_region_begin(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typegroup_region_member(jl_deferred_typecache_t *region, jl_datatype_t *dt) JL_NOTSAFEPOINT;
 void jl_typegroup_region_drop(jl_deferred_typecache_t *region, size_t i) JL_NOTSAFEPOINT;

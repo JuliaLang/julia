@@ -4433,7 +4433,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     size_t nfixup_types = h->fixup_types.size / sizeof(uintptr_t), nfixup_objs = h->fixup_objs.size / sizeof(uintptr_t);
 
     // Finalize the provisional types/singletons.
-    JL_LOCK(&typecache_lock); // Prevent other threads from changing any type caches while we inspect them all
+    jl_typecache_lock(); // Prevent other threads from changing any type caches while we inspect them all
     jl_deferred_typecache_t region;
     jl_typecache_region_begin(&region);
     JL_TRY {
