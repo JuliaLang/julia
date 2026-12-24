@@ -106,7 +106,6 @@ typedef struct uv_idle_s uv_idle_t;
 typedef struct uv_async_s uv_async_t;
 typedef struct uv_process_s uv_process_t;
 typedef struct uv_fs_event_s uv_fs_event_t;
-typedef struct uv_fs_poll_s uv_fs_poll_t;
 typedef struct uv_signal_s uv_signal_t;
 
 /* Request types. */
@@ -2818,6 +2817,7 @@ JL_DLLEXPORT int jl_process_events(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT struct uv_loop_s *jl_global_event_loop(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_close_uv(struct uv_handle_s *handle) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_forceclose_uv(struct uv_handle_s *handle) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT jl_array_t *jl_take_buffer(ios_t *s) JL_CANSAFEPOINT;
 

@@ -167,9 +167,9 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_PROCESS:
         // cause Julia to forget about the Process object
         handle->data = NULL;
-        // and make libuv think it is already dead
-        ((uv_process_t*)handle)->pid = 0;
-        // fall-through
+        // and close it without waiting for the child to exit
+        jl_forceclose_uv(handle);
+        break;
     case UV_TTY:
     case UV_UDP:
     case UV_TCP:
@@ -178,7 +178,6 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_TIMER:
     case UV_ASYNC:
     case UV_FS_EVENT:
-    case UV_FS_POLL:
     case UV_IDLE:
     case UV_PREPARE:
     case UV_CHECK:
