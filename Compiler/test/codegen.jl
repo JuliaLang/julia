@@ -609,6 +609,19 @@ ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
 @test ifelse_constants(true) === (:a, 1)
 @test ifelse_constants(false) === (2.0, :b)
 
+# ifelse with a condition that excludes the type of one of the values from the result type
+function ifelse_excluded(x)
+    y = Ref{Any}(x)[]
+    return ifelse(y isa Float64, y, 0.5), ifelse(!(y isa Float64), 0.5, y),
+           ifelse(y isa Float64, y, nothing), ifelse(!(y isa Float64), nothing, y)
+end
+@test ifelse_excluded(1) === (0.5, 0.5, nothing, nothing)
+function ifelse_excluded_string(x) # `y` never is a `String`, but its type includes it
+    y = Core.ifelse(x > 0, Ref{Union{Nothing,String}}(nothing)[], x)
+    return Core.ifelse(y isa String, y, "default")
+end
+@test ifelse_excluded_string(1) === "default"
+
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
 @noinline f29864() = c29864

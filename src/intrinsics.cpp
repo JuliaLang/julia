@@ -1292,13 +1292,15 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
    if (t1 != t2) {
         // if they aren't the same type, use the expr type
         // to instantiate a union-split optimization
-        x = update_julia_type(ctx, x, rt_hint);
-        y = update_julia_type(ctx, y, rt_hint);
+        x = update_julia_type(ctx, x, rt_hint, true);
+        y = update_julia_type(ctx, y, rt_hint, true);
         t1 = x.typ;
         t2 = y.typ;
-        if (t1 == jl_bottom_type)
+        // the condition may exclude the type of one of the values from rt_hint:
+        // that value is never selected, so use the other one
+        if (t1 == jl_bottom_type || (jl_is_concrete_type(t1) && !jl_subtype(t1, rt_hint)))
             return y;
-        if (t2 == jl_bottom_type)
+        if (t2 == jl_bottom_type || (jl_is_concrete_type(t2) && !jl_subtype(t2, rt_hint)))
             return x;
         if (t1 != t2 && jl_is_uniontype(rt_hint) && is_uniontype_anyunboxed(rt_hint)) {
             x = convert_julia_type_to_union(ctx, x, rt_hint, false);
