@@ -101,7 +101,12 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied: $(BUIL
 		patch -p1 -f < $(SRCDIR)/patches/openblas-default-allocator.patch
 	echo 1 > $@
 
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-msan.patch-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied
+	cd $(BUILDDIR)/$(OPENBLAS_SRC_DIR) && \
+		patch -p1 -f < $(SRCDIR)/patches/openblas-msan.patch
+	echo 1 > $@
+
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-msan.patch-applied
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured
