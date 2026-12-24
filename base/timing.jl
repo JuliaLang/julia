@@ -259,7 +259,7 @@ function format_bytes(bytes; binary=true) # also used by InteractiveUtils
 end
 
 function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_conflicts=0, compile_time=0, recompile_time=0, newline=false;
-                    msg::Union{String,Nothing}=nothing)
+                    msg::Union{String,Nothing}=nothing, load_time=0)
     timestr = Ryu.writefixed(Float64(elapsedtime/1e9), 6)
     str = sprint() do io
         if msg isa String
@@ -268,7 +268,7 @@ function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_confl
             print(io, length(timestr) < 10 ? (" "^(10 - length(timestr))) : "")
         end
         print(io, timestr, " seconds")
-        parens = bytes != 0 || allocs != 0 || gctime > 0 || lock_conflicts > 0 || compile_time > 0
+        parens = bytes != 0 || allocs != 0 || gctime > 0 || lock_conflicts > 0 || compile_time > 0 || load_time > 0
         parens && print(io, " (")
         had_allocs = bytes != 0 || allocs != 0
         if had_allocs
@@ -304,6 +304,12 @@ function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_confl
             # use "<1" to avoid the confusing UX of reporting 0% when it's >0%
             print(io, ": ", perc < 1 ? "<1" : Ryu.writefixed(perc, 0), "% of which was recompilation")
         end
+        if load_time > 0
+            if had_allocs || gctime > 0 || lock_conflicts > 0 || compile_time > 0
+                print(io, ", ")
+            end
+            print(io, Ryu.writefixed(Float64(100*load_time/elapsedtime), 2), "% loading time")
+        end
         parens && print(io, ")")
         newline && print(io, "\n")
     end
@@ -311,11 +317,11 @@ function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_confl
     nothing
 end
 
-function timev_print(elapsedtime, diff::GC_Diff, lock_conflicts, compile_times; msg::Union{String,Nothing}=nothing)
+function timev_print(elapsedtime, diff::GC_Diff, lock_conflicts, compile_times; msg::Union{String,Nothing}=nothing, load_time=0)
     allocs = gc_alloc_count(diff)
     compile_time = first(compile_times)
     recompile_time = last(compile_times)
-    time_print(stdout, elapsedtime, diff.allocd, diff.total_time, allocs, lock_conflicts, compile_time, recompile_time, true; msg)
+    time_print(stdout, elapsedtime, diff.allocd, diff.total_time, allocs, lock_conflicts, compile_time, recompile_time, true; msg, load_time)
     padded_nonzero_print(round(Int64, elapsedtime), "elapsed time (ns)")
     padded_nonzero_print(diff.total_time,   "gc time (ns)")
     padded_nonzero_print(diff.allocd,       "bytes allocated")
@@ -347,7 +353,8 @@ end
 A macro to execute an expression, printing the time it took to execute, the number of
 allocations, and the total number of bytes its execution caused to be allocated, before
 returning the value of the expression. Any time spent garbage collecting (gc), compiling
-new code, or recompiling invalidated code is shown as a percentage. Any lock conflicts
+new code, recompiling invalidated code, or loading packages is shown as a percentage.
+Compilation while a package loads is counted as compilation time only. Any lock conflicts
 where a [`ReentrantLock`](@ref) had to wait are shown as a count.
 
 Optionally provide a description string to print before the time report.
@@ -371,6 +378,9 @@ See also [`@showtime`](@ref), [`@timev`](@ref), [`@timed`](@ref), [`@elapsed`](@
 
 !!! compat "Julia 1.11"
     The reporting of any lock conflicts was added in Julia 1.11.
+
+!!! compat "Julia 1.15"
+    The reporting of loading time was added in Julia 1.15.
 
 ```julia-repl
 julia> x = rand(10,10);
@@ -409,7 +419,7 @@ macro time(msg, ex)
         local _msg = $(esc(msg))
         local _msg_str = _msg === nothing ? _msg : string(_msg)
         local ret = @timed $(esc(ex))
-        time_print(stdout, ret.time*1e9, ret.gcstats.allocd, ret.gcstats.total_time, gc_alloc_count(ret.gcstats), ret.lock_conflicts, ret.compile_time*1e9, ret.recompile_time*1e9, true; msg=_msg_str)
+        time_print(stdout, ret.time*1e9, ret.gcstats.allocd, ret.gcstats.total_time, gc_alloc_count(ret.gcstats), ret.lock_conflicts, ret.compile_time*1e9, ret.recompile_time*1e9, true; msg=_msg_str, load_time=ret.load_time*1e9)
         ret.value
     end
 end
@@ -486,7 +496,7 @@ macro timev(msg, ex)
         local _msg = $(esc(msg))
         local _msg_str = _msg === nothing ? _msg : string(_msg)
         local ret = @timed $(esc(ex))
-        timev_print(ret.time*1e9, ret.gcstats, ret.lock_conflicts, (ret.compile_time*1e9, ret.recompile_time*1e9); msg=_msg_str)
+        timev_print(ret.time*1e9, ret.gcstats, ret.lock_conflicts, (ret.compile_time*1e9, ret.recompile_time*1e9); msg=_msg_str, load_time=ret.load_time*1e9)
         ret.value
     end
 end
@@ -696,8 +706,8 @@ end
 
 A macro to execute an expression, and return the value of the expression, elapsed time in seconds,
 total bytes allocated, garbage collection time, an object with various memory allocation
-counters, compilation time in seconds, and recompilation time in seconds. Any lock conflicts
-where a [`ReentrantLock`](@ref) had to wait are shown as a count.
+counters, compilation time in seconds, recompilation time in seconds, and time spent loading
+packages in seconds, which leaves out any compilation. Any lock conflicts where a [`ReentrantLock`](@ref) had to wait are shown as a count.
 
 In some cases the system will look inside the `@timed` expression and compile some of the
 called code before execution of the top-level expression begins. When that happens, some
@@ -737,6 +747,9 @@ julia> stats.recompile_time
 
 !!! compat "Julia 1.11"
     The `lock_conflicts`, `compile_time`, and `recompile_time` fields were added in Julia 1.11.
+
+!!! compat "Julia 1.15"
+    The `load_time` field was added in Julia 1.15.
 """
 macro timed(ex)
     quote
@@ -747,10 +760,12 @@ macro timed(ex)
         local elapsedtime = time_ns()
         cumulative_compile_timing(true)
         local compile_elapsedtimes = cumulative_compile_time_ns()
+        local load_elapsedtime = LOAD_TIME_NS[]
         local val = @__tryfinally($(esc(ex)),
             (elapsedtime = time_ns() -% elapsedtime;
             cumulative_compile_timing(false);
             compile_elapsedtimes = map(-%, cumulative_compile_time_ns(), compile_elapsedtimes);
+            load_elapsedtime = LOAD_TIME_NS[] -% load_elapsedtime;
             lock_conflicts = Threads.LOCK_CONFLICT_COUNT[] - lock_conflicts;
             Threads.lock_profiling(false))
         )
@@ -763,7 +778,8 @@ macro timed(ex)
             gcstats=diff,
             lock_conflicts=lock_conflicts,
             compile_time=compile_elapsedtimes[1]/1e9,
-            recompile_time=compile_elapsedtimes[2]/1e9
+            recompile_time=compile_elapsedtimes[2]/1e9,
+            load_time=load_elapsedtime/1e9
         )
     end
 end
