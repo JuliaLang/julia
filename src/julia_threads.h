@@ -163,6 +163,7 @@ typedef pthread_t jl_thread_t;
 #endif
 
 struct JL_GC_TRACKED_TYPE _jl_task_t;
+struct JL_GC_TRACKED_TYPE _jl_sym_t;
 
 // Recursive spin lock
 typedef struct {
@@ -556,14 +557,26 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // Bit 1-2: 0-3 counter of how many times we've reentered inference
     // Bit 3: 1 if we are writing the image and inference is illegal
     uint8_t reentrant_timing;
-    // 2 bytes of padding on 32-bit, 6 bytes on 64-bit
-    // uint16_t padding2_32;
-    // uint48_t padding2_64;
+    // nonzero while this task executes inside RCJulia mode
+    // (`Core._rcjulia_call`); counts the nesting depth of mode entries
+    uint16_t rcjulia;
+    // 2 bytes of padding
     // saved gc stack top for context switches
     jl_gcframe_t *gcstack;
     size_t world_age;
     // saved floating-point control state
     uint64_t fpctrl;
+    // innermost interpreter frame executing under RCJulia mode, or
+    // NULL; the chain (through the C stack) implements the recursion-cycle
+    // and depth traps of the mode
+    struct _jl_rc_frame_t *rc_frames;
+    // the operation that trapped first since the outermost RCJulia mode entry,
+    // or NULL. Once set, no code inside that entry handles an exception again,
+    // and the entry cannot be left except by throwing CapabilityError.
+    struct _jl_sym_t *rc_trap;
+    // the state of the exception stack when the innermost RCJulia mode entry was
+    // made; what is below it was caught outside and is not visible inside
+    size_t rc_excstack;
     // quick lookup for current ptls
     jl_ptls_t ptls; // == jl_all_tls_states[tid]
 #ifdef USE_TRACY

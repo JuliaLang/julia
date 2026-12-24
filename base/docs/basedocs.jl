@@ -4330,6 +4330,80 @@ A non-exhaustive list of examples of when this is used include:
 """
 ConcurrencyViolationError
 
+"""
+    CapabilityError(op::Symbol) <: Exception
+
+An error thrown when code executing in RCJulia — restricted-capability
+evaluation, see [`Core._rcjulia_call`](@ref) — attempts an operation whose
+capability the mode withholds, such as reading or writing mutable memory,
+performing I/O, or using unrestricted recursion. `op` names the offending
+operation.
+
+The trap itself is deterministic — it depends only on the operation attempted
+and its operands — so even a computation that throws this error has a
+consistent, foldable outcome.
+
+Code that runs under the mode cannot handle such a trap: it propagates out of the
+outermost [`Core._rcjulia_call`](@ref), and no `catch` or `finally` block runs on
+its way.
+"""
+CapabilityError
+
+"""
+    Core._rcjulia_call(world::UInt, f, args...)
+
+Call `f(args...)` in *RCJulia* (restricted-capability Julia) mode: the task's
+world age is frozen to `world` and every operation whose result could depend
+on mutable state, or whose effects could be observed from outside, throws a
+[`CapabilityError`](@ref) instead of executing. Any call that completes
+(or throws) under the mode is therefore `:foldable` by construction — the
+outcome is a pure function of the arguments and `world` — with no requirement
+of `:nothrow`: "consistently throws" is a foldable outcome.
+
+Exceptions that the program itself throws can be handled and rethrown as usual (but
+`rethrow` traps if only the caller of the mode is handling an exception), but a trap cannot:
+it always ends the outermost call of the mode, without running the `catch` and `finally`
+blocks in between (a `finally` block could only replace the trap, since it has no side
+effects under the mode). Otherwise the program could complete with a result that the same
+call would not have outside of the mode. The same holds for `StackOverflowError`,
+`OutOfMemoryError` and `InterruptException`: these depend on the machine, so unlike other
+exceptions they are never a foldable outcome of the call, and never handled in the mode. This
+is so even if the program throws one of them itself, which cannot be told apart.
+
+The withheld capabilities include: reading fields of mutable objects (except
+fields declared `const`, which never change after construction — this is what
+admits set-once runtime metadata such as `DataType.parameters`, and except
+for the memoized properties of a type that [`isbitstype`](@ref),
+[`isconcretetype`](@ref) and the like query), reading non-`const` globals, all
+mutation and all allocation of mutable memory, `ccall`/`cfunction`, task and
+scheduler operations, and method definition and other world-mutating
+reflection. Generic calls execute through the
+interpreter so that every primitive operation stays checked.
+
+Termination is structural: loop backedges are rejected, and re-entering a
+method that is already executing is permitted only when its arguments
+strictly decrease in a built-in well-founded order — structurally smaller
+types are smaller, and at equal types, smaller values interpreted as
+bitstypes are smaller, and so is a value that is part of an immutable struct
+(directly or through other immutable structs) than the struct, unless its type is
+larger. An unrelated use of the method, at types that none of its
+active calls has and that are not larger than those of the outermost one, is
+permitted too. Since the order admits no infinite descending chains, there are
+finitely many types of a given size, and the method table is frozen, every call
+chain is finite; a fixed platform-independent frame cap additionally bounds
+physical stack use. The types include the values of type parameters, so recursion
+such as `f(::Val{n}) = f(Val(n + 1))` is not rejected at the first call, and in
+practice ended by the frame cap. That there are finitely many types presumes that
+no symbols are created meanwhile, which only a generator could do.
+
+!!! warning
+    This is an internal interface primarily intended as runtime
+    infrastructure (e.g. for computed struct field types). Its exact
+    restrictions may be extended or relaxed (for example with per-method
+    custom recursion orders).
+"""
+Core._rcjulia_call
+
 Base.include(BaseDocs, "intrinsicsdocs.jl")
 
 end

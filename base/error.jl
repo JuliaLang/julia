@@ -70,8 +70,8 @@ exception will continue propagation as if it had not been caught.
     `throw(e)` will preserve the root cause exception on the stack, as
     described in [`current_exceptions`](@ref).
 """
-rethrow() = ccall(:jl_rethrow, Bottom, ())
-rethrow(@nospecialize(e)) = ccall(:jl_rethrow_other, Bottom, (Any,), e)
+rethrow() = Core._rethrow()
+rethrow(@nospecialize(e)) = Core._rethrow(e)
 
 struct InterpreterIP
     code::Union{CodeInfo,Core.MethodInstance,Core.CodeInstance,Nothing}
@@ -191,7 +191,7 @@ end
 ## keyword arg lowering generates calls to this ##
 function kwerr(kw, args::Vararg{Any,N}) where {N}
     @noinline
-    throw(MethodError(Core.kwcall, (kw, args...), tls_world_age()))
+    Core.throw_methoderror(Core.kwcall, kw, args...)
 end
 
 ## system error handling ##

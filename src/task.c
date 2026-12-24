@@ -1141,6 +1141,10 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
     t->world_age = ct->world_age;
     // a new task inherits the floating-point control state of its parent
     t->fpctrl = jl_fpctrl_get();
+    t->rcjulia = 0;
+    t->rc_frames = NULL;
+    t->rc_trap = NULL;
+    t->rc_excstack = 0;
     t->reentrant_timing = 0;
     t->metrics_enabled = jl_atomic_load_relaxed(&jl_task_metrics_enabled) != 0;
     jl_atomic_store_relaxed(&t->first_enqueued_at, 0);
@@ -1547,6 +1551,10 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     ct->ptls = ptls;
     ct->world_age = 1; // OK to run Julia code on this task
     ct->fpctrl = 0;
+    ct->rcjulia = 0;
+    ct->rc_frames = NULL;
+    ct->rc_trap = NULL;
+    ct->rc_excstack = 0;
     ct->reentrant_timing = 0;
     jl_atomic_store_relaxed(&ct->running_time_ns, 0);
     jl_atomic_store_relaxed(&ct->finished_at, 0);

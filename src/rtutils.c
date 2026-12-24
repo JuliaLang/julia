@@ -186,6 +186,35 @@ JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_atomic_error(char *str
     jl_throw(jl_new_struct(jl_atomicerror_type, msg));
 }
 
+JL_DLLEXPORT void JL_NORETURN jl_capability_error(const char *op)
+{
+    // The exception is constructed from the operation name alone so that the
+    // trap is a deterministic function of the operation attempted, keeping
+    // even violating programs `:consistent`.
+    jl_task_t *ct = jl_current_task;
+    jl_sym_t *opsym = jl_symbol(op);
+    assert(ct->rcjulia);
+    // Recording the trap on the task is what makes it uncatchable inside the
+    // mode: the interpreter resumes no handler while it is set, and
+    // `Core._rcjulia_call` throws it even if the exception itself got lost.
+    if (ct->rc_trap == NULL)
+        ct->rc_trap = opsym;
+    jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)opsym));
+}
+
+// Whether the exception being unwound must not be handled by code running under
+// RCJulia mode, because the unrestricted execution of the same program would not
+// (or not reproducibly) have thrown it there: the traps of the mode, and the
+// conditions of the machine rather than of the program. The latter are recognized by their
+// exceptions, which are singletons, so this includes one that the program throws itself.
+int jl_rc_uncatchable(jl_task_t *ct)
+{
+    if (ct->rc_trap != NULL)
+        return 1;
+    jl_value_t *e = jl_current_exception(ct);
+    return e == jl_stackovf_exception || e == jl_memory_exception || e == jl_interrupt_exception;
+}
+
 
 JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_bounds_error(jl_value_t *v, jl_value_t *t)
 {
@@ -271,6 +300,7 @@ JL_DLLEXPORT void jl_enter_handler(jl_task_t *ct, jl_handler_t *eh)
     eh->bound_cancel_token = jl_atomic_load_relaxed(&ct->bound_cancel_token);
     eh->bound_cancel_default = ct->bound_cancel_default;
     eh->cancel_handler_ctx = jl_atomic_load_relaxed(&ct->cancel_handler_ctx);
+    eh->rc_frames = ct->rc_frames;
     eh->gc_state = jl_atomic_load_relaxed(&ct->ptls->gc_state);
     eh->locks_len = ct->ptls->locks.len;
     eh->defer_signal = ct->ptls->defer_signal;
@@ -306,6 +336,7 @@ JL_DLLEXPORT void jl_eh_restore_state(jl_task_t *ct, jl_handler_t *eh) JL_NO_SAF
     ct->bound_cancel_default = eh->bound_cancel_default;
     jl_atomic_store_release(&ct->reset_ctx, eh->reset_ctx);
     jl_atomic_store_release(&ct->cancel_handler_ctx, eh->cancel_handler_ctx);
+    ct->rc_frames = eh->rc_frames;
     jl_gc_wb_current_task(ct, &ct->scope, eh->scope);
     ct->scope = eh->scope;
     small_arraylist_t *locks = &ptls->locks;
@@ -354,6 +385,7 @@ JL_DLLEXPORT void jl_eh_restore_state_noexcept(jl_task_t *ct, jl_handler_t *eh)
     ct->bound_cancel_default = eh->bound_cancel_default;
     jl_atomic_store_release(&ct->reset_ctx, eh->reset_ctx);
     jl_atomic_store_release(&ct->cancel_handler_ctx, eh->cancel_handler_ctx);
+    ct->rc_frames = eh->rc_frames;
     ct->ptls->defer_signal = eh->defer_signal; // optional, but certain try-finally (in stream.jl) may be slightly harder to write without this
 }
 

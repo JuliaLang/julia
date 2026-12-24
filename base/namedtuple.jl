@@ -388,16 +388,36 @@ tail(t::NamedTuple{names}) where names = NamedTuple{tail(names::Tuple)}(t)
 front(t::NamedTuple{names}) where names = NamedTuple{front(names::Tuple)}(t)
 reverse(nt::NamedTuple) = NamedTuple{reverse(keys(nt))}(reverse(values(nt)))
 
+# The names in `an` that are not in `bn`. Every keyword call reaches this, so it is written
+# as recursion that halves the number of names, without a loop or an array, to run in RCJulia
+# mode too. The names are collected in `SimpleVector`s, which do not have a type to look up.
 function diff_names(an::Tuple{Vararg{Symbol}}, bn::Tuple{Vararg{Symbol}})
     @nospecialize
     @_total_meta
-    names = Symbol[]
-    for n in an
-        if !sym_in(n, bn)
-            push!(names, n)
-        end
+    n = nfields(an)
+    n == 0 && return an
+    names = _diff_names(n, 1, an, bn)
+    return length(names) == n ? an : (names...,)::Tuple{Vararg{Symbol}}
+end
+# the same for the `n >= 1` names in `an` that start at index `i`
+function _diff_names(n::Int, i::Int, an::Tuple{Vararg{Symbol}}, bn::Tuple{Vararg{Symbol}})
+    @nospecialize
+    @_total_meta
+    if n <= 2
+        a = getfield(an, i, false)
+        keep_a = !sym_in(a, bn)
+        n == 1 && return keep_a ? Core.svec(a) : Core.svec()
+        b = getfield(an, i + 1, false)
+        keep_b = !sym_in(b, bn)
+        keep_a || return keep_b ? Core.svec(b) : Core.svec()
+        return keep_b ? Core.svec(a, b) : Core.svec(a)
     end
-    (names...,)
+    half = n ÷ 2
+    l = _diff_names(half, i, an, bn)
+    r = _diff_names(n - half, i + half, an, bn)
+    length(l) == 0 && return r
+    length(r) == 0 && return l
+    return Core.svec(l..., r...)
 end
 
 function diff_types(a::NamedTuple, names::Tuple{Vararg{Symbol}})
