@@ -153,14 +153,16 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             @assert isempty(irsv.tasks) # TODO: this whole function needs to be converted to a stackless design to be a valid AbsIntState, but this should work here for now
             result = abstract_eval_statement_expr(interp, stmt, StatementState(nothing, false), irsv)
             reverse!(irsv.tasks)
+            callstack = irsv.callstack::Vector{AbsIntState}
             while true
-                if length(irsv.callstack) > irsv.frameid
-                    typeinf(interp, irsv.callstack[irsv.frameid + 1])
+                if length(callstack) > irsv.frameid
+                    typeinf(interp, callstack[irsv.frameid + 1])
                 elseif !doworkloop(interp, irsv)
                     break
                 end
+                callstack = irsv.callstack::Vector{AbsIntState}
             end
-            @assert length(irsv.callstack) == irsv.frameid && isempty(irsv.tasks)
+            @assert length(callstack) == irsv.frameid && isempty(irsv.tasks)
             result isa Future && (result = result[])
             (; rt, effects) = result
             add_flag!(inst, flags_for_effects(effects))
