@@ -3113,6 +3113,13 @@ JL_DLLEXPORT void jl_disable_new_worlds(void) JL_CANSAFEPOINT
     JL_GC_POP();
 }
 
+static _Atomic(int) any_method_deleted = 0;
+
+JL_DLLEXPORT int jl_any_method_deleted(void) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&any_method_deleted);
+}
+
 JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
 {
     // The image being generated cannot carry a deletion: the method's own image
@@ -3135,6 +3142,7 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method) JL_CANSAFEPOINT
         jl_atomic_store_relaxed(&methodentry->max_world, world);
         jl_method_table_invalidate(method, world, methodentry);
         contributor_tag_method(mt, method, -1); // a deletion is a contributor of no image
+        jl_atomic_store_relaxed(&any_method_deleted, 1); // before publishing the new world
         jl_atomic_store_release(&jl_world_counter, world + 1);
     }
     JL_UNLOCK(&world_counter_lock);
