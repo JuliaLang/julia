@@ -617,6 +617,28 @@ end
     @test success(`$(Base.julia_cmd()) --startup-file=no -e $str_36422`)
 end
 
+# the type of a union that has members that are always boxed, but whose value never is,
+# in a subprocess because the compiler crashed
+let str = """
+    mutable struct Fields
+        a::Union{Nothing,Missing,String}
+        b::Union{Nothing,Missing,Int}
+    end
+    either(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x)
+    either_typeof(c, x) = typeof(Core.ifelse(c, Ref{Union{Nothing,String}}(nothing)[], x))
+    either_fields(c, x) = (s = Fields(nothing, x); typeof(ifelse(c, s.a, s.b)))
+    either_isa(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x) isa AbstractString
+    either_egal(c, x) = either(c, x) === either(!c, x)
+    either_nfields(c, x) = nfields(either(c, x))
+    @assert either_typeof(true, 1) === Nothing && either_typeof(false, 1) === Int
+    @assert either_fields(true, 1) === Nothing && either_fields(false, 1) === Int
+    @assert !either_isa(true, 1) && !either_isa(false, 1)
+    @assert !either_egal(true, 1) && either_egal(true, nothing)
+    @assert either_nfields(true, 1 => 2) === 0 && either_nfields(false, 1 => 2) === 2
+    """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $str`)
+end
+
 @noinline g37262(x) = (x ? error("intentional") : (0x1, "v", "1", ".", "2"))
 function f37262(x)
     try
