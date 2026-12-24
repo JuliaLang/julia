@@ -4243,6 +4243,37 @@ end
     end
 end
 
+# While `require` waits for another process to compile the package, other tasks can load and precompile
+# packages, also from another environment
+@testset "loading a package whose cache file lock is held elsewhere" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("LockedPkg", "c3100000-0000-0000-0000-000000000001", String[])])
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [
+            ("OtherPkg", "c3100000-0000-0000-0000-000000000002", String[])])
+        with_precompile_env(depot, project_path) do
+            locked = Base.identify_package("LockedPkg")
+            pidfile = Base.compilecache_pidfile_path(locked)
+            mkpath(dirname(pidfile))
+            pidlock = Base.mkpidlock_hook(pidfile; stale_age=Base.compilecache_pidlock_stale_age)
+            t = @async Base.require(locked)
+            wait_until(() -> haskey(Base.package_locks, locked))
+            Base.set_active_project(other_project_path)
+            other = @async Base.require(Base.identify_package("OtherPkg"))
+            # SparseArrays calls this without having `require_lock`
+            unlocked = @async Base.maybe_cachefile_lock(Returns(:not_held), locked, "")
+            try
+                @test timedwait(() -> istaskdone(other), 60) === :ok
+                @test !istaskdone(t)
+            finally
+                close(pidlock)
+            end
+            @test Base.PkgId(fetch(other)).name == "OtherPkg"
+            @test Base.PkgId(fetch(t)) == locked
+            @test fetch(unlocked) === nothing
+        end
+    end
+end
+
 # A failure relaying a worker's output must not strand the worker on a full pipe.
 # Runs in a subprocess so a regression can be timed out and killed.
 @testset "precompilepkgs with a failing output stream (single=$single)" for single in (false, true)

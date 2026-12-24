@@ -5030,9 +5030,26 @@ function maybe_cachefile_lock(f, pkg::PkgId, srcpath::String; stale_age=compilec
             else
                 @logmsg verbosity "Waiting for another machine (hostname: $hostname, pid: $pid) to finish precompiling $(repr(MIME"text/plain"(), pkg)). Pidfile: $pidfile"
             end
-            # wait until the lock is available, but don't actually acquire it
-            # returning nothing indicates a process waited for another
-            return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            # `require` holds `require_lock` here, SparseArrays doesn't. Release it, since the other
+            # process may in turn wait for a package that this process is precompiling in the
+            # background, which needs the lock. That may be for another environment than the one
+            # that `LOADING_CACHE` describes, so remove the cache meanwhile.
+            havelock = require_lock.locked_by === current_task()
+            if havelock
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+            end
+            try
+                # wait until the lock is available, but don't actually acquire it
+                # returning nothing indicates a process waited for another
+                return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            finally
+                if havelock
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
+            end
         end
         return cachefile
     else
