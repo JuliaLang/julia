@@ -1313,16 +1313,6 @@ end
             s = typeof(sv)
         else
             sv = type_parameter(s)
-            if isa(sv, DataType) && isa(name, Const) && name.val === :super &&
-               # read without forcing: on a deferred instantiation whose slot
-               # is still unset the modeled `getfield` throws, so no precision
-               # is lost by falling through (see issue #61347)
-               isdefined(sv, :super) &&
-               (svsuper = getfield(sv, :super); !has_free_typevars(svsuper))
-                # only `DataType` reps reach `.super` without throwing, and the
-                # `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
-                return Type{svsuper}
-            end
             if isa(sv, DataType) && isa(name, Const)
                 nv = _getfield_fieldindex(DataType, name)
                 # neither a `Symbol` nor an `Int`, so the access throws for any rep
@@ -1332,6 +1322,14 @@ end
                     # N.B. This only works for fields that do not depend on type
                     # parameters (which we do not know here).
                     rt = Const(sv.name)
+                elseif nv == DATATYPE_SUPER_FIELDINDEX &&
+                       # read without forcing: on a deferred instantiation whose slot
+                       # is still unset the modeled `getfield` throws, so no precision
+                       # is lost by falling through (see issue #61347)
+                       isdefined(sv, :super) &&
+                       (svsuper = getfield(sv, :super); !has_free_typevars(svsuper))
+                    # the `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
+                    rt = Type{svsuper}
                 else
                     rt = _getfield_tfunc(𝕃, DataType, name, setfield)
                 end
