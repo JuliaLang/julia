@@ -912,6 +912,22 @@ end
         end
     end
     @test !(try; no_exit_after_region(true, 3); catch freed; freed; end)
+
+    # The same if LLVM finds out that a loop in the region never exits, and removes the end
+    @noinline function endless_loop_in_region(c, n::UInt)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        c = c || preserved_freed(p)
+        GC.@preserve x begin
+            c && @goto second # so that the loop has two entries
+            @label first
+            preserved_other(1)
+            @label second
+            preserved_maybe_throw(p)
+            n >= 0 && @goto first
+        end
+    end
+    @test !(try; endless_loop_in_region(true, UInt(1)); catch freed; freed; end)
 end
 
 # issue #32843
