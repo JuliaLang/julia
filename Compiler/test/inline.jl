@@ -1813,6 +1813,55 @@ end
         return y ? 1 : 2
     end
     @test count_inlined_finalizers(f13, true) in (1, 2)
+    # `GC.@preserve` that is left early (#65628), unlike the one before it. The function resets the
+    # count, so only a call after that counts.
+    function f14()
+        o = DoAllocWithField(1)
+        GC.@preserve o o.x = 1
+        GC.@preserve o return init_finalization_count!()
+    end
+    @test count_inlined_finalizers(f14) == 1
+    # left early in the last iteration only
+    function f15(n)
+        o = DoAllocWithField(1)
+        while true
+            GC.@preserve o if n == 0
+                o.x = 2
+                return init_finalization_count!()
+            end
+            n -= 1
+        end
+    end
+    @test count_inlined_finalizers(f15, 3) == 2
+    # the division may throw, but is outside of both
+    function f16(n)
+        o = DoAllocWithField(1)
+        GC.@preserve o if n == 0
+            @goto out
+        end
+        @label out
+        GC.@preserve o init_finalization_count!()
+        return 1 ÷ n
+    end
+    @test count_inlined_finalizers(f16, 1) == 1
+    # `1 ÷ n` is also reached without the `GC.@preserve`
+    function f17(n)
+        if n > 0
+            o = DoAllocWithField(1)
+            GC.@preserve o (init_finalization_count!(); @goto out)
+        end
+        @label out
+        return 1 ÷ n
+    end
+    @test count_inlined_finalizers(f17, 1) == 1
+    # never left, so this can't be called
+    function f18()
+        o = DoAllocWithField(1)
+        GC.@preserve o while true end
+    end
+    let src = code_typed1(f18, ())
+        @test count(iscall((src, Core.finalizer)), src.code) == 1
+    end
 end
 
 # optimize `[push!|pushfirst!](::Vector{Any}, x...)`
