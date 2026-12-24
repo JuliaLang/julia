@@ -1143,8 +1143,9 @@ end
     if isa(s, Union)
         return getfield_nothrow(𝕃, rewrap_unionall(s.a, s00), name, boundscheck) &&
                getfield_nothrow(𝕃, rewrap_unionall(s.b, s00), name, boundscheck)
-    elseif isa(s, Core.TypeEgal) && isTypeDataType(type_parameter(s))
-        s = s0 = DataType
+    elseif isconstType(s)
+        # `s00` is a wrapped lattice element, e.g. a `MustAlias`
+        return getfield_nothrow(𝕃, s, name, boundscheck)
     end
     if isa(s, DataType)
         # Can't say anything about abstract types
@@ -1322,11 +1323,13 @@ end
                 # `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
                 return Type{svsuper}
             end
-            if isTypeDataType(sv) && isa(name, Const)
+            # `Core.TypeofBottom` is also `==` to `Type{Union{}}`, which is a `TypeEq`
+            if isa(sv, DataType) && sv !== Core.TypeofBottom && isa(name, Const)
                 nv = _getfield_fieldindex(DataType, name)
                 # neither a `Symbol` nor an `Int`, so the access throws for any rep
                 nv === nothing && return Bottom
                 if nv == DATATYPE_NAME_FIELDINDEX
+                    # `DataType`s that are `==` have the same name.
                     # N.B. This only works for fields that do not depend on type
                     # parameters (which we do not know here).
                     rt = Const(sv.name)

@@ -3070,6 +3070,46 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
 end
 
+# a `Type{<:Tuple}` value may also be a `Union`, since tuples are covariant
+@noinline call_type_tuple61323(f, @nospecialize(x)) =
+    f(Base.inferencebarrier(x)::Type{Tuple{Union{Int,Float64}}})
+let T = Tuple{Union{Int,Float64}},
+    U = Union{Tuple{Int},Tuple{Float64}},
+    A = Tuple{S} where S<:Union{Int,Float64}
+    @test T == U == A && U isa Union && A isa UnionAll
+    getname61323(x) = getfield(x, :name)
+    geta61323(x) = getfield(x, :a)
+    getvar61323(x) = getfield(x, :var)
+    getfield1_61323(x) = getfield(x, 1)
+    # before the calls, which would cache the results of the sysimage's compiler
+    @test Base.infer_return_type(getname61323, (Type{T},)) == Core.TypeName
+    @test !Compiler.is_nothrow(Base.infer_effects(getname61323, (Type{T},)))
+    @test Base.infer_return_type(getvar61323, (Type{T},)) == TypeVar
+    @test call_type_tuple61323(getname61323, T) === Tuple.name
+    @test_throws FieldError call_type_tuple61323(getname61323, U)
+    @test_throws FieldError call_type_tuple61323(getname61323, A)
+    @test call_type_tuple61323(geta61323, U) === U.a
+    @test call_type_tuple61323(getvar61323, A) === A.var
+    @test call_type_tuple61323(getfield1_61323, T) === Tuple.name
+    @test call_type_tuple61323(getfield1_61323, U) === U.a
+    @test call_type_tuple61323(getfield1_61323, A) === A.var
+end
+
+# the only value of `TypeEgal{T}` is `T`, also if it is wrapped in a `MustAlias`
+struct EgalField{T}
+    x::T
+end
+let 𝕃 = Compiler.fallback_lattice
+    for (T, name) in Any[(Int, :name), (Tuple{Int}, :name), (Vector, :var), (Union{Int,String}, :a)]
+        t = Core.TypeEgal{T}
+        alias = Compiler.MustAlias(Compiler.SlotNumber(2), 0, EgalField{t}, 1, t)
+        for x in Any[t, alias]
+            @test Compiler.getfield_nothrow(𝕃, x, Compiler.Const(name), true)
+            @test !Compiler.getfield_nothrow(𝕃, x, Compiler.Const(:foo), true)
+        end
+    end
+end
+
 # Defined type-valued static parameters should retain egality so DataType
 # parameter reads can fold through StaticArrays-like Size computation.
 tuple_svec62001(::Type{T}) where {T<:Tuple} = T.parameters

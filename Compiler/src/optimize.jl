@@ -394,11 +394,11 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     typ, isexact = instanceof_tfunc(atyp, true)
     if !isexact
         atyp = unwrap_unionall(widenconst(atyp))
-        if isType(atyp) && isTypeDataType(type_parameter(atyp))
-            typ = type_parameter(atyp)
-        else
-            return (false, false, false)
-        end
+        isType(atyp) || return (false, false, false)
+        typ = type_parameter(atyp)
+        # `new` throws if the value isn't concrete. Tuples may not be, even if they are not
+        # abstract, e.g. `Tuple{Ref{Int}}`.
+        isa(typ, DataType) && typ.name !== Tuple.name || return (false, false, false)
         isabstracttype(typ) && return (false, false, false)
     else
         isconcretedispatch(typ) || return (false, false, false)
