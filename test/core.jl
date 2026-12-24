@@ -6990,6 +6990,39 @@ let x = UnionFieldInlineStruct(1, 3.14)
     @test CInlineUnion[end] == x
 end
 
+# The selectors of unions are initialized by `new` even if they are in a nested struct and the
+# field is not defined, since it is legal to read the field
+struct NestedUnionSelector{T}
+    a::T
+    u::Union{Nothing,Int64}
+end
+mutable struct PartiallyDefinedUnions
+    a::Int64
+    x::NestedUnionSelector{Int8}
+    y::Union{NestedUnionSelector{Int8},NestedUnionSelector{UInt8}}
+    PartiallyDefinedUnions(a) = new(a)
+end
+@noinline new_nested_union_selector() = Ref{NestedUnionSelector{Int8}}()
+@noinline new_partially_defined_unions() = PartiallyDefinedUnions(1)
+@noinline new_nested_union_selector_tuple() = Ref{NTuple{10,NTuple{12,NestedUnionSelector{Int8}}}}()
+let selector = Int(fieldoffset(NestedUnionSelector{Int8}, 2)) + 8
+    @noinline function max_byte(new, offsets)
+        # leave garbage in the memory that is allocated from next
+        T = typeof(new())
+        garbage = ntuple(_ -> typemax(UInt), sizeof(T) ÷ sizeof(UInt))
+        foreach(_ -> Base.donotdelete(Ref(garbage)), 1:10_000)
+        GC.gc()
+        return maximum(1:10_000) do _
+            r = new()
+            GC.@preserve r maximum(o -> unsafe_load(Ptr{UInt8}(pointer_from_objref(r)), o + 1), offsets)
+        end
+    end
+    @test max_byte(new_nested_union_selector, [selector]) <= 1
+    x, y = Int(fieldoffset(PartiallyDefinedUnions, 2)), Int(fieldoffset(PartiallyDefinedUnions, 3))
+    @test max_byte(new_partially_defined_unions, [x + selector, y + selector, y + sizeof(NestedUnionSelector{Int8})]) <= 1
+    @test max_byte(new_nested_union_selector_tuple, range(selector; step=sizeof(NestedUnionSelector{Int8}), length=120)) <= 1
+end
+
 # issue 33709
 struct A33709
     a::Union{Nothing,A33709}
