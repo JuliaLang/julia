@@ -995,6 +995,7 @@ JL_DLLEXPORT int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
 int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_array_t *jl_find_free_typevars(jl_value_t *v) JL_CANSAFEPOINT;
 int jl_has_fixed_layout(jl_datatype_t *t) JL_CANSAFEPOINT;
+void jl_decide_shared_layouts(jl_value_t **defs, size_t n) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_struct_try_layout(jl_datatype_t *dt) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_type_mappable_to_c(jl_value_t *ty) JL_CANSAFEPOINT;
 jl_svec_t *jl_outer_unionall_vars(jl_value_t *u) JL_CANSAFEPOINT;
@@ -1040,6 +1041,7 @@ typedef struct {
     size_t indexsz, nindexed, indexgen;
     int dirty;          // the shallowest level of an uncommitted type handed out, or
                         // `INT_MAX` if none was: nothing can depend on one
+    int complete;       // the members of the typegroup have their supertypes and field types
 } jl_deferred_typecache_t;
 void jl_typecache_region_begin(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typegroup_region_member(jl_deferred_typecache_t *region, jl_datatype_t *dt) JL_NOTSAFEPOINT;
@@ -1212,6 +1214,7 @@ JL_DLLEXPORT jl_methcache_t *jl_method_get_cache(
 JL_DLLEXPORT int jl_pointer_egal(jl_value_t *t);
 JL_DLLEXPORT jl_value_t *jl_nth_slot_type(jl_value_t *sig JL_PROPAGATES_ROOT, size_t i) JL_NOTSAFEPOINT;
 void jl_compute_field_offsets(jl_datatype_t *st) JL_CANSAFEPOINT;
+void jl_copy_layout(jl_datatype_t *st, jl_datatype_t *from) JL_NOTSAFEPOINT;
 void jl_check_valid_supertype(jl_value_t *super, const char *type_name) JL_CANSAFEPOINT;
 void jl_check_field_types(jl_svec_t *ftypes, jl_sym_t *type_name);
 void jl_module_run_initializer(jl_module_t *m) JL_CANSAFEPOINT;

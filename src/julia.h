@@ -683,7 +683,12 @@ typedef struct JL_GC_TRACKED_TYPE {
     // fields after them, an opaque layout, or trailing variable-sized data), so only
     // the runtime's own constructor may allocate them
     uint8_t hiddenfields:1;
-    uint8_t _unused:4;
+    // the parameters affect the layout only by turning a type in it into `Union{}`, if at all
+    // (conservative: may be unset although that is so; set when the type is defined, if ever)
+    uint8_t layoutunlessbottom:1;
+    // the primary type will get a layout, which all instantiations share (only during its definition)
+    uint8_t layoutpending:1;
+    uint8_t _unused:2;
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
     uint8_t concrete_only; // Bool: inference refuses to commit (records no backedge) at non-concrete call sites

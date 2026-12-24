@@ -2834,7 +2834,7 @@ JL_CALLABLE(jl_f_task_result_type)
 // dependent types. Additionally, a field might have already observed this
 // object for layout purposes before we got around to deciding if inlining
 // would be possible, so we cannot change the layout now if so.
-// affects_layout is a (conservative) analysis of layout_uses_free_typevars
+// affects_layout: may computing the layout that contains `p` need the layout of `p`? (conservative)
 // freevars is a (conservative) analysis of what calling jl_has_bound_typevars from name->wrapper gives (TODO: just call this instead?)
 int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int freevars) JL_NOTSAFEPOINT
 {
@@ -2862,8 +2862,12 @@ int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int 
         jl_datatype_t *dp = (jl_datatype_t*)p;
         if (affects_layout && dp->name == name)
             return 1;
-        affects_layout = jl_is_genericmemory_type(dp) || ((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->layout == NULL;
-        // and even if it has a layout, the fields themselves might trigger layouts if they use tparam i
+        // with `layoutunlessbottom`, the parameters change the layout only by turning a type into
+        // `Union{}`, which doesn't depend on the layout of tparam i
+        affects_layout = jl_is_genericmemory_type(dp) ||
+            (((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->layout == NULL && !dp->name->layoutunlessbottom);
+        // and even if the parameters don't matter for the layout of `dp`, the fields themselves might
+        // trigger layouts if they use tparam i
         // rather than checking this for each field, we just assume it applies
         if (!affects_layout && freevars && jl_field_names(dp) != jl_emptysvec) {
             jl_svec_t *types = ((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->types;
@@ -2924,8 +2928,10 @@ JL_CALLABLE(jl_f__typebody)
             jl_rethrow();
         }
     }
-    if (jl_is_structtype(dt))
+    if (jl_is_structtype(dt)) {
+        jl_decide_shared_layouts((jl_value_t**)&dt, 1);
         jl_compute_field_offsets(dt);
+    }
     jl_finish_inner_types(dt);
     return args[0];
 }
