@@ -3090,6 +3090,25 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
         @test Compiler.getfield_tfunc(𝕃, Type{Tuple{Any}}, Compiler.Const(:a)) === Any
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1.0)) === Union{}
     end
+    let 𝕃 = Compiler.fallback_lattice
+        # if the parameter isn't a `DataType`, the value may be a type of any kind
+        for t in Any[Type, Type{<:Tuple}, Type{Vector}, Type{Union{Int,String}}, Type{Type{T}} where T]
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:parameters)) === Core.SimpleVector
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Core.TypeName
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1.0)) === Union{}
+        end
+        # and if the name isn't known, it may be any field
+        for t in Any[Type, Type{<:Tuple}, Type{Tuple{Any}}, Type{Int}, Type{Core.TypeofBottom}]
+            @test Compiler.getfield_tfunc(𝕃, t, Symbol) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Int) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Float64) === Union{}
+        end
+    end
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
 end
 
@@ -3116,6 +3135,19 @@ let T = Tuple{Union{Int,Float64}},
     @test call_type_tuple61323(getfield1_61323, T) === Tuple.name
     @test call_type_tuple61323(getfield1_61323, U) === U.a
     @test call_type_tuple61323(getfield1_61323, A) === A.var
+end
+
+# a `Type` value may be a type of any kind
+@noinline call_type61323(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type)
+let getT61323(x) = getfield(x, :T), getfield1_61323(x) = getfield(x, 1)
+    @test Base.infer_return_type(x -> getfield(x, :parameters), (Type,)) == Core.SimpleVector
+    for (x, y) in Any[(Type{Int}, Int), (Core.TypeEgal{Int}, Int), (Type{Union{}}, Union{})]
+        @test call_type61323(getT61323, x) === y
+        @test call_type61323(getfield1_61323, x) === y
+    end
+    @test_throws FieldError call_type61323(getT61323, Int)
+    @test_throws FieldError call_type61323(getT61323, Vector)
+    @test_throws FieldError call_type61323(getT61323, Union{Int,String})
 end
 
 # the only value of `TypeEgal{T}` is `T`, also if it is wrapped in a `MustAlias`

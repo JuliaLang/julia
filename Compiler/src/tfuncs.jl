@@ -1312,42 +1312,45 @@ end
             end
             s = typeof(sv)
         else
+            # the value may be any type that is `==` to `sv`, which includes types of other
+            # kinds (#61323), so merge the fields of all kinds that are possible
+            # (cf. `typeeq_kind_mask`), except for `Union{}`, which has no fields
             sv = type_parameter(s)
-            if isa(sv, DataType) && isa(name, Const)
-                nv = _getfield_fieldindex(DataType, name)
-                # neither a `Symbol` nor an `Int`, so the access throws for any rep
-                nv === nothing && return Bottom
-                if nv == DATATYPE_NAME_FIELDINDEX
-                    # `DataType`s that are `==` have the same name.
-                    # N.B. This only works for fields that do not depend on type
-                    # parameters (which we do not know here).
-                    rt = Const(sv.name)
-                elseif nv == DATATYPE_SUPER_FIELDINDEX &&
-                       # read without forcing: on a deferred instantiation whose slot
-                       # is still unset the modeled `getfield` throws, so no precision
-                       # is lost by falling through (see issue #61347)
-                       isdefined(sv, :super) &&
-                       (svsuper = getfield(sv, :super); !has_free_typevars(svsuper))
-                    # the `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
-                    rt = Type{svsuper}
-                else
-                    rt = _getfield_tfunc(𝕃, DataType, name, setfield)
-                end
-                # the value may also be a rep of another kind that is `==` to `sv` (#61323),
-                # which reaches the fields of its own type instead (cf. `typeeq_kind_mask`)
-                rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, setfield))
-                if sv === Core.TypeofBottom
-                    # `Type{TypeofBottom} == Type{Type{Union{}}}` (and the latter is normalized
-                    # to the former), so the value may also be the `TypeEq` `Type{Union{}}`.
-                    # (N.B. this is one more layer than the `Type{Union{}}` that `isconstType`
-                    # handles above.)
-                    rt = tmerge(rt, _getfield_tfunc(𝕃, Core.TypeEgal{Type{Union{}}}, name, setfield))
-                elseif sv.name === Tuple.name
-                    # only tuples may be `==` to a `Union`, since they are covariant
-                    rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
-                end
-                return rt
+            nv = isa(sv, DataType) && isa(name, Const) ? _getfield_fieldindex(DataType, name) : nothing
+            if nv === DATATYPE_NAME_FIELDINDEX
+                # `DataType`s that are `==` have the same name.
+                # N.B. This only works for fields that do not depend on type
+                # parameters (which we do not know here).
+                rt = Const((sv::DataType).name)
+            elseif nv === DATATYPE_SUPER_FIELDINDEX &&
+                   # read without forcing: on a deferred instantiation whose slot
+                   # is still unset the modeled `getfield` throws, so no precision
+                   # is lost by falling through (see issue #61347)
+                   isdefined(sv, :super) &&
+                   (svsuper = getfield(sv::DataType, :super); !has_free_typevars(svsuper))
+                # the `.super`s of `==`-equal `DataType`s are `==`-equal (if not egal)
+                rt = Type{svsuper}
+            else
+                rt = _getfield_tfunc(𝕃, DataType, name, setfield)
             end
+            rt = tmerge(rt, _getfield_tfunc(𝕃, UnionAll, name, setfield))
+            if !isa(sv, DataType)
+                # conservatively assume that all kinds are possible
+                rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
+                rt = tmerge(rt, _getfield_tfunc(𝕃, TypeEq, name, setfield))
+                rt = tmerge(rt, _getfield_tfunc(𝕃, Core.TypeEgal, name, setfield))
+            elseif sv.name === Tuple.name
+                # of all `DataType`s, only tuples may be `==` to a `Union`, since they are
+                # covariant
+                rt = tmerge(rt, _getfield_tfunc(𝕃, Union, name, setfield))
+            elseif sv === Core.TypeofBottom
+                # `Type{TypeofBottom} == Type{Type{Union{}}}` (and the latter is normalized
+                # to the former), so the value may also be the `TypeEq` `Type{Union{}}`.
+                # (N.B. this is one more layer than the `Type{Union{}}` that `isconstType`
+                # handles above.)
+                rt = tmerge(rt, _getfield_tfunc(𝕃, Core.TypeEgal{Type{Union{}}}, name, setfield))
+            end
+            return rt
         end
     end
     isa(s, DataType) || return Any
