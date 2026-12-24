@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include "julia.h"
 #include "julia_internal.h"
+#include "builtin_proto.h"
 #include "julia_assert.h"
 #include "julia_gcext.h"
 
@@ -2709,44 +2710,30 @@ static jl_value_t *resolve_type_refs(jl_value_t *t, htable_t *subst_map)
         jl_value_t *cached = (jl_value_t*)ptrhash_get(subst_map, t);
         if (cached != HT_NOTFOUND)
             return cached;
-        // Collect params from the nested TypeApp chain
-        // TypeApp(TypeApp(head, p1), p2) => head, [p1, p2]
+        // Collect the arguments from the nested TypeApp chain
+        // TypeApp(TypeApp(head, p1), p2) => [head, p1, p2]
         jl_value_t *head = t;
-        size_t n = 0;
+        size_t n = 1;
         while (jl_is_typeapp(head)) {
             n++;
             head = ((jl_typeapp_t*)head)->head;
         }
-        JL_GC_PUSH1(&head);
-        jl_value_t **resolved;
-        JL_GC_PUSHARGS(resolved, n);
-        // Walk the chain again to collect and resolve params
+        jl_value_t **args;
+        JL_GC_PUSHARGS(args, n);
+        // Walk the chain again to resolve the params
         jl_value_t *cur = t;
-        for (size_t i = n; i > 0; i--) {
+        for (size_t i = n - 1; i > 0; i--) {
             jl_typeapp_t *ta = (jl_typeapp_t*)cur;
-            resolved[i - 1] = resolve_type_refs(ta->param, subst_map);
+            args[i] = resolve_type_refs(ta->param, subst_map);
             cur = ta->head;
         }
-        jl_value_t *result;
-        // Special case: Union is stored as TypeApp with head == Union
-        if (head == (jl_value_t*)jl_uniontype_type) {
-            result = jl_type_union(resolved, n);
-        } else {
-            // Resolve the head type
-            head = resolve_type_refs(head, subst_map);
-            // Applying a TypeVar is invalid, as in jl_f_apply_type
-            if (jl_is_typevar(head))
-                jl_type_error("Type{...} expression", (jl_value_t*)jl_unionall_type, head);
-            // For parametric types, we need the wrapper (UnionAll), not the DataType
-            if (jl_is_datatype(head) && ((jl_datatype_t*)head)->name->wrapper != NULL) {
-                head = ((jl_datatype_t*)head)->name->wrapper;
-            }
-            result = jl_apply_type(head, resolved, n);
-        }
+        args[0] = resolve_type_refs(head, subst_map);
+        // Unlike `jl_apply_type`, this checks the parameters and can apply a `Vararg`.
+        // (`X{A}{B}` has the same `TypeApp`s as `X{A,B}`, and is applied like it.)
+        jl_value_t *result = jl_f_apply_type(NULL, args, n);
         // Cache the result
         ptrhash_put(subst_map, t, result);
-        JL_GC_POP();  // resolved
-        JL_GC_POP();  // head
+        JL_GC_POP();
         return result;
     }
 
