@@ -2016,15 +2016,8 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
                                        skip_dependents::Bool,
                                        force::Bool,
                                        force_stdlibs::Bool)
-    # Stop any existing background precompilation
-    @lock BG begin
-        if BG.task !== nothing && !istaskdone(BG.task)
-            BG.interrupt_requested = true
-            @lock BG.task_done notify(BG.task_done)
-        end
-    end
-
-    # Wait for previous task to complete
+    # Wait for the previous task to complete. It takes no more requests, but can still be
+    # precompiling for those that were merged into it, so don't interrupt it.
     old_task = @lock BG BG.task
     if old_task !== nothing
         wait(old_task)
@@ -3117,7 +3110,8 @@ end
 function drain_work_channel!(s::PrecompileSession, work_channel::Channel{PrecompileRequest})
     drainer = Threads.@spawn :samepool begin
         while true
-            isopen(work_channel) || break
+            # when the channel is closed, there can still be requests in it
+            (isopen(work_channel) || isready(work_channel)) || break
             should_stop(s) && break
             request = try; take!(work_channel); catch; break; end
             waiter_spawned = false

@@ -4683,6 +4683,59 @@ Base.unsafe_write(io::GatedIO, ::Ptr{UInt8}, n::UInt) = (notify(io.reached); wai
     end
 end
 
+# When the packages that a run was started for are done, it goes on with those of merged requests, but
+# takes no more requests. The next request then waits for the run and doesn't interrupt it.
+@testset "precompilepkgs request during the merged part of a run" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("FirstPkg", "MergedPkg", "LatePkg")
+        project_path = write_precompile_env(depot, [(name, "c1300000-0000-0000-0000-00000000000$i", String[]) for (i, name) in enumerate(names)])
+        for name in ("FirstPkg", "MergedPkg")
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal_$name"))
+        end
+        with_precompile_env(depot, project_path) do
+            (; BG, launch_lock) = Base.Precompilation
+            request(name) = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)];
+                _from_loading=true, ignore_loaded=false, io=IOBuffer(), fancyprint=false)
+            requests = Task[]
+            try
+                for name in ("FirstPkg", "MergedPkg")
+                    push!(requests, request(name))
+                    wait_until(() -> isfile(flagfile("started_$name")) || istaskdone(requests[1]))
+                end
+                touch(flagfile("signal_FirstPkg"))
+                wait_until(() -> !isopen(BG.work_channel))
+                push!(requests, request("LatePkg"))
+                wait_until(() -> islocked(launch_lock) || istaskdone(requests[3]))
+            finally
+                foreach(name -> touch(flagfile("signal_$name")), names)
+            end
+            for (name, t) in zip(names, requests)
+                @test occursin(name, only(fetch(t)))
+            end
+        end
+    end
+end
+
+# The requests that are still in the queue when a run stops taking more are handled as well
+@testset "requests that are queued when a run stops taking more" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("FirstPkg", "c2000000-0000-0000-0000-000000000001", String[])])
+        with_precompile_env(depot, project_path) do
+            (; BG, precompilepkgs) = Base.Precompilation
+            request() = @async precompilepkgs(["FirstPkg"]; io=devnull)
+            wait(request()) # so that the next run is short
+            channel = BG.work_channel
+            requests = [request()]
+            while BG.work_channel === channel || isopen(BG.work_channel)
+                append!(requests, [request() for _ in 1:3])
+                yield()
+            end
+            @test all(t -> only(fetch(t)) isa String, requests)
+        end
+    end
+end
+
 # A run can start as soon as the one before it ends. The call that started the earlier one, here
 # reading the keys of a terminal, still notices the end.
 if !Sys.iswindows() # child-on-fake-pty tests are skipped on Windows (see misc.jl)
