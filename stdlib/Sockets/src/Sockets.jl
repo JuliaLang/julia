@@ -63,7 +63,7 @@ mutable struct TCPSocket <: LibuvStream
     status::Int
     buffer::IOBuffer
     cond::Base.ThreadSynchronizer
-    readerror::Any
+    readerror::Union{Nothing, IOError}
     sendbuf::Union{IOBuffer, Nothing}
     lock::ReentrantLock # advisory lock
     throttle::Int

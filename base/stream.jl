@@ -172,7 +172,8 @@ mutable struct PipeEndpoint <: LibuvStream
     status::Int
     buffer::IOBuffer
     cond::ThreadSynchronizer
-    readerror::Any
+    readerror::Union{Nothing, IOError}
+    writeerror::Union{Nothing, IOError}
     sendbuf::Union{IOBuffer, Nothing}
     lock::ReentrantLock # advisory lock
     throttle::Int
@@ -181,6 +182,7 @@ mutable struct PipeEndpoint <: LibuvStream
                 status,
                 PipeBuffer(),
                 ThreadSynchronizer(),
+                nothing,
                 nothing,
                 nothing,
                 ReentrantLock(),
@@ -215,7 +217,7 @@ mutable struct TTY <: LibuvStream
     status::Int
     buffer::IOBuffer
     cond::ThreadSynchronizer
-    readerror::Any
+    readerror::Union{Nothing, IOError}
     sendbuf::Union{IOBuffer, Nothing}
     lock::ReentrantLock # advisory lock
     throttle::Int
@@ -1398,7 +1400,8 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
     local uvw, lastn, others
     try
         uvw, lastn, others = uv_write_async(s, p, n, chunk)
-    catch
+    catch err
+        err isa IOError && hasfield(typeof(s), :writeerror) && (s.writeerror = err)
         # E.g. the stream was (or gets) closed: release the iolock so that
         # errors propagate without it.
         iolock_end()
@@ -1468,6 +1471,7 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
             # interrupter or raw throwto): cancel whatever is still
             # cancellable and detach the rest to the callbacks
             iolock_begin()
+            err isa IOError && hasfield(typeof(s), :writeerror) && (s.writeerror = err)
             if others === nothing
                 _end_uvreq_wait!(w, s, uvw, true, owner)
             else
@@ -2240,7 +2244,7 @@ end
 mutable struct BufferStream <: LibuvStream
     buffer::IOBuffer
     cond::Threads.Condition
-    readerror::Any
+    readerror::Union{Nothing, IOError}
     buffer_writes::Bool
     lock::ReentrantLock # advisory lock
     status::Int
