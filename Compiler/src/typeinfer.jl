@@ -333,8 +333,9 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
     validation_world = get_world_counter()
     time_before = finish!(interp::I, frame, validation_world, time_before)
     promotecache!(interp::I, frame)
-    if (!iszero(frame.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) &&
-            isdefined(frame.result, :ci))
+    if ((!iszero(frame.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) ||
+             frame.result.replacement_ci !== nothing) &&
+            !frame.result.tombstone && isdefined(frame.result, :ci))
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
         # validity.
@@ -502,8 +503,9 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         promotecache!(caller.interp::I, caller)
-        if (!iszero(caller.cache_mode & CACHE_MODE_GLOBAL) &&
-                isdefined(caller.result, :ci))
+        if ((!iszero(caller.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) ||
+                 caller.result.replacement_ci !== nothing) &&
+                !caller.result.tombstone && isdefined(caller.result, :ci))
             push!(cis, caller.result.ci)
         end
     end
@@ -1949,6 +1951,10 @@ function find_cached_ci(interp::AbstractInterpreter, cache::InternalCodeCache,
     return nothing
 end
 
+function ci_is_equiv(ci::CodeInstance, codeinst::CodeInstance, target_world::UInt = zero(UInt))
+    return !iszero(ccall(:jl_is_ci_equiv, Cint, (Any, Any, UInt), ci, codeinst, target_world))
+end
+
 function ci_is_equivalent_winner(candidate::CodeInstance, ci::CodeInstance,
                                  valid_worlds::WorldRange)
     return (candidate !== ci &&
@@ -2579,7 +2585,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             valid_worlds = WorldRange(get_inference_world(workqueue.interp)::UInt)
             cached = find_equivalent_cached_ci(
                 workqueue.interp, callee, valid_worlds)
-            if cached === nothing
+            if cached === nothing || !ci_is_equiv(cached, callee)
                 # make sure callee is cached, as required by jl_add_codeinsts_to_jit
                 code_cache(workqueue.interp)[mi] = callee
             else
@@ -2714,7 +2720,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
                     cached = find_equivalent_cached_ci(
                         interp, callee, WorldRange(world))
-                    if cached === nothing
+                    if cached === nothing || !ci_is_equiv(cached, callee)
                         code_cache(interp)[mi] = callee
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
