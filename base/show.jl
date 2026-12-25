@@ -2390,6 +2390,13 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         print(io, '\n', " "^indent)
         print(io, "end")
 
+    # what `@decreasing` makes of a loop
+    elseif head === :while && nargs == 3
+        print(io, "Base.@decreasing ")
+        show_unquoted(io, args[3], indent, -1, quote_level)
+        print(io, ' ')
+        show_unquoted(io, Expr(:while, args[1], args[2]), indent, -1, quote_level)
+
     # block with argument
     elseif head in (:for,:while,:function,:macro,:if,:elseif,:let) && nargs==2
         if head === :function && is_expr(args[1], :...)

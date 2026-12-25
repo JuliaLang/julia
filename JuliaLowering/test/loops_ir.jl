@@ -67,6 +67,35 @@ end
 15  (return %₁₄)
 
 ########################################
+# While loop with a token
+Base.@decreasing n while n > 0
+    body
+end
+#---------------------
+1   (fueltoken)
+2   (= slot₃/ %₁)
+3   TestMod.>
+4   TestMod.n
+5   (call %₃ %₄ 0)
+6   (gotoifnot %₅ label₁₆)
+7   TestMod.n
+8   (= slot₁/ %₇)
+9   TestMod.body
+10  (call core.=== slot₁/ core.nothing)
+11  (call top.not_int %₁₀)
+12  (gotoifnot %₁₁ label₃)
+13  slot₁/
+14  (= slot₃/ (call core.refuel slot₃/ %₁₃))
+15  (gotoifnot slot₃/ label₃)
+16  (= slot₂/ core.nothing)
+17  (isdefined slot₂/)
+18  (gotoifnot %₁₇ label₂₀)
+19  (goto label₂₁)
+20  (= slot₂/ core.nothing)
+21  slot₂/
+22  (return %₂₁)
+
+########################################
 # Basic for loop
 for x in xs
     body
@@ -185,3 +214,21 @@ let
 #             ⊔
         nothing
     end
+
+########################################
+# Error: goto into a loop with a state
+begin
+    @goto inside
+    Base.@decreasing n while n > 0
+        @label inside
+        n -= 1
+    end
+end
+#---------------------
+syntax: cannot goto label `inside` inside `@decreasing` loop
+@ :2
+begin
+    @goto inside
+#         └────┘
+    Base.@decreasing n while n > 0
+        @label inside

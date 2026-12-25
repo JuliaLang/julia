@@ -1107,6 +1107,20 @@ const _mask1_uint128 = (UInt128(0x5555555555555555) << 64) | UInt128(0x555555555
 const _mask2_uint128 = (UInt128(0x3333333333333333) << 64) | UInt128(0x3333333333333333)
 const _mask4_uint128 = (UInt128(0x0f0f0f0f0f0f0f0f) << 64) | UInt128(0x0f0f0f0f0f0f0f0f)
 
+# The states of `@decreasing` for a loop that goes on while `a <= b` or `a != b`: how far it is
+# from one to the other. That is a `UInt` also for narrower types, since `a += 1` can change the type of
+# `a`, and states of different types cannot be compared.
+function _distance_to(a::T, b::S) where {T<:BitInteger,S<:BitInteger}
+    @inline
+    U = unsigned(promote_type(T, S)) # one of them can be negative
+    return ((b % U) - (a % U)) % promote_type(U, UInt)
+end
+_distance_between(a::BitInteger, b::BitInteger) = (@inline; a < b ? _distance_to(a, b) : _distance_to(b, a))
+_distance_to(@nospecialize(a), @nospecialize(b)) = _throw_no_distance(a, b)
+_distance_between(@nospecialize(a), @nospecialize(b)) = _throw_no_distance(a, b)
+_throw_no_distance(@nospecialize(a), @nospecialize(b)) = throw(ArgumentError(
+    LazyString("`@decreasing` needs a state for a loop that compares a ", typeof(a), " with a ", typeof(b))))
+
 """
     bitreverse(x)
 

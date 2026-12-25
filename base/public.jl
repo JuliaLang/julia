@@ -124,6 +124,7 @@ public
     @assume_effects,
     @constprop,
     @cpu_supports,
+    @decreasing,
     @locals,
     @propagate_inbounds,
     @__doc__,

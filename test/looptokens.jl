@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Loops that jump back on a token (`Core.refuel`)
+# Loops that jump back on a token (`Core.refuel`, `Base.measure`, `Base.@decreasing`)
 
 using Test, Serialization
 
@@ -327,7 +327,11 @@ end
     code(f, types) = only(code_typed(f, types))[1].code
     calls(code) = Any[x.args[1] for x in code if x isa Expr && x.head === :call]
     ccalls(code) = Symbol[(x.args[1]::Expr).args[1].value for x in code if x isa Expr && x.head === :foreigncall]
-    # The code does not say `this call` any more, so it can be inlined
+    # the token of an ordinary loop is its last state
+    stuck(n) = (Base.@decreasing n while n > 0; end; n)
+    c = code(stuck, (Int,))
+    @test GlobalRef(Core, :check_descent) in calls(c) && !(GlobalRef(Core, :refuel) in calls(c)) && isempty(ccalls(c)) && !(:fueltoken in heads(c))
+    # Any other is an object, but the code does not say `this call` any more, so it can be inlined
     v = rawcode(set(5, 3), token(), Slot(5), set(5, call(GlobalRef(Core.Intrinsics, :sub_int), SSA(3), 1)), Slot(5),
         call(GlobalRef(Core, :(===)), SSA(5), 0), IfNot(SSA(6), 10), call(GlobalRef(Core, :getfield), Slot(3), 1), Return(SSA(8)),
         refuel(SSA(5), 6, 4), set(4, Slot(6)), IfNot(T, 3), Return(1); slots=3)
@@ -388,6 +392,140 @@ end
     t = @token
     @test unused(t) === nothing
     @test_throws FuelError unused(t)
+end
+
+const while_programs = quote
+    const FuelError = Core.FuelError
+    throws(f) = try f(); false catch e; e isa FuelError || rethrow(); true end
+
+    function mygcd(a, b)
+        Base.@decreasing abs(b) while b != 0
+            a, b = b, rem(a, b)
+        end
+        return abs(a)
+    end
+    function two_states(n, m)
+        k = 0; i = n; j = m
+        Base.@decreasing (i, j) while i > 0
+            if j > 0
+                j -= 1
+            else
+                i -= 1; j = m
+            end
+            k += 1
+            i == 7 && continue
+        end
+        return k
+    end
+    stuck(n) = (Base.@decreasing n while n > 0; end; n)
+    grows(n) = (i = 1; Base.@decreasing i while i < n; i += 1; end; i)
+    upto(n) = (i = n - 5; k = 0; Base.@decreasing n - i while i <= n; i += 1; k += 1; end; k)
+    struct List; head; tail; end
+    makelist(n) = (l = nothing; for i in 1:n; l = List(i, l); end; l)
+    len(l) = (n = 0; Base.@decreasing l while l !== nothing; l = l.tail; n += 1; end; n)
+    keeps_catching(n) = (k = 0; for i in 1:n; k += 1; try; Base.@decreasing 1 while true; end; catch; end; end; k)
+    nested_while(n) = (s = 0; i = n; Base.@decreasing i while i > 0; j = i; Base.@decreasing j while j > 0; j -= 1; s += 1; end; i -= 1; end; s)
+    unknown(n) = (Base.@decreasing nothing while n > 0; n -= 1; end; n)
+    function sometimes(n, known) # a round of which nothing is known is not compared
+        k = 0
+        Base.@decreasing (known[k + 1] ? n - k : nothing) while k < n
+            k += 1
+        end
+        return k
+    end
+    function labeled(n)
+        i = 0
+        Base.@decreasing n - i @label outer while i < n
+            i += 1
+            for j in 1:n
+                j == 2 && continue outer
+                i == 4 && break outer
+            end
+        end
+        return i
+    end
+    # without a state
+    le(i, n) = (k = 0; Base.@decreasing while i <= n; i += 1; k += 1; end; k)
+    gt(i, n) = (k = 0; Base.@decreasing while i > n; i -= 1; k += 1; end; k)
+    ne(i, n, d) = (k = 0; Base.@decreasing while i != n; i += d; k += 1; end; k)
+    halve(n) = (k = 0; Base.@decreasing n while n > 0; n >>= 1; k += 1; end; k)
+    primitive type UInt24 <: Unsigned 24 end # its size is that of 32 bits
+    UInt24(x::Int) = Core.Intrinsics.trunc_int(UInt24, x)
+    down24(n) = (k = 0; Base.@decreasing (n, 1) while n !== UInt24(0); n = Core.Intrinsics.sub_int(n, UInt24(1)); k += 1; end; k)
+    popall(v) = (k = 0; Base.@decreasing while length(v) > 0; pop!(v); k += 1; end; k)
+    andalso(v, x) = (i = 1; Base.@decreasing while (true && i <= length(v)) && v[i] != x; i += 1; end; i)
+    once_each(n) = (calls = 0; f() = (calls += 1); Base.@decreasing while f() < n; end; calls)
+end
+const run_while_programs = quote
+    @test mygcd(1071, 462) == 21 && mygcd(-12, 18) == 6 && two_states(3, 4) == 15
+    @test throws(() -> stuck(3)) && stuck(0) == 0
+    @test throws(() -> grows(5)) && unknown(5) == 0
+    @test upto(10) == 6 && throws(() -> upto(typemax(Int))) # it would run forever
+    @test len(makelist(1000)) == 1000
+    @test keeps_catching(10) == 10 && nested_while(4) == 10 && labeled(6) == 4
+    @test sometimes(4, [true, false, false, true]) == 4
+    @test le(3, 7) == 5 && le(8, 7) == 0 && le(0x03, 7) == 5 && throws(() -> le(typemax(Int) - 1, typemax(Int))) && gt(5, -5) == 10
+    @test ne(0, 5, 1) == 5 && ne(5, 0, -1) == 5 && ne(typemin(Int8), typemin(Int8) + Int8(3), Int8(1)) == 3 && throws(() -> ne(0, 5, 2))
+    # a signed and an unsigned side
+    @test le(-3, UInt(2)) == 6 && gt(3, UInt(1)) == 2 && ne(Int32(-1), UInt32(1), Int32(1)) == 2 && ne(UInt32(1), Int32(4), 0x00000001) == 3
+    # a variable that changes its type
+    @test gt(Int8(4), 0x01) == 3 && le(Int32(1), Int32(3)) == 3 && gt(0x05, 0x02) == 3
+    @test halve(100) == 7 && halve(Int8(100)) == 7 && halve(0xc8) == 8 && down24(UInt24(5)) == 5
+    @test popall([1, 2, 3]) == 3 && andalso([5, 6, 7], 6) == 2 && andalso([5, 6, 7], 0) == 4 && once_each(3) == 3
+    @test_throws ArgumentError le(1.0, 3.0)
+end
+@testset "while, $opts" for opts in OPTIONS
+    m = module_with(opts...)
+    Core.eval(m, while_programs)
+    Core.eval(m, run_while_programs)
+end
+
+@testset "@decreasing" begin
+    decreasing(ex) = macroexpand(@__MODULE__, ex)
+    @test_throws ArgumentError decreasing(:(Base.@decreasing n (for i in 1:3; end)))
+    @test_throws ArgumentError decreasing(:(Base.@decreasing n))
+    @test_throws ArgumentError decreasing(:(Base.@decreasing while true; end))
+    @test_throws ArgumentError decreasing(:(Base.@decreasing while f(n); end))
+    ex = Base.remove_linenums!(decreasing(:(Base.@decreasing n - i while i < n; i += 1; end)))
+    @test string(ex) == "Base.@decreasing n - i while i < n\n    i += 1\nend"
+    # The state is computed at the start of a round, so nothing can jump past that
+    err = try
+        Core.eval(Module(), :(function f(c, n)
+            i = 0
+            c && @goto behind
+            Base.@decreasing n - i while i < n
+                i += 1
+                @label inside
+                i += 1
+            end
+            return i
+            @label behind
+            @goto inside
+        end))
+    catch err; err; end
+    @test occursin("cannot goto label", sprint(showerror, err)) && occursin("inside `@decreasing` loop", sprint(showerror, err))
+    # out of it, and from one place in it to another one, it can
+    within = Core.eval(Module(), :(function f(n)
+        i = k = 0
+        Base.@decreasing n - i while i < n
+            i += 1
+            @label again
+            k += 1
+            Base.@decreasing 3 - k % 3 while k % 3 != 0; k += 1; k > 100 && @goto out; end
+            k % 2 == 0 && @goto again
+        end
+        @label out
+        return (i, k)
+    end))
+    @test Base.invokelatest(within, 5) == (5, 27)
+end
+
+@testset "@decreasing at top level" begin
+    m = Module()
+    @test Core.eval(m, :(n = 3; Base.@decreasing n while n > 0; global n -= 1; end; n)) == 0
+    @test_throws FuelError Core.eval(m, :(n = 3; Base.@decreasing n while n > 0; end; n))
+    @test Core.eval(m, :(n = 3; Base.@decreasing while n + 0 > 0; global n -= 1; end; n)) == 0
+    @test !any(name -> occursin("##", string(name)), names(m; all=true)) # its variables are no globals
 end
 
 # The other lowering (JuliaLowering is the default, but Base itself is lowered by this one)

@@ -524,6 +524,115 @@ function constprop_setting(@nospecialize setting)
 end
 
 """
+    Base.@decreasing state while cond ... end
+    Base.@decreasing while a < b ... end
+
+A `while` loop that ends, because `state` gets smaller from each round to the next.
+
+The `state` is computed at the start of each round, behind the condition, and compared with that
+of the round before when the loop goes on. If it is not smaller, this throws a `Core.FuelError`,
+so the loop never runs forever, and the compiler concludes `:terminates` for it (see
+[`Base.@assume_effects`](@ref)) without having to believe anybody.
+
+What is smaller is built in, and there is no infinite chain of ever smaller states:
+- integers of the machine are compared by their bits, as unsigned numbers, so a negative number is
+  larger than a positive one (as are other plain data, field by field),
+- a tuple of states is compared from the left: the first element that differs decides, and those
+  behind it may then be anything; a shorter tuple is smaller,
+- a part of an immutable struct is smaller than the struct, for example the rest of a linked list,
+- a type is smaller than another one if it has fewer parameters, at all depths.
+
+Without a `state`, it is the distance between the two sides of the comparison (the first one, if
+the condition is several with `&&`), which have to be integers of the machine. If the `state` is
+`nothing`, then nothing is compared and nothing is known.
+
+!!! compat "Julia 1.15"
+    This macro requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> function mygcd(a, b)
+           Base.@decreasing abs(b) while b != 0
+               a, b = b, rem(a, b)
+           end
+           return abs(a)
+       end;
+
+julia> mygcd(1071, 462)
+21
+
+julia> function stuck(n)
+           Base.@decreasing while n > 0
+           end
+       end;
+
+julia> stuck(3)
+ERROR: FuelError: a loop has to make its state smaller in each round, but 0x0000000000000003 is not smaller than 0x0000000000000003
+[...]
+```
+"""
+macro decreasing(state, loop)
+    return esc(_decreasing(loop, nothing, state))
+end
+macro decreasing(loop)
+    locals = Any[]
+    ex = _decreasing(loop, locals)
+    isempty(locals) && return esc(ex)
+    return esc(Expr(:block, __source__, Expr(:local, locals...), ex))
+end
+
+function _decreasing(@nospecialize(loop), locals, @nospecialize(state)=nothing)
+    if isexpr(loop, :while, 2)
+        cond, body = loop.args
+        if locals !== nothing
+            distance = _distance_state(cond, locals)
+            distance === nothing && throw(ArgumentError(
+                "`@decreasing` without a state needs a `while` loop that compares two integers"))
+            cond, state = distance
+        end
+        return Expr(:while, cond, body, state)
+    elseif isexpr(loop, :macrocall) && length(loop.args) > 2 # e.g. `@label name while ...`
+        return Expr(:macrocall, loop.args[1:end-1]..., _decreasing(loop.args[end], locals, state))
+    end
+    throw(ArgumentError("`@decreasing` needs a `while` loop"))
+end
+
+# The condition, with the two sides of its first comparison in variables, unless these are plain
+# names or numbers, and the distance between them
+function _distance_state(@nospecialize(cond), locals)
+    if isexpr(cond, :&&)
+        for i in 1:length(cond.args)
+            found = _distance_state(cond.args[i], locals)
+            if found !== nothing
+                args = copy(cond.args)
+                args[i] = found[1]
+                return Expr(:&&, args...), found[2]
+            end
+        end
+    elseif isexpr(cond, :call, 3)
+        op = cond.args[1]
+        distance = op in (:<, :<=, :≤, :>, :>=, :≥) ? :_distance_to :
+                   op in (:!=, :≠, :!==) ? :_distance_between : nothing
+        if distance !== nothing
+            sides = Any[cond.args[2], cond.args[3]]
+            binds = Any[]
+            for i in 1:2
+                sides[i] isa Union{Symbol,Number} && continue
+                var = gensym()
+                push!(locals, var)
+                push!(binds, Expr(:(=), var, sides[i]))
+                sides[i] = var
+            end
+            ex = Expr(:call, op, sides...)
+            isempty(binds) || (ex = Expr(:block, binds..., ex))
+            op in (:>, :>=, :≥) && (sides = Any[sides[2], sides[1]])
+            return ex, Expr(:call, GlobalRef(Base, distance), sides...)
+        end
+    end
+    return nothing
+end
+
+"""
     Base.@assume_effects setting... [ex]
 
 Override the compiler's effect modeling.

@@ -26,11 +26,13 @@ struct JumpTarget
     label::SyntaxTree
     handler_token_stack::Vector{SyntaxTree}
     catch_token_stack::Vector{SyntaxTree}
+    decreasing_stack::Vector{SyntaxTree}
     result_var::Union{SyntaxTree, Nothing}  # for symbolicblock valued breaks
 end
 
 function JumpTarget(label::SyntaxTree, ctx, result_var=nothing)
-    JumpTarget(label, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack), result_var)
+    JumpTarget(label, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack),
+               copy(ctx.decreasing_stack), result_var)
 end
 
 struct JumpOrigin
@@ -38,10 +40,12 @@ struct JumpOrigin
     index::Int
     handler_token_stack::Vector{SyntaxTree}
     catch_token_stack::Vector{SyntaxTree}
+    decreasing_stack::Vector{SyntaxTree}
 end
 
 function JumpOrigin(goto::SyntaxTree, index, ctx)
-    JumpOrigin(goto, index, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack))
+    JumpOrigin(goto, index, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack),
+               copy(ctx.decreasing_stack))
 end
 
 struct FinallyHandler
@@ -73,6 +77,7 @@ mutable struct LinearIRContext <: AbstractLoweringContext
     const break_label_stack::Vector{NameKey}  # tracks nesting order of symbolicblock labels
     const handler_token_stack::Vector{SyntaxTree}
     const catch_token_stack::Vector{SyntaxTree}
+    const decreasing_stack::Vector{SyntaxTree}  # tokens of the `@decreasing` loops around the current code
     const finally_handlers::Vector{FinallyHandler}
     const symbolic_jump_targets::Dict{NameKey,JumpTarget}
     const symbolic_jump_origins::Vector{JumpOrigin}
@@ -92,7 +97,7 @@ function LinearIRContext(ctx, is_toplevel_thunk, lambda_bindings)
                     is_toplevel_thunk, lambda_bindings, Dict{IdTag,IdTag}(),
                     Ref{Union{Nothing,SyntaxTree}}(nothing),
                     Dict{NameKey,JumpTarget}(), NameKey[],
-                    SyntaxList(), SyntaxList(),
+                    SyntaxList(), SyntaxList(), SyntaxList(),
                     Vector{FinallyHandler}(), Dict{NameKey,JumpTarget}(),
                     Vector{JumpOrigin}(), Set{NameKey}(), Dict{Symbol, Any}(), ctx.mod)
 end
@@ -693,6 +698,33 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     try_result
 end
 
+# The token of the loop `ex`, in front of its first label, if it has a state (its last child).
+# A `finally` block is compiled twice, and each copy of a loop in it gets a variable of its own.
+function emit_loop_token(ctx::LinearIRContext, ex)
+    numchildren(ex) == 2 && return nothing
+    token = new_local_binding(ctx, ex, "")
+    emit(ctx, @ast ctx ex [:(=) token emit_assign_tmp(ctx, @ast(ctx, ex, [:fueltoken]))])
+    return token
+end
+
+# The jump back of the loop `ex`. If the loop has a token, this is a plain jump if the state is
+# `nothing`; otherwise it refuels the token, and jumps on that, which uses up the fuel.
+function emit_jump_back(ctx::LinearIRContext, ex, token, top_label)
+    if isnothing(token)
+        emit(ctx, @ast ctx ex [:goto top_label])
+    else
+        left = ex[3]
+        compile_conditional(ctx, @ast(ctx, ex, [:call
+            "not_int"::top
+            [:call "==="::core left (::nothing)]
+        ]), top_label)
+        # `left` is a variable, of which the condition tells the type
+        state = emit_assign_tmp(ctx, left)
+        emit(ctx, @ast ctx ex [:(=) token [:call "refuel"::core token state]])
+        emit(ctx, @ast ctx ex [:gotoifnot token top_label])
+    end
+end
+
 # This pass behaves like an interpreter on the given code.
 # To perform stateful operations, it calls `emit` to record that something
 # needs to be done. In value position, it returns an expression computing
@@ -1051,20 +1083,24 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         end
     elseif k == :_while
         end_label = make_label(ctx, ex)
+        token = emit_loop_token(ctx, ex)
         top_label = emit_label(ctx, ex)
+        isnothing(token) || push!(ctx.decreasing_stack, token)
         compile_conditional(ctx, ex[1], end_label)
         compile(ctx, ex[2], false, false)
-        emit(ctx, @ast ctx ex [:goto top_label])
+        emit_jump_back(ctx, ex, token, top_label)
+        isnothing(token) || pop!(ctx.decreasing_stack)
         emit(ctx, end_label)
         if needs_value
             compile(ctx, nothing_(ctx, ex), needs_value, in_tail_pos)
         end
     elseif k == :_do_while
         end_label = make_label(ctx, ex)
+        token = emit_loop_token(ctx, ex)
         top_label = emit_label(ctx, ex)
         compile(ctx, ex[1], false, false)
         compile_conditional(ctx, ex[2], end_label)
-        emit(ctx, @ast ctx ex [:goto top_label])
+        emit_jump_back(ctx, ex, token, top_label)
         emit(ctx, end_label)
         if needs_value
             compile(ctx, nothing_(ctx, ex), needs_value, in_tail_pos)
@@ -1173,6 +1209,11 @@ function compile_body(ctx::LinearIRContext, ex)
                 throw(LoweringError(origin.goto, "cannot use @goto to jump to @label block `$(nk.name)`"))
             end
             throw(LoweringError(origin.goto, "label `$(nk.name)` referenced but not defined"))
+        end
+        # The state of such a loop is computed at the start of each round
+        if !isempty(target.decreasing_stack) &&
+                !any(t -> syntax_id(t) == syntax_id(target.decreasing_stack[end]), origin.decreasing_stack)
+            throw(LoweringError(origin.goto, "cannot goto label `$(nk.name)` inside `@decreasing` loop"))
         end
         i = origin.index
         pop_ex = compile_pop_exception(ctx, origin.goto, origin.catch_token_stack,

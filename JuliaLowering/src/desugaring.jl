@@ -4529,17 +4529,37 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
     elseif k == :ncat || k == :typed_ncat
         expand_forms_2(ctx, expand_ncat(ctx, ex))
     elseif k == :while
-        @jl_assert numchildren(ex) == 2 ex
-        @ast ctx ex [:symbolicblock loop_exit_label(ex)
-            [:_while
-                expand_forms_2(ctx, ex[1])
-                [:symbolicblock loop_cont_label(ex)
-                    [:scope_block [:neutral_scope]
-                         expand_forms_2(ctx, ex[2])
+        @jl_assert 2 <= numchildren(ex) <= 3 ex
+        body = @ast ctx ex [:symbolicblock loop_cont_label(ex)
+            [:scope_block [:neutral_scope]
+                 expand_forms_2(ctx, ex[2])
+            ]
+        ]
+        if numchildren(ex) == 2
+            @ast ctx ex [:symbolicblock loop_exit_label(ex)
+                [:_while
+                    expand_forms_2(ctx, ex[1])
+                    body
+                ]
+            ]
+        else
+            # [:while cond body state], what `@decreasing` makes: the state is computed at the
+            # start of each round, behind the condition, and refuels the token of the loop at its end
+            left = newsym(ctx, ex[3], "")
+            @ast ctx ex [:symbolicblock loop_exit_label(ex)
+                [:block
+                    [:local left]
+                    [:_while
+                        expand_forms_2(ctx, ex[1])
+                        [:block
+                            [:(=)(ex[3]) left expand_forms_2(ctx, ex[3])]
+                            body
+                        ]
+                        left
                     ]
                 ]
             ]
-        ]
+        end
     elseif k == :inert || k == :syntaxinert || k == :foreignsymbol
         ex
     elseif k == :foreignglobal

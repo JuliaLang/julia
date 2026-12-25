@@ -53,7 +53,7 @@ function Base.var"@label"(__context__::MacroContext, name::SyntaxTree, body::Syn
     k = head(body)
     if k === :for || k === :while
         cont = @ast __context__ name string(syntax_name(name), "#cont")::identifier
-        body = @ast __context__ body [k body[1] [:symbolicblock cont body[2]]]
+        body = @ast __context__ body [k body[1] [:symbolicblock cont body[2]] body[3:end]...]
     end
     @ast __context__ __context__.macrocall [:symbolicblock name body]
 end

@@ -1077,7 +1077,8 @@ macro label(name::Symbol, body)
         else  # while
             loop_body = body.args[2]
             wrapped_body = Expr(:symbolicblock, cont_name, loop_body)
-            body = Expr(:while, body.args[1], wrapped_body)
+            body = Expr(:while, body.args...) # `@decreasing` puts a state behind the body
+            body.args[2] = wrapped_body
         end
     end
     return esc(Expr(:symbolicblock, name, body))
