@@ -381,6 +381,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
 
     # Step 3: Collect set of method instances that seem worth compiling
     ext_foreign_cis = []
+    restricted_mis = [] # what was compiled for RCJulia mode
     on_load_callbacks = []
     specialization_worklist = []
     if !trim
@@ -399,6 +400,11 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
                             # enqueue_specialization will skip over CIs from foreign interpreters
                             # and currently will visit at most one (do_compile) CI per method instance
                             if ci.max_world === typemax(UInt)
+                                if ci.owner === RESTRICTED_OWNER
+                                    # (without source, it only refers to other code, or to the interpreter)
+                                    isdefined(ci, :inferred) || continue
+                                    ci_has_invoke(ci) && push!(restricted_mis, get_ci_mi(ci))
+                                end
                                 push!(ext_foreign_cis, ci)
                             end
                         else
@@ -453,7 +459,8 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # and the ordered CodeInstances to place in the method caches of
     # the output image.
     codeinfos, ci_order, on_load_callback_cis = typeinf_ext_toplevel(tocompile, worlds, trim, package_image;
-                                                                     callbacks = on_load_callbacks)
+                                                                     callbacks = on_load_callbacks,
+                                                                     restricted = restricted_mis)
     return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image, on_load_callback_cis)
 
 end

@@ -2754,7 +2754,7 @@ end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on set of Method matches
 function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::Bool, external_linkage::Bool;
-                              callbacks::Vector{Any} = Any[])
+                              callbacks::Vector{Any} = Any[], restricted::Vector{Any} = Any[])
     # During `--trim`, infer against an isolated cache namespace. The owner is re-stamped
     # back to `nothing` at serialization time (see `src/staticdata.c`).
     cache_owner = trim ? :trim : nothing
@@ -2801,6 +2801,14 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
             item isa CodeInstance || continue
             push!(callback_cis, item)
         end
+    end
+
+    if !isempty(restricted)
+        # Code for RCJulia mode, which only refers to other code of the same owner
+        interp = NativeInterpreter(worlds[1]; inf_params = InferenceParams(; cache_owner = RESTRICTED_OWNER), codegen)
+        restricted_queue = CompilationQueue(; interp)
+        append!(restricted_queue, restricted)
+        compile!(codeinfos, restricted_queue; external_linkage, trim, emitted)
     end
 
     # `methods` is processed once per world, and may list the same entrypoint more than
