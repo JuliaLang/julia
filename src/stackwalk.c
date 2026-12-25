@@ -1873,7 +1873,7 @@ static size_t rec_backtrace_task(jl_task_t *t, bt_context_t *c, int use_ctx,  jl
 JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_bt_element_t *bt_data, size_t max_bt_size, int all_tasks_profiler) JL_NOTSAFEPOINT
 {
     jl_record_backtrace_result_t result = {0, -1};
-    int16_t tid = INT16_MAX; // assign invalid id to non-native tasks
+    int16_t tid = -1;
     jl_task_t *ct = NULL;
     if (!all_tasks_profiler) {
         ct = jl_get_current_task();
@@ -1895,12 +1895,12 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_b
     while (1) {
         old = -1;
         // Try to lock this task, if free, otherwise get the id of the thread running it
-        if (jl_atomic_cmpswap(&t->tid, &old, tid))
+        if (jl_atomic_cmpswap(&t->tid, &old, JL_TASK_TID_SAMPLING))
             break; // temporary claim successful
-        if (old == INT16_MAX)
-            return result; // another (non-native) thread already claimed it
+        if (old == JL_TASK_TID_SAMPLING)
+            return result; // another thread is already recording it
         if (old == tid)
-            break; // already claimed by this thread
+            break; // already assigned to this thread
         // Try to stop that thread
         if (!jl_thread_suspend(old, &c)) {
             if (jl_atomic_load_relaxed(&t->tid) != old)
@@ -1923,11 +1923,11 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_b
         // got the wrong thread stopped, try again
         jl_thread_resume(old);
     }
-    // This task is locked to our thread
+    // No other thread can start running this task now
     result.bt_size = rec_backtrace_task(t, &c, 0, bt_data, max_bt_size, all_tasks_profiler);
     result.tid = old;
     if (old == -1)
-        jl_atomic_store_relaxed(&t->tid, old);
+        jl_atomic_store_release(&t->tid, old); // after reading the stack
     return result;
 }
 
