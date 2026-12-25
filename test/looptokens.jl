@@ -936,6 +936,21 @@ end
               Iterators.Cycle{UnitRange{Int}}, typeof(Iterators.repeated(1)), typeof(Iterators.countfrom(1)))
         @test !terminates(loop, (T,))
     end
+    # reductions and comprehensions, whose loops are in Base
+    @test terminates(n -> [i^2 for i in 1:n], (Int,)) && terminates(n -> [i * j for i in 1:n, j in 1:2], (Int,))
+    @test terminates(n -> sum(i^2 for i in 1:n), (Int,)) && terminates(n -> any(>(3), 1:n), (Int,)) && terminates(t -> foldl(-, t), (NTuple{40,Int},))
+    # semi-concrete evaluation of the loop sees that there is an element
+    OPTIMIZES && @test all(f -> Base.infer_effects(f, (Tuple{Int},)).nothrow, (findmin, findmax, argmin, argmax))
+    # `@simd`
+    function simd(v)
+        s = 0.0
+        @simd for i in eachindex(v)
+            s += @inbounds v[i]
+        end
+        return s
+    end
+    @test terminates(simd, (Vector{Float64},)) && terminates(simd, (Matrix{Float64},))
+
     eachindex_(v) = (s = 0.0; for i in eachindex(v); s += v[i]; end; s)
     @test terminates(eachindex_, (Vector{Float64},))
     # without a measure nothing is left of the token

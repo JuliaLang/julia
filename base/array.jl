@@ -894,7 +894,7 @@ function collect_to!(dest::AbstractArray{T}, itr, offs, st) where T
     # collect to dest array, checking the type of each result. if a result does not
     # match, widen the result type and re-dispatch.
     i = offs
-    while true
+    @decreasing measure(itr, st) while true
         y = iterate(itr, st)
         y === nothing && break
         el, st = y
@@ -933,7 +933,7 @@ end
 function grow_to!(dest, itr, st)
     T = eltype(dest)
     y = iterate(itr, st)
-    while y !== nothing
+    @decreasing measure(itr, y[2]) while y !== nothing
         el, st = y
         if el isa T
             push!(dest, el)

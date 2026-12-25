@@ -50,6 +50,10 @@ simd_outer_range(r) = 0:0
 # Get trip count for inner loop.
 @inline simd_inner_length(r, j) = Base.length(r)
 
+# For the compiler, to know that the loop ends (see `Base.@decreasing`)
+@inline simd_rounds_left(n::T, i::T) where {T<:Base.BitInteger} = unsigned(n - i)
+@inline simd_rounds_left(n, i) = nothing
+
 # Construct user-level element from original range, outer loop index j, and inner loop index i.
 @inline simd_index(r, j, i) = (@inbounds ret = r[i+firstindex(r)]; ret)
 
@@ -72,7 +76,7 @@ function compile(x, ivdep)
                     if zero(n) < n
                         # Lower loop in way that seems to work best for LLVM 3.3 vectorizer.
                         let i = zero(n)
-                            while i < n
+                            Base.@decreasing Base.SimdLoop.simd_rounds_left(n, i) while i < n
                                 local $(esc(var)) = Base.simd_index(r,j,i)
                                 $(esc(x.args[2]))        # Body of loop
                                 i += 1
