@@ -2236,6 +2236,61 @@ end
     end
 end
 
+@testset "elements that are wider than the step" begin
+    # ten steps, the distance of `x` from both ends of `r`, do not fit in an `Int64`
+    s = Int64(10)^18
+    @testset "$T" for T in (Int128, UInt128, BigInt, Rational{BigInt})
+        x, z = T(10)^19, T(0)
+        r = z:s:2x
+        @test r isa StepRange{T,Int64}
+        @test (@inferred r[11]) == x
+        @test (2x:-s:z)[11] == x
+        @test r[[1, 11, 21]] == [z, x, 2x]
+        @test r[11:12] == x:s:x+s
+        @test r[1:2:21] == z:2s:2x
+        @test r[11:-2:1] == x:-2s:z
+        for r2 in (range(z; step=s, length=21), range(; stop=2x, step=s, length=21))
+            @test eltype(r2) == T
+            @test r2[11] == x
+            @test r2 == r
+            @test collect(r2) == collect(r)
+        end
+    end
+    # the elements of a reversed range are before the one that it stores
+    for T in (UInt128, BigInt, Rational{Int128}, Rational{UInt128}, Rational{BigInt}), L in (Int, UInt8, UInt32, UInt64, UInt128)
+        r = StepRangeLen(T(5), 1, L(3))
+        @test (@inferred reverse(r)[1]) == 7
+        @test collect(reverse(r)) == [7, 6, 5]
+        r = StepRangeLen(T(0), s, L(11))
+        @test collect(reverse(r)) == reverse(collect(r))
+    end
+    # the empty range ends one step before its start
+    for T in (Int8, Int64, Int128, BigInt), st in (Int8(2), Int8(-2), 0x02, Int64(2)), l in (0, 0x00, UInt64(0))
+        @test isempty(range(T(0); step=st, length=l))
+        @test isempty(range(; stop=T(0), step=st, length=l))
+    end
+end
+
+@testset "elements below zero with an unsigned step" begin
+    for T in (Int8, Int16, Int32, Int64, Int128, BigInt), S in (UInt8, UInt16, UInt32, UInt64, UInt128)
+        r = StepRange(T(-5), S(2), T(5))
+        v = T[-5, -3, -1, 1, 3, 5]
+        @test (@inferred collect(r))::Vector{T} == v
+        @test T[(@inferred r[i]) for i in 1:6] == v
+        @test hash(r) == hash(v)
+        r = StepRange(T(-5), S(2), T(-1))
+        @test (@inferred sum(r)) == -9
+        @test sum(r) isa Signed
+        if T !== BigInt && sizeof(T) == sizeof(S)
+            # a step that does not fit in the type of the elements
+            r = StepRange(typemin(T), typemax(S), typemax(T))
+            @test collect(r) == [typemin(T), typemax(T)]
+            @test r[2] === typemax(T)
+        end
+    end
+    @test collect(promote(-5:2:5, StepRange(1, UInt(1), 3))[1]) == -5:2:5
+end
+
 @testset "Reverse empty ranges" begin
     @test reverse(1:0) === 0:-1:1
     @test reverse(Base.OneTo(0)) === 0:-1:1
