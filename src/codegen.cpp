@@ -3214,7 +3214,7 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
         BasicBlock *post_union_isaBB = ctx.builder.GetInsertBlock();
         if (union_isaBB) {
             uint32_t add_roots_count = 0;
-            uint32_t add_roots_inline = 0;
+            uint32_t add_roots_inline = ret.inline_roots.size(); // keep the roots of the values handled above
             unsigned counter = 0;
             for_each_uniontype_small(
                 // for each new union-split value

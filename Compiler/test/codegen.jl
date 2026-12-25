@@ -1821,3 +1821,18 @@ end
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
+
+# conversion to a wider union: the value keeps all its references if a type that is added has fewer
+struct UnionRootsNode; h::Any; t::Union{UnionRootsNode,Nothing}; end
+Base.@constprop :aggressive @noinline union_roots_callee(c, x::UnionRootsNode, y::UnionRootsNode, @nospecialize(z)) =
+    c == 1 ? (x, y) : (z, 1)
+union_roots_caller(c, x, y, d) = d ? union_roots_callee(c, x, y, UnionRootsNode(y, nothing)) : (x, 1)
+let x = UnionRootsNode(1, nothing), y = UnionRootsNode(2, UnionRootsNode(3, nothing))
+    r = union_roots_caller(1, x, y, true)
+    @test r isa Tuple{UnionRootsNode,UnionRootsNode}
+    # (an element that was lost is NULL)
+    @test unsafe_load(Ptr{UInt}(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), r)), 2) != 0
+    @test r === (x, y)
+    @test union_roots_caller(2, x, y, true) === (UnionRootsNode(y, nothing), 1)
+    @test union_roots_caller(1, x, y, false) === (x, 1)
+end
