@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include "gc-page-profiler.h"
+#include "gc-heap-snapshot.h"
 #include "julia.h"
 
 #ifdef __cplusplus
@@ -108,36 +109,27 @@ static void gc_page_profile_write_comma(gc_page_profiler_serializer_t *serialize
 void gc_page_profile_write_to_file(gc_page_profiler_serializer_t *serializer)
     JL_NOTSAFEPOINT
 {
-    size_t large_enough_str_size = 4096;
     if (__unlikely(page_profile_enabled)) {
         // write to file
         uv_mutex_lock(&page_profile_lock);
         gc_page_profile_write_comma(serializer);
         gc_page_profile_write_preamble(serializer);
-        char *str = (char *)malloc_s(large_enough_str_size);
         for (size_t i = 0; i < serializer->typestrs.len; i++) {
             size_t offset = (size_t)serializer->typestrs.items[i];
+            if (i > 0) {
+                ios_putc(',', page_profile_stream);
+            }
             if (offset == GC_SERIALIZER_EMPTY) {
-                snprintf(str, large_enough_str_size, "\"empty\",");
+                ios_puts("\"empty\"", page_profile_stream);
             }
             else if (offset == GC_SERIALIZER_GARBAGE) {
-                snprintf(str, large_enough_str_size, "\"garbage\",");
+                ios_puts("\"garbage\"", page_profile_stream);
             }
             else {
                 const char *name = &serializer->buffers[offset];
-                while ((strlen(name) + 1) > large_enough_str_size) {
-                    large_enough_str_size *= 2;
-                    str = (char *)realloc_s(str, large_enough_str_size);
-                }
-                snprintf(str, large_enough_str_size, "\"%s\",", name);
+                print_str_escape_json(page_profile_stream, name, strlen(name));
             }
-            // remove trailing comma for last element
-            if (i == serializer->typestrs.len - 1) {
-                str[strlen(str) - 1] = '\0';
-            }
-            ios_write(page_profile_stream, str, strlen(str));
         }
-        free(str);
         gc_page_profile_write_epilogue(serializer);
         page_profile_pages_written++;
         uv_mutex_unlock(&page_profile_lock);
