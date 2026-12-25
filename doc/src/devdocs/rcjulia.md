@@ -9,8 +9,8 @@ and how compiled code gets the same outcome as the interpreter.
 The *outcome* of a call is the value that it returns, the exception that it throws, or the operation that traps (a
 [`CapabilityError`](@ref)). It has to be the same whether the call is interpreted, compiled, inlined into another one,
 folded by the compiler, or comes from a package image. In doubt, what the interpreter does is right, and everything else has to
-agree with it. The only exception is which `NaN` an operation returns. (`StackOverflowError`, `OutOfMemoryError` and
-`InterruptException` are not outcomes of the call.)
+agree with it. The only exception is which `NaN` an operation returns. (`StackOverflowError`, `OutOfMemoryError`,
+`InterruptException` and `Base.CancellationRequest` are not outcomes of the call.)
 
 Most checks are in the C functions of the builtins and intrinsics (`jl_check_rc` in `src/builtins.c`,
 `src/runtime_intrinsics.c` and others). They ask whether the current task is in the mode (`jl_task_t.rcjulia`). The interpreter

@@ -341,6 +341,7 @@ rc_quoted_sym() = :a_symbol
 end
 
 # A trap is not an exception of the program, so no code of the program may handle it
+@generated rc_cancelled_generator() = throw(Base.CANCEL_REQUEST_SAFE)
 rc_handle_catch(f) = try f() catch; -1 end
 rc_handle_catch_var(f) = try f() catch e; e end
 rc_handle_else(f) = try f() catch; -1 else 1 end
@@ -397,6 +398,10 @@ rc_trapped_op(f, args...) = try pcall(f, args...); nothing catch e; e isa Capabi
     @test pcall(rc_gen_own_trap) === :backedge
     # a condition of the machine is not reproducible
     @test_throws StackOverflowError pcall(rc_handle_catch, () -> throw(StackOverflowError()))
+    @test_throws InterruptException pcall(rc_handle_catch, () -> throw(InterruptException()))
+    # an interruption, as it arrives while a generator runs
+    @test_throws Base.CancellationRequest pcall(rc_handle_catch, () -> throw(Base.CANCEL_REQUEST_SAFE))
+    @test_throws Base.CancellationRequest pcall(rc_handle_catch, rc_cancelled_generator)
 end
 
 rc_rethrow_same(f) = try f() catch; rethrow() end

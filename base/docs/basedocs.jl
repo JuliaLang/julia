@@ -4366,7 +4366,7 @@ it always ends the outermost call of the mode, without running the `catch` and `
 blocks in between (a `finally` block could only replace the trap, since it has no side
 effects under the mode). Otherwise the program could complete with a result that the same
 call would not have outside of the mode. The same holds for `StackOverflowError`,
-`OutOfMemoryError` and `InterruptException`: these depend on the machine, so unlike other
+`OutOfMemoryError`, `InterruptException` and [`Base.CancellationRequest`](@ref): these depend on the machine, so unlike other
 exceptions they are never a foldable outcome of the call, and never handled in the mode. This
 is so even if the program throws one of them itself, which cannot be told apart.
 

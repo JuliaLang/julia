@@ -202,17 +202,26 @@ JL_DLLEXPORT void JL_NORETURN jl_capability_error(const char *op)
     jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)opsym));
 }
 
+// Whether an exception is a condition of the machine rather than of the program: running out of stack or memory, and an
+// interruption. The latter arrives as an `InterruptException`, or at a cancellation point as Base's `CancellationRequest`.
+static int jl_is_machine_condition(jl_value_t *e) JL_NOTSAFEPOINT
+{
+    if (e == jl_stackovf_exception || e == jl_memory_exception || e == jl_interrupt_exception)
+        return 1;
+    jl_typename_t *tn = ((jl_datatype_t*)jl_typeof(e))->name;
+    return tn->module == jl_base_module && !strcmp(jl_symbol_name(tn->name), "CancellationRequest");
+}
+
 // Whether the exception being unwound must not be handled by code running under
 // RCJulia mode, because the unrestricted execution of the same program would not
 // (or not reproducibly) have thrown it there: the traps of the mode, and the
 // conditions of the machine rather than of the program. The latter are recognized by their
-// exceptions, which are singletons, so this includes one that the program throws itself.
+// exceptions, so this includes one that the program throws itself.
 int jl_rc_uncatchable(jl_task_t *ct)
 {
     if (ct->rc_trap != NULL)
         return 1;
-    jl_value_t *e = jl_current_exception(ct);
-    return e == jl_stackovf_exception || e == jl_memory_exception || e == jl_interrupt_exception;
+    return jl_is_machine_condition(jl_current_exception(ct));
 }
 
 
