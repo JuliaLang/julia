@@ -2213,6 +2213,12 @@ end
     @test_throws ArgumentError LinearAlgebra.copy_transpose!(a,2:3,1:3,b,1:5,2:7)
 end
 
+@testset "overlapping copyto! with inline references (#56424)" begin
+    a = [(:a,), (:b,), (:c,)]
+    copyto!(a, 2, a, 1, 2)
+    @test a == [(:a,), (:a,), (:b,)]
+end
+
 @testset "empty copyto!" begin
     @test isempty(copyto!(Int[], ()))
     @test isempty(copyto!(Int[], Int[]))
