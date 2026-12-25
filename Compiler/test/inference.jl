@@ -7305,6 +7305,87 @@ Base.@assume_effects :foldable function irinterp_cycle(k, y)
 end
 @test Base.infer_return_type(y -> irinterp_cycle(1, y)[3], (Int,)) === Tuple{NTuple{3,Int}}
 
+# irinterp must refine `PhiNode`s that lose an edge, also after a loop. If that makes `k` a constant,
+# there are constants that depend on each other (`n`) again.
+Base.@assume_effects :foldable function irinterp_phi_after_loop(flag, y)
+    while y > 10
+        y -= 1
+    end
+    k = flag ? 1 : 2
+    x = flag ? 1 : "a"
+    n = 1
+    for i in 1:y
+        n = (1, (n,))[k]
+    end
+    z = x isa Int ? 1.0 : :b
+    return x, n, z
+end
+@test Base.infer_return_type(y -> irinterp_phi_after_loop(true, y), (Int,)) === Tuple{Int,Int,Float64}
+@test (y -> irinterp_phi_after_loop(true, y))(4) === (1, 1, 1.0)
+# So it finds more branches that are never taken, and has to remove their edges to other `PhiNode`s (`y`)
+Base.@assume_effects :foldable function irinterp_branch_after_loop1(flag, n, c, d)
+    m = n
+    while m > 10
+        m -= 1
+    end
+    a = flag ? 1 : 2
+    y = d
+    s = 0
+    for i in 1:n
+        a == 2 && continue
+        s += y
+        y = c
+    end
+    return s
+end
+@test ((n, c, d) -> irinterp_branch_after_loop1(true, n, c, d))(3, 5, 7) == 17
+Base.@assume_effects :foldable function irinterp_branch_after_loop2(flag, n, c, d)
+    m = n
+    while m > 10
+        m -= 1
+    end
+    k = k0 = flag ? 1 : 2
+    s = 0
+    for i in 1:n
+        x = k0
+        y = c
+        if k == 1
+            x = 1
+            y = d
+        end
+        s += y
+        k = x
+    end
+    return s
+end
+Base.@constprop :aggressive @inline function irinterp_branch_after_loop2(n, verbose)
+    verbose && println(n)
+    return irinterp_branch_after_loop2(true, n, 10, 100)
+end
+@test map(n -> 2irinterp_branch_after_loop2(n, false), [3]) == [600]
+# The same with `try` blocks that are never entered, or that store a value which becomes a constant
+Base.@assume_effects :terminates_locally @inline function irinterp_try_after_loop(flag, y)
+    while y > 2
+        y -= 1
+    end
+    a = flag ? 41 : 2
+    if a == 2
+        try
+            return div(y, y)
+        catch
+            return -1
+        end
+    end
+    v = 0
+    try
+        v = a
+        div(1, y)
+    catch
+    end
+    return v
+end
+@test map(y -> irinterp_try_after_loop(true, y), [0, 1]) == [41, 41]
+
 # test Conditional Union splitting of info derived from fieldtype (e.g. in abstract setproperty! handling)
 @test only(Base.return_types((Int, Pair{Int,Nothing}, Symbol)) do a, x, s
     T = fieldtype(typeof(x), s)

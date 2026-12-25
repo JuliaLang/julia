@@ -485,12 +485,16 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
         # TODO: It would be possible to return to the fast path after converging
         #       each cycle, but that's somewhat complicated.
         for val in ssa_refined
+            if isa(ir[SSAValue(val)][:stmt], PhiNode)
+                push!(stmt_ip, val) # may have lost an edge
+            end
             for use in tpdum[val]
                 if !(use in ssa_refined)
                     push!(stmt_ip, use)
                 end
             end
         end
+        empty!(ssa_refined)
         # A type can get more precise forever: if `x` is 1 before a loop with `x = (x,)`, its type
         # goes from `Union{Int, Tuple{Any}}` to `Union{Int, Tuple{Union{Int, Tuple{Any}}}}`, and
         # so on. So a `PhiNode` stops passing on refinements once one of its own has come back to
@@ -503,7 +507,10 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             idx = popfirst!(stmt_ip)
             irsv.curridx = idx
             inst = ir[SSAValue(idx)]
-            if reprocess_instruction!(interp, inst, idx, nothing, irsv)
+            refined = reprocess_instruction!(interp, inst, idx, nothing, irsv)
+            append!(stmt_ip, ssa_refined) # `PhiNode`s that just lost an edge
+            empty!(ssa_refined)
+            if refined
                 phis = get!(BitSet, refined_phis, idx)
                 if isa(inst[:stmt], PhiNode)
                     idx in phis && continue
