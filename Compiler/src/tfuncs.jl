@@ -3875,6 +3875,7 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
         matches = find_method_matches(interp, argtypes, atype; max_methods)
         if isa(matches, FailedMethodMatch)
             rt = Bool # too many matches to analyze
+            info = matches
         else
             (; valid_worlds, applicable) = matches
             update_valid_age!(sv, get_inference_world(interp), valid_worlds)
