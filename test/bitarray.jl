@@ -664,6 +664,26 @@ timesofar("constructors")
         @test setindex!(e, view(zeros(3, 3, 3), 2:1, 2:2, 2:2), falses(1, 2, 1, 0)) === e
     end
 
+    @testset "logical setindex! with a value aliasing the destination" begin
+        B = falses(65); B[1] = true
+        I = falses(65); I[1] = I[65] = true
+        B[I] = view(B, [65, 1])
+        @test !B[1] && B[65] && count(B) == 1
+        for n in (0, 1, 63, 64, 65, 127, 128, 129)
+            b = bitrand(n)
+            @test (d = copy(b); d[trues(n)] = d; d) == b
+            for m in (trues(n), bitrand(n))
+                c = copy(b)
+                c[m] = b[reverse(findall(m))]
+                b[m] = view(b, reverse(findall(m)))
+                @test b == c
+            end
+        end
+        b = falses(129); b[[1, 65, 129]] .= true
+        b[b] = view(b, [2, 1, 65])
+        @test findall(b) == [65, 129]
+    end
+
     @testset "stored values convert with convert(Bool, x)" begin
         x = [ConvertsToBool(true), ConvertsToBool(false)]
         @test setindex!(falses(3), x, 2:3) == [false, true, false]
