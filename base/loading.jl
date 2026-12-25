@@ -2515,10 +2515,22 @@ function parse_cache_buildid(cachepath::String)
     end
 end
 
+# loading a cache file failed, because it was made for another build of `pkg` than the loaded one
+struct OtherBuildLoaded <: Exception
+    pkg::PkgId
+end
+showerror(io::IO, e::OtherBuildLoaded) = print(io, "Another build of $(repr(MIME"text/plain"(), e.pkg)) is loaded.")
+
 # search for a precompile cache file to load, after some various checks
 function _tryrequire_from_serialized(modkey::PkgId, build_id::UInt128)
     assert_havelock(require_lock)
     loaded = start_loading(modkey, build_id, false)
+    # another task may have loaded another build, also while this one waited for it or for another dependency
+    root = maybe_root_module(modkey)
+    if root isa Module && module_build_id(root) !== build_id
+        loaded === nothing && end_loading(modkey, nothing)
+        return OtherBuildLoaded(modkey)
+    end
     if loaded === nothing
         try
             modspec = locate_package_load_spec(modkey)
@@ -3558,8 +3570,9 @@ function __require_prelocked(pkg::PkgId, env)
             else
                 cachefile, ocachefile = loaded::Tuple{String, Union{Nothing, String}}
                 loaded = _tryrequire_from_serialized(pkg, cachefile, ocachefile)
-                # another process building the same slot may have replaced this build with its own
-                !isa(loaded, Module) && !isfile(cachefile) && @goto load_from_cache
+                # Another process building the same slot may have replaced this build with its own, or another
+                # task may have loaded another build of a dependency. The search looks for a file that fits.
+                !isa(loaded, Module) && (!isfile(cachefile) || loaded isa OtherBuildLoaded) && @goto load_from_cache
                 if !isa(loaded, Module)
                     @warn "The call to compilecache failed to create a usable precompiled cache file for $(repr(MIME"text/plain"(), pkg))" exception=loaded
                 else
