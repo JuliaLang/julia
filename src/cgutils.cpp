@@ -2370,6 +2370,8 @@ static void emit_concretecheck(jl_codectx_t &ctx, Value *typ, const Twine &msg) 
 #define CHECK_BOUNDS 1
 static bool bounds_check_enabled(jl_codectx_t &ctx, jl_value_t *inbounds) {
 #if CHECK_BOUNDS==1
+    if (ctx.rcjulia)
+        return 1; // as in the interpreter
     if (jl_options.check_bounds == JL_OPTIONS_CHECK_BOUNDS_ON)
         return 1;
     if (jl_options.check_bounds == JL_OPTIONS_CHECK_BOUNDS_OFF)
@@ -2392,6 +2394,8 @@ static bool bounds_check_enabled(jl_codectx_t &ctx, jl_value_t *inbounds) {
 // bounds check per access.
 static bool memoryref_bounds_check_enabled(jl_codectx_t &ctx, jl_value_t *inbounds) {
 #if CHECK_BOUNDS==1
+    if (ctx.rcjulia)
+        return 1;
     if (inbounds == jl_false)
         return 0;
     if (jl_options.check_bounds == JL_OPTIONS_CHECK_BOUNDS_OFF)

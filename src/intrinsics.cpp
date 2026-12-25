@@ -1263,7 +1263,8 @@ struct math_builder {
         old_fmf(ctxbuilder.getFastMathFlags())
     {
         FastMathFlags fmf;
-        if (jl_options.fast_math != JL_OPTIONS_FAST_MATH_OFF &&
+        // RCJulia mode has the results of the interpreter, which rounds after each operation
+        if (!ctx.rcjulia && jl_options.fast_math != JL_OPTIONS_FAST_MATH_OFF &&
             (always_fast ||
              jl_options.fast_math == JL_OPTIONS_FAST_MATH_ON)) {
             if (contract_only)
@@ -1449,6 +1450,43 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     return mark_julia_type(ctx, ifelse_result, isboxed, jt);
 }
 
+// In RCJulia mode, conversions from floating point to integers have the result of the runtime function also where that
+// is not representable, which is undefined in LLVM.
+static jl_cgval_t emit_rc_fptoint(jl_codectx_t &ctx, intrinsic f, ArrayRef<jl_cgval_t> argv) JL_CANSAFEPOINT
+{
+    jl_datatype_t *jlto = staticeval_bitstype(argv[0]);
+    jl_value_t *from = argv[1].typ;
+    if (!jlto || jlto == jl_bool_type || !(from == (jl_value_t*)jl_float32_type || from == (jl_value_t*)jl_float64_type) ||
+            jl_datatype_nbits(jlto) != 8 * jl_datatype_size(jlto) || jl_datatype_nbits(jlto) > 64)
+        return emit_runtime_call(ctx, f, argv, 2);
+    LLVMContext &C = ctx.builder.getContext();
+    unsigned nbits = jl_datatype_nbits(jlto);
+    Type *to = IntegerType::get(C, nbits);
+    Type *vt = bitstype_to_llvm(from, C, true);
+    Value *x = emit_unbox(ctx, vt, argv[1]);
+    bool issigned = f == fptosi;
+    Value *min = ConstantFP::get(vt, issigned ? -ldexp(1.0, nbits - 1) : 0.0);
+    Value *max = ConstantFP::get(vt, ldexp(1.0, issigned ? nbits - 1 : nbits));
+    Value *inrange = ctx.builder.CreateAnd(ctx.builder.CreateFCmpOGE(x, min), ctx.builder.CreateFCmpOLT(x, max));
+    BasicBlock *slowBB = BasicBlock::Create(C, "fptoint_runtime", ctx.f);
+    BasicBlock *fastBB = BasicBlock::Create(C, "fptoint", ctx.f);
+    BasicBlock *afterBB = BasicBlock::Create(C, "after_fptoint", ctx.f);
+    ctx.builder.CreateCondBr(inrange, fastBB, slowBB);
+    ctx.builder.SetInsertPoint(fastBB);
+    Value *fast = issigned ? ctx.builder.CreateFPToSI(x, to) : ctx.builder.CreateFPToUI(x, to);
+    ctx.builder.CreateBr(afterBB);
+    ctx.builder.SetInsertPoint(slowBB);
+    jl_cgval_t r = emit_runtime_call(ctx, f, argv, 2);
+    Value *slow = emit_unbox(ctx, to, mark_julia_type(ctx, boxed(ctx, r), true, (jl_value_t*)jlto));
+    slowBB = ctx.builder.GetInsertBlock();
+    ctx.builder.CreateBr(afterBB);
+    ctx.builder.SetInsertPoint(afterBB);
+    PHINode *ans = ctx.builder.CreatePHI(to, 2);
+    ans->addIncoming(fast, fastBB);
+    ans->addIncoming(slow, slowBB);
+    return mark_julia_type(ctx, ans, false, (jl_value_t*)jlto);
+}
+
 static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
     auto &DL = ctx.emission_context.DL;
@@ -1472,6 +1510,9 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         }
         argv[i] = arg;
     }
+
+    if (ctx.rcjulia && (f == fptosi || f == fptoui))
+        return emit_rc_fptoint(ctx, f, argv);
 
     // this forces everything to use runtime-intrinsics (e.g. for testing)
     // return emit_runtime_call(ctx, f, argv, nargs);
@@ -1707,7 +1748,8 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         FunctionCallee minintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
         auto call = ctx.builder.CreateCall(minintr, {x, y});
         auto fmf = call->getFastMathFlags();
-        fmf.setFast();
+        if (!ctx.rcjulia)
+            fmf.setFast();
         call->copyFastMathFlags(fmf);
         return call;
     }
@@ -1716,7 +1758,8 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         FunctionCallee maxintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
         auto call = ctx.builder.CreateCall(maxintr, {x, y});
         auto fmf = call->getFastMathFlags();
-        fmf.setFast();
+        if (!ctx.rcjulia)
+            fmf.setFast();
         call->copyFastMathFlags(fmf);
         return call;
     }

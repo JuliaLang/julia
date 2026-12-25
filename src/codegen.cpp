@@ -1132,6 +1132,21 @@ static const auto jlunlockfield_func = new JuliaFunction<>{
             AttributeSet(),
             {Attributes(C, {}, {NoCaptureAttr(C)})}); },
 };
+static const auto jlrccatch_func = new JuliaFunction<>{
+    XSTR(jl_rc_catch),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C), false); },
+    nullptr,
+};
+static const auto jlrcinvokeslow_func = new JuliaFunction<>{
+    XSTR(jl_rc_invoke_slow),
+    get_func2_sig,
+    get_func_attrs,
+};
+static const auto jlcapabilityerror_func = new JuliaFunction<>{
+    XSTR(jl_capability_error),
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C), {getPointerTy(C)}, false); },
+    get_attrs_noreturn,
+};
 static const auto jlenter_func = new JuliaFunction<>{
     XSTR(jl_enter_handler),
     [](LLVMContext &C) {
@@ -2284,6 +2299,13 @@ public:
     int nargs = 0;
     int nvargs = -1;
     bool is_opaque_closure = false;
+    // Whether this is code for RCJulia mode, and for that the number of frames up to this
+    // one, which has to be on the task when a call is made (see "compiled code" in interpreter.c)
+    bool rcjulia = false;
+    Value *rc_depth = NULL;
+    // what `rc_frames` and `rc_mask` were at the entry, if there is a record to be removed on return
+    Value *rc_last_frames = NULL;
+    Value *rc_last_mask = NULL;
     // Index of the source statement currently being emitted, for ssaflags
     // lookups (IR_FLAG_RESET_SAFE) by mark_reset_safe, which runs several
     // call-emission layers below the statement loop where the index is no
@@ -2495,6 +2517,8 @@ static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name,
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i) JL_CANSAFEPOINT;
 static Value *emit_condition(jl_codectx_t &ctx, const jl_cgval_t &condV, const Twine &msg) JL_CANSAFEPOINT;
 static Value *get_current_task(jl_codectx_t &ctx);
+static void emit_rc_call_depth(jl_codectx_t &ctx);
+static bool emit_rc_descend(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv, size_t nargs) JL_CANSAFEPOINT;
 static Value *get_current_ptls(jl_codectx_t &ctx);
 static Value *get_tls_world_age(jl_codectx_t &ctx);
 static Value *get_scope_field(jl_codectx_t &ctx);
@@ -6508,6 +6532,7 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
             return jl_cgval_t();
         }
         assert(jl_is_method_instance(mi));
+        emit_rc_call_depth(ctx);
         if (mi == ctx.linfo) {
             // handle self-recursion specially (TODO: assuming ci is a valid invoke for mi?)
             Function *f = ctx.f;
@@ -6679,6 +6704,10 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
     }
     else if (f.constant && jl_isa(f.constant, (jl_value_t*)jl_builtin_type)) {
         jl_cgval_t result;
+        if (f.constant == BUILTIN(_rc_apply))
+            emit_rc_call_depth(ctx); // this may call a function
+        else if (f.constant == BUILTIN(_rc_descend) && emit_rc_descend(ctx, argv, nargs - 1))
+            return ghostValue(ctx, jl_nothing_type);
         bool handled = emit_builtin_call(ctx, &result, f.constant, argv, nargs - 1, rt, ex, is_promotable);
         if (handled)
             return result;
@@ -6705,6 +6734,8 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
             // TODO: else emit_oc_call
         }
     }
+    if (ctx.rcjulia) // this would run ordinary code (see `verify_restricted`)
+        jl_errorf("a call that is not resolved in the code of %s for RCJulia mode", ctx.name);
     // emit function and arguments
     Value *callval = emit_jlcall(ctx, jlapplygeneric_func, nullptr, argv, n_generic_args, julia_call);
     return mark_julia_type(ctx, callval, true, rt);
@@ -7984,6 +8015,311 @@ static Value *get_tls_world_age_field(jl_codectx_t &ctx)
 {
     Value *ct = get_current_task(ctx);
     return emit_ptrgep(ctx, ct, offsetof(jl_task_t, world_age), "world_age");
+}
+
+// --- RCJulia mode ---
+
+static Value *emit_rc_task_field(jl_codectx_t &ctx, size_t offset, const char *name)
+{
+    return emit_ptrgep(ctx, get_current_task(ctx), offset, name);
+}
+
+// Before a call: say how many frames are below it
+static void emit_rc_call_depth(jl_codectx_t &ctx)
+{
+    if (!ctx.rcjulia)
+        return;
+    assert(ctx.rc_depth && ctx.current_stmt_idx >= 0);
+    // the frames that were inlined around the call
+    uint32_t inlined = jl_array_data(ctx.source->ssaflags, uint32_t)[ctx.current_stmt_idx] >> IR_FLAG_RESTRICTED_DEPTH_SHIFT;
+    Value *depth = ctx.rc_depth;
+    if (inlined)
+        depth = ctx.builder.CreateAdd(depth, ConstantInt::get(depth->getType(), inlined));
+    jl_aliasinfo_t ai = ctx.alias().gcframe;
+    ai.decorateInst(ctx.builder.CreateAlignedStore(depth,
+            emit_rc_task_field(ctx, offsetof(jl_task_t, rc_depth), "rc_depth"), ctx.types().alignof_ptr));
+}
+
+// Whether compiled code can make a record of a frame with arguments of these types: each has to
+// be an object, or bits without references
+static bool is_rc_recordable(jl_value_t *abi) JL_CANSAFEPOINT
+{
+    for (size_t i = 0; i < jl_nparams(abi); i++) {
+        jl_value_t *jt = jl_nth_slot_type(abi, i);
+        if (!(deserves_argbox(jt) || is_uniquerep_Type(jt) || jl_is_pointerfree(jt)))
+            return false;
+    }
+    return true;
+}
+
+static void emit_rc_field_store(jl_codectx_t &ctx, Value *base, size_t offset, Value *v)
+{
+    jl_aliasinfo_t ai = ctx.alias().gcframe;
+    Align align = v->getType()->isIntegerTy(32) ? Align(4) : v->getType()->isIntegerTy(64) ? Align(alignof(uint64_t)) : ctx.types().alignof_ptr;
+    ai.decorateInst(ctx.builder.CreateAlignedStore(v, emit_ptrgep(ctx, base, offset), align));
+}
+
+// Make a record of this frame (see `jl_rc_frame_t`), of which `depth` is the number
+static void emit_rc_push_frame(jl_codectx_t &ctx, jl_code_instance_t *codeinst, bool specsig, const jl_returninfo_t &returninfo,
+                               Value *depth) JL_CANSAFEPOINT
+{
+    IRBuilder<> &builder = ctx.builder;
+    LLVMContext &C = builder.getContext();
+    jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+    Type *T_ptr = ctx.types().T_ptr;
+    AllocaInst *frame = emit_static_alloca(ctx, sizeof(jl_rc_frame_t), Align(16), false);
+    setName(ctx.emission_context, frame, "rc_frame");
+    Value *null = ConstantPointerNull::get(cast<PointerType>(T_ptr));
+    Value *theF = null, *theArgs, *nargs, *theMI = null;
+    if (specsig) {
+        jl_value_t *abi = get_ci_abi(codeinst);
+        size_t n = jl_nparams(abi);
+        AllocaInst *args = emit_static_alloca(ctx, n * sizeof(void*), Align(sizeof(void*)), false);
+        setName(ctx.emission_context, args, "rc_args");
+        Function::arg_iterator AI = ctx.f->arg_begin();
+        if (returninfo.cc == jl_returninfo_t::SRet || returninfo.cc == jl_returninfo_t::Union)
+            ++AI;
+        if (returninfo.return_roots)
+            ++AI;
+        if (JL_FEAT_TEST(ctx, gcstack_arg))
+            ++AI;
+        for (size_t i = 0; i < n; i++) {
+            jl_value_t *jt = jl_nth_slot_type(abi, i);
+            Value *p;
+            if (is_uniquerep_Type(jt)) {
+                p = emit_pointer_from_objref(ctx, track_pjlvalue(ctx, literal_pointer_val(ctx, jl_some_Type_T(jt))));
+            }
+            else if (deserves_argbox(jt)) {
+                p = emit_pointer_from_objref(ctx, &*AI++);
+            }
+            else if (type_is_ghost(julia_type_to_llvm(ctx, jt))) {
+                p = emit_pointer_from_objref(ctx, track_pjlvalue(ctx, literal_pointer_val(ctx, ((jl_datatype_t*)jt)->instance)));
+            }
+            else {
+                // copy the bits, also of a struct that was passed as a pointer, which may not be captured
+                Value *V = &*AI++;
+                Align align(julia_alignment(jt));
+                AllocaInst *bits = emit_static_alloca(ctx, jl_datatype_size(jt), std::max(align, Align(8)), false);
+                jl_cgval_t arg = julia_type_to_llvm(ctx, jt)->isAggregateType() ?
+                    mark_julia_slot(V, jt, NULL, ctx.alias().constant) : mark_julia_type(ctx, V, false, jt);
+                emit_unbox_store(ctx, arg, bits, jl_aliasinfo_t(), align, align);
+                p = bits;
+                p = builder.CreateIntToPtr(builder.CreateOr(builder.CreatePtrToInt(p, ctx.types().T_size),
+                                                            ConstantInt::get(ctx.types().T_size, 1)), T_ptr);
+            }
+            emit_rc_field_store(ctx, args, i * sizeof(void*), p);
+        }
+        theArgs = args;
+        nargs = ConstantInt::get(getInt32Ty(C), n - 1);
+        theMI = emit_pointer_from_objref(ctx, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)mi)));
+    }
+    else {
+        auto args = ctx.f->arg_begin();
+        theF = emit_pointer_from_objref(ctx, &*args++);
+        theArgs = &*args++;
+        nargs = &*args++;
+    }
+    Value *method = emit_pointer_from_objref(ctx, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)mi->def.method)));
+    Value *mask = builder.CreateOr(ctx.rc_last_mask, ConstantInt::get(getInt64Ty(C), jl_rc_method_bit(mi->def.method)));
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, method), method);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, f), theF);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, args), theArgs);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, nargs), nargs);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, depth), builder.CreateTrunc(depth, getInt32Ty(C)));
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, mask), mask);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, prev), ctx.rc_last_frames);
+    emit_rc_field_store(ctx, frame, offsetof(jl_rc_frame_t, mi), theMI);
+    Value *ct = get_current_task(ctx);
+    emit_rc_field_store(ctx, ct, offsetof(jl_task_t, rc_frames), frame);
+    emit_rc_field_store(ctx, ct, offsetof(jl_task_t, rc_mask), mask);
+}
+
+// On return: remove the record of this frame, if it was made here. (If `jl_rc_invoke_slow` made it, that is still
+// there at the entry, and so this changes nothing.)
+static void emit_rc_pop_frame(jl_codectx_t &ctx)
+{
+    if (!ctx.rc_last_frames)
+        return;
+    Value *ct = get_current_task(ctx);
+    emit_rc_field_store(ctx, ct, offsetof(jl_task_t, rc_frames), ctx.rc_last_frames);
+    emit_rc_field_store(ctx, ct, offsetof(jl_task_t, rc_mask), ctx.rc_last_mask);
+}
+
+// At the entry of the code of `codeinst`: whether the frames that it stands for are permitted. If this
+// is not seen here, call `jl_rc_invoke_slow`, which can come back with JL_RC_ADMITTED set.
+static void emit_rc_guard(jl_codectx_t &ctx, jl_code_instance_t *codeinst, bool specsig, const jl_returninfo_t &returninfo) JL_CANSAFEPOINT
+{
+    IRBuilder<> &builder = ctx.builder;
+    LLVMContext &C = builder.getContext();
+    Function *f = ctx.f;
+    Type *T_size = ctx.types().T_size;
+    Align align = ctx.types().alignof_ptr;
+    jl_aliasinfo_t ai = ctx.alias().gcframe;
+    size_t maxdepth;
+    uint64_t mask;
+    enum jl_rc_guard_kind kind = jl_rc_guard(codeinst, &maxdepth, &mask);
+    if (kind == JL_RC_GUARD_RECORD && specsig && !is_rc_recordable(get_ci_abi(codeinst)))
+        kind = JL_RC_GUARD_NONE;
+    bool fast = kind != JL_RC_GUARD_NONE;
+    if (kind == JL_RC_GUARD_RECORD) {
+        ctx.rc_last_frames = ai.decorateInst(builder.CreateAlignedLoad(ctx.types().T_ptr,
+                emit_rc_task_field(ctx, offsetof(jl_task_t, rc_frames), "rc_frames"), align));
+        ctx.rc_last_mask = ai.decorateInst(builder.CreateAlignedLoad(getInt64Ty(C),
+                emit_rc_task_field(ctx, offsetof(jl_task_t, rc_mask), "rc_mask"), Align(alignof(uint64_t))));
+    }
+    Value *depth = ai.decorateInst(builder.CreateAlignedLoad(T_size,
+            emit_rc_task_field(ctx, offsetof(jl_task_t, rc_depth), "rc_depth"), align));
+    BasicBlock *bodyBB = BasicBlock::Create(C, "rc_body");
+    BasicBlock *slowBB = BasicBlock::Create(C, "rc_slow", f);
+    BasicBlock *entryBB = builder.GetInsertBlock();
+    BasicBlock *fastBB = bodyBB;
+    if (kind == JL_RC_GUARD_RECORD)
+        fastBB = BasicBlock::Create(C, "rc_record", f);
+    if (fast) {
+        Value *ok = builder.CreateICmpULE(depth, ConstantInt::get(T_size, maxdepth));
+        if (mask) {
+            Type *T_int64 = getInt64Ty(C);
+            Value *active = ai.decorateInst(builder.CreateAlignedLoad(T_int64,
+                    emit_rc_task_field(ctx, offsetof(jl_task_t, rc_mask), "rc_mask"), Align(alignof(uint64_t))));
+            ok = builder.CreateAnd(ok, builder.CreateICmpEQ(
+                    builder.CreateAnd(active, ConstantInt::get(T_int64, mask)), ConstantInt::get(T_int64, 0)));
+        }
+        MDBuilder MDB(C);
+        SmallVector<uint32_t, 2> Weights{2000, 1};
+        builder.CreateCondBr(ok, fastBB, slowBB, MDB.createBranchWeights(Weights));
+    }
+    else {
+        builder.CreateBr(slowBB);
+    }
+    if (kind == JL_RC_GUARD_RECORD) {
+        builder.SetInsertPoint(fastBB);
+        emit_rc_push_frame(ctx, codeinst, specsig, returninfo, builder.CreateAdd(depth, ConstantInt::get(T_size, 1)));
+        entryBB = builder.GetInsertBlock();
+        builder.CreateBr(bodyBB);
+    }
+    builder.SetInsertPoint(slowBB);
+    BasicBlock *admittedBB = BasicBlock::Create(C, "rc_admitted", f);
+    BasicBlock *callBB = BasicBlock::Create(C, "rc_invoke_slow", f);
+    Constant *flag = ConstantInt::get(T_size, JL_RC_ADMITTED);
+    builder.CreateCondBr(builder.CreateICmpUGE(depth, flag), admittedBB, callBB);
+    builder.SetInsertPoint(admittedBB);
+    Value *admitted_depth = builder.CreateSub(depth, flag);
+    builder.CreateBr(bodyBB);
+    builder.SetInsertPoint(callBB);
+    {
+        CallInst *call;
+        if (specsig) {
+            // box the arguments in a function of its own, so that this one needs no space for them,
+            // and do not spend time on optimizing that
+            auto mark_slow = [](Function *F) JL_NOTSAFEPOINT {
+                F->addFnAttr(Attribute::OptimizeNone);
+                F->addFnAttr(Attribute::NoInline);
+                F->addFnAttr(Attribute::Cold);
+            };
+            Function *slow = emit_tojlinvoke(codeinst, jlrcinvokeslow_func->name, ctx.emission_context);
+            mark_slow(slow);
+            slow = emit_specsig_to_fptr1(ctx.emission_context, codeinst, slow);
+            slow->setLinkage(GlobalValue::InternalLinkage);
+            mark_slow(slow);
+            assert(slow->getFunctionType() == f->getFunctionType());
+            SmallVector<Value*, 0> args;
+            for (Argument &arg : f->args())
+                args.push_back(&arg);
+            call = builder.CreateCall(slow, args);
+            call->setCallingConv(slow->getCallingConv());
+            call->setAttributes(slow->getAttributes());
+        }
+        else {
+            auto args = f->arg_begin();
+            Value *fArg = &*args++, *argArray = &*args++, *argCount = &*args++;
+            call = builder.CreateCall(prepare_call(jlrcinvokeslow_func), {fArg, argArray, argCount,
+                    track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)codeinst))});
+            call->setAttributes(jlrcinvokeslow_func->_attrs(C));
+        }
+        if (codeinst->rettype == jl_bottom_type)
+            CreateTrap(builder, false);
+        else if (f->getReturnType()->isVoidTy())
+            builder.CreateRetVoid();
+        else
+            builder.CreateRet(call);
+    }
+    bodyBB->insertInto(f);
+    builder.SetInsertPoint(bodyBB);
+    if (fast) {
+        PHINode *phi = builder.CreatePHI(T_size, 2);
+        phi->addIncoming(depth, entryBB);
+        phi->addIncoming(admitted_depth, admittedBB);
+        depth = phi;
+    }
+    else {
+        depth = admitted_depth;
+    }
+    ctx.rc_depth = builder.CreateAdd(depth, ConstantInt::get(T_size, 1), "rc_depth");
+}
+
+// How many numbers a value of type `ty` consists of, in the order of `rc_bits_cmp`, or -1 if
+// it has other parts
+static int rc_bits_parts(jl_value_t *ty) JL_CANSAFEPOINT
+{
+    if (!jl_is_datatype(ty) || !jl_is_concrete_type(ty) || !jl_isbits(ty))
+        return -1;
+    jl_datatype_t *dt = (jl_datatype_t*)ty;
+    if (jl_is_primitivetype(ty))
+        return jl_datatype_nbits(dt) == 8 * jl_datatype_size(dt) && jl_datatype_size(dt) <= 16 ? 1 : -1;
+    int n = 0;
+    for (size_t i = 0; i < jl_datatype_nfields(dt) && n <= 8; i++) {
+        int m = rc_bits_parts(jl_field_type(dt, i));
+        if (m < 0)
+            return -1;
+        n += m;
+    }
+    return n <= 8 ? n : -1;
+}
+static void emit_rc_bits_parts(jl_codectx_t &ctx, const jl_cgval_t &v, SmallVectorImpl<Value*> &parts) JL_CANSAFEPOINT
+{
+    jl_datatype_t *dt = (jl_datatype_t*)v.typ;
+    if (jl_is_primitivetype(v.typ)) {
+        parts.push_back(emit_unbox(ctx, IntegerType::get(ctx.builder.getContext(), 8 * jl_datatype_size(dt)), v));
+        return;
+    }
+    for (size_t i = 0; i < jl_datatype_nfields(dt); i++) {
+        if (rc_bits_parts(jl_field_type(dt, i)) > 0)
+            emit_rc_bits_parts(ctx, emit_getfield_knownidx(ctx, v, i, dt, jl_memory_order_notatomic), parts);
+    }
+}
+
+// `Core._rc_descend(rest, new..., old...)`, if all of these are bits to be compared as unsigned numbers
+static bool emit_rc_descend(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv, size_t nargs) JL_CANSAFEPOINT
+{
+    size_t n = nargs / 2;
+    if (nargs % 2 != 1 || !argv[1].constant)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (argv[2 + i].typ != argv[2 + n + i].typ || rc_bits_parts(argv[2 + i].typ) < 0)
+            return false;
+    }
+    SmallVector<Value*, 8> newparts, oldparts;
+    for (size_t i = 0; i < n; i++) {
+        emit_rc_bits_parts(ctx, argv[2 + i], newparts);
+        emit_rc_bits_parts(ctx, argv[2 + n + i], oldparts);
+    }
+    Value *less = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), argv[1].constant == jl_true);
+    for (size_t i = newparts.size(); i-- > 0; ) {
+        Value *a = newparts[i], *b = oldparts[i];
+        less = ctx.builder.CreateOr(ctx.builder.CreateICmpULT(a, b),
+                                    ctx.builder.CreateAnd(ctx.builder.CreateICmpEQ(a, b), less));
+    }
+    BasicBlock *trapBB = BasicBlock::Create(ctx.builder.getContext(), "rc_recursion", ctx.f);
+    BasicBlock *okBB = BasicBlock::Create(ctx.builder.getContext(), "rc_descends", ctx.f);
+    MDBuilder MDB(ctx.builder.getContext());
+    SmallVector<uint32_t, 2> Weights{2000, 1};
+    ctx.builder.CreateCondBr(less, okBB, trapBB, MDB.createBranchWeights(Weights));
+    ctx.builder.SetInsertPoint(trapBB);
+    ctx.builder.CreateCall(prepare_call(jlcapabilityerror_func),
+                           {stringConstPtr(ctx.emission_context, ctx.builder, "recursion")});
+    ctx.builder.CreateUnreachable();
+    ctx.builder.SetInsertPoint(okBB);
+    return true;
 }
 
 // Load the world age of the current task at the current insert point.
@@ -9929,6 +10265,8 @@ static jl_llvm_functions_t
         }
     }
 
+    ctx.rcjulia = codeinst && codeinst->owner == (jl_value_t*)jl_rcjulia_sym;
+
     // step 5. create first basic block
     BasicBlock *b0 = BasicBlock::Create(ctx.builder.getContext(), "top", f);
     ctx.builder.SetInsertPoint(b0);
@@ -10647,6 +10985,8 @@ static jl_llvm_functions_t
         record_line_exists(src->debuginfo, (jl_value_t*)lam);
     }
 
+    if (ctx.rcjulia)
+        emit_rc_guard(ctx, codeinst, specsig, returninfo);
     come_from_bb[0] = ctx.builder.GetInsertBlock();
 
     for (int label : branch_targets) {
@@ -10777,6 +11117,7 @@ static jl_llvm_functions_t
             // by the interpreter which invokes us.
             if (ctx.is_opaque_closure)
                 emit_tls_world_age_store(ctx, last_age);
+            emit_rc_pop_frame(ctx);
             assert(type_is_ghost(retty) || returninfo.cc == jl_returninfo_t::SRet ||
                 retval->getType() == ctx.f->getReturnType());
             ctx.builder.CreateRet(retval);
@@ -10874,6 +11215,8 @@ static jl_llvm_functions_t
                 {
                     ctx.builder.CreateCall(prepare_call(jlleave_func), {get_current_task(ctx), ConstantInt::get(getInt32Ty(ctx.builder.getContext()), 1)});
                     ctx.builder.CreateLifetimeEnd(ehbuff);
+                    if (ctx.rcjulia) // no handler runs for a trap
+                        ctx.builder.CreateCall(prepare_call(jlrccatch_func));
                     ctx.builder.CreateBr(handlr);
                 }
                 ctx.builder.SetInsertPoint(tryblk);
@@ -11528,6 +11871,9 @@ static void init_jit_functions(void)
     add_named_global(jl_current_exception_func, &jl_current_exception);
     add_named_global(jlleave_noexcept_func, &jl_pop_handler_noexcept);
     add_named_global(jlleave_func, &jl_pop_handler);
+    add_named_global(jlrccatch_func, &jl_rc_catch);
+    add_named_global(jlrcinvokeslow_func, &jl_rc_invoke_slow);
+    add_named_global(jlcapabilityerror_func, &jl_capability_error);
     add_named_global(jl_restore_excstack_func, &jl_restore_excstack);
     add_named_global(jl_excstack_state_func, &jl_excstack_state);
     add_named_global(jlegalx_func, &jl_egal__unboxed);
