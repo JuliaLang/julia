@@ -3985,6 +3985,21 @@ function refine_partial_type(@nospecialize t)
     return t
 end
 
+# Evaluate a ccall/cglobal name or library element. A module path `A.B.c` reads
+# each binding in turn, and every intermediate value must be a `Module`.
+function abstract_eval_foreignsymbol_path(interp::AbstractInterpreter, @nospecialize(e), sstate::StatementState, sv::AbsIntState)
+    isexpr(e, :.) || return abstract_eval_value(interp, e, sstate, sv)
+    M = abstract_eval_foreignsymbol_path(interp, e.args[1], sstate, sv)
+    s = (e.args[2]::QuoteNode).value::Symbol
+    if M isa Const && M.val isa Module
+        (; rt, effects) = abstract_eval_globalref(interp, GlobalRef(M.val, s), sstate.saw_latestworld, sv)
+        merge_effects!(interp, sv, effects)
+        return collect_limitations!(rt, sv)
+    end
+    merge_effects!(interp, sv, generic_getglobal_effects)
+    return Any
+end
+
 function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate::StatementState, sv::AbsIntState)
     callee = e.args[1]
     if isexpr(callee, :tuple)
@@ -3993,9 +4008,9 @@ function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate:
             # but note there is an implied `if !=(C_NULL)` branch here that might read data
             # in a different world (the exact cache behavior is unspecified), so we do not use
             # these results to refine reachability of the subsequent foreigncall.
-            abstract_eval_value(interp, callee.args[1], sstate, sv)
+            abstract_eval_foreignsymbol_path(interp, callee.args[1], sstate, sv)
             if length(callee.args) >= 2
-                abstract_eval_value(interp, callee.args[2], sstate, sv)
+                abstract_eval_foreignsymbol_path(interp, callee.args[2], sstate, sv)
                 #TODO: implement abstract_eval_nonlinearized_foreigncall_name correctly?
                 # lib_effects = abstract_call(interp, ArgInfo(e.args, Any[typeof(Libdl.dlopen), lib]), sstate, sv)::Future
             end
@@ -4037,7 +4052,7 @@ function abstract_eval_foreignglobal(interp::AbstractInterpreter, e::Expr, sstat
     # Evaluate the arguments to constrain the world for codegen
     if isexpr(arg, :tuple)
         for elt in arg.args
-            abstract_eval_value(interp, elt, sstate, sv)
+            abstract_eval_foreignsymbol_path(interp, elt, sstate, sv)
             #TODO: implement abstract_eval_nonlinearized_foreigncall_name correctly?
             #      (see foreigncall implementation above)
         end

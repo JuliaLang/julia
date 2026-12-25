@@ -264,6 +264,22 @@ static void eval_stmt_value(jl_value_t *stmt, interpreter_state *s) JL_CANSAFEPO
     s->locals[s->nslots + s->ip] = res;
 }
 
+// Evaluate a ccall/cglobal name or library element. A module path `A.B.c` (see
+// `normalize_foreignsymbol_path`) reads each binding in turn, and every
+// intermediate value must be a `Module`.
+static jl_value_t *eval_foreignsymbol_path(jl_value_t *e, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (!(jl_is_expr(e) && ((jl_expr_t*)e)->head == jl_dot_sym))
+        return eval_value(e, s);
+    jl_value_t *parent = eval_foreignsymbol_path(jl_exprarg(e, 0), s);
+    JL_TYPECHK(ccall/cglobal name, module, parent);
+    JL_GC_PUSH1(&parent);
+    jl_sym_t *name = (jl_sym_t*)jl_quotenode_value(jl_exprarg(e, 1));
+    jl_value_t *v = jl_eval_global_var((jl_module_t*)parent, name, jl_current_task->world_age);
+    JL_GC_POP();
+    return v;
+}
+
 static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSAFEPOINT
 {
     // evaluate Expr(:tuple, ...)
@@ -274,7 +290,7 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
     size_t nargs = jl_expr_nargs(ex);
     JL_GC_PUSHARGS(argv, nargs);
     for (size_t i = 0; i < nargs; i++)
-        argv[i] = eval_value(args[i], s);
+        argv[i] = eval_foreignsymbol_path(args[i], s);
     jl_value_t *v = jl_f_tuple(NULL, argv, nargs);
     JL_GC_POP();
     return v;

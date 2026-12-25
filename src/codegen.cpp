@@ -2496,6 +2496,7 @@ static jl_aliasinfo_t memorybuf_aliasinfo(jl_codectx_t &ctx, const jl_datatype_l
 static Type *julia_type_to_llvm(jl_codectx_t &ctx, jl_value_t *jt, bool *isboxed = NULL) JL_CANSAFEPOINT;
 static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaval = -1) JL_CANSAFEPOINT;
 static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name, jl_value_t *scope, bool isvol, const jl_aliasinfo_t &ai, AtomicOrdering order=AtomicOrdering::Unordered) JL_CANSAFEPOINT;
+static jl_cgval_t emit_globalref(jl_codectx_t &ctx, jl_module_t *mod, jl_sym_t *name, AtomicOrdering order) JL_CANSAFEPOINT;
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i) JL_CANSAFEPOINT;
 static Value *emit_condition(jl_codectx_t &ctx, const jl_cgval_t &condV, const Twine &msg) JL_CANSAFEPOINT;
 static Value *get_current_task(jl_codectx_t &ctx);
@@ -3747,6 +3748,15 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
                     return result;
                 }
             }
+        }
+        else if (e->head == jl_dot_sym && jl_expr_nargs(e) == 2) {
+            // module path `A.B.c` in a ccall/cglobal name
+            m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 0));
+            jl_value_t *q = jl_exprarg(e, 1);
+            if (!m || !jl_is_module(m) || !jl_is_quotenode(q) || !jl_is_symbol(jl_quotenode_value(q)))
+                return NULL;
+            s = (jl_sym_t*)jl_quotenode_value(q);
+            return binding_const_world1(jl_get_module_binding(m, s, 1));
         }
         else if (e->head == jl_static_parameter_sym) {
             size_t idx = jl_unbox_long(jl_exprarg(e, 0));
