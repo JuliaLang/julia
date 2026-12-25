@@ -9577,4 +9577,14 @@ vararg_tail_type_sp(::Type{T}, xs::Vector{T}...) where {T} = T
 @test Base.infer_return_type((r, x, xs) -> vararg_tail_type_sp(r[], x, xs...),
     (Base.RefValue{Type{Tuple{Int}}}, Vector{Tuple{Int}}, Vector{Vector{Tuple{Int}}})) == Core.TypeEgal{Tuple{Int}}
 
+# `arg::Type{T}` binds `T` only up to `==` where another argument has the spelling that wins
+typearg_spelling1(::Type{T}, ::Type{Vector{T}}) where {T} = T === Int
+typearg_spelling2(::Vector{T}, ::Type{T}) where {T} = T === Int
+let W = Union{A,B} where {A<:Int,B<:Int} # W == Int, but W !== Int
+    @test typearg_spelling1(W, Vector{Int})
+    @test (r -> typearg_spelling1(r[1]::UnionAll, r[2]::DataType))(Any[W, Vector{Int}])
+    @test typearg_spelling2([1], W)
+    @test (r -> typearg_spelling2(r[1]::Vector, r[2]::UnionAll))(Any[[1], W])
+end
+
 end # module inference

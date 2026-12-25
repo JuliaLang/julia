@@ -995,6 +995,37 @@ function type_value_to_egal(@nospecialize(v), @nospecialize(fallback))
     return Core.TypeEgal{v}
 end
 
+# Whether every type that is `==` to a member of `t` is a member of `t` too.
+function is_type_eq_closed(@nospecialize(t))
+    t = unwrap_unionall(t)
+    isa(t, Union) && return is_type_eq_closed(t.a) && is_type_eq_closed(t.b)
+    return isTypeEq(t) || !hasintersect(t, Type)
+end
+
+# Whether `v` occurs in `t`, directly or in the bounds of the free typevars of `t`.
+function occurs_through_bounds(v::TypeVar, @nospecialize(t))
+    has_typevar(t, v) && return true
+    for tv in find_free_typevars(t)
+        tv = tv::TypeVar
+        (occurs_through_bounds(v, tv.lb) || occurs_through_bounds(v, tv.ub)) && return true
+    end
+    return false
+end
+
+# Whether an argument other than the `j`-th one may bind `v`.
+function occurs_in_other_slot(v::TypeVar, sigtypes::Core.SimpleVector, j::Int)
+    for i = 1:length(sigtypes)
+        i == j && continue
+        t = sigtypes[i]
+        if isvarargtype(t)
+            isdefined(t, :N) && occurs_through_bounds(v, t.N) && return true
+            t = unwrapva(t)
+        end
+        occurs_through_bounds(v, t) && return true
+    end
+    return false
+end
+
 # Compute the abstract value `ty` for a sparam whose inferred env entry carries
 # a TypeVar (either the sig's own `vᵢ` for unspecialized MIs, or a possibly
 # narrowed `output_tvar` from subtyping). First try to sharpen via
@@ -1002,11 +1033,18 @@ end
 # to `Type{output_tvar}` rewrapped against free typevars of `specTypes`.
 function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.SimpleVector,
                          @nospecialize(specTypes), v_egal::Bool=false)
+    is_type = false
     for j = 1:length(sigtypes)
         sⱼ = sigtypes[j]
         if isType(sⱼ) && type_parameter(sⱼ) === vᵢ
-            # `arg::Type{T}` pins the sparam to the arg's type
-            return fieldtype(specTypes, j)
+            # `arg::Type{T}` pins the sparam to the arg's type, but only up to `==`:
+            # where another argument binds the var too, its spelling may win, which
+            # need not have the kind of this argument, nor be this very type
+            argt = fieldtype(specTypes, j)
+            if is_type_eq_closed(argt) || !occurs_in_other_slot(vᵢ, sigtypes, j)
+                return argt
+            end
+            is_type = true
         elseif (va = va_from_vatuple(sⱼ)) !== nothing
             # `::Tuple{.., Vararg{_,vᵢ}}` means `vᵢ` is the Int length
             if isdefined(va, :N) && va.N === vᵢ
@@ -1016,7 +1054,7 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
     end
     if Any === output_tvar.ub && Bottom === output_tvar.lb
         # `Bottom <: T <: Any` additionally allows non-Type tvars
-        return Any
+        return is_type ? Type : Any
     end
     if output_tvar.lb === output_tvar.ub
         lb = output_tvar.lb
