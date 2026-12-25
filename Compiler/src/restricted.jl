@@ -99,12 +99,22 @@ function retrieve_restricted_code_info(mi::MethodInstance, world::UInt)
     src === nothing && return nothing
     # A generator can return what is not valid as lowered code. The interpreter runs that.
     isempty(validate_code(mi, src)) || return nothing
+    any(is_odd_pinode, src.code) && return nothing
     prepare_restricted!(src)
     return src
 end
 
 # recognized by its identity, since a program that calls this builtin itself is refused for that
 const _RESTRICTED_BACKEDGE_TRAP = Expr(:call, GlobalRef(Core, :_rc_trap), QuoteNode(:backedge))
+
+# The interpreter evaluates what is in a `PiNode` as it does an operand: a node of another kind is just a value there. As a statement,
+# it would be more. Only generated code can have that.
+function is_odd_pinode(@nospecialize stmt)
+    isa(stmt, PiNode) || return false
+    val = stmt.val
+    return isa(val, Union{Expr,Symbol,LineNumberNode,GotoNode,GotoIfNot,ReturnNode,EnterNode,Core.NewvarNode,
+                          PiNode,PhiNode,PhiCNode,UpsilonNode,Core.BindingPartition})
+end
 
 function prepare_restricted!(src::CodeInfo)
     code = src.code
@@ -129,7 +139,8 @@ function prepare_restricted!(src::CodeInfo)
             end
             code[i] = stmt
         elseif isa(stmt, PiNode)
-            # The interpreter does not look at the type, and what a generator returns can have a wrong one.
+            # The interpreter does not look at the type, and what a generator returns can have a wrong one. (And later passes
+            # do not expect a `PiNode` in lowered code, whatever its type.)
             code[i] = stmt.val
         end
         # what the statement is said to do by `@inbounds` and `@assume_effects`
@@ -385,6 +396,12 @@ function explicit_restricted(@nospecialize(stmt), idx::Int, src::CodeInfo, sv::O
     elseif head === :isdefined
         x = stmt.args[1]
         isa(x, SlotNumber) || isa(x, Argument) || isexpr(x, :static_parameter) || (state.refused = true)
+    elseif head === :throw_undef_if_not
+        check_restricted_operand!(state, stmt.args[2], world)
+    elseif head === :gc_preserve_begin
+        for a in stmt.args
+            check_restricted_operand!(state, a, world)
+        end
     elseif !contains_is(_RESTRICTED_FREE_HEADS, head)
         state.refused = true
     end

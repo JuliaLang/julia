@@ -343,7 +343,46 @@ ccall(:jl_is_assertsbuild, Int8, ()) == 0 && @testset "a type in generated code 
     check(returns(1.5), gen_wrong_type)
     check(returns(true), c_asks_wrong_type)
 end
+# What the interpreter takes for a value in a `PiNode` would be another statement in its place.
+function gen_from(name::Symbol, code::Vector{Any})
+    ci = copy(TEMPLATE)
+    ci.code = code
+    ci.ssavaluetypes = length(code)
+    ci.ssaflags = zeros(UInt32, length(code))
+    ci.debuginfo = Core.DebugInfo(:none)
+    @eval function $name()
+        $(Expr(:meta, :generated, (world, source, self) -> copy(ci)))
+        $(Expr(:meta, :generated_only))
+    end
+end
+const ODD_PINODES = Any[Core.ReturnNode(9), Core.GotoNode(3), Core.GotoIfNot(false, 3), Core.EnterNode(3), LineNumberNode(1, :f),
+    Core.PiNode(5, Any), Core.NewvarNode(Core.SlotNumber(1)), Expr(:boundscheck, false), Expr(:call, GlobalRef(Core, :tuple), 1), :THIS]
+@testset "a node in a `PiNode`" begin
+    # (a `PiNode` with a type that is right was once a value in compiled code, too)
+    for (i, value) in enumerate(Any[1.5, nothing, QuoteNode(:q), GlobalRef(THIS, :first_of), ODD_PINODES...]), used in (true, false)
+        name = Symbol(:gen_pinode_, i, used ? :_used : :_unused)
+        gen_from(name, Any[Core.PiNode(value, Any), Expr(:call, GlobalRef(Core, :tuple), used ? Core.SSAValue(1) : 1), Core.ReturnNode(Core.SSAValue(2))])
+        f = Core.eval(THIS, name)
+        calls_it = Core.eval(THIS, :(() -> ($name(),)))
+        tries_it = Core.eval(THIS, :(() -> try ($name(),) catch; 0 end))
+        for g in (f, calls_it, tries_it)
+            (interpreted, compiled) = (@invokelatest(with_engine(() -> outcome(g), mode)) for mode in (0, 1))
+            @test (value, used, describe(compiled)) == (value, used, describe(interpreted))
+            i <= 3 && @test interpreted.kind === :returns
+        end
+    end
+end
+gen_from(:gen_undef_global, Any[Expr(:throw_undef_if_not, :x, GlobalRef(THIS, :a_global)), Core.ReturnNode(1)])
+gen_from(:gen_undef_partition, Any[Expr(:throw_undef_if_not, :x, a_partition), Core.ReturnNode(1)])
+gen_from(:gen_undef_false, Any[Expr(:throw_undef_if_not, :x, false), Core.ReturnNode(1)])
+gen_from(:gen_preserve_global, Any[Expr(:gc_preserve_begin, GlobalRef(THIS, :a_global)), Expr(:gc_preserve_end, Core.SSAValue(1)), Core.ReturnNode(1)])
+gen_from(:gen_preserve_undefined, Any[Expr(:gc_preserve_begin, GlobalRef(THIS, :this_is_not_defined)), Expr(:gc_preserve_end, Core.SSAValue(1)), Core.ReturnNode(1)])
 @testset "traps that only generated code can contain" begin
+    check(trap(:getglobal), gen_undef_global)
+    check(trap(:getglobal), gen_undef_partition)
+    check(throws(UndefVarError), gen_undef_false)
+    check(returns(1), gen_preserve_global)
+    check(returns(1), gen_preserve_undefined)
     check(trap(:the_exception), gen_the_exception)
     check(trap(:the_exception), gen_the_exception_unused)
     check(trap(:method), gen_method)
