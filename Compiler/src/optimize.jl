@@ -48,6 +48,9 @@ const IR_FLAG_EFIIMO      = one(UInt32) << 18
 const IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM = one(UInt32) << 19
 # This statement is :reset_safe == RESET_SAFE_IF_INACCESSIBLEMEMONLY
 const IR_FLAG_RSIIMO      = one(UInt32) << 20
+# The bits from here on are a number: in RCJulia mode, in how many frames the statement was inlined. A call
+# has to say how many frames are below it (see `emit_rc_call_depth` in codegen.cpp).
+const IR_FLAG_RESTRICTED_DEPTH_SHIFT = 21
 
 const NUM_IR_FLAGS = 3 # sync with julia.h
 
@@ -167,14 +170,27 @@ function src_inlining_policy(::AbstractInterpreter,
     return false
 end
 
+mutable struct RestrictedState # see restricted.jl
+    const mi::MethodInstance
+    const hidden::Vector{Any} # see `RestrictedInfo`
+    height::Int     # of what was inlined
+    primitive::Bool # see `RESTRICTED_PRIMITIVE`
+    foldable::Bool  # see `RESTRICTED_FOLDABLE`
+    refused::Bool   # see `RESTRICTED_REFUSED`
+    RestrictedState(mi::MethodInstance) = new(mi, Any[], 0, true, true, false)
+end
+
 struct InliningState{Interp<:AbstractInterpreter}
     edges::Vector{Any}
     interp::Interp
     opt_cache::IdDict{MethodInstance,CodeInstance}
+    restricted::Union{Nothing,RestrictedState} # for RCJulia mode
 end
+InliningState(edges::Vector{Any}, interp::AbstractInterpreter, opt_cache::IdDict{MethodInstance,CodeInstance}) =
+    InliningState(edges, interp, opt_cache, nothing)
 function InliningState(sv::InferenceState, interp::AbstractInterpreter,
                        opt_cache::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}())
-    return InliningState(sv.edges, interp, opt_cache)
+    return InliningState(sv.edges, interp, opt_cache, is_restricted(interp) ? RestrictedState(sv.linfo) : nothing)
 end
 function InliningState(interp::AbstractInterpreter,
                        opt_cache::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}())
@@ -1125,6 +1141,7 @@ end
 
 # run the optimization work
 function optimize(interp::AbstractInterpreter, opt::OptimizationState{I}, caller::InferenceResult) where {I<:AbstractInterpreter}
+    is_restricted(interp) && return optimize_restricted(interp, opt, caller)
     @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt)
     ipo_dataflow_analysis!(interp, opt, ir, caller)
     finishopt!(interp, opt, ir)
@@ -1651,7 +1668,9 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                     destblock = block_for_inst(sv.cfg, expr.dest)
                     cfg_delete_edge!(sv.cfg, block, block + 1)
                     ((block + 1) != destblock) && cfg_delete_edge!(sv.cfg, block, destblock)
-                    expr = Expr(:call, Core.typeassert, expr.cond, Bool)
+                    expr = sv.inlining.restricted === nothing ?
+                        Expr(:call, Core.typeassert, expr.cond, Bool) :
+                        Expr(:call, Core._rc_trap, QuoteNode(:if), expr.cond) # with the words of the interpreter
                 elseif i + 1 in sv.unreachable
                     @assert has_flag(ssaflags[i], IR_FLAG_NOTHROW)
                     cfg_delete_edge!(sv.cfg, block, block + 1)

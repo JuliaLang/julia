@@ -867,8 +867,16 @@ function resolve_todo(mi::MethodInstance, call_result::Union{Nothing,LocalInfere
 
     src_inlining_policy(state.interp, mi, src, info, flag) ||
         return compileable_specialization(target, effects, et, info, state)
+    restricted = state.restricted
+    if restricted !== nothing
+        restricted_info = get_restricted_info(call_result)
+        may_hide_frames(restricted, mi, restricted_info) ||
+            return compileable_specialization(target, effects, et, info, state)
+        hide_frames!(restricted, mi, restricted_info::RestrictedInfo)
+    end
 
     ir, spec_info, debuginfo = retrieve_ir_for_inlining(mi, src, true)
+    restricted === nothing || add_restricted_frame!(ir)
     return InliningTodo(mi, ir, spec_info, debuginfo, effects)
 end
 
@@ -1369,6 +1377,8 @@ function handle_any_call_result!(
         return handle_concrete_result!(cases, call_result, call_edge, match, info, state)
     elseif isa(call_result, SemiConcreteResult)
         return handle_semi_concrete_result!(cases, call_result, match, info, flag, state)
+    elseif isa(call_result, RestrictedFoldResult)
+        return handle_restricted_fold!(cases, call_result, match, info, state)
     else
         return handle_call_result!(cases, call_result, call_edge, match, argtypes, info, flag,
             state; allow_typevars)
@@ -1384,6 +1394,8 @@ function info_effects(@nospecialize(call_result::Union{Nothing,InferredCallResul
         return call_result.effects
     elseif isa(call_result, SemiConcreteResult)
         return call_result.effects
+    elseif isa(call_result, RestrictedFoldResult)
+        return RESTRICTED_EFFECTS
     else error("Unknown InferredCallResult type") end
 end
 
@@ -1795,6 +1807,7 @@ end
 function late_inline_special_case!(ir::IRCode, idx::Int, stmt::Expr, flag::UInt32,
                                    @nospecialize(type), sig::Signature, state::InliningState)
     OptimizationParams(state.interp).inlining || return nothing
+    state.restricted === nothing || return nothing # these calls are frames, which may not be there or trap
     (; f, argtypes) = sig
     if length(argtypes) == 3 && f === Core.:(!==)
         # special-case inliner for !== that precedes _methods_by_ftype union splitting

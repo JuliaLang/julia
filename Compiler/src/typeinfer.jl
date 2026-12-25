@@ -764,6 +764,7 @@ function adjust_effects(ipo_effects::Effects, def::Method)
 end
 
 function adjust_effects(sv::InferenceState)
+    is_restricted(sv.interp) && return RESTRICTED_EFFECTS
     ipo_effects = sv.ipo_effects
 
     # refine :consistent-cy effect using the return type information
@@ -1657,6 +1658,7 @@ end
 # been fully resolved. As for other effects, there's no need to taint them at this moment
 # because they will be tainted as we try to resolve the cycle.
 effects_for_cycle(frame::InferenceState, method::Method) =
+    is_restricted(frame.interp) ? RESTRICTED_EFFECTS :
     adjust_effects(Effects(frame.ipo_effects; terminates=false), method)
 
 function cached_return_type(code::CodeInstance)
@@ -1963,7 +1965,9 @@ function ci_is_equivalent_winner(candidate::CodeInstance, ci::CodeInstance,
         candidate.owner === ci.owner &&
         isdefined(candidate, :inferred, :acquire) &&
         isdefined(candidate, :rettype) &&
-        candidate.rettype === ci.rettype)
+        candidate.rettype === ci.rettype &&
+        # the code of the one has to show the frames that the guard of the other does not know of
+        (ci.owner !== RESTRICTED_OWNER || get_restricted_info(candidate) === get_restricted_info(ci)))
 end
 
 function find_equivalent_cached_ci(interp::AbstractInterpreter, cache,
@@ -2049,7 +2053,8 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     if !InferenceParams(interp).force_enable_inference
         if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
-            src = retrieve_code_info(mi, get_inference_world(interp))
+            # code for RCJulia mode cannot be made without inference
+            src = is_restricted(interp) ? nothing : retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)
             else
@@ -2648,6 +2653,12 @@ end
 # This is a bridge for the C code calling `jl_typeinf_func()` on a single Method match
 function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8)
     interp = NativeInterpreter(world)
+    return typeinf_ext_toplevel(interp, mi, source_mode)
+end
+
+# The same for code of another owner: the C code asks for `RESTRICTED_OWNER`
+function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8, owner::Symbol)
+    interp = NativeInterpreter(world; inf_params = InferenceParams(; cache_owner = owner))
     return typeinf_ext_toplevel(interp, mi, source_mode)
 end
 

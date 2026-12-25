@@ -723,7 +723,7 @@ function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::Abst
     # prepare an InferenceState object for inferring lambda
     world = get_inference_world(interp)
     mi = result.linfo
-    src = retrieve_code_info(mi, world)
+    src = is_restricted(interp) ? retrieve_restricted_code_info(mi, world) : retrieve_code_info(mi, world)
     src === nothing && return nothing
     maybe_validate_code(mi, src, "lowered")
     return InferenceState(result, src, cache_mode, interp)

@@ -209,7 +209,8 @@ struct LocalInferenceResult <: InferredCallResult
     end
 end
 
-inference_proof(result::LocalInferenceResult) = result.proof
+# (for all others as well that have a `proof`. With more than three methods this would be a dynamic call.)
+inference_proof(result::InferredCallResult) = result.proof::InferenceProof
 
 """
     LimitedInferenceResult

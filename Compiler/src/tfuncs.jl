@@ -93,6 +93,7 @@ end
 add_tfunc(throw, 1, 1, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 add_tfunc(Core.throw_methoderror, 1, INT_INF, @nospecs((𝕃::AbstractLattice, x)->Bottom), 0)
 add_tfunc(Core._rethrow, 0, 1, @nospecs((𝕃::AbstractLattice, x...)->Bottom), 0)
+add_tfunc(Core._rc_trap, 1, 2, @nospecs((𝕃::AbstractLattice, x...)->Bottom), 0)
 
 # the inverse of typeof_tfunc
 # returns (type, isexact, isconcrete, istype)

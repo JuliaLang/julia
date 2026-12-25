@@ -946,7 +946,13 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
     if bail_out_const_call(interp, result, si, match, sv)
         return nothing
     end
-    eligibility = concrete_eval_eligible(interp, f, result, arginfo, sv)
+    if is_restricted(interp)
+        folded = fold_restricted_call(interp, result, f, arginfo)
+        folded === nothing || return folded
+        is_constprop_too_deep(sv) && return nothing
+    end
+    # (an ordinary evaluation would give an answer where RCJulia mode traps)
+    eligibility = is_restricted(interp) ? :none : concrete_eval_eligible(interp, f, result, arginfo, sv)
     concrete_eval_result = nothing
     always_nothrow = false
     if eligibility === :concrete_eval
@@ -979,7 +985,7 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
     new_result === nothing && return nothing
     # running a call that never returns gains nothing, and if it also cannot throw,
     # its code is unreachable and may be undefined behavior
-    if eligibility === :none && new_result.rt !== Bottom
+    if eligibility === :none && new_result.rt !== Bottom && !is_restricted(interp)
         # const-prop' may have refined effects to be foldable when the original
         # call was not; in that case, prefer concrete eval over the const-prop' result
         proof = inference_proof(new_result.const_result)
@@ -2549,6 +2555,8 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     if types isa Const && types.val isa Union{Method, CodeInstance}
         method_or_ci = types.val
         if isa(method_or_ci, CodeInstance)
+            # this code only runs in RCJulia mode, and `invoke` is not allowed there
+            method_or_ci.owner === RESTRICTED_OWNER && return Future(CallMeta(Bottom, ErrorException, EFFECTS_THROWS, NoCallInfo()))
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             specsig = get_ci_abi(method_or_ci)
             exct_ci = method_or_ci.exctype
@@ -2997,6 +3005,19 @@ end
 function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         arginfo::ArgInfo, si::StmtInfo, vtypes::Union{VarTable,Nothing},
         sv::AbsIntState, max_methods::Int = get_max_methods(interp, f, sv))
+    if is_restricted(interp)
+        if !isa(f, Builtin)
+            # The call of any generic function is a frame, also of those that are known below, and some
+            # of these trap under the mode.
+            isa(f, Core.OpaqueClosure) && return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+            return abstract_call_gf_by_type(interp, f, arginfo, si, argtypes_to_type(arginfo.argtypes), vtypes, sv, max_methods)
+        elseif f === Core.getfield
+            arginfo = drop_restricted_boundscheck(arginfo)
+        elseif f === (===)
+            rt = restricted_egal_tfunc(arginfo.argtypes)
+            rt === nothing || return Future(CallMeta(rt, Union{}, EFFECTS_TOTAL, NoCallInfo()))
+        end
+    end
     (; fargs, argtypes) = arginfo # don't reassign `argtypes`: closures below capture it
     la = length(argtypes)
     𝕃ᵢ = typeinf_lattice(interp)
@@ -3046,7 +3067,11 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         rt = abstract_call_builtin(interp, f, arginfo, vtypes, sv)
         ft = popfirst!(argtypes)
         effects = builtin_effects(𝕃ᵢ, f, argtypes, rt)
-        if effects.nothrow
+        if is_restricted(interp) && !is_restricted_inline(f, argtypes)
+            # the runtime function throws in some cases that are undefined behavior in ordinary code
+            effects = Effects(effects; nothrow=false)
+            exct = Any
+        elseif effects.nothrow
             exct = Union{}
         else
             exct = builtin_exct(𝕃ᵢ, f, argtypes, rt)
