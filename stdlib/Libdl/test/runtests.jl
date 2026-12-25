@@ -377,6 +377,64 @@ Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
         @test_throws ErrorException dlopen(missing_lib)
     end
 
+    # Opening a statically linked library opens its dependencies and runs its callback, but
+    # does not load it
+    let dep = LazyLibrary(lclf_path), callback_handles = []
+        global liblinked = LazyLibrary("libdefinitely_missing"; dependencies = [dep],
+                                       on_load_callback = () -> push!(callback_handles, dlopen(liblinked)))
+        liblinked.linkage = :static
+        @test dlopen(liblinked) == dlopen(liblinked) == C_NULL
+        @test callback_handles == [C_NULL]
+        @test dep.handle != C_NULL
+        @test_throws ArgumentError dlsym(liblinked, :foo)
+        @test_throws ArgumentError dlpath(liblinked)
+        @test_throws "is linked statically into the image" @ccall liblinked.foo()::Cvoid
+        dlclose(dep.handle)
+    end
+
+    # Opening a dynamically linked library finds the copy that is already loaded
+    let loaded = dlopen(lclf_path), ncallbacks = Ref(0)
+        lib = LazyLibrary(joinpath("elsewhere", basename(lclf_path)); on_load_callback = () -> ncallbacks[] += 1)
+        lib.linkage = :dynamic
+        missing_lib = LazyLibrary("libdefinitely_missing"; on_load_callback = () -> error("unreachable"))
+        missing_lib.linkage = :dynamic
+        pushfirst!(DL_LOAD_PATH, private_libdir)
+        try
+            @test dlopen(lib) == dlopen(lib) == loaded
+            @test ncallbacks[] == 1
+            @test dlsym(lib, :foo) == dlsym(loaded, :foo)
+            @test dlopen(missing_lib; throw_error = false) === nothing
+            @test_throws ErrorException dlopen(missing_lib)
+        finally
+            popfirst!(DL_LOAD_PATH)
+            dlclose(loaded)
+            lib.handle == C_NULL || dlclose(lib.handle)
+        end
+    end
+
+    # `_set_image_linkage` changes the linkage in the image being written, and only there
+    mktempdir() do dir
+        write(joinpath(dir, "LinkedLib.jl"), """
+            module LinkedLib
+            using Libdl
+            const lib = LazyLibrary("libdefinitely_missing")
+            const relinked = LazyLibrary("libdefinitely_missing")
+            Base.Libc.Libdl._set_image_linkage(lib, :static)
+            Base.Libc.Libdl._set_image_linkage(relinked, :static)
+            Base.Libc.Libdl._set_image_linkage(relinked, :lazy)
+            lib.linkage === :lazy || error("the running process was affected")
+            end
+            """)
+        script = """
+            pushfirst!(LOAD_PATH, ARGS[1])
+            pushfirst!(DEPOT_PATH, mktempdir(ARGS[1]))
+            using LinkedLib
+            exit(LinkedLib.lib.linkage === :static && LinkedLib.relinked.linkage === :lazy ? 0 : 1)
+            """
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script $dir`; stderr))
+        @test_throws ArgumentError Base.Libc.Libdl._set_image_linkage(LazyLibrary("libfoo"), :eager)
+    end
+
     # Test parallel loading doesn't return C_NULL (issue #60378)
     script = """
     using Libdl

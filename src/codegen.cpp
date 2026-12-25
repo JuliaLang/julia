@@ -1440,6 +1440,12 @@ static const auto jllazydlsym_func = new JuliaFunction<>{
             {JuliaType::get_prjlvalue_ty(C), JuliaType::get_prjlvalue_ty(C)}, false); },
     nullptr,
 };
+static const auto jllazydlbind_func = new JuliaFunction<>{
+    XSTR(jl_lazy_load_and_bind),
+    [](LLVMContext &C) { return FunctionType::get(getPointerTy(C),
+            {JuliaType::get_prjlvalue_ty(C), getPointerTy(C)}, false); },
+    nullptr,
+};
 static const auto jltypeassert_func = new JuliaFunction<>{
     XSTR(jl_typeassert),
     [](LLVMContext &C) {

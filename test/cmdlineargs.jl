@@ -2211,6 +2211,7 @@ end
         script = """
             module ImageScript
             global hname::Symbol = :image_script_h
+            const lazylib = Base.Libc.Libdl.LazyLibrary("libimagescript_lazy")
             function answer()
                 ccall(:image_script_collect, Cvoid, (Cint,), 0)
                 ccall(:image_script_name, Ptr{UInt8}, (Any,), :answer)
@@ -2218,6 +2219,7 @@ end
                        ccall((hname, "libimagescript_rt"), Cint, ()) +
                        ccall((:image_script_g, "libimagescript_rt"), Cint, ()) +
                        ccall((:image_script_r, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_l, lazylib), Cint, ()) +
                        unsafe_load(Ptr{Cint}(cglobal((:image_script_v, "libimagescript"))))
             end
             end
@@ -2255,6 +2257,8 @@ end
                     elseif symbol === :image_script_r
                         push!(link_policy, id => LinkPolicy(:dynamic, :image_script_r2))
                     end
+                elseif symbol === :image_script_l
+                    push!(link_policy, id => LinkPolicy(:static))
                 elseif library === Compiler.JuliaRuntimeLibrary(:default)
                     # Keep the exact linker name even for a runtime alias and a codegen intrinsic.
                     if symbol === :image_script_collect
@@ -2312,10 +2316,12 @@ end
         asm = read(asm_file, String)
         @test occursin(r"\b_?jl_gc_collect\b", asm)
         @test occursin(r"\b_?jl_symbol_name\b", asm)
-        for name in ("image_script_f", "image_script_v", "image_script_h2")
+        for name in ("image_script_f", "image_script_v", "image_script_h2", "image_script_l")
             @test occursin(name, asm) && !occursin(Regex("\"$name(\\\\000)?\""), asm)
         end
         @test occursin(r"\"image_script_g(\\000)?\"", asm)
+        # ... but only once its `LazyLibrary` is opened
+        @test occursin("jl_lazy_load_and_bind", asm)
         @test occursin("image_script_r2", asm) && !occursin(r"image_script_r(?!2)", asm)
     end
 end

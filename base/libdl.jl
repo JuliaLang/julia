@@ -422,6 +422,11 @@ release store of the reference to each dependency from loading of each dependenc
 tasks block until loading completes. The handle is then cached and reused for all subsequent
 calls (there is no dlclose for lazy library and dlclose should not be called on the returned handle).
 
+If the library is linked natively into the running image `dlopen` does not load it again,
+but it still calls `dlopen` for any dependencies, typically also linked natively, and runs
+`on_load_callback`. When there is no handle to return (e.g. :static linkage), `dlopen`
+returns `C_NULL` even if the library initialization has run successfully.
+
 !!! compat "Julia 1.11"
     `LazyLibrary` was added in Julia 1.11.
 
@@ -462,6 +467,10 @@ mutable struct LazyLibrary
 
     # Pointer that we eventually fill out upon first `dlopen()`
     @atomic handle::Ptr{Cvoid}
+
+    # How the library is linked into this image: `:lazy` (default), `:dynamic` or `:static`
+    linkage::Symbol
+
     function LazyLibrary(path; flags = default_rtld_flags, dependencies = LazyLibrary[],
                          on_load_callback = nothing)
         return new(
@@ -473,8 +482,18 @@ mutable struct LazyLibrary
             on_load_callback,
             Base.ReentrantLock(),
             C_NULL,
+            :lazy,
         )
     end
+end
+
+# Set how `ll` is linked into the image being written: `:lazy` (not linked), `:dynamic` or
+# `:static`. This does not affect the running process.
+function _set_image_linkage(ll::LazyLibrary, linkage::Symbol)
+    linkage in (:lazy, :dynamic, :static) ||
+        throw(ArgumentError("linkage must be `:lazy`, `:dynamic` or `:static`, not $(repr(linkage))"))
+    ccall(:jl_set_precompile_field_replace, Cvoid, (Any, Any, Any), ll, :linkage, linkage)
+    nothing
 end
 
 # overrides for JuliaC under `--trim`
@@ -517,6 +536,19 @@ end
 # how to call `dlopen()`.
 Base.unsafe_store!(cglobal(:jl_libdl_dlopen_func, Any), dlopen)
 
+# Special sentinel to mark a library with `:static` linkage as "opened"
+const STATIC_HANDLE = Ptr{Cvoid}(1)
+
+# Load the library itself, or find the copy that was loaded with this image
+function load_library(ll::LazyLibrary, flags::Integer; kwargs...)
+    path = _lazy_library_path_string(ll.path)
+    if ll.linkage === :dynamic
+        # the system loader may have found it at a different path
+        return dlopen(basename(path), flags | RTLD_NOLOAD; kwargs...)
+    end
+    return dlopen(path, flags; kwargs...)
+end
+
 function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
     handle = @atomic :acquire ll.handle
     if handle == C_NULL
@@ -528,9 +560,13 @@ function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
                     dlopen(dep; kwargs...) === nothing && return nothing
                 end
 
-                # Load our library
-                handle = dlopen(_lazy_library_path_string(ll.path), flags; kwargs...)
-                handle === nothing && return nothing
+                # Load our library, unless it is linked statically
+                if ll.linkage === :static
+                    handle = STATIC_HANDLE
+                else
+                    handle = load_library(ll, flags; kwargs...)
+                    handle === nothing && return nothing
+                end
                 @atomic :release ll.handle = handle
 
                 # Only the thread that loaded the library calls the `on_load_callback()`.
@@ -556,7 +592,7 @@ function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
         end
     end
 
-    return handle
+    return handle == STATIC_HANDLE ? C_NULL : handle
 end
 dlopen(x::Any) = throw(TypeError(:dlopen, "", Union{Symbol,String,LazyLibrary}, x))
 dlsym(ll::LazyLibrary, args...; kwargs...) = dlsym(dlopen(ll), args...; kwargs...)

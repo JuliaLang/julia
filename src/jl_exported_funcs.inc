@@ -286,6 +286,7 @@
     XX(jl_is_memdebug) \
     XX(jl_is_not_broken_subtype) \
     XX(jl_is_task_started) \
+    XX(jl_lazy_load_and_bind) \
     XX(jl_lazy_load_and_lookup) \
     XX(jl_load) \
     XX(jl_load_) \
