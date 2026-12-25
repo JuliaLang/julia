@@ -1002,6 +1002,11 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
 jl_value_t *jl_type_intersection_env(jl_value_t *a, jl_value_t *b, jl_svec_t **penv) JL_CANSAFEPOINT;
 int jl_subtype_matching(jl_value_t *a, jl_value_t *b, jl_svec_t **penv) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+// `===` that uses no C stack in proportion to the depth of its operands
+int jl_egal_any_depth(const jl_value_t *a, const jl_value_t *b) JL_NOTSAFEPOINT;
+int jl_egal_any_depth_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb) JL_NOTSAFEPOINT;
+// wellfounded.c: an order on values that has no infinite descending chain
+JL_DLLEXPORT int jl_state_smaller(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 // specificity comparison assuming !(a <: b) and !(b <: a)
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n) JL_CANSAFEPOINT;
