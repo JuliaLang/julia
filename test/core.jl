@@ -801,6 +801,8 @@ struct C21923{T,N}; v::C21923{T,M} where M; end
 @test fieldtype(C21923, 1) == C21923
 struct D21923{T,N}; v::D21923{T}; end
 @test fieldtype(D21923, 1) == D21923
+# the index is not cut off to 32 bits
+Sys.WORD_SIZE == 64 && @test_throws BoundsError Base.invokelatest(fieldtype, Tuple{Int,String}, 2^32 + 1)
 
 # issue #22624, more circular definitions
 struct T22624{A,B,C}; v::Vector{T22624{Int64,A}}; end
