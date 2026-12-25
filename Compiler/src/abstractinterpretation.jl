@@ -3387,8 +3387,12 @@ function abstract_eval_value(interp::AbstractInterpreter, @nospecialize(e), ssta
     if isa(e, Expr)
         return abstract_eval_value_expr(interp, e, sv)
     else
-        (;rt, effects) = abstract_eval_special_value(interp, e, sstate, sv)
+        (;rt, exct, effects) = abstract_eval_special_value(interp, e, sstate, sv)
         merge_effects!(interp, sv, effects)
+        if isa(e, SlotNumber) && exct !== Union{} && isa(sv, InferenceState)
+            # This is not among what the statement throws, whose operand this is
+            update_exc_bestguess!(interp, exct, sv)
+        end
         return collect_limitations!(rt, sv)
     end
 end

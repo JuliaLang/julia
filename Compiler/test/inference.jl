@@ -9630,4 +9630,18 @@ function loop_in_assumed_block(n)
 end
 @test loop_in_assumed_block(10) == 45
 
+# a statement that can throw has an operand that is not always defined
+let int(f, args...) = Expr(:call, GlobalRef(Core.Intrinsics, f), args...), x = Core.SlotNumber(2), y = Core.SlotNumber(3)
+    f = raw_function(Any[
+        int(:slt_int, x, 5),
+        Core.GotoIfNot(SSAValue(1), 4),
+        Expr(:(=), y, x),
+        int(:checked_sdiv_int, 10, y),
+        Core.ReturnNode(SSAValue(4))]; nslots=3)
+    @test Base.infer_exception_type(f, (Int,)) === Union{DivideError, UndefVarError}
+    @test Base.invokelatest(f, 2) == 5
+    @test_throws DivideError Base.invokelatest(f, 0)
+    @test_throws UndefVarError Base.invokelatest(f, 7)
+end
+
 end # module inference
