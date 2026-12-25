@@ -337,6 +337,11 @@ end
 @test Base.infer_effects((Int,)) do n
     for i = 1:n; end
 end |> !Compiler.is_terminates
+@test Base.infer_effects((Bool,)) do c
+    c && return 1
+    @label L
+    @goto L
+end |> !Compiler.is_terminates
 
 # interprocedural-recursion should taint `terminates` **appropriately**
 function sumrecur(a, x)
