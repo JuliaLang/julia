@@ -1123,10 +1123,11 @@ like a variable that ranges over types.
 Each `where` introduces a single type variable, so these expressions are nested for types with
 multiple parameters, for example `Array{T,N} where N where T`.
 
-The type application syntax `A{B,C}` requires `A` to be a `UnionAll` type, and first substitutes `B`
-for the outermost type variable in `A`.
-The result is expected to be another `UnionAll` type, into which `C` is then substituted.
-So `A{B,C}` is equivalent to `A{B}{C}`.
+The type application syntax `A{B,C}` requires `A` to be a `UnionAll` type whose body is another
+`UnionAll` type. It substitutes `B` for the outermost type variable in `A`, and `C` for the next one.
+So `A{B,C}` is equivalent to `A{B}{C}`, unless a part of the type with the second variable
+disappears in the first substitution: `NTuple{0,Int}` is `Tuple{}`, but `NTuple{0}{Int}` is an
+error, since `NTuple{0}` is already `Tuple{}` and has no type variable left.
 This explains why it is possible to partially instantiate a type, as in `Array{Float64}`: the first
 parameter value has been fixed, but the second still ranges over all possible values.
 Using explicit `where` syntax, any subset of parameters can be fixed. For example, the type of all

@@ -4300,6 +4300,12 @@ end
 @test Tuple{} === NTuple{0, Any}
 @test Tuple{Int} === Tuple{Int, Vararg{Integer, 0}}
 
+# each parameter belongs to the `where` at its position, even if `N = 0` makes `T` disappear
+@test (Pair{NTuple{N,T},S} where {N,T,S}){0,Int,String} === Pair{Tuple{},String}
+@test_throws TypeError (NTuple{N,T} where {N,T<:NTuple{N}}){0,Int}
+# an inner `where` with the same TypeVar shadows the outer one
+@test Base.rewrap_unionall(Pair{NTuple.body.body,NTuple}, NTuple){2,Int} === Pair{NTuple{2,Int},NTuple}
+
 # issue #12003
 using Dates
 const DATE12003 = DateTime(1917,1,1)

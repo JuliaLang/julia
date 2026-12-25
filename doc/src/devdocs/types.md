@@ -106,8 +106,8 @@ UnionAll
 
 This indicates that `Array` actually names a `UnionAll` type. There is one `UnionAll` type for
 each parameter, nested. The syntax `Array{Int,2}` is equivalent to `Array{Int}{2}`;
-internally each `UnionAll` is instantiated with a particular variable value, one at a time,
-outermost-first. This gives a natural meaning to the omission of trailing type parameters;
+the values are assigned to the variables of the nested `UnionAll`s, outermost-first.
+This gives a natural meaning to the omission of trailing type parameters;
 `Array{Int}` gives a type equivalent to `Array{Int,N} where N`.
 
 A `TypeVar` is not itself a type, but rather should be considered part of the structure of a

@@ -1722,8 +1722,8 @@ Pair{T, S} where {T<:Number, S<:Array{T}}
 This form is often found on method signatures.
 
 Note that in this form, the variables are listed outermost-first. This matches the
-order in which variables are substituted when a type is "applied" to parameter values
-using the syntax `T{p1, p2, ...}`.
+order of the parameters when a type is "applied" to parameter values using the syntax
+`T{p1, p2, ...}`.
 """
 kw"where"
 
