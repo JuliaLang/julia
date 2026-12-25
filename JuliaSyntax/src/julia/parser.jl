@@ -625,23 +625,28 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
         # f() = 1  ==>  (function-= (call f) 1)
         # f() .= 1 ==>  (.= (call f) 1)
         # a .= b   ==>  (.= a b)
+        # a .:= b  ==>  (error a b)
         is_short_form_func = k == K"=" && !isdot && was_eventually_call(ps)
+        bump_trivia(ps)
+        op_mark = position(ps)
         if is_compound_assignment
             # x += y   ==>  (op= x + y)
             # x .+= y  ==>  (.op= x + y)
-            bump_trivia(ps)
             bump_dotted(ps, isdot, t, remap_kind=K"Identifier")
             bump(ps, TRIVIA_FLAG) # bump the =
             k = K"op=" # Set k for the emit below
         else
             bump_dotted(ps, isdot, t, TRIVIA_FLAG)
         end
+        if isdot
+            k = dotted(ps, k, op_mark)
+        end
         bump_trivia(ps)
         # Syntax Edition TODO: We'd like to call `down` here when
         # is_short_form_func is true, to prevent `f() = 1 = 2` from parsing.
         parse_assignment(ps, down)
         emit(ps, mark,
-             is_short_form_func ? K"function" : (isdot ? dotted(ps, k) : k),
+             is_short_form_func ? K"function" : k,
              is_short_form_func ? SHORT_FORM_FUNCTION_FLAG : flags(t))
     end
 end
@@ -767,7 +772,9 @@ function parse_arrow(ps::ParseState)
     end
 end
 
-function dotted(ps::ParseState, k)
+# Get the dotted version of the operator kind `k`. Must be called directly after
+# bumping the operator, which starts at `op_mark`.
+function dotted(ps::ParseState, k, op_mark)
     if k == K"||"
         return K".||"
     elseif k == K"&&"
@@ -777,7 +784,7 @@ function dotted(ps::ParseState, k)
     elseif k == K"op="
         return K".op="
     else
-        emit_diagnostic(ps, error = "Operator is invalid for broadcasting")
+        emit_diagnostic(ps, op_mark, error = "Operator is invalid for broadcasting")
         return K"error"
     end
 end
@@ -789,9 +796,14 @@ function parse_lazy_cond(ps::ParseState, down, is_op, self)
     (isdot, isassign, t) = peek_dotted_op_token(ps)
     k = kind(t)
     if is_op(t)
+        bump_trivia(ps)
+        op_mark = position(ps)
         bump_dotted(ps, isdot, t, TRIVIA_FLAG)
+        if isdot
+            k = dotted(ps, k, op_mark)
+        end
         self(ps)
-        emit(ps, mark, isdot ? dotted(ps, k) : k, flags(t))
+        emit(ps, mark, k, flags(t))
         if isdot
             min_supported_version(v"1.7", ps, mark, "dotted operators `.||` and `.&&`")
         end
