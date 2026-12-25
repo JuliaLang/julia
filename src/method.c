@@ -225,7 +225,13 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         if (typ == (jl_value_t*)jl_voidpointer_type) {
             jl_value_t *a = jl_exprarg(e, 1);
             JL_TYPECHK(cfunction method definition, quotenode, a);
-            jl_gc_write(a, *(jl_value_t**)a, jl_value_t, jl_toplevel_eval(module, *(jl_value_t**)a));
+            // The code of several methods may share this QuoteNode: `jl_method_set_source` copies
+            // the statement, but `jl_copy_ast` does not copy a QuoteNode. So replace it.
+            a = jl_toplevel_eval(module, jl_quotenode_value(a));
+            JL_GC_PUSH1(&a);
+            a = jl_new_struct(jl_quotenode_type, a);
+            jl_exprargset(e, 1, a);
+            JL_GC_POP();
         }
         jl_value_t *rt = jl_exprarg(e, 2);
         jl_value_t *at = jl_exprarg(e, 3);
@@ -1084,8 +1090,11 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
         else {
             jl_value_t *rhs = jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_assign_sym ? jl_exprarg(st, 1) : st;
             if (jl_is_expr(rhs) && (((jl_expr_t*)rhs)->head == jl_foreigncall_sym ||
-                                    ((jl_expr_t*)rhs)->head == jl_foreignglobal_sym)) {
-                // `src` can be installed in several methods (e.g. by a loop): copy before adding an ID
+                                    ((jl_expr_t*)rhs)->head == jl_foreignglobal_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_cfunction_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_new_opaque_closure_sym)) {
+                // `src` can be installed in several methods (e.g. by a loop), and
+                // `resolve_definition_effects` modifies these expressions, so copy them first
                 stmt_copy = jl_copy_ast(st);
                 st = stmt_copy;
             }
