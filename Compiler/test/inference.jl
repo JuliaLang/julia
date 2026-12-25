@@ -4451,6 +4451,11 @@ let i
     end
 end
 Compiler.renumber_ir_elements!(code28279, ssachangemap, labelchangemap)
+let phi = Core.PhiNode(Int32[1, 2, 3], Vector{Any}(undef, 3)) # a value can be undefined
+    phi.values[1], phi.values[3] = SSAValue(1), SSAValue(3)
+    Compiler.renumber_ir_elements!(Any[nothing, nothing, nothing, phi], [0, 1, 0, 0], [0, 0, 1, 0])
+    @test phi.edges == Int32[1, 3, 4] && phi.values[1] === SSAValue(1) && !isassigned(phi.values, 2) && phi.values[3] === SSAValue(4)
+end
 @test length(code28279) === length(oldcode28279)
 offset = 1
 let i

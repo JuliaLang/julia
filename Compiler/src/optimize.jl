@@ -2070,9 +2070,11 @@ function renumber_ir_elements!(body::Vector{Any}, ssachangemap::Vector{Int}, lab
                     deleteat!(values, i)
                 else
                     edges[i] += ssachangemap[edges[i]]
-                    val = values[i]
-                    if isa(val, SSAValue)
-                        values[i] = SSAValue(val.id + ssachangemap[val.id])
+                    if isassigned(values, i)
+                        val = values[i]
+                        if isa(val, SSAValue)
+                            values[i] = SSAValue(val.id + ssachangemap[val.id])
+                        end
                     end
                     i += 1
                 end
