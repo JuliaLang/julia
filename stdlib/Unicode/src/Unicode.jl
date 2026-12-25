@@ -226,7 +226,7 @@ end
 # we could mirror the whole utf8proc_property_t struct in Julia, but that is annoying
 # because of the bitfields.
 combining_class(uc::Integer) =
-    0x000301 ≤ uc ≤ 0x10ffff ? unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt16}, (UInt32,), uc), 2) : 0x0000
+    0x000300 ≤ uc ≤ 0x10ffff ? unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt16}, (UInt32,), uc), 2) : 0x0000
 combining_class(c::AbstractChar) = Base.ismalformed(c) ? 0x0000 : combining_class(UInt32(c))
 
 """
