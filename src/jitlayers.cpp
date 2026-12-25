@@ -1140,6 +1140,8 @@ public:
             Out.module->addModuleFlag(Module::Warning, "julia.cpu.features",
                                       MDString::get(*Out.ctx,
                                                     JIT.getTargetFeatureString()));
+            if (JIT.PGO)
+                JIT.PGO->prepareModule(*Out.module, *R);
             auto Compile = [this]() JL_CANSAFEPOINT_ENTER_LEAVE {
                 JIT.optimizeModule(*Out.module);
                 return JIT.compileModule(*Out.module);
@@ -2064,6 +2066,7 @@ JuliaOJIT::JuliaOJIT()
     JD(ES.createBareJITDylib("JuliaOJIT")),
     DLSymOpt(std::make_unique<DLSymOptimizer>(false)),
     OCache(),
+    PGO(JITPGO::create()),
     MemMgr(createJITLinkMemoryManager()),
     ObjectLayer(ES, *MemMgr),
     CompileLayer(ES, ObjectLayer, std::make_unique<CompilerT<N_optlevels>>(orc::irManglingOptionsFromTargetOptions(TM->Options), *TM)),
@@ -2080,6 +2083,8 @@ JuliaOJIT::JuliaOJIT()
 
     ObjectLayer.addPlugin(DebuginfoPlugin);
     ObjectLayer.addPlugin(std::make_unique<JLMemoryUsagePlugin>(&jit_bytes_size));
+    if (PGO)
+        ObjectLayer.addPlugin(PGO->createPlugin());
 
     SetVector<void*> libhandles;
     // Make sure that libjulia-internal is loaded and placed first in the
@@ -2981,6 +2986,10 @@ void JuliaOJIT::optimizeDLSyms(Module &M) {
 
 void JuliaOJIT::shutdown()
 {
+    if (PGO) {
+        PGO->writeProfiles();
+        PGO->printStats();
+    }
     OCache.shutdown();
 }
 

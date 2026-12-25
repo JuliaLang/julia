@@ -368,7 +368,7 @@ MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
 
 static std::atomic<size_t> NWrite = 0, NRead = 0, NMiss = 0, NHit = 0, NEvicted = 0;
 
-static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
+ObjCache::Hash ObjCache::hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
 {
     llvm::raw_null_ostream OS;
     llvm::BitcodeWriter BW{OS};

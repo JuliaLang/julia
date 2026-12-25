@@ -36,6 +36,9 @@
 #include <llvm/Transforms/IPO/StripDeadPrototypes.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
+#include <llvm/Transforms/Instrumentation/InstrProfiling.h>
+#include <llvm/Transforms/Instrumentation/PGOInstrumentation.h>
+#include <llvm/Support/VirtualFileSystem.h>
 #include <llvm/Transforms/Instrumentation/MemorySanitizer.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
@@ -681,9 +684,65 @@ static void buildCleanupPipeline(ModulePassManager &MPM, PassBuilder *PB, Optimi
     MPM.addPass(AfterCleanupMarkerPass());
 }
 
-static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
+namespace {
+// Profile-guided optimization requested by the module flags (see jitpgo.cpp)
+struct PGOPipelineOptions {
+    bool gen = false;
+    std::string use;
+
+    PGOPipelineOptions() JL_NOTSAFEPOINT = default;
+    ~PGOPipelineOptions() JL_NOTSAFEPOINT = default;
+    PGOPipelineOptions(PGOPipelineOptions &&) JL_NOTSAFEPOINT = default;
+
+    static PGOPipelineOptions fromModule(const Module &M) JL_NOTSAFEPOINT {
+        PGOPipelineOptions pgo;
+        pgo.gen = M.getModuleFlag(JL_PGO_GEN_FLAG) != nullptr;
+        if (auto *use = dyn_cast_or_null<MDString>(M.getModuleFlag(JL_PGO_USE_FLAG)))
+            pgo.use = use->getString().str();
+        return pgo;
+    }
+};
+
+// Instrumentation defines `__llvm_profile_raw_version` in every module, for
+// the profile runtime to read. JIT modules do not link against that runtime,
+// and a strong definition per module would clash in the JITDylib.
+struct InternalizeProfileVarsPass : PassInfoMixin<InternalizeProfileVarsPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) JL_NOTSAFEPOINT {
+        bool changed = false;
+        for (GlobalVariable &GV : M.globals()) {
+            if (GV.isDeclaration() || !GV.getName().starts_with("__llvm_profile_"))
+                continue;
+            GV.setComdat(nullptr);
+            GV.setLinkage(GlobalValue::InternalLinkage);
+            changed = true;
+        }
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+    static bool isRequired() { return true; }
+};
+} // namespace
+
+// This runs right after early simplification, so the IR that is instrumented
+// depends only on the module, and a profile collected from an instrumented
+// module matches the same module when it is compiled with that profile.
+static void buildPGOPipeline(ModulePassManager &MPM, const PGOPipelineOptions &pgo) JL_NOTSAFEPOINT {
+    if (pgo.gen) {
+        MPM.addPass(PGOInstrumentationGen());
+        InstrProfOptions opts;
+        opts.DoCounterPromotion = true;
+        MPM.addPass(InstrProfilingLoweringPass(opts));
+        MPM.addPass(InternalizeProfileVarsPass());
+    }
+    else if (!pgo.use.empty()) {
+        MPM.addPass(PGOInstrumentationUse(pgo.use, "", false, vfs::getRealFileSystem()));
+    }
+}
+
+static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr, const PGOPipelineOptions *pgo = nullptr) JL_NOTSAFEPOINT {
     MPM.addPass(BeforeOptimizationMarkerPass());
     buildEarlySimplificationPipeline(MPM, PB, O, options);
+    if (pgo)
+        buildPGOPipeline(MPM, *pgo);
     if (options.always_inline)
         MPM.addPass(AlwaysInlinerPass());
     buildEarlyOptimizerPipeline(MPM, PB, O, options, TM);
@@ -795,9 +854,9 @@ PIC.addClassToPassName(decltype(CREATE_PASS)::name(), NAME);
         return FAM;
     }
 
-    ModulePassManager createMPM(PassBuilder &PB, OptimizationLevel O, OptimizationOptions options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
+    ModulePassManager createMPM(PassBuilder &PB, OptimizationLevel O, OptimizationOptions options, const TargetMachine *TM = nullptr, const PGOPipelineOptions *pgo = nullptr) JL_NOTSAFEPOINT {
         ModulePassManager MPM;
-        buildPipeline(MPM, &PB, O, options, TM);
+        buildPipeline(MPM, &PB, O, options, TM, pgo);
         return MPM;
     }
 }
@@ -1043,7 +1102,8 @@ void NewPM::run(Module &M) {
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerModuleAnalyses(MAM);
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-    ModulePassManager MPM = createMPM(PB, O, options, TM.get());
+    PGOPipelineOptions pgo = PGOPipelineOptions::fromModule(M);
+    ModulePassManager MPM = createMPM(PB, O, options, TM.get(), &pgo);
 #ifndef __clang_gcanalyzer__ /* the analyzer cannot prove we have not added instrumentation callbacks with safepoints */
     MPM.run(M, MAM);
 #endif
