@@ -618,12 +618,12 @@ struct REPLDisplay{Repl<:AbstractREPL} <: AbstractDisplay
     repl::Repl
 end
 
-function show_limited(io::IO, mime::MIME, @nospecialize x)
+function show_limited(io::IO, mime::MIME, @nospecialize(x), maxbytes::Int = SHOW_MAXIMUM_BYTES)
     try
         # We wrap in a LimitIO to limit the amount of printing.
         # We unpack `IOContext`s, since we will pass the properties on the outside.
         inner = io isa IOContext ? io.io : io
-        wrapped_limiter = IOContext(LimitIO(inner, SHOW_MAXIMUM_BYTES), io)
+        wrapped_limiter = IOContext(LimitIO(inner, maxbytes), io)
         # `show_repl` to allow the hook with special syntax highlighting
         show_repl(wrapped_limiter, mime, x)
     catch e
@@ -1361,6 +1361,23 @@ function contextual_prompt(repl::LineEditREPL, prompt::Union{String,Function})
     end
 end
 
+function view_in_pager(repl::LineEditREPL, @nospecialize(x), show_file = InteractiveUtils.less)
+    mktemp() do path, io
+        ctx = IOContext(io, :limit => true, :color => hascolor(repl),
+                        :module => Base.active_module(repl)::Module, repl.options.iocontext...,
+                        :displaysize => (1_000, 10_000)) # larger than the terminal, to scroll both ways
+        show_limited(ctx, MIME("text/plain"), x, 16 * SHOW_MAXIMUM_BYTES)
+        println(io)
+        close(io)
+        # keep colors (-R), scroll sideways (-S), and set the status line (-Ps, ended by $)
+        flags = "-RS -Psarrow keys to scroll, / to search, q to quit\$ "
+        withenv("LESS" => flags * get(ENV, "LESS", "")) do
+            show_file(path, 1)
+        end
+    end
+    return nothing
+end
+
 setup_interface(
     repl::LineEditREPL;
     # those keyword arguments may be deprecated eventually in favor of the Options mechanism
@@ -1759,6 +1776,19 @@ function setup_interface(
                 return
             end
             write(LineEdit.buffer(s), str)
+            return
+        end,
+        "\ev" => (s::MIState, o...) -> begin
+            term = LineEdit.terminal(s)
+            LineEdit.leave_input_mode(term)
+            try
+                @invokelatest view_in_pager(repl, Base.MainInclude.ans)
+            catch ex
+                @info "could not show `ans`" exception=(ex, catch_backtrace())
+            finally
+                LineEdit.enter_input_mode(term)
+            end
+            LineEdit.refresh_line(s)
             return
         end,
     )

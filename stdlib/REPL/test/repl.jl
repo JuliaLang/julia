@@ -2678,3 +2678,11 @@ end
     r = REPL.BasicREPL(term)
     @test !REPL.hascolor(r)
 end
+
+@testset "view_in_pager" begin
+    repl = REPL.LineEditREPL(FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer()), false)
+    x = collect(1001:1100)'
+    seen = Ref("")
+    REPL.view_in_pager(repl, x, (path, line) -> (seen[] = read(path, String)))
+    @test endswith(seen[], join(x, "  ") * "\n")
+end
