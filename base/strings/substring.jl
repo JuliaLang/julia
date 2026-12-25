@@ -138,6 +138,7 @@ end
 
 ncodeunits(s::SubString) = s.ncodeunits
 codeunit(s::SubString) = codeunit(s.string)::CodeunitType
+measure(s::CodeUnits{<:Any,SubString{String}}, i::Int) = (@inline; unsigned(length(s) + 1 - i))
 length(s::SubString) = length(s.string, s.offset+1, s.offset+s.ncodeunits)
 # nothrow: SubString invariants guarantee 0 ≤ offset and offset+ncodeunits ≤ ncodeunits(string),
 # so the bounds-check inside the 3-arg `length(::String, i, j)` cannot fail.

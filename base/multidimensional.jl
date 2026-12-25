@@ -481,6 +481,11 @@ module IteratorsMD
         return valid, (first(rng), Itail...)
     end
 
+    # The last dimension is the slowest one. When it makes a step, the others start again.
+    @inline function Base.measure(iter::CartesianIndices{N,<:NTuple{N,AbstractUnitRange{Int}}}, state::CartesianIndex{N}) where {N}
+        return Base.reverse(map((rng, i) -> unsigned(last(rng) - i), iter.indices, state.I))
+    end
+
     # 0-d cartesian ranges are special-cased to iterate once and only once
     iterate(iter::CartesianIndices{0}, done::Bool=false) = done ? nothing : (CartesianIndex(), true)
 
@@ -716,6 +721,8 @@ end  # IteratorsMD
 
 
 using .IteratorsMD
+
+measure(::SubArray{<:Any,<:Any,<:_IterableParent}, state::Tuple{CartesianIndices,Any}) = (@inline; measure(state[1], state[2]))
 
 # from genericmemory.jl:
 ## generate vararg methods for atomic indexing

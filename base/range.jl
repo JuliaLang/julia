@@ -936,8 +936,8 @@ copy(r::AbstractRange) = r
 
 function iterate(r::Union{StepRangeLen,LinRange}, i::Integer=zero(length(r)))
     @inline
+    i < length(r) || return nothing
     i += oneunit(i)
-    length(r) < i && return nothing
     unsafe_getindex(r, i), i
 end
 
@@ -950,12 +950,15 @@ function iterate(r::OrdinalRange{T}, i) where {T}
     (next, next)
 end
 
-# Not for `AbstractUnitRange`: the states of other ranges need not be their elements. (`BitInteger`
-# is not defined yet.)
+# Not for `AbstractUnitRange`: the states of other ranges need not be their elements. Not for `StepRange`:
+# the compiler cannot know that its step hits `stop`, so the check would stay in the loop.
+# (`BitInteger` is not defined yet.)
 function measure(r::Union{OneTo{T},UnitRange{T}}, i::T) where {T<:Union{Int8,Int16,Int32,Int64,Int128,UInt8,UInt16,UInt32,UInt64,UInt128}}
     @inline
     return unsigned(last(r) - i)
 end
+# A list of one number, for `Iterators._one_number`
+measure(r::Union{StepRangeLen{<:Any,<:Any,<:Any,Int},LinRange{<:Any,Int}}, i::Int) = (@inline; (unsigned(length(r) - i),))
 
 ## indexing
 

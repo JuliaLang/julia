@@ -53,10 +53,27 @@ count_rounds(itr) = (s = 0; for _ in itr; s += 1; end; s)
             return s
         end
     end
-    for T in (NTuple{4,Int}, Tuple{Vararg{Int}}, Tuple{Int,Float64}, Tuple{})
-        @test is_clean(count_rounds, Tuple{T})
+    for T in (NTuple{4,Int}, Tuple{Vararg{Int}}, Tuple{Int,Float64}, Tuple{}, @NamedTuple{a::Int, b::Int}, Pair{Int,Int})
+        @test is_clean(count_rounds, Tuple{T}; nothrow=false)
+        @test Compiler.is_nothrow(Base.infer_effects(count_rounds, Tuple{T})) == !(T <: Union{NamedTuple,Pair}) # nor before
     end
     @test is_clean(count_rounds, Tuple{Memory{Int}}; nothrow=false)
+    @test is_clean(count_rounds, Tuple{Core.SimpleVector}; nothrow=false)
+    # iterators around others
+    for f in Any[(n, v) -> count_rounds(eachindex(v)), (n, v) -> count_rounds(keys(v)), (n, v) -> count_rounds(enumerate(1:n)),
+                 (n, v) -> count_rounds(2i for i in 1:n), (n, v) -> count_rounds(Iterators.filter(iseven, 1:n)),
+                 (n, v) -> count_rounds(Iterators.filter(>(3), Iterators.map(abs, 1:n))),
+                 (n, v) -> count_rounds(Iterators.take(1:n, 5)), (n, v) -> count_rounds(Iterators.drop(1:n, 2)),
+                 (n, v) -> count_rounds(Iterators.takewhile(<(9), 1:n)), (n, v) -> count_rounds(Iterators.rest(1:n, 3)),
+                 (n, v) -> count_rounds(CartesianIndices((n, n))), (n, v) -> count_rounds(CartesianIndices((n, n, 3))),
+                 (n, v) -> count_rounds(LinearIndices((n, n)))]
+        @test is_clean(f, Tuple{Int,Vector{Int}}; nothrow=false)
+    end
+    for f in Any[(n, v) -> count_rounds(zip(1:n, v)), (n, v) -> count_rounds(zip(v, 1:n)), (n, v) -> count_rounds(pairs(v)),
+                 (n, v) -> count_rounds(view(v, 2:n)), (n, v) -> count_rounds(enumerate(zip(v, (2i for i in 1:n)))),
+                 (n, v) -> count_rounds(Iterators.product(1:n, 1:n))]
+        @test is_clean(f, Tuple{Int,Vector{Int}}; nothrow=false)
+    end
     # a choice of several iterators, of which one has no measure perhaps
     @test is_clean((c, n) -> count_rounds(c ? (1:n) : Base.OneTo(n)), Tuple{Bool,Int})
     @test is_clean((r, n) -> count_rounds(something(r, 1:n)), Tuple{Union{Nothing,Base.OneTo{Int}},Int})
@@ -64,6 +81,17 @@ count_rounds(itr) = (s = 0; for _ in itr; s += 1; end; s)
     @test is_clean(count_rounds, Tuple{Union{UnitRange{Int},Tuple{Int,Int}}})
     @test descents((c, v, n) -> count_rounds(c ? (1:n) : v), Tuple{Bool,Vector{Int},Int}) == 0
     @test descents((rev, n) -> count_rounds(rev ? (n:-1:1) : (1:n)), Tuple{Bool,Int}) == 0
+    # iterators that have a loop of their own, also inside of each other
+    CI = CartesianIndices{2,NTuple{2,Base.OneTo{Int}}}
+    for f in Any[n -> count_rounds(i * j for i in 1:n for j in 1:i), n -> count_rounds(i * j for i in 1:n if isodd(i) for j in 1:i if j != 3),
+                 n -> count_rounds(i * j * k for i in 1:n for j in 1:i for k in 1:2), n -> count_rounds(i * j * k for i in 1:n for j in 1:i, k in 1:2),
+                 n -> count_rounds(Iterators.filter(iseven, Iterators.filter(>(3), 1:n))),
+                 n -> count_rounds(I for I in CartesianIndices((n, n)) if I[1] > I[2])]
+        @test descents(f, Tuple{Int}) == 0 && Compiler.is_nothrow(Base.infer_effects(f, Tuple{Int}))
+    end
+    nested_filters(k) = k == 0 ? (1:100) : Iterators.filter(>(k), nested_filters(k - 1))
+    ncode(k) = length(only(code_typed(count_rounds, Tuple{typeof(nested_filters(k))}))[1].code)
+    @test ncode(8) < 8 * ncode(2) # not exponential
     # no measure, no check, and nothing known
     for T in (Vector{Int}, Dict{Int,Int}, String, StepRange{Int,Int})
         @test descents(count_rounds, Tuple{T}) == 0

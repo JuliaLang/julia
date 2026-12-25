@@ -740,6 +740,69 @@ end
     Core.eval(m, run_for_programs)
 end
 
+# iterators of Base, and the number of their elements
+const ITERATORS = Any[
+    1:5 => 5, 5:1 => 0, typemin(Int):typemin(Int)+2 => 3, typemax(Int)-2:typemax(Int) => 3, 0x00:0xff => 256, Int128(1):Int128(3) => 3, Base.OneTo(3) => 3, Base.OneTo(0) => 0,
+    eachindex([1, 2]) => 2, axes(zeros(2, 3), 2) => 3, keys([1, 2, 3]) => 3, LinearIndices((2, 3)) => 6, LinearIndices((0, 3)) => 0,
+    CartesianIndices((4,)) => 4, CartesianIndices((3, 2)) => 6, CartesianIndices((3, 0)) => 0, CartesianIndices((2:3, 0:2, 2)) => 12, CartesianIndices((2, 1, 2, 3)) => 12,
+    0.0:0.1:1.0 => 11, 1.0:0.1:0.0 => 0, LinRange(0.0, 1.0, 7) => 7, LinRange(0.0, 1.0, 0) => 0,
+    (1, 2, 3) => 3, () => 0, (1, 2.0) => 2, (a=1, b=2) => 2, NamedTuple() => 0, (1 => 2) => 2, Core.svec(1, 2, 3) => 3, Core.svec() => 0, Memory{Int}(undef, 3) => 3,
+    codeunits("abc") => 3, codeunits("") => 0, codeunits(SubString("abcd", 2, 3)) => 2,
+    view([1, 2, 3, 4], 2:3) => 2, view([1, 2], 2:1) => 0, view(zeros(2, 3), :, 1:2) => 4, view(zeros(2, 3), 1:1, :) => 3, view([1, 2, 3], [3, 1]) => 2,
+    pairs((1, 2)) => 2, pairs((a=1, b=2)) => 2, pairs([1, 2]) => 2, pairs(zeros(2, 2)) => 4, pairs(IndexCartesian(), zeros(2, 2)) => 4,
+    enumerate(1:3) => 3, zip(1:3, [1, 2]) => 2, zip([1, 2, 3], 1:2) => 2, zip(1:3, (1, 2), 0x1:0x9) => 2,
+    (2i for i in 1:3) => 3, (i for i in 1:5 if isodd(i)) => 3, (i * j for i in 1:3, j in 1:2) => 6, (i * j for i in 1:4 for j in 1:i) => 10, (i for i in 1:4 for j in 1:i-2 if j < 2) => 2,
+    Iterators.filter(iseven, 1:9) => 4, Iterators.filter(>(3), Iterators.filter(iseven, 1:9)) => 3,
+    Iterators.product(1:3, 1:2) => 6, Iterators.product(1:3, 1:0) => 0, Iterators.product(1:0, 1:3) => 0, Iterators.product(1:2, (1, 2), 0x1:0x3) => 12, Iterators.product(1:2, Iterators.product(1:2, 1:2)) => 8,
+    Iterators.flatten((1:2, 1:0, 2:4)) => 5, Iterators.flatten((1:0, 1:0)) => 0, Iterators.cycle(1:3, 2) => 6, Iterators.cycle(1:0, 2) => 0,
+    Iterators.take(1:9, 4) => 4, Iterators.take([1, 2, 3], 2) => 2, Iterators.take(Iterators.countfrom(1), 5) => 5, Iterators.repeated(1, 3) => 3, Iterators.repeated(1, 0) => 0,
+    Iterators.drop(1:5, 2) => 3, Iterators.takewhile(<(3), 1:5) => 2, Iterators.dropwhile(<(3), 1:5) => 3, Iterators.rest(1:5, 2) => 3, Iterators.accumulate(+, 1:4) => 4,
+    Iterators.reverse((1, 2, 3)) => 3, Iterators.reverse((a=1, b=2)) => 2]
+
+@testset "the measure of $(repr(itr))" for (itr, n) in ITERATORS
+    # If there is a next state, its measure is smaller. A loop asks for less, but `product` and
+    # `flatten` make lists of the measures of others.
+    function check_measures(itr)
+        y = iterate(itr)
+        previous = nothing
+        rounds = 0
+        while y !== nothing
+            rounds += 1
+            state = Base.measure(itr, y[2])
+            state === nothing && return "no measure"
+            Core.check_descent(state, previous)
+            previous = state
+            y = iterate(itr, y[2])
+        end
+        return rounds
+    end
+    @test check_measures(itr) == n
+    rounds(itr) = (k = 0; for _ in itr; k += 1; end; k)
+    @test rounds(itr) == n && Base.infer_effects(rounds, (typeof(itr),)).terminates
+end
+
+@testset "right loops do not throw" begin
+    rounds(itr) = (k = 0; for _ in itr; k += 1; k > 99 && break; end; k)
+    # parts of which the measures have several types, or that have one in some rounds only
+    mixed(i) = isodd(i) ? (Int8(1):Int8(2)) : (1:2)
+    or_vector(i) = isodd(i) ? (1:2) : [1, 2]
+    for (itr, n) in Any[(x for j in 1:2 for i in 1:3 for x in mixed(i)) => 12, (x for j in 1:2 for i in 1:3 for x in (isodd(i) ? (1:2) : CartesianIndices((2, 2)))) => 16,
+                        zip((x for i in 1:4 for x in or_vector(i)), 1:100) => 8, zip(1:100, (x for i in 1:4 for x in or_vector(i))) => 8,
+                        Iterators.product((x for i in 1:3 for x in mixed(i)), 1:2) => 12, Iterators.flatten((1:2, Int8(1):Int8(2), (1, 2), [1])) => 7]
+        @test rounds(itr) == n && length(Any[x for x in itr]) == n && length(collect(itr)) == n
+    end
+    # a view with states of its own
+    array = Core.eval(Module(), quote
+        struct FromTheEnd <: AbstractVector{Int}; n::Int; end
+        Base.size(r::FromTheEnd) = (r.n,)
+        Base.getindex(r::FromTheEnd, i::Int) = i
+        Base.IndexStyle(::Type{FromTheEnd}) = IndexLinear()
+        Base.iterate(v::SubArray{Int,1,FromTheEnd}, i::Int=length(v)) = i < 1 ? nothing : (v[i], i - 1)
+        FromTheEnd(6)
+    end)
+    @test Base.invokelatest(rounds, Base.invokelatest(view, array, 2:5)) == 4
+end
+
 # What the error holds is not kept alive by the compiled code that throws it
 @testset "the error is the one that was thrown" begin
     struct NeverSmaller; n::Int; end
@@ -865,6 +928,7 @@ end
     loop(itr) = (s = 0; for i in itr; s += 1; end; s)
     for T in (UnitRange{Int}, UnitRange{UInt8}, UnitRange{Int128}, Base.OneTo{Int}, Base.Slice{UnitRange{Int}}, NTuple{4,Int}, Tuple{Int,Float64}, Tuple{Vararg{Int}}, Memory{Int},
               typeof(enumerate(1:2)), Base.Generator{UnitRange{Int},typeof(identity)}, typeof(enumerate(enumerate((1, 2)))),
+              typeof(Iterators.filter(iseven, 1:2)), typeof(Iterators.filter(iseven, Iterators.filter(iseven, 1:2))),
               typeof(zip(1:2, [1, 2])), typeof(zip([1, 2], 1:2)))
         @test terminates(loop, (T,))
     end

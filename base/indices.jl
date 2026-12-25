@@ -538,7 +538,9 @@ copy(iter::LinearIndices) = iter
 # More efficient iteration — predominantly for non-vector LinearIndices
 # but one-dimensional LinearIndices must be special-cased to support OffsetArrays
 iterate(iter::LinearIndices{1}, s...) = iterate(axes1(iter.indices[1]), s...)
-iterate(iter::LinearIndices, i=1) = i > length(iter) ? nothing : (i, i+1)
+iterate(iter::LinearIndices, i=1) = 1 <= i <= length(iter) ? (i, i+1) : nothing
+measure(iter::LinearIndices{1}, s) = measure(axes1(iter.indices[1]), s)
+measure(iter::LinearIndices, i) = unsigned(length(iter) + 1 - i)
 
 # Needed since firstindex and lastindex are defined in terms of LinearIndices
 first(iter::LinearIndices) = 1

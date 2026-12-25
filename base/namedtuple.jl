@@ -158,6 +158,7 @@ end
 
 length(t::NamedTuple) = nfields(t)
 iterate(t::NamedTuple, iter=1) = iter > nfields(t) ? nothing : (getfield(t, iter), iter + 1)
+measure(t::NamedTuple, iter::Int) = unsigned(nfields(t) + 1 - iter)
 rest(t::NamedTuple) = t
 @inline rest(t::NamedTuple{names}, i) where {names} = NamedTuple{rest(names,i::Int)}(t)
 firstindex(t::NamedTuple) = 1

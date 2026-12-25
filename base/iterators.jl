@@ -16,7 +16,7 @@ using .Base:
     :, |, +, -, *, !==, !, ==, !=, <=, <, >, >=, =>, missing,
     any, eachindex, ntuple, zero, identity, reduce, in, firstindex, lastindex,
     tail, fieldtypes, min, max, zero, oneunit, promote, promote_shape, LazyString,
-    afoldl, mod1, @default_eltype
+    afoldl, mod1, unsigned, isconcretetype, @default_eltype, @decreasing
 using .Core
 using Core: @doc
 
@@ -160,6 +160,7 @@ reverse(x::Union{Number,AbstractChar}) = x
 reverse(p::Pair) = Base.reverse(p) # copying pairs is cheap
 
 iterate(r::Reverse{<:Union{Tuple, NamedTuple}}, i::Int = length(r.itr)) = i < 1 ? nothing : (r.itr[i], i-1)
+measure(r::Reverse{<:Union{Tuple, NamedTuple}}, i::Int) = unsigned(i)
 
 # enumerate
 
@@ -318,6 +319,8 @@ end
     idx, next = x
     return (_pairs_elt(r.itr, idx), (state[1], next))
 end
+
+measure(p::Pairs, state) = measure(keys(p), state)
 
 @inline isdone(v::Pairs, state...) = isdone(keys(v), state...)
 
@@ -589,21 +592,44 @@ julia> [x for x in [1, 2, 3, 4, 5] if isodd(x)]  # collects a generator over Ite
 """
 filter(flt, itr) = Filter(flt, itr)
 
-function iterate(f::Filter, state...)
-    y = iterate(f.itr, state...)
-    while y !== nothing
+# A loop over a filter knows that it ends if it sees how this changes the state, so it is inlined. Each
+# method calls each of those for `f.itr` once at most, or filters of filters would grow exponentially.
+@inline function iterate(f::Filter)
+    y = iterate(f.itr)
+    y === nothing && return nothing
+    v, s = y
+    if f.flt(v)
+        if y isa Tuple{Any,Any}
+            return (v, s) # incorporate type information that may be improved by user-provided `f.flt`
+        else
+            return y
+        end
+    end
+    return iterate(f, s)
+end
+@inline function iterate(f::Filter, s)
+    @decreasing _one_number(measure(f.itr, s)) while true
+        y = iterate(f.itr, s)
+        y === nothing && return nothing
         v, s = y
         if f.flt(v)
             if y isa Tuple{Any,Any}
-                return (v, s) # incorporate type information that may be improved by user-provided `f.flt`
+                return (v, s)
             else
                 return y
             end
         end
-        y = iterate(f.itr, s)
     end
-    nothing
 end
+measure(f::Filter, s) = _one_number(measure(f.itr, s))
+# A filter of two filters of others would have three loops inside of each other
+measure(f::Filter{<:Any,<:Filter}, s) = (m = _one_number(measure(f.itr, s)); m === nothing ? m : (m,))
+
+# An iterator that has a loop of its own, in which it steps another one, has a measure only if that of the
+# other one is a number: of a list the compiler cannot show yet that it gets smaller in such a loop,
+# so the check would stay. (For the same reason some measures are a list of one number.)
+_one_number(m) = m
+_one_number(::Tuple) = nothing
 
 eltype(::Type{Filter{F,I}}) where {F,I} = eltype(I)
 IteratorEltype(::Type{Filter{F,I}}) where {F,I} = IteratorEltype(I)
@@ -671,6 +697,7 @@ function iterate(itr::Accumulate, state)
     val = itr.f(state[1], nxt[1])
     return (val, (val, nxt[2]))
 end
+measure(itr::Accumulate, state::Tuple{Any,Any}) = measure(itr.itr, state[2])
 
 length(itr::Accumulate) = length(itr.itr)
 size(itr::Accumulate) = size(itr.itr)
@@ -745,6 +772,7 @@ end
 
 @propagate_inbounds iterate(i::Rest, st=i.st) = iterate(i.itr, st)
 isdone(i::Rest, st=i.st) = isdone(i.itr, st)
+measure(i::Rest, st) = measure(i.itr, st)
 
 eltype(::Type{<:Rest{I}}) where {I} = eltype(I)
 IteratorEltype(::Type{<:Rest{I}}) where {I} = IteratorEltype(I)
@@ -845,6 +873,7 @@ isdone(t::Take, state) = (state[1] <= 0) | isdone(t.xs, tail(state)...)
     y === nothing && return nothing
     return y[1], (n - 1, y[2])
 end
+measure(it::Take, state::Tuple{Int,Any}) = unsigned(state[1]) # whatever `it.xs` is
 
 # Drop -- iterator through all but the first n elements
 
@@ -903,6 +932,7 @@ function iterate(it::Drop)
     y
 end
 iterate(it::Drop, state) = iterate(it.xs, state)
+measure(it::Drop, state) = measure(it.xs, state)
 isdone(it::Drop, state) = isdone(it.xs, state)
 
 
@@ -941,12 +971,13 @@ julia> collect(Iterators.takewhile(<(3),s))
 """
 takewhile(pred,xs) = TakeWhile(pred,xs)
 
-function iterate(ibl::TakeWhile, itr...)
+@inline function iterate(ibl::TakeWhile, itr...)
     y = iterate(ibl.xs,itr...)
     y === nothing && return nothing
     ibl.pred(y[1]) || return nothing
     y
 end
+measure(ibl::TakeWhile, state) = measure(ibl.xs, state)
 
 IteratorSize(::Type{<:TakeWhile}) = SizeUnknown()
 eltype(::Type{TakeWhile{I,P}} where P) where {I} = eltype(I)
@@ -990,9 +1021,10 @@ julia> collect(Iterators.dropwhile(<(3),s))
 dropwhile(pred,itr) = DropWhile(pred,itr)
 
 iterate(ibl::DropWhile,itr) = iterate(ibl.xs, itr)
+measure(ibl::DropWhile, state) = measure(ibl.xs, state)
 function iterate(ibl::DropWhile)
     y = iterate(ibl.xs)
-    while y !== nothing
+    @decreasing _one_number(measure(ibl.xs, y[2])) while y !== nothing
         ibl.pred(y[1]) || break
         y = iterate(ibl.xs,y[2])
     end
@@ -1266,6 +1298,20 @@ end
     next === nothing && return nothing
     return (Base.map(x -> x[1], next), next)
 end
+# The last iterator is the slowest one. When it makes a step, the others start again.
+@inline measure(P::ProductIterator, states::Tuple) = _pmeasure(P.iterators, states)
+@inline _pmeasure(::Tuple{}, ::Tuple{}) = ()
+@inline function _pmeasure(iters::Tuple, states::Tuple)
+    return _join_measures(_pmeasure(tail(iters), tail(states)), measure(iters[1], states[1][2]))
+end
+# The measure of two iterators of which the second one starts again when the first one makes a step
+# is one list, compared from the left. (A tuple in a tuple is compared as one value.)
+@inline function _join_measures(outer, inner)
+    (outer === nothing || inner === nothing) && return nothing
+    return (_as_list(outer)..., _as_list(inner)...)
+end
+_as_list(m) = (m,)
+_as_list(m::Tuple) = m
 
 reverse(p::ProductIterator) = ProductIterator(Base.map(reverse, p.iterators))
 last(p::ProductIterator) = Base.map(last, p.iterators)
@@ -1354,7 +1400,7 @@ length(f::Flatten{Tuple{}}) = 0
     inner_iterator, next_outer_state = it_result
     inner_it_result = iterate(inner_iterator)
 
-    while inner_it_result === nothing
+    @decreasing _one_number(measure(fl.it, next_outer_state)) while inner_it_result === nothing
         it_result = iterate(fl.it, next_outer_state)
         it_result === nothing && return nothing
 
@@ -1377,7 +1423,7 @@ end
     end
 
     # advance the outer iterator
-    while true
+    @decreasing _one_number(measure(fl.it, next_outer_state)) while true
         outer_it_result = iterate(fl.it, next_outer_state)
         outer_it_result === nothing && return nothing
 
@@ -1389,6 +1435,12 @@ end
             return item, (next_outer_state, inner_iterator, next_inner_state)
         end
     end
+end
+
+@inline function measure(fl::Flatten, (outer_state, inner_iterator, inner_state)::Tuple{Any,Any,Any})
+    # Without that the inner measures can have different types, or only some of them are known
+    isconcretetype(@default_eltype(fl.it)) || return nothing
+    return _join_measures(_one_number(measure(fl.it, outer_state)), _one_number(measure(inner_iterator, inner_state)))
 end
 
 reverse(f::Flatten) = Flatten(reverse(itr) for itr in reverse(f.it))

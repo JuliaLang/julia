@@ -434,6 +434,13 @@ end
 
 IndexStyle(::Type{<:FastSubArray}) = IndexLinear()
 
+# The size of a view is fixed, so a loop over it ends. The state is an index, or the indices and
+# their state (see `iterate_starting_state`). Views of arrays that are defined elsewhere may have
+# states of their own.
+const _IterableParent = Union{Array,GenericMemory,UnitRange,OneTo}
+measure(V::FastContiguousSubArray{<:Any,<:Any,<:_IterableParent}, i::Int) = (@inline; unsigned(last(eachindex(IndexLinear(), V)) + 1 - i))
+measure(::SubArray{<:Any,<:Any,<:_IterableParent}, state::Tuple{Union{OneTo,UnitRange,Slice,IdentityUnitRange},Any}) = (@inline; measure(state[1], state[2]))
+
 # Strides are the distance in memory between adjacent elements in a given dimension
 # which we determine from the strides of the parent
 strides(V::SubArray) = substrides(strides(V.parent), V.indices)

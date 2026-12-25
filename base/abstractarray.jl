@@ -1267,6 +1267,8 @@ end
     A[state], state + one(state)
 end
 typeof(_iterate_abstractarray).name.max_methods = UInt8(1)
+# There is no `measure` for `AbstractArray`: an array that is defined elsewhere can have states of its
+# own, and it can grow. Views of arrays of Base have one.
 
 isempty(a::AbstractArray) = (length(a) == 0)
 

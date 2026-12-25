@@ -65,9 +65,31 @@ types in ordinary code, so inference removes one of the two jumps, and without a
 left of the token. A method that gives a wrong measure makes the loop throw; it cannot make inference
 wrong.
 
-In Base ranges with step one of machine integers have a measure, tuples, `Memory`, and `enumerate`, `zip` and
-generators if what they iterate over has one. A `Vector` has none, because the body of the loop may
-`push!` to it, but `eachindex` of it does.
+In Base an iterator has a measure if it always ends, and if the compiler shows for ordinary loops
+over it that the check never throws (see below), so that nothing is left of it:
+
+| iterator | measure |
+|:---------|:--------|
+| `a:b` of machine integers, `eachindex(v)`, `axes(A, d)`, `keys(v)`, `LinearIndices` | the distance to the end |
+| `0.0:0.1:1.0`, `LinRange` | the number of steps that are left |
+| tuples, named tuples, `Pair`, `SimpleVector`, `Memory`, `codeunits(s)`, views of consecutive elements | the number of elements that are left |
+| `CartesianIndices` | the list of the distances, the last dimension first |
+| `Iterators.take` | the number of elements that are left to be taken, whatever it takes from |
+| `enumerate`, `pairs`, generators, `Iterators.takewhile`, `drop`, `rest`, `accumulate` | that of what they iterate over |
+| `Iterators.filter`, `dropwhile`, generators with a condition | the same, if it is a number |
+| `zip` | that of the first part that has one |
+| `Iterators.product`, generators such as `(x for i in a, j in b)` | the list of the measures of the parts, the slowest first |
+| `Iterators.flatten`, generators with two `for` | the same, if all inner iterators have one type and both measures are numbers |
+
+These have none:
+
+- `Vector`, `BitVector`, `Dict`, `Set`, since the body of the loop may add to them. `eachindex(v)` has one.
+- `1:2:n` and `n:-1:1`. The compiler would have to know that a `StepRange` that comes from elsewhere ends at
+  an element that its step hits, but nothing in the type says so.
+- Strings, since the next index comes from a function that is not inlined.
+- Generators with three `for`, a `filter` with a condition on `CartesianIndices`, and the like. An iterator with a
+  loop of its own steps another one, and the compiler cannot show yet that a list gets smaller there.
+- `AbstractArray` and views of it, since an array that is defined elsewhere may have states of its own.
 
 [`Base.@decreasing`](@ref) does the same for a `while` loop. Its state is computed behind the condition,
 at the start of each round, and compared at the end. `@goto` can leave such a loop, but not enter it.

@@ -542,6 +542,10 @@ What is smaller is built in, and there is no infinite chain of ever smaller stat
 - a part of an immutable struct is smaller than the struct, for example the rest of a linked list,
 - a type is smaller than another one if it has fewer parameters, at all depths.
 
+If the compiler can see that the state always gets smaller, then nothing is left of the comparison. It
+does for `while i < n; i += 1; end`, but not for `while i <= n`, which runs forever if `n` is
+`typemax(Int)`.
+
 Without a `state`, it is the distance between the two sides of the comparison (the first one, if
 the condition is several with `&&`), which have to be integers of the machine. If the `state` is
 `nothing`, then nothing is compared and nothing is known, as for [`Base.measure`](@ref).
