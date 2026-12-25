@@ -1289,7 +1289,10 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     setName(ctx.emission_context, isfalse, "ifelse_cond");
     jl_value_t *t1 = x.typ;
     jl_value_t *t2 = y.typ;
-   if (t1 != t2) {
+    if (jl_egal(t1, t2)) {
+        t2 = t1; // equal unions can be different objects, but the code below compares addresses
+    }
+    else {
         // if they aren't the same type, use the expr type
         // to instantiate a union-split optimization
         x = update_julia_type(ctx, x, rt_hint, true);
@@ -1307,6 +1310,8 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             y = convert_julia_type_to_union(ctx, y, rt_hint, false);
             t1 = x.typ;
             t2 = y.typ;
+            if (jl_egal(t1, t2)) // the conversion keeps a type that is equal to rt_hint
+                t2 = t1;
         }
     }
     if (t1 == jl_bottom_type)
