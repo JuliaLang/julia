@@ -335,8 +335,11 @@ end
 
 # control flow backedge should taint `terminates`
 @test Base.infer_effects((Int,)) do n
-    for i = 1:n; end
+    i = 1
+    while i <= n; i += 1; end
 end |> !Compiler.is_terminates
+# also one from a statement to itself
+@test Base.infer_effects(() -> (@label again; @goto again)) |> !Compiler.is_terminates
 
 # interprocedural-recursion should taint `terminates` **appropriately**
 function sumrecur(a, x)

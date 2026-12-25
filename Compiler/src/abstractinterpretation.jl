@@ -4651,7 +4651,7 @@ end
 end
 
 function handle_control_backedge!(interp::AbstractInterpreter, frame::InferenceState, from::Int, to::Int)
-    if from > to
+    if from ≥ to
         if is_effect_overridden(frame, :terminates_locally)
             # this backedge is known to terminate
         else
@@ -4772,7 +4772,7 @@ function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct),
 end
 
 function propagate_to_error_handler!(
-        𝕃ᵢ::AbstractLattice, currstate::VarTable, slot_aliases::Vector{Int},
+        interp::AbstractInterpreter, 𝕃ᵢ::AbstractLattice, currstate::VarTable, slot_aliases::Vector{Int},
         currsaw_latestworld::Bool, frame::InferenceState,
     )
     # If this statement potentially threw, propagate the currstate to the
@@ -4781,6 +4781,8 @@ function propagate_to_error_handler!(
     if curr_hand !== nothing
         enter = frame.src.code[curr_hand.enter_idx]::EnterNode
         exceptbb = block_for_inst(frame.cfg, enter.catch_dest)
+        # the handler may stand in front of what throws, in code that is not from the frontend
+        handle_control_backedge!(interp, frame, frame.currpc, enter.catch_dest)
         if update_bbstate!(𝕃ᵢ, currstate, slot_aliases, exceptbb, currsaw_latestworld, frame)
             push!(frame.ip, exceptbb)
         end
@@ -4884,7 +4886,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     else
                         update_exc_bestguess!(interp, TypeError, frame)
-                        propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
+                        propagate_to_error_handler!(interp, 𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)
                     end
 
@@ -5004,7 +5006,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
                     # to be correct, but allow the exct to be an over-approximation.
                 end
-                propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
+                propagate_to_error_handler!(interp, 𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
             end
             if rt === Bottom
                 ssavaluetypes[currpc] = Bottom
