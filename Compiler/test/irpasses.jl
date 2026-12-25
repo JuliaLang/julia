@@ -1255,6 +1255,24 @@ let ci = code_typed1(optimize=false) do
     @test !any(@nospecialize(stmt)->isa(stmt, Core.GotoIfNot), ir.stmts.stmt)
 end
 
+# A comparison whose result is an operand of the phi node that it is lifted through
+function lift_comparison_of_itself(n)
+    x = nothing
+    for _ in 1:n
+        x = x === nothing
+    end
+    return x
+end
+@test map(lift_comparison_of_itself, 0:4) == [nothing, true, false, false, false]
+function lift_isa_of_itself(n)
+    x = 0
+    for _ in 1:n
+        x = x isa Int
+    end
+    return x
+end
+@test map(lift_isa_of_itself, 0:4) == [0, true, false, false, false]
+
 # Test that adce_pass! can drop phi node uses that can be concluded unused
 # from PiNode analysis.
 let src = @eval Module() begin
