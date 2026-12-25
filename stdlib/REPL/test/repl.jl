@@ -2583,6 +2583,53 @@ end
     end
 end
 
+# An error in highlighting is logged once and turns off all highlighting (#63106)
+struct BrokenPass <: REPL.StylingPasses.StylingPass
+    when::Symbol
+end
+function (pass::BrokenPass)(input::String, ast, context)
+    result = Base.AnnotatedString(input)
+    if occursin("BAD", input)
+        pass.when === :styling && error("broken highlighting")
+        Base.annotate!(result, 1:1, :face, 1) # not a face, so this can't be rendered
+    end
+    return result
+end
+@testset "Error in highlighting while $when" for when in (:styling, :rendering)
+    logger = Test.TestLogger()
+    try
+        with_logger(logger) do
+            fake_repl(options = REPL.Options(confirm_exit=false, style_input=true, auto_insert_closing_bracket=false)) do stdin_write, stdout_read, repl
+                repl.interface = REPL.setup_interface(repl)
+                push!(repl.interface.modes[1].styling_passes, BrokenPass(when))
+                repltask = @async REPL.run_repl(repl)
+
+                write(stdin_write, "function # GOOD")
+                @test !occursin("function # GOOD", readuntil(stdout_read, "# GOOD", keep=true))
+                @test !REPL.StylingPasses.highlighting_failed
+                write(stdin_write, "\x03")
+
+                # The input is still there after the error, and typing continues
+                for _ in 1:2
+                    write(stdin_write, "function # BAD input")
+                    @test endswith(readuntil(stdout_read, "function # BAD input", keep=true), "input")
+                    @test REPL.StylingPasses.highlighting_failed
+                    write(stdin_write, "\x03")
+                end
+                write(stdin_write, "function # PLAIN")
+                @test endswith(readuntil(stdout_read, "function # PLAIN", keep=true), "PLAIN")
+                write(stdin_write, "\x03\x04")
+                Base.wait(repltask)
+            end
+        end
+    finally
+        REPL.StylingPasses.highlighting_failed = false
+    end
+    @test length(logger.logs) == 1
+    @test only(logger.logs).level == Logging.Error
+    @test occursin("Highlighting is now off", only(logger.logs).message)
+end
+
 # Test find_enclosing_parens boundary conditions and multi-byte handling
 @testset "find_enclosing_parens" begin
     using REPL.StylingPasses: find_enclosing_parens

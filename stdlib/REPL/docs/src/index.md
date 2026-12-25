@@ -645,6 +645,9 @@ atreplinit() do repl
 end
 ```
 
+If an error occurs while highlighting, it is printed once and all highlighting is turned off for the
+rest of the session.
+
 ### Customizing Syntax Highlighting Colors
 
 The default syntax highlighting theme is quite conservative but can be customized using a TOML file `faces.toml` (https://julialang.github.io/StyledStrings.jl/dev/#stdlib-styledstrings-face-toml) in `.julia/config` (or by explicitly loading the faces from a face toml file).
