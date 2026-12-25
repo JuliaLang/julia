@@ -1900,6 +1900,27 @@ c_fieldtype(x, i) = fieldtype(typeof(x), i)
     end
 end
 
+module SomeImports
+    import Base: sin
+    using Base.Math
+    import ..a_global
+    using ..THIS: first_of
+    const own = 1
+    global variable::Int = 1
+end
+c_defined(m, s, imports) = isdefinedglobal(m, s, imports)
+@testset "`isdefinedglobal` without imports" begin
+    for (name, own, any) in ((:sin, returns(false), returns(true)), (:first_of, returns(false), returns(true)), (:a_global, returns(false), trap(:isdefinedglobal)),
+                             (:own, returns(true), returns(true)), (:variable, trap(:isdefinedglobal), trap(:isdefinedglobal)),
+                             (:nowhere, returns(false), returns(false)), (:cos, returns(true), returns(true)))
+        check(own, c_defined, SomeImports, name, false)
+        check(any, c_defined, SomeImports, name, true)
+        # where the compiler knows the name
+        check(own, Core.eval(THIS, :(() -> isdefinedglobal(SomeImports, $(QuoteNode(name)), false))))
+        check(any, Core.eval(THIS, :(() -> isdefinedglobal(SomeImports, $(QuoteNode(name)), true))))
+    end
+end
+
 @testset "intrinsics on Bool" begin
     # a Bool is one bit, for the runtime functions as for codegen
     ops1 = (:not_int, :neg_int, :ctpop_int, :ctlz_int, :cttz_int, :bswap_int)

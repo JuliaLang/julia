@@ -2022,8 +2022,12 @@ JL_CALLABLE(jl_f_isdefinedglobal)
     if (__unlikely(jl_current_task->rcjulia)) {
         // in RCJulia mode, definedness may only be observed for
         // bindings whose state is fixed within the frozen world
+        size_t world = jl_current_task->world_age;
+        if (!allow_import && jl_bkind_is_some_binding_import(jl_binding_kind(
+                jl_get_binding_partition(jl_get_module_binding(m, s, 1), world))))
+            return jl_false; // (as `is_leaf_partition` in the compiler)
         jl_value_t *v = NULL;
-        int kind = jl_rc_binding_constant(m, s, jl_current_task->world_age, &v);
+        int kind = jl_rc_binding_constant(m, s, world, &v);
         if (kind < 0)
             jl_capability_error("isdefinedglobal");
         return kind == 1 ? jl_true : jl_false;
