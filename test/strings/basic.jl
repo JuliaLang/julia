@@ -253,6 +253,13 @@ end
 
         @test_throws BoundsError raw_substring(s, 0, 2)
         @test_throws BoundsError raw_substring(s, 2, 11)
+
+        # iteration stops at the end of a substring that truncates a character
+        @test collect(raw_substring("é", 1, 1)) == ['\xc3']
+        for t in (raw_substring(s, 8, 3), raw_substring(Base.StringView(codeunits(s)), 8, 3))
+            @test collect(t) == ['ø', '\xc3']
+            @test length(collect(t)) == length(t)
+        end
     end
 
     # if Substring of SubString is explicitly requested by typing out the type,

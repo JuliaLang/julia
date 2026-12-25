@@ -148,13 +148,25 @@ function codeunit(s::SubString, i::Integer)
     @inbounds return codeunit(s.string, s.offset + i)
 end
 
-function iterate(s::SubString, i::Integer=firstindex(s))
+function iterate(s::SubString, i::Int=firstindex(s))
     i == ncodeunits(s)+1 && return nothing
     @boundscheck checkbounds(s, i)
     y = iterate(s.string, s.offset + i)
     y === nothing && return nothing
     c, i = y::Tuple{AbstractChar,Int}
     return c, i - s.offset
+end
+
+# Decode a `SubString` within its own code units, so a character it truncates is not read from its parent.
+@inline function iterate(s::Union{String, StringView, SubString{<:Union{String, StringView}}}, i::Int=firstindex(s))
+    if (i % UInt) - 1 >= ncodeunits(s)
+        s isa SubString && i != ncodeunits(s) + 1 && throw(BoundsError(s, i))
+        return nothing
+    end
+    b = @inbounds codeunit(s, i)
+    u = UInt32(b) << 24
+    between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
+    return @noinline iterate_continued(s, i, u)
 end
 
 function getindex(s::SubString, i::Integer)
