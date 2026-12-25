@@ -133,3 +133,14 @@ end
     @test length(errors) == 1
     @test errors[1].kind === Compiler.INVALID_EXPR_HEAD
 end
+
+@testset "a static parameter that is assigned to a slot" begin
+    # (lowering makes this for a `return` that has to run a `finally` block first)
+    returns_param(::Val{N}) where {N} = try
+        return N
+    finally
+        nothing
+    end
+    @test isempty(Compiler.validate_code(only(code_lowered(returns_param, (Val{1},)))))
+    @test returns_param(Val(1)) === 1
+end
