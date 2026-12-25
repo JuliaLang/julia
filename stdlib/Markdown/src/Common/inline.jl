@@ -106,13 +106,13 @@ end
 function image(stream::IO, md::MD)
     withstream(stream) do
         startswith(stream, "![") || return
-        alt = readuntil(stream, ']', match = '[')
+        alt = readuntil(stream, ']', match = '[', newlines = true)
         alt ≡ nothing && return
         skipwhitespace(stream)
         startswith(stream, '(') || return
         url = readuntil(stream, ')', match = '(')
         url ≡ nothing && return
-        return Image(url, alt)
+        return Image(url, replace(alt, '\n' => ' '))
     end
 end
 
@@ -125,7 +125,7 @@ end
 function link(stream::IO, md::MD)
     withstream(stream) do
         startswith(stream, '[') || return
-        text = readuntil(stream, ']', match = '[')
+        text = readuntil(stream, ']', match = '[', newlines = true)
         text ≡ nothing && return
         startswith(stream, '(') || return
         url = readuntil(stream, ')', match = '(')
