@@ -3190,6 +3190,14 @@ precompile_test_harness("llvmcall validation") do load_path
         @noinline do_llvmcall() = llvmcall("ret i32 0", UInt32, Tuple{})
         do_llvmcall2() = do_llvmcall()
         do_llvmcall2()
+        # package images can't share a global that an `llvmcall` defines
+        shared_global() = llvmcall((\"\"\"
+            @shared = global i32 0
+            define i32 @entry() {
+                %v = load i32, ptr @shared
+                ret i32 %v
+            }\"\"\", "entry"), UInt32, Tuple{})
+        precompile(shared_global, ())
         end
         """)
     # Also test with --pkgimages=no
@@ -3204,6 +3212,7 @@ precompile_test_harness("llvmcall validation") do load_path
     @eval using LLVMCall
     invokelatest() do
         @test LLVMCall.do_llvmcall2() == UInt32(0)
+        @test_throws "must have internal or private linkage" LLVMCall.shared_global()
         @test first(methods(LLVMCall.do_llvmcall)).specializations.cache.max_world === typemax(UInt)
     end
 end

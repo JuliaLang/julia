@@ -223,6 +223,33 @@ module LLVMCallFunctionTest
     @eval global_value_address2() = llvmcall(($(the_other_ir2), "load_global_var"), Int64, Tuple{})
 
     @test global_value_address1() != global_value_address2()
+
+    # definitions that other modules could link to are rejected
+    for linkage in ("", "weak", "weak_odr", "linkonce", "linkonce_odr", "common")
+        ir = """
+            @test_shared_global = $linkage global i32 0
+            define i32 @entry() {
+                %v = load i32, ptr @test_shared_global
+                ret i32 %v
+            }"""
+        f = @eval () -> llvmcall(($ir, "entry"), Int32, Tuple{})
+        @test_throws "must have internal or private linkage" Base.invokelatest(f)
+    end
+    for linkage in ("", "internal")
+        ir = """
+            @test_alias_storage = internal global i32 7
+            @test_shared_alias = $linkage alias i32, ptr @test_alias_storage
+            define i32 @entry() {
+                %v = load i32, ptr @test_shared_alias
+                ret i32 %v
+            }"""
+        f = @eval () -> llvmcall(($ir, "entry"), Int32, Tuple{})
+        if linkage == "internal"
+            @test Base.invokelatest(f) == 7
+        else
+            @test_throws "must have internal or private linkage" Base.invokelatest(f)
+        end
+    end
 end
 
 # issue 34166

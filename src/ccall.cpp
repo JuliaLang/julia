@@ -1194,6 +1194,18 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             }
         }
 
+        // only system images support sharing a definition between modules
+        if (!ctx.emission_context.imaging_mode || ctx.external_linkage) {
+            for (GlobalValue &GV : Mod->global_values()) {
+                if (!isa<Function>(GV) && !GV.isDeclarationForLinker() && !GV.hasLocalLinkage() && !GV.hasAppendingLinkage()) {
+                    emit_error(ctx, "Global '" + GV.getName().str() +
+                                    "' defined in llvmcall must have internal or private linkage");
+                    JL_GC_POP();
+                    return jl_cgval_t();
+                }
+            }
+        }
+
         f = Mod->getFunction(jl_string_data(entry));
         if (!f) {
             emit_error(ctx, "Module IR does not contain specified entry function");
