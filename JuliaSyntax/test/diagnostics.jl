@@ -59,6 +59,10 @@ end
     @test diagnostic("@A.\$x a") ==
         Diagnostic(4, 5, :error, "invalid macro name")
 
+    # TODO: better range
+    @test diagnostic("a .:= b") ==
+        Diagnostic(8, 7, :error, "Operator is invalid for broadcasting")
+
     @test diagnostic("a, , b") ==
         Diagnostic(4, 4, :error, "unexpected `,`")
     @test diagnostic(")", allow_multiple=true) == [
