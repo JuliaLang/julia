@@ -893,11 +893,18 @@ enum jl_partition_kind {
     // Backated constant. A constant that was backdated for compatibility. In all other
     // ways equivalent to PARTITION_KIND_CONST, but prints a warning on access
     PARTITION_KIND_BACKDATED_CONST = 0xb,
+    // Cyclic: Like _EXPLICIT and _IMPORTED, but following the imports from ->restriction leads back
+    // to this binding, so there is nothing that it could refer to and it is undefined. In each cycle
+    // of imports, exactly one partition has one of these kinds, and lookups end there. When one of
+    // the others changes, it is replaced by a regular import (see jl_resolve_import_cycle).
+    //  ->restriction holds the binding that it was imported from
+    PARTITION_KIND_CYCLIC_EXPLICIT = 0xc,
+    PARTITION_KIND_CYCLIC_IMPORTED = 0xd,
 
     // This is not a real binding kind, but can be used to ask for a re-resolution
     // of the implicit binding kind
-    PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE = 0xc,
-    PARTITION_FAKE_KIND_CYCLE = 0xd
+    PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE = 0xe,
+    PARTITION_FAKE_KIND_CYCLE = 0xf
 };
 
 static const uint8_t PARTITION_MASK_KIND = 0x0f;
@@ -1030,6 +1037,10 @@ struct _jl_module_using {
 
 // Flags for _jl_module_using.flags
 static const uint8_t JL_MODULE_USING_REEXPORT = 0x1;
+// Flags for jl_module_import
+// Let the latest import determine the source even if that is itself imported from the destination, which
+// makes them a cycle. Otherwise, an existing import that has another source keeps it.
+static const uint8_t JL_MODULE_IMPORT_ALLOW_CYCLE = 0x1;
 
 struct JL_GC_TRACKED_TYPE _jl_globalref_t {
     JL_DATA_TYPE
@@ -2359,7 +2370,7 @@ JL_DLLEXPORT jl_value_t *jl_checked_modify(jl_binding_t *b, jl_binding_partition
 JL_DLLEXPORT jl_value_t *jl_checked_assignonce(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(1) JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val2(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(1) JL_MAYBE_UNROOTED, enum jl_partition_kind) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici, size_t flags) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_import_module(jl_task_t *ct, jl_module_t *m, jl_module_t *import, jl_sym_t *asname) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t flags) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_module_public(jl_module_t *from, jl_value_t **symbols, size_t nsymbols, int exported) JL_CANSAFEPOINT;

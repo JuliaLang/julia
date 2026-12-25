@@ -1240,10 +1240,15 @@ jl_method_t *jl_make_opaque_closure_method(jl_module_t *module, jl_value_t *name
     int nargs, jl_value_t *functionloc, jl_code_info_t *ci, int isva, int isinferred) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_is_valid_oc_argtype(jl_tupletype_t *argt, jl_method_t *source);
 
-STATIC_INLINE int jl_bkind_is_some_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
-    return kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED;
+STATIC_INLINE int jl_bkind_is_some_cyclic_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
+    return kind == PARTITION_KIND_CYCLIC_EXPLICIT || kind == PARTITION_KIND_CYCLIC_IMPORTED;
 }
 
+STATIC_INLINE int jl_bkind_is_some_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
+    return kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED || jl_bkind_is_some_cyclic_import(kind);
+}
+
+// Whether this is an explicit import that lookups follow, which excludes cyclic ones.
 STATIC_INLINE int jl_bkind_is_some_explicit_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED;
 }
@@ -1251,7 +1256,7 @@ STATIC_INLINE int jl_bkind_is_some_explicit_import(enum jl_partition_kind kind) 
 // Whether the partition's restriction is another `jl_binding_t` that an access must still
 // walk to. Its negation is a leaf partition: one whose restriction is the binding's own value or declared type,
 // so an access needs no further resolution.
-// Equivalently, this is `jl_bkind_is_some_import(kind) && !jl_bkind_is_some_constant(kind)`.
+// Equivalently, this is any `jl_bkind_is_some_import(kind)` other than a constant or a cyclic import.
 STATIC_INLINE int jl_bkind_is_some_binding_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_IMPLICIT_GLOBAL || jl_bkind_is_some_explicit_import(kind);
 }
@@ -1262,7 +1267,8 @@ STATIC_INLINE int jl_bkind_is_some_guard(enum jl_partition_kind kind) JL_NOTSAFE
 
 // Whether the partition is a global variable: one accessed through the binding's own value
 // slot (typed for PARTITION_KIND_GLOBAL, `Any` for a weakly-declared one). Every other kind
-// has its value stored on the partition itself (a constant, a guard) or by another binding (an import).
+// has its value stored on the partition itself (a constant), by another binding (an import), or
+// has none (a guard, a cyclic import).
 STATIC_INLINE int jl_bkind_is_some_global(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED;
 }

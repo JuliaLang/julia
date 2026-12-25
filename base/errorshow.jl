@@ -1641,6 +1641,9 @@ function UndefVarError_hint(io::IO, ex::UndefVarError)
                 "bindings with this name, resulting in ambiguity. Try explicitly ",
                 "importing it from a particular module, or qualifying the name ",
                 "with the module it should come from.")
+            elseif is_some_cyclic_imported(kind)
+                print(io, "\nHint: this global was imported from `$(partition_restriction(bpart).globalref)`, ",
+                "which is itself imported from here. Import it from the module that defines it instead.")
             elseif is_some_explicit_imported(kind)
                 print(io, "\nSuggestion: this global was imported from `$(partition_restriction(bpart).globalref)` but not assigned a value.")
             elseif kind === PARTITION_KIND_BACKDATED_CONST
