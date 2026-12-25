@@ -4,11 +4,13 @@
 Base.trunc(dt::Date, ::Type{Year}) = Date(UTD(totaldays(year(dt), 1, 1)))
 Base.trunc(dt::Date, ::Type{Quarter}) = firstdayofquarter(dt)
 Base.trunc(dt::Date, ::Type{Month}) = firstdayofmonth(dt)
+Base.trunc(dt::Date, ::Type{Week}) = firstdayofweek(dt)
 Base.trunc(dt::Date, ::Type{Day}) = dt
 
 Base.trunc(dt::DateTime, ::Type{Year}) = DateTime(trunc(Date(dt), Year))
 Base.trunc(dt::DateTime, ::Type{Quarter}) = DateTime(trunc(Date(dt), Quarter))
 Base.trunc(dt::DateTime, ::Type{Month}) = DateTime(trunc(Date(dt), Month))
+Base.trunc(dt::DateTime, ::Type{Week}) = DateTime(firstdayofweek(dt))
 Base.trunc(dt::DateTime, ::Type{Day}) = DateTime(Date(dt))
 Base.trunc(dt::DateTime, ::Type{Hour}) = dt - Minute(dt) - Second(dt) - Millisecond(dt)
 Base.trunc(dt::DateTime, ::Type{Minute}) = dt - Second(dt) - Millisecond(dt)
