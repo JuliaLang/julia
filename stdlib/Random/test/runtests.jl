@@ -139,12 +139,12 @@ ziggurat_exp_r      = parse(BigFloat,"7.6971174701310497140446280481140895233429
 exp_section_area    = (ziggurat_exp_r + 1)*exp(-ziggurat_exp_r)
 
 ki = Vector{UInt64}(undef, ziggurat_table_size)
-wi = Vector{Float64}(undef, ziggurat_table_size)
-fi = Vector{Float64}(undef, ziggurat_table_size)
+wi = zeros(ziggurat_table_size)
+fi = zeros(ziggurat_table_size)
 # Tables for exponential variates
 ke = Vector{UInt64}(undef, ziggurat_table_size)
-we = Vector{Float64}(undef, ziggurat_table_size)
-fe = Vector{Float64}(undef, ziggurat_table_size)
+we = zeros(ziggurat_table_size)
+fe = zeros(ziggurat_table_size)
 function randmtzig_fill_ziggurat_tables() # Operates on the global arrays
     wib = big.(wi)
     fib = big.(fi)

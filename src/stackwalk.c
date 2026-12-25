@@ -1486,6 +1486,7 @@ JL_UNUSED static int valid_longjmp_target(uintptr_t sp, uintptr_t pc) JL_NOTSAFE
 int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOINT
 {
     assert(val != 0); // setjmp's second return must be distinguishable
+    msan_unpoison(mctx, sizeof(jl_jmp_buf)); // set by libc, which isn't instrumented for msan
 #if (defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_))
     // https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/hwasan/hwasan_interceptors.cpp
     return 0;
