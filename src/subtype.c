@@ -1144,7 +1144,7 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
 
 static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow) JL_CANSAFEPOINT;
 
-static void note_union_match(jl_value_t *x, jl_value_t *u, jl_stenv_t *e) JL_NOTSAFEPOINT;
+static void note_union_match(jl_value_t *x, jl_value_t *u, jl_stenv_t *e) JL_CANSAFEPOINT;
 static void enter_alternative(jl_stenv_t *e, int *saved) JL_NOTSAFEPOINT;
 static void leave_alternative(jl_stenv_t *e, const int *saved) JL_NOTSAFEPOINT;
 
@@ -3407,7 +3407,7 @@ static int depends_on_bindings(jl_value_t *t, jl_stenv_t *e) JL_NOTSAFEPOINT
 //    (`search_on`).
 // No instance chooses an alternative that is disjoint from `x`.
 static int union_alternatives(jl_value_t *x, jl_value_t *u, jl_value_t *arm, int rigid,
-                              int search_on, int *before, jl_stenv_t *e) JL_NOTSAFEPOINT
+                              int search_on, int *before, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     if (jl_is_uniontype(u)) {
         int a = union_alternatives(x, ((jl_uniontype_t*)u)->a, arm, rigid, search_on, before, e);
@@ -3434,7 +3434,7 @@ static int union_alternatives(jl_value_t *x, jl_value_t *u, jl_value_t *arm, int
 // NULL if `x` was matched without a search (because it is egal to an alternative,
 // or was matched against `u` as a whole). Also marks the vars that such an
 // instance may bind differently (`alt_occurs`).
-static int union_choice_unstable(jl_value_t *x, jl_value_t *u, jl_value_t *arm, jl_stenv_t *e) JL_NOTSAFEPOINT
+static int union_choice_unstable(jl_value_t *x, jl_value_t *u, jl_value_t *arm, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     int xclosed = !jl_has_free_typevars(x);
     if (xclosed && !jl_has_free_typevars(u))
@@ -3482,7 +3482,7 @@ static void leave_alternative(jl_stenv_t *e, const int *saved) JL_NOTSAFEPOINT
 
 // `x` (or each of its union components) matched the right-side union `u` without
 // a search. Mark the search `diverged` if an instance may match differently.
-static void note_union_match(jl_value_t *x, jl_value_t *u, jl_stenv_t *e) JL_NOTSAFEPOINT
+static void note_union_match(jl_value_t *x, jl_value_t *u, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     if (!e->instance_envout)
         return;
