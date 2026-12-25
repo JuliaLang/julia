@@ -35,4 +35,26 @@ err = sprint(Base.showerror, p)
           "fαβ" = [1.2, 1.2.3]
                            ^""")
 
+# The line and column are those of the error, also when its line ends with a newline
+for nl in ("\n", "\r\n")
+    write(tmp, "[a]$(nl)b = 1$(nl)[a]$(nl)c = 2$(nl)")
+    p = tryparsefile(tmp)
+    @test (p.line, p.column) == (3, 3)
+    err = sprint(Base.showerror, p)
+    @test contains(err, "$tmp:3:3 error: key already defined")
+    nl == "\n" && @test contains(err, """
+        $tmp:3:3 error: key already defined
+          [a]
+            ^""")
+
+    write(tmp, "\ufeffa = tru$(nl)")
+    p = tryparsefile(tmp)
+    @test (p.line, p.column) == (1, 7)
+
+    # The column counts characters, not bytes
+    write(tmp, "x = 1$(nl)\"α\" = {}$(nl)[\"α\"]$(nl)")
+    p = tryparsefile(tmp)
+    @test (p.line, p.column) == (3, 5)
+end
+
 end # testset
