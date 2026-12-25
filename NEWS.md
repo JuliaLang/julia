@@ -43,6 +43,9 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* Globals defined in the LLVM IR of an `llvmcall` are now internal to that call when it is
+  JIT-compiled, so two calls can define a global with the same name. One `llvmcall` can no
+  longer refer by name to a global that another defines ([#66091]).
 
 Command-line option changes
 ---------------------------

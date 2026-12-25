@@ -569,6 +569,10 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         return;
 
     emit_llvmcall_modules(out);
+    // these would conflict if the same llvmcall is compiled more than once
+    for (GlobalVariable &GV : out.get_module().globals())
+        if (!GV.isDeclaration() && GV.hasExternalLinkage())
+            GV.setLinkage(GlobalValue::InternalLinkage);
 
     auto &ES = jl_ExecutionEngine->getExecutionSession();
     jl_emitted_output_t emitted =
