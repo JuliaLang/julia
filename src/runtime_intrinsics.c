@@ -587,7 +587,7 @@ jl_value_t *jl_atomic_pointermodify_invoke(jl_value_t *p, jl_value_t *f, jl_valu
     args[0] = expected;
     while (1) {
         args[1] = x;
-        jl_value_t *y = jl_apply_modifyop(f, args, op_target);
+        jl_value_t *y = jl_apply_modifyop(jl_get_pgcstack_inline(), f, args, op_target);
         args[1] = y;
         if (ety == (jl_value_t*)jl_any_type) {
             if (jl_atomic_cmpswap((_Atomic(jl_value_t*)*)pp, &expected, y))

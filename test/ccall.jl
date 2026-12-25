@@ -2605,3 +2605,12 @@ vararg_sret() = @ccall libccalltest.test_va_sret(1.5::Cdouble; 2::Cint)::LargeVa
         @test occursin(r"call void \(ptr, double, \.\.\.\)", ir)
     end
 end
+
+# Packages call these directly, so their signatures must not change
+@noinline ccalled_generic(x, y) = (x, y)
+@noinline ccalled_generic() = :noargs
+let args = Any[1, "two"], mi = Base.method_instance(ccalled_generic, (Int, String))
+    @test ccall(:jl_apply_generic, Any, (Any, Ptr{Any}, UInt32), ccalled_generic, C_NULL, 0) === :noargs
+    @test ccall(:jl_apply_generic, Any, (Any, Ptr{Any}, UInt32), ccalled_generic, args, 2) === (1, "two")
+    @test ccall(:jl_invoke, Any, (Any, Ptr{Any}, UInt32, Any), ccalled_generic, args, 2, mi) === (1, "two")
+end

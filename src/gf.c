@@ -4024,7 +4024,7 @@ static void JL_NORETURN jl_method_error_bare(jl_value_t *f, jl_value_t *args, si
 
 void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_method_error(jl_value_t *f, jl_value_t **args, size_t na, size_t world)
 {
-    jl_value_t *argtup = jl_f_tuple(NULL, args, na - 1);
+    jl_value_t *argtup = jl_f_tuple(jl_get_pgcstack_inline(), NULL, args, na - 1);
     JL_GC_PUSH1(&argtup);
     jl_method_error_bare(f, argtup, world);
     // not reached
@@ -4688,16 +4688,16 @@ jl_code_instance_t *jl_compile_method_internal(jl_method_instance_t *mi, size_t 
     return jl_compile_method_very_internal(mi, world, NULL, NULL, 0, TRIGGER_FOREIGN);
 }
 
-jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
+jl_value_t *jl_fptr_const_return(jl_gcframe_t **pgcstack, jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
     return m->rettype_const;
 }
 
-jl_value_t *jl_fptr_args(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
+jl_value_t *jl_fptr_args(jl_gcframe_t **pgcstack, jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
     jl_fptr_args_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr1);
     assert(invoke && "Forgot to set specptr for jl_fptr_args!");
-    return invoke(f, args, nargs);
+    return invoke(pgcstack, f, args, nargs);
 }
 
 // Out-of-line entry point for `jl_sparam_defined_value`, for reads of runtime
@@ -4709,16 +4709,16 @@ JL_DLLEXPORT jl_value_t *jl_sparam_slot_value(jl_value_t *sp JL_PROPAGATES_ROOT)
     return jl_sparam_defined_value(sp);
 }
 
-jl_value_t *jl_fptr_sparam(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
+jl_value_t *jl_fptr_sparam(jl_gcframe_t **pgcstack, jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
     jl_svec_t *sparams = jl_get_ci_mi(m)->sparam_vals;
     assert(sparams != jl_emptysvec);
     jl_fptr_sparam_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr3);
     assert(invoke && "Forgot to set specptr for jl_fptr_sparam!");
-    return invoke(f, args, nargs, sparams);
+    return invoke(pgcstack, f, args, nargs, sparams);
 }
 
-static jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m) JL_CANSAFEPOINT
+static jl_value_t *jl_fptr_wait_for_compiled(jl_gcframe_t **pgcstack, jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m) JL_CANSAFEPOINT
 {
     jl_callptr_t invoke = jl_atomic_load_acquire(&m->invoke);
     if (invoke == &jl_fptr_wait_for_compiled) {
@@ -4736,7 +4736,7 @@ static jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, u
             jl_gc_sync_total_bytes(last_alloc); // discard allocation count from compilation
         invoke = jl_atomic_load_acquire(&m->invoke);
     }
-    return invoke(f, args, nargs, m);
+    return invoke(pgcstack, f, args, nargs, m);
 }
 
 // test whether codeinst->invoke is usable already without further compilation needed
@@ -5027,7 +5027,7 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
 // Kept out of line so that the frame of every dynamic call (`jl_apply_generic`) stays small
 // `deferred`: if not NULL, the CodeInstance whose trampolines to point at the compiled
 // code before calling it (see jl_invoke_deferred)
-static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
+static NOINLINE jl_value_t *_jl_invoke_compile(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
    enum internal_compilation_triggers cause, jl_code_instance_t *deferred) JL_CANSAFEPOINT
 {
     int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
@@ -5045,26 +5045,33 @@ static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args,
     if (deferred)
         jl_jit_link_deferred_stubs(deferred);
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
-    jl_value_t *res = invoke(F, args, nargs, codeinst);
+    jl_value_t *res = invoke(pgcstack, F, args, nargs, codeinst);
     return verify_type(res);
 }
 
-STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
+STATIC_INLINE jl_value_t *_jl_invoke(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
    enum internal_compilation_triggers cause) JL_CANSAFEPOINT
 {
     jl_code_instance_t *codeinst = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &codeinst);
     if (invoke) {
-        jl_value_t *res = invoke(F, args, nargs, codeinst);
+        jl_value_t *res = invoke(pgcstack, F, args, nargs, codeinst);
         return verify_type(res);
     }
-    return _jl_invoke_compile(F, args, nargs, mfunc, world, cause, NULL);
+    return _jl_invoke_compile(pgcstack, F, args, nargs, mfunc, world, cause, NULL);
 }
 
+JL_DLLEXPORT jl_value_t *jl_invoke_pgcstack(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
+{
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
+    return _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_FOREIGN);
+}
+
+// jl_invoke_pgcstack for external callers. Packages `ccall` this, so keep its signature.
 JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
 {
-    size_t world = jl_current_task->world_age;
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_FOREIGN);
+    jl_task_t *ct = jl_current_task;
+    return _jl_invoke(&ct->gcstack, F, args, nargs, mfunc, ct->world_age, TRIGGER_FOREIGN);
 }
 
 // A call from compiled code to `codeinst`, which had no code when its caller was linked, as
@@ -5072,50 +5079,50 @@ JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t na
 // `add_codeinsts_to_jit!`), so is made through a trampoline (see linkCallTarget). Compiles
 // the callee if it has no code yet, and points the trampolines for calls to it at its code,
 // so that from then on they go straight there.
-JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
+JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
-    size_t world = jl_current_task->world_age;
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
     jl_method_instance_t *mfunc = jl_get_ci_mi(codeinst);
     jl_code_instance_t *compiled = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &compiled);
     if (!invoke)
-        return _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
+        return _jl_invoke_compile(pgcstack, F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
     jl_jit_link_deferred_stubs(codeinst);
-    return verify_type(invoke(F, args, nargs, compiled));
+    return verify_type(invoke(pgcstack, F, args, nargs, compiled));
 }
 
-jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target)
+jl_value_t *jl_invoke_target(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target)
 {
     if (jl_is_method_instance(target))
-        return jl_invoke(F, args, nargs, (jl_method_instance_t*)target);
+        return jl_invoke_pgcstack(pgcstack, F, args, nargs, (jl_method_instance_t*)target);
     assert(jl_is_code_instance(target));
     jl_code_instance_t *codeinst = (jl_code_instance_t*)target;
-    assert(jl_atomic_load_relaxed(&codeinst->min_world) <= jl_current_task->world_age &&
-           jl_current_task->world_age <= jl_atomic_load_relaxed(&codeinst->max_world));
+    assert(jl_atomic_load_relaxed(&codeinst->min_world) <= jl_pgcstack_task(pgcstack)->world_age &&
+           jl_pgcstack_task(pgcstack)->world_age <= jl_atomic_load_relaxed(&codeinst->max_world));
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
     if (!invoke) {
         jl_compile_codeinst(codeinst);
         invoke = jl_atomic_load_acquire(&codeinst->invoke);
     }
     if (invoke)
-        return invoke(F, args, nargs, codeinst);
+        return invoke(pgcstack, F, args, nargs, codeinst);
     if (codeinst->owner != jl_nothing)
         jl_error("Failed to invoke or compile external codeinst");
-    return jl_invoke(F, args, nargs, jl_get_ci_mi(codeinst));
+    return jl_invoke_pgcstack(pgcstack, F, args, nargs, jl_get_ci_mi(codeinst));
 }
 
 // Apply the modify function `op`, using the forwarded op_target from `:invoke_modify` if present
-jl_value_t *jl_apply_modifyop(jl_value_t *op, jl_value_t **args, jl_value_t *op_target)
+jl_value_t *jl_apply_modifyop(jl_gcframe_t **pgcstack, jl_value_t *op, jl_value_t **args, jl_value_t *op_target)
 {
     if (op_target)
-        return jl_invoke_target(op, args, 2, op_target);
-    return jl_apply_generic(op, args, 2);
+        return jl_invoke_target(pgcstack, op, args, 2, op_target);
+    return jl_apply_generic_pgcstack(pgcstack, op, args, 2);
 }
 
-jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
+jl_value_t *jl_invoke_fromdispatch(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
 {
-    size_t world = jl_current_task->world_age;
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
+    return _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
 
 // Used by jl_eval_thunk to invoke top-level thunks.  They will be
@@ -5123,7 +5130,8 @@ jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t na
 // unregistered before we enter invoke, which may never return.
 jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
 {
-    size_t world = jl_current_task->world_age;
+    jl_task_t *ct = jl_current_task;
+    size_t world = ct->world_age;
 
     int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
     int last_errno = errno;
@@ -5143,18 +5151,18 @@ jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, 
 #endif
     errno = last_errno;
 
-    jl_value_t *res = invoke(F, args,  nargs, codeinst);
+    jl_value_t *res = invoke(&ct->gcstack, F, args, nargs, codeinst);
     return verify_type(res);
 }
 
-jl_value_t *jl_invoke_oc(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
+jl_value_t *jl_invoke_oc(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
 {
     jl_opaque_closure_t *oc = (jl_opaque_closure_t*)F;
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     size_t last_age = ct->world_age;
     size_t world = oc->world;
     ct->world_age = world;
-    jl_value_t *ret = _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_NONE);
+    jl_value_t *ret = _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_NONE);
     ct->world_age = last_age;
     return ret;
 }
@@ -5350,24 +5358,32 @@ jl_method_instance_t *jl_apply_lookup(jl_value_t **args, size_t nargs, size_t wo
             jl_int32hash_fast(jl_return_address()), world, 0, NULL);
 }
 
+STATIC_INLINE jl_value_t *_jl_apply_generic(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite) JL_CANSAFEPOINT
+{
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
+    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, NULL);
+    JL_GC_PROMISE_ROOTED(mfunc);
+    return _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+}
+
+JL_DLLEXPORT jl_value_t *jl_apply_generic_pgcstack(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs)
+{
+    return _jl_apply_generic(pgcstack, F, args, nargs, jl_int32hash_fast(jl_return_address()));
+}
+
+// jl_apply_generic_pgcstack for external callers. Packages `ccall` this, so keep its signature.
+// (It doesn't call that function, which would see the same return address for every caller.)
 JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 {
-    size_t world = jl_current_task->world_age;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
-                                                     jl_int32hash_fast(jl_return_address()),
-                                                     world, 1, NULL);
-    JL_GC_PROMISE_ROOTED(mfunc);
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+    jl_task_t *ct = jl_current_task;
+    return _jl_apply_generic(&ct->gcstack, F, args, nargs, jl_int32hash_fast(jl_return_address()));
 }
 
 // jl_apply_generic for the interpreter, whose calls would otherwise all share one return
 // address in the call-site cache
-jl_value_t *jl_apply_generic_site(jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite)
+jl_value_t *jl_apply_generic_site(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite)
 {
-    size_t world = jl_current_task->world_age;
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs, callsite, world, 1, NULL);
-    JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+    return _jl_apply_generic(pgcstack, F, args, nargs, callsite);
 }
 
 // What a call site's cache matches an argument on: its type, or TypeEgal{T} for an argument
@@ -5390,7 +5406,7 @@ STATIC_INLINE int site_key_matches(jl_value_t *k, jl_value_t *a) JL_NOTSAFEPOINT
 // svec(typemap entry, key of F, key of each argument), or NULL. A hit costs a comparison
 // per argument and a world check; on a miss the call is dispatched as usual, and replaces
 // what the site holds when its lookup found a method cache entry.
-jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+jl_value_t *jl_apply_generic_cached(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs,
                                     jl_genericmemory_t *sites, size_t i, uint32_t callsite,
                                     size_t world)
 {
@@ -5410,7 +5426,7 @@ jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t n
             jl_method_instance_t *mfunc = typemap_entry_linfo(entry);
             // owned by its method, not by `site`, which another thread may replace
             JL_GC_PROMISE_ROOTED(mfunc);
-            return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+            return _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
         }
     }
     jl_typemap_entry_t *entry = NULL;
@@ -5435,7 +5451,7 @@ jl_value_t *jl_apply_generic_cached(jl_value_t *F, jl_value_t **args, uint32_t n
         JL_GC_POP();
     }
     JL_GC_PROMISE_ROOTED(mfunc); // as in jl_apply_generic
-    return _jl_invoke(F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
+    return _jl_invoke(pgcstack, F, args, nargs, mfunc, world, TRIGGER_DISPATCH);
 }
 
 // buggy way to lookup a method given a list of arguments
@@ -5509,9 +5525,9 @@ JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup_worlds(jl_value_t *types, jl_value_
 // every definition has its own private method table for this purpose.
 //
 // NOTE: assumes argument type is a subtype of the lookup type.
-jl_value_t *jl_gf_invoke(jl_value_t *types0, jl_value_t *gf, jl_value_t **args, size_t nargs)
+jl_value_t *jl_gf_invoke(jl_gcframe_t **pgcstack, jl_value_t *types0, jl_value_t *gf, jl_value_t **args, size_t nargs)
 {
-    size_t world = jl_current_task->world_age;
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
     jl_value_t *types = NULL;
     JL_GC_PUSH1(&types);
     types = jl_argtype_with_function((jl_value_t*)gf, types0);
@@ -5526,10 +5542,10 @@ jl_value_t *jl_gf_invoke(jl_value_t *types0, jl_value_t *gf, jl_value_t **args, 
     // now we have found the matching definition.
     // next look for or create a specialization of this definition.
     JL_GC_POP();
-    return jl_gf_invoke_by_method(method, gf, args, nargs);
+    return jl_gf_invoke_by_method(pgcstack, method, gf, args, nargs);
 }
 
-jl_value_t *jl_gf_invoke_by_method(jl_method_t *method, jl_value_t *gf, jl_value_t **args, size_t nargs)
+jl_value_t *jl_gf_invoke_by_method(jl_gcframe_t **pgcstack, jl_method_t *method, jl_value_t *gf, jl_value_t **args, size_t nargs)
 {
     jl_method_instance_t *mfunc = NULL;
     jl_typemap_entry_t *tm = NULL;
@@ -5575,8 +5591,8 @@ jl_value_t *jl_gf_invoke_by_method(jl_method_t *method, jl_value_t *gf, jl_value
             record_dispatch_statement(mfunc);
         }
     }
-    size_t world = jl_current_task->world_age;
-    return _jl_invoke(gf, args, nargs - 1, mfunc, world, TRIGGER_INVOKE);
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
+    return _jl_invoke(pgcstack, gf, args, nargs - 1, mfunc, world, TRIGGER_INVOKE);
 }
 
 static jl_sym_t *jl_gf_supertype_name(jl_sym_t *name)

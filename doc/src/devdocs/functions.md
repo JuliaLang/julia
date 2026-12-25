@@ -18,8 +18,10 @@ element. This is because the function itself participates symmetrically in metho
 other arguments. This tuple type is looked up in the global method table. However, the system can
 then cache the results, so these steps can be skipped later for similar lookups.
 
-This dispatch process is performed by `jl_apply_generic`, which takes two arguments: a pointer
-to an array of the values `f`, `x`, and `y`, and the number of values (in this case 3).
+This dispatch process is performed by `jl_apply_generic`, which takes the function `f`, a pointer to
+an array of the values `x` and `y`, and the number of values in that array (in this case 2). Compiled
+code calls `jl_apply_generic_pgcstack` instead, which also takes the GC frame stack of the current
+task, so that it doesn't have to be looked up.
 
 Throughout the system, there are two kinds of APIs that handle functions and argument lists: those
 that accept the function and arguments separately, and those that accept a single argument structure.
@@ -118,7 +120,7 @@ subtype of `Function`. Their purpose is to expose entry points in the run time t
 "jlcall" calling convention:
 
 ```c
-jl_value_t *(jl_value_t*, jl_value_t**, uint32_t)
+jl_value_t *(jl_gcframe_t**, jl_value_t*, jl_value_t**, uint32_t)
 ```
 
 ## Keyword arguments

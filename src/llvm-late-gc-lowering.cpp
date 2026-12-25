@@ -2291,7 +2291,7 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     nframeargs -= 2;
                 else
                     nframeargs -= 1;
-                SmallVector<Value*, 4> ReplacementArgs;
+                SmallVector<Value*, 5> ReplacementArgs;
                 auto arg_it = CI->arg_begin();
                 assert(arg_it != CI->arg_end());
                 Value *new_callee = *(arg_it++);
@@ -2323,6 +2323,10 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     ReplacementArgs.erase(ReplacementArgs.begin());
                     ReplacementArgs.push_back(front);
                 }
+                // Functions compiled by GPUCompiler for targets without a runtime have no pgcstack.
+                // They can't make this call, but that is for GPUCompiler to report.
+                ReplacementArgs.insert(ReplacementArgs.begin(), pgcstack ? pgcstack :
+                    ConstantPointerNull::get(PointerType::getUnqual(CI->getContext())));
                 FunctionType *FTy = callee == call3_func ? JuliaType::get_jlfunc3_ty(CI->getContext()) :
                                     callee == call2_func ? JuliaType::get_jlfunc2_ty(CI->getContext()) :
                                                            JuliaType::get_jlfunc_ty(CI->getContext());
@@ -2408,8 +2412,9 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     builder.CreateAlignedStore(last_gc_state, gc_state, Align(sizeof(void*)))->setOrdering(AtomicOrdering::Release);
                     emit_gc_safepoint(builder, T_size, ptls, tbaa, false);
                 }
-                if (CI->arg_size() == CI->getNumOperands()) {
-                    /* No operand bundle to lower */
+                if (!CI->hasOperandBundles()) {
+                    // No operand bundle to lower. Don't recreate the call, which could be the
+                    // one that `pgcstack` points to.
                     ++it;
                     continue;
                 } else {

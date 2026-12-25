@@ -736,7 +736,7 @@ JL_CALLABLE(jl_f_throw)
 JL_CALLABLE(jl_f_throw_methoderror)
 {
     JL_NARGSV(throw_methoderror, 1);
-    size_t world = jl_get_tls_world_age();
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
     jl_method_error(args[0], &args[1], nargs, world);
     return jl_nothing;
 }
@@ -751,7 +751,7 @@ JL_CALLABLE(jl_f_ifelse)
 JL_CALLABLE(jl_f_current_scope)
 {
     JL_NARGS(current_scope, 0, 0);
-    return jl_current_task->scope;
+    return jl_pgcstack_task(pgcstack)->scope;
 }
 
 JL_CALLABLE(jl_f__new_cancel_source)
@@ -774,7 +774,7 @@ JL_CALLABLE(jl_f__new_cancel_source)
 JL_CALLABLE(jl_f_cancellation_point)
 {
     JL_NARGS(cancellation_point!, 1, 1);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     jl_value_t *src = args[0];
     // A cancellation point is also a GC safepoint (the compiled lowering
     // emits one): keep that for the interpreted/fallback path too, so a
@@ -872,11 +872,11 @@ JL_CALLABLE(jl_f__apply_iterate)
             if (jl_is_tuple(args[1]))
                 return args[1];
             if (jl_is_svec(args[1]))
-                return jl_f_tuple(NULL, jl_svec_data(args[1]), jl_svec_len(args[1]));
+                return jl_f_tuple(pgcstack, NULL, jl_svec_data(args[1]), jl_svec_len(args[1]));
         }
         // optimization for `f(svec...)`
         if (jl_is_svec(args[1]))
-            return jl_apply_generic(f, jl_svec_data(args[1]), jl_svec_len(args[1]));
+            return jl_apply_generic_pgcstack(pgcstack, f, jl_svec_data(args[1]), jl_svec_len(args[1]));
     }
     // estimate how many real arguments we appear to have
     size_t precount = 1;
@@ -1027,7 +1027,7 @@ JL_CALLABLE(jl_f__apply_iterate)
             assert(extra > 0);
             jl_value_t *args[2];
             args[0] = ai;
-            jl_value_t *next = jl_apply_generic(iterate, args, 1);
+            jl_value_t *next = jl_apply_generic_pgcstack(pgcstack, iterate, args, 1);
             while (next != jl_nothing) {
                 roots[stackalloc] = next;
                 jl_value_t *value = jl_get_nth_field_checked(next, 0);
@@ -1042,7 +1042,7 @@ JL_CALLABLE(jl_f__apply_iterate)
                 roots[stackalloc + 1] = NULL;
                 JL_GC_ASSERT_LIVE(state);
                 args[1] = state;
-                next = jl_apply_generic(iterate, args, 2);
+                next = jl_apply_generic_pgcstack(pgcstack, iterate, args, 2);
             }
             roots[stackalloc] = NULL;
             extra -= 1;
@@ -1054,13 +1054,13 @@ JL_CALLABLE(jl_f__apply_iterate)
         ((void**)roots)[-2] = (void*)JL_GC_ENCODE_PUSHARGS(1);
 #endif
     }
-    jl_value_t *result = jl_apply(newargs, n);
+    jl_value_t *result = jl_apply_generic_pgcstack(pgcstack, newargs[0], &newargs[1], n - 1);
     JL_GC_POP();
     return result;
 }
 
 // Every span must be a rooted argument buffer, as for an ordinary call.
-JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ...)
+JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_gcframe_t **pgcstack, jl_value_t *F, size_t nspans, ...)
 {
     va_list ap;
     uint32_t n = 0;
@@ -1091,7 +1091,7 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ..
             newargs[k++] = jl_atomic_load_relaxed((_Atomic(jl_value_t*)*)data + j);
     }
     va_end(ap);
-    jl_value_t *result = jl_apply_generic(F, newargs, n);
+    jl_value_t *result = jl_apply_generic_pgcstack(pgcstack, F, newargs, n);
     JL_GC_POP();
     return result;
 }
@@ -1100,11 +1100,11 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ..
 JL_CALLABLE(jl_f_invokelatest)
 {
     JL_NARGSV(invokelatest, 1);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     size_t last_age = ct->world_age;
     if (!ct->ptls->in_pure_callback)
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *ret = jl_apply(args, nargs);
+    jl_value_t *ret = jl_apply_generic_pgcstack(pgcstack, args[0], &args[1], nargs - 1);
     ct->world_age = last_age;
     return ret;
 }
@@ -1114,7 +1114,7 @@ JL_CALLABLE(jl_f_invokelatest)
 JL_CALLABLE(jl_f_invoke_in_world)
 {
     JL_NARGSV(invoke_in_world, 2);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     size_t last_age = ct->world_age;
     JL_TYPECHK(invoke_in_world, ulong, args[0]);
     size_t world = jl_unbox_ulong(args[0]);
@@ -1123,7 +1123,7 @@ JL_CALLABLE(jl_f_invoke_in_world)
         if (ct->world_age > world)
             ct->world_age = world;
     }
-    jl_value_t *ret = jl_apply(&args[1], nargs - 1);
+    jl_value_t *ret = jl_apply_generic_pgcstack(pgcstack, args[1], &args[2], nargs - 2);
     ct->world_age = last_age;
     return ret;
 }
@@ -1132,7 +1132,7 @@ JL_CALLABLE(jl_f__call_in_world_total)
 {
     JL_NARGSV(_call_in_world_total, 2);
     JL_TYPECHK(_call_in_world_total, ulong, args[0]);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     int last_in = ct->ptls->in_pure_callback;
     jl_value_t *ret = NULL;
     size_t last_age = ct->world_age;
@@ -1142,7 +1142,7 @@ JL_CALLABLE(jl_f__call_in_world_total)
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         if (ct->world_age > world)
             ct->world_age = world;
-        ret = jl_apply(&args[1], nargs - 1);
+        ret = jl_apply_generic_pgcstack(pgcstack, args[1], &args[2], nargs - 2);
         ct->world_age = last_age;
         ct->ptls->in_pure_callback = last_in;
     }
@@ -1155,14 +1155,14 @@ JL_CALLABLE(jl_f__call_in_world_total)
 
 // tuples ---------------------------------------------------------------------
 
-static jl_value_t *arg_tuple(jl_value_t *a1, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
+static jl_value_t *arg_tuple(jl_gcframe_t **pgcstack, jl_value_t *a1, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
     size_t i;
     jl_datatype_t *tt = jl_inst_arg_tuple_type(a1, args, nargs, 0);
     JL_GC_PROMISE_ROOTED(tt); // it is a concrete type
     if (tt->instance != NULL)
         return tt->instance;
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     jl_value_t *jv = jl_gc_alloc(ct->ptls, jl_datatype_size(tt), tt);
     for (i = 0; i < nargs; i++)
         set_nth_field(tt, jv, i, i == 0 ? a1 : args[i - 1], 0);
@@ -1173,7 +1173,7 @@ JL_CALLABLE(jl_f_tuple)
 {
     if (nargs == 0)
         return (jl_value_t*)jl_emptytuple;
-    return arg_tuple(args[0], &args[1], nargs);
+    return arg_tuple(pgcstack, args[0], &args[1], nargs);
 }
 
 JL_CALLABLE(jl_f_svec)
@@ -1264,7 +1264,7 @@ JL_CALLABLE(jl_f_getfield)
     jl_value_t *v = args[0];
     jl_value_t *vt = jl_typeof(v);
     if (vt == (jl_value_t*)jl_module_type)
-        return jl_f_getglobal(NULL, args, 2); // we just ignore the atomic order and boundschecks
+        return jl_f_getglobal(pgcstack, NULL, args, 2); // we just ignore the atomic order and boundschecks
     jl_datatype_t *st = (jl_datatype_t*)vt;
     size_t idx = get_checked_fieldindex("getfield", st, v, args[1], 0);
     int isatomic = jl_field_isatomic(st, idx);
@@ -1633,7 +1633,7 @@ JL_CALLABLE(jl_f_getglobal)
         jl_atomic_error("getglobal: module binding cannot be read non-atomically");
     // Resolve the leaf partition (issuing `getglobal`'s deprecation warning), then read it.
     jl_binding_t *b = jl_get_module_binding(mod, sym, 1);
-    jl_binding_partition_t *bpart = jl_get_binding_leaf_partition_depwarn(b, jl_current_task->world_age);
+    jl_binding_partition_t *bpart = jl_get_binding_leaf_partition_depwarn(b, jl_pgcstack_task(pgcstack)->world_age);
     jl_value_t *v = getglobal_value(bpart, order);
     if (v == NULL)
         jl_undefined_var_error(sym, (jl_value_t*)mod);
@@ -1815,7 +1815,7 @@ JL_CALLABLE(jl_f_getglobal_partition)
     enum jl_memory_order order = jl_get_atomic_order_checked((jl_sym_t*)args[2], 1, 0);
     if (order == jl_memory_order_notatomic)
         jl_atomic_error("getglobal: module binding cannot be read non-atomically");
-    jl_binding_partition_t *bpart = jl_get_leaf_binding_partition(argpart, jl_current_task->world_age, 1);
+    jl_binding_partition_t *bpart = jl_get_leaf_binding_partition(argpart, jl_pgcstack_task(pgcstack)->world_age, 1);
     jl_value_t *v = getglobal_value(bpart, order);
     if (v == NULL) {
         jl_globalref_t *gr = (jl_globalref_t*)args[0];
@@ -1938,7 +1938,7 @@ JL_CALLABLE(jl_f_isdefinedglobal_partition)
     enum jl_memory_order order = jl_get_atomic_order_checked((jl_sym_t*)args[1], 1, 0);
     if (order < jl_memory_order_unordered)
         jl_atomic_error("isdefined: module binding cannot be accessed non-atomically");
-    jl_binding_partition_t *bpart = jl_get_leaf_binding_partition(argpart, jl_current_task->world_age, 0);
+    jl_binding_partition_t *bpart = jl_get_leaf_binding_partition(argpart, jl_pgcstack_task(pgcstack)->world_age, 0);
     int bound = jl_get_binding_partition_boundp(bpart); // seq_cst
     return bound ? jl_true : jl_false;
 }
@@ -2035,7 +2035,7 @@ JL_CALLABLE(jl_f__import)
     JL_TYPECHK(_import, module, args[1]);
     JL_TYPECHK(_import, symbol, args[2]);
     if (nargs == 3) {
-        jl_import_module(jl_current_task, (jl_module_t *)args[0], (jl_module_t *)args[1],
+        jl_import_module(jl_pgcstack_task(pgcstack), (jl_module_t *)args[0], (jl_module_t *)args[1],
                          (jl_sym_t *)args[2]);
     }
     else if (nargs == 4) {
@@ -2172,7 +2172,7 @@ JL_CALLABLE(jl_f_apply_type)
 JL_CALLABLE(jl_f_applicable)
 {
     JL_NARGSV(applicable, 1);
-    size_t world = jl_current_task->world_age;
+    size_t world = jl_pgcstack_task(pgcstack)->world_age;
     return jl_apply_lookup(args, nargs, world) != NULL ? jl_true : jl_false;
 }
 
@@ -2183,8 +2183,8 @@ JL_CALLABLE(jl_f_invoke)
     if (jl_is_method(argtypes)) {
         jl_method_t *m = (jl_method_t*)argtypes;
         if (!jl_tuple1_isa(args[0], &args[2], nargs - 1, (jl_datatype_t*)m->sig))
-            jl_type_error("invoke: argument type error", argtypes, arg_tuple(args[0], &args[2], nargs - 1));
-        return jl_gf_invoke_by_method(m, args[0], &args[2], nargs - 1);
+            jl_type_error("invoke: argument type error", argtypes, arg_tuple(pgcstack, args[0], &args[2], nargs - 1));
+        return jl_gf_invoke_by_method(pgcstack, m, args[0], &args[2], nargs - 1);
     } else if (jl_is_code_instance(argtypes)) {
         jl_code_instance_t *codeinst = (jl_code_instance_t*)args[1];
         jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
@@ -2193,16 +2193,16 @@ JL_CALLABLE(jl_f_invoke)
         if (jl_is_abioverride(codeinst->def)) {
             jl_datatype_t *abi = (jl_datatype_t*)((jl_abi_override_t*)(codeinst->def))->abi;
             if (!jl_tuple1_isa(args[0], &args[2], nargs - 1, abi)) {
-                jl_type_error("invoke: argument type error (ABI overwrite)", (jl_value_t*)abi, arg_tuple(args[0], &args[2], nargs - 1));
+                jl_type_error("invoke: argument type error (ABI overwrite)", (jl_value_t*)abi, arg_tuple(pgcstack, args[0], &args[2], nargs - 1));
             }
         } else {
             if (!jl_tuple1_isa(args[0], &args[2], nargs - 1, (jl_datatype_t*)mi->specTypes) ||
                 (jl_is_method(mi->def.value) && !jl_tuple1_isa(args[0], &args[2], nargs - 1, (jl_datatype_t*)mi->def.method->sig))) {
-                jl_type_error("invoke: argument type error", mi->specTypes, arg_tuple(args[0], &args[2], nargs - 1));
+                jl_type_error("invoke: argument type error", mi->specTypes, arg_tuple(pgcstack, args[0], &args[2], nargs - 1));
             }
         }
-        if (jl_atomic_load_relaxed(&codeinst->min_world) > jl_current_task->world_age ||
-            jl_current_task->world_age > jl_atomic_load_relaxed(&codeinst->max_world)) {
+        if (jl_atomic_load_relaxed(&codeinst->min_world) > jl_pgcstack_task(pgcstack)->world_age ||
+            jl_pgcstack_task(pgcstack)->world_age > jl_atomic_load_relaxed(&codeinst->max_world)) {
             jl_error("invoke: CodeInstance not valid for this world");
         }
         if (!invoke) {
@@ -2210,19 +2210,19 @@ JL_CALLABLE(jl_f_invoke)
             invoke = jl_atomic_load_acquire(&codeinst->invoke);
         }
         if (invoke) {
-            return invoke(args[0], &args[2], nargs - 2, codeinst);
+            return invoke(pgcstack, args[0], &args[2], nargs - 2, codeinst);
         } else {
             if (codeinst->owner != jl_nothing) {
                 jl_error("Failed to invoke or compile external codeinst");
             }
-            return jl_invoke(args[0], &args[2], nargs - 2, mi);
+            return jl_invoke_pgcstack(pgcstack, args[0], &args[2], nargs - 2, mi);
         }
     }
     if (!jl_is_tuple_type(jl_unwrap_unionall(argtypes)))
         jl_type_error("invoke", (jl_value_t*)jl_anytuple_type_type, argtypes);
     if (!jl_tuple_isa(&args[2], nargs - 2, (jl_datatype_t*)argtypes))
-        jl_type_error("invoke: argument type error", argtypes, jl_f_tuple(NULL, &args[2], nargs - 2));
-    return jl_gf_invoke(argtypes, args[0], &args[2], nargs - 1);
+        jl_type_error("invoke: argument type error", argtypes, jl_f_tuple(pgcstack, NULL, &args[2], nargs - 2));
+    return jl_gf_invoke(pgcstack, argtypes, args[0], &args[2], nargs - 1);
 }
 
 // Expr constructor for internal use ------------------------------------------
@@ -2242,7 +2242,7 @@ jl_expr_t *jl_exprn(jl_sym_t *head, size_t n)
 
 JL_CALLABLE(jl_f__expr)
 {
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     JL_NARGSV(Expr, 1);
     JL_TYPECHK(Expr, symbol, args[0]);
     jl_array_t *ar = jl_alloc_vec_any(nargs-1);
@@ -2397,7 +2397,7 @@ JL_CALLABLE(jl_f_memoryrefget)
 // same as memoryrefget, but codegen tags the load with the current aliasscope (see Base.Experimental.Const)
 JL_CALLABLE(jl_f_const_memoryrefget)
 {
-    return jl_f_memoryrefget(F, args, nargs);
+    return jl_f_memoryrefget(pgcstack, F, args, nargs);
 }
 
 static char *unsafe_memoryref_ptr(jl_genericmemoryref_t *ref, intptr_t offset,
@@ -2751,7 +2751,7 @@ JL_CALLABLE(jl_f_finalizer)
 {
     // NOTE the compiler may temporarily insert additional argument for the later inlining pass
     JL_NARGS(finalizer, 2, 4);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     jl_gc_add_finalizer_(ct->ptls, args[1], args[0]);
     return jl_nothing;
 }
@@ -2961,6 +2961,7 @@ JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, 
         if (jl_svecref(field_is_box, i) != jl_true && (nospec == NULL || jl_svecref(nospec, i) != jl_true))
             np++;
     }
+    jl_gcframe_t **pgcstack = jl_get_pgcstack_inline();
     jl_value_t **args; // the arguments of the type definition builtins, then the type
     JL_GC_PUSHARGS(args, 8);
     jl_svec_t *params = jl_alloc_svec(np);
@@ -3002,17 +3003,17 @@ JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, 
     args[4] = (jl_value_t*)jl_emptysvec;
     args[5] = jl_false;
     args[6] = jl_box_long(nf);
-    jl_value_t *ty = jl_f__structtype(NULL, args, 7);
+    jl_value_t *ty = jl_f__structtype(pgcstack, NULL, args, 7);
     args[6] = ty;
     // _setsuper!(ty, Function)
     args[4] = ty;
     args[5] = (jl_value_t*)jl_function_type;
-    jl_f__setsuper(NULL, &args[4], 2);
+    jl_f__setsuper(pgcstack, NULL, &args[4], 2);
     // declare_const(mod, name, ty)
     args[2] = ty;
-    jl_f_declare_const(NULL, args, 3);
+    jl_f_declare_const(pgcstack, NULL, args, 3);
     // _typebody!(ty, field types)
-    jl_f__typebody(NULL, &args[6], 2);
+    jl_f__typebody(pgcstack, NULL, &args[6], 2);
     JL_GC_POP();
     return ty;
 }
@@ -3130,7 +3131,7 @@ JL_CALLABLE(jl_f_intrinsic_call)
 }
 
 // Call the modify builtin `F` with the `op_target` encoded in `:invoke_modify` passed along.
-jl_value_t *jl_invoke_modify(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *op_target)
+jl_value_t *jl_invoke_modify(jl_gcframe_t **pgcstack, jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *op_target)
 {
     if (F == BUILTIN(modifyfield))
         return modifyfield_invoke(args, nargs, op_target);

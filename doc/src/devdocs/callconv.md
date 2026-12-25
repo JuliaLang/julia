@@ -27,8 +27,10 @@ instead of an LLVM array.
 ## JL Call Convention
 
 The JL Call convention is for builtins and generic dispatch. Hand-written functions using this
-convention are declared via the macro `JL_CALLABLE`. The convention uses exactly 3 parameters:
+convention are declared via the macro `JL_CALLABLE`. The convention uses exactly 4 parameters:
 
+  * `pgcstack` - pointer to the GC frame stack of the current task (`&ct->gcstack`), so that the
+    callee does not have to load it from thread-local storage
   * `F`  - Julia representation of function that is being applied
   * `args` - pointer to array of pointers to boxes
   * `nargs` - length of the array

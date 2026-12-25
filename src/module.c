@@ -2391,7 +2391,7 @@ JL_DLLEXPORT jl_value_t *jl_checked_modify(jl_binding_t *b, jl_binding_partition
     args[0] = r;
     while (1) {
         args[1] = rhs;
-        jl_value_t *y = jl_apply_modifyop(op, args, op_target);
+        jl_value_t *y = jl_apply_modifyop(jl_get_pgcstack_inline(), op, args, op_target);
         args[1] = y;
         ty = jl_check_binding_assign_value(b, cur_bpart, mod, var, y, "modifyglobal!");
         jl_gc_wb(b, (void*)&b->value, y);

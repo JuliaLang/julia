@@ -680,7 +680,8 @@ static AttributeList get_func_attrs(LLVMContext &C)
     return AttributeList::get(C,
             AttributeSet(),
             Attributes(C, {Attribute::NonNull}),
-            {AttributeSet(),
+            {Attributes(C, {Attribute::NonNull}, {Attribute::get(C, "gcstack")}), // pgcstack
+             AttributeSet(), // function
              Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)})});
 }
 
@@ -818,7 +819,7 @@ static const auto jladoptthread_func = new JuliaFunction<>{
 // Symbols are not gc-tracked, but we'll treat them as callee rooted anyway,
 // because they may come from a gc-rooted location
 static const auto jlnew_func = new JuliaFunction<>{
-    XSTR(jl_new_structv),
+    XSTR(jl_new_structv_jlcall),
     get_func_sig,
     get_func_attrs,
 };
@@ -1043,21 +1044,21 @@ static const auto jlcopyast_func = new JuliaFunction<>{
             {}); },
 };
 static const auto jlapplygeneric_func = new JuliaFunction<>{
-    XSTR(jl_apply_generic),
+    XSTR(jl_apply_generic_pgcstack),
     get_func_sig,
     get_func_attrs,
 };
 static const auto jlapplygenericspans_func = new JuliaFunction<TypeFnContextAndSizeT>{
     XSTR(jl_apply_generic_spans),
     [](LLVMContext &C, Type *T_size) { return FunctionType::get(PointerType::get(C, AddressSpace::Tracked),
-            {PointerType::get(C, AddressSpace::Tracked), T_size}, true); },
+            {getPointerTy(C), PointerType::get(C, AddressSpace::Tracked), T_size}, true); },
     [](LLVMContext &C) { return AttributeList::get(C,
             AttributeSet(),
             Attributes(C, {Attribute::NonNull}),
             {}); },
 };
 static const auto jlinvoke_func = new JuliaFunction<>{
-    XSTR(jl_invoke),
+    XSTR(jl_invoke_pgcstack),
     get_func2_sig,
     get_func_attrs,
 };
@@ -1692,7 +1693,7 @@ static const auto gc_loaded_func = new JuliaFunction<>{
 //
 // In late lowering the call will then be rewritten as
 //
-//   ptr %fptr(ptr %f, ptr args, i64 nargs)
+//   ptr %fptr(ptr %pgcstack, ptr %f, ptr args, i32 nargs)
 //
 // with all the spelled out args appropriately moved into the argument stack buffer.
 // By representing it this way rather than allocating the stack buffer earlier, we
@@ -3391,19 +3392,21 @@ std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &conte
 
 static void jl_name_jlfunc_args(jl_codegen_output_t &out, Function *F) JL_NOTSAFEPOINT
 {
-    assert(F->arg_size() == 3);
-    F->getArg(0)->setName("function::Core.Function");
-    F->getArg(1)->setName("args::Any[]");
-    F->getArg(2)->setName("nargs::UInt32");
+    assert(F->arg_size() == 4);
+    F->getArg(0)->setName("pgcstack_arg");
+    F->getArg(1)->setName("function::Core.Function");
+    F->getArg(2)->setName("args::Any[]");
+    F->getArg(3)->setName("nargs::UInt32");
 }
 
 static void jl_name_jlfuncparams_args(jl_codegen_output_t &out, Function *F) JL_NOTSAFEPOINT
 {
-    assert(F->arg_size() == 4);
-    F->getArg(0)->setName("function::Core.Function");
-    F->getArg(1)->setName("args::Any[]");
-    F->getArg(2)->setName("nargs::UInt32");
-    F->getArg(3)->setName("sparams::Any");
+    assert(F->arg_size() == 5);
+    F->getArg(0)->setName("pgcstack_arg");
+    F->getArg(1)->setName("function::Core.Function");
+    F->getArg(2)->setName("args::Any[]");
+    F->getArg(3)->setName("nargs::UInt32");
+    F->getArg(4)->setName("sparams::Any");
 }
 
 void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFEPOINT
@@ -5034,10 +5037,10 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
 #ifdef _P64
                 len = ctx.builder.CreateTrunc(len, getInt32Ty(ctx.builder.getContext()));
 #endif
-                r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, data[0], len }, bundles);
+                r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { ctx.pgcstack, theF, data[0], len }, bundles);
             }
             else {
-                SmallVector<Value*, 8> args{theF, ConstantInt::get(ctx.types().T_size, nspans)};
+                SmallVector<Value*, 8> args{ctx.pgcstack, theF, ConstantInt::get(ctx.types().T_size, nspans)};
                 for (size_t i = 0; i < nspans; i++) {
                     args.push_back(data[i]);
                     args.push_back(lens[i]);
@@ -5045,7 +5048,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                 CallInst *call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
                 LLVMContext &C = ctx.builder.getContext();
                 for (size_t i = 0; i < nspans; i++)
-                    call->setAttributes(call->getAttributes().addParamAttributes(C, 2 + 2 * i,
+                    call->setAttributes(call->getAttributes().addParamAttributes(C, 3 + 2 * i,
                         AttrBuilder(C, Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}))));
                 r = call;
             }
@@ -5066,7 +5069,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         //       // invokelatest has no world argument and always uses world_counter
         //       ct->world_age = world < world_counter ? world : world_counter;
         //   }
-        //   ret = jl_apply_generic(args[i], &args[i+1], nargs - i - 1);
+        //   ret = jl_apply_generic_pgcstack(pgcstack, args[i], &args[i+1], nargs - i - 1);
         //   ct->world_age = last_age;
         // If the applied call throws, the world age is restored by
         // jl_eh_restore_state at the enclosing catch, as for the builtins.
@@ -8229,8 +8232,8 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
         theFarg = literal_pointer_val(ctx, (jl_value_t*)mi);
     }
     theFarg = track_pjlvalue(ctx, theFarg);
-    auto args = f->arg_begin();
-    CallInst *r = ctx.builder.CreateCall(FunctionCallee(jlinvoke_func->_type(out.get_context()), theFunc), { &*args, &*++args, &*++args, theFarg });
+    CallInst *r = ctx.builder.CreateCall(FunctionCallee(jlinvoke_func->_type(out.get_context()), theFunc),
+            { f->getArg(0), f->getArg(1), f->getArg(2), f->getArg(3), theFarg });
     r->setAttributes(jlinvoke_func->_attrs(out.get_context()));
     ctx.builder.CreateRet(r);
     return f;
@@ -8446,12 +8449,14 @@ static void emit_fptr1_wrapper(Module *M, StringRef gf_thunk_name, Value *target
 {
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, gf_thunk_name, M);
     jl_init_jlfunc(w, out);
+    jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
     w->addFnAttr(Attribute::NoInline);
 
     jl_codectx_t ctx(out);
     ctx.f = w;
+    ctx.pgcstack = w->getArg(0);
     ctx.rettype = declrt;
 
     BasicBlock *b0 = BasicBlock::Create(ctx.builder.getContext(), "top", w);
@@ -8463,9 +8468,9 @@ static void emit_fptr1_wrapper(Module *M, StringRef gf_thunk_name, Value *target
     jl_cgval_t gf_retval;
     if (target) {
         FunctionCallee theFunc(w->getFunctionType(), target);
-        auto args = w->arg_begin();
-        CallInst *r = ctx.builder.CreateCall(theFunc, { &*args, &*++args, &*++args }); // cf emit_tojlinvoke
-        assert(++args == w->arg_end());
+        assert(w->arg_size() == 4);
+        CallInst *r = ctx.builder.CreateCall(theFunc,
+                { w->getArg(0), w->getArg(1), w->getArg(2), w->getArg(3) }); // cf emit_tojlinvoke
         r->setAttributes(w->getAttributes());
         gf_retval = mark_julia_type(ctx, r, true, jlrettype);
     }
@@ -8474,6 +8479,10 @@ static void emit_fptr1_wrapper(Module *M, StringRef gf_thunk_name, Value *target
     if (jlrettype != declrt)
         emit_typecheck(ctx, gf_retval, declrt, "cfunction");
     ctx.builder.CreateRet(boxed(ctx, gf_retval));
+    if (ctx.topalloca->use_empty()) {
+        ctx.topalloca->eraseFromParent();
+        ctx.topalloca = nullptr;
+    }
 }
 
 static void emit_specsig_to_specsig(
@@ -9201,6 +9210,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     w->addFnAttr(Attribute::OptimizeNone);
     w->addFnAttr(Attribute::NoInline);
     Function::arg_iterator AI = w->arg_begin();
+    Value *pgcstackArg = &*AI++;
     Value *funcArg = &*AI++;
     Value *argArray = &*AI++;
     Value *argCount = &*AI++; (void)argCount; // unused
@@ -9209,6 +9219,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
 
     jl_codectx_t ctx(out);
     ctx.f = w;
+    ctx.pgcstack = pgcstackArg;
     ctx.linfo = lam;
     ctx.rettype = jlretty;
 
@@ -10009,6 +10020,7 @@ static jl_llvm_functions_t
     Value *fArg=NULL, *argArray=NULL, *pargArray=NULL, *argCount=NULL;
     if (!specsig) {
         Function::arg_iterator AI = f->arg_begin();
+        ++AI; // pgcstack, see step 6a
         fArg = &*AI++;
         argArray = &*AI++;
         pargArray = ctx.builder.CreateAlloca(argArray->getType());
@@ -10057,7 +10069,8 @@ static jl_llvm_functions_t
         param.addAlignmentAttr(Align(sizeof(jl_value_t*)));
         attrs[Arg->getArgNo()] = AttributeSet::get(Arg->getContext(), param); // function declaration attributes
     }
-    if (specsig && JL_FEAT_TEST(ctx, gcstack_arg)) {
+    // the jlcall ABIs always have a pgcstack argument, a specsig only with gcstack_arg
+    if (!specsig || JL_FEAT_TEST(ctx, gcstack_arg)) {
         Argument *Arg = &*AI;
         ctx.pgcstack = Arg;
         ++AI;
@@ -10384,11 +10397,12 @@ static jl_llvm_functions_t
             }
         }
         else {
-            // restarg = jl_f_tuple(NULL, &args[nreq], nargs - nreq)
+            // restarg = jl_f_tuple(pgcstack, NULL, &args[nreq], nargs - nreq)
             Function *F = prepare_call(jltuple_func);
             restTuple =
                 ctx.builder.CreateCall(F,
-                        { Constant::getNullValue(ctx.types().T_prjlvalue),
+                        { ctx.pgcstack,
+                          Constant::getNullValue(ctx.types().T_prjlvalue),
                           emit_ptrgep(ctx, argArray, (nreq - 1) * sizeof(jl_value_t*)),
                           ctx.builder.CreateSub(argCount, ctx.builder.getInt32(nreq - 1)) });
             restTuple->setAttributes(F->getAttributes());
@@ -11582,7 +11596,7 @@ static void init_jit_functions(void)
     add_named_global(jlboundserror_func, &jl_bounds_error_int);
     add_named_global(jlvboundserror_func, &jl_bounds_error_tuple_int);
     add_named_global(jluboundserror_func, &jl_bounds_error_unboxed_int);
-    add_named_global(jlnew_func, &jl_new_structv);
+    add_named_global(jlnew_func, &jl_new_structv_jlcall);
     add_named_global(jlsplatnew_func, &jl_new_structt);
     add_named_global(setjmp_func, &jl_setjmp_f);
     add_named_global(memcmp_func, &memcmp);
@@ -11593,8 +11607,8 @@ static void init_jit_functions(void)
     add_named_global(jlboundp_func, &jl_boundp);
     for (int i = 0; i < jl_n_builtins; i++)
         add_named_global(jl_builtin_f_names[i], jl_builtin_f_addrs[i]);
-    add_named_global(jlapplygeneric_func, &jl_apply_generic);
-    add_named_global(jlinvoke_func, &jl_invoke);
+    add_named_global(jlapplygeneric_func, &jl_apply_generic_pgcstack);
+    add_named_global(jlinvoke_func, &jl_invoke_pgcstack);
     add_named_global(jlinvokemodify_func, &jl_invoke_modify);
     add_named_global(jlinvoketarget_func, &jl_invoke_target);
     add_named_global(jltopeval_func, &jl_toplevel_eval);

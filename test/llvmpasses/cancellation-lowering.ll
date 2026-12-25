@@ -13,7 +13,7 @@ declare void @some_safe_call()
 declare ptr @julia.gc_alloc_obj(ptr, i64, ptr)
 declare ptr @julia.gc_alloc_memory(ptr, i64, ptr, i64, i1)
 declare ptr @ijl_box_int64(i64)
-declare ptr @ijl_apply_generic(ptr, ptr, i32)
+declare ptr @jl_apply_generic_pgcstack(ptr, ptr, ptr, i32)
 declare i32 @tail_target(ptr)
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
 
@@ -232,10 +232,10 @@ entry:
 ; CHECK-NEXT: store atomic volatile ptr %cancel_ucontext, ptr %reset_ctx_ptr release
 ; CHECK: store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic
 ; CHECK-NEXT: fence syncscope("singlethread") seq_cst
-; CHECK-NEXT: %r = call ptr @ijl_apply_generic
+; CHECK-NEXT: %r = call ptr @jl_apply_generic_pgcstack
   %pgcstack = call ptr @julia.get_pgcstack()
   %result = call i32 @julia.cancellation_point()
-  %r = call ptr @ijl_apply_generic(ptr %x, ptr null, i32 0), !julia.reset_safe !0
+  %r = call ptr @jl_apply_generic_pgcstack(ptr %pgcstack, ptr %x, ptr null, i32 0), !julia.reset_safe !0
   ret void
 }
 

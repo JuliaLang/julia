@@ -540,3 +540,16 @@ end
     @test_throws ErrorException oc_freetv_va_unused()
     @test_throws ErrorException oc_freetv_ub_used()
 end
+
+# An unbounded Vararg gives the closure's code the jlcall ABI. It must still find its captures
+# and world.
+let mk(y) = @opaque Tuple{Vararg{Int}}->_ (x...)->(x, y)
+    @test mk("captured")(1, 2, 3) === ((1, 2, 3), "captured")
+end
+oc_vararg_world() = 1
+let oc = @opaque Tuple{Vararg{Int}}->_ (x...)->Base.inferencebarrier(oc_vararg_world)()
+    @test oc(1) === 1
+    @eval oc_vararg_world() = 2
+    @test oc(1) === 1
+    @test invokelatest(oc_vararg_world) === 2
+end
