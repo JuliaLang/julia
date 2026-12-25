@@ -2715,15 +2715,17 @@ function cfg_simplify!(ir::IRCode)
                         if val.id in old_bb_stmts
                             return val.id <= i
                         end
-                        return 0 < bb_rename_pred[phi.edges[branch]] < idx
+                        edge = phi.edges[branch]
+                        return edge != 0 && 0 < bb_rename_pred[edge] < idx
                     end
                     edges = Int32[]
                     values = Any[]
                     sizehint!(edges, length(phi.edges)); sizehint!(values, length(phi.values))
                     for old_index in 1:length(phi.edges)
                         old_edge = phi.edges[old_index]
-                        new_edge = bb_rename_pred[old_edge]
-                        if new_edge > 0
+                        # Edge 0 is the entry of the function, if its first block is the head of a loop
+                        new_edge = old_edge == 0 ? 0 : bb_rename_pred[old_edge]
+                        if new_edge > 0 || old_edge == 0
                             push!(edges, new_edge)
                             if isassigned(phi.values, old_index)
                                 val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)

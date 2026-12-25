@@ -944,6 +944,27 @@ let # Test that CFG simplify doesn't try to merge every block in a loop into
     @test length(ir.cfg.blocks) == 1
 end
 
+# A phi node keeps its edge from the entry of the function (0), if the first block is the head of a loop
+let code = Any[
+        # block 1
+        Core.PhiNode(Int32[0, 4], Any[false, true]),
+        Core.GotoIfNot(Core.SSAValue(1), 4),
+        # block 2
+        Core.ReturnNode(Core.SSAValue(1)),
+        # block 3
+        Core.GotoNode(1),
+    ]
+    for pass in (Compiler.cfg_simplify!, ir -> Compiler.compact!(ir, true), ir -> Compiler.adce_pass!(ir)[1])
+        ir = make_ircode(copy(code); verify=false)
+        ir.stmts[1][:stmt] = Core.PhiNode(Int32[0, 3], Any[false, true]) # `inflate_ir` makes the entry block 1
+        Compiler.verify_ir(ir)
+        ir = pass(ir)
+        Compiler.verify_ir(ir)
+        phi = ir.stmts[1][:stmt]::Core.PhiNode
+        @test phi.edges == Int32[0, 3] && phi.values == Any[false, true]
+    end
+end
+
 # `cfg_simplify!` shouldn't error in a presence of `try/catch` block
 let ir = Base.code_ircode(; optimize_until="CC: SLOT2REG") do
         v = try
