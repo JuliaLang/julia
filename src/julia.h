@@ -791,6 +791,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_datatype_t {
     uint16_t ismutationfree:1; // whether any mutable memory is reachable through this type (in the type or via fields)
     uint16_t isidentityfree:1; // whether this type or any object reachable through its fields has non-content-based identity
     uint16_t smalltag:6; // whether this type has a small-tag optimization
+    _Atomic(uint8_t) dispatch_hint; // (hint) for calls with a callee of this type: DISPATCH_HINT_* in julia_internal.h
 } jl_datatype_t;
 
 typedef struct JL_GC_TRACKED_TYPE _jl_vararg_t {
@@ -1055,6 +1056,7 @@ struct JL_GC_TRACKED_TYPE _jl_typemap_entry_t {
     int8_t isleafsig; // isleaftype(sig) & !any(isType, sig) : unsorted and very fast
     int8_t issimplesig; // !isa(sig, UnionAll) : sorted and fast, abstract slots are tested last
     int8_t va; // isVararg(sig)
+    int8_t isegalsig; // every slot (and an unbound `Vararg`'s element) a leaf type or a `TypeEgal{T}` : matched by `===` alone
 };
 
 // one level in a TypeMap tree (each level splits on a type at a given offset)
