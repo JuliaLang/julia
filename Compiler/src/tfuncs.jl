@@ -3934,6 +3934,44 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
     return CallMeta(rt, Union{}, EFFECTS_TOTAL, info)
 end
 
+# `Core._which(tt)`: the method that `tt` dispatches to, with the same edge as `Core._hasmethod`
+function _which_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv::AbsIntState)
+    if length(argtypes) != 2 || isvarargtype(argtypes[2])
+        return CallMeta(Any, Any, Effects(), NoCallInfo())
+    end
+    rt = Union{Method,Nothing}
+    (types, isexact, _, _) = instanceof_tfunc(argtype_by_index(argtypes, 2), false)
+    unwrapped = unwrap_unionall(types)
+    if types === Bottom || !(unwrapped isa DataType) || unwrapped.name !== Tuple.name
+        return CallMeta(rt, Any, Effects(), NoCallInfo())
+    end
+    if !isexact
+        # The signature is only known to be a subtype of `types`. If a single method matches
+        # and covers all of `types`, every such signature dispatches to that method.
+        matches = findall(types, method_table(interp); limit=1)
+        if matches === nothing || length(matches) != 1 || matches.ambig ||
+                !(matches[1]::MethodMatch).fully_covers
+            return CallMeta(rt, Any, Effects(), NoCallInfo())
+        end
+        update_valid_age!(sv, get_inference_world(interp), matches.valid_worlds)
+        info = VirtualMethodMatchInfo(MethodMatchInfo(matches, Core.methodtable, types, true))
+        return CallMeta(Const((matches[1]::MethodMatch).method), Union{}, EFFECTS_TOTAL, info)
+    end
+    match, valid_worlds = findsup(types, method_table(interp))
+    update_valid_age!(sv, get_inference_world(interp), valid_worlds)
+    if match === nothing
+        rt = Const(nothing)
+        vresults = MethodLookupResult(Any[], valid_worlds, true)
+        mt = Core.methodtable
+        vinfo = MethodMatchInfo(vresults, mt, types, false) # XXX: this should actually be an info with invoke-type edge
+    else
+        rt = Const(match.method)
+        vinfo = InvokeCallInfo(nothing, match, nothing, types)
+    end
+    info = VirtualMethodMatchInfo(vinfo)
+    return CallMeta(rt, Union{}, EFFECTS_TOTAL, info)
+end
+
 # N.B.: typename maps type equivalence classes to a single value
 function typename_static(@nospecialize(t))
     t isa Const && return _typename(t.val)

@@ -3171,6 +3171,10 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             return _hasmethod_tfunc(interp, argtypes, sv)
         end
+    elseif f === Core._which
+        return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            return _which_tfunc(interp, argtypes, sv)
+        end
     end
     return call
 end

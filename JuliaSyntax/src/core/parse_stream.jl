@@ -184,6 +184,8 @@ function Base.getproperty(rgn::RawGreenNode, name::Symbol)
     end
     getfield(rgn, name)
 end
+Base.hasproperty(rgn::RawGreenNode, name::Symbol) =
+    name === :node_span || name === :orig_kind || hasfield(typeof(rgn), name)
 
 head(range::RawGreenNode) = range.head
 

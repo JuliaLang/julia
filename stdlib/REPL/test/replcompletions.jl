@@ -356,7 +356,7 @@ end
 # issue 46800: (3,2).<TAB> errors in the REPL
 let
     c, r = test_complete("(3,2).")
-    @test isempty(c)
+    @test c isa Vector
 end
 
 # inexistent completion inside a string
@@ -368,7 +368,7 @@ end
 # issue 55856: copy(A').<TAB> errors in the REPL
 let
     c, r = test_complete("copy(A').")
-    @test isempty(c)
+    @test c isa Vector
 end
 
 # test latex symbol completions
@@ -1683,9 +1683,10 @@ let s = "fals"
 end
 
 # Don't crash when attempting to complete a tuple, #15329
+# (a tuple has no named fields, so this lists the functions written for tuples)
 let s = "CompletionFoo.tuple."
     c, r, res = test_complete(s)
-    @test isempty(c)
+    @test c isa Vector
 end
 
 @testset "sub/superscripts" begin
@@ -2415,14 +2416,14 @@ end
 # Test completion of non-Expr literals
 let s = "\"abc\"."
     c, r = test_complete(s)
-    # (no completion, but shouldn't error)
-    @test isempty(c)
+    # (no properties, so the functions written for strings; shouldn't error)
+    @test "uppercase" in c
 end
 
 let s = "`abc`.e"
     c, r = test_complete(s)
-    # (completions for the fields of `Cmd`)
-    @test c == Any["env", "exec"]
+    # (completions for the fields of `Cmd`, and for the functions that `cmd.f()` can call)
+    @test c == Any["eachline", "env", "exec"]
 end
 
 # suppress false positive field completions (when `getproperty`/`propertynames` is overloaded)
@@ -2661,7 +2662,7 @@ Base.propertynames(::Issue53126) = error("this should not be called")
 let s = "Issue53126()."
     c, r, res = test_complete_context(s)
     @test res
-    @test isempty(c)
+    @test c == ["propertynames"] # the one function written for this type
 end
 
 # complete explicitly `using`ed names
@@ -3056,4 +3057,135 @@ end
 let s = "(@ccall strlen(\"foo\"::Cstring)::Csize_t).|"
     _, _, res  = test_complete_pos(s)
     @test res
+end
+
+# Completion of `x.f(args...)` calls of the function `f(x, args...)`
+@eval Main.CompletionFoo begin
+    struct UFCSPoint
+        xcoord::Int
+    end
+    ufcs_norm(p::UFCSPoint) = abs(p.xcoord)
+    ufcs_either() = rand(Bool) ? [1] : [1.0]
+    ufcs_scale(p::UFCSPoint, k::Int) = p.xcoord * k
+    ufcs_scale(p::UFCSPoint, k::Float64) = p.xcoord * k
+    ufcs_each(f, p::UFCSPoint) = f(p.xcoord)
+    ufcs_anything(p) = p
+    const ufcs_point = UFCSPoint(1)
+    # every name is a property of a type that overloads `getproperty` alone
+    struct UFCSSloppy end
+    Base.getproperty(::UFCSSloppy, name::Symbol) = name
+    ufcs_sloppy(::UFCSSloppy) = 1
+    const ufcs_sloppy_value = UFCSSloppy()
+end
+let s = "ufcs_point.uf"
+    c, r = test_complete_foo(s)
+    @test "ufcs_norm" in c
+    @test "ufcs_scale" in c
+    @test !("ufcs_anything" in c) # accepts anything: not for a short prefix
+    @test !("ufcs_each" in c)     # not written for a point as its first argument
+    @test !("ufcs_point" in c)
+end
+let s = "ufcs_point.ufcs_"
+    c, r = test_complete_foo(s)
+    @test "ufcs_norm" in c && "ufcs_scale" in c && "ufcs_anything" in c
+    @test !("ufcs_point" in c)
+end
+let s = "ufcs_point.x"
+    c, r = test_complete_foo(s)
+    @test c == ["xcoord"]
+end
+let s = "ufcs_point."
+    c, r = test_complete_foo(s)
+    @test c == ["xcoord"]
+end
+let s = "ufcs_sloppy_value.ufcs_"
+    c, r = test_complete_foo(s)
+    @test isempty(c)
+end
+let s = "Main.CompletionFoo.ufcs_point.ufcs_sc"
+    c, r = test_complete(s)
+    @test isempty(c) # `ufcs_scale` is not a global of `Main`
+end
+let s = "ufcs_point.ufcs_scale("
+    c, r = test_complete_foo(s)
+    @test length(c) == 2
+    @test all(startswith("ufcs_scale(p::$(Main.CompletionFoo.UFCSPoint), k::"), c)
+end
+let s = "ufcs_point.ufcs_scale(1.0,"
+    c, r = test_complete_foo(s)
+    @test length(c) == 1
+    @test occursin("k::Float64", only(c))
+end
+let s = "ufcs_point.ufcs_norm("
+    c, r = test_complete_foo(s)
+    @test length(c) == 1
+    @test startswith(only(c), "ufcs_norm(p::")
+end
+let s = "ufcs_point.ufcs_each(|) do v; v end"
+    c, r = test_complete_context_pos(s, Main.CompletionFoo)
+    @test length(c) == 1
+    @test startswith(only(c), "ufcs_each(f, p::")
+end
+# The receiver is matched against the argument it becomes: the second one of `map`
+let s = "[1, 2, 3].map("
+    c, r = test_complete(s)
+    @test !isempty(c) && length(c) <= 3
+    @test any(startswith("map(f, A::AbstractArray)"), c)
+    @test !any(contains("Tuple"), c)
+end
+let s = "(1, 2).map("
+    c, r = test_complete(s)
+    @test !any(contains("AbstractArray"), c)
+    @test any(contains("t::Tuple"), c)
+end
+let s = "[1, 2, 3].mapreduce("
+    c, r = test_complete(s)
+    @test all(startswith("mapreduce(f, op, "), c)
+    @test !any(contains("a::Number"), c)
+end
+# written without its function, the call takes the receiver first
+let s = "[1, 2, 3].sum("
+    c, r = test_complete(s)
+    @test any(startswith("sum(a::AbstractArray"), c)
+    @test any(startswith("sum(f, a::AbstractArray"), c)
+end
+let s = "[1, 2, 3].ma"
+    c, r = test_complete(s)
+    @test "map" in c && "maximum" in c
+end
+# a receiver of several possible types
+let s = "ufcs_either().length("
+    c, r = test_complete_foo(s)
+    @test !isempty(c)
+    @test all(startswith("length("), c)
+end
+# functions that accept anything as the receiver are offered once three characters are typed
+let s = "[1, 2, 3].pr"
+    c, r = test_complete(s)
+    @test !("print" in c) && "prod" in c
+end
+let s = "[1, 2, 3].pri"
+    c, r = test_complete(s)
+    @test "print" in c && "println" in c
+end
+# without a prefix, a value with properties lists those alone
+let s = "ufcs_point."
+    c, r = test_complete_foo(s)
+    @test c == ["xcoord"]
+end
+# and a value without any lists the functions written for its type
+let s = "[1, 2, 3]."
+    c, r = test_complete(s)
+    @test "push!" in c && "append!" in c
+    @test !("print" in c) && !("+" in c) && !("map" in c)
+    @test length(c) <= 150
+end
+let s = "\"abc\"."
+    c, r = test_complete(s)
+    @test "uppercase" in c && "ncodeunits" in c
+    @test !("String" in c) && !("print" in c)
+end
+let s = "Int."
+    c, r = test_complete(s)
+    @test !("zero" in c) # too many functions take a type
 end

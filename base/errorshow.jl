@@ -1426,8 +1426,32 @@ function process_backtrace(t::Vector{StackFrame})
     process_backtrace(tracecount)
 end
 
+# `x.f(args...)` reaches `f` through the call of a `DotFix`, or through `dotdo` with a `do`
+# block. Those frames say nothing that the frame of `f` does not.
+function _is_dotcall_method(def::Method)
+    sig = unwrap_unionall(def.sig)
+    sig isa DataType || return false
+    params = sig.parameters
+    isdot(@nospecialize(p)) = p isa Type && (p <: DotFix || p === typeof(dotdo))
+    length(params) >= 1 && isdot(params[1]) && return true
+    # with keyword arguments: `kwcall(kws, callee, ...)` and the method that holds the body
+    if length(params) >= 3 && isdot(params[3])
+        return params[1] === typeof(Core.kwcall) || startswith(String(def.name), '#')
+    end
+    return false
+end
+
+function _backtrace_remove_dotcall_frames!(trace)
+    todelete = findall(trace) do (frame, _)
+        code = StackTraces.frame_mi(frame)
+        return code isa MethodInstance && code.def isa Method && _is_dotcall_method(code.def)
+    end
+    deleteat!(trace, todelete)
+end
+
 function process_backtrace(tracecount::Vector{Any})
     _backtrace_remove_kwcall_frames!(tracecount)
+    _backtrace_remove_dotcall_frames!(tracecount)
     _backtrace_simplify_include_frames!(tracecount)
     _backtrace_simplify_loading_frames!(tracecount)
     _backtrace_collapse_repeated_locations!(tracecount)

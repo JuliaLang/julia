@@ -504,6 +504,8 @@ function getproperty(fdw::FDWatcher, s::Symbol)
     s === :writable && return getfield(fdw, :mask).writable
     return getfield(fdw, s)
 end
+Base.hasproperty(fdw::FDWatcher, s::Symbol) =
+    s === :readable || s === :writable || hasfield(FDWatcher, s)
 
 close(t::_FDWatcher, mask::FDEvent) = close(t, mask.readable, mask.writable)
 function close(t::_FDWatcher, readable::Bool, writable::Bool)

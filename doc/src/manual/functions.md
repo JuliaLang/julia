@@ -1067,6 +1067,59 @@ julia> 1:3 .|> x -> x^2 |> sum |> sqrt
  3.0
 ```
 
+## [Method Call Syntax](@id man-method-call-syntax)
+
+A call can be written with its first argument in front, separated by a dot: `x.f(args...)`
+calls `f(x, args...)`. This reads well when the result of one call is the first argument of
+the next:
+
+```jldoctest
+julia> [3, -1, 2].sort().reverse().first()
+3
+
+julia> "julia".uppercase().reverse()
+"AILUJ"
+```
+
+The syntax does not replace access to a property:
+
+  * If `x` has a property `f`, then `x.f(args...)` calls that property, as it always has.
+    Only when `x` has no such property is the function `f` called.
+  * A module on the left of the dot is always a qualified name: `Base.sum(xs)` calls the `sum`
+    of `Base`, and is an error if `Base` has no `sum`.
+  * The function is a global of the module the call is written in. A local variable with
+    the name `f` is not used, in the same way that it is not used for `x.f`.
+  * A type that defines [`getproperty`](@ref) and does not define [`propertynames`](@ref) or
+    [`hasproperty`](@ref) is treated as having every property, so that its existing uses keep
+    their meaning. Define `propertynames` for the type to use this syntax with it.
+
+Keyword arguments, splatting and broadcasting work as for any call. With a `do` block, the
+block is still the first argument of the function, and `x` the second:
+
+```jldoctest
+julia> [1, 2, 3].map() do v
+           v^2
+       end
+3-element Vector{Int64}:
+ 1
+ 4
+ 9
+```
+
+The functions of `Base` that take a function as their first argument, such as [`map`](@ref),
+[`filter`](@ref), [`sum`](@ref) and [`mapreduce`](@ref), keep it there when it is given in
+the parentheses too, and take `x` after it: `xs.filter(isodd)` calls `filter(isodd, xs)`.
+
+```jldoctest
+julia> [1, 2, 3, 4].filter(isodd).map(v -> v^2).sum()
+10
+
+julia> [1, 2, 3].mapreduce(abs2, +)
+14
+```
+
+This applies to those functions only. For any other function `x.f(g)` calls `f(x, g)`.
+
 ## [Dot Syntax for Vectorizing Functions](@id man-vectorized)
 
 In technical-computing languages, it is common to have "vectorized" versions of functions, which

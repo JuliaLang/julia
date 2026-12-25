@@ -37,6 +37,7 @@ function getproperty(server::LibuvServer, name::Symbol)
         return getfield(server, name)
     end
 end
+hasproperty(server::LibuvServer, name::Symbol) = hasfield(typeof(server), name)
 
 """
     LibuvStream
@@ -74,6 +75,7 @@ function getproperty(stream::LibuvStream, name::Symbol)
         return getfield(stream, name)
     end
 end
+hasproperty(stream::LibuvStream, name::Symbol) = hasfield(typeof(stream), name)
 
 # IO
 # +- GenericIOBuffer{T<:AbstractVector{UInt8}} (not exported)

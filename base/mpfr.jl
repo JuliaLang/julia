@@ -198,6 +198,7 @@ end
         return throw(FieldError(typeof(x), s))
     end
 end
+Base.hasproperty(x::BigFloat, s::Symbol) = s === :prec || s === :sign || s === :exp || s === :d
 
 # While BigFloat (like all Numbers) is considered immutable, for practical reasons
 # of writing the algorithms on it we allow mutating sign and exp

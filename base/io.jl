@@ -483,6 +483,7 @@ function getproperty(pipe::AbstractPipe, name::Symbol)
     end
     return getfield(pipe, name)
 end
+hasproperty(pipe::AbstractPipe, name::Symbol) = hasfield(typeof(pipe), name)
 
 function pipe_reader end
 function pipe_writer end
