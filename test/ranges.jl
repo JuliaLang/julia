@@ -2787,6 +2787,40 @@ end
     @test collect(r) == r
 end
 
+@testset "elements of a UnitRange of floats" begin
+    function check_elements(r, n)
+        elems = [first(r) + i for i in 0:n-1]
+        @test length(r) == n
+        @test [r[i] for i in 1:n] == elems
+        # If iteration does not end, `collect` writes past the end of its array
+        niter = count(Returns(true), Iterators.take(r, n + 1))
+        @test niter == n
+        niter == n || return
+        @test collect(r) == vcat(r) == [x for x in r] == map(identity, r) == elems
+    end
+    # The last element is rounded: adding 1 repeatedly need not give it,
+    # and its distance from the first one need not be an integer
+    @testset for T in (Float16, Float32, Float64, BigFloat)
+        for k in 0:9:1000, m in (1, 3, 8)
+            start = T(k) / 100
+            stop = start + m
+            check_elements(UnitRange(start, stop), Int(floor(stop - start)) + 1)
+        end
+    end
+    check_elements(UnitRange(0.07, 3.07), 4)
+    check_elements(UnitRange(3.7, 9.7), 6)
+    # Neighboring elements can be equal
+    check_elements(UnitRange(1e16, 1e16 + 6), 7)
+    check_elements(UnitRange(Float16(0), Float16(3000)), 3001)
+    for r in (UnitRange(3.0, 1.0), UnitRange(NaN, 2.0), UnitRange(2.0, NaN), UnitRange(-Inf, Inf))
+        @test isempty(r)
+        check_elements(r, 0)
+    end
+    # A range without a length can still be iterated
+    @test_throws InexactError length(UnitRange(0.5, Inf))
+    @test collect(Iterators.takewhile(<(3), UnitRange(0.5, Inf))) == [0.5, 1.5, 2.5]
+end
+
 @testset "isassigned" begin
     for (r, val) in ((1:3, 3), (1:big(2)^65, big(2)^65))
         @test isassigned(r, lastindex(r))

@@ -718,6 +718,7 @@ isempty(r::StepRange) =
     # steprange_last(r.start, r.step, r.stop) == r.stop
     _isemptyrange(r.start, r.step, r.stop)
 isempty(r::AbstractUnitRange) = first(r) > last(r)
+isempty(r::UnitRange{<:AbstractFloat}) = !(r.start <= r.stop) # also if an end is NaN
 isempty(r::StepRangeLen) = length(r) == 0
 isempty(r::LinRange) = length(r) == 0
 
@@ -810,6 +811,16 @@ function length(r::AbstractUnitRange{T}) where T
         a = zero(a) # Unsigned don't necessarily underflow
     end
     return Integer(a)
+end
+
+# The number of steps in a non-empty range. `r.stop` was rounded when the range was made,
+# so that the difference need not be an integer.
+unitrange_nsteps(r::UnitRange{<:AbstractFloat}) = round(r.stop - r.start)
+
+function length(r::UnitRange{<:AbstractFloat})
+    isempty(r) && return Integer(zero(r.stop))
+    n = Integer(unitrange_nsteps(r))
+    return n + oneunit(n)
 end
 
 length(r::OneTo) = Integer(r.stop - zero(r.stop))
@@ -948,6 +959,23 @@ function iterate(r::OrdinalRange{T}, i) where {T}
     i == last(r) && return nothing
     next = convert(T, i + step(r))
     (next, next)
+end
+
+# Repeated addition of 1 accumulates rounding errors and may never give `last(r)`.
+# Count the steps instead, so that there are `length(r)` elements, the same as with `getindex`.
+function iterate(r::UnitRange{<:AbstractFloat})
+    isempty(r) && return nothing
+    n = unitrange_nsteps(r)
+    # A range that ends at `Inf` has no `length`, but it can be iterated.
+    nsteps = n < typemax(Int64) ? Int64(n) : typemax(Int64)
+    return first(r), (nsteps, Int64(0))
+end
+
+function iterate(r::UnitRange{T}, (nsteps, i)::NTuple{2,Int64}) where {T<:AbstractFloat}
+    @inline
+    i < nsteps || return nothing
+    i += 1
+    return convert(T, r.start + i), (nsteps, i)
 end
 
 ## indexing
