@@ -155,6 +155,9 @@ JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem) JL_NOTSAFEPOINT;
 // Runs a GC cycle. This function's parameter determines whether we're running an
 // incremental, full, or automatic (i.e. heuristic driven) collection.
 JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) JL_CANSAFEPOINT;
+// Makes the next allocation of the thread check whether to collect. Called by the thread itself,
+// with `safepoint_lock` held and no collection running.
+void jl_gc_collect_at_next_alloc(struct _jl_tls_states_t *ptls) JL_NOTSAFEPOINT;
 // Returns whether the thread with `tid` is a collector thread
 JL_DLLEXPORT int gc_is_collector_thread(int tid) JL_NOTSAFEPOINT;
 // Enables or disables automatic full (non-generational) collections.

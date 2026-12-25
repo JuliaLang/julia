@@ -525,6 +525,7 @@ JL_DLLEXPORT jl_gcframe_t **jl_adopt_thread(void)
     // `jl_init_threadtls` puts us in a GC unsafe region, so ensure GC isn't running.
     // we can't use a normal safepoint because we don't have signal handlers yet.
     jl_gc_enable_from_nonmutator(0);
+    jl_safepoint_cancel_gc_request(); // this arms the safepoint without a GC running
     // this check is coupled with the one in `jl_safepoint_wait_gc`, where we observe if a
     // foreign thread has asked to disable the GC, guaranteeing the order of events.
 
