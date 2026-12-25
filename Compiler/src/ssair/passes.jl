@@ -1804,7 +1804,7 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     loc = insert_idx === nothing ? first(ir.cfg.blocks[insert_bb].stmts) : insert_idx::Int
     attach_after = insert_idx !== nothing
 
-    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]
+    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]::Expr
     argexprs = Any[finalizer_stmt.args[2], finalizer_stmt.args[3]]
     flag = isa(info, FinalizerInfo) ? flags_for_effects(info.effects) : IR_FLAG_NULL
     if length(finalizer_stmt.args) >= 4
