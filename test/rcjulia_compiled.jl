@@ -318,8 +318,10 @@ end
 for (name, stmt) in (:gen_method => Expr(:method, GlobalRef(THIS, :a_new_method)),
                      :gen_loop_untaken => Core.GotoIfNot(true, 1),
                      :gen_loop_goto => Core.GotoNode(1),
-                     :gen_enter_backwards => Core.EnterNode(1))
+                     :gen_enter_backwards => Core.EnterNode(1),
+                     :gen_wrong_type => Core.PiNode(1.5, Int))
     code = template_with(stmt)
+    stmt isa Core.PiNode && (code.code[end] = Core.ReturnNode(Core.SSAValue(findfirst(x -> x === stmt, code.code))))
     @eval function $name()
         $(Expr(:meta, :generated, (world, source, self) -> copy(code)))
         $(Expr(:meta, :generated_only))
@@ -334,6 +336,12 @@ end
         @test same_outcome(with_engine(() -> outcome(f, 1), mode), trap(:recursion))
         @test same_outcome(with_engine(() -> outcome(f, 1.0), mode), returns(0))
     end
+end
+c_asks_wrong_type() = gen_wrong_type() === 1.5
+# (with assertions the interpreter does look at the type)
+ccall(:jl_is_assertsbuild, Int8, ()) == 0 && @testset "a type in generated code that is wrong" begin
+    check(returns(1.5), gen_wrong_type)
+    check(returns(true), c_asks_wrong_type)
 end
 @testset "traps that only generated code can contain" begin
     check(trap(:the_exception), gen_the_exception)

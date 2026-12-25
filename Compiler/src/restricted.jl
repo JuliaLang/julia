@@ -128,6 +128,9 @@ function prepare_restricted!(src::CodeInfo)
                 stmt = always_boundscheck(stmt)
             end
             code[i] = stmt
+        elseif isa(stmt, PiNode)
+            # The interpreter does not look at the type, and what a generator returns can have a wrong one.
+            code[i] = stmt.val
         end
         # what the statement is said to do by `@inbounds` and `@assume_effects`
         src.ssaflags[i] &= IR_FLAG_INLINE | IR_FLAG_NOINLINE
