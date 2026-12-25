@@ -1244,8 +1244,15 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     if (RetRootsAttr.isValid()) {
                         size_t return_roots = atol(RetRootsAttr.getValueAsString().data());
                         assert(return_roots);
+                        Value *RootsPtr = CI->getArgOperand(i)->stripInBoundsOffsets();
+                        if (auto *A = dyn_cast<Argument>(RootsPtr)) {
+                            // This function returns what the call returns, and passes its own
+                            // return roots on. They are rooted in the frame of its caller.
+                            if (A->hasAttribute("julia.return_roots"))
+                                continue;
+                        }
                         HasDefBefore = true;
-                        auto gc_allocas = FindAllocaBases(CI->getArgOperand(i)->stripInBoundsOffsets());
+                        auto gc_allocas = FindAllocaBases(RootsPtr);
                         // We know that with the right optimizations we can forward a sret directly from an argument
                         // This hasn't been seen without adding IPO effects to julia functions but it's possible we need to handle that too
                         if (gc_allocas.size() == 0) {
