@@ -1596,12 +1596,12 @@ static TargetData<feature_sz> arg_target_data(const TargetData<feature_sz> &arg,
         cpu_features = &spec->features;
     }
     else {
-        res.en.flags |= JL_TARGET_UNKNOWN_NAME;
+        // Without the features of the CPU, the target cannot be checked against the host
+        // or against the targets of an image.
+        jl_errorf("Invalid CPU name \"%s\".", res.name.c_str());
     }
-    if (cpu_features) {
-        for (size_t i = 0; i < feature_sz; i++) {
-            res.en.features[i] |= (*cpu_features)[i];
-        }
+    for (size_t i = 0; i < feature_sz; i++) {
+        res.en.features[i] |= (*cpu_features)[i];
     }
     enable_depends(res.en.features);
     for (size_t i = 0; i < feature_sz; i++)
@@ -1612,11 +1612,8 @@ static TargetData<feature_sz> arg_target_data(const TargetData<feature_sz> &arg,
         }
     }
     disable_depends(res.en.features);
-    if (cpu_features) {
-        // If the base feature if known, fill in the disable features
-        for (size_t i = 0; i < feature_sz; i++) {
-            res.dis.features[i] = feature_masks[i] & ~res.en.features[i];
-        }
+    for (size_t i = 0; i < feature_sz; i++) {
+        res.dis.features[i] = feature_masks[i] & ~res.en.features[i];
     }
     return res;
 }
