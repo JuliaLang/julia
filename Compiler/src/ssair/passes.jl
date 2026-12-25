@@ -2245,6 +2245,10 @@ function adce_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         end
     end
     non_dce_finish!(compact)
+    # Folding a branch can delete a block that was compacted already
+    is_phi(idx::Int) = isa(compact.result[idx][:stmt], PhiNode)
+    filter!(is_phi, all_phis)
+    filter!(unionphi::Pair{Int,Any} -> is_phi(unionphi[1]), unionphis)
     for phi in all_phis
         inst = compact.result[phi]
         for ur in userefs(inst[:stmt]::PhiNode)

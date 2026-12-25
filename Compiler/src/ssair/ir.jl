@@ -869,6 +869,7 @@ mutable struct IncrementalCompact
 
     used_ssas::Vector{Int}
     late_fixup::Vector{Int}
+    phics::Vector{Int} # Compacted `PhiCNode`s, whose values may turn out to come from dead blocks
     perm::Vector{Int}
     new_nodes_idx::Int
     # This supports insertion while compacting
@@ -894,10 +895,11 @@ mutable struct IncrementalCompact
         new_new_used_ssas = Vector{Int}()
         ssa_rename = Any[SSAValue(i) for i = 1:new_len]
         late_fixup = Vector{Int}()
+        phics = Vector{Int}()
         new_new_nodes = NewNodeStream()
         pending_nodes = NewNodeStream()
         pending_perm = Int[]
-        return new(code, result, cfg_transform, ssa_rename, used_ssas, late_fixup, perm, 1,
+        return new(code, result, cfg_transform, ssa_rename, used_ssas, late_fixup, phics, perm, 1,
             new_new_nodes, new_new_used_ssas, pending_nodes, pending_perm,
             1, 1, 1, 1, false)
     end
@@ -913,7 +915,7 @@ mutable struct IncrementalCompact
         pending_perm = Int[]
         return new(code, parent.result, CFGTransformState(false, false, parent.cfg_transform.result_bbs, bb_rename, bb_rename, nothing, nothing),
             ssa_rename, parent.used_ssas,
-            parent.late_fixup, perm, 1,
+            parent.late_fixup, parent.phics, perm, 1,
             parent.new_new_nodes, parent.new_new_used_ssas, pending_nodes, pending_perm,
             1, result_offset, 1, parent.active_result_bb, false)
     end
@@ -1510,9 +1512,14 @@ scan the compacted prefix when `to == active_bb`. `from` and `to` are non-rename
 function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
     # Note: We recursively kill as many edges as are obviously dead.
     (; bb_rename_pred, bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
+    # The recursion can get to a dead block more than once, by different paths. This edge may then
+    # be gone already: `from` has no number any more, or is no longer in `preds`.
+    bb_rename_pred[from] < 0 && return nothing
     preds = result_bbs[bb_rename_succ[to]].preds
     succs = result_bbs[bb_rename_pred[from]].succs
-    deleteat!(preds, findfirst(x::Int->x==bb_rename_pred[from], preds)::Int)
+    pred_idx = findfirst(x::Int->x==bb_rename_pred[from], preds)
+    pred_idx === nothing && return nothing
+    deleteat!(preds, pred_idx)
     deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
     if domtree !== nothing
         domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
@@ -1535,6 +1542,7 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
                 compact.result[stmt][:stmt] = nothing
             end
             compact.result[last(stmts)][:stmt] = ReturnNode()
+            compact.result[last(stmts)][:type] = Union{} # with another type, DCE could delete it
         else
             # Tell compaction to not schedule this block. A value of -2 here
             # indicates that the block is not to be scheduled, but there should
@@ -1548,21 +1556,15 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
         #       so we must be careful to stop at its last statement
         if to <= active_bb
             bb = result_bbs[bb_rename_succ[to]]
-            stmts = compacted_stmt_range(compact, bb, active_bb, to)
-            idx = first(stmts)
-            while idx <= last(stmts)
+            for idx in compacted_stmt_range(compact, bb, active_bb, to)
                 stmt = compact.result[idx][:stmt]
-                if stmt === nothing
-                    idx += 1
-                    continue
-                end
-                isa(stmt, PhiNode) || break
+                is_valid_phiblock_stmt(stmt) || break
+                isa(stmt, PhiNode) || continue
                 i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
                 if i !== nothing
                     deleteat!(stmt.edges, i)
                     deleteat!(stmt.values, i)
                 end
-                idx += 1
             end
         else
             stmts = compact.ir.cfg.blocks[to].stmts
@@ -1828,6 +1830,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 push!(values, value)
             end
         end
+        fold_constant_branches && push!(compact.phics, result_idx)
         result[result_idx][:stmt] = PhiCNode(process_phinode_values(values, late_fixup, already_inserted_phi_arg, result_idx, ssa_rename, used_ssas, new_new_used_ssas, do_rename_ssa, mark_refined!))
         result_idx += 1
     else
@@ -2256,9 +2259,37 @@ end
 
 null_dce_callback(x::SSAValue) = return
 
+# Folding a branch can show that a block is dead after a `PhiCNode` that takes a value from it was
+# compacted. The `UpsilonNode` of such a value is gone: either `kill_edge_terminator!` deleted it, or
+# it never was compacted, and then `ssa_rename` still has its old number.
+function prune_phic_nodes!(compact::IncrementalCompact)
+    (; ir, result, ssa_rename, phics) = compact
+    (; bb_rename_pred) = compact.cfg_transform
+    for idx in phics
+        stmt = result[idx][:stmt]
+        isa(stmt, PhiCNode) || continue # deleted, too
+        filter!(stmt.values) do @nospecialize val
+            is_counted = isa(val, SSAValue) # the use of an `OldSSAValue` is counted by `just_fixup!`
+            if isa(val, OldSSAValue)
+                # A pending node is not in the CFG of `ir`, but keeps its old number if it is never compacted
+                is_dead = is_pending(compact, val) ? ssa_rename[val.id] === val :
+                    bb_rename_pred[block_for_inst(ir, val.id)] < 0
+                is_dead && return false
+                val = ssa_rename[val.id]
+            end
+            isa(val, SSAValue) || return true # only drop what is known to be dead
+            upsilon = result[val.id][:stmt]
+            (upsilon === nothing || isa(upsilon, ReturnNode)) || return true
+            is_counted && kill_current_use!(compact, val)
+            return false
+        end
+    end
+end
+
 function non_dce_finish!(compact::IncrementalCompact)
     result_idx = compact.result_idx
     resize!(compact.result, result_idx - 1)
+    prune_phic_nodes!(compact)
     just_fixup!(compact)
     if !did_just_finish_bb(compact)
         # Finish the bb now

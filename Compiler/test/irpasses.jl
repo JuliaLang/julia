@@ -2428,6 +2428,123 @@ end
     @test inserted_phi_collatz(6, Val(true)) == 8
 end
 
+# Folding a branch can show that a block is dead after compaction has passed that block, or
+# something that refers to it.
+# Here the catch block is the header of a loop, so its `φᶜ` comes before the `ϒ` on the back edge
+function compact_dead_back_edge(x::Int)
+    try
+        x > 10 && error()
+    catch
+        while Ref(false)[]
+            x += 1
+        end
+        return x
+    end
+end
+# The block after `@label again` is compacted while the branch back to it still seems possible
+function compact_dead_phi(x::Int, n::Int)
+    a = Ref(false)
+    a[] || @goto check
+    @label again
+    w = n > 1 ? x : nothing
+    w = n > 4 ? w : 2.0
+    w isa Int && (x += w) # the only use of the last `φ` for `w` is a `π`
+    @label check
+    a[] && @goto again
+    return x
+end
+# A dead loop that compaction has not reached yet, in which `again` leads back to itself
+function compact_dead_loop(x::Bool)
+    a = Ref(false)
+    a[] && @goto inside
+    a[] || @goto done
+    @label again
+    if x
+        @label done
+        return
+    end
+    @label inside
+    @goto again
+end
+for (f, args) in ((compact_dead_back_edge, (Int,)), (compact_dead_phi, (Int, Int)), (compact_dead_loop, (Bool,)))
+    Compiler.verify_ir(only(Base.code_ircode(f, args))[1])
+end
+@test compact_dead_back_edge(20) == 20
+# The edge that goes away leads back to a block with a `π` before its `φ`
+let ir = make_ircode(Any[
+        # block 1
+        nothing,
+        # block 2
+        PiNode(Argument(2), Bool),
+        PhiNode(Int32[1, 4], Any[1, 2]),
+        GotoIfNot(true, 2),
+        # block 3
+        ReturnNode(SSAValue(3)),
+    ]; slottypes=Any[Any, Any], ssavaluetypes=Any[Nothing, Bool, Int, Any, Any])
+    ir = Compiler.compact!(ir, true)
+    Compiler.verify_ir(ir)
+    phi = only(filter(stmt -> isa(stmt, PhiNode), ir.stmts.stmt))
+    @test phi.values == Any[1]
+end
+# The dead block ends in a `ϒ`. When the `φᶜ` no longer uses it, the use count must say so, but
+# the `unreachable` that takes its place must stay.
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(8),
+        # block 2
+        GotoIfNot(false, 5),
+        # block 3
+        UpsilonNode(1),
+        UpsilonNode(2),
+        # block 4
+        UpsilonNode(3),
+        GotoIfNot(true, 3),
+        # block 5
+        ReturnNode(0),
+        # block 6
+        PhiCNode(Any[SSAValue(3), SSAValue(4), SSAValue(5)]),
+        ReturnNode(SSAValue(8)),
+    ]; ssavaluetypes=Any[Any, Any, Int, Int, Int, Any, Any, Int, Any], verify=false)
+    ir[SSAValue(4)][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+    Compiler.verify_ir(ir)
+    try
+        Compiler.__set_check_ssa_counts(true)
+        ir = Compiler.compact!(ir, true)
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    Compiler.verify_ir(ir)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(3)
+    @test ir[SSAValue(last(ir.cfg.blocks[3].stmts))][:stmt] === ReturnNode()
+end
+# Here the `ϒ`s are inserted while compacting, the second one into a dead block
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(4),
+        # block 2
+        Expr(:leave, SSAValue(1)),
+        # block 3
+        ReturnNode(0),
+        # block 4
+        PhiCNode(Any[]),
+        GotoIfNot(false, 7),
+        # block 5
+        GotoNode(4),
+        # block 6
+        ReturnNode(SSAValue(4)),
+    ])
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    for (pos, val) in (5 => 1, 6 => 2)
+        upsilon = Compiler.NewInstruction(UpsilonNode(val), Int)
+        push!(ir[SSAValue(4)][:stmt].values, Compiler.insert_node!(compact, SSAValue(pos), upsilon))
+    end
+    foreach(identity, compact)
+    ir = Compiler.finish(compact)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test [ir[value][:stmt] for value in phic.values] == [UpsilonNode(1)]
+end
+
 # JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
 # the type inference narrowed the read to, even if the stored value has a wider type
 getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt
