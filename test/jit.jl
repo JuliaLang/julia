@@ -737,4 +737,75 @@ code_instance(f, argtypes) = (@nospecialize; Base.method_instance(f, argtypes).c
     @test kept_dep_caller(1) == 3
 end
 
+# Threads that race to compile the same code each emit a copy of it. The JIT must drop all
+# but one, along with the globals that the `llvmcall`s in the dropped copies define, and all
+# threads must use the copy that is left. Failures kill the process, so use a subprocess.
+let code = raw"""
+    const NT = Threads.nthreads()
+    function race(fs, args...)
+        ready = Threads.Atomic{Int}(0)
+        results = Vector{Any}(undef, NT)
+        Threads.@threads :static for i in 1:NT
+            f = fs[i]
+            Threads.atomic_add!(ready, 1)
+            while ready[] < NT
+                GC.safepoint()
+            end
+            results[i] = Base.invokelatest(f, args...)
+        end
+        return results
+    end
+    race(fill(identity, NT), nothing)
+
+    counter_ir(name) = "@$name = global i64 0\n" *
+        "define i64 @entry() {\n" *
+        "%old = atomicrmw add ptr @$name, i64 1 seq_cst\n" *
+        "ret i64 %old\n}"
+    const load_ir = "%p = inttoptr i$(Sys.WORD_SIZE) %0 to ptr\n" *
+        "%v = load i$(Sys.WORD_SIZE), ptr %p\n" *
+        "ret i$(Sys.WORD_SIZE) %v"
+    const value = Ref(7)
+    const value_ptr = Base.unsafe_convert(Ptr{Int}, value)
+
+    # Calling a macro compiles unspecialized code. Code generation needs the arguments of
+    # `llvmcall` as literals there, as it cannot assume that globals are constant.
+    const llvmcall = Core.Intrinsics.llvmcall
+    function llvmcall_macro(args...)
+        m = Module()
+        Core.eval(m, :(macro f(); $(Expr(:call, llvmcall, args...)); end))
+        return Base.invokelatest(getglobal, m, Symbol("@f"))
+    end
+    function has_unspecialized_code(f)
+        meth = only(Base.invokelatest(methods, f))
+        return isdefined(meth, :unspecialized) && meth.unspecialized.cache.invoke != C_NULL
+    end
+    race_macros(fs) = race(fs, LineNumberNode(1), Main)
+
+    for trial in 1:50
+        f = llvmcall_macro((counter_ir("macro_counter_$trial"), "entry"), Int64, Tuple{})
+        @assert sort!(race_macros(fill(f, NT))) == 0:NT-1
+        @assert has_unspecialized_code(f)
+
+        # each caller is compiled together with its own copy of `leaf`
+        m = Module()
+        ir = counter_ir("leaf_counter_$trial")
+        @eval m @noinline leaf() = Base.llvmcall(($ir, "entry"), Int64, Tuple{})
+        callers = [@eval(m, $(Symbol(:caller, i))() = (leaf(), $i)) for i in 1:NT]
+        @assert sort!(first.(race(callers))) == 0:NT-1
+
+        # integer pointers are deprecated, which codegen warns about once per method
+        fs = [llvmcall_macro(load_ir, Int, Tuple{Ptr{Int}}, value_ptr) for _ in 1:NT]
+        @assert all(==(7), race_macros(fs))
+        @assert all(has_unspecialized_code, fs)
+    end
+    """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --depwarn=yes -t4 -e $code`
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout=devnull, stderr=err))
+    log = String(take!(err))
+    ok || println(stderr, log)
+    @test ok
+    @test count("llvmcall with integer pointers is deprecated", log) == 50 * 4
+end
+
 sleep(5)  # Avoids problems where we don't respond to Distributed.jl fast enough

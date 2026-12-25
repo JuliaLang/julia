@@ -1071,6 +1071,17 @@ public:
 };
 } // namespace anonymous
 
+// Turn the definition of G into a declaration, to be resolved by the linker.
+static void dropDefinition(GlobalObject &G) JL_NOTSAFEPOINT
+{
+    if (auto *F = dyn_cast<Function>(&G))
+        F->deleteBody();
+    else
+        cast<GlobalVariable>(G).setInitializer(nullptr);
+    G.setComdat(nullptr);
+    G.setDSOLocal(false);
+}
+
 class JLMaterializationUnit : public orc::MaterializationUnit {
 public:
     // Must hold LinkerMutex when calling Create and until the
@@ -1081,6 +1092,7 @@ public:
         Interface I;
         auto &Syms = I.SymbolFlags;
         SmallSet<SymbolStringPtr, 2> CISyms;
+        bool LostCI = false;
         for (auto &[CI, Funcs] : Out.linker_info->ci_funcs) {
             if (Funcs.invoke)
                 CISyms.insert(Funcs.invoke);
@@ -1096,11 +1108,20 @@ public:
             if (jl_atomic_cmpswap_relaxed(&CI->invoke, &Expected,
                                           jl_fptr_wait_for_compiled_addr))
                 Unique = JIT.makeUniqueCIName(CI, Funcs);
+            else
+                LostCI = true;
             if (Unique.invoke)
                 Syms[Unique.invoke] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
             if (Unique.specptr)
                 Syms[Unique.specptr] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
         }
+
+        // If other emissions claimed every CI, nothing will use this module.
+        // Leave the interface empty, so that ORC discards it: exporting the
+        // globals its llvmcalls define would duplicate those of the winning
+        // copy. Modules without CIs (e.g. ABI converters) do need their exports.
+        if (LostCI && Syms.empty())
+            return JLMaterializationUnit{JIT, OL, std::move(Out), std::move(I)};
 
         // Tell ORC about all the other definition in this module.  When
         // linker_info contains enough information to produce the full
@@ -1115,6 +1136,13 @@ public:
             auto S = JIT.mangle(G.getName());
             if (CISyms.contains(S))
                 continue;
+            // The module that claimed a CI we lost also defines the globals of
+            // its llvmcalls. Our remaining code may use them, through its local
+            // copy of that CI, and must share the winner's.
+            if (LostCI && JIT.isDefined(S)) {
+                dropDefinition(G);
+                continue;
+            }
             Syms[S] = Flags;
         }
 
@@ -2271,6 +2299,15 @@ orc::SymbolStringPtr JuliaOJIT::mangle(StringRef Name)
 {
     std::string MangleName = getMangledName(Name);
     return ES.intern(MangleName);
+}
+
+bool JuliaOJIT::isDefined(const orc::SymbolStringPtr &Name)
+{
+    return !cantFail(ES.lookupFlags(orc::LookupKind::Static,
+                                    orc::makeJITDylibSearchOrder(ArrayRef(&JD)),
+                                    orc::SymbolLookupSet(
+                                        Name, orc::SymbolLookupFlags::WeaklyReferencedSymbol)))
+                .empty();
 }
 
 void JuliaOJIT::addGlobalMapping(StringRef Name, uint64_t Addr)
