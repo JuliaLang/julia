@@ -283,3 +283,26 @@ end
         end
     end
 end
+
+using JuliaLowering: @syntax, syntax_to_expr, head
+
+@testset "@syntax constructor" begin
+    @test syntax_to_expr(@syntax(:tuple)) == Expr(:tuple)
+    @test syntax_to_expr(@syntax(:tuple, 1)) == Expr(:tuple, 1)
+    @test syntax_to_expr(@syntax(:tuple, true)) == Expr(:tuple, true)
+    @test syntax_to_expr(@syntax(:tuple, :x)) == Expr(:tuple, :x)
+    @test syntax_to_expr(
+        @syntax(:tuple, @syntax(:tuple, 1), @syntax(:tuple, true), @syntax(:tuple, :x))) ==
+            Expr(:tuple, Expr(:tuple, 1), Expr(:tuple, true), Expr(:tuple, :x))
+    let arg = @syntax(:tuple, 1)
+        st = @syntax(:block, arg)
+        @test head(st) === :block
+        @test head(st[1]) === :tuple
+    end
+    let args = (@syntax(:tuple, 1), @syntax(:vect, 2))
+        st = @syntax(:block, args...)
+        @test head(st) === :block
+        @test head(st[1]) === :tuple
+        @test head(st[2]) === :vect
+    end
+end
