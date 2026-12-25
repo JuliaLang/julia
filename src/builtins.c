@@ -200,6 +200,24 @@ STATIC_INLINE int compare_fields(const jl_value_t *a, const jl_value_t *b, jl_da
     return compare_fields_(a, b, dt, 1);
 }
 
+// Whether two references can be of egal objects without looking into them. If not, sets `*eq` to 0. Returns
+// whether they have to be looked into.
+static int rc_egal_pending(const jl_value_t *a, const jl_value_t *b, int *eq) JL_NOTSAFEPOINT
+{
+    if (a == b)
+        return 0;
+    if (a == NULL || b == NULL || jl_typetagof(a) != jl_typetagof(b)) {
+        *eq = 0;
+        return 0;
+    }
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(a);
+    if (jl_isbits(dt)) {
+        *eq = jl_egal__bits(a, b, dt);
+        return 0;
+    }
+    return 1;
+}
+
 // `a === b` for objects of any depth: the pairs that remain to be compared are kept in a list
 // instead of on the C stack. RCJulia mode needs this, since a stack overflow depends on the
 // machine and on how much of the stack the caller has used. `pb` points to the data of a
@@ -223,8 +241,11 @@ int jl_rc_egal_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb)
             size_t l = jl_svec_len(a);
             eq = l == jl_svec_len(b);
             for (size_t i = 0; eq && i < l; i++) {
-                arraylist_push(&work, jl_svecref((void*)a, i));
-                arraylist_push(&work, jl_svecref((void*)b, i));
+                jl_value_t *ai = jl_svecref((void*)a, i), *bi = jl_svecref((void*)b, i);
+                if (rc_egal_pending(ai, bi, &eq)) {
+                    arraylist_push(&work, ai);
+                    arraylist_push(&work, bi);
+                }
             }
         }
         else if (jl_isbits(dt)) {
@@ -240,9 +261,14 @@ int jl_rc_egal_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb)
         else {
             eq = compare_fields_(a, b, dt, 0);
             for (size_t p = 0; eq && p < dt->layout->npointers; p++) {
+                // compare what does not refer to something else first: a list usually differs from
+                // its tail in the first element
                 size_t offs = jl_ptr_offset(dt, p);
-                arraylist_push(&work, ((void**)a)[offs]);
-                arraylist_push(&work, ((void**)b)[offs]);
+                jl_value_t *ap = ((jl_value_t**)a)[offs], *bp = ((jl_value_t**)b)[offs];
+                if (rc_egal_pending(ap, bp, &eq)) {
+                    arraylist_push(&work, ap);
+                    arraylist_push(&work, bp);
+                }
             }
         }
         do {

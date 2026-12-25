@@ -1357,6 +1357,22 @@ static int rc_value_smaller(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
     return same_params && !tb->name->mutabl && !jl_isbits(tb) && rc_is_part(a, b);
 }
 
+// Whether `a` is an object that `b`, of the same type, refers to directly. This is a quick
+// answer to the usual case: then `a` and `b` are not egal, and `rc_value_smaller(a, b)`.
+static int rc_is_field(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(a);
+    if (dt != (jl_datatype_t*)jl_typeof(b) || dt->name->mutabl || jl_is_layout_opaque(dt->layout) ||
+            jl_datatype_nfields(dt) > JL_RC_MAX_PARTS)
+        return 0;
+    size_t nf = jl_datatype_nfields(dt);
+    for (size_t i = 0; i < nf; i++) {
+        if (jl_field_isptr(dt, i) && *(jl_value_t**)((char*)b + jl_field_offset(dt, i)) == a)
+            return 1;
+    }
+    return 0;
+}
+
 // shortlex over the argument list: fewer arguments is smaller (tuple
 // peeling through Vararg methods); at equal length, the first non-egal
 // position must decrease. An egal re-entry is never smaller — and under
@@ -1371,6 +1387,8 @@ static int rc_args_smaller(jl_value_t *newf, jl_value_t **newargs, uint32_t nnew
         return rc_value_smaller(newf, oldf);
     for (uint32_t i = 0; i < nnew; i++) {
         jl_value_t *a = newargs[i], *b = oldargs[i];
+        if (rc_is_field(a, b))
+            return 1;
         if (jl_rc_egal(a, b))
             continue;
         return rc_value_smaller(a, b);
