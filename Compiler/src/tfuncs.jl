@@ -1314,7 +1314,7 @@ end
         else
             # the value may be any type that is `==` to `sv`, which includes types of other
             # kinds (#61323), so merge the fields of all kinds that are possible
-            # (cf. `typeeq_kind_mask`), except for `Union{}`, which has no fields
+            # (cf. `typeeq_kind_mask`), except for `Bottom === Union{}`, which has no fields
             sv = type_parameter(s)
             nv = isa(sv, DataType) && isa(name, Const) ? _getfield_fieldindex(DataType, name) : nothing
             if nv === DATATYPE_NAME_FIELDINDEX
