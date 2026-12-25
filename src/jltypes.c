@@ -4441,20 +4441,20 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_typename_type->name->wrapper = (jl_value_t*)jl_typename_type;
     jl_atomic_store_relaxed(&jl_typename_type->super, jl_any_type);
     jl_typename_type->parameters = jl_emptysvec;
-    jl_typename_type->name->n_uninitialized = 18 - 2;
-    jl_typename_type->name->names = jl_perm_symsvec(18, "name", "module", "singletonname",
+    jl_typename_type->name->n_uninitialized = 19 - 2;
+    jl_typename_type->name->names = jl_perm_symsvec(19, "name", "module", "singletonname",
                                                     "names", "atomicfields", "constfields",
                                                     "wrapper", "Typeofwrapper", "cache", "linearcache",
                                                     "partial", "hash", "max_args", "n_uninitialized",
                                                     "flags", // "abstract", "mutable", "mayinlinealloc", "hiddenfields",
                                                     "max_methods", "constprop_heuristic",
-                                                    "concrete_only");
+                                                    "concrete_only", "trait_flags");
     const static uint32_t typename_constfields[1]  = { 0b000110100001001011 }; // TODO: put back atomicfields and constfields in this list
-    const static uint32_t typename_atomicfields[1] = { 0b000001001110000000 };
+    const static uint32_t typename_atomicfields[1] = { 0b1000001001110000000 };
     jl_typename_type->name->constfields = typename_constfields;
     jl_typename_type->name->atomicfields = typename_atomicfields;
     jl_precompute_memoized_dt(jl_typename_type, 1);
-    jl_typename_type->types = jl_svec(18, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_symbol_type,
+    jl_typename_type->types = jl_svec(19, jl_symbol_type, jl_any_type /*jl_module_type*/, jl_symbol_type,
                                       jl_simplevector_type,
                                       jl_any_type/*jl_voidpointer_type*/, jl_any_type/*jl_voidpointer_type*/,
                                       jl_type_type, jl_simplevector_type, jl_simplevector_type,
@@ -4465,7 +4465,8 @@ void jl_init_types(void) JL_GC_DISABLED
                                       jl_any_type /*jl_uint8_type*/,
                                       jl_any_type /*jl_uint8_type*/,
                                       jl_any_type /*jl_uint8_type*/,
-                                      jl_any_type /*jl_bool_type*/);
+                                      jl_any_type /*jl_bool_type*/,
+                                      jl_any_type /*jl_uint8_type*/);
 
     jl_methcache_type->name = jl_new_typename_in(jl_symbol("MethodCache"), core, 0, 1);
     jl_methcache_type->name->wrapper = (jl_value_t*)jl_methcache_type;
@@ -5018,7 +5019,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_type =
         jl_new_datatype(jl_symbol("Method"), core,
                         jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(33,
+                        jl_perm_symsvec(34,
                             "name",
                             "module",
                             "file",
@@ -5051,8 +5052,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             "did_scan_source",
                             "constprop",
                             "max_varargs",
-                            "purity"),
-                        jl_svec(33,
+                            "purity",
+                            "guards"),
+                        jl_svec(34,
                             jl_symbol_type,
                             jl_module_type,
                             jl_symbol_type,
@@ -5085,7 +5087,8 @@ void jl_init_types(void) JL_GC_DISABLED
                             jl_uint8_type,
                             jl_uint8_type,
                             jl_uint8_type,
-                            jl_uint16_type),
+                            jl_uint16_type,
+                            jl_new_struct(jl_uniontype_type, jl_nothing_type, jl_simplevector_type)),
                         jl_emptysvec,
                         0, 1, 10);
     //const static uint32_t method_constfields[] = { 0b0, 0b0 }; // (1<<0)|(1<<1)|(1<<2)|(1<<3)|(1<<6)|(1<<9)|(1<<10)|(1<<17)|(1<<21)|(1<<22)|(1<<23)|(1<<24)|(1<<25)|(1<<26)|(1<<27)|(1<<28)|(1<<29)|(1<<30);
@@ -5387,6 +5390,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_svecset(jl_typename_type->types, 15, jl_uint8_type);
     jl_svecset(jl_typename_type->types, 16, jl_uint8_type);
     jl_svecset(jl_typename_type->types, 17, jl_bool_type);
+    jl_svecset(jl_typename_type->types, 18, jl_uint8_type);
     jl_svecset(jl_methcache_type->types, 1, jl_long_type); // voidpointer
     jl_svecset(jl_methcache_type->types, 2, jl_long_type); // uint32_t plus alignment
     jl_svecset(jl_methtable_type->types, 3, jl_module_type);
@@ -5542,6 +5546,8 @@ void post_boot_hooks(void)
     jl_partial_opaque_type = (jl_datatype_t*)core("PartialOpaque");
     jl_partial_task_type = (jl_datatype_t*)core("PartialTask");
     jl_possibly_ambiguous_type = (jl_datatype_t*)core("PossiblyAmbiguous");
+    jl_trait_type = (jl_datatype_t*)core("Trait");
+    jl_guard_type = (jl_datatype_t*)core("Guard");
     jl_inter_must_alias_type = (jl_datatype_t*)core("InterMustAlias");
 
     export_jl_small_typeof();

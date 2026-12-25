@@ -50,7 +50,7 @@ for (T, c) in (
         (Core.MethodCache, [:cache, :var""]),
         (Core.TypeMapEntry, [:next, :min_world, :max_world]),
         (Core.TypeMapLevel, [:arg1, :targ, :name1, :tname, :list, :any]),
-        (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args]),
+        (Core.TypeName, [:cache, :linearcache, :Typeofwrapper, :max_args, :trait_flags]),
         (DataType, [:super, :types, :layout]),
         (Core.Memory, []),
         (Core.GenericMemoryRef, []),
