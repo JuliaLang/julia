@@ -2562,7 +2562,26 @@ g23024(TT::Tuple{DataType}) = f23024(TT[1], v23024)
 @test g23024((UInt8,)) === 2
 
 @test !Compiler.isconstType(Type{typeof(Union{})}) # could be Core.TypeofBottom or Type{Union{}} at runtime
-@test !isa(Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:name)), Compiler.Const)
+let 𝕃 = Compiler.fallback_lattice, t = Type{Core.TypeofBottom}
+    # only `Core.TypeofBottom` has a `name`, and only `Type{Union{}}` has a `T`
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Compiler.Const(Core.TypeofBottom.name)
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Compiler.Const(Union{})
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Union{}
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:name), true)
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:T), true)
+end
+@noinline call_type_bottom(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type{Core.TypeofBottom})
+let getT(x) = getfield(x, :T), getname(x) = getfield(x, :name), getfield1(x) = getfield(x, 1)
+    @test call_type_bottom(getT, Type{Union{}}) === Union{}
+    @test call_type_bottom(getfield1, Type{Union{}}) === Union{}
+    @test_throws FieldError call_type_bottom(getname, Type{Union{}})
+    @test_throws FieldError call_type_bottom(getT, Core.TypeofBottom)
+    @test call_type_bottom(getfield1, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getname, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getfield1, Type{S} where S<:Union{}) isa TypeVar
+end
 # values of `Type{typeof(Union{})}` include `UnionAll` spellings (#33136) and the
 # `TypeEq` `Type{Union{}}`, so `supertype(::UnionAll)` and `supertype(::TypeEq)` are
 # applicable too; the egal-pinned type stays precise
@@ -3065,9 +3084,85 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:name)) === Compiler.Const(Int.name)
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:super)) === Type{Signed}
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:foo)) === Union{}
+        # only tuples may be `==` to a `Union`
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:a)) === Union{}
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1)) == Union{Core.TypeName, TypeVar}
+        @test Compiler.getfield_tfunc(𝕃, Type{Tuple{Any}}, Compiler.Const(:a)) === Any
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1.0)) === Union{}
     end
+    let 𝕃 = Compiler.fallback_lattice
+        # if the parameter isn't a `DataType`, the value may be a type of any kind
+        for t in Any[Type, Type{<:Tuple}, Type{Vector}, Type{Union{Int,String}}, Type{Type{T}} where T]
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:parameters)) === Core.SimpleVector
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Core.TypeName
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1.0)) === Union{}
+        end
+        # and if the name isn't known, it may be any field
+        for t in Any[Type, Type{<:Tuple}, Type{Tuple{Any}}, Type{Int}, Type{Core.TypeofBottom}]
+            @test Compiler.getfield_tfunc(𝕃, t, Symbol) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Int) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Float64) === Union{}
+        end
+    end
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
+end
+
+# a `Type{<:Tuple}` value may also be a `Union`, since tuples are covariant
+@noinline call_type_tuple61323(f, @nospecialize(x)) =
+    f(Base.inferencebarrier(x)::Type{Tuple{Union{Int,Float64}}})
+let T = Tuple{Union{Int,Float64}},
+    U = Union{Tuple{Int},Tuple{Float64}},
+    A = Tuple{S} where S<:Union{Int,Float64}
+    @test T == U == A && U isa Union && A isa UnionAll
+    getname61323(x) = getfield(x, :name)
+    geta61323(x) = getfield(x, :a)
+    getvar61323(x) = getfield(x, :var)
+    getfield1_61323(x) = getfield(x, 1)
+    # before the calls, which would cache the results of the sysimage's compiler
+    @test Base.infer_return_type(getname61323, (Type{T},)) == Core.TypeName
+    @test !Compiler.is_nothrow(Base.infer_effects(getname61323, (Type{T},)))
+    @test Base.infer_return_type(getvar61323, (Type{T},)) == TypeVar
+    @test call_type_tuple61323(getname61323, T) === Tuple.name
+    @test_throws FieldError call_type_tuple61323(getname61323, U)
+    @test_throws FieldError call_type_tuple61323(getname61323, A)
+    @test call_type_tuple61323(geta61323, U) === U.a
+    @test call_type_tuple61323(getvar61323, A) === A.var
+    @test call_type_tuple61323(getfield1_61323, T) === Tuple.name
+    @test call_type_tuple61323(getfield1_61323, U) === U.a
+    @test call_type_tuple61323(getfield1_61323, A) === A.var
+end
+
+# a `Type` value may be a type of any kind
+@noinline call_type61323(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type)
+let getT61323(x) = getfield(x, :T), getfield1_61323(x) = getfield(x, 1)
+    @test Base.infer_return_type(x -> getfield(x, :parameters), (Type,)) == Core.SimpleVector
+    for (x, y) in Any[(Type{Int}, Int), (Core.TypeEgal{Int}, Int), (Type{Union{}}, Union{})]
+        @test call_type61323(getT61323, x) === y
+        @test call_type61323(getfield1_61323, x) === y
+    end
+    @test_throws FieldError call_type61323(getT61323, Int)
+    @test_throws FieldError call_type61323(getT61323, Vector)
+    @test_throws FieldError call_type61323(getT61323, Union{Int,String})
+end
+
+# the only value of `TypeEgal{T}` is `T`, also if it is wrapped in a `MustAlias`
+struct EgalField{T}
+    x::T
+end
+let 𝕃 = Compiler.fallback_lattice
+    for (T, name) in Any[(Int, :name), (Tuple{Int}, :name), (Vector, :var), (Union{Int,String}, :a)]
+        t = Core.TypeEgal{T}
+        alias = Compiler.MustAlias(Compiler.SlotNumber(2), 0, EgalField{t}, 1, t)
+        for x in Any[t, alias]
+            @test Compiler.getfield_nothrow(𝕃, x, Compiler.Const(name), true)
+            @test !Compiler.getfield_nothrow(𝕃, x, Compiler.Const(:foo), true)
+        end
+    end
 end
 
 # Defined type-valued static parameters should retain egality so DataType
