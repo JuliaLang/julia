@@ -332,6 +332,7 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
     [:popaliasscope] -> pass()
     # The exception being handled inside a catch block
     [:the_exception] -> pass()
+    [:fueltoken] -> pass()
     # (throw_undef_if_not var_name cond)
     [:throw_undef_if_not [:identifier] cond] -> vst1(vcx, cond)
     [:opaque_closure argt lb ub bool [:function [:tuple _...] body]] ->
@@ -1318,6 +1319,7 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:aliasscope] -> pass()
     [:popaliasscope] -> pass()
     [:the_exception] -> pass()
+    [:fueltoken] -> pass()
     [:throw_undef_if_not [:symbol] cond] -> vst2(vcx, cond)
 
     # Note to variable analysis that x is always defined before use

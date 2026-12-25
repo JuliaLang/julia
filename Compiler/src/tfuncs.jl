@@ -858,6 +858,33 @@ end
 add_tfunc(compilerbarrier, 2, 2, compilerbarrier_tfunc, 5)
 add_tfunc(Core.finalizer, 2, 4, @nospecs((𝕃::AbstractLattice, args...)->Nothing), 5)
 
+# `nothing` is no state: it says that there is none, as the second argument, or throws, as the first
+@nospecs function check_descent_tfunc(𝕃::AbstractLattice, state, previous)
+    widenconst(state) === Nothing && return Bottom
+    return state
+end
+add_tfunc(Core.check_descent, 2, 2, check_descent_tfunc, 2)
+
+@nospecs function refuel_tfunc(𝕃::AbstractLattice, token, state)
+    (hasintersect(widenconst(token), Core.FuelToken) && widenconst(state) !== Nothing) || return Bottom
+    return Core.FuelToken
+end
+add_tfunc(Core.refuel, 2, 2, refuel_tfunc, 20)
+
+# The new token has all that a caller needs to know, but the old one is dead then, and to use up fuel
+# changes a token. Whether these throw depends on that. (For the tokens of ordinary loops see
+# `is_private_token_stmt`.)
+const usefuel_effects = Effects(EFFECTS_THROWS;
+    consistent = CONSISTENT_IF_INACCESSIBLEMEMONLY,
+    effect_free = EFFECT_FREE_IF_INACCESSIBLEMEMONLY,
+    inaccessiblememonly = INACCESSIBLEMEM_OR_ARGMEMONLY)
+const refuel_effects = Effects(usefuel_effects;
+    consistent = CONSISTENT_IF_NOTRETURNED | CONSISTENT_IF_INACCESSIBLEMEMONLY)
+
+@nospecs function check_descent_nothrow(state, previous)
+    return widenconst(previous) === Nothing && !hasintersect(widenconst(state), Nothing)
+end
+
 @nospecs function compilerbarrier_nothrow(setting, val)
     return isa(setting, Const) && contains_is((:type, :const, :conditional, :blackbox), setting.val)
 end
@@ -2719,7 +2746,9 @@ function _builtin_nothrow(𝕃::AbstractLattice, @nospecialize(f::Builtin), argt
                           @nospecialize(rt))
     ⊑ = partialorder(𝕃)
     na = length(argtypes)
-    if f === Core.memorynew
+    if f === Core.check_descent
+        return na == 2 && check_descent_nothrow(argtypes[1], argtypes[2])
+    elseif f === Core.memorynew
         return memorynew_nothrow(argtypes)
     elseif f === memoryrefnew
         return memoryref_builtin_common_nothrow(argtypes)
@@ -2815,6 +2844,7 @@ const _PURE_BUILTINS = Any[
 ]
 
 const _CONSISTENT_BUILTINS = Any[
+    Core.check_descent,
     tuple, # Tuple is immutable, thus tuples of egal arguments are egal
     svec,  # SimpleVector is immutable, thus svecs of egal arguments are egal
     ===,
@@ -2842,6 +2872,7 @@ const _CONSISTENT_BUILTINS = Any[
 
 # known to be effect-free (but not necessarily nothrow)
 const _EFFECT_FREE_BUILTINS = [
+    Core.check_descent,
     fieldtype,
     apply_type,
     isa,
@@ -2873,6 +2904,7 @@ const _EFFECT_FREE_BUILTINS = [
 ]
 
 const _INACCESSIBLEMEM_BUILTINS = Any[
+    Core.check_descent,
     (<:),
     (===),
     apply_type,
@@ -3106,6 +3138,8 @@ end
 const _EFFECTS_KNOWN_BUILTINS = Any[
     <:,
     ===,
+    Core.check_descent,
+    Core.refuel,
     # Core._abstracttype,
     # _apply_iterate,
     # Core._call_in_world_total,
@@ -3241,6 +3275,8 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         length(argtypes) == 2 || return EFFECTS_THROWS
         # Modeled more precisely in abstract_eval_get_binding_type
         return Effects(EFFECTS_TOTAL; nothrow=get_binding_type_nothrow(𝕃, argtypes[1], argtypes[2]))
+    elseif f === Core.refuel
+        return refuel_effects
     elseif f === compilerbarrier
         length(argtypes) == 2 || return Effects(EFFECTS_THROWS; consistent=ALWAYS_FALSE)
         setting = argtypes[1]
@@ -3470,6 +3506,10 @@ function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes
         return intrinsic_exct(𝕃, f, argtypes)
     elseif f === Core._svec_ref
         return BoundsError
+    elseif f === Core.check_descent && length(argtypes) == 2 && !hasvarargtype(argtypes)
+        return Core.FuelError
+    elseif f === Core.refuel && length(argtypes) == 2 && !hasvarargtype(argtypes)
+        return ⊑(𝕃, argtypes[1], Core.FuelToken) ? Core.FuelError : Union{Core.FuelError,TypeError}
     end
     return Any
 end

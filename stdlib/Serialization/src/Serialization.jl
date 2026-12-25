@@ -652,6 +652,8 @@ function serialize(s::AbstractSerializer, @nospecialize(u::Union))
     serialize(s, u.b)
 end
 
+serialize(::AbstractSerializer, ::Core.FuelToken) = error("cannot serialize a loop token")
+
 function serialize(s::AbstractSerializer, t::Task)
     serialize_cycle(s, t) && return
     if istaskstarted(t) && !istaskdone(t)

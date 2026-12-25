@@ -2718,6 +2718,129 @@ JL_CALLABLE(jl_f_memoryrefsetonce)
     return jl_memoryrefsetonce(m, args[1], kind == (jl_value_t*)jl_atomic_sym);
 }
 
+// tokens for loops -----------------------------------------------------------
+//
+// A token lets a loop go on as long as it makes progress. It is an object that remembers the
+// last state, some units of fuel, and its origin: the call of a function that made it (`frame`), and
+// the statement of the lowered code of that.
+//  - `%t = Expr(:fueltoken)` makes a token, without a state and without fuel. This is an
+//    expression since it names the call that it is in.
+//  - `new = Core.refuel(old, state)` throws a FuelError unless `state` is smaller than that of
+//    `old` (the first one is free). It moves the origin and the fuel of `old` to a new token with
+//    this state, and adds one unit. From now on `old` is dead, and refueling it again throws.
+//  - `goto h if not tok`, where `h` does not stand behind the jump, always jumps, which uses up
+//    a unit. It throws if there is none, or unless this call made the token by a
+//    statement in front of `h`. (In a jump forwards a token is no condition.)
+// Then the jumps back on tokens to one statement are finitely many: of all statements that run
+// infinitely often take the first one, `h`. It is reached by jumps back only, on tokens that come
+// from statements in front of it, and these run finitely often. Since `refuel` makes one token
+// out of one, the tokens with one origin are one after the other, so if they pay for
+// infinitely many jumps, their states go down forever, but `jl_state_smaller` has no infinite
+// descending chain. That is what lets inference conclude `:terminates`, whatever else the code
+// does with its tokens, or with what these throw: a `refuel` that throws changes nothing.
+//
+// This rests on that no token is ever copied, and no call is taken for another one. So
+// the type has no visible fields, and nothing but these functions makes one (`hiddenfields`).
+//
+// For ordinary loops inference replaces the token by its last state, a variable, and what
+// remains is `state = Core.check_descent(state, previous)` (Compiler/src/ssair/looptokens.jl).
+
+// `state` is `nothing` for a jump back without fuel. `previous` is the last state, or the token
+// if it is dead or not one for this jump. Compiled code calls this with values that nobody else
+// keeps alive.
+JL_DLLEXPORT void jl_throw_fuelerror(jl_value_t *state JL_MAYBE_UNROOTED, jl_value_t *previous JL_MAYBE_UNROOTED)
+{
+    JL_GC_PUSH2(&state, &previous);
+    jl_throw(jl_new_struct(jl_fuelerror_type, state, previous));
+}
+
+static void check_descent(jl_value_t *state, jl_value_t *previous) JL_CANSAFEPOINT
+{
+    if (state == jl_nothing || (previous != jl_nothing && !jl_state_smaller(state, previous)))
+        jl_throw_fuelerror(state, previous);
+}
+
+JL_CALLABLE(jl_f_check_descent)
+{
+    JL_NARGS(check_descent, 2, 2);
+    check_descent(args[0], args[1]);
+    return args[0];
+}
+
+// The number of the current call, which is `frame` unless that is 0. It is never used again
+// in this process, and no token gets into another one (see `jl_queue_for_serialization_`).
+JL_DLLEXPORT uint64_t jl_fuel_frame(uint64_t frame)
+{
+    static _Atomic(uint64_t) counter = 0;
+    return frame ? frame : jl_atomic_fetch_add_relaxed(&counter, 1) + 1;
+}
+
+static jl_fueltoken_t *new_fueltoken(uint64_t frame, size_t stmt, jl_value_t *state) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    jl_fueltoken_t *tok = (jl_fueltoken_t*)jl_gc_alloc(ct->ptls, sizeof(jl_fueltoken_t), jl_fueltoken_type);
+    tok->state = state;
+    tok->frame = frame;
+    tok->stmt = stmt;
+    jl_atomic_store_relaxed(&tok->life, 0);
+    return tok;
+}
+
+JL_DLLEXPORT jl_value_t *jl_new_fueltoken(uint64_t frame, size_t stmt)
+{
+    jl_fueltoken_t *tok = new_fueltoken(frame, stmt, jl_nothing);
+    jl_atomic_store_relaxed(&tok->life, 1);
+    return (jl_value_t*)tok;
+}
+
+JL_CALLABLE(jl_f_refuel)
+{
+    JL_NARGS(refuel, 2, 2);
+    JL_TYPECHK(refuel, fueltoken, args[0]);
+    jl_fueltoken_t *old = (jl_fueltoken_t*)args[0];
+    if (jl_atomic_load_relaxed(&old->life) == 0)
+        jl_throw_fuelerror(args[1], (jl_value_t*)old);
+    check_descent(args[1], old->state);
+    // This can run a finalizer, which can refuel `old`, as another task can. So the exchange
+    // decides who does, and since nothing has changed before, this can still throw.
+    jl_fueltoken_t *tok = new_fueltoken(old->frame, old->stmt, args[1]);
+    uint64_t life = jl_atomic_exchange(&old->life, 0);
+    if (life == 0)
+        jl_throw_fuelerror(args[1], (jl_value_t*)old);
+    jl_atomic_store_relaxed(&tok->life, life + 1);
+    return (jl_value_t*)tok;
+}
+
+// Whether the condition of the statement with the index `i`, a jump to the statement `target`, can be a
+// loop token. That is so for the jumps back in lowered code. In what the optimizer makes of it
+// there are other calls for these, and a jump back can have been a jump forwards.
+JL_DLLEXPORT int jl_is_fuel_jump(jl_code_info_t *src, size_t i, size_t target)
+{
+    if (target > i + 1)
+        return 0;
+    return jl_is_long(src->ssavaluetypes) || // not inferred
+           (i < jl_array_nrows(src->ssaflags) && (jl_array_data(src->ssaflags, uint32_t)[i] & IR_FLAG_USEFUEL) != 0);
+}
+
+// The condition `cond` of a jump back to the statement `target`: whether it is not taken.
+// `frame` is the number of the current call, or 0 (that of no token) if it has made none.
+JL_DLLEXPORT uint8_t jl_usefuel(jl_value_t *cond, uint64_t frame, size_t target)
+{
+    if (jl_is_bool(cond))
+        return cond == jl_true;
+    if (!jl_is_fueltoken(cond))
+        jl_type_error("if", (jl_value_t*)jl_bool_type, cond);
+    jl_fueltoken_t *tok = (jl_fueltoken_t*)cond;
+    if (tok->frame != frame || tok->stmt >= target)
+        jl_throw_fuelerror(jl_nothing, cond);
+    uint64_t life = jl_atomic_load_relaxed(&tok->life);
+    do {
+        if (life <= 1)
+            jl_throw_fuelerror(jl_nothing, tok->state);
+    } while (!jl_atomic_cmpswap(&tok->life, &life, life - 1));
+    return 0;
+}
+
 // type definition ------------------------------------------------------------
 
 JL_CALLABLE(jl_f__structtype)
@@ -3339,6 +3462,7 @@ void jl_init_primitives(void) JL_GC_DISABLED
     add_builtin("Task", (jl_value_t*)jl_task_type);
     add_builtin("CancellationTokenSource", (jl_value_t*)jl_cancel_source_type);
     add_builtin("WaitEntryN", (jl_value_t*)jl_wait_entry_type);
+    add_builtin("FuelToken", (jl_value_t*)jl_fueltoken_type);
 
     add_builtin("AddrSpace", (jl_value_t*)jl_addrspace_type);
     add_builtin("Ref", (jl_value_t*)jl_ref_type);

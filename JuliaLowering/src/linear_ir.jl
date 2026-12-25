@@ -1070,7 +1070,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             compile(ctx, nothing_(ctx, ex), needs_value, in_tail_pos)
         end
     elseif k == :isdefined || k == :captured_local ||
-        k == :boundscheck || k == :the_exception
+        k == :boundscheck || k == :the_exception || k == :fueltoken
         if in_tail_pos
             emit_return(ctx, ex)
         elseif needs_value

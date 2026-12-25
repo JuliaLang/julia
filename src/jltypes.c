@@ -5270,6 +5270,10 @@ void jl_init_types(void) JL_GC_DISABLED
     XX(wait_entry);
     assert(jl_datatype_size(jl_wait_entry_type) == sizeof(jl_wait_entry_t));
 
+    // see `jl_fueltoken_t` for its data, and `jl_compute_field_offsets` for its layout
+    jl_fueltoken_type = jl_new_datatype(jl_symbol("FuelToken"), core, jl_any_type, jl_emptysvec,
+                                        jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 1, 0);
+
     jl_task_type = (jl_datatype_t*)
         jl_new_datatype(jl_symbol("Task"),
                         NULL,
@@ -5416,12 +5420,14 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_compute_field_offsets(jl_unionall_type);
     jl_compute_field_offsets(jl_simplevector_type);
     jl_compute_field_offsets(jl_symbol_type);
+    jl_compute_field_offsets(jl_fueltoken_type);
     jl_compute_field_offsets(jl_binding_partition_type);
     // now with the size of the whole C struct (see `hidden_struct_size`)
     jl_compute_field_offsets(jl_method_type);
     jl_compute_field_offsets(jl_task_type);
     assert(jl_datatype_size(jl_method_type) == sizeof(jl_method_t));
     assert(jl_datatype_size(jl_task_type) == sizeof(jl_task_t));
+    assert(jl_datatype_size(jl_fueltoken_type) == sizeof(jl_fueltoken_t));
     assert(jl_datatype_size(jl_unionall_type) == sizeof(jl_unionall_t));
 
     // types whose instances hold data that their Julia-visible fields do not describe
@@ -5436,6 +5442,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_string_type->name->hiddenfields = 1;
     jl_simplevector_type->name->hiddenfields = 1;
     jl_genericmemory_typename->hiddenfields = 1;
+    jl_fueltoken_type->name->hiddenfields = 1;
 
     // override ismutationfree for builtin types that are mutable for identity
     jl_string_type->ismutationfree = jl_string_type->isidentityfree = 1;
@@ -5517,6 +5524,7 @@ void post_boot_hooks(void)
     jl_loaderror_type        = (jl_datatype_t*)core("LoadError");
     jl_initerror_type        = (jl_datatype_t*)core("InitError");
     jl_missingcodeerror_type = (jl_datatype_t*)core("MissingCodeError");
+    jl_fuelerror_type        = (jl_datatype_t*)core("FuelError");
 
     jl_pair_type             = core("Pair");
     jl_value_t *kwcall_func  = core("kwcall");

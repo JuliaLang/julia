@@ -561,6 +561,14 @@ end
 struct InterruptException <: Exception
     InterruptException() = new()
 end
+# A loop with a token goes on, but its `state` is not smaller than the `previous` one, or
+# (`nothing`) it did not refuel the token since the last jump. If `previous` is a token, then
+# that has been refueled before, or is not one for this jump. See `Core.refuel`.
+struct FuelError <: Exception
+    state
+    previous
+    FuelError(@nospecialize(state), @nospecialize(previous)) = new(state, previous)
+end
 struct DomainError <: Exception
     val
     msg::AbstractString

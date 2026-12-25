@@ -523,6 +523,11 @@ static void _fieldpath_for_slot(void *obj, void *slot, ios_t *result) JL_NOTSAFE
     jl_datatype_t *objtype = (jl_datatype_t*)jl_typeof(obj);
 
     while (1) {
+        if (jl_datatype_nfields(objtype) == 0) {
+            // the state of a loop token (`jl_fueltoken_t`), which is no visible field
+            ios_puts("state", result);
+            return;
+        }
         int i = gc_slot_to_fieldidx(obj, slot, objtype);
 
         if (jl_is_tuple_type(objtype) || jl_is_namedtuple_type(objtype)) {

@@ -94,6 +94,8 @@
     XX(methtable_type, jl_datatype_t*) \
     XX(methcache_type, jl_datatype_t*) \
     XX(missingcodeerror_type, jl_datatype_t*) \
+    XX(fuelerror_type, jl_datatype_t*) \
+    XX(fueltoken_type, jl_datatype_t*) \
     XX(module_type, jl_datatype_t*) \
     XX(namedtuple_type, jl_unionall_t*) \
     XX(namedtuple_typename, jl_typename_t*) \

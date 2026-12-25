@@ -129,6 +129,8 @@ end
         sz = 2 * sizeof(Int)
     elseif isa(obj, TypeEq)
         sz = sizeof(Int)
+    elseif isa(obj, Core.FuelToken)
+        sz = 4 * sizeof(UInt64) # `jl_fueltoken_t`
     else
         sz = Core.sizeof(obj)
     end

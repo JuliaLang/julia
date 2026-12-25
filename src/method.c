@@ -355,9 +355,52 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     return expr;
 }
 
+// `Expr(:fueltoken)` makes a loop token (see builtins.c) with the number of its statement, so it has
+// to be one, or the right-hand side of an assignment, and cannot say that it is another one.
+static void check_no_fueltoken(jl_value_t *v) JL_CANSAFEPOINT
+{
+    if (jl_is_expr(v)) {
+        jl_expr_t *e = (jl_expr_t*)v;
+        if (e->head == jl_fueltoken_sym)
+            jl_error("syntax: \"fueltoken\" has to be a statement");
+        for (size_t i = 0; i < jl_expr_nargs(e); i++)
+            check_no_fueltoken(jl_exprarg(e, i));
+    }
+    else if (jl_is_returnnode(v) || jl_is_gotoifnot(v) || jl_is_upsilonnode(v) || jl_is_enternode(v) || jl_is_pinode(v)) {
+        jl_value_t *val = jl_is_enternode(v) ? jl_enternode_scope(v) : jl_fieldref_noalloc(v, 0);
+        if (val)
+            check_no_fueltoken(val);
+    }
+    else if (jl_is_phinode(v) || jl_is_phicnode(v)) {
+        jl_array_t *values = (jl_array_t*)jl_fieldref_noalloc(v, jl_is_phinode(v) ? 1 : 0);
+        for (size_t i = 0; i < jl_array_nrows(values); i++) {
+            jl_value_t *val = jl_array_ptr_ref(values, i);
+            if (val)
+                check_no_fueltoken(val);
+        }
+    }
+}
+
+static void check_fueltokens(jl_array_t *stmts) JL_CANSAFEPOINT
+{
+    for (size_t i = 0, l = jl_array_nrows(stmts); i < l; i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_assign_sym && jl_expr_nargs(stmt) == 2)
+            stmt = jl_exprarg(stmt, 1);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_fueltoken_sym) {
+            if (jl_expr_nargs(stmt) != 0)
+                jl_error("syntax: malformed \"fueltoken\" expression");
+        }
+        else {
+            check_no_fueltoken(stmt);
+        }
+    }
+}
+
 static void resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals,
                                              jl_value_t *foreign_id_owner) JL_CANSAFEPOINT
 {
+    check_fueltokens(stmts);
     size_t foreign_id_k = 0;
     size_t i, l = jl_array_nrows(stmts);
     for (i = 0; i < l; i++) {
@@ -1010,6 +1053,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
     JL_GC_PUSH4(&copy, &stmt_copy, &sparam_vars, &src);
     assert(jl_typetagis(src->code, jl_array_any_type));
     jl_array_t *stmts = (jl_array_t*)src->code;
+    check_fueltokens(stmts);
     size_t i, n = jl_array_nrows(stmts);
     size_t foreign_id_k = 0;
     copy = jl_alloc_vec_any(n);

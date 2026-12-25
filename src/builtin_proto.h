@@ -29,6 +29,7 @@ extern "C" {
     XX(applicable,"applicable") \
     XX(apply_type,"apply_type") \
     XX(cancellation_point,"cancellation_point!") \
+    XX(check_descent,"check_descent") \
     XX(compilerbarrier,"compilerbarrier") \
     XX(const_memoryrefget,"const_memoryrefget") \
     XX(current_scope,"current_scope") \
@@ -71,6 +72,7 @@ extern "C" {
     XX(modifyglobal_partition,"modifyglobal_partition") \
     XX(nfields,"nfields") \
     XX(opaque_closure_call,"opaque_closure_call") \
+    XX(refuel,"refuel") \
     XX(replacefield,"replacefield!") \
     XX(replaceglobal,"replaceglobal!") \
     XX(replaceglobal_partition,"replaceglobal_partition") \

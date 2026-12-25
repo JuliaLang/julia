@@ -1264,6 +1264,10 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
     if (t == jl_task_type) {
         jl_error("Task cannot be serialized");
     }
+    if (t == jl_fueltoken_type) {
+        // the next process counts its calls from the start, see `jl_fuel_frame`
+        jl_error("FuelToken cannot be serialized");
+    }
     if (s->incremental && needs_uniquing(v, s->query_cache) && t == jl_binding_type) {
         jl_binding_t *b = (jl_binding_t*)v;
         if (b->globalref == NULL)

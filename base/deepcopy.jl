@@ -40,6 +40,7 @@ deepcopy_internal(x::Union{Symbol,Core.MethodInstance,Method,GlobalRef,DataType,
 deepcopy_internal(x::Tuple, stackdict::IdDict) =
     ntuple(i->deepcopy_internal(x[i], stackdict), length(x))
 deepcopy_internal(x::Module, stackdict::IdDict) = error("deepcopy of Modules not supported")
+deepcopy_internal(x::Core.FuelToken, stackdict::IdDict) = error("deepcopy of loop tokens not supported")
 
 function deepcopy_internal(x::SimpleVector, stackdict::IdDict)
     if haskey(stackdict, x)

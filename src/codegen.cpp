@@ -1579,6 +1579,33 @@ static const auto box_ssavalue_func = new JuliaFunction<TypeFnContextAndSizeT>{
     },
     get_attrs_basic,
 };
+static const auto jlfuelerror_func = new JuliaFunction<>{
+    XSTR(jl_throw_fuelerror),
+    [](LLVMContext &C) {
+        Type *T = PointerType::get(C, AddressSpace::CalleeRooted);
+        return FunctionType::get(getVoidTy(C), {T, T}, false);
+    },
+    get_attrs_noreturn,
+};
+static const auto jlfuelframe_func = new JuliaFunction<>{
+    XSTR(jl_fuel_frame),
+    [](LLVMContext &C) { return FunctionType::get(getInt64Ty(C), {getInt64Ty(C)}, false); },
+    nullptr,
+};
+static const auto jlnewfueltoken_func = new JuliaFunction<TypeFnContextAndSizeT>{
+    XSTR(jl_new_fueltoken),
+    [](LLVMContext &C, Type *T_size) {
+        return FunctionType::get(JuliaType::get_prjlvalue_ty(C), {getInt64Ty(C), T_size}, false);
+    },
+    get_attrs_basic,
+};
+static const auto jlusefuel_func = new JuliaFunction<TypeFnContextAndSizeT>{
+    XSTR(jl_usefuel),
+    [](LLVMContext &C, Type *T_size) {
+        return FunctionType::get(getInt8Ty(C), {JuliaType::get_prjlvalue_ty(C), getInt64Ty(C), T_size}, false);
+    },
+    nullptr,
+};
 static const auto jldnd_func = new JuliaFunction<>{
     XSTR(jl_f_donotdelete),
     [](LLVMContext &C) {
@@ -2260,6 +2287,9 @@ public:
     // local var info. globals are not in here.
     SmallVector<jl_varinfo_t, 0> slots;
     std::map<int, jl_varinfo_t> phic_slots;
+    // Code that has not been optimized can jump back on loop tokens (see `jl_f_refuel`). This holds
+    // the number of the call, or 0 as long as it has made no token.
+    AllocaInst *fuel_frame = NULL;
     std::map<int, SmallVector<int, 0>> phic_slots_for_catch; // catch_dest (1-based) -> PhiC statement indices
     std::map<int, std::pair<Value*, Value*> > scope_restore;
     std::map<jl_value_t*, AllocaInst*> eh_buffers;
@@ -4900,6 +4930,115 @@ static jl_llvm_functions_t
 
 static void emit_hasnofield_error_ifnot(jl_codectx_t &ctx, Value *ok, jl_datatype_t *type, jl_cgval_t name) JL_CANSAFEPOINT;
 
+// The variable that holds the number of this call. It is volatile since a loop can catch exceptions.
+static AllocaInst *get_fuel_frame(jl_codectx_t &ctx)
+{
+    if (!ctx.fuel_frame) {
+        Type *T = getInt64Ty(ctx.builder.getContext());
+        ctx.fuel_frame = emit_static_alloca(ctx, T, Align(8), /*mark_lifetime*/false);
+        setName(ctx.emission_context, ctx.fuel_frame, "fuel_frame");
+        (new StoreInst(ConstantInt::get(T, 0), ctx.fuel_frame, true, Align(8)))->insertAfter(ctx.topalloca);
+    }
+    return ctx.fuel_frame;
+}
+
+static Value *emit_fuel_frame_load(jl_codectx_t &ctx)
+{
+    return ctx.builder.CreateAlignedLoad(getInt64Ty(ctx.builder.getContext()), get_fuel_frame(ctx), Align(8), /*isVolatile*/true);
+}
+
+// `Expr(:fueltoken)` as the statement `stmt`
+static jl_cgval_t emit_new_fueltoken(jl_codectx_t &ctx, size_t stmt) JL_CANSAFEPOINT
+{
+    Value *frame = ctx.builder.CreateCall(prepare_call(jlfuelframe_func), {emit_fuel_frame_load(ctx)});
+    ctx.builder.CreateAlignedStore(frame, get_fuel_frame(ctx), Align(8), /*isVolatile*/true);
+    Value *token = ctx.builder.CreateCall(prepare_call(jlnewfueltoken_func),
+        {frame, ConstantInt::get(ctx.types().T_size, stmt)});
+    return mark_julia_type(ctx, token, true, jl_fueltoken_type);
+}
+
+// Whether to take the jump back to the statement `target` if not `cond`, which may be a loop token
+static Value *emit_usefuel(jl_codectx_t &ctx, const jl_cgval_t &cond, size_t target) JL_CANSAFEPOINT
+{
+    Value *istrue = ctx.builder.CreateCall(prepare_call(jlusefuel_func),
+        {boxed(ctx, cond), emit_fuel_frame_load(ctx), ConstantInt::get(ctx.types().T_size, target)});
+    if (cond.typ == (jl_value_t*)jl_fueltoken_type)
+        return ConstantInt::getTrue(ctx.builder.getContext());
+    return ctx.builder.CreateIsNull(istrue);
+}
+
+// Count the primitive values in the isbits type `t`, or return a large number if it holds unions
+static size_t count_bits_fields(jl_value_t *t) JL_CANSAFEPOINT
+{
+    if (!jl_is_datatype(t))
+        return 1000;
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    if (jl_is_primitivetype(dt))
+        return 1;
+    size_t n = 0;
+    for (size_t i = 0, nf = jl_datatype_nfields(dt); i < nf && n < 1000; i++)
+        n += count_bits_fields(jl_field_type(dt, i));
+    return n;
+}
+
+// Whether `a` is smaller than `b`, and whether they are egal, for two values of one isbits type,
+// in the order of `bits_cmp` in wellfounded.c
+static std::pair<Value*, Value*> emit_bits_smaller(jl_codectx_t &ctx, const jl_cgval_t &a, const jl_cgval_t &b) JL_CANSAFEPOINT
+{
+    jl_datatype_t *dt = (jl_datatype_t*)a.typ;
+    if (jl_is_primitivetype(dt)) {
+        // the size of the type includes padding, for example for a type of 24 bits
+        Type *T = INTT(bitstype_to_llvm((jl_value_t*)dt, ctx.builder.getContext()), ctx.emission_context.DL);
+        Value *va = emit_unbox(ctx, T, a), *vb = emit_unbox(ctx, T, b);
+        return {ctx.builder.CreateICmpULT(va, vb), ctx.builder.CreateICmpEQ(va, vb)};
+    }
+    Value *smaller = ConstantInt::getFalse(ctx.builder.getContext());
+    Value *egal = ConstantInt::getTrue(ctx.builder.getContext());
+    for (size_t i = 0, nf = jl_datatype_nfields(dt); i < nf; i++) {
+        auto fld = emit_bits_smaller(ctx, emit_getfield_knownidx(ctx, a, i, dt, jl_memory_order_notatomic),
+                                     emit_getfield_knownidx(ctx, b, i, dt, jl_memory_order_notatomic));
+        smaller = ctx.builder.CreateOr(smaller, ctx.builder.CreateAnd(egal, fld.first));
+        egal = ctx.builder.CreateAnd(egal, fld.second);
+    }
+    return {smaller, egal};
+}
+
+// `Core.check_descent(state, previous)` for a state that is a few machine numbers
+static bool emit_check_descent(jl_codectx_t &ctx, const jl_cgval_t &state, const jl_cgval_t &previous) JL_CANSAFEPOINT
+{
+    jl_value_t *nothing = (jl_value_t*)jl_nothing_type;
+    if (state.constant || !jl_is_concrete_type(state.typ) || !jl_isbits(state.typ) || state.typ == nothing)
+        return false;
+    if (previous.typ == nothing)
+        return true;
+    if (count_bits_fields(state.typ) > 8)
+        return false;
+    jl_value_t *pt = previous.constant ? jl_typeof(previous.constant) : previous.typ;
+    bool first = false;
+    if (jl_is_uniontype(pt)) {
+        jl_uniontype_t *u = (jl_uniontype_t*)pt;
+        first = (u->a == nothing && u->b == state.typ) || (u->b == nothing && u->a == state.typ);
+    }
+    if (!first && pt != state.typ)
+        return false;
+    BasicBlock *failBB = BasicBlock::Create(ctx.builder.getContext(), "nodescent", ctx.f);
+    BasicBlock *passBB = BasicBlock::Create(ctx.builder.getContext(), "descent");
+    if (first) {
+        BasicBlock *compareBB = BasicBlock::Create(ctx.builder.getContext(), "compare_state", ctx.f);
+        ctx.builder.CreateCondBr(emit_exactly_isa(ctx, previous, jl_nothing_type), passBB, compareBB);
+        ctx.builder.SetInsertPoint(compareBB);
+    }
+    Value *smaller = emit_bits_smaller(ctx, state, update_julia_type(ctx, previous, state.typ)).first;
+    ctx.builder.CreateCondBr(smaller, passBB, failBB);
+    ctx.builder.SetInsertPoint(failBB);
+    ctx.builder.CreateCall(prepare_call(jlfuelerror_func),
+        {mark_callee_rooted(ctx, boxed(ctx, state)), mark_callee_rooted(ctx, boxed(ctx, previous))});
+    ctx.builder.CreateUnreachable();
+    passBB->insertInto(ctx.f);
+    ctx.builder.SetInsertPoint(passBB);
+    return true;
+}
+
 static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                               ArrayRef<jl_cgval_t> argv, size_t nargs, jl_value_t *rt,
                               jl_expr_t *ex, bool is_promotable) JL_CANSAFEPOINT
@@ -6079,6 +6218,11 @@ isdefined_unknown_idx:
             }
         }
         ctx.builder.CreateCall(Fty, dnd, call_args);
+        return true;
+    }
+
+    else if (f == BUILTIN(check_descent) && nargs == 2 && emit_check_descent(ctx, argv[1], argv[2])) {
+        *ret = argv[1];
         return true;
     }
 
@@ -7386,11 +7530,6 @@ static Value *emit_condition(jl_codectx_t &ctx, const jl_cgval_t &condV, const T
     return PoisonValue::get(getInt1Ty(ctx.builder.getContext()));
 }
 
-static Value *emit_condition(jl_codectx_t &ctx, jl_value_t *cond, const Twine &msg) JL_CANSAFEPOINT
-{
-    return emit_condition(ctx, emit_expr(ctx, cond), msg);
-}
-
 static void emit_stmtpos(jl_codectx_t &ctx, jl_value_t *expr, int ssaval_result) JL_CANSAFEPOINT
 {
     if (jl_is_ssavalue(expr) && ssaval_result == -1)
@@ -7876,6 +8015,10 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
         return mark_julia_type(ctx,
                 ctx.builder.CreateCall(prepare_call(jl_current_exception_func), {get_current_task(ctx)}),
                 true, jl_any_type);
+    }
+    else if (head == jl_fueltoken_sym) {
+        assert(ssaidx_0based >= 0);
+        return emit_new_fueltoken(ctx, ssaidx_0based + 1);
     }
     else if (head == jl_copyast_sym) {
         assert(nargs == 1);
@@ -10838,7 +10981,12 @@ static jl_llvm_functions_t
         if (jl_is_gotoifnot(stmt)) {
             jl_value_t *cond = jl_gotoifnot_cond(stmt);
             int lname = jl_gotoifnot_label(stmt);
-            Value *isfalse = emit_condition(ctx, cond, "if");
+            jl_cgval_t condV = emit_expr(ctx, cond);
+            Value *isfalse;
+            if (jl_is_fuel_jump(src, cursor, lname) && jl_subtype((jl_value_t*)jl_fueltoken_type, condV.typ))
+                isfalse = emit_usefuel(ctx, condV, lname);
+            else
+                isfalse = emit_condition(ctx, condV, "if");
             mallocVisitStmt(nullptr, have_dbg_update);
             come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             BasicBlock *ifnot = BB[lname];
@@ -11539,6 +11687,10 @@ static void init_jit_functions(void)
     add_named_global(jlatomicerror_func, &jl_atomic_error);
     add_named_global(jlthrow_func, &jl_throw);
     add_named_global(jlundefvarerror_func, &jl_undefined_var_error);
+    add_named_global(jlfuelerror_func, &jl_throw_fuelerror);
+    add_named_global(jlfuelframe_func, &jl_fuel_frame);
+    add_named_global(jlnewfueltoken_func, &jl_new_fueltoken);
+    add_named_global(jlusefuel_func, &jl_usefuel);
     add_named_global(jlhasnofield_func, &jl_has_no_field_error);
     add_named_global(jlboundserrorv_func, &jl_bounds_error_ints);
     add_named_global(jlboundserror_func, &jl_bounds_error_int);

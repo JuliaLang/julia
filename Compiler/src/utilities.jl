@@ -33,7 +33,7 @@ function count_const_size(@nospecialize(x), count_self::Bool = true)
     (x isa Type || x isa Core.TypeName || x isa Symbol) && return 0
     if ismutable(x)
         # No definite size
-        (isa(x, GenericMemory) || isa(x, String) || isa(x, SimpleVector)) &&
+        (isa(x, GenericMemory) || isa(x, String) || isa(x, SimpleVector) || isa(x, Core.FuelToken)) &&
             return MAX_INLINE_CONST_SIZE + 1
         if isa(x, Module) || isa(x, Method) || isa(x, CodeInstance)
             # We allow modules, methods and CodeInstance, because we already assume they are externally

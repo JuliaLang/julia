@@ -257,6 +257,12 @@ struct HandlerInfo{T<:Handler}
     handler_at::Vector{Tuple{Int,Int}} # tuple of current (handler, exception stack) value at the pc
 end
 
+# The loop tokens that nothing but their loops can see, see `private_loop_tokens`
+struct PrivateLoopTokens
+    slots::Vector{Int} # the variables that hold them
+    stmts::BitSet # all statements that name one
+end
+
 struct WorldWithRange
     this::UInt
     valid_worlds::WorldRange
@@ -336,6 +342,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     unreachable::BitSet # statements that were found to be statically unreachable
     bestguess #::Type
     exc_bestguess
+    const loop_tokens::Union{Nothing,PrivateLoopTokens} # those that nothing but their loops can see
     ipo_effects::Effects
     time_start::UInt64
     time_caches::Float64
@@ -405,6 +412,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         ssaflags = copy(src.ssaflags)
 
         unreachable = BitSet()
+        loop_tokens = private_loop_tokens(code, cfg, Int(src.nargs), unreachable)
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
         cycle_backedges = Tuple{InferenceState{I},Int}[]
@@ -438,7 +446,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
             currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
             tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
             parentid, frameid, cycleid,
-            result, unreachable, bestguess, exc_bestguess, ipo_effects,
+            result, unreachable, bestguess, exc_bestguess, loop_tokens, ipo_effects,
             _time_ns(), 0.0, 0, 0,
             restrict_abstract_call_sites, cache_mode, insert_coverage,
             interp)

@@ -260,6 +260,7 @@ void jl_init_common_symbols(void)
     jl_inbounds_sym = jl_symbol("inbounds");
     jl_newvar_sym = jl_symbol("newvar");
     jl_copyast_sym = jl_symbol("copyast");
+    jl_fueltoken_sym = jl_symbol("fueltoken");
     jl_loopinfo_sym = jl_symbol("loopinfo");
     jl_meta_sym = jl_symbol("meta");
     jl_list_sym = jl_symbol("list");

@@ -52,6 +52,21 @@ function showerror(io::IO, ex::Core.TypeNameError)
     end
 end
 
+function showerror(io::IO, ex::Core.FuelError)
+    if ex.previous isa Core.FuelToken
+        print(io, ex.state === nothing ?
+            "FuelError: this call did not make the token in front of the loop that jumps back on it" :
+            "FuelError: the token has been refueled before, which made a new one of it")
+    elseif ex.state === nothing
+        print(io, "FuelError: a loop goes on without fuel for its token")
+    else
+        print(io, "FuelError: a loop has to make its state smaller in each round, but ")
+        show(io, ex.state)
+        print(io, " is not smaller than ")
+        show(io, ex.previous)
+    end
+end
+
 function showerror(io::IO, ex::BoundsError)
     print(io, "BoundsError")
     if isdefined(ex, :a)

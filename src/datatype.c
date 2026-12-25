@@ -702,6 +702,15 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             st->layout = &opaque_byte_layout;
             return;
         }
+        else if (st == jl_fueltoken_type) {
+            // heap-allocated by `new_fueltoken`, with one pointer that the program does not see
+            static_assert(offsetof(jl_fueltoken_t, state) == 0, "the layout names the first word");
+            uint32_t pointer = 0;
+            st->layout = jl_get_layout(sizeof(jl_fueltoken_t), 0, 1, sizeof(uint64_t), 1, 0, 0, 0, NULL, &pointer);
+            st->zeroinit = 1;
+            st->ismutationfree = st->isidentityfree = 0;
+            return;
+        }
         else if (st == jl_simplevector_type || st == jl_module_type) {
             static const jl_datatype_layout_t opaque_ptr_layout = {0, 0, 1, -1, sizeof(void*), { .isbitsegal=1 }};
             st->layout = &opaque_ptr_layout;

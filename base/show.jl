@@ -1454,6 +1454,7 @@ end
 nonnothing_nonmissing_typeinfo(io::IO) = nonmissingtype(nonnothingtype(get(io, :typeinfo, Any)))
 show(io::IO, b::Bool) = print(io, nonnothing_nonmissing_typeinfo(io) === Bool ? (b ? "1" : "0") : (b ? "true" : "false"))
 show(io::IO, ::Nothing) = print(io, "nothing")
+show(io::IO, ::Core.FuelToken) = print(io, "Core.FuelToken(…)")
 # Machine integers are written into an `IOBuffer` in place, without a temporary `String`.
 print_dec(io::IO, n::Signed) = (write(io, string(n)); nothing)
 print_dec(io::IO, n::Unsigned) = print(io, string(n))

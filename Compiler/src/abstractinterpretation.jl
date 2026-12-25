@@ -3021,6 +3021,9 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             return abstract_finalizer(interp, argtypes, vtypes, sv)
         elseif f === applicable
             return abstract_applicable(interp, argtypes, sv)
+        elseif f === Core.refuel && is_private_token_stmt(sv)
+            # nobody sees that the old token dies, so this is the check of the state, and no more
+            return Future(CallMeta(refuel_tfunc(𝕃ᵢ, argtypes[2], argtypes[3]), Core.FuelError, EFFECTS_THROWS, NoCallInfo()))
         elseif f === throw
             return abstract_throw(interp, argtypes, sv)
         elseif f === Core.throw_methoderror
@@ -3960,6 +3963,10 @@ function abstract_eval_statement_expr(interp::AbstractInterpreter, e::Expr, ssta
         return RTEffects(Bool, Union{}, Effects(EFFECTS_TOTAL; consistent=ALWAYS_FALSE))
     elseif ehead === :the_exception
         return abstract_eval_the_exception(interp, sv)
+    elseif ehead === :fueltoken
+        # a new object, but nobody sees that if it is private
+        effects = is_private_token_stmt(sv) ? EFFECTS_TOTAL : Effects(EFFECTS_TOTAL; consistent=CONSISTENT_IF_NOTRETURNED)
+        return RTEffects(Core.FuelToken, Union{}, effects)
     elseif ehead === :static_parameter
         return abstract_eval_static_parameter(interp, e, sv)
     elseif ehead === :gc_preserve_begin || ehead === :aliasscope
@@ -4654,10 +4661,15 @@ end
     return widenconst(rt)
 end
 
-function handle_control_backedge!(interp::AbstractInterpreter, frame::InferenceState, from::Int, to::Int)
+# Whether the current statement is about a loop token that nothing but its loop can see
+is_private_token_stmt(sv::InferenceState) = (tokens = sv.loop_tokens; tokens !== nothing && sv.currpc in tokens.stmts)
+is_private_token_stmt(::AbsIntState) = false
+
+function handle_control_backedge!(interp::AbstractInterpreter, frame::InferenceState, from::Int, to::Int,
+                                  fueled::Bool=false)
     if from ≥ to
-        if is_effect_overridden(frame, :terminates_locally)
-            # this backedge is known to terminate
+        if fueled || is_effect_overridden(frame, :terminates_locally)
+            # this backedge is known to terminate: a jump on a loop token is taken finitely often
         else
             merge_effects!(interp, frame, Effects(EFFECTS_TOTAL; terminates=false))
         end
@@ -4883,20 +4895,35 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         @goto find_next_bb
                     end
                     orig_condt = condt
-                    if !(isa(condt, Const) || isa(condt, Conditional)) && isa(condslot, SlotNumber)
+                    # A loop token is the condition of a jump back only. It uses up fuel and always
+                    # jumps, or throws a FuelError.
+                    fueljump = stmt.dest ≤ currpc && may_be_fueltoken(condt)
+                    if fueljump
+                        condslot = nothing # it is not known to be `true` or `false`
+                    elseif !(isa(condt, Const) || isa(condt, Conditional)) && isa(condslot, SlotNumber)
                         vtyp = currstate[slot_id(condslot)]
                         # if this non-`Conditional` object is a slot, we form and propagate
                         # the conditional constraint on it
                         condt = Conditional(condslot, vtyp.ssadef, Const(true), Const(false))
                     end
-                    condval = maybe_extract_const_bool(condt)
-                    nothrow = (condval !== nothing) || ⊑(𝕃ᵢ, orig_condt, Bool)
+                    condval = !fueljump ? maybe_extract_const_bool(condt) : hasintersect(widenconst(condt), Bool) ? nothing : false
+                    nothrow = !fueljump && ((condval !== nothing) || ⊑(𝕃ᵢ, orig_condt, Bool))
                     if nothrow
                         add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     else
-                        update_exc_bestguess!(interp, TypeError, frame)
+                        fueljump && add_curr_ssaflag!(frame, IR_FLAG_USEFUEL)
+                        jumpexct, jumpeffects = TypeError, EFFECTS_THROWS
+                        if fueljump
+                            if is_private_token_stmt(frame)
+                                jumpexct = Core.FuelError
+                            else
+                                jumpexct = ⊑(𝕃ᵢ, orig_condt, Union{Bool,Core.FuelToken}) ? Core.FuelError : Union{Core.FuelError,TypeError}
+                                jumpeffects = usefuel_effects
+                            end
+                        end
+                        update_exc_bestguess!(interp, jumpexct, frame)
                         propagate_to_error_handler!(interp, 𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
-                        merge_effects!(interp, frame, EFFECTS_THROWS)
+                        merge_effects!(interp, frame, jumpeffects)
                     end
 
                     if !isempty(frame.pclimitations)
@@ -4910,7 +4937,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     if condval === true
                         @goto fallthrough
                     else
-                        if !nothrow && !hasintersect(widenconst(orig_condt), Bool)
+                        if !nothrow && !fueljump && !hasintersect(widenconst(orig_condt), Bool)
                             ssavaluetypes[currpc] = Bottom
                             @goto find_next_bb
                         end
@@ -4919,7 +4946,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         if length(succs) == 1
                             @assert condval === false || (stmt.dest === currpc + 1)
                             nextbb = succs[1]
-                            handle_control_backedge!(interp, frame, currpc, stmt.dest)
+                            handle_control_backedge!(interp, frame, currpc, stmt.dest, fueljump)
                             @goto branch
                         end
                         @assert length(succs) == 2
@@ -4927,7 +4954,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         falsebb = succs[1] == truebb ? succs[2] : succs[1]
                         if condval === false
                             nextbb = falsebb
-                            handle_control_backedge!(interp, frame, currpc, stmt.dest)
+                            handle_control_backedge!(interp, frame, currpc, stmt.dest, fueljump)
                             @goto branch
                         end
 

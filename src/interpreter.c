@@ -24,6 +24,7 @@ typedef struct JL_GC_TRACKED_TYPE {
     size_t ip; // Leak the currently-evaluating statement index to backtrace capture
     int preevaluation; // use special rules for pre-evaluating expressions (deprecated--only for ccall handling)
     int continue_at; // statement index to jump to after leaving exception handler (0 if none)
+    uint64_t fuel_frame; // the number of this call if it has made a loop token, or 0 (see jl_fuel_frame)
     jl_genericmemory_t *sites; // each statement's dispatch cache (see call_sites), or NULL
     size_t nslots, nssa; // the slots and SSA values of src (see frame_set_src)
     size_t world; // the world the frame runs in, which a method body cannot change, or 0
@@ -449,6 +450,10 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
     else if (head == jl_exc_sym) {
         return jl_current_exception(jl_current_task);
     }
+    else if (head == jl_fueltoken_sym) {
+        s->fuel_frame = jl_fuel_frame(s->fuel_frame);
+        return jl_new_fueltoken(s->fuel_frame, s->ip + 1);
+    }
     else if (head == jl_boundscheck_sym) {
         return jl_true;
     }
@@ -736,7 +741,13 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                 next_ip = jl_gotoifnot_label(stmt) - 1;
             }
             else if (cond != jl_true) {
-                jl_type_error("if", (jl_value_t*)jl_bool_type, cond);
+                size_t label = jl_gotoifnot_label(stmt);
+                if (!jl_is_fueltoken(cond) || !jl_is_fuel_jump(s->src, ip, label))
+                    jl_type_error("if", (jl_value_t*)jl_bool_type, cond);
+                JL_GC_PUSH1(&cond);
+                (void)jl_usefuel(cond, s->fuel_frame, label); // always jumps back, or throws
+                JL_GC_POP();
+                next_ip = label - 1;
             }
         }
         else if (jl_is_returnnode(stmt)) {
@@ -1099,6 +1110,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
     s->sparam_vals = mi->sparam_vals;
     s->preevaluation = 0;
     s->continue_at = 0;
+    s->fuel_frame = 0;
     s->mi = mi;
     s->ci = ci;
     s->world = world;
@@ -1152,6 +1164,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
     s->sparam_vals = NULL;
     s->preevaluation = 0;
     s->continue_at = 0;
+    s->fuel_frame = 0;
     s->mi = NULL;
     s->ci = NULL;
     s->sites = NULL;
@@ -1186,6 +1199,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_thunk(jl_module_t *m, jl_code_info_t 
     s->module = m;
     s->sparam_vals = jl_emptysvec;
     s->continue_at = 0;
+    s->fuel_frame = 0;
     s->mi = NULL;
     s->ci = NULL;
     s->sites = NULL;
@@ -1211,6 +1225,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
     s->sparam_vals = sparam_vals;
     s->preevaluation = (sparam_vals != NULL);
     s->continue_at = 0;
+    s->fuel_frame = 0;
     s->mi = NULL;
     s->ci = NULL;
     s->sites = NULL;

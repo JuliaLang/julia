@@ -1007,6 +1007,21 @@ int jl_egal_any_depth(const jl_value_t *a, const jl_value_t *b) JL_NOTSAFEPOINT;
 int jl_egal_any_depth_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb) JL_NOTSAFEPOINT;
 // wellfounded.c: an order on values that has no infinite descending chain
 JL_DLLEXPORT int jl_state_smaller(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
+// builtins.c: what a loop token does (see there)
+JL_DLLEXPORT void JL_NORETURN jl_throw_fuelerror(jl_value_t *state JL_MAYBE_UNROOTED, jl_value_t *previous JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;
+// A loop token, the type `Core.FuelToken`. All of these but `life` are constant. A token of zeros is dead.
+typedef struct JL_GC_TRACKED_TYPE {
+    JL_DATA_TYPE
+    jl_value_t *state; // the last state, or `nothing`
+    uint64_t frame; // the number of the call that made the token, or 0
+    size_t stmt; // the statement of its lowered code that made it
+    _Atomic(uint64_t) life; // 0 if the token has been refueled, otherwise the units of fuel + 1
+} jl_fueltoken_t;
+#define jl_is_fueltoken(v) jl_typetagis(v, jl_fueltoken_type)
+JL_DLLEXPORT uint64_t jl_fuel_frame(uint64_t frame) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_new_fueltoken(uint64_t frame, size_t stmt) JL_CANSAFEPOINT;
+JL_DLLEXPORT uint8_t jl_usefuel(jl_value_t *cond, uint64_t frame, size_t target) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_is_fuel_jump(jl_code_info_t *src, size_t i, size_t target) JL_NOTSAFEPOINT;
 // specificity comparison assuming !(a <: b) and !(b <: a)
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n) JL_CANSAFEPOINT;
@@ -2610,6 +2625,7 @@ JL_DLLEXPORT int jl_isabspath(const char *in) JL_NOTSAFEPOINT;
     XX(compile_sym) \
     XX(const_sym) \
     XX(copyast_sym) \
+    XX(fueltoken_sym) \
     XX(core_sym) \
     XX(coverageeffect_sym) \
     XX(do_sym) \
@@ -2847,6 +2863,8 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 #define IR_FLAG_INBOUNDS 0x01
 // This statement is proven :reset_safe (sync with Compiler/src/optimize.jl)
 #define IR_FLAG_RESET_SAFE (1 << 14)
+// This jump back can be one on a loop token (sync with Compiler/src/optimize.jl)
+#define IR_FLAG_USEFUEL (1 << 21)
 
 JL_DLLIMPORT void jl_generate_fptr_for_unspecialized(jl_code_instance_t *unspec) JL_CANSAFEPOINT;
 JL_DLLIMPORT int jl_compile_codeinst(jl_code_instance_t *unspec) JL_CANSAFEPOINT;
