@@ -434,6 +434,8 @@ atreplinit() do repl
 end
 ```
 to your `~/.julia/config/startup.jl`.
+If an error occurs while generating a hint, it is printed once and hints are turned off for the rest of
+the session.
 
 !!! compat "Julia 1.11"
     Tab-complete hinting was added in Julia 1.11

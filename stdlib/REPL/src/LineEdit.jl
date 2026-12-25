@@ -654,7 +654,8 @@ end
 # checks for a hint and shows it if appropriate.
 # to allow the user to type even if hint generation is slow, the
 # hint is generated on a worker thread, and only shown if the user hasn't
-# pressed a key since the hint generation was requested
+# pressed a key since the hint generation was requested. The same goes for an
+# error in it, which also turns off hints, so that it is only shown once.
 function check_show_hint(s::MIState)
     st = state(s)
 
@@ -674,7 +675,7 @@ function check_show_hint(s::MIState)
         lock_clear_hint()
         return
     end
-    t_completion = Threads.@spawn :default begin
+    t_completion = Threads.@spawn :default try
         named_completions, reg, should_complete = nothing, nothing, nothing
 
         # only allow one task to generate hints at a time and check around lock
@@ -682,12 +683,8 @@ function check_show_hint(s::MIState)
         next_key_pressed() && return
         @lock s.hint_generation_lock begin
             next_key_pressed() && return
-            named_completions, reg, should_complete = try
+            named_completions, reg, should_complete =
                 complete_line_named(st.p.complete, st, s.active_module; hint = true)
-            catch
-                lock_clear_hint()
-                return
-            end
         end
         next_key_pressed() && return
 
@@ -724,6 +721,17 @@ function check_show_hint(s::MIState)
             end
         end
         lock_clear_hint()
+    catch e
+        bt = catch_backtrace()
+        @lock s.line_modify_lock begin
+            (next_key_pressed() || s.aborted || !options(st).hint_tab_completes) && return
+            options(st).hint_tab_completes = false
+            clear_hint(st)
+            # The message takes the place of the input area, which is then drawn again below it
+            clear_input_area(terminal(s), state(s))
+            @error "Error while generating a completion hint. Hints are now off for the rest of this session." exception=(e, bt)
+            refresh_line(s)
+        end
     end
     Base.errormonitor(t_completion)
     return

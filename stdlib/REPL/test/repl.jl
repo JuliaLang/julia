@@ -2630,6 +2630,35 @@ end
     @test occursin("Highlighting is now off", only(logger.logs).message)
 end
 
+# An error in a completion hint is logged once and turns off hints (#63106)
+struct BrokenCompletions <: LineEdit.CompletionProvider end
+LineEdit.complete_line(::BrokenCompletions, s; hint::Bool=false) = error("broken completions")
+@testset "Error in completion hints" begin
+    logger = Test.TestLogger()
+    with_logger(logger) do
+        fake_repl(options = REPL.Options(confirm_exit=false, style_input=false, auto_insert_closing_bracket=false)) do stdin_write, stdout_read, repl
+            repl.interface = REPL.setup_interface(repl)
+            repl.interface.modes[1].complete = BrokenCompletions()
+            repltask = @async REPL.run_repl(repl)
+
+            write(stdin_write, "x")
+            while repl.options.hint_tab_completes
+                sleep(0.01)
+            end
+            # The input is still there after the error, and typing continues
+            write(stdin_write, "yz")
+            @test endswith(readuntil(stdout_read, "yz", keep=true), "yz")
+            @test LineEdit.content(LineEdit.state(repl.mistate)) == "xyz"
+            write(stdin_write, "\x03\x04")
+            Base.wait(repltask)
+        end
+    end
+    @test length(logger.logs) == 1
+    @test only(logger.logs).level == Logging.Error
+    @test occursin("Hints are now off", only(logger.logs).message)
+    @test only(logger.logs).kwargs[:exception][1] == ErrorException("broken completions")
+end
+
 # Test find_enclosing_parens boundary conditions and multi-byte handling
 @testset "find_enclosing_parens" begin
     using REPL.StylingPasses: find_enclosing_parens
