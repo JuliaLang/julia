@@ -19,6 +19,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/LLVMContext.h>
@@ -71,12 +72,29 @@ Value *map_get(T &&vmap, Value *key, Value *def=nullptr)
     return val;
 }
 
-static bool is_vector(FunctionType *ty)
+// Return true for a vector or for an array or struct containing a vector at any depth.
+static bool has_vector(Type *ty)
 {
-    if (ty->getReturnType()->isVectorTy())
+    if (ty->isVectorTy())
+        return true;
+    if (auto aty = dyn_cast<ArrayType>(ty))
+        return has_vector(aty->getElementType());
+    if (auto sty = dyn_cast<StructType>(ty)) {
+        for (auto ety: sty->elements()) {
+            if (has_vector(ety))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool is_vector(FunctionType *ty, bool nested=true)
+{
+    auto check = [nested] (Type *ty) { return nested ? has_vector(ty) : ty->isVectorTy(); };
+    if (check(ty->getReturnType()))
         return true;
     for (auto arg: ty->params()) {
-        if (arg->isVectorTy()) {
+        if (check(arg)) {
             return true;
         }
     }
@@ -96,7 +114,7 @@ static uint32_t collect_func_info(Function &F, const Triple &TT, bool &has_vecca
     }
     for (auto &bb: F) {
         for (auto &I: bb) {
-            if (auto call = dyn_cast<CallInst>(&I)) {
+            if (auto call = dyn_cast<CallBase>(&I)) {
                 if (is_vector(call->getFunctionType())) {
                     has_veccall = true;
                     flag |= JL_CLONE_SIMD;
@@ -310,6 +328,48 @@ static void annotate_module_clones(Module &M) {
     for (unsigned i = 0; i < orig_funcs.size(); i++) {
         func_infos[i] = collect_func_info(*orig_funcs[i], TT, has_veccall);
     }
+    // Image builds choose which functions to clone before splitting the module.
+    // Each shard runs the always-inliner before cloning.
+    // Inlining puts the callee's instructions in the caller.
+    // Copy the callee's flags to the caller now if the call may be inlined.
+    // This gives the caller a clone for targets that benefit from those
+    // instructions. Repeat until the flags stop changing so they reach
+    // callers several calls up the chain.
+    {
+        DenseMap<Function*, unsigned> func_idx;
+        for (unsigned i = 0; i < orig_funcs.size(); i++)
+            func_idx[orig_funcs[i]] = i;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (unsigned i = 0; i < orig_funcs.size(); i++) {
+                for (auto &I: instructions(*orig_funcs[i])) {
+                    auto call = dyn_cast<CallBase>(&I);
+                    if (!call)
+                        continue;
+                    auto callee = func_idx.find(call->getCalledFunction());
+                    if (callee == func_idx.end())
+                        continue;
+                    bool inlined = call->hasFnAttr(Attribute::AlwaysInline) &&
+                                   !call->getAttributes().hasFnAttr(Attribute::NoInline);
+                    // A surviving call to a call-only helper stays direct.
+                    // Give the caller and helper each other's clone flags.
+                    bool direct = !inlined && isCallOnlyHelper(*callee->first);
+                    if (!direct && !inlined)
+                        continue;
+                    uint32_t flag = func_infos[i] | func_infos[callee->second];
+                    if (flag != func_infos[i]) {
+                        func_infos[i] = flag;
+                        changed = true;
+                    }
+                    if (direct && flag != func_infos[callee->second]) {
+                        func_infos[callee->second] = flag;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
     for (unsigned i = 1; i < specs.size(); i++) {
         if (specs[i].clone_all) {
             for (unsigned j = 0; j < orig_funcs.size(); j++) {
@@ -375,7 +435,10 @@ static void annotate_module_clones(Module &M) {
     if (specs.size() > 1) {
         for (unsigned i = 0; i < orig_funcs.size(); i++) {
             auto &F = *orig_funcs[i];
-            if (subtarget_cloned[i] && !ConstantUses<Instruction>(orig_funcs[i], M).done()) {
+            if (isCallOnlyHelper(F)) {
+                // Any surviving call to this helper is direct. Omit the relocation slot
+                // so an unused helper can be removed from the image.
+            } else if (subtarget_cloned[i] && !ConstantUses<Instruction>(orig_funcs[i], M).done()) {
                 F.addFnAttr("julia.mv.reloc", "");
             } else {
                 auto uses = ConstantUses<GlobalValue>(orig_funcs[i], M);
@@ -598,9 +661,9 @@ Function *CloneCtx::create_trampoline(Function *F, GlobalVariable *slot, bool au
         ));
     }
 
+    // A trampoline can run before image initialization updates the slot.
+    // Leave the load unmarked so it can observe the selected function.
     auto ptr = irbuilder.CreateLoad(F->getType(), slot);
-    ptr->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_const);
-    ptr->setMetadata(llvm::LLVMContext::MD_invariant_load, MDNode::get(F->getContext(), {}));
 
     SmallVector<Value *, 0> Args;
     for (auto &arg : trampoline->args())
@@ -639,7 +702,9 @@ void CloneCtx::prepare_slots()
             GlobalVariable *GV = new GlobalVariable(M, F->getType(), false, GlobalValue::ExternalLinkage, nullptr, F->getName() + ".reloc_slot");
             GV->setVisibility(GlobalValue::HiddenVisibility);
             GV->setDSOLocal(true);
-            if (F->isDeclaration()) {
+            if (!func_ids.count(F)) {
+                // The shard that owns the function ID defines the slot.
+                // This shard may still have a copy of the body for inlining.
                 extern_relocs[F] = GV;
             }
             else {
@@ -806,7 +871,7 @@ static Constant *rewrite_gv_init(const Stack& stack)
 // replace an alias to a function with a trampoline and (uninitialized) global variable slot
 void CloneCtx::rewrite_alias(GlobalAlias *alias, Function *F)
 {
-    assert(!is_vector(F->getFunctionType()));
+    assert(!is_vector(F->getFunctionType(), false));
 
     uint32_t id;
     GlobalVariable *slot;
@@ -864,16 +929,15 @@ void CloneCtx::fix_gv_uses()
 
 void CloneCtx::finalize_orig_clone_attr()
 {
-    for (auto orig_f: orig_funcs) {
-        if (!orig_f->hasFnAttribute("julia.mv.clones"))
-            continue;
+    // Mark every original function as target 0. `fix_inst_uses` needs this mark
+    // to rewrite slot references even in callers that have no clones.
+    for (auto orig_f: orig_funcs)
         orig_f->addFnAttr("julia.mv.clone", "0");
-    }
 }
 
 std::pair<uint32_t,GlobalVariable*> CloneCtx::get_reloc_slot(Function *F) const
 {
-    if (F->isDeclaration()) {
+    if (!func_ids.count(F)) {
         auto extern_decl = extern_relocs.find(F);
         assert(extern_decl != extern_relocs.end() && "Missing extern relocation slot!");
         return {UINT32_MAX, extern_decl->second};
@@ -968,7 +1032,7 @@ void CloneCtx::fix_inst_uses()
     for (auto &grp: groups) {
         for (uint32_t i = 0; i < nfuncs; i++) {
             auto orig_f = orig_funcs[i];
-            if (!grp.has_subtarget_clone(orig_f))
+            if (!grp.has_subtarget_clone(orig_f) || !orig_f->hasFnAttribute("julia.mv.reloc"))
                 continue;
             auto F = grp.base_func(orig_f);
             auto grpidx = std::to_string(grp.idx);
@@ -977,6 +1041,9 @@ void CloneCtx::fix_inst_uses()
                 GlobalVariable *slot;
                 auto use_f = I.getFunction();
                 if (!use_f->hasFnAttribute("julia.mv.clone") || use_f->getFnAttribute("julia.mv.clone").getValueAsString() != grpidx)
+                    return nullptr;
+                // the clauses of a landing pad are constants
+                if (isa<LandingPadInst>(I))
                     return nullptr;
                 std::tie(id, slot) = get_reloc_slot(orig_f);
                 return slot;

@@ -165,6 +165,112 @@ define noundef i32 @uncloned(i32 noundef %0) {
   ret i32 %4
 }
 
+; COM: Mark both @inlined and its caller for fast-math cloning.
+; COM: The alwaysinline helper needs no relocation slot.
+; CHECK: @inlined{{.*}}#[[INLINED_ATTRS:[0-9]+]]
+define internal float @inlined(float %0, float %1) alwaysinline {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
+; CHECK: @inliner{{.*}}#[[FASTMATH_TEST_ATTRS]]
+define noundef i32 @inliner(i32 noundef %0) {
+  %2 = sitofp i32 %0 to float
+  %3 = call float @inlined(float %2, float %2)
+  %4 = fptosi float %3 to i32
+  ret i32 %4
+}
+
+; COM: A direct llvmcall body and its caller share clone flags.
+; COM: Leave julia.mv.reloc off the body.
+; CHECK: @llvmcall_body{{.*}}#[[LLVMCALL_ATTRS:[0-9]+]]
+define internal float @llvmcall_body(float %0, float %1) "julia.llvmcall" {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
+; CHECK: @llvmcall_caller{{.*}}#[[FASTMATH_TEST_ATTRS]]
+define noundef i32 @llvmcall_caller(i32 noundef %0) {
+  %2 = sitofp i32 %0 to float
+  %3 = call float @llvmcall_body(float %2, float %2)
+  %4 = fptosi float %3 to i32
+  ret i32 %4
+}
+
+; COM: A noinline call to an llvmcall body still shares the body's clone flags.
+; COM: The body still needs no relocation slot.
+; CHECK: @kept_llvmcall_body{{.*}}#[[KEPT_LLVMCALL_ATTRS:[0-9]+]]
+define internal float @kept_llvmcall_body(float %0, float %1) alwaysinline "julia.llvmcall" {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
+; CHECK: @kept_llvmcall_caller{{.*}}#[[FASTMATH_TEST_ATTRS]]
+define float @kept_llvmcall_caller(float %0) {
+  %2 = call float @kept_llvmcall_body(float %0, float %0) noinline
+  ret float %2
+}
+
+; CHECK: @plain_llvmcall_body{{.*}}#[[LLVMCALL_ATTRS]]
+define internal float @plain_llvmcall_body(float %0) "julia.llvmcall" {
+  ret float %0
+}
+
+define float @plain_llvmcall_caller(float %0) {
+  %2 = call float @plain_llvmcall_body(float %0)
+  %3 = fadd fast float %2, %0
+  ret float %3
+}
+
+; COM: An alwaysinline attribute on the call makes @callsite_inliner
+; COM: inherit @cloned's fast-math clone flag.
+; CHECK: @callsite_inliner{{.*}}#[[FASTMATH_TEST_ATTRS]]
+define noundef i32 @callsite_inliner(i32 noundef %0) {
+  %2 = sitofp i32 %0 to float
+  %3 = call float @cloned(float %2, float %2) alwaysinline
+  %4 = fptosi float %3 to i32
+  ret i32 %4
+}
+
+; COM: The noinline call keeps @inlined_kept callable. Mark the callee for
+; COM: relocation and leave the caller out of the fast-math clone set.
+; CHECK: @inlined_kept{{.*}}#[[INLINED_KEPT_ATTRS:[0-9]+]]
+define internal float @inlined_kept(float %0, float %1) alwaysinline {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
+; CHECK: @inlined_kept_caller{{.*}}#[[BORING_ATTRS]]
+define noundef i32 @inlined_kept_caller(i32 noundef %0) {
+  %2 = sitofp i32 %0 to float
+  %3 = call float @inlined_kept(float %2, float %2) noinline
+  %4 = fptosi float %3 to i32
+  ret i32 %4
+}
+
+; COM: The definition is noinline, but this call is alwaysinline.
+; COM: Mark the caller for fast-math cloning too.
+; CHECK: @noinline_def{{.*}}#[[NOINLINE_DEF_ATTRS:[0-9]+]]
+define float @noinline_def(float %0, float %1) noinline {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
+; CHECK: @noinline_def_inliner{{.*}}#[[FASTMATH_TEST_ATTRS]]
+define noundef i32 @noinline_def_inliner(i32 noundef %0) {
+  %2 = sitofp i32 %0 to float
+  %3 = call float @noinline_def(float %2, float %2) alwaysinline
+  %4 = fptosi float %3 to i32
+  ret i32 %4
+}
+
+; COM: A vector field in the return struct marks the function for SIMD cloning.
+; CHECK: @simd_aggregate_test{{.*}}#[[SIMD_TEST_ATTRS]]
+define { <4 x i32> } @simd_aggregate_test(ptr %0) {
+  %2 = load { <4 x i32> }, ptr %0
+  ret { <4 x i32> } %2
+}
+
 ; COM: Note that these strings are hex-encoded bits of the target indices that will be cloned
 ; CHECK-DAG: attributes #[[BORING_ATTRS]] = { "julia.mv.clones"="2" }
 ; CHECK-DAG: attributes #[[FASTMATH_TEST_ATTRS]] = { "julia.mv.clones"="6" }
@@ -180,6 +286,11 @@ define noundef i32 @uncloned(i32 noundef %0) {
 ; CHECK-DAG: attributes #[[CLONED_RELOC_ATTRS]]
 ; CHECK-SAME: "julia.mv.clones"="6"
 ; CHECK-SAME: "julia.mv.reloc"
+; CHECK-DAG: attributes #[[INLINED_ATTRS]] = { alwaysinline "julia.mv.clones"="6" }
+; CHECK-DAG: attributes #[[LLVMCALL_ATTRS]] = { "julia.llvmcall" "julia.mv.clones"="6" }
+; CHECK-DAG: attributes #[[KEPT_LLVMCALL_ATTRS]] = { alwaysinline "julia.llvmcall" "julia.mv.clones"="6" }
+; CHECK-DAG: attributes #[[INLINED_KEPT_ATTRS]] = { alwaysinline "julia.mv.clones"="6" "julia.mv.reloc" }
+; CHECK-DAG: attributes #[[NOINLINE_DEF_ATTRS]] = { noinline "julia.mv.clones"="6" "julia.mv.reloc" }
 
 ; CHECK-LABEL: !llvm.module.flags
 
