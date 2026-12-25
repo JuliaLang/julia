@@ -396,8 +396,6 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
         atyp = unwrap_unionall(widenconst(atyp))
         isType(atyp) || return (false, false, false)
         typ = type_parameter(atyp)
-        # `new` throws if the value isn't concrete. Tuples may not be, even if they are not
-        # abstract, e.g. `Tuple{Ref{Int}}`.
         isa(typ, DataType) && typ.name !== Tuple.name || return (false, false, false)
         isabstracttype(typ) && return (false, false, false)
     else
