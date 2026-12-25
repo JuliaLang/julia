@@ -29,6 +29,10 @@ export GenericArray, GenericDict, GenericOrder, GenericSet, GenericString
 export TestSetException
 export LogRecord, TestLogger
 
+public AbstractTestSet, Broken, Error, Fail, Pass, Result, TestCounts, finish, format_duration,
+    get_test_counts, get_testset, get_testset_depth, print_test_results, print_verbose, record,
+    results
+
 using Random
 using Random: AbstractRNG, default_rng
 using InteractiveUtils: gen_call_with_extracted_types
@@ -1385,11 +1389,25 @@ end
 
 #-----------------------------------------------------------------------
 
-# The AbstractTestSet interface is defined by two methods:
-# record(AbstractTestSet, Result)
-#   Called by do_test after a test is evaluated
-# finish(AbstractTestSet)
-#   Called after the test set has been popped from the test set stack
+"""
+    AbstractTestSet
+
+`AbstractTestSet` is the supertype of all testset types. When `@testset` is not given a
+testset type, it creates a `DefaultTestSet` at the top level and a testset of the
+enclosing testset's type otherwise.
+
+A subtype must implement [`record`](@ref) and [`finish`](@ref).
+`@testset T "description" options...` calls `T("description"; options...)`, so a subtype used
+with `@testset` needs a constructor that accepts that call.
+
+A subtype defines [`get_test_counts`](@ref) to have its counts printed as part of an
+enclosing `DefaultTestSet`. It defines [`results`](@ref) so that `Test` can print the
+testsets nested in it and the errors recorded in it. It can also define
+[`print_verbose`](@ref) to have `Test` print its nested testsets even when none of its tests
+failed or errored.
+
+See the `Test` manual for more details.
+"""
 abstract type AbstractTestSet end
 
 """
