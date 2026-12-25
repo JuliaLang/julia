@@ -575,7 +575,12 @@ min(x,y) = ifelse(isless(y, x), y, x)
 """
     minmax(x, y)
 
-Return `(min(x,y), max(x,y))`.
+Return the minimum and maximum of `x` and `y` as a tuple.
+
+The generic method orders `x` and `y` using [`isless`](@ref), rather than
+calling [`min`](@ref) and [`max`](@ref) separately. These operations can give
+different results for types such as [`CartesianIndex`](@ref), whose `min` and
+`max` methods compute componentwise minima and maxima.
 
 See also [`extrema`](@ref) that returns `(minimum(x), maximum(x))`.
 
