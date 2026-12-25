@@ -1001,12 +1001,16 @@ function _get_libgfortran_path()
     return nothing
 end
 
+_loaded_libstdcxx_paths() = filter!(x -> startswith(basename(x), "libstdc++"), Libdl.dllist())
+
+# The caller should `dlclose` the handle. This doesn't use `RTLD_NOLOAD`, which on Windows
+# returns a handle that must not be closed.
 function _get_libstdcxx_handle()
     # Only look at what is already loaded: the loader may have picked a newer system
     # libstdc++ over the one in CompilerSupportLibraries_jll.
-    libstdcxx_paths = filter!(x -> occursin("libstdc++", x), Libdl.dllist())
+    libstdcxx_paths = _loaded_libstdcxx_paths()
     if !isempty(libstdcxx_paths)
-        return Libdl.dlopen(first(libstdcxx_paths), Libdl.RTLD_NOLOAD)::Ptr{Cvoid}
+        return Libdl.dlopen(first(libstdcxx_paths))::Ptr{Cvoid}
     end
 
     # One day, I hope to not be linking against libstdc++ in base Julia
@@ -1047,8 +1051,9 @@ it is linked against (if any).  `max_minor_version` is the latest version in the
 function detect_libstdcxx_version(max_minor_version::Int=30)
     # Brute-force our way through GLIBCXX_* symbols to discover which version we're linked against
     libstdcxx = _get_libstdcxx_handle()
+    libstdcxx === nothing && return nothing
 
-    if libstdcxx !== nothing
+    try
         # Try all GLIBCXX versions down to GCC v4.8:
         # https://gcc.gnu.org/onlinedocs/libstdc++/manual/abi.html
         for minor_version in max_minor_version:-1:18
@@ -1056,6 +1061,8 @@ function detect_libstdcxx_version(max_minor_version::Int=30)
                 return VersionNumber("3.4.$(minor_version)")
             end
         end
+    finally
+        Libdl.dlclose(libstdcxx)
     end
     return nothing
 end
@@ -1071,8 +1078,7 @@ between Julia and LLVM; they must match.
 """
 function detect_cxxstring_abi()
     # First, if we're not linked against libstdc++, then early-exit because this doesn't matter.
-    libstdcxx_paths = filter!(x -> occursin("libstdc++", x), Libdl.dllist())
-    if isempty(libstdcxx_paths)
+    if isempty(_loaded_libstdcxx_paths())
         # We were probably built by `clang`; we don't link against `libstdc++`` at all.
         return nothing
     end
