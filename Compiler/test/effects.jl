@@ -346,6 +346,8 @@ let f = raw_function(Any[nothing, Core.GotoIfNot(Core.SlotNumber(2), 1), Core.Re
     f = raw_function(Any[Core.GotoIfNot(Core.SlotNumber(2), 3), Core.ReturnNode(1), nothing, Core.GotoIfNot(false, 3)])
     @test Base.infer_effects(f, (Bool,); optimize=false) |> !Compiler.is_terminates
 end
+# but not the one of a loop with a token (see test/looptokens.jl)
+@test Base.infer_effects(n -> for i = 1:n; end, (Int,)) |> Compiler.is_foldable_nothrow
 
 # interprocedural-recursion should taint `terminates` **appropriately**
 function sumrecur(a, x)

@@ -29,7 +29,7 @@ import Base:
     length, size, axes, ndims,
     eltype, IteratorSize, IteratorEltype, promote_typejoin,
     haskey, keys, values, pairs,
-    getindex, setindex!, get, iterate,
+    getindex, setindex!, get, iterate, measure,
     popfirst!, isdone, peek, intersect
 
 export enumerate, zip, rest, countfrom, take, drop, takewhile, dropwhile, cycle, repeated, product, flatten, flatmap, partition, nth, findeach
@@ -218,6 +218,7 @@ size(e::Enumerate) = size(e.itr)
     n === nothing && return n
     (i, n[1]), (i+1, n[2])
 end
+measure(e::Enumerate, state::Tuple{Any,Any}) = measure(e.itr, state[2])
 last(e::Enumerate) = (e.from + length(e.itr) - 1, last(e.itr))
 
 eltype(::Type{Enumerate{I}}) where {I} = TupleOrBottom(Int, eltype(I))
@@ -504,6 +505,14 @@ function _zip_isdone(is::Tuple, ss::Tuple)
     return (d === true || d´, (d, ds...))
 end
 _zip_isdone(::Tuple{}, ::Tuple{}) = (false, ())
+
+# Each step is one of all parts, so any part that ends will do. It is the same one in each round.
+measure(z::Zip, ss::Tuple) = _zip_measure(z.is, ss)
+_zip_measure(::Tuple{}, ::Tuple{}) = nothing
+function _zip_measure(is::Tuple, ss::Tuple)
+    m = measure(is[1], ss[1])
+    return m === nothing ? _zip_measure(tail(is), tail(ss)) : m
+end
 
 IteratorSize(::Type{Zip{Is}}) where {N, Is<:Tuple{Vararg{Any, N}}} = zip_iteratorsize(ntuple(n -> IteratorSize(fieldtype(Is, n)), N)...)
 IteratorEltype(::Type{Zip{Is}}) where {N, Is<:Tuple{Vararg{Any, N}}} = zip_iteratoreltype(ntuple(n -> IteratorEltype(fieldtype(Is, n)), N)...)

@@ -339,6 +339,31 @@ end
     c = code(object, (Int,))
     @test !OPTIMIZES || GlobalRef(Core, :refuel) in calls(c) && ccalls(c) == [:jl_fuel_frame, :jl_new_fueltoken, :jl_usefuel] && !(:fueltoken in heads(c)) && !(:invoke in heads(c))
     @test Base.invokelatest(object, 7) == 7 && Base.infer_effects(object, (Int,)).terminates
+    # A `finally` block is lowered twice, and each copy of a loop in it has a token of its own
+    function cleanup(f, n)
+        s = 0
+        try
+            f()
+        finally
+            for i in 1:n
+                try
+                    s += i
+                    f()
+                catch
+                    s += 1
+                end
+            end
+        end
+        return s
+    end
+    c = code(cleanup, (typeof(sin), Int))
+    @test count(==(:fueltoken), heads(only(code_lowered(cleanup, (typeof(sin), Int))).code)) == 2
+    @test !any(name -> startswith(string(name), "jl_"), ccalls(c)) && !(GlobalRef(Core, :refuel) in calls(c)) && cleanup(() -> 1, 3) == 6
+    @test !OPTIMIZES || !(GlobalRef(Core, :check_descent) in calls(c))
+    # what a program does not name has no name, and the first statement is one of the program
+    named(v) = (left = 1; for i in 1:3; v += left; end; v)
+    ci = only(code_lowered(named, (Int,)))
+    @test count(==(:left), ci.slotnames) == 1 && !(:token in ci.slotnames) && !isa(ci.code[1], Core.NewvarNode)
     # in a loop of the caller each round has a call of its own
     leaks = Any[]
     v = rawcode(token(), call(GlobalRef(Base, :push!), leaks, T), call(GlobalRef(Base, :length), leaks), call(GlobalRef(Core, :(===)), SSA(3), 1),
@@ -374,7 +399,15 @@ end
 
 @testset "what a refuel does to others" begin
     effects(f, T...) = Base.infer_effects(f, T)
-    # the token of somebody else changes, and nobody refuels it at compile time
+    if OPTIMIZES
+        # an ordinary loop has the effects of its body
+        sum_to(n) = (s = 0; for i in 1:n; s += i; end; s)
+        over(r) = (for i in 1:3; end; r)
+        for eff in (effects(sum_to, Int), effects(over, Base.RefValue{Int}))
+            @test Compiler.is_consistent(eff) && Compiler.is_effect_free(eff) && Compiler.is_nothrow(eff) && Compiler.is_inaccessiblememonly(eff)
+        end
+    end
+    # but the token of somebody else changes, and nobody refuels it at compile time
     once(t, s) = (Core.refuel(t, s); s)
     eff = effects(once, FuelToken, Int)
     @test !Compiler.is_effect_free(eff) && !Compiler.is_consistent(eff) && !Compiler.is_nothrow(eff) && eff.terminates
@@ -526,6 +559,333 @@ end
     @test_throws FuelError Core.eval(m, :(n = 3; Base.@decreasing n while n > 0; end; n))
     @test Core.eval(m, :(n = 3; Base.@decreasing while n + 0 > 0; global n -= 1; end; n)) == 0
     @test !any(name -> occursin("##", string(name)), names(m; all=true)) # its variables are no globals
+end
+
+const for_programs = quote
+    const FuelError = Core.FuelError
+    throws(f) = try f(); false catch e; e isa FuelError || rethrow(); true end
+
+    function triangular(n)
+        s = 0
+        for i in 1:n
+            for j in 1:i
+                i * j % 7 == 3 && continue
+                j > 50 && break
+                s += j
+            end
+        end
+        return s
+    end
+    function triangular_while(n)
+        s = 0; i = 1
+        while i <= n
+            j = 1
+            while j <= i
+                if i * j % 7 != 3
+                    j > 50 && break
+                    s += j
+                end
+                j += 1
+            end
+            i += 1
+        end
+        return s
+    end
+    function find(r, x)
+        for i in r
+            i == x && return i
+        end
+        return nothing
+    end
+    function goto_out(n)
+        for i in 1:n, j in 1:n
+            i * j == 12 && @goto found
+        end
+        return nothing
+        @label found
+        return n
+    end
+    function goto_around(n) # a loop that is entered again and again
+        k = s = 0
+        @label again
+        for i in 1:n
+            s += i
+        end
+        k += 1
+        k < 3 && @goto again
+        return s
+    end
+    function goto_into(n) # the first round jumps into the body
+        i = n; k = 0
+        @goto inside
+        while i > 0
+            k += 1
+            @label inside
+            i -= 1
+        end
+        return k
+    end
+    function catching(n)
+        s = 0
+        for i in 1:n
+            try
+                isodd(i) && error("odd")
+                s += i
+            catch
+                s += 100
+            finally
+                s += 1000
+            end
+        end
+        return s
+    end
+    function leaving(n) # `break`, `continue` and `return` out of a `try`
+        s = 0
+        for i in 1:n
+            try
+                i == 2 && continue
+                i == 5 && break
+                i == 40 && return -1
+            finally
+                s += i
+            end
+        end
+        return s
+    end
+    function around(n)
+        try
+            for i in 1:n
+                i == 3 && throw(i)
+            end
+        catch e
+            return e
+        end
+    end
+    function closures(n)
+        fs = Any[]
+        for i in 1:n
+            push!(fs, () -> i)
+        end
+        return [f() for f in fs]
+    end
+    paths(n) = n == 0 ? 1 : (s = 0; for i in 1:2; s += paths(n - 1); end; s)
+    outer_i(n) = (i = 0; for outer i in 1:n; end; i)
+    list(itr) = (s = []; for x in itr; push!(s, x); end; s)
+    pairs_(v) = (s = 0; for (i, x) in enumerate(v), (j, y) in pairs(v); s += i * x + j * y; end; s)
+    worklist(v) = (for x in v; x > 0 && push!(v, x - 1); end; v)
+    vararg(xs...) = (s = 0; for x in xs; s += x; end; s)
+    captured(n) = (s = 0; for i in 1:n; f = () -> (s += i); f(); end; s)
+
+    struct Countdown; from::Int; end
+    Base.iterate(c::Countdown, n=c.from) = n == 0 ? nothing : (n, n - 1)
+    Base.measure(c::Countdown, n) = n
+    struct Wrong; end # endless, and its measure is not one
+    Base.iterate(::Wrong, i=1) = (i, i + 1)
+    Base.measure(::Wrong, i) = unsigned(i)
+    struct Undecided; end # says only now and then what is left
+    Base.iterate(::Undecided, i=1) = i > 20 ? nothing : (i, i + 1)
+    Base.measure(::Undecided, i) = i % 3 == 0 ? 20 - i : nothing
+    struct Lexical; n::Int; end # two states
+    Base.iterate(l::Lexical, (i, j)=(l.n, 1)) = i == 0 ? nothing : (i, j == 0 ? (i - 1, l.n) : (i, j - 1))
+    Base.measure(l::Lexical, state) = state
+    # as many packages write it: no type for the state, and more than two components
+    struct Untyped; n::Int; end
+    Base.iterate(u::Untyped) = u.n == 0 ? nothing : (u.n, u.n - 1)
+    Base.iterate(u::Untyped, state) = state == 0 ? nothing : (state, state - 1)
+    struct Three; end
+    Base.iterate(::Three, i=1) = i > 3 ? nothing : (i, i + 1, "more")
+    struct APair; end
+    Base.iterate(::APair, i=1) = i > 3 ? nothing : i => i + 1
+    # a range whose states are those of another one, so that `last(r) - state` would go around at 0
+    struct Shifted <: AbstractUnitRange{Int}; parent::UnitRange{Int}; by::Int; end
+    Base.first(s::Shifted) = first(s.parent) + s.by
+    Base.last(s::Shifted) = last(s.parent) + s.by
+    Base.iterate(s::Shifted, i...) = (y = iterate(s.parent, i...); y === nothing ? nothing : (y[1] + s.by, y[2]))
+    rounds(itr, limit=1000) = (k = 0; for x in itr; k += 1; k > limit && return :limit; end; k)
+    dynamic(itrs) = (s = 0; for itr in itrs; for x in itr; s += 1; end; end; s)
+end
+const run_for_programs = quote
+    @test triangular(60) == triangular_while(60)
+    @test find(1:10, 7) == 7 && find(1:0, 7) === nothing && find(UInt8(250):UInt8(255), 0x0a) === nothing
+    @test find(typemin(Int):typemin(Int)+3, typemin(Int) + 2) == typemin(Int) + 2
+    @test rounds(typemax(Int)-2:typemax(Int)) == 3 && rounds(typemin(Int8):typemax(Int8)) == 256 && rounds(0x00:0xff) == 256
+    @test goto_out(4) == 4 && goto_out(3) === nothing && goto_around(3) == 18 && goto_into(4) == 3
+    @test catching(4) == 4206 && leaving(9) == 15 && leaving(4) == 10 && around(5) == 3 && closures(3) == [1, 2, 3]
+    @test paths(5) == 32 && outer_i(4) == 4 && captured(4) == 10
+    @test list((1, "a", nothing)) == [1, "a", nothing] && list(()) == []
+    @test pairs_([1, 2, 3]) == 84 && worklist([3]) == [3, 2, 1, 0] && vararg(1, 2, 3) == 6 && vararg() == 0
+    @test rounds(Countdown(5)) == 5 && rounds(Countdown(0)) == 0 && rounds(Undecided()) == 20 && rounds(Lexical(3)) == 10
+    @test throws(() -> rounds(Wrong()))
+    @test rounds(Untyped(4)) == 4 && rounds(Three()) == 3 && rounds(APair()) == 3
+    @test rounds(Shifted(1:3, -2)) == 3 && list(Shifted(1:3, -5)) == -4:-2
+    @test dynamic(Any[1:3, (1, 2), [1], "ab", Countdown(2), Untyped(3), 1:2:5, Dict(1 => 2), 5]) == 3 + 2 + 1 + 2 + 2 + 3 + 3 + 1 + 1
+    # iterators of Base, whose elements are what they are without the token
+    for itr in Any[1:5, 5:1, Base.OneTo(3), Base.Slice(2:4), Base.IdentityUnitRange(-1:1), (1, 'a', 2.0), Memory{Int}(undef, 3) .= 1:3,
+                   enumerate(3:5), enumerate([7, 8]), zip(1:3, 4:9), zip([1, 2, 3], 1:9), zip(1:3), zip(1:9, "ab", (1, 2, 3)), (i^2 for i in 1:4), (i^2 for i in [1, 2]),
+                   Iterators.filter(iseven, 1:9), Iterators.filter(>(3), Iterators.filter(iseven, 1:9)), Iterators.filter(iseven, [1, 2, 4]),
+                   Iterators.filter(iseven, enumerate(1:3) .|> first), zip(Iterators.filter(iseven, 1:9), 0x1:0x3), pairs((a=1, b=2)), pairs([1, 2]),
+                   Iterators.reverse(1:3), 1:2:9, 10:-3:1, Dict(1 => 2), "abc", 3, 1.0:0.5:3.0]
+        expected = []
+        y = iterate(itr)
+        while y !== nothing
+            push!(expected, y[1])
+            y = iterate(itr, y[2])
+        end
+        @test isequal(list(itr), expected)
+    end
+end
+@testset "for, $opts" for opts in OPTIONS
+    m = module_with(opts...)
+    Core.eval(m, for_programs)
+    Core.eval(m, run_for_programs)
+end
+
+# What the error holds is not kept alive by the compiled code that throws it
+@testset "the error is the one that was thrown" begin
+    struct NeverSmaller; n::Int; end
+    Base.iterate(b::NeverSmaller, i=0) = i < b.n ? (i, i + 1) : nothing
+    Base.measure(b::NeverSmaller, i) = (i, 1.0)
+    run(b) = (s = 0; for x in b; s += x; end; s)
+    keep = Any[]
+    @test all(1:10^5) do _
+        e = try; run(NeverSmaller(5)); catch e; e; end
+        push!(keep, e)
+        length(keep) > 1000 && empty!(keep)
+        e.state === (2, 1.0) && e.previous === (1, 1.0)
+    end
+end
+
+@testset "loops in functions that are called with constants" begin
+    function flagged(flag, n, x, c)
+        s = last = 0
+        for k in 1:n
+            s += last
+            if flag
+                last = c
+            else
+                last = k
+            end
+        end
+        return s
+    end
+    @test ((n, c, p, wrong, z) -> flagged(true, n, 0, c))(3, 10, 20, 30, 40) == 20
+    function two_loops(m, n)
+        s = u = 0
+        for i in 1:n
+            s = 7
+        end
+        for k in 1:m
+            u += k
+            m == 1 && break
+            s += 0
+        end
+        return s + u
+    end
+    @test (n -> two_loops(1, n))(3) == 8
+    nested(k, n) = (x = nothing; for i in 1:n; x = (x, k); end; x)
+    @test (n -> nested(1, n))(3) == (((nothing, 1), 1), 1)
+    # a loop that does not repeat, since its body throws
+    function throws_first(x, n, d)
+        Base.@decreasing 100 - n while n < 100
+            n += div(x, d)
+            x = 3
+        end
+        return n
+    end
+    throws_first(n, verbose::Bool) = (verbose && println(n); throws_first(3, n, 0))
+    @test map(n -> 2throws_first(n, false), [200]) == [400]
+    # branches and values behind a loop that are known then
+    @inline function try_after(n, check)
+        s = 0
+        for i in 1:n
+            s += i
+            s > 100 && return 0
+        end
+        if check
+            try
+                return div(7, s)
+            catch
+                return -1
+            end
+        end
+        return s
+    end
+    @test map(n -> try_after(n, false), [3]) == [6]
+    @inline function assigned_in_try(x, n)
+        y = 0
+        for i in 1:n
+            y ⊻= i
+        end
+        v = 0
+        try
+            v = x
+            div(1, y)
+        catch
+        end
+        return v
+    end
+    @test (n -> assigned_in_try(41, n))(0) == 41
+    type_after(flag, n) = (for i in 1:n; n -= 1; end; (flag ? 1 : "a", n))
+    @test Base.infer_return_type(n -> type_after(true, n), (Int,)) === Tuple{Int,Int}
+    @noinline refuse_one(k) = k == 1 ? throw(DomainError(k)) : k
+    @inline function throws_after(flag, n, c)
+        s = 0
+        for i in 1:n
+            s += i
+        end
+        k = flag ? 1 : 2
+        x = c == 1 || c == 2 ? refuse_one(k) : 3c
+        for i in 1:3
+            s += i
+        end
+        return x, s
+    end
+    ref = Ref(0)
+    throws_after(n, c) = (ref[] = n; throws_after(true, n, c))
+    @test (throws_after(3, 5), 0) == ((15, 12), 0)
+    @test_throws DomainError(1) throws_after(3, 1)
+end
+
+@testset "for at top level" begin
+    @test Core.eval(Module(), :(s = 0; for i in 1:3; global s += i; end; s)) == 6
+end
+
+@testset "what inference concludes" begin
+    sum_to(n) = (s = 0; for i in 1:n; s += i; end; s)
+    @test terminates(sum_to, (Int,)) && has_token(sum_to, (Int,))
+    stuck(n) = (Base.@decreasing n while n > 0; end; n)
+    @test_throws FuelError (() -> stuck(3))()
+    # a call that is not used is removed, and one with constants is evaluated
+    if OPTIMIZES
+        @test foldable(sum_to, (Int,)) && foldable(stuck, (Int,))
+        @test only(code_typed(n -> (sum_to(n); n), (Int,)))[1].code == Any[Return(Core.Argument(2))]
+        @test only(code_typed(() -> sum_to(1000), ()))[1].code == Any[Return(500500)]
+        @test only(code_typed(() -> stuck(3), ()))[2] === Union{}
+    end
+    loop(itr) = (s = 0; for i in itr; s += 1; end; s)
+    for T in (UnitRange{Int}, UnitRange{UInt8}, UnitRange{Int128}, Base.OneTo{Int}, Base.Slice{UnitRange{Int}}, NTuple{4,Int}, Tuple{Int,Float64}, Tuple{Vararg{Int}}, Memory{Int},
+              typeof(enumerate(1:2)), Base.Generator{UnitRange{Int},typeof(identity)}, typeof(enumerate(enumerate((1, 2)))),
+              typeof(zip(1:2, [1, 2])), typeof(zip([1, 2], 1:2)))
+        @test terminates(loop, (T,))
+    end
+    for T in (Vector{Int}, Set{Int}, String, UnitRange{BigInt}, AbstractUnitRange{Int}, Any, typeof(zip([1], [2])), typeof(enumerate([1])),
+              Iterators.Cycle{UnitRange{Int}}, typeof(Iterators.repeated(1)), typeof(Iterators.countfrom(1)))
+        @test !terminates(loop, (T,))
+    end
+    eachindex_(v) = (s = 0.0; for i in eachindex(v); s += v[i]; end; s)
+    @test terminates(eachindex_, (Vector{Float64},))
+    # without a measure nothing is left of the token
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :check_descent), only(code_typed(loop, (Vector{Int},)))[1].code)
+
+    below(n) = (i = 0; Base.@decreasing n - i while i < n; i += 1; end; i)
+    @test terminates(below, (Int,))
+    unknown(n) = (Base.@decreasing nothing while n > 0; n -= 1; end; n)
+    @test !terminates(unknown, (Int,)) && Base.infer_effects(unknown, (Int,)).nothrow
+    # a token of the outer loop does not help the inner one, nor the other way round
+    inner(n) = (for i in 1:n; while coin(); end; end; n)
+    @test !terminates(inner, (Int,))
+    outer(n) = (while coin(); for i in 1:n; end; end; n)
+    @test !terminates(outer, (Int,))
 end
 
 # The other lowering (JuliaLowering is the default, but Base itself is lowered by this one)

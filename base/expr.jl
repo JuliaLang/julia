@@ -544,7 +544,7 @@ What is smaller is built in, and there is no infinite chain of ever smaller stat
 
 Without a `state`, it is the distance between the two sides of the comparison (the first one, if
 the condition is several with `&&`), which have to be integers of the machine. If the `state` is
-`nothing`, then nothing is compared and nothing is known.
+`nothing`, then nothing is compared and nothing is known, as for [`Base.measure`](@ref).
 
 !!! compat "Julia 1.15"
     This macro requires at least Julia 1.15.

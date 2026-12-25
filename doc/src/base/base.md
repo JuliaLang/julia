@@ -332,6 +332,10 @@ Base.@simd
 Base.@polly
 Base.@generated
 Base.@assume_effects
+Base.@decreasing
+Core.check_descent
+Core.refuel
+Core.FuelToken
 ```
 
 ## Managing deprecations
@@ -477,6 +481,7 @@ Core.ErrorException
 Core.FieldError
 Core.InexactError
 Core.InterruptException
+Core.FuelError
 Base.KeyError
 Base.LoadError
 Base.MethodError

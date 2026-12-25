@@ -950,6 +950,13 @@ function iterate(r::OrdinalRange{T}, i) where {T}
     (next, next)
 end
 
+# Not for `AbstractUnitRange`: the states of other ranges need not be their elements. (`BitInteger`
+# is not defined yet.)
+function measure(r::Union{OneTo{T},UnitRange{T}}, i::T) where {T<:Union{Int8,Int16,Int32,Int64,Int128,UInt8,UInt16,UInt32,UInt64,UInt128}}
+    @inline
+    return unsigned(last(r) - i)
+end
+
 ## indexing
 
 function isassigned(r::AbstractRange, i::Integer)

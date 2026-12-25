@@ -289,6 +289,11 @@ function fill!(a::Union{Memory{UInt8}, Memory{Int8}}, x::Integer)
     return a
 end
 
+## Iteration ##
+
+# The length of a memory cannot change, so a loop over it ends
+measure(m::GenericMemory, i::Int) = (@inline; unsigned(length(m) + 1 - i))
+
 ## Conversions ##
 
 convert(::Type{T}, a::AbstractArray) where {T<:Memory} = a isa T ? a : T(a)::T

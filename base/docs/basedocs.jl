@@ -2168,6 +2168,14 @@ A type assertion failure, or calling an intrinsic function with an incorrect arg
 TypeError
 
 """
+    FuelError(state, previous)
+
+A loop goes on, but its `state` is not smaller than the one of the round before. The state is that of
+[`Base.@decreasing`](@ref), or what [`Base.measure`](@ref) says about the iterator of a `for` loop.
+"""
+Core.FuelError
+
+"""
     InterruptException()
 
 The exception historically thrown when the process was stopped by a terminal
@@ -4213,6 +4221,35 @@ end
 ```
 """
 Base.blackbox
+
+"""
+    Core.check_descent(state, previous)
+
+Return `state` if it is smaller than `previous`, or if `previous` is `nothing`; otherwise throw a
+`Core.FuelError`. This is how a loop with a token makes progress, see [`Base.@decreasing`](@ref) for
+the order and [`Base.measure`](@ref) for `for` loops. A `state` of `nothing` is refused.
+"""
+Core.check_descent
+
+"""
+    Core.FuelToken
+
+What a loop needs to go on, for loops that end. A token has a last state and some fuel, and remembers
+which call has made it, and where in its code. Only lowered code can make one, by the expression
+`Expr(:fueltoken)`, and jump back on it, which uses up a unit of fuel. It cannot be copied or
+serialized. See [`Core.refuel`](@ref) and [Loops that end](@ref).
+"""
+Core.FuelToken
+
+"""
+    Core.refuel(token::Core.FuelToken, state) -> new::Core.FuelToken
+
+Throw a `Core.FuelError` unless `state` is smaller than the last one of the `token` (see
+[`Core.check_descent`](@ref); the first one is free). Return a new token with this state, one more unit of
+fuel, and all fuel that the old one had. The old one is dead then: it has no fuel, and
+refueling it again throws. If this throws, then nothing has changed.
+"""
+Core.refuel
 
 """
     Base.compilerbarrier(setting::Symbol, val)

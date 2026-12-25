@@ -421,6 +421,49 @@ nameof(m::Module) = (@_total_meta; ccall(:jl_module_name, Ref{Symbol}, (Any,), m
 typeof(function iterate end).name.constprop_heuristic = Core.ITERATE_HEURISTIC
 
 """
+    Base.measure(iter, state)
+
+How much is left for `iter` after `state`, which [`iterate`](@ref) returned, or `nothing` if that is
+not known, which is the fallback.
+
+A `for` loop calls this before each step but the first. If `iterate(iter, state)` returns a next
+state, then the measure of that has to be smaller than `measure(iter, state)`, in the order that
+[`Base.@decreasing`](@ref) describes: this is how the compiler knows that the loop ends, that is, how
+it infers `:terminates` (see [`Base.@assume_effects`](@ref)). Nobody has to trust the method. If the
+measure does not go down, then the loop throws a `Core.FuelError`.
+
+All measures of an iterator should have the same type, and it should depend only on the types of the
+arguments whether there is one. (A loop skips a round without a measure, and compares the next one
+with the last one that there was.)
+
+Do not add a method for an iterator that may go on forever, or whose end moves away: a `Vector`
+has none since the body of the loop may `push!` to it. If you define `iterate` for a wrapper of Base
+around an iterator of your own, such as `Iterators.Take`, with states of another kind, then define
+`measure` for that, too.
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> struct Countdown; from::Int; end
+
+julia> Base.iterate(c::Countdown, n=c.from) = n > 0 ? (n, n - 1) : nothing
+
+julia> Base.measure(c::Countdown, n) = n
+
+julia> f(c) = (s = 0; for i in c; s += i; end; s);
+
+julia> f(Countdown(4))
+10
+
+julia> Base.infer_effects(f, (Countdown,)).terminates
+true
+```
+"""
+measure(@nospecialize(iter), @nospecialize(state)) = nothing
+
+"""
     convert(T, x)
 
 Convert `x` to a value of type `T`.

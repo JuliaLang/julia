@@ -63,6 +63,7 @@ public
     to_index,
     vect,
     isdone,
+    measure,
     front,
     rest,
     split_rest,

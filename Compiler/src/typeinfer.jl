@@ -2362,7 +2362,8 @@ function stmts_likely_to_run(code::Vector{Any})
             (done[header] || isempty(latches[header])) && continue
             if !likely[header]
                 for pred in blocks[header].preds
-                    if pred != 0 && likely[pred] && !dominates(domtree, header, pred)
+                    (pred == 0 || dominates(domtree, header, pred)) && continue
+                    if likely[pred] || is_likely_through_empty(code, blocks, likely, pred)
                         likely[header] = true
                         break
                     end
@@ -2381,6 +2382,16 @@ function stmts_likely_to_run(code::Vector{Any})
         end
     end
     return stmts
+end
+
+# Whether the block `b` is empty and entered from one that is likely to run: a loop has such a
+# block in front of it where its token was made (see ssair/looptokens.jl)
+function is_likely_through_empty(code::Vector{Any}, blocks::Vector{BasicBlock}, likely::Vector{Bool}, b::Int)
+    for i in blocks[b].stmts
+        code[i] === nothing || isa(code[i], GotoNode) || return false
+    end
+    preds = blocks[b].preds
+    return length(preds) == 1 && preds[1] != 0 && likely[preds[1]]
 end
 
 # Mark the blocks that dominate all of `targets`, up to and including `top`, which dominates

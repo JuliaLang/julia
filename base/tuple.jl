@@ -71,6 +71,7 @@ function iterate(@nospecialize(t::Tuple), i::Int=1)
     @_nothrow_meta
     return (1 <= i <= length(t)) ? (t[i], i + 1) : nothing
 end
+measure(@nospecialize(t::Tuple), i::Int) = (@inline; unsigned(length(t) + 1 - i))
 
 keys(@nospecialize t::Tuple) = OneTo(length(t))
 

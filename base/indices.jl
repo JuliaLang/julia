@@ -353,6 +353,7 @@ getindex(S::Slice, i::AbstractUnitRange{<:Integer}) = (@inline; @boundscheck che
 getindex(S::Slice, i::StepRange{<:Integer}) = (@inline; @boundscheck checkbounds(S, i); i)
 show(io::IO, r::Slice) = print(io, "Base.Slice(", r.indices, ")")
 iterate(S::Slice, s...) = iterate(S.indices, s...)
+measure(S::Slice, s) = measure(S.indices, s)
 
 """
     IdentityUnitRange(range::AbstractUnitRange)
@@ -416,6 +417,7 @@ function getindex(S::Slice{<:AbstractUnitRange{<:Integer}},
 end
 show(io::IO, r::IdentityUnitRange) = print(io, "Base.IdentityUnitRange(", r.indices, ")")
 iterate(S::IdentityUnitRange, s...) = iterate(S.indices, s...)
+measure(S::IdentityUnitRange, s) = measure(S.indices, s)
 
 # For AbstractOneTo, the values and indices of the values are identical, so this may be defined in Base.
 # In general such an indexing operation would produce offset ranges

@@ -106,28 +106,36 @@ end
 3   slot₁/
 4   (call core.=== %₃ core.nothing)
 5   (call top.not_int %₄)
-6   (gotoifnot %₅ label₁₉)
-7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
-10  TestMod.body
-11  (= slot₁/ (call top.iterate %₁ %₉))
-12  slot₁/
-13  (call core.=== %₁₂ core.nothing)
-14  (call top.not_int %₁₃)
-15  (gotoifnot %₁₄ label₁₇)
-16  (goto label₇)
-17  (= slot₄/ core.nothing)
-18  (goto label₂₀)
-19  (= slot₄/ core.nothing)
-20  slot₄/
-21  (= slot₃/ %₂₀)
-22  (isdefined slot₃/)
-23  (gotoifnot %₂₂ label₂₅)
-24  (goto label₂₆)
-25  (= slot₃/ core.nothing)
-26  slot₃/
-27  (return %₂₆)
+6   (gotoifnot %₅ label₂₇)
+7   (fueltoken)
+8   (= slot₆/ %₇)
+9   slot₁/
+10  (= slot₃/x (call core.getfield %₉ 1))
+11  (call core.getfield %₉ 2)
+12  TestMod.body
+13  (= slot₂/ (call top.measure %₁ %₁₁))
+14  (= slot₁/ (call top.iterate %₁ %₁₁))
+15  slot₁/
+16  (call core.=== %₁₅ core.nothing)
+17  (call top.not_int %₁₆)
+18  (gotoifnot %₁₇ label₂₅)
+19  (call core.=== slot₂/ core.nothing)
+20  (call top.not_int %₁₉)
+21  (gotoifnot %₂₀ label₉)
+22  slot₂/
+23  (= slot₆/ (call core.refuel slot₆/ %₂₂))
+24  (gotoifnot slot₆/ label₉)
+25  (= slot₅/ core.nothing)
+26  (goto label₂₈)
+27  (= slot₅/ core.nothing)
+28  slot₅/
+29  (= slot₄/ %₂₈)
+30  (isdefined slot₄/)
+31  (gotoifnot %₃₀ label₃₃)
+32  (goto label₃₄)
+33  (= slot₄/ core.nothing)
+34  slot₄/
+35  (return %₃₄)
 
 ########################################
 # Syntax sugar for nested for loop
@@ -140,45 +148,61 @@ end
 3   slot₁/
 4   (call core.=== %₃ core.nothing)
 5   (call top.not_int %₄)
-6   (gotoifnot %₅ label₃₆)
-7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
-10  TestMod.ys
-11  (= slot₃/ (call top.iterate %₁₀))
-12  slot₃/
-13  (call core.=== %₁₂ core.nothing)
-14  (call top.not_int %₁₃)
-15  (gotoifnot %₁₄ label₂₈)
-16  slot₂/x
-17  (= slot₄/x %₁₆)
-18  slot₃/
-19  (= slot₅/y (call core.getfield %₁₈ 1))
-20  (call core.getfield %₁₈ 2)
-21  (= slot₄/x 10)
-22  (= slot₃/ (call top.iterate %₁₀ %₂₀))
-23  slot₃/
-24  (call core.=== %₂₃ core.nothing)
-25  (call top.not_int %₂₄)
-26  (gotoifnot %₂₅ label₂₈)
-27  (goto label₁₆)
-28  (= slot₁/ (call top.iterate %₁ %₉))
-29  slot₁/
-30  (call core.=== %₂₉ core.nothing)
-31  (call top.not_int %₃₀)
-32  (gotoifnot %₃₁ label₃₄)
-33  (goto label₇)
-34  (= slot₇/ core.nothing)
-35  (goto label₃₇)
-36  (= slot₇/ core.nothing)
-37  slot₇/
-38  (= slot₆/ %₃₇)
-39  (isdefined slot₆/)
-40  (gotoifnot %₃₉ label₄₂)
-41  (goto label₄₃)
-42  (= slot₆/ core.nothing)
-43  slot₆/
-44  (return %₄₃)
+6   (gotoifnot %₅ label₅₂)
+7   (fueltoken)
+8   (= slot₁₀/ %₇)
+9   slot₁/
+10  (= slot₃/x (call core.getfield %₉ 1))
+11  (call core.getfield %₉ 2)
+12  TestMod.ys
+13  (= slot₄/ (call top.iterate %₁₂))
+14  slot₄/
+15  (call core.=== %₁₄ core.nothing)
+16  (call top.not_int %₁₅)
+17  (gotoifnot %₁₆ label₃₈)
+18  (fueltoken)
+19  (= slot₁₁/ %₁₈)
+20  slot₃/x
+21  (= slot₆/x %₂₀)
+22  slot₄/
+23  (= slot₇/y (call core.getfield %₂₂ 1))
+24  (call core.getfield %₂₂ 2)
+25  (= slot₆/x 10)
+26  (= slot₅/ (call top.measure %₁₂ %₂₄))
+27  (= slot₄/ (call top.iterate %₁₂ %₂₄))
+28  slot₄/
+29  (call core.=== %₂₈ core.nothing)
+30  (call top.not_int %₂₉)
+31  (gotoifnot %₃₀ label₃₈)
+32  (call core.=== slot₅/ core.nothing)
+33  (call top.not_int %₃₂)
+34  (gotoifnot %₃₃ label₂₀)
+35  slot₅/
+36  (= slot₁₁/ (call core.refuel slot₁₁/ %₃₅))
+37  (gotoifnot slot₁₁/ label₂₀)
+38  (= slot₂/ (call top.measure %₁ %₁₁))
+39  (= slot₁/ (call top.iterate %₁ %₁₁))
+40  slot₁/
+41  (call core.=== %₄₀ core.nothing)
+42  (call top.not_int %₄₁)
+43  (gotoifnot %₄₂ label₅₀)
+44  (call core.=== slot₂/ core.nothing)
+45  (call top.not_int %₄₄)
+46  (gotoifnot %₄₅ label₉)
+47  slot₂/
+48  (= slot₁₀/ (call core.refuel slot₁₀/ %₄₇))
+49  (gotoifnot slot₁₀/ label₉)
+50  (= slot₉/ core.nothing)
+51  (goto label₅₃)
+52  (= slot₉/ core.nothing)
+53  slot₉/
+54  (= slot₈/ %₅₃)
+55  (isdefined slot₈/)
+56  (gotoifnot %₅₅ label₅₈)
+57  (goto label₅₉)
+58  (= slot₈/ core.nothing)
+59  slot₈/
+60  (return %₅₉)
 
 ########################################
 # Error: break outside for/while

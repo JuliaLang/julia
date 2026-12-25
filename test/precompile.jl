@@ -1707,12 +1707,13 @@ precompile_test_harness("serialization leaves the heap unchanged") do dir
           struct Wrap{T} end
           const kept = Wrap{Int}
           global counter::Int = 0
-          # too large to inline, and inferred while loading, so that its inferred IR is kept
-          # only to emit the image
+          global modulus::Int = 7
+          # too large to inline, not foldable, and inferred while loading, so that its inferred
+          # IR is kept only to emit the image
           function noinline_sum(n)
               s = 0
               for i in 1:n, j in 1:i
-                  s += i * j % 7
+                  s += i * j % modulus
               end
               return s
           end

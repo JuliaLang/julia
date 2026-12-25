@@ -81,6 +81,7 @@ Base.LogRange
 ```@docs
 Base.isempty
 Base.isdone
+Base.measure
 Base.empty!
 Base.length
 Base.checked_length

@@ -280,7 +280,9 @@ types exist in lowered form:
   * `GotoIfNot`
 
     Conditional branch. If the `cond` field evaluates to false, goes to the index identified
-    by the `dest` field.
+    by the `dest` field. If this is not behind the jump, then `cond` can also be a loop token, a
+    [`Core.FuelToken`](@ref), on which it always jumps, or throws if that has no fuel or is not one
+    for this jump. See [Loops that end](@ref).
 
   * `ReturnNode`
 
@@ -466,6 +468,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
   * `the_exception`
 
     Yields the caught exception inside a `catch` block, as returned by `jl_current_exception(ct)`.
+
+  * `fueltoken`
+
+    Makes a loop token, a [`Core.FuelToken`](@ref) without a state and without fuel. Has no arguments. It
+    has to be a statement, or the right-hand side of an assignment to a slot, since the token
+    remembers which statement of which call made it. See [Loops that end](@ref).
 
   * `enter`
 

@@ -36,6 +36,40 @@ function is_needed(@nospecialize(f), args...)
 end
 
 const INTS = Base.BitInteger_types
+count_rounds(itr) = (s = 0; for _ in itr; s += 1; end; s)
+
+@testset "for" begin
+    for T in INTS
+        @test is_clean((a, b) -> count_rounds(a:b), Tuple{T,T})
+        @test is_clean(count_rounds, Tuple{UnitRange{T}})
+        @test is_clean(count_rounds, Tuple{Base.OneTo{T}})
+        @test is_clean(Tuple{T,T}) do n, m
+            s = 0
+            for i in one(n):n, j in i:m
+                j == 5 && break
+                i == 3 && continue
+                s += 1
+            end
+            return s
+        end
+    end
+    for T in (NTuple{4,Int}, Tuple{Vararg{Int}}, Tuple{Int,Float64}, Tuple{})
+        @test is_clean(count_rounds, Tuple{T})
+    end
+    @test is_clean(count_rounds, Tuple{Memory{Int}}; nothrow=false)
+    # a choice of several iterators, of which one has no measure perhaps
+    @test is_clean((c, n) -> count_rounds(c ? (1:n) : Base.OneTo(n)), Tuple{Bool,Int})
+    @test is_clean((r, n) -> count_rounds(something(r, 1:n)), Tuple{Union{Nothing,Base.OneTo{Int}},Int})
+    @test is_clean(t -> count_rounds(t === nothing ? () : t), Tuple{Union{Nothing,Tuple{Int,Int}}})
+    @test is_clean(count_rounds, Tuple{Union{UnitRange{Int},Tuple{Int,Int}}})
+    @test descents((c, v, n) -> count_rounds(c ? (1:n) : v), Tuple{Bool,Vector{Int},Int}) == 0
+    @test descents((rev, n) -> count_rounds(rev ? (n:-1:1) : (1:n)), Tuple{Bool,Int}) == 0
+    # no measure, no check, and nothing known
+    for T in (Vector{Int}, Dict{Int,Int}, String, StepRange{Int,Int})
+        @test descents(count_rounds, Tuple{T}) == 0
+        @test !Compiler.is_terminates(Base.infer_effects(count_rounds, Tuple{T}))
+    end
+end
 
 @testset "while" begin
     for T in INTS
@@ -154,10 +188,16 @@ end
 
 @testset "try" begin
     @noinline fails(i) = i == 7 && error()
+    f1(n) = (s = 0; for i in 1:n; try; fails(i); s += i; catch; s += 1; end; end; s)
+    f2(n) = (s = 0; try; for i in 1:n; s += i; fails(s); end; catch; s = -1; end; s)
     f3(i, n) = (@decreasing n - i while i < n; try; fails(i); catch; end; i += 1; end; i)
     f4(i, n) = (@decreasing n - i while i < n; try; fails(i); i += 1; catch; end; end; i)
+    f5(r, n) = (for i in 1:n; try; r[] += i; finally; r[] -= 1; end; end)
+    @test is_clean(f1, Tuple{Int}) && f1(10) == 55 - 7 + 1
+    @test is_clean(f2, Tuple{Int}) && f2(3) == 6
     @test is_clean(f3, Tuple{Int,Int}) && f3(5, 9) == 9
     @test is_needed(f4, 5, 9)
+    @test is_clean(f5, Tuple{Base.RefValue{Int},Int})
 end
 
 # The arithmetic alone: what is claimed about random facts, against all values of the atoms
@@ -198,4 +238,34 @@ end
     end
     @test nwrong == 0
     @test nrefuted > 300 && nsmaller > 100
+end
+
+paths(n) = n <= 0 ? 1 : (s = 0; for _ in 1:2; s += paths(n - 1); end; s)
+walks(n) = n <= 0 ? 1 : (s = 0; for _ in 1:2; s += strides(n - 1); end; s)
+strides(n) = n <= 0 ? 1 : (s = 0; for _ in 1:2; s += walks(n - 1); end; s)
+sticks(n) = n <= 0 ? 1 : (s = 0; @decreasing 1 while true; s += sticks(n - 1); end; s)
+# only one of these has a check that stays
+sticks_1(n) = n <= 0 ? 1 : (s = 0; for _ in 1:2; s += sticks_2(n - 1); end; s)
+sticks_2(n) = n <= 0 ? 1 : (s = 0; for _ in 1:2; s += sticks_3(n - 1); end; s)
+sticks_3(n) = (s = 0; @decreasing 1 while true; s += sticks_1(n - 1); end; s)
+catches(n) = n <= 0 ? 1 : try; @decreasing 1 while true; catches(n - 1); end; catch; 2; end
+
+# What a function throws besides its checks is recorded, and restored
+@testset "exceptions" begin
+    @noinline callee(v, i) = (s = 0; for j in 1:i; s += v[j]; end; s)
+    caller(v, i) = (s = 0; for j in 1:i; s += callee(v, j); end; s)
+    @test Base.infer_exception_type(callee, (Vector{Int}, Int)) === BoundsError
+    @test Base.infer_exception_type(caller, (Vector{Int}, Int)) === BoundsError
+    # functions that call themselves, or each other
+    for f in (paths, walks, strides)
+        @test Base.infer_exception_type(f, (Int,)) === Union{} && Compiler.is_nothrow(Base.infer_effects(f, (Int,)))
+    end
+    for f in (sticks, sticks_1, sticks_2, sticks_3)
+        @test FuelError <: Base.infer_exception_type(f, (Int,)) && !Compiler.is_nothrow(Base.infer_effects(f, (Int,)))
+        @test_throws FuelError f(3)
+    end
+    @test catches(2) == 2 # what the recursive call throws is caught
+    # what is asserted holds
+    Base.@assume_effects :nothrow asserted(v, n) = (s = 0; for i in 1:n; s += v[i]; end; s)
+    @test Base.infer_exception_type(asserted, (Vector{Int}, Int)) === Union{}
 end
