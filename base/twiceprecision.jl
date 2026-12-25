@@ -533,11 +533,12 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
     end
 end
 
-*(x::Real, r::StepRangeLen{<:Real,<:TwicePrecision}) =
-    StepRangeLen(x*r.ref, twiceprecision(x*r.step, nbitslen(r)), length(r), r.offset)
-*(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) = x*r
-/(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) =
-    StepRangeLen(r.ref/x, twiceprecision(r.step/x, nbitslen(r)), length(r), r.offset)
+# If `step` is the step of `r` times or divided by a number, `step.hi` may have lost its
+# trailing zeros. Split it again, so that multiplying `step.hi` by an index stays exact.
+# (`x*r`, `r/x` etc. are implemented in broadcast.jl)
+resplit_step(step, r::StepRangeLen) = step
+resplit_step(step::TwicePrecision{T}, r::StepRangeLen) where {T<:IEEEFloat} =
+    twiceprecision(step, nbitslen(T, length(r), r.offset))
 
 StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} = r
 

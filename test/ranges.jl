@@ -1904,6 +1904,36 @@ end
     @test length(-1/7 .+ (1:5)) == 5
 end
 
+@testset "scaling a float range keeps its precision (issue #47812)" begin
+    r = range(0, 1, length=100)
+    for x in (1, 1.0, 1f0, true, 1//1)
+        for s in (@inferred(x .* r), @inferred(r .* x), @inferred(r ./ x), x * r, r * x, r / x)
+            @test s isa typeof(r)
+            @test collect(s) == collect(r)
+        end
+    end
+    for x in (3, 7, -0.7, 1f-3)
+        exact = [Float64(i * big(x) / 99) for i in 0:99]
+        for s in (x .* r, r .* x, x * r, r * x)
+            @test collect(s) == exact
+        end
+        exact = [Float64(i / (99 * big(x))) for i in 0:99]
+        for s in (r ./ x, r / x)
+            @test collect(s) == exact
+        end
+    end
+    # a complex range with a real step
+    @test collect(1 .* (r .+ im)) == collect(1 * (r .+ im)) == collect(r .+ im)
+
+    # The step can be split only if it consists of hardware floats
+    x = big(3)
+    for (s, exact) in ((x .* r, i -> 3i//99), (x * r, i -> 3i//99), (r * x, i -> 3i//99),
+                       (r ./ x, i -> i//297), (r / x, i -> i//297))
+        @test s isa AbstractRange{BigFloat}
+        @test Float64.(s) == Float64.(exact.(0:99))
+    end
+end
+
 @testset "Bad range calls" begin
     @test_throws ArgumentError range(1)
     @test_throws ArgumentError range(nothing)
