@@ -6948,6 +6948,24 @@ end
     Val(concrete_eval_eligible_if_false(42., 5, false) == 5sin(42.))
 end == Val{true}
 
+# irinterp removes one of the two entries of a loop that contains a `catch` block
+@noinline irinterp_loop_op(n::Int) = n > 100 ? throw(DomainError(n)) : n - 1
+Base.@assume_effects :terminates_locally @inline function irinterp_two_entry_loop(b::Bool, n::Int)
+    b && @goto body
+    @goto check
+    @label body
+    try
+        n = irinterp_loop_op(n)
+    catch
+        n = 3
+    end
+    @label check
+    n -= 1
+    n > 0 && @goto body
+    return n
+end
+@test Base.infer_return_type(n -> irinterp_two_entry_loop(false, n), (Int,)) === Int
+
 # irinterp must keep splats precise after the optimizer turns them into `Core.svec` calls
 const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)
 @inline splat_svec_inner(names, vals...) = NamedTuple{names}(vals)
