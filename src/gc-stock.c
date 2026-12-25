@@ -1090,11 +1090,14 @@ FORCE_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset, int
     else {
         // if the freelist is empty we reuse empty but not freed pages
         v = p->newpages;
-        jl_taggedvalue_t *next = (jl_taggedvalue_t*)((char*)v + osize);
-        // If there's no pages left or the current page is used up,
-        // we need to use the slow path.
-        char *cur_page = gc_page_data((char*)v - 1);
-        if (__unlikely(v == NULL || cur_page + GC_PAGE_SZ < (char*)next)) {
+        // A page starts with metadata, so a page-aligned cursor is one past
+        // the last cell. Both it and NULL have zero bytes left.
+        size_t remaining = -(uintptr_t)v & (GC_PAGE_SZ - 1);
+        jl_taggedvalue_t *next;
+        if (__likely(remaining >= (size_t)osize)) {
+            next = (jl_taggedvalue_t*)((char*)v + osize);
+        }
+        else {
             if (fast_only)
                 return NULL;
             if (v != NULL) {
