@@ -1264,64 +1264,32 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     }
                 }
                 NoteOperandUses(S, BBS, I);
-                // Calls tagged "julia.safepoint" by codegen are Julia calls
-                // whose memory effects were narrowed from inferred effects.
-                // They can still reach a GC safepoint, so never let those
-                // effects skip rooting here.
-                bool MarkedSafepoint = CI->hasFnAttr("julia.safepoint");
-                if (!CI->canReturnTwice()) {
-                    if (callee) {
-                        if (callee == gc_preserve_begin_func) {
-                            SmallVector<int, 0> args;
-                            for (Use &U : CI->args()) {
-                                Value *V = U;
-                                if (isa<Constant>(V))
-                                    continue;
-                                if (isa<PointerType>(V->getType())) {
-                                    if (isSpecialPtr(V->getType())) {
-                                        int Num = Number(S, V);
-                                        if (Num >= 0)
-                                            args.push_back(Num);
-                                    }
-                                } else {
-                                    SmallVector<int, 0> Nums = NumberAll(S, V);
-                                    for (int Num : Nums) {
-                                        if (Num < 0)
-                                            continue;
-                                        args.push_back(Num);
-                                    }
-                                }
+                if (!CI->canReturnTwice() && callee && callee == gc_preserve_begin_func) {
+                    SmallVector<int, 0> args;
+                    for (Use &U : CI->args()) {
+                        Value *V = U;
+                        if (isa<Constant>(V))
+                            continue;
+                        if (isa<PointerType>(V->getType())) {
+                            if (isSpecialPtr(V->getType())) {
+                                int Num = Number(S, V);
+                                if (Num >= 0)
+                                    args.push_back(Num);
                             }
-                            S.GCPreserves[CI] = args;
-                            continue;
-                        }
-                        // Known functions emitted in codegen that are not safepoints
-                        if (callee == pointer_from_objref_func || callee == pointer_to_objref_func ||
-                            callee == gc_preserve_begin_func ||
-                            callee == gc_preserve_end_func || callee == typeof_func ||
-                            callee == blackbox_func ||
-                            callee == pgcstack_getter || callee->getName() == XSTR(jl_egal__unboxed) ||
-                            callee->getName() == XSTR(jl_lock_value) || callee->getName() == XSTR(jl_unlock_value) ||
-                            callee->getName() == XSTR(jl_lock_field) || callee->getName() == XSTR(jl_unlock_field) ||
-                            isWriteBarrierFunc(callee) || callee == gc_loaded_func || callee == pop_handler_noexcept_func ||
-                            callee->getName() == "memcmp") {
-                            continue;
-                        }
-                        if (!MarkedSafepoint &&
-                            (callee->getMemoryEffects().onlyReadsMemory() ||
-                             callee->getMemoryEffects().onlyAccessesArgPointees())) {
-                            continue;
+                        } else {
+                            SmallVector<int, 0> Nums = NumberAll(S, V);
+                            for (int Num : Nums) {
+                                if (Num < 0)
+                                    continue;
+                                args.push_back(Num);
+                            }
                         }
                     }
-                    if (isa<IntrinsicInst>(CI))
-                        // Intrinsics are never safepoints.
-                        continue;
-                    auto effects = CI->getMemoryEffects();
-                    if (!MarkedSafepoint &&
-                        (effects.onlyAccessesArgPointees() || effects.onlyReadsMemory()))
-                        // Readonly functions and functions that cannot change GC state (which is inaccessiblemem) are not safepoints
-                        continue;
+                    S.GCPreserves[CI] = args;
+                    continue;
                 }
+                if (!maySafepoint(*CI))
+                    continue;
                 SmallVector<int, 0> CalleeRoots;
                 for (Use &U : CI->args()) {
                     // Find all callee rooted arguments.
@@ -1899,11 +1867,9 @@ void LateLowerGCFrame::ElideFreshWriteBarriers(Function &F, State &S)
         return;
 
     auto IsSafepoint = [&](Instruction &I) {
-        // CleanupIR adds safepoints around GC transitions, even if the call itself isn't one.
         // LocalScan doesn't classify invokes, which Julia doesn't emit.
         auto *CB = dyn_cast<CallBase>(&I);
-        return Safepoints.contains(&I) ||
-               (CB && (!isa<CallInst>(CB) || CB->getOperandBundle("gc-transition")));
+        return Safepoints.contains(&I) || (CB && !isa<CallInst>(CB));
     };
     // Each reachable block's transfer function. Allocations and safepoints both overwrite the state,
     // so a block either sets a constant (its last allocation or safepoint, as an instruction or

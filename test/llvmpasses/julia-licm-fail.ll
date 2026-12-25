@@ -56,7 +56,186 @@ return:
   ret void
 }
 
-declare void @julia.object_write_barrier({}*, ...)
+declare void @julia.object_write_barrier(ptr addrspace(10), ...)
+declare void @julia.field_write_barrier.p11(ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...)
+declare void @julia.cancellation_point()
+declare void @safepoint_call()
+declare void @readonly_call() memory(read)
+declare void @narrowed_safepoint() memory(argmem: read) "julia.safepoint"
+
+; COM: Do not hoist write barriers out of a loop containing a safepoint before the barrier.
+; CHECK-LABEL: @no_hoist_wb_safepoint_before
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK: call void @safepoint_call()
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+define void @no_hoist_wb_safepoint_before(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @safepoint_call()
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Do not hoist write barriers even when the safepoint occurs after the barrier in the loop.
+; CHECK-LABEL: @no_hoist_wb_safepoint_after
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK: call void @safepoint_call()
+define void @no_hoist_wb_safepoint_after(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  call void @safepoint_call()
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Calls tagged "julia.safepoint" with narrowed memory effects block hoisting.
+; CHECK-LABEL: @no_hoist_wb_safepoint_attr
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK: call void {{.*}}@julia.object_write_barrier
+define void @no_hoist_wb_safepoint_attr(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @narrowed_safepoint()
+  call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %parent, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: GC transitions add safepoints even on readonly calls and must block hoisting.
+; CHECK-LABEL: @no_hoist_wb_gc_transition
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK: call void {{.*}}@julia.object_write_barrier
+define void @no_hoist_wb_gc_transition(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, ptr %ptls, i1 %done) {
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @readonly_call() [ "gc-transition"(ptr %ptls) ]
+  call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %parent, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Cancellation points lower to safepoints and must block hoisting.
+; CHECK-LABEL: @no_hoist_wb_cancellation_point
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK: call void {{.*}}@julia.object_write_barrier
+define void @no_hoist_wb_cancellation_point(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @julia.cancellation_point()
+  call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %parent, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Do not speculatively hoist a conditional write barrier when the parent may be null.
+; CHECK-LABEL: @no_hoist_wb_nullable_parent
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: do_wb:
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+define void @no_hoist_wb_nullable_parent(ptr addrspace(10) %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  %ok = icmp ne ptr addrspace(10) %parent, null
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %ok, label %do_wb, label %latch
+do_wb:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Do not speculatively hoist a conditional write barrier when a child may be null.
+; CHECK-LABEL: @no_hoist_wb_nullable_child
+; CHECK: preheader:
+; CHECK-NOT: write_barrier
+; CHECK-NEXT: br label %loop
+; CHECK: do_wb:
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+define void @no_hoist_wb_nullable_child(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) %child, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  %ok = icmp ne ptr addrspace(10) %child, null
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %ok, label %do_wb, label %latch
+do_wb:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; COM: Do not speculatively hoist a conditional write barrier when a child may be poison.
+; CHECK-LABEL: @no_hoist_wb_poison_child
+; CHECK: preheader:
+; CHECK-NEXT: %child = phi ptr addrspace(10)
+; CHECK-NEXT: br label %loop
+; CHECK: do_wb:
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+define void @no_hoist_wb_poison_child(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %valid, i1 %flag, i1 %done) {
+entry:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br i1 %flag, label %set, label %preheader
+set:
+  br label %preheader
+preheader:
+  %child = phi ptr addrspace(10) [ %valid, %set ], [ poison, %entry ]
+  br label %loop
+loop:
+  br i1 %flag, label %do_wb, label %latch
+do_wb:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
 
 declare {}*** @julia.get_pgcstack()
 

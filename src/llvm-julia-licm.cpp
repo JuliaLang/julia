@@ -3,12 +3,18 @@
 #include "llvm-version.h"
 #include "passes.h"
 
+#include <llvm/Analysis/AssumptionCache.h>
+#ifdef GC_BARRIER_FIELD_PRECISE
+#include <llvm/Analysis/Loads.h>
+#endif
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/LoopPass.h>
 #include <llvm/Analysis/LoopIterator.h>
 #include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/MemorySSAUpdater.h>
+#include <llvm/Analysis/MustExecute.h>
 #include <llvm/Analysis/OptimizationRemarkEmitter.h>
+#include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/ADT/Statistic.h>
@@ -128,16 +134,19 @@ struct JuliaLICM : public JuliaPassContext {
     function_ref<LoopInfo &()> GetLI;
     function_ref<MemorySSA *()> GetMSSA;
     function_ref<ScalarEvolution *()> GetSE;
+    function_ref<AssumptionCache &()> GetAC;
     JuliaLICM(function_ref<DominatorTree &()> GetDT,
               function_ref<LoopInfo &()> GetLI,
               function_ref<MemorySSA *()> GetMSSA,
-              function_ref<ScalarEvolution *()> GetSE) :
+              function_ref<ScalarEvolution *()> GetSE,
+              function_ref<AssumptionCache &()> GetAC) :
                 GetDT(GetDT),
                 GetLI(GetLI),
                 GetMSSA(GetMSSA),
-                GetSE(GetSE) {}
+                GetSE(GetSE),
+                GetAC(GetAC) {}
 
-#if !defined(GC_BARRIER_SNAPSHOT) && !defined(GC_BARRIER_FIELD_PRECISE)
+#ifndef GC_BARRIER_FIELD_PRECISE
     // Replace a field barrier with an object barrier in the preheader.
     CallInst *hoistAsObjectBarrier(CallInst *call, BasicBlock *preheader,
                                    MemorySSAUpdater &MSSAU)
@@ -205,6 +214,17 @@ struct JuliaLICM : public JuliaPassContext {
         };
 
         bool changed = false;
+        std::optional<bool> loop_has_safepoint;
+        auto has_safepoint = [&]() {
+            if (!loop_has_safepoint) {
+                loop_has_safepoint = llvm::any_of(L->blocks(), [&](BasicBlock *B) {
+                    return llvm::any_of(*B, [&](Instruction &I) { return maySafepoint(I); });
+                });
+            }
+            return *loop_has_safepoint;
+        };
+        ICFLoopSafetyInfo LSI;
+        bool lsi_init = false;
         // Scan in the right order so that we'll hoist the `begin`
         // before we consider sinking `end`.
         LoopBlocksRPO worklist(L);
@@ -237,6 +257,8 @@ struct JuliaLICM : public JuliaPassContext {
                     if (!canhoist)
                         continue;
                     ++HoistedPreserveBegin;
+                    if (lsi_init)
+                        LSI.removeInstruction(call);
                     moveInstructionBefore(*call, *preheader->getTerminator(), MSSAU, SE);
                     LLVM_DEBUG(dbgs() << "Hoisted gc_preserve_begin: " << *call << "\n");
                     REMARK([&](){
@@ -251,6 +273,8 @@ struct JuliaLICM : public JuliaPassContext {
                         continue;
                     changed = true;
                     auto exit_pts = get_exit_pts(LI->getLoopFor(begin->getParent()));
+                    if (lsi_init)
+                        LSI.removeInstruction(call);
                     if (exit_pts.empty()) {
                         ++ErasedPreserveEnd;
                         eraseInstruction(*call, MSSAU);
@@ -275,14 +299,17 @@ struct JuliaLICM : public JuliaPassContext {
                     }
                 }
                 else if (isWriteBarrierFunc(callee)) {
-                    // Loop stores keep invariant new values live across safepoints, allowing
-                    // generational barrier hoisting. Snapshotting barriers must be notified
-                    // of the store though, so the hoisted liveness is insufficient (we would
-                    // have to also ensure we do not hoist across any safepoint).
-#ifndef GC_BARRIER_SNAPSHOT
+                    // A write barrier must execute after the previous safepoint and
+                    // before the next one. Any safepoint inside the loop may run between
+                    // a preheader barrier and a dynamic execution of the guarded store
+                    // (earlier in the same iteration or on a preceding iteration).
+                    // Without in-loop safepoints, hoisting into the preheader is valid
+                    // for both generational and snapshot (SATB) barriers.
+                    if (has_safepoint())
+                        continue;
+                    Instruction *insert_pt = preheader->getTerminator();
                     auto make_invariant = [&](Value *value) {
-                        return makeLoopInvariant(L, value, changed,
-                                                 preheader->getTerminator(), MSSAU, SE);
+                        return makeLoopInvariant(L, value, changed, insert_pt, MSSAU, SE);
                     };
                     // Make the parent and new values available in the preheader,
                     // hoisting their computations where safe.
@@ -291,14 +318,46 @@ struct JuliaLICM : public JuliaPassContext {
                         LLVM_DEBUG(dbgs() << "Failed to hoist write barrier: " << *call << "\n");
                         continue;
                     }
+                    // Lowered barriers load the parent's (and non-null children's)
+                    // GC tag headers, so hoisting into the preheader requires either
+                    // must-execution on loop entry or known non-null, defined operands.
+                    if (!lsi_init) {
+                        LSI.computeLoopSafetyInfo(L);
+                        lsi_init = true;
+                    }
+                    bool guaranteed = LSI.isGuaranteedToExecute(*call, DT, L);
+                    auto AC = &GetAC();
+                    SimplifyQuery SQ(DL, DT, AC, insert_pt);
+                    auto is_safe_speculative_obj = [&](Value *V) {
+                        return isKnownNonZero(V, SQ) &&
+                               isGuaranteedNotToBeUndefOrPoison(V, AC, insert_pt, DT);
+                    };
+                    if (!guaranteed &&
+                        (!is_safe_speculative_obj(call->getArgOperand(0)) ||
+                         !llvm::all_of(writeBarrierChildren(call), [&](Value *child) {
+                             return isa<ConstantPointerNull>(child->stripPointerCasts()) ||
+                                    is_safe_speculative_obj(child);
+                         }))) {
+                        LLVM_DEBUG(dbgs() << "Failed to speculatively hoist write barrier: " << *call << "\n");
+                        continue;
+                    }
                     // Retaining a field barrier also requires its slot addresses.
                     bool slots_invariant = true;
                     if (isFieldWriteBarrier(callee)) {
-                        for (unsigned i = field_wb_slot_arg; i < call->arg_size(); i += 2)
-                            slots_invariant &= make_invariant(call->getArgOperand(i));
+                        for (unsigned i = field_wb_slot_arg; i < call->arg_size(); i += 2) {
+                            Value *slot = call->getArgOperand(i);
+                            slots_invariant &= make_invariant(slot);
+#ifdef GC_BARRIER_FIELD_PRECISE
+                            if (slots_invariant && !guaranteed)
+                                slots_invariant &=
+                                    isDereferenceablePointer(slot, Type::getInt8Ty(call->getContext()), SQ) &&
+                                    isGuaranteedNotToBeUndefOrPoison(slot, AC, insert_pt, DT);
+#endif
+                        }
                     }
                     if (slots_invariant) {
-                        moveInstructionBefore(*call, *preheader->getTerminator(), MSSAU, SE);
+                        LSI.removeInstruction(call);
+                        moveInstructionBefore(*call, *insert_pt, MSSAU, SE);
                     }
                     else {
 #ifdef GC_BARRIER_FIELD_PRECISE
@@ -306,6 +365,7 @@ struct JuliaLICM : public JuliaPassContext {
                         // is too imprecise / costly to be worth hoisting.
                         continue;
 #else
+                        LSI.removeInstruction(call);
                         call = hoistAsObjectBarrier(call, preheader, MSSAU);
 #endif
                     }
@@ -315,7 +375,6 @@ struct JuliaLICM : public JuliaPassContext {
                         return OptimizationRemark(DEBUG_TYPE, "Hoist", call)
                             << "hoisting write barrier " << ore::NV("GC Write Barrier", call);
                     });
-#endif
                 }
                 else if (callee == alloc_obj_func) {
                     bool valid = true;
@@ -383,6 +442,7 @@ struct JuliaLICM : public JuliaPassContext {
                         auto clear_mdef = MSSAU.createMemoryAccessInBB(clear_obj, nullptr, clear_obj->getParent(), MemorySSA::BeforeTerminator);
                         MSSAU.insertDef(cast<MemoryDef>(clear_mdef), true);
                     }
+                    loop_has_safepoint.reset();
                     changed = true;
                 }
             }
@@ -415,7 +475,10 @@ PreservedAnalyses JuliaLICMPass::run(Loop &L, LoopAnalysisManager &AM,
     auto GetSE = [&AR]() {
         return &AR.SE;
     };
-    auto juliaLICM = JuliaLICM(GetDT, GetLI, GetMSSA, GetSE);
+    auto GetAC = [&AR]() -> AssumptionCache & {
+        return AR.AC;
+    };
+    auto juliaLICM = JuliaLICM(GetDT, GetLI, GetMSSA, GetSE, GetAC);
     if (juliaLICM.runOnLoop(&L, ORE)) {
 #ifdef JL_DEBUG_BUILD
         if (AR.MSSA)
