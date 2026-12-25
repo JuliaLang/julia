@@ -1554,10 +1554,11 @@ static int rc_key_is_new(jl_method_t *method, jl_value_t *f, jl_value_t **args, 
 }
 
 // `Expr(:new)` may only make immutable objects. It is also possible for a primitive type, without arguments, but then the
-// object is memory that nobody has written.
+// object is memory that nobody has written. Nor for a reference to an element of a `Memory`: one that was not made by
+// `memoryrefnew` can point anywhere, and tells where an object is.
 void jl_rc_check_new(jl_value_t *t)
 {
-    if (jl_is_datatype(t) && (jl_is_mutable_datatype(t) || jl_is_primitivetype(t)))
+    if (jl_is_datatype(t) && (jl_is_mutable_datatype(t) || jl_is_primitivetype(t) || jl_is_genericmemoryref_type(t)))
         jl_capability_error("new");
 }
 

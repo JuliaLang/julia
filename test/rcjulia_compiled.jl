@@ -1847,6 +1847,11 @@ c_fieldtype(x, i) = fieldtype(typeof(x), i)
 @eval c_new_int() = $(Expr(:new, Int))
 @eval c_new_pointer(T) = $(Expr(:new, :T))
 @eval c_splatnew_int() = $(Expr(:splatnew, Int, ()))
+@eval c_new_ref(p, mem) = $(Expr(:new, MemoryRef{Int}, :p, :mem))
+@eval c_new_ref_unused(p, mem) = ($(Expr(:new, MemoryRef{Int}, :p, :mem)); 1)
+@eval c_new_ref_of(T, p, mem) = $(Expr(:new, :T, :p, :mem))
+@eval c_new_ref_offset(p, mem) = Core.memoryrefoffset($(Expr(:new, MemoryRef{Int}, :p, :mem)))
+@eval c_splatnew_ref(p, mem) = $(Expr(:splatnew, MemoryRef{Int}, :((p, mem))))
 
 @testset "operations with the wrong arguments" begin
     length_error = throws(ErrorException)
@@ -1884,6 +1889,15 @@ c_fieldtype(x, i) = fieldtype(typeof(x), i)
     check(trap(:new), c_new_int)
     check(trap(:new), c_new_pointer, Ptr{Int})
     check(trap(:new), c_splatnew_int)
+    # a reference to any address
+    mem = Memory{Int}([1, 2, 3])
+    for p in (C_NULL, Ptr{Nothing}(pointer(mem)))
+        check(trap(:new), c_new_ref, p, mem)
+        check(trap(:new), c_new_ref_unused, p, mem)
+        check(trap(:new), c_new_ref_of, MemoryRef{Int}, p, mem)
+        check(trap(:new), c_new_ref_offset, p, mem)
+        check(trap(:new), c_splatnew_ref, p, mem)
+    end
 end
 
 @testset "intrinsics on Bool" begin

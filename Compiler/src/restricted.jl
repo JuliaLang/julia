@@ -249,6 +249,10 @@ function is_restricted_inline(@nospecialize(f), argtypes::Vector{Any})
     return false
 end
 
+# Whether `Expr(:new, T, ...)` does not trap (see `jl_rc_check_new`)
+is_restricted_new(@nospecialize T) =
+    isconcretetype(T) && !ismutabletype(T) && !isprimitivetype(T) && (T::DataType).name !== typename(GenericMemoryRef)
+
 # these divisions are only undefined for some divisors
 function is_restricted_const_division(@nospecialize(f), argtypes::Vector{Any})
     f === Intrinsics.sdiv_int || f === Intrinsics.srem_int || f === Intrinsics.udiv_int ||
@@ -385,7 +389,7 @@ function explicit_restricted(@nospecialize(stmt), idx::Int, src::CodeInfo, sv::O
     elseif head === :new || head === :splatnew
         T = instanceof_tfunc(argextype(stmt.args[1], src, sv.sptypes))[1]
         # (what is read from a field that was not given is not the same everywhere)
-        if isconcretetype(T) && !ismutabletype(T) && !isprimitivetype(T) && has_flag(src.ssaflags[idx], IR_FLAG_NOTHROW) &&
+        if is_restricted_new(T) && has_flag(src.ssaflags[idx], IR_FLAG_NOTHROW) &&
                 (head === :splatnew || length(stmt.args) == 1 + datatype_nfields(T))
             return stmt
         end
@@ -971,7 +975,7 @@ function is_verified_restricted(@nospecialize(stmt), ir::IRCode, world::UInt)
             return is_restricted_inline(f, Any[argextype(stmt.args[j], ir) for j = 2:length(stmt.args)])
         elseif head === :new || head === :splatnew
             T = instanceof_tfunc(argextype(stmt.args[1], ir))[1]
-            return isconcretetype(T) && !ismutabletype(T) && !isprimitivetype(T)
+            return is_restricted_new(T)
         elseif head === :foreigncall
             name = stmt.args[1]
             isexpr(name, :tuple) && length(name.args) == 1 || return false
