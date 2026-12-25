@@ -1243,13 +1243,15 @@ JL_CALLABLE(jl_f__rcjulia_call)
     uint16_t last_rc = ct->rcjulia;
     jl_value_t *ret = NULL;
     size_t world = jl_unbox_ulong(args[0]);
+    // nested entries must not raise the frozen world: the outer mode's
+    // execution would otherwise observe state its own world cannot see.
+    // Decide this before the world is limited to the newest one, since which
+    // one that is depends on when the call is made.
+    if (last_rc && world > last_age)
+        jl_capability_error("_rcjulia_call");
     size_t max_world = jl_atomic_load_acquire(&jl_world_counter);
     if (world > max_world)
         world = max_world;
-    // nested entries must not raise the frozen world: the outer mode's
-    // execution would otherwise observe state its own world cannot see
-    if (last_rc && world > last_age)
-        jl_capability_error("_rcjulia_call");
     if (last_rc == UINT16_MAX)
         jl_capability_error("depth_limit");
     // A trap is an outcome of the outermost entry: nested entries pass it on. An
