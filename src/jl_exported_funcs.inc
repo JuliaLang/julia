@@ -553,6 +553,7 @@
     YY(jl_objcache_disabled_notice) \
     YY(jl_objcache_kv_get) \
     YY(jl_objcache_kv_put) \
+    YY(jl_objcache_kv_put_sync) \
     YY(jl_objcache_kv_enabled) \
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \

@@ -854,6 +854,11 @@ public:
                       const uint8_t *Val, size_t ValLen) JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvPut(Ns, Key, KeyLen, Val, ValLen);
     }
+    int objCacheKVPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                          const uint8_t *Val, size_t ValLen, bool Check, const uint8_t *Old,
+                          size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.kvPutSync(Ns, Key, KeyLen, Val, ValLen, Check, Old, OldLen);
+    }
     int objCacheKVEnabled() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvEnabled();
     }

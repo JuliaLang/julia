@@ -3136,6 +3136,14 @@ int jl_objcache_kv_put_impl(const char *ns, const uint8_t *key, size_t keylen,
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
+int jl_objcache_kv_put_sync_impl(const char *ns, const uint8_t *key, size_t keylen,
+                                 const uint8_t *val, size_t vallen, int check,
+                                 const uint8_t *old, size_t oldlen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCacheKVPutSync(ns, key, keylen, val, vallen, check, old, oldlen);
+}
+
+extern "C" JL_DLLEXPORT_CODEGEN
 int jl_objcache_kv_enabled_impl(void) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     return jl_ExecutionEngine->objCacheKVEnabled();

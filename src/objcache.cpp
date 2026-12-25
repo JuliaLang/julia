@@ -617,6 +617,91 @@ int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
     return enqueue(Hash, std::move(Buf));
 }
 
+bool ObjCache::writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
+{
+    auto ObjKey = toObjKey(H);
+    MDB_val Key = mdbVal(ObjKey);
+    uint64_t Sum = llvm::xxh3_64bits(Val);
+    MDB_val Data{Val.size() + sizeof Sum, nullptr};
+    if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
+        // If this fails because of MDB_MAP_FULL, we can't find
+        // enough contiguous pages in the database.  Skip it.
+        if (Err != MDB_MAP_FULL)
+            checkMDB(Err);
+        return false;
+    }
+    memcpy(Data.mv_data, Val.data(), Val.size());
+    memcpy((char *)Data.mv_data + Val.size(), &Sum, sizeof Sum);
+    return updateATime(Txn, H, Time, true);
+}
+
+int ObjCache::putNow(const Hash &Hash, StringRef Val, std::optional<StringRef> Old)
+{
+    MDBTxn Txn{Env};
+    if (!Txn.Txn || !maybeEvictLRU(Txn, Val.size()))
+        return 0;
+    if (Old) {
+        MDB_val Data;
+        int Err = lookup(Txn, Hash, Data);
+        if (Err != 0 && Err != MDB_NOTFOUND) {
+            checkMDB(Err);
+            return 0;
+        }
+        if ((Err == 0 ? StringRef((const char *)Data.mv_data, Data.mv_size) : StringRef()) != *Old)
+            return -1;
+    }
+    uv_timeval_t Tv;
+    uv_gettimeofday(&Tv);
+    if (!writeEntry(Txn, Hash, Val, Tv.tv_sec))
+        return 0;
+    NWrite.fetch_add(Val.size(), memory_order_relaxed);
+    return checkMDB(Txn.commit()) == 0;
+}
+
+int ObjCache::kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                        const uint8_t *Val, size_t ValLen, bool Check, const uint8_t *Old,
+                        size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled() || PutTimedOut.load(memory_order_relaxed))
+        return 0;
+
+    auto P = std::make_shared<SyncPut>();
+    P->Key = hashKVKey(Ns, Key, KeyLen);
+    P->Val.assign((const char *)Val, ValLen);
+    if (Check)
+        P->Old.emplace(OldLen ? (const char *)Old : "", OldLen);
+
+    // LMDB can't stop waiting for the write lock, and another process may be suspended while
+    // it holds that. The writer thread can be left behind at exit.
+    std::unique_lock<std::mutex> Lock{Mutex};
+    SyncPuts.push_back(P);
+    QueueCond.notify_one();
+    if (!SyncPutDone.wait_for(Lock, std::chrono::seconds(1), [&] { return P->Ret.has_value(); })) {
+        PutTimedOut.store(true, memory_order_relaxed);
+        return 0;
+    }
+    return *P->Ret;
+}
+
+void ObjCache::runSyncPuts()
+{
+    std::unique_lock<std::mutex> Lock{Mutex};
+    while (!SyncPuts.empty()) {
+        auto P = std::move(SyncPuts.front());
+        SyncPuts.pop_front();
+        Lock.unlock();
+        std::optional<StringRef> Old;
+        if (P->Old)
+            Old = *P->Old;
+        int Ret = putNow(P->Key, P->Val, Old);
+        Lock.lock();
+        P->Ret = Ret;
+        SyncPutDone.notify_all();
+    }
+}
+
 int ObjCache::kvEnabled() JL_CANSAFEPOINT_ENTER_LEAVE
 {
     if (!Initialized.load(memory_order_acquire))
@@ -788,7 +873,7 @@ void ObjCache::writerThread()
         {
             std::unique_lock Lock{Mutex};
             QueueCond.wait(Lock, [this]() {
-                return Exiting.load(memory_order_relaxed) || !ObjQueue.empty();
+                return Exiting.load(memory_order_relaxed) || !ObjQueue.empty() || !SyncPuts.empty();
             });
             if (Exiting.load(memory_order_relaxed))
                 return;
@@ -798,6 +883,9 @@ void ObjCache::writerThread()
             }
             std::swap(LocalQueue, ObjQueue);
         }
+        runSyncPuts();
+        if (LocalQueue.empty())
+            continue;
 
         MDBTxn Txn{Env};
         if (!Txn.Txn)
@@ -813,8 +901,6 @@ void ObjCache::writerThread()
             if (Exiting.load(memory_order_acquire))
                 return;
             auto &[H, Obj] = *I;
-            auto ObjKey = toObjKey(H);
-            MDB_val Key = mdbVal(ObjKey);
             if (Obj) {
                 // Cache miss - write object
                 if (objectPageEstimate(Obj->getBufferSize(), PageSize) >
@@ -824,21 +910,10 @@ void ObjCache::writerThread()
                 }
                 if (!maybeEvictLRU(Txn, Obj->getBufferSize()))
                     goto abort;
-                uint64_t Sum = llvm::xxh3_64bits(Obj->getBuffer());
-                MDB_val Data{Obj->getBufferSize() + sizeof Sum, nullptr};
-                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
-                    // If this fails because of MDB_MAP_FULL, we can't find
-                    // enough contiguous pages in the database.  Skip it.
-                    if (Err != MDB_MAP_FULL)
-                        checkMDB(Err);
+                if (!writeEntry(Txn, H, Obj->getBuffer(), Tv.tv_sec))
                     goto abort;
-                }
-                memcpy(Data.mv_data, Obj->getBufferStart(), Obj->getBufferSize());
-                memcpy((char *)Data.mv_data + Obj->getBufferSize(), &Sum, sizeof Sum);
                 NWrite.fetch_add(Obj->getBufferSize(), memory_order_relaxed);
-                auto _ = std::move(Obj);
-                if (!updateATime(Txn, H, Tv.tv_sec, true))
-                    goto abort;
+                Obj.reset();
             }
             else {
                 // Cache hit - update use time.  We set bit 62 to sort entries
@@ -857,6 +932,7 @@ void ObjCache::writerThread()
                         checkMDB(Err);
                     goto abort;
                 }
+                runSyncPuts();
                 Txn = MDBTxn{Env};
                 if (!Txn.Txn)
                     goto abort;
@@ -933,10 +1009,10 @@ bool ObjCache::updateATime(MDBTxn &Txn, const Hash &Hash, int64_t Time, bool Fre
 bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
 {
     RoomFor = LLT_ALIGN(RoomFor, PageSize);
-    auto Used = [&]() {
+    auto Used = [&]() JL_NOTSAFEPOINT {
         return dbiSize(Txn, ObjCacheDbi) + dbiSize(Txn, ObjMetaDbi) + RoomFor;
     };
-    auto ShouldEvict = [&]() {
+    auto ShouldEvict = [&]() JL_NOTSAFEPOINT {
         size_t Threshold = OBJCACHE_CAPACITY * 3 / 4;
         return Used() > Threshold;
     };
