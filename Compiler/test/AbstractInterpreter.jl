@@ -707,7 +707,7 @@ end
 global source_mode_codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::SourceModeWinnerInterp) = source_mode_codegen
 
-source_mode_inadequate_winner(x::Int) = x + 1
+source_mode_inadequate_winner(x::Int) = x
 source_mode_inadequate_winner_other(x::Int) = x + 2
 let interp = SourceModeWinnerInterp()
     mi = Base.method_instance(source_mode_inadequate_winner, (Int,))
@@ -778,13 +778,35 @@ let interp = SourceModeWinnerInterp()
         newer, mi, Compiler.SOURCE_MODE_ABI) === ci
 end
 
+# A source-inadequate winner with wider validity or missing edges must not adopt
+# source from a result whose validity depends on extra edges.
+source_mode_missing_edges_callee(x::Int) = x + 1
+source_mode_missing_edges_winner(x::Int) = source_mode_missing_edges_callee(x)
+let interp = SourceModeWinnerInterp()
+    mi = Base.method_instance(source_mode_missing_edges_winner, (Int,))
+    inadequate = Core.CodeInstance(mi, Compiler.cache_owner(interp), Int, Any,
+        nothing, nothing, zero(Int32), UInt(1), typemax(UInt), zero(UInt32),
+        nothing, nothing, Core.svec())
+    Compiler.code_cache(interp)[mi] = inadequate
+
+    ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+    @test ci !== inadequate
+    @test !Compiler.ci_has_invoke(inadequate)
+    @test Compiler.ci_has_invoke(ci)
+    @test ci.max_world == typemax(UInt)
+    @test invoke(source_mode_missing_edges_winner, ci, 1) == 2
+
+    @eval source_mode_missing_edges_callee(x::Int) = x + 10
+    @test ci.max_world != typemax(UInt)
+end
+
 # Equivalent-winner selection also goes through the cache abstraction rather than
 # assuming that every executable cache is the native MethodInstance chain.
 @newinterp SourceModeEphemeralInterp true
 global source_mode_ephemeral_codegen::IdDict{CodeInstance,CodeInfo} =
     IdDict{CodeInstance,CodeInfo}()
 Compiler.codegen_cache(::SourceModeEphemeralInterp) = source_mode_ephemeral_codegen
-source_mode_ephemeral_winner(x::Int) = x + 1
+source_mode_ephemeral_winner(x::Int) = x
 let interp = SourceModeEphemeralInterp()
     mi = Base.method_instance(source_mode_ephemeral_winner, (Int,))
     winner = Core.CodeInstance(mi, Compiler.cache_owner(interp), Int, Any,

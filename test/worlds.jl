@@ -918,3 +918,40 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+# Compiling in an older world must not attach old-world code to an uncompiled
+# latest-world CodeInstance with a wider max_world.
+ci_equiv_old_target(::Any) = :base
+ci_equiv_old_target(::Int) = :int
+ci_equiv_old_target(::Float64) = :float
+ci_equiv_old_wrapper(@nospecialize(x)) = Ref{Any}(ci_equiv_old_target(x))
+const wc_ci_equiv_old = get_world_counter()
+struct CIEquivOldType end
+ci_equiv_old_target(::CIEquivOldType) = :new
+let CC = Base.Compiler
+    mi = CC.specialize_method(only(methods(ci_equiv_old_wrapper)),
+                              Tuple{typeof(ci_equiv_old_wrapper), Any}, Core.svec())
+    CC.typeinf_ext(CC.NativeInterpreter(), mi, CC.SOURCE_MODE_NOT_REQUIRED)
+    @test Base.invoke_in_world(wc_ci_equiv_old, ci_equiv_old_wrapper, "hello")[] === :base
+    @test ci_equiv_old_wrapper(CIEquivOldType())[] === :new
+end
+
+# Compiling in a newer world with a narrower min_world and stronger edges (after
+# method deletion) must not attach that code to an uncompiled older CodeInstance.
+struct CIEquivDelType end
+ci_equiv_del_target(::Any) = :base
+ci_equiv_del_target(::Int) = :int
+ci_equiv_del_target(::Float64) = :float
+ci_equiv_del_target(::CIEquivDelType) = :deleted
+ci_equiv_del_wrapper(@nospecialize(x)) = Ref{Any}(ci_equiv_del_target(x))
+const wc_ci_equiv_del = get_world_counter()
+let CC = Base.Compiler
+    mi = CC.specialize_method(only(methods(ci_equiv_del_wrapper)),
+                              Tuple{typeof(ci_equiv_del_wrapper), Any}, Core.svec())
+    CC.typeinf_ext(CC.NativeInterpreter(wc_ci_equiv_del), mi, CC.SOURCE_MODE_NOT_REQUIRED)
+end
+Base.delete_method(which(ci_equiv_del_target, (CIEquivDelType,)))
+@test ci_equiv_del_wrapper("hello")[] === :base
+@test Base.invoke_in_world(wc_ci_equiv_del, ci_equiv_del_wrapper, CIEquivDelType())[] === :deleted
+ci_equiv_del_target(::Any) = :redefined
+@test ci_equiv_del_wrapper("hello")[] === :redefined
