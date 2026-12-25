@@ -241,13 +241,11 @@ end
 function ht_keyindex(h::Dict{K,V}, key) where V where K
     isempty(h) && return -1
     sz = length(h.keys)
-    iter = 0
-    maxprobe = h.maxprobe
-    maxprobe < sz || throw(h) # This error will never trigger, but is needed for terminates_locally to be valid
+    probes_left = h.maxprobe
     index, sh = hashindex(key, sz)
     keys = h.keys
 
-    @assume_effects :terminates_locally :noub @inbounds while true
+    @assume_effects :noub @inbounds @decreasing probes_left while true
         isslotempty(h,index) && return -1
         if sh == h.slots[index]
             k = keys[index]
@@ -257,7 +255,7 @@ function ht_keyindex(h::Dict{K,V}, key) where V where K
         end
 
         index = (index & (sz-1)) + 1
-        (iter += 1) > maxprobe && return -1
+        (probes_left -= 1) < 0 && return -1
     end
     # This line is unreachable
 end
