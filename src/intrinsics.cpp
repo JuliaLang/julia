@@ -1289,7 +1289,13 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     setName(ctx.emission_context, isfalse, "ifelse_cond");
     jl_value_t *t1 = x.typ;
     jl_value_t *t2 = y.typ;
-   if (t1 != t2) {
+    if (t1 != t2) {
+        // If inference knows the condition, `rt_hint` is the type of the value that is chosen.
+        // The other one can be of a type that does not fit, but that is no error.
+        if (t1 != jl_bottom_type && jl_has_empty_intersection(t1, rt_hint))
+            return y;
+        if (t2 != jl_bottom_type && jl_has_empty_intersection(t2, rt_hint))
+            return x;
         // if they aren't the same type, use the expr type
         // to instantiate a union-split optimization
         x = update_julia_type(ctx, x, rt_hint);

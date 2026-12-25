@@ -1052,6 +1052,32 @@ throws_in_branch_caller(c) = throws_in_branch_const(-1, c) + 1
 @test_throws DomainError(-1) throws_in_branch_caller(1)
 @test_throws DomainError(-1) throws_in_branch_caller(2)
 
+# If inference knows the condition of an `ifelse`, the other value can have a different type than the result
+function ifelse_known_condition(n, z)
+    local x
+    for i in 1:n
+        @isdefined(x) && return ifelse(@isdefined(x), z, i)
+        x = 1
+    end
+end
+@test ifelse_known_condition(1, (1, 1)) === nothing
+@test ifelse_known_condition(2, (1, 1)) === (1, 1)
+mutable struct IfElseBox
+    x::Any
+end
+struct IfElseOther end
+function ifelse_known_condition_union(c, n)
+    m = IfElseBox(c)
+    x = 0
+    for _ in 1:n
+        y = m.x # not known to be `nothing` before SROA
+        x = ifelse(y isa IfElseOther, y, 3)
+    end
+    return x
+end
+@test ifelse_known_condition_union(nothing, 2) === 3
+@test ifelse_known_condition_union(IfElseOther(), 2) === IfElseOther()
+
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)
