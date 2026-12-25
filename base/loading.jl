@@ -2929,6 +2929,11 @@ end
 const _require_dependencies = Any[] # a list of (mod::Module, abspath::String, fsize::UInt64, hash::UInt32, mtime::Float64) tuples that are the file dependencies of the module currently being precompiled
 const _track_dependencies = Ref(false) # set this to true to track the list of file dependencies
 
+# The text of each file evaluated by `include` during incremental precompilation, keyed by the
+# (abspath, fsize, hash) recorded for it in `_require_dependencies`. The files may change before
+# the cache is written, so this is the only reliable source for the text stored in the cache.
+const _include_srctexts = Dict{Tuple{String,UInt64,UInt32},String}()
+
 function _include_dependency(mod::Module, _path::AbstractString; track_content::Bool=true,
                              path_may_be_dir::Bool=false)
     _include_dependency!(_require_dependencies, _track_dependencies[], mod, _path, track_content, path_may_be_dir)
@@ -2937,12 +2942,7 @@ end
 function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
                               mod::Module, _path::AbstractString,
                               track_content::Bool, path_may_be_dir::Bool)
-    prev = source_path(nothing)
-    if prev === nothing
-        path = abspath(_path)
-    else
-        path = normpath(joinpath(dirname(prev), _path))
-    end
+    path, prev = _resolve_include_path(_path)
     if !track_dependencies[]
         if !path_may_be_dir && !isfile(path)
             throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
@@ -2961,6 +2961,45 @@ function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
         end
     end
     return path, prev
+end
+
+# Resolve `_path` relative to the file being included, if any. Also return that file.
+function _resolve_include_path(_path::AbstractString)
+    prev = source_path(nothing)
+    path = prev === nothing ? abspath(_path) : normpath(joinpath(dirname(prev), _path))
+    return path, prev
+end
+
+# Read the source file `_path` for evaluation in `mod`, recording it as a dependency if they are
+# being tracked. The file is read only once, so that the recorded size and hash, the text stored
+# in the cache file, and the returned `code` agree even if the file is being edited.
+function _read_include(mod::Module, _path::AbstractString)
+    path, prev = _resolve_include_path(_path)
+    isfile(path) || throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
+    code = read(path, String)
+    if _track_dependencies[]
+        fsize, hash = UInt64(sizeof(code)), _crc32c(code)
+        @lock require_lock begin
+            push!(_require_dependencies, (mod, path, fsize, hash, -1.0))
+            if generating_output(#=incremental=#true)
+                _include_srctexts[(path, fsize, hash)] = code
+            end
+        end
+    end
+    return path, prev, code
+end
+
+# The source text to store in the cache file for `dep`, an entry of `_require_dependencies`, or
+# `nothing` if text matching the recorded size and hash is not available.
+# Called from `write_srctext` in src/precompile.c.
+function _dependency_srctext(dep::Tuple{Module,String,UInt64,UInt32,Float64})
+    _, path, fsize, hash, _ = dep
+    text = get(_include_srctexts, (path, fsize, hash), nothing)
+    text === nothing || return text
+    # Entries not recorded by `_read_include`, such as those of the Compiler stub image
+    isfile(path) || return nothing
+    text = read(path, String)
+    return sizeof(text) == fsize && _crc32c(text) == hash ? text : nothing
 end
 
 # Hidden binding, written into a package's own root module, holding the non-identity `mapexpr`
@@ -3789,13 +3828,12 @@ Base.include # defined in Base.jl
 # Full include() implementation which is used after bootstrap
 function _include(mapexpr::Function, mod::Module, _path::AbstractString)
     @noinline # Workaround for module availability in _simplify_include_frames
-    path, prev = _include_dependency(mod, _path)
+    path, prev, code = _read_include(mod, _path)
     # Record a non-identity transform so it survives precompilation and can be re-applied on revision.
     _record_include_mapexpr!(mod, path, mapexpr)
     for callback in include_callbacks # to preserve order, must come before eval in include_string
         invokelatest(callback, mod, path)
     end
-    code = read(path, String)
     tls = task_local_storage()
     tls[:SOURCE_PATH] = path
     try
