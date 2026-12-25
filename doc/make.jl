@@ -441,6 +441,7 @@ DevDocs = [
         "devdocs/inference.md",
         "devdocs/ssair.md",
         "devdocs/EscapeAnalysis.md",
+        "devdocs/rcjulia.md",
         "devdocs/aot.md",
         "devdocs/gc-sa.md",
         "devdocs/gc.md",

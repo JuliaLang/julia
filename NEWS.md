@@ -11,7 +11,8 @@ New language features
   control flow — loops are rejected, and recursion must decrease in a built-in well-founded order
   or be at types at which the method is not active yet.
   Any call that completes under the mode is `:foldable` by construction, making its result safe to
-  constant-fold and cache across sessions without relying on effects proofs.
+  constant-fold and cache across sessions without relying on effects proofs. Methods are compiled
+  for the mode at their first call, separately from ordinary code.
 
 Language changes
 ----------------

@@ -4377,8 +4377,20 @@ for the memoized properties of a type that [`isbitstype`](@ref),
 [`isconcretetype`](@ref) and the like query), reading non-`const` globals, all
 mutation and all allocation of mutable memory, `ccall`/`cfunction`, task and
 scheduler operations, and method definition and other world-mutating
-reflection. Generic calls execute through the
-interpreter so that every primitive operation stays checked.
+reflection.
+
+Methods are compiled for the mode when they are first called, separately from the code that
+ordinary calls use. What cannot be compiled is interpreted, and the outcome is the same: the value,
+the exception, or which operation traps. Every primitive operation stays checked, so annotations
+such as [`@inbounds`](@ref) and [`@assume_effects`](@ref Base.@assume_effects) have no effect, and
+`muladd` always rounds twice.
+
+There is one exception: which `NaN` a floating-point operation returns is not specified, and may
+differ between compiled and interpreted code. A program that asks [`isnan`](@ref), compares with
+`==` or `<`, or goes on computing does not see that. But one that looks at the sign or the payload of
+such a `NaN`, with `===`, [`signbit`](@ref), [`copysign`](@ref) or [`reinterpret`](@ref), can go
+another way, so its value, and whether it throws or traps, is not specified either. For example,
+`Inf - Inf === NaN` can be `true` or `false`.
 
 Termination is structural: loop backedges are rejected, and re-entering a
 method that is already executing is permitted only when its arguments
