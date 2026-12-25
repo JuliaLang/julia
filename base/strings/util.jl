@@ -1075,14 +1075,10 @@ function _replace_once(io::IO, str, start::Int, e1::Int,
     r = rs[x]
     j, k = first(r), last(r)
     j > e1 && return rs, x, r, 0, i
-    nb = if i == start || i <= k
-        # copy out preserved portion
-        GC.@preserve str unsafe_write(io, pointer(str, i), UInt(j-i))
-        # copy out replacement string
-        _replace(io, replaces[x], str, r, patterns[x])
-    else
-        0
-    end
+    # copy out preserved portion
+    GC.@preserve str unsafe_write(io, pointer(str, i), UInt(j-i))
+    # copy out replacement string
+    nb = _replace(io, replaces[x], str, r, patterns[x])
     if k < j
         i = j
         j == e1 && return rs, x, r, nb, i

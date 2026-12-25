@@ -437,7 +437,7 @@ end
             @test replace(astr("ab", (1:2, :red)), r"" => "^") ==
                 astr("^a^b^", (2:2, :red), (4:4, :red))
             @test replace(astr("abc", (1:3, :red)), r"b?" => "X") ==
-                astr("XaXcX", (2:2, :red), (4:4, :red))
+                astr("XaXXcX", (2:2, :red), (5:5, :red))
             @test replace(astr("aaa", (1:3, :red)), r"a+" => "b") ==
                 astr("b")
         end
