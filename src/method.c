@@ -1164,6 +1164,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->max_varargs = UINT8_MAX;
     JL_MUTEX_INIT(&m->writelock, "method->writelock");
     jl_atomic_store_relaxed(&m->interp_sites, NULL);
+    m->rc_bit = 0;
     return m;
 }
 
@@ -1448,6 +1449,8 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
     m->nargs = nargs;
     m->file = file;
     m->line = line;
+    // any value would do, but it should be the same in each build, and different for most methods
+    m->rc_bit = int64hash(jl_object_id((jl_value_t*)name) + 31 * jl_object_id((jl_value_t*)file) + (uint64_t)line) & 63;
     jl_method_set_source(m, f);
 
     jl_method_table_insert(mt, m);

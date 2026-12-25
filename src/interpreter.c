@@ -7,6 +7,7 @@
 #endif
 #include "julia.h"
 #include "julia_internal.h"
+#include "julia_gcext.h" // for `jl_active_task_stack`
 #include "builtin_proto.h"
 #include "julia_assert.h"
 
@@ -176,6 +177,12 @@ static jl_value_t *apply_type_cached(jl_value_t **argv, size_t nargs, jl_generic
 
 static jl_value_t *interpret_call(jl_method_instance_t *mi, jl_value_t *f, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT;
 
+// An interpreted frame of RCJulia mode is about to make a call: say how many frames are below that
+static void rc_set_call_depth(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    ct->rc_depth = ct->rc_frames ? ct->rc_frames->depth : 0;
+}
+
 static jl_value_t *do_call(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
 {
     jl_value_t **argv;
@@ -187,8 +194,10 @@ static jl_value_t *do_call(jl_value_t **args, size_t nargs, interpreter_state *s
     // the call expression's arguments identify the call site
     uint32_t callsite = jl_int32hash_fast((uint32_t)((uintptr_t)args >> 3));
     jl_value_t *result;
-    if (__unlikely(jl_current_task->rcjulia))
+    if (__unlikely(jl_current_task->rcjulia)) {
+        rc_set_call_depth(jl_current_task);
         result = jl_rc_apply(argv, nargs);
+    }
     else if (s->sites == NULL || s->ip + 1 >= s->sites->length)
         result = jl_apply_generic_site(argv[0], &argv[1], nargs - 1, callsite);
     else if (argv[0] == BUILTIN(apply_type) && nargs > 1)
@@ -216,6 +225,7 @@ static jl_value_t *do_invoke(jl_value_t **args, size_t nargs, interpreter_state 
         assert(jl_is_code_instance(c) || jl_is_method_instance(c));
         jl_method_instance_t *mi = jl_is_code_instance(c) ?
             jl_get_ci_mi((jl_code_instance_t*)c) : (jl_method_instance_t*)c;
+        rc_set_call_depth(jl_current_task);
         jl_value_t *rcresult = interpret_call(mi, argv[0], &argv[1], nargs - 2);
         JL_GC_POP();
         return rcresult;
@@ -488,11 +498,7 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         return jl_copy_ast(eval_value(args[0], s));
     }
     else if (head == jl_exc_sym) {
-        jl_task_t *ct = jl_current_task;
-        // front-end-lowered IR only has this in a `catch` block, generated IR may not
-        if (__unlikely(ct->rcjulia) && jl_excstack_state(ct) <= ct->rc_excstack)
-            jl_capability_error("the_exception");
-        return jl_current_exception(ct);
+        return jl_rc_the_exception();
     }
     else if (head == jl_boundscheck_sym) {
         return jl_true;
@@ -1357,6 +1363,15 @@ static int rc_value_smaller(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
     return same_params && !tb->name->mutabl && !jl_isbits(tb) && rc_is_part(a, b);
 }
 
+// Argument `i` of a frame, or its callable for `i == 0`
+static jl_value_t *rc_frame_arg(jl_rc_frame_t *frame, uint32_t i) JL_CANSAFEPOINT
+{
+    if (frame->f != NULL)
+        return i == 0 ? frame->f : frame->args[i - 1];
+    uintptr_t p = (uintptr_t)frame->args[i];
+    return p & 1 ? jl_new_bits(jl_tparam(frame->mi->specTypes, i), (void*)(p - 1)) : (jl_value_t*)p;
+}
+
 // Whether `a` is an object that `b`, of the same type, refers to directly. This is a quick
 // answer to the usual case: then `a` and `b` are not egal, and `rc_value_smaller(a, b)`.
 static int rc_is_field(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
@@ -1378,22 +1393,27 @@ static int rc_is_field(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 // position must decrease. An egal re-entry is never smaller — and under
 // the mode's consistency it is guaranteed to diverge, so rejecting it
 // loses no terminating program.
-static int rc_args_smaller(jl_value_t *newf, jl_value_t **newargs, uint32_t nnew,
-                           jl_value_t *oldf, jl_value_t **oldargs, uint32_t nold) JL_CANSAFEPOINT
+static int rc_args_smaller(jl_value_t *newf, jl_value_t **newargs, uint32_t nnew, jl_rc_frame_t *old) JL_CANSAFEPOINT
 {
-    if (nnew != nold)
-        return nnew < nold;
-    if (!jl_rc_egal(newf, oldf))
-        return rc_value_smaller(newf, oldf);
-    for (uint32_t i = 0; i < nnew; i++) {
-        jl_value_t *a = newargs[i], *b = oldargs[i];
-        if (rc_is_field(a, b))
-            return 1;
-        if (jl_rc_egal(a, b))
-            continue;
-        return rc_value_smaller(a, b);
+    if (nnew != old->nargs)
+        return nnew < old->nargs;
+    jl_value_t *b = NULL;
+    JL_GC_PUSH1(&b);
+    int smaller = 0;
+    for (uint32_t i = 0; i <= nnew; i++) {
+        jl_value_t *a = i == 0 ? newf : newargs[i - 1];
+        b = rc_frame_arg(old, i);
+        if (rc_is_field(a, b)) {
+            smaller = 1;
+            break;
+        }
+        if (!jl_rc_egal(a, b)) {
+            smaller = rc_value_smaller(a, b);
+            break;
+        }
     }
-    return 0;
+    JL_GC_POP();
+    return smaller;
 }
 
 // --- re-entry at other types ---
@@ -1490,6 +1510,28 @@ static size_t rc_key_size(jl_value_t *f, jl_value_t **args, uint32_t nargs) JL_N
     return sz;
 }
 
+// The same for argument `i` of a frame. `*istype` says whether the argument is a type.
+static jl_value_t *rc_frame_key(jl_rc_frame_t *frame, uint32_t i, int *istype) JL_NOTSAFEPOINT
+{
+    jl_value_t *a = frame->f != NULL ? (i == 0 ? frame->f : frame->args[i - 1]) : frame->args[i];
+    *istype = 0;
+    if (frame->f == NULL && ((uintptr_t)a & 1))
+        return jl_tparam(frame->mi->specTypes, i);
+    *istype = !!jl_is_type(a);
+    return rc_key_of(a);
+}
+
+static size_t rc_frame_key_size(jl_rc_frame_t *frame) JL_NOTSAFEPOINT
+{
+    size_t sz = 0;
+    int istype;
+    for (uint32_t i = 0; i <= frame->nargs && sz < RC_KEY_INFINITE; i++) {
+        jl_value_t *k = rc_frame_key(frame, i, &istype);
+        sz = rc_key_add(sz, jl_has_free_typevars(k) ? RC_KEY_INFINITE : rc_key_term_size(k));
+    }
+    return sz;
+}
+
 static int rc_key_is_new(jl_method_t *method, jl_value_t *f, jl_value_t **args, uint32_t nargs,
                          jl_rc_frame_t *frames) JL_NOTSAFEPOINT
 {
@@ -1500,37 +1542,15 @@ static int rc_key_is_new(jl_method_t *method, jl_value_t *f, jl_value_t **args, 
         outermost = pf;
         int same = pf->nargs == nargs;
         for (uint32_t i = 0; same && i <= nargs; i++) {
-            jl_value_t *a = i == 0 ? f : args[i - 1], *b = i == 0 ? pf->f : pf->args[i - 1];
-            same = jl_is_type(a) == jl_is_type(b) && jl_egal(rc_key_of(a), rc_key_of(b));
+            int istype;
+            jl_value_t *a = i == 0 ? f : args[i - 1], *k = rc_frame_key(pf, i, &istype);
+            same = !!jl_is_type(a) == istype && jl_egal(rc_key_of(a), k);
         }
         if (same)
             return 0;
     }
     size_t sz = rc_key_size(f, args, nargs);
-    return sz < RC_KEY_INFINITE &&
-           sz <= rc_key_size(outermost->f, outermost->args, outermost->nargs);
-}
-
-// Apply `args` (with args[0] the callable) under RCJulia mode.
-// Builtins and intrinsics carry their traps in their C implementations, so
-// they may run their (native) fptrs; generic methods are forced through the
-// interpreter so that every primitive operation they perform stays checked.
-JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs)
-{
-    jl_task_t *ct = jl_current_task;
-    assert(ct->rcjulia);
-    assert(nargs >= 1);
-    jl_value_t *f = args[0];
-    if (jl_isa(f, (jl_value_t*)jl_builtin_type) || jl_typeof(f) == (jl_value_t*)jl_intrinsic_type)
-        return jl_apply(args, nargs);
-    if (jl_is_opaque_closure(f))
-        jl_capability_error("opaque_closure");
-    size_t world = ct->world_age;
-    jl_method_instance_t *mi = jl_method_lookup(args, nargs, world);
-    if (mi == NULL)
-        jl_method_error(f, &args[1], nargs, world);
-    JL_GC_PROMISE_ROOTED(mi); // rooted through the method's specialization cache
-    return interpret_call(mi, f, &args[1], nargs - 1);
+    return sz < RC_KEY_INFINITE && sz <= rc_frame_key_size(outermost);
 }
 
 // `Expr(:new)` may only make immutable objects. It is also possible for a primitive type, without arguments, but then the
@@ -1539,6 +1559,317 @@ void jl_rc_check_new(jl_value_t *t)
 {
     if (jl_is_datatype(t) && (jl_is_mutable_datatype(t) || jl_is_primitivetype(t)))
         jl_capability_error("new");
+}
+
+// The value of `Expr(:the_exception)`
+JL_DLLEXPORT jl_value_t *jl_rc_the_exception(void)
+{
+    jl_task_t *ct = jl_current_task;
+    // front-end-lowered IR only has this in a `catch` block, generated IR may not
+    if (__unlikely(ct->rcjulia) && jl_excstack_state(ct) <= ct->rc_excstack)
+        jl_capability_error("the_exception");
+    return jl_current_exception(ct);
+}
+
+// --- compiled code ---
+//
+// The interpreter defines what a call does under the mode. Compiled code has to have the same
+// outcome: the value, the exception, or which operation traps. It is cached like ordinary code,
+// but as CodeInstances whose owner is the symbol `rcjulia`, and Compiler/src/restricted.jl says how
+// it is made. Every operation that may trap has become a call of the C function that checks it.
+// What needs the runtime are the frames, since inlining hides some of them:
+//
+// A body stands for its own frame and for the frames of the calls inlined into it. If one of these still
+// makes calls, the compiler knows that nothing below them comes back to its method, so that nothing would
+// be compared with the hidden frame. At its entry
+// the body has a guard: there has to be room for all of these frames below the cap,
+// and no active frame may be one of a method that it hides (or of its own). Then none of the
+// calls that were inlined could have trapped, except if they are nested in one another, which
+// the compiler has checked. For the second condition `rc_mask` has a bit for
+// each method with an active frame; different methods can share a bit, which makes the guard fail
+// more often than needed, but never less.
+//
+// If the guard does not hold, `jl_rc_invoke_slow` looks at the frames themselves, and either
+// finds that all the calls are permitted, or runs this one call in the interpreter. What that calls
+// can run compiled again.
+//
+// A nested entry of the mode at an older world is interpreted (see `rcjulia_call`), so all frames that
+// compiled code finds below it are of the same world as its own.
+//
+// The frames of compiled code are not in `rc_frames` unless something looks for them there: only the code
+// for a method that may be called again by what it calls makes a record, right behind the
+// guard. Any call whose method has a record already is entered through `jl_rc_invoke_slow`, which compares the
+// arguments, and makes the record in any case. If a method only
+// calls itself directly, its code compares the arguments itself (`Core._rc_descend`).
+
+// what the compiler says about a CodeInstance: see `RestrictedInfo` in Compiler/src/restricted.jl
+#define RC_INFO_RECORD 0x1  // its frame needs a record
+#define RC_INFO_REFUSED 0x2 // it can only be interpreted
+#define RC_INFO_PRIMITIVE 0x4 // no code of this method ever calls a function, so none is below its frames
+static jl_svec_t *rc_code_info(jl_code_instance_t *ci JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    // `svec(:rcjulia, hidden::SimpleVector, height::Int, flags::Int, reach)` is the first of the `AnalysisResults`
+    jl_value_t *r = ci->analysis_results;
+    if (r == NULL || jl_datatype_nfields(jl_typeof(r)) != 2)
+        return NULL;
+    r = *(jl_value_t**)r;
+    if (r == NULL || !jl_is_svec(r) || jl_svec_len(r) != 5 || jl_svecref(r, 0) != (jl_value_t*)jl_rcjulia_sym)
+        return NULL;
+    return (jl_svec_t*)r;
+}
+static jl_svec_t *rc_info_hidden(jl_svec_t *info JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT { return (jl_svec_t*)jl_svecref(info, 1); }
+static size_t rc_info_height(jl_svec_t *info) JL_NOTSAFEPOINT { return jl_unbox_long(jl_svecref(info, 2)); }
+static long rc_info_flags(jl_svec_t *info) JL_NOTSAFEPOINT { return jl_unbox_long(jl_svecref(info, 3)); }
+
+// Whether the same is said about the frames of both. If not, they cannot stand for each other, although all
+// other facts are the same: what one inference of a method instance in a cycle inlines, another may call.
+int jl_rc_same_info(jl_code_instance_t *a, jl_code_instance_t *b)
+{
+    jl_svec_t *ia = rc_code_info(a), *ib = rc_code_info(b);
+    return ia == ib || (ia != NULL && ib != NULL && jl_egal((jl_value_t*)ia, (jl_value_t*)ib));
+}
+
+// The guard at the entry of the code of `ci`: at most `maxdepth` frames below, and none of a method with a
+// bit in `mask`.
+JL_DLLEXPORT enum jl_rc_guard_kind jl_rc_guard(jl_code_instance_t *ci, size_t *maxdepth, uint64_t *mask)
+{
+    jl_svec_t *info = rc_code_info(ci);
+    *maxdepth = 0;
+    *mask = 0;
+    if (info == NULL || (rc_info_flags(info) & RC_INFO_REFUSED) || rc_info_height(info) > JL_RC_MAX_DEPTH)
+        return JL_RC_GUARD_NONE;
+    *maxdepth = JL_RC_MAX_DEPTH - rc_info_height(info);
+    if (!(rc_info_flags(info) & RC_INFO_PRIMITIVE))
+        *mask |= jl_rc_method_bit(jl_get_ci_mi(ci)->def.method);
+    jl_svec_t *hidden = rc_info_hidden(info);
+    for (size_t i = 0; i < jl_svec_len(hidden); i++)
+        *mask |= jl_rc_method_bit(((jl_method_instance_t*)jl_svecref(hidden, i))->def.method);
+    return rc_info_flags(info) & RC_INFO_RECORD ? JL_RC_GUARD_RECORD : JL_RC_GUARD_ENTER;
+}
+
+// The key (see `rc_key_of`) of argument `i` in all calls of a method instance with the signature
+// `types`, or NULL if the signature does not determine it
+static jl_value_t *rc_static_key(jl_value_t *types JL_PROPAGATES_ROOT, size_t i, int *istype) JL_NOTSAFEPOINT
+{
+    jl_value_t *t = jl_tparam(types, i);
+    *istype = 0;
+    if (jl_is_some_Type(t)) {
+        // `TypeEgal{T}` has the one instance `T`. A `TypeEq` has all types that are equal to `T`, which
+        // can be other objects also if `T` is a DataType: `Tuple{Union{Int,Float64}}` is equal to a `Union`.
+        *istype = 1;
+        if (!jl_is_typeegal(t))
+            return NULL;
+        t = jl_typeegal_T(t);
+        return jl_has_free_typevars(t) ? NULL : t;
+    }
+    return jl_is_concrete_type(t) && !jl_is_kind(t) ? t : NULL;
+}
+
+// The size of the key of all calls with the signature `types`, or RC_KEY_INFINITE if that is not known
+static size_t rc_static_key_size(jl_value_t *types) JL_NOTSAFEPOINT
+{
+    if (!jl_is_datatype(types) || jl_is_va_tuple((jl_datatype_t*)types))
+        return RC_KEY_INFINITE;
+    size_t sz = 0;
+    int istype;
+    for (size_t i = 0; i < jl_nparams(types); i++) {
+        jl_value_t *k = rc_static_key(types, i, &istype);
+        sz = rc_key_add(sz, k == NULL ? RC_KEY_INFINITE : rc_key_term_size(k));
+    }
+    return sz;
+}
+
+// What follows from the types alone about a call of `newmi` that is made directly by a frame of
+// `oldmi`, of the same method: 1 if the arguments are smaller for all values, plus 2 if
+// the key of the call is another one, and not larger.
+JL_DLLEXPORT int jl_rc_types_permit(jl_method_instance_t *newmi, jl_method_instance_t *oldmi)
+{
+    jl_value_t *a = newmi->specTypes, *b = oldmi->specTypes;
+    if (!jl_is_datatype(a) || !jl_is_datatype(b) ||
+            jl_is_va_tuple((jl_datatype_t*)a) || jl_is_va_tuple((jl_datatype_t*)b))
+        return 0;
+    size_t na = jl_nparams(a), nb = jl_nparams(b);
+    int smaller = na < nb, decided = na != nb, other = na != nb;
+    for (size_t i = 0; na == nb && i < na; i++) {
+        int ta, tb;
+        jl_value_t *ka = rc_static_key(a, i, &ta), *kb = rc_static_key(b, i, &tb);
+        int same = ka != NULL && kb != NULL && ta == tb && jl_egal(ka, kb);
+        if (ka != NULL && kb != NULL && !same)
+            other = 1;
+        if (!decided && !(same && (ta || (jl_is_datatype(ka) && jl_is_datatype_singleton((jl_datatype_t*)ka))))) {
+            // the first arguments that can differ
+            decided = 1;
+            smaller = !same && ka != NULL && kb != NULL && ta == tb && rc_type_smaller(ka, kb);
+        }
+    }
+    // (if the size of the old key is not known, nothing is known to be not larger)
+    size_t sza = rc_static_key_size(a), szb = rc_static_key_size(b);
+    return smaller | (other && sza <= szb && szb < RC_KEY_INFINITE) << 1;
+}
+
+// Whether a call of `mi` is permitted by its types (see "re-entry at other types") for all
+// values, while the frames of its method in the list that starts with `frames` are active
+static int rc_permitted_by_types(jl_method_instance_t *mi, jl_rc_frame_t *frames) JL_NOTSAFEPOINT
+{
+    jl_value_t *types = mi->specTypes;
+    size_t sz = rc_static_key_size(types);
+    if (sz >= RC_KEY_INFINITE)
+        return 0;
+    jl_rc_frame_t *outermost = NULL;
+    size_t n = jl_nparams(types);
+    for (jl_rc_frame_t *pf = frames; pf != NULL; pf = pf->prev) {
+        if (pf->method != mi->def.method)
+            continue;
+        outermost = pf;
+        int same = pf->nargs + 1 == n;
+        for (size_t i = 0; same && i < n; i++) {
+            int istype, istype2;
+            jl_value_t *k = rc_static_key(types, i, &istype), *k2 = rc_frame_key(pf, i, &istype2);
+            same = istype == istype2 && jl_egal(k, k2);
+        }
+        if (same)
+            return 0;
+    }
+    return outermost == NULL || sz <= rc_frame_key_size(outermost);
+}
+
+// Whether the interpreter would permit this call, with `depth` frames below it, and all those
+// that the code of `mi` hides
+static int rc_admit(jl_task_t *ct, jl_svec_t *info, jl_method_instance_t *mi, size_t depth,
+                    jl_value_t *f, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
+{
+    if ((rc_info_flags(info) & RC_INFO_REFUSED) || depth + rc_info_height(info) > JL_RC_MAX_DEPTH)
+        return 0;
+    jl_method_t *method = mi->def.method;
+    if (ct->rc_mask & jl_rc_method_bit(method)) {
+        for (jl_rc_frame_t *pf = ct->rc_frames; pf != NULL; pf = pf->prev) {
+            if (pf->method == method) {
+                if (!rc_args_smaller(f, args, nargs, pf) && !rc_key_is_new(method, f, args, nargs, pf))
+                    return 0;
+                break;
+            }
+        }
+    }
+    jl_svec_t *hidden = rc_info_hidden(info);
+    for (size_t i = 0; i < jl_svec_len(hidden); i++) {
+        jl_method_instance_t *h = (jl_method_instance_t*)jl_svecref(hidden, i);
+        if ((ct->rc_mask & jl_rc_method_bit(h->def.method)) && !rc_permitted_by_types(h, ct->rc_frames))
+            return 0;
+    }
+    return 1;
+}
+
+// Note a frame of `mi`, with the given number of frames up to this one
+static void rc_log_frame(jl_rc_log_t *log, jl_method_instance_t *mi, size_t depth) JL_CANSAFEPOINT
+{
+    if (log->calls-- == 0)
+        jl_capability_error("fold"); // takes too long
+    if (depth > log->height)
+        log->height = depth;
+    for (size_t i = jl_array_nrows(log->mis); i-- > 0; ) {
+        if (jl_array_ptr_ref(log->mis, i) == (jl_value_t*)mi)
+            return;
+    }
+    jl_array_ptr_1d_push(log->mis, (jl_value_t*)mi);
+}
+
+static void rc_push_frame(jl_task_t *ct, jl_rc_frame_t *frame, jl_method_t *method, size_t depth,
+                          jl_value_t *f, jl_value_t **args, uint32_t nargs) JL_NOTSAFEPOINT
+{
+    frame->method = method;
+    frame->f = f;
+    frame->args = args; // rooted by the calling frame for this frame's extent
+    frame->nargs = nargs;
+    frame->depth = depth;
+    frame->mask = ct->rc_mask | (method ? jl_rc_method_bit(method) : 0);
+    frame->prev = ct->rc_frames;
+    frame->mi = NULL;
+    ct->rc_frames = frame;
+    ct->rc_mask = frame->mask;
+    // exceptional exits restore both via the handler chain (see jl_eh_restore_state)
+}
+static void rc_pop_frame(jl_task_t *ct, jl_rc_frame_t *frame) JL_NOTSAFEPOINT
+{
+    ct->rc_frames = frame->prev;
+    ct->rc_mask = frame->prev ? frame->prev->mask : 0;
+}
+
+// A call whose guard does not hold, or whose frame needs a record
+JL_DLLEXPORT jl_value_t *jl_rc_invoke_slow(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *ci)
+{
+    jl_task_t *ct = jl_current_task;
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    jl_callptr_t invoke = jl_atomic_load_acquire(&ci->invoke);
+    jl_svec_t *info = rc_code_info(ci);
+    size_t depth = ct->rc_depth;
+    assert(ct->rcjulia && !(depth & JL_RC_ADMITTED));
+    if (invoke == NULL || info == NULL || !rc_admit(ct, info, mi, depth, f, args, nargs))
+        return interpret_call(mi, f, args, nargs);
+    jl_rc_frame_t rcframe;
+    rc_push_frame(ct, &rcframe, mi->def.method, depth + 1, f, args, nargs);
+    ct->rc_depth = depth | JL_RC_ADMITTED;
+    jl_value_t *r = invoke(f, args, nargs, ci);
+    rc_pop_frame(ct, &rcframe);
+    return r;
+}
+
+// Whether `newargs` precede `oldargs` in the order of recursion, where all arguments in front of
+// these are egal, and `rest` is the answer if all of these are, too
+int jl_rc_descends(int rest, jl_value_t **newargs, jl_value_t **oldargs, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (rc_is_field(newargs[i], oldargs[i]))
+            return 1;
+        if (!jl_rc_egal(newargs[i], oldargs[i]))
+            return rc_value_smaller(newargs[i], oldargs[i]);
+    }
+    return rest;
+}
+
+// at the start of each `catch` block of compiled code (compare `eval_body`)
+JL_DLLEXPORT void jl_rc_catch(void)
+{
+    if (jl_rc_uncatchable(jl_current_task))
+        jl_rethrow();
+}
+
+// The compiler needs a lot of stack. An overflow would be reported as an error of its own, so
+// what is called with less than this left is interpreted.
+#define RC_COMPILE_STACK ((size_t)2 << 20)
+
+int jl_rc_stack_for_compiler(jl_task_t *ct)
+{
+    char *active_start, *active_end, *total_start, *total_end;
+    jl_active_task_stack(ct, &active_start, &active_end, &total_start, &total_end);
+    // (for the task that runs, `active_start` is the end of what is used)
+    return total_start == NULL || active_start < total_start || (size_t)(active_start - total_start) >= RC_COMPILE_STACK;
+}
+
+// Apply `args` (with args[0] the callable) under RCJulia mode.
+// Builtins and intrinsics carry their traps in their C implementations, so
+// they may run their (native) fptrs; generic methods run in the
+// interpreter, so that every primitive operation they perform stays checked.
+JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs)
+{
+    jl_task_t *ct = jl_current_task;
+    assert(ct->rcjulia);
+    assert(nargs >= 1);
+    jl_value_t *f = args[0];
+    if (jl_isa(f, (jl_value_t*)jl_builtin_type) || jl_typeof(f) == (jl_value_t*)jl_intrinsic_type) {
+        // only compiled code may use these, and that calls them directly
+        if (__unlikely(f == BUILTIN(_rc_apply) || f == BUILTIN(_rc_descend) ||
+                       f == BUILTIN(_rc_new) || f == BUILTIN(_rc_trap)))
+            jl_capability_error(jl_symbol_name(((jl_datatype_t*)jl_typeof(f))->name->singletonname));
+        return jl_apply(args, nargs);
+    }
+    if (jl_is_opaque_closure(f))
+        jl_capability_error("opaque_closure");
+    size_t world = ct->world_age;
+    jl_method_instance_t *mi = jl_method_lookup(args, nargs, world);
+    if (mi == NULL)
+        jl_method_error(f, &args[1], nargs, world);
+    JL_GC_PROMISE_ROOTED(mi); // rooted through the method's specialization cache
+    return interpret_call(mi, f, &args[1], nargs - 1);
 }
 
 // interpreter entry points
@@ -1603,7 +1934,7 @@ static jl_value_t *NOINLINE interpret_call(jl_method_instance_t *mi, jl_value_t 
     int rc = ct->rcjulia != 0;
     if (__unlikely(rc)) {
         rc_check_no_backedges(src);
-        uint32_t depth = ct->rc_frames ? ct->rc_frames->depth + 1 : 1;
+        size_t depth = ct->rc_depth + 1;
         if (depth > JL_RC_MAX_DEPTH)
             jl_capability_error("depth_limit");
         jl_method_t *method = jl_is_method(mi->def.value) ? mi->def.method : NULL;
@@ -1614,26 +1945,20 @@ static jl_value_t *NOINLINE interpret_call(jl_method_instance_t *mi, jl_value_t 
             // unrelated use of the method at other types
             for (jl_rc_frame_t *pf = ct->rc_frames; pf != NULL; pf = pf->prev) {
                 if (pf->method == method) {
-                    if (!rc_args_smaller(f, args, nargs, pf->f, pf->args, pf->nargs) &&
+                    if (!rc_args_smaller(f, args, nargs, pf) &&
                         !rc_key_is_new(method, f, args, nargs, pf))
                         jl_capability_error("recursion");
                     break;
                 }
             }
         }
-        rcframe.method = method;
-        rcframe.f = f;
-        rcframe.args = args; // rooted by the calling frame for this frame's extent
-        rcframe.nargs = nargs;
-        rcframe.depth = depth;
-        rcframe.prev = ct->rc_frames;
-        ct->rc_frames = &rcframe;
-        // exceptional exits restore ct->rc_frames via the handler chain
-        // (see jl_eh_restore_state)
+        if (__unlikely(ct->rc_log != NULL))
+            rc_log_frame(ct->rc_log, mi, depth);
+        rc_push_frame(ct, &rcframe, method, depth, f, args, nargs);
     }
     jl_value_t *r = eval_body(stmts, s, 0, 0);
     if (__unlikely(rc))
-        ct->rc_frames = rcframe.prev;
+        rc_pop_frame(ct, &rcframe);
     JL_GC_POP();
     return r;
 }

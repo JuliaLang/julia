@@ -952,18 +952,24 @@ STATIC_INLINE uint32_t jl_intrinsic_nbits(jl_datatype_t *t) JL_NOTSAFEPOINT
 
 // RCJulia — restricted-capability evaluation mode (`Core._rcjulia_call`) ----
 
-// An interpreter frame executing under RCJulia mode. Nodes live on the
-// interpreter's C stack, chained through `jl_task_t->rc_frames`; the chain
+// A frame executing under RCJulia mode. Nodes live on the C
+// stack, chained through `jl_task_t->rc_frames`; the chain
 // implements the well-founded recursion check and the physical depth
 // backstop. `f`/`args` point into the calling frame's rooted argument
 // buffer, which outlives this frame; `method` is NULL for non-method frames.
+//
+// If compiled code made the record, `f` is NULL, and `args` starts with the callable instead. An
+// element with the lowest bit set is the address of bits that are not boxed, and
+// whose type is that parameter of `mi->specTypes`. Use `rc_frame_arg` and `rc_frame_key`.
 typedef struct _jl_rc_frame_t {
     jl_method_t *method;
     jl_value_t *f;
     jl_value_t **args;
     uint32_t nargs;
     uint32_t depth;
+    uint64_t mask; // `jl_rc_method_bit` of the methods of this frame and of all below it
     struct _jl_rc_frame_t *prev;
+    jl_method_instance_t *mi;
 } jl_rc_frame_t;
 
 // The runtime runs other code while a task is inside of the mode: finalizers, generators, the
@@ -973,23 +979,46 @@ typedef struct _jl_rc_frame_t {
 // on the task is not part of this: an entry from in there saves that itself.)
 typedef struct {
     uint16_t rcjulia;
+    uint16_t interpret;
     jl_rc_frame_t *frames;
+    size_t depth;
+    uint64_t mask;
+    struct _jl_rc_log_t *log;
 } jl_rc_state_t;
 STATIC_INLINE void jl_rc_save(jl_task_t *ct, jl_rc_state_t *state) JL_NOTSAFEPOINT
 {
     state->rcjulia = ct->rcjulia;
+    state->interpret = ct->rc_interpret;
+    state->log = ct->rc_log;
     state->frames = ct->rc_frames;
+    state->depth = ct->rc_depth;
+    state->mask = ct->rc_mask;
 }
 STATIC_INLINE void jl_rc_clear(jl_task_t *ct) JL_NOTSAFEPOINT
 {
     ct->rcjulia = 0;
+    ct->rc_interpret = 0;
+    ct->rc_log = NULL;
     ct->rc_frames = NULL;
+    ct->rc_depth = 0;
+    ct->rc_mask = 0;
 }
 STATIC_INLINE void jl_rc_resume(jl_task_t *ct, const jl_rc_state_t *state) JL_NOTSAFEPOINT
 {
     ct->rcjulia = state->rcjulia;
+    ct->rc_interpret = state->interpret;
+    ct->rc_log = state->log;
     ct->rc_frames = state->frames;
+    ct->rc_depth = state->depth;
+    ct->rc_mask = state->mask;
 }
+
+// The frames of a call that the compiler folds (see `jl_rc_fold`)
+typedef struct _jl_rc_log_t {
+    size_t calls;    // how many more it may make
+    size_t height;   // how many frames there were at most, one on the other
+    jl_array_t *mis; // Vector{Any} of the method instances of the frames
+} jl_rc_log_t;
 
 // Physical stack backstop for RCJulia frames. Termination is guaranteed by
 // the well-founded recursion order (see interpreter.c), but well-founded
@@ -997,6 +1026,8 @@ STATIC_INLINE void jl_rc_resume(jl_task_t *ct, const jl_rc_state_t *state) JL_NO
 // is not `:consistent` — so a fixed, platform-independent frame cap must
 // fire deterministically first.
 #define JL_RC_MAX_DEPTH 1000
+// in `jl_task_t.rc_depth`: `jl_rc_invoke_slow` has checked this call and made a record for it
+#define JL_RC_ADMITTED ((size_t)1 << 31)
 
 JL_DLLEXPORT void JL_NORETURN jl_capability_error(const char *op) JL_CANSAFEPOINT;
 int jl_rc_uncatchable(jl_task_t *ct) JL_NOTSAFEPOINT;
@@ -1005,15 +1036,30 @@ int jl_rc_uncatchable(jl_task_t *ct) JL_NOTSAFEPOINT;
 // of the operation alone), which is what keeps even violating programs
 // `:consistent`.
 void jl_rc_check_new(jl_value_t *t) JL_CANSAFEPOINT;
+int jl_rc_stack_for_compiler(jl_task_t *ct) JL_NOTSAFEPOINT;
 STATIC_INLINE void jl_check_rc(const char *op) JL_CANSAFEPOINT
 {
     if (__unlikely(jl_current_task->rcjulia))
         jl_capability_error(op);
 }
 // `===` that uses no C stack in proportion to the depth of its operands
-int jl_rc_egal(const jl_value_t *a, const jl_value_t *b) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_rc_egal(const jl_value_t *a, const jl_value_t *b) JL_NOTSAFEPOINT;
 int jl_rc_egal_data(const jl_value_t *a, const void *pb, jl_datatype_t *dtb) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
+// for compiled code of the mode (see "compiled code" in interpreter.c)
+STATIC_INLINE uint64_t jl_rc_method_bit(jl_method_t *m) JL_NOTSAFEPOINT { return (uint64_t)1 << m->rc_bit; }
+int jl_rc_same_info(jl_code_instance_t *a, jl_code_instance_t *b) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_rc_invoke_slow(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *ci) JL_CANSAFEPOINT;
+enum jl_rc_guard_kind {
+    JL_RC_GUARD_NONE,   // the code can only be entered through `jl_rc_invoke_slow`
+    JL_RC_GUARD_ENTER,  // if the guard holds, nothing else is needed
+    JL_RC_GUARD_RECORD, // if the guard holds, the code has to make a record of its frame
+};
+JL_DLLEXPORT enum jl_rc_guard_kind jl_rc_guard(jl_code_instance_t *ci, size_t *maxdepth, uint64_t *mask) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_rc_types_permit(jl_method_instance_t *newmi, jl_method_instance_t *oldmi) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_rc_catch(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_rc_the_exception(void) JL_CANSAFEPOINT;
+int jl_rc_descends(int rest, jl_value_t **newargs, jl_value_t **oldargs, size_t n) JL_CANSAFEPOINT;
 // classify binding (m.s) at `world` for RCJulia mode:
 // returns 1 if it is a defined constant (sets *val), 0 if it is undefined
 // (guard or valueless `const`/`global` declaration), -1 if it is a mutable
@@ -2765,6 +2811,7 @@ JL_DLLEXPORT int jl_isabspath(const char *in) JL_NOTSAFEPOINT;
     XX(toplevel_sym) \
     XX(tuple_sym) \
     XX(trim_sym) \
+    XX(rcjulia_sym) \
     XX(uninferred_sym) \
     XX(unordered_sym) \
     XX(unused_sym) \
@@ -2923,6 +2970,8 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 #define IR_FLAG_INBOUNDS 0x01
 // This statement is proven :reset_safe (sync with Compiler/src/optimize.jl)
 #define IR_FLAG_RESET_SAFE (1 << 14)
+// The bits from here on are the number of frames around the statement (RCJulia mode, sync with the same file)
+#define IR_FLAG_RESTRICTED_DEPTH_SHIFT 21
 
 JL_DLLIMPORT void jl_generate_fptr_for_unspecialized(jl_code_instance_t *unspec) JL_CANSAFEPOINT;
 JL_DLLIMPORT int jl_compile_codeinst(jl_code_instance_t *unspec) JL_CANSAFEPOINT;

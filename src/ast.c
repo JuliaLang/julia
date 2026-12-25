@@ -315,6 +315,7 @@ void jl_init_common_symbols(void)
     jl_uninferred_sym = jl_symbol("uninferred");
     jl_latestworld_sym = jl_symbol("latestworld");
     jl_trim_sym = jl_symbol("trim");
+    jl_rcjulia_sym = jl_symbol("rcjulia");
 }
 
 void jl_lisp_prompt(void)

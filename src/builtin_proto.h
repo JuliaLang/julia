@@ -18,6 +18,10 @@ extern "C" {
     XX(_import, "_import") \
     XX(_new_cancel_source,"_new_cancel_source") \
     XX(_primitivetype,"_primitivetype") \
+    XX(_rc_apply,"_rc_apply") \
+    XX(_rc_descend,"_rc_descend") \
+    XX(_rc_new,"_rc_new") \
+    XX(_rc_trap,"_rc_trap") \
     XX(_rcjulia_call,"_rcjulia_call") \
     XX(_rethrow,"_rethrow") \
     XX(_setsuper,"_setsuper!") \

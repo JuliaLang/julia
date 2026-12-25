@@ -1260,10 +1260,8 @@ JL_CALLABLE(jl_f_invoke_in_world)
 // CapabilityError). Any call that completes under the mode is
 // `:foldable` by construction; `:nothrow` is deliberately not implied — a
 // consistent throw (including the traps themselves) is a foldable outcome.
-JL_CALLABLE(jl_f__rcjulia_call)
+static jl_value_t *rcjulia_call(jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
 {
-    JL_NARGSV(_rcjulia_call, 2);
-    JL_TYPECHK(_rcjulia_call, ulong, args[0]);
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
     uint16_t last_rc = ct->rcjulia;
@@ -1288,8 +1286,14 @@ JL_CALLABLE(jl_f__rcjulia_call)
     // Nor are the rounding mode and the treatment of subnormals that the caller has set among
     // the arguments. Nothing inside changes them, so a nested entry has the default state.
     uint64_t last_fpctrl = 0;
+    size_t last_depth = ct->rc_depth;
+    uint16_t last_interpret = ct->rc_interpret;
+    // what compiled code may assume about the frames below it is only known for its own world
+    if (last_rc && world != last_age)
+        ct->rc_interpret = 1;
     if (!last_rc) {
         ct->rc_trap = NULL;
+        ct->rc_depth = 0; // and `rc_frames` is NULL
         last_fpctrl = jl_fpctrl_enter_default();
     }
     JL_TRY {
@@ -1300,11 +1304,15 @@ JL_CALLABLE(jl_f__rcjulia_call)
         ct->world_age = last_age;
         ct->rcjulia = last_rc;
         ct->rc_excstack = last_excstack;
+        ct->rc_depth = last_depth;
+        ct->rc_interpret = last_interpret;
     }
     JL_CATCH {
         ct->world_age = last_age;
         ct->rcjulia = last_rc;
         ct->rc_excstack = last_excstack;
+        ct->rc_depth = last_depth;
+        ct->rc_interpret = last_interpret;
         jl_sym_t *trap = ct->rc_trap;
         if (!last_rc) {
             ct->rc_trap = last_trap;
@@ -1324,6 +1332,106 @@ JL_CALLABLE(jl_f__rcjulia_call)
             jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)trap));
     }
     return ret;
+}
+
+// For the compiler: call `args[0]` with the other elements of the Vector{Any} `args` in RCJulia mode, in the interpreter.
+// Returns `svec(value, height)`, or `nothing` if it does not return, or makes more than
+// `maxcalls` calls. `height` is how many frames it took, and their method instances are added to `mis`.
+JL_DLLEXPORT jl_value_t *jl_rc_fold(size_t world, size_t maxcalls, jl_array_t *args, jl_array_t *mis) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    // (what the interpreter uses comes on top of what the compiler needs)
+    if (ct->rcjulia || !jl_rc_stack_for_compiler(ct))
+        return jl_nothing;
+    size_t nargs = jl_array_nrows(args);
+    jl_rc_log_t log = {maxcalls, 0, mis};
+    jl_rc_state_t last;
+    jl_value_t *ret = NULL;
+    jl_value_t **argv;
+    JL_GC_PUSHARGS(argv, nargs + 1);
+    argv[0] = jl_box_ulong(world);
+    for (size_t i = 0; i < nargs; i++)
+        argv[i + 1] = jl_array_ptr_ref(args, i);
+    jl_rc_save(ct, &last);
+    JL_TRY {
+        jl_rc_clear(ct);
+        ct->rc_log = &log;
+        ct->rc_interpret = 1;
+        ret = rcjulia_call(argv, nargs + 1);
+        jl_rc_resume(ct, &last);
+    }
+    JL_CATCH {
+        jl_rc_resume(ct, &last);
+        ret = NULL;
+    }
+    if (ret == NULL) {
+        ret = jl_nothing;
+    }
+    else {
+        argv[0] = ret;
+        argv[1] = jl_box_long(log.height);
+        ret = (jl_value_t*)jl_svec2(argv[0], argv[1]);
+    }
+    JL_GC_POP();
+    return ret;
+}
+
+JL_CALLABLE(jl_f__rcjulia_call)
+{
+    JL_NARGSV(_rcjulia_call, 2);
+    JL_TYPECHK(_rcjulia_call, ulong, args[0]);
+    return rcjulia_call(args, nargs);
+}
+
+// What only compiled code of RCJulia mode calls (see "compiled code" in interpreter.c). Programs
+// cannot: the mode refuses them, and outside of it there is nothing for them to do.
+static void check_compiled_rc(void) JL_CANSAFEPOINT
+{
+    if (!jl_current_task->rcjulia)
+        jl_error("this builtin is only for the code that is compiled for RCJulia mode");
+}
+
+// _rc_apply(f, args...): a call that was not resolved, or an operation that has to be checked
+JL_CALLABLE(jl_f__rc_apply)
+{
+    check_compiled_rc();
+    JL_NARGSV(_rc_apply, 1);
+    return jl_rc_apply(args, nargs);
+}
+
+// _rc_descend(rest::Bool, new..., old...): before a method calls itself. See `jl_rc_descends`.
+JL_CALLABLE(jl_f__rc_descend)
+{
+    check_compiled_rc();
+    JL_NARGSV(_rc_descend, 1);
+    size_t n = nargs / 2;
+    if (!jl_rc_descends(args[0] == jl_true, &args[1], &args[1 + n], n))
+        jl_capability_error("recursion");
+    return jl_nothing;
+}
+
+// _rc_new(splat::Bool, T, args...): `Expr(:new)` or `Expr(:splatnew)` that has to be checked
+JL_CALLABLE(jl_f__rc_new)
+{
+    check_compiled_rc();
+    JL_NARGSV(_rc_new, 2);
+    jl_rc_check_new(args[1]);
+    if (args[0] == jl_true)
+        return jl_new_structt((jl_datatype_t*)args[1], args[2]);
+    return jl_new_structv((jl_datatype_t*)args[1], &args[2], nargs - 2);
+}
+
+// _rc_trap(op): the trap of that name.
+// _rc_trap(:if, x): the test of a branch whose condition `x` is not a `Bool`
+JL_CALLABLE(jl_f__rc_trap)
+{
+    check_compiled_rc();
+    JL_NARGS(_rc_trap, 1, 2);
+    JL_TYPECHK(_rc_trap, symbol, args[0]);
+    if (nargs == 2)
+        jl_type_error(jl_symbol_name((jl_sym_t*)args[0]), (jl_value_t*)jl_bool_type, args[1]);
+    jl_capability_error(jl_symbol_name((jl_sym_t*)args[0]));
+    return jl_nothing;
 }
 
 JL_CALLABLE(jl_f__call_in_world_total)

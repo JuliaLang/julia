@@ -337,6 +337,7 @@ JL_DLLEXPORT void jl_eh_restore_state(jl_task_t *ct, jl_handler_t *eh) JL_NO_SAF
     jl_atomic_store_release(&ct->reset_ctx, eh->reset_ctx);
     jl_atomic_store_release(&ct->cancel_handler_ctx, eh->cancel_handler_ctx);
     ct->rc_frames = eh->rc_frames;
+    ct->rc_mask = ct->rc_frames ? ct->rc_frames->mask : 0;
     jl_gc_wb_current_task(ct, &ct->scope, eh->scope);
     ct->scope = eh->scope;
     small_arraylist_t *locks = &ptls->locks;

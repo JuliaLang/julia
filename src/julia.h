@@ -499,6 +499,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_method_t {
     // the interpreter's caches for the code of this method it last ran (see interpreter.c),
     // kept alive by jl_interp_call_sites; zeroed when serialized
     _Atomic(jl_genericmemory_t*) interp_sites;
+    // which bit stands for this method in `jl_task_t.rc_mask`. Images contain code that depends on
+    // it, so it is set once, when the method is defined, and stored with it.
+    uint8_t rc_bit;
 } jl_method_t;
 
 // This type is a placeholder to cache data for a specType signature specialization of a Method

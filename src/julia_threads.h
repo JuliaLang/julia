@@ -560,7 +560,8 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // nonzero while this task executes inside RCJulia mode
     // (`Core._rcjulia_call`); counts the nesting depth of mode entries
     uint16_t rcjulia;
-    // 2 bytes of padding
+    // nonzero if no compiled code of the mode is to run (see `rcjulia_call`)
+    uint16_t rc_interpret;
     // saved gc stack top for context switches
     jl_gcframe_t *gcstack;
     size_t world_age;
@@ -577,6 +578,14 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // the state of the exception stack when the innermost RCJulia mode entry was
     // made; what is below it was caught outside and is not visible inside
     size_t rc_excstack;
+    // the number of frames under RCJulia mode below the call that is being made, for the
+    // callee to read. Whoever makes a call writes it just before, so nobody has to restore it.
+    // `JL_RC_ADMITTED` in it says that the runtime has checked this call and recorded it.
+    size_t rc_depth;
+    // the union of `jl_rc_method_bit` of the methods of the frames in `rc_frames`
+    uint64_t rc_mask;
+    // if the compiler runs a call to fold it: where the interpreter notes its frames
+    struct _jl_rc_log_t *rc_log;
     // quick lookup for current ptls
     jl_ptls_t ptls; // == jl_all_tls_states[tid]
 #ifdef USE_TRACY

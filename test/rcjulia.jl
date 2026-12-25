@@ -236,8 +236,10 @@ end
         "isdefinedglobal", "isdefinedglobal_partition", "_apply_iterate",
         "_rethrow",
     ])
-    # Builtins that always throw CapabilityError under the mode.
+    # Builtins that always throw CapabilityError under the mode. (Those that start with `_rc_`
+    # are for compiled code, which calls them without asking whether it may.)
     BUILTIN_TRAPPED = Set([
+        "_rc_apply", "_rc_descend", "_rc_new", "_rc_trap",
         "_abstracttype", "_call_in_world_total", "_equiv_typedef", "_expr",
         "_import", "_new_cancel_source", "_primitivetype", "_setsuper!",
         "_structtype", "_task", "_typebody!", "_using", "cancellation_point!",
