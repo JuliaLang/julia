@@ -102,6 +102,8 @@ function _eval_import(imported::Bool, to::Module, from::Union{Expr, Nothing}, pa
     keyword = imported ? "import" : "using"
     fail() = error("malformed \"$keyword\" statement")
     from = from !== nothing ? eval_import_path_all(to, from, keyword) : nothing
+    # In edition 1.13, importing a binding back from somewhere that got it from here keeps the source it has
+    flags = Core.get_edition(to) >= (1, 14) ? JL_MODULE_IMPORT_ALLOW_CYCLE : 0x00
 
     for path in paths
         path isa Expr || fail()
@@ -116,7 +118,7 @@ function _eval_import(imported::Bool, to::Module, from::Union{Expr, Nothing}, pa
         if name !== nothing
             asname = asname === nothing ? name : asname
             check_macro_rename(name, asname, keyword)
-            Core._import(to, m, asname, name, imported)
+            Core._import(to, m, asname, name, imported, flags)
         else
             Core._import(to, m, asname === nothing ? nameof(m) : asname)
         end
