@@ -10,6 +10,10 @@ const UV_PROCESS_SETUID = UInt32(1 << 5)
 const UV_PROCESS_SETGID = UInt32(1 << 6)
 const UV_PROCESS_WINDOWS_DISABLE_EXACT_NAME = UInt32(1 << 7)
 
+# The default of the `env` keyword of `Cmd`, which keeps the environment of the command.
+struct _KeepEnv end
+const _KEEP_ENV = _KeepEnv()
+
 struct Cmd <: AbstractCmd
     exec::Vector{String}
     ignorestatus::Bool
@@ -19,12 +23,21 @@ struct Cmd <: AbstractCmd
     cpus::Union{Nothing,Vector{UInt16}}
     uid::Union{Nothing,UInt32}
     gid::Union{Nothing,UInt32}
+    # How many leading words of `exec` are environment assignments, which apply on top of the
+    # environment when the command is run, in order: `NAME=value` sets `NAME`, and a bare `NAME`
+    # unsets it. They come from an unquoted `NAME=` before the program name in a command
+    # literal, or from `addenv`; a command interpolated as a whole word keeps its own.
+    nassign::Int
+    # Whether the assignments were added through `addenv`. They are then the command's
+    # environment rather than words of it, so the command can't be interpolated as arguments.
+    assign_env::Bool
     Cmd(exec::Vector{<:AbstractString}) =
-        new(exec, false, 0x00, nothing, "", nothing, nothing, nothing)
-    Cmd(cmd::Cmd, ignorestatus, flags, env, dir, cpus = nothing, uid = nothing, gid = nothing) =
+        new(exec, false, 0x00, nothing, "", nothing, nothing, nothing, 0, false)
+    Cmd(cmd::Cmd, ignorestatus, flags, env, dir, cpus = nothing, uid = nothing, gid = nothing,
+        nassign::Int = cmd.nassign, assign_env::Bool = cmd.assign_env) =
         new(cmd.exec, ignorestatus, flags, env,
-            dir === cmd.dir ? dir : cstr(dir), cpus, uid, gid)
-    function Cmd(cmd::Cmd; ignorestatus::Bool=cmd.ignorestatus, env=cmd.env, dir::AbstractString=cmd.dir,
+            dir === cmd.dir ? dir : cstr(dir), cpus, uid, gid, nassign, assign_env)
+    function Cmd(cmd::Cmd; ignorestatus::Bool=cmd.ignorestatus, env=_KEEP_ENV, dir::AbstractString=cmd.dir,
                  cpus::Union{Nothing,Vector{UInt16}} = cmd.cpus,
                  uid::Union{Nothing,UInt32} = cmd.uid,
                  gid::Union{Nothing,UInt32} = cmd.gid,
@@ -34,12 +47,17 @@ struct Cmd <: AbstractCmd
         flags = detach * UV_PROCESS_DETACHED |
                 windows_verbatim * UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS |
                 windows_hide * UV_PROCESS_WINDOWS_HIDE
-        new(cmd.exec, ignorestatus, flags, byteenv(env),
-            dir === cmd.dir ? dir : cstr(dir), cpus, uid, gid)
+        # A new environment replaces the assignments too, which are part of the old one.
+        (env === _KEEP_ENV || env === cmd.env) &&
+            return new(cmd.exec, ignorestatus, flags, cmd.env,
+                       dir === cmd.dir ? dir : cstr(dir), cpus, uid, gid, cmd.nassign, cmd.assign_env)
+        new(cmd.exec[cmd.nassign+1:end], ignorestatus, flags, byteenv(env),
+            dir === cmd.dir ? dir : cstr(dir), cpus, uid, gid, 0, false)
     end
 end
 
 has_nondefault_cmd_flags(c::Cmd) =
+    c.assign_env ||
     c.ignorestatus ||
     c.flags != 0x00 ||
     c.env !== nothing ||
@@ -96,9 +114,10 @@ This can then be passed to the `Cmd` constructor to modify its settings, e.g.
 """
 Cmd
 
-hash(x::Cmd, h::UInt) = hash(x.exec, hash(x.env, hash(x.ignorestatus, hash(x.dir, hash(x.flags, hash(x.cpus, hash(x.uid, hash(x.gid, h))))))))
+hash(x::Cmd, h::UInt) = hash(x.exec, hash(x.env, hash(x.ignorestatus, hash(x.dir, hash(x.flags, hash(x.cpus, hash(x.uid, hash(x.gid, hash(x.nassign, hash(x.assign_env, h))))))))))
 ==(x::Cmd, y::Cmd) = x.exec == y.exec && x.env == y.env && x.ignorestatus == y.ignorestatus &&
-                     x.dir == y.dir && isequal(x.flags, y.flags) && x.cpus == y.cpus && x.uid == y.uid && x.gid == y.gid
+                     x.dir == y.dir && isequal(x.flags, y.flags) && x.cpus == y.cpus && x.uid == y.uid && x.gid == y.gid &&
+                     x.nassign == y.nassign && x.assign_env == y.assign_env
 
 struct OrCmds <: AbstractCmd
     a::AbstractCmd
@@ -201,7 +220,9 @@ function show(io::IO, cmd::Cmd)
             windows_verbatim = cmd.flags & UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS != 0,
             windows_hide = cmd.flags & UV_PROCESS_WINDOWS_HIDE != 0)
     print_opts = any(opts)
+    print_addenv = cmd.assign_env && get_show_env_mode(io) !== :none
 
+    print_addenv && print(io, "addenv(")
     (print_env || print_dir) && print(io, "setenv(")
     print_cpus && print(io, "setcpuaffinity(")
     print_gid && print(io, "setgid(")
@@ -209,7 +230,7 @@ function show(io::IO, cmd::Cmd)
     print_opts && print(io, "Cmd(")
 
     print(io, '`')
-    join(io, map(arg -> sprint(_show_cmd_word, arg, true; context=io), cmd.exec), ' ')
+    _show_cmd_words(io, cmd)
     print(io, '`')
 
     if print_opts
@@ -228,6 +249,24 @@ function show(io::IO, cmd::Cmd)
     if print_env || print_dir
         env === nothing || (print(io, ","); show_env(io, env))
         print_dir && (print(io, "; dir="); show(io, cmd.dir))
+        print(io, ")")
+    end
+    if print_addenv
+        mode = get_show_env_mode(io)
+        for w in view(cmd.exec, 1:cmd.nassign)
+            print(io, ", ")
+            j = findfirst('=', w)
+            if j === nothing
+                show(io, w)
+                print(io, " => nothing")
+            elseif mode === :all || mode === :redact && !is_sensitive_env_name(w[1:prevind(w, j)])
+                show(io, w[1:prevind(w, j)])
+                print(io, " => ")
+                show(io, w[nextind(w, j):end])
+            else
+                show(io, w[1:prevind(w, j)])
+            end
+        end
         print(io, ")")
     end
     nothing
@@ -316,9 +355,9 @@ end
 ## showing commands in backtick syntax ##
 
 # Print `word` as it would appear in a backtick literal.
-function _show_cmd_word(io::IO, word::AbstractString, underline::Bool)
+function _show_cmd_word(io::IO, word::AbstractString, underline::Bool, extra_special::AbstractString="")
     # A leading `~` would be expanded when the command is parsed back.
-    special = startswith(word, '~') ? _shell_display_special * '~' : _shell_display_special
+    special = string(_shell_display_special, extra_special, startswith(word, '~') ? "~" : "")
     s = sprint(context=io) do io
         if underline
             with_output_color(print_shell_word, :underline, io, word, special)
@@ -327,6 +366,37 @@ function _show_cmd_word(io::IO, word::AbstractString, underline::Bool)
         end
     end
     print(io, replace(s, '`' => "\\`"))
+end
+
+# Print the words of `cmd` as they would appear in a backtick literal. An environment
+# assignment keeps its `NAME=` unquoted, and the program name is quoted if it would otherwise
+# be read as an assignment.
+function _show_cmd_words(io::IO, cmd::Cmd)
+    # Assignments added by `addenv` are shown as its arguments instead.
+    first = cmd.assign_env ? cmd.nassign + 1 : 1
+    for i in first:length(cmd.exec)
+        word = cmd.exec[i]
+        i > first && print(io, ' ')
+        if i <= cmd.nassign
+            j = findfirst('=', word)::Int
+            value = SubString(word, nextind(word, j))
+            s = sprint(context=io) do io
+                print(io, SubString(word, 1, j))
+                isempty(value) || _show_cmd_word(io, value, false)
+            end
+            with_output_color(print, :underline, io, s)
+        else
+            special = i == cmd.nassign + 1 && _is_assignment_word(word) ? "=" : ""
+            _show_cmd_word(io, word, true, special)
+        end
+    end
+end
+
+# Whether `word` has the form of an environment assignment, `NAME=value`.
+function _is_assignment_word(word::AbstractString)
+    j = findfirst('=', word)
+    (j === nothing || j == firstindex(word) || isdigit(word[1])) && return false
+    return all(c -> isascii(c) && (isletter(c) || isdigit(c) || c == '_'), SubString(word, 1, prevind(word, j)))
 end
 
 # Print `cmd` as one backtick literal if it can be written that way, returning whether it was.
@@ -348,10 +418,10 @@ function _show_backtick_body(io::IO, cmd::Cmd, redirects)
     # Anything that `show` wraps around the backticks, like `setenv(...)`, has no shell syntax.
     (cmd.env === nothing || get_show_env_mode(io) === :none) && isempty(cmd.dir) &&
         cmd.uid === nothing && cmd.gid === nothing && cmd.cpus === nothing &&
-        !cmd.ignorestatus && cmd.flags == 0x00 || return false
+        !cmd.ignorestatus && cmd.flags == 0x00 && !cmd.assign_env || return false
     # A stream can be redirected only once in backticks.
     allunique(r -> r.stream_no, redirects) || return false
-    join(io, map(arg -> sprint(_show_cmd_word, arg, true; context=io), cmd.exec), ' ')
+    _show_cmd_words(io, cmd)
     for r in redirects
         handle, n = r.handle, r.stream_no
         if handle isa DupRedirect
@@ -434,7 +504,8 @@ Set environment variables to use when running the given `command`. `env` is eith
 dictionary mapping strings to strings, an array of strings of the form `"var=val"`, or
 zero or more `"var"=>val` pair arguments. In order to modify (rather than replace) the
 existing environment, create `env` through `copy(ENV)` and then setting `env["var"]=val`
-as desired, or use [`addenv`](@ref).
+as desired, or use [`addenv`](@ref). The new environment also replaces any environment
+assignments of `command`, such as `FOO=bar` in ``` `FOO=bar cmd` ```.
 
 The `dir` keyword argument can be used to specify a working directory for the command.
 `dir` defaults to the currently set `dir` for `command` (which is the current working
@@ -471,26 +542,42 @@ end
     addenv(command::Cmd, env...; inherit::Bool = true)
 
 Merge new environment mappings into the given [`Cmd`](@ref) object, returning a new `Cmd` object.
-Duplicate keys are replaced.  If `command` does not contain any environment values set already,
-it inherits the current environment at time of `addenv()` call if `inherit` is `true`.
-Keys with value `nothing` are deleted from the env.
+Duplicate keys are replaced, and keys with value `nothing` are deleted from the environment.
+
+If `command` has no environment set with [`setenv`](@ref) and `inherit` is `true`, the
+mappings are added to the environment that `command` inherits when it is run, as with an
+environment assignment: ``addenv(`cmd`, "FOO" => "bar")`` runs like ``` `FOO=bar cmd` ```.
+Unlike an assignment written in a command literal, they are not words of the command, so it
+can't be interpolated into another command after the program name. If `inherit` is `false`,
+the mappings are added to an empty environment instead.
 
 See also [`Cmd`](@ref), [`setenv`](@ref), [`ENV`](@ref).
 
 !!! compat "Julia 1.6"
     This function requires Julia 1.6 or later.
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15, the mappings were added to a copy of the environment of the Julia
+    process made when `addenv` was called.
 """
 function addenv(cmd::Cmd, env::Dict; inherit::Bool = true)
+    if cmd.env === nothing && inherit
+        # Add the mappings as assignments, which apply on top of the environment the command
+        # inherits when it is run, in the order of their names so that it doesn't depend on
+        # the order of `env`.
+        words = String[v === nothing ? cstr(string(k)) : cstr(string(k, '=', v))
+                       for (k, v) in sort!([string(k)::String => v for (k, v) in env]; by=first)]
+        exec = [view(cmd.exec, 1:cmd.nassign); words; view(cmd.exec, cmd.nassign+1:length(cmd.exec))]
+        return Cmd(Cmd(exec), cmd.ignorestatus, cmd.flags, cmd.env, cmd.dir, cmd.cpus, cmd.uid,
+                   cmd.gid, cmd.nassign + length(words), cmd.assign_env || !isempty(words))
+    end
     new_env = Dict{String,String}()
-    if cmd.env === nothing
-        if inherit
-            merge!(new_env, ENV)
-        end
-    else
+    if cmd.env !== nothing
         for (k, v) in splitenv.(cmd.env)
             new_env[string(k)::String] = string(v)::String
         end
     end
+    _apply_assignments!(new_env, cmd)
     for (k, v) in env
         if v === nothing
             delete!(new_env, string(k)::String)
@@ -499,6 +586,27 @@ function addenv(cmd::Cmd, env::Dict; inherit::Bool = true)
         end
     end
     return setenv(cmd, new_env)
+end
+
+# Apply the environment assignments of `cmd` to the dictionary `env`.
+function _apply_assignments!(env::Dict{String,String}, cmd::Cmd)
+    for w in view(cmd.exec, 1:cmd.nassign)
+        j = findfirst('=', w)
+        if j === nothing
+            delete!(env, w)
+        else
+            env[w[1:prevind(w, j)]] = w[nextind(w, j):end]
+        end
+    end
+    return env
+end
+
+# The environment `cmd` is run with, as `"NAME=value"` strings.
+function _run_env(cmd::Cmd)
+    cmd.nassign == 0 && return cmd.env
+    env = cmd.env === nothing ? Dict{String,String}(ENV) :
+        Dict{String,String}(splitenv(e) for e in cmd.env)
+    return byteenv(_apply_assignments!(env, cmd))
 end
 
 function addenv(cmd::Cmd, pairs::Pair{<:AbstractString}...; inherit::Bool = true)
@@ -777,22 +885,45 @@ function cmd_glob_expand(mod::Module, words::Vector{_GlobArg})
     return args
 end
 
+# An environment assignment in a command literal, `NAME=value`.
+struct CmdAssignment
+    word::String
+end
+cmd_assignment(name::String, value) = CmdAssignment(cstr(string(name, '=', value)))
+
 function cmd_gen(parsed)
     args = String[]
-    if length(parsed) >= 1 && isa(parsed[1], Tuple{Cmd})
-        cmd = (parsed[1]::Tuple{Cmd})[1]
-        (ignorestatus, flags, env, dir, cpus, uid, gid) = (cmd.ignorestatus, cmd.flags, cmd.env, cmd.dir, cmd.cpus, cmd.uid, cmd.gid)
-        append!(args, cmd.exec)
-        for arg in tail(parsed)
-            append!(args, Base.invokelatest(arg_gen, arg...)::Vector{String})
+    # The leading words that are environment assignments: those written as assignments, and
+    # those of each command interpolated as a whole word while every word before it is one.
+    nassign = 0
+    leading = true
+    # The first command interpolated as a whole word while every word before it is an
+    # assignment passes on its settings, such as its environment.
+    head = nothing
+    for arg in parsed
+        if arg isa Tuple{CmdAssignment}
+            push!(args, arg[1].word)
+            nassign += leading
+            continue
         end
-        return Cmd(Cmd(args), ignorestatus, flags, env, dir, cpus, uid, gid)
-    else
-        for arg in parsed
-            append!(args, arg_gen(arg...)::Vector{String})
+        words = if leading && head === nothing && arg isa Tuple{Cmd}
+            head = arg[1]
+            head.exec
+        elseif head !== nothing
+            Base.invokelatest(arg_gen, arg...)::Vector{String}
+        else
+            arg_gen(arg...)::Vector{String}
         end
-        return Cmd(args)
+        append!(args, words)
+        if leading
+            n = arg isa Tuple{Cmd} ? arg[1].nassign : 0
+            nassign += n
+            leading = n == length(words)
+        end
     end
+    head === nothing && return Cmd(Cmd(args), false, 0x00, nothing, "", nothing, nothing, nothing, nassign, false)
+    return Cmd(Cmd(args), head.ignorestatus, head.flags, head.env, head.dir, head.cpus, head.uid, head.gid,
+               nassign, head.assign_env)
 end
 
 @assume_effects :foldable !:consistent function cmd_gen(
