@@ -23,7 +23,7 @@ const TESTNAMES = [
         "errorshow", "sets", "goto", "llvmcall", "llvmcall2", "ryu",
         "some", "meta", "stacktraces", "docs", "gc",
         "misc", "threads", "stress", "binaryplatforms","stdlib_dependencies", "atexit",
-        "enums", "cmdlineargs", "int", "interpreter", "rcjulia",
+        "enums", "cmdlineargs", "int", "interpreter", "rcjulia", "rcjulia_compiled",
         "checked", "bitset", "floatfuncs", "precompile", "precompile_distributed",
         "relocatedepot",
         "boundscheck", "error", "ambiguous", "cartesian", "osutils",
