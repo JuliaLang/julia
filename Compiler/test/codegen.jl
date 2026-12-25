@@ -1038,6 +1038,20 @@ end
 @test F48394(X48394(nothing,true), Y48394(nothing, missing), true)
 @test occursin("llvm.trap", get_llvm(F48394, Tuple{X48394, Y48394, Bool}))
 
+# A block can end in a call that is known to throw, and has no successor then. The next block uses a
+# value that is not emitted yet when code generation gets to that call.
+@noinline throws_if_negative(k) = k < 0 ? throw(DomainError(k)) : k
+@inline function throws_in_branch(k, c)
+    x = c == 1 || c == 2 ? throws_if_negative(k) : 3c
+    return x
+end
+const throws_in_branch_ref = Ref(0)
+throws_in_branch_const(k, c) = (throws_in_branch_ref[] = c; throws_in_branch(k, c))
+throws_in_branch_caller(c) = throws_in_branch_const(-1, c) + 1
+@test throws_in_branch_caller(5) == 16
+@test_throws DomainError(-1) throws_in_branch_caller(1)
+@test_throws DomainError(-1) throws_in_branch_caller(2)
+
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)

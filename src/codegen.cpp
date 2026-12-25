@@ -10959,6 +10959,14 @@ static jl_llvm_functions_t
             emit_stmtpos(ctx, stmt, cursor);
             ctx.current_stmt_idx = -1;
             mallocVisitStmt(nullptr, have_dbg_update);
+            // A block may end in a call that is known to throw, and has no successor then. The next
+            // block may use values that are not emitted yet, so don't fall through to it.
+            if (jl_is_expr(stmt) && jl_is_array(src->ssavaluetypes) &&
+                    jl_array_ptr_ref(src->ssavaluetypes, cursor) == jl_bottom_type &&
+                    BB.find(cursor + 2) != BB.end()) {
+                find_next_stmt(-1);
+                continue;
+            }
         }
         find_next_stmt(cursor + 1);
     }
