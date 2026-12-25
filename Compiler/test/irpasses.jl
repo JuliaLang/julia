@@ -2246,3 +2246,20 @@ let rf = (acc, x) -> ifelse(x > acc[1], (x,), (acc[1],))
     ir = first(only(Base.code_ircode(f_57827, (typeof(rf), Tuple{Float64}, Int64); optimize_until="CC: SROA")))
     @test ir isa Compiler.IRCode
 end
+
+@testset "try_resolve_finalizer! narrows finalizer_stmt to Expr" begin
+    sig = Tuple{
+        Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
+        Compiler.LazyDomtree, Compiler.LazyPostDomtree,
+        Compiler.CallInfo,
+    }
+    src = code_typed1(Compiler.try_resolve_finalizer!, sig)
+    # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
+    # does not dispatch dynamically on `>=(::Any, ::Int)`.
+    @test !any(src.code) do @nospecialize stmt
+        isa(stmt, Expr) && stmt.head === :call && length(stmt.args) >= 1 &&
+            (stmt.args[1] === GlobalRef(Compiler, :(>=)) ||
+             stmt.args[1] === GlobalRef(Base, :(>=)) ||
+             stmt.args[1] === (>=))
+    end
+end
