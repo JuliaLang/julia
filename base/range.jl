@@ -44,6 +44,23 @@ _range_wrapping_sub(x, y) = x - y
 _range_wrapping_mul(x::_RangeWrappingInteger, y::_RangeWrappingInteger) = x *% y
 _range_wrapping_mul(x, y) = x * y
 
+# `(i - j) * step` for two indices `i` and `j` of a range. An unsigned type can't represent a
+# negative difference, so negate the product instead. (For floats, this compiles to code
+# without branches, so that loops can be vectorized.)
+function _range_offset(i::L, j::L, step) where {L<:Integer}
+    L <: Unsigned || return (i - j) * step
+    x = (i < j ? j - i : i - j) * step
+    return i < j ? -x : x
+end
+
+# `clamp(round(L, x), 1, len)` for `len::L`, but it only throws if `x` is not finite, and not if
+# `L` can't represent `round(x)`
+function _nearest_index(x::Real, len::L) where {L<:Integer}
+    isfinite(x) || throw(InexactError(:round, L, x))
+    x = round(x)
+    return x > len ? len : x < 1 ? oneunit(L) : L(x)
+end
+
 """
     (:)(start, [step], stop)
 
@@ -993,8 +1010,7 @@ end
 unsafe_getindex(v::OneTo{T}, i::Integer) where T = convert(T, i)
 unsafe_getindex(v::AbstractRange{T}, i::Integer) where T = convert(T, first(v) + (i - oneunit(i))*step_hp(v))
 function unsafe_getindex(r::StepRangeLen{T}, i::Integer) where T
-    u = oftype(r.offset, i) - r.offset
-    convert(T, (r.ref + u*r.step))
+    convert(T, r.ref + _range_offset(oftype(r.offset, i), r.offset, r.step))
 end
 unsafe_getindex(r::LinRange, i::Integer) = lerpi(i-oneunit(i), r.lendiv, r.start, r.stop)
 
@@ -1108,16 +1124,15 @@ function getindex(r::StepRangeLen{T}, s::OrdinalRange{S}) where {T, S<:Integer}
         end
     else
         # Find closest approach to offset by s
-        ind = LinearIndices(s)
-        offset = L(max(min(1 + round(L, (r.offset - first(s))/sstep), last(ind)), first(ind)))
+        offset = _nearest_index(round((float(r.offset) - float(first(s)))/sstep) + 1, len)
+        offset = max(oneunit(L), offset)
         ref = _getindex_hiprec(r, first(s) + (offset - oneunit(offset)) * sstep)
         return StepRangeLen{T}(ref, rstep*sstep, len, offset)
     end
 end
 
 function _getindex_hiprec(r::StepRangeLen, i::Integer)  # without rounding by T
-    u = oftype(r.offset, i) - r.offset
-    r.ref + u*r.step
+    r.ref + _range_offset(oftype(r.offset, i), r.offset, r.step)
 end
 
 function getindex(r::LinRange{T}, s::OrdinalRange{S}) where {T, S<:Integer}

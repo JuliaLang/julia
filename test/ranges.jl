@@ -1114,6 +1114,53 @@ end
     @test last(range(log(0.2), stop=log(10.0), length=10)) == log(10.0)
 end
 
+@testset "ranges with a step much smaller than the endpoints (#58138)" begin
+    for x in (0.7071067811865475, 1.0, 2.0^53 - 1), a in (x, -x), len in (1450, 10^6)
+        for (start, stop) in ((a, nextfloat(a)), (nextfloat(a), a))
+            r = range(start, stop; length=len)
+            @test length(r) == len
+            @test first(r) == r[len÷4] == start
+            @test last(r) == r[3len÷4] == stop
+        end
+    end
+    # integers that are equal when converted to Float64
+    @test range(Int64(10)^16, Int64(10)^16 + 1; length=5) == fill(1.0e16, 5)
+end
+
+@testset "float ranges with unsigned numbers (#57113)" begin
+    for T in (Float32, Float64), L in (UInt32, UInt64, UInt128)
+        for f in (n -> range(T(0.1), T(5); length=n), n -> range(-1, T(1); length=n),
+                  n -> range(-T(pi), T(1); length=n), n -> range(T(1), -T(pi); length=n),
+                  n -> range(T(-1); step=T(0.5), length=n), n -> range(; stop=1, step=T(0.5), length=n))
+            r, u = f(101), f(L(101))
+            v = collect(r)
+            @test collect(u) == v
+            @test (first(u), step(u), last(u)) === (first(r), step(r), last(r))
+            @test sum(u) === sum(r)
+            @test collect(reverse(u)) == reverse(v)
+            @test collect(u .+ u) == collect(r .+ r)
+            for (i, j) in ((1, 3), (40, 60), (99, 101)), I in (Int, L)
+                @test collect(u[I(i):I(j)]) == collect(r[i:j])
+                @test collect(u[I(i):I(2):I(j)]) == collect(r[i:2:j])
+                @test collect(u[I(j):-1:I(i)]) == collect(r[j:-1:i])
+            end
+        end
+    end
+    # the length of a range of `UInt`s is a `UInt`, too (#64191)
+    r = UInt(1):UInt(2):UInt(5)
+    @test r .- 2.0 == [-1.0, 1.0, 3.0]
+    @test 2.0 .- r == [1.0, -1.0, -3.0]
+    @test -2.0 .* r == [-2.0, -6.0, -10.0]
+    @test r ./ -2.0 == [-0.5, -1.5, -2.5]
+    @test r .* (1//2) == [1//2, 3//2, 5//2]
+    # differences of indices that only fit in an unsigned type
+    @test last(range(0.0, 1.0; length=typemax(UInt))) == 1.0
+    @test range(-1.0, 1.0; length=typemax(UInt))[[begin, end]] == [-1.0, 1.0]
+    # unsigned endpoints
+    @test range(UInt(1), UInt(5); length=5) == range(UInt(1), UInt(5); length=UInt(5)) == 1.0:5.0
+    @test range(UInt(5), UInt(1); length=3) == 5.0:-2.0:1.0
+end
+
 @testset "ranges with very small endpoints for type $T" for T = (Float32, Float64)
     z = zero(T)
     u = eps(z)

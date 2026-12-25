@@ -383,10 +383,10 @@ function floatrange(::Type{T}, start_n::Integer, step_n::Integer, len::Integer, 
         return steprangelen_hp(T, (start_n, den), (step_n, den), 0, len, oneunit(len))
     end
     # index of smallest-magnitude value
-    L = typeof(len)
-    imin = clamp(round(typeof(len), -start_n/step_n+1), oneunit(L), len)
+    imin = _nearest_index(-start_n/step_n+1, len)
     # Compute smallest-magnitude element to 2x precision
-    ref_n = start_n+(imin-1)*step_n  # this shouldn't overflow, so don't check
+    # (imin-1 <= abs(start_n), so this shouldn't overflow, so don't check)
+    ref_n = start_n+oftype(start_n, imin-1)*step_n
     nb = nbitslen(T, len, imin)
     steprangelen_hp(T, (ref_n, den), (step_n, den), nb, len, imin)
 end
@@ -479,16 +479,18 @@ end
 # This assumes that r.step has already been split so that (0:len-1)*r.step.hi is exact
 function unsafe_getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, i::Integer) where T
     # Very similar to _getindex_hiprec, but optimized to avoid a 2nd call to add12
-    u = oftype(r.offset, i) - r.offset
-    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
+    i = oftype(r.offset, i)
+    shift_hi = _range_offset(i, r.offset, r.step.hi)
+    shift_lo = _range_offset(i, r.offset, r.step.lo)
     x_hi, x_lo = add12(r.ref.hi, shift_hi)
     T(x_hi + (x_lo + (shift_lo + r.ref.lo)))
 end
 
 function _getindex_hiprec(r::StepRangeLen{<:Any,<:TwicePrecision,<:TwicePrecision}, i::Integer)
     i isa Bool && throw(ArgumentError("invalid index: $i of type Bool"))
-    u = oftype(r.offset, i) - r.offset
-    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
+    i = oftype(r.offset, i)
+    shift_hi = _range_offset(i, r.offset, r.step.hi)
+    shift_lo = _range_offset(i, r.offset, r.step.lo)
     x_hi, x_lo = add12(r.ref.hi, shift_hi)
     x_hi, x_lo = add12(x_hi, x_lo + (shift_lo + r.ref.lo))
     TwicePrecision(x_hi, x_lo)
@@ -514,8 +516,7 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
             return StepRangeLen{T}(last(r), step(r), oneunit(L), oneunit(L))
         end
     else
-        soffset = round(L, (r.offset - first(s))/sstep + 1)
-        soffset = clamp(soffset, oneunit(L), len)
+        soffset = _nearest_index((float(r.offset) - float(first(s)))/sstep + 1, len)
         ioffset = L(first(s) + (soffset - oneunit(L)) * sstep)
         if sstep == 1 || len < 2
             newstep = rstep #* one(sstep)
@@ -527,7 +528,7 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
         if ioffset == r.offset
             return StepRangeLen{T}(r.ref, newstep, len, soffset)
         else
-            return StepRangeLen{T}(r.ref + (ioffset-r.offset)*rstep, newstep, len, soffset)
+            return StepRangeLen{T}(r.ref + _range_offset(oftype(r.offset, ioffset), r.offset, rstep), newstep, len, soffset)
         end
     end
 end
@@ -596,7 +597,7 @@ function sum(r::StepRangeLen)
     np, nn = l - r.offset, r.offset - 1  # positive, negative
     # To prevent overflow in sum(1:n), multiply its factors by the step
     sp, sn = sumpair(np), sumpair(nn)
-    W = widen(typeof(l))
+    W = typeof(signed(widen(l)))
     Δn = W(sp[1]) * W(sp[2]) - W(sn[1]) * W(sn[2])
     s = r.step * Δn
     # Add in contributions of ref
@@ -678,7 +679,7 @@ function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
     tmin = -(start/Δ)/Δfac            # t such that (1-t)*start + t*stop == 0
     L = typeof(len)
     lenn1 = len - oneunit(L)
-    imin = round(L, tmin*lenn1 + 1) # index approximately corresponding to t
+    imin = _nearest_index(tmin*lenn1 + 1, len) # index approximately corresponding to t
     if 1 < imin < len
         # The smallest-magnitude element is in the interior
         t = (imin - 1)/lenn1
@@ -704,11 +705,11 @@ function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
     step_hi_pre = clamp(step, max(-(m+ref)/k, (-m+ref)/k), min((m-ref)/k, (m+ref)/k))
     nb = nbitslen(T, len, imin)
     step_hi = truncbits(step_hi_pre, nb)
-    x1_hi, x1_lo = add12((1-imin)*step_hi, ref)
+    x1_hi, x1_lo = add12(_range_offset(oneunit(L), imin, step_hi), ref)
     x2_hi, x2_lo = add12((len-imin)*step_hi, ref)
     a, b = (start - x1_hi) - x1_lo, (stop - x2_hi) - x2_lo
     step_lo = (b - a)/(len - 1)
-    ref_lo = a - (1 - imin)*step_lo
+    ref_lo = a - _range_offset(oneunit(L), imin, step_lo)
     steprangelen_hp(T, (ref, ref_lo), (step_hi, step_lo), 0, len, imin)
 end
 
@@ -720,12 +721,11 @@ function _linspace(::Type{T}, start_n::Integer, stop_n::Integer, len::Integer, d
     len < 2 && return _linspace1(T, start_n/den, stop_n/den, len)
     L = typeof(len)
     start_n == stop_n && return steprangelen_hp(T, (start_n, den), (zero(start_n), den), 0, len, oneunit(L))
-    tmin = -start_n/(Float64(stop_n) - Float64(start_n))
-    imin = round(typeof(len), tmin*(len-1)+1)
-    imin = clamp(imin, oneunit(L), len)
-    W = widen(L)
+    W = typeof(signed(widen(len))) # `start_n` and `stop_n` can be negative even if `len` is unsigned
     start_n = W(start_n)
     stop_n = W(stop_n)
+    tmin = -Float64(start_n)/Float64(stop_n - start_n)
+    imin = _nearest_index(tmin*(len-1)+1, len)
     ref_num = W(len-imin) * start_n + W(imin-1) * stop_n
     ref_denom = W(len-1) * den
     ref = (ref_num, ref_denom)
