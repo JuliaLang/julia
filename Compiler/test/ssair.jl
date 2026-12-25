@@ -289,6 +289,15 @@ let cases = Pair{String,Compiler.IRCode}[
             modified(ir -> (ir.stmts.stmt[3] = PhiNode(Int32[1, 3], Any[1, 2])),
                 make_ircode(Any[GotoIfNot(true, 3), GotoNode(3),
                     PhiNode(Int32[1, 2], Any[1, 2]), ReturnNode(SSAValue(3))])),
+        # edge 0 is the function entry, not the predecessor 0 of a catch block
+        "φ node 4 has an edge from the function entry, but is not in the first block" =>
+            modified(ir -> (ir.stmts.stmt[4] = PhiNode(Int32[0], Any[2])),
+                make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                    PhiNode(), ReturnNode(SSAValue(4))])),
+        # a φ node of a catch block can't take a value from the `:enter`
+        "φ node 4 takes a value over the exception edge from block 1" =>
+            make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                PhiNode(Int32[1], Any[2]), ReturnNode(SSAValue(4))]; verify=false),
         # a non-φ statement among the φ nodes is checked like an operand
         "Left over slot detected in converted IR" =>
             make_ircode(Any[GotoIfNot(true, 3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
@@ -379,6 +388,13 @@ let cases = Compiler.IRCode[
             filter!(!=(2), ir.cfg.blocks[3].preds)
             ir.stmts.type[2] = Union{}
         end,
+        # a φ node with a value from the function entry
+        modified(ir -> (ir.stmts.stmt[1] = PhiNode(Int32[0], Any[1])),
+            make_ircode(Any[PhiNode(), ReturnNode(SSAValue(1))])),
+        # a φ node with a value from the `:enter` at the start of the `try` block, and one
+        # without a value from there at the start of the catch block
+        make_ircode(Any[EnterNode(5), PhiNode(Int32[1], Any[1]), Expr(:leave, SSAValue(1)),
+            ReturnNode(SSAValue(2)), PhiNode(Int32[1], Vector{Any}(undef, 1)), ReturnNode(2)]),
         # a φ edge from an unreachable block
         make_ircode(Any[GotoNode(3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
             ReturnNode(SSAValue(3))]; verify=false),
