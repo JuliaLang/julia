@@ -379,7 +379,11 @@ void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) JL_NO_SAFEPOINT_ANAL
       // GC-safe, as in process_tasks: LLVM can take seconds on a large module, and every
       // other thread would wait for it to collect garbage
       jl_gcsafe_region GCSafe;
-      T->run(); // n.b. JL_CANCALLBACK
+      {
+        jl_llvm_region LLVM;
+        T->run(); // n.b. JL_CANCALLBACK
+        T.reset(); // the task can own an LLVM module
+      }
       jl_unique_gcsafe_lock Lock{DispatchMutex, std::move(GCSafe)};
       process_tasks(Lock);
     }
@@ -423,7 +427,11 @@ void JuliaTaskDispatcher::process_tasks(jl_unique_gcsafe_lock &Lock) JL_NO_SAFEP
         auto T = TaskQueue.pop_back_val();
 
         Lock.native.unlock();
-        T->run(); // n.b. JL_CANCALLBACK
+        {
+            jl_llvm_region LLVM;
+            T->run(); // n.b. JL_CANCALLBACK
+            T.reset();
+        }
         Lock.native.lock();
 
         WorkFinishedCV.notify_all();

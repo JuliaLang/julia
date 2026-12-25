@@ -210,8 +210,26 @@ JL_DLLEXPORT void jl_exit(int exitcode)
         jl_printf(JL_STDERR, "ERROR: exited before writing the image requested by --output\n");
         exitcode = 1;
     }
-    jl_atexit_hook(exitcode);
+    if (!jl_atexit_hook_(exitcode, 0))
+        jl_exit_skipping_destructors(exitcode);
     exit(exitcode);
+}
+
+// For when jl_atexit_hook_ returned 0: another thread may still use LLVM, which exit() destroys.
+void jl_exit_skipping_destructors(int exitcode)
+{
+    jl_safe_printf("WARNING: timed out waiting for another thread to leave LLVM. Exiting without running C++ static destructors or C atexit handlers.\n");
+#ifdef _OS_WINDOWS_
+    // not ExitProcess, which can deadlock with the profiler, since jl_fin_stackwalk did not run
+    TerminateProcess(GetCurrentProcess(), exitcode);
+    abort(); // prior call does not return, because we passed GetCurrentProcess()
+#else
+    if (ftrylockfile(stdout) == 0) { // a parked thread may hold the lock
+        fflush(stdout);
+        funlockfile(stdout);
+    }
+    _exit(exitcode);
+#endif
 }
 
 // cause this process to exit with WTERMSIG(signo),
@@ -247,10 +265,20 @@ static int jl_image_restored = 0;
 
 JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
+    (void)jl_atexit_hook_(exitcode, 0);
+}
+
+// Returns 0 if another thread may still use LLVM, which exit() destroys. `raising` is for callers
+// that end with jl_raise, which runs no C++ static destructors, so there is no need to wait.
+int jl_atexit_hook_(int exitcode, int raising) JL_NO_SAFEPOINT_ANALYSIS
+{
     uv_tty_reset_mode();
 
     if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
-        return;
+        return 1;
+    // this signal interrupted exit's wait for other threads, which may hold safepoint_lock
+    if (raising && jl_safepoint_llvm_wait_started())
+        return 1;
 
     // the system image may still be restoring, and its objects are not valid yet
     // n.b. the libuv cleanup must still run, since it flushes startup errors to stderr
@@ -357,15 +385,21 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         jl_safepoint_suspend_all_threads(ct); // Destroy other threads, so that they don't segfault
     if (ct)
         (void)jl_gc_safe_enter(ct->ptls); // park in gc-safe
+    // Bounded, since a thread in LLVM may be blocked on a lock that a parked thread holds, and
+    // Windows gives a console-close handler 5 s for all of jl_exit.
+    int stopped = !ct || jl_safepoint_wait_llvm_regions(ct->ptls, raising ? 0 : 3000000000);
 
     jl_destroy_timing(); // cleans up the current timing_stack for noreturn
 #ifdef USE_TIMING_COUNTS
     jl_print_timings();
 #endif
-    jl_teardown_codegen(); // prints stats
+    if (stopped) {
+        jl_teardown_codegen(); // prints stats
 #ifdef _OS_WINDOWS_
-    jl_fin_stackwalk();
+        jl_fin_stackwalk();
 #endif
+    }
+    return stopped;
 }
 
 JL_DLLEXPORT void jl_postoutput_hook(void)

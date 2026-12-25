@@ -128,6 +128,9 @@ int pthread_rwlock_unlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOIN
 #endif
 #endif
 
+JL_DLLEXPORT int8_t jl_llvm_region_enter(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_llvm_region_leave(jl_ptls_t ptls, int8_t old) JL_NOTSAFEPOINT;
+
 #ifdef __cplusplus
 }
 
@@ -190,6 +193,17 @@ public:
         if (ptls)
             jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint after leave
     }
+};
+
+// C++ shim around jl_llvm_region_enter and jl_llvm_region_leave
+class jl_llvm_region {
+    jl_ptls_t ptls;
+    int8_t old;
+public:
+    jl_llvm_region() JL_NOTSAFEPOINT : ptls(jl_current_task->ptls), old(jl_llvm_region_enter(ptls)) {}
+    jl_llvm_region(const jl_llvm_region &) = delete;
+    jl_llvm_region &operator=(const jl_llvm_region &) = delete;
+    ~jl_llvm_region() JL_NOTSAFEPOINT { jl_llvm_region_leave(ptls, old); }
 };
 
 // simple C++ shim around a std::unique_lock + gc-safe + disabled finalizers region
