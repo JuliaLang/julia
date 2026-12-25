@@ -1273,6 +1273,21 @@ function lift_isa_of_itself(n)
 end
 @test map(lift_isa_of_itself, 0:4) == [0, true, false, false, false]
 
+# If a `PiNode` of an allocation is deleted together with its use, that must not hide another use
+@noinline tuple_if_positive(n) = n > 0 ? (n, 7) : error()
+function captured_before_deleted_use(y, n)
+    x = 0
+    r = (@noinline z -> z != x)(1)
+    while n > 0
+        # nobody needs the value of this comparison, so the read of `x` is deleted
+        y = y isa Float64 || y isa Int ? tuple_if_positive(n) : (1.5 === x)
+        x = 5 # nobody reads this, but the closure needs the assignment above
+        n -= 1
+    end
+    return r
+end
+@test captured_before_deleted_use(7, 2)
+
 # Test that adce_pass! can drop phi node uses that can be concluded unused
 # from PiNode analysis.
 let src = @eval Module() begin
