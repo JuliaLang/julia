@@ -3308,6 +3308,16 @@ typeintersect(Tuple{typeof(convert),
                     Type{B61876{T1,N,R} where {N, R<:(AbstractArray{<:AbstractArray{T1,N},N})}},
                     AbstractArray{T2,N}} where {T1,T2,N})
 
+@testset "variable whose only value makes an invalid type" begin
+    @test Tuple{Ref{Tuple{L}} where L<:Union{}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M<:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M>:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test !(Tuple{Int, Tuple{Ref{M} where M>:Tuple{L}} where L<:Union{}} <: Tuple{T, Tuple{T}} where T)
+    @test !(Tuple{Tuple{Ref{M} where M<:Union{Int,Tuple{L}}} where L<:Union{}, Ref{Ref{Union{}}}} <: Tuple{Tuple{T}, Ref{T}} where T)
+    @test Ref{Tuple{Ref{L}, Union{Int, Tuple{L}}} where L} <:
+        Ref{Union{Tuple{Ref{Union{}}, T}, Tuple{Ref{L}, Union{Int, Tuple{L}}} where L}} where T
+end
+
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
 # inhabits the LHS but not the RHS, so the `UnionAll`s are not in a subtype relation.
