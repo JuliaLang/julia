@@ -3167,6 +3167,10 @@ end
 # stays 0, exercising the static-`body_occurs_inv` check in env_unchanged.
 @test Tuple{NTuple{2,Int}, Int8} <: Tuple{<:Union{NTuple{2,T},Tuple{S,T},Ref{T}}, <:T} where {S,T>:Int}
 
+@testset "saved state of Union choices" begin
+    @test !((Ref{Tuple{Ref{Int},Val{T}}} where Ref{Int}<:T<:Ref{Int}) <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U))
+end
+
 # An unused typevar in a method signature's `where` clause must be
 # reported in env at its declared index, not dropped or shifted.
 @test_warn "declares type variable pad but does not use it" @eval f61634(::Type{TW}, ::AbstractArray{T,N}) where {N, T, TW<:Real, pad} = T
