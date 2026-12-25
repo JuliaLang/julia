@@ -264,7 +264,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
         if result.tombstone
             # Preserve rejected constant-propagation work as an internal marker. It is
             # never exposed as a completed call result.
-            result.cache_world = get_inference_world(interp)
+            result.cache_world = get_inference_world(interp)::UInt
             push!(get_inference_cache(interp), result)
         elseif result.result !== nothing && result.overridden_by_const === nothing
             # Local work is reusable only through its explicit dependency proof. Its
@@ -1039,11 +1039,7 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Uni
         end
         return true
     end
-    # Nearly all edge lists are short (a median of three backedges), so a quadratic rescan
-    # avoids allocating any hash table for them. Longer lists key plain dispatch edges in an
-    # `IdSet` and `invoke`/`MethodTable` edges by their signatures: almost every such item is
-    # seen with a single signature, so that is stored bare and only promoted to a vector on
-    # the second one.
+    # Avoid allocating hash tables for short lists (a median of three backedges).
     scan = length(edges) <= STORE_BACKEDGES_SCAN_LIMIT
     unique = true
     plain = nothing
@@ -1062,25 +1058,9 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector, scratch::Uni
             duplicate || push!(plain, item)
         else
             if invoked === nothing
-                invoked = IdDict{Any,Any}()
+                invoked = EdgeCacheIdDict()
             end
-            signatures = get(invoked, item, nothing)
-            if signatures === nothing
-                invoked[item] = invokesig
-                duplicate = false
-            elseif signatures isa Vector{Any}
-                duplicate = false
-                for signature in signatures
-                    if invokesig_equal(signature, invokesig)
-                        duplicate = true
-                        break
-                    end
-                end
-                duplicate || push!(signatures, invokesig)
-            else
-                duplicate = invokesig_equal(signatures, invokesig)
-                duplicate || (invoked[item] = Any[signatures, invokesig])
-            end
+            duplicate = !record_invoke_edge!(invoked, invokesig, item)
         end
         prev_i = i
         next = iterate(backedges, i)
@@ -1095,8 +1075,28 @@ end
 
 function compute_edges!(sv::InferenceState)
     edges = sv.edges
+    # An unseen hash rules out both the missing-method edge and the encoded lookup.
+    # Removing a PossiblyAmbiguous marker shifts edges, so don't cache positions.
+    seen = nothing
+    threshold = STORE_BACKEDGES_SCAN_LIMIT
     for i in 1:length(sv.stmt_info)
-        add_edges!(edges, sv.stmt_info[i])
+        info = sv.stmt_info[i]
+        info === NoCallInfo() && continue
+        if info isa MethodMatchInfo
+            if seen === nothing && length(edges) > threshold && !fully_covering(info)
+                # Only rebuild after the list has doubled.
+                threshold = 2 * length(edges)
+                seen = IdSet{UInt}()
+                for edge in edges
+                    edge isa Type && push!(seen, edge_sig_hash(edge))
+                end
+            end
+            _add_edges_impl(edges, info, #=mi_edge=#false, seen)
+        else
+            # Other CallInfos may add lookups without updating seen.
+            seen = nothing
+            add_edges!(edges, info)
+        end
     end
     user_edges = sv.src.edges
     if user_edges isa Union{SimpleVector, Vector{Any}}
@@ -1398,7 +1398,7 @@ function lookup_limited_result(
     limited_results === nothing && return nothing
     limited = get(limited_results, mi, nothing)
     limited === nothing && return nothing
-    get_inference_world(interp) in proof_worlds(limited.proof) || return nothing
+    get_inference_world(interp)::UInt in proof_worlds(limited.proof) || return nothing
     cache_owner(caller.interp) === cache_owner(interp) || return nothing
     # The caller collects the limitation causes of the result, and only frames that finish
     # after the caller can resolve them.
@@ -2011,7 +2011,7 @@ function find_local_cached_ci(interp::AbstractInterpreter, mi::MethodInstance,
                               valid_worlds::WorldRange, source_mode::UInt8)
     cache = get_inference_cache(interp)
     indices = get_indices(cache, mi)
-    world = get_inference_world(interp)
+    world = get_inference_world(interp)::UInt
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]
         cached isa LocalInferenceResult || continue
@@ -2040,7 +2040,7 @@ end
 # compute (and cache) an inferred AST and return type
 function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
     start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
-    valid_worlds = WorldRange(get_inference_world(interp))
+    valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
         if code !== nothing
             ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
@@ -2130,7 +2130,7 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
     @assert root_owner !== nothing && root_owner !== cache_owner(interp) "`root_owner` must be dedicated to the root"
     mi = result.linfo
     start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
-    valid_worlds = WorldRange(get_inference_world(interp))
+    valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     cache = InternalCodeCache(root_owner, valid_worlds)
     let code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
         if code !== nothing
@@ -2463,7 +2463,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             markinspected!(workqueue, callee)
             continue
         end
-        let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp))::CodeInstance
+        let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp)::UInt)::CodeInstance
             if cached !== callee
                 markinspected!(workqueue, callee)
                 continue
@@ -2486,7 +2486,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         sptypes = sptypes_from_meth_instance(mi)
         collectinvokes!(workqueue, src, sptypes)
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-            valid_worlds = WorldRange(get_inference_world(workqueue.interp))
+            valid_worlds = WorldRange(get_inference_world(workqueue.interp)::UInt)
             cached = find_equivalent_cached_ci(
                 workqueue.interp, callee, valid_worlds)
             if cached === nothing
@@ -2529,7 +2529,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     emitted::IdSet{CodeInstance} = IdSet{CodeInstance}(),
 )
     interp = workqueue.interp
-    world = get_inference_world(interp)
+    world = get_inference_world(interp)::UInt
     while !isempty(workqueue)
         item = pop!(workqueue)
         # each item in this list is either a MethodInstance indicating something

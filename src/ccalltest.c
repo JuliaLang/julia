@@ -1003,6 +1003,23 @@ DLLEXPORT int64_t test_reg_32_va(int n, ...) {
     return x;
 }
 
+// Every supported C ABI returns this aggregate through a hidden result pointer.
+typedef struct {
+    double a;
+    int64_t b;
+    int64_t pad[6];
+} struct_va_sret;
+
+DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
+    struct_va_sret r = {0};
+    va_list ap;
+    va_start(ap, a);
+    r.a = a;
+    r.b = va_arg(ap, int);
+    va_end(ap);
+    return r;
+}
+
 // Exercise ABI classification at register boundaries; sentinels detect miscounts.
 typedef struct {
     int64_t i[8];

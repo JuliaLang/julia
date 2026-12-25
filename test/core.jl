@@ -8302,6 +8302,42 @@ struct BoxedMergeUnion{T}
     c::Int8
 end
 @test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
+# a parameter outside its bound turns a field type into `Union{}`, laid out as a pointer slot
+struct BottomTag{X<:Integer} end
+mutable struct UnsetBottomField{A,T}
+    a::A
+    b::BottomTag{T}
+    c::Int
+    UnsetBottomField{A,T}(a) where {A,T} = new{A,T}(a)
+end
+@test fieldtype(UnsetBottomField{Int8,String}, 2) === Union{}
+@test_throws ErrorException sizeof(UnsetBottomField{Int8}.body)
+struct BottomInner{A,T}
+    x::A
+    y::BottomTag{T}
+end
+struct BottomMember{A,T}
+    a::A
+    b::Union{Nothing,BottomInner{Int8,T}}
+    c::Int8
+end
+let T = BottomMember{Int8}
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(BottomMember{Int8,String}(1, nothing, 7))) === Int8(7)
+end
+# so does a parameter that breaks a bound of the supertype
+abstract type BottomSuper{X<:Integer} end
+struct BottomSub{T} <: BottomSuper{T}
+    x::Int8
+end
+mutable struct UnsetBottomSuper{A,T}
+    a::A
+    b::Union{Nothing,BottomSub{T}}
+    c::Int
+    UnsetBottomSuper{A,T}(a) where {A,T} = new{A,T}(a)
+end
+@test fieldtype(UnsetBottomSuper{Int8,String}, 2) === Union{}
+@test_throws ErrorException sizeof(UnsetBottomSuper{Int8}.body)
 
 # Issue #34206/34207
 function mre34206(a, n)
@@ -8634,6 +8670,41 @@ let vnull1 = NullableHomogeneousPointerImmutable(),
     @test !opt_jl_egal(vnull2, v2)
 end
 
+# A field or union component declared `Type{Union{}}` is laid out as `typeof(Union{})`,
+# but is not itself a DataType. Check `===` and `objectid` on such fields.
+struct BottomFieldPadded
+    a::Int8
+    t::Type{Union{}}
+    b::Int
+end
+struct BottomFieldPointer
+    a::Any
+    t::Type{Union{}}
+end
+struct BottomFieldUnion{A,B}
+    a::Union{A,B}
+end
+struct BottomFieldNested
+    a::BottomFieldPadded
+    b::Union{BottomFieldPadded,Nothing}
+end
+let make(T, args...) = invokelatest(T, args...), # allocates, so pointer equality cannot hide a failure
+    p1 = make(BottomFieldPadded, 1, Union{}, 2),
+    p2 = make(BottomFieldPadded, 1, Union{}, 3)
+    for (T, args, other_args) in (
+            (BottomFieldPadded, (Int8(1), Union{}, 2), (Int8(1), Union{}, 3)),
+            (BottomFieldPointer, (1.0, Union{}), (2.0, Union{})),
+            (BottomFieldNested, (p1, p1), (p1, p2)),
+            (BottomFieldUnion{Type{Union{}},Int8}, (Union{},), (Int8(1),)),
+            (BottomFieldUnion{typeof(Union{}),Int8}, (Union{},), (Int8(1),)),
+            (BottomFieldUnion{Type{Union{}},Nothing}, (Union{},), (nothing,)))
+        x, y, z = make(T, args...), make(T, args...), make(T, other_args...)
+        @test unopt_jl_egal(x, y)
+        @test objectid(x) === objectid(y)
+        @test !unopt_jl_egal(x, z)
+    end
+end
+
 # #62095 - egal on large structs (> 512 bytes) with both ptrs and bits has
 # incorrect alias info
 struct MixedGC
@@ -8924,6 +8995,14 @@ caller63844() = f63844(1, 2, 3, 4, 5, 6, (7, 8))
 code_typed(caller63844, ())
 @test f63844(1, 2, 3, 4, 5, 6, (7, 8)) === 2
 @test caller63844() === 2
+
+# inferring `op_unbound_sparam(::Type, ::Float64)` from a caller must not make the
+# calls under that signature dispatch to a MethodInstance with `T` undetermined
+op_unbound_sparam(::Type{T}, y) where {T} = promote_type(T, typeof(y))
+caller_unbound_sparam(a, v) = op_unbound_sparam(a, v[1])
+@test caller_unbound_sparam(Int, Union{Int,Float64}[1.0]) === Float64
+@test caller_unbound_sparam(Float32, Union{Int,Float64}[1]) === Float32
+@test op_unbound_sparam(Int8, 1.0) === Float64
 
 # issue #64751: both methods are partial matches with the same compilation signature;
 # recording the varargs one must leave dispatch to the tuple one alone
@@ -9548,6 +9627,24 @@ pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}
 # a generated function's generator receives the representative value
 @generated pinned_gg_62001(::Type{<:Type{Val{S}}}) where {S} = QuoteNode(S)
 @test pinned_gg_62001(Type{Val{pinned_schema_62001}}) === pinned_schema_62001
+
+# A catch block must see the last value the `try` assigned to a variable whose type is a
+# union of singletons, for which the PhiC slot holds only a selector
+@noinline throw_in_try() = error()
+for a in (missing, Union{})
+    f = @eval @noinline function (c1, c2)
+        y = c1 ? $a : nothing
+        try
+            y = c2 ? $a : nothing
+            throw_in_try()
+        catch
+        end
+        return y
+    end
+    for c1 in (true, false), c2 in (true, false)
+        @test invokelatest(f, c1, c2) === (c2 ? a : nothing)
+    end
+end
 
 # issue #52533: an unrelated try/catch should not keep values rooted in its PhiC
 # slots for the remainder of the enclosing function

@@ -406,6 +406,10 @@ struct NewNodeInfo
     # Place the new instruction after this instruction (but in the same BB if this is an implicit terminator)
     attach_after::Bool
 end
+# Sort key giving the order in which new nodes are placed when materialized:
+# by position, with `attach_after` nodes after the statement at that position,
+# and by insertion index `idx` among nodes with the same position.
+new_node_order(info::NewNodeInfo, idx::Int) = (2info.pos + info.attach_after, idx)
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -879,9 +883,8 @@ mutable struct IncrementalCompact
     renamed_new_nodes::Bool
 
     function IncrementalCompact(code::IRCode, cfg_transform::CFGTransformState)
-        # Sort by position with attach after nodes after regular ones
         info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->(2info[i].pos+info[i].attach_after, i))
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
         new_len = length(code.stmts) + length(info)
         result = InstructionStream(new_len)
         code.debuginfo.codelocs = result.line
@@ -1026,10 +1029,9 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
         end
         if x′.id == y′.id
             if xinfo !== nothing && yinfo !== nothing
-                if xinfo.attach_after == yinfo.attach_after
-                    return x.id < y.id
-                end
-                return yinfo.attach_after
+                # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
+                # which are placed in `new_node_order` by the next compaction.
+                return new_node_order(xinfo, -x.id) < new_node_order(yinfo, -y.id)
             elseif xinfo !== nothing
                 return !xinfo.attach_after
             elseif yinfo !== nothing

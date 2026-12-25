@@ -380,6 +380,18 @@ let s = "\\alpha"
     @test length(c) == 1
 end
 
+# `completion_text` and the old `bslash` property work for backslash completions (#65687)
+let s = "\\alpha"
+    c = only(bslash_completions(s, lastindex(s))[2][1])
+    @test completion_text(c) == "α"
+    @test c.bslash == "α"
+end
+let s = "\\:ko"
+    c, r = map_completion_text(@inferred(completions(s, lastindex(s))))
+    @test "\\:koala:" in c
+    @test r == 1:lastindex(s)
+end
+
 # test latex symbol completions after unicode #9209
 let s = "α\\alpha"
     c, r = test_bslashcomplete(s)
@@ -3024,6 +3036,14 @@ let s = "kwtest6(123; som|) do x; x + 3 end"
     @test "somekwarg=" in c
     @test r == 14:16
 end
+
+# `unlock` of a global lock shouldn't be inferred to throw because the lock isn't held now
+global_completion_lock = ReentrantLock()
+let t = REPLCompletions.repl_eval_ex(
+        :(lock(global_completion_lock); unlock(global_completion_lock); Some(1)), @__MODULE__)
+    @test t === Core.Const(Some(1))
+end
+@test REPLCompletions.repl_eval_ex(:(unlock(global_completion_lock)), @__MODULE__) !== nothing
 
 # Test that `jl_resolve_definition_effects_in_ir` is called correctly and inference doesn't pass unexpected toplevel code
 let s = "(@ccall strlen(\"foo\"::Cstring)::Csize_t).|"

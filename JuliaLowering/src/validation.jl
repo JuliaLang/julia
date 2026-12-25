@@ -656,7 +656,7 @@ vst1_lam_lhs(vcx, st) = @stm st begin
     [:block] -> pass()
     [:block x] -> _calldecl_positionals(vcx, SyntaxList(x), true)
     [:block x p] -> _calldecl_positionals(vcx, SyntaxList(x), true) &
-        @stm p begin
+        @stm (p=strip_arg_meta(p)) begin
             [:(=) kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
             [:kw kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
             [:... kw] -> vst1_param_varkw(vcx, kw)

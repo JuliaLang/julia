@@ -366,6 +366,15 @@ void *native_functions;   // opaque jl_native_code_desc_t blob used for fetching
 static jl_value_t *image_code; // svec(codeinfos, ci_order, ...) collected for the image (see `Compiler.collect_and_infer_code`)
 static jl_image_options_t image_options; // of the image being serialized
 
+// Trimming can remove the methods needed for inference. Leave its entry point unset, so
+// that the runtime falls back to code that was already compiled.
+static jl_value_t *image_special(size_t i) JL_NOTSAFEPOINT
+{
+    if (image_options.trim && jl_image_specials[i] == &jl_typeinf_func)
+        return NULL;
+    return *jl_image_specials[i];
+}
+
 // table of struct field addresses to rewrite during saving
 static htable_t object_replace;
 static htable_t field_replace;
@@ -3289,7 +3298,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                 record_object_change((jl_value_t*)args, (jl_value_t*)jl_alloc_array_1d(jl_typeof(args), 0));
             record_object_change((jl_value_t*)jl_module_init_order, (jl_value_t*)module_init_order);
             for (i = 0; i < sizeof(jl_image_specials) / sizeof(jl_image_specials[0]); i++)
-                jl_queue_for_serialization(&s, *jl_image_specials[i]);
+                jl_queue_for_serialization(&s, image_special(i));
             jl_queue_for_serialization(&s, s.ptls->root_task->tls);
         }
         else {
@@ -3407,7 +3416,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         if (worklist == NULL) {
             size_t i;
             for (i = 0; i < sizeof(jl_image_specials) / sizeof(jl_image_specials[0]); i++)
-                write_reloc(&s, &specials, *jl_image_specials[i]);
+                write_reloc(&s, &specials, image_special(i));
             write_reloc(&s, &specials, (jl_value_t*)global_roots_list);
             write_reloc(&s, &specials, (jl_value_t*)global_roots_keyset);
             write_reloc(&s, &specials, (jl_value_t*)s.ptls->root_task->tls);
@@ -4412,13 +4421,19 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             jl_cache_type_(dt);
     }
     htable_free(&new_dt_objs);
+    // these have a parameter new to the process, so none is cached yet.
+    // Cache them all before any is compared: a comparison may instantiate another
     for (size_t i = 0; i < nfixup_types; i++) {
         uintptr_t item = fixup_types[i];
         jl_value_t *obj = (jl_value_t*)(image_base + item);
         assert(jl_is_datatype(obj));
-        jl_cache_type_((jl_datatype_t*)obj);
+        jl_cache_new_type_((jl_datatype_t*)obj);
     }
 #ifndef NDEBUG
+    for (size_t i = 0; i < nfixup_types; i++) {
+        jl_datatype_t *dt = (jl_datatype_t*)(image_base + fixup_types[i]);
+        assert(jl_lookup_cache_type_(dt) == dt); // type cache keys must be unique
+    }
     for (size_t i = 0; i < nimports; i++) {
         if (IMPORT_TYPE(imports[i]) == IMPORT_DATATYPE)
             assert(jl_lookup_cache_type_((jl_datatype_t*)s.imports_resolved[i]) == (jl_datatype_t*)s.imports_resolved[i] &&

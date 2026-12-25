@@ -720,15 +720,16 @@ private:
 
     // A capability annotation grants a permission (the function MAY do
     // something) rather than imposing a restriction (a promise the function
-    // will NOT do something, or a rooting contract). JL_CANSAFEPOINT is the
-    // capability: it says the function may reach a safepoint. Capabilities
-    // propagate in the opposite direction from restrictions across fn-ptr
-    // conversions and overrides -- a function that HAS the capability may only
-    // be used where the capability is also declared, because the analyzer
-    // trusts the (fn-ptr / overridden-method) declaration. See
-    // checkFnPtrConversion / checkOverride.
+    // will NOT do something, or a rooting contract). JL_CANSAFEPOINT and
+    // JL_CANCALLBACK are the capabilities: they say the function may reach a
+    // safepoint. Capabilities propagate in the opposite direction from
+    // restrictions across fn-ptr conversions and overrides -- a function that
+    // HAS the capability may only be used where the capability is also
+    // declared, because the analyzer trusts the (fn-ptr / overridden-method)
+    // declaration. See checkFnPtrConversion / checkOverride.
     static bool isCapabilityAnnotation(StringRef Key) {
-        return Key == "annotate:julia_can_safepoint";
+        return Key == "annotate:julia_can_safepoint" ||
+               Key == "annotate:julia_can_callback";
     }
 
     // True if the function has a global prototype: some declaration other

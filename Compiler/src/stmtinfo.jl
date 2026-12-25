@@ -59,17 +59,33 @@ inference_proof(result::ConcreteResult) =
     result.proof === nothing ? result.edge::CodeInstance : result.proof
 inference_proof(result::SemiConcreteResult) = something(result.proof, result.edge)
 
-function record_invoke_edge!(invokes::IdDict{Any,Vector{Any}},
-                             @nospecialize(signature), @nospecialize(target))
-    signatures = get!(Vector{Any}, invokes, target)
-    for previous in signatures
-        if isa(previous, Type) && isa(signature, Type)
-            previous == signature && return false
-        elseif previous == signature
-            return false
+# Base.hash isn't available during bootstrap. Check signatures for equality on a hash hit:
+# all types without a stable hash, such as those containing a `Union`, hash to 0.
+edge_sig_hash(sig::Type) = ccall(:jl_type_hash, UInt, (Any,), sig)
+
+# Deduplicates pairs of a signature and its target, grouping the signatures by target. All
+# missing-method edges have the same target, so group those by signature hash instead.
+struct EdgeCacheIdDict
+    # Most groups have one signature, stored bare. A second one promotes it to a `Vector{Any}`.
+    groups::IdDict{Any,Any}
+    EdgeCacheIdDict() = new(IdDict{Any,Any}())
+end
+
+# Returns whether the edge was not in the cache yet.
+function record_invoke_edge!(cache::EdgeCacheIdDict, @nospecialize(signature), @nospecialize(target))
+    key = target === Core.methodtable ? edge_sig_hash(signature) : target
+    signatures = get(cache.groups, key, nothing)
+    if signatures === nothing
+        cache.groups[key] = signature
+    elseif signatures isa Vector{Any}
+        for previous in signatures
+            invokesig_equal(previous, signature) && return false
         end
+        push!(signatures, signature)
+    else
+        invokesig_equal(signatures, signature) && return false
+        cache.groups[key] = Any[signatures, signature]
     end
-    push!(signatures, signature)
     return true
 end
 
@@ -77,7 +93,7 @@ end
 function _materialize_inference_edges!(edges::Vector{Any}, source::Union{Vector{Any},SimpleVector},
                                        seen_proofs::IdSet{LocalInferenceProof},
                                        standalone::IdDict{Any,Bool},
-                                       invokes::IdDict{Any,Vector{Any}})
+                                       invokes::EdgeCacheIdDict)
     i = 1
     while i <= length(source)
         edge = source[i]
@@ -151,7 +167,7 @@ function materialize_inference_edges(source::Union{Vector{Any},SimpleVector})
     sizehint!(edges, length(source))
     standalone = IdDict{Any,Bool}()
     _materialize_inference_edges!(edges, source,
-        IdSet{LocalInferenceProof}(), standalone, IdDict{Any,Vector{Any}}())
+        IdSet{LocalInferenceProof}(), standalone, EdgeCacheIdDict())
     i = 1
     while i < length(edges)
         if edges[i] isa PossiblyAmbiguous && !(edges[i + 1] isa Int) && !standalone[edges[i + 1]]
@@ -283,18 +299,24 @@ function add_method_match_proofs!(edges::Vector{Any}, info::MethodMatchInfo,
     return nothing
 end
 
-function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Bool=false)
+function has_missing_edge(edges::Vector{Any}, @nospecialize(atype))
+    for i in 2:length(edges)
+        edges[i] === Core.methodtable && edges[i-1] == atype && return true
+    end
+    return false
+end
+
+function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Bool=false,
+                         seen::Union{Nothing,IdSet{UInt}}=nothing)
+    new_lookup = false
     if !fully_covering(info)
-        exists = false
-        for i in 2:length(edges)
-            if edges[i] === Core.methodtable && edges[i-1] == info.atype
-                exists = true
-                break
-            end
+        if seen !== nothing
+            key = edge_sig_hash(info.atype)
+            new_lookup = !(key in seen)
+            new_lookup && push!(seen, key)
         end
-        if !exists
-            push!(edges, info.atype)
-            push!(edges, Core.methodtable)
+        if new_lookup || !has_missing_edge(edges, info.atype)
+            push!(edges, info.atype, Core.methodtable)
         end
     end
     nmatches = length(info.results)
@@ -320,7 +342,7 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
     # add check for whether this lookup already existed in the edges list
     # encode nmatches as negative if fully_covers is false
     encoded_nmatches = fully_covering(info) ? nmatches : -nmatches
-    groupidx = find_encoded_lookup(edges, info, encoded_nmatches, mi_edge)
+    groupidx = new_lookup ? 0 : find_encoded_lookup(edges, info, encoded_nmatches, mi_edge)
     if groupidx == 0
         possibly_ambiguous && push!(edges, PossiblyAmbiguous())
         push!(edges, encoded_nmatches, info.atype)

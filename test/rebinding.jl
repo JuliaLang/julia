@@ -685,6 +685,31 @@ module RedirectTypedGlobal
     end
 end
 
+# A name is no longer ambiguous if one of its sources becomes undefined instead of ambiguous
+module RebindingAmbiguousSource
+    using Test
+
+    module A; export x; const x = 1; end
+    module B; export x; const x = 2; end
+    module Undefined end
+    module Ambiguous; export x; using ..A, ..B; get() = x; end
+    module Importer; import ..Ambiguous: x; export x; end
+    module User; using ..Ambiguous, ..B; end
+    module ImporterUser; using ..Importer, ..B; end
+
+    @test !isdefined(User, :x)
+    @test !isdefined(ImporterUser, :x)
+    @test_throws UndefVarError Ambiguous.get()
+    const get_ci = only(methods(Ambiguous.get)).specializations.cache
+    @test get_ci.max_world == typemax(UInt)
+    @test_warn "undeclared at import time" Core.eval(Ambiguous, :(import ..Undefined: x))
+    @test User.x == 2
+    @test ImporterUser.x == 2
+    # Accessing `x` still throws the same error, so code that does that stays valid
+    @test get_ci.max_world == typemax(UInt)
+    @test_throws UndefVarError Ambiguous.get()
+end
+
 # Test @reexport
 module ReexportTests
     using Test
@@ -938,4 +963,25 @@ module CompiledStoreTypeError
         @test e.expected === Int && e.got == "x"
     end
     @test T.ix === 11
+end
+
+# `export x, y` is the same as `export x; export y`, even if it changes one import twice
+module ExportSeveralNames
+    using Test
+    for exports in ((:(export x, y),), (:(export x), :(export y)), (:(export y, x),))
+        m = Module()
+        for def in (:(module M; const x = 1; const y = 2; end), :(module Z; using ..M; end),
+                    :(module N; import ..Z: x as y; export y; end), :(module U; using ..N, ..M; gety() = y; end))
+            Core.eval(m, def)
+        end
+        M, U = invokelatest(getglobal, m, :M), invokelatest(getglobal, m, :U)
+        gety = invokelatest(getglobal, U, :gety)
+        @test_throws UndefVarError invokelatest(gety)
+        for def in exports
+            Core.eval(M, def)
+        end
+        # It is 1 through `N` and 2 through `M`
+        @test_throws UndefVarError invokelatest(gety)
+        @test_throws UndefVarError invokelatest(getglobal, U, :y)
+    end
 end

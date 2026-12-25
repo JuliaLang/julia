@@ -498,10 +498,13 @@ size_t u8_vprintf(const char *fmt, va_list ap)
     size_t cnt, sz=0, nc, needfree=0;
     char *buf;
     uint32_t *wcs;
+    va_list al;
 
+    va_copy(al, ap);
     sz = 512;
     buf = (char*)alloca(sz);
-    cnt = vsnprintf(buf, sz, fmt, ap);
+    cnt = vsnprintf(buf, sz, fmt, al);
+    va_end(al);
     if ((intptr_t)cnt < 0)
         return 0;
     if (cnt >= sz) {

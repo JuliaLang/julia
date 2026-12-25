@@ -7,6 +7,35 @@ using TOML
 
 @test isempty(Test.detect_closure_boxes(Artifacts))
 
+@testset "late lazy artifact installer" begin
+    mktempdir() do dir
+        write(joinpath(dir, "Artifacts.toml"), """
+            [data]
+            git-tree-sha1 = "0000000000000000000000000000000000000001"
+            lazy = true
+            """)
+        code = """
+            using Artifacts
+            module Installer
+            ensure_artifact_installed(name, meta, toml; platform) = name
+            end
+            module LazyArtifacts
+            using ..Installer: ensure_artifact_installed
+            end
+            artifact"data"
+            """
+        old_overrides = Artifacts.ARTIFACT_OVERRIDES[]
+        try
+            with_artifacts_directory(mkdir(joinpath(dir, "artifacts"))) do
+                load_overrides(force=true)
+                @test include_string(Module(), code, joinpath(dir, "test.jl")) == "data"
+            end
+        finally
+            Artifacts.ARTIFACT_OVERRIDES[] = old_overrides
+        end
+    end
+end
+
 # prepare for the package tests by ensuring the required artifacts are downloaded now
 artifacts_dir = mktempdir()
 run(addenv(`$(Base.julia_cmd()) --color=no $(joinpath(@__DIR__, "refresh_artifacts.jl")) $(artifacts_dir)`, "TERM"=>"dumb"))

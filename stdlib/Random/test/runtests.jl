@@ -254,21 +254,24 @@ let mt = MersenneTwister(0)
     resize!(a, 1000) # could be 8-byte aligned
     b = Vector{Float64}(undef, 1000) # should be 16-byte aligned
     c8 = Vector{UInt64}(undef, 1001)
-    pc8 = pointer(c8)
-    if Int(pc8) % 16 == 0
-        # Make sure pc8 is not 16-byte aligned since that's what we want to test.
-        # It still has to be 8-byte aligned since it is otherwise invalid on
-        # certain architectures (e.g. ARM)
-        pc8 += 8
-    end
-    c = unsafe_wrap(Array, Ptr{Float64}(pc8), 1000) # Int(pointer(c)) % 16 == 8
+    GC.@preserve c8 begin
+        pc8 = pointer(c8)
+        if Int(pc8) % 16 == 0
+            # Make sure pc8 is not 16-byte aligned since that's what we want to test.
+            # It still has to be 8-byte aligned since it is otherwise invalid on
+            # certain architectures (e.g. ARM)
+            pc8 += 8
+        end
+        # `c` does not keep `c8` alive, so `c8` must stay preserved while `c` is used
+        c = unsafe_wrap(Array, Ptr{Float64}(pc8), 1000) # Int(pointer(c)) % 16 == 8
 
-    for A in (a, b, c)
-        local A
-        Random.seed!(mt, 0)
-        rand(mt) # this is to fill mt.vals, cf. #9040
-        rand!(mt, A) # must not segfault even if Int(pointer(A)) % 16 != 0
-        test_uniform(A)
+        for A in (a, b, c)
+            local A
+            Random.seed!(mt, 0)
+            rand(mt) # this is to fill mt.vals, cf. #9040
+            rand!(mt, A) # must not segfault even if Int(pointer(A)) % 16 != 0
+            test_uniform(A)
+        end
     end
 end
 
@@ -477,7 +480,6 @@ end
 @testset "rand(Bool) uniform distribution" begin
     for n in [rand(1:8), rand(9:16), rand(17:64)]
         a = zeros(Bool, n)
-        a8 = unsafe_wrap(Array, Ptr{UInt8}(pointer(a)), length(a); own=false) # unsafely observe the actual bit patterns in `a`
         as = zeros(Int, n)
         # we will test statistical properties for each position of a,
         # but also for 3 linear combinations of positions (for the array version)
@@ -496,7 +498,10 @@ end
                         end
                     else
                         as .+= rand!(rng, a)
-                        @test all(x -> x === 0x00 || x === 0x01, a8)
+                        # unsafely observe the actual bit patterns in `a`
+                        @test GC.@preserve a all(eachindex(a)) do i
+                            unsafe_load(Ptr{UInt8}(pointer(a)), i) in (0x00, 0x01)
+                        end
                         aslcs .+= [xor(getindex.(Ref(a), lcs[i])...) for i in 1:3]
                     end
                 end

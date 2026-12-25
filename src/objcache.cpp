@@ -744,7 +744,7 @@ void ObjCache::shutdown()
             if (Elapsed < milliseconds(1))
                 std::this_thread::yield();
             else
-                std::this_thread::sleep_for(milliseconds(1));
+                uv_sleep(1);
         }
         if (WriterExited.load(memory_order_acquire)) {
             uv_thread_join(&WriterThread);

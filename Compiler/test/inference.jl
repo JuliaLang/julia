@@ -413,6 +413,17 @@ end
         @test Compiler.materialize_inference_edges(invoke_root.edges) ==
             Core.svec(atype, ci1)
 
+        # missing-method edges share a target, and are only redundant for equal signatures,
+        # also when those have the same hash (as types containing a `Union` do)
+        for T in (Int, Union{Int,Missing})
+            missing_edges = [Core.svec(Tuple{typeof(stmtinfo_edge_target),T,Val{i}}, Core.methodtable)
+                for i in 1:3]
+            missing_leaves = [Compiler.LocalInferenceProof(Compiler.WorldRange(world), missing_edges[i])
+                for i in (1, 2, 1, 3, 2)]
+            @test Compiler.materialize_inference_edges(Core.svec(missing_leaves...)) ==
+                Core.svec(missing_edges[1]..., missing_edges[2]..., missing_edges[3]...)
+        end
+
         # a flattened identity edge is redundant with a dispatch edge to the same target
         identity_leaf = Compiler.LocalInferenceProof(
             Compiler.WorldRange(world), Core.svec(match.method.sig, ci1))
@@ -583,6 +594,21 @@ end
         starts = findall(edge -> edge isa Int, edges)
         @test edges[starts[1] + 2] === ci1
         @test edges[starts[2] + 2] === ci2
+
+        # Cross the scan limit, then repeat lookups on both sides of it.
+        result = Compiler.InferenceResult(mi, Compiler.typeinf_lattice(interp))
+        frame = Compiler.InferenceState(result, Compiler.CACHE_MODE_LOCAL, interp)
+        misses = Compiler.MethodLookupResult(Any[], Compiler.WorldRange(), false)
+        infos = [Compiler.MethodMatchInfo(misses, Core.methodtable,
+            Tuple{typeof(stmtinfo_edge_target),Val{i}}, false) for i in 1:32]
+        append!(frame.stmt_info, infos)
+        push!(frame.stmt_info, first(infos), last(infos), info1, info1, info2)
+        expected = copy(frame.edges)
+        for info in frame.stmt_info
+            Compiler.add_edges!(expected, info)
+        end
+        Compiler.compute_edges!(frame)
+        @test frame.edges == expected
 
         @test Compiler.getedge(info1, 1) === ci1
         split = Compiler.UnionSplitInfo([info1, info2])
@@ -7968,7 +7994,7 @@ end == TypeError
     invoke(f_invoke_exct, Tuple{Number}, x)
 end == TypeError
 
-@test Base.infer_exception_type((Vector{Any},)) do args
+@test Base.infer_exception_type((Tuple{Vararg{Any}},)) do args
     Core.throw_methoderror(args...)
 end == Union{MethodError,ArgumentError}
 
@@ -8209,6 +8235,14 @@ end === Union{ErrorException, TypeError, UndefVarError}
 @test Base.infer_exception_type((Module, Symbol, Float64)) do m, s, x
     replaceglobal!(m, s, 1, x)
 end === Union{ErrorException, TypeError, UndefVarError}
+
+# `isdefinedglobal` throws a `TypeError` for a non-`Bool` import flag or a non-`Symbol` order
+@test Base.infer_return_type(() -> isdefinedglobal(@__MODULE__, :x, 1)) === Union{}
+@test Base.infer_exception_type(() -> isdefinedglobal(@__MODULE__, :x, 1)) === TypeError
+@test TypeError <: Base.infer_exception_type(() -> isdefinedglobal(@__MODULE__, :x, true, 1))
+@test Base.infer_exception_type((Module, Symbol, Any)) do m, s, b
+    isdefinedglobal(m, s, b)
+end === Union{TypeError, UndefVarError}
 
 # Issue #58257 - Hang in inference during BindingPartition resolution
 module A58257

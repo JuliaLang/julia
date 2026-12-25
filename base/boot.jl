@@ -988,7 +988,7 @@ function write(io::IO, x::String)
     return nb
 end
 
-show(io::IO, @nospecialize x) = ccall(:jl_static_show, Cvoid, (Ptr{Cvoid}, Any), io_pointer(io), x)
+show(io::IO, @nospecialize x) = (ccall(:jl_static_show, UInt, (Ptr{Cvoid}, Any), io_pointer(io), x); nothing)
 print(io::IO, x::AbstractChar) = ccall(:jl_uv_putc, Cvoid, (Ptr{Cvoid}, Char), io_pointer(io), x)
 print(io::IO, x::String) = (write(io, x); nothing)
 print(io::IO, @nospecialize x) = show(io, x)
