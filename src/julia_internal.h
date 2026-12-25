@@ -966,6 +966,31 @@ typedef struct _jl_rc_frame_t {
     struct _jl_rc_frame_t *prev;
 } jl_rc_frame_t;
 
+// The runtime runs other code while a task is inside of the mode: finalizers, generators, the
+// compiler. That is outside of the mode, so suspend it for that time: save the state, clear it, and
+// resume. If this is done around a JL_TRY, clear the state inside, since leaving the handler
+// restores `rc_frames` to what it was before. (What a trap leaves
+// on the task is not part of this: an entry from in there saves that itself.)
+typedef struct {
+    uint16_t rcjulia;
+    jl_rc_frame_t *frames;
+} jl_rc_state_t;
+STATIC_INLINE void jl_rc_save(jl_task_t *ct, jl_rc_state_t *state) JL_NOTSAFEPOINT
+{
+    state->rcjulia = ct->rcjulia;
+    state->frames = ct->rc_frames;
+}
+STATIC_INLINE void jl_rc_clear(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    ct->rcjulia = 0;
+    ct->rc_frames = NULL;
+}
+STATIC_INLINE void jl_rc_resume(jl_task_t *ct, const jl_rc_state_t *state) JL_NOTSAFEPOINT
+{
+    ct->rcjulia = state->rcjulia;
+    ct->rc_frames = state->frames;
+}
+
 // Physical stack backstop for RCJulia frames. Termination is guaranteed by
 // the well-founded recursion order (see interpreter.c), but well-founded
 // chains can still be astronomically long, and a machine StackOverflowError

@@ -856,12 +856,11 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
     // to be pure functions of their argument types, and trapping only when
     // the expansion is uncached would make behavior depend on cache warmth
     // (i.e. not be consistent). Suspend the mode while the generator runs.
-    uint16_t last_rc = ct->rcjulia;
-    jl_rc_frame_t *last_rc_frames = ct->rc_frames;
+    jl_rc_state_t last_rc;
+    jl_rc_save(ct, &last_rc);
 
     JL_TRY {
-        ct->rcjulia = 0;
-        ct->rc_frames = NULL;
+        jl_rc_clear(ct);
         ct->ptls->in_pure_callback = 1;
         ct->world_age = jl_atomic_load_relaxed(&def->primary_world);
         if (ct->world_age > jl_atomic_load_acquire(&jl_world_counter))
@@ -957,15 +956,13 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
         jl_fpctrl_restore(last_fpctrl);
-        ct->rcjulia = last_rc;
-        ct->rc_frames = last_rc_frames;
+        jl_rc_resume(ct, &last_rc);
     }
     JL_CATCH {
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         jl_fpctrl_restore(last_fpctrl);
-        ct->rcjulia = last_rc;
-        ct->rc_frames = last_rc_frames;
+        jl_rc_resume(ct, &last_rc);
         jl_rethrow();
     }
     JL_GC_POP();
