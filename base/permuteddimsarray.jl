@@ -290,39 +290,56 @@ function permutedims!(dest, src::AbstractArray, perm)
     return dest
 end
 
-function Base.copyto!(dest::PermutedDimsArray{<:Any,N}, src::AbstractArray{<:Any,N}) where {N}
-    isempty(src) && return dest
-    checkbounds(dest, axes(src)...)
-    src′ = Base.unalias(dest, src)
-    _copy!(dest, src′)
+function Base.copyto_dest!(dest::PermutedDimsArray{<:Any,N}, Rdest::CartesianIndices{N},
+                           src::AbstractArray, Rsrc::CartesianIndices{N}) where {N}
+    size(Rdest) == size(Rsrc) || return nothing
+    if _firstpermuted(dest) > N
+        Base._copyregions_unaliased!(parent(dest), Rdest, src, Rsrc)
+    else
+        _permutedcopy!(dest, Rdest.indices, src, Rsrc.indices)
+    end
+    return dest
 end
 
-function _copy!(P::PermutedDimsArray{T,N,perm}, src) where {T,N,perm}
-    # If dest/src are "close to dense," then it pays to be cache-friendly.
-    # Determine the first permuted dimension
-    d = 0  # d+1 will hold the first permuted dimension of src
-    while d < ndims(src) && perm[d+1] == d+1
-        d += 1
-    end
-    if d == ndims(src)
-        copyto!(parent(P), src) # it's not permuted
+function _copy!(P::PermutedDimsArray{T,N}, src) where {T,N}
+    if _firstpermuted(P) > N
+        copyto!(parent(P), src)
     else
-        R1 = CartesianIndices(axes(src)[1:d])
-        d1 = findfirst(isequal(d+1), perm)::Int  # first permuted dim of dest
-        R2 = CartesianIndices(axes(src)[d+2:d1-1])
-        R3 = CartesianIndices(axes(src)[d1+1:end])
-        _permutedims!(P, src, R1, R2, R3, d+1, d1)
+        _permutedcopy!(P, axes(P), src, axes(src))
     end
     return P
 end
 
-@noinline function _permutedims!(P::PermutedDimsArray, src, R1::CartesianIndices{0}, R2, R3, ds, dp)
-    ip, is = axes(src, dp), axes(src, ds)
+function _firstpermuted(::PermutedDimsArray{T,N,perm}) where {T,N,perm}
+    d = 1
+    while d <= N && perm[d] == d
+        d += 1
+    end
+    return d
+end
+
+# If dest/src are "close to dense," then it pays to be cache-friendly.
+function _permutedcopy!(P::PermutedDimsArray{T,N,perm}, rd, src, rs) where {T,N,perm}
+    ds = _firstpermuted(P)  # first permuted dimension of src
+    dp = findfirst(isequal(ds), perm)::Int  # first permuted dim of dest
+    pos = map(r -> Base.OneTo(length(r)), rs)
+    R1 = CartesianIndices(pos[1:ds-1])
+    R2 = CartesianIndices(pos[ds+1:dp-1])
+    R3 = CartesianIndices(pos[dp+1:end])
+    _permutedims!(P, rd, src, rs, R1, R2, R3, ds, dp)
+    return P
+end
+
+_boxindex(r::Tuple, p::Tuple) = map((ri, pi) -> first(ri) + (pi - 1) * step(ri), r, p)
+
+@noinline function _permutedims!(P::PermutedDimsArray, rd, src, rs, R1::CartesianIndices{0}, R2, R3, ds, dp)
+    ip, is = Base.OneTo(length(rs[dp])), Base.OneTo(length(rs[ds]))
     for jo in first(ip):8:last(ip), io in first(is):8:last(is)
         for I3 in R3, I2 in R2
             for j in jo:min(jo+7, last(ip))
                 for i in io:min(io+7, last(is))
-                    @inbounds P[i, I2, j, I3] = src[i, I2, j, I3]
+                    p = (i, Tuple(I2)..., j, Tuple(I3)...)
+                    @inbounds P[_boxindex(rd, p)...] = src[_boxindex(rs, p)...]
                 end
             end
         end
@@ -330,14 +347,15 @@ end
     P
 end
 
-@noinline function _permutedims!(P::PermutedDimsArray, src, R1, R2, R3, ds, dp)
-    ip, is = axes(src, dp), axes(src, ds)
+@noinline function _permutedims!(P::PermutedDimsArray, rd, src, rs, R1, R2, R3, ds, dp)
+    ip, is = Base.OneTo(length(rs[dp])), Base.OneTo(length(rs[ds]))
     for jo in first(ip):8:last(ip), io in first(is):8:last(is)
         for I3 in R3, I2 in R2
             for j in jo:min(jo+7, last(ip))
                 for i in io:min(io+7, last(is))
                     for I1 in R1
-                        @inbounds P[I1, i, I2, j, I3] = src[I1, i, I2, j, I3]
+                        p = (Tuple(I1)..., i, Tuple(I2)..., j, Tuple(I3)...)
+                        @inbounds P[_boxindex(rd, p)...] = src[_boxindex(rs, p)...]
                     end
                 end
             end
@@ -345,6 +363,7 @@ end
     end
     P
 end
+
 
 const CommutativeOps = Union{typeof(+),typeof(Base.add_sum),typeof(min),typeof(max),typeof(Base._extrema_rf),typeof(|),typeof(&)}
 

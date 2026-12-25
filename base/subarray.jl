@@ -353,6 +353,11 @@ FastContiguousSubArray{T,N,P,I<:Union{Tuple{AbstractUnitRange, Vararg{Any}},
 @inline _reindexlinear(V::FastContiguousSubArray, i::Int) = V.offset1 + i
 @inline _reindexlinear(V::FastContiguousSubArray, i::AbstractUnitRange{Int}) = V.offset1 .+ i
 
+function _unwrap_contiguous(V::FastContiguousSubArray)
+    p, offset = _unwrap_contiguous(parent(V))
+    return (p, offset + V.offset1)
+end
+
 """
 An internal type representing arrays stored contiguously in memory.
 """
