@@ -458,7 +458,8 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 // returns the inferred source, and may cache the result in mi
 // if successful, also updates the mi argument to describe the validity of this src
 // if inference doesn't occur (or can't finish), returns NULL instead
-jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode)
+static jl_code_instance_t *type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode, jl_value_t *owner,
+                                      int *failed) JL_CANSAFEPOINT
 {
     if (jl_typeinf_func == NULL)
         return NULL;
@@ -474,15 +475,16 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
 
     jl_code_instance_t *ci = NULL;
 #ifdef ENABLE_INFERENCE
-    if (jl_engine_hasreserved(mi, jl_nothing)) // don't recur on a thread on the same MethodInstance--force it to interpret it until the inference has finished
+    if (jl_engine_hasreserved(mi, owner)) // don't recur on a thread on the same MethodInstance--force it to interpret it until the inference has finished
         return NULL;
     JL_TIMING(INFERENCE, INFERENCE);
     jl_value_t **fargs;
-    JL_GC_PUSHARGS(fargs, 4);
+    JL_GC_PUSHARGS(fargs, 5);
     fargs[0] = (jl_value_t*)jl_typeinf_func;
     fargs[1] = (jl_value_t*)mi;
     fargs[2] = jl_box_ulong(world);
     fargs[3] = jl_box_uint8(source_mode);
+    fargs[4] = owner;
     int last_errno = errno;
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 #ifdef _OS_WINDOWS_
@@ -514,7 +516,7 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
     // abandonment) until inference has finished.
     JL_SIGATOMIC_BEGIN();
     JL_TRY {
-        ci = (jl_code_instance_t*)jl_apply(fargs, 4);
+        ci = (jl_code_instance_t*)jl_apply(fargs, owner == jl_nothing ? 4 : 5);
     }
     JL_CATCH {
         jl_value_t *e = jl_current_exception(ct);
@@ -532,6 +534,8 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
             jl_fprint_backtrace(ios_safe_stderr);
         }
         ci = NULL;
+        if (failed)
+            *failed = 1;
 #ifndef JL_NDEBUG
         abort();
 #endif
@@ -564,6 +568,17 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
 #endif
 
     return ci;
+}
+
+jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode)
+{
+    return type_infer(mi, world, source_mode, jl_nothing, NULL);
+}
+
+// the same for the code that RCJulia mode runs. Sets `*failed` if there was an error.
+jl_code_instance_t *jl_rc_type_infer(jl_method_instance_t *mi, size_t world, int *failed)
+{
+    return type_infer(mi, world, SOURCE_MODE_ABI, (jl_value_t*)jl_rcjulia_sym, failed);
 }
 
 // Attempt to run `Core.Compiler.code_typed` on the lambda "mi"
@@ -709,7 +724,8 @@ JL_DLLEXPORT int jl_is_ci_equiv(jl_code_instance_t *ci JL_PROPAGATES_ROOT, jl_co
     if ((!jl_atomic_load_relaxed(&codeinst->inferred)) == (!jl_atomic_load_relaxed(&ci->inferred)) &&
         jl_egal(codeinst->def, def) &&
         jl_egal(codeinst->owner, owner) &&
-        jl_egal(codeinst->rettype, rettype)) {
+        jl_egal(codeinst->rettype, rettype) &&
+        (owner != (jl_value_t*)jl_rcjulia_sym || jl_rc_same_info(codeinst, ci))) {
         if (!target_world || jl_atomic_load_relaxed(&codeinst->invoke) != NULL) {
             size_t min_world = jl_atomic_load_relaxed(&ci->min_world);
             size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
@@ -4499,7 +4515,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
     int is_recompile = 0;
     jl_code_instance_t *codeinst_old = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst_old != NULL) {
-        if (jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
+        if (codeinst_old->owner == jl_nothing && jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
             is_recompile = 1;
             break;
         }
@@ -5013,6 +5029,8 @@ jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, j
         return jl_invoke(F, args, nargs, (jl_method_instance_t*)target);
     assert(jl_is_code_instance(target));
     jl_code_instance_t *codeinst = (jl_code_instance_t*)target;
+    if (codeinst->owner == (jl_value_t*)jl_rcjulia_sym)
+        return jl_rc_invoke_slow(F, args, nargs, codeinst); // the interpreter if there is no code
     assert(jl_atomic_load_relaxed(&codeinst->min_world) <= jl_current_task->world_age &&
            jl_current_task->world_age <= jl_atomic_load_relaxed(&codeinst->max_world));
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);

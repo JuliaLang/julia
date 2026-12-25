@@ -1060,6 +1060,7 @@ JL_DLLEXPORT int jl_rc_types_permit(jl_method_instance_t *newmi, jl_method_insta
 JL_DLLEXPORT void jl_rc_catch(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rc_the_exception(void) JL_CANSAFEPOINT;
 int jl_rc_descends(int rest, jl_value_t **newargs, jl_value_t **oldargs, size_t n) JL_CANSAFEPOINT;
+jl_code_instance_t *jl_rc_type_infer(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, int *failed) JL_CANSAFEPOINT;
 // classify binding (m.s) at `world` for RCJulia mode:
 // returns 1 if it is a defined constant (sets *val), 0 if it is undefined
 // (guard or valueless `const`/`global` declaration), -1 if it is a mutable

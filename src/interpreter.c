@@ -1833,6 +1833,34 @@ JL_DLLEXPORT void jl_rc_catch(void)
         jl_rethrow();
 }
 
+// --- for tests: which engine runs, and whether it did
+
+static _Atomic(int) rc_compile = 1;
+static _Atomic(int) rc_count_calls = 0;
+static _Atomic(uint64_t) rc_compiled_calls = 0;
+static _Atomic(uint64_t) rc_compiler_errors = 0;
+
+// With 0, everything is interpreted from now on. Returns the last setting.
+JL_DLLEXPORT int jl_rc_set_compile(int compile)
+{
+    return jl_atomic_exchange(&rc_compile, compile);
+}
+
+// The number of outermost calls that ran compiled code. They are only counted once somebody has asked, because all
+// threads would write to this at each entry of the mode.
+JL_DLLEXPORT uint64_t jl_rc_compiled_calls(void)
+{
+    jl_atomic_store_relaxed(&rc_count_calls, 1);
+    return jl_atomic_load_relaxed(&rc_compiled_calls);
+}
+
+// How often the compiler failed with an error, after which the interpreter runs the method. So the outcome is still
+// right, but this is a mistake in the compiler.
+JL_DLLEXPORT uint64_t jl_rc_compiler_errors(void)
+{
+    return jl_atomic_load_relaxed(&rc_compiler_errors);
+}
+
 // The compiler needs a lot of stack. An overflow would be reported as an error of its own, so
 // what is called with less than this left is interpreted.
 #define RC_COMPILE_STACK ((size_t)2 << 20)
@@ -1845,10 +1873,117 @@ int jl_rc_stack_for_compiler(jl_task_t *ct)
     return total_start == NULL || active_start < total_start || (size_t)(active_start - total_start) >= RC_COMPILE_STACK;
 }
 
+// `invoke` of a CodeInstance that stands for the code of another method instance, which is its edge
+static jl_value_t *rc_fptr_other(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *ci) JL_CANSAFEPOINT
+{
+    jl_code_instance_t *other = (jl_code_instance_t*)jl_svecref(jl_atomic_load_relaxed(&ci->edges), 0);
+    return jl_atomic_load_acquire(&other->invoke)(f, args, nargs, other);
+}
+
+// Note that the calls of `mi` at `world` run the code `other` of another method instance, or are interpreted if that is
+// NULL, in the latter case for good if `forever`.
+static jl_code_instance_t *rc_note_code(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t *other,
+                                        int forever) JL_CANSAFEPOINT
+{
+    jl_code_instance_t *ci = NULL;
+    if (other == NULL) {
+        size_t max_world = forever ? ~(size_t)0 : world;
+        // One such note is enough: the interpreter has the right outcome in every world, so its range may contain
+        // worlds in which nobody has asked.
+        JL_LOCK(&mi->def.method->writelock);
+        for (ci = jl_atomic_load_relaxed(&mi->cache); ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+            if (ci->owner == (jl_value_t*)jl_rcjulia_sym && jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call &&
+                rc_code_info(ci) == NULL) {
+                if (world < jl_atomic_load_relaxed(&ci->min_world))
+                    jl_atomic_store_relaxed(&ci->min_world, world);
+                if (max_world > jl_atomic_load_relaxed(&ci->max_world))
+                    jl_atomic_store_relaxed(&ci->max_world, max_world);
+                break;
+            }
+        }
+        JL_UNLOCK(&mi->def.method->writelock);
+        if (ci == NULL) {
+            ci = jl_new_codeinst(mi, (jl_value_t*)jl_rcjulia_sym, (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type,
+                                 NULL, NULL, 0, world, max_world, 0, jl_nothing, NULL, jl_emptysvec);
+            jl_atomic_store_release(&ci->invoke, jl_fptr_interpret_call);
+            jl_mi_cache_insert(mi, ci);
+        }
+        return ci;
+    }
+    // This is valid as long as `other` is, so it is among the backedges of that.
+    jl_svec_t *edges = jl_svec1(other);
+    JL_GC_PUSH2(&ci, &edges);
+    size_t max_world = jl_atomic_load_relaxed(&other->max_world);
+    ci = jl_new_codeinst(mi, (jl_value_t*)jl_rcjulia_sym, (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type,
+                         NULL, NULL, 0, jl_atomic_load_relaxed(&other->min_world), max_world == ~(size_t)0 ? world : max_world,
+                         0, other->analysis_results, NULL, edges);
+    jl_atomic_store_release(&ci->invoke, rc_fptr_other);
+    jl_mi_cache_insert(mi, ci);
+    if (max_world == ~(size_t)0) {
+        JL_LOCK(&world_counter_lock);
+        if (jl_atomic_load_relaxed(&other->max_world) == ~(size_t)0) {
+            jl_method_instance_add_backedge(jl_get_ci_mi(other), NULL, ci);
+            jl_atomic_store_relaxed(&ci->max_world, ~(size_t)0);
+        }
+        JL_UNLOCK(&world_counter_lock);
+    }
+    JL_GC_POP();
+    return ci;
+}
+
+// The code that calls of `mi` run at `world`, or NULL to interpret this one
+static jl_code_instance_t *rc_code_for(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    if (ct->rc_interpret || !jl_atomic_load_relaxed(&rc_compile))
+        return NULL;
+    jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
+    for (; ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (ci->owner == (jl_value_t*)jl_rcjulia_sym && jl_atomic_load_relaxed(&ci->min_world) <= world &&
+            world <= jl_atomic_load_relaxed(&ci->max_world) && jl_atomic_load_acquire(&ci->invoke) != NULL)
+            return ci;
+    }
+    if (jl_options.compile_enabled == JL_OPTIONS_COMPILE_OFF || jl_options.compile_enabled == JL_OPTIONS_COMPILE_MIN ||
+            !jl_is_method(mi->def.value) || jl_typeinf_func == NULL || jl_get_module_infer(mi->def.method->module) == 0)
+        return NULL;
+    // Not from inside of the compiler (a finalizer can get here), and this task may
+    // be compiling this very method already.
+    if ((ct->reentrant_timing & 0b1111) >= 0b10 || !jl_rc_stack_for_compiler(ct) ||
+            jl_engine_hasreserved(mi, (jl_value_t*)jl_rcjulia_sym))
+        return NULL;
+    int failed = 0; // changed inside of `jl_rc_type_infer` only
+    jl_rc_state_t last_rc;
+    jl_rc_save(ct, &last_rc);
+    JL_TRY {
+        jl_rc_clear(ct);
+        ci = jl_rc_type_infer(mi, world, &failed);
+        jl_rc_resume(ct, &last_rc);
+    }
+    JL_CATCH {
+        jl_rc_resume(ct, &last_rc); // an interruption
+        jl_rethrow();
+    }
+    if (failed)
+        jl_atomic_fetch_add_relaxed(&rc_compiler_errors, 1);
+    if (ci != NULL && jl_atomic_load_acquire(&ci->invoke) != NULL) {
+        jl_method_instance_t *other = jl_get_ci_mi(ci);
+        if (other == mi)
+            return ci;
+        // It was compiled for the more general signature that all calls like this one share. (That code
+        // cannot be used if it does not know the static parameters of this call.)
+        if (!jl_egal((jl_value_t*)mi->sparam_vals, (jl_value_t*)other->sparam_vals))
+            ci = NULL;
+    }
+    else {
+        ci = NULL;
+    }
+    return rc_note_code(mi, world, ci, failed);
+}
+
 // Apply `args` (with args[0] the callable) under RCJulia mode.
 // Builtins and intrinsics carry their traps in their C implementations, so
-// they may run their (native) fptrs; generic methods run in the
-// interpreter, so that every primitive operation they perform stays checked.
+// they may run their (native) fptrs; generic methods run the code that was compiled for
+// the mode, or in the interpreter, so that every primitive operation they perform stays checked.
 JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs)
 {
     jl_task_t *ct = jl_current_task;
@@ -1869,7 +2004,17 @@ JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs)
     if (mi == NULL)
         jl_method_error(f, &args[1], nargs, world);
     JL_GC_PROMISE_ROOTED(mi); // rooted through the method's specialization cache
-    return interpret_call(mi, f, &args[1], nargs - 1);
+    jl_code_instance_t *ci = rc_code_for(mi, world);
+    if (ci == NULL)
+        return interpret_call(mi, f, &args[1], nargs - 1);
+    jl_svec_t *info = rc_code_info(ci);
+    if (info == NULL || (rc_info_flags(info) & RC_INFO_REFUSED))
+        return interpret_call(mi, f, &args[1], nargs - 1); // (there may be a function that does only this)
+    if (__unlikely(jl_atomic_load_relaxed(&rc_count_calls)) && ct->rc_depth == 0)
+        jl_atomic_fetch_add_relaxed(&rc_compiled_calls, 1);
+    if (ct->rc_mask & jl_rc_method_bit(mi->def.method))
+        return jl_rc_invoke_slow(f, &args[1], nargs - 1, ci); // the guard would not hold
+    return jl_atomic_load_acquire(&ci->invoke)(f, &args[1], nargs - 1, ci);
 }
 
 // interpreter entry points

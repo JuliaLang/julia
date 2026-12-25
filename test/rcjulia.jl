@@ -288,8 +288,8 @@ end
     ])
     # All other intrinsics are value-deterministic and allowed. (The
     # fast-math aliases and `muladd_float` share the strict runtime
-    # implementations, so they are deterministic under interpretation; if the
-    # mode ever compiles natively they must be pinned to those semantics.
+    # implementations, and code that is compiled for the mode is pinned to those
+    # semantics.
     # The hidden `cglobal_auto` shares `cglobal`'s trap.)
     INTRINSIC_ALLOWED = Set([
         :abs_float, :add_float, :add_float_fast, :add_int, :add_ptr, :and_int,
@@ -647,4 +647,203 @@ rc_part_of(x, y, k) = k == 0 ? 0 : rc_part_of(y, x, k - 1)
     pairs(n) = foldl((x, i) -> RCJuliaPair(i, x), 1:n; init="end")
     @test pcall(rc_far, RCJuliaPair(1, RCJuliaPair(pairs(4), pairs(5))), pairs(5), false) === 0
     @test rc_trapped_op(rc_far, RCJuliaPair(1, RCJuliaPair(pairs(4), pairs(5))), RCJuliaPair(1, pairs(4)), false) === :recursion
+end
+
+# What code is made for the mode. (That it has the outcomes of the interpreter is the subject of rcjulia_compiled.jl.)
+module RCJuliaCodegen
+    using Test
+    using Base.Compiler: Compiler, NativeInterpreter, InferenceParams, AnalysisResults
+    const CapabilityError = Core.CapabilityError
+    pcall(f, args...) = Core._rcjulia_call(Base.get_world_counter(), f, args...)
+    set_compile(setting) = ccall(:jl_rc_set_compile, Cint, (Cint,), setting)
+    restricted_interp() = NativeInterpreter(Base.get_world_counter(); inf_params=InferenceParams(; cache_owner=:rcjulia))
+    function restricted_code(f, T)
+        ci = Base.method_instance(f, T).cache
+        while true
+            ci.owner === :rcjulia && return ci
+            ci = ci.next
+        end
+    end
+    info(f, T) = Compiler.get_restricted_info(restricted_code(f, T))
+    has_flag(f, T, flag) = Compiler.has_restricted_flag(info(f, T), flag)
+    typed(f, T) = only(Base.code_typed(f, T; interp=restricted_interp()))
+    count_calls(src, name) = count(src.code) do stmt
+        Meta.isexpr(stmt, :call) && stmt.args[1] === GlobalRef(Core, name)
+    end
+    invokes(src) = [Base.get_ci_mi(stmt.args[1]).def.name for stmt in src.code if Meta.isexpr(stmt, :invoke)]
+
+    leaf(x) = x + 1
+    calls_leaf(x) = leaf(x) * 2
+    @noinline noinline_leaf(x) = x + 1
+    calls_noinline(x) = noinline_leaf(x) * 2
+    calls_twice(x) = calls_noinline(x) + 1
+    countdown(n) = n == 0 ? 0 : countdown(n - 1)
+    lex(a, b, c) = b == 0 ? c : lex(a, b - 1, c + 1)
+    count_same(n) = n == 0 ? 0 : count_same(n)
+    struct Node; next::Union{Node,Nothing}; end
+    list_length(l::Nothing) = 0
+    list_length(l::Node) = 1 + list_length(l.next)
+    make_list(n) = n == 0 ? nothing : Node(make_list(n - 1))
+    even(n) = n == 0 ? true : odd(n - 1)
+    odd(n) = n == 0 ? false : even(n - 1)
+    dynamic(x) = leaf(Base.compilerbarrier(:type, x))
+    reads_mutable(r) = (r[]; 1)
+    keyword(x; by=1, scale=2) = (x + by) * scale
+    calls_keyword(x) = keyword(x; scale=3)
+    fact(n) = n <= 1 ? 1 : n * fact(n - 1)
+    folds() = fact(10)
+    folds_too_long() = fact_long(1000)
+    fact_long(n) = n <= 1 ? 1 : fact_long(n - 1)
+    folds_trap() = Core.current_scope()
+    folds_at(n) = n == 0 ? fact(10) : folds_at(n - 1)
+    loops(n) = (while n > 0; n -= 1; end; n)
+    huge(t::NTuple{600,Int}) = t[1]
+    makes_huge(x) = huge(ntuple(_ -> x, Val(600)))
+    @inline function hides_map(x)
+        map(y -> y + x, (1, 2))
+    end
+    map_in_map(x) = map(z -> hides_map(z), (x, x))
+
+    @testset "code for the mode" begin
+        last = set_compile(1)
+        try
+            # frames that are inlined are hidden, and counted
+            @test pcall(calls_leaf, 1) === 4
+            @test isempty(invokes(typed(calls_leaf, Tuple{Int})[1]))
+            @test info(calls_leaf, Tuple{Int}).height == 3
+            @test has_flag(calls_leaf, Tuple{Int}, Compiler.RESTRICTED_LEAF)
+            # also if they still make a call
+            @test pcall(calls_twice, 1) === 5
+            @test invokes(typed(calls_twice, Tuple{Int})[1]) == [:noinline_leaf]
+            @test !has_flag(calls_twice, Tuple{Int}, Compiler.RESTRICTED_LEAF)
+            @test !has_flag(calls_twice, Tuple{Int}, Compiler.RESTRICTED_RECORD)
+            # methods that call nothing but builtins cannot conflict with anything
+            @test pcall(+, 1, 2) === 3
+            @test has_flag(+, Tuple{Int,Int}, Compiler.RESTRICTED_PRIMITIVE)
+            @test !isempty(info(calls_leaf, Tuple{Int}).hidden)
+            # the order of recursion: what is the same is not compared
+            @test pcall(countdown, 5) === 0
+            @test count_calls(typed(countdown, Tuple{Int})[1], :_rc_descend) == 1
+            @test !has_flag(countdown, Tuple{Int}, Compiler.RESTRICTED_RECORD)
+            @test pcall(lex, 1, 5, 1) === 6
+            check = only(filter(s -> Meta.isexpr(s, :call) && s.args[1] === GlobalRef(Core, :_rc_descend), typed(lex, Tuple{Int,Int,Int})[1].code))
+            @test check.args[2] === false && check.args[5:6] == [Core.Argument(3), Core.Argument(4)]
+            @test_throws CapabilityError(:recursion) pcall(count_same, 1)
+            @test count_calls(typed(count_same, Tuple{Int})[1], :_rc_descend) == 0
+            # a field of an immutable is smaller, whatever its value is
+            @test pcall(list_length, make_list(20)) === 20
+            @test count_calls(typed(list_length, Tuple{Node})[1], :_rc_descend) == 0
+            @test !has_flag(list_length, Tuple{Node}, Compiler.RESTRICTED_RECORD)
+            # frames that something below may be compared with
+            @test pcall(even, 10) === true
+            @test has_flag(even, Tuple{Int}, Compiler.RESTRICTED_RECORD)
+            @test pcall(dynamic, 1) === 2
+            @test has_flag(dynamic, Tuple{Int}, Compiler.RESTRICTED_RECORD)
+            @test count_calls(typed(dynamic, Tuple{Int})[1], :_rc_apply) == 1
+            # what traps is not removed, although its result is not used
+            @test_throws CapabilityError(:getfield) pcall(reads_mutable, Ref(1))
+            # folding, by running the call in the mode
+            @test pcall(folds) === 3628800
+            @test typed(folds, Tuple{})[1].code == [Core.ReturnNode(3628800)]
+            @test info(folds, Tuple{}).height == 12 # `fact` ten times, and `<=` in the last of these
+            @test pcall(calls_keyword, 1) === 6
+            @test isempty(invokes(typed(calls_keyword, Tuple{Int})[1]))
+            @test_throws CapabilityError(:depth_limit) pcall(folds_too_long)
+            @test_throws CapabilityError(:current_scope) pcall(folds_trap)
+            # the frames of what was folded count: `folds_at(n)` needs n + 1 + 10
+            for n in (980, 988, 989, 990, 998)
+                fits = n + 2 + 10 <= 1000 # (`==` is one, too, and `<=` in the last frame of `fact`)
+                @test (try pcall(folds_at, n) catch e; e end) === (fits ? 3628800 : CapabilityError(:depth_limit))
+            end
+            # a loop is compiled to its trap
+            @test_throws CapabilityError(:backedge) pcall(loops, 0)
+            @test typed(loops, Tuple{Int})[2] === Union{}
+            # a large frame is left to the interpreter
+            @test pcall(makes_huge, 1) === 1
+            # one `map` below another one, at other types: larger ones are refused
+            @test (try pcall(map_in_map, 1) catch e; e end) === (try (set_compile(0); pcall(map_in_map, 1)) catch e; e finally set_compile(1) end)
+        finally
+            set_compile(last)
+        end
+    end
+
+    @testset "the builtins of compiled code are not for programs" begin
+        for f in (Core._rc_apply, Core._rc_descend, Core._rc_new, Core._rc_trap)
+            for setting in (0, 1)
+                last = set_compile(setting)
+                @test (try pcall(f, :a, 1) catch e; e end) === CapabilityError(nameof(f))
+                @test (try pcall(x -> f(:a, x), 1) catch e; e end) === CapabilityError(nameof(f))
+                set_compile(last)
+            end
+            @test_throws ErrorException f(:a, 1)
+        end
+        # and its code cannot be called from outside
+        pcall(leaf, 1)
+        @test_throws "RCJulia mode" invoke(leaf, restricted_code(leaf, Tuple{Int}), 1)
+        # also if the compiler knows which code it is
+        code = restricted_code(calls_noinline, Tuple{Int})
+        invokes_code = @eval x -> invoke(calls_noinline, $code, x)
+        @test_throws "RCJulia mode" Base.invokelatest(invokes_code, 1)
+        @test Base.infer_return_type(invokes_code, Tuple{Int}) === Union{}
+        # nor does ordinary code use it
+        pcall(noinline_leaf, 1)
+        @test Base.invokelatest(noinline_leaf, 1) === 2
+        @test get(Base.Compiler.code_cache(NativeInterpreter()), Base.method_instance(noinline_leaf, Tuple{Int}), nothing) !==
+              restricted_code(noinline_leaf, Tuple{Int})
+    end
+
+    only_with_type(x, T) = x isa Int ? T : nothing
+    passes_type(x) = Base.compilerbarrier(:type, only_with_type)(x, Int)
+    varargs(xs...) = length(xs)
+    @testset "the cache in new worlds" begin
+        function count_restricted()
+            n = 0
+            for f in (only_with_type, varargs, not_inferred), m in methods(f), mi in Base.specializations(m)
+                ci = isdefined(mi, :cache) ? mi.cache : nothing
+                while ci !== nothing
+                    n += ci.owner === :rcjulia
+                    ci = isdefined(ci, :next) ? ci.next : nothing
+                end
+            end
+            return n
+        end
+        # code that was compiled for a more general signature, or that there cannot be, is found again
+        # after definitions that have nothing to do with it
+        @eval module NoInference
+            Base.Experimental.@compiler_options infer=no
+            not_inferred(x) = x + 1
+        end
+        not_inferred = @eval NoInference.not_inferred
+        run() = (Base.invokelatest(pcall, passes_type, 1), Base.invokelatest(pcall, varargs, 1, 2.0, :a), Base.invokelatest(pcall, not_inferred, 1))
+        @test run() === (Int, 3, 2)
+        n = count_restricted()
+        world = Base.get_world_counter()
+        for i in 1:20
+            @eval unrelated() = $i
+            @test run() === (Int, 3, 2)
+        end
+        @test count_restricted() == n
+        @eval only_with_type(x, T) = x isa Int ? (T, 1) : nothing
+        @eval varargs(xs...) = length(xs) + 1
+        @test run() === ((Int, 1), 4, 2)
+        @test Core._rcjulia_call(world, passes_type, 1) === Int
+        @test Core._rcjulia_call(world, varargs, 1, 2.0, :a) === 3
+    end
+
+    first_in_mode(x) = x * 3 + 1
+    @testset "ordinary code that is compiled after the mode ran it is not compiled again" begin
+        pcall(first_in_mode, 1)
+        @test (@timed Base.invokelatest(first_in_mode, 1)).recompile_time == 0
+    end
+
+    @testset "command line options that ordinary code obeys" begin
+        script = """
+            f(t, i) = @inbounds t[i]
+            g(a, b, c) = @fastmath (a + b) + c - a
+            pcall(f, args...) = Core._rcjulia_call(Base.get_world_counter(), f, args...)
+            print((try pcall(f, (1, 2), 3) catch e; e end) === BoundsError((1, 2), 3), pcall(g, 1e16, 1.0, -1e16) === ((1e16 + 1.0) - 1e16) - 1e16)
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --check-bounds=no --math-mode=fast -e $script`
+        @test read(cmd, String) == "truetrue"
+    end
 end
