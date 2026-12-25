@@ -771,7 +771,7 @@ function infer_exception_types(@nospecialize(f), @nospecialize(types=default_tt(
     matches === nothing && raise_match_failure(:infer_exception_types, tt)
     excts = Any[]
     for match in matches.matches
-        frame = invoke_interp_compiler(passed_interp, :typeinf_frame, interp, match::Core.MethodMatch, #=run_optimizer=#false)
+        frame = invoke_interp_compiler(passed_interp, :typeinf_frame, interp, match::Core.MethodMatch, #=run_optimizer=#true)
         if frame === nothing
             exct = Any
         else
@@ -845,7 +845,7 @@ function infer_exception_type(@nospecialize(f), @nospecialize(types=default_tt(f
         return _builtin_exception_type(passed_interp, interp, f, types)
     end
     tt = signature_type(f, types)
-    exct = invoke_interp_compiler(passed_interp, :_infer_exception_type, interp, tt, false)
+    exct = invoke_interp_compiler(passed_interp, :_infer_exception_type, interp, tt, #=run_optimizer=#true)
     exct === nothing && raise_match_failure(:infer_exception_type, tt)
     return exct
 end

@@ -302,6 +302,7 @@ include("ssair/EscapeAnalysis.jl")
 include("ssair/passes.jl")
 include("ssair/irinterp.jl")
 include("ssair/looptokens.jl")
+include("ssair/descent.jl")
 
 function ir_to_codeinf!(opt::OptimizationState{I}, frame::InferenceState{I}, edges::SimpleVector) where {I<:AbstractInterpreter}
     ir_to_codeinf!(opt, edges, compute_inlining_cost(frame.interp::I, frame.result, opt.optresult))
@@ -1105,6 +1106,7 @@ end
 
 function ipo_dataflow_analysis!(interp::AbstractInterpreter, opt::OptimizationState,
                                 ir::IRCode, result::InferenceResult)
+    forget_descent_exceptions!(ir, result)
     if !is_ipo_dataflow_analysis_profitable(result.ipo_effects)
         return false
     end
@@ -1184,6 +1186,12 @@ function run_passes_ipo_safe(
     @pass "CC: ADCE"      (ir, made_changes) = adce_pass!(ir, sv.inlining)
     if made_changes
         @pass "CC: COMPACT_3" ir = compact!(ir, true)
+    end
+    @zone "CC: DESCENT" made_changes = descent_elim_pass!(ir)
+    if made_changes
+        @pass "CC: COMPACT_4" ir = compact!(ir, true)
+        # The first time leaves a `nothing` for each statement that only the checks used
+        @pass "CC: COMPACT_5" ir = compact!(ir)
     end
     if is_asserts()
         @zone "CC: VERIFY_3" begin

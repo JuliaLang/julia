@@ -4,6 +4,7 @@ codegen
 compact
 contextual
 datastructures
+descent
 effects
 inference
 lattice

@@ -121,6 +121,7 @@ mutable struct InferenceResult
     #=== mutable fields ===#
     result                            # extended lattice element if inferred, nothing otherwise
     exc_result                        # like `result`, but for the thrown value
+    exc_besides_descent               # `exc_result` if no `Core.check_descent` of this function throws, `nothing` if it has none
     src                               # ::Union{CodeInfo, IRCode, OptimizationState} if inferred copy is available, nothing otherwise
     valid_worlds::WorldRange          # if inference and optimization is finished
     ipo_effects::Effects              # if inference is finished
@@ -133,11 +134,11 @@ mutable struct InferenceResult
     #=== uninitialized fields ===#
     ci::CodeInstance                  # CodeInstance that will contain the result in full
     function InferenceResult(mi::MethodInstance, argtypes::Vector{Any}, overridden_by_const::Union{Nothing,BitVector})
-        result = exc_result = src = nothing
+        result = exc_result = exc_besides_descent = src = nothing
         valid_worlds = WorldRange()
         ipo_effects = effects = Effects()
         analysis_results = NULL_ANALYSIS_RESULTS
-        return new(mi, argtypes, overridden_by_const, result, exc_result, src,
+        return new(mi, argtypes, overridden_by_const, result, exc_result, exc_besides_descent, src,
             valid_worlds, ipo_effects, effects, analysis_results, zero(UInt),
             false, nothing)
     end

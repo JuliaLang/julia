@@ -4763,17 +4763,39 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     end
 end
 
-function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct), frame::InferenceState)
+# What the current statement throws if no loop token ever does. A call into a frame of the cycle that is
+# being inferred throws what that frame does, see `forget_descent_exceptions!`.
+function exct_besides_descent(frame::InferenceState, @nospecialize(exct))
+    exct === Core.FuelError && is_private_token_stmt(frame) && return Bottom
+    call = frame.cycle_call
+    call === nothing && return exct
+    pc, callee_exct, callee_besides = call::Tuple{Int,Any,Any}
+    pc == frame.currpc && callee_exct === exct || return exct
+    info = frame.stmt_info[pc]
+    return isa(info, MethodMatchInfo) && info.fullmatch && length(info.edges) == 1 ? callee_besides : exct
+end
+
+function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct), frame::InferenceState,
+                               @nospecialize(besides=exct))
     𝕃ₚ = ipo_lattice(interp)
     handler = gethandler(frame)
     exct = widenslotwrapper(exct)
     if handler === nothing
+        changed = false
+        besides = widenslotwrapper(besides)
+        if !⊑(𝕃ₚ, besides, frame.exc_besides_descent)
+            frame.exc_besides_descent = tmerge(𝕃ₚ, frame.exc_besides_descent, besides)
+            changed = true
+        end
         if !⊑(𝕃ₚ, exct, frame.exc_bestguess)
             frame.exc_bestguess = tmerge(𝕃ₚ, frame.exc_bestguess, exct)
+            changed = true
+        end
+        if changed
             update_cycle_worklists!(frame) do caller::InferenceState, caller_pc::Int
                 caller_handler = gethandler(caller, caller_pc)
                 caller_exct = caller_handler === nothing ?
-                    caller.exc_bestguess : caller_handler.exct
+                    caller.exc_besides_descent : caller_handler.exct
                 return caller_exct !== Any
             end
         end
@@ -4921,7 +4943,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                                 jumpeffects = usefuel_effects
                             end
                         end
-                        update_exc_bestguess!(interp, jumpexct, frame)
+                        update_exc_bestguess!(interp, jumpexct, frame, exct_besides_descent(frame, jumpexct))
                         propagate_to_error_handler!(interp, 𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, jumpeffects)
                     end
@@ -5029,6 +5051,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
             # Process non control-flow statements
             @assert isempty(frame.tasks)
             sstate = StatementState(currstate, currsaw_latestworld)
+            frame.cycle_call = nothing
             result = abstract_eval_basic_statement(interp, stmt, sstate, frame)
             if result isa Future{RTEffects}
                 return CurrentState(result, currstate, slot_aliases, currsaw_latestworld, bbstart, bbend)
@@ -5039,7 +5062,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
             effects === nothing || merge_override_effects!(interp, effects, frame)
             if !has_curr_ssaflag(frame, IR_FLAG_NOTHROW)
                 if exct !== Union{}
-                    update_exc_bestguess!(interp, exct, frame)
+                    update_exc_bestguess!(interp, exct, frame, exct_besides_descent(frame, exct))
                     # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
                     # to be correct, but allow the exct to be an over-approximation.
                 end

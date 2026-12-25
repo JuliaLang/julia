@@ -454,6 +454,7 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
         caller.time_self_ns += (time_now - time_before)
         time_before = time_now
     end
+    besides_descent = take_descent_exceptions!(frames, cycleid)
     time_caches = 0.0 # the total and adjusted time of every entry in the cycle are the same
     time_paused = UInt64(0)
     for frameid = cycleid:length(frames)
@@ -472,6 +473,7 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
         caller.time_paused = UInt64(0)
         caller.time_caches = 0.0
     end
+    forget_descent_exceptions!(frames, cycleid, besides_descent)
     # Calls to an already in-progress SCC member consume its current facts
     # immediately and record only a cycle backedge. Usually the member's published
     # CI later certifies those facts. If any member will not publish its exact CI
@@ -856,6 +858,9 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
     result.result = bestguess
     ipo_effects = result.ipo_effects = me.ipo_effects = adjust_effects(me)
     result.exc_result = me.exc_bestguess = refine_exception_type(me.exc_bestguess, ipo_effects)
+    if !ipo_effects.nothrow && me.exc_besides_descent !== me.exc_bestguess && !isa(me.exc_besides_descent, LimitedAccuracy)
+        result.exc_besides_descent = me.exc_besides_descent
+    end
     src = me.src
     src.rettype = widenconst_split(ignorelimited(bestguess))
     src.ssaflags = me.ssaflags
@@ -1527,7 +1532,11 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
             update_valid_age!(caller, get_inference_world(interp), proof_worlds(edge))
         end
         bestguess = frame.bestguess
-        exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
+        # The optimizer may have shown that the loops of the callee never throw, see `forget_descent_exceptions!`
+        exc_bestguess = refine_exception_type(isinferred ? result.exc_result : frame.exc_bestguess, effects)
+        if !isinferred && caller isa InferenceState
+            caller.cycle_call = (caller.currpc, exc_bestguess, frame.exc_besides_descent)
+        end
         # Propagate newly inferred source to the inliner, allowing efficient inlining
         # without deserialization.
         # A missing target here is deliberate; preserve the cycle/limiting decision made
@@ -1634,6 +1643,9 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
     effects = effects_for_cycle(frame, method)
     bestguess = frame.bestguess
     exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
+    if caller isa InferenceState
+        caller.cycle_call = (caller.currpc, exc_bestguess, frame.exc_besides_descent)
+    end
     add_cycle_backedge!(caller, frame)
     result = frame.result
     edge = get(code_cache(interp), result.linfo, nothing)
