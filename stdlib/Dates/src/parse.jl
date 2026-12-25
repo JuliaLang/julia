@@ -365,10 +365,12 @@ number of components may be less than the total number of `DatePart` directives.
         @assert val !== nothing
         values, pos, num_parsed = val
         types = $(Expr(:tuple, tokens...))
-        result = Vector{Any}(undef, num_parsed)
+        result = Vector{Any}(undef, 0)
+        sizehint!(result, num_parsed)
         for (i, typ) in enumerate(types)
             i > num_parsed && break
-            result[i] = typ(values[i])  # Constructing types takes most of the time
+            typ === DayOfWeekToken && continue
+            push!(result, typ(values[i]))  # Constructing types takes most of the time
         end
         return result
     end

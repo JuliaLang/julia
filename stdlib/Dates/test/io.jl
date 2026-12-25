@@ -68,6 +68,14 @@ end
     ]
     @test Dates.parse_components(str, df) == parsed
     @test_throws ArgumentError Dates.parse(DateTime, str, df)
+
+    # DayOfWeekToken ('e' / 'E') has no Period constructor (issue #65947)
+    @test Dates.parse_components("Mon", DateFormat("e")) == Any[]
+    @test Dates.parse_components("Monday", DateFormat("E")) == Any[]
+    @test Dates.parse_components("Mon, 2020-01-06", DateFormat("e, y-m-d")) == Any[
+        Dates.Year(2020), Dates.Month(1), Dates.Day(6)
+    ]
+    @test_throws ArgumentError Dates.parse_components("NotADay", DateFormat("e"))
 end
 
 @testset "DateFormat printing" begin
