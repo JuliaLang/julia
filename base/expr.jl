@@ -178,7 +178,7 @@ function ==(x::DebugInfo, y::DebugInfo)
 end
 
 """
-    macroexpand(m::Module, x; recursive=true, legacyscope=true)
+    macroexpand(m::Module, x; recursive=true, legacyscope=false)
 
 Take the expression `x` and return an equivalent expression with all macros removed (expanded)
 for executing in module `m`.
@@ -206,7 +206,7 @@ julia> macroexpand(M, :(@m2()), recursive=false)
 !!! compat "Julia 1.13"
     The `legacyscope` keyword argument requires at least Julia 1.13.
 """
-function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
+function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
     ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, false, legacyscope)
 end
 
@@ -277,10 +277,10 @@ With `macroexpand` the expression expands in the module given as the first argum
     The two-argument form requires at least Julia 1.11.
 """
 macro macroexpand(code)
-    return :(macroexpand($__module__, $(QuoteNode(code)); recursive=true, legacyscope=true))
+    return :(macroexpand($__module__, $(QuoteNode(code)); recursive=true))
 end
 macro macroexpand(mod, code)
-    return :(macroexpand($(esc(mod)), $(QuoteNode(code)); recursive=true, legacyscope=true))
+    return :(macroexpand($(esc(mod)), $(QuoteNode(code)); recursive=true))
 end
 
 """
@@ -289,10 +289,10 @@ end
 Non recursive version of [`@macroexpand`](@ref).
 """
 macro macroexpand1(code)
-    return :(macroexpand($__module__, $(QuoteNode(code)); recursive=false, legacyscope=true))
+    return :(macroexpand($__module__, $(QuoteNode(code)); recursive=false))
 end
 macro macroexpand1(mod, code)
-    return :(macroexpand($(esc(mod)), $(QuoteNode(code)); recursive=false, legacyscope=true))
+    return :(macroexpand($(esc(mod)), $(QuoteNode(code)); recursive=false))
 end
 
 ## misc syntax ##
