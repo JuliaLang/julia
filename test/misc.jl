@@ -1257,6 +1257,16 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test @invoke(f(1::Any, ()...)) === ((), 0)
         @test @invoke(f(1::Any, (2, 3)...)) === ((2, 3), 0)
         @test @invoke(f(1::Any, [2, 3]...; kw = 1)) === ((2, 3), 1)
+        @test @invoke(f(1::Any, Dict(:a => 1)...)) === ((:a => 1,), 0)
+        @test @invoke(f(1::Any, Set([2])...)) === ((2,), 0)
+
+        # arguments are evaluated only once (issue #65709)
+        xs = [:a, :b]
+        @test @invoke(f(pop!(xs))) === ((), 0)
+        @test xs == [:a]
+        ys = [[30, 40], [50, 60]]
+        @test @invoke(f(1::Any, pop!(ys)...)) === ((50, 60), 0)
+        @test ys == [[30, 40]]
     end
 
     # additional syntax test
