@@ -1971,3 +1971,27 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
         @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
     end
 end
+
+# A variable whose only use behind a `try` is in an assignment to itself, in code that is not inferred
+let ci = copy(only(code_lowered(x -> x, (Any,))))
+    var, call = Core.SlotNumber(3), (f, args...) -> Expr(:call, GlobalRef(Core.Intrinsics, f), args...)
+    ci.slotnames, ci.slotflags = Symbol[:self, :x, :y], UInt8[0, 0, 0]
+    ci.code = Any[
+        Expr(:(=), var, 1),
+        Core.EnterNode(6),
+        Expr(:(=), var, call(:add_int, var, 1)),
+        Expr(:(=), var, Expr(:call, GlobalRef(Base, :error), var)),
+        Expr(:leave, Core.SSAValue(2)),
+        Expr(:pop_exception, Core.SSAValue(2)),
+        Expr(:(=), var, call(:add_int, var, 1)),
+        var,
+        Core.ReturnNode(Core.SSAValue(8))]
+    ci.ssavaluetypes = length(ci.code)
+    ci.ssaflags = zeros(UInt32, length(ci.code))
+    ci.debuginfo = Core.DebugInfo(:none)
+    m = Module()
+    Core.eval(m, :(Base.Experimental.@compiler_options infer=no))
+    f = Core.eval(m, Expr(:toplevel, Expr(:function, :(f(x)), Expr(:block,
+        Expr(:meta, :generated, Returns(ci)), Expr(:meta, :generated_only))), :f))
+    @test Base.invokelatest(f, 1) == 3
+end

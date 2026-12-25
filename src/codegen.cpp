@@ -3822,14 +3822,10 @@ static void mark_volatile_vars(jl_array_t *stmts, SmallVectorImpl<jl_varinfo_t> 
         if (bbstarts.count(j + 1))
             assigned_in_block.reset();
         jl_value_t *stmt = jl_array_ptr_ref(stmts, j);
-        if (jl_is_expr(stmt)) {
-            jl_expr_t *e = (jl_expr_t*)stmt;
-            if (e->head == jl_assign_sym) {
-                jl_value_t *l = jl_exprarg(e, 0);
-                if (jl_is_slotnumber(l)) {
-                    assigned_in_block.set(jl_slot_number(l)-1);
-                }
-            }
+        jl_value_t *assigned = NULL;
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_assign_sym && jl_is_slotnumber(jl_exprarg(stmt, 0))) {
+            assigned = jl_exprarg(stmt, 0);
+            stmt = jl_exprarg(stmt, 1); // this can use the same slot
         }
         for (int slot = 0; slot < (int)slots.size(); slot++) {
             if (!assigned_in_block.test(slot) && local_var_occurs(stmt, slot)) {
@@ -3837,6 +3833,8 @@ static void mark_volatile_vars(jl_array_t *stmts, SmallVectorImpl<jl_varinfo_t> 
                 vi.isVolatile = true;
             }
         }
+        if (assigned)
+            assigned_in_block.set(jl_slot_number(assigned)-1);
     }
 }
 
