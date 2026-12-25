@@ -2899,6 +2899,26 @@ precompile_test_harness("Binding Unique") do load_path
     end
 end
 
+# A package image refers to a binding of another image without its value, so code in the
+# image compiled while that global was assigned must still check it (#65788).
+precompile_test_harness("Global of another image assigned during precompilation") do load_path
+    write(joinpath(load_path, "SlotOwner.jl"), "module SlotOwner; global g::Int; end")
+    write(joinpath(load_path, "SlotAssigner.jl"),
+        """
+        module SlotAssigner
+            import SlotOwner
+            SlotOwner.g = 1
+            f() = SlotOwner.g
+            precompile(f, ())
+        end
+        """)
+    @eval using SlotAssigner
+    invokelatest() do
+        @test !isdefinedglobal(SlotAssigner.SlotOwner, :g)
+        @test_throws UndefVarError SlotAssigner.f()
+    end
+end
+
 # A WeakRef from a package image must be cleared once its value is dead
 precompile_test_harness("Image WeakRef") do load_path
     write(joinpath(load_path, "ImageWeakRef.jl"),

@@ -4268,8 +4268,9 @@ function abstract_eval_partition_load(binding::Core.Binding, partition::Core.Bin
         exct = Union{}
         effects = Effects(generic_getglobal_effects; nothrow=true)
     else
-        # We do not assume in general that assigned global bindings remain assigned.
-        # The existence of pkgimages allows them to revert in practice.
+        # An assigned global is not assumed to stay assigned (#65788): a package image refers to
+        # another image's binding by name only, a future image may save bindings as they were
+        # before `__init__` ran, and JIT code is meant to be shareable with image code.
         exct = UndefVarError
     end
     return RTEffects(rt, exct, effects)
