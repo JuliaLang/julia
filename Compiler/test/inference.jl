@@ -7410,6 +7410,18 @@ function nt_splat_partial(x::Int)
 end
 @test @inferred(nt_splat_partial(42)) == Val{2}()
 
+# `div(x, 0)` always throws, so irinterp deletes the loop's back edge. The φ-node of `n` must lose its
+# value for this edge, although the φ-node of `x` before it is already replaced by the constant 3.
+Base.@assume_effects :foldable function irinterp_loop_throws(x, n, d)
+    while n < 100
+        n += div(x, d)
+        x = 3
+    end
+    return n
+end
+irinterp_loop_throws(n, verbose) = (verbose && println(n); irinterp_loop_throws(3, n, 0))
+@test map(n -> 2irinterp_loop_throws(n, false), [200]) == [400]
+
 # Test that irinterp refines based on discovered errors
 Base.@assume_effects :foldable Base.@constprop :aggressive function kill_error_edge(b1, b2, xs, x)
     y = b1 ? "julia" : xs[]
