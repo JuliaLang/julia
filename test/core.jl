@@ -9794,6 +9794,52 @@ let v = Vector{Type{Union{}}}()
     @test u[1] === 3 && u[2] === Union{}
 end
 
+# Reading and updating `Type{Union{}}` elements, fields and union members, in compiled code
+# and through the runtime builtins. This needs a new process, since `Memory{Type{Union{}}}`
+# is the same object as `Memory{typeof(Union{})}` if that one was instantiated first.
+let script = """
+    mutable struct BottomFields
+        @atomic a::Type{Union{}}
+        b::Type{Union{}}
+        u::Union{Type{Union{}},Int32}
+        g::Union{Type{Union{}},Nothing}
+    end
+    second(_, x) = x
+    function update_all(r, x, order)
+        return (Core.memoryrefget(r, order, true),
+                Core.memoryrefset!(r, x, order, true),
+                Core.memoryrefswap!(r, x, order, true),
+                Core.memoryrefmodify!(r, second, x, order, true)...,
+                Core.memoryrefreplace!(r, x, x, order, order, true).old)
+    end
+    function update_all(s, name, x, order)
+        return (setfield!(s, name, x, order),
+                swapfield!(s, name, x, order),
+                modifyfield!(s, name, second, x, order)...,
+                replacefield!(s, name, x, x, order, order).old)
+    end
+    function check(m, am, um, gm, s, t)
+        x, i, n, sc = Union{}, Int32(1), nothing, :sequentially_consistent
+        return update_all(memoryref(m), x, :not_atomic) === (x, x, x, x, x, x) &&
+            update_all(Core.memoryrefnew(am), x, sc) === (x, x, x, x, x, x) &&
+            update_all(memoryref(um), i, :not_atomic) === (x, i, i, i, i, i) &&
+            update_all(memoryref(gm), n, :not_atomic) === (x, n, n, n, n, n) &&
+            update_all(s, :a, x, sc) === (x, x, x, x, x) &&
+            update_all(s, :b, x, :not_atomic) === (x, x, x, x, x) &&
+            s.u === t.u && s.g === t.g && typeof(s.u) === typeof(s.g) === typeof(x) &&
+            update_all(s, :u, i, :not_atomic) === (i, i, i, i, i) && s.u !== t.u
+    end
+    exit(check(Memory{Type{Union{}}}(undef, 1), AtomicMemory{Type{Union{}}}(undef, 1),
+               fill!(Memory{Union{Type{Union{}},Int32}}(undef, 1), Union{}),
+               fill!(Memory{Union{Type{Union{}},Nothing}}(undef, 1), Union{}),
+               BottomFields(Union{}, Union{}, Union{}, Union{}),
+               BottomFields(Union{}, Union{}, Union{}, Union{})) ? 0 : 1)
+    """
+    for compile in ("yes", "min")
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no --compile=$compile -e $script`; stderr))
+    end
+end
+
 # Pinned static-parameter uncertainty markers (`==`-only bindings) must be
 # defined and read as their `==`-representative in every runtime consumer
 # (compiled sparam loads, the inlined `_compute_sparams` path, generated

@@ -1219,7 +1219,8 @@ static bool for_each_uniontype_small(
         return allunbox;
     }
     else if (is_typeofbottom_typealias(ty)) {
-        f(++counter, jl_typeofbottom_type); // treat Tuple{union{}} as identical to typeof(Union{})
+        f(++counter, jl_typeofbottom_type); // treat Type{Union{}} as identical to typeof(Union{})
+        return true;
     }
     else if (!deserves_unionbox(ty)) {
         f(++counter, (jl_datatype_t*)ty);
