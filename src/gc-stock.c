@@ -3702,7 +3702,8 @@ static void _report_gc_finished(uint64_t pause, uint64_t freed, int full, int re
 }
 
 // Only one thread should be running in this function
-static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTSAFEPOINT
+// `request_time` is when the collection was asked for, before the other threads were stopped.
+static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection, uint64_t request_time) JL_NOTSAFEPOINT
 {
     consume_thread_gc_counts();
 
@@ -3713,7 +3714,14 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
 
     uint64_t gc_start_time = jl_hrtime();
-    uint64_t mutator_time = gc_end_time == 0 ? old_mut_time : gc_start_time - gc_end_time;
+    // The mutators ran until the collection was requested; stopping them is part of its cost.
+    // Both stay 0 if the request is older than the end of the last collection (a recollection).
+    uint64_t mutator_time = 0;
+    uint64_t stop_time = 0;
+    if (request_time >= gc_end_time) {
+        mutator_time = gc_end_time == 0 ? old_mut_time : request_time - gc_end_time;
+        stop_time = gc_start_time - request_time;
+    }
     uint64_t before_free_heap_size = jl_atomic_load_relaxed(&gc_heap_stats.heap_size);
     uint64_t start_mark_time = jl_hrtime();
     int64_t perm_scanned_before_mark = perm_scanned_bytes;
@@ -3924,6 +3932,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     gc_end_time = jl_hrtime();
     uint64_t pause = gc_end_time - gc_start_time;
     uint64_t sweep_time = gc_end_time - start_sweep_time;
+    uint64_t collect_time = stop_time + pause - sweep_time;
     gc_num.total_sweep_time += sweep_time;
     gc_num.sweep_time = sweep_time;
     if (sweep_full) {
@@ -3948,19 +3957,24 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         double alloc_smooth_factor = 0.95;
         double collect_smooth_factor = 0.5;
         double tuning_factor = 2e4;
-        uint64_t alloc_mem = jl_gc_smooth(old_alloc_diff, alloc_diff, alloc_smooth_factor);
-        uint64_t alloc_time = jl_gc_smooth(old_mut_time, mutator_time, alloc_smooth_factor); // TODO: subtract estimated finalizer time?
+        uint64_t alloc_mem = old_alloc_diff;
+        uint64_t alloc_time = old_mut_time;
+        // without mutator time there is no sample of the allocation rate or of thrashing
+        if (mutator_time != 0) {
+            alloc_mem = jl_gc_smooth(old_alloc_diff, alloc_diff, alloc_smooth_factor);
+            alloc_time = jl_gc_smooth(old_mut_time, mutator_time, alloc_smooth_factor); // TODO: subtract estimated finalizer time?
+            // thrashing estimator: if GC time more than 50% of the runtime
+            if (pause > mutator_time + stop_time && thrash_counter <= 4)
+                thrash_counter += 1;
+            else if (thrash_counter > 0)
+                thrash_counter -= 1;
+        }
         uint64_t gc_mem = jl_gc_smooth(old_freed_diff, freed_diff, collect_smooth_factor);
-        uint64_t gc_time = jl_gc_smooth(old_pause_time, pause - sweep_time, collect_smooth_factor);
+        uint64_t gc_time = jl_gc_smooth(old_pause_time, collect_time, collect_smooth_factor);
         old_alloc_diff = alloc_mem;
         old_mut_time = alloc_time;
         old_freed_diff = gc_mem;
         old_pause_time = gc_time;
-        // thrashing estimator: if GC time more than 50% of the runtime
-        if (pause > mutator_time && thrash_counter <= 4)
-            thrash_counter += 1;
-        else if (thrash_counter > 0)
-            thrash_counter -= 1;
         if (alloc_mem != 0 && alloc_time != 0 && gc_mem != 0 && gc_time != 0) {
             double alloc_rate = (double)alloc_mem/alloc_time;
             double gc_rate = (double)gc_mem/gc_time;
@@ -4172,7 +4186,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             old_alloc_diff, alloc_diff,
             old_mut_time, mutator_time,
             old_freed_diff, freed_diff,
-            old_pause_time, pause - sweep_time,
+            old_pause_time, collect_time,
             thrash_counter, reason,
             heap_size, target_heap);
     }
@@ -4299,9 +4313,9 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
 
     if (!jl_atomic_load_acquire(&jl_gc_disable_counter)) {
         JL_LOCK_NOGC(&finalizers_lock); // all the other threads are stopped, so this does not make sense, right? otherwise, failing that, this seems like plausibly a deadlock
-        if (_jl_gc_collect(ptls, collection)) {
+        if (_jl_gc_collect(ptls, collection, t0)) {
             // recollect
-            int ret = _jl_gc_collect(ptls, JL_GC_AUTO);
+            int ret = _jl_gc_collect(ptls, JL_GC_AUTO, t0);
             (void)ret;
             assert(!ret);
         }
