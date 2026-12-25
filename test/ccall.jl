@@ -1110,6 +1110,50 @@ let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
 end
 
+# issue #65903: `@cfunction` must root `Ref` arguments across safepoints, since `@ccall` only
+# roots the `RefValue` passed for a `Ref{Box}` argument, and the callee may overwrite its contents
+mutable struct Box65903{T}; x::Int; end
+const holder65903 = Ref{Box65903{Int}}()
+const weak65903 = Ref{WeakRef}()
+@noinline function cb65903(b::Box65903{T}) where T
+    holder65903[] = Box65903{T}(-1)
+    GC.gc(true)
+    weak65903[].value === nothing && return :collected
+    return b.x
+end
+@noinline function init_box65903()
+    b = Box65903{Int}(42)
+    holder65903[] = b
+    weak65903[] = WeakRef(b)
+    return nothing
+end
+@noinline function run_cptr65903(cptr::Ptr{Cvoid})
+    init_box65903()
+    return @ccall $cptr(holder65903::Ref{Box65903{Int}})::Any
+end
+@noinline make_cptr65903_static() = @cfunction(cb65903, Any, (Ref{Box65903{Int}},))
+@test run_cptr65903(make_cptr65903_static()) === 42
+if cfunction_closure
+    # Unbound `S` forces an unspecialized single-block wrapper.
+    @noinline make_cptr65903_mut(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} =
+        @cfunction(cb65903, Any, (Ref{Box65903{T}},))
+    @test run_cptr65903(make_cptr65903_mut(nothing, Int)) === 42
+
+    # Dynamic `Ref{T}` path (`isboxed` branch in `gen_cfun_wrapper`).
+    @noinline make_cptr65903_dyn(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} =
+        @cfunction(cb65903, Any, (Ref{T},))
+    @test run_cptr65903(make_cptr65903_dyn(nothing, Box65903{Int})) === 42
+    let ir = sprint(io -> code_llvm(io, make_cptr65903_dyn, (Nothing, Type{Box65903{Int}});
+                                    raw=true, optimize=false, dump_module=true, debuginfo=:none))
+        wrapper = match(r"define [^\n]*@\"?jlcapi_cb65903_\d+\"?\([^\n]*\n.*?\n\}"s, ir)
+        @test wrapper !== nothing
+        isboxed = match(r"^isboxed:.*?\n\s*br\b[^\n]*"ms, wrapper.match)
+        @test isboxed !== nothing
+        @test occursin("@julia.pointer_to_objref(", isboxed.match)
+        @test !occursin("addrspacecast", isboxed.match)
+    end
+end
+
 # issue 17219
 function ccall_reassigned_ptr(ptr::Ptr{Cvoid})
     ptr = Libdl.dlsym(Libdl.dlopen(libccalltest), "test_echo_p")
