@@ -943,6 +943,13 @@ int jl_valid_type_param(jl_value_t *v);
 void JL_NORETURN jl_method_error(jl_value_t *F, jl_value_t **args, size_t na, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_exceptionf(jl_datatype_t *exception_type, const char *fmt, ...) JL_CANSAFEPOINT;
 
+// The number of bits that the intrinsics use of a value of the primitive type `t`. A `Bool` has only one, as in
+// codegen (see `bitstype_to_llvm`), although it is declared with 8.
+STATIC_INLINE uint32_t jl_intrinsic_nbits(jl_datatype_t *t) JL_NOTSAFEPOINT
+{
+    return t == jl_bool_type ? 1 : jl_datatype_nbits(t);
+}
+
 // RCJulia — restricted-capability evaluation mode (`Core._rcjulia_call`) ----
 
 // An interpreter frame executing under RCJulia mode. Nodes live on the

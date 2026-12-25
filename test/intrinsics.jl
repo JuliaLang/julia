@@ -1204,3 +1204,34 @@ primitive type UIntN256 <: Unsigned 256 end
         end
     end
 end
+
+@testset "a Bool is one bit for the runtime functions, as in compiled code" begin
+    outcome(f, args...) = try Base.invokelatest(f, args...) catch e; e end
+    # `Base.invokelatest(intrinsic, args...)` calls the runtime function
+    function agree(op, args...)
+        T = args[1] isa Type ? args[1] : nothing
+        f = T === nothing ? @eval((args...) -> Core.Intrinsics.$op(args...)) : @eval((_, x) -> Core.Intrinsics.$op($T, x))
+        @test (op, args, outcome(getglobal(Core.Intrinsics, op), args...)) === (op, args, outcome(f, args...))
+    end
+    for a in (false, true)
+        for op in (:not_int, :neg_int, :ctpop_int, :ctlz_int, :cttz_int)
+            agree(op, a)
+        end
+        for op in (:add_int, :sub_int, :mul_int, :and_int, :or_int, :xor_int, :shl_int, :lshr_int, :ashr_int, :eq_int, :ne_int,
+                   :slt_int, :ult_int, :sle_int, :ule_int, :flipsign_int, :checked_sadd_int, :checked_uadd_int,
+                   :checked_ssub_int, :checked_usub_int, :checked_smul_int, :checked_umul_int, :checked_sdiv_int,
+                   :checked_udiv_int, :checked_srem_int, :checked_urem_int), b in (false, true)
+            agree(op, a, b)
+        end
+        for op in (:sext_int, :zext_int), T in (Int8, Int64, UInt128)
+            agree(op, T, a)
+        end
+        agree(:sitofp, Float64, a)
+        agree(:uitofp, Float32, a)
+        agree(:shl_int, 5, a)
+        agree(:ashr_int, a, 0x02)
+    end
+    for x in (0x02, 0xff, 2^40, 2^40 + 1)
+        agree(:trunc_int, Bool, x)
+    end
+end
