@@ -1997,29 +1997,35 @@ end
 end
 
 @testset "cancelled flush requeues unwritten bytes" begin
-    p = linked_pipe()
-    try
-        Base.buffer_writes(p.in, 64)
-        # a big direct write fills the OS pipe buffer and parks, so the
-        # flush below queues behind it and cannot complete
-        big = zeros(UInt8, BIG_WRITE)
-        tw, srcw = cancellable(() -> write(p.in, big))
-        @test timedwait(() -> parked_on(tw, p.in), 10.0) == :ok
-        data = UInt8['a', 'b', 'c', 'd']
-        write(p.in, data) # lands in the send buffer
-        @test bytesavailable(p.in.sendbuf) == 4
-        srcf = CancellationTokenSource()
-        tf = @async flush(p.in; cancel=CancellationToken(srcf))
-        @test timedwait(() -> parked_on(tf, p.in), 10.0) == :ok
-        cancel!(srcf)
-        # flush throws, but must not discard the bytes: the unwritten tail
-        # is back in the send buffer for a later flush to retry
-        expect_cancelled(tf)
-        @test bytesavailable(p.in.sendbuf) == 4
-        cancel!(srcw)
-        @test_throws TaskFailedException wait(tw)
-    finally
-        close(p)
+    @testset "$(use_default ? "default" : "explicit") token" for use_default in (false, true)
+        p = linked_pipe()
+        try
+            Base.buffer_writes(p.in, 64)
+            # a big direct write fills the OS pipe buffer and parks, so the
+            # flush below queues behind it and cannot complete
+            big = zeros(UInt8, BIG_WRITE)
+            tw, srcw = cancellable(() -> write(p.in, big))
+            @test timedwait(() -> parked_on(tw, p.in), 10.0) == :ok
+            data = UInt8['a', 'b', 'c', 'd']
+            write(p.in, data) # lands in the send buffer
+            @test bytesavailable(p.in.sendbuf) == 4
+            if use_default
+                tf, srcf = cancellable(() -> flush(p.in))
+            else
+                srcf = CancellationTokenSource()
+                tf = @async flush(p.in; cancel=CancellationToken(srcf))
+            end
+            @test timedwait(() -> parked_on(tf, p.in), 10.0) == :ok
+            cancel!(srcf)
+            # flush throws, but must not discard the bytes: the unwritten tail
+            # is back in the send buffer for a later flush to retry
+            expect_cancelled(tf)
+            @test bytesavailable(p.in.sendbuf) == 4
+            cancel!(srcw)
+            @test_throws TaskFailedException wait(tw)
+        finally
+            close(p)
+        end
     end
 end
 
