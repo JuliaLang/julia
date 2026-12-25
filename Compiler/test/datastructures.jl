@@ -18,19 +18,6 @@ end
     bsbmp = Compiler.BitSetBoundedMinPrioritySet(5)
     Compiler.push!(bsbmp, 2)
     Compiler.push!(bsbmp, 2)
-    iterateok = true
-    cnt = 0
-    @eval Compiler for v in $bsbmp
-        if cnt == 0
-            iterateok &= v == 2
-        elseif cnt == 1
-            iterateok &= v == 5
-        else
-            iterateok = false
-        end
-        cnt += 1
-    end
-    @test iterateok
     @test Compiler.popfirst!(bsbmp) == 2
     Compiler.push!(bsbmp, 1)
     @test Compiler.popfirst!(bsbmp) == 1

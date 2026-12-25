@@ -726,7 +726,7 @@ end
 mutable struct PostOptAnalysisState
     const result::InferenceResult
     const ir::IRCode
-    const inconsistent::BitSetBoundedMinPrioritySet
+    const inconsistent::BitSet
     const tpdum::TwoPhaseDefUseMap
     const lazypostdomtree::LazyPostDomtree
     const lazyagdomtree::LazyAugmentedDomtree
@@ -739,11 +739,10 @@ mutable struct PostOptAnalysisState
     any_conditional_ub::Bool
     nortcall::Bool
     function PostOptAnalysisState(result::InferenceResult, ir::IRCode)
-        inconsistent = BitSetBoundedMinPrioritySet(length(ir.stmts))
         tpdum = TwoPhaseDefUseMap(length(ir.stmts))
         lazypostdomtree = LazyPostDomtree(ir)
         lazyagdomtree = LazyAugmentedDomtree(ir)
-        return new(result, ir, inconsistent, tpdum, lazypostdomtree, lazyagdomtree, Int[],
+        return new(result, ir, BitSet(), tpdum, lazypostdomtree, lazyagdomtree, Int[],
                    true, true, nothing, true, true, false, true)
     end
 end
