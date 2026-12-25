@@ -3343,3 +3343,17 @@ end
         @test !occursin("WARNING", String(take!(err)))
     end
 end
+
+# `require_stdlib` loads in a fixed world, like `require`, so that a method that invalidates
+# the loading code does not invalidate its callers
+@testset "a package's `>` method does not invalidate a caller of `require_stdlib`" begin
+    script = """
+        load() = Base.require_stdlib(Base.PkgId(Base.UUID("de0858da-6303-5e67-8744-51eddeeeb8d7"), "Printf"))
+        precompile(load, ())
+        ci = Base.method_instance(load, ()).cache
+        struct NotANumber <: Real end
+        Base.:(>)(::NotANumber, ::Real) = false
+        print(ci.max_world == typemax(UInt), " ", load() isa Module)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
+end

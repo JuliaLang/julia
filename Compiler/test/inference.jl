@@ -3521,6 +3521,8 @@ let 𝕃ᵢ = Compiler.InferenceLattice(Compiler.MustAliasesLattice(Compiler.Bas
     @test isa_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Int), Type{Bool}) === Const(false)
     @test ifelse_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Bool), Int, Int) === Int
     @test ifelse_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Int), Int, Int) === Union{}
+    @test Compiler.getfield_nothrow(𝕃ᵢ, MustAlias(2, 0, AliasableField{Any}, 1, Core.TypeEgal{Union{Int,Float64}}),
+                                    Const(:a), true)
 
     # `tmeet` with a type narrows the field type and keeps the alias, or gives `Union{}` if
     # they are disjoint, or just the field type if it is already constant
@@ -6213,6 +6215,69 @@ let x = Tuple{Int,Any}[
     @test map(x->x[1] == 0 ? 0 : Compiler.get_enter_idx(handlers[x[1]]), handler_at) == first.(x)
 end
 
+# Every way to get to a statement has to lead to the same handler and exception
+for code in Vector{Any}[
+        # by a goto that leaves the `try` without a :leave
+        [EnterNode(3), Core.GotoNode(1), Core.ReturnNode(1)],
+        # by a gotoifnot that leaves the `catch` block without a :pop_exception
+        [EnterNode(4), Expr(:leave, Core.SSAValue(1)), Core.ReturnNode(1),
+         Core.GotoIfNot(Core.SlotNumber(2), 3), Core.ReturnNode(1)],
+        # into a catch block, and into a try block
+        [Core.GotoIfNot(Core.SlotNumber(2), 4), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+        [Core.GotoIfNot(Core.SlotNumber(2), 3), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+    ]
+    @test_throws "unbalanced try/catch" Compiler.compute_trycatch(code)
+end
+
+# A block can end with a call that throws, without any successors. Block 2 doesn't lead to the
+# `:leave` that follows it.
+let ir = make_ircode(Any[
+        #= 1=# Core.GotoIfNot(Core.Argument(2), 5),
+        #= 2=# Expr(:call, GlobalRef(Core, :throw), 1),
+        #= 3=# Expr(:leave, Core.SSAValue(5)),
+        #= 4=# Core.ReturnNode(1),
+        #= 5=# EnterNode(7),
+        #= 6=# Core.GotoNode(3),
+        #= 7=# Expr(:pop_exception, Core.SSAValue(5)),
+        #= 8=# Core.ReturnNode(2)
+    ]; verify=false)
+    ir.stmts[2][:type] = Union{}
+    Compiler.kill_edge!(ir.cfg.blocks, 2, 3)
+    Compiler.verify_ir(ir)
+    (;handler_at) = Compiler.compute_trycatch(ir)
+    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 1), (0, 0)]
+end
+
+# With `@goto`, the code of a `try` can precede the code that leads to its `:enter`. The outer
+# `catch` block has to see what is assigned after the inner `try`.
+function assign_after_nested_try(stop)
+    x = 1
+    try
+        @goto check
+        @label work
+        try; yield(); catch; end
+        x = "new"
+        error()
+        @label check
+        yield()
+        stop && return nothing
+        @goto work
+    catch
+        return x
+    end
+end
+@test Base.infer_return_type(assign_after_nested_try, (Bool,)) === Union{Nothing,Int,String}
+@test assign_after_nested_try(false) == "new"
+# a `try` in dead code
+@test Base.infer_return_type((Int,)) do x
+    try
+        return x
+        try; yield(); finally; yield(); end
+    catch
+        return 0
+    end
+end === Int
+
 @test only(Base.return_types((Bool,)) do y
         x = 1
         try
@@ -8530,6 +8595,53 @@ A58257.get!      # Creates binding partition in A, N+1:∞
 A58257.B58257.get!    # Creates binding partition in A.B, N+1:∞
 Base.invoke_in_world(A58257.B58257.age, getglobal, A58257, :get!) # Expands binding partition in A through <N
 @test Base.infer_return_type(A58257.f) == typeof(Base.get!) # Attempt to lookup A.B in world age N hangs
+
+# global builtins with arguments of the wrong type, or the wrong number of arguments
+let VS = Tuple{Vararg{Symbol}}, VI = Tuple{Vararg{Int}}
+    CVE = ConcurrencyViolationError
+    for (f, argtypes, rt, exct) in Any[
+        (() -> getglobal(1, :x), (), Union{}, TypeError),
+        ((x, s) -> getglobal(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> getglobal(m, s), (Any, Symbol), Any, Union{TypeError, UndefVarError}),
+        ((m, s) -> getglobal(m, s, :monotonic, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> getglobal(m, :x, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> getglobal(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, TypeError, UndefVarError}),
+        (() -> Core.get_binding_type(1, :x), (), Union{}, TypeError),
+        (() -> Core.get_binding_type(Base, :pi), (), Core.TypeEgal{Any}, Union{}),
+        ((x, s) -> Core.get_binding_type(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> Core.get_binding_type(m, s), (Any, Symbol), Type, TypeError),
+        ((m, s) -> Core.get_binding_type(m, s, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> Core.get_binding_type(m, :x, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> Core.get_binding_type(m, xs...), (Module, VS), Type, Union{ArgumentError, TypeError}),
+        (v -> setglobal!(1, :x, v), (Int,), Union{}, Union{ErrorException, TypeError}),
+        ((x, s, v) -> setglobal!(x, s, v), (Int, Symbol, Int), Union{}, TypeError),
+        ((m, s, v) -> setglobal!(m, s, v, :monotonic, 1), (Module, Symbol, Int), Union{}, ArgumentError),
+        ((m, xs) -> setglobal!(m, :x, 1, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> setglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError}),
+        (v -> swapglobal!(1, :x, v), (Int,), Union{}, TypeError),
+        ((x, s, v) -> swapglobal!(x, s, v), (Int, Symbol, Int), Union{}, TypeError),
+        ((m, s) -> swapglobal!(m, s), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> swapglobal!(m, :x, 1, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> swapglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError, UndefVarError}),
+        ((m, s) -> setglobalonce!(m, s), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> setglobalonce!(m, :x, 1, :monotonic, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> setglobalonce!(m, xs...), (Module, VS), Bool, Union{ArgumentError, CVE, ErrorException, TypeError}),
+        ((m, s) -> replaceglobal!(m, s, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> replaceglobal!(m, :x, 1, 2, :monotonic, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> replaceglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError, UndefVarError}),
+        (() -> isdefinedglobal(1, :x), (), Union{}, TypeError),
+        ((x, s) -> isdefinedglobal(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> isdefinedglobal(m, s), (Any, Symbol), Bool, Union{TypeError, UndefVarError}),
+        ((m, s, o) -> isdefinedglobal(m, s, true, o), (Module, Symbol, Symbol), Bool, Union{CVE, UndefVarError}),
+        ((m, s) -> isdefinedglobal(m, s, true, :not_an_order), (Module, Symbol), Bool, Union{CVE, UndefVarError}),
+        ((m, s) -> isdefinedglobal(m, s, true, :unordered, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> isdefinedglobal(m, :x, true, :unordered, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> isdefinedglobal(m, xs...), (Module, VS), Bool, Union{CVE, TypeError, UndefVarError}),
+    ]
+        @test Base.infer_return_type(f, argtypes) === rt
+        @test Base.infer_exception_type(f, argtypes) === exct
+    end
+end
 
 # Tests for `reformulate_globals_pass!`.
 module ReformGlobals

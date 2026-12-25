@@ -11,6 +11,8 @@ include("testenv.jl")
 # for cfunction error
 isdefined(Main, :MacroCalls) || @eval Main include("testhelpers/MacroCalls.jl")
 using Main.MacroCalls
+isdefined(Main, :MSANHelpers) || @eval Main include("testhelpers/MSANHelpers.jl")
+using Main.MSANHelpers
 
 const libccalltest = "libccalltest"
 
@@ -2498,7 +2500,8 @@ object_id_abstract_box62001(x::ObjectIdSomeBox62001) = ccall(:jl_object_id, UInt
     end
     @test ccall(:jl_dlfind, Int, (Cstring,), "jl_gc_safepoint") == 2    # JL_LIBJULIA_DL_LIBNAME
     @test ccall(:jl_dlfind, Int, (Cstring,), "ijl_gc_small_alloc") == 3 # JL_LIBJULIA_INTERNAL_DL_LIBNAME
-    @test ccall(:jl_dlfind, Int, (Cstring,), "malloc") ∉ (1, 2, 3)      # Either 0 or msvcrt.dll on Windows
+    # Either 0 or msvcrt.dll on Windows, but MSAN's runtime defines it in the executable
+    @test (ccall(:jl_dlfind, Int, (Cstring,), "malloc") ∈ (1, 2, 3)) == msan_enabled()
     let hdl = Libdl.dlopen(libccalltest, Libdl.RTLD_GLOBAL)
         try
             @static if Sys.iswindows()

@@ -1409,6 +1409,8 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         }
         const char *typetagdata = NULL;
         const jl_datatype_layout_t *layout = vt->layout;
+        // Show undefined elements too, such as those after the end of an array
+        msan_unpoison(m->ptr, tlen * layout->size + (layout->flags.arrayelem_isunion ? tlen : 0));
         int nlsep = 0;
         if (layout->flags.arrayelem_isboxed) {
             // print arrays with newlines, unless the elements are probably small

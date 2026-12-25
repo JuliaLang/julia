@@ -5,7 +5,7 @@ ZSTD_TAR_URL = https://api.github.com/repos/facebook/zstd/tarball/$1
 $(eval $(call git-external,zstd,ZSTD,,,$(BUILDDIR)))
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
 
-ZSTD_BUILD_OPTS := MOREFLAGS="-DZSTD_MULTITHREAD $(fPIC)" bindir=$(build_private_libexecdir)
+ZSTD_BUILD_OPTS := CC="$(CC)" MOREFLAGS="-DZSTD_MULTITHREAD $(fPIC) $(SANITIZE_OPTS)" bindir=$(build_private_libexecdir)
 ifeq ($(OS), WINNT)
 # Zstd detects "Windows" not WINNT, ordinarily from the inherited $(OS), but it expects the
 # override to be done using TARGET_SYSTEM.

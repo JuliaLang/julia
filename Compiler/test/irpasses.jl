@@ -2522,3 +2522,20 @@ end
     @test narrowed_any_read65450(true) == 2
     @test narrowed_any_read65450(false) == 0
 end
+
+@testset "try_resolve_finalizer! narrows finalizer_stmt to Expr" begin
+    sig = Tuple{
+        Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
+        Compiler.LazyDomtree, Compiler.LazyPostDomtree,
+        Compiler.CallInfo,
+    }
+    src = code_typed1(Compiler.try_resolve_finalizer!, sig)
+    # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
+    # does not dispatch dynamically on `>=(::Any, ::Int)`.
+    @test !any(src.code) do @nospecialize stmt
+        isa(stmt, Expr) && stmt.head === :call && length(stmt.args) >= 1 &&
+            (stmt.args[1] === GlobalRef(Compiler, :(>=)) ||
+             stmt.args[1] === GlobalRef(Base, :(>=)) ||
+             stmt.args[1] === (>=))
+    end
+end

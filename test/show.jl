@@ -5,6 +5,9 @@ using Test, LinearAlgebra
 # For curmod_*
 include("testenv.jl")
 
+isdefined(Main, :MSANHelpers) || @eval Main include("testhelpers/MSANHelpers.jl")
+using .Main.MSANHelpers
+
 replstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), MIME("text/plain"), x), x)
 showstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), x), x)
 
@@ -2798,8 +2801,8 @@ end
     @test replstr(Array{String, 0}(undef)) == "0-dimensional Array{String, 0}:\n$(Base.undef_ref_str)"
 
     # "undef" with isbits type
-    @test startswith(showstr(Array{Int32, 0}(undef)), "fill(")
-    @test startswith(replstr(Array{Int32, 0}(undef)), "0-dimensional Array{Int32, 0}:\n")
+    @test startswith(showstr(msan_unpoison(Array{Int32, 0}(undef))), "fill(")
+    @test startswith(replstr(msan_unpoison(Array{Int32, 0}(undef))), "0-dimensional Array{Int32, 0}:\n")
 end
 
 # issue #31402, Print Symbol("true") as Symbol("true") instead of :true
