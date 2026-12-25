@@ -4143,7 +4143,9 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                       keep_loaded_modules::Bool = true; flags::Cmd=``, cacheflags::CacheFlags=CacheFlags(),
                       loadable_exts::Union{Vector{PkgId},Nothing}=nothing, signal_channel::Union{Channel{Int32},Nothing}=nothing,
                       pid_channel::Union{Channel{Int32},Nothing}=nothing, report_timing::Bool=false,
-                      preresolved::Vector{PreresolvedPkg} = preresolved_entries())
+                      preresolved::Vector{PreresolvedPkg} = preresolved_entries(),
+                      # set if other jobs need the older cache files in the slot, possibly during the compilation
+                      keep_old_builds::Threads.Atomic{Bool}=Threads.Atomic{Bool}(false))
 
     @nospecialize internal_stderr internal_stdout
     # decide where to put the resulting cache file
@@ -4250,11 +4252,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             cachefile = slot_cachefile
             session_only = false
             if pkg.uuid !== nothing
-                # never replace an older build, as another session may use it; the prune below
-                # removes it once no session holds it
+                # never replace an older build, as another session or job may use it; the prune below,
+                # or a later one, removes it
                 cachefile = cachefile_with_build_id(slot_cachefile, last(first(modules)) % UInt64)
                 session_only = built_against_other_sources(required_modules)
-                session_only && keep_session_build_lock(pkg, slot_cachefile, cachefile, lock_cachefile_shared(tmppath))
+                session_only && keep_session_build_lock(pkg, slot_cachefile, cachefile, lock_cachefile_shared(tmppath);
+                                                        keep_old=keep_old_builds[])
             end
             ocachefile = has_native ? ocachefile_from_cachefile(cachefile) : nothing
 
@@ -4280,7 +4283,7 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                 # move if the initial rename fails.
                 mv(tmppath, cachefile; force=true)
             end
-            pkg.uuid === nothing || prune_cachefiles(pkg, slot_cachefile, cachefile; session_only)
+            pkg.uuid === nothing || prune_cachefiles(pkg, slot_cachefile, cachefile; keep_slot = session_only || keep_old_builds[])
             return cachefile, ocachefile
         end
     finally
