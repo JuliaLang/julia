@@ -4266,6 +4266,67 @@ end
     end
 end
 
+# `require` doesn't hold the lock file of a package while it waits for a run that needs it
+# Runs in a subprocess so a regression can be timed out and killed.
+@testset "loading a package that a running session has not queued yet" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("RequestedPkg", "c3200000-0000-0000-0000-000000000001", String[])])
+        script = """
+            pkg = Base.identify_package("RequestedPkg")
+            run = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            while !Base.Precompilation.is_precompiling_in_background()
+                yield()
+            end
+            pending = Base.Precompilation.is_package_pending(pkg)
+            Base.require(pkg)
+            println("pending=", pending, " cached=", Base.pkgorigins[pkg].cachepath in fetch(run))
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 --project=$project_path -e $script`,
+                     "JULIA_DEPOT_PATH" => depot)
+        output = IOBuffer()
+        p = run(pipeline(cmd; stdout=output, stderr); wait=false)
+        timedwait(() -> process_exited(p), 300) === :ok || kill(p, Base.SIGKILL)
+        wait(p)
+        @test takestring!(output) == "pending=false cached=true\n"
+    end
+end
+
+# A job for a loading request also waits for a held lock file, but stopping the run ends the wait.
+# Outside of the REPL only `JULIA_DEBUG=loading` shows who holds it.
+@testset "loading waits for a held cache file lock" begin
+    mkdepottempdir() do depot
+        uuid = "c3300000-0000-0000-0000-000000000001"
+        project_path = write_precompile_env(depot, [("LockedPkg", uuid, String[])])
+        with_precompile_env(depot, project_path) do
+            pkg = Base.PkgId(Base.UUID(uuid), "LockedPkg")
+            pidfile = Base.compilecache_pidfile_path(pkg)
+            mkpath(dirname(pidfile))
+            pidlock = Base.mkpidlock_hook(pidfile; stale_age=Base.compilecache_pidlock_stale_age)
+            load(io) = Base.Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false, io=IOContext(io, :color => false))
+            io, merged_io = IOBuffer(), IOBuffer()
+            logger = Test.TestLogger(min_level=Logging.Debug)
+            waiting() = @lock logger.lock any(logger.logs) do l
+                l.group === :loading && occursin("LockedPkg is being precompiled by", l.message)
+            end
+            t = @async with_logger(() -> load(io), logger)
+            local merged
+            try
+                @test timedwait(waiting, 300) === :ok
+                merged = @async load(merged_io)
+                wait_until(() -> position(merged_io) > 0 || istaskdone(merged)) # prints that it is merged
+                Base.Precompilation.stop_background_precompile(; graceful=false)
+                @test timedwait(() -> istaskdone(t), 300) === :ok
+            finally
+                close(pidlock)
+            end
+            @test_throws "Precompilation was canceled, so the package was not loaded" wait(merged)
+            output = takestring!(io)
+            @test !occursin("Being precompiled by", output)
+            @test !occursin("failed", output)
+        end
+    end
+end
+
 precompile_test_harness("invalidation for 'foreign-keyed' Preferences") do load_path
     # Test that compile-time preferences invalidate, even when queried from a
     # "foreign" UUID / package namespace
