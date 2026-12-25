@@ -2049,19 +2049,15 @@ function iterate_compact(compact::IncrementalCompact)
     if cfg_transforms_enabled && active_bb > 1 && active_bb <= length(bb_rename_succ) && bb_rename_succ[active_bb] <= -1
         # Dead block, so kill the entire block.
         compact.idx = last(bb.stmts)
-        # Pop any remaining insertion nodes
+        # Pop any remaining insertion nodes, also those behind the last statement
         while compact.new_nodes_idx <= length(compact.perm)
             entry = compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]]
-            if !(entry.attach_after ? entry.pos <= compact.idx - 1 : entry.pos <= compact.idx)
-                break
-            end
+            entry.pos <= compact.idx || break
             compact.new_nodes_idx += 1
         end
         while !isempty(compact.pending_perm)
             info = compact.pending_nodes.info[compact.pending_perm[1]];
-            if !(info.attach_after ? info.pos <= compact.idx - 1 : info.pos <= compact.idx)
-                break
-            end
+            info.pos <= compact.idx || break
             heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
         end
         # Move to next block

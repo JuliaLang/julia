@@ -1288,6 +1288,33 @@ function captured_before_deleted_use(y, n)
 end
 @test captured_before_deleted_use(7, 2)
 
+# A new node behind the last statement of a dead block is dead, too
+let ir = make_ircode(Any[
+        # block 1
+        GotoIfNot(false, 3),
+        # block 2
+        Expr(:call, GlobalRef(Base, :not_int), Argument(2)),
+        # block 3
+        ReturnNode(Argument(2)),
+    ]; slottypes=Any[Any, Bool], verify=false)
+    Compiler.insert_node!(ir, SSAValue(2), Compiler.NewInstruction(
+        Expr(:call, GlobalRef(Base, :not_int), SSAValue(2)), Bool), #=attach_after=#true)
+    Compiler.verify_ir(ir)
+    ir = Compiler.compact!(ir, true)
+    Compiler.verify_ir(ir)
+    @test count(iscall((ir, Base.not_int)), ir.stmts.stmt) == 0
+end
+function lift_isa_through_dead_ifelse(flag, x, y)
+    a = flag ? 1 : 2
+    b = flag ? 1 : "s"
+    if b === 2 # never true, but this takes the SROA pass to see
+        y = ifelse(x === a, a, (1, 2))
+    end
+    return y isa Union{Int,String} && b === x
+end
+@test (code_typed(lift_isa_through_dead_ifelse, (Bool, Int, Int)); true)
+@test map(x -> lift_isa_through_dead_ifelse(true, x, 1), [1, 2]) == [true, false]
+
 # Test that adce_pass! can drop phi node uses that can be concluded unused
 # from PiNode analysis.
 let src = @eval Module() begin
