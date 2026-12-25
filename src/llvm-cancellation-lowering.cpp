@@ -7,7 +7,8 @@
 // 4. Assignment of the buffer address to task->reset_ctx (atomic release)
 //
 // It also walks the function to find stores/calls without julia.reset_safe
-// metadata and inserts reset_ctx = NULL before them.
+// metadata and inserts reset_ctx = NULL before them, and saves the values that
+// a reset would otherwise mix up (see saveValues).
 //
 // Additionally, the pass runs on every function codegen marked with the
 // julia.ipo_reset_safe attribute (its own IPO effects are reset_safe - the
@@ -31,8 +32,13 @@
 #include "llvm-version.h"
 #include "passes.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -42,6 +48,8 @@
 #include <llvm/Support/Debug.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/SSAUpdater.h>
 
 #include "llvm-codegen-shared.h"
 #include "llvm-pass-helpers.h"
@@ -111,6 +119,27 @@ struct CancellationLowering : public JuliaPassContext {
     bool runOnFunction(Function &F);
 
 private:
+    struct Point {
+        LoadInst *Check; // of `reset_ctx`, in the block that branches on `region_live`
+        CallInst *Setjmp;
+        StoreInst *Publish;
+        BasicBlock *ContBB;
+    };
+    struct SavedValue {
+        bool IsOpen; // whether it may be computed while the region is published
+        SmallVector<unsigned, 1> UsedBehind; // indices of points
+        AllocaInst *Slot;
+    };
+
+    void insertClear(Instruction *InsertPt);
+    bool isClear(const Instruction &I) const;
+    void protectUsedMemory(ArrayRef<Point> Points);
+    static SmallVector<unsigned, 1> usedBehind(const Instruction *I, ArrayRef<Point> Points);
+    void rootPreserved(Function &F, const DominatorTree &DT, ArrayRef<Point> Points);
+    Value *getObject(Value *V, unsigned Idx, DenseMap<std::pair<Value*, unsigned>, Instruction*> &Objects) const;
+    void splitDerivedPointers(Function &F, ArrayRef<BasicBlock*> Blocks, ArrayRef<Point> Points);
+    void saveValues(Function &F, ArrayRef<Point> Points);
+
     // Allocations that FinalLowerGC lowers to a reset-safe entry point. A Memory allocation
     // only qualifies if its size is known to fit inline; otherwise it becomes a call to
     // `jl_alloc_genericmemory_unchecked`, which is not reset-safe.
@@ -174,6 +203,474 @@ void CancellationLowering::computeResetCtxPtr(Function &F, Instruction *insertAf
                                      "eh_field_ptr");
 }
 
+void CancellationLowering::insertClear(Instruction *InsertPt)
+{
+    ++ResetCtxClearsInserted;
+    IRBuilder<> Builder(InsertPt);
+    StoreInst *store = Builder.CreateAlignedStore(ConstantPointerNull::get(Builder.getPtrTy()), reset_ctx_ptr,
+                                                  Align(sizeof(void*)), /*isVolatile*/true);
+    store->setOrdering(AtomicOrdering::Monotonic);
+    setResetSafeMetadata(store);
+    Builder.CreateFence(AtomicOrdering::SequentiallyConsistent, SyncScope::SingleThread);
+}
+
+// Whether the callee stores its result through this argument
+static bool isResultArg(const CallBase *CB, const Use &U)
+{
+    if (!CB->isArgOperand(&U))
+        return false;
+    unsigned ArgNo = CB->getArgOperandNo(&U);
+    return CB->paramHasAttr(ArgNo, Attribute::StructRet) || CB->getParamAttr(ArgNo, "julia.return_roots").isValid() ||
+           CB->getParamAttr(ArgNo, "julia.return_union").isValid();
+}
+
+// Add the blocks from whose start one of those in Worklist can be reached without going through DefBB
+static void addLiveInBlocks(SmallVectorImpl<const BasicBlock*> &Worklist, const BasicBlock *DefBB, SmallPtrSetImpl<const BasicBlock*> &LiveIn)
+{
+    while (!Worklist.empty()) {
+        const BasicBlock *BB = Worklist.pop_back_val();
+        if (BB != DefBB && LiveIn.insert(BB).second)
+            Worklist.append(pred_begin(BB), pred_end(BB));
+    }
+}
+
+// Whether the code from the start of BB on may use Memory before it gets to CB, which writes to it.
+// Computing an address in it, a lifetime marker, and passing it for the result of a call are not
+// uses.
+static bool isLiveInto(const BasicBlock *BB, const AllocaInst *Memory, const CallBase *CB)
+{
+    const BasicBlock *DefBB = CB->getParent();
+    SmallVector<const BasicBlock*, 8> Worklist;
+    SmallPtrSet<const BasicBlock*, 16> LiveIn;
+    SmallSetVector<const Value*, 4> Addresses;
+    Addresses.insert(Memory);
+    for (unsigned i = 0; i < Addresses.size(); i++) {
+        for (const Use &U : Addresses[i]->uses()) {
+            auto *UserI = cast<Instruction>(U.getUser());
+            auto *UserCB = dyn_cast<CallBase>(UserI);
+            if (isa<GetElementPtrInst, AddrSpaceCastInst, PHINode, SelectInst>(UserI)) {
+                Addresses.insert(UserI);
+            }
+            else if (UserCB && (UserCB->isLifetimeStartOrEnd() || isResultArg(UserCB, U))) {
+                continue;
+            }
+            else if (UserI == CB || (UserI->getParent() == DefBB && UserI->comesBefore(CB))) {
+                LiveIn.insert(UserI->getParent());
+                Worklist.append(pred_begin(DefBB), pred_end(DefBB));
+            }
+            else {
+                Worklist.push_back(UserI->getParent());
+            }
+        }
+    }
+    addLiveInBlocks(Worklist, DefBB, LiveIn);
+    return LiveIn.count(BB);
+}
+
+bool CancellationLowering::isClear(const Instruction &I) const
+{
+    auto *SI = dyn_cast<StoreInst>(&I);
+    return SI && SI->getPointerOperand() == reset_ctx_ptr && isa<ConstantPointerNull>(SI->getValueOperand());
+}
+
+// End the region before a call that may write to memory which the code behind the last crossed
+// point still uses. Any other write ends it anyway.
+void CancellationLowering::protectUsedMemory(ArrayRef<Point> Points)
+{
+    auto overwritesUsedMemory = [](const CallBase *CB, const BasicBlock *ContBB) {
+        return !CB->isLifetimeStartOrEnd() && !CB->onlyReadsMemory() && any_of(CB->args(), [&](const Use &U) {
+            if (!U->getType()->isPointerTy() || CB->onlyReadsMemory(CB->getArgOperandNo(&U)))
+                return false;
+            SmallVector<const Value*, 4> Objects;
+            getUnderlyingObjects(U, Objects, /*LI*/nullptr, /*MaxLookup*/0);
+            return any_of(Objects, [&](const Value *Object) {
+                auto *Memory = dyn_cast<AllocaInst>(Object);
+                return Memory && isLiveInto(ContBB, Memory, CB);
+            });
+        });
+    };
+    SmallPtrSet<const Instruction*, 4> Checks;
+    for (const Point &P : Points)
+        Checks.insert(P.Check);
+    for (const Point &P : Points) {
+        SmallPtrSet<BasicBlock*, 16> Visited;
+        SmallVector<BasicBlock*, 8> Worklist{P.ContBB};
+        while (!Worklist.empty()) {
+            BasicBlock *BB = Worklist.pop_back_val();
+            if (!Visited.insert(BB).second)
+                continue;
+            auto End = find_if(*BB, [&](const Instruction &I) {
+                auto *CB = dyn_cast<CallBase>(&I);
+                return Checks.count(&I) || isClear(I) || (CB && overwritesUsedMemory(CB, P.ContBB));
+            });
+            if (End == BB->end())
+                Worklist.append(succ_begin(BB), succ_end(BB));
+            else if (isa<CallBase>(*End))
+                insertClear(&*End);
+        }
+    }
+}
+
+// The points behind which I may be used before it is computed again
+SmallVector<unsigned, 1> CancellationLowering::usedBehind(const Instruction *I, ArrayRef<Point> Points)
+{
+    SmallVector<const BasicBlock*, 8> Worklist;
+    for (const Use &U : I->uses()) {
+        auto *Phi = dyn_cast<PHINode>(U.getUser());
+        Worklist.push_back(Phi ? Phi->getIncomingBlock(U) : cast<Instruction>(U.getUser())->getParent());
+    }
+    SmallPtrSet<const BasicBlock*, 16> LiveIn;
+    addLiveInBlocks(Worklist, I->getParent(), LiveIn);
+    SmallVector<unsigned, 1> Result;
+    if (!LiveIn.empty())
+        for (unsigned Idx = 0; Idx < Points.size(); Idx++)
+            if (LiveIn.count(Points[Idx].ContBB))
+                Result.push_back(Idx);
+    return Result;
+}
+
+// LateLowerGC keeps the objects of a `gc_preserve_begin` alive wherever it dominates, but none of its
+// `gc_preserve_end`s does. That is a use which the IR does not show. So if this may include the code
+// behind a point, store the objects in allocas instead, which are GC roots. A reset finds these as they
+// were at the point, since both the begin and the end are unsafe points, which end the region.
+void CancellationLowering::rootPreserved(Function &F, const DominatorTree &DT, ArrayRef<Point> Points)
+{
+    if (!gc_preserve_begin_func)
+        return;
+    SmallVector<CallInst*, 4> Begins;
+    for (User *U : gc_preserve_begin_func->users()) {
+        auto *Begin = cast<CallInst>(U);
+        if (Begin->getFunction() == &F && any_of(Points, [&](const Point &P) { return DT.dominates(Begin, P.Check); }))
+            Begins.push_back(Begin);
+    }
+    DenseMap<std::pair<Value*, unsigned>, Instruction*> Objects;
+    for (CallInst *Begin : Begins) {
+        SmallVector<Instruction*, 4> Ends;
+        for (User *U : Begin->users())
+            Ends.push_back(cast<Instruction>(U));
+        for (Value *V : Begin->args()) {
+            // An alloca is only a root if it holds the object itself, not a pointer into it
+            Value *Object = CountTrackedPointers(V->getType()).derived ? getObject(V, 0, Objects) : V;
+            // The caller roots arguments
+            if (isa<Constant, Argument>(Object) || !CountTrackedPointers(Object->getType()).count)
+                continue;
+            AllocaInst *Root = IRBuilder<>(&F.getEntryBlock().front()).CreateAlloca(Object->getType(), nullptr, Object->getName() + ".preserved");
+            IRBuilder<>(Begin).CreateStore(Object, Root, /*isVolatile*/true);
+            for (Instruction *End : Ends)
+                IRBuilder<>(End).CreateStore(Constant::getNullValue(Object->getType()), Root, /*isVolatile*/true);
+        }
+        for (Instruction *End : Ends)
+            End->eraseFromParent();
+        Begin->eraseFromParent();
+    }
+}
+
+// The object that LateLowerGC would keep alive for a derived pointer, or null if there is none. If V
+// is a vector, this is for its element Idx.
+Value *CancellationLowering::getObject(Value *V, unsigned Idx, DenseMap<std::pair<Value*, unsigned>, Instruction*> &Objects) const
+{
+    PointerType *T_object = JuliaType::get_prjlvalue_ty(V->getContext());
+    while (V->getType() != T_object) {
+        auto *CI = dyn_cast<CallInst>(V);
+        Intrinsic::ID ID = CI ? CI->getIntrinsicID() : Intrinsic::not_intrinsic;
+        if (isa<Constant, Argument>(V) || !CountTrackedPointers(V->getType()).count) {
+            return ConstantPointerNull::get(T_object);
+        }
+        else if (V->getType()->getScalarType() == T_object) {
+            return IRBuilder<>(&*cast<Instruction>(V)->getInsertionPointAfterDef().value()).CreateExtractElement(V, Idx);
+        }
+        else if (isa<AddrSpaceCastInst, GetElementPtrInst, FreezeInst>(V)) {
+            V = cast<Instruction>(V)->getOperand(0);
+        }
+        else if (CI && CI->getCalledOperand() == gc_loaded_func) {
+            V = CI->getArgOperand(0);
+        }
+        else if (isa<LoadInst>(V) || ID == Intrinsic::masked_load || ID == Intrinsic::masked_gather) {
+            V = cast<Instruction>(V)->getOperand(0); // the address, which is in the object or in constant memory
+        }
+        else if (auto *Extract = dyn_cast<ExtractElementInst>(V)) {
+            Value *Vector = Extract->getVectorOperand();
+            if (auto *Element = dyn_cast<ConstantInt>(Extract->getIndexOperand())) {
+                V = Vector;
+                Idx = Element->getZExtValue();
+                continue;
+            }
+            unsigned N = cast<FixedVectorType>(Vector->getType())->getNumElements();
+            IRBuilder<> Builder(Extract);
+            Value *Elements = PoisonValue::get(FixedVectorType::get(T_object, N));
+            for (unsigned i = 0; i < N; i++)
+                Elements = Builder.CreateInsertElement(Elements, getObject(Vector, i, Objects), i);
+            return Builder.CreateExtractElement(Elements, Extract->getIndexOperand());
+        }
+        else if (ID == Intrinsic::vector_extract) {
+            Idx += cast<ConstantInt>(CI->getArgOperand(1))->getZExtValue();
+            V = CI->getArgOperand(0);
+        }
+        else if (ID == Intrinsic::vector_insert) {
+            unsigned First = cast<ConstantInt>(CI->getArgOperand(2))->getZExtValue();
+            unsigned N = cast<FixedVectorType>(CI->getArgOperand(1)->getType())->getNumElements();
+            bool Inserted = Idx >= First && Idx - First < N;
+            V = CI->getArgOperand(Inserted ? 1 : 0);
+            Idx -= Inserted ? First : 0;
+        }
+        else if (auto *Insert = dyn_cast<InsertElementInst>(V)) {
+            V = Insert->getOperand(cast<ConstantInt>(Insert->getOperand(2))->getZExtValue() == Idx ? 1 : 0);
+        }
+        else if (auto *Shuffle = dyn_cast<ShuffleVectorInst>(V)) {
+            int From = Shuffle->getMaskValue(Idx);
+            if (From < 0)
+                return ConstantPointerNull::get(T_object);
+            unsigned N = cast<FixedVectorType>(Shuffle->getOperand(0)->getType())->getNumElements();
+            V = Shuffle->getOperand(From / N);
+            Idx = From % N;
+        }
+        else if (isa<PHINode, SelectInst>(V)) {
+            if (Instruction *Object = Objects.lookup({V, Idx}))
+                return Object;
+            Instruction *Object = cast<Instruction>(V)->clone();
+            Objects[{V, Idx}] = Object;
+            Object->mutateType(T_object);
+            Object->insertBefore(cast<Instruction>(V)->getIterator());
+            for (Use &U : Object->operands()) {
+                if (U->getType() == V->getType())
+                    U.set(getObject(U, Idx, Objects));
+                else if (U->getType()->isVectorTy()) // the condition of a `select`
+                    U.set(IRBuilder<>(Object).CreateExtractElement(U, Idx));
+            }
+            return Object;
+        }
+        else {
+            llvm_unreachable("Unexpected generating operation for derived values");
+        }
+    }
+    return V;
+}
+
+// LateLowerGC finds the object of a derived pointer by the instructions that compute the pointer. It
+// would not find them behind a load from an alloca. So where a derived pointer is used behind a point,
+// compute it again from its object, and from its address if the offset is not constant. Do so for each
+// element of a vector.
+void CancellationLowering::splitDerivedPointers(Function &F, ArrayRef<BasicBlock*> Blocks, ArrayRef<Point> Points)
+{
+    const DataLayout &DL = F.getDataLayout();
+    SmallVector<Instruction*, 4> Derived;
+    for (BasicBlock *BB : Blocks)
+        for (Instruction &I : make_early_inc_range(*BB)) {
+            Instruction *Pointer = &I;
+            auto *LI = dyn_cast<LoadInst>(&I);
+            if (LI && isDerivedLoadFromConstMemory(LI)) {
+                // LateLowerGC would not recognize that memory by an address from an alloca. There is
+                // no object to keep alive, so any pointer without one will do.
+                Instruction *Raw = LI->clone();
+                Raw->mutateType(PointerType::getUnqual(F.getContext()));
+                Raw->insertBefore(LI->getIterator());
+                Pointer = new AddrSpaceCastInst(Raw, LI->getType(), "", LI->getIterator());
+                LI->replaceAllUsesWith(Pointer);
+                LI->eraseFromParent();
+            }
+            if (CountTrackedPointers(Pointer->getType()).derived && !usedBehind(Pointer, Points).empty())
+                Derived.push_back(Pointer);
+        }
+    auto computeInOtherBlocks = [](Instruction *I, function_ref<Value*(IRBuilder<>&)> Compute) {
+        SmallDenseMap<BasicBlock*, Value*, 4> Copies;
+        for (Use &U : make_early_inc_range(I->uses())) {
+            auto *Phi = dyn_cast<PHINode>(U.getUser());
+            BasicBlock *BB = Phi ? Phi->getIncomingBlock(U) : cast<Instruction>(U.getUser())->getParent();
+            if (BB == I->getParent())
+                continue;
+            Value *&Copy = Copies[BB];
+            if (!Copy) {
+                IRBuilder<> Builder(BB, BB->getFirstInsertionPt());
+                Copy = Compute(Builder);
+            }
+            U.set(Copy);
+        }
+    };
+    PointerType *T_object = JuliaType::get_prjlvalue_ty(F.getContext());
+    DenseMap<std::pair<Value*, unsigned>, Instruction*> Objects;
+    for (unsigned i = 0; i < Derived.size(); i++) {
+        Instruction *I = Derived[i];
+        IRBuilder<> DefBuilder(&*I->getInsertionPointAfterDef().value());
+        if (auto *VT = dyn_cast<FixedVectorType>(I->getType())) {
+            SmallVector<Value*, 8> Elements;
+            for (unsigned Idx = 0; Idx < VT->getNumElements(); Idx++) {
+                Elements.push_back(DefBuilder.CreateExtractElement(I, Idx));
+                Derived.push_back(cast<Instruction>(Elements.back()));
+            }
+            computeInOtherBlocks(I, [&](IRBuilder<> &Builder) {
+                Value *Copy = PoisonValue::get(VT);
+                for (unsigned Idx = 0; Idx < Elements.size(); Idx++)
+                    Copy = Builder.CreateInsertElement(Copy, Elements[Idx], Idx);
+                return Copy;
+            });
+            continue;
+        }
+        APInt Offset(DL.getIndexTypeSizeInBits(I->getType()), 0);
+        Value *Object = I->stripAndAccumulateConstantOffsets(DL, Offset, /*AllowNonInbounds*/true);
+        if (Object->getType() == T_object) {
+            computeInOtherBlocks(I, [&](IRBuilder<> &Builder) {
+                Value *Copy = Builder.CreateAddrSpaceCast(Object, I->getType());
+                return Offset.isZero() ? Copy : Builder.CreatePtrAdd(Copy, Builder.getInt(Offset));
+            });
+            continue;
+        }
+        Object = getObject(I, 0, Objects);
+        Value *Address = DefBuilder.CreateAddrSpaceCast(I, DefBuilder.getPtrTy(), I->getName() + ".address");
+        if (!gc_loaded_func)
+            gc_loaded_func = cast<Function>(F.getParent()->getOrInsertFunction("julia.gc_loaded",
+                PointerType::get(F.getContext(), AddressSpace::Loaded), T_object, Address->getType()).getCallee());
+        computeInOtherBlocks(I, [&](IRBuilder<> &Builder) {
+            return Builder.CreateAddrSpaceCast(Builder.CreateCall(gc_loaded_func, {Object, Address}), I->getType());
+        });
+    }
+}
+
+// A reset brings back the registers of the last `setjmp`, but leaves the stack as it is. For a
+// value that was computed after the first crossing of a point, the code behind the point would find
+// an old or a new one, depending on whether LLVM keeps it in a register or in a spill slot. So make
+// a reset go on from the last crossing: store the number of the point and all such values before the
+// region is published there, and load them behind the point. Then only values that were computed
+// before any point are live across the `setjmp`, and these are the same in both places: in a
+// function that calls `setjmp`, LLVM neither shares spill slots between values nor coalesces
+// registers. The accesses are volatile since LLVM does not know that the `setjmp` may return again
+// after later stores.
+//
+// There is one slot for each value, which has to be up to date at every point behind which the value
+// may be used before it is computed again. For that, store the value at those of these points that may
+// be crossed first after it is computed: the slot stays up to date until it is computed again.
+void CancellationLowering::saveValues(Function &F, ArrayRef<Point> Points)
+{
+    protectUsedMemory(Points);
+    DominatorTree DT(F);
+    // Afterwards the IR shows all uses, and any value that is used in another block can be stored
+    rootPreserved(F, DT, Points);
+
+    SmallVector<BasicBlock*, 8> Worklist;
+    BasicBlock *CommonDom = Points[0].Check->getParent();
+    for (const Point &P : Points) {
+        Worklist.push_back(P.ContBB);
+        CommonDom = DT.findNearestCommonDominator(CommonDom, P.Check->getParent());
+    }
+    SmallVector<BasicBlock*, 8> OpenWorklist = Worklist;
+    SmallPtrSet<BasicBlock*, 16> Reachable; // from a point
+    while (!Worklist.empty()) {
+        BasicBlock *BB = Worklist.pop_back_val();
+        if (Reachable.insert(BB).second)
+            Worklist.append(succ_begin(BB), succ_end(BB));
+    }
+    // The blocks that may be entered with the region published, each with the instruction that
+    // clears it, or else its terminator
+    SmallDenseMap<BasicBlock*, Instruction*, 16> Open;
+    while (!OpenWorklist.empty()) {
+        BasicBlock *BB = OpenWorklist.pop_back_val();
+        if (Open.count(BB))
+            continue;
+        auto Clear = find_if(*BB, [&](Instruction &I) { return isClear(I); });
+        Open[BB] = Clear == BB->end() ? BB->getTerminator() : &*Clear;
+        if (Clear == BB->end())
+            OpenWorklist.append(succ_begin(BB), succ_end(BB));
+    }
+
+    // Values of other blocks are never computed again after a point was crossed, and they dominate the
+    // block that the `setjmp`s of all points lead to
+    SmallVector<BasicBlock*, 16> Blocks;
+    for (BasicBlock &BB : F)
+        if (Reachable.count(&BB) || !DT.dominates(&BB, CommonDom))
+            Blocks.push_back(&BB);
+    splitDerivedPointers(F, Blocks, Points);
+    MapVector<Instruction*, SavedValue> Saved;
+    for (BasicBlock *BB : Blocks) {
+        Instruction *End = Open.lookup(BB);
+        bool IsOpen = false;
+        for (Instruction &I : reverse(*BB)) {
+            IsOpen |= &I == End;
+            SmallVector<unsigned, 1> UsedBehind = usedBehind(&I, Points);
+            if (!UsedBehind.empty())
+                Saved[&I] = {IsOpen, std::move(UsedBehind), nullptr};
+        }
+    }
+
+    IRBuilder<> EntryBuilder(&F.getEntryBlock().front());
+    SmallSetVector<const Point*, 4> StoredAt;
+    for (auto &[V, S] : Saved) {
+        S.Slot = EntryBuilder.CreateAlloca(V->getType(), nullptr, V->getName() + ".saved");
+        SmallVector<BasicBlock*, 8> Worklist{V->getParent()};
+        SmallPtrSet<BasicBlock*, 16> Visited;
+        Visited.insert(V->getParent());
+        while (!Worklist.empty()) {
+            BasicBlock *BB = Worklist.pop_back_val();
+            auto Idx = find_if(S.UsedBehind, [&](unsigned Idx) { return Points[Idx].Check->getParent() == BB; });
+            if (Idx == S.UsedBehind.end()) {
+                for (BasicBlock *Succ : successors(BB))
+                    if (Visited.insert(Succ).second)
+                        Worklist.push_back(Succ);
+                continue;
+            }
+            // If the region has always ended before V is computed, but is found published here, a
+            // point was crossed since, and the slot is up to date
+            const Point &P = Points[*Idx];
+            IRBuilder<> Builder(S.IsOpen ? BB->getTerminator() : P.Setjmp);
+            Builder.CreateStore(V, S.Slot, /*isVolatile*/true);
+            if (S.IsOpen)
+                StoredAt.insert(&P);
+        }
+    }
+    if (Points.size() > 1) {
+        // The last crossed point may be another one than that of the `setjmp`
+        IRBuilder<> Builder(BasicBlock::Create(F.getContext(), "cancel_landing", &F, Points[0].ContBB));
+        BasicBlock *LandingBB = Builder.GetInsertBlock();
+        Type *I32Ty = Builder.getInt32Ty();
+        AllocaInst *LastPoint = EntryBuilder.CreateAlloca(I32Ty, nullptr, "cancel_last_point");
+        PHINode *Result = Builder.CreatePHI(I32Ty, Points.size());
+        SwitchInst *Switch = Builder.CreateSwitch(Builder.CreateLoad(I32Ty, LastPoint, /*isVolatile*/true),
+                                                  Points[0].ContBB, Points.size() - 1);
+        for (unsigned Idx = 0; Idx < Points.size(); Idx++) {
+            const Point &P = Points[Idx];
+            BasicBlock *EstablishBB = P.Setjmp->getParent();
+            IRBuilder<>(P.Check->getParent()->getTerminator()).CreateStore(Builder.getInt32(Idx), LastPoint, /*isVolatile*/true);
+            Result->addIncoming(P.Setjmp, EstablishBB);
+            for (PHINode &Phi : P.ContBB->phis()) {
+                Phi.replaceIncomingBlockWith(EstablishBB, LandingBB);
+                Phi.setIncomingValueForBlock(LandingBB, Result);
+            }
+            EstablishBB->getTerminator()->replaceSuccessorWith(P.ContBB, LandingBB);
+            if (Idx > 0)
+                Switch->addCase(Builder.getInt32(Idx), P.ContBB);
+        }
+    }
+    // A reset must not find only some of the values stored
+    for (const Point *P : StoredAt) {
+        insertClear(P->Check->getNextNode());
+        BasicBlock *UpdateBB = SplitEdge(P->Check->getParent(), P->ContBB);
+        UpdateBB->setName("cancel_update");
+        P->Publish->clone()->insertBefore(UpdateBB->getTerminator()->getIterator());
+    }
+    for (auto &[V, S] : Saved) {
+        SmallVector<PHINode*, 4> Phis;
+        SSAUpdater Updater(&Phis);
+        Updater.Initialize(V->getType(), V->getName());
+        Updater.AddAvailableValue(V->getParent(), V);
+        SmallVector<LoadInst*, 4> Loads;
+        for (unsigned Idx : S.UsedBehind) {
+            BasicBlock *ContBB = Points[Idx].ContBB;
+            IRBuilder<> Builder(ContBB, ContBB->getFirstInsertionPt());
+            Loads.push_back(Builder.CreateLoad(V->getType(), S.Slot, /*isVolatile*/true));
+            Updater.AddAvailableValue(ContBB, Loads.back());
+        }
+        for (Use &U : make_early_inc_range(V->uses())) {
+            Updater.RewriteUseAfterInsertions(U);
+            assert(!isa<UndefValue>(U) && "used behind a point where it was not saved");
+        }
+        for (PHINode *Phi : Phis)
+            for ([[maybe_unused]] Value *Incoming : Phi->incoming_values())
+                assert(!isa<UndefValue>(Incoming) && "used behind a point where it was not saved");
+        // Another point may be crossed before the next use
+        for (LoadInst *Load : Loads)
+            if (Load->use_empty())
+                Load->eraseFromParent();
+    }
+}
+
 bool CancellationLowering::runOnFunction(Function &F) {
     bool Changed = false;
 
@@ -211,13 +708,16 @@ bool CancellationLowering::runOnFunction(Function &F) {
     SmallVector<CallInst*, 4> CancellationPoints;
 
     if (cancel_point_func) {
-        for (User *U : cancel_point_func->users()) {
-            if (auto *CI = dyn_cast<CallInst>(U)) {
-                if (CI->getFunction() == &F &&
-                    CI->getCalledOperand() == cancel_point_func)
-                    CancellationPoints.push_back(CI);
-            }
-        }
+        auto isPoint = [&](User *U) {
+            auto *CI = dyn_cast<CallInst>(U);
+            return CI && CI->getFunction() == &F && CI->getCalledOperand() == cancel_point_func;
+        };
+        // saveValues relies on dominance, which says nothing about unreachable blocks
+        if (any_of(cancel_point_func->users(), isPoint))
+            Changed |= EliminateUnreachableBlocks(F);
+        for (User *U : cancel_point_func->users())
+            if (isPoint(U))
+                CancellationPoints.push_back(cast<CallInst>(U));
     }
 
     // A function without cancellation points of its own still participates
@@ -230,7 +730,7 @@ bool CancellationLowering::runOnFunction(Function &F) {
     // contain the operations that need dropping.)
     bool instrumented = !CancellationPoints.empty();
     if (!instrumented && (!pgcstack || !F.hasFnAttribute("julia.ipo_reset_safe")))
-        return false;
+        return Changed;
 
     // Sanitizer instrumentation runs AFTER this pass (see addSanitizerPasses
     // in pipeline.cpp) and rewrites stores into sanitizer runtime calls -
@@ -243,7 +743,7 @@ bool CancellationLowering::runOnFunction(Function &F) {
     // degrades to level-triggered polling).
     bool no_publish = F.hasFnAttribute(Attribute::SanitizeThread);
     if (no_publish && !instrumented)
-        return false;
+        return Changed;
 
 
     // Compute reset_ctx_ptr once in entry block (dominates all uses)
@@ -257,7 +757,7 @@ bool CancellationLowering::runOnFunction(Function &F) {
     // publication supersedes the previous one, and "the region" is always
     // "since the most recently crossed point" - so the buffer identifies the
     // frame, not the point.
-    SmallVector<Instruction*, 4> PointPublishes;
+    SmallVector<Point, 4> Points;
     AllocaInst *UContextBuf = nullptr;
     for (CallInst *CI : CancellationPoints) {
         ++CancellationPointsLowered;
@@ -302,12 +802,10 @@ bool CancellationLowering::runOnFunction(Function &F) {
         // If this frame's region is still published, the whole establishment
         // (and its safepoint) is skipped: the buffer already holds a valid
         // setjmp of an earlier point of this frame, and landing there is
-        // equivalent to landing here. For a cancellation delivery the
-        // landing throws either way; for a preempt delivery the landing
-        // resumes at the earlier point and re-executes forward - sound
+        // equivalent to landing here: saveValues makes it go on from the last
+        // crossed point. What was computed since is computed again - sound
         // because everything a surviving region spans is re-executable by
-        // construction (that is what keeps a region open), the same
-        // re-execution any preempt reset performs, just from further back.
+        // construction (that is what keeps a region open).
         // The equivalence also covers the governing token: codegen emits
         // the point's binding bookkeeping before the marker, and its rebind
         // stores are untagged - unsafe points whose pass-inserted clear
@@ -316,9 +814,10 @@ bool CancellationLowering::runOnFunction(Function &F) {
         // bound (exception handlers restore the pair together, and finalizers
         // only run with the region unpublished).
         // The load is
-        // exact ground truth - the region survived if and only if no unsafe
-        // point (whose pass-inserted clear nulls reset_ctx) ran since the
-        // establishment - so this is robust against any CFG shape the
+        // exact ground truth - the region is still published if and only if
+        // none of the clears that this pass inserts (before the unsafe
+        // points, and by protectUsedMemory) ran since the last crossing of a
+        // point - so this is robust against any CFG shape the
         // optimizer produced, and re-establishes precisely when needed
         // (function entry, after a region-tearing operation, after the
         // slow path's handle_cancellation! call). No consumption race: the
@@ -429,7 +928,7 @@ bool CancellationLowering::runOnFunction(Function &F) {
         StoreInst *store = Builder.CreateAlignedStore(UContextBuf, reset_ctx_ptr, Align(sizeof(void*)), /*isVolatile*/true);
         store->setOrdering(AtomicOrdering::Release);
         setResetSafeMetadata(store);
-        PointPublishes.push_back(store);
+        Points.push_back({prev, SetjmpCall, store, ContBB});
         Builder.CreateBr(ContBB);
 
         // Replace uses and remove the intrinsic. (The marker's value is
@@ -458,8 +957,8 @@ bool CancellationLowering::runOnFunction(Function &F) {
     SmallPtrSet<BasicBlock*, 16> MayBeOpenAtEntry;
     if (!inherits_region) {
         SmallVector<BasicBlock*, 8> Worklist;
-        for (Instruction *Pub : PointPublishes)
-            for (BasicBlock *Succ : successors(Pub->getParent()))
+        for (Point &P : Points)
+            for (BasicBlock *Succ : successors(P.Publish->getParent()))
                 Worklist.push_back(Succ);
         while (!Worklist.empty()) {
             BasicBlock *B = Worklist.pop_back_val();
@@ -616,18 +1115,8 @@ bool CancellationLowering::runOnFunction(Function &F) {
         if (!reset_ctx_ptr)
             continue;
 
-        ++ResetCtxClearsInserted;
+        insertClear(I);
         Changed = true;
-
-        IRBuilder<> Builder(I);
-        LLVMContext &LLVMCtx = F.getContext();
-        Type *PtrTy = PointerType::getUnqual(LLVMCtx);
-
-        Value *null_ptr = ConstantPointerNull::get(cast<PointerType>(PtrTy));
-        StoreInst *store = Builder.CreateAlignedStore(null_ptr, reset_ctx_ptr, Align(sizeof(void*)), /*isVolatile*/true);
-        store->setOrdering(AtomicOrdering::Monotonic);
-        setResetSafeMetadata(store);
-        Builder.CreateFence(AtomicOrdering::SequentiallyConsistent, SyncScope::SingleThread);
     }
 
     // Insert reset_ctx = NULL before all return instructions
@@ -675,6 +1164,9 @@ bool CancellationLowering::runOnFunction(Function &F) {
         }
     }
 
+    if (!Points.empty())
+        saveValues(F, Points);
+
     // Annotate the allocation and write-barrier sites that may execute while
     // a reset region is published: FinalLowerGC lowers exactly these to the
     // *_reset_safe runtime entry points, which unpublish/republish the
@@ -717,7 +1209,7 @@ PreservedAnalyses CancellationLoweringPass::run(Function &F, FunctionAnalysisMan
 #ifdef JL_VERIFY_PASSES
         assert(!verifyLLVMIR(F));
 #endif
-        return PreservedAnalyses::allInSet<CFGAnalyses>();
+        return PreservedAnalyses::none();
     }
     return PreservedAnalyses::all();
 }

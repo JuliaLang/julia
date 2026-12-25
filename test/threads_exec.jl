@@ -1976,6 +1976,40 @@ if threadpoolsize() >= 2
     end
 end
 
+# A reset must not mix the values of two rounds: the task would find the token of the next one.
+@inline function round_work(x) # returns `x`
+    y = x % UInt | 1
+    for _ in 1:10^5
+        y ⊻= y << 13; y ⊻= y >> 7; y ⊻= y << 17
+    end
+    return x + (y == 0)
+end
+function cancelled_rounds(tokens, stop)
+    v = (0, 0, 0, 0, 0) # with these, `token` is in a spill slot
+    for token in tokens
+        while true
+            v = round_work.(v)
+            (v[1] < 3 || stop[]) && break
+        end
+        Base.@cancel_check token
+        allequal(v) || return v
+        v = v .+ 1
+    end
+    return :finished
+end
+if threadpoolsize() >= 2
+    let sources = [Base.CancellationTokenSource() for _ in 1:5], stop = Threads.Atomic{Bool}(false)
+        t = Threads.@spawn cancelled_rounds(Base.CancellationToken.(sources), stop)
+        while !istaskdone(t) && t.bound_cancel_token !== sources[3]
+            GC.safepoint()
+        end
+        Base.cancel!(sources[3]) # the fourth round goes on until `stop[]`
+        sleep(0.1)
+        stop[] = true
+        @test_throws Base.CancellationRequest try fetch(t) catch e; throw(e.task.result) end
+    end
+end
+
 # Issue #65027: test for inference waiting on a reservation whose owner is compiling.
 if threadpoolsize() >= 2
     let m = Module()
