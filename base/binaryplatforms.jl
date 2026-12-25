@@ -1002,13 +1002,8 @@ function _get_libgfortran_path()
 end
 
 function _get_libstdcxx_handle()
-    # If CompilerSupportLibraries_jll is a stdlib, we can just directly open it
-    libstdcxx = get_csl_member(:libstdcxx)
-    if libstdcxx !== nothing
-        return nothing
-    end
-
-    # Otherwise, look for it having already been loaded by something
+    # Only look at what is already loaded: the loader may have picked a newer system
+    # libstdc++ over the one in CompilerSupportLibraries_jll.
     libstdcxx_paths = filter!(x -> occursin("libstdc++", x), Libdl.dllist())
     if !isempty(libstdcxx_paths)
         return Libdl.dlopen(first(libstdcxx_paths), Libdl.RTLD_NOLOAD)::Ptr{Cvoid}
