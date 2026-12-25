@@ -135,7 +135,9 @@ few special features are supported to control the function cloning behavior.
     different base with the `base(<n>)` option.  The `n`th target (0-based) will
     be used as the base target instead of the default (`0`th) one.  The base
     target has to be either `0` or another `clone_all` target.  Specifying a
-    non-`clone_all` target as the base target will cause an error.
+    non-`clone_all` target as the base target will cause an error.  A partially
+    cloned target also has to support every CPU feature of its base target,
+    since it runs the base target's code for the functions it does not clone.
 
 3. `opt_size`
 
@@ -154,7 +156,7 @@ creation of the official `x86_64` Julia binaries downloadable from
 julialang.org:
 
 ```
-generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)
+generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,+pclmul,-rdrnd,base(1)
 ```
 
 This creates a native image with four separate targets; one for a generic
