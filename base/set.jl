@@ -91,6 +91,18 @@ isempty(s::Set) = isempty(s.dict)
 length(s::Set)  = length(s.dict)
 in(x, s::Set) = haskey(s.dict, x)
 
+function issetequal(a::AbstractUnitRange{<:Integer}, b::Set{<:Integer})
+    length(a) == length(b) || return false
+    # With equal cardinality, membership suffices and can reject a mismatch early.
+    return all(in(a), b)
+end
+issetequal(a::Set{<:Integer}, b::AbstractUnitRange{<:Integer}) = issetequal(b, a)
+
+function issetequal(a::AbstractUnitRange{<:Integer}, b::AbstractUnitRange{<:Integer})
+    isempty(a) && return isempty(b)
+    return !isempty(b) && first(a) == first(b) && last(a) == last(b)
+end
+
 """
     in!(x, s::AbstractSet)::Bool
 
