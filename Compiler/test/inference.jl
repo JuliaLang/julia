@@ -9299,4 +9299,19 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# In a cycle of calls, inference can first go on behind a call and only later find that it does not return. What follows it
+# is unreachable then (this was an assertion in `convert_to_ircode!`).
+cycle_isdone(x::Int) = x <= 0
+cycle_isdone(x::Tuple) = x === ()
+cycle_isdone(x::Type) = x === Union{} || x === Int
+cycle_isdone(x) = true
+cycle_never_returns(x, y) = cycle_isdone(x) ? (x, y) : cycle_never_returns(cycle_never_returns(y, y), y)
+let (src, rt) = only(code_typed(cycle_never_returns, (Core.TypeEgal{Tuple{Int}}, Int); optimize=false))
+    @test rt === Union{}
+    i = findfirst(i -> src.ssavaluetypes[i] === Union{} && !isa(src.code[i], Core.Const), eachindex(src.code))::Int
+    @test Meta.isexpr(src.code[i], :call)
+    @test all(stmt -> isa(stmt, Core.Const), src.code[i+1:end])
+    @test only(code_typed(cycle_never_returns, (Core.TypeEgal{Tuple{Int}}, Int))).second === Union{}
+end
+
 end # module inference

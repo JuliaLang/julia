@@ -1178,10 +1178,16 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers (`Conditional` and `MustAlias`) and remove `NOT_FOUND` from `ssavaluetypes`
     # and mark any unreachable statements by wrapping them in Const(...), to distinguish them from
     # must-throw statements which also have type Bottom
+    dead_end = 0 # up to here, nothing is reached because an earlier statement of the block always throws
     for i = 1:nstmt
         expr = stmts[i]
-        if was_reached(sv, i)
+        if i > dead_end && was_reached(sv, i)
             ssavaluetypes[i] = widenslotwrapper(ssavaluetypes[i]) # 3
+            if ssavaluetypes[i] === Bottom && !isa(expr, PhiNode)
+                # In a cycle of calls, the type of a call can become Bottom only after
+                # inference went on with a wider one to what follows it.
+                dead_end = last(sv.cfg.blocks[block_for_inst(sv.cfg, i)].stmts)
+            end
         else # i.e. any runtime execution will never reach this statement
             push!(sv.unreachable, i)
             if is_meta_expr(expr) # keep any lexically scoped expressions
