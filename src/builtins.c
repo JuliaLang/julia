@@ -1259,8 +1259,13 @@ JL_CALLABLE(jl_f__rcjulia_call)
     // or a generator, which are outside of the mode), so save the state of that.
     jl_sym_t *last_trap = ct->rc_trap;
     size_t last_excstack = ct->rc_excstack;
-    if (!last_rc)
+    // Nor are the rounding mode and the treatment of subnormals that the caller has set among
+    // the arguments. Nothing inside changes them, so a nested entry has the default state.
+    uint64_t last_fpctrl = 0;
+    if (!last_rc) {
         ct->rc_trap = NULL;
+        last_fpctrl = jl_fpctrl_enter_default();
+    }
     JL_TRY {
         ct->world_age = world;
         ct->rcjulia = last_rc + 1;
@@ -1275,8 +1280,10 @@ JL_CALLABLE(jl_f__rcjulia_call)
         ct->rcjulia = last_rc;
         ct->rc_excstack = last_excstack;
         jl_sym_t *trap = ct->rc_trap;
-        if (!last_rc)
+        if (!last_rc) {
             ct->rc_trap = last_trap;
+            jl_fpctrl_restore(last_fpctrl);
+        }
         // throw the trap itself if a handler in the runtime replaced it
         if (!last_rc && trap && !jl_typetagis(jl_current_exception(ct), jl_capabilityerror_type))
             jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)trap));
@@ -1285,6 +1292,7 @@ JL_CALLABLE(jl_f__rcjulia_call)
     if (!last_rc) {
         jl_sym_t *trap = ct->rc_trap;
         ct->rc_trap = last_trap;
+        jl_fpctrl_restore(last_fpctrl);
         // likewise if a handler in the runtime discarded it
         if (__unlikely(trap != NULL))
             jl_throw(jl_new_struct(jl_capabilityerror_type, (jl_value_t*)trap));
