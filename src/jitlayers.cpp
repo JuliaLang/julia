@@ -531,6 +531,10 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
     jl_codegen_output_t out{*mod};
     out.get_context().setDiscardValueNames(true);
     out.imaging_mode = false;
+    jl_cgparams_t params = jl_default_cgparams;
+    if (*jl_ExecutionEngine->get_dump_llvm_opt_stream())
+        params.unique_names = 1; // the log identifies functions by name alone
+    out.params = &params;
     JL_GC_PUSH1(&out.temporary_roots);
 
     for (int i = 0; i < len; ++i) {

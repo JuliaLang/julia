@@ -177,15 +177,21 @@ function test_jl_dump_llvm_opt()
     mktemp() do func_file, func_io
         mktemp() do llvm_file, llvm_io
             @eval(test_jl_dump_compiles_internal(x) = x)
+            @eval(test_jl_dump_compiles_internal(x, y) = x)
             ccall(:jl_dump_emitted_mi_name, Cvoid, (Ptr{Cvoid},), func_io.handle)
             ccall(:jl_dump_llvm_opt, Cvoid, (Ptr{Cvoid},), llvm_io.handle)
+            # compiled in separate modules
             @eval test_jl_dump_compiles_internal(1)
+            @eval test_jl_dump_compiles_internal(1, 2)
             ccall(:jl_dump_emitted_mi_name, Cvoid, (Ptr{Cvoid},), C_NULL)
             ccall(:jl_dump_llvm_opt, Cvoid, (Ptr{Cvoid},), C_NULL)
             close(func_io)
             close(llvm_io)
-            @test stat(func_file).size !== 0
-            @test stat(llvm_file).size !== 0
+            names = [first(split(l, '\t')) for l in eachline(func_file) if occursin("test_jl_dump_compiles_internal", l)]
+            @test length(names) == 2
+            @test allunique(names)
+            llvm_log = read(llvm_file, String)
+            @test all(name -> occursin(name, llvm_log), names)
         end
     end
 end
