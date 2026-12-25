@@ -379,6 +379,24 @@ function is_all_const_call(@nospecialize(stmt), interp::AbstractInterpreter, irs
     return true
 end
 
+# Whether `stmt` is a `PhiNode` whose values are all the same constant, while `typ` does not say
+# so. The optimizer leaves such a node behind if it deletes the edges of the other values.
+function is_unrefined_const_phi(@nospecialize(stmt), @nospecialize(typ))
+    isa(stmt, PhiNode) && !isa(typ, Const) || return false
+    local const_val
+    for i = 1:length(stmt.values)
+        isassigned(stmt.values, i) || continue
+        val = stmt.values[i]
+        isa(val, Union{AnySSAValue,Argument,GlobalRef}) && return false
+        if !@isdefined(const_val)
+            const_val = val
+        elseif const_val !== val
+            return false
+        end
+    end
+    return @isdefined(const_val)
+end
+
 function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRInterpretationState;
         externally_refined::Union{Nothing,BitSet} = nothing)
     (; ir, tpdum, ssa_refined) = irsv
@@ -407,6 +425,8 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             sub_flag!(inst, IR_FLAG_REFINED)
         elseif is_all_const_call(stmt, interp, irsv)
             # force reinference on calls with all constant arguments
+            any_refined = true
+        elseif is_unrefined_const_phi(stmt, typ)
             any_refined = true
         end
         for ur in userefs(stmt)
@@ -460,6 +480,8 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             flag = inst[:flag]
             if has_flag(flag, IR_FLAG_REFINED)
                 sub_flag!(inst, IR_FLAG_REFINED)
+                push!(stmt_ip, idx)
+            elseif is_unrefined_const_phi(stmt, inst[:type])
                 push!(stmt_ip, idx)
             end
             check_ret!(stmt, idx)

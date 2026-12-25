@@ -7386,6 +7386,28 @@ Base.@assume_effects :terminates_locally @inline function irinterp_try_after_loo
 end
 @test map(y -> irinterp_try_after_loop(true, y), [0, 1]) == [41, 41]
 
+# irinterp must see that `φ(#3 => false)::Bool` is a constant. Here the optimizer has deleted the other
+# edges, so irinterp deletes none, and no operand gets a new type.
+struct IRInterpNoValue end
+@inline function irinterp_sum_or_init(n, init)
+    i = 1 > n ? nothing : 1
+    i === nothing && return init
+    v = i
+    while true
+        i = i === n ? nothing : i + 1
+        i === nothing && break
+        v += i
+    end
+    return v
+end
+Base.@assume_effects :foldable function irinterp_const_phi(n, init, x)
+    v = irinterp_sum_or_init(n, init)
+    v isa IRInterpNoValue && error("empty")
+    return v, x
+end
+@test Compiler.is_nothrow(Base.infer_effects(x -> irinterp_const_phi(1, IRInterpNoValue(), x), (Int,)))
+@test Compiler.is_nothrow(Base.infer_effects(x -> irinterp_const_phi(2, IRInterpNoValue(), x), (Int,)))
+
 # test Conditional Union splitting of info derived from fieldtype (e.g. in abstract setproperty! handling)
 @test only(Base.return_types((Int, Pair{Int,Nothing}, Symbol)) do a, x, s
     T = fieldtype(typeof(x), s)
