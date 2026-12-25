@@ -427,14 +427,14 @@ function get_oc_code_rt(passed_interp, oc::Core.OpaqueClosure, types, optimize::
                 end
                 error("inference not successful")
             else
-                code = _uncompressed_ir(m)
+                code = uncompressed_ir(m)
                 return Pair{CodeInfo, Any}(code, typeof(oc).parameters[2])
             end
         else
             # OC constructed from optimized IR
             codeinst = m.specializations.cache
             # XXX: the inferred field is not normally a CodeInfo, but this assumes it is guaranteed to be always
-            return Pair{CodeInfo, Any}(codeinst.inferred, codeinst.rettype)
+            return Pair{CodeInfo, Any}(copy(codeinst.inferred::CodeInfo), codeinst.rettype)
         end
     else
         error("encountered invalid Core.OpaqueClosure object")

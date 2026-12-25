@@ -1595,6 +1595,28 @@ end
 @test Base.infer_return_type(code_lowered, (Any,)) == Vector{Core.CodeInfo}
 @test Base.infer_return_type(code_lowered, (Any,Any)) == Vector{Core.CodeInfo}
 
+# The interpreter keeps the uncompressed source of a method, so reflection must return a copy:
+# `code_lowered` removes the line numbers, and other callers modify the statements.
+module InterpretedMethod
+Base.Experimental.@compiler_options compile=min
+f(x) = x
+const oc = Base.Experimental.@opaque x -> x
+end
+let f = InterpretedMethod.f, m = only(methods(f))
+    @test invokelatest(f, 1) === 1
+    @test m.source isa Core.CodeInfo
+    code_lowered(f; debuginfo=:none)
+    @test !isempty(m.source.debuginfo.codelocs)
+    empty!(Base.uncompressed_ir(m).code)
+    @test !isempty(m.source.code)
+end
+let oc = InterpretedMethod.oc, m = oc.source
+    @test invokelatest(oc, 1) === 1
+    @test m.source isa Core.CodeInfo
+    code_typed(oc; optimize=false, debuginfo=:none)
+    @test !isempty(m.source.debuginfo.codelocs)
+end
+
 @test methods(Union{}) == Any[m.method for m in Base._methods_by_ftype(Tuple{Core.TypeofBottom, Vararg}, 1, Base.get_world_counter())] # issue #55187
 
 # which should not look through const bindings, even if they have the same value

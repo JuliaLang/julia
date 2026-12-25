@@ -291,6 +291,8 @@ let src = first(only(code_typed(+, (Int, Int))))
     @test isa(oc, OpaqueClosure{Tuple{Int,Int}, Int})
     @test_throws TypeError oc("40", 2)
     @test OpaqueClosure(ir)(40, 2) == 42 # the `OpaqueClosure(::IRCode)` constructor should be non-destructive
+    empty!(first(only(code_typed(oc))).code)
+    @test !isempty(first(only(code_typed(oc))).code) # `code_typed` should return a copy
 end
 let ir = first(only(Base.code_ircode(sin, (Int,))))
     ir.argtypes[1] = Tuple{}
