@@ -18,12 +18,15 @@ end
 """
     Base.summarysize(obj; count = false, exclude=Union{...}, chargeall=Union{...})::Int
 
-Compute all unique objects reachable from the argument and return either their size in
-memory (in bytes) or the number of allocations they span.
+Estimate the size in memory (in bytes) or number of allocations spanned by the unique
+objects reachable from `obj`.
+
+This is a best-effort estimate, not an exact measure of memory usage or allocation
+count. For example, interned symbols and task stacks are not included.
 
 # Keyword Arguments
-- `count`: if false, return the total size of the objects in memory. if true, return the
-  number of allocations spanned by the object.
+- `count`: if false, return the estimated total size of the objects in memory. If true,
+  return the estimated number of allocations spanned by the object.
 - `exclude`: specifies the types of objects to exclude from the traversal.
 - `chargeall`: specifies the types of objects to always charge the size of all of their
   fields, even if those fields would normally be excluded.
