@@ -3332,17 +3332,21 @@ static bool emit_getfield_unknownidx(jl_codectx_t &ctx,
         return true;
     }
     assert(!jl_is_vecelement_type((jl_value_t*)stt));
+    bool maybeatomic = stt->name->atomicfields != NULL;
+    if (maybeatomic && order != jl_memory_order_unspecified)
+        return false; // whether the order is allowed depends on the field
+    if (order != jl_memory_order_notatomic && order != jl_memory_order_unspecified) {
+        (void)idx0(); // like the builtin, throw the BoundsError first
+        emit_atomic_error(ctx, "getfield: non-atomic field cannot be accessed atomically");
+        *ret = jl_cgval_t(); // unreachable
+        return true;
+    }
 
     if (!strct.inline_roots.empty()) { // bits and roots split on stack
         assert(jl_is_concrete_immutable((jl_value_t*)stt));
         bool isboxed = is_datatype_all_pointers(stt);
         bool issame = is_tupletype_homogeneous(stt->types);
         if (isboxed || issame) {
-            if (order != jl_memory_order_notatomic && order != jl_memory_order_unspecified) {
-                emit_atomic_error(ctx, "getfield: non-atomic field cannot be accessed atomically");
-                *ret = jl_cgval_t(); // unreachable
-                return true;
-            }
             // Every field has the same layout, so both the bits and the roots of a
             // field are found at a fixed multiple of its index in their buffers.
             jl_value_t *jft = issame ? jl_svecref(stt->types, 0) : (jl_value_t*)jl_any_type;
@@ -3424,13 +3428,7 @@ static bool emit_getfield_unknownidx(jl_codectx_t &ctx,
         }
     }
 
-    bool maybeatomic = stt->name->atomicfields != NULL;
     if ((strct.inline_roots.empty() && strct.ispointer()) && !maybeatomic) { // boxed or stack
-        if (order != jl_memory_order_notatomic && order != jl_memory_order_unspecified) {
-            emit_atomic_error(ctx, "getfield: non-atomic field cannot be accessed atomically");
-            *ret = jl_cgval_t(); // unreachable
-            return true;
-        }
         if (is_datatype_all_pointers(stt)) {
             size_t minimum_field_size = std::numeric_limits<size_t>::max();
             size_t minimum_align = JL_HEAP_ALIGNMENT;
