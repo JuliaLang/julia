@@ -761,6 +761,8 @@ JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val3(
             new_prev_bpart = backdate_bpart;
             while (1) {
                 backdate_bpart->kind = (size_t)PARTITION_KIND_BACKDATED_CONST | (prev_bpart->kind & 0xf0);
+                if (jl_binding_kind(prev_bpart) == PARTITION_KIND_DECLARED)
+                    backdate_bpart->kind |= PARTITION_FLAG_REPLACED_DECLARED;
                 jl_gc_write_fresh(backdate_bpart, backdate_bpart->restriction, jl_value_t, val);
                 jl_atomic_store_relaxed(&backdate_bpart->min_world,
                     jl_atomic_load_relaxed(&prev_bpart->min_world));
@@ -1143,9 +1145,9 @@ JL_DLLEXPORT jl_binding_partition_t *jl_get_binding_leaf_partition_depwarn(jl_bi
 // Returns 1 if the binding is a defined constant there (sets *val), 0 if it is
 // undefined (guard, failed import, or a valueless `const`/`global` declaration
 // with no value slot to read), and -1 if reading it would observe mutable
-// state (an assignable global). Constants are read without the backdated-const
-// admonition: printing would be a side effect, and the value itself is fixed
-// within the (frozen) world.
+// state (an assignable global). A backdated constant is not the state of this
+// world: it is put into the past after the fact, so the answer here is the one
+// that was given before that, when the binding was undefined or a mutable global.
 JL_DLLEXPORT int jl_rc_binding_constant(jl_module_t *m, jl_sym_t *s, size_t world, jl_value_t **val)
 {
     jl_binding_t *b = jl_get_module_binding(m, s, 1);
@@ -1158,11 +1160,13 @@ JL_DLLEXPORT int jl_rc_partition_constant(jl_binding_partition_t *bpart, size_t 
     // no deprecation warning: printing would be a side effect
     bpart = jl_get_leaf_binding_partition(bpart, world, 0);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
+    *val = NULL;
+    if (kind == PARTITION_KIND_BACKDATED_CONST)
+        return bpart->kind & PARTITION_FLAG_REPLACED_DECLARED ? -1 : 0;
     if (jl_bkind_is_defined_constant(kind)) {
         *val = bpart->restriction;
         return 1;
     }
-    *val = NULL;
     if (jl_bkind_is_some_guard(kind) || kind == PARTITION_KIND_UNDEF_CONST)
         return 0;
     return -1;

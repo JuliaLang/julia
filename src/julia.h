@@ -924,6 +924,11 @@ static const uint8_t PARTITION_FLAG_IMPLICITLY_EXPORTED = 0x80;
 // Like _IMPLICITLY_EXPORTED, it is recomputed on re-resolution, and it does not survive
 // replacement of the partition by a definition or an explicit import.
 static const uint16_t PARTITION_FLAG_IMPLICITLY_DEPRECATED = 0x100;
+// _REPLACED_DECLARED: Only on PARTITION_KIND_BACKDATED_CONST: what the constant replaced was
+// PARTITION_KIND_DECLARED, not a guard. RCJulia mode has to give the answer that it gave in
+// this world before there was the constant. This describes the partition itself, so it is not
+// in PARTITION_MASK_FLAG and does not carry over to another one.
+static const uint16_t PARTITION_FLAG_REPLACED_DECLARED = 0x200;
 
 #if defined(_COMPILER_MICROSOFT_)
 #define JL_ALIGNED_ATTR(alignment) \
