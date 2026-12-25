@@ -304,6 +304,9 @@ division by `y`, i.e. `x - y*fld(x,y)` if computed without intermediate rounding
 The result will have the same sign as `y` if `isfinite(y)`, and magnitude less than `abs(y)` (with some
 exceptions, see note below).
 
+For built-in signed and unsigned integers of different signedness, the result has
+the signedness of `y` and the width of the wider input.
+
 !!! note
 
     When used with floating point values, the exact result may not be representable by the
