@@ -4722,6 +4722,49 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip) JL_CANSAFEPOINT;
 
+// Is `a`, or a component of the union `a`, a `Type{S}` whose parameter is a typevar?
+static int has_typeeq_of_tvar(jl_value_t *a) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(a))
+        return has_typeeq_of_tvar(((jl_uniontype_t*)a)->a) ||
+               has_typeeq_of_tvar(((jl_uniontype_t*)a)->b);
+    return jl_is_typeeq(a) && jl_is_typevar(jl_typeeq_T(a));
+}
+
+// Can `a <: ub` hold for some value of the typevars in `a`? Here `a` is an invariant
+// parameter with a `Type{S}` component (see `has_typeeq_of_tvar`), `ub` is the upper bound of
+// the variable it is matched with, and `UnionAll` is a component of `ub`. Returns 0 only if
+// `a <: ub` is impossible. A component whose typevars are not known yet, or any component if
+// `ub` has free typevars, is assumed to fit, so 1 does not imply that a solution exists.
+//
+// This replaces intersecting `a` with `ub`, which would meet `Type{S}` with one kind at a
+// time. That finds nothing for `ub = Union{DataType,UnionAll}`: `Type{Int}` is below the union
+// but below neither kind alone, since its members have both type tags (see "kind cover" above).
+// Only bounds with a `UnionAll` component need this. Every `Type{T}` other than `Type{Union{}}`
+// has members that are `UnionAll`s, so no union of the other kinds contains it.
+static int typeeq_may_fit_bound(jl_value_t *a, jl_value_t *ub, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(a))
+        return typeeq_may_fit_bound(((jl_uniontype_t*)a)->a, ub, e) &&
+               typeeq_may_fit_bound(((jl_uniontype_t*)a)->b, ub, e);
+    if (!jl_is_typeeq(a) || !jl_is_typevar(jl_typeeq_T(a)))
+        return jl_has_free_typevars(a) || jl_has_free_typevars(ub) || jl_subtype(a, ub);
+    // `S` may be determined only by a later parameter, as in `Tuple{Ref{Type{S}}, Ref{S}}`.
+    // Recording this occurrence makes `intersect_unionall` intersect the body again when `S`
+    // has another one, and `Type{S}` can then be checked with the value found for `S`.
+    jl_varbinding_t *v = lookup(e, (jl_tvar_t*)jl_typeeq_T(a));
+    record_var_occurrence(v, e, PARAM_INVARIANT);
+    if (!v || v->lb != v->ub || jl_has_free_typevars(v->lb) || jl_has_free_typevars(ub))
+        return 1;
+    if (!jl_is_type(v->lb))
+        return 0;
+    jl_value_t *t = (jl_value_t*)jl_wrap_Type(v->lb);
+    JL_GC_PUSH1(&t);
+    int ok = jl_subtype(t, ub);
+    JL_GC_POP();
+    return ok;
+}
+
 static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int innervar = 0;
@@ -4759,7 +4802,14 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
             ub = a;
         }
         else {
-            if (jl_subtype(a, bb->ub)) {
+            if (has_typeeq_of_tvar(a) && in_union(bb->ub, (jl_value_t*)jl_unionall_type)) {
+                if (!typeeq_may_fit_bound(a, bb->ub, e)) {
+                    JL_GC_POP();
+                    return jl_bottom_type;
+                }
+                ub = a;
+            }
+            else if (jl_subtype(a, bb->ub)) {
                 ub = a;
             }
             else {
@@ -5012,8 +5062,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     }
     // TODO: `vb.occurs_cov == 1`, we could also substitute Tuple{<:X} => Tuple{X},
     // but it may change some ambiguity errors so we don't need to do it yet.
-    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub)) {
+    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub) &&
+             !(vb->body_occurs_inv && jl_is_kind(vb->ub))) {
         // replace T<:x with x in covariant position when possible
+        //
+        // If the variable occurs invariantly in the body, x must not be a kind. A kind is
+        // concrete, but other types are below it (`Type{Vector} <: UnionAll`), so replacing `Q`
+        // in `Ref{Tuple{Q}} where Q<:UnionAll` would lose `Ref{Tuple{Type{Vector}}}`. `cov_count`
+        // can be nonzero for such a `Q`: matching `Ref{Tuple{Q}}` with `Ref{<:Tuple{Type}}`
+        // intersects `Tuple{Q}` with the bound `Tuple{Type}`, where `Q` is in covariant position.
         varval = vb->ub;
     }
 
@@ -5969,6 +6026,13 @@ static jl_value_t *intersect_type_type(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     if (!is_kind_or_anytype(y)) return jl_bottom_type;
     if (y == (jl_value_t*)jl_typeofbottom_type && ((jl_tvar_t*)p0)->lb == jl_bottom_type)
         return (jl_value_t*)jl_wrap_Type(jl_bottom_type);
+    // If `y` comes from the bound of an invariant variable (`e->triangular` records the side of
+    // the bound), then `x` is part of the value for that variable, and the value must not be
+    // widened: returning `UnionAll` for `Ref{<:Tuple{UnionAll}}` and `Ref{Tuple{Type{S}}} where S`
+    // would lose `Ref{Tuple{Type{Vector}}}`. If `x` comes from the bound instead, `y` is part of
+    // the value and is returned below.
+    if (e->triangular && (e->triangular - 1) != R && y == (jl_value_t*)jl_unionall_type)
+        return x;
     if (((jl_tvar_t*)p0)->ub == (jl_value_t*)jl_any_type)
         return y;
     return x;
