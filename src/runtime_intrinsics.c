@@ -1627,7 +1627,21 @@ JL_DLLEXPORT float julia_powf(float x, float y) JL_NOTSAFEPOINT { return powf(x,
     sizeof(a) == sizeof(float) ? julia_fmaf(a, b, c) : fma(a, b, c)
 #endif
 
-#define muladd(a, b, c) a * b + c
+// Always round the product. Otherwise the C compiler can fuse the two operations if the target
+// has an instruction for that, and the result under RCJulia mode is that of the machine this was
+// built for. (Which way it is rounded is free outside of the mode.)
+static inline float muladd_rounded32(float a, float b, float c) JL_NOTSAFEPOINT
+{
+    volatile float ab = a * b;
+    return ab + c;
+}
+static inline double muladd_rounded64(double a, double b, double c) JL_NOTSAFEPOINT
+{
+    volatile double ab = a * b;
+    return ab + c;
+}
+#define muladd(a, b, c) \
+    sizeof(a) == sizeof(float) ? muladd_rounded32(a, b, c) : muladd_rounded64(a, b, c)
 // round the product separately, as compiled code does: computing a * b + c in
 // float and then rounding to 16 bits would round twice
 #define muladd_half(a, b, c) (double)(half_to_float(float_to_half((a) * (b))) + (c))
