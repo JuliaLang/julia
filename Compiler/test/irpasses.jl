@@ -2368,6 +2368,16 @@ let src = code_typed1((Vector{Any},)) do xs
     end
     @test count(iscall((src, Core.svec)), src.code) == 1
 end
+# The φ-node for `n[]` has to go before the `svec`, which was inserted at the same place earlier
+function splat_after_branch(c, x, xs)
+    n = Ref(1)
+    c && (n[] = 2)
+    ys = (x..., xs...)
+    return n[], ys
+end
+let ir = only(Base.code_ircode(splat_after_branch, (Bool, Tuple{Int}, Vector{Int})))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
 
 # Negative NewSSAValue ids must be preserved during compaction
 function f_57827(op, init, x)

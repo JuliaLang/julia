@@ -12,8 +12,8 @@ using .Compiler: ALWAYS_FALSE, ALWAYS_TRUE, BasicBlock, CFG, CachedMethodTable,
     DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IncrementalCompact, InferenceResult,
     InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, StmtRange,
     Timings, VarState, argextype, block_for_inst, compute_basic_blocks, edge_debuginfo,
-    get_ci_abi, get_ci_mi, has_prev_debuginfo, prev_debuginfo, scan_ssa_use!,
-    singleton_type, source_location, sptypes_from_meth_instance, widenconst
+    get_ci_abi, get_ci_mi, has_prev_debuginfo, new_node_order, prev_debuginfo,
+    scan_ssa_use!, singleton_type, source_location, sptypes_from_meth_instance, widenconst
 
 @nospecialize
 
@@ -844,10 +844,13 @@ function show_ir_stmt(io::IO, code::Union{IRCode, CodeInfo, IncrementalCompact},
     return bb_idx
 end
 
-function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
-    new_nodes_perm = filter(i -> isassigned(new_nodes.stmt, i), 1:length(new_nodes))
-    sort!(new_nodes_perm, by = x -> (x = new_nodes_info[x]; (x.pos, x.attach_after)))
+function sorted_new_nodes(new_nodes)
+    (; stmts, info) = new_nodes
+    perm = filter(i -> isassigned(stmts.stmt, i), 1:length(stmts))
+    return sort!(perm, by = i -> new_node_order(info[i], stmts.stmt[i], i))
+end
 
+function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_perm, new_nodes_idx)
     # separate iterators for the nodes that are inserted before resp. after each statement
     before_iter = Ref(1)
     after_iter = Ref(1)
@@ -858,7 +861,7 @@ function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
         node_idx = new_nodes_perm[iter[]]
 
         # skip nodes
-        while node_idx < new_nodes_idx ||                           # already compacted
+        while iter[] < new_nodes_idx ||                             # already compacted
               idx > new_nodes_info[node_idx].pos ||                 # not interested in
               new_nodes_info[node_idx].attach_after != attach_after
             iter[] += 1
@@ -881,18 +884,18 @@ function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
     return get_new_node
 end
 
-function new_nodes_iter(ir::IRCode, new_nodes_idx=1)
+function new_nodes_iter(ir::IRCode, new_nodes_perm=sorted_new_nodes(ir.new_nodes), new_nodes_idx=1)
     stmts = ir.stmts
     new_nodes = ir.new_nodes.stmts
     new_nodes_info = ir.new_nodes.info
-    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
+    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_perm, new_nodes_idx)
 end
 
 function new_nodes_iter(compact::IncrementalCompact)
     stmts = compact.result
     new_nodes = compact.new_new_nodes.stmts
     new_nodes_info = compact.new_new_nodes.info
-    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, 1)
+    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, sorted_new_nodes(compact.new_new_nodes), 1)
 end
 
 # print only line numbers on the left, some of the method names and nesting depth on the right
@@ -1108,7 +1111,8 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     end
     uncompacted_cfg = CFG(inputs_bbs, Int[first(inputs_bbs[i].stmts) for i in 2:length(inputs_bbs)])
 
-    pop_new_node! = new_nodes_iter(compact.ir, compact.new_nodes_idx)
+    # sorting again could give another order, if a statement was changed in the meantime
+    pop_new_node! = new_nodes_iter(compact.ir, compact.perm, compact.new_nodes_idx)
     maxssaid = length(compact.ir.stmts) + length(compact.ir.new_nodes)
     let io = IOContext(io, :maxssaid=>maxssaid)
         # first show any new nodes to be attached after the last compacted statement
