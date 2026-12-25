@@ -704,7 +704,7 @@ static int FPtoInt(jl_datatype_t *ty, void *pa, jl_datatype_t *oty,
         jl_error("FPtoSI: runtime floating point intrinsics are not "
                  "implemented for bit sizes other than 16, 32 and 64");
 
-    unsigned onumbits = jl_datatype_nbits(oty);
+    unsigned onumbits = jl_intrinsic_nbits(oty);
     unsigned onumbytes = APINT_NBYTES(onumbits);
     unsigned opaddingbytes = jl_datatype_size(oty) - onumbytes;
     unsigned nw = APINT_NWORDS(onumbits);
@@ -750,7 +750,7 @@ JL_DLLEXPORT int APInt_fptoui_exact(jl_datatype_t *ty, integerPart *pa, jl_datat
 static void APInt_inttofp(jl_datatype_t *ty, integerPart *pa,
                          jl_datatype_t *oty, integerPart *pr, int is_signed) JL_NOTSAFEPOINT
 {
-    unsigned numbits = jl_datatype_nbits(ty);
+    unsigned numbits = jl_intrinsic_nbits(ty);
     unsigned nw = APINT_NWORDS(numbits);
     uint64_t *a = (uint64_t *)alloca(nw * 8);
     load(a, pa, numbits);
@@ -801,8 +801,8 @@ JL_DLLEXPORT void APInt_uitofp(jl_datatype_t *ty, integerPart *pa, jl_datatype_t
 JL_DLLEXPORT void APInt_sext(jl_datatype_t *ty, integerPart *pa,
                             jl_datatype_t *otys, integerPart *pr)
 {
-    unsigned inumbits = jl_datatype_nbits(ty);
-    unsigned onumbits = jl_datatype_nbits(otys);
+    unsigned inumbits = jl_intrinsic_nbits(ty);
+    unsigned onumbits = jl_intrinsic_nbits(otys);
     unsigned inumbytes = APINT_NBYTES(inumbits);
     unsigned onumbytes = APINT_NBYTES(onumbits);
     unsigned opaddingbytes = jl_datatype_size(otys) - onumbytes;
@@ -828,8 +828,8 @@ JL_DLLEXPORT void APInt_sext(jl_datatype_t *ty, integerPart *pa,
 JL_DLLEXPORT void APInt_zext(jl_datatype_t *ty, integerPart *pa,
                             jl_datatype_t *otys, integerPart *pr)
 {
-    unsigned inumbits = jl_datatype_nbits(ty);
-    unsigned onumbits = jl_datatype_nbits(otys);
+    unsigned inumbits = jl_intrinsic_nbits(ty);
+    unsigned onumbits = jl_intrinsic_nbits(otys);
     unsigned inumbytes = APINT_NBYTES(inumbits);
     unsigned onumbytes = jl_datatype_size(otys);
     if (!(onumbits > inumbits))
@@ -846,8 +846,8 @@ JL_DLLEXPORT void APInt_zext(jl_datatype_t *ty, integerPart *pa,
 JL_DLLEXPORT void APInt_trunc(jl_datatype_t *ty, integerPart *pa,
                              jl_datatype_t *otys, integerPart *pr)
 {
-    unsigned inumbits = jl_datatype_nbits(ty);
-    unsigned onumbits = jl_datatype_nbits(otys);
+    unsigned inumbits = jl_intrinsic_nbits(ty);
+    unsigned onumbits = jl_intrinsic_nbits(otys);
     unsigned onumbytes_storage = jl_datatype_size(otys);
     unsigned onumbytes_value = APINT_NBYTES(onumbits);
     if (!(onumbits < inumbits))

@@ -940,6 +940,13 @@ int nroots_with_key(jl_method_t *m, uint64_t key) JL_NOTSAFEPOINT;
 
 int jl_valid_type_param(jl_value_t *v);
 
+// The number of bits that the integer intrinsics use of a value of the primitive type `t`.
+// A `Bool` is stored in 8 bits, but its operations are done modulo 2, as in `emit_intrinsic`
+STATIC_INLINE unsigned jl_intrinsic_nbits(jl_datatype_t *t) JL_NOTSAFEPOINT
+{
+    return t == jl_bool_type ? 1 : jl_datatype_nbits(t);
+}
+
 void JL_NORETURN jl_method_error(jl_value_t *F, jl_value_t **args, size_t na, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_exceptionf(jl_datatype_t *exception_type, const char *fmt, ...) JL_CANSAFEPOINT;
 
