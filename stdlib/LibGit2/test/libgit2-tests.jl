@@ -2230,6 +2230,27 @@ mktempdir() do dir
                     Base.shred!(cred)
                 end
 
+                # a helper that fails is ignored
+                open(config_path, "w+") do fp
+                    write(fp, """
+                        [credential]
+                            helper = nonexistent-helper
+                        [credential]
+                            helper = $(store_helper(bob_store))
+                        """)
+                end
+                LibGit2.with(LibGit2.GitConfig(config_path, LibGit2.Consts.CONFIG_LEVEL_APP)) do cfg
+                    cred = GitCredential("https", "mygithost")
+                    LibGit2.fill!(cfg, cred)
+                    @test cred.username == "bob"
+                    Base.shred!(cred)
+
+                    Base.shred!(LibGit2.UserPasswordCredential("bob", "s3cre7")) do cred
+                        @test LibGit2.approve(cfg, cred, "https://mygithost") === nothing
+                        @test LibGit2.reject(cfg, cred, "https://mygithost") === nothing
+                    end
+                end
+
                 # no more helpers are tried once the credential is filled
                 open(config_path, "w+") do fp
                     write(fp, """
