@@ -809,6 +809,17 @@ struct C21923{T,N}; v::C21923{T,M} where M; end
 struct D21923{T,N}; v::D21923{T}; end
 @test fieldtype(D21923, 1) == D21923
 
+# the runtime function of `fieldtype` must not cut off the index to 32 bits
+let ft = Base.inferencebarrier(fieldtype)
+    @test_throws BoundsError ft(Tuple{Int,String}, typemin(Int))
+    @test_throws BoundsError ft(Tuple{Vararg{Int}}, typemin(Int))
+    if Sys.WORD_SIZE == 64
+        @test_throws BoundsError ft(Tuple{Int,String}, 2^32 + 1)
+        @test_throws BoundsError ft(Tuple{Int,String}, -2^32 + 1)
+        @test ft(Tuple{Int,Vararg{String}}, 2^32 + 1) === String
+    end
+end
+
 # issue #22624, more circular definitions
 struct T22624{A,B,C}; v::Vector{T22624{Int64,A}}; end
 let ft = Base.datatype_fieldtypes

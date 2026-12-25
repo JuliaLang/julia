@@ -1439,9 +1439,10 @@ static jl_value_t *get_fieldtype(jl_value_t *t, jl_value_t *f, int dothrow) JL_C
         jl_type_error("fieldtype", (jl_value_t*)jl_datatype_type, t);
     }
     jl_datatype_t *st = (jl_datatype_t*)t;
-    int field_index;
+    ssize_t field_index;
     if (jl_is_long(f)) {
-        field_index = jl_unbox_long(f) - 1;
+        field_index = jl_unbox_long(f);
+        field_index = field_index < 1 ? -1 : field_index - 1;
     }
     else {
         JL_TYPECHK(fieldtype, symbol, f);
