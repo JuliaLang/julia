@@ -371,6 +371,25 @@ function test_monitor_wait_poll()
     end
 end
 
+# An exception thrown into a task blocked in `wait(::PollingFileWatcher)` propagates to that
+# task, and the watcher remains usable
+function test_poll_interrupt()
+    pfw = PollingFileWatcher(file, 5.007)
+    t = @async wait(pfw)
+    # the timer is set once the first stat finds no change
+    @test timedwait(60) do
+        @lock pfw.notify !isempty(pfw.notify) && pfw.timer !== nothing
+    end === :ok
+    schedule(t, InterruptException(); error=true)
+    @test_throws "InterruptException" fetch(t)
+    @test @lock pfw.notify isempty(pfw.notify) && pfw.timer === nothing
+    open(io -> write(io, "Hello World\n"), file, "a")
+    (old, new) = wait(pfw)
+    @test new.size > old.size
+    close(pfw)
+    @test_throws ArgumentError("PollingFileWatcher is closed") wait(pfw)
+end
+
 test_init_afile()
 test_timeout(0.1)
 test_timeout(1)
@@ -381,6 +400,7 @@ test_dirmonitor_wait(0.2)
 test_dirmonitor_wait(0.2)
 test_monitor_wait_poll()
 test_monitor_wait_poll()
+test_poll_interrupt()
 test_watch_file_timeout(0.2)
 test_watch_file_change(6)
 

@@ -688,6 +688,7 @@ function wait(pfw::PollingFileWatcher)
     prevstat = pfw.prev_stat
     havechange = false
     timer = nothing
+    iolocked = true
     try
         # we aren't too strict about the first interval after `wait`, but rather always
         # check right away to see if it had immediately changed again, and then repeatedly
@@ -705,11 +706,15 @@ function wait(pfw::PollingFileWatcher)
             pfw.active = true
         end
         iolock_end()
+        iolocked = false
         havechange = wait(pfw.notify)::Bool
         unlock(pfw.notify)
         iolock_begin()
+        iolocked = true
     catch
         # stop_watching: cleanup any timers from before or after starting this wait before it failed, if there are no other watchers
+        # (the cleanup needs the iolock, which is not held if `wait(pfw.notify)` threw)
+        iolocked || iolock_begin()
         latetimer = nothing
         try
             if isempty(pfw.notify)
@@ -725,6 +730,7 @@ function wait(pfw::PollingFileWatcher)
             latetimer === nothing || close(latetimer)
             iolock_begin()
         end
+        iolock_end()
         rethrow()
     end
     iolock_end()
