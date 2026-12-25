@@ -57,6 +57,8 @@ using Main: samepath
         # contractuser is left-inverse of expanduser
         @test contractuser(S(homedir())) == "~"
         @test contractuser(S(homedir() * sep)) == "~$sep"
+        @test contractuser(S(homedir() * sep^2 * "α")) == "~$(sep^2)α"
+        @test expanduser(S("~$(sep^2)α")) == homedir() * sep^2 * "α"
         @test contractuser(S(joinpath(homedir(), "x"))) == "~$(sep)x"
         @test contractuser(expanduser(S("~"))) == "~"
         @test contractuser(expanduser(S("~$sep"))) == "~$sep"
