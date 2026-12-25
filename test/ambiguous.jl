@@ -1662,4 +1662,61 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# Methods that overlap where their `Vararg`s are empty
+module EmptyVarargOverlap
+f(::Int, ::Vararg{Ref{Nothing},N}) where {N} = 1
+f(::T, ::Vararg{Ref{T}}) where {T} = 2
+g(::T, ::Vararg{Ref{T}}) where {T} = 2
+callg(xs) = g(1, xs...)
+h(x::T, ::Vararg{Ref{T}}) where {T} = x
+callh(x, xs) = h(x, xs...)
+k(x::T, ::T...) where {T} = x
+callk(x, xs) = k(x[], xs...)
+len(::Tuple{Vararg{N}}, ::Vararg{Int,N}) where N = N
+calllen(x, xs) = len(x, xs...)
+tails(::Tuple{Vararg{Val{T}}}, xs::Tuple{Vararg{Val{String}}}, ::T) where T = isempty(xs) ? nothing : 1
+const U = Tuple{T, Vararg{T}} where T
+const V = Tuple{Any, Vararg{Int}}
+independent(::U, ::U, ::U) = 1
+independent(::V, ::V, ::V) = 2
+overlap(::Int, ::Any, ::S, ::Vararg{S,N}) where {S,N} = 1
+overlap(::Any, ::Int, ::Any, ::Vararg{T,N}) where {T<:Integer,N} = 2
+const pair = collect(methods(overlap))
+overlap(::Int, ::Int, ::Any) = 3
+single(::Vector{<:T}, ::T...) where T = 1
+callsingle(v, xs) = single(v, xs...)
+end
+let M = EmptyVarargOverlap
+    @test M.f(1) == 1
+    @test Base.infer_return_type(M.callg, Tuple{Vector{Ref{Nothing}}}) === Int
+    @test Bool <: Base.infer_return_type(M.callh, Tuple{Integer, Vector{Ref{Int}}})
+    @test String <: Base.infer_return_type(M.callk, Tuple{Ref{Any}, Vector{Int}})
+    # a more specific method invalidates the cached dispatch
+    @test M.g(1) == 2
+    @eval M g(::Int, ::Vararg{Ref{Nothing},N}) where {N} = 1
+    @test Base.invokelatest(M.g, 1) == 1
+    @test M.calllen((), String[]) === 0
+    @test Int <: Base.infer_return_type(M.calllen, Tuple{Tuple, Vector{String}})
+    # The first argument can be empty without the second one being empty.
+    let B = Tuple{Tuple{Vararg{Union{Val{S}, S}}}, Tuple{Vararg{Val{S}}}, Val{S}} where S
+        @test Tuple{Tuple{}, Tuple{Val{String}}, Val{String}} <: B
+        @test M.tails((), (Val(String),), Val(String)) === 1
+        @test Union{Nothing,Int} <: Base.infer_return_type(M.tails, B)
+    end
+    # Independent nested choices should not exhaust the enumeration limit.
+    @test_throws MethodError M.independent((1,), (1,), (1,))
+    @test Base.isambiguous(collect(methods(M.independent))...)
+    # The third method resolves only the empty tail. One direction of the
+    # intersection loses the shared variable for the nonempty tail.
+    @test M.overlap(1, 1, 1) == 3
+    @test_throws MethodError M.overlap(1, 1, 1, 1)
+    m, n = M.pair
+    @test Base.isambiguous(m, n)
+    @test Base.isambiguous(n, m)
+    # one element, but not two
+    @test M.callsingle(Real[], Real[1]) == 1
+    @test_throws MethodError M.callsingle(Real[], Real[1, 2])
+    @test Int <: Base.infer_return_type(M.callsingle, Tuple{Vector{Real}, Vector{Real}})
+end
+
 nothing
