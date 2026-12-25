@@ -8,6 +8,7 @@
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/AllocatorBase.h>
 
+#include <llvm/IR/DiagnosticHandler.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Module.h>
@@ -295,6 +296,31 @@ struct jl_codeinst_funcs_t {
 };
 
 using jl_llvm_functions_t = jl_codeinst_funcs_t<Function *>;
+
+// Prints optimization remarks with the inlining stack of the code they are about.
+//
+// LLVM only reports the innermost source location of a remark, which in Julia is nearly
+// always in Base. The stack is not in the IR either: without inline scopes, a debug
+// location only has the line of the innermost frame, and the statement index of the
+// CodeInstance in its column (see the debug info handling in codegen.cpp). So the stack
+// is rebuilt from the debuginfo of the CodeInstance, like backtraces do.
+//
+// Remarks are still enabled using LLVM's `-pass-remarks`, `-pass-remarks-missed` and
+// `-pass-remarks-analysis` options, e.g., in `JULIA_LLVM_ARGS`.
+struct JuliaRemarkHandler : public DiagnosticHandler {
+    // the CodeInstances of the functions, by name, which need to be rooted elsewhere
+    typedef StringMap<jl_code_instance_t*> CodeInstMap;
+    std::shared_ptr<const CodeInstMap> codeinsts;
+
+    JuliaRemarkHandler(std::shared_ptr<const CodeInstMap> codeinsts) JL_NOTSAFEPOINT
+      : codeinsts(std::move(codeinsts)) {}
+    ~JuliaRemarkHandler() JL_NOTSAFEPOINT override = default;
+
+    // whether remarks are enabled for any pass
+    static bool enabled() JL_NOTSAFEPOINT;
+    static void install(LLVMContext &ctx, std::shared_ptr<const CodeInstMap> codeinsts) JL_NOTSAFEPOINT;
+    bool handleDiagnostics(const DiagnosticInfo &DI) JL_NOTSAFEPOINT override;
+};
 
 struct jl_returninfo_t {
     llvm::FunctionCallee decl;
