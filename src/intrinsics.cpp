@@ -1341,13 +1341,13 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             Value *x_ptr = NULL;
             Value *y_ptr = NULL;
             if (!x.isghost && x.constant) {
-                x_ptr = data_pointer(ctx, x);
+                x_ptr = data_pointer(ctx, mark_julia_const(ctx, x.constant)); // (without the `inline_roots`)
                 x_vboxed = boxed(ctx, x);
             } else if (!x.isghost && x.V != NULL) {
                 x_ptr = maybe_decay_tracked(ctx, x.V);
             }
             if (!y.isghost && y.constant) {
-                y_ptr = data_pointer(ctx, y);
+                y_ptr = data_pointer(ctx, mark_julia_const(ctx, y.constant));
                 y_vboxed = boxed(ctx, y);
             } else if (!y.isghost && y.V != NULL) {
                 y_ptr = maybe_decay_tracked(ctx, y.V);

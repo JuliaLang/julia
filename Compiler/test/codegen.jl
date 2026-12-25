@@ -1836,3 +1836,13 @@ let x = UnionRootsNode(1, nothing), y = UnionRootsNode(2, UnionRootsNode(3, noth
     @test union_roots_caller(2, x, y, true) === (UnionRootsNode(y, nothing), 1)
     @test union_roots_caller(1, x, y, false) === (x, 1)
 end
+
+# `ifelse` of a constant with references and a value of another type
+struct IfelseConst; a::Int; b::Any; end
+ifelse_const(c) = ifelse(c, IfelseConst(1, :x), nothing)
+ifelse_consts(c, x) = ifelse(c, IfelseConst(1, :x), ifelse(x > 1, nothing, IfelseConst(x, x)))
+@test ifelse_const(true) === IfelseConst(1, :x)
+@test ifelse_const(false) === nothing
+@test ifelse_consts(true, 1) === IfelseConst(1, :x)
+@test ifelse_consts(false, 1) === IfelseConst(1, 1)
+@test ifelse_consts(false, 2) === nothing
