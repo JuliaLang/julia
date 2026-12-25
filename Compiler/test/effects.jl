@@ -340,6 +340,12 @@ end
 end |> !Compiler.is_terminates
 # also one from a statement to itself
 @test Base.infer_effects(() -> (@label again; @goto again)) |> !Compiler.is_terminates
+# and one on a condition if nothing changes in the loop, or if it is the last statement
+let f = raw_function(Any[nothing, Core.GotoIfNot(Core.SlotNumber(2), 1), Core.ReturnNode(1)])
+    @test Base.infer_effects(f, (Bool,)) |> !Compiler.is_terminates
+    f = raw_function(Any[Core.GotoIfNot(Core.SlotNumber(2), 3), Core.ReturnNode(1), nothing, Core.GotoIfNot(false, 3)])
+    @test Base.infer_effects(f, (Bool,); optimize=false) |> !Compiler.is_terminates
+end
 
 # interprocedural-recursion should taint `terminates` **appropriately**
 function sumrecur(a, x)

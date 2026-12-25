@@ -4910,6 +4910,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         if length(succs) == 1
                             @assert condval === false || (stmt.dest === currpc + 1)
                             nextbb = succs[1]
+                            handle_control_backedge!(interp, frame, currpc, stmt.dest)
                             @goto branch
                         end
                         @assert length(succs) == 2
@@ -4950,8 +4951,8 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         else
                             else_changed = update_bbstate!(𝕃ᵢ, currstate, slot_aliases, falsebb, currsaw_latestworld, frame)
                         end
+                        handle_control_backedge!(interp, frame, currpc, stmt.dest)
                         if else_changed
-                            handle_control_backedge!(interp, frame, currpc, stmt.dest)
                             push!(W, falsebb)
                         end
                         @goto fallthrough

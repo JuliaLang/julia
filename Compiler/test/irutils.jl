@@ -101,3 +101,16 @@ let m = Meta.@lower 1 + 1
         return ir
     end
 end
+
+# A function of one argument, which is slot 2, whose lowered code is exactly this
+function raw_function(code::Vector{Any}; nslots::Int=2)
+    src = copy(only(code_lowered(identity, (Any,))))
+    src.code = code
+    src.ssavaluetypes = length(code)
+    src.ssaflags = zeros(UInt32, length(code))
+    src.debuginfo = Core.DebugInfo(:none)
+    src.slotnames = Symbol[Symbol(:s, i) for i = 1:nslots]
+    src.slotflags = zeros(UInt8, nslots)
+    return Core.eval(Module(), Expr(:toplevel, Expr(:function, :(f(x)), Expr(:block,
+        Expr(:meta, :generated, (_...) -> copy(src)), Expr(:meta, :generated_only))), :f))
+end
