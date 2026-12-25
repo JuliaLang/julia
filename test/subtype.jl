@@ -3169,6 +3169,8 @@ end
 
 @testset "saved state of Union choices" begin
     @test !((Ref{Tuple{Ref{Int},Val{T}}} where Ref{Int}<:T<:Ref{Int}) <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U))
+    @test (Ref{Tuple{Tuple{T,T},String}} where T) <: (Ref{S} where S<:Union{Tuple{Tuple{V,V} where V,Int},Tuple{Tuple{Any,Any},String}})
+    @test (Tuple{Ref{Tuple{T,T}},Ref{Tuple{T,T}}} where T) <: (Tuple{Ref{S},Ref{U}} where {U,S<:Union{Tuple{V,V} where V,U}})
 end
 
 # An unused typevar in a method signature's `where` clause must be
