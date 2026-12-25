@@ -66,6 +66,7 @@ function _bb_externally_reachable(reach::CFGReachability, cfg::CFG, bb::Int; fil
     (; scc) = reach
     bb == 1 && return true
     for pred in cfg.blocks[bb].preds
+        pred == 0 && continue # virtual edge does not count
         scc[pred] <= 0 && continue
         !filter(pred, bb) && continue
         @assert scc[pred] != scc[bb]
