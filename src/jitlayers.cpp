@@ -616,6 +616,10 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         assert(src);
     }
     if (src) {
+        // Abandoning this task while it holds one of the native mutexes of
+        // codegen or the JIT would leave that locked. Defer that until done, as
+        // jl_type_infer does for the specialized code that it emits.
+        JL_SIGATOMIC_BEGIN();
         if (!jl_is_compiled_codeinst(unspec)) {
             assert(jl_is_code_info(src));
             ++UnspecFPtrCount;
@@ -628,6 +632,7 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
             jl_emit_codeinsts_to_jit(&unspec, &src, 1);
             jl_ExecutionEngine->publishCIs(unspec, true);
         }
+        JL_SIGATOMIC_END();
     }
     JL_GC_POP();
     jl_callptr_t null = nullptr;
