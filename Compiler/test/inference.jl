@@ -9394,4 +9394,34 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# In a recursive cycle, the type of a call can become `Union{}` only after inference went on to the
+# code after it. This code has to be marked as unreachable then, in the same block and in later ones.
+@newinterp UnreachableInterp
+function Compiler.optimize(interp::UnreachableInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    (; cfg, src, unreachable) = opt
+    goes_on(i) = !(i in unreachable) && src.ssavaluetypes[i] !== Union{}
+    @test all(cfg.blocks) do (; stmts, preds)
+        all(stmts) do i
+            i == 1 || i in unreachable ||
+                (i > first(stmts) ? goes_on(i - 1) : any(bb -> bb != 0 && goes_on(last(cfg.blocks[bb].stmts)), preds))
+        end
+    end
+    @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+end
+cycle_noreturn(x, y) = x == y ? (y,) : cycle_noreturn(cycle_noreturn(1, x), x)
+@test last(only(code_typed(cycle_noreturn, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+cycle_check(x) = x isa Tuple ? error() : x
+cycle_try1(x, n) = n == 0 ? cycle_check(x) : cycle_try3(x, n)
+cycle_try2(x, n) = cycle_try1(x, n)
+function cycle_try3(x, n)
+    cycle_try1(1, n - 1)
+    y = cycle_try1((x,), n - 1)
+    try
+        y + 1
+    finally
+        cycle_try2((x,), n - 1)
+    end
+end
+@test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+
 end # module inference
