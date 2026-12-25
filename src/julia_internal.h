@@ -972,6 +972,7 @@ int jl_rc_uncatchable(jl_task_t *ct) JL_NOTSAFEPOINT;
 // capability RCJulia mode withholds. The trap is deterministic (a function
 // of the operation alone), which is what keeps even violating programs
 // `:consistent`.
+void jl_rc_check_new(jl_value_t *t) JL_CANSAFEPOINT;
 STATIC_INLINE void jl_check_rc(const char *op) JL_CANSAFEPOINT
 {
     if (__unlikely(jl_current_task->rcjulia))

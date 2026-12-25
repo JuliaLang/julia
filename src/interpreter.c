@@ -424,9 +424,8 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         JL_GC_PUSHARGS(argv, nargs);
         for (size_t i = 0; i < nargs; i++)
             argv[i] = eval_value(args[i], s);
-        if (__unlikely(jl_current_task->rcjulia) && jl_is_datatype(argv[0]) &&
-                jl_is_mutable_datatype(argv[0]))
-            jl_capability_error("new");
+        if (__unlikely(jl_current_task->rcjulia))
+            jl_rc_check_new(argv[0]);
         jl_value_t *v = jl_new_structv((jl_datatype_t*)argv[0], &argv[1], nargs - 1);
         JL_GC_POP();
         return v;
@@ -436,9 +435,8 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         JL_GC_PUSHARGS(argv, 2);
         argv[0] = eval_value(args[0], s);
         argv[1] = eval_value(args[1], s);
-        if (__unlikely(jl_current_task->rcjulia) && jl_is_datatype(argv[0]) &&
-                jl_is_mutable_datatype(argv[0]))
-            jl_capability_error("new");
+        if (__unlikely(jl_current_task->rcjulia))
+            jl_rc_check_new(argv[0]);
         jl_value_t *v = jl_new_structt((jl_datatype_t*)argv[0], argv[1]);
         JL_GC_POP();
         return v;
@@ -1515,6 +1513,14 @@ JL_DLLEXPORT jl_value_t *jl_rc_apply(jl_value_t **args, size_t nargs)
         jl_method_error(f, &args[1], nargs, world);
     JL_GC_PROMISE_ROOTED(mi); // rooted through the method's specialization cache
     return interpret_call(mi, f, &args[1], nargs - 1);
+}
+
+// `Expr(:new)` may only make immutable objects. It is also possible for a primitive type, without arguments, but then the
+// object is memory that nobody has written.
+void jl_rc_check_new(jl_value_t *t)
+{
+    if (jl_is_datatype(t) && (jl_is_mutable_datatype(t) || jl_is_primitivetype(t)))
+        jl_capability_error("new");
 }
 
 // interpreter entry points
