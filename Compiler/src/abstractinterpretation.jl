@@ -4856,6 +4856,11 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
             # If we're at the end of the basic block ...
             if currpc == bbend
                 # Handle control flow
+                if isa(stmt, GotoNode) || isa(stmt, GotoIfNot) || isa(stmt, ReturnNode) || isa(stmt, EnterNode) || isexpr(stmt, :leave)
+                    # Start anew: a condition can have been a constant when we came here before. And an
+                    # `@assume_effects` for a block of code does not say that jumps can be removed.
+                    set_curr_ssaflag!(frame, IR_FLAG_NULL, IR_FLAGS_EFFECTS)
+                end
                 if isa(stmt, GotoNode)
                     succs = bbs[currbb].succs
                     @assert length(succs) == 1

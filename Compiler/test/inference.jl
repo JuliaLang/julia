@@ -9599,4 +9599,35 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# the condition is a constant when inference comes to it first, but in the second round it can be no `Bool`
+function condition_from_last_round(@nospecialize v)
+    x = false
+    i = 1
+    while i <= 2
+        if x
+            return 1
+        end
+        x = v
+        i += 1
+    end
+    return 0
+end
+@test !Compiler.is_nothrow(Base.infer_effects(condition_from_last_round, (Any,)))
+catches_condition_from_last_round(@nospecialize v) = try; condition_from_last_round(v); catch; 7; end
+@test catches_condition_from_last_round(true) === 1
+@test catches_condition_from_last_round(1) === 7
+
+# `@assume_effects` for a block does not make its jumps removable
+function loop_in_assumed_block(n)
+    return Base.@assume_effects :total begin
+        s = 0
+        while n > 0
+            n -= 1
+            s += n
+        end
+        s
+    end
+end
+@test loop_in_assumed_block(10) == 45
+
 end # module inference
