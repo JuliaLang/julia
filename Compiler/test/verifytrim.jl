@@ -53,6 +53,16 @@ let infos = typeinf_ext_toplevel(
     @test isempty(errors)
 end
 
+# RCJulia mode needs the source of what it calls
+enters_rcjulia_mode(x) = Core._rcjulia_call(typemax(UInt), +, x, 1)
+let infos = typeinf_ext_toplevel(Any[Core.svec(Any, Tuple{typeof(enters_rcjulia_mode), Int})], [Base.get_world_counter()], true, false)[1]
+    errors, _ = get_verify_typeinf_trim(infos)
+    desc = only(errors)
+    @test !desc.first
+    @test desc.second isa CallMissing
+    @test occursin("Core._rcjulia_call", desc.second.desc)
+end
+
 finalizer(@nospecialize(f), @nospecialize(o)) = Core.finalizer(f, o)
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer), typeof(identity), Any})], [Base.get_world_counter()], true, false)[1]

@@ -279,6 +279,7 @@ function may_dispatch(@nospecialize ftyp)
                Core.invoke isa ftyp ||
                Core.invoke_in_world isa ftyp ||
                Core.invokelatest isa ftyp ||
+               Core._rcjulia_call isa ftyp ||
                Core.finalizer isa ftyp ||
                Core.modifyfield! isa ftyp ||
                Core.modifyglobal! isa ftyp ||
@@ -393,6 +394,9 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                     error = "trim verification not yet implemented for builtin `Core.invoke_in_world`"
                 elseif Core.invokelatest isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.invokelatest`"
+                elseif Core._rcjulia_call isa ftyp
+                    # this needs the source and the interpreter
+                    error = "`Core._rcjulia_call` is not available with `--trim`"
                 elseif Core.modifyfield! isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.modifyfield!`"
                 elseif Core.modifyglobal! isa ftyp
