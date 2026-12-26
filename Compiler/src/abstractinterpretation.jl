@@ -596,7 +596,7 @@ function conditional_argtype(𝕃ᵢ::AbstractLattice, @nospecialize(rt), @nospe
         @assert fieldcount(sig) == i
         argt = unwrapva(argt)
     end
-    argt = tmeet(𝕃ᵢ, argt, fieldtype(sig, i))
+    argt = tmeet(𝕃ᵢ, argt, signature_argtype(sig, i))
     if isa(rt, InterConditional) && rt.slot == i
         return InterConditional(i, tmeet(𝕃ᵢ, rt.thentype, widenconst(argt)), tmeet(𝕃ᵢ, rt.elsetype, widenconst(argt)))
     end
@@ -623,7 +623,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the type of the argument slot
                 if slotrefinements === nothing
@@ -641,7 +641,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the field type
                 newtyp = form_mustalias_refinement(alias, sigt)
