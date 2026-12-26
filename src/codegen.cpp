@@ -249,7 +249,7 @@ void jl_dump_emitted_mi_name_impl(void *s)
 }
 
 // Prefix rewrites (from, to) registered by Base, mapping source paths recorded in the
-// build tree onto the installed sources for JIT debug info.
+// build tree onto the sources of the running Julia for debug info.
 static std::mutex source_path_lock;
 static SmallVector<std::pair<std::string, std::string>, 0> source_path_map;
 
@@ -9496,13 +9496,12 @@ static jl_datatype_t *compute_va_type(jl_value_t *sig, size_t nreq) JL_CANSAFEPO
     return (jl_datatype_t*)typ;
 }
 
-// Code that is JIT-compiled can refer to the installed sources by absolute path.
-// Images keep the recorded paths, as they may be relocated or used on another machine.
+// Refer to Julia's own sources by absolute path, both in JIT-compiled code and in images.
 // Only Base and Core record paths relative to `base`; a relative name in user code
 // (e.g. from `include_string`) must not be resolved to an unrelated Base file.
-static DIFile *get_difile(jl_codectx_t &ctx, DIBuilder &dbuilder, StringRef file, bool is_user_code)
+static DIFile *get_difile(DIBuilder &dbuilder, StringRef file, bool is_user_code)
 {
-    if (!ctx.emission_context.imaging_mode && (!is_user_code || sys::path::is_absolute(file))) {
+    if (!is_user_code || sys::path::is_absolute(file)) {
         auto [dir, name] = resolve_source_path(file);
         if (!dir.empty())
             return dbuilder.createFile(name, dir);
@@ -9895,7 +9894,7 @@ static jl_llvm_functions_t
     DISubprogram *SP = NULL;
     DebugLoc noDbg, topdebugloc;
     if (debug_enabled) {
-        topfile = get_difile(ctx, dbuilder, ctx.file, mod_is_user_mod);
+        topfile = get_difile(dbuilder, ctx.file, mod_is_user_mod);
         DISubroutineType *subrty;
         if (ctx.emission_context.params->debug_info_level <= 1)
             subrty = debugcache.jl_di_func_null_sig;
@@ -10452,7 +10451,7 @@ static jl_llvm_functions_t
                         if (new_lineinfo.empty()) {
                             DIScope *scope = SP;
                             if (info.file != ctx.file)
-                                scope = dbuilder.createLexicalBlockFile(SP, get_difile(ctx, dbuilder, info.file, info.is_user_code));
+                                scope = dbuilder.createLexicalBlockFile(SP, get_difile(dbuilder, info.file, info.is_user_code));
                             unsigned col = outerpc <= UINT16_MAX ? (unsigned)outerpc : 0;
                             info.loc = DILocation::get(ctx.builder.getContext(), info.line, col, scope, NULL);
                         }
@@ -10486,7 +10485,7 @@ static jl_llvm_functions_t
                             DebugLoc inl_loc = new_lineinfo.empty() ? DebugLoc(DILocation::get(ctx.builder.getContext(), 0, 0, SP, NULL)) : new_lineinfo.back().loc;
                             DISubprogram *&inl_SP = ctx.emission_context.inlined_subprograms[{fname, info.file}];
                             if (inl_SP == NULL) {
-                                DIFile *difile = get_difile(ctx, dbuilder, info.file, info.is_user_code);
+                                DIFile *difile = get_difile(dbuilder, info.file, info.is_user_code);
                                 inl_SP = dbuilder.createFunction(difile
                                                              ,std::string(fname) + ";" // Name
                                                              ,fname            // LinkageName
