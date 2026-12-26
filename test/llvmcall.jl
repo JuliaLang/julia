@@ -223,6 +223,16 @@ module LLVMCallFunctionTest
     @eval global_value_address2() = llvmcall(($(the_other_ir2), "load_global_var"), Int64, Tuple{})
 
     @test global_value_address1() != global_value_address2()
+
+    # the same, but with external linkage
+    const external_global_ir = """
+        @test_external_global = global i32 0
+        define i64 @entry() {
+            ret i64 ptrtoint (ptr @test_external_global to i64)
+        }"""
+    @eval external_global_address1() = llvmcall(($external_global_ir, "entry"), Int64, Tuple{})
+    @eval external_global_address2() = llvmcall(($external_global_ir, "entry"), Int64, Tuple{})
+    @test external_global_address1() != external_global_address2()
 end
 
 # issue 34166
