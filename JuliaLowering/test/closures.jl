@@ -1270,6 +1270,92 @@ end
 f_sp_in_sig_in_lam_in_optarg(1.)(2)
 """) == 2
 
+@testset "sparam with the name of one that another method captures" begin
+    # The closure's type has a parameter for the outer `T`, so the signatures of all
+    # its methods have one as well, in addition to an own `T`.
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g(x) = T(x)
+            g(x::Vector{T}, y::Vector{S}) where {T,S} = (zero(T), zero(S))
+            g(a::Array{T,N}, ::Nothing) where {T,N} = N + 1
+            (g(1.0), g([2.0], [0x3]), g([1.0 2.0], nothing))
+        end
+        f(Int)
+        """) === (1, (0.0, 0x00), 3)
+        # `T` is only used in the signature of the other method, which comes last
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g(x::T, y::S) where {T,S} = (T, S)
+            g(x::T) = x
+            (g(1), g(0x1, 2.0))
+        end
+        f(Int)
+        """) === (1, (UInt8, Float64))
+        # Own, hidden and captured ones in the same method
+        @test ev(Module(), """
+        function f(::Type{A}, ::Type{B}, ::Type{C}) where {A,B,C}
+            g() = (A, B, C)
+            g(x::B, y::D) where {B,D} = (A, B, C, D)
+            g(x::C, y::A, z::B) where {C,A,B} = (A, B, C)
+            (g(), g(1, 2.0), g(1, 2.0, 0x3))
+        end
+        f(Int8, Int16, Int32)
+        """) === ((Int8, Int16, Int32), (Int8, Int, Int32, Float64), (Float64, UInt8, Int))
+        # Optional and keyword arguments, nested closures, undefined static parameters
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            g(x::T, y::S, a=(T, S); k=(S, T)) where {T,S} = (T, S, a, k)
+            (g(), g(1.0, 2), g(1.0, 2, 'a'; k=:b))
+        end
+        f(Int8)
+        """) === (Int8, (Float64, Int, (Float64, Int), (Int, Float64)), (Float64, Int, 'a', :b))
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            function g(x::T, y::S) where {T,S}
+                h() = (T, S)
+                h(a::S, b::T) where {S,T} = (S, T)
+                (h(), h('a', :b))
+            end
+            (g(), g(1.0, 2))
+        end
+        f(Int8)
+        """) === (Int8, ((Float64, Int), (Char, Symbol)))
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            g(x::Union{Nothing,Vector{T}}, y::S) where {T,S} = (@isdefined(T), S)
+            (g(), g([1.0], 2), g(nothing, 2))
+        end
+        f(Int8)
+        """) === (Int8, (true, Int), (false, Int))
+        # The bound of `S` refers to a `T` outside of `g`, but `y` to its own one.
+        # flisp uses the global `T` in the bound instead of the one of `f`.
+        @test ev(Module(), """
+        const T = Integer
+        function f(::Type{T}) where {T}
+            g(x::S, y::T, z::U) where {S<:T,T,U} = (S, T, U)
+            g(1, 2.0, 0x3)
+        end
+        f(Int)
+        """) === (Int, Float64, UInt8)
+    end
+end
+
+@testset "closure that captures many sparams" begin
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        function f(::Type{Tuple{K,J,I,H,G,F,E,D,C,B,A}}) where {K,J,I,H,G,F,E,D,C,B,A}
+            g() = (K, J, I, H, G, F, E, D, C, B, A)
+            g()
+        end
+        f(Tuple{1,2,3,4,5,6,7,8,9,10,11})
+        """) === (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    end
+end
+
 @testset "sparam captured into static_eval" begin
     @test JuliaLowering.include_string(test_mod, """
     function f_capt_sp_in_ccall_rett(v::Vector{T}) where {T}

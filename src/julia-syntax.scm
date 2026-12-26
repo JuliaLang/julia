@@ -3641,7 +3641,8 @@
     (for-each (lambda (v) (vinfo:set-capt! v #t))
               cv)
     (set-car! (cddr e)
-              `(,vi ,cv 0 ,(delete-duplicates (append new-sp capt-sp))))
+              ;; `closure-method-sparams` needs new-sp first, and in order
+              `(,vi ,cv 0 ,(append new-sp (diff capt-sp new-sp))))
     e))
 
 ;; this pass records information about variables used by closure conversion.
@@ -3792,14 +3793,14 @@ f(x) = yt(x)
 (define (clear-capture-bits vinfos)
   (map vinfo:not-capt vinfos))
 
-(define (convert-lambda lam fname interp capt-sp opaq toplevel-pure parsed-method-stack)
+(define (convert-lambda lam fname interp sp opaq toplevel-pure parsed-method-stack)
   (let ((body (add-box-inits-to-body
                lam (cl-convert (cadddr lam) fname lam (table) (table) #f interp opaq toplevel-pure parsed-method-stack (table) (vinfo-to-table (car (lam:vinfo lam)))))))
     `(lambda ,(lam:args lam)
        (,(clear-capture-bits (car (lam:vinfo lam)))
         ()
         ,(caddr (lam:vinfo lam))
-        ,(delete-duplicates (append (lam:sp lam) capt-sp)))
+        ,sp)
        ,body)))
 
 ;; renumber ssavalues assigned in an expr, allowing it to be repeated
@@ -3943,6 +3944,15 @@ f(x) = yt(x)
            (call (core svec) ,@newtypes)
            (call (core svec) ,@(append (cddr (cadddr te)) type-sp))
            ,loc)))
+
+;; names of a closure method's static parameters, in the order of the signature that
+;; `fix-function-arg-type` makes: the method's own ones, then all of the closure type.
+;; the latter are for all methods of the closure, so one of them can have the same name as
+;; an own one. it can't be used in this method then, but it still has a number.
+(define (closure-method-sparams lam sig type-sp)
+  (let ((own-sp (list-head (lam:sp lam) (length (cddr (cadddr sig))))))
+    (append own-sp
+            (map (lambda (s) (if (memq s own-sp) UNUSED s)) type-sp))))
 
 ;; collect all toplevel-butfirst expressions inside `e`, and return
 ;; (ex . stmts), where `ex` is the expression to evaluated and
@@ -4438,7 +4448,7 @@ f(x) = yt(x)
                           (latestworld)
                           ,r))
                        (else
-                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t '() #f toplevel-pure parsed-method-stack)))
+                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t (lam:sp lam2) #f toplevel-pure parsed-method-stack)))
                                (top-stmts (cdr exprs))
                                (newlam    (compact-and-renumber (linearize (car exprs)) 'none 0)))
                           `(toplevel-butfirst
@@ -4553,7 +4563,8 @@ f(x) = yt(x)
                                                                   (if iskw
                                                                       (caddr (lam:args lam2))
                                                                       (car (lam:args lam2)))
-                                                                  #f closure-param-names #f toplevel-pure parsed-method-stack)))))))
+                                                                  #f (closure-method-sparams lam2 sig closure-param-names)
+                                                                  #f toplevel-pure parsed-method-stack)))))))
                         (mk-closure  ;; expression to make the closure
                          (let* ((var-exprs (map (lambda (v)
                                                   (let ((cv (assq v (cadr (lam:vinfo lam)))))
