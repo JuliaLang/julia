@@ -43,6 +43,9 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* What a session infers for Base and package code is now saved when it exits, in the same database
+  as the native code cache, so that later scripts and interactive sessions that load the same
+  packages start up faster. Set `JULIA_CODE_CACHE=0` to disable this.
 
 Command-line option changes
 ---------------------------
@@ -118,6 +121,9 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+* `@time` and `@timev` now show the time spent loading packages, and code saved by earlier
+  sessions, as a percentage, and `@timed` returns it as `load_time`. Compilation during a load
+  is only counted as compilation time.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.

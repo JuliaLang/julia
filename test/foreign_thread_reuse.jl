@@ -6,6 +6,7 @@
 
 mutable struct Flag
     @atomic val::Int  # 0: starting, 1: running, 2: asked to stop
+    @atomic exiting_tid::Int
 end
 
 # keep the flags rooted while foreign threads hold raw pointers to them
@@ -23,13 +24,14 @@ function spin_on(arg::Ptr{Cvoid})
     f = unsafe_pointer_to_objref(arg)::Flag
     @atomic f.val = 1
     spin_while(() -> (@atomic f.val) == 1)
+    @atomic f.exiting_tid = Threads.threadid()
     return
 end
 # compile up front, so that the foreign threads don't have to
 precompile(spin_on, (Ptr{Cvoid},))
 
 function start_foreign_thread()
-    f = Flag(0)
+    f = Flag(0, 0)
     push!(flags, f)
     cb = @cfunction(spin_on, Cvoid, (Ptr{Cvoid},))
     tid = Ref{UInt}(0)
@@ -41,6 +43,13 @@ end
 
 function stop_foreign_thread((f, tid))
     @atomic f.val = 2
+    # Race a strict suspension with jl_delete_thread. If deletion wins after
+    # the last poll, the waiter must still return so we can join the thread.
+    spin_while(() -> (@atomic f.exiting_tid) == 0)
+    target = (@atomic f.exiting_tid) - 1
+    if (@ccall jl_safepoint_suspend_thread(target::Cint, 3::Cint)::Cint) != 0
+        @ccall jl_safepoint_resume_thread(target::Cint)::Cint
+    end
     err = @ccall gc_safe=true uv_thread_join(tid::Ptr{UInt})::Cint
     err == 0 || Base.uv_error("uv_thread_join", err)
 end

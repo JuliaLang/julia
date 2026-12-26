@@ -817,8 +817,20 @@ JL_DLLEXPORT void jl_set_module_nospecialize(jl_module_t *self, int on)
     self->nospecialize = (on ? -1 : 0);
 }
 
+// Whether a compiler setting of something in an image was changed. No edge records that, so what
+// was inferred since can't be saved for other sessions.
+JL_DLLEXPORT _Atomic(uint8_t) jl_image_setting_changed = 0;
+
+static void note_setting(void *of, int old, int value) JL_NOTSAFEPOINT
+{
+    // the settings of `Main` only affect code that isn't saved
+    if (old != value && of != (void*)jl_main_module && jl_object_in_image((jl_value_t*)of))
+        jl_atomic_store_relaxed(&jl_image_setting_changed, 1);
+}
+
 JL_DLLEXPORT void jl_set_module_optlevel(jl_module_t *self, int lvl)
 {
+    note_setting(self, self->optlevel, lvl);
     self->optlevel = lvl;
 }
 
@@ -834,6 +846,7 @@ JL_DLLEXPORT int jl_get_module_optlevel(jl_module_t *m)
 
 JL_DLLEXPORT void jl_set_module_compile(jl_module_t *self, int value)
 {
+    note_setting(self, self->compile, value);
     self->compile = value;
 }
 
@@ -849,6 +862,7 @@ JL_DLLEXPORT int jl_get_module_compile(jl_module_t *m)
 
 JL_DLLEXPORT void jl_set_module_infer(jl_module_t *self, int value)
 {
+    note_setting(self, self->infer, value);
     self->infer = value;
     // no reason to specialize if inference is off
     if (!value)
@@ -867,7 +881,14 @@ JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m)
 
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value)
 {
+    note_setting(self, self->max_methods, value);
     self->max_methods = value;
+}
+
+JL_DLLEXPORT void jl_set_function_max_methods(jl_typename_t *tn, uint8_t value)
+{
+    note_setting(tn, tn->max_methods, value);
+    tn->max_methods = value;
 }
 
 JL_DLLEXPORT int jl_get_module_max_methods(jl_module_t *m)

@@ -26,7 +26,7 @@ struct VerifyMethodInitialState
     mi::MethodInstance
     def::Method
     callees::Core.SimpleVector
-    image::UInt # linkage blob owning `codeinst`, or typemax(UInt) if it is in no image
+    image::UInt # linkage blob owning `codeinst`, or typemax(UInt) if no precompile worker made it
 end
 
 struct VerifyMethodWorkState
@@ -72,12 +72,13 @@ struct VerifyMethodWorkspace
     has_ambig::RefValue{Int32}
     lookups::IdDict{Any,VerifyMethodLookup}
     backedge_scratch::IdSet{Any}
+    all_methods::Bool # whether the methods present when the code was inferred still are
 
-    function VerifyMethodWorkspace()
+    function VerifyMethodWorkspace(all_methods::Bool=true)
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
             CodeInstance[], IdDict{CodeInstance,Int}(),
             Any[], Method[], RefValue{UInt}(1), RefValue{UInt}(typemax(UInt)), RefValue{Int32}(0),
-            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}())
+            IdDict{Any,VerifyMethodLookup}(), IdSet{Any}(), all_methods)
     end
 end
 
@@ -85,7 +86,7 @@ end
 function VerifyMethodInitialState(codeinst::CodeInstance)
     mi = get_ci_mi(codeinst)
     def = mi.def::Method
-    image = external_blob_index(codeinst)
+    image = ccall(:jl_worker_blob_index, Csize_t, (Any,), codeinst)
     VerifyMethodInitialState(codeinst, mi, def, codeinst.edges, image)
 end
 
@@ -120,7 +121,8 @@ end
 
 # Restore backedges to external targets
 # `internal_methods` = [caller1, ...], the list of worklist-owned code instances internally
-function insert_backedges(internal_methods::Vector{Any})
+# `all_methods` = whether all methods that were present when they were inferred are now
+function insert_backedges(internal_methods::Vector{Any}, all_methods::Bool=true)
     # determine which CodeInstance objects are still valid in our image
     # to enable any applicable new codes
     isempty(internal_methods) && return nothing
@@ -135,7 +137,7 @@ function insert_backedges(internal_methods::Vector{Any})
         # Install backedges before serializing an image.
         scan_new_methods!(internal_methods, world, backedges_only)
     end
-    scan_new_code!(internal_methods, VerifyMethodWorkspace())
+    scan_new_code!(internal_methods, VerifyMethodWorkspace(all_methods))
     nothing
 end
 
@@ -340,6 +342,10 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                             min_valid2 = min_world(wr)
                             max_valid2 = max_world(wr)
                         end
+                    elseif initial.callees[j+1] isa Core.TooManyMatches
+                        lim = (initial.callees[j+1]::Core.TooManyMatches).limit
+                        min_valid2, max_valid2 = verify_too_many_matches(edge, lim, world, workspace, initial.image)
+                        j += 2
                     else
                         callee = initial.callees[j+1]
                         if callee isa Core.MethodTable
@@ -776,6 +782,21 @@ function verify_call_lookup(@nospecialize(sig), lim::Int, world::UInt, workspace
     return result, minworld[], maxworld[], has_ambig[]
 end
 
+# Inference gave up on a call to `sig` since more than `lim` methods matched. The code is correct
+# in any world, but reject it if fewer match now, since inferring it again could give better code.
+# If all methods that were present then are present now, only look if some method was deleted.
+function verify_too_many_matches(@nospecialize(sig), lim::Int, world::UInt, workspace::VerifyMethodWorkspace, image::UInt)
+    if !workspace.all_methods ||
+            (ccall(:jl_any_method_deleted, Cint, ()) != 0 && sig_contributors_world(sig, Core.methodtable, image) == 0)
+        result, _, _, _ = verify_call_lookup(sig, lim, world, workspace, true)
+        if result !== nothing
+            empty!(workspace.matches)
+            return UInt(1), UInt(0)
+        end
+    end
+    return UInt(1), typemax(UInt)
+end
+
 # Return true if a call to `sig` was the same matches as `expecteds` when run in `world` as it was in `image`.
 # `image` is the linkage blob owning the code instance for the caller of this edge
 function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, possibly_ambiguous::Bool, workspace::VerifyMethodWorkspace, image::UInt)
@@ -973,7 +994,7 @@ function verify_invokesig(@nospecialize(invokesig), expected::Method, world::UIn
 end
 
 # Wrapper to call insert_backedges in typeinf_world for external calls
-function insert_backedges_typeinf(internal_methods::Vector{Any})
-    args = Any[insert_backedges, internal_methods]
+function insert_backedges_typeinf(internal_methods::Vector{Any}, all_methods::Bool=true)
+    args = Any[insert_backedges, internal_methods, all_methods]
     return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
 end

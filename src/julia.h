@@ -1365,9 +1365,19 @@ JL_DLLEXPORT void jl_free_stack(void *stkbuf, size_t bufsz);
 JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref(jl_value_t *value) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT void jl_gc_safepoint(void) JL_CANSAFEPOINT;
+// Let the stopped threads run to their last JL_UNLOCK first, so the caller
+// may take runtime locks once the stop is acknowledged. The caller must hold
+// none. Nested requests on one thread must agree on this flag.
+#define JL_SUSPEND_LOCK_AWARE 4
+// waitstate: 0..3 (see safepoint.c), optionally | JL_SUSPEND_LOCK_AWARE.
 JL_DLLEXPORT int jl_safepoint_suspend_thread(int tid, int waitstate) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_suspend_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct);
+// Stop every other mutator at the GC rendezvous, with collection and
+// finalizers disabled on the caller. flags: 0 or JL_SUSPEND_LOCK_AWARE.
+// Returns 0, with nothing paused, if an ordinary individual stop holds a
+// thread whose stop was deferred. Do not yield or run Julia callbacks before
+// jl_safepoint_resume_all_threads.
+JL_DLLEXPORT int jl_safepoint_suspend_all_threads(struct _jl_task_t *ct, int flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT;
 
 void *mtarraylist_get(small_arraylist_t *_a, size_t idx) JL_NOTSAFEPOINT;
@@ -2345,6 +2355,7 @@ JL_DLLEXPORT void jl_set_module_infer(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_max_methods(jl_module_t *m);
+JL_DLLEXPORT void jl_set_function_max_methods(jl_typename_t *tn, uint8_t value);
 JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m);
 JL_DLLEXPORT jl_value_t *jl_get_module_binding_or_nothing(jl_module_t *m, jl_sym_t *s) JL_CANSAFEPOINT;
 
@@ -2524,7 +2535,15 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
 JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t *newly_inferred) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t deadline) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod);
+JL_DLLEXPORT void jl_stop_live_image(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_set_saved_code_loader(jl_value_t *f) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_load_saved_code(jl_method_instance_t *mi, int records) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t *ci) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_array_t *jl_copy_newly_inferred(size_t n) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_set_inference_entrance_backtraces(jl_value_t *inference_entrance_backtraces) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_push_inference_entrance_backtraces(jl_value_t *ci) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_write_compiler_output(void) JL_CANSAFEPOINT;

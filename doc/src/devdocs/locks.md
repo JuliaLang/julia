@@ -79,12 +79,12 @@ exception frames, and taking/releasing locks.
 * `precompile_field_replace_lock`
 * `live_tasks_lock` (`uv_mutex_t`)
 * `heapsnapshot_lock`
-* `jitlock`
 * `jl_safepoint_suspend_all_threads` and `jl_safepoint_resume_all_threads`
   !!! note
-      Inside a region protected by these functions, all other threads are
-      blocked inside a safepoint.  It is unsafe to take locks that may safepoint
-      in this region.
+      The caller owns the GC rendezvous until it resumes the other mutators.
+      They may be waiting at a safepoint or executing GC-safe code and may
+      still own runtime locks. Do not acquire locks that may safepoint here.
+      Shutdown uses this mode while retaining the libuv lock.
 
 ### Level 3
 
@@ -155,6 +155,41 @@ The following locks are broken:
 * `loading.jl`: `require` and `register_root_module`
 
    This file potentially has numerous problems. (fix: needs locks)
+
+## Safepoint suspension
+
+An individual stop redirects the target's polls to a private protected page.
+The runtime allocates this page on first use and keeps it with the thread's TLS
+record. A fault retries its original load, so changing the TLS pointer alone
+cannot let a thread continue. Private pages let each thread resume independently.
+
+The low two bits of the `jl_safepoint_suspend_thread` wait mode select how
+long to wait. Mode 0 only requests a stop. Mode 1 accepts a GC-safe or waiting
+thread. Mode 2 also waits for the GC rendezvous to finish. Mode 3 additionally
+waits for the target to enter the waiting state or be deleted by
+`jl_delete_thread`. A sleeping thread can keep mode 3 waiting indefinitely.
+A final resume can cancel a pending wait. A new request starts a new generation.
+
+Combine the mode with `JL_SUSPEND_LOCK_AWARE` to defer the stop while the
+target holds runtime locks. The target takes the stop at its last unlock or
+when unwinding releases its locks. Enter a synchronous lock-aware
+request without holding runtime locks. Nested requests for one target must
+agree on lock awareness. A conflicting request returns zero without changing
+the suspend count. Julia locks, signal shields and native mutexes outside
+the runtime lock stack can remain held.
+
+To accept a GC-safe target without waking it, the requester publishes the
+protected page address and executes `jl_membarrier()` before checking the GC
+state. On reentry the target publishes its GC state, executes a compiler
+fence, and loads the current poll address. This ordering must be preserved
+in both C and generated code.
+
+`jl_safepoint_suspend_all_threads` takes the same flag. It uses the GC pages
+to reach all mutators and shares the last-unlock and exception unwind paths
+with individual requests. An ordinary individual stop on a thread whose
+stop was deferred causes a lock-aware mutator pause to fail, since that
+thread cannot release its locks. Its caller must leave the individual stop
+in place for the original requester to release.
 
 ## Updates to the world counter
 

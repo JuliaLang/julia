@@ -46,8 +46,16 @@ end
 getindex(box::SafeBox) = box.x
 setindex!(box::SafeBox{T}, x::T) where T = setfield!(box, :x, x)
 
-struct FailedMethodMatch
+struct FailedMethodMatch <: CallInfo
     reason::String
+    atype # ::Type
+    max_methods::Int
+    FailedMethodMatch(reason::String, @nospecialize(atype), max_methods::Int) = new(reason, atype, max_methods)
+end
+function add_edges_impl(edges::Vector{Any}, info::FailedMethodMatch)
+    target = TooManyMatches(info.max_methods)
+    has_paired_edge(edges, info.atype, target) || push!(edges, info.atype, target)
+    nothing
 end
 
 struct MethodMatchTarget
@@ -133,7 +141,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         find_method_matches(interp, argtypes, atype; max_methods, fargs)
     if isa(matches, FailedMethodMatch)
         add_remark!(interp, sv, matches.reason)
-        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+        return Future(CallMeta(Any, Any, Effects(), matches))
     end
 
     (; valid_worlds, applicable) = matches
@@ -403,7 +411,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         sig_n === Bottom && continue
         thismatches = findall(sig_n, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
         if thismatches === nothing
-            return FailedMethodMatch("For one of the union split cases, too many methods matched")
+            return FailedMethodMatch("For one of the union split cases, too many methods matched", sig_n, max_methods)
         end
         valid_worlds = intersect(valid_worlds, thismatches.valid_worlds)
         thisfullmatch = any(match::MethodMatch->match.fully_covers, thismatches)
@@ -425,8 +433,8 @@ function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(a
     matches = findall(atype, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
     if matches === nothing
         # this means too many methods matched
-        # (assume this will always be true, so we don't compute / update valid age in this case)
-        return FailedMethodMatch("Too many methods matched")
+        # (the result stays correct if this changes, so we don't compute / update valid age in this case)
+        return FailedMethodMatch("Too many methods matched", atype, max_methods)
     end
     fullmatch = any(match::MethodMatch->match.fully_covers, matches)
     mt = Core.methodtable
@@ -1126,7 +1134,7 @@ end
 
 function _concrete_eval_call(
         interp::AbstractInterpreter, @nospecialize(f), edge::Union{Nothing,CodeInstance}, effects::Effects,
-        arginfo::ArgInfo, ::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing;
+        arginfo::ArgInfo, sv::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing;
         proof::Union{Nothing,InferenceProof} = nothing
     )
     args = collect_const_args(arginfo, #=start=#2)
@@ -1141,9 +1149,11 @@ function _concrete_eval_call(
     catch
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
         # However, at present, :consistency does not mandate the type of the exception
+        note_run(frame_instance(sv), f, Core.svec(args...), Core.svec(), edge)
         concrete_result = ConcreteResult(edge, effects; proof)
         return ConstCallResult(Bottom, Any, concrete_result, effects)
     end
+    note_run(frame_instance(sv), f, Core.svec(args...), Core.svec(value), edge)
     rt = Const(value)
     # A non-mutation-free value obtained by concrete evaluation may refer to global
     # memory (e.g. a const global `Ref`), so preserve the `:inaccessiblememonly` taint

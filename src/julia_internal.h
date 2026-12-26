@@ -1226,6 +1226,11 @@ JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t
 extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
+// The module that will own the code this session saves to the code cache, or NULL
+extern _Atomic(jl_module_t*) jl_live_image_module JL_GLOBALLY_ROOTED;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_has_address(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_codecache_record(jl_value_t *records) JL_CANSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT extern size_t jl_require_world;
@@ -1799,15 +1804,16 @@ extern JL_DLLEXPORT const int jl_tls_elf_support;
 void jl_init_threading(void) JL_NOTSAFEPOINT;
 void jl_start_threads(void) JL_CANSAFEPOINT;
 
-// Whether the GC is running
-extern uv_mutex_t safepoint_lock;
+// Poll addresses recognized by the fault handlers.
 extern char *jl_safepoint_pages;
-STATIC_INLINE int jl_addr_is_safepoint(uintptr_t addr)
+STATIC_INLINE int jl_addr_is_safepoint(jl_ptls_t ptls, uintptr_t addr) JL_NOTSAFEPOINT
 {
     uintptr_t safepoint_addr = (uintptr_t)jl_safepoint_pages;
-    return addr >= safepoint_addr && addr < safepoint_addr + jl_page_size * 4;
+    if (addr >= safepoint_addr && addr < safepoint_addr + jl_page_size * 3)
+        return 1;
+    uintptr_t suspend_page = (uintptr_t)jl_atomic_load_acquire(&ptls->suspend_page);
+    return suspend_page && addr >= suspend_page && addr < suspend_page + jl_page_size;
 }
-extern _Atomic(uint32_t) jl_gc_running;
 extern _Atomic(uint32_t) jl_gc_disable_counter;
 // All the functions are safe to be called from within a signal handler
 // provided that the thread will not be interrupted by another asynchronous
@@ -1815,8 +1821,8 @@ extern _Atomic(uint32_t) jl_gc_disable_counter;
 // Initialize the safepoint
 void jl_safepoint_init(void) JL_NOTSAFEPOINT;
 // Start the GC, return `1` if the thread should be running the GC.
-// Otherwise, the thread will wait in this function until the GC finishes on
-// another thread and return `0`.
+// On failure return `0`. The caller must restore gc_state with
+// jl_gc_state_set so it polls before returning to unsafe execution.
 // The caller should have saved the `gc_state` and set it to `WAITING`
 // before calling this function. If the calling thread is to run the GC,
 // it should also wait for the mutator threads to hit a safepoint **AFTER**
@@ -1831,12 +1837,8 @@ void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT;
 // disables the safepoint (for GC) and wakes up waiting threads if there's any.
 // The caller should restore `gc_state` **AFTER** calling this function.
 void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
-// Wait for the GC to finish
-// This function does **NOT** modify the `gc_state` to inform the GC thread
-// The caller should set it **BEFORE** calling this function.
-void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT;
-void jl_safepoint_wait_thread_resume(jl_task_t *ct) JL_NOTSAFEPOINT;
-void jl_safepoint_take_sleep_lock(jl_ptls_t ptls) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
+// Wait out the current pause on an unregistered thread.
+void jl_safepoint_wait_gc(void) JL_NOTSAFEPOINT;
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 void jl_wake_libuv(void) JL_NOTSAFEPOINT;
@@ -1877,6 +1879,7 @@ extern uintptr_t jl_pkgimage_range_start;
 extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_worker_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
@@ -1884,6 +1887,8 @@ JL_DLLEXPORT int jl_linkage_blob_deps_replaced_locked(size_t image) JL_CANSAFEPO
 int jl_image_binding_replaced(jl_module_t *m, size_t new_world) JL_NOTSAFEPOINT;
 // The world since which every method on the typenames of `sig` in `mt` came from `image` or one of its dependencies, else 0.
 JL_DLLEXPORT size_t jl_sig_contributors_world(jl_value_t *sig, jl_methtable_t *mt, size_t image) JL_CANSAFEPOINT;
+// Whether this session has deleted a method.
+JL_DLLEXPORT int jl_any_method_deleted(void) JL_NOTSAFEPOINT;
 void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *record, size_t image, jl_array_t *deferred) JL_CANSAFEPOINT;
 // The ext_backinterferences of a method: It is the back direction of `interferences`, computed for external methods during incremental precompile.
 JL_DLLEXPORT jl_value_t *jl_get_ext_backinterferences(jl_method_t *method) JL_NOTSAFEPOINT;
@@ -2876,6 +2881,7 @@ typedef struct {
     int8_t emit_split;      // the native code is written to a separate file
     int8_t no_native;       // a split package image has no native code, so none is written
     int8_t compress;        // compress the serialized data
+    int8_t live;            // the code of a running session: a value that can't be saved is not an error
     const char *cpu_target; // the targets of the native code, for a split package image
 } jl_image_options_t;
 ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t *mod_array, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;

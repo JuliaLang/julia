@@ -7,6 +7,7 @@
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SHA1.h>
+#include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/xxhash.h>
 
 #include <jl_codegen_hash.inc>
@@ -25,7 +26,7 @@ using endianness = llvm::endianness;
 static constexpr int OBJCACHE_SCHEMA = 1;
 
 // part of every key, so that builds with another value format can share the database
-static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
+static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 2;
 
 // Skip atime refreshes when the existing access time is within this many
 // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
@@ -361,12 +362,30 @@ bool ObjCache::enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) J
     return true;
 }
 
+void ObjCache::enqueueHit(const Hash &H, const StoredValue &Val) JL_NOTSAFEPOINT
+{
+    enqueue(H, nullptr);
+    for (auto &Piece : Val.Pieces)
+        enqueue(Piece, nullptr);
+}
+
 MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
 {
     return MDBTxn{Env, Flags};
 }
 
 static std::atomic<size_t> NWrite = 0, NRead = 0, NMiss = 0, NHit = 0, NEvicted = 0;
+
+// what the code generated from any IR depends on
+static void hashCodegen(llvm::SHA1 &Hasher) JL_NOTSAFEPOINT
+{
+    Hasher.update(LLVM_VERSION_STRING);
+    Hasher.update(JL_CODEGEN_SRC_HASH);
+    Hasher.update(jl_gc_image_abi());
+    // Compiled code needs to have the same jl_tls_offset value as the running
+    // process (see LowerPTLSPass).
+    Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+}
 
 static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
 {
@@ -381,12 +400,7 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
     BW.writeStrtab();
 
     Hasher.update(OBJCACHE_VALUE_FORMAT);
-    Hasher.update(LLVM_VERSION_STRING);
-    Hasher.update(JL_CODEGEN_SRC_HASH);
-    Hasher.update(jl_gc_image_abi());
-    // Compiled code needs to have the same jl_tls_offset value as the running
-    // process (see LowerPTLSPass).
-    Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+    hashCodegen(Hasher);
     Hasher.update({(uint8_t *)&ModHash[0], sizeof ModHash});
     return Hasher.final();
 }
@@ -407,6 +421,13 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
  * objcache
  *   ObjKey(Hash1) => <data><checksum>
  *   ObjKey(Hash2) => <data><checksum>
+ *
+ * LMDB needs contiguous pages for a large value. Once the file can't grow any more, its
+ * free pages are scattered, so a large value is then stored in pieces of one page each:
+ *   ObjKey(Hash3)           => <tag><big endian size><checksum>
+ *   ObjKey(piece hash 0)    => <data><checksum>
+ *   ObjKey(piece hash 1)    => <data><checksum>
+ * Each piece has its own access time, and may be evicted without the others.
  *
  * objmeta
  *   MetaKey(ATime2, Hash2)
@@ -450,22 +471,109 @@ static std::pair<int64_t, ObjCache::Hash> fromMetaKey(const char *Key) JL_NOTSAF
     return {Time, Hash};
 }
 
-int ObjCache::lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT
+int ObjCache::lookup(MDBTxn &Txn, const Hash &H, llvm::StringRef &Data) JL_NOTSAFEPOINT
 {
     auto ObjKey = toObjKey(H);
     MDB_val Key = mdbVal(ObjKey);
-    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data))
+    MDB_val Val;
+    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Val))
         return Err;
     uint64_t Sum;
-    if (Data.mv_size < sizeof Sum)
+    if (Val.mv_size < sizeof Sum)
         return MDB_NOTFOUND;
-    Data.mv_size -= sizeof Sum;
-    memcpy(&Sum, (const char *)Data.mv_data + Data.mv_size, sizeof Sum);
-    llvm::StringRef Value((const char *)Data.mv_data, Data.mv_size);
-    return llvm::xxh3_64bits(Value) == Sum ? 0 : MDB_NOTFOUND;
+    Data = {(const char *)Val.mv_data, Val.mv_size - sizeof Sum};
+    memcpy(&Sum, Data.end(), sizeof Sum);
+    return llvm::xxh3_64bits(Data) == Sum ? 0 : MDB_NOTFOUND;
 }
 
-std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE
+static ObjCache::Hash hashPiece(const ObjCache::Hash &H, uint64_t Index) JL_NOTSAFEPOINT
+{
+    llvm::SHA1 Hasher;
+    Hasher.update(llvm::StringRef("JLPC\0", 5));
+    Hasher.update(H);
+    uint8_t I[sizeof Index];
+    endian::write(I, Index, endianness::big);
+    Hasher.update(I);
+    return Hasher.final();
+}
+
+namespace {
+// stored under the key of a value that is in pieces
+struct PiecesHead {
+    ObjCache::Hash Tag; // specific to this key, so no other value starts with it
+    uint8_t Size[sizeof(uint64_t)];
+    PiecesHead(const ObjCache::Hash &H, uint64_t Len) JL_NOTSAFEPOINT : Tag(hashPiece(H, UINT64_MAX))
+    {
+        endian::write(Size, Len, endianness::big);
+    }
+};
+} // anonymous namespace
+
+int ObjCache::readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFEPOINT
+{
+    if (int Err = lookup(Txn, H, Val.Data))
+        return Err;
+    PiecesHead Head(H, 0);
+    if (Val.Data.size() != sizeof Head || memcmp(Val.Data.data(), &Head.Tag, sizeof Head.Tag))
+        return 0;
+    uint64_t Size = endian::read<uint64_t>(Val.Data.data() + sizeof Head.Tag, endianness::big);
+    while (Val.Joined.size() < Size) {
+        Val.Pieces.push_back(hashPiece(H, Val.Pieces.size()));
+        llvm::StringRef Piece;
+        if (int Err = lookup(Txn, Val.Pieces.back(), Piece))
+            return Err;
+        if (Piece.empty())
+            return MDB_NOTFOUND;
+        Val.Joined.append(Piece.begin(), Piece.end());
+    }
+    if (Val.Joined.size() != Size)
+        return MDB_NOTFOUND;
+    Val.Data = {Val.Joined.data(), Val.Joined.size()};
+    return 0;
+}
+
+ObjCache::Hash ObjCache::envDigest(llvm::StringRef CPU, llvm::StringRef Features)
+{
+    llvm::SHA1 Hasher;
+    hashCodegen(Hasher);
+    // the options that change the IR of the same code (CPU and features are module flags)
+    int8_t Opts[] = {jl_options.opt_level, jl_options.opt_level_min, jl_options.debug_level,
+                     jl_options.check_bounds, jl_options.can_inline, jl_options.fast_math,
+                     jl_options.polly, jl_options.depwarn, (int8_t)jl_is_debugbuild()};
+    Hasher.update({(uint8_t *)Opts, sizeof Opts});
+    Hasher.update({(uint8_t *)&jl_default_cgparams, sizeof jl_default_cgparams});
+    uint64_t Len = CPU.size();
+    Hasher.update({(uint8_t *)&Len, sizeof Len});
+    Hasher.update(CPU);
+    Hasher.update(Features);
+    return Hasher.final();
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::getByKey(const Hash &Key)
+{
+    if (!Initialized.load(memory_order_acquire) || !isEnabled())
+        return nullptr;
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
+    if (!Txn.Txn)
+        return nullptr;
+    StoredValue Val;
+    if (int Err = readValue(Txn, Key, Val)) {
+        if (Err != MDB_NOTFOUND)
+            checkMDB(Err);
+        return nullptr;
+    }
+    // copied: the code may be linked much later, and an open read transaction keeps the
+    // writer from reusing pages
+    auto Buf = llvm::MemoryBuffer::getMemBufferCopy(Val.Data);
+    Txn.abort();
+    enqueueHit(Key, Val);
+    NHit.fetch_add(1, memory_order_relaxed);
+    NRead.fetch_add(Buf->getBufferSize(), memory_order_relaxed);
+    return Buf;
+}
+
+std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile,
+                                                  std::optional<Hash> *KeyOut) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     auto doCompile = [&]() JL_CANSAFEPOINT_ENTER_LEAVE
         -> std::unique_ptr<llvm::MemoryBuffer> {
@@ -492,13 +600,15 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     uint64_t LookupStart = jl_hrtime();
 
     auto Hash = hashModule(M);
+    if (KeyOut)
+        *KeyOut = Hash;
 
     MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)
         return doCompile();
 
-    MDB_val Data;
-    if (int Err = lookup(Txn, Hash, Data)) {
+    StoredValue Val;
+    if (int Err = readValue(Txn, Hash, Val)) {
         if (Err != MDB_NOTFOUND) {
             checkMDB(Err);
             return doCompile();
@@ -526,10 +636,14 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
         return Obj;
     }
 
-    enqueue(Hash, nullptr);
+    enqueueHit(Hash, Val);
 
-    auto Buf = std::make_unique<MDBMemoryBuffer>(
-        std::move(Txn), llvm::StringRef{(const char *)Data.mv_data, Data.mv_size});
+    std::unique_ptr<llvm::MemoryBuffer> Buf;
+    if (Val.Pieces.empty())
+        Buf = std::make_unique<MDBMemoryBuffer>(std::move(Txn), Val.Data);
+    else
+        Buf = std::make_unique<llvm::SmallVectorMemoryBuffer>(std::move(Val.Joined),
+                                                              /*RequiresNullTerminator=*/false);
     NHit.fetch_add(1, memory_order_relaxed);
     NRead.fetch_add(Buf->getBufferSize(), memory_order_relaxed);
 
@@ -563,6 +677,16 @@ static ObjCache::Hash hashKVKey(const char *Ns, const uint8_t *Key,
 jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
                             size_t KeyLen) JL_CANSAFEPOINT_ENTER_LEAVE
 {
+    return kvView(Ns, Key, KeyLen, [](StringRef Val) JL_CANSAFEPOINT {
+        jl_array_t *Ret = jl_alloc_array_1d(jl_array_uint8_type, Val.size());
+        memcpy(jl_array_data(Ret, uint8_t), Val.data(), Val.size());
+        return (jl_value_t *)Ret;
+    });
+}
+
+jl_value_t *ObjCache::kvView(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                             UseFn Use) JL_CANSAFEPOINT_ENTER_LEAVE
+{
     if (!Initialized.load(memory_order_acquire))
         initDB();
     if (!isEnabled())
@@ -570,37 +694,61 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
 
     auto Hash = hashKVKey(Ns, Key, KeyLen);
 
-    jl_array_t *Ret = nullptr;
+    jl_value_t *Ret = nullptr;
+    size_t Size;
+    StoredValue Val;
     {
         MDBTxn Txn = beginTxn(MDB_RDONLY);
         if (!Txn.Txn)
             return jl_nothing;
 
-        MDB_val Data;
-        if (int Err = lookup(Txn, Hash, Data)) {
+        if (int Err = readValue(Txn, Hash, Val)) {
             if (Err != MDB_NOTFOUND)
                 checkMDB(Err);
             return jl_nothing;
         }
 
-        // Copy out of the memory map while the read transaction is alive.
-        // The allocation can run GC, which is fine: LMDB read txns only
+        // Use the memory map while the read transaction is alive.
+        // This can run GC, which is fine: LMDB read txns only
         // pin a snapshot, they hold no lock that Julia code can contend on.
+        Size = Val.Data.size();
         JL_GC_PUSH1(&Ret);
         jl_task_t *ct = jl_current_task;
         int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
-        Ret = jl_alloc_array_1d(jl_array_uint8_type, Data.mv_size);
-        memcpy(jl_array_data(Ret, uint8_t), Data.mv_data, Data.mv_size);
+        Ret = Use(Val.Data);
         jl_gc_unsafe_leave(ct->ptls, gc_state);
         JL_GC_POP();
     }
     NHit.fetch_add(1, memory_order_relaxed);
-    NRead.fetch_add(jl_array_len(Ret), memory_order_relaxed);
+    NRead.fetch_add(Size, memory_order_relaxed);
 
-    // Queue an atime refresh for LRU bookkeeping.
-    enqueue(Hash, nullptr);
+    enqueueHit(Hash, Val);
 
-    return (jl_value_t *)Ret;
+    return Ret;
+}
+
+int64_t ObjCache::kvATime(const char *Ns, const uint8_t *Key, size_t KeyLen)
+    JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled())
+        return -1;
+    auto ObjKey = toObjKey(hashKVKey(Ns, Key, KeyLen));
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
+    if (!Txn.Txn)
+        return -1;
+    MDB_val MKey = mdbVal(ObjKey);
+    MDB_val Data;
+    if (int Err = mdb_get(Txn.Txn, ObjMetaDbi, &MKey, &Data)) {
+        if (Err != MDB_NOTFOUND)
+            checkMDB(Err);
+        return -1;
+    }
+    int64_t Time;
+    assert(Data.mv_size == sizeof Time);
+    memcpy(&Time, Data.mv_data, sizeof Time);
+    return Time;
 }
 
 int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
@@ -615,6 +763,73 @@ int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
     auto Buf = llvm::MemoryBuffer::getMemBufferCopy(
         llvm::StringRef((const char *)Val, ValLen));
     return enqueue(Hash, std::move(Buf));
+}
+
+int ObjCache::putNow(const Hash &Hash, StringRef Val, std::optional<StringRef> Old)
+{
+    MDBTxn Txn{Env};
+    if (!Txn.Txn || !maybeEvictLRU(Txn, Val.size()))
+        return 0;
+    if (Old) {
+        StoredValue Cur;
+        int Err = readValue(Txn, Hash, Cur);
+        if (Err != 0 && Err != MDB_NOTFOUND) {
+            checkMDB(Err);
+            return 0;
+        }
+        if ((Err == 0 ? Cur.Data : StringRef()) != *Old)
+            return -1;
+    }
+    uv_timeval_t Tv;
+    uv_gettimeofday(&Tv);
+    if (!writeValue(Txn, Hash, Val, Tv.tv_sec))
+        return 0;
+    NWrite.fetch_add(Val.size(), memory_order_relaxed);
+    return checkMDB(Txn.commit()) == 0;
+}
+
+int ObjCache::kvPutSync(const char *Ns, const uint8_t *Key, size_t KeyLen,
+                        const uint8_t *Val, size_t ValLen, bool Check, const uint8_t *Old,
+                        size_t OldLen) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled() || PutTimedOut.load(memory_order_relaxed))
+        return 0;
+
+    auto P = std::make_shared<SyncPut>();
+    P->Key = hashKVKey(Ns, Key, KeyLen);
+    P->Val.assign((const char *)Val, ValLen);
+    if (Check)
+        P->Old.emplace(OldLen ? (const char *)Old : "", OldLen);
+
+    // LMDB can't stop waiting for the write lock, and another process may be suspended while
+    // it holds that. The writer thread can be left behind at exit.
+    std::unique_lock<std::mutex> Lock{Mutex};
+    SyncPuts.push_back(P);
+    QueueCond.notify_one();
+    if (!SyncPutDone.wait_for(Lock, std::chrono::seconds(1), [&] { return P->Ret.has_value(); })) {
+        PutTimedOut.store(true, memory_order_relaxed);
+        return 0;
+    }
+    return *P->Ret;
+}
+
+void ObjCache::runSyncPuts()
+{
+    std::unique_lock<std::mutex> Lock{Mutex};
+    while (!SyncPuts.empty()) {
+        auto P = std::move(SyncPuts.front());
+        SyncPuts.pop_front();
+        Lock.unlock();
+        std::optional<StringRef> Old;
+        if (P->Old)
+            Old = *P->Old;
+        int Ret = putNow(P->Key, P->Val, Old);
+        Lock.lock();
+        P->Ret = Ret;
+        SyncPutDone.notify_all();
+    }
 }
 
 int ObjCache::kvEnabled() JL_CANSAFEPOINT_ENTER_LEAVE
@@ -788,7 +1003,7 @@ void ObjCache::writerThread()
         {
             std::unique_lock Lock{Mutex};
             QueueCond.wait(Lock, [this]() {
-                return Exiting.load(memory_order_relaxed) || !ObjQueue.empty();
+                return Exiting.load(memory_order_relaxed) || !ObjQueue.empty() || !SyncPuts.empty();
             });
             if (Exiting.load(memory_order_relaxed))
                 return;
@@ -798,6 +1013,9 @@ void ObjCache::writerThread()
             }
             std::swap(LocalQueue, ObjQueue);
         }
+        runSyncPuts();
+        if (LocalQueue.empty())
+            continue;
 
         MDBTxn Txn{Env};
         if (!Txn.Txn)
@@ -813,8 +1031,6 @@ void ObjCache::writerThread()
             if (Exiting.load(memory_order_acquire))
                 return;
             auto &[H, Obj] = *I;
-            auto ObjKey = toObjKey(H);
-            MDB_val Key = mdbVal(ObjKey);
             if (Obj) {
                 // Cache miss - write object
                 if (objectPageEstimate(Obj->getBufferSize(), PageSize) >
@@ -824,21 +1040,10 @@ void ObjCache::writerThread()
                 }
                 if (!maybeEvictLRU(Txn, Obj->getBufferSize()))
                     goto abort;
-                uint64_t Sum = llvm::xxh3_64bits(Obj->getBuffer());
-                MDB_val Data{Obj->getBufferSize() + sizeof Sum, nullptr};
-                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
-                    // If this fails because of MDB_MAP_FULL, we can't find
-                    // enough contiguous pages in the database.  Skip it.
-                    if (Err != MDB_MAP_FULL)
-                        checkMDB(Err);
+                if (!writeValue(Txn, H, Obj->getBuffer(), Tv.tv_sec))
                     goto abort;
-                }
-                memcpy(Data.mv_data, Obj->getBufferStart(), Obj->getBufferSize());
-                memcpy((char *)Data.mv_data + Obj->getBufferSize(), &Sum, sizeof Sum);
                 NWrite.fetch_add(Obj->getBufferSize(), memory_order_relaxed);
-                auto _ = std::move(Obj);
-                if (!updateATime(Txn, H, Tv.tv_sec, true))
-                    goto abort;
+                Obj.reset();
             }
             else {
                 // Cache hit - update use time.  We set bit 62 to sort entries
@@ -857,6 +1062,7 @@ void ObjCache::writerThread()
                         checkMDB(Err);
                     goto abort;
                 }
+                runSyncPuts();
                 Txn = MDBTxn{Env};
                 if (!Txn.Txn)
                     goto abort;
@@ -878,6 +1084,53 @@ abort:;
             return;
         std::move(++I, LocalQueue.end(), std::back_inserter(ObjQueue));
     }
+}
+
+bool ObjCache::writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Data, int64_t Time)
+{
+    auto ObjKey = toObjKey(H);
+    MDB_val Key = mdbVal(ObjKey);
+    uint64_t Sum = llvm::xxh3_64bits(Data);
+    MDB_val Val{Data.size() + sizeof Sum, nullptr};
+    if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Val, MDB_RESERVE)) {
+        // If this fails because of MDB_MAP_FULL, we can't find
+        // enough contiguous pages in the database.  Skip it.
+        if (Err != MDB_MAP_FULL)
+            checkMDB(Err);
+        return false;
+    }
+    memcpy(Val.mv_data, Data.data(), Data.size());
+    memcpy((char *)Val.mv_data + Data.size(), &Sum, sizeof Sum);
+    return updateATime(Txn, H, Time, true);
+}
+
+// leaves room in the page for its header and the checksum
+size_t ObjCache::maxPieceSize() const
+{
+    return PageSize - 64;
+}
+
+bool ObjCache::canGrowBy(size_t Size)
+{
+    MDB_envinfo Info;
+    if (checkMDB(mdb_env_info(Env, &Info)))
+        return false;
+    return (Info.me_last_pgno + 1 + objectPageEstimate(Size, PageSize)) * PageSize <= Info.me_mapsize;
+}
+
+bool ObjCache::writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
+{
+    if (Val.size() <= maxPieceSize() || canGrowBy(Val.size()))
+        return writeEntry(Txn, H, Val, Time);
+    PiecesHead Head(H, Val.size());
+    if (!writeEntry(Txn, H, {(const char *)&Head, sizeof Head}, Time))
+        return false;
+    for (uint64_t I = 0; !Val.empty(); I++) {
+        if (!writeEntry(Txn, hashPiece(H, I), Val.take_front(maxPieceSize()), Time))
+            return false;
+        Val = Val.substr(maxPieceSize());
+    }
+    return true;
 }
 
 bool ObjCache::updateATime(MDBTxn &Txn, const Hash &Hash, int64_t Time, bool Fresh)
@@ -933,10 +1186,10 @@ bool ObjCache::updateATime(MDBTxn &Txn, const Hash &Hash, int64_t Time, bool Fre
 bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
 {
     RoomFor = LLT_ALIGN(RoomFor, PageSize);
-    auto Used = [&]() {
+    auto Used = [&]() JL_NOTSAFEPOINT {
         return dbiSize(Txn, ObjCacheDbi) + dbiSize(Txn, ObjMetaDbi) + RoomFor;
     };
-    auto ShouldEvict = [&]() {
+    auto ShouldEvict = [&]() JL_NOTSAFEPOINT {
         size_t Threshold = OBJCACHE_CAPACITY * 3 / 4;
         return Used() > Threshold;
     };
