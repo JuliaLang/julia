@@ -373,6 +373,10 @@ end
 @testset "types that share a typevar" begin
     @test args_morespecific(fieldtype(SharedTypeVars, :a), fieldtype(SharedTypeVars, :b))
     @test !args_morespecific(Union{Tuple{Char}, fieldtype(SharedTypeVars, :c)}, fieldtype(SharedTypeVars, :d))
+    let T = TypeVar(:T), D = TypeVar(:D, Ref{T}), t = Tuple{Tuple{D,D},Tuple{T,T}}
+        # only on the right, the bound of `D` depends on another variable than `Tuple{T,T}`
+        @test !args_morespecific(UnionAll(T, UnionAll(D, Tuple{t,Ref{T}})), Tuple{UnionAll(T, UnionAll(D, UnionAll(T, t))),Any})
+    end
 end
 
 # requires assertions enabled

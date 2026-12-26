@@ -3762,14 +3762,13 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, int *subtype) JL_CANSAF
         *subtype = 1;
         return 1;
     }
-    while (jl_is_unionall(x)) {
-        if (!jl_is_unionall(y)) {
-            if (obvious_subtype(jl_unwrap_unionall(x), y, subtype) && !*subtype)
-                return 1;
+    if (jl_is_unionall(x)) {
+        x = jl_unwrap_unionall(x);
+        if (!obvious_subtype(x, y, subtype))
             return 0;
-        }
-        x = ((jl_unionall_t*)x)->body;
-        y = ((jl_unionall_t*)y)->body;
+        // the `where`s of `x` and `y` can bind the variables of a term that is in both
+        // differently, so don't trust a yes if there are any
+        return !*subtype || !jl_has_free_typevars(x);
     }
     if (jl_is_unionall(y))
         y = jl_unwrap_unionall(y);
@@ -7225,7 +7224,10 @@ static int obvious_subtype_msp(jl_value_t *x, jl_value_t *y, int *subtype, int w
             return 0;
         }
     }
-    return obvious_subtype(x, y, subtype);
+    if (!obvious_subtype(x, y, subtype))
+        return 0;
+    // as in `obvious_subtype`, for the `where`s that are missing here
+    return !*subtype || !jl_has_free_typevars(x);
 }
 
 static int eq_msp(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env) JL_CANSAFEPOINT
