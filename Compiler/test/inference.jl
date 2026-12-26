@@ -8086,6 +8086,75 @@ end
     Val(countvars50037(1, var))
 end == Val{1}
 
+# `T` is not diagonal in `Type{Tuple{T,T}}`, so it says nothing about the types of the elements of `x::t`
+struct AssertDiagonal; x; t::Type; end
+same_eltypes_asserted(::Tuple{T,T}) where T = true
+same_eltypes_asserted(::Tuple) = false
+int_and_float(::Tuple{Int,Float64}) = true
+two_ints_and_vector(::Tuple{Int,Int,Vector{Int}}) = true
+float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+assert_diagonal(f, x, t::Type{Tuple{T,T}}) where T = f(x::t)
+assert_bounded(f, x, t::Type{Tuple{S,T}}) where {T,S<:T} = f(x::t)
+assert_lower_bounded(f, x, t::Type{Tuple{T,T,Vector{S}}}) where {T,S>:T} = f(x::t)
+assert_chain(f, x, t::Type{Tuple{Float64,T,Vector{W}}}) where {T,V<:T,W>:V} = f(x::t)
+is_int_type(::Type{Int}) = true
+assert_union(f, x, t::Union{Type{Tuple{T}},Type{Type{V}}}) where {T<:Real,V>:T} = f(x::t)
+const OptionalDiagonal = Type{Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}} where {T,S<:Vector{T}}
+assert_optional(@nospecialize(x), @nospecialize(t::OptionalDiagonal)) =
+    (y = x::t; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+isa_vararg_tuple(x, t::Type{Tuple{Vararg{T}}}) where T = x isa t
+let x = AssertDiagonal((1, 2.0), Tuple{Any,Any})
+    f1(x) = assert_diagonal(same_eltypes_asserted, x.x, x.t)
+    @test !f1(x)
+    f2(x) = assert_diagonal(int_and_float, x.x, x.t)
+    @test f2(x) # was compiled as unreachable
+    f3(x) = assert_bounded(same_eltypes_asserted, x.x, x.t)
+    @test !f3(x)
+    f4(x) = assert_lower_bounded(two_ints_and_vector, x.x, x.t)
+    @test f4(AssertDiagonal((1, 1, [1]), Tuple{Int,Int,Vector{Int}}))
+    f5(x) = isa_vararg_tuple(x.x::Tuple{Int,Float64}, x.t)
+    @test f5(AssertDiagonal(x.x, Tuple))
+    @test !f5(AssertDiagonal(x.x, Tuple{Vararg{Int}})) # not every `t` contains `x`
+    f6(x) = assert_chain(float_int_vector, x.x, x.t)
+    @test f6(AssertDiagonal((1.0, 1, [1]), Tuple{Float64,Int,Vector{Int}}))
+    f7(x) = assert_union(is_int_type, x.x, x.t)
+    @test f7(AssertDiagonal(Int, Type{Int}))
+    f8(x) = assert_optional(x.x, x.t::OptionalDiagonal)
+    @test f8(AssertDiagonal(((1, 2.0), nothing), Tuple{Tuple{Any,Any},Union{Nothing,Vector{Vector{Any}}}}))
+end
+let instanceof_tfunc = Compiler.instanceof_tfunc
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T) === (Tuple{Any,Any}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Int) === (Tuple{Int,Int}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Vararg{T}}} where T) === (Tuple, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Int,Vararg{T,2}}} where T<:Real)[1] === Tuple{Int,Real,Real}
+    # variables that also occur in an invariant parameter stay
+    @test instanceof_tfunc(Type{Tuple{T,T,Vector{T}}} where T)[1] == Tuple{T,T,Vector{T}} where T
+    @test instanceof_tfunc(Type{Tuple{T,T,S,Vector{S}}} where {T,S})[1] == Tuple{Any,Any,S,Vector{S}} where S
+    @test instanceof_tfunc(Union{Type{Tuple{T,T}},Type{Vector{T}}} where T)[1] == Union{Tuple{Any,Any},Vector}
+    # a `Union` in the parameter becomes a part of another one
+    @test Tuple{Int,Int,Float64} <:
+        instanceof_tfunc(Union{Type{Int},Type{Union{Tuple{S,T,T},Vector{T}}}} where {T,S<:T})[1]
+    # those of the parameter itself too
+    @test instanceof_tfunc(Type{Tuple{T,T,Tuple{S,S} where S}} where T)[1] == Tuple{Any,Any,Tuple{S,S} where S}
+    # variables that depend on each other
+    @test instanceof_tfunc(Type{Tuple{S,T}} where {T,S<:T})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Union{Type{Tuple{S,T}},Type{Tuple{S,T,T}}} where {T,S<:T})[1] ===
+        Union{Tuple{Any,Any},Tuple{Any,Any,Any}}
+    @test instanceof_tfunc(Type{R} where {T,S<:T,R<:Tuple{S,T}})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Type{Tuple{Union{T,Vector{S}},T,S,S}} where {T,S})[1] === NTuple{4,Any}
+    @test Tuple{Int,Int,Type{Int},Type{Int}} <:
+        instanceof_tfunc(Type{Tuple{T,T,S,S}} where {T,S<:Type{T}})[1]
+    # the result must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Float64,Vector{Real}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{T,T,Vector{S}}} where {T,S>:T})[1]}
+    @test Tuple{Tuple{Float64,Int,Vector{Int}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{Float64,T,Vector{W}}} where {T,V<:T,W>:V})[1]}
+    @test Tuple{Type{Int}} <:
+        Tuple{instanceof_tfunc(Union{Type{Tuple{T}},Type{Type{V}}} where {T<:Real,V>:T})[1]}
+    # a variable that has no value
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Union{})[1] <: Tuple{Any,Any}
+end
+
 # Issue #52168
 f52168(x, t::Type) = x::NTuple{2, Base.inferencebarrier(t)::Type}
 @test f52168((1, 2.), Any) === (1, 2.)
