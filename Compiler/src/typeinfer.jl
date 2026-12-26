@@ -1156,6 +1156,25 @@ function record_slot_assign!(sv::InferenceState)
     return nothing
 end
 
+# Find the statements that can be reached according to the final types. Inference may have reached
+# more: in a recursive cycle, the type of a call can become `Bottom` after inference went on to the
+# code that follows the call.
+function find_reachable_stmts(sv::InferenceState)
+    reachable = BitSet()
+    worklist = Int[1]
+    while !isempty(worklist)
+        block = sv.cfg.blocks[pop!(worklist)]
+        first(block.stmts) in reachable && continue
+        for i in block.stmts
+            was_reached(sv, i) || break
+            push!(reachable, i)
+            sv.ssavaluetypes[i] === Bottom && !isa(sv.src.code[i], PhiNode) && break # must-throw
+            i == last(block.stmts) && append!(worklist, block.succs)
+        end
+    end
+    return reachable
+end
+
 # annotate types of all symbols in AST, preparing for optimization
 function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers from `slottypes`
@@ -1178,9 +1197,10 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers (`Conditional` and `MustAlias`) and remove `NOT_FOUND` from `ssavaluetypes`
     # and mark any unreachable statements by wrapping them in Const(...), to distinguish them from
     # must-throw statements which also have type Bottom
+    reachable = find_reachable_stmts(sv)
     for i = 1:nstmt
         expr = stmts[i]
-        if was_reached(sv, i)
+        if i in reachable
             ssavaluetypes[i] = widenslotwrapper(ssavaluetypes[i]) # 3
         else # i.e. any runtime execution will never reach this statement
             push!(sv.unreachable, i)
