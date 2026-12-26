@@ -961,7 +961,7 @@ JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
 extern _Atomic(int) jl_exit_thread0_pending;
 #ifndef _OS_WINDOWS_
-void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT;
+void jl_exit_thread0_pending_cb(void) JL_NOTSAFEPOINT; // does not return if it runs the exit
 #endif
 
 extern uv_loop_t *jl_io_loop;

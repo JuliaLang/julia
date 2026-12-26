@@ -1161,6 +1161,43 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 @test get(hits, ln, 0) > 0
             end
         end
+
+        # The interpreter holds the lock of the coverage data for a moment for each new line.
+        # That must not block the exit if a signal arrives or the task is abandoned just then.
+        # With this long file name, the interpreter holds the lock almost all the time.
+        let outfile = joinpath(dir, "spin.info")
+            spin_exename = `$cov_exename --compile=min --code-coverage=$outfile --code-coverage=user`
+            define_spin = """
+                include_string(Main, "spin() = while true\\n x = 1\\n end", "/" * "x"^(1 << 20))
+                """
+            function ends(p)
+                ended = timedwait(() -> process_exited(p), 60) === :ok
+                ended || kill(p, Base.SIGKILL)
+                wait(p)
+                return ended
+            end
+            for _ in (Sys.iswindows() ? () : 1:3)
+                code = define_spin * "println(); flush(stdout); spin()"
+                p = open(pipeline(`$spin_exename -e $code`, stderr=devnull))
+                readline(p)
+                sleep(0.1)
+                kill(p)
+                @test ends(p)
+                @test p.termsignal == Base.SIGTERM
+                @test filesize(outfile) > 1 << 20 # it contains the file name
+                rm(outfile; force=true)
+            end
+            code = define_spin * """
+                t = Threads.@spawn spin()
+                while !Base.unsafe_abandon!(t, Task(() -> nothing))
+                    sleep(0.01)
+                end
+                """
+            p = run(`$spin_exename -t1,1 -e $code`; wait=false)
+            @test ends(p)
+            @test success(p)
+            @test filesize(outfile) > 1 << 20
+        end
     end
 
     # Coverage-instrumented package images: a process collecting coverage

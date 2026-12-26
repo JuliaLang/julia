@@ -511,7 +511,7 @@ JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
 _Atomic(int) jl_sigint_dispatch_pending = 0;
 
 // The fatal signal that jl_exit_thread0_wake (Unix) left for thread 0 to handle
-// from jl_task_get_next, or 0.
+// from jl_task_get_next or unlock_coverage, or 0.
 _Atomic(int) jl_exit_thread0_pending = 0;
 
 // Atomically claim a pending ^C notification: the sigint listener (one per

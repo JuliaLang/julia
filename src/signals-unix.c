@@ -370,6 +370,8 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
 // Thread 0 is suspended while parked in the scheduler. Redirecting it out of
 // its condition variable wait corrupts pthread state (FreeBSD's libthr aborts
 // the next wait), so resume and wake it; jl_task_get_next then runs the exit.
+// The same is used while thread 0 takes or holds coverage_lock, which the exit
+// needs: unlock_coverage then runs the exit, and the wakeup does nothing.
 static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
 {
     jl_atomic_store_release(&jl_exit_thread0_pending, signo);
@@ -730,7 +732,7 @@ static void jl_exit_thread0_cb(void) JL_CANSAFEPOINT
     jl_raise(thread0_exit_signo);
 }
 
-void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+void jl_exit_thread0_pending_cb(void) JL_NO_SAFEPOINT_ANALYSIS
 {
     // clear the request before the exit hooks can reenter the scheduler
     if (jl_atomic_exchange(&jl_exit_thread0_pending, 0))
@@ -746,7 +748,8 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
         thread0_exit_signo = signo;
         ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
         memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
-        if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
+        if (jl_atomic_load_relaxed(&ptls2->sleep_parked) ||
+            jl_atomic_load_relaxed(&ptls2->coverage_locked)) {
             jl_exit_thread0_wake(ptls2, signo);
         }
         else {

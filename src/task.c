@@ -1748,6 +1748,7 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     //  - runtime (jl_mutex_t) locks are held - including the uv loop lock,
     //    whose owner is checked explicitly since takeover paths acquire it
     //    through trylock variants;
+    //  - the thread takes or holds coverage_lock, which is not a jl_mutex_t;
     //  - a finalizer is running, or finalizers are inhibited (ReentrantLock
     //    holders raise this; the counter would leak and permanently disable
     //    finalizers on this thread);
@@ -1766,6 +1767,7 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
         ptls2->finalizers_inhibited != 0 ||
         ptls2->defer_signal != 0 ||
         ptls2->safe_restore != NULL ||
+        jl_atomic_load_relaxed(&ptls2->coverage_locked) ||
         jl_atomic_load_relaxed(&ptls2->sleep_check_state) != 0 || // 0 == not_sleeping
         jl_atomic_load_relaxed(&jl_uv_mutex.owner) == ct) {
         // Ping before the terminal store: the requester consumes (and may
