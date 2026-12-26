@@ -2452,6 +2452,8 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
                 finalizer = argextype(stmt.args[2], ci, sptypes)
                 obj = argextype(stmt.args[3], ci, sptypes)
                 atype = argtypes_to_type(Any[finalizer, obj])
+            elseif ftyp === typeof(Core._task) && 3 <= length(stmt.args) <= 4
+                atype = argtypes_to_type(Any[argextype(stmt.args[2], ci, sptypes)])
             else
                 # No dynamic dispatch to resolve / enqueue
                 continue

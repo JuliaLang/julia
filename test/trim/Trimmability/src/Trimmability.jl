@@ -267,7 +267,9 @@ function _test_threads()
     Threads.@threads :static for i in eachindex(w)
         w[i] = i^2
     end
-    println(Core.stdout, "threads: ", sum(v), " ", sum(w))
+    # the body captures nothing, and is too complex to infer as a constant
+    t = Threads.@spawn length(string(world))
+    println(Core.stdout, "threads: ", sum(v), " ", sum(w), " ", fetch(t)::Int)
 end
 
 # Test that the functions passed to `disable_sigint` and `reenable_sigint` are specialized on
