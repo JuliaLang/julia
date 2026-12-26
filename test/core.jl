@@ -10192,6 +10192,34 @@ end
     @test all(i -> Base.invokelatest(OrderedDictGrowth.g, Ts[i]()) === Ts[i], eachindex(Ts))
 end
 
+# A dispatch cache finds any TypeEgal argument by hash even if its element is not a leaf type (#65969)
+fNonLeafTypeCache(::Type{T}) where {T} = T
+@testset "dispatch cache of non-leaf type arguments" begin
+    longest_list(@nospecialize node) =
+        if node isa Core.TypeMapLevel
+            maximum(n -> longest_list(getfield(node, n)), (:arg1, :targ, :name1, :tname, :list, :any))
+        elseif node isa Memory{Any} # values follow their keys, after the index in slot 1
+            maximum(i -> isassigned(node, i) ? longest_list(node[i]) : 0, 3:2:length(node); init=0)
+        elseif node isa Core.TypeMapEntry
+            count = 0
+            while node isa Core.TypeMapEntry
+                count += node.sig.parameters[1] === typeof(fNonLeafTypeCache)
+                node = node.next
+            end
+            count
+        else
+            0
+        end
+    Ts = Any[W{NTuple{i,Int8}} for i in 1:50 for W in (AbstractVector, Array, Union{Nothing,T} where T)]
+    @test all(T -> Base.invokelatest(fNonLeafTypeCache, T) === T, Ts)
+    @test all(T -> Base.invokelatest(fNonLeafTypeCache, T) === T, Ts) # again, now from the filled cache
+    @test 0 < longest_list(Core.methodtable.cache.cache) < 10
+    @eval fNonLeafTypeCache(::Type{AbstractVector{NTuple{3,Int8}}}) = 1
+    @eval fNonLeafTypeCache(::Type{<:Array{NTuple{4,Int8}}}) = 2
+    @eval fNonLeafTypeCache(::Type{Union{Nothing,NTuple{5,Int8}}}) = 3
+    @test [Base.invokelatest(fNonLeafTypeCache, T) for T in Ts if Base.invokelatest(fNonLeafTypeCache, T) !== T] == 1:3
+end
+
 # Byte accesses support unaligned, cross-element loads and stores.
 @testset "MemoryRef byte access" begin
     for value in (UInt32(0x12345678), 1.25 + 2.5im, ntuple(i -> UInt64(i), 256))
