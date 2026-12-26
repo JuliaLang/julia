@@ -630,6 +630,20 @@ function ifelse_excluded_string(x) # `y` never is a `String`, but its type inclu
 end
 @test ifelse_excluded_string(1) === "default"
 
+# ifelse with a value that isn't selected and has another type: a split union without data, and a box
+function ifelse_no_data(c, r, s)
+    x = Core.ifelse(c, r[], s[])
+    return Core.ifelse(x isa Int, x, 2)
+end
+@test ifelse_no_data(true, Ref{Union{Nothing,typeof(sin)}}(nothing), Ref{Union{Int,Function}}(1)) === 2
+function ifelse_other_box(r, z)
+    x = r[]
+    w = ifelse(x isa Tuple{String,Int}, x, z)
+    GC.gc()
+    return w
+end
+@test ifelse_other_box(Ref{Any}(4096), ("b", 2)) === ("b", 2)
+
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
 @noinline f29864() = c29864
