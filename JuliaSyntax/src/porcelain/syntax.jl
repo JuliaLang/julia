@@ -226,8 +226,6 @@ function _green_to_est(parent::Syntax, parent_i::Int,
         # "M.@x" => (. M (macro_name x)) => (. M @x)
         # "@M.x" => (macro_name (. M x)) => (. M @x)
         #           (macro_name else) => else
-        # Convert x first: it may be an operator with a head of its own, like
-        # `:=`, or quoted, as in "@M.:x"
         inner = _green_to_est(st, 1, cs[1])
         if head(inner) === :identifier
             return symleaf(lower_identifier_name(syntax_name(inner), :macro_name))
