@@ -447,8 +447,6 @@ jl_value_t *jl_bitcast(jl_value_t *ty, jl_value_t *v)
         jl_error("bitcast: argument bitsize does not match bitsize of target type");
     if (ty == jl_typeof(v))
         return v;
-    if (ty == (jl_value_t*)jl_bool_type)
-        return *(uint8_t*)jl_data_ptr(v) & 1 ? jl_true : jl_false;
     return jl_new_bits(ty, jl_data_ptr(v));
 }
 
@@ -1018,10 +1016,7 @@ jl_value_t *jl_iintrinsic_1(jl_value_t *a, const char *name,
     jl_value_t *ty = jl_typeof(a);
     if (!jl_is_primitivetype(ty))
         jl_errorf("%s: value is not a primitive type", name);
-    jl_value_t *newv = lambda1(ty, jl_data_ptr(a), jl_datatype_size(ty), list);
-    if (ty == (jl_value_t*)jl_bool_type)
-        return *(uint8_t*)jl_data_ptr(newv) & 1 ? jl_true : jl_false;
-    return newv;
+    return lambda1(ty, jl_data_ptr(a), jl_datatype_size(ty), list);
 }
 
 static inline jl_value_t *jl_intrinsiclambda_ty1(jl_value_t *ty, void *pa, unsigned osize, const void *voidlist) JL_CANSAFEPOINT

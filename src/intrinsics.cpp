@@ -652,8 +652,6 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     if (vxt != llvmt) {
         if (llvmt->isIntegerTy(1)) {
             vx = ctx.builder.CreateTrunc(vx, llvmt);
-        } else if (vxt->isIntegerTy(1) && llvmt->isIntegerTy(8)) {
-            vx = ctx.builder.CreateZExt(vx, llvmt);
         } else if (vxt->isPointerTy() && !llvmt->isPointerTy()) {
             Type *int_t = llvmt->isIntegerTy() ? llvmt : Type::getIntNTy(ctx.builder.getContext(), nbits);
             vx = ctx.builder.CreatePtrToInt(vx, int_t);
@@ -1612,16 +1610,6 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         }
         if (!xtyp)
             return emit_runtime_call(ctx, f, argv, nargs);
-        ////Bool are required to be in the range [0,1]
-        ////so while they are represented as i8,
-        ////the operations need to be done in mod 1
-        ////we can either do that now, or truncate them
-        ////later into mod 1.
-        ////LLVM seems to emit better code if we do the latter,
-        ////(more likely to fold away the cast) so that's what we'll do.
-        //if (xtyp == (jl_value_t*)jl_bool_type)
-        //    r = getInt1Ty(ctx.builder.getContext());
-
         SmallVector<Type *, 0> argt(nargs);
         argt[0] = xtyp;
 
@@ -1647,9 +1635,7 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         // call the intrinsic
         jl_value_t *newtyp = xinfo.typ;
         Value *r = emit_untyped_intrinsic(ctx, f, argvalues, nargs, (jl_datatype_t**)&newtyp, xinfo.typ);
-        // Turn Bool operations into mod 1 now, if needed
-        if (newtyp == (jl_value_t*)jl_bool_type && !r->getType()->isIntegerTy(1))
-            r = ctx.builder.CreateTrunc(r, getInt1Ty(ctx.builder.getContext()));
+        assert(newtyp != (jl_value_t*)jl_bool_type || r->getType()->isIntegerTy(1));
         return mark_julia_type(ctx, r, false, newtyp);
     }
     }
