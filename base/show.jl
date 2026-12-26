@@ -729,6 +729,11 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
     mods = modulesof!(Set{Module}(), x)
     replace!(mods, Core=>Base)
     properx = reapply_unionall_env(io, x)
+    # Match the aliases against the body of `x`, so that both sides of the comparison below
+    # have the same typevars. If they were bound by a `where`, subtyping would have to match
+    # them, which can take exponential time.
+    body = unwrap_unionall(x)
+    free_before = find_free_typevars(body)
     aliases = Tuple{GlobalRef,SimpleVector}[]
     for mod in mods
         for name in unsorted_names(mod)
@@ -736,8 +741,7 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
                 alias = getglobal(mod, name)
                 if alias isa Type && !has_free_typevars(alias) && !print_without_params(alias) && properx <: alias
                     if alias isa UnionAll
-                        free_before = find_free_typevars(x)
-                        (_ti, env) = typeintersect_env(x, unbounded_typealias(alias))
+                        (_ti, env) = typeintersect_env(body, unbounded_typealias(alias))
                         # ti === Union{} && continue # impossible, since we already checked that x <: alias
                         env = env::SimpleVector
                         # unwrap `svec(tvar, constrained)` env markers down to the TypeVar
@@ -761,7 +765,7 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
                             end
                         applied = rewrap_free_typevars(applied, free_before)
                         has_other_free_typevars(applied, free_before) && continue
-                        applied == x || continue # it couldn't figure out the parameter matching
+                        applied == body || continue # it couldn't figure out the parameter matching
                     elseif alias === x
                         env = Core.svec()
                     else
@@ -937,6 +941,46 @@ function show_typealias(io::IO, @nospecialize(x::Type))
     return true
 end
 
+# Return the members of the union `x`, each with a `where` for just the typevars that it uses.
+function closed_uniontypes(@nospecialize(x::Type))
+    members = Any[]
+    for p in uniontypes(unwrap_unionall(x))
+        t = rewrap_unionall(p, x)
+        push!(members, rewrap_free_typevars(unwrap_unionall(t), find_free_typevars(t)))
+    end
+    return members
+end
+
+# Whether one of `types` is the same as `t`, up to the names of typevars.
+function has_equivalent_type(types::Vector{Any}, @nospecialize(t))
+    for p in types
+        ccall(:jl_types_struct_equiv, Cint, (Any, Any), t, p) != 0 && return true
+    end
+    return false
+end
+
+# Test `a <: b` for two unions, but without trying to match typevars that are bound by a `where`
+# in `a` with those in `b`, for which subtyping may need exponential time. So each member of `a`
+# has to be the same as one of `b`, up to the names of typevars, or a subtype of `b` after taking
+# the `where`s off, which makes sense only for typevars that have a `where` in both.
+function is_union_subtype(@nospecialize(a::Type), @nospecialize(b::Type))
+    b_members = closed_uniontypes(b)
+    b_body = Union{Any[unwrap_unionall(p) for p in b_members]...}
+    b_vars = find_free_typevars(b_body)
+    b_free = find_free_typevars(b)
+    for t in closed_uniontypes(a)
+        has_equivalent_type(b_members, t) && continue
+        body = t
+        while body isa UnionAll
+            (body.var in b_vars && !(body.var in b_free)) || return false
+            body = body.body
+        end
+        (body isa TypeVar || b_body isa TypeVar) && return false
+        body <: b_body || return false
+    end
+    return true
+end
+
 function make_typealiases(@nospecialize(x::Type))
     aliases = SimpleVector[]
     Any === x && return aliases, Union{}
@@ -984,11 +1028,11 @@ function make_typealiases(@nospecialize(x::Type))
                     end
                     applied = rewrap_free_typevars(applied, free_before)
                     has_other_free_typevars(applied, free_before) && continue
-                    applied <: x || continue # parameter matching didn't make a subtype
+                    is_union_subtype(applied, x) || continue # parameter matching didn't make a subtype
                     print_without_params(x) && (env = Core.svec())
                     for typ in each # check that the alias also fully subsumes at least component of the input
                         typ isa TypeVar && continue
-                        if typ <: applied
+                        if is_union_subtype(typ, applied)
                             push!(aliases, Core.svec(GlobalRef(mod, name), env, applied, (ul, -length(env))))
                             break
                         end
@@ -1008,11 +1052,11 @@ function make_typealiases(@nospecialize(x::Type))
         for alias in aliases
             alias4 = alias[4]::Tuple{Int,Int}
             if alias4[1] < 2
-                if !(alias[3] <: applied)
+                if !is_union_subtype(alias[3], applied)
                     applied1 = Union{applied1, alias[3]}
                     push!(keep, alias)
                 end
-            elseif alias4 == prev || !(alias[3] <: applied)
+            elseif alias4 == prev || !is_union_subtype(alias[3], applied)
                 applied = applied1 = Union{applied1, alias[3]}
                 push!(keep, alias)
                 prev = alias4
@@ -1031,7 +1075,7 @@ function show_unionaliases(io::IO, x::Union)
         if isa(typ, TypeVar)
             tvar = true # sort bare TypeVars to the end
             continue
-        elseif typ <: applied
+        elseif is_union_subtype(typ, applied)
             continue
         end
         print(io, first ? "Union{" : ", ")
@@ -1068,7 +1112,8 @@ end
 
 function show(io::IO, ::MIME"text/plain", @nospecialize(x::Type))
     if !print_without_params(x)
-        if make_typealias(x, io) !== nothing || (unwrap_unionall(x) isa Union && x <: make_typealiases(x)[2])
+        body = unwrap_unionall(x)
+        if make_typealias(x, io) !== nothing || (body isa Union && is_union_subtype(body, make_typealiases(body)[2]))
             show(IOContext(io, :compact => true), x)
             if !(get(io, :compact, false)::Bool)
                 printstyled(io, " (alias for "; color = :light_black)
