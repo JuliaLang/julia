@@ -6607,6 +6607,12 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
     return count + 1;
 }
 
+// Whether `v` can be a member of a `Union`
+static int is_type_or_typevar(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return jl_is_type(v) || jl_is_typevar(v);
+}
+
 static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only)
 {
     e->Runions.depth = 0;
@@ -6648,7 +6654,10 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
             is[0] = is[1];
         else if (is[1] != jl_bottom_type) {
             // TODO: the repeated subtype checks in here can get expensive
-            is[0] = jl_type_union(is, 2);
+            if (is_type_or_typevar(is[0]) && is_type_or_typevar(is[1]))
+                is[0] = jl_type_union(is, 2);
+            else
+                is[0] = y; // contains the intersection, too
         }
         total_iter++;
         if (has_next_union_state(e, 1) && (niter > 4 || total_iter > 400000)) {
@@ -6725,8 +6734,9 @@ jl_svec_t *jl_outer_unionall_vars(jl_value_t *u)
 
 // For (possibly unions or unionalls of) tuples `a` and `b`, return the tuple of
 // pointwise unions. Note that this may in general be wider than `Union{a,b}`.
-// If `a` and `b` are not (non va-)tuples of equal length (or unions or unionalls
-// of such), return NULL.
+// If one of them is known to have no instances (`has_concrete_subtype` is not set),
+// return the other one. Otherwise, if `a` and `b` are not (non va-)tuples of equal
+// length (or unions or unionalls of such), return NULL.
 static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
 {
     if (jl_is_unionall(a)) {
@@ -6779,6 +6789,11 @@ static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPO
         JL_GC_POP();
         return ans;
     }
+    // `Tuple{:q}` has no instances, and `:q` can't be in a `Union` below
+    if (jl_is_datatype(a) && !((jl_datatype_t*)a)->has_concrete_subtype)
+        return b;
+    if (jl_is_datatype(b) && !((jl_datatype_t*)b)->has_concrete_subtype)
+        return a;
     if (!jl_is_tuple_type(a) || !jl_is_tuple_type(b)) {
         return NULL;
     }

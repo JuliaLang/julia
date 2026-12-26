@@ -3353,6 +3353,10 @@ end
 @testintersect(Tuple{Tuple{Vararg{Val{:q}}}, Any}, Tuple{NTuple{S,Int}, NTuple{X,Int}} where {T, S<:T, X<:S}, Tuple{Tuple{}, NTuple{X,Int}} where {T, S<:T, X<:S})
 @testintersect(Tuple{NTuple{N,Val{T}}, Val{N}} where {N, T}, Tuple{Tuple{Val{X},Vararg{Val{0}}}, Val{1}} where {S, X<:S}, Tuple{Tuple{Val{X}}, Val{1}} where X)
 
+
+# A value that isn't a type can't be in a `Union`
+@test typeintersect(Tuple{Any, Any, Val{:q}}, Tuple{Union{T,Int}, Union{T,Type}, Val{T}} where T) == Tuple{Int, Type, Val{:q}}
+@test _type_intersect(Tuple{Val{:q}, Union{T,S}} where {T, S}, Tuple{Val{T}, T} where T) == Tuple{Val{:q}, :q}
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
 # inhabits the LHS but not the RHS, so the `UnionAll`s are not in a subtype relation.
