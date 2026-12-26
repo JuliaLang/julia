@@ -194,8 +194,8 @@ static uv_loop_t *const unused_uv_loop_arg = (uv_loop_t *)0xBAD10;
 
 extern jl_mutex_t jl_uv_mutex;
 extern _Atomic(int) jl_uv_n_waiters;
-// Set when a thread finds the event loop idle before it sleeps. Cleared before the
-// scheduler runs the loop, and by jl_iolock_end when it wakes the event loop thread.
+// Set when the loop is idle or an external poller is waiting on its previous
+// deadline. Cleared before the scheduler runs the loop or jl_iolock_end wakes it.
 // Protected by jl_uv_mutex.
 extern int jl_uv_loop_unwatched;
 
