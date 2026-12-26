@@ -943,6 +943,24 @@ end
     @test sum(0:0.000001:1) == 500000.5
     @test sum(0:0.1:10) == 505.
 end
+@testset "sum(::StepRangeLen) with a start of another type than the elements or the length" begin
+    for L in (Int, UInt, UInt128)
+        for (a, st) in ((-5, 0.5), (-5, 0.5f0), (-5, big(0.5)), (-5, 0.5im), (-5, big(1)),
+                        (-5, big(1)//2), (-5//2, 0.5), (Int8(-5), 0.5))
+            r = StepRangeLen(a, st, L(3))
+            @test (@inferred sum(r)) == 3a + 3st
+            @test sum(r) isa eltype(r)
+        end
+        @test sum(range(-5; step=big(0.5), length=L(3))) == -13.5
+        # the sum doesn't fit in the type of the start
+        for a in (typemin(Int), typemax(Int)), st in (0.5, big(0.5), big(1)//2, 0.5im, big(1))
+            @test sum(StepRangeLen(a, st, L(5))) ≈ 5big(a) + 10st
+        end
+    end
+    # the sum of integers still wraps around
+    @test sum(StepRangeLen(typemax(Int), 0, 2)) === -2
+    @test sum(StepRangeLen(typemax(UInt), UInt(0), UInt(2))) === typemax(UInt) - 1
+end
 @testset "sum(::StepRangeLen) includes the low word of the step contribution" begin
     # the low part `s_lo` of the step sum used to be dropped, giving a 1-2 ULP error
     # (e.g. 43.65000000000001 instead of 43.65)
