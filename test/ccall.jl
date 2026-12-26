@@ -1419,6 +1419,21 @@ elseif Sys.ARCH !== :i686 && Sys.ARCH !== :arm # TODO
 
 end
 
+# The x86-64 psABI passes a struct with nothing but a vector like the vector.
+struct StructVec{V}; v::V; end
+reverse_vec(x) = StructVec(reverse(x.v))
+if Sys.ARCH === :x86_64 && !Sys.iswindows()
+    let x = ntuple(i -> VecElement(Float32(i)), 8)
+        f = @cfunction(reverse_vec, StructVec{VecReg{8,Float32}}, (StructVec{VecReg{8,Float32}},))
+        @test ccall(f, VecReg{8,Float32}, (VecReg{8,Float32},), x) === reverse(x)
+    end
+    # On Linux, C passes larger vectors of 128-bit integers in memory, like other large structs.
+    for T in (VecReg{2,Int128}, StructVec{VecReg{2,Int128}})
+        f = @eval x -> ccall(:abc, Cvoid, ($T,), x)
+        @test contains(sprint(code_llvm, f, (T,)), "byval") == Sys.islinux()
+    end
+end
+
 # The wider C prototype exposes RISC-V's XLEN extension. Keep these calls out of
 # line so constant materialization cannot hide incorrect lowering.
 @noinline reg_probe32(x::UInt32) = ccall((:test_reg_32, libccalltest), Int64, (UInt32,), x)
@@ -1457,6 +1472,7 @@ struct ABI_S_fp; a::Float32; b::Ptr{Cvoid}; end
 struct ABI_S_dV1; d::Float64; v::VecReg{1,Float64}; end
 struct ABI_S_dV2i; d::Float64; v::V2xI32; end
 struct ABI_S_V1f; v::VecReg{1,Float32}; end
+struct ABI_S_V2d; v::V2xF64; end
 struct ABI_A16; x::Int128; end
 struct ABI_S_h; x::Float16; end
 struct ABI_S_hh; a::Float16; b::Float16; end
@@ -1523,6 +1539,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
         (ABI_S_dV1, :S_dV1, ((0, 0),), nothing, ()),
         # Sub-8-byte vectors are not AArch64 short vectors.
         (ABI_S_V1f, :S_V1f, ((0, 0),), nothing, ()),
+        # A struct with only one vector is passed like the vector.
+        (ABI_S_V2d, :S_V2d, ((0, 0),), nothing, ()),
         # Exercise register exhaustion and aligned variadic pairs.
         (Int128, :Int128, ((0, 0), (5, 0), (7, 0), (8, 0)), Int128, (0, 4, 5, 7)),
         (ABI_A16, :A16, ((0, 0), (5, 0), (7, 0), (8, 0)), ABI_A16, (0, 4, 5, 7)),
