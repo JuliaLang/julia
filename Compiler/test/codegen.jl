@@ -559,6 +559,31 @@ end
 @test f33590(true, (3,)) == (3,)
 @test f33590(false, (3,)) == (4,)
 
+# ifelse on two values of the same union with references, of which only one is boxed
+@noinline ifelse_load(r) = r[]
+function ifelse_split_box(c, r, s)
+    x = ifelse(c, ifelse_load(r), s[])
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+function ifelse_box_split(c, r, s)
+    x = ifelse(c, r[], ifelse_load(s))
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+let T = Union{Tuple{Symbol,Int},Missing,Nothing}, r = Ref{T}((:a, 1)), s = Ref{T}((:b, 2))
+    for c in (true, false)
+        @test ifelse_split_box(c, r, s)
+        @test ifelse_box_split(c, r, s)
+    end
+end
+
+# ifelse on a condition that only codegen knows, so that the type index of the result can be a constant
+function ifelse_known_cond(x, r)
+    y = Ref{Union{Int,String}}(x)[] # a union for inference, but codegen sees that it is `x`
+    z = ifelse(y isa Int, 0, r[])
+    return z isa Tuple{Symbol,Int} && z[1] === :a
+end
+@test ifelse_known_cond("", Ref{Union{Tuple{Symbol,Int},Missing,Nothing}}((:a, 1)))
+
 # ifelse on two values of the same isbits union, with a wider result type.
 # Assigning y in a closure keeps its inferred type wider than its value's.
 function ifelse_union_narrow(c, v)
@@ -586,6 +611,24 @@ let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
     @test ifelse_union_large(true, v) === 2.5
     @test ifelse_union_large(false, v) === Int8(1)
 end
+
+# ifelse of two constants of different types that contain references
+ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
+@test ifelse_constants(true) === (:a, 1)
+@test ifelse_constants(false) === (2.0, :b)
+
+# ifelse with a condition that excludes the type of one of the values from the result type
+function ifelse_excluded(x)
+    y = Ref{Any}(x)[]
+    return ifelse(y isa Float64, y, 0.5), ifelse(!(y isa Float64), 0.5, y),
+           ifelse(y isa Float64, y, nothing), ifelse(!(y isa Float64), nothing, y)
+end
+@test ifelse_excluded(1) === (0.5, 0.5, nothing, nothing)
+function ifelse_excluded_string(x) # `y` never is a `String`, but its type includes it
+    y = Core.ifelse(x > 0, Ref{Union{Nothing,String}}(nothing)[], x)
+    return Core.ifelse(y isa String, y, "default")
+end
+@test ifelse_excluded_string(1) === "default"
 
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
