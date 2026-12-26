@@ -601,6 +601,25 @@ isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Unio
 @test isa_bottom_field(true)
 @test !isa_bottom_field(false)
 
+# a φ-node of a loop can have the lifted comparison itself as a value
+function lift_isa_loop(x)
+    for _ in 1:3
+        x = x isa Bool
+    end
+    return x
+end
+function lift_egal_loop(x)
+    for _ in 1:3
+        x = x === nothing
+    end
+    return x
+end
+let src = code_typed1(lift_isa_loop, (Float64,))
+    @test count(iscall((src, isa)), src.code) == 0
+end
+@test lift_isa_loop(2.0)
+@test !lift_egal_loop(nothing)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
