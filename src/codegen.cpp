@@ -3073,6 +3073,15 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
             unsigned new_idx = get_box_tindex((jl_datatype_t*)(v.constant ? jl_typeof(v.constant) : v.typ), typ);
             if (new_idx) {
                 new_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), new_idx);
+                if (v.constant && !v.isghost) {
+                    // same representation as for a value that was boxed, but the index and so the roots are known
+                    jl_datatype_t *jt = (jl_datatype_t*)jl_typeof(v.constant);
+                    Value *box = boxed(ctx, v);
+                    jl_gc_roots_t roots(extract_gc_roots(ctx, decay_derived(ctx, box), jt, jl_datatype_layout(jt)->npointers, v.aliasinfo));
+                    jl_cgval_t ret(box, true, typ, new_tindex, v.aliasinfo, std::move(roots));
+                    ret.constant = v.constant;
+                    return ret;
+                }
                 if (!v.isboxed && v.V && v.inline_roots.empty() && !v.ispointer()) {
                     // previous value was unboxed (leaftype) and hoisted (!pointer) with statically computed union tindex
                     // TODO: remove this branch once all consumers of v.TIndex understand how to handle a non-ispointer value

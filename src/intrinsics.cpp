@@ -1340,15 +1340,14 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             Value *y_vboxed = y.Vboxed;
             Value *x_ptr = NULL;
             Value *y_ptr = NULL;
-            if (!x.isghost && x.constant) {
+            // n.b. LLVM can fold loads from the `data_pointer` of a constant without references, but not from its box
+            if (!x.isghost && x.constant && x.inline_roots.empty()) {
                 x_ptr = data_pointer(ctx, x);
-                x_vboxed = boxed(ctx, x);
             } else if (!x.isghost && x.V != NULL) {
                 x_ptr = maybe_decay_tracked(ctx, x.V);
             }
-            if (!y.isghost && y.constant) {
+            if (!y.isghost && y.constant && y.inline_roots.empty()) {
                 y_ptr = data_pointer(ctx, y);
-                y_vboxed = boxed(ctx, y);
             } else if (!y.isghost && y.V != NULL) {
                 y_ptr = maybe_decay_tracked(ctx, y.V);
             }
@@ -1392,12 +1391,6 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
                 }
             }
             Value *tindex;
-            if (!x_tindex && x.constant) {
-                x_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(x.constant), t1));
-            }
-            if (!y_tindex && y.constant) {
-                y_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(y.constant), t1));
-            }
             if (x_tindex && y_tindex) {
                 tindex = ctx.builder.CreateSelect(isfalse, y_tindex, x_tindex);
             }

@@ -587,6 +587,11 @@ let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
     @test ifelse_union_large(false, v) === Int8(1)
 end
 
+# ifelse of two constants of different types that contain references
+ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
+@test ifelse_constants(true) === (:a, 1)
+@test ifelse_constants(false) === (2.0, :b)
+
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
 @noinline f29864() = c29864
