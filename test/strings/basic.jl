@@ -1317,6 +1317,7 @@ end
                    (cmp, (Symbol, Symbol)),
                    (String, (Symbol,)),
                    (length, (String,)),
+                   (length, (SubString{String},)),
                    (hash, (String,UInt)),
                    (hash, (Char,UInt)),
                    (startswith, (String, String)),
@@ -1336,6 +1337,8 @@ end
     for (f, Ts) in [(^, (String, Int)),
                    (^, (Char, Int)),
                    (codeunit, (String, Int)),
+                   (iterate, (String, Int)),
+                   (length, (String, Int, Int)),
                    ]
         e = Base.infer_effects(f, Ts)
         @test Core.Compiler.is_foldable(e) context=(f, Ts)
@@ -1351,6 +1354,15 @@ end
         e = Base.infer_effects(f, Ts)
         @test !Core.Compiler.is_foldable(e) context=(f, Ts)
         @test !Core.Compiler.is_removable_if_unused(e) context=(f, Ts)
+    end
+    # `@inbounds codeunit` can read past the end of the string, so inference must not
+    # treat a wrapper around it as free of undefined behavior (issue #66013)
+    let e = Base.infer_effects((s, i) -> @inbounds(codeunit(s, i)), (String, Int))
+        @test !Core.Compiler.is_noub(e)
+    end
+    # `iterate_continued` does not check the index it is given, so it has the same problem
+    let e = Base.infer_effects(Base.iterate_continued, (String, Int, UInt32))
+        @test !Core.Compiler.is_noub(e)
     end
     @test_throws ArgumentError Symbol("a\0a")
 
