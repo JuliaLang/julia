@@ -240,6 +240,52 @@ let f = function foo(y::X1{<:T})::X1{<:T} where T
 end
 """) == test_mod.X1{Int}()
 
+@testset "`where` in an argument type with the name of a static parameter" begin
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        f(x::(Vector{T} where T), y::T) where {T} = (T, () -> T)
+        (f([1], 2.0)[1], f([1], 2.0)[2]())
+        """) === (Float64, Float64)
+        # In `T<:T`, the second one is the static parameter
+        @test ev(Module(), """
+        f(x::(Vector{T} where T<:T), y::Type{T}) where {T} = T
+        f(x::(Pair{T,S} where {S<:T,T<:S}), y::Type{T}) where {T} = T
+        f(x::(Tuple{Pair{T,S}} where S<:T where T), y::Type{T}) where {T} = T
+        f(x, y) = :other
+        (f([1], Real), f(['a'], Real),
+         f(Pair{Int,Real}(1, 2), Real), f(1=>'a', Real), f(Pair{Any,Any}(1, 2), Real),
+         f((Pair{Integer,Int}(1, 2),), Char), f(('a'=>1,), Char))
+        """) === (Real, :other, Real, :other, :other, Char, :other)
+        # In the bound of another static parameter
+        @test ev(Module(), """
+        f(x::S, y::T) where {T, S<:(Vector{T} where T<:Real)} = (S, T)
+        f(x, y) = :other
+        (f([1], 'a'), f(['a'], 'a'))
+        """) === ((Vector{Int}, Char), :other)
+        # A local variable of a function in the type
+        @test ev(Module(), """
+        f(x::(() -> (T = Int; T))(), y::T) where {T} = T
+        f(1, 2.0)
+        """) === Float64
+        # Optional and keyword arguments
+        @test ev(Module(), """
+        f(y::T, x::(Vector{T} where T)=['a']; k::(Vector{T} where T)=[y]) where {T} = (T, x[1], k[1])
+        (f(1), f(1, [2.0]; k=[:c]))
+        """) === ((Int, 'a', 1), (Int, 2.0, :c))
+        # Local functions
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            g(x::(Vector{T} where T<:T), y::Type{T}) where {T} = (T, () -> T)
+            h(x::(Vector{T} where T<:T), y::T) = T
+            h(x, y) = :other
+            (g(), g([1], Real)[1], g([1], Real)[2](), h([1], 2), h(['a'], 2))
+        end
+        f(Int)
+        """) === (Int, Real, Real, Int, :other)
+    end
+end
+
 Base.include_string(test_mod,
 """
     struct X end

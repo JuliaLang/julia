@@ -300,6 +300,12 @@
 (define (replace-vars e renames)
   (cond ((symbol? e)      (lookup e renames e))
         ((or (not (pair? e)) (quoted? e))  e)
+        ((and (eq? (car e) 'where) (length> e 2))
+         ;; this variable is visible in the body and in the bounds of the variables after it
+         (let* ((v     (analyze-typevar (caddr e)))
+                (inner (filter (lambda (r) (not (eq? (car r) (car v)))) renames)))
+           `(where ,(replace-vars `(where ,(cadr e) ,@(cdddr e)) inner)
+                   (var-bounds ,(car v) ,@(map (lambda (b) (replace-vars b renames)) (cdr v))))))
         ((memq (car e) '(-> function scope-block)) e)
         (else
          (cons (car e)
@@ -3463,7 +3469,7 @@
                          nonloc-assigned))
                 (locals-nondef   (delete-duplicates (append local-decls implicit-locals)))
                 (need-rename?    (lambda (vars)
-                                   (filter (lambda (v) (or (memq v current-locals) (in-scope? v scope)))
+                                   (filter (lambda (v) (or (memq v current-locals) (get (scope:table scope) v #f)))
                                            vars)))
                 (need-rename     (need-rename? locals-nondef))
                 (need-rename-def (need-rename? locals-def))
@@ -3538,7 +3544,7 @@
         ((and (eq? (car e) 'method) (length> e 2))
          `(method
            ,(resolve-scopes- (cadr   e) scope)
-           ,(resolve-scopes- (caddr  e) scope)
+           ,(resolve-method-sig (caddr e) (method-expr-static-parameters e) scope)
            ,(resolve-scopes- (cadddr e) scope (method-expr-static-parameters e))))
         (else
          (if (and (memq (car e) '(= const)) (symbol? (cadr e))
@@ -3560,6 +3566,19 @@
                           (set! loc x))
                       (resolve-scopes- x scope '() loc))
                     (cdr e))))))
+
+;; in a signature, ssavalues have replaced the method's static parameters `sp`, so these names
+;; refer to something else. if that's a variable of the signature, it has to be renamed, since
+;; closure conversion couldn't tell it from the static parameter in the body of the method.
+;; an entry in `renames` does that (see `need-rename?`), and leaves the meaning of the names as it is.
+(define (resolve-method-sig sig sp scope)
+  (let* ((renames   (map (lambda (v) (cons v (resolve-scopes- v scope))) sp))
+         (sig-scope (make-scope (scope:lam scope) '() '() '() '() renames scope
+                                (scope:soft? scope) (scope:hard? scope)
+                                (scope:implicit-globals scope))))
+    (begin0
+     (resolve-scopes- sig sig-scope)
+     (pop-scope! sig-scope))))
 
 (define (resolve-scopes e) (resolve-scopes- e #f))
 
@@ -3641,7 +3660,8 @@
     (for-each (lambda (v) (vinfo:set-capt! v #t))
               cv)
     (set-car! (cddr e)
-              `(,vi ,cv 0 ,(delete-duplicates (append new-sp capt-sp))))
+              ;; `closure-method-sparams` needs new-sp first, and in order
+              `(,vi ,cv 0 ,(append new-sp (diff capt-sp new-sp))))
     e))
 
 ;; this pass records information about variables used by closure conversion.
@@ -3792,14 +3812,14 @@ f(x) = yt(x)
 (define (clear-capture-bits vinfos)
   (map vinfo:not-capt vinfos))
 
-(define (convert-lambda lam fname interp capt-sp opaq toplevel-pure parsed-method-stack)
+(define (convert-lambda lam fname interp sp opaq toplevel-pure parsed-method-stack)
   (let ((body (add-box-inits-to-body
                lam (cl-convert (cadddr lam) fname lam (table) (table) #f interp opaq toplevel-pure parsed-method-stack (table) (vinfo-to-table (car (lam:vinfo lam)))))))
     `(lambda ,(lam:args lam)
        (,(clear-capture-bits (car (lam:vinfo lam)))
         ()
         ,(caddr (lam:vinfo lam))
-        ,(delete-duplicates (append (lam:sp lam) capt-sp)))
+        ,sp)
        ,body)))
 
 ;; renumber ssavalues assigned in an expr, allowing it to be repeated
@@ -3941,8 +3961,18 @@ f(x) = yt(x)
          (loc (caddddr te)))
     `(call (core svec)
            (call (core svec) ,@newtypes)
-           (call (core svec) ,@(append (cddr (cadddr te)) type-sp))
+           ;; those of the closure type first, since the bounds of the others can refer to them
+           (call (core svec) ,@(append type-sp (cddr (cadddr te))))
            ,loc)))
+
+;; names of a closure method's static parameters, in the order of the signature that
+;; `fix-function-arg-type` makes: all of the closure type, then the method's own ones.
+;; the former are for all methods of the closure, so one of them can have the same name as
+;; an own one. it can't be used in this method then, but it still has a number.
+(define (closure-method-sparams lam sig type-sp)
+  (let ((own-sp (list-head (lam:sp lam) (length (cddr (cadddr sig))))))
+    (append (map (lambda (s) (if (memq s own-sp) UNUSED s)) type-sp)
+            own-sp)))
 
 ;; collect all toplevel-butfirst expressions inside `e`, and return
 ;; (ex . stmts), where `ex` is the expression to evaluated and
@@ -4438,7 +4468,7 @@ f(x) = yt(x)
                           (latestworld)
                           ,r))
                        (else
-                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t '() #f toplevel-pure parsed-method-stack)))
+                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t (lam:sp lam2) #f toplevel-pure parsed-method-stack)))
                                (top-stmts (cdr exprs))
                                (newlam    (compact-and-renumber (linearize (car exprs)) 'none 0)))
                           `(toplevel-butfirst
@@ -4548,12 +4578,15 @@ f(x) = yt(x)
                                (append (map (lambda (gs tvar)
                                               (make-assignment gs `(call (core TypeVar) ',tvar (core Any))))
                                             closure-param-syms closure-param-names)
+                                       ;; bounds can refer to static parameters of the outer function
+                                       (map (lambda (e) (replace-vars e renamemap)) sp-inits)
                                        `((method #f ,(cl-convert arg-defs fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)
                                                  ,(convert-lambda lam2
                                                                   (if iskw
                                                                       (caddr (lam:args lam2))
                                                                       (car (lam:args lam2)))
-                                                                  #f closure-param-names #f toplevel-pure parsed-method-stack)))))))
+                                                                  #f (closure-method-sparams lam2 sig closure-param-names)
+                                                                  #f toplevel-pure parsed-method-stack)))))))
                         (mk-closure  ;; expression to make the closure
                          (let* ((var-exprs (map (lambda (v)
                                                   (let ((cv (assq v (cadr (lam:vinfo lam)))))
@@ -4583,7 +4616,6 @@ f(x) = yt(x)
                        `(toplevel-butfirst
                          (null)
                          ,@(map (lambda (v) `(moved-local ,v)) moved-vars)
-                         ,@sp-inits
                          ,@mk-method
                          (latestworld))
                        (begin
@@ -4593,7 +4625,6 @@ f(x) = yt(x)
                            ,@typedef
                            (latestworld)
                            ,@(map (lambda (v) `(moved-local ,v)) moved-vars)
-                           ,@sp-inits
                            ,@mk-method
                            (latestworld)))))))))
           ((lambda)  ;; happens inside (thunk ...) and generated function bodies
