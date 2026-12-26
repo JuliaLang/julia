@@ -44,28 +44,33 @@ static bool is_fp_scalar_type(jl_value_t *t)
            t == (jl_value_t*)jl_float16_type || t == (jl_value_t*)jl_bfloat16_type;
 }
 
-// Whether `dt` is a SIMD vector of at least 16 bytes, or an aggregate with nothing but such a
-// vector. The psABI then passes `dt` in one vector register.
-static bool is_simd_class(jl_datatype_t *dt) JL_CANSAFEPOINT
+// If `dt` is a SIMD vector of at least 16 bytes, or an aggregate with nothing but such a
+// vector, return the vector. The psABI then passes `dt` in one vector register.
+static jl_datatype_t *get_simd_vector(jl_datatype_t *dt) JL_CANSAFEPOINT
 {
     size_t size = jl_datatype_size(dt);
     if (size < 16 || !dt->layout || jl_is_layout_opaque(dt->layout))
-        return false;
+        return NULL;
     if (is_vector_type(dt)) {
+        if (size > 16 && !is_native_simd_type(dt))
+            return NULL;
+        if (jl_datatype_size(jl_field_type(dt, 0)) < 16)
+            return dt;
 #ifdef _OS_LINUX_
         // C compilers pass larger vectors of 128-bit integers in memory.
-        if (jl_datatype_size(jl_field_type(dt, 0)) >= 16)
-            return false;
+        return size == 16 ? dt : NULL;
+#else
+        // clang leaves vectors of 128-bit integers to LLVM, which uses integer registers.
+        // A single 128-bit integer gets there without the class of a vector.
+        return size == 16 ? NULL : dt;
 #endif
-        // Elsewhere, clang leaves these to LLVM, which uses integer registers.
-        return is_native_simd_type(dt);
     }
     for (size_t i = 0; i < jl_datatype_nfields(dt); ++i) {
         jl_value_t *ty = jl_field_type(dt, i);
         if (jl_field_size(dt, i) == size && jl_is_datatype(ty))
-            return is_simd_class((jl_datatype_t*)ty);
+            return get_simd_vector((jl_datatype_t*)ty);
     }
-    return false;
+    return NULL;
 }
 
 struct ABI_x86_64Layout : AbiLayout {
@@ -173,7 +178,7 @@ void classifyType(Classification& accum, jl_datatype_t *dt, uint64_t offset) con
         }
     }
     // struct types that map to SIMD registers
-    else if (is_simd_class(dt)) {
+    else if (get_simd_vector(dt)) {
         accum.addField(offset, Sse);
     }
     // GCC passes one-element floating-point vectors in memory.
@@ -260,9 +265,10 @@ bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *T
 Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const override JL_CANSAFEPOINT
 {
     (void) isret;
-    // no need to rewrite these types (they are returned as pointers anyways)
-    if (is_simd_class(dt))
-        return NULL;
+    if (jl_datatype_t *vec = get_simd_vector(dt)) {
+        // LLVM would pass <1 x i128> in integer registers
+        return jl_datatype_nfields(vec) == 1 ? FixedVectorType::get(Type::getInt64Ty(ctx), 2) : NULL;
+    }
 
     size_t size = jl_datatype_size(dt);
     size_t nbits = size * 8;

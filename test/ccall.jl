@@ -1541,6 +1541,7 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
         (ABI_S_V1f, :S_V1f, ((0, 0),), nothing, ()),
         # A struct with only one vector is passed like the vector.
         (ABI_S_V2d, :S_V2d, ((0, 0),), nothing, ()),
+        (VecReg{1,Int128}, :V1q, ((0, 0),), nothing, ()),
         # Exercise register exhaustion and aligned variadic pairs.
         (Int128, :Int128, ((0, 0), (5, 0), (7, 0), (8, 0)), Int128, (0, 4, 5, 7)),
         (ABI_A16, :A16, ((0, 0), (5, 0), (7, 0), (8, 0)), ABI_A16, (0, 4, 5, 7)),
@@ -1571,6 +1572,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
     elseif Sys.ARCH === :aarch64
         # Bare sub-8-byte vectors differ; test the shared wrapper ABI instead.
         push!(abi_skip, VecReg{1,Float32})
+        # Clang returns this vector in integer registers.
+        abi_clang && push!(abi_skip, VecReg{1,Int128})
     end
     for (T, cname, positions, vaT, va_leads) in abi_types, (g, f) in positions
         leadtypes = (fill(Int64, g)..., fill(Float64, f)...)
