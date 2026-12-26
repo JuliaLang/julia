@@ -31,7 +31,8 @@ static void write_srctext(ios_t *f, jl_array_t *udeps) JL_CANSAFEPOINT {
         //   char*: src text
         // At the end we write int32(0) as a terminal sentinel.
         size_t len = jl_array_nrows(udeps);
-        ios_t srctext;
+        jl_value_t *srctext_func = NULL;
+        jl_value_t *srctext = NULL;
         jl_value_t *replace_depot_func = NULL;
         jl_value_t *normalize_depots_func = NULL;
         jl_value_t *deptuple = NULL;
@@ -39,7 +40,8 @@ static void write_srctext(ios_t *f, jl_array_t *udeps) JL_CANSAFEPOINT {
         jl_task_t *ct = jl_current_task;
         size_t last_age = ct->world_age;
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-        JL_GC_PUSH4(&deptuple, &depots, &replace_depot_func, &normalize_depots_func);
+        JL_GC_PUSH6(&deptuple, &depots, &srctext_func, &srctext, &replace_depot_func, &normalize_depots_func);
+        srctext_func = jl_eval_global_var(jl_base_module, jl_symbol("_dependency_srctext"), jl_current_task->world_age);
         replace_depot_func = jl_eval_global_var(jl_base_module, jl_symbol("replace_depot_path"), jl_current_task->world_age);
         normalize_depots_func = jl_eval_global_var(jl_base_module, jl_symbol("normalize_depots_for_relocation"), jl_current_task->world_age);
         depots = jl_apply(&normalize_depots_func, 1);
@@ -58,12 +60,16 @@ static void write_srctext(ios_t *f, jl_array_t *udeps) JL_CANSAFEPOINT {
                 const char *abspathstr = jl_string_data(abspath);
                 if (!abspathstr[0])
                     continue;
-                ios_t *srctp = ios_file(&srctext, abspathstr, 1, 0, 0, 0);
-                if (!srctp) {
+                // The file may have changed since it was compiled, so its current
+                // contents cannot be used without checking them
+                jl_value_t *srctext_args[2] = {srctext_func, deptuple};
+                srctext = jl_apply(srctext_args, 2);
+                if (srctext == jl_nothing) {
                     jl_printf(JL_STDERR, "WARNING: could not cache source text for \"%s\".\n",
                               abspathstr);
                     continue;
                 }
+                JL_TYPECHK(write_srctext, string, srctext);
 
                 jl_value_t *replace_depot_args[3];
                 replace_depot_args[0] = replace_depot_func;
@@ -74,13 +80,9 @@ static void write_srctext(ios_t *f, jl_array_t *udeps) JL_CANSAFEPOINT {
                 size_t slen = jl_string_len(depalias);
                 write_int32(f, slen);
                 ios_write(f, jl_string_data(depalias), slen);
-                int64_t posfile = ios_pos(f);
-                write_uint64(f, 0);   // placeholder for length of this file in bytes
-                uint64_t filelen = (uint64_t) ios_copyall(f, &srctext);
-                ios_close(&srctext);
-                ios_seek(f, posfile);
-                write_uint64(f, filelen);
-                ios_seek_end(f);
+                size_t textlen = jl_string_len(srctext);
+                write_uint64(f, textlen);
+                ios_write(f, jl_string_data(srctext), textlen);
             }
         }
         ct->world_age = last_age;

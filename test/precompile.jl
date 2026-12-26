@@ -5477,6 +5477,34 @@ precompile_test_harness("cache rejection reasons") do dir
     @test_logs (:debug, r"Caches not reused: 2 for different build identifier") min_level=Logging.Debug match_mode=:any Base.list_reasons(Dict(:buildid_mismatch => 2))
 end
 
+# The cached source text must be the text that was compiled, even if the file changes during
+# precompilation
+precompile_test_harness("source text of files edited during precompilation") do dir
+    Pkg = :SrctextEdited7c1e
+    edited = joinpath(dir, "srctext_edited.jl")
+    deleted = joinpath(dir, "srctext_deleted.jl")
+    write(edited, "f() = 1\n")
+    write(deleted, "g() = 1\n")
+    pkgfile = joinpath(dir, "$Pkg.jl")
+    write(pkgfile,
+          """
+          module $Pkg
+              include("srctext_edited.jl")
+              write(joinpath(@__DIR__, "srctext_edited.jl"), "f() = 2\\n")
+              include("srctext_deleted.jl")
+              rm(joinpath(@__DIR__, "srctext_deleted.jl"))
+          end
+          """)
+    cachefile, _ = @test_warn !contains("could not cache source text") Base.compilecache(Base.PkgId(string(Pkg)))
+    @test Base.read_dependency_src(cachefile, pkgfile) == read(pkgfile, String)
+    text = Base.read_dependency_src(cachefile, edited)
+    @test text == "f() = 1\n"
+    _, (includes, _...), _... = Base.parse_cache_header(cachefile)
+    inc = only(filter(i -> i.filename == edited, includes))
+    @test inc.fsize == sizeof(text)
+    @test inc.hash == Base._crc32c(text)
+end
+
 # `include(mapexpr, …)` records its non-identity `mapexpr` into a per-root-module side-table
 # (`Base.include_mapexprs`) that is serialized into the package image, so the exact transform
 # used at precompile time is recoverable after load (used by revision tools such as Revise).
