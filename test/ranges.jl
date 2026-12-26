@@ -2375,6 +2375,36 @@ end
     end
 end
 
+@testset "slices of ranges of floats with an integer step" begin
+    # The new steps don't fit in the type of the old ones, but the elements are floats
+    s = 1 << (8sizeof(Int) - 5)
+    @testset "$(typeof(x)), $(repr(st))" for x in (0.5f0, 0.5, big(0.5), 0.5f0im, 0.5im),
+                                              st in (s, -s, unsigned(s), s*im)
+        r = StepRangeLen(x, st, 41)
+        T = eltype(r)
+        v = T[x + i*T(st) for i in 0:40]
+        for sl in (1:20:41, 41:-20:1, Int8(1):Int8(20):Int8(41), UInt(1):UInt(20):UInt(41))
+            @test @inferred(r[sl]) == view(r, sl) == v[sl]
+            @test eltype(r[sl]) === T
+        end
+        @test r[1:3].step === st
+    end
+
+    @test StepRangeLen(0.5, Int16(200), 500)[Int16(1):Int16(200):Int16(401)] == [0.5, 40000.5, 80000.5]
+    # `Float16` can't represent the new step
+    @test StepRangeLen(Float16(-40000), 500, 201)[1:160:161] == Float16[-40000, 40000]
+
+    # The step is negative, but the indices are unsigned
+    @testset "$(typeof(sl))" for sl in (0x01:0x05, 0x01:0x02:0x05, UInt(1):UInt(2):UInt(5))
+        r = StepRangeLen(98.5, Int8(-2), 5)
+        @test r[sl] == collect(r)[sl]
+    end
+
+    # Ranges of integers
+    @test StepRangeLen(1000, Int8(100), 5)[Int8(1):Int8(2):Int8(5)] == [1000, 1200, 1400]
+    @test StepRangeLen(0x00, 0xc8, 2)[2:-1:1] == [200, 0]
+end
+
 @testset "Type-stable intersect (#32410)" begin
     for T = (StepRange{Int,Int}, StepRange{BigInt,Int}, StepRange{BigInt,BigInt})
         @test @inferred(intersect(T(1:2:5), 1:5)) == 1:2:5
