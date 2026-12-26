@@ -770,6 +770,16 @@ Can be called on any `isconcretetype`, but only meaningful on `Memory`.
 datatype_arrayelem(dt::DataType) = (@_foldable_meta; datatype_arrayelem(DataTypeLayout(dt)))
 datatype_arrayelem(dtl::DataTypeLayout) = (dtl.flags >> 3) & 3
 
+"""
+    Base.datatype_locksize(dt::DataType)::Int
+
+Return the size of the lock before each element of this `AtomicMemory` type, including the
+padding after the lock, or 0 if the elements have no lock.
+Can be called on any `isconcretetype`, but only meaningful on `AtomicMemory`.
+"""
+datatype_locksize(dt::DataType) = (@_foldable_meta; datatype_locksize(DataTypeLayout(dt)))
+datatype_locksize(dtl::DataTypeLayout) = (dtl.flags & (1<<6)) != 0 ? 16 : 0
+
 datatype_layoutsize(dt::DataType) = (@_foldable_meta; datatype_layoutsize(DataTypeLayout(dt)))
 datatype_layoutsize(dtl::DataTypeLayout) = dtl.size % Int
 

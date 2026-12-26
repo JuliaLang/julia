@@ -70,7 +70,11 @@ unsafe_convert(::Type{Ptr{T}}, a::AbstractArray{T}) where {T} = error("conversio
 
 cconvert(::Type{<:Ptr}, a::GenericMemory) = a
 unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemory{T}) where {T} = getfield(a, :ptr)
-unsafe_convert(::Type{Ptr{T}}, a::GenericMemory) where {T} = convert(Ptr{T}, getfield(a, :ptr))
+function unsafe_convert(::Type{Ptr{Cvoid}}, a::AtomicMemory)
+    ptr = getfield(a, :ptr)
+    return getfield(a, :length) == 0 ? ptr : ptr + datatype_locksize(typeof(a)) # `ptr` can be null if `a` is empty
+end
+unsafe_convert(::Type{Ptr{T}}, a::GenericMemory) where {T} = convert(Ptr{T}, unsafe_convert(Ptr{Cvoid}, a))
 
 function unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemoryRef{<:Any,T,Core.CPU}) where {T}
     mem = getfield(a, :mem)
@@ -82,6 +86,8 @@ function unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemoryRef{<:Any,T,Core.CPU
     if arrayelem == isunion || elsz == 0
         offset = UInt(offset) * elsz
         offset += unsafe_convert(Ptr{Cvoid}, mem)
+    elseif datatype_locksize(MemT) != 0 && getfield(mem, :length) != 0
+        offset += datatype_locksize(MemT)
     end
     return offset
 end
