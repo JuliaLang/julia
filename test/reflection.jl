@@ -581,6 +581,12 @@ tlayout = TLayout(5,7,11)
 import Base: datatype_alignment, return_types
 @test datatype_alignment(UInt16) == 2
 @test datatype_alignment(TLayout) == 4
+# The layout of a type with free type variables is computed if nothing did that before
+struct LazyLayout{T,N}
+    x::NTuple{N,Int32}
+    y::Vector{T}
+end
+@test datatype_alignment(Base.unwrap_unionall(LazyLayout{T,2} where T)) == sizeof(Int)
 let rts = return_types(TLayout)
     @test length(rts) == 2 # general constructor and specific constructor
     @test all(rts .== TLayout)
