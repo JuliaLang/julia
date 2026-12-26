@@ -508,7 +508,7 @@ function sizeof_nothrow(@nospecialize(x))
         return !hasintersect(x, Type)
     end
     xw = widenconst(x)
-    isType(xw) && !isconstType(xw) && return false
+    isType(xw) && !isegalType(xw) && return false
     x = unwrap_unionall(t)
     # instances are variable-sized, so the type itself has no definite size
     x === Core.CancellationTokenSource && return false
@@ -885,7 +885,7 @@ end
 @nospecs function typeof_tfunc(𝕃::AbstractLattice, t)
     isa(t, Const) && return Const(typeof(t.val))
     t = widenconst(t)
-    if isconstType(t)
+    if isegalType(t)
         return Const(typeof(type_parameter(t)))
     elseif isTypeEq(t)
         # the value is only `== tp`, so its `typeof` is not pinned down (#61323)
@@ -1746,16 +1746,16 @@ end
     s === Bottom && return Bottom
     # `exact` from a `Type{X}` element still admits `==`-equal but non-egal reps
     # of `X`, whose `fieldtype` results are only `==`-equal to the stored type;
-    # the `Const` folds below additionally require an egality-certain argument
-    # value (#61323)
-    egal = isa(s0, Const) || isa(widenconst(s0), Core.TypeEgal)
+    # the `Const` folds below additionally require a constant argument value (#61323)
+    egal = isa(s0, Const) || isconstType(widenconst(s0))
     return _fieldtype_tfunc(𝕃, s, name, exact, egal)
 end
 
 # `egal` must be true only if `s` is the type of a runtime value (a canonical
-# tag, whose stored field types are interned) or the egality-certain value of a
+# tag, whose stored field types are interned) or the constant value of a
 # `fieldtype` argument; a merely `==`-certain `fieldtype` argument yields field
-# types that are `==` but not necessarily `===` the stored ones (#61323).
+# types that are `==` but not necessarily `===` the stored ones (#61323), and a
+# `===`-certain one can yield field types with other `TypeVar`s (see `isconstType`).
 @nospecs function _fieldtype_tfunc(𝕃::AbstractLattice, s, name, exact::Bool, egal::Bool)
     exact = exact && !has_free_typevars(s)
     u = unwrap_unionall(s)
@@ -1767,7 +1767,7 @@ end
         ta, exacta, _, istypea = instanceof_tfunc(ta0, false)
         tb, exactb, _, istypeb = instanceof_tfunc(tb0, false)
         if exact && exacta && exactb
-            return Const(Union{ta, tb})
+            return egal ? Const(Union{ta, tb}) : Type{Union{ta, tb}}
         end
         if istypea && istypeb
             return Type{<:Union{ta, tb}}
@@ -1824,7 +1824,7 @@ end
             ft1 = rewrap_unionall(ft1, s)
             if exactft1
                 # `fieldtype` returns exactly (`===`) the stored type, but only
-                # an egality-certain argument pins which stored rep is returned
+                # a constant argument pins which stored rep is returned
                 ft1 = egal ? Const(ft1) : Type{ft1}
             elseif ft1 isa Type || ft1 isa TypeVar
                 if ft1 === Any && u.name === Tuple.name
@@ -1870,7 +1870,7 @@ end
     exactft = exact || (!has_free_typevars(ft) && u.name !== Tuple.name)
     ft = rewrap_unionall(ft, s)
     if exactft
-        # only an egality-certain argument pins the stored rep (see above)
+        # only a constant argument pins the stored rep (see above)
         return egal ? Const(ft) : Type{ft}
     end
     if u.name === Tuple.name && ft === Any
@@ -1914,6 +1914,7 @@ function typeeq_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         (isa(v, Type) || isa(v, TypeVar) || valid_tparam(v)) || return Bottom
         return Const(apply_type(TypeEq, v))
     end
+    isTypeEgal(ai) && return Core.TypeEgal{TypeEq{type_parameter(ai)}}
     if isTypeEq(ai)
         # the argument is only `== X`, so the result is only `== Type{X}` (#61323)
         return Type{ai}
@@ -1939,7 +1940,8 @@ function typeegal_apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any
     if isa(ai, Const)
         return isa(ai.val, Type)
     end
-    # for a non-constant parameter we cannot rule out non-types
+    isTypeEgal(ai) && return true
+    # for any other parameter we cannot rule out non-types
     return false
 end
 
@@ -1951,6 +1953,7 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         isa(v, Type) || return Bottom
         return Const(Core.apply_type(Core.TypeEgal, v))
     end
+    isTypeEgal(ai) && return Core.TypeEgal{ai}
     return Core.TypeEgal
 end
 
@@ -1960,7 +1963,7 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     headtypetype = argtypes[1]
     if isa(headtypetype, Const)
         headtype = headtypetype.val
-    elseif isconstType(headtypetype)
+    elseif isegalType(headtypetype)
         headtype = type_parameter(headtypetype)
     else
         return false
@@ -2033,7 +2036,7 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     headtypetype = widenslotwrapper(headtypetype)
     if isa(headtypetype, Const)
         headtype = headtypetype.val
-    elseif isconstType(headtypetype)
+    elseif isegalType(headtypetype)
         headtype = type_parameter(headtypetype)
     elseif isTypeEq(headtypetype)
         # an `==`-only head cannot be pinned down; a `Union` head can also collapse
@@ -2079,6 +2082,7 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
             ai = argtypes[i]
             if isTypeEgal(ai)
                 aty = type_parameter(ai)
+                allconst &= isconstType(ai)
             elseif isTypeEq(ai)
                 aty = type_parameter(ai)
                 # `Union` instantiation does not canonicalize its arguments the
@@ -2098,15 +2102,16 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     if headtype === Core.TypeEgal
         return typeegal_apply_type_tfunc(𝕃, argtypes)
     end
+    anyeq = !(isa(headtypetype, Const) || isconstType(headtypetype))
     if 1 < unionsplitcost(𝕃, argtypes) ≤ max_union_splitting
         rt = Bottom
         for split_argtypes = switchtupleunion(𝕃, argtypes)
-            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes))
+            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes, anyeq))
             rt = Union{rt, this_rt}
         end
         return rt
     end
-    return _apply_type_tfunc(𝕃, headtype, argtypes)
+    return _apply_type_tfunc(𝕃, headtype, argtypes, anyeq)
 end
 
 function apply_type_arg_value(@nospecialize(t))
@@ -2146,7 +2151,9 @@ function partial_typeofvararg_value(@nospecialize(t))
     end
 end
 
-@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any})
+# `anyeq`: the head, or some argument (see below), is only known up to type equality (`==`),
+# or up to the `TypeVar`s that it holds
+@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any}, anyeq::Bool)
     largs = length(argtypes)
     istuple = headtype === Tuple
     if !istuple && !isa(headtype, UnionAll) && !isvarargtype(headtype)
@@ -2155,7 +2162,6 @@ end
     uw = unwrap_unionall(headtype)
     uncertain = false
     canconst = true
-    anyeq = false # some argument is only known up to type equality (`==`)
     tparams = Any[]
     outervars = TypeVar[]
 
@@ -2177,6 +2183,7 @@ end
     for i = 2:largs
         ai = widenslotwrapper(argtypes[i])
         if isTypeEgal(ai)
+            anyeq |= !isconstType(ai)
             push!(tparams, type_parameter(ai))
         elseif isTypeEq(ai)
             aip1 = type_parameter(ai)

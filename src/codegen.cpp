@@ -540,11 +540,12 @@ static bool type_is_ghost(Type *ty)
 
 // whether values of this type are exactly (`===`) the type `T`, so they may be
 // inlined as the constant `T`; other `Type{T}` also admit `==`-but-non-egal reps
-// (#61323). Should agree with `Compiler.isconstType` modulo `Type{Union{}}`,
+// (#61323), and a `UnionAll` that is `===` to `T` may have another `var` (#53593).
+// Should agree with `Compiler.isconstType` modulo `Type{Union{}}`,
 // which threads through the `jl_bottom_type` special cases instead.
 static bool is_uniquerep_Type(jl_value_t *t)
 {
-    return jl_is_typeegal(t);
+    return jl_is_typeegal(t) && !jl_has_unionall(jl_typeegal_T(t));
 }
 
 namespace {
@@ -9483,8 +9484,8 @@ static jl_datatype_t *compute_va_type(jl_value_t *sig, size_t nreq) JL_CANSAFEPO
     for (size_t i = nreq; i < jl_nparams(sig); ++i) {
         jl_value_t *argType = jl_nth_slot_type(sig, i);
         // n.b. specTypes is required to be a datatype by construction for specsig
-        if (is_uniquerep_Type(argType))
-            argType = jl_typeof(jl_some_Type_T(argType));
+        if (jl_is_typeegal(argType))
+            argType = jl_typeof(jl_typeegal_T(argType));
         else if (jl_has_intersect_type_not_kind(argType)) {
             jl_value_t *ts[2] = {argType, (jl_value_t*)jl_type_type};
             argType = jl_type_union(ts, 2);

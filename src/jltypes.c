@@ -342,6 +342,33 @@ static int unionall_has_free_typevars(jl_unionall_t *u) JL_NOTSAFEPOINT
     return jl_unionall_set_flag(u, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS, r);
 }
 
+static int has_unionall_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *seen) JL_NOTSAFEPOINT
+{
+    if (jl_is_unionall(t))
+        return 1;
+    if (!jl_is_datatype(t))
+        return 0;
+    if (jl_is_concrete_type(t) || ptrhash_has((htable_t*)seen, t))
+        return -1; // a concrete type is a unique object
+    ptrhash_put((htable_t*)seen, t, t);
+    return 0;
+}
+
+JL_TYPE_WALKER(has_unionall_walk, has_unionall_visit)
+
+// Can a type be `===` to `t`, but hold other `TypeVar`s? `===` doesn't compare the
+// identity of the variables that a `UnionAll` binds.
+JL_DLLEXPORT int jl_has_unionall(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    // Visit each type once: a type with the same parameter in several places, at several
+    // levels, would otherwise take exponential time.
+    htable_t seen;
+    htable_new(&seen, 0);
+    int r = has_unionall_walk(t, 0, NULL, &seen);
+    htable_free(&seen);
+    return r;
+}
+
 static void find_free_typevars(jl_value_t *v, jl_typeenv_t *env, jl_array_t *out) JL_CANSAFEPOINT
 {
     while (1) {

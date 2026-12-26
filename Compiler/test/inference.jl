@@ -1252,6 +1252,16 @@ let apply_type_tfunc = Compiler.apply_type_tfunc
     @test apply_type_tfunc(𝕃, Const(Type), Type{Int}) == Type{Type{Int}}
 end
 
+# a value of type `TypeEgal{Array}` isn't inferred as a constant, because of its `TypeVar`s, but
+# what doesn't depend on them is still known
+@test Base.infer_return_type(T -> Vector{Type{T}}(), (Core.TypeEgal{Array},)) === Vector{Type{Array}}
+@test Base.infer_return_type(T -> T{Int}(undef, 1), (Core.TypeEgal{Array},)) === Vector{Int}
+@test Base.infer_return_type(fill, (Core.TypeEgal{Array}, Int)) === Vector{UnionAll}
+# the same parameter in many places is only looked at once: this would take 8^40 steps
+let T = foldl((T, _) -> NTuple{8,T}, 1:40; init=Any)
+    @test Compiler.isconstType(Core.TypeEgal{T})
+end
+
 # Generated-function static parameters from TypeEgal signatures need exact
 # datatype-parameter bindings.
 struct P62001{T,N} end
