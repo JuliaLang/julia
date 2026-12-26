@@ -5057,9 +5057,9 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
 
 // Save each of `groups`, a `svec(cis, mods, records, runs)`, as an image, with the last two in
 // `stash`, which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the
-// other threads could not be suspended within `timeout` ns. A group that can only be saved
-// without its records has them emptied. Those not started by `deadline` give `nothing`.
-JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout, uint64_t deadline)
+// other threads could not be suspended. A group that can only be saved without its records
+// has them emptied. Those not started by `deadline` give `nothing`.
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t deadline)
 {
     jl_array_t *saved = NULL;
     jl_value_t *image = NULL;
@@ -5067,7 +5067,7 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
     size_t n = jl_array_nrows(groups);
     saved = jl_alloc_vec_any(n);
     // no Julia code runs until they resume, as it could wait for a suspended thread
-    if (!jl_safepoint_try_suspend_all_threads(timeout)) {
+    if (!jl_safepoint_suspend_all_threads(jl_current_task, JL_SUSPEND_LOCK_AWARE)) {
         JL_GC_POP();
         return jl_nothing;
     }

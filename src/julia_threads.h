@@ -286,7 +286,11 @@ typedef struct _jl_tls_states_t {
     jl_cancel_handler_save_t cancel_handler_save;
     sig_atomic_t cancel_handler_armed;
     jl_thread_t system_id;
-    _Atomic(int16_t) suspend_count;
+    int16_t suspend_count; // protected by safepoint_lock
+    _Atomic(uint8_t) deferred_stops; // stops to take at the last runtime unlock
+    uint8_t suspend_lock_aware;
+    uint32_t suspend_generation;
+    _Atomic(char*) suspend_page; // private retry page, allocated on first individual stop
     arraylist_t finalizers;
     // Saved exception for previous *external* API call or NULL if cleared.
     // Access via jl_exception_occurred().
@@ -638,6 +642,8 @@ void jl_gc_safepoint_(jl_ptls_t tls);
 void jl_sigint_safepoint(jl_ptls_t tls);
 #else
 // gc safepoint and gc states
+// Keep the signal fence before the TLS pointer load: individual suspension
+// pairs it with jl_membarrier() after redirecting the poll.
 // This triggers a SegFault when we are in GC
 // Assign it to a variable to make sure the compiler emit the load
 // and to avoid Clang warning for -Wunused-volatile-lvalue

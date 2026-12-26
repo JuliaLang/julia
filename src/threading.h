@@ -23,6 +23,9 @@ typedef struct _jl_threadarg_t {
     void *arg;
 } jl_threadarg_t;
 
+// Foreign threads that cannot yet handle a safepoint fault.
+extern _Atomic(uint32_t) jl_adopting_threads;
+
 // each thread must initialize its TLS
 jl_ptls_t jl_init_threadtls(int16_t tid) JL_CANSAFEPOINT_ENTER;
 

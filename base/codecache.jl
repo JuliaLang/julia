@@ -64,8 +64,6 @@ const MAX_IMAGES = 256
 const MIN_SECONDS = 0.02
 # how many signatures of such code are remembered, at 8 bytes each
 const MAX_DROPPED = 4096
-# how long the other threads get to stop when saving
-const SUSPEND_TIMEOUT_NS = UInt64(100_000_000)
 # After this long, saving skips what is left, so that a big session doesn't hold up the exit.
 # Distributed kills a worker that takes 15 s.
 const SAVE_TIMEOUT_NS = UInt64(5_000_000_000)
@@ -783,7 +781,7 @@ function serialize(s::Session, inferred::Vector{Any}, stash::Vector{Any}, timeou
         runs = Vector{Any}[runs_to_check(cis, records, notes) for ((_, cis), records) in zip(groups, attached)]
         work = Any[Core.svec(cis, mods, isempty(records) ? records : pushfirst!(records, digest), rs)
                    for ((_, cis), mods, records, rs) in zip(groups, required, attached, runs)]
-        saved = ccall(:jl_save_live_images, Any, (Any, Any, Any, UInt64, UInt64), s.owner, work, stash, SUSPEND_TIMEOUT_NS, deadline)
+        saved = ccall(:jl_save_live_images, Any, (Any, Any, Any, UInt64), s.owner, work, stash, deadline)
         saved === nothing && return images
         for (i, data) in enumerate(saved::Vector{Any})
             if !(data isa Vector{UInt8})

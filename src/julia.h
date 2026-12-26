@@ -1365,9 +1365,19 @@ JL_DLLEXPORT void jl_free_stack(void *stkbuf, size_t bufsz);
 JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref(jl_value_t *value) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT void jl_gc_safepoint(void) JL_CANSAFEPOINT;
+// Let the stopped threads run to their last JL_UNLOCK first, so the caller
+// may take runtime locks once the stop is acknowledged. The caller must hold
+// none. Nested requests on one thread must agree on this flag.
+#define JL_SUSPEND_LOCK_AWARE 4
+// waitstate: 0..3 (see safepoint.c), optionally | JL_SUSPEND_LOCK_AWARE.
 JL_DLLEXPORT int jl_safepoint_suspend_thread(int tid, int waitstate) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_suspend_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct);
+// Stop every other mutator at the GC rendezvous, with collection and
+// finalizers disabled on the caller. flags: 0 or JL_SUSPEND_LOCK_AWARE.
+// Returns 0, with nothing paused, if an ordinary individual stop holds a
+// thread whose stop was deferred. Do not yield or run Julia callbacks before
+// jl_safepoint_resume_all_threads.
+JL_DLLEXPORT int jl_safepoint_suspend_all_threads(struct _jl_task_t *ct, int flags) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_safepoint_resume_all_threads(struct _jl_task_t *ct) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_safepoint_resume_thread(int tid) JL_NOTSAFEPOINT;
 
 void *mtarraylist_get(small_arraylist_t *_a, size_t idx) JL_NOTSAFEPOINT;
@@ -2526,7 +2536,7 @@ JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t *newly_inferred) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name) JL_CANSAFEPOINT;
-JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t timeout, uint64_t deadline) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *groups, jl_array_t *stash, uint64_t deadline) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod);
 JL_DLLEXPORT void jl_stop_live_image(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT;

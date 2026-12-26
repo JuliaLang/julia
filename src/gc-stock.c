@@ -85,10 +85,9 @@ static _Atomic(int) support_conservative_marking = 0;
 /**
  * Note about GC synchronization:
  *
- * When entering `jl_gc_collect()`, `jl_gc_running` is atomically changed from
- * `0` to `1` to make sure that only one thread can be running `_jl_gc_collect`. Other
- * mutator threads that enters `jl_gc_collect()` at the same time (or later calling
- * from unmanaged code) will wait in `jl_gc_collect()` until the GC is finished.
+ * The safepoint lock serializes election of the collector with all other
+ * stop requests. Contending mutators wait in JL_GC_STATE_WAITING and
+ * poll on return to unsafe execution, just like other GC-safe callers.
  *
  * Before starting the mark phase the GC thread calls `jl_safepoint_start_gc()`
  * and `jl_gc_wait_for_the_world()`
@@ -4223,8 +4222,7 @@ JL_DLLEXPORT void jl_gc_enable_from_nonmutator(int on)
         jl_atomic_fetch_add(&jl_gc_disable_counter, -1);
     else {
         jl_atomic_fetch_add(&jl_gc_disable_counter, 1);
-        // pass NULL as a special token to indicate we are running on an unmanaged task
-        jl_safepoint_wait_gc(NULL);
+        jl_safepoint_wait_gc();
     }
 }
 
@@ -4257,11 +4255,9 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     // `jl_safepoint_start_gc()` makes sure only one thread can run the GC.
     uint64_t t0 = jl_hrtime();
     if (!jl_safepoint_start_gc(ct)) {
-        // either another thread is running GC, or the GC got disabled just now.
+        // This also polls for a concurrent GC or individual suspension
+        // after publishing UNSAFE (JuliaLang/julia#62643).
         jl_gc_state_set(ptls, old_state, JL_GC_STATE_WAITING);
-        jl_safepoint_wait_thread_resume(ct); // block in thread-suspend now if requested, after clearing the gc_state
-        if (old_state == JL_GC_STATE_UNSAFE)
-            jl_gc_safepoint(); // ensure our gc_safe transition is recognized
 #ifdef _OS_WINDOWS_
         SetLastError(last_error);
 #endif
@@ -4313,9 +4309,6 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     jl_safepoint_end_gc();
     jl_gc_state_set(ptls, old_state, JL_GC_STATE_WAITING);
     JL_PROBE_GC_END();
-    jl_safepoint_wait_thread_resume(ct); // block in thread-suspend now if requested, after clearing the gc_state
-    if (old_state == JL_GC_STATE_UNSAFE)
-        jl_gc_safepoint(); // ensure our gc_safe transition is recognized
 
     // Only disable finalizers on current thread
     // Doing this on all threads is racy (it's impossible to check
