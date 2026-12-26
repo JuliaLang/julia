@@ -5839,7 +5839,8 @@ end
 precompile_test_harness("pkgimage lazy supertype asked for by its own declaration") do dir
     # `S{Int}` loads with its supertype unset. Instantiating its declaration looks
     # up `W{Union{S{Int}, Nothing}}`, and comparing that with `W{Union{Z, Nothing}}`
-    # asks `S{Int} <: Z`, which needs the supertype being computed.
+    # asks `S{Int} <: Z`, which needs the supertype being computed. In the same way,
+    # `W{Union{Int, A}}` is compared with `W{Union{Int, S1{Int}}}` from the image.
     write(joinpath(dir, "SelfSuperDep.jl"),
           """
           module SelfSuperDep
@@ -5853,7 +5854,8 @@ precompile_test_harness("pkgimage lazy supertype asked for by its own declaratio
           module SelfSuperUser
               using SelfSuperDep: A, W
               struct S{T} <: A{W{Union{S{T}, Nothing}}} end
-              const X = S{Int}
+              struct S1{T} <: A{W{Union{T, A}}}; x::W{Union{T, S1{T}}}; end
+              const X, X1 = S{Int}, S1{Int}
           end
           """)
     Base.compilecache(Base.PkgId("SelfSuperDep"))
@@ -5863,7 +5865,9 @@ precompile_test_harness("pkgimage lazy supertype asked for by its own declaratio
     @eval using SelfSuperUser
     invokelatest() do
         X = Base.inferencebarrier(SelfSuperUser.X)
-        @test supertype(X) === SelfSuperDep.A{SelfSuperDep.W{Union{X, Nothing}}}
+        A, W = SelfSuperDep.A, SelfSuperDep.W
+        @test supertype(X) === A{W{Union{X, Nothing}}}
+        @test supertype(SelfSuperUser.X1) === A{W{Union{Int, A}}}
     end
 end
 
