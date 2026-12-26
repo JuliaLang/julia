@@ -1186,6 +1186,39 @@ end
 @eval new_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:new, :T, :x)); nothing)
 @eval splatnew_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:splatnew, :T, :((x,)))); nothing)
 @eval splatnew_const_typeeq_rep(T::Type{NewTypeEqRep{Int}}) = ($(Expr(:splatnew, :T, :((1,)))); nothing)
+# `Tuple` parameter validity and layout
+tuple_apply_nothrow(f, @nospecialize(argtypes...)) = Compiler.is_nothrow(Base.infer_effects(x -> (f(x); nothing), argtypes))
+@test tuple_apply_nothrow(x -> Tuple{x, Vararg{Int}}, Type{AbstractVector{<:Real}})
+@test tuple_apply_nothrow(x -> Tuple{x}, Union{Symbol, Int})
+@test !tuple_apply_nothrow(x -> Tuple{x}, Type{<:Integer})        # `Union{}`
+@test !tuple_apply_nothrow(x -> Tuple{x}, Core.TypeofBottom)
+@test !tuple_apply_nothrow(x -> Tuple{x}, String)
+@test !tuple_apply_nothrow(x -> Tuple{Vararg{Int}, x}, Type{AbstractVector{<:Real}})
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{Union{}, 1}}, Type{AbstractVector{<:Real}})
+# 2049 homogeneous 16-byte vector elements require 65536-byte alignment.
+const V66129 = VecElement{UInt128}
+function tuple_layout_66129(b::Bool)
+    x = b ? V66129 : Int
+    Tuple{x, x, Vararg{V66129, 2047}}
+    return 42
+end
+@test !Compiler.is_nothrow(Base.infer_effects(tuple_layout_66129, (Bool,)))
+@test_throws "alignment out of bounds" tuple_layout_66129(true)
+@test tuple_layout_66129(false) == 42
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{V66129, 2048}}, Type{>:V66129})
+@test !tuple_apply_nothrow(b -> Tuple{b ? V66129 : Int, Vararg{V66129, 2048}}, Bool)
+# A nonconcrete spelling of V66129 normalizes to the same concrete field.
+const Alias66129 = VecElement{T} where UInt128<:T<:UInt128
+@test !tuple_apply_nothrow(x -> Tuple{x, Alias66129, Vararg{V66129, 2047}}, Type{>:V66129})
+# a signature that `invoke` has resolved is not built again at run time (#65904)
+invoke_sig(v, xs...) = v[1]
+for f in (v -> invoke(invoke_sig, Tuple{AbstractVector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}, Int}, v, 1),
+          v -> invoke(invoke_sig, Tuple{Union{Nothing, Vector{<:Real}}}, v))
+    ci = only(code_typed(f, (Vector{Float64},)))[1]
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :apply_type), ci.code)
+end
 # `Core.apply_type(Union, T)` returns `T` itself, which is not necessarily a `DataType`
 @eval Base.@nospecializeinfer apply_union_typeeq_rep(@nospecialize(T::Type{NewTypeEqRep{Int}}), x::Int) =
     ($(Expr(:new, :(Core.apply_type(Union, T)), :x)); nothing)
