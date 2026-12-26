@@ -640,9 +640,10 @@ function lift_comparison_leaves!(@specialize(tfunc),
     (lifted_val, nest) = perform_lifting!(compact,
         visited_philikes, cmp, nothing, Bool, lifted_leaves::LiftedLeaves, val, nothing)
 
-    compact[idx] = (lifted_val::LiftedValue).val
-
+    # In a loop, the comparison can be a value of the φ-node, so replace it last
     finish_phi_nest!(compact, nest)
+
+    compact[idx] = (lifted_val::LiftedValue).val
 end
 
 struct IfElseCall
