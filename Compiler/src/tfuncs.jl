@@ -1954,6 +1954,49 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     return Core.TypeEgal
 end
 
+# Kinds whose instances are types other than `Union{}`, or `TypeVar`s
+const TUPLE_TPARAM_KINDS = Union{DataType, UnionAll, Union, TypeEq, Core.TypeEgal, TypeVar}
+
+# Whether `arg` is known to be a `Tuple` parameter that cannot make the instantiation
+# throw. `Tuple` accepts any valid type parameter (a type, a `TypeVar`, a `Symbol`, a
+# `Module`, an isbits value, ...), but throws for `Union{}`, for a `Vararg` that is not
+# the last parameter, and for a final `Vararg{T,N}` with `T === Union{}` and an
+# integer `N > 0`.
+function tuple_tparam_nothrow(𝕃::AbstractLattice, @nospecialize(arg), islast::Bool)
+    if isa(arg, Const)
+        v = arg.val
+        if isvarargtype(v)
+            # without an integer length, a final `Vararg` never expands to fields
+            return islast && (!isdefined(v, :N) || isa(v.N, TypeVar) || v.N === 0)
+        end
+        return isa(v, Type) ? v !== Union{} : (isa(v, TypeVar) || valid_tparam(v))
+    elseif isa(arg, PartialTypeVar)
+        return true
+    elseif isTypeEq(arg)
+        # every value `==` to a type that is not empty is a type other than `Union{}`
+        T = type_parameter(arg)
+        return isa(T, Type) && !has_free_typevars(T) && !(T <: Union{})
+    end
+    return ⊑(𝕃, arg, TUPLE_TPARAM_KINDS)
+end
+
+# Whether `arg` is known not to be a concrete type, so that a `Tuple` with it as a
+# parameter is not concrete either and has no layout to compute (which can throw)
+function tuple_tparam_nonconcrete(𝕃::AbstractLattice, @nospecialize(arg))
+    if isa(arg, Const)
+        v = arg.val
+        # `Tuple{..., Vararg{T,0}}` is `Tuple{...}`
+        isvarargtype(v) && return !(isdefined(v, :N) && v.N === 0)
+        return !(isa(v, DataType) && isconcretetype(v))
+    elseif isa(arg, PartialTypeVar)
+        return true
+    elseif isTypeEq(arg) || isTypeEgal(arg)
+        T = type_parameter(arg)
+        return isa(T, Type) && !has_free_typevars(T) && !isconcretetype(T)
+    end
+    return ⊑(𝕃, arg, Union{UnionAll, Union, TypeEq, Core.TypeEgal, TypeVar})
+end
+
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
     rt === Type && return false
     length(argtypes) >= 1 || return false
@@ -1971,8 +2014,19 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     isa(rt, Const) && return true
+    if headtype === Tuple
+        n = length(argtypes)
+        nonconcrete = false
+        for i = 2:n
+            arg = widenslotwrapper(argtypes[i])
+            tuple_tparam_nothrow(𝕃, arg, i == n) || return false
+            nonconcrete |= tuple_tparam_nonconcrete(𝕃, arg)
+        end
+        # computing the layout of a concrete `Tuple` can throw (e.g. for a too large alignment)
+        return nonconcrete
+    end
     u = headtype
-    # TODO: implement optimization for isvarargtype(u) and istuple occurrences (which are valid but are not UnionAll)
+    # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])

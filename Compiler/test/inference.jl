@@ -9606,4 +9606,61 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# JuliaLang/julia#65904: `Tuple{...}` with parameters that cannot make it throw is
+# `nothrow`, so an unused signature built from a `UnionAll` is eliminated
+let 𝕃 = Compiler.fallback_lattice
+    tnothrow(args...) = Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), args...], Type{<:Tuple})
+    # parameters that cannot throw
+    @test tnothrow(Type{AbstractVector{<:Real}})
+    @test tnothrow(Type{AbstractVector{<:Real}}, Const(Int))
+    @test tnothrow(Type{Union{Nothing,AbstractVector{<:Real}}})
+    @test tnothrow(DataType, UnionAll)
+    @test tnothrow(Type{Int}, Const(Vararg{Int}))
+    @test tnothrow(Union{UnionAll,Type{Type{Int}}})
+    @test tnothrow(Core.TypeEq, Core.TypeEgal)
+    @test tnothrow(Core.TypeEgal{Integer})
+    @test tnothrow(Const(1), Const(:x), Const(Base), Const((1, :x)))
+    @test tnothrow(Compiler.PartialTypeVar(TypeVar(:T), true, true))
+    @test tnothrow(Type{AbstractVector{<:Real}}, Const(Vararg{Int}))
+    @test tnothrow(Const(Vararg))
+    @test tnothrow(Const(Vararg{Union{}}))
+    # parameters that throw, or may throw
+    @test !tnothrow(Type{Union{}})
+    @test !tnothrow(Const(Union{}))
+    @test !tnothrow(Core.TypeofBottom)
+    @test !tnothrow(Union{DataType,Core.TypeofBottom})
+    @test !tnothrow(Type{<:Integer})
+    @test !tnothrow(Type)
+    @test !tnothrow(Any)
+    @test !tnothrow(String)
+    @test !tnothrow(Const("a"))
+    @test !tnothrow(Const([1]))
+    @test !tnothrow(Core.TypeofVararg)
+    @test !tnothrow(Const(Vararg{Int}), Const(Int)) # `Vararg` must be last
+    @test !tnothrow(Const(Vararg{Union{},1}))
+    @test !tnothrow(Const(Vararg{Int,3})) # not handled
+end
+issue65904_g(v::AbstractVector{<:Real}, xs::Int...) = v[1]
+issue65904_h(v::DenseArray{<:Real}) = invoke(issue65904_g, Tuple{AbstractVector{<:Real}}, v)
+issue65904_k(v::DenseArray{<:Real,N}) where N = N == 1 ? invoke(issue65904_g, Tuple{AbstractVector{<:Real}}, v) : zero(eltype(v))
+issue65904_va(v::DenseArray{<:Real}) = invoke(issue65904_g, Tuple{AbstractVector{<:Real},Vararg{Int}}, v, 1, 2)
+for f in (issue65904_h, issue65904_k, issue65904_va)
+    src = code_typed1(f, (Vector{Float64},))
+    @test !any(iscall((src, Core._typevar)), src.code)
+    @test !any(@nospecialize(x) -> isexpr(x, :foreigncall), src.code)
+    @test f([1.0, 2.0]) === 1.0
+end
+@test Base.infer_effects(x::DataType -> Tuple{x, Integer}, (DataType,)) |> Compiler.is_nothrow
+# the layout of a concrete `Tuple` can throw
+primitive type Issue65904Wide 524288 end
+issue65904_tuple(x::DataType) = (Tuple{x}; 42)
+@test !Compiler.is_nothrow(Base.infer_effects(issue65904_tuple, (DataType,)))
+@test_throws ErrorException issue65904_tuple(VecElement{Issue65904Wide})
+let 𝕃 = Compiler.fallback_lattice
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Int)], Type{<:Tuple})
+    @test Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Integer)], Type{<:Tuple})
+    @test !Compiler.apply_type_nothrow(𝕃, Any[Const(Tuple), DataType, Const(Vararg{Int,0})], Type{<:Tuple})
+end
+
 end # module inference
