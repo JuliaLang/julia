@@ -279,6 +279,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_module_t jl_module_t;
 typedef struct JL_GC_TRACKED_TYPE _jl_method_instance_t jl_method_instance_t;
 typedef struct JL_GC_TRACKED_TYPE _jl_globalref_t jl_globalref_t;
 typedef struct JL_GC_TRACKED_TYPE _jl_typemap_entry_t jl_typemap_entry_t;
+typedef struct JL_GC_TRACKED_TYPE _jl_abi_adapter_t jl_abi_adapter_t;
 
 
 // TypeMap is an implicitly defined type
@@ -1106,6 +1107,58 @@ typedef struct JL_GC_TRACKED_TYPE _jl_methtable_t {
     _Atomic(jl_genericmemory_t*) contributors; // IdDict{top typename, Vector{Int32}}: linkage blobs that changed methods under it this session (-1: run time)
 } jl_methtable_t;
 
+// The calling convention used by a caller. Unique: equal CallABIs are identical.
+typedef struct JL_GC_TRACKED_TYPE _jl_call_abi_t {
+    JL_DATA_TYPE
+    jl_value_t *sigt;            // argument types
+    jl_value_t *rt;              // declared return type
+    uint8_t specsig;
+    uint8_t kind;                // jl_abi_kind_t
+
+    _Atomic(jl_abi_adapter_t*) unspecialized; // adapter to dynamic dispatch, or NULL
+    _Atomic(jl_genericmemory_t*) adapters; // IdDict{CodeInstance, ABIAdapter}, or NULL
+    _Atomic(struct _jl_call_abi_t*) next;  // next CallABI with the same `sigt`
+} jl_call_abi_t;
+
+// A cached thunk from a caller ABI to a CodeInstance (or `jl_apply_generic`).
+struct JL_GC_TRACKED_TYPE _jl_abi_adapter_t {
+    JL_DATA_TYPE
+    jl_call_abi_t *caller_abi;
+
+    // callee target
+    jl_code_instance_t *ci;      // target CodeInstance - NULL for an adapter to dynamic dispatch (`jl_apply_generic`)
+    _Atomic(void*) fptr;         // adapter fptr
+};
+
+// Caches the latest-world dispatch of `sigt` as an `fptr` with a fixed caller ABI.
+typedef struct JL_GC_TRACKED_TYPE _jl_dispatch_trampoline_t {
+    JL_DATA_TYPE
+
+    jl_call_abi_t *caller_abi;
+    jl_value_t *sigt;            // dispatch signature
+
+    jl_value_t *last_invokee;    // CodeInstance or ABIAdapter that `fptr` came from
+    _Atomic(void*) fptr;         // copied from last_invokee
+    _Atomic(size_t) last_world;  // world for which `fptr`/`last_invokee` are valid, 0 = unresolved
+
+    _Atomic(struct _jl_dispatch_trampoline_t*) next; // next DispatchTrampoline with the same `sigt`
+} jl_dispatch_trampoline_t;
+
+// Every CallABI and its ABIAdapters
+typedef struct JL_GC_TRACKED_TYPE _jl_abi_adapter_cache_t {
+    JL_DATA_TYPE
+    _Atomic(jl_typemap_t*) cache; // `sigt` => list of CallABIs
+// hidden fields:
+    jl_mutex_t writelock;
+} jl_abi_adapter_cache_t;
+
+typedef struct JL_GC_TRACKED_TYPE _jl_dispatch_trampoline_cache_t {
+    JL_DATA_TYPE
+    _Atomic(jl_typemap_t*) cache; // `sigt` => list of DispatchTrampolines
+// hidden fields:
+    jl_mutex_t writelock;
+} jl_dispatch_trampoline_cache_t;
+
 typedef struct JL_GC_TRACKED_TYPE {
     JL_DATA_TYPE
     jl_sym_t *head;
@@ -1900,6 +1953,9 @@ static inline int jl_field_isconst(jl_datatype_t *st, int i) JL_NOTSAFEPOINT
 #define jl_is_module(v)      jl_typetagis(v,jl_module_tag<<4)
 #define jl_is_mtable(v)      jl_typetagis(v,jl_methtable_type)
 #define jl_is_mcache(v)      jl_typetagis(v,jl_methcache_type)
+#define jl_is_dispatch_trampoline(v)  jl_typetagis(v,jl_dispatch_trampoline_type)
+#define jl_is_abi_adapter(v) jl_typetagis(v,jl_abi_adapter_type)
+#define jl_is_call_abi(v) jl_typetagis(v,jl_call_abi_type)
 #define jl_is_task(v)        jl_typetagis(v,jl_task_tag<<4)
 #define jl_is_cancel_source(v) jl_typetagis(v,jl_cancel_source_tag<<4)
 #define jl_is_wait_entry(v)  jl_typetagis(v,jl_wait_entry_tag<<4)

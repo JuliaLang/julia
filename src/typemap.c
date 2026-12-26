@@ -533,6 +533,38 @@ exit:
     }
 }
 
+// Return the entry of `map` for exactly the type `sigt`.
+static jl_typemap_entry_t *typemap_get_entry(jl_typemap_t *map JL_PROPAGATES_ROOT, jl_value_t *sigt) JL_CANSAFEPOINT
+{
+    if ((jl_value_t*)map == jl_nothing)
+        return NULL;
+    struct jl_typemap_assoc search = { sigt, jl_atomic_load_acquire(&jl_world_counter), NULL };
+    return jl_typemap_assoc_by_type(map, &search, /*offs*/0, /*subtype*/0);
+}
+
+// Return the value stored by `jl_typemap_put` for `sigt`, or NULL. Lock-free, but may miss a
+// value that is being inserted concurrently.
+jl_value_t *jl_typemap_get(jl_typemap_t *map, jl_value_t *sigt)
+{
+    jl_typemap_entry_t *entry = typemap_get_entry(map, sigt);
+    return entry == NULL ? NULL : jl_atomic_load_acquire((_Atomic(jl_value_t*)*)&entry->func.value);
+}
+
+// Store `val` for `sigt` in all worlds, replacing any previous value. The caller holds the
+// lock for `parent`.
+void jl_typemap_put(_Atomic(jl_typemap_t*) *pmap, jl_value_t *parent, jl_value_t *sigt, jl_value_t *val)
+{
+    jl_typemap_entry_t *entry = typemap_get_entry(jl_atomic_load_relaxed(pmap), sigt);
+    if (entry != NULL) {
+        jl_gc_write_atomic(entry, *(_Atomic(jl_value_t*)*)&entry->func.value, jl_value_t, val, release);
+        return;
+    }
+    entry = jl_typemap_alloc((jl_tupletype_t*)sigt, jl_emptysvec, val, 1, ~(size_t)0);
+    JL_GC_PUSH1(&entry);
+    jl_typemap_insert(pmap, parent, entry, /*offs*/0);
+    JL_GC_POP();
+}
+
 // the walks over type-names here follow `jl_typename_super`, so they never compute a lazy supertype
 static unsigned jl_supertype_height(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {

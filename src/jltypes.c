@@ -4783,6 +4783,87 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_value_t *pointer_void = jl_apply_type1((jl_value_t*)jl_pointer_type, (jl_value_t*)jl_nothing_type);
     jl_voidpointer_type = (jl_datatype_t*)pointer_void;
 
+    jl_call_abi_type =
+        jl_new_datatype(jl_symbol("CallABI"), core, jl_any_type, jl_emptysvec,
+                        jl_perm_symsvec(7,
+                            "sigt",
+                            "rt",
+                            "specsig",
+                            "kind",
+                            "unspecialized",
+                            "adapters",
+                            "next"),
+                        jl_svec(7,
+                            jl_any_type,   // Tuple type
+                            jl_any_type,   // return type
+                            jl_uint8_type, // specsig
+                            jl_uint8_type, // kind
+                            jl_any_type,   // ABIAdapter to dynamic dispatch (may be #undef)
+                            jl_any_type,   // Memory{Any}: IdDict{CodeInstance, ABIAdapter} (may be #undef)
+                            jl_any_type),  // next CallABI with the same `sigt` (may be #undef)
+                        jl_emptysvec,
+                        0, 1, 4);
+    const static uint32_t call_abi_atomicfields[1] = { 0b1110000 }; // unspecialized, adapters, next
+    jl_call_abi_type->name->atomicfields = call_abi_atomicfields;
+
+    jl_abi_adapter_type =
+        jl_new_datatype(jl_symbol("ABIAdapter"), core, jl_any_type, jl_emptysvec,
+                        jl_perm_symsvec(3,
+                            "caller_abi",
+                            "ci",
+                            "fptr"),
+                        jl_svec(3,
+                            jl_call_abi_type,
+                            jl_any_type,   // CodeInstance (NULL/#undef for dynamic-dispatch adapters)
+                            pointer_void), // adapter entry point
+                        jl_emptysvec,
+                        0, 1, 1);
+    const static uint32_t abi_adapter_atomicfields[1] = { 0b100 }; // fptr
+    jl_abi_adapter_type->name->atomicfields = abi_adapter_atomicfields;
+
+    jl_dispatch_trampoline_type =
+        jl_new_datatype(jl_symbol("DispatchTrampoline"), core, jl_any_type, jl_emptysvec,
+                        jl_perm_symsvec(6,
+                            "caller_abi",
+                            "sigt", // dispatch signature
+                            "last_invokee", // resolved dispatch target: Union{CodeInstance, ABIAdapter}
+                            "fptr", // entry point for the caller ABI
+                            "last_world",
+                            "next"), // next DispatchTrampoline with the same `sigt` (may be #undef)
+                        jl_svec(6,
+                            jl_call_abi_type,
+                            jl_any_type,   // Tuple type
+                            jl_any_type,   // Union{CodeInstance, ABIAdapter} (may be #undef)
+                            pointer_void,  // fptr (atomic)
+                            jl_ulong_type, // last_world (atomic)
+                            jl_any_type),  // next (atomic)
+                        jl_emptysvec,
+                        0, 1, 2);
+    const static uint32_t dispatch_trampoline_atomicfields[1] = { 0b111000 };
+    jl_dispatch_trampoline_type->name->atomicfields = dispatch_trampoline_atomicfields;
+
+    // N.B. `jl_abi_adapter_cache_t` has a trailing hidden field (writelock) excluded here,
+    // similar to jl_method_t
+    jl_abi_adapter_cache_type =
+        jl_new_datatype(jl_symbol("ABIAdapterCache"), core, jl_any_type, jl_emptysvec,
+                        jl_perm_symsvec(1, "cache"),
+                        jl_svec1(jl_any_type), // TypeMap root (jl_nothing when empty)
+                        jl_emptysvec,
+                        0, 1, 1);
+    const static uint32_t abi_adapter_cache_atomicfields[1] = { 0b1 }; // cache
+    jl_abi_adapter_cache_type->name->atomicfields = abi_adapter_cache_atomicfields;
+
+    // N.B. `jl_dispatch_trampoline_cache_t` has a trailing hidden field (writelock) excluded
+    // here, similar to jl_method_t
+    jl_dispatch_trampoline_cache_type =
+        jl_new_datatype(jl_symbol("DispatchTrampolineCache"), core, jl_any_type, jl_emptysvec,
+                        jl_perm_symsvec(1, "cache"),
+                        jl_svec1(jl_any_type), // TypeMap root (jl_nothing when empty)
+                        jl_emptysvec,
+                        0, 1, 1);
+    const static uint32_t dispatch_trampoline_cache_atomicfields[1] = { 0b1 }; // cache
+    jl_dispatch_trampoline_cache_type->name->atomicfields = dispatch_trampoline_cache_atomicfields;
+
     tv = jl_svec2(tvar("T"), tvar("N"));
     jl_abstractarray_type = (jl_unionall_t*)
         jl_new_abstracttype((jl_value_t*)jl_symbol("AbstractArray"), core,
@@ -4844,6 +4925,8 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_array_uint64_type = jl_apply_type2((jl_value_t*)jl_array_type, (jl_value_t*)jl_uint64_type, jl_box_long(1));
     jl_an_empty_vec_any = (jl_value_t*)jl_alloc_vec_any(0); // used internally
     jl_an_empty_memory_any = (jl_value_t*)jl_alloc_memory_any(0); // used internally
+    jl_abi_adapters = jl_new_abi_adapter_cache(); // process-global ABI-adapter cache
+    jl_dispatch_trampolines = jl_new_dispatch_trampoline_cache(); // process-global @cfunction/@ccallable trampoline cache
 
     // finish initializing module Core
     core = jl_core_module;
