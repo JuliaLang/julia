@@ -3403,9 +3403,9 @@ function _new_call_convert_arg(ctx, full_struct_type, field_type, field_index, v
     end
     # kt = head(field_type)
     # TODO: Allow kt == :identifier && kt in static_params to avoid fieldtype call?
-    tmp = newsym(ctx, field_type, "")
-    type_tmp = ssavar(ctx, field_type)
-    @ast ctx field_type [:block
+    tmp = newsym(ctx, val, "")
+    type_tmp = ssavar(ctx, val)
+    @ast ctx val [:block
         [:(=) type_tmp [:call
             "fieldtype"::core
             full_struct_type
