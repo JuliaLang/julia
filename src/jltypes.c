@@ -2158,6 +2158,14 @@ static int region_hold_write(jl_deferred_typecache_t *r, jl_datatype_t *t, jl_va
     int low = region_low(r, v, REGION_NONE);
     if (low == REGION_NONE)
         return 0;
+    // Field types that mention a typegroup (level 0) don't wait if `t` mentions it too:
+    // nothing outside of the group can refer to `t` before the group is published. The
+    // layouts are computed before that, and store a field of type `t` inline only if
+    // `t->types` is set. In a frame, `v` could also mention the type that the frame builds,
+    // which can still fail without the group.
+    if (low == 0 && r->frames.len == 0 && jl_is_svec(v) &&
+            region_low(r, (jl_value_t*)t, REGION_NONE) == 0)
+        return 0;
     jl_value_t *w = NULL;
     JL_GC_PUSH2(&v, &w);
     w = (jl_value_t*)jl_svec2(t, v);
