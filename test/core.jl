@@ -10260,3 +10260,7 @@ let varindex(T) = findfirst(p -> p === T.var, T.body.parameters)
         @test field(Union{Tuple{Int},Tuple{U}}, U.var)
     end
 end
+# `T` is the same object in a method and in its closures
+let varindex(::Type{T}) where {T} = findfirst(p -> p === T.var, T.body.parameters)
+    @test varindex(Array{T,1} where T) == 1
+end

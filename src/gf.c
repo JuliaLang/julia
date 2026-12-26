@@ -186,6 +186,27 @@ static int jl_is_builtinfunc(jl_method_t *m)
 }
 
 
+// If the global roots have a type that is `===` to a static parameter, use that one, as
+// `inst_datatype_inner` does for the parameters of a new type. Otherwise, `T` would be another
+// object in a method than in its closures, which have `T` as a parameter of their type. This
+// matters because types that are `===` can have different `TypeVar`s (#53593).
+static jl_svec_t *normalize_sparams(jl_svec_t *sparams) JL_CANSAFEPOINT
+{
+    jl_svec_t *newparams = sparams;
+    JL_GC_PUSH1(&newparams);
+    for (size_t i = 0; i < jl_svec_len(sparams); i++) {
+        jl_value_t *sp = jl_svecref(sparams, i);
+        jl_value_t *root = jl_as_global_root(sp, 0);
+        if (root != NULL && root != sp) {
+            if (newparams == sparams)
+                newparams = jl_svec_copy(sparams);
+            jl_svecset(newparams, i, root);
+        }
+    }
+    JL_GC_POP();
+    return newparams;
+}
+
 // get or create the MethodInstance for a specialization
 static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams, jl_method_instance_t *mi_insert) JL_CANSAFEPOINT
 {
@@ -261,7 +282,13 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             JL_GC_POP();
         }
     }
-    jl_method_instance_t *mi = mi_insert ? mi_insert : jl_get_specialized(m, type, sparams);
+    jl_method_instance_t *mi = mi_insert;
+    if (mi == NULL) {
+        sparams = normalize_sparams(sparams);
+        JL_GC_PUSH1(&sparams);
+        mi = jl_get_specialized(m, type, sparams);
+        JL_GC_POP();
+    }
     if (specializations == (jl_value_t*)jl_emptysvec) {
         jl_gc_write_atomic(m, m->specializations, jl_value_t, (jl_value_t*)mi, release);
     }
