@@ -511,6 +511,8 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         jl_is_concrete_type(x.typ) ? Align(julia_alignment(x.typ)) :
         jl_Module->getDataLayout().getABITypeAlign(to);
     jl_aliasinfo_t ai = x.aliasinfo;
+    if (x.inline_roots.empty() && CountTrackedPointers(to).count && needs_objref_slot(x))
+        return emit_unbox(ctx, to, load_references(ctx, x), align);
     if (!x.inline_roots.empty()) {
         AllocaInst *combined = emit_static_alloca(ctx, to, alignment);
         setName(ctx.emission_context, combined, [&]() {
@@ -538,6 +540,12 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
         // this can happen when a branch yielding a different type ends
         // up being dead code, and type inference knows that the other
         // branch's type is the only one that matters.
+        return;
+    }
+
+    if (isa<AllocaInst>(dest) && x.inline_roots.empty() && jl_type_hasptr(x.typ) && needs_objref_slot(x)) {
+        // LLVM can replace loads from a copy on the stack by loads from `x`
+        recombine_value(ctx, load_references(ctx, x), dest, dest_ai, align_dst, isVolatile);
         return;
     }
 

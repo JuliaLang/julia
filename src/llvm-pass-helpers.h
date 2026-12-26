@@ -59,6 +59,8 @@ struct JuliaPassContext {
     llvm::Function *gc_preserve_end_func;
     llvm::Function *pointer_from_objref_func;
     llvm::Function *pointer_to_objref_func;
+    llvm::Function *objref_slot_p11_func;
+    llvm::Function *objref_slot_p13_func;
     llvm::Function *gc_loaded_func;
     llvm::Function *alloc_obj_func;
     llvm::Function *alloc_memory_func;
@@ -76,6 +78,12 @@ struct JuliaPassContext {
     // Object barriers carry (parent, children...); field barriers carry
     // (parent, slot, child, ...) with additional (slot, child) pairs.
     static constexpr unsigned field_wb_slot_arg = 1;
+
+    // Whether `callee` is either address-space variant of `julia.objref_slot`.
+    bool isObjrefSlotFunc(const llvm::Value *callee) const {
+        return callee && (callee == objref_slot_p11_func ||
+                          callee == objref_slot_p13_func);
+    }
 
     // Whether `callee` is either address-space variant of the field barrier.
     bool isFieldWriteBarrier(const llvm::Value *callee) const {

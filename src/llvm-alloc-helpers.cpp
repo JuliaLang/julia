@@ -221,6 +221,9 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                 if (auto id = II->getIntrinsicID()) {
                     if (id == Intrinsic::memset) {
                         assert(call->arg_size() == 4);
+                        auto val = dyn_cast<ConstantInt>(call->getArgOperand(1));
+                        if (!val || !val->isZero())
+                            required.use_info.hasnonzeromemset = true;
                         if (cur.offset == UINT32_MAX ||
                             !isa<ConstantInt>(call->getArgOperand(2)) ||
                             !isa<ConstantInt>(call->getArgOperand(1)) ||
@@ -252,6 +255,13 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             }
             if (required.pass.gc_loaded_func == callee) {
                 // TODO add manual load->store forwarding
+                push_inst(inst);
+                return true;
+            }
+            if (required.pass.isObjrefSlotFunc(callee)) {
+                // A load through the result can expect a reference in a slot with other data, in code that
+                // doesn't run for this object. It must stay on the heap then: the field is `multiloc` if the
+                // data comes from a store, and `hasnonzeromemset` is set if it comes from a memset.
                 push_inst(inst);
                 return true;
             }
