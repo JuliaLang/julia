@@ -807,13 +807,13 @@ end
         timed() = session("""
             using CodeCachePkg
             t = @timed invokelatest(CodeCachePkg.report, 50) # compiled while timed
-            print(t.compile_time, " ", t.recompile_time)"""; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))[1]
-        cold = parse.(Float64, split(timed()))
+            print(t.compile_time, " ", t.recompile_time)"""; JULIA_OBJCACHE_PATH = joinpath(dir, "cache-timed"))
+        out, _, ncold = timed()
+        @test parse(Float64, split(out)[1]) > 0
         timed()
-        warm = parse.(Float64, split(timed()))
-        @test cold[1] > 0
-        @test warm[1] < cold[1] / 10
-        @test warm[2] == 0
+        out, _, nwarm = timed()
+        @test nwarm < ncold / 10
+        @test parse(Float64, split(out)[2]) == 0
         # loading a package and its saved code is loading time
         loads = session("""
             t = @timed @eval using CodeCachePkg
