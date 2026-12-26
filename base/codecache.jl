@@ -321,11 +321,12 @@ function restore(s::Session, image::SavedImage)
     images, edges = (sv::SimpleVector)[1]::Vector{Any}, sv[3]::Vector{Any}
     m = images[end]::Module
     # a load from inference runs in an older world, where the module's globals don't exist yet
-    records, runs = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)::Vector{Any}
+    records, runs, loaded = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, :stash)::Vector{Any}
     # not timed as loading, since inference would run this too
     isempty(runs::Vector{Any}) || note_results(s)
     all(run -> same_result(s, run), runs) || return false
-    timed_load(() -> Base.ReinferUtils.insert_backedges_typeinf(edges))
+    all_methods = loaded !== nothing && all(id -> haskey(have, id), loaded::Vector{UInt128})
+    timed_load(() -> Base.ReinferUtils.insert_backedges_typeinf(edges, all_methods))
     ccall(:jl_codecache_add_link_records, Cvoid, (Any,), records)
     push!(s.loaded, m)
     isempty(runs) || push!(s.loaded_with_runs, m)
@@ -832,13 +833,27 @@ function prune!(images::Vector{SavedImage}, new::Vector{SavedImage})
     return images
 end
 
+# Whether this session added methods to a function of an image, or a constructor of its types
+function extends_images()
+    contributors = Core.methodtable.contributors
+    for i in 1:2:length(contributors)
+        isassigned(contributors, i) && isassigned(contributors, i + 1) || continue
+        # a negative tag is for methods in no image
+        in_image(contributors[i]) && any(<(0), contributors[i + 1]::Vector{Int32}) && return true
+    end
+    return false
+end
+
 # Save all of `inferred`, also what an earlier save had, as new code may belong in the same image
 function save_session(s::Session, inferred::Vector{Any}, timeout::UInt64)
     length(inferred) > s.nsaved || return
     unsafe_load(cglobal(:jl_image_setting_changed, UInt8)) == 0 || return
     deadline = time_ns() + timeout
     try
-        stash = Any[nothing, nothing] # the link records of an image, and the code to run first
+        # the link records of an image, the code to run first, and the modules whose methods were
+        # present, or `nothing` if other methods were too
+        loaded = extends_images() ? nothing : UInt128[module_build_id(m) for m in loaded_modules_order]
+        stash = Any[nothing, nothing, loaded]
         Core.declare_const(s.owner, :stash, stash)
         new = SavedImage[]
         sigs = Dict{UInt128,Union{Nothing,Signatures}}()
