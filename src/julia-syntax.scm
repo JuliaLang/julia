@@ -4054,7 +4054,9 @@ f(x) = yt(x)
         (outer-decl (table))
         (unused (table))  ;; variables not (yet) used (read from) in the current block
         (live   (table))  ;; variables that have been set in the current block
-        (seen   (table))) ;; all variables we've seen assignments to
+        (seen   (table))  ;; all variables we've seen assignments to, except those which might
+                          ;; be assigned again after a closure captured them
+        (labels (table))) ;; for each label we've seen, `decl` and `seen` at that point
     ;; Collect candidate variables: those that are only assigned once.
     ;; This populates the initial `unused` table.
     (for-each (lambda (v)
@@ -4093,7 +4095,10 @@ f(x) = yt(x)
           ;; When a variable is assigned, move it to the live set to protect
           ;; it from being removed from `unused`.
           (begin (put! live var #t)
-                 (put! seen var #t)
+                 ;; The next iteration of a loop assigns variables declared outside of it
+                 ;; again, so closures need to share them (issue #37690).
+                 (if (not (and (has? outer-decl var) (vinfo:capt (assq var vi))))
+                     (put! seen var #t))
                  (del! unused var))))
     (define (declare! var)
       (if (has? unused var)
@@ -4106,6 +4111,16 @@ f(x) = yt(x)
     (define (leave-loop! old-outer-decl)
       (set! decl outer-decl)
       (set! outer-decl old-outer-decl))
+    (define (visit-goto! name)
+      ;; If this jumps back, the code since the label is a loop as well.
+      (let ((label (get labels name #f)))
+        (if label
+            (for-each (lambda (v)
+                        (let ((var (car v)))
+                          (if (and (vinfo:capt v) (has? seen var)
+                                   (has? (car label) var) (not (has? (cdr label) var)))
+                              (del! seen var))))
+                      vi))))
     (define (visit-test e)
       (cond ((and (pair? e) (eq? (car e) '&&))
              (eager-any visit (cdr (flatten-ex '&& e))))
@@ -4128,10 +4143,15 @@ f(x) = yt(x)
             ((eq? (car e) 'return)
              (begin0 (visit (cadr e))
                      (kill)))
-            ((memq (car e) '(break label symbolicgoto))
+            ((memq (car e) '(break label))
+             (kill)
+             #f)
+            ((eq? (car e) 'symbolicgoto)
+             (visit-goto! (cadr e))
              (kill)
              #f)
             ((eq? (car e) 'symboliclabel)
+             (put! labels (cadr e) (cons (table.clone decl) (table.clone seen)))
              (kill)
              #t)
             ((memq (car e) '(&& |\|\||))

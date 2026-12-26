@@ -322,7 +322,7 @@ function update_level!(nodes::Vector{DomTreeNode}, node::BBNumber, level::Int,
     while !isempty(worklist)
         (node, level) = pop!(worklist)
         nodes[node] = DomTreeNode(level, nodes[node].children)
-        foreach(nodes[node].children) do child
+        for child in nodes[node].children
             push!(worklist, (child, level+1))
         end
     end
