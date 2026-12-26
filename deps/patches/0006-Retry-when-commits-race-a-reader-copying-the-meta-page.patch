@@ -16,7 +16,7 @@ only after the meta page, which weakly ordered CPUs could reorder.
  1 file changed, 29 insertions(+), 16 deletions(-)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index 96c429a..06ef8e2 100644
+index 8924b96..b82e17e 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -3319,6 +3319,7 @@ mdb_txn_renew0(MDB_txn *txn)
