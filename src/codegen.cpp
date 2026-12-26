@@ -1473,10 +1473,14 @@ static const auto pointer_from_objref_func = new JuliaFunction<>{
 static const auto gc_loaded_func = new JuliaFunction<>{
     "julia.gc_loaded",
     // # memory(none) nosync nounwind speculatable willreturn norecurse
-    // declare nonnull noundef ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture nonnull noundef readnone, ptr nonnull noundef readnone)
+    // declare nonnull ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture readnone, ptr nonnull readnone)
     //  top:
     //   %metadata GC base pointer is ptr(Tracked)
     //   ret addrspacecast ptr to ptr(Loaded)
+    // LLVM may run this call where the program doesn't access the data, e.g. in front of the null
+    // check of the object. The object can be null and the data pointer undefined there, so nothing
+    // here can be `noundef`. `nonnull` alone allows LLVM to use another value instead of null. That
+    // is fine for the data pointer, but the object is also a GC root, which LLVM doesn't know.
     [](LLVMContext &C) { return FunctionType::get(PointerType::get(C, AddressSpace::Loaded),
             {JuliaType::get_prjlvalue_ty(C), getPointerTy(C)}, false); },
     [](LLVMContext &C) {
@@ -1489,10 +1493,9 @@ static const auto gc_loaded_func = new JuliaFunction<>{
         FnAttrs.addMemoryAttr(MemoryEffects::none());
         AttrBuilder RetAttrs(C);
         RetAttrs.addAttribute(Attribute::NonNull);
-        RetAttrs.addAttribute(Attribute::NoUndef);
         return AttributeList::get(C, AttributeSet::get(C,FnAttrs), AttributeSet::get(C,RetAttrs),
-                { Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone, Attribute::NoCapture}),
-                  Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone}) });
+                { Attributes(C, {Attribute::ReadNone, Attribute::NoCapture}),
+                  Attributes(C, {Attribute::NonNull, Attribute::ReadNone}) });
                   },
 };
 
