@@ -3961,6 +3961,82 @@ let nnames = length(names(MacroHygieneGenerator; all=true))
     @test length(names(MacroHygieneGenerator; all=true)) == nnames
 end
 
+# hygiene of the default values, types and destructuring of arguments in the result of a macro
+module DefaultValueHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+a, b, n, T = "a", "b", "n", String
+end
+@testset "macro hygiene of argument defaults, types and destructuring" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(DefaultValueHygiene.@result $ex)))
+
+        # a default value does not see its own argument, nor those after it
+        for f in (:(f(x, n = n) = (x, n)), :(function f(x, n = n); (x, n); end),
+                  :(f = (x, n = n) -> (x, n)), :(f = function (x, n = n); (x, n); end),
+                  :(f(x::T, n::S = n) where {T, S} = (x, n)), :(f(x, n = n, r...) = (x, n, r...)),
+                  :(f(x, n = let n = n; n; end) = (x, n)))
+            @test result(:(begin; $f; (f(1), f(1, 2)); end)) === ((1, "n"), (1, 2))
+            @test result(:(begin; n = 3; $f; (f(1), f(1, 2)); end)) === ((1, 3), (1, 2))
+        end
+        @test result(:(begin; f(a, b = a, n = b) = (a, b, n); (f(1), f(1, 2)); end)) === ((1, 1, 1), (1, 2, 2))
+        @test result(:(begin; f(a = b, b = n; n = 1) = (a, b, n); f(); end)) === ("b", "n", 1)
+        @test result(:(begin; f(a, b = n) = (n = 1; (a, b, n)); f(0); end)) === (0, "n", 1)
+        @test result(:(begin; f(; n = a, a = n) = (n, a); (f(), f(n = 1)); end)) === (("a", "a"), (1, 1))
+        @test result(:(begin; f(a; n = n, b = (a, n)) = b; f(1); end)) === (1, "n")
+        @test result(:(begin; f(a, n = $(esc(3)), b = n) = (a, n, b); f(1); end)) === (1, 3, 3)
+        @test result(:(begin; f($(esc(:n)), n = n) = ($(esc(:n)), n); f(1); end)) === (1, "n")
+        @test result(:(begin; f(x::S, n = S) where {S} = n; f(1); end)) === Int
+        @test result(:(begin; f(a, b, n) = 0; (n::typeof(f))(a, b = n) = b === f; f(1); end))
+
+        # variables in a default value
+        @test result(:(begin; f(a, n = (n = a; n + 1)) = n; f(1); end)) === 2
+        @test result(:(begin; f(a, n = (local b = a; b + 1)) = (n, a); f(1); end)) === (2, 1)
+        @test result(:(begin; f(a, n = n -> n + a) = n(1); f(1); end)) === 2
+        @test result(:(begin; f(a, n = [n + a for n in 1:2]) = n; f(1); end)) == [2, 3]
+
+        # keyword arguments of a call in a default value or type
+        @test result(:(begin; g(; n = 1) = n; f(a, b = g(n = a)) = b; f(5); end)) === 5
+        @test result(:(begin; g(; n = 1) = n; f(n, b = g(; n)) = b; f(5); end)) === 5
+        @test result(:(begin; g(; n = 1) = Int; f(b::g(n = 2), n::g(; n) = 3) = n; f(5); end)) === 3
+
+        # a type sees none of the arguments
+        @test result(:(begin; f(n, a::typeof(n)) = a; f(1, "x"); end)) == "x"
+        @test result(:(begin; f(T::T) = T; f("x"); end)) == "x"
+        @test result(:(begin; f(T::T = "x"; n::T = "y") = (T, n); f(); end)) == ("x", "y")
+        @test result(:(begin; f(n::S) where {S <: typeof(n)} = S; f("x"); end)) === String
+        @test result(:(begin; f(n, a = 1.5)::typeof(a) = n; f(1); end)) === 1.0
+
+        # destructuring
+        @test result(:(begin; f((a, b), n = a; T = b) = (a, b, n, T); f((1, 2)); end)) === (1, 2, "a", "b")
+        nt = (a = 1, b = 2)
+        for f in (:(f((; a, b)) = (a, b)), :(function f((; a, b)); (a, b); end), :(f = ((; a, b),) -> (a, b)),
+                  :(f = function ((; a, b),); (a, b); end), :(f((; a, b)::S) where {S <: NamedTuple} = (a, b)),
+                  :(f((; a, b)::NamedTuple = 0, n = a; T = 1) = (() -> (a, b))()),
+                  :(f((; a, b)) = ($(Expr(:meta, :inline)); (a, b))))
+            @test result(:(begin; $f; f($nt); end)) === (1, 2)
+            @test result(:(begin; a = 5; $f; (f($nt), a); end)) === ((1, 2), 5)
+        end
+        @test result(:(map([$nt]) do (; a, b); (a, b); end)) == [(1, 2)]
+        @test result(:(begin; f((; a, b), n = a; T = b) = (a, b, n, T); f($nt); end)) === (1, 2, "a", "b")
+        @test result(:(begin; f(((; a), b), (; n) = (n = a,)) = (a, b, n); f(($nt, 3)); end)) === (1, 3, "a")
+        @test result(:(begin; f((; a, b)) = (a += 1; (a, b)); f($nt); end)) === (2, 2)
+        @test result(:(begin; function f((; a, b)); end; f($nt); end)) === nothing
+        @test result(:(begin; f((; a, $(esc(:b)))) = (a, b, $(esc(:b))); f($nt); end)) === (1, "b", 2)
+        ex = expand(:(DefaultValueHygiene.@result (f((; a, b)) = (a, b, $(esc(:a))); f($nt))))
+        @test Core.eval(@__MODULE__, :(let a = 3; $ex; end)) === (1, 2, 3)
+        @test_throws FieldError result(:(begin; f((; a, n)) = a; f($nt); end))
+
+        # macro definitions
+        @test result(:(macro $(esc(:defaults))(a, b = a, n = n); (a, b, n); end)) isa Function
+        @test Core.eval(@__MODULE__, :(@defaults 1)) === (1, 1, "n")
+        @test Core.eval(@__MODULE__, :(@defaults 1 2 3)) === (1, 2, 3)
+    end
+    @test (DefaultValueHygiene.a, DefaultValueHygiene.b, DefaultValueHygiene.n) === ("a", "b", "n")
+end
+
 # Issue #53729 - Lowering recursion into Expr(:toplevel)
 @test eval(Expr(:let, Expr(:block), Expr(:block, Expr(:toplevel, :(f53729(x) = x)), :(x=1)))) == 1
 @test f53729(2) == 2
