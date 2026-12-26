@@ -176,7 +176,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_ccheck_t {
     jl_value_t *y;
     // 0 and 1: a check, 1 if it's local, see `subtype_unless_unfinished`. A local one can start one
     // of kind 0 with the same types, which isn't a repetition.
-    // 2: an intersection.
+    // 2: an intersection. 3: `x` or `y` is a ∀ var, and its bound is compared.
     int kind;
     struct jl_ccheck_t *prev;
 } jl_ccheck_t;
@@ -1115,12 +1115,84 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
 static int push_consistency_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT;
 static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved) JL_NOTSAFEPOINT;
 
+// Whether `a` and `b` are the same if vars from equal `where`s count as the same one. When a check
+// leads back to itself, it can open a `where` again, which gets a new var, and the bounds can have
+// new copies of a `where`. `binders` has the pairs of vars of the `where`s around `a` and `b`; the
+// other ones have to be in the env.
+static int same_except_reopened_vars(jl_value_t *a, jl_value_t *b, jl_typeenv_t *binders,
+                                     jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (a == b)
+        return 1;
+    // A `Vararg` without a length has NULL there
+    if (a == NULL || b == NULL || jl_typeof(a) != jl_typeof(b))
+        return 0;
+    if (jl_is_typevar(a)) {
+        for (; binders != NULL; binders = binders->prev) {
+            if (binders->var == (jl_tvar_t*)a || binders->val == b)
+                return binders->var == (jl_tvar_t*)a && binders->val == b;
+        }
+        jl_varbinding_t *va = lookup(e, (jl_tvar_t*)a), *vb = lookup(e, (jl_tvar_t*)b);
+        if (va == NULL || vb == NULL || va == vb)
+            return va == vb && va != NULL;
+        return same_except_reopened_vars((jl_value_t*)va->ua, (jl_value_t*)vb->ua, NULL, e);
+    }
+    if (jl_is_unionall(a)) {
+        jl_tvar_t *va = ((jl_unionall_t*)a)->var, *vb = ((jl_unionall_t*)b)->var;
+        jl_typeenv_t inner = { va, (jl_value_t*)vb, binders };
+        return same_except_reopened_vars(va->lb, vb->lb, binders, e) &&
+            same_except_reopened_vars(va->ub, vb->ub, binders, e) &&
+            same_except_reopened_vars(((jl_unionall_t*)a)->body, ((jl_unionall_t*)b)->body, &inner, e);
+    }
+    if (jl_is_uniontype(a))
+        return same_except_reopened_vars(((jl_uniontype_t*)a)->a, ((jl_uniontype_t*)b)->a, binders, e) &&
+            same_except_reopened_vars(((jl_uniontype_t*)a)->b, ((jl_uniontype_t*)b)->b, binders, e);
+    if (jl_is_vararg(a))
+        return same_except_reopened_vars(((jl_vararg_t*)a)->T, ((jl_vararg_t*)b)->T, binders, e) &&
+            same_except_reopened_vars(((jl_vararg_t*)a)->N, ((jl_vararg_t*)b)->N, binders, e);
+    if (jl_is_some_Type(a))
+        return same_except_reopened_vars(jl_some_Type_T(a), jl_some_Type_T(b), binders, e);
+    if (!jl_is_datatype(a) || !((jl_datatype_t*)a)->hasfreetypevars || !((jl_datatype_t*)b)->hasfreetypevars ||
+        ((jl_datatype_t*)a)->name != ((jl_datatype_t*)b)->name || jl_nparams(a) != jl_nparams(b))
+        return obviously_egal(a, b);
+    for (size_t i = 0; i < jl_nparams(a); i++) {
+        if (!same_except_reopened_vars(jl_tparam(a, i), jl_tparam(b, i), binders, e))
+            return 0;
+    }
+    return 1;
+}
+
+static int same_check(jl_ccheck_t *c, jl_value_t *x, jl_value_t *y, int kind, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    return c->kind == kind && same_except_reopened_vars(c->x, x, NULL, e) &&
+        same_except_reopened_vars(c->y, y, NULL, e);
+}
+
+// `last` is the same as the check that starts now, except for reopened vars. That isn't enough to
+// go on forever: if a check since then only has vars that stay the same, it's identical in the next
+// round, and ends the loop there, e.g. in `intersect_var`. So were all checks since then the same
+// as in the round before `last`, too? Then the next one is most likely the same again. If not, the
+// result is only too large.
+static int is_repeated_round(jl_ccheck_t *last, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_ccheck_t *before = last->prev;
+    for (jl_ccheck_t *c = e->cchecks; before != NULL; c = c->prev, before = before->prev) {
+        if (!same_check(before, c->x, c->y, c->kind, e))
+            return 0;
+        if (c == last)
+            return 1;
+    }
+    return 0;
+}
+
 // Vars can be bounds of each other, so a check can lead back to itself, and go on forever. So give
-// up the whole intersection, even if a bound has changed since then and this could end.
+// up the whole intersection, even if a bound has changed since then and this could end. The result
+// can be too large then, but it never misses a type.
 static int give_up_if_unfinished(jl_value_t *x, jl_value_t *y, int kind, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
     for (jl_ccheck_t *c = e->cchecks; c != NULL; c = c->prev) {
-        if (c->kind == kind && obviously_egal(c->x, x) && obviously_egal(c->y, y)) {
+        if (same_check(c, x, y, kind, e) &&
+            ((obviously_egal(c->x, x) && obviously_egal(c->y, y)) || is_repeated_round(c, e))) {
             e->gave_up = 1;
             return 1;
         }
@@ -1396,12 +1468,21 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         a != jl_bottom_type && a != (jl_value_t *)jl_any_type)
         return 0;
     if (!bb->existential) {  // check ∀b . b<:a
+        // Without vars in the bound, this can't lead back here
+        int record = e->intersection && jl_has_free_typevars(bb->ub);
+        if (record && give_up_if_unfinished((jl_value_t*)b, a, 3, e))
+            return 1;
         // The expanded bound `bb->ub` lives in the forall-side context;
         // its covariant typevar occurrences must not combine with the
         // surrounding tuple body's occurrences.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
+        jl_ccheck_t check = { (jl_value_t*)b, a, 3, e->cchecks };
+        if (record)
+            e->cchecks = &check;
         int sub = subtype_left_var(bb->ub, a, e, param);
+        if (record)
+            e->cchecks = check.prev;
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
@@ -1448,11 +1529,19 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         a != jl_bottom_type && a != (jl_value_t *)jl_any_type)
         return 0;
     if (!bb->existential) {  // check ∀b . b>:a
+        int record = e->intersection && jl_has_free_typevars(bb->lb);
+        if (record && give_up_if_unfinished(a, (jl_value_t*)b, 3, e))
+            return 1;
         // Symmetric to var_lt: scope forall-side occurrences from the expanded
         // lower bound away from the enclosing tuple body.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
+        jl_ccheck_t check = { a, (jl_value_t*)b, 3, e->cchecks };
+        if (record)
+            e->cchecks = &check;
         int sub = subtype_left_var(a, bb->lb, e, param);
+        if (record)
+            e->cchecks = check.prev;
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
@@ -5637,6 +5726,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.lb = u->var->lb;
     vb.ub = u->var->ub;
     vb.existential = R;
+    vb.ua = u;
     vb.body_occurs_inv = body_occurs_inv;
     vb.depth0 = e->invdepth;
     vb.prev = e->vars;
