@@ -610,6 +610,7 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent) JL_CANS
     jl_module_t *m = (jl_module_t*)jl_gc_alloc(ct->ptls, sizeof(jl_module_t),
                                                jl_module_type);
     jl_set_typetagof(m, jl_module_tag, 0);
+    memset(m, 0, sizeof(jl_module_t)); // `jl_write_module` copies the whole struct, including its padding
     assert(jl_is_symbol(name));
     m->name = name;
     m->parent = parent ? parent : m;

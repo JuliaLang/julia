@@ -10244,3 +10244,33 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end
+
+# Compressed IR doesn't depend on the padding in constants, which is left uninitialized
+struct PaddedIRConst
+    a::Int8
+    b::Int64
+end
+struct NestedPaddedIRConst
+    x::PaddedIRConst
+    y::Int8
+end
+padded_ir_const() = nothing
+let m = only(methods(padded_ir_const)), T = NestedPaddedIRConst
+    padding = [2:Int(fieldoffset(PaddedIRConst, 2)); sizeof(PaddedIRConst)+2:sizeof(T)]
+    function compress_with_padding(byte)
+        r = Ref(T(PaddedIRConst(1, 2), 3))
+        v = GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r))
+            foreach(i -> unsafe_store!(p, byte, i), padding)
+            ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, p)
+        end
+        @test v === T(PaddedIRConst(1, 2), 3)
+        src = copy(Base.uncompressed_ir(m))
+        src.code[end] = Core.ReturnNode(QuoteNode(v))
+        ir = ccall(:jl_compress_ir, String, (Any, Any), m, src)
+        src2 = ccall(:jl_uncompress_ir, Any, (Any, Ptr{Cvoid}, Any), m, C_NULL, ir)::Core.CodeInfo
+        @test src2.code[end].val === QuoteNode(v)
+        return ir
+    end
+    @test compress_with_padding(0x00) == compress_with_padding(0xaa)
+end

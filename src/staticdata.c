@@ -1918,13 +1918,12 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         }
                     }
                     else {
-                        if (isbitsunion) {
-                            ios_write(s->bits, (char*)m->ptr, datasize);
-                            ios_write(s->bits, jl_genericmemory_typetagdata(m), len);
-                        }
-                        else {
-                            ios_write(s->bits, (char*)m->ptr, tot);
-                        }
+                        const char *typetags = isbitsunion ? jl_genericmemory_typetagdata(m) : NULL;
+                        size_t pos = ios_pos(s->bits);
+                        ios_write(s->bits, (char*)m->ptr, datasize);
+                        jl_zero_memory_padding(&s->bits->buf[pos], t, len, (const uint8_t*)typetags);
+                        if (isbitsunion)
+                            ios_write(s->bits, typetags, len);
                     }
                     if (len == 0) { // TODO: should we have a zero-page, instead of writing each type's fragment separately?
                         write_padding(s->bits, layout->size ? layout->size : isbitsunion);
@@ -1948,6 +1947,7 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         // copy all of the data first
                         const char *data = (const char*)m->ptr;
                         ios_write(f, data, datasize);
+                        jl_zero_memory_padding(&f->buf[reloc_offset + headersize], t, len, NULL);
                         // the rewrite all of the embedded pointers to null+relocation
                         uint16_t elsz = layout->size;
                         size_t j, np = layout->first_ptr < 0 ? 0 : layout->npointers;
@@ -2067,6 +2067,7 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 write_padding(f, offset - tot);
                 tot = offset;
                 size_t fsz = jl_field_size(t, i);
+                size_t field_pos = ios_pos(f);
                 jl_value_t *replace = (jl_value_t*)ptrhash_get(&bits_replace, (void*)slot);
                 if (replace != HT_NOTFOUND && fsz > 0) {
                     assert(t->name->mutabl && !jl_field_isptr(t, i));
@@ -2091,6 +2092,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 else if (fsz > 0) {
                     ios_write(f, slot, fsz);
                 }
+                if (fsz > 0 && !jl_field_isptr(t, i))
+                    jl_zero_field_padding(&f->buf[field_pos], t, i);
                 tot += fsz;
             }
 

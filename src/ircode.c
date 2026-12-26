@@ -513,6 +513,7 @@ static void jl_encode_value_(jl_ircode_state *s, jl_value_t *v, int as_literal)
         jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
         jl_encode_value(s, t);
 
+        size_t pos = ios_pos(s->s);
         char *data = (char*)jl_data_ptr(v);
         size_t i, j, np = t->layout->npointers;
         uint32_t nf = t->layout->nfields;
@@ -542,6 +543,10 @@ static void jl_encode_value_(jl_ircode_state *s, jl_value_t *v, int as_literal)
         char *ptr = data + jl_datatype_size(t);
         if (ptr > last)
             ios_write(s->s, last, ptr - last);
+        // the types with pointers that get here don't have padding
+        assert(np == 0 || !t->layout->flags.haspadding);
+        if (np == 0)
+            jl_zero_padding(&s->s->buf[pos], t);
     }
     else {
         jl_encode_as_indexed_root(s, v);

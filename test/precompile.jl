@@ -7302,6 +7302,79 @@ end
     end
 end
 
+# Padding is left uninitialized when an object is allocated, so images must not include it
+precompile_test_harness("padding in images") do load_path
+    write(joinpath(load_path, "PaddingInImage.jl"),
+        """
+        module PaddingInImage
+        struct Padded; a::Int8; b::Int64; end
+        struct Nested; x::Padded; y::Int8; end
+        struct WithUnion; u::Union{Int8,Int64}; end
+        struct WithPointer; a::Int8; b::Any; end
+        const Elt = Union{Int8,Int64}
+
+        # the (1-based) bytes that don't hold any data
+        const gap = 2:Int(fieldoffset(Padded, 2))
+        const paddings = Dict{Any,Vector{Int}}(
+            Padded => gap,
+            Nested => [gap; sizeof(Padded)+2:sizeof(Nested)],
+            WithUnion => [2:8; 10:sizeof(WithUnion)], # byte 9 is the selector
+            WithPointer => 2:Int(fieldoffset(WithPointer, 2)),
+            Elt => 2:8)
+        const values = Any[Padded(1, 2), Nested(Padded(3, 4), 5), WithUnion(Int8(6)), WithPointer(7, "8")]
+
+        rawbytes(x::Memory) = Ptr{UInt8}(pointer(x))
+        rawbytes(x::Base.RefValue) = Ptr{UInt8}(pointer_from_objref(x))
+        elsize(T) = T === Elt ? 8 : sizeof(T)
+        function fill_padding!(x, T, n)
+            GC.@preserve x for i in 0:n-1, j in paddings[T]
+                unsafe_store!(rawbytes(x), 0xaa, i * elsize(T) + j)
+            end
+            return x
+        end
+        padding_bytes(x, T, n) =
+            GC.@preserve x [unsafe_load(rawbytes(x), i * elsize(T) + j) for i in 0:n-1 for j in paddings[T]]
+
+        const refs = Any[fill_padding!(Ref{typeof(v)}(v), typeof(v), 1) for v in values]
+        const memories = Any[fill_padding!(fill!(Memory{typeof(v)}(undef, 3), v), typeof(v), 3) for v in values]
+        const unions = fill_padding!(fill!(Memory{Elt}(undef, 3), Int8(9)), Elt, 3)
+
+        # values that were never assigned: `new` doesn't initialize the selector of the union
+        # in the first, and the second is #undef because of its pointer
+        const unassigned = Ref{WithUnion}()
+        GC.@preserve unassigned unsafe_store!(rawbytes(unassigned), 0xaa, 9)
+        const undefs = Memory{WithPointer}(undef, 3)
+        const ptroffset = Int(fieldoffset(WithPointer, 2))
+        undef_bytes() = GC.@preserve undefs [unsafe_load(rawbytes(undefs), i * sizeof(WithPointer) + j) for i in 0:2 for j in 1:ptroffset]
+        GC.@preserve undefs for i in 0:2, j in 1:ptroffset
+            unsafe_store!(rawbytes(undefs), 0xaa, i * sizeof(WithPointer) + j)
+        end
+        for (v, r, m) in zip(values, refs, memories)
+            @assert all(==(0xaa), padding_bytes(r, typeof(v), 1))
+            @assert all(==(0xaa), padding_bytes(m, typeof(v), 3))
+        end
+        @assert all(==(0xaa), padding_bytes(unions, Elt, 3))
+        end
+        """)
+    Base.compilecache(Base.PkgId("PaddingInImage"))
+    @eval using PaddingInImage
+    invokelatest() do
+        M = PaddingInImage
+        for (v, r, m) in zip(M.values, M.refs, M.memories)
+            T = typeof(v)
+            @test r[] === v
+            @test all(x -> x === v, m)
+            @test all(iszero, M.padding_bytes(r, T, 1))
+            @test all(iszero, M.padding_bytes(m, T, 3))
+        end
+        @test all(x -> x === Int8(9), M.unions)
+        @test all(iszero, M.padding_bytes(M.unions, M.Elt, 3))
+        @test GC.@preserve M unsafe_load(M.rawbytes(M.unassigned), 9) == 0x00
+        @test !any(i -> isassigned(M.undefs, i), 1:3)
+        @test all(iszero, M.undef_bytes())
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
