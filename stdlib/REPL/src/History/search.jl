@@ -18,7 +18,10 @@ function runsearch(histfile::HistoryFile, term, prefix::String = "\e[90m",
     ptask = @spawn :interactive runprompt!(pspec, events, terminal_properties)
     dtask = @spawn :interactive run_display!(pspec, events, histfile.records, terminal_properties)
     wait(ptask)
-    fullselection(fetch(dtask))
+    selection = fullselection(fetch(dtask))
+    # Only now, as a message would have disturbed the search interface
+    report_highlighting_error()
+    selection
 end
 
 """

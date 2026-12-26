@@ -4,7 +4,7 @@ module LineEdit
 
 import ..REPL
 using ..REPL: AbstractREPL, Options
-using ..REPL.StylingPasses: StylingPass, SyntaxHighlightPass, RegionHighlightPass, EnclosingParenHighlightPass, StylingContext, apply_styling_passes, merge_annotations
+using ..REPL.StylingPasses: StylingPass, SyntaxHighlightPass, RegionHighlightPass, EnclosingParenHighlightPass, StylingContext, apply_styling_passes, merge_annotations, try_highlight, report_highlighting_error
 using ..REPL: histsearch
 
 using ..Terminals
@@ -654,7 +654,8 @@ end
 # checks for a hint and shows it if appropriate.
 # to allow the user to type even if hint generation is slow, the
 # hint is generated on a worker thread, and only shown if the user hasn't
-# pressed a key since the hint generation was requested
+# pressed a key since the hint generation was requested. The same goes for an
+# error in it, which also turns off hints, so that it is only shown once.
 function check_show_hint(s::MIState)
     st = state(s)
 
@@ -674,7 +675,7 @@ function check_show_hint(s::MIState)
         lock_clear_hint()
         return
     end
-    t_completion = Threads.@spawn :default begin
+    t_completion = Threads.@spawn :default try
         named_completions, reg, should_complete = nothing, nothing, nothing
 
         # only allow one task to generate hints at a time and check around lock
@@ -682,12 +683,8 @@ function check_show_hint(s::MIState)
         next_key_pressed() && return
         @lock s.hint_generation_lock begin
             next_key_pressed() && return
-            named_completions, reg, should_complete = try
+            named_completions, reg, should_complete =
                 complete_line_named(st.p.complete, st, s.active_module; hint = true)
-            catch
-                lock_clear_hint()
-                return
-            end
         end
         next_key_pressed() && return
 
@@ -724,6 +721,17 @@ function check_show_hint(s::MIState)
             end
         end
         lock_clear_hint()
+    catch e
+        bt = catch_backtrace()
+        @lock s.line_modify_lock begin
+            (next_key_pressed() || s.aborted || !options(st).hint_tab_completes) && return
+            options(st).hint_tab_completes = false
+            clear_hint(st)
+            # The message takes the place of the input area, which is then drawn again below it
+            clear_input_area(terminal(s), state(s))
+            @error "Error while generating a completion hint. Hints are now off for the rest of this session." exception=(e, bt)
+            refresh_line(s)
+        end
     end
     Base.errormonitor(t_completion)
     return
@@ -838,10 +846,58 @@ refresh_multi_line(s::ModeState; kw...) = refresh_multi_line(terminal(s), s; kw.
 refresh_multi_line(termbuf::TerminalBuffer, s::ModeState; kw...) = refresh_multi_line(termbuf, terminal(s), s; kw...)
 refresh_multi_line(termbuf::TerminalBuffer, term, s::ModeState; kw...) = (@assert term === terminal(s); refresh_multi_line(termbuf,s; kw...))
 
+# Get the lines of the input with ANSI styling, or `nothing` to show them as they are.
+# The input area must be cleared: an error message takes its place.
+function styled_input_lines(termbuf::TerminalBuffer, terminal::UnixTerminal, buf::IOBuffer, prompt;
+                            region_active::Bool, show_cursor::Bool)
+    0 < buf.size <= max_highlight_size || return nothing
+
+    # Get the styling passes from the prompt
+    prompt_obj = nothing
+    if prompt isa PromptState
+        prompt_obj = prompt.p
+    elseif prompt isa PrefixSearchState
+        if isdefined(prompt, :parent) && prompt.parent isa Prompt
+            prompt_obj = prompt.parent
+        end
+    end
+
+    passes = StylingPass[]
+
+    # Add prompt-specific styling passes if the prompt has them and styling is enabled
+    enable_style_input = prompt_obj === nothing ? false :
+        (isdefined(prompt_obj, :repl) && prompt_obj.repl !== nothing ?
+            prompt_obj.repl.options.style_input : false)
+
+    if enable_style_input && prompt_obj !== nothing
+        append!(passes, prompt_obj.styling_passes)
+    end
+
+    if region_active
+        push!(passes, RegionHighlightPass())
+    end
+
+    isempty(passes) && return nothing
+
+    full_input = String(buf.data[1:buf.size])
+    regstart, regstop = region(buf)
+    context = StylingContext(show_cursor ? position(buf) + 1 : -1, regstart + 1, regstop)
+    color = hascolor(terminal)
+    # Render the lines here too, since that can also fail
+    styled_lines = try_highlight() do
+        styled_input = apply_styling_passes(full_input, passes, context)
+        String[sprint(write, line; context = :color => color) for line in eachsplit(styled_input, '\n')]
+    end
+    report_highlighting_error(() -> commit_changes(terminal, termbuf))
+    return styled_lines
+end
+
 function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf::IOBuffer,
                             state::InputAreaState, prompt = "";
                             indent::Int = 0, region_active::Bool = false, show_cursor::Bool = true)
     _clear_input_area(termbuf, state)
+
+    styled_lines = styled_input_lines(termbuf, terminal, buf, prompt; region_active, show_cursor)
 
     cols = width(terminal)
     rows = height(terminal)
@@ -850,8 +906,7 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
     cur_row = 0   # count of the number of rows
     buf_pos = position(buf)
     line_pos = buf_pos
-    regstart, regstop = region(buf)
-    written = 0
+    lineno = 0
     @static if Sys.iswindows()
         writer = Terminals.pipe_writer(terminal)
         if writer isa Base.TTY && !Base.ispty(writer)::Bool
@@ -865,42 +920,6 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
         reader = Terminals.pipe_reader(terminal)
         reader isa Base.TTY && !Base.ispty(reader)::Bool
     else false end
-
-    # Get the styling passes from the prompt
-    prompt_obj = nothing
-    if prompt isa PromptState
-        prompt_obj = prompt.p
-    elseif prompt isa PrefixSearchState
-        if isdefined(prompt, :parent) && prompt.parent isa Prompt
-            prompt_obj = prompt.parent
-        end
-    end
-
-    styled_buffer = AnnotatedString("")
-    if buf.size > 0 && buf.size <= max_highlight_size
-        full_input = String(buf.data[1:buf.size])
-        if !isempty(full_input)
-            passes = StylingPass[]
-            context = StylingContext(show_cursor ? buf_pos + 1 : -1, regstart + 1, regstop)
-
-            # Add prompt-specific styling passes if the prompt has them and styling is enabled
-            enable_style_input = prompt_obj === nothing ? false :
-                (isdefined(prompt_obj, :repl) && prompt_obj.repl !== nothing ?
-                    prompt_obj.repl.options.style_input : false)
-
-            if enable_style_input && prompt_obj !== nothing
-                append!(passes, prompt_obj.styling_passes)
-            end
-
-            if region_active
-                push!(passes, RegionHighlightPass())
-            end
-
-            if !isempty(passes)
-                styled_buffer = apply_styling_passes(full_input, passes, context)
-            end
-        end
-    end
 
     # Now go through the buffer line by line
     seek(buf, 0)
@@ -928,25 +947,15 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
         slength = sizeof(line)
         cur_row += 1
 
-        # Extract the portion of styled_buffer corresponding to this line.
-        if !isempty(styled_buffer)
-            # Calculate byte positions for this line in the buffer
-            line_start_byte = written + 1
-            line_end_byte = written + slength
-
-            # Convert to valid character indices (handles UTF-8 boundaries)
-            start_idx = thisind(styled_buffer, line_start_byte)
-            end_idx = thisind(styled_buffer, line_end_byte)
-
-            lwrite = @view styled_buffer[start_idx:end_idx]
-        else
-            lwrite = line
-        end
-
-        written += slength
+        lineno += 1
         cmove_col(termbuf, lindent + 1)
 
-        write(IOContext(termbuf, :color => hascolor(terminal)), lwrite)
+        if styled_lines === nothing
+            write(termbuf, line)
+        else
+            write(termbuf, styled_lines[lineno])
+            endswith(line, '\n') && write(termbuf, '\n')
+        end
         # We expect to be line after the last valid output line (due to
         # the '\n' at the end of the previous line)
         if curs_row == -1
