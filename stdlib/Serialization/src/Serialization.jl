@@ -1210,6 +1210,10 @@ function deserialize_module(s::AbstractSerializer)
     return m
 end
 
+# Several tasks can read the same type or method from different streams. This lock is held to
+# check if it is defined already and to define it, but never while reading, which can block.
+const definition_lock = ReentrantLock()
+
 function deserialize(s::AbstractSerializer, ::Type{Method})
     lnumber = _read(s.io, UInt64)
     meth = lookup_object_number(s, lnumber)
@@ -1304,8 +1308,10 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
         end
         if !is_for_opaque_closure
             mt = Core.methodtable
-            if nothing === ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, Base.get_world_counter()) # XXX: quite sketchy?
-                ccall(:jl_method_table_insert, Cvoid, (Any, Any), mt, meth)
+            @lock definition_lock begin
+                if nothing === ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, Base.get_world_counter()) # XXX: quite sketchy?
+                    ccall(:jl_method_table_insert, Cvoid, (Any, Any), mt, meth)
+                end
             end
         end
         remember_object(s, meth, lnumber)
@@ -1723,8 +1729,8 @@ function deserialize_typename(s::AbstractSerializer, number)
         makenew = true
     end
     tn = tn::Core.TypeName
-    remember_object(s, tn, number)
-    deserialize_cycle(s, tn)
+    slot = pop!(s.pending_refs)
+    _setbackref!(s, slot, tn)
 
     names = deserialize(s)::SimpleVector
     super = deserialize(s)::Type
@@ -1745,7 +1751,6 @@ function deserialize_typename(s::AbstractSerializer, number)
                     tn, tn.module, super, parameters, names, types, attrs,
                     abstr, mutabl, ninitialized)
         @assert tn == ndt.name
-        ccall(:jl_set_const, Cvoid, (Any, Any, Any), tn.module, tn.name, tn.wrapper)
         ty = tn.wrapper
         tn.max_methods = maxm
         if has_instance
@@ -1756,6 +1761,20 @@ function deserialize_typename(s::AbstractSerializer, number)
                 ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), ty, Base.fieldindex(DataType, :instance)-1, singleton)
             end
         end
+        # Only a complete type may be remembered: serializers of several streams can share the
+        # objects that they know, as in Distributed, so other tasks can find it at once. If one
+        # of them has already read this type from another stream, use the type that it made.
+        @lock definition_lock begin
+            known = lookup_object_number(s, number)
+            if known === nothing
+                ccall(:jl_set_const, Cvoid, (Any, Any, Any), tn.module, tn.name, ty)
+                remember_object(s, tn, number)
+            else
+                tn = known::Core.TypeName
+                _setbackref!(s, slot, tn)
+                makenew = false
+            end
+        end
     end
 
     tag = Int32(_read(s.io, UInt8))
@@ -1763,8 +1782,9 @@ function deserialize_typename(s::AbstractSerializer, number)
         mtname = handle_deserialize(s, tag)
         _defs = deserialize(s)
         maxa = deserialize(s)::Union{Int,Int32}
+        # also set the name of a known type: the task that made it may not have come this far
+        tn.singletonname = mtname
         if makenew
-            tn.singletonname = mtname
             setfield!(tn, :max_args, Int32(maxa), :monotonic)
         end
         tag = Int32(_read(s.io, UInt8))
