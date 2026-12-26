@@ -29,17 +29,22 @@ import ..Rounding: Rounding,
     rounding_raw, setrounding_raw, rounds_to_nearest, rounds_away_from_zero,
     tie_breaker_is_to_even, correct_rounding_requires_increment
 
-import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, BigInt
+import ..GMP: ClongMax, CulongMax, CdoubleMax, Limb, libgmp, libgcc_s, BigInt
 
 import ..FastMath.sincos_fast
 
-if Sys.iswindows()
-    const libmpfr = "libmpfr-6.dll"
-elseif Sys.isapple()
-    const libmpfr = "@rpath/libmpfr.6.dylib"
-else
-    const libmpfr = "libmpfr.so.6"
-end
+import .Base.Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
+
+const libmpfr = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libmpfr-6.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libmpfr.6.dylib")
+    else
+        BundledLazyLibraryPath("libmpfr.so.6")
+    end;
+    dependencies = Sys.iswindows() ? LazyLibrary[libgmp, libgcc_s] : LazyLibrary[libgmp]
+)
 
 # Calls that may take time proportional to their operands are `gc_safe`, so that a collection
 # does not wait for them; constant-time ones skip the GC state transitions.
@@ -1176,7 +1181,7 @@ isnegative(x::BigFloat) = signbit(x) && !iszero(x) && !isnan(x)
 function nextfloat!(x::BigFloat, n::Integer=1)
     signbit(n) && return prevfloat!(x, abs(n))
     for _ = 1:n
-        @ccall gc_safe=true libmpfr.mpfr_nextabove(x::Ref{BigFloat})::Int32
+        @ccall gc_safe=true libmpfr.mpfr_nextabove(x::Ref{BigFloat})::Cvoid
     end
     return x
 end
@@ -1184,7 +1189,7 @@ end
 function prevfloat!(x::BigFloat, n::Integer=1)
     signbit(n) && return nextfloat!(x, abs(n))
     for _ = 1:n
-        @ccall gc_safe=true libmpfr.mpfr_nextbelow(x::Ref{BigFloat})::Int32
+        @ccall gc_safe=true libmpfr.mpfr_nextbelow(x::Ref{BigFloat})::Cvoid
     end
     return x
 end

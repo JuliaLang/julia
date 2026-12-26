@@ -5,6 +5,16 @@
 const VerTuple = Tuple{Vararg{Union{UInt64,String}}}
 
 const VInt = UInt32
+
+# ASCII letters, digits and `-`
+is_version_ident_char(c::AbstractChar) = isascii(c) && (isletter(c) || isdigit(c) || c == '-')
+
+# Whether `ident` can be a string identifier: empty, or made of identifier characters and not all digits
+function is_version_string_ident(ident::AbstractString)
+    all(is_version_ident_char, ident) || return false
+    return isempty(ident) || !all(isdigit, ident)
+end
+
 """
     VersionNumber
 
@@ -62,7 +72,7 @@ struct VersionNumber
             if ident isa Integer
                 ident >= 0 || throw(ArgumentError("invalid negative pre-release identifier: $ident"))
             else
-                if !occursin(r"^(?:|[0-9a-z-]*[a-z-][0-9a-z-]*)$"i, ident) ||
+                if !is_version_string_ident(ident) ||
                     isempty(ident) && !(length(pre)==1 && isempty(bld))
                     throw(ArgumentError("invalid pre-release identifier: $(repr(ident))"))
                 end
@@ -72,7 +82,7 @@ struct VersionNumber
             if ident isa Integer
                 ident >= 0 || throw(ArgumentError("invalid negative build identifier: $ident"))
             else
-                if !occursin(r"^(?:|[0-9a-z-]*[a-z-][0-9a-z-]*)$"i, ident) ||
+                if !is_version_string_ident(ident) ||
                     isempty(ident) && length(bld)!=1
                     throw(ArgumentError("invalid build identifier: $(repr(ident))"))
                 end
@@ -126,27 +136,80 @@ $"ix
 
 function split_idents(s::AbstractString)
     idents = eachsplit(s, '.')
-    pidents = Union{UInt64,String}[occursin(r"^\d+$", ident) ? parse(UInt64, ident) : String(ident) for ident in idents]
+    pidents = Union{UInt64,String}[!isempty(ident) && all(isdigit, ident) ? parse(UInt64, ident) : String(ident) for ident in idents]
     n = length(pidents)
     n == 1 && return (pidents[1],)
     n == 2 && return (pidents[1], pidents[2])
     return tuple(pidents...)::VerTuple
 end
 
+# Whether `s` is one or more dot-separated, non-empty identifiers made of ASCII letters, digits and `-`
+function is_version_idents(s::AbstractString)
+    for ident in eachsplit(s, '.')
+        isempty(ident) && return false
+        all(is_version_ident_char, ident) || return false
+    end
+    return true
+end
+
+# Accepts the same strings as `VERSION_REGEX`, without needing PCRE
 function tryparse(::Type{VersionNumber}, v::AbstractString)
     v == "∞" && return typemax(VersionNumber)
-    m = match(VERSION_REGEX, String(v)::String)
-    m === nothing && return nothing
-    major, minor, patch, minus, prerl, plus, build = m.captures
-    major = parse(VInt, major::AbstractString)
-    minor = minor !== nothing ? parse(VInt, minor) : VInt(0)
-    patch = patch !== nothing ? parse(VInt, patch) : VInt(0)
-    if prerl !== nothing && !isempty(prerl) && prerl[1] == '-'
-        prerl = prerl[2:end] # strip leading '-'
+    s = String(v)::String
+
+    # Like `$` in a regex, allow one trailing newline
+    s = chopsuffix(s, "\n")
+
+    # Optional `v` prefix
+    if startswith(s, 'v') || startswith(s, 'V')
+        s = s[2:end]
     end
-    prerl = prerl !== nothing ? split_idents(prerl) : minus !== nothing ? ("",) : ()
-    build = build !== nothing ? split_idents(build) : plus  !== nothing ? ("",) : ()
-    return VersionNumber(major, minor, patch, prerl::VerTuple, build::VerTuple)
+
+    # Build: everything after the first `+`
+    build = ()
+    plus = findfirst('+', s)
+    if plus !== nothing
+        build_str = s[plus+1:end]
+        s = s[1:prevind(s, plus)]
+        if isempty(build_str)
+            build = ("",)
+        elseif is_version_idents(build_str)
+            build = split_idents(build_str)
+        else
+            return nothing
+        end
+    end
+
+    # Major, minor and patch: the leading digits and dots
+    numbers_end = findfirst(c -> !(isdigit(c) || c == '.'), s)
+    if numbers_end === nothing
+        numbers_str, prerelease_str = s, ""
+    else
+        numbers_str, prerelease_str = s[1:numbers_end-1], s[numbers_end:end]
+    end
+    numbers = split(numbers_str, '.')
+    if length(numbers) > 3 || any(isempty, numbers)
+        return nothing
+    end
+    major = parse(VInt, numbers[1])
+    minor = length(numbers) >= 2 ? parse(VInt, numbers[2]) : VInt(0)
+    patch = length(numbers) >= 3 ? parse(VInt, numbers[3]) : VInt(0)
+
+    # Pre-release: a lone `-`, a `-` followed by identifiers, or identifiers starting with a letter
+    prerelease = ()
+    if prerelease_str == "-" && plus === nothing
+        prerelease = ("",)
+    elseif !isempty(prerelease_str)
+        if startswith(prerelease_str, '-')
+            prerelease_str = prerelease_str[2:end]
+        elseif !(isascii(prerelease_str[1]) && isletter(prerelease_str[1]))
+            return nothing
+        end
+        is_version_idents(prerelease_str) || return nothing
+        prerelease = split_idents(prerelease_str)
+    end
+
+    return VersionNumber(major, minor, patch, prerelease::VerTuple, build::VerTuple)
 end
 
 function parse(::Type{VersionNumber}, v::AbstractString)

@@ -1216,7 +1216,7 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     else if (vt == jl_string_type) {
         n += jl_static_show_string(out, jl_string_data(v), jl_string_len(v), 1, 0);
     }
-    else if (v == jl_bottom_type) {
+    else if (v == jl_bottom_type || vt == jl_typeofbottom_type) { // v is not the instance if stored inline
         n += jl_printf(out, "Union{}");
     }
     else if (vt == jl_uniontype_type) {
@@ -1409,6 +1409,8 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         }
         const char *typetagdata = NULL;
         const jl_datatype_layout_t *layout = vt->layout;
+        // Show undefined elements too, such as those after the end of an array
+        msan_unpoison(m->ptr, tlen * layout->size + (layout->flags.arrayelem_isunion ? tlen : 0));
         int nlsep = 0;
         if (layout->flags.arrayelem_isboxed) {
             // print arrays with newlines, unless the elements are probably small
@@ -1429,8 +1431,8 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         else if (layout->flags.arrayelem_isunion) {
             typetagdata = jl_genericmemory_typetagdata(m);
         }
-        if (layout->size == 0 && tlen >= 3) {
-            n += jl_static_show_x_(out, (jl_value_t*)m->ptr, (jl_datatype_t*)el_type, depth, ctx);
+        if (layout->size == 0 && tlen >= 3 && !typetagdata) {
+            n += jl_static_show_x_(out, (jl_value_t*)m->ptr, (jl_datatype_t*)normalize_typeofbottom_layout_alias(el_type), depth, ctx);
             n += jl_printf(out, ", ...");
         }
         else {
@@ -1448,9 +1450,9 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
                         size_t lock_size = sizeof(jl_mutex_t);
                         ptr += lock_size;
                     }
+                    jl_value_t *et = typetagdata ? jl_nth_union_component(el_type, typetagdata[j]) : el_type;
                     n += jl_static_show_x_(out, (jl_value_t*)ptr,
-                            (jl_datatype_t*)(typetagdata ? jl_nth_union_component(el_type, typetagdata[j]) : el_type),
-                            depth, ctx);
+                            (jl_datatype_t*)normalize_typeofbottom_layout_alias(et), depth, ctx);
                 }
                 if (j != tlen - 1)
                     n += jl_printf(out, nlsep ? ",\n  " : ", ");
@@ -1536,6 +1538,7 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
                         uint8_t sel = ((uint8_t*)fld_ptr)[jl_field_size(vt, i) - 1];
                         ft = (jl_datatype_t*)jl_nth_union_component((jl_value_t*)ft, sel);
                     }
+                    ft = (jl_datatype_t*)normalize_typeofbottom_layout_alias((jl_value_t*)ft);
                     n += jl_static_show_x_(out, (jl_value_t*)fld_ptr, ft, depth, ctx);
                 }
                 if ((istuple || isnamedtuple) && tlen == 1)

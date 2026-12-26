@@ -1,10 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generating_output, has_image_globalref,
-    PARTITION_MASK_KIND, PARTITION_KIND_GUARD, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
-    BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction, is_some_imported,
-    is_some_binding_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, walk_binding_partition, binding_access_key, userefs,
-    MaybeCompressed
+    PARTITION_KIND_FAILED, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
+    BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction,
+    is_some_explicit_imported, is_some_cyclic_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, lookup_binding_partition, walk_binding_partition, binding_access_key, userefs,
+    MaybeCompressed, LeafAccess, is_some_guard
 using .Core: SimpleVector, CodeInfo
 
 function foreachgr(visit, src::CodeInfo)
@@ -83,13 +83,32 @@ function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalid
     return invalidated_any
 end
 
-export_affecting_partition_flags(bpart::Core.BindingPartition) =
-    ((bpart.kind & PARTITION_MASK_KIND) == PARTITION_KIND_GUARD,
+# What matters to the resolution of this name in modules that are `using` this one. They ignore it if it is
+# undefined, but if it is ambiguous here, it is also ambiguous there. `leaf` is what `bpart` resolves to.
+export_affecting_partition_flags(bpart::Core.BindingPartition, leaf::LeafAccess) =
+    (binding_kind(leaf.partition) == PARTITION_KIND_FAILED,
+     is_some_guard(binding_kind(leaf.partition)),
      (bpart.kind & PARTITION_FLAG_EXPORTED) != 0,
      (bpart.kind & PARTITION_FLAG_DEPRECATED) != 0)
 
-function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt)
+function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt,
+                                         visited::Union{Nothing, IdSet{Core.BindingPartition}}=nothing)
     gr = b.globalref
+    queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
+
+    if new_bpart !== invalidated_bpart && is_some_explicit_imported(binding_kind(new_bpart))
+        # The source of a new import may itself have been found in `b` through `using`. Neither
+        # provides a value for the other, so resolve the source again before checking what `b` is now.
+        source_binding, source = b, new_bpart
+        while is_some_explicit_imported(binding_kind(source))
+            source_binding = partition_restriction(source)::Core.Binding
+            source = lookup_binding_partition(new_max_world+1, source_binding)
+        end
+        if is_some_implicit(binding_kind(source)) && source.min_world <= new_max_world
+            new_source = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), source_binding, new_max_world)::Core.BindingPartition
+            new_source === source || push!(queued_bindings, (source_binding, source, new_source))
+        end
+    end
 
     (_, ileaf) = walk_binding_partition(b, invalidated_bpart, new_max_world, false)
     (_, nleaf) = walk_binding_partition(b, new_bpart, new_max_world+1, false)
@@ -99,11 +118,17 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     # because we know that the result will not change.
     need_to_invalidate_code = binding_access_key(ileaf) !== binding_access_key(nleaf)
 
-    need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart) !==
-                                export_affecting_partition_flags(new_bpart)
+    # If `b` was part of a cycle of imports, or imported from one, and now leads somewhere else, then the
+    # import that is marked as cyclic (see `PARTITION_KIND_CYCLIC_IMPORTED`) might not be anymore. It is
+    # among those that get visited below, also if `b` remains undefined.
+    if is_some_cyclic_imported(binding_kind(ileaf.partition)) && ileaf.binding !== nleaf.binding
+        need_to_invalidate_code = true
+    end
+
+    need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart, ileaf) !==
+                                export_affecting_partition_flags(new_bpart, nleaf)
 
     invalidated_any = false
-    queued_bindings = Tuple{Core.Binding, Core.BindingPartition, Core.BindingPartition}[]    # defer handling these to keep the logging coherent
     if need_to_invalidate_code
         scan_pending_images!(b)
         if (b.flags & BINDING_FLAG_ANY_IMPLICIT_EDGES) != 0
@@ -113,28 +138,41 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 invalidated_any |= invalidate_method_for_globalref!(gr, method, invalidated_bpart, new_max_world)
             end
         end
+    end
+
+    if need_to_invalidate_code || need_to_invalidate_export
         nbackedges = ccall(:jl_binding_backedges_length, Csize_t, (Any,), b)
         for i = 1:nbackedges
             edge = ccall(:jl_binding_backedges_getindex, Any, (Any, Csize_t), b, i)
-            if isa(edge, CodeInstance)
-                ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), edge, new_max_world)
-                invalidated_any = true
-            elseif isa(edge, Core.Binding)
+            if isa(edge, Core.Binding)
+                # Modules that are `using` the importing module can be affected even if code is not
                 isdefined(edge, :partitions) || continue
                 latest_bpart = edge.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
-                is_some_imported(binding_kind(latest_bpart)) || continue
-                if is_some_binding_imported(binding_kind(latest_bpart))
-                    partition_restriction(latest_bpart) === b || continue
+                # Backedges of imports that were replaced since are still there
+                kind = binding_kind(latest_bpart)
+                (is_some_explicit_imported(kind) || is_some_cyclic_imported(kind)) || continue
+                partition_restriction(latest_bpart) === b || continue
+                # If this partition was created during this invalidation, it has been handled already (see
+                # below). `edge` can be the binding that was replaced in the first place, or a cyclic import
+                # that got resolved, which may have more than one backedge.
+                latest_bpart.min_world > new_max_world && continue
+                new_bpart = latest_bpart
+                if is_some_cyclic_imported(kind)
+                    new_bpart = ccall(:jl_resolve_import_cycle, Any, (Any, Csize_t), edge, new_max_world)::Core.BindingPartition
+                    new_bpart === latest_bpart && continue # still undefined
                 end
-                push!(queued_bindings, (edge, latest_bpart, latest_bpart))
+                push!(queued_bindings, (edge, latest_bpart, new_bpart))
+            elseif !need_to_invalidate_code
+                continue
+            elseif isa(edge, CodeInstance)
+                ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), edge, new_max_world)
+                invalidated_any = true
             else
                 invalidated_any |= invalidate_method_for_globalref!(gr, edge::Method, invalidated_bpart, new_max_world)
             end
         end
-    end
 
-    if need_to_invalidate_code || need_to_invalidate_export
         # This binding was exported - we need to check all modules that `using` us to see if they
         # have a binding that is affected by this change.
         usings_backedges = ccall(:jl_get_module_usings_backedges, Any, (Any,), gr.mod)
@@ -146,13 +184,15 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 latest_bpart = user_binding.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
                 is_some_implicit(binding_kind(latest_bpart)) || continue
-                # A partition starting past `new_max_world` was created during this invalidation:
-                # either this binding was already re-resolved (it reaches `b` through more than one
-                # `using`) and queued then with its partitions on both sides of the change, or a
-                # resolution materialized it just now and nothing compiled depends on it yet. Either
-                # way there is nothing left to do here, and `latest_bpart` is not the old partition.
-                latest_bpart.min_world > new_max_world && continue
                 new_bpart = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), user_binding, new_max_world)
+                if latest_bpart.min_world > new_max_world
+                    # Either this binding was already re-resolved in this world and queued then, because it
+                    # reaches `b` through more than one `using` or because of another change in the same
+                    # world, or a resolution materialized it just now and nothing compiled depends on it yet.
+                    # Unless this change affects it as well, there is nothing left to do here.
+                    new_bpart === latest_bpart && continue
+                    latest_bpart = lookup_binding_partition(new_max_world, user_binding)
+                end
                 if need_to_invalidate_code || new_bpart !== latest_bpart
                     push!(queued_bindings, (convert(Core.Binding, user_binding), latest_bpart, new_bpart))
                 end
@@ -160,10 +200,15 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
         end
     end
     invalidated_any && ccall(:jl_maybe_log_binding_invalidation, Cvoid, (Any,), invalidated_bpart)
+    isempty(queued_bindings) && return nothing
+    # The graph of imports can have cycles, so handle each of them only once
+    visited === nothing && (visited = IdSet{Core.BindingPartition}())
     for (edge, invalidated_bpart, new_bpart) in queued_bindings
-        invalidated_any |= invalidate_code_for_globalref!(edge, invalidated_bpart, new_bpart, new_max_world)
+        new_bpart in visited && continue
+        push!(visited, new_bpart)
+        invalidate_code_for_globalref!(edge, invalidated_bpart, new_bpart, new_max_world, visited)
     end
-    return invalidated_any
+    return nothing
 end
 invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt) =
     invalidate_code_for_globalref!(convert(Core.Binding, gr), invalidated_bpart, new_bpart, new_max_world)

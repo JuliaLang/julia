@@ -594,11 +594,12 @@
                 (if (pair? lnns)
                     (list (car lnns))
                     '()))
-            ;; nospecialize meta for just positional args
-            ,@(map (lambda (m)
-                     `(meta ,(cadr m) ,@(filter (lambda (v) (not (memq v keynames)))
-                                                (cddr m))))
-                   (filter nospecialize-meta? prologue))
+            ;; nospecialize meta, with `kw` in place of any keyword names
+            ,@(let ((kwnames (append keynames (map arg-name restkw))))
+                (map (lambda (m)
+                       `(meta ,(cadr m) ,@(map (lambda (v) (if (memq v kwnames) kw v))
+                                               (cddr m))))
+                     (filter nospecialize-meta? (append annotations prologue))))
             ;; If not using slots for the keyword argument values, still declare them
             ;; for reflection purposes.
             ,@(if ssa-keyvars?

@@ -490,7 +490,7 @@ isequal_normalized_naive(s1, s2; kws...) = normalize(s1; kws...) == normalize(s2
         end
 
         # first codepoint in every possible Unicode combining class
-        let cc_chars = UInt32[0x00000334, 0x00016ff0, 0x0000093c, 0x00003099, 0x0000094d, 0x000005b0, 0x000005b1, 0x000005b2, 0x000005b3, 0x000005b4, 0x000005b5, 0x000005b6, 0x000005b7, 0x000005b8, 0x000005b9, 0x000005bb, 0x000005bc, 0x000005bd, 0x000005bf, 0x000005c1, 0x000005c2, 0x0000fb1e, 0x0000064b, 0x0000064c, 0x0000064d, 0x00000618, 0x00000619, 0x0000061a, 0x00000651, 0x00000652, 0x00000670, 0x00000711, 0x00000c55, 0x00000c56, 0x00000e38, 0x00000e48, 0x00000eb8, 0x00000ec8, 0x00000f71, 0x00000f72, 0x00000f74, 0x00000321, 0x00001dce, 0x0000031b, 0x00001dfa, 0x00000316, 0x0000059a, 0x0000302e, 0x0001d16d, 0x000005ae, 0x00000301, 0x00000315, 0x0000035c, 0x0000035d, 0x00000345],
+        let cc_chars = UInt32[0x00000334, 0x00016ff0, 0x0000093c, 0x00003099, 0x0000094d, 0x000005b0, 0x000005b1, 0x000005b2, 0x000005b3, 0x000005b4, 0x000005b5, 0x000005b6, 0x000005b7, 0x000005b8, 0x000005b9, 0x000005bb, 0x000005bc, 0x000005bd, 0x000005bf, 0x000005c1, 0x000005c2, 0x0000fb1e, 0x0000064b, 0x0000064c, 0x0000064d, 0x00000618, 0x00000619, 0x0000061a, 0x00000651, 0x00000652, 0x00000670, 0x00000711, 0x00000c55, 0x00000c56, 0x00000e38, 0x00000e48, 0x00000eb8, 0x00000ec8, 0x00000f71, 0x00000f72, 0x00000f74, 0x00000321, 0x00001dce, 0x0000031b, 0x00001dfa, 0x00000316, 0x0000059a, 0x0000302e, 0x0001d16d, 0x000005ae, 0x00000300, 0x00000315, 0x0000035c, 0x0000035d, 0x00000345],
             vowels = ['a', 'e', 'i', 'o', 'u', 'å', 'é', 'î', 'ö', 'ü'], Vowels = [vowels; uppercase.(vowels)]
             function randcc(n, n_cc) # random string with lots of combining chars
                 buf = IOBuffer()
@@ -540,13 +540,26 @@ isequal_normalized_naive(s1, s2; kws...) = normalize(s1; kws...) == normalize(s2
             end
         end
 
+        # U+0300 (combining grave accent, cc=230) reordering with lower combining classes
+        @test isequal_normalized("a\u0300\u0327", "a\u0327\u0300")
+        @test isequal_normalized("\u00e0\u0323", "\u1ea1\u0300") # à + dot below vs ạ + grave
+        @test isequal_normalized("\u00e8\u0323", "\u1eb9\u0300") # è + dot below vs ẹ + grave
+        @test isequal_normalized("\u00e7\u0300", "c\u0300\u0327") # ç + grave vs c + grave + cedilla
+        @test isequal_normalized("\u00e0\u0323", normalize("\u00e0\u0323"))
+        @test isequal_normalized("a" * "\u0300"^32 * "\u0327", "a\u0327" * "\u0300"^32) # sort! fallback
+
         # combining characters in the same class are inequivalent if re-ordered:
         @test !isequal_normalized("x\u0334\u0335", "x\u0335\u0334")
     end
 end
 
 @testset "combining_class" begin
+    @test Unicode.combining_class(0x02ff) === 0x0000
+    @test Unicode.combining_class(0x0300) === 0x00e6 # U+0300 COMBINING GRAVE ACCENT ("Above")
+    @test Unicode.combining_class('\u0300') === 0x00e6
     @test Unicode.combining_class('\u0302') === 0x00e6 # combining class "Above"
+    @test Unicode.combining_class(-1) === 0x0000
+    @test Unicode.combining_class(0x110000) === 0x0000
     @test Unicode.combining_class(reinterpret(Char, UInt32(0xc0) << 24)) === 0x0000 # malformed
 end
 

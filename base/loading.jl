@@ -364,7 +364,7 @@ function is_stdlib(pkgid::PkgId)
     project_file = locate_project_file(stdlib_root)
     if project_file isa String
         d = parsed_toml(project_file)
-        uuid = get(d, "uuid", nothing)
+        uuid = get(d, "uuid", nothing)::Union{String, Nothing}
         if uuid !== nothing
             return UUID(uuid) == pkgid.uuid
         end
@@ -3637,6 +3637,13 @@ If the bundled depot cache is unavailable, it falls back to normal package loadi
 """
 require_stdlib(package_uuidkey::PkgId) = require_stdlib(package_uuidkey, nothing, Base)
 function require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, from::Module)
+    world = _require_world_age[]
+    if world == typemax(UInt)
+        world = get_world_counter()
+    end
+    return invoke_in_world(world, __require_stdlib, package_uuidkey, ext, from)
+end
+function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, from::Module)
     if generating_output(#=incremental=#true)
         # Otherwise this would lead to awkward dependency issues by loading a package that isn't in the Project/Manifest
         error("This interactive function requires a stdlib to be loaded, and package code should instead use it directly from that stdlib.")
@@ -3902,7 +3909,7 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
         t_include_end = time_ns()
         cumulative_compile_timing(false)
         _precompile_track_dep_load[] = false
-        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false)
+        if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
             println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
                     " include_ns=", t_include_end -% t_include_start,
                     " deps_ns=", _precompile_dep_load_ns[],

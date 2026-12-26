@@ -536,6 +536,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 
     # --procs
     @test readchomp(`$exename -q -p 2 -e "println(nworkers())"`) == "2"
+    mktemp() do file, io
+        print(io, "loaded = myid()")
+        close(io)
+        code = "print(nprocs(), remotecall_fetch(getglobal, 2, Main, :loaded))"
+        @test readchomp(`$exename -q --compiled-modules=no --depwarn=error -p 1 -L $file -e $code`) == "22"
+    end
     @test errors_not_signals(`$exename -p 0`)
     let p = run(`$exename --procs=1.0`, wait=false)
         wait(p)
@@ -1578,6 +1584,45 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test occursin("precompile(Tuple{typeof(Main.foo), Int", _stderr)
     end
 
+    # a blocked write to the trace file doesn't block GC on other threads
+    if Sys.isunix()
+        mktempdir() do dir
+            testfile = joinpath(dir, "test.jl")
+            write(testfile, raw"""
+                warmup() = time_ns()
+                traced() = time_ns()
+                function test(@nospecialize(f), fd::Cint, fill::Bool)
+                    byte = Ref(0x00)
+                    while fill && @ccall(write(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t) == 1
+                    end
+                    started = Threads.Atomic{Bool}(false)
+                    task = Threads.@spawn begin
+                        started[] = true
+                        Base.invokelatest(f)
+                    end
+                    while !started[]
+                        Libc.systemsleep(0.001)
+                    end
+                    for _ in 1:20
+                        Libc.systemsleep(0.01)
+                        GC.gc(false)
+                    end
+                    blocked = !istaskdone(task)
+                    while !istaskdone(task) # drain the pipe
+                        @ccall read(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t
+                    end
+                    return blocked
+                end
+                const fd = @ccall open(ARGS[1]::Cstring, (Base.JL_O_RDWR | Base.JL_O_NONBLOCK)::Cint)::Cint
+                test(warmup, fd, false) # compile everything else before the pipe is full
+                exit(test(traced, fd, true) ? 0 : 1)
+                """)
+            fifo = joinpath(dir, "fifo")
+            run(`mkfifo $fifo`)
+            @test success(pipeline(`$exename --threads=2,0 --trace-compile=$fifo $testfile $fifo`; stderr))
+        end
+    end
+
     # --trace-eval
     let
         # Test --trace-eval=loc (location only)
@@ -1633,6 +1678,19 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             lines = split(err, '\n')
             y_lines = filter(line -> occursin("y = x * 2", line), lines)
             @test length(y_lines) == 0  # No eval trace for y assignment
+        end
+    end
+
+    # CI debug variables enable `--trace-eval=loc` and `JULIA_TEST_VERBOSE`; values that do
+    # not parse as booleans are ignored instead of stopping startup
+    let cmd = `$exename -e 'print(Base.TRACE_EVAL, " ", get(ENV, "JULIA_TEST_VERBOSE", "unset"))'`
+        unset = ("RUNNER_DEBUG" => nothing, "CI_DEBUG_TRACE" => nothing,
+                 "SYSTEM_DEBUG" => nothing, "JULIA_TEST_VERBOSE" => nothing)
+        @test readchomperrors(addenv(cmd, unset...))[1:2] == (true, "nothing unset")
+        for var in ("RUNNER_DEBUG", "CI_DEBUG_TRACE", "SYSTEM_DEBUG")
+            @test readchomperrors(addenv(cmd, unset..., var => "true"))[1:2] == (true, "loc true")
+            @test readchomperrors(addenv(cmd, unset..., var => "0"))[1:2] == (true, "nothing unset")
+            @test readchomperrors(addenv(cmd, unset..., var => "on"))[1:2] == (true, "nothing unset")
         end
     end
 

@@ -991,6 +991,46 @@ let r = Ref(true)
     @test !r[]
 end
 
+# `cfg_simplify!` must keep the empty block at the start of this catch block: the φ-nodes of
+# the loop get their first value from it, and can't get one from the block of the `:enter`
+const LOOP_IN_CATCH_LOG = Int[]
+@noinline loop_in_catch_log(i::Int) = (push!(LOOP_IN_CATCH_LOG, i); nothing)
+@noinline loop_in_catch_g(x::Int) = x > 3 ? error() : x
+@inline function loop_in_catch(x::Int, flag::Bool)
+    try
+        flag && loop_in_catch_g(x)
+    catch
+        for i in 1:3
+            loop_in_catch_log(i)
+        end
+        return true
+    end
+    return false
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+loop_in_catch_caller(x::Int) = loop_in_catch(x, true)
+@test loop_in_catch_caller(4)
+@test LOOP_IN_CATCH_LOG == 1:3
+@test !loop_in_catch_caller(1)
+@test LOOP_IN_CATCH_LOG == 1:3
+let ir = only(Base.code_ircode(loop_in_catch, (Int, Bool)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    enter = only(stmt for stmt in ir.stmts.stmt if isa(stmt, EnterNode))
+    @test !isa(ir.stmts.stmt[first(ir.cfg.blocks[enter.catch_dest].stmts)], PhiNode)
+    @test all(stmt -> !isa(stmt, PhiNode) || !(0 in stmt.edges), ir.stmts.stmt)
+end
+# the same with one more level, where the block of the `:enter` gets merged
+@inline function loop_in_catch_middle(x::Int, flag::Bool)
+    flag && loop_in_catch_log(0)
+    return loop_in_catch(x, flag)
+end
+loop_in_catch_caller2(x::Int) = loop_in_catch_middle(x, true)
+let ir = only(Base.code_ircode(loop_in_catch_caller2, (Int,)))[1]
+    Compiler.verify_ir(ir)
+    @test count(stmt -> isa(stmt, EnterNode), ir.stmts.stmt) == 1 # inlined
+end
+
 # Issue #29213
 function f_29213()
     while true
@@ -2481,4 +2521,21 @@ end
     end
     @test narrowed_any_read65450(true) == 2
     @test narrowed_any_read65450(false) == 0
+end
+
+@testset "try_resolve_finalizer! narrows finalizer_stmt to Expr" begin
+    sig = Tuple{
+        Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
+        Compiler.LazyDomtree, Compiler.LazyPostDomtree,
+        Compiler.CallInfo,
+    }
+    src = code_typed1(Compiler.try_resolve_finalizer!, sig)
+    # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
+    # does not dispatch dynamically on `>=(::Any, ::Int)`.
+    @test !any(src.code) do @nospecialize stmt
+        isa(stmt, Expr) && stmt.head === :call && length(stmt.args) >= 1 &&
+            (stmt.args[1] === GlobalRef(Compiler, :(>=)) ||
+             stmt.args[1] === GlobalRef(Base, :(>=)) ||
+             stmt.args[1] === (>=))
+    end
 end

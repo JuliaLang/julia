@@ -161,7 +161,9 @@ void *jl_dlopen(const char *filename, unsigned flags)
         lib = GetModuleHandleW(wfilename);
     }
     else {
-        lib = LoadLibraryExW(wfilename, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        // LOAD_WITH_ALTERED_SEARCH_PATH behavior is unspecified for relative paths
+        // packaged UWP apps will reject the flag if we pass it when we should not
+        lib = LoadLibraryExW(wfilename, NULL, jl_isabspath(filename) ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     }
     return lib;
 }
@@ -266,6 +268,19 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
     if (jl_use_rtld_deepbind(/*recheck*/0))
         real_flags = real_flags | JL_RTLD(flags, DEEPBIND);
 #endif
+#ifdef _OS_DARWIN_
+    // Reuse an existing package image before dyld can load a second copy.
+    if (filename) {
+        // dyld ignores RTLD_NODELETE on an explicit RTLD_NOLOAD probe.
+        // Preserve it when probing on behalf of an ordinary open.
+        int probe = real_flags | RTLD_NOLOAD;
+        if (real_flags & RTLD_NOLOAD)
+            probe &= ~RTLD_NODELETE;
+        void *image = jl_macho_dlopen(filename, probe, NULL, 0);
+        if (image)
+            return image;
+    }
+#endif
     void *hnd = dlopen_fptr(filename, real_flags);
 #if defined(_COMPILER_MSAN_ENABLED_) && defined(__GLIBC__)
     struct link_map *map = (struct link_map*)hnd;
@@ -314,6 +329,10 @@ int jl_dlclose(void *handle)
         dlerror(); /* Reset error status. */
         return -1;
     }
+#ifdef _OS_DARWIN_
+    if (jl_macho_is_handle(handle))
+        return jl_macho_dlclose(handle);
+#endif
     int rc = dlclose(handle);
 #ifdef JL_USE_FRAMEHOP
     if (rc == 0)
@@ -335,6 +354,11 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
         return NULL;
     }
 #else
+#ifdef _OS_DARWIN_
+    Dl_info dlinfo;
+    if (jl_macho_dladdr(symbol, &dlinfo))
+        return dlinfo.dli_fbase;
+#endif
     const char *path = jl_pathname_for_symbol(symbol);
     if (path == NULL) {
         if (throw_err)
@@ -494,6 +518,10 @@ success:
  * handle and all its dependencies.  Use this option only when compatibility
  * with dlsym(3) is required, though this behaviour is not possible on Windows.
  *
+ * On macOS, handles for package images mapped by Julia always behave as if
+ * opened with RTLD_FIRST. Even when search_deps is 1, jl_macho_dlsym searches
+ * only the image's own exports and skips its dependencies.
+ *
  * At time of writing, only Base.dlsym() uses search_deps = 1.
  */
 JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int throw_err, int search_deps) JL_NOTSAFEPOINT
@@ -504,11 +532,19 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #if defined(_OS_WINDOWS_)
     *value = GetProcAddress((HMODULE) handle, symbol);
 #elif defined(_OS_DARWIN_)
+    if (jl_macho_is_handle(handle)) {
+        *value = jl_macho_dlsym(handle, symbol);
+        if (*value == NULL && throw_err)
+            jl_errorf("could not load symbol \"%s\":\nsymbol not found in package image", symbol);
+        return *value != NULL;
+    }
     /* When !search_deps and the handle isn't special, force RTLD_FIRST. */
     if (!search_deps && handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
+    if (*value == NULL && handle == jl_RTLD_DEFAULT_handle)
+        *value = jl_macho_dlsym(handle, symbol);
 #else
     *value = dlsym(handle, symbol);
 #endif

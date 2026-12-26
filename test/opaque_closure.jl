@@ -291,6 +291,8 @@ let src = first(only(code_typed(+, (Int, Int))))
     @test isa(oc, OpaqueClosure{Tuple{Int,Int}, Int})
     @test_throws TypeError oc("40", 2)
     @test OpaqueClosure(ir)(40, 2) == 42 # the `OpaqueClosure(::IRCode)` constructor should be non-destructive
+    empty!(first(only(code_typed(oc))).code)
+    @test !isempty(first(only(code_typed(oc))).code) # `code_typed` should return a copy
 end
 let ir = first(only(Base.code_ircode(sin, (Int,))))
     ir.argtypes[1] = Tuple{}
@@ -498,6 +500,28 @@ end
         oc = @opaque (x::Int) -> x + c
         @test invoke(oc, Tuple{Int}, 5) == 15
     end
+end
+
+# The compiled code of a closure whose arguments and return value are all boxed does not use the
+# specialized signature that its compiled callers use
+@testset "compiled call with only boxed arguments" begin
+    R = Base.RefValue{Int}
+    @noinline call_oc(oc, x, y) = oc(x, x, y)
+    ir = first(only(Base.code_ircode((a, b, c) -> c, (R, R, R))))
+    ir.argtypes[1] = Tuple{}
+    for do_compile in (true, false)
+        oc = Core.OpaqueClosure(ir; do_compile)
+        x, y = Ref(1), Ref(2)
+        @test call_oc(oc, x, y) === y
+        @test invokelatest(oc, x, x, y) === y
+        @test invoke(oc, Tuple{R, R, R}, x, x, y) === y
+    end
+    # created by the interpreter, with a captured variable
+    oc = @eval let n = Ref(0)
+        @opaque (a::$R, b::$R, c::$R) -> (n[] += c[]; n)
+    end
+    @test call_oc(oc, Ref(1), Ref(2))[] == 2
+    @test call_oc(oc, Ref(1), Ref(3))[] == 5
 end
 
 @testset "free typevars in the signature are rejected" begin

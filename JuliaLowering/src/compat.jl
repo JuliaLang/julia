@@ -327,6 +327,7 @@ function collect_body_meta(st)
             if numchildren(c) == 1
                 isnothing(mmetas) && (mmetas = SyntaxList())
                 push!(mmetas, @mknode(c[1]; head=:symbol))
+                argmeta = nothing # overrides any earlier `@[no]specialize x`
             else
                 isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
                 for id in c[2:end]

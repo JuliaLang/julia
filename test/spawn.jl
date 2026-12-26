@@ -281,6 +281,27 @@ let out = Pipe(),
     @test_throws Base.IOError getpid(proc)
 end
 
+@testset "closing the write end of a pipe" begin
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    write(p.in, "ab")
+    @test read(p.out, Char) == 'a'
+    # On systems with duplex pipes (e.g. FreeBSD), close the designated
+    # writer through Pipe. Only a write-only endpoint can be closed in full.
+    if isreadable(p.in)
+        closewrite(p)
+    else
+        @test closewrite(p.in) === nothing
+    end
+    @test !isopen(p.in)
+    # the hangup arrives while nobody is reading, and must not close the reader
+    sleep(0.1)
+    @test isopen(p.out)
+    @test read(p.out, String) == "b"
+    @test eof(p.out)
+    close(p)
+end
+
 # issue #5904
 @test run(pipeline(ignorestatus(falsecmd), truecmd)) isa Base.AbstractPipe
 
@@ -576,6 +597,23 @@ let out = Pipe(), echo = `$exename -e 'print(stdout, " 1\t", read(stdin, String)
     @test eof(out)
     @test desc == "Pipe($infd open => $outfd active, 0 bytes waiting)"
     Base.wait(t)
+end
+
+# For a `LibuvStream` of unknown type, `isreadable` and `eof` compare `bytesavailable` with
+# zero; a package's `>` method for its own number type must not invalidate their code.
+# In a new process, so that the methods of the test suite do not interfere.
+let script = """
+    roots = ((isreadable, (Base.LibuvStream,)), (eof, (Base.LibuvStream,)),
+             (Base.start_reading, (Base.LibuvStream,)))
+    for (f, tt) in roots
+        precompile(f, tt, which(f, tt))
+    end
+    cis = [Base.specialize_method(which(f, tt), Base.signature_type(f, tt), Core.svec()).cache for (f, tt) in roots]
+    struct NotANumber <: Real end
+    Base.:(>)(::NotANumber, ::Real) = false
+    print(join((ci.max_world == typemax(UInt) for ci in cis), " "))
+    """
+    @test readchomp(`$exename -e $script`) == "true true true"
 end
 
 # issue #8529

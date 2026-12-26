@@ -16,6 +16,41 @@ end
     nothing
 end
 
+# Splatting an `Array` or `Memory` reads its elements: an `#undef` element throws
+# `UndefRefError`, and the result depends on the current contents
+splat_any(xs...) = xs
+splat_one(x) = x
+for T in (Vector{Any}, Memory{Any}, Vector{Vector{Float64}}, Vector{Union{}},
+          Vector{Some{Any}}, # stored inline, but with a pointer that can be `#undef`
+          AtomicMemory{Union{Int,Nothing}}, GenericMemory{K,Union{Int,Nothing}} where K)
+    @test !Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+for T in (Vector{Int}, Memory{Int}, AtomicMemory{Int}, Vector{Union{Int,Nothing}})
+    @test Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+    @test !Compiler.is_consistent(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+@test UndefRefError <: Base.infer_exception_type(a -> splat_one(a...), (Vector{Vector{Float64}},))
+splat_undef_unused() = (splat_any(Vector{Any}(undef, 1)...); nothing)
+@test !fully_eliminated(splat_undef_unused, ())
+@test_throws UndefRefError splat_undef_unused()
+const SPLAT_GLOBAL = Any[1]
+@test !Compiler.is_consistent(Base.infer_effects(() -> splat_one(SPLAT_GLOBAL...), ()))
+
+# `memoryrefget` throws `UndefRefError` for an `#undef` element: atomic memory boxes isbits
+# unions, so they can be `#undef` there
+for (T, order) in ((MemoryRef{Any}, :not_atomic), (MemoryRef{Some{Any}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Any}, :monotonic),
+                   (Core.AtomicMemoryRef{Union{Int,Nothing}}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Int}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+@test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()
@@ -301,6 +336,11 @@ end
 # control flow backedge should taint `terminates`
 @test Base.infer_effects((Int,)) do n
     for i = 1:n; end
+end |> !Compiler.is_terminates
+@test Base.infer_effects((Bool,)) do c
+    c && return 1
+    @label L
+    @goto L
 end |> !Compiler.is_terminates
 
 # interprocedural-recursion should taint `terminates` **appropriately**
@@ -657,6 +697,19 @@ end |> !Compiler.is_nothrow
 @test Base.infer_effects((Some{Any},Any)) do some, boundscheck
     getfield(some, 1, :not_atomic, boundscheck)
 end |> !Compiler.is_nothrow
+mutable struct GetfieldNothrowAtomic; @atomic x::Int; end
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, :not_atomic, false)
+end |> !Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, false)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, :x)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((Tuple{Vararg{Int}},Int)) do t, i
+    getfield(t, i, :not_atomic, false)
+end |> Compiler.is_nothrow
 
 @test Compiler.is_consistent(Base.infer_effects(setindex!, (Base.RefValue{Int}, Int)))
 
@@ -1466,6 +1519,19 @@ callgetfield_inbounds(x, f) = @inbounds callgetfield2(x, f)
 @test Base.infer_effects(callgetfield_inbounds, (Some{Any},Symbol)).noub ===
       Base.infer_effects(callgetfield_inbounds, (Some{Any},Symbol)).noub ===
       Compiler.ALWAYS_FALSE
+# an unchecked `getfield` at an index that may be out of bounds is undefined behavior, not a throw
+uncheckedgetfield(t, i) = getfield(t, i, false)
+@test !Compiler.is_noub(Base.infer_effects(uncheckedgetfield, (Tuple{Int,Int},Int)))
+@test Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Tuple{Int,Int},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 3, false), (Tuple{Int,Int},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Tuple{Vararg{Int}},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Union{Tuple{Int},Tuple{Int,Int}},)))
+@test !Compiler.is_noub(Base.infer_effects(uncheckedgetfield, (Some{Int},Symbol)))
+# a field known to exist is checked when it is undefined, and may be read without an order when atomic
+mutable struct UncheckedGetfieldUndef; x::Any; UncheckedGetfieldUndef() = new(); end
+@test Compiler.is_noub(Base.infer_effects(x -> getfield(x, 1, false), (UncheckedGetfieldUndef,)))
+mutable struct UncheckedGetfieldAtomic; @atomic x::Int; end
+@test Compiler.is_noub(Base.infer_effects(x -> getfield(x, :x, false), (UncheckedGetfieldAtomic,)))
 
 # noub modeling for memory ops
 let (memoryrefnew, memoryrefget, const_memoryrefget, memoryref_isassigned, memoryrefset!) =
@@ -1506,6 +1572,14 @@ let (memoryrefnew, memoryrefget, const_memoryrefget, memoryref_isassigned, memor
     @test Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Any,Symbol,Int]))
     @test !Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Any,Symbol,Vararg{Bool}]))
     @test !Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Vararg{Any}]))
+    # the runtime always checks bounds, so folding an unchecked out-of-bounds access
+    # must not turn its undefined behavior into a `:noub` throw
+    let ref = Core.Const(memoryrefnew(Memory{Int}(undef, 0)))
+        @test builtin_effects(memoryrefnew, Any[ref,Core.Const(1),Core.Const(true)]) === Compiler.EFFECTS_THROWS
+        argtypes = Any[ref,Core.Const(1),Core.Const(false)]
+        @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), memoryrefnew, argtypes, nothing) === Union{}
+        @test !Compiler.is_noub(builtin_effects(memoryrefnew, argtypes))
+    end
     # `:boundscheck` taint should be refined by post-opt analysis
     @test Base.infer_effects() do xs::Vector{Any}, i::Int
         memoryrefget(memoryrefnew(getfield(xs, :ref), i, Base.@_boundscheck), :not_atomic, Base.@_boundscheck)
@@ -1659,10 +1733,10 @@ global v53613 = nothing
 @test h53613() === nothing
 
 # tuple/svec effects
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.tuple(xs...)
 end |> Compiler.is_nothrow
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.svec(xs...)
 end |> Compiler.is_nothrow
 
@@ -2045,4 +2119,31 @@ for f in (oc_freetv_argt_used, oc_freetv_apply_type_used, oc_freetv_va_used,
           oc_freetv_lb_used, oc_freetv_ub_used)
     @test Base.infer_return_type(f, ()) === Union{}
     @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+end
+
+@testset "is_better_effects" begin
+    (; ALWAYS_TRUE, ALWAYS_FALSE) = Compiler
+    # each field's values, from best to worst
+    orders = (
+        :consistent => (ALWAYS_TRUE, Compiler.CONSISTENT_IF_NOTRETURNED, ALWAYS_FALSE),
+        :consistent => (ALWAYS_TRUE, Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :effect_free => (ALWAYS_TRUE, Compiler.EFFECT_FREE_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :reset_safe => (ALWAYS_TRUE, Compiler.RESET_SAFE_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :nothrow => (true, false),
+        :terminates => (true, false),
+        :notaskstate => (true, false),
+        :inaccessiblememonly => (ALWAYS_TRUE, Compiler.INACCESSIBLEMEM_OR_ARGMEMONLY, ALWAYS_FALSE),
+        :noub => (ALWAYS_TRUE, Compiler.NOUB_IF_NOINBOUNDS, ALWAYS_FALSE),
+        :nonoverlayed => (ALWAYS_TRUE, Compiler.CONSISTENT_OVERLAY, ALWAYS_FALSE),
+        :nortcall => (true, false),
+    )
+    total = Compiler.EFFECTS_TOTAL
+    for (field, values) in orders, i in eachindex(values), j in eachindex(values)
+        new = Compiler.Effects(total; field => values[i])
+        old = Compiler.Effects(total; field => values[j])
+        @test Compiler.is_better_effects(new, old) == (i < j)
+    end
+    # better in one field but worse in another is not better
+    @test !Compiler.is_better_effects(Compiler.Effects(total; nothrow=false),
+                                      Compiler.Effects(total; terminates=false))
 end

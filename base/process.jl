@@ -132,7 +132,7 @@ end
         iolock_begin()
         err = ccall(:jl_spawn, Int32,
                   (Cstring, Ptr{Cstring}, Ptr{Cvoid}, Ptr{Cvoid},
-                   Ptr{Tuple{Cint, UInt}}, Int,
+                   Ptr{Tuple{Cint, UInt}}, Cint,
                    UInt32, Ptr{Cstring}, Cstring, Ptr{Bool}, Csize_t,
                    UInt32, UInt32, Ptr{Cvoid}),
             file, exec, loop, handle,
@@ -527,7 +527,7 @@ function read(cmd::AbstractCmd; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
     @cancel_check tok
     procs = open(cmd, "r", devnull; cancel=tok)
-    bytes = read(procs.out; cancel=tok)
+    bytes = read(procs.out::PipeEndpoint; cancel=tok)
     success(procs; cancel=tok) || pipeline_error(procs)
     return bytes::Vector{UInt8}
 end

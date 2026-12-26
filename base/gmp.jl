@@ -28,18 +28,74 @@ else
 end
 const CdoubleMax = Union{Float16, Float32, Float64}
 
-if Sys.iswindows()
-    const libgmp = "libgmp-10.dll"
-elseif Sys.isapple()
-    const libgmp = "@rpath/libgmp.10.dylib"
-else
-    const libgmp = "libgmp.so.10"
-end
+import .Base.Libc.Libdl: LazyLibrary, LazyLibraryCallback, BundledLazyLibraryPath
+
+# Sets up GMP when `libgmp` is first loaded
+struct GMPOnLoad <: LazyLibraryCallback end
+
+# Needed by GMP and MPFR on Windows
+const libgcc_s = LazyLibrary(
+    BundledLazyLibraryPath(Sys.ARCH === :x86_64 ? "libgcc_s_seh-1.dll" : "libgcc_s_sjlj-1.dll"))
+
+const libgmp = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libgmp-10.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libgmp.10.dylib")
+    else
+        BundledLazyLibraryPath("libgmp.so.10")
+    end,
+    dependencies = if Sys.iswindows() && Sys.WORD_SIZE == 32
+        LazyLibrary[libgcc_s]
+    else
+        LazyLibrary[]
+    end,
+    on_load_callback = GMPOnLoad()
+)
 
 _version() = unsafe_string(unsafe_load(cglobal((:__gmp_version, libgmp), Ptr{Cchar})))
 version() = VersionNumber(_version())
 major_version() = _version()[1]
 bits_per_limb() = Int(unsafe_load(cglobal((:__gmp_bits_per_limb, libgmp), Cint)))
+
+"""
+    ALLOC_OVERFLOW_FUNCTION
+
+A reference that holds a boolean, if true, indicating julia is linked with a patched GMP that
+does not abort on huge allocation and throws OutOfMemoryError instead.
+"""
+const ALLOC_OVERFLOW_FUNCTION = Ref(false)
+
+function (::GMPOnLoad)()
+    try
+        # While Julia is built, the first load is what defines the version constants below
+        if @isdefined(BITS_PER_LIMB) && (major_version() != MAJOR_VERSION || bits_per_limb() != BITS_PER_LIMB)
+            msg = """The dynamically loaded GMP library (v\"$(version())\" with __gmp_bits_per_limb == $(bits_per_limb()))
+                     does not correspond to the compile time version (v\"$VERSION\" with __gmp_bits_per_limb == $BITS_PER_LIMB).
+                     Please rebuild Julia."""
+            bits_per_limb() != BITS_PER_LIMB ? @error(msg) : @warn(msg)
+        end
+
+        @ccall libgmp.__gmp_set_memory_functions(
+            cglobal(:jl_gc_counted_malloc)::Ptr{Cvoid},
+            cglobal(:jl_gc_counted_realloc_with_old_size)::Ptr{Cvoid},
+            cglobal(:jl_gc_counted_free_with_size)::Ptr{Cvoid})::Cvoid
+    catch ex
+        Base.showerror_nostdio(ex, "WARNING: Error during initialization of module GMP")
+    end
+    # This only works with a patched version of GMP, ignore otherwise
+    try
+        @ccall libgmp.__gmp_set_alloc_overflow_function(
+            cglobal(:jl_throw_out_of_memory_error)::Ptr{Cvoid})::Cvoid
+        ALLOC_OVERFLOW_FUNCTION[] = true
+    catch ex
+        # ErrorException("ccall: could not find function...")
+        if typeof(ex) != ErrorException
+            rethrow()
+        end
+    end
+    return nothing
+end
 
 const VERSION = version()
 const MAJOR_VERSION = major_version()
@@ -101,43 +157,9 @@ julia> BigInt(10)^19
 """
 BigInt(x)
 
-"""
-    ALLOC_OVERFLOW_FUNCTION
-
-A reference that holds a boolean, if true, indicating julia is linked with a patched GMP that
-does not abort on huge allocation and throws OutOfMemoryError instead.
-"""
-const ALLOC_OVERFLOW_FUNCTION = Ref(false)
-
 function __init__()
-    try
-        if major_version() != MAJOR_VERSION || bits_per_limb() != BITS_PER_LIMB
-            msg = """The dynamically loaded GMP library (v\"$(version())\" with __gmp_bits_per_limb == $(bits_per_limb()))
-                     does not correspond to the compile time version (v\"$VERSION\" with __gmp_bits_per_limb == $BITS_PER_LIMB).
-                     Please rebuild Julia."""
-            bits_per_limb() != BITS_PER_LIMB ? @error(msg) : @warn(msg)
-        end
-
-        @ccall libgmp.__gmp_set_memory_functions(
-            cglobal(:jl_gc_counted_malloc)::Ptr{Cvoid},
-            cglobal(:jl_gc_counted_realloc_with_old_size)::Ptr{Cvoid},
-            cglobal(:jl_gc_counted_free_with_size)::Ptr{Cvoid})::Cvoid
-        ZERO.alloc, ZERO.size, ZERO.d = 0, 0, C_NULL
-        ONE.alloc, ONE.size, ONE.d = 1, 1, pointer(_ONE)
-    catch ex
-        Base.showerror_nostdio(ex, "WARNING: Error during initialization of module GMP")
-    end
-    # This only works with a patched version of GMP, ignore otherwise
-    try
-        @ccall libgmp.__gmp_set_alloc_overflow_function(
-            cglobal(:jl_throw_out_of_memory_error)::Ptr{Cvoid})::Cvoid
-        ALLOC_OVERFLOW_FUNCTION[] = true
-    catch ex
-        # ErrorException("ccall: could not find function...")
-        if typeof(ex) != ErrorException
-            rethrow()
-        end
-    end
+    ZERO.alloc, ZERO.size, ZERO.d = 0, 0, C_NULL
+    ONE.alloc, ONE.size, ONE.d = 1, 1, pointer(_ONE)
 end
 
 

@@ -1804,7 +1804,7 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     loc = insert_idx === nothing ? first(ir.cfg.blocks[insert_bb].stmts) : insert_idx::Int
     attach_after = insert_idx !== nothing
 
-    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]
+    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]::Expr
     argexprs = Any[finalizer_stmt.args[2], finalizer_stmt.args[3]]
     flag = isa(info, FinalizerInfo) ? flags_for_effects(info.effects) : IR_FLAG_NULL
     if length(finalizer_stmt.args) >= 4
@@ -2344,9 +2344,12 @@ function is_bb_empty(ir::IRCode, bb::BasicBlock)
 end
 
 # TODO: This is terrible, we should change the IR for GotoIfNot to gain an else case
-function is_legal_bb_drop(_ir::IRCode, bbidx::Int, _bb::BasicBlock)
+function is_legal_bb_drop(_ir::IRCode, bbidx::Int, bb::BasicBlock)
     # For the time being, don't drop the first bb, because it has special predecessor semantics.
     bbidx == 1 && return false
+    # The same holds for a catch block. Without it, the `:enter` would lead straight to the
+    # successor, whose φ nodes can't take a value from there, only `PhiCNode`s can.
+    0 in bb.preds && return false
     return true
 end
 

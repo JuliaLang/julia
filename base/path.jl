@@ -614,7 +614,7 @@ See also [`joinpath`](@ref), [`pwd`](@ref), [`expanduser`](@ref).
 """
 @noinline function abspath(a::String)::String
     if !isabspath(a)
-        cwd = pwd()
+        cwd = pwd()::String # `pwd` is defined after this file
         a_drive, a_nodrive = splitdrive(a)
         if a_drive != "" && lowercase(splitdrive(cwd)[1]) != lowercase(a_drive)
             cwd = a_drive * path_separator

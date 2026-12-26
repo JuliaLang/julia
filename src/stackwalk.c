@@ -18,6 +18,8 @@
 uv_mutex_t jl_in_stackwalk;
 uv_mutex_t jl_dll_notify_lock;
 #define jl_unw_get(context) (RtlCaptureContext(context), 0)
+#elif defined(JL_USE_FRAMEHOP)
+#define jl_unw_get(context) (fh_capture_context(context), 0)
 #elif !defined(JL_DISABLE_LIBUNWIND)
 #define jl_unw_get(context) unw_getcontext(context)
 #else
@@ -33,10 +35,11 @@ int jl_unw_get(void *context) { return -1; }
 
 // What jl_unw_get fills. A walk from it starts with jl_unw_init_here, which is told
 // whether the walk may allocate, as it may not in a signal handler.
-typedef bt_context_t jl_unw_here_t;
 #ifdef JL_USE_FRAMEHOP
+typedef fh_context jl_unw_here_t;
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc) JL_NOTSAFEPOINT;
 #else
+typedef bt_context_t jl_unw_here_t;
 #define jl_unw_init_here(cursor, context, may_alloc) jl_unw_init(cursor, context, 0)
 #endif
 
@@ -942,23 +945,23 @@ void jl_unw_init_framehop(void)
 
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc)
 {
-    fh_context c;
-#ifdef _OS_DARWIN_
-    fh_context_from_thread_state(&c, (const void*)context);
-#else
-    fh_context_from_ucontext(&c, (const void*)context);
-#endif
     // no stack bounds, as with libunwind: jl_unw_stepn recovers from bad reads
     if (may_alloc)
-        return fh_cursor_init(cursor, &c, 0, UINT64_MAX, 0, 0) == 0;
-    return fh_cursor_init_no_alloc(cursor, &c, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
+        return fh_cursor_init(cursor, context, 0, UINT64_MAX, 0, 0) == 0;
+    return fh_cursor_init_no_alloc(cursor, context, 0, UINT64_MAX, 0, 0, jl_unw_nonalloc_pool) == 0;
 }
 
 // The walk did not capture this context: it is in a signal handler, or of a suspended thread.
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
     (void)from_signal_handler;
-    return jl_unw_init_here(cursor, context, 0);
+    fh_context c;
+#ifdef _OS_DARWIN_
+    fh_context_from_thread_state(&c, (const void*)context);
+#else
+    fh_context_from_ucontext(&c, (const void*)context);
+#endif
+    return jl_unw_init_here(cursor, &c, 0);
 }
 
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
@@ -991,9 +994,11 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     unw_word_t reg;
     if (unw_get_reg(cursor, UNW_REG_IP, &reg) < 0)
         return 0;
+    msan_unpoison(&reg, sizeof(reg)); // libunwind isn't instrumented for msan
     *ip = reg;
     if (unw_get_reg(cursor, UNW_REG_SP, &reg) < 0)
         return 0;
+    msan_unpoison(&reg, sizeof(reg));
     *sp = reg;
     return unw_step(cursor) > 0;
 }
@@ -1279,6 +1284,8 @@ static NOINLINE uintptr_t probe_mangled_sp(uintptr_t *sp) JL_NOTSAFEPOINT
     asm volatile ("movq %%rsp, %0" : "=r" (*sp));
 #endif
 #endif
+    // libc isn't instrumented for msan
+    msan_unpoison(&env, sizeof(env));
     return ((uintptr_t*)&env)[LONG_JMP_SP_ENV_SLOT];
 }
 
@@ -1479,6 +1486,7 @@ JL_UNUSED static int valid_longjmp_target(uintptr_t sp, uintptr_t pc) JL_NOTSAFE
 int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOINT
 {
     assert(val != 0); // setjmp's second return must be distinguishable
+    msan_unpoison(mctx, sizeof(jl_jmp_buf)); // set by libc, which isn't instrumented for msan
 #if (defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_))
     // https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/hwasan/hwasan_interceptors.cpp
     return 0;
@@ -1535,7 +1543,7 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     if (!jl_ptr_demangle_available())
         return 0;
     __jmp_buf *_ctx = &mctx->__jmpbuf;
-    #if defined(_CPU_AARCH64_)
+    #if defined(_CPU_AARCH64_) && !defined(JL_USE_FRAMEHOP)
     // Only on aarch64-linux libunwind uses a different struct than system's one:
     // <https://github.com/libunwind/libunwind/blob/e63e024b72d35d4404018fde1a546fde976da5c5/include/libunwind-aarch64.h#L193-L205>.
     struct unw_sigcontext *mc = &c->uc_mcontext;
@@ -1614,7 +1622,13 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     // https://github.com/bminor/glibc/blame/master/sysdeps/aarch64/jmpbuf-offsets.h
     // https://github.com/bminor/musl/blame/master/src/setjmp/aarch64/longjmp.s
     // https://github.com/libunwind/libunwind/blob/ec171c9ba7ea3abb2a1383cee2988a7abd483a1f/src/aarch64/unwind_i.h#L62
-    unw_fpsimd_context_t *mcfp = (unw_fpsimd_context_t*)&mc->__reserved;
+    // The first record of __reserved holds the 128-bit V registers; d_k is the low
+    // half of v_k, at vregs[2*k] when they are read as pairs. Only d8-d15 are callee-saved.
+    #ifdef JL_USE_FRAMEHOP
+    uint64_t *vregs = (uint64_t*)((struct fpsimd_context*)&mc->__reserved)->vregs;
+    #else
+    uint64_t *vregs = ((unw_fpsimd_context_t*)&mc->__reserved)->vregs;
+    #endif
     mc->regs[19] = (*_ctx)[0];
     mc->regs[20] = (*_ctx)[1];
     mc->regs[21] = (*_ctx)[2];
@@ -1629,16 +1643,14 @@ int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOI
     mc->regs[30] = (*_ctx)[11]; // aka lr
     // Yes, they did skip 12 when writing the code originally; and, no, I do not know why.
     mc->sp = (*_ctx)[13];
-    // vregs is uint64_t[64] holding the 128-bit V registers as pairs, so the
-    // low half of v_k (aka d_k) is at vregs[2*k]. Only d8-d15 are callee-saved.
-    mcfp->vregs[2*8] = (*_ctx)[14]; // aka d8
-    mcfp->vregs[2*9] = (*_ctx)[15]; // aka d9
-    mcfp->vregs[2*10] = (*_ctx)[16]; // aka d10
-    mcfp->vregs[2*11] = (*_ctx)[17]; // aka d11
-    mcfp->vregs[2*12] = (*_ctx)[18]; // aka d12
-    mcfp->vregs[2*13] = (*_ctx)[19]; // aka d13
-    mcfp->vregs[2*14] = (*_ctx)[20]; // aka d14
-    mcfp->vregs[2*15] = (*_ctx)[21]; // aka d15
+    vregs[2*8] = (*_ctx)[14]; // aka d8
+    vregs[2*9] = (*_ctx)[15]; // aka d9
+    vregs[2*10] = (*_ctx)[16]; // aka d10
+    vregs[2*11] = (*_ctx)[17]; // aka d11
+    vregs[2*12] = (*_ctx)[18]; // aka d12
+    vregs[2*13] = (*_ctx)[19]; // aka d13
+    vregs[2*14] = (*_ctx)[20]; // aka d14
+    vregs[2*15] = (*_ctx)[21]; // aka d15
     // ifdef PTR_DEMANGLE ?
     mc->sp = jl_ptr_demangle(mc->sp);
     mc->regs[30] = jl_ptr_demangle(mc->regs[30]);

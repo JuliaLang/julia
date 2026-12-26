@@ -289,6 +289,15 @@ let cases = Pair{String,Compiler.IRCode}[
             modified(ir -> (ir.stmts.stmt[3] = PhiNode(Int32[1, 3], Any[1, 2])),
                 make_ircode(Any[GotoIfNot(true, 3), GotoNode(3),
                     PhiNode(Int32[1, 2], Any[1, 2]), ReturnNode(SSAValue(3))])),
+        # edge 0 is the function entry, not the predecessor 0 of a catch block
+        "φ node 4 has an edge from the function entry, but is not in the first block" =>
+            modified(ir -> (ir.stmts.stmt[4] = PhiNode(Int32[0], Any[2])),
+                make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                    PhiNode(), ReturnNode(SSAValue(4))])),
+        # a φ node of a catch block can't take a value from the `:enter`
+        "φ node 4 takes a value over the exception edge from block 1" =>
+            make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                PhiNode(Int32[1], Any[2]), ReturnNode(SSAValue(4))]; verify=false),
         # a non-φ statement among the φ nodes is checked like an operand
         "Left over slot detected in converted IR" =>
             make_ircode(Any[GotoIfNot(true, 3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
@@ -379,6 +388,13 @@ let cases = Compiler.IRCode[
             filter!(!=(2), ir.cfg.blocks[3].preds)
             ir.stmts.type[2] = Union{}
         end,
+        # a φ node with a value from the function entry
+        modified(ir -> (ir.stmts.stmt[1] = PhiNode(Int32[0], Any[1])),
+            make_ircode(Any[PhiNode(), ReturnNode(SSAValue(1))])),
+        # a φ node with a value from the `:enter` at the start of the `try` block, and one
+        # without a value from there at the start of the catch block
+        make_ircode(Any[EnterNode(5), PhiNode(Int32[1], Any[1]), Expr(:leave, SSAValue(1)),
+            ReturnNode(SSAValue(2)), PhiNode(Int32[1], Vector{Any}(undef, 1)), ReturnNode(2)]),
         # a φ edge from an unreachable block
         make_ircode(Any[GotoNode(3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
             ReturnNode(SSAValue(3))]; verify=false),
@@ -864,6 +880,26 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Nodes attached after the last statement of a dead block are deleted with it, whether they were
+# inserted before or during the compaction
+for during_compaction in (false, true)
+    ir = make_ircode(Any[
+        # block 1
+        GotoIfNot(false, 3),
+        # block 2 (dead)
+        Expr(:call, println),
+        # block 3
+        ReturnNode(nothing),
+    ])
+    inst = NewInstruction(Expr(:call, print), Nothing)
+    during_compaction || insert_node!(ir, SSAValue(2), inst, #=attach_after=#true)
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    during_compaction && insert_node!(compact, SSAValue(2), inst, #=attach_after=#true)
+    for _ in compact; end
+    ir = Compiler.finish(compact)
+    @test !any(iscall((ir, print)), ir.stmts.stmt)
+end
+
 # compact constant PiNode
 let code = Any[
         PiNode(0.0, Const(0.0))
@@ -1226,3 +1262,45 @@ function f62818(c)
 end
 @test only(Base.return_types(f62818, Tuple{Nothing})) === Nothing
 @test f62818(nothing) === nothing
+
+# A block that is only entered by falling through starts after the edge of its φ-node, which can
+# be before the φ-node: there may be deleted statements in between
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 3)
+        # block 2
+        ReturnNode(0)
+        # block 3
+        nothing
+        # block 4
+        nothing
+        PhiNode(Int32[3], Any[1])
+        ReturnNode(SSAValue(5))
+    ]
+    ssavaluetypes = Any[Any, Any, Nothing, Nothing, Int, Any]
+    ir = make_ircode(code; ssavaluetypes, slottypes=Any[Any,Bool])
+    @test [first(bb.stmts) for bb in ir.cfg.blocks] == [1, 2, 3, 4]
+    oc = Core.OpaqueClosure(ir)
+    @test oc(true) == 0
+    @test oc(false) == 1
+end
+# the optimizer deletes the φ-node of `a`, which comes before the one of `b`
+function deleted_phi_before_phi()
+    a = 1
+    b = 1
+    t = 0
+    while true
+        t = 10
+        while true
+            done = Ref(true)
+            done[] && break
+            t = a
+        end
+        a += 1
+        b += 1
+        done = Ref(true)
+        done[] && break
+    end
+    return b + t
+end
+@test deleted_phi_before_phi() == 12

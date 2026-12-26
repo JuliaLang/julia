@@ -167,6 +167,7 @@ namespace jl_intrinsics {
         target->addFnAttrs(FnAttrs);
         target->addRetAttr(Attribute::NoAlias);
         target->addRetAttr(Attribute::NonNull);
+        target->addRetAttr(Attribute::NoUndef);
         return target;
     }
 
@@ -398,6 +399,7 @@ namespace jl_well_known {
         target->addFnAttrs(FnAttrs);
         target->addRetAttr(Attribute::NoAlias);
         target->addRetAttr(Attribute::NonNull);
+        target->addRetAttr(Attribute::NoUndef);
         return target;
     }
 

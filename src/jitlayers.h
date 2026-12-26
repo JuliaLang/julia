@@ -106,6 +106,7 @@ struct OptimizationOptions {
     bool cleanup;
     bool warn_missed_transformations;
     bool sanitize_memory;
+    bool sanitize_memory_origins; // with sanitize_memory, also track where poisoned values come from
     bool sanitize_thread;
     bool sanitize_address;
 
@@ -128,6 +129,11 @@ struct OptimizationOptions {
         bool sanitize_memory=true,
 #else
         bool sanitize_memory=false,
+#endif
+#ifdef _COMPILER_MSAN_ORIGINS_ENABLED_
+        bool sanitize_memory_origins=true,
+#else
+        bool sanitize_memory_origins=false,
 #endif
 #ifdef _COMPILER_TSAN_ENABLED_
         bool sanitize_thread=true,
@@ -155,6 +161,7 @@ struct OptimizationOptions {
                 cleanup,
                 warn_missed_transformations,
                 sanitize_memory,
+                sanitize_memory_origins,
                 sanitize_thread,
                 sanitize_address};
     }

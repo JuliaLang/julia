@@ -67,6 +67,8 @@ using Random
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("nonalphanumeric!",), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("nonalphanumeric!", 1), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, (1, "nonalphanumeric!"), ())
+@test_throws ArgumentError VersionNumber(4, 3, 2, ("newline\n",), ())
+@test_throws ArgumentError VersionNumber(4, 3, 2, (), ("newline\n",))
 
 @test_throws ArgumentError VersionNumber(4, 3, 2, ("", 1), ())
 @test_throws ArgumentError VersionNumber(4, 3, 2, (1, ""), ())
@@ -84,6 +86,19 @@ using Random
 @test_throws ArgumentError parse(VersionNumber, "not a version")
 @test tryparse(VersionNumber, "3.2.1") == v"3.2.1"
 @test tryparse(VersionNumber, "not a version") === nothing
+@test tryparse(VersionNumber, "1.2.3\n") == v"1.2.3"
+@test tryparse(VersionNumber, "1.2.3\n\n") === nothing
+@test tryparse(VersionNumber, "1.2.3a..b") === nothing
+@test tryparse(VersionNumber, "1.2.3-a.") === nothing
+@test tryparse(VersionNumber, "1.2.3+") == VersionNumber(1, 2, 3, (), ("",))
+@test tryparse(VersionNumber, "1.2.3-+") === nothing
+@test tryparse(VersionNumber, "1.2.3-\u212a") === nothing # KELVIN SIGN is not an ASCII letter
+@test tryparse(VersionNumber, "1.\u0662") === nothing # nor is ARABIC-INDIC DIGIT TWO a digit
+# a multi-byte character just before the `+`
+@test tryparse(VersionNumber, "1.2.3-\u212a+1") === nothing
+@test tryparse(VersionNumber, "1.\u0662+1") === nothing
+@test tryparse(VersionNumber, "é+") === nothing
+@test_throws ArgumentError VersionNumber("1.0-α+1")
 
 # show
 io = IOBuffer()

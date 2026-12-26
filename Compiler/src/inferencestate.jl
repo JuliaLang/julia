@@ -361,7 +361,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     function InferenceState{I}(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                                interp::I) where {I<:AbstractInterpreter}
         mi = result.linfo
-        world = get_inference_world(interp)
+        world = get_inference_world(interp)::UInt
         if world == typemax(UInt)
             error("Entering inference from a generated function with an invalid world")
         end
@@ -501,7 +501,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         ssa_refined = BitSet()
         lazyreachability = LazyCFGReachability(ir)
         valid_worlds = WorldRange(min_world, max_world == typemax(UInt) ? get_world_counter() : max_world)
-        if !(get_inference_world(interp) in valid_worlds)
+        if !(get_inference_world(interp)::UInt in valid_worlds)
             error("invalid age range update")
         end
         tasks = WorkThunk[]
@@ -553,6 +553,9 @@ try/catch handler, and the current exception stack top. This function returns a 
        `(catch_handler, exception_stack)`, which are indices into `handlers`
 
     2. `handler_info.handlers`: A `Handler` vector of handlers
+
+Statements that control flow cannot reach from the first statement are not visited, and
+`handler_at` is not meaningful for them.
 """
 function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{BasicBlock},Nothing}=nothing) where Handler
     # The goal initially is to record the frame like this for the state at exit:
@@ -563,12 +566,10 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
     # then we can find all `try`s by walking backwards from :enter statements,
     # and all `catch`es by looking at the statement after the :enter
     n = length(code)
-    ip = BitSet()
-    ip.offset = 0 # for _bits_findnext
-    push!(ip, n + 1)
     handler_info = nothing
 
-    # start from all :enter statements and record the location of the try
+    # give a number to the handler of each :enter statement and record it at the start of
+    # the try and catch blocks
     for pc = 1:n
         stmt = code[pc]
         if isa(stmt, EnterNode)
@@ -579,10 +580,8 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
             push!(handlers, Handler(stmt, pc))
             handler_id = length(handlers)
             handler_at[pc + 1] = (handler_id, 0)
-            push!(ip, pc + 1)
             if l != 0
                 handler_at[l] = (0, handler_id)
-                push!(ip, l)
             end
         end
     end
@@ -591,28 +590,33 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
         return nothing
     end
 
-    # now forward those marks to all :leave statements
+    # Now follow control flow from the entry. A :leave or :pop_exception restores the state at
+    # its :enter, so that state has to be known by then. It is, whatever the order of the visits,
+    # because the only way into a try or catch block is through its :enter.
     (;handlers, handler_at) = handler_info
-    while true
+    ip = Int[1] # reached, but not visited yet (with `bbs`, these are blocks)
+    reached = fill(false, n) # whether `handler_at` is final
+    reached[1] = true
+    while !isempty(ip)
         # make progress on the active ip set
-        pc = _bits_findnext(ip.bits, 0)::Int
-        pc > n && break
+        pc = pop!(ip)
+        (bbs !== nothing) && (bb = pc; pc = first(bbs[bb].stmts))
         while true # inner loop optimizes the common case where it can run straight from pc to pc + 1
             pc´ = pc + 1 # next program-counter (after executing instruction)
-            delete!(ip, pc)
             cur_stacks = handler_at[pc]
-            @assert cur_stacks != (0, 0) "unbalanced try/catch"
             stmt = code[pc]
             if isa(stmt, GotoNode)
                 pc´ = stmt.label
-                (bbs !== nothing) && (pc´ = first(bbs[pc´].stmts))
+                (bbs !== nothing) && (bb = pc´; pc´ = first(bbs[bb].stmts))
             elseif isa(stmt, GotoIfNot)
                 l = stmt.dest::Int
                 (bbs !== nothing) && (l = first(bbs[l].stmts))
-                if handler_at[l] != cur_stacks
-                    @assert handler_at[l][1] == 0 || handler_at[l][1] == cur_stacks[1] "unbalanced try/catch"
+                if reached[l]
+                    @assert handler_at[l] == cur_stacks "unbalanced try/catch"
+                else
                     handler_at[l] = cur_stacks
-                    push!(ip, l)
+                    reached[l] = true
+                    push!(ip, stmt.dest)
                 end
             elseif isa(stmt, ReturnNode)
                 @assert !isdefined(stmt, :val) || cur_stacks[1] == 0 "unbalanced try/catch"
@@ -623,8 +627,12 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
                 # We assigned a handler number above. Here we just merge that
                 # with our current handler information.
                 if l != 0
+                    @assert !reached[l] "unbalanced try/catch"
                     handler_at[l] = (cur_stacks[1], handler_at[l][2])
+                    reached[l] = true
+                    push!(ip, stmt.catch_dest)
                 end
+                @assert !reached[pc´] "unbalanced try/catch"
                 cur_stacks = (handler_at[pc´][1], cur_stacks[2])
             elseif isa(stmt, Expr)
                 head = stmt.head
@@ -648,24 +656,27 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
                         cur_hand = handler_at[get_enter_idx(handlers[cur_hand])][1]
                     end
                     cur_stacks = (cur_hand, cur_stacks[2])
-                    cur_stacks == (0, 0) && break
                 elseif head === :pop_exception
                     cur_stacks = (cur_stacks[1], handler_at[(stmt.args[1]::SSAValue).id][2])
-                    cur_stacks == (0, 0) && break
                 end
             end
 
-            pc´ > n && break # can't proceed with the fast-path fall-through
-            if handler_at[pc´] != cur_stacks
-                handler_at[pc´] = cur_stacks
-            elseif !in(pc´, ip)
-                break  # already visited
+            if bbs !== nothing && pc == last(bbs[bb].stmts) && !isa(stmt, GotoNode)
+                # a block that ends with a call that throws can have no successors
+                isempty(bbs[bb].succs) && break
+                bb += 1
             end
+            pc´ > n && break # can't proceed with the fast-path fall-through
+            if reached[pc´] # already visited, or about to be
+                @assert handler_at[pc´] == cur_stacks "unbalanced try/catch"
+                break
+            end
+            handler_at[pc´] = cur_stacks
+            reached[pc´] = true
             pc = pc´
         end
     end
 
-    @assert first(ip) == n + 1
     return handler_info
 end
 
@@ -1362,7 +1373,7 @@ has_mustalias(𝕃::AbstractLattice, ::InferenceState) = has_mustalias(𝕃)
 has_mustalias(::AbstractLattice, ::IRInterpretationState) = false
 
 # work towards converging the valid age range for sv
-function update_valid_age!(sv::AbsIntState, world, valid_worlds::WorldRange)
+function update_valid_age!(sv::AbsIntState, world::UInt, valid_worlds::WorldRange)
     valid_worlds = intersect(sv.valid_worlds, valid_worlds)
     if !(world in valid_worlds)
         error("invalid age range update")

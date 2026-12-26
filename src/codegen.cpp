@@ -621,6 +621,10 @@ public:
                          name, m);
         if (_attrs)
             F->setAttributes(_attrs(m->getContext()));
+        // The runtime's C functions never return an undefined scalar. MemorySanitizer needs
+        // to know this, as they then don't return a shadow (see `is_c_noundef`).
+        if (!name.starts_with("julia.") && F->getReturnType()->isSingleValueType())
+            F->addRetAttr(llvm::Attribute::NoUndef);
         return F;
     }
 };
@@ -3257,16 +3261,17 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                 Value *Vnull = Constant::getNullValue(ctx.types().T_prjlvalue);
                 // Load existing roots into a local SmallVector - must be done at currBB
                 // so the loaded values dominate the incoming edges for the PHI nodes
-                assert(ret.inline_roots.size() <= (size_t)add_roots_inline);
-                SmallVector<Value*,0> new_roots(add_roots_inline, Vnull);
-                if (add_roots_inline) {
+                // n.b. the types that already were unboxed may have more roots than the new ones
+                size_t nroots = std::max(ret.inline_roots.size(), (size_t)add_roots_inline);
+                SmallVector<Value*,0> new_roots(nroots, Vnull);
+                if (!ret.inline_roots.empty()) {
                     ctx.builder.SetInsertPoint(currBB->getTerminator());
                     for (size_t i = 0; i < ret.inline_roots.size(); i++)
                         new_roots[i] = ret.inline_roots.get(ctx, i);
                     ctx.builder.SetInsertPoint(postBB);
                 }
                 // replace new ret.inline_roots with PHI
-                for (size_t i = 0; i < add_roots_inline; i++) {
+                for (size_t i = 0; i < nroots; i++) {
                     Value *rooti = new_roots[i];
                     PHINode *phi = ctx.builder.CreatePHI(rooti->getType(), 2 + add_roots_count);
                     if (v.TIndex)
@@ -3297,7 +3302,7 @@ static jl_cgval_t convert_julia_type_to_union(jl_codectx_t &ctx, const jl_cgval_
                                 splitunboxBB = ctx.builder.GetInsertBlock();
                                 if (tindex_phi)
                                     tindex_phi->addIncoming(union_box_tindex, splitunboxBB);
-                                for (size_t i = 0; i < add_roots_inline; i++) {
+                                for (size_t i = 0; i < nroots; i++) {
                                     Value *rooti = i < newroots.size() ? newroots[i] : Vnull;
                                     cast<PHINode>(ret.inline_roots.get(ctx, i))->addIncoming(rooti, splitunboxBB);
                                 }
@@ -3416,6 +3421,18 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
     if (JL_FEAT_TEST(params, sanitize_memory))
         attr.addAttribute(Attribute::SanitizeMemory);
     F->addFnAttrs(attr);
+}
+
+// Like `jl_init_function`, for a function with the signature of a `jl_fptr_args_t` or
+// `jl_fptr_sparam_t`, which the runtime may call from C.
+static void jl_init_jlfunc(Function *F, const jl_codegen_output_t &params) JL_NOTSAFEPOINT
+{
+    jl_init_function(F, params);
+    if (JL_FEAT_TEST(params, sanitize_memory)) {
+        // C callers don't pass a shadow for these parameters (see `is_c_noundef`)
+        for (Argument &A : F->args())
+            A.addAttr(Attribute::NoUndef);
+    }
 }
 
 static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
@@ -3962,8 +3979,9 @@ static jl_cgval_t emit_globalref_partition(jl_codectx_t &ctx, jl_binding_partiti
         return mark_julia_type(ctx, v, true, jl_any_type);
     }
     if (!jl_bkind_is_some_global(kind)) {
-        // A constant (or, with a NULL restriction, a guard or undefined constant).
-        jl_value_t *constval = bpart->restriction;
+        // A constant (or, with a NULL restriction, a guard or undefined constant). The restriction
+        // of a cyclic import is not its value, since it has none.
+        jl_value_t *constval = jl_bkind_is_some_cyclic_import(kind) ? nullptr : bpart->restriction;
         if (!constval) {
             undef_var_error_ifnot(ctx, ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0), name, (jl_value_t*)mod);
             return jl_cgval_t();
@@ -4293,7 +4311,7 @@ static Value *emit_bits_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, const
     jl_value_t *argty = (arg1.constant ? jl_typeof(arg1.constant) : arg1.typ);
     bool isboxed;
     Type *at = julia_type_to_llvm(ctx, arg1.typ, &isboxed);
-    assert(jl_is_datatype(arg1.typ) && arg1.typ == (arg2.constant ? jl_typeof(arg2.constant) : arg2.typ) && !isboxed);
+    assert(jl_is_datatype(argty) && argty == (arg2.constant ? jl_typeof(arg2.constant) : arg2.typ) && !isboxed);
 
     if (type_is_ghost(at))
         return ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 1);
@@ -4559,7 +4577,7 @@ static bool emit_f_opfield(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                 // TODO: attempt better codegen for approximate types
                 bool isboxed = jl_field_isptr(uty, idx);
                 bool isatomic = jl_field_isatomic(uty, idx);
-                bool needlock = isatomic && !isboxed && jl_datatype_size(jl_field_type(uty, idx)) > MAX_ATOMIC_SIZE;
+                bool needlock = isatomic && !isboxed && jl_datatype_size(normalize_typeofbottom_layout_alias(ft)) > MAX_ATOMIC_SIZE;
                 *ret = jl_cgval_t();
                 if (isatomic == (order == jl_memory_order_notatomic)) {
                     std::string msg(fname);
@@ -5288,7 +5306,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                                     : get_llvm_atomic_order(order);
             bool maybenull = true;
             if (!isboxed && !isunion && elsz == 0) {
-                assert(jl_is_datatype(ety) && jl_is_datatype_singleton((jl_datatype_t*)ety));
+                assert(jl_is_datatype_singleton((jl_datatype_t*)normalize_typeofbottom_layout_alias(ety)));
                 *ret = ghostValue(ctx, ety);
                 if (isStrongerThanMonotonic(Order))
                     ctx.builder.CreateFence(Order);
@@ -6826,14 +6844,14 @@ static jl_cgval_t emit_isdefined(jl_codectx_t &ctx, jl_value_t *sym, int allow_i
     return mark_julia_type(ctx, isnull, false, jl_bool_type);
 }
 
-static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname) JL_CANSAFEPOINT {
+// `is_phic`: this is the slot of a PhiC node. If the value is undefined, it may hold a null box,
+// but there is no error for that here, since a PhiC node may copy a value that is never used.
+static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname, bool is_phic=false) JL_CANSAFEPOINT {
     jl_cgval_t v;
     Value *isnull = NULL;
     if (vi.boxroot == NULL || vi.pTIndex != NULL) {
         if ((!vi.isVolatile && vi.isSA) || vi.isArgument || vi.value.constant || !(vi.value.V || vi.inline_roots)) {
             v = vi.value;
-            if (vi.pTIndex)
-                v.TIndex = ctx.builder.CreateAlignedLoad(getInt8Ty(ctx.builder.getContext()), vi.pTIndex, Align(1));
         }
         else {
             // copy value to a non-mutable (non-volatile SSA) location
@@ -6860,11 +6878,10 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
                     emit_memcpy(ctx, ssaslot, stack_ai, vi.value, sz, ssaslot->getAlign(), varslot->getAlign());
                 }
             }
-            Value *tindex = NULL;
-            if (vi.pTIndex)
-                tindex = ctx.builder.CreateAlignedLoad(getInt8Ty(ctx.builder.getContext()), vi.pTIndex, Align(1), vi.isVolatile);
-            v = mark_julia_slot(ssaslot, vi.value.typ, tindex, slot_ai, jl_gc_roots_t());
+            v = mark_julia_slot(ssaslot, vi.value.typ, nullptr, slot_ai);
         }
+        if (vi.pTIndex)
+            v.TIndex = ctx.builder.CreateAlignedLoad(getInt8Ty(ctx.builder.getContext()), vi.pTIndex, Align(1), vi.isVolatile);
         if (vi.inline_roots) {
             AllocaInst *varslot = vi.inline_roots;
             size_t nroots = vi.inline_roots_count;
@@ -6892,7 +6909,7 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
         Value *box_isnull = NULL;
         if (vi.usedUndef)
             box_isnull = ctx.builder.CreateICmpNE(boxed, Constant::getNullValue(ctx.types().T_prjlvalue));
-        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex, vi.value.typ);
+        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex || is_phic, vi.value.typ);
         if (vi.pTIndex) {
             // value is either boxed in the stack slot, or unboxed in value
             // as indicated by the box being NULL
@@ -7111,7 +7128,7 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
         if (it == ctx.phic_slots.end()) {
             it = ctx.phic_slots.emplace(ssaidx_0based, jl_varinfo_t(ctx.builder.getContext())).first;
         }
-        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"));
+        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"), /*is_phic*/true);
         // `emit_varinfo` copied the contents somewhere rooted independently of the
         // slot, and this is the only read of it, so the slot is now dead (#52533).
         emit_phic_slot_clear(ctx, it->second, /*dead*/true);
@@ -7134,6 +7151,15 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }
 
+// The tindex for storing a union to a place without a box. There, 0 is not valid, but `tindex` is 0
+// if the value is undefined (or has a type that is not in the union, and so is never read). Such a
+// value may still be copied or boxed, so it needs any inbounds tindex.
+static Value *inbounds_tindex(jl_codectx_t &ctx, Value *tindex)
+{
+    return ctx.builder.CreateSelect(ctx.builder.CreateIsNull(tindex),
+            ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x01), tindex);
+}
+
 static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, const jl_cgval_t &rhs, jl_value_t *l=NULL, bool allow_mismatch=false) JL_CANSAFEPOINT
 {
     if (!vi.used || vi.value.typ == jl_bottom_type)
@@ -7153,7 +7179,10 @@ static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, const jl_cg
         rval_info = convert_julia_type_to_union(ctx, rval_info, slot_type, allow_mismatch);
         if (rval_info.typ == jl_bottom_type)
             return;
-        ctx.builder.CreateStore(rval_info.TIndex, vi.pTIndex, vi.isVolatile);
+        Value *tindex = rval_info.TIndex;
+        if (allow_mismatch && !vi.boxroot)
+            tindex = inbounds_tindex(ctx, tindex);
+        ctx.builder.CreateStore(tindex, vi.pTIndex, vi.isVolatile);
     }
 
     // store boxed variables
@@ -7530,7 +7559,7 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
         F = Function::Create(get_func_sig(ctx.builder.getContext()),
                              Function::ExternalLinkage,
                              proto_oc, jl_Module);
-        jl_init_function(F, ctx.emission_context);
+        jl_init_jlfunc(F, ctx.emission_context);
         jl_name_jlfunc_args(ctx.emission_context, F);
         F->setAttributes(AttributeList::get(ctx.builder.getContext(), {get_func_attrs(ctx.builder.getContext()), F->getAttributes()}));
     }
@@ -8144,7 +8173,7 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
     Function *f = Function::Create(ctx.types().T_jlfunc,
             GlobalVariable::InternalLinkage,
             name, out.get_module());
-    jl_init_function(f, out);
+    jl_init_jlfunc(f, out);
     jl_name_jlfunc_args(out, f);
     //f->setAlwaysInline();
     ctx.f = f; // for jl_Module
@@ -8384,7 +8413,7 @@ Function *emit_specsig_to_fptr1(jl_codegen_output_t &out, jl_code_instance_t *ci
 static void emit_fptr1_wrapper(Module *M, StringRef gf_thunk_name, Value *target, jl_value_t *rettype_const, jl_value_t *declrt, jl_value_t *jlrettype, jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, gf_thunk_name, M);
-    jl_init_function(w, out);
+    jl_init_jlfunc(w, out);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
     w->addFnAttr(Attribute::NoInline);
@@ -8630,7 +8659,7 @@ static Function *gen_cfun_wrapper(
         SmallVector<AttributeSet, 0> paramattrs;
         for (size_t i = 0; i < sig.fargt_sig.size(); i++)
             paramattrs.push_back(attributes.getParamAttrs(i));
-        paramattrs.insert(paramattrs.begin() + sig.sret, Attributes(M->getContext(), {Attribute::Nest}));
+        paramattrs.insert(paramattrs.begin() + sig.sret, Attributes(M->getContext(), {Attribute::Nest, Attribute::NoUndef}));
         attributes = AttributeList::get(M->getContext(), attributes.getFnAttrs(), attributes.getRetAttrs(), paramattrs);
         functype = FunctionType::get(sig.sret ? getVoidTy(M->getContext()) : sig.prt, fargt_sig, /*isVa*/false);
     }
@@ -9134,7 +9163,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
 {
     ++GeneratedInvokeWrappers;
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
-    jl_init_function(w, out);
+    jl_init_jlfunc(w, out);
     jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
@@ -9570,6 +9599,8 @@ static jl_llvm_functions_t
     // First go through and collect all branch targets, so we know where to
     // split basic blocks.
     std::set<int> branch_targets; // 1-indexed, sorted
+    // 1-indexed, with only phi nodes and deleted statements (`nothing`) from here to `i`
+    size_t phis_start = 1;
     for (size_t i = 0; i < stmtslen; ++i) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
         if (jl_is_gotoifnot(stmt)) {
@@ -9601,13 +9632,17 @@ static jl_llvm_functions_t
                 branch_targets.insert(i + 2);
         }
         else if (jl_is_phinode(stmt)) {
+            // An edge names the last statement of its block. If that block falls through,
+            // nothing else shows where the block of the phi node starts.
             jl_array_t *edges = (jl_array_t*)jl_fieldref_noalloc(stmt, 0);
             for (size_t j = 0; j < jl_array_nrows(edges); ++j) {
                 size_t edge = jl_array_data(edges, int32_t)[j];
-                if (edge == i)
-                    branch_targets.insert(i + 1);
+                if (phis_start <= edge + 1 && edge <= i)
+                    branch_targets.insert(edge + 1);
             }
         }
+        if (stmt != jl_nothing && !jl_is_phinode(stmt))
+            phis_start = i + 2;
     }
 
     // step 2. process var-info lists to see what vars need boxing
@@ -9781,7 +9816,7 @@ static jl_llvm_functions_t
         f = Function::Create(
             needsparams ? ctx.types().T_jlfuncparams : ctx.types().T_jlfunc,
             GlobalVariable::ExternalLinkage, specptr_name, M);
-        jl_init_function(f, ctx.emission_context);
+        jl_init_jlfunc(f, ctx.emission_context);
         if (needsparams)
             jl_name_jlfuncparams_args(ctx.emission_context, f);
         else
@@ -11103,6 +11138,8 @@ static jl_llvm_functions_t
                     roots[nr]->addIncoming(lroots[nr], ctx.builder.GetInsertBlock());
                 if (VN)
                     VN->addIncoming(V, ctx.builder.GetInsertBlock());
+                else if (RTindex != val.TIndex)
+                    RTindex = inbounds_tindex(ctx, RTindex);
                 TindexN->addIncoming(RTindex, ctx.builder.GetInsertBlock());
             }
             // put the branch back at the end of our current basic block
@@ -11133,15 +11170,10 @@ static jl_llvm_functions_t
                 continue;
             ctx.builder.SetInsertPoint(FromBB->getTerminator());
             // PHI is undef on this branch. But still may need to put a valid pointer in place.
-            Value *RTindex = TindexN ? UndefValue::get(getInt8Ty(ctx.builder.getContext())) : NULL;
-            if (VN) {
-                Value *undef = undef_value_for_type(VN->getType());
-                VN->addIncoming(undef, FromBB);
-                if (TindexN) // let the runtime / optimizer know this is unknown / null, so that it won't try to union_move / copy it later
-                    RTindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0);
-            }
-            if (TindexN)
-                TindexN->addIncoming(RTindex, FromBB);
+            if (VN)
+                VN->addIncoming(undef_value_for_type(VN->getType()), FromBB);
+            if (TindexN) // 0 lets the runtime / optimizer know this is unknown / null, so that it won't try to union_move / copy it later
+                TindexN->addIncoming(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), VN ? 0x00 : 0x01), FromBB);
             if (dest)
                 ctx.builder.CreateLifetimeStart(dest);
             for (size_t nr = 0; nr < roots.size(); nr++)
@@ -11277,10 +11309,10 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     JL_TIMING(CODEGEN, CODEGEN_LLVM);
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
     JL_TRY {
-        ret = emit_function(out, li, src, abi_at, abi_rt, codeinst);
+        jl_llvm_functions_t decls = emit_function(out, li, src, abi_at, abi_rt, codeinst);
         auto stream = *jl_ExecutionEngine->get_dump_emitted_mi_name_stream();
         if (stream) {
-            ios_printf(stream, "%s\t", ret->specptr->getName().str().c_str());
+            ios_printf(stream, "%s\t", decls.specptr->getName().str().c_str());
             // NOTE: We print the Type Tuple without surrounding quotes, because the quotes
             // break CSV parsing if there are any internal quotes in the Type name (e.g. in
             // Symbol("...")). The \t delineator should be enough to ensure whitespace is
@@ -11289,6 +11321,7 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
             jl_static_show(stream, li->specTypes);
             ios_printf(stream, "\n");
         }
+        ret = decls;
     }
     JL_CATCH {
         // Something failed! This is very, very bad.

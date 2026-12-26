@@ -112,6 +112,33 @@ end
     gcuse(a)
 end
 
+# libgit2 reads the whole struct through the pointer that we pass, whatever its `version` is,
+# so ours must have the same size. `git_*_options_init` overwrites the whole struct, so the
+# last byte that ends up the same whatever it was before tells us where the last field ends.
+@testset "Size of $T" for (T, init) in [
+        (LibGit2.ApplyOptions,          cglobal((:git_apply_options_init, libgit2))),
+        (LibGit2.BlameOptions,          cglobal((:git_blame_options_init, libgit2))),
+        (LibGit2.CheckoutOptions,       cglobal((:git_checkout_options_init, libgit2))),
+        (LibGit2.CherrypickOptions,     cglobal((:git_cherrypick_options_init, libgit2))),
+        (LibGit2.CloneOptions,          cglobal((:git_clone_options_init, libgit2))),
+        (LibGit2.DescribeFormatOptions, cglobal((:git_describe_format_options_init, libgit2))),
+        (LibGit2.DescribeOptions,       cglobal((:git_describe_options_init, libgit2))),
+        (LibGit2.DiffOptionsStruct,     cglobal((:git_diff_options_init, libgit2))),
+        (LibGit2.FetchOptions,          cglobal((:git_fetch_options_init, libgit2))),
+        (LibGit2.MergeOptions,          cglobal((:git_merge_options_init, libgit2))),
+        (LibGit2.ProxyOptions,          cglobal((:git_proxy_options_init, libgit2))),
+        (LibGit2.PushOptions,           cglobal((:git_push_options_init, libgit2))),
+        (LibGit2.RebaseOptions,         cglobal((:git_rebase_options_init, libgit2))),
+        (LibGit2.RemoteCallbacks,       cglobal((:git_remote_init_callbacks, libgit2))),
+        (LibGit2.StatusOptions,         cglobal((:git_status_options_init, libgit2)))]
+    a = fill(0x00, 2 * sizeof(T))
+    b = fill(0xff, 2 * sizeof(T))
+    @test ccall(init, Cint, (Ptr{Cvoid}, Cuint), a, 1) == 0
+    @test ccall(init, Cint, (Ptr{Cvoid}, Cuint), b, 1) == 0
+    align = Base.datatype_alignment(T)
+    @test sizeof(T) == cld(findlast(a .== b), align) * align
+end
+
 @testset "Signature" begin
     sig = LibGit2.Signature("AAA", "AAA@BBB.COM", round(time(); digits=0), 0)
     git_sig = convert(LibGit2.GitSignature, sig)
@@ -908,6 +935,9 @@ mktempdir() do dir
                     @test show_strs[4] == "Final commit oid: $commit_oid1"
                     @test show_strs[6] == "Original commit oid: $commit_oid1"
                     @test length(show_strs) == 7
+
+                    blame = LibGit2.GitBlame(repo, test_file; options=LibGit2.BlameOptions(oldest_commit=commit_oid3))
+                    @test [blame[i].boundary for i in 1:LibGit2.counthunks(blame)] == [1, 0]
                 end
             finally
                 close(repo)
@@ -1192,6 +1222,15 @@ mktempdir() do dir
                 end
 
                 @test LibGit2.count(tree1) == LibGit2.count(tree2)
+
+                # a negative return from the callback stops the walk, even after another error
+                @test !haskey(tree, "nonexistent")
+                walked = Tuple{String,String}[]
+                LibGit2.treewalk(tree) do root, entry
+                    push!(walked, (root, LibGit2.filename(entry)))
+                    return -1
+                end
+                @test walked == [("", test_dir)]
             end
         end
 
@@ -1614,6 +1653,9 @@ mktempdir() do dir
                 idx_entry_str = sprint(show, idx_entry)
                 @test idx_entry_str == "IndexEntry($(string(idx_entry.id)))"
                 @test LibGit2.stage(idx_entry) == 0
+                @test idx_entry.id == LibGit2.revparseid(repo, "HEAD:$test_file")
+                @test idx_entry.mode == 0o100644
+                @test unsafe_string(idx_entry.path) == test_file
 
                 i = findall("zzz", idx)
                 @test i === nothing
@@ -1782,6 +1824,41 @@ mktempdir() do dir
             # test rebase abort
             LibGit2.abort(rb)
             @test LibGit2.head_oid(repo) == pre_abort_head
+
+            # rebase a branch that has diverged, so that a commit has to be replayed
+            LibGit2.branch!(repo, "branch/c", string(oldhead))
+            oldhead = add_and_commit_file(repo, "file7", "777\n")
+            newhead = LibGit2.rebase!(repo, "branch/a")
+            @test newhead == LibGit2.head_oid(repo)
+            @test newhead != oldhead
+            @test LibGit2.revparseid(repo, "$newhead^") == pre_abort_head
+            @test isfile(joinpath(test_repo, "file7"))
+        end
+    end
+
+    @testset "status with renamed file" begin
+        LibGit2.with(LibGit2.init(joinpath(dir, "Example.Rename"))) do repo
+            path = LibGit2.path(repo)
+            write(joinpath(path, "old"), join("line $i\n" for i in 1:100))
+            LibGit2.add!(repo, "old")
+            LibGit2.commit(repo, "add old"; author=test_sig, committer=test_sig)
+
+            # stage a rename that also changes 30% of the file
+            rm(joinpath(path, "old"))
+            write(joinpath(path, "new"), join(i <= 30 ? "changed $i\n" : "line $i\n" for i in 1:100))
+            LibGit2.remove!(repo, "old")
+            LibGit2.add!(repo, "new")
+
+            status = LibGit2.GitStatus(repo)
+            @test length(status) == 1
+            @test LibGit2.isset(status[1].status, LibGit2.Consts.STATUS_INDEX_RENAMED)
+
+            if LibGit2.VERSION >= v"1.4.0"
+                status_opts = LibGit2.StatusOptions(rename_threshold=90)
+                status = LibGit2.GitStatus(repo; status_opts)
+                @test Set(status[i].status for i in 1:length(status)) ==
+                    Set([LibGit2.Consts.STATUS_INDEX_NEW, LibGit2.Consts.STATUS_INDEX_DELETED])
+            end
         end
     end
 
@@ -2044,6 +2121,19 @@ mktempdir() do dir
 
                 @test !LibGit2.use_http_path(cfg, github_cred)
                 @test LibGit2.use_http_path(cfg, mygit_cred)
+
+                # The value is a git boolean, so every spelling git accepts works (#65703)
+                for value in ("yes", "on", "1", "True", "TRUE")
+                    LibGit2.set!(cfg, "credential.useHttpPath", value)
+                    @test LibGit2.use_http_path(cfg, mygit_cred)
+                end
+                for value in ("no", "off", "0", "False", "")
+                    LibGit2.set!(cfg, "credential.useHttpPath", value)
+                    @test !LibGit2.use_http_path(cfg, mygit_cred)
+                end
+                # Values git rejects as booleans raise, rather than defaulting
+                LibGit2.set!(cfg, "credential.useHttpPath", "maybe")
+                @test_throws LibGit2.GitError LibGit2.use_http_path(cfg, mygit_cred)
 
                 Base.shred!(github_cred)
                 Base.shred!(mygit_cred)

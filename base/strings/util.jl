@@ -817,8 +817,11 @@ function iterate(itr::PartitionIterator{<:AbstractString}, state = firstindex(it
     return SubString(itr.c, state, r), nextind(itr.c, r)
 end
 
+# Limits beyond Int's range cannot constrain the number of pieces in a string.
+_split_limit(limit::Integer) = Int(clamp(limit, 0, typemax(Int)))
+
 eachsplit(str::T, splitter; limit::Integer=0, keepempty::Bool=true) where {T<:AbstractString} =
-    SplitIterator(str, splitter, limit, keepempty)
+    SplitIterator(str, splitter, _split_limit(limit), keepempty)
 
 eachsplit(str::T, splitter::Union{Tuple{Vararg{AbstractChar}},AbstractVector{<:AbstractChar},Set{<:AbstractChar}};
           limit::Integer=0, keepempty=true) where {T<:AbstractString} =
@@ -882,7 +885,7 @@ eltype(::Type{<:RSplitIterator{<:SubString{T}}}) where T = SubString{T}
 IteratorSize(::Type{<:RSplitIterator}) = SizeUnknown()
 
 eachrsplit(str::T, splitter; limit::Integer=0, keepempty::Bool=true) where {T<:AbstractString} =
-    RSplitIterator(str, splitter, limit, keepempty)
+    RSplitIterator(str, splitter, _split_limit(limit), keepempty)
 
 eachrsplit(str::T, splitter::Union{Tuple{Vararg{AbstractChar}},AbstractVector{<:AbstractChar},Set{<:AbstractChar}};
           limit::Integer=0, keepempty=true) where {T<:AbstractString} =

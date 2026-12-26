@@ -1442,6 +1442,72 @@ function union_phi_inline_roots(x::Bool)
 end
 @test union_phi_inline_roots(true) === ("Q8", 1)
 
+# A union of a type with several references and an abstract type, narrowed so that a subtype
+# of the latter with fewer references is unboxed too, must keep the references of the former
+@noinline pair_or_abstract(c, a, b, v) = c ? (a, b) : v[1]
+@noinline function narrow_union_return(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    return x isa Union{Tuple{String,String},SubString{String}} ? x : nothing
+end
+@noinline function narrow_union_phi(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    y = 0
+    if x isa Union{Tuple{String,String},SubString{String}}
+        y = x
+    end
+    GC.gc(false)
+    return y
+end
+@noinline function narrow_union_ifelse(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    x isa Union{Tuple{String,String},SubString{String}} || return nothing
+    return Core.ifelse(a == "a", x, 1)
+end
+# here the type with more references is not part of the narrower union
+abstract type AbstractNarrowed end
+struct NarrowedBits <: AbstractNarrowed
+    a::Int
+    b::Int
+end
+struct NarrowedRef <: AbstractNarrowed
+    a::String
+    b::UInt8
+end
+@noinline narrow_union_throw(c) = c && error()
+@noinline function narrow_union_phic(c, a, b, v)
+    x = Base.inferencebarrier(NarrowedRef("x", 0x01))::NarrowedRef
+    try
+        x = pair_or_abstract(c, a, b, v)
+        x isa NarrowedBits || return nothing
+        narrow_union_throw(x.a == 1)
+    catch
+    end
+    return x
+end
+# the narrower union is only the type of the `PhiCNode`, whose value the `catch` block returns
+@noinline function narrow_union_catch(c, r, s)
+    x = c ? s : r[]
+    try
+        x isa Union{typeof(s), Pair{String,Int}} || return
+        error()
+    catch
+        return x
+    end
+end
+@testset "narrowing a union with inline roots" begin
+    for f in (narrow_union_return, narrow_union_phi, narrow_union_ifelse)
+        @test f(true, "a", "b", AbstractString[]) === ("a", "b")
+        @test f(false, "a", "b", AbstractString[SubString("abc", 2)]) === SubString("abc", 2)
+    end
+    @test narrow_union_ifelse(true, "b", "a", AbstractString[]) === 1
+    @test narrow_union_phic(true, "a", "b", AbstractNarrowed[]) === nothing
+    @test narrow_union_phic(false, "a", "b", AbstractNarrowed[NarrowedBits(1, 2)]) === NarrowedBits(1, 2)
+    let s = (Ref(1), Ref(2)), r = Ref{Pair}("ok" => 1)
+        @test narrow_union_catch(true, r, s) === s
+        @test narrow_union_catch(false, r, s) === r[]
+    end
+end
+
 # issue #64090
 function filter_singleton_types(t)
     out = Any[]
@@ -1820,4 +1886,48 @@ end
     @test switch_table_tuples(3) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
+end
+
+# MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
+# along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
+# values `noundef` as Clang does.
+struct MSanABIPair
+    a::Cint
+    b::Cdouble
+end
+msan_abi_scalars(x::Int32, y::Float64, p::Ptr{Cvoid}) =
+    ccall(:msan_abi_scalars, Cint, (Cint, Cdouble, Ptr{Cvoid}), x, y, p)
+msan_abi_struct(s::MSanABIPair) = ccall(:msan_abi_struct, MSanABIPair, (MSanABIPair,), s)
+msan_abi_vararg(n::Int32) = ccall(:printf, Cint, (Cstring, Cint...), "%d", n)
+msan_abi_callback(x::Cint, s::MSanABIPair) = x + s.b
+msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair))
+@testset "msan parameter and return value ABI" begin
+    function msan_ir(f, t; sanitize_memory=true, sanitize_memory_origins=false, optimize=false)
+        params = Base.CodegenParams(; sanitize_memory, sanitize_memory_origins, debug_info_level=Cint(0))
+        return sprint(io -> code_llvm(io, f, t; raw=true, dump_module=true, optimize, params, debuginfo=:none))
+    end
+
+    scalars = (Int32, Float64, Ptr{Cvoid})
+    @test occursin(r"call noundef i32 [%@]\"?msan_abi_scalars\"?\(i32 noundef [^,]+, double noundef [^,]+, ptr noundef [^,]+\)",
+                   msan_ir(msan_abi_scalars, scalars))
+    @test !occursin(r"call noundef i32 [%@]\"?msan_abi_scalars", msan_ir(msan_abi_scalars, scalars; sanitize_memory=false))
+    cstring = "i$(Sys.WORD_SIZE)"
+    @test occursin(Regex("call noundef i32 \\($cstring, \\.\\.\\.\\) [^(]+\\($cstring noundef [^,]+, i32 noundef [^,]+\\)"),
+                   msan_ir(msan_abi_vararg, (Int32,)))
+    if Sys.ARCH === :x86_64 && !Sys.iswindows()
+        # Structs may have padding, so they are never `noundef`
+        @test occursin(r"call \{ i64, double \} [%@]\"?msan_abi_struct\"?\(\{ i64, double \} %", msan_ir(msan_abi_struct, (MSanABIPair,)))
+        @test occursin(r"define [^\n]*noundef double @\"?jlcapi_msan_abi_callback[^\n]*\(i32 noundef %0, \{ i64, double \} %1\)",
+                       msan_ir(msan_abi_cfunction, ()))
+    end
+
+    if Sys.islinux() && Sys.ARCH === :x86_64
+        # Origins are only tracked for `sanitize_memory_origins`
+        branch(p::Ptr{Int}) = unsafe_load(p) == 1 ? 1.0 : 2.0
+        ir = msan_ir(branch, (Ptr{Int},); optimize=true)
+        @test occursin("call void @__msan_warning_noreturn", ir)
+        @test !occursin("call void @__msan_warning_with_origin_noreturn", ir)
+        ir = msan_ir(branch, (Ptr{Int},); sanitize_memory_origins=true, optimize=true)
+        @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
+    end
 end

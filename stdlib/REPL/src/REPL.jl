@@ -838,7 +838,7 @@ function run_frontend(repl::BasicREPL, backend::REPLBackendRef)
                 catch e
                     if isa(e,InterruptException)
                         try # raise the debugger if present
-                            ccall(:jl_raise_debugger, Int, ())
+                            ccall(:jl_raise_debugger, Cvoid, ())
                         catch
                         end
                         line = ""

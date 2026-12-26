@@ -7,6 +7,7 @@
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SHA1.h>
+#include <llvm/Support/xxhash.h>
 
 #include <jl_codegen_hash.inc>
 #include "jitlayers.h"
@@ -22,6 +23,9 @@ namespace endian = llvm::support::endian;
 using endianness = llvm::endianness;
 
 static constexpr int OBJCACHE_SCHEMA = 1;
+
+// part of every key, so that builds with another value format can share the database
+static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
 
 // Skip atime refreshes when the existing access time is within this many
 // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
@@ -376,6 +380,7 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
     BW.writeSymtab();
     BW.writeStrtab();
 
+    Hasher.update(OBJCACHE_VALUE_FORMAT);
     Hasher.update(LLVM_VERSION_STRING);
     Hasher.update(JL_CODEGEN_SRC_HASH);
     Hasher.update(jl_gc_image_abi());
@@ -389,7 +394,8 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
 /*
  * The objcache is stored using two LMDB databases.  The "objcache" database
  * contains an entry for every cached object, with the key being an objkey
- * (O\0<hash>) and the value being the object file contents.  The "objmeta"
+ * (O\0<hash>) and the value being the object file contents and their checksum
+ * (LMDB does not notice when a system crash damages a value).  The "objmeta"
  * database contains two entries for every cached object, an objkey with the
  * access time (up-to-date to within OBJCACHE_ATIME_GRANULARITY seconds), and a
  * metakey (M\0<big endian time><hash>) with an empty value.  The purpose of
@@ -399,8 +405,8 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
  * - Retrieve the hashes of the N least recently used cache entries.
  *
  * objcache
- *   ObjKey(Hash1) => <data>
- *   ObjKey(Hash2) => <data>
+ *   ObjKey(Hash1) => <data><checksum>
+ *   ObjKey(Hash2) => <data><checksum>
  *
  * objmeta
  *   MetaKey(ATime2, Hash2)
@@ -444,6 +450,21 @@ static std::pair<int64_t, ObjCache::Hash> fromMetaKey(const char *Key) JL_NOTSAF
     return {Time, Hash};
 }
 
+int ObjCache::lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT
+{
+    auto ObjKey = toObjKey(H);
+    MDB_val Key = mdbVal(ObjKey);
+    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data))
+        return Err;
+    uint64_t Sum;
+    if (Data.mv_size < sizeof Sum)
+        return MDB_NOTFOUND;
+    Data.mv_size -= sizeof Sum;
+    memcpy(&Sum, (const char *)Data.mv_data + Data.mv_size, sizeof Sum);
+    llvm::StringRef Value((const char *)Data.mv_data, Data.mv_size);
+    return llvm::xxh3_64bits(Value) == Sum ? 0 : MDB_NOTFOUND;
+}
+
 std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     auto doCompile = [&]() JL_CANSAFEPOINT_ENTER_LEAVE
@@ -471,15 +492,13 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     uint64_t LookupStart = jl_hrtime();
 
     auto Hash = hashModule(M);
-    auto ObjKey = toObjKey(Hash);
 
     MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)
         return doCompile();
 
     MDB_val Data;
-    MDB_val Key = mdbVal(ObjKey);
-    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data)) {
+    if (int Err = lookup(Txn, Hash, Data)) {
         if (Err != MDB_NOTFOUND) {
             checkMDB(Err);
             return doCompile();
@@ -531,6 +550,7 @@ static ObjCache::Hash hashKVKey(const char *Ns, const uint8_t *Key,
 {
     llvm::SHA1 Hasher;
     Hasher.update(llvm::StringRef("JLKV\0", 5));
+    Hasher.update(OBJCACHE_VALUE_FORMAT);
     uint64_t NsLen = strlen(Ns);
     uint8_t Len[sizeof NsLen];
     endian::write(Len, NsLen, endianness::big);
@@ -549,7 +569,6 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
         return jl_nothing;
 
     auto Hash = hashKVKey(Ns, Key, KeyLen);
-    auto ObjKey = toObjKey(Hash);
 
     jl_array_t *Ret = nullptr;
     {
@@ -558,8 +577,7 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
             return jl_nothing;
 
         MDB_val Data;
-        MDB_val MKey = mdbVal(ObjKey);
-        if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &MKey, &Data)) {
+        if (int Err = lookup(Txn, Hash, Data)) {
             if (Err != MDB_NOTFOUND)
                 checkMDB(Err);
             return jl_nothing;
@@ -744,7 +762,7 @@ void ObjCache::shutdown()
             if (Elapsed < milliseconds(1))
                 std::this_thread::yield();
             else
-                std::this_thread::sleep_for(milliseconds(1));
+                uv_sleep(1);
         }
         if (WriterExited.load(memory_order_acquire)) {
             uv_thread_join(&WriterThread);
@@ -806,14 +824,17 @@ void ObjCache::writerThread()
                 }
                 if (!maybeEvictLRU(Txn, Obj->getBufferSize()))
                     goto abort;
-                MDB_val Data{Obj->getBufferSize(), (void *)Obj->getBufferStart()};
-                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, 0)) {
+                uint64_t Sum = llvm::xxh3_64bits(Obj->getBuffer());
+                MDB_val Data{Obj->getBufferSize() + sizeof Sum, nullptr};
+                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
                     // If this fails because of MDB_MAP_FULL, we can't find
                     // enough contiguous pages in the database.  Skip it.
                     if (Err != MDB_MAP_FULL)
                         checkMDB(Err);
                     goto abort;
                 }
+                memcpy(Data.mv_data, Obj->getBufferStart(), Obj->getBufferSize());
+                memcpy((char *)Data.mv_data + Obj->getBufferSize(), &Sum, sizeof Sum);
                 NWrite.fetch_add(Obj->getBufferSize(), memory_order_relaxed);
                 auto _ = std::move(Obj);
                 if (!updateATime(Txn, H, Tv.tv_sec, true))

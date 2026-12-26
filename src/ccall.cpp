@@ -1270,6 +1270,35 @@ static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, boo
     return mark_julia_type(ctx, result, isboxed, rt);
 }
 
+static bool is_complex_type(jl_value_t *jt) JL_NOTSAFEPOINT
+{
+    if (!jl_is_datatype(jt))
+        return false;
+    jl_typename_t *tn = ((jl_datatype_t*)jt)->name;
+    return tn->module == jl_base_module && !strcmp(jl_symbol_name(tn->name), "Complex");
+}
+
+// Whether clang marks a C parameter or return value of this type `noundef` (see its
+// `DetermineNoUndef`): it does for scalars and vectors of them, but not for structs.
+//
+// MemorySanitizer makes this part of the C ABI. By default (`-fsanitize-memory-param-retval`)
+// code checks a `noundef` value where it passes or returns it, and assumes that a `noundef`
+// value it receives was checked. The shadow of any other value is passed in TLS. If the two
+// sides disagree, the receiver may read a stale shadow and report an initialized value.
+//
+// A `Complex` may stand for a C `_Complex`, which is a scalar, or for a struct such as C++'s
+// `std::complex`. `receives` is whether our side receives the value (it is a parameter of a
+// cfunction or the result of a ccall), for which we then use the convention that can only
+// miss a report.
+static bool is_c_noundef(jl_value_t *jt, Type *t, Type *pat, bool byRef, bool receives, const DataLayout &DL) JL_NOTSAFEPOINT
+{
+    if (byRef || pat->isPointerTy() || jl_is_primitivetype(jt))
+        return true;
+    if (t->isVectorTy())
+        return DL.getTypeSizeInBits(pat).getFixedValue() <= DL.getTypeSizeInBits(t).getFixedValue();
+    return receives && is_complex_type(jt);
+}
+
 class function_sig_t {
 public:
     SmallVector<Type*, 0> fargt; // vector of llvm output types (julia_struct_to_llvm) for arguments
@@ -1306,7 +1335,7 @@ public:
     FunctionType *functype(LLVMContext &ctxt) const {
         assert(err_msg.empty());
         if (nreqargs > 0)
-            return FunctionType::get(sret ? getVoidTy(ctxt) : prt, ArrayRef<Type*>(fargt_sig).slice(0, nreqargs), true);
+            return FunctionType::get(sret ? getVoidTy(ctxt) : prt, ArrayRef<Type*>(fargt_sig).slice(0, nreqargs + sret), true);
         else
             return FunctionType::get(sret ? getVoidTy(ctxt) : prt, fargt_sig, false);
     }
@@ -1361,6 +1390,7 @@ std::string generate_func_sig() JL_CANSAFEPOINT
         }
     }
 
+    const bool msan_abi = !llvmcall && ctx->params->sanitize_memory;
     for (size_t i = 0; i < nccallargs; ++i) {
         AttrBuilder ab(LLVMCtx);
         jl_value_t *tti = jl_svecref(at, i);
@@ -1438,6 +1468,9 @@ std::string generate_func_sig() JL_CANSAFEPOINT
                 ab.addAttribute(int_ext_attr(tti, ctx->TargetTriple));
         }
 
+        if (msan_abi && is_c_noundef(tti, t, pat, byRef, /*receives*/cfunction, ctx->DL))
+            ab.addAttribute(Attribute::NoUndef);
+
         byRefList.push_back(byRef);
         fargt.push_back(t);
         fargt_isboxed.push_back(isboxed);
@@ -1454,6 +1487,9 @@ std::string generate_func_sig() JL_CANSAFEPOINT
              abi->callee_extends_return(jl_datatype_nbits((jl_datatype_t*)rt), ctx->TargetTriple)) {
         RetAttrs = RetAttrs.addAttribute(LLVMCtx, int_ext_attr(rt, ctx->TargetTriple));
     }
+    if (msan_abi && !sret && !prt->isVoidTy() &&
+        is_c_noundef(rt, lrt, prt, /*byRef*/false, /*receives*/!cfunction, ctx->DL))
+        RetAttrs = RetAttrs.addAttribute(LLVMCtx, Attribute::NoUndef);
     if (rt == jl_bottom_type)
         FnAttrs = FnAttrs.addAttribute(LLVMCtx, Attribute::NoReturn);
 

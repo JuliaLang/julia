@@ -1607,7 +1607,10 @@ end
         tw, srcw = cancellable(() -> write(p, big))
         @test timedwait(() -> parked_on(tw, p.in), 10.0) == :ok
         ts, srcs = cancellable(() -> closewrite(p.in))
-        @test timedwait(() -> parked_on(ts, p.in), 5.0) == :ok
+        # (on Windows it waits for the pipe to close instead of on a request)
+        @test timedwait(() -> !iswritable(p.in), 5.0) == :ok
+        spin()
+        @test !istaskdone(ts)
         cancel!(srcs)
         expect_cancelled(ts)
         cancel!(srcw)

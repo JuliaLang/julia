@@ -762,7 +762,7 @@ function _print_ir_new_node(io::IO, node, code, sptypes::Vector{VarState}, used:
         # Try to be robust against errors
         printstyled(io, "::#UNDEF", color=:red)
     else
-        line_info_postprinter(io; type = new_node_type, used = node_idx in used, show_type, idx = node_idx)
+        line_info_postprinter(io; type = new_node_type, used = node_idx::Int in used, show_type, idx = node_idx)
     end
     println(io)
     return nothing

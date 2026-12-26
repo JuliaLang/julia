@@ -357,6 +357,16 @@ static int is_cache_leaf(jl_value_t *ty, int tparam)
     return (jl_is_concrete_type(ty) && (tparam || !jl_is_kind(ty)));
 }
 
+// The key to split the bucket of the leaf type `ty` (named `name`) by: its own type,
+// unless `name` names only that one type. `Tuple` is the one name whose wrapper is a
+// `DataType` and yet has many leaf types.
+static jl_value_t *leaf_doublesplit(jl_typename_t *name, jl_value_t *ty JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(name->wrapper) && name != jl_tuple_typename)
+        return NULL;
+    return ty;
+}
+
 // A `mtcache` is an insertion-ordered dictionary stored inline in a Memory{Any},
 // so that iteration is deterministic (for repeatable builds) and table scans are
 // a simple linear walk. Slot [0] holds a `smallintset` mapping the hash of each
@@ -1792,13 +1802,13 @@ static void jl_typemap_level_insert_(
             jl_value_t *a0 = jl_some_Type_T(t1);
             if (is_cache_leaf(a0, 1)) {
                 jl_typename_t *name = a0 == jl_bottom_type ? jl_typeofbottom_type->name : ((jl_datatype_t*)a0)->name;
-                jl_typemap_memory_insert_(map, &cache->targ, (jl_value_t*)name, newrec, (jl_value_t*)cache, 1, offs, jl_is_datatype(name->wrapper) ? NULL : a0);
+                jl_typemap_memory_insert_(map, &cache->targ, (jl_value_t*)name, newrec, (jl_value_t*)cache, 1, offs, leaf_doublesplit(name, a0));
                 return;
             }
         }
         if (is_cache_leaf(t1, 0)) {
             jl_typename_t *name = t1 == jl_bottom_type ? jl_typeofbottom_type->name : ((jl_datatype_t*)t1)->name;
-            jl_typemap_memory_insert_(map, &cache->arg1, (jl_value_t*)name, newrec, (jl_value_t*)cache, 0, offs, jl_is_datatype(name->wrapper) ? NULL : t1);
+            jl_typemap_memory_insert_(map, &cache->arg1, (jl_value_t*)name, newrec, (jl_value_t*)cache, 0, offs, leaf_doublesplit(name, t1));
             return;
         }
 

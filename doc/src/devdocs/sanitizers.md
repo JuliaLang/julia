@@ -137,6 +137,16 @@ to build `julia-debug` with ASAN.
 For detecting use of uninitialized memory, you can use Clang's [memory sanitizer (MSAN)](https://clang.llvm.org/docs/MemorySanitizer.html)
 by compiling with `SANITIZE_MEMORY=1`.
 
+Set `SANITIZE_MEMORY_ORIGINS=1` instead to also track the origins of uninitialized values, so
+that reports say where a value was allocated and stored. This is slower and uses more memory.
+
+MSAN needs every library in the process to be instrumented, and instrumented in the same way.
+Julia therefore treats these as two different ABIs, with the platform tags
+`sanitize+memory_retval` and `sanitize+memory_retval_origins`, and only uses artifacts built for
+the one it was built with. Both use clang's default convention for parameters and return values
+(`-fsanitize-memory-param-retval`), including in the code that Julia generates. Artifacts with
+the older tag `sanitize+memory` don't all do so, and are not used.
+
 ## Thread Sanitizer (TSAN)
 
 For debugging data-races and other threading related issues you can use Clang's [thread sanitizer (TSAN)](https://clang.llvm.org/docs/ThreadSanitizer.html)

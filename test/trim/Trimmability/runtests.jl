@@ -7,7 +7,16 @@ outdir = ARGS[1]
     exe_suffix = splitext(Base.julia_exename())[2]
     trimmability_exe = joinpath(outdir, "bin", "trimmability" * exe_suffix)
     # Disable codegen so that any silent fallback to the JIT fails loudly.
-    lines = readlines(addenv(`$trimmability_exe arg1 arg2`, "JULIA_LOAD_CODEGEN_LIB" => "0"))
+    cmd = addenv(`$trimmability_exe arg1 arg2`, "JULIA_LOAD_CODEGEN_LIB" => "0")
+    stderr_buf = IOBuffer()
+    lines = try
+        readlines(pipeline(cmd; stderr=stderr_buf))
+    catch
+        write(stderr, take!(stderr_buf))
+        rethrow()
+    end
+    # release builds can recover from an error during inference, after reporting it
+    @test !occursin("Internal error: during type inference", String(take!(stderr_buf)))
     @test lines[1] == "Hello, world!"
     @test lines[2] == trimmability_exe
     @test lines[3] == "arg1"
@@ -16,7 +25,7 @@ outdir = ARGS[1]
     @test parse(Float64, lines[6]) isa Float64
     @test lines[7] == "Version: 1.1.0"
     @test lines[8] == "# preferences: 0"
-    @test lines[9] == "finalizers: 27 32"
+    @test lines[9] == "finalizers: 91 32"
     @test lines[10] == "collected: 0 kept, 10 dropped"
     @test lines[11] == "got 1:3 vs 1 with 2.5 and sym and c"
     @test lines[12] == "eachindex: 15.0 9.0"
@@ -46,4 +55,8 @@ outdir = ARGS[1]
     @test lines[34] == "lazy_library_ccall: $(VERSION.major) 1"
     @test lines[35] == "symbols: :sym Symbol(\"a b\") :(::)"
     @test lines[36] == "dates: 2026-03-08 2026-03-08T16:00:00.500"
+    @test lines[37] == "gmp: 9089550548388247689321329483805318386103845145761114528861229177897852125190 10 110529 18ee90ff6c373e0ee4e3f0ad2"
+    @test lines[38] == "mpfr: 1.4142135623730951 2.718281828459045 33333333333333333333"
+    @test lines[39] == "regex: 12 beta one,two,three a#b#c# true"
+    @test lines[40] == "sigint: 3"
 end

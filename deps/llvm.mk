@@ -184,10 +184,14 @@ endif
 
 ifeq ($(LLVM_SANITIZE),1)
 ifeq ($(SANITIZE_MEMORY),1)
-LLVM_CFLAGS += -fsanitize=memory -fsanitize-memory-track-origins
-LLVM_LDFLAGS += -fsanitize=memory -fsanitize-memory-track-origins -rpath $(build_shlibdir)
-LLVM_CXXFLAGS += -fsanitize=memory -fsanitize-memory-track-origins
+LLVM_CFLAGS += $(SANITIZE_OPTS)
+LLVM_LDFLAGS += $(SANITIZE_OPTS) -rpath $(build_shlibdir)
+LLVM_CXXFLAGS += $(SANITIZE_OPTS)
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
 LLVM_CMAKE += -DLLVM_USE_SANITIZER="MemoryWithOrigins"
+else
+LLVM_CMAKE += -DLLVM_USE_SANITIZER="Memory"
+endif
 endif
 ifeq ($(SANITIZE_ADDRESS),1)
 LLVM_CFLAGS += -fsanitize=address

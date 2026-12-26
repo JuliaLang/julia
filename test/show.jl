@@ -5,6 +5,9 @@ using Test, LinearAlgebra
 # For curmod_*
 include("testenv.jl")
 
+isdefined(Main, :MSANHelpers) || @eval Main include("testhelpers/MSANHelpers.jl")
+using .Main.MSANHelpers
+
 replstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), MIME("text/plain"), x), x)
 showstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), x), x)
 
@@ -1838,7 +1841,7 @@ end
 function static_shown(x)
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
-    ccall(:jl_static_show, Cvoid, (Ptr{Cvoid}, Any), p.in, x)
+    ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
     @async close(p.in)
     return read(p.out, String)
 end
@@ -1863,6 +1866,19 @@ let m = Memory{StaticShowUInt24}(undef, 1), m17 = Memory{StaticShowUInt17}(undef
     GC.@preserve m17 unsafe_store!(Ptr{UInt32}(pointer(m17)), typemax(UInt32))
     @test occursin("StaticShowUInt17(0x01ffff)", static_shown(m17))
 end
+
+# `Type{Union{}}` is stored inline as `typeof(Union{})`
+struct StaticShowBottom
+    a::Type{Union{}}
+    b::Union{Type{Union{}},Int16}
+end
+@test endswith(static_shown(StaticShowBottom(Union{}, Union{})), "StaticShowBottom(a=Union{}, b=Union{})")
+@test endswith(static_shown(StaticShowBottom(Union{}, Int16(1))), "StaticShowBottom(a=Union{}, b=Int16(1))")
+@test static_shown((Union{}, 1)) == "(Union{}, 1)"
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 2)), "[Union{}, Union{}]")
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 3)), "[Union{}, ...]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Nothing}}(undef, 3), Union{})), "[Union{}, Union{}, Union{}]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Int16}}(undef, 1), Union{})), "[Union{}]")
 
 # PR #22160
 @test static_shown(:aa) == ":aa"
@@ -2785,8 +2801,8 @@ end
     @test replstr(Array{String, 0}(undef)) == "0-dimensional Array{String, 0}:\n$(Base.undef_ref_str)"
 
     # "undef" with isbits type
-    @test startswith(showstr(Array{Int32, 0}(undef)), "fill(")
-    @test startswith(replstr(Array{Int32, 0}(undef)), "0-dimensional Array{Int32, 0}:\n")
+    @test startswith(showstr(msan_unpoison(Array{Int32, 0}(undef))), "fill(")
+    @test startswith(replstr(msan_unpoison(Array{Int32, 0}(undef))), "0-dimensional Array{Int32, 0}:\n")
 end
 
 # issue #31402, Print Symbol("true") as Symbol("true") instead of :true

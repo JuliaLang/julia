@@ -44,7 +44,7 @@ struct JuliaRuntimeLibrary
 end
 
 """
-    Compiler.ForeignCallInfo(kind, pointer, symbol, library)
+    Compiler.ForeignCallInfo(kind, pointer, symbol, library, in_callback = false)
 
 What is known at build time about the symbol of a foreign call(s) matching a given ID,
 before any override / redirect by a [`Compiler.LinkPolicy`](@ref).
@@ -56,17 +56,23 @@ before any override / redirect by a [`Compiler.LinkPolicy`](@ref).
   the global the library is read from at runtime; a [`Compiler.JuliaRuntimeLibrary`](@ref)
   for foreign symbol targets with no explicit library; or `nothing` if there is no
   library (an `llvmcall` or a function pointer) or the calls with the ID disagree
+- `in_callback`: true if the calls with the ID are only in the code that `--trim` compiled for
+  the on-load callbacks of `LazyLibrary`s (which run only if their library is loaded)
 """
 struct ForeignCallInfo
     kind::Symbol
     pointer::Bool
     symbol::Union{Symbol,Nothing}
     library::Union{Const,GlobalRef,JuliaRuntimeLibrary,Nothing}
+    in_callback::Bool
 end
+ForeignCallInfo(kind::Symbol, pointer::Bool, symbol, library) =
+    ForeignCallInfo(kind, pointer, symbol, library, false)
 
 merge(old::ForeignCallInfo, new::ForeignCallInfo) =
     ForeignCallInfo(old.kind, old.pointer, old.symbol === new.symbol ? old.symbol : nothing,
-                    old.library === new.library ? old.library : nothing)
+                    old.library === new.library ? old.library : nothing,
+                    old.in_callback && new.in_callback)
 
 """
     Compiler.foreign_calls(code::ImageCode) -> IdDict{Compiler.ForeignCallID,Compiler.ForeignCallInfo}
@@ -79,13 +85,14 @@ function foreign_calls(code)
     codeinfos = code.codeinfos
     for i = 1:length(codeinfos)
         codeinfos[i] isa CodeInstance || continue # a CodeInfo, or an svec for a ccallable
+        in_callback = codeinfos[i] in code.on_load_callback_cis
         src = codeinfos[i + 1]::CodeInfo
         for x in src.code
             kind = foreign_call_kind(x)
             kind === nothing && continue
             id = foreign_call_id(x)
             id === nothing && continue
-            info = foreign_call_info(src, x::Expr)
+            info = foreign_call_info(src, x::Expr, in_callback)
             prev = get(calls, id, nothing)
             calls[id] = prev === nothing ? info : merge(prev, info)
         end
@@ -94,11 +101,11 @@ function foreign_calls(code)
 end
 
 # The ForeignCallInfo of a statement `x` of `src`
-function foreign_call_info(src::CodeInfo, x::Expr)
+function foreign_call_info(src::CodeInfo, x::Expr, in_callback::Bool)
     (spec, kind) = (x.args[1], foreign_call_kind(x))
     if !(spec isa Expr && spec.head === :tuple)
         # function pointer ccall / cglobal
-        return ForeignCallInfo(kind, true, nothing, nothing)
+        return ForeignCallInfo(kind, true, nothing, nothing, in_callback)
     end
     name = foreignsymbol_argextype(spec, 1, src)
     symbol = name isa Const && name.val isa Union{Symbol,String} ? Symbol(name.val) : nothing
@@ -106,7 +113,7 @@ function foreign_call_info(src::CodeInfo, x::Expr)
         if symbol !== nothing
             symbol = Symbol(chopprefix(String(symbol), "extern "))
         end
-        return ForeignCallInfo(kind, false, symbol, nothing)
+        return ForeignCallInfo(kind, false, symbol, nothing, in_callback)
     end
     if length(spec.args) == 1 # no explicit library
         library = JuliaRuntimeLibrary(symbol === nothing ? :default :
@@ -121,7 +128,7 @@ function foreign_call_info(src::CodeInfo, x::Expr)
             library = x isa GlobalRef ? x : nothing
         end
     end
-    return ForeignCallInfo(kind, false, symbol, library)
+    return ForeignCallInfo(kind, false, symbol, library, in_callback)
 end
 
 """

@@ -3921,3 +3921,12 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
     @test @elapsed(typeintersect(A, B)) < 10
 end
+
+# `obviously_unequal` looks inside `Type{X}`
+let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
+    @test unequal(Type{Int}, Type{Integer})
+    @test unequal(Type{Int}, Type{Union{}})
+    @test !unequal(Type{Int}, Type{Int})
+    @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
+    @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
+end

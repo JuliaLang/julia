@@ -1,7 +1,7 @@
 # This file is machine-generated - editing it directly is not advised
 
 environment_id = "66bc455b-a42e-4ee7-933e-b71daf3215a2"  # generated
-julia_version = "1.14.0-DEV"
+julia_version = "1.15.0-DEV"
 manifest_format = "2.2"
 project_hash = "4cf4a371f11a32424c6567c8834df6cfd25ae82a"
 
@@ -9,53 +9,89 @@ project_hash = "4cf4a371f11a32424c6567c8834df6cfd25ae82a"
 uuid = "0dad84c5-d112-42e6-8d28-ef12dabb789f"
 version = "1.2.0"
 
-    [deps.ArgTools.syntax]
-    julia_version = "1.3.0"
+    [deps.ArgTools.julia]
+    edition = "1.13"
 
 [[deps.Artifacts]]
 uuid = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
 version = "1.11.0"
 
-    [deps.Artifacts.syntax]
-    julia_version = "1.14.0"
+    [deps.Artifacts.julia]
+    edition = "1.14"
 
 [[deps.Base64]]
 uuid = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
 version = "1.11.0"
 
-    [deps.Base64.syntax]
-    julia_version = "1.14.0"
+    [deps.Base64.julia]
+    edition = "1.14"
 
 [[deps.CompilerSupportLibraries_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae"
-version = "1.5.7+0"
+version = "1.5.8+0"
 
-    [deps.CompilerSupportLibraries_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.CompilerSupportLibraries_jll.julia]
+    edition = "1.13"
+
+[[deps.Crayons]]
+git-tree-sha1 = "54b76cbb40d9a0f5368c880725b2f141da77c94f"
+registries = "General"
+uuid = "a8cc5b0e-0ffa-5ad4-8c14-923d3ee1735f"
+version = "4.2.0"
+
+    [deps.Crayons.julia]
+    edition = "1.13"
+
+[[deps.DataAPI]]
+git-tree-sha1 = "abe83f3a2f1b857aac70ef8b269080af17764bbe"
+registries = "General"
+uuid = "9a962f9c-6df0-11e9-0e5d-c546b8b5ee8a"
+version = "1.16.0"
+
+    [deps.DataAPI.julia]
+    edition = "1.13"
+
+[[deps.DataValueInterfaces]]
+git-tree-sha1 = "bfc1187b79289637fa0ef6d4436ebdfe6905cbd6"
+registries = "General"
+uuid = "e2d170a0-9d28-54be-80f0-106bbe20a464"
+version = "1.0.0"
+
+    [deps.DataValueInterfaces.julia]
+    edition = "1.13"
 
 [[deps.Dates]]
 deps = ["Printf"]
 uuid = "ade2ca70-3891-5945-98fb-dc099432e06a"
 version = "1.11.0"
 
-    [deps.Dates.syntax]
-    julia_version = "1.14.0"
+    [deps.Dates.julia]
+    edition = "1.14"
 
 [[deps.Downloads]]
 deps = ["ArgTools", "FileWatching", "LibCURL", "NetworkOptions"]
 uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.7.0"
 
-    [deps.Downloads.syntax]
-    julia_version = "1.10.0"
+    [deps.Downloads.julia]
+    edition = "1.13"
+
+[[deps.ExprTools]]
+git-tree-sha1 = "d2e49e7efd29719d6f28b891b0e0e159daa9d2b4"
+registries = "General"
+uuid = "e2ba6199-217a-4e67-a87a-7c52f15ade04"
+version = "0.1.11"
+
+    [deps.ExprTools.julia]
+    edition = "1.13"
 
 [[deps.FileWatching]]
 uuid = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 version = "1.11.0"
 
-    [deps.FileWatching.syntax]
-    julia_version = "1.14.0"
+    [deps.FileWatching.julia]
+    edition = "1.14"
 
 [[deps.Glob]]
 git-tree-sha1 = "246c628cec062230b7d183aab88841fa94fcabe9"
@@ -63,8 +99,25 @@ registries = "General"
 uuid = "c27321d9-0574-5035-807b-f59d2c89b15c"
 version = "1.5.0"
 
-    [deps.Glob.syntax]
-    julia_version = "1.0.0"
+    [deps.Glob.julia]
+    edition = "1.13"
+
+[[deps.InteractiveUtils]]
+deps = ["Markdown"]
+uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+version = "1.11.0"
+
+    [deps.InteractiveUtils.julia]
+    edition = "1.14"
+
+[[deps.IteratorInterfaceExtensions]]
+git-tree-sha1 = "a3f24677c21f5bbe9d2a714f95dcd58337fb2856"
+registries = "General"
+uuid = "82899510-4779-5014-852e-03e436cf321d"
+version = "1.0.0"
+
+    [deps.IteratorInterfaceExtensions.julia]
+    edition = "1.13"
 
 [[deps.JLLWrappers]]
 deps = ["Artifacts", "Preferences"]
@@ -73,27 +126,27 @@ registries = "General"
 uuid = "692b3bcd-3c85-4b1f-b108-f13ce0eb3210"
 version = "1.8.0"
 
-    [deps.JLLWrappers.syntax]
-    julia_version = "1.0.0"
+    [deps.JLLWrappers.julia]
+    edition = "1.13"
 
 [[deps.JuliaC]]
 deps = ["LIEF_Patchelf_jll", "LazyArtifacts", "Libdl", "Mmap", "ObjectFile", "PackageCompiler", "Pkg", "Preferences", "RelocatableFolders", "SHA", "StructIO", "TOML"]
-git-tree-sha1 = "40a8b0502082c441613fc798c351217470f5700e"
+git-tree-sha1 = "de7ba0f7034efbd6a937cbcb8dcd5f325dfe5c4e"
 repo-rev = "main"
 repo-url = "https://github.com/JuliaLang/JuliaC.jl.git"
 uuid = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
 version = "0.3.14"
 
-    [deps.JuliaC.syntax]
-    julia_version = "1.10.0"
+    [deps.JuliaC.julia]
+    edition = "1.13"
 
 [[deps.JuliaSyntaxHighlighting]]
 deps = ["StyledStrings"]
 uuid = "ac6e5ff7-fb65-4e79-a425-ec3bc9c03011"
 version = "1.13.0"
 
-    [deps.JuliaSyntaxHighlighting.syntax]
-    julia_version = "1.12.0"
+    [deps.JuliaSyntaxHighlighting.julia]
+    edition = "1.13"
 
 [[deps.LIEF_Patchelf_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl"]
@@ -102,100 +155,109 @@ registries = "General"
 uuid = "d7f80cea-2d23-50ed-9ab7-0409554cddf2"
 version = "1.0.0+1"
 
-    [deps.LIEF_Patchelf_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.LIEF_Patchelf_jll.julia]
+    edition = "1.13"
+
+[[deps.LaTeXStrings]]
+git-tree-sha1 = "f88f3ccef05a6a72a0cf0ed417c8fd68530f4ab2"
+registries = "General"
+uuid = "b964fa9f-0449-5b57-a5c2-d3ea65f4040f"
+version = "1.4.1"
+
+    [deps.LaTeXStrings.julia]
+    edition = "1.13"
 
 [[deps.LazyArtifacts]]
 deps = ["Artifacts", "Pkg"]
 uuid = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
 version = "1.11.0"
 
-    [deps.LazyArtifacts.syntax]
-    julia_version = "1.11.0"
+    [deps.LazyArtifacts.julia]
+    edition = "1.13"
 
 [[deps.LibCURL]]
 deps = ["LibCURL_jll", "MozillaCACerts_jll"]
 uuid = "b27032c2-a3e7-50c8-80cd-2d36dbcbfd21"
 version = "1.0.0"
 
-    [deps.LibCURL.syntax]
-    julia_version = "1.3.0"
+    [deps.LibCURL.julia]
+    edition = "1.13"
 
 [[deps.LibCURL_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "LibSSH2_jll", "Libdl", "OpenSSL_jll", "Zlib_jll", "Zstd_jll", "nghttp2_jll"]
 uuid = "deac9b47-8bc7-5906-a0fe-35ac56dc84c0"
 version = "8.23.0+0"
 
-    [deps.LibCURL_jll.syntax]
-    julia_version = "1.11.0"
+    [deps.LibCURL_jll.julia]
+    edition = "1.13"
 
 [[deps.LibGit2]]
 deps = ["LibGit2_jll", "NetworkOptions", "Printf"]
 uuid = "76f85450-5226-5b5a-8eaa-529ad045b433"
 version = "1.11.0"
 
-    [deps.LibGit2.syntax]
-    julia_version = "1.14.0"
+    [deps.LibGit2.julia]
+    edition = "1.14"
 
 [[deps.LibGit2_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "LibSSH2_jll", "Libdl", "OpenSSL_jll", "PCRE2_jll", "Zlib_jll"]
 uuid = "e37daf67-58a4-590a-8e99-b0245dd2ffc5"
 version = "1.9.7+0"
 
-    [deps.LibGit2_jll.syntax]
-    julia_version = "1.9.0"
+    [deps.LibGit2_jll.julia]
+    edition = "1.13"
 
 [[deps.LibSSH2_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "Libdl", "OpenSSL_jll", "Zlib_jll"]
 uuid = "29816b5a-b9ab-546f-933c-edad1886dfa8"
 version = "1.11.104+0"
 
-    [deps.LibSSH2_jll.syntax]
-    julia_version = "1.8.0"
+    [deps.LibSSH2_jll.julia]
+    edition = "1.13"
 
 [[deps.Libdl]]
 uuid = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 version = "1.11.0"
 
-    [deps.Libdl.syntax]
-    julia_version = "1.14.0"
+    [deps.Libdl.julia]
+    edition = "1.14"
 
 [[deps.Logging]]
 uuid = "56ddb016-857b-54e1-b83d-db4d58db5568"
 version = "1.11.0"
 
-    [deps.Logging.syntax]
-    julia_version = "1.14.0"
+    [deps.Logging.julia]
+    edition = "1.14"
 
 [[deps.Markdown]]
 deps = ["Base64", "JuliaSyntaxHighlighting", "StyledStrings"]
 uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
 version = "1.11.0"
 
-    [deps.Markdown.syntax]
-    julia_version = "1.14.0"
+    [deps.Markdown.julia]
+    edition = "1.14"
 
 [[deps.Mmap]]
 deps = ["Serialization"]
 uuid = "a63ad114-7e13-5084-954f-fe012c677804"
 version = "1.11.0"
 
-    [deps.Mmap.syntax]
-    julia_version = "1.14.0"
+    [deps.Mmap.julia]
+    edition = "1.14"
 
 [[deps.MozillaCACerts_jll]]
 uuid = "14a3606d-f60d-562e-9121-12d972cd8159"
-version = "2026.10.20"
+version = "2026.12.3"
 
-    [deps.MozillaCACerts_jll.syntax]
-    julia_version = "1.14.0"
+    [deps.MozillaCACerts_jll.julia]
+    edition = "1.14"
 
 [[deps.NetworkOptions]]
 uuid = "ca575930-c2e3-43a9-ace4-1e988b2c1908"
 version = "1.3.0"
 
-    [deps.NetworkOptions.syntax]
-    julia_version = "1.12.0"
+    [deps.NetworkOptions.julia]
+    edition = "1.13"
 
 [[deps.ObjectFile]]
 deps = ["Reexport", "StructIO"]
@@ -204,48 +266,65 @@ registries = "General"
 uuid = "d8793406-e978-5875-9003-1fc021f44a92"
 version = "0.5.0"
 
-    [deps.ObjectFile.syntax]
-    julia_version = "1.6.0"
+    [deps.ObjectFile.julia]
+    edition = "1.13"
 
 [[deps.OpenSSL_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "458c3c95-2e84-50aa-8efc-19380b2a3a95"
-version = "3.5.9+0"
+version = "3.5.10+0"
 
-    [deps.OpenSSL_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.OpenSSL_jll.julia]
+    edition = "1.13"
+
+[[deps.OrderedCollections]]
+git-tree-sha1 = "b079a6affebde167dad8ffe0d670b53917fbcb68"
+registries = "General"
+uuid = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
+version = "2.0.3"
+
+    [deps.OrderedCollections.julia]
+    edition = "1.13"
 
 [[deps.PCRE2_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "efcefdf7-47ab-520b-bdef-62a2eaa19f15"
 version = "10.49.1+0"
 
-    [deps.PCRE2_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.PCRE2_jll.julia]
+    edition = "1.13"
 
 [[deps.PackageCompiler]]
-deps = ["Artifacts", "Glob", "LazyArtifacts", "Libdl", "Pkg", "Printf", "RelocatableFolders", "TOML", "UUIDs", "p7zip_jll"]
-git-tree-sha1 = "513193b976208b1b646ad4303323153e8bff0997"
+deps = ["Artifacts", "FileWatching", "Glob", "LazyArtifacts", "Libdl", "Pkg", "Printf", "RelocatableFolders", "SHA", "Scratch", "TOML", "TimerOutputs", "UUIDs"]
+git-tree-sha1 = "ef6431402d653ba395528d262384f29c91bcbc37"
 registries = "General"
 uuid = "9b87118b-4619-50d2-8e1e-99f35a4d4d9d"
-version = "2.4.0"
+version = "2.4.6"
 
-    [deps.PackageCompiler.syntax]
-    julia_version = "1.10.0"
+    [deps.PackageCompiler.julia]
+    edition = "1.13"
 
 [[deps.Pkg]]
 deps = ["ArgTools", "Artifacts", "Dates", "Downloads", "FileWatching", "LibGit2", "Libdl", "Logging", "Markdown", "Mmap", "Printf", "Random", "SHA", "Serialization", "TOML", "Tar", "UUIDs", "Zstd_jll", "libpicosat_jll", "p7zip_jll"]
 uuid = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
 version = "1.14.0"
+weakdeps = ["REPL"]
 
     [deps.Pkg.extensions]
     REPLExt = "REPL"
 
-    [deps.Pkg.syntax]
-    julia_version = "1.12.0"
+    [deps.Pkg.julia]
+    edition = "1.13"
 
-    [deps.Pkg.weakdeps]
-    REPL = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
+[[deps.PrecompileTools]]
+deps = ["Preferences"]
+git-tree-sha1 = "1e697ad6f68af89cd3651bbe9b4a7b5d800adf5a"
+registries = "General"
+uuid = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+version = "1.4.0"
+
+    [deps.PrecompileTools.julia]
+    edition = "1.13"
 
 [[deps.Preferences]]
 deps = ["TOML"]
@@ -254,24 +333,52 @@ registries = "General"
 uuid = "21216c6a-2e73-6563-6e65-726566657250"
 version = "1.5.2"
 
-    [deps.Preferences.syntax]
-    julia_version = "1.0.0"
+    [deps.Preferences.julia]
+    edition = "1.13"
+
+[[deps.PrettyTables]]
+deps = ["Crayons", "LaTeXStrings", "Markdown", "PrecompileTools", "Printf", "REPL", "Reexport", "StringManipulation", "StyledStrings", "Tables"]
+git-tree-sha1 = "eeac4c9337f876c3c32b8da732141953567f57c9"
+registries = "General"
+uuid = "08abe8d2-0d0c-5749-adfa-8a2ac140af0d"
+version = "3.5.1"
+
+    [deps.PrettyTables.extensions]
+    PrettyTablesExcelExt = "XLSX"
+    PrettyTablesTypstryExt = "Typstry"
+    PrettyTablesWriteDocxExt = "WriteDocx"
+
+    [deps.PrettyTables.julia]
+    edition = "1.13"
+
+    [deps.PrettyTables.weakdeps]
+    Typstry = "f0ed7684-a786-439e-b1e3-3b82803b501e"
+    WriteDocx = "d049ceea-54ee-41d7-a26f-ba29db3b6599"
+    XLSX = "fdbf4ff8-1666-58a4-91e7-1b58723a45e0"
 
 [[deps.Printf]]
 deps = ["Unicode"]
 uuid = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 version = "1.11.0"
 
-    [deps.Printf.syntax]
-    julia_version = "1.14.0"
+    [deps.Printf.julia]
+    edition = "1.14"
+
+[[deps.REPL]]
+deps = ["Base64", "Dates", "FileWatching", "InteractiveUtils", "JuliaSyntaxHighlighting", "Markdown", "Sockets", "StyledStrings", "Unicode"]
+uuid = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
+version = "1.11.0"
+
+    [deps.REPL.julia]
+    edition = "1.14"
 
 [[deps.Random]]
 deps = ["SHA"]
 uuid = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 version = "1.11.0"
 
-    [deps.Random.syntax]
-    julia_version = "1.14.0"
+    [deps.Random.julia]
+    edition = "1.14"
 
 [[deps.Reexport]]
 git-tree-sha1 = "45e428421666073eab6f2da5c9d310d99bb12f9b"
@@ -279,8 +386,8 @@ registries = "General"
 uuid = "189a3867-3050-52da-a836-e630ba90ab69"
 version = "1.2.2"
 
-    [deps.Reexport.syntax]
-    julia_version = "1.0.0"
+    [deps.Reexport.julia]
+    edition = "1.13"
 
 [[deps.RelocatableFolders]]
 deps = ["SHA", "Scratch"]
@@ -289,15 +396,15 @@ registries = "General"
 uuid = "05181044-ff0b-4ac5-8273-598c1e38db00"
 version = "1.0.1"
 
-    [deps.RelocatableFolders.syntax]
-    julia_version = "1.0.0"
+    [deps.RelocatableFolders.julia]
+    edition = "1.13"
 
 [[deps.SHA]]
 uuid = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 version = "1.13.0"
 
-    [deps.SHA.syntax]
-    julia_version = "1.0.0"
+    [deps.SHA.julia]
+    edition = "1.13"
 
 [[deps.Scratch]]
 deps = ["Dates"]
@@ -306,15 +413,32 @@ registries = "General"
 uuid = "6c6a2e73-6563-6170-7368-637461726353"
 version = "1.3.0"
 
-    [deps.Scratch.syntax]
-    julia_version = "1.9.0"
+    [deps.Scratch.julia]
+    edition = "1.13"
 
 [[deps.Serialization]]
 uuid = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 version = "1.11.0"
 
-    [deps.Serialization.syntax]
-    julia_version = "1.14.0"
+    [deps.Serialization.julia]
+    edition = "1.14"
+
+[[deps.Sockets]]
+uuid = "6462fe0b-24de-5631-8697-dd941f90decc"
+version = "1.11.0"
+
+    [deps.Sockets.julia]
+    edition = "1.14"
+
+[[deps.StringManipulation]]
+deps = ["PrecompileTools", "StyledStrings"]
+git-tree-sha1 = "9e3a02d73a8f0a9be04e677dbef758aab40f8bea"
+registries = "General"
+uuid = "892a3eda-7b42-436c-8928-eab12a02cf0e"
+version = "0.6.1"
+
+    [deps.StringManipulation.julia]
+    edition = "1.13"
 
 [[deps.StructIO]]
 git-tree-sha1 = "c581be48ae1cbf83e899b14c07a807e1787512cc"
@@ -322,86 +446,122 @@ registries = "General"
 uuid = "53d494c1-5632-5724-8f4c-31dff12d585f"
 version = "0.3.1"
 
-    [deps.StructIO.syntax]
-    julia_version = "1.0.0"
+    [deps.StructIO.julia]
+    edition = "1.13"
 
 [[deps.StyledStrings]]
 uuid = "f489334b-da3d-4c2e-b8f0-e476e12c162b"
 version = "1.13.0"
 
-    [deps.StyledStrings.syntax]
-    julia_version = "1.11.0"
+    [deps.StyledStrings.julia]
+    edition = "1.13"
 
 [[deps.TOML]]
 deps = ["Dates"]
 uuid = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 version = "1.0.3"
 
-    [deps.TOML.syntax]
-    julia_version = "1.6.0"
+    [deps.TOML.julia]
+    edition = "1.13"
+
+[[deps.TableTraits]]
+deps = ["IteratorInterfaceExtensions"]
+git-tree-sha1 = "c06b2f539df1c6efa794486abfb6ed2022561a39"
+registries = "General"
+uuid = "3783bdb8-4a98-5b6b-af9a-565f29a5fe9c"
+version = "1.0.1"
+
+    [deps.TableTraits.julia]
+    edition = "1.13"
+
+[[deps.Tables]]
+deps = ["DataAPI", "DataValueInterfaces", "IteratorInterfaceExtensions", "OrderedCollections", "TableTraits"]
+git-tree-sha1 = "a94d9bdda1b7bed0046cea645639ab3f62196fac"
+registries = "General"
+uuid = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
+version = "1.14.0"
+
+    [deps.Tables.julia]
+    edition = "1.13"
 
 [[deps.Tar]]
 deps = ["ArgTools", "SHA"]
 uuid = "a4e569a6-e804-4fa4-b0f3-eef7a1d5b13e"
 version = "1.10.0"
 
-    [deps.Tar.syntax]
-    julia_version = "1.3.0"
+    [deps.Tar.julia]
+    edition = "1.13"
+
+[[deps.TimerOutputs]]
+deps = ["ExprTools", "PrettyTables", "Printf", "Tables"]
+git-tree-sha1 = "30350f9ca2e26d58ed7abab3461494d42e0c223e"
+registries = "General"
+uuid = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
+version = "1.2.3"
+
+    [deps.TimerOutputs.extensions]
+    FlameGraphsExt = "FlameGraphs"
+
+    [deps.TimerOutputs.julia]
+    edition = "1.13"
+
+    [deps.TimerOutputs.weakdeps]
+    FlameGraphs = "08572546-2f56-4bcf-ba4e-bab62c3a3f89"
 
 [[deps.UUIDs]]
 deps = ["Random", "SHA"]
 uuid = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 version = "1.11.0"
 
-    [deps.UUIDs.syntax]
-    julia_version = "1.14.0"
+    [deps.UUIDs.julia]
+    edition = "1.14"
 
 [[deps.Unicode]]
 uuid = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
 version = "1.11.0"
 
-    [deps.Unicode.syntax]
-    julia_version = "1.14.0"
+    [deps.Unicode.julia]
+    edition = "1.14"
 
 [[deps.Zlib_jll]]
 deps = ["Libdl"]
 uuid = "83775a58-1f1d-513f-b197-d71354ab007a"
-version = "1.3.2+0"
+version = "1.4.2"
 
-    [deps.Zlib_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.Zlib_jll.julia]
+    edition = "1.13"
 
 [[deps.Zstd_jll]]
 deps = ["CompilerSupportLibraries_jll", "Libdl"]
 uuid = "3161d3a3-bdf6-5164-811a-617609db77b4"
-version = "1.5.7+1"
+version = "1.6.0+1"
 
-    [deps.Zstd_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.Zstd_jll.julia]
+    edition = "1.13"
 
 [[deps.libpicosat_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "6b231c3b-13f8-5ced-86ae-8860c7f75d86"
 version = "965.0.3+0"
 
-    [deps.libpicosat_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.libpicosat_jll.julia]
+    edition = "1.13"
 
 [[deps.nghttp2_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "Libdl"]
 uuid = "8e850ede-7688-5339-a07c-302acd2aaf8d"
 version = "1.71.0+0"
 
-    [deps.nghttp2_jll.syntax]
-    julia_version = "1.11.0"
+    [deps.nghttp2_jll.julia]
+    edition = "1.13"
 
 [[deps.p7zip_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "Libdl"]
 uuid = "3f19e933-33d8-53b3-aaab-bd5110c3b7a0"
-version = "17.8.5+0"
+version = "17.8.6+0"
 
-    [deps.p7zip_jll.syntax]
-    julia_version = "1.6.0"
+    [deps.p7zip_jll.julia]
+    edition = "1.13"
 
 [registries.General]
 url = "https://github.com/JuliaRegistries/General.git"

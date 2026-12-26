@@ -129,6 +129,57 @@ void JITDebugInfoRegistry::add_image_info(image_info_t info) {
 }
 
 
+// Sort the function pointers of an image in place, so that they can be binary searched.
+static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSAFEPOINT
+{
+    jl_image_fptrs_t &fptrs = image.fptrs;
+    size_t n = image.fvars_n;
+    std::vector<std::pair<void *, uint32_t>> sorted(n);
+    for (size_t i = 0; i < n; i++)
+        sorted[i] = {fptrs.ptrs[i], (uint32_t)i};
+    llvm::sort(sorted);
+    std::vector<jl_code_instance_t *> cinsts(image.fvars_cinst, image.fvars_cinst + n);
+    std::vector<uint32_t> new_idxs(n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t old_idx = sorted[i].second;
+        fptrs.ptrs[i] = sorted[i].first;
+        image.fvars_cinst[i] = cinsts[old_idx];
+        new_idxs[old_idx] = i;
+    }
+    sorted.clear();
+    for (size_t i = 0; i < fptrs.nclones; i++) {
+        uint32_t idx = fptrs.clone_idxs[i] & jl_sysimg_val_mask;
+        if (idx < n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
+            sorted.push_back({fptrs.clone_ptrs[i], new_idxs[idx]});
+    }
+    llvm::sort(sorted);
+    fptrs.nclones = sorted.size();
+    for (size_t i = 0; i < sorted.size(); i++) {
+        fptrs.clone_ptrs[i] = sorted[i].first;
+        fptrs.clone_idxs[i] = sorted[i].second;
+    }
+    image.sorted = true;
+}
+
+jl_code_instance_t *JITDebugInfoRegistry::lookup_image_cinst(uint64_t base, void *fptr) {
+    auto infos = *this->image_info;
+    auto it = infos->find(base);
+    if (it == infos->end())
+        return nullptr;
+    image_info_t &image = it->second;
+    if (!image.sorted)
+        sort_image_fptrs(image);
+    void **end = image.fptrs.ptrs + image.fvars_n;
+    void **ptr = std::lower_bound(image.fptrs.ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[ptr - image.fptrs.ptrs];
+    end = image.fptrs.clone_ptrs + image.fptrs.nclones;
+    ptr = std::lower_bound(image.fptrs.clone_ptrs, end, fptr);
+    if (ptr != end && *ptr == fptr)
+        return image.fvars_cinst[image.fptrs.clone_idxs[ptr - image.fptrs.clone_ptrs]];
+    return nullptr;
+}
+
 bool JITDebugInfoRegistry::get_image_info(uint64_t base, JITDebugInfoRegistry::image_info_t *info) const {
     auto infos = *this->image_info;
     auto it = infos->find(base);
@@ -385,6 +436,8 @@ void JITDebugInfoRegistry::registerJITObject(
         uint64_t SectionAddr = Section->getAddress();
         StringRef secName = cantFail(Section->getName());
         uint64_t SectionLoadAddr = getLoadAddress(secName);
+        if (SectionLoadAddr == 0)
+            continue; // the linker dropped it, for example because nothing uses it
         Addr += SectionLoadAddr - SectionAddr;
         StringRef sName = cantFail(sym_iter.getName());
         uint64_t SectionSize = Section->getSize();
@@ -775,8 +828,15 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
     bool needs_name = name && (!*name || untrusted_dladdr);
     // Try platform specific methods first since they are usually faster
     if (needs_saddr) {
-#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
+#if (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && defined(JL_USE_FRAMEHOP)
+        uint64_t start;
+        if (fh_find_function_start((uint64_t)pointer, &start)) {
+            *saddr = (void*)start;
+            needs_saddr = false;
+        }
+#elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
         unw_proc_info_t pip;
+        msan_unpoison(&pip, sizeof(pip)); // libunwind is not instrumented
         // Seems that libunwind may return NULL IP depending on what info it finds...
         if (unw_get_proc_info_by_ip(unw_local_addr_space, pointer,
                                     &pip, NULL) == 0 && pip.start_ip) {
@@ -1126,6 +1186,9 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
     if (pointer == ~(size_t)0) {
         return false;
     }
+    if (jl_macho_dladdr((void*)pointer, &dlinfo))
+        dladdr_success = 1;
+    else
 #endif
     dladdr_success = dladdr((void*)pointer, &dlinfo) != 0;
 #endif
@@ -1204,26 +1267,8 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
         return 1;
     }
     frame0->fromC = !isImage;
-    {
-        JITDebugInfoRegistry::image_info_t image;
-        bool inimage = getJITDebugRegistry().get_image_info(fbase, &image);
-        if (isImage && saddr && inimage) {
-            for (size_t i = 0; i < image.fptrs.nclones; i++) {
-                if (saddr == image.fptrs.clone_ptrs[i]) {
-                    uint32_t idx = image.fptrs.clone_idxs[i] & jl_sysimg_val_mask;
-                    if (idx < image.fvars_n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
-                        frame0->ci = image.fvars_cinst[idx];
-                    break;
-                }
-            }
-            for (size_t i = 0; i < image.fvars_n; i++) {
-                if (saddr == image.fptrs.ptrs[i]) {
-                    frame0->ci = image.fvars_cinst[i];
-                    break;
-                }
-            }
-        }
-    }
+    if (isImage && saddr)
+        frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
     return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
 }
 

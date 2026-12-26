@@ -18,6 +18,13 @@ Compiler.may_optimize(::AbsIntOnlyInterp2) = false
 Compiler.transform_result_for_cache(::AbsIntOnlyInterp2, ::Compiler.InferenceResult, edges::Core.SimpleVector) = nothing
 @test Base.infer_return_type(Base.init_stdio, (Ptr{Cvoid},); interp=AbsIntOnlyInterp2()) >: IO
 
+# interpreter with constant propagation disabled
+@newinterp NoConstPropInterp
+Compiler.InferenceParams(::NoConstPropInterp) = Compiler.InferenceParams(; ipo_constant_propagation=false)
+@noinline noconstprop_callee(x::Int) = x == 1 ? 1 : "one"
+@test Base.infer_return_type(() -> noconstprop_callee(1)) === Int
+@test Base.infer_return_type(() -> noconstprop_callee(1); interp=NoConstPropInterp()) === Union{Int,String}
+
 # concrete evaluation of a call returning a const global mutable object should preserve
 # its `:inaccessiblememonly` taint (JuliaLang/julia#64412)
 # Here `getproperty(Issue64412, :live)` is not foldable in general, but const-prop' refines
@@ -701,6 +708,7 @@ global source_mode_codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,
 Compiler.codegen_cache(::SourceModeWinnerInterp) = source_mode_codegen
 
 source_mode_inadequate_winner(x::Int) = x + 1
+source_mode_inadequate_winner_other(x::Int) = x + 2
 let interp = SourceModeWinnerInterp()
     mi = Base.method_instance(source_mode_inadequate_winner, (Int,))
     inadequate = Core.CodeInstance(mi, Compiler.cache_owner(interp), Int, Any,
@@ -725,6 +733,16 @@ let interp = SourceModeWinnerInterp()
         valid_worlds, Compiler.SOURCE_MODE_ABI) === nothing
     @test Compiler.find_local_cached_ci(interp, mi,
         valid_worlds, Compiler.SOURCE_MODE_ABI) === ci
+    # executable lookups and stores go to the global cache only
+    @test haskey(overlay, mi)
+    @test overlay[mi] === get(overlay, mi, nothing) === inadequate
+    other_mi = Base.method_instance(source_mode_inadequate_winner_other, (Int,))
+    @test !haskey(overlay, other_mi)
+    other = Core.CodeInstance(other_mi, Compiler.cache_owner(interp), Any, Any,
+        nothing, nothing, zero(Int32), UInt(1), typemax(UInt), zero(UInt32),
+        nothing, nothing, Core.svec())
+    overlay[other_mi] = other
+    @test Compiler.code_cache(interp)[other_mi] === other
 
     # JIT compilation uses the local source to compile the ABI-equivalent global
     # winner; the local CI itself remains outside the executable cache.
@@ -843,4 +861,87 @@ let interp = InvokeInterp()
     ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
     @test invoke(deferred_foreign_caller, ci, 1.0, false) == 1.0
     @test invoke(deferred_foreign_caller, ci, 1.0, true) == 2.0
+end
+
+# method lookups should be inferred as documented for `findall`, even if the type of the
+# method table view isn't known and packages have defined many views
+struct ViewInterp{V<:Compiler.MethodTableView} <: Compiler.AbstractInterpreter
+    view::V
+end
+Compiler.method_table(interp::ViewInterp) = interp.view
+for View in (:LookupView1, :LookupView2, :LookupView3)
+    @eval struct $View <: Compiler.MethodTableView end
+    @eval Compiler.findall(@nospecialize(sig::Type), ::$View; limit::Int=-1,
+                           include_ambiguous::Bool=false) = nothing
+end
+let f = Compiler.find_union_split_method_matches
+    body = Base.bodyfunction(only(methods(f)))
+    for (f, types, var) in (
+            (Compiler.find_simple_method_matches, (ViewInterp, Type, Int), :matches),
+            (body, (Nothing, typeof(f), ViewInterp, Vector{Any}, Int), :thismatches))
+        src = only(code_typed(f, types; optimize=false))[1]
+        matches = src.slottypes[findfirst(==(var), src.slotnames)]
+        @test Compiler.widenconst(matches) <: Union{Compiler.MethodLookupResult, Nothing}
+    end
+end
+
+# `get_inference_world` returns a `UInt`; asserting that avoids dynamic dispatch through
+# `WorldRange(::UnitRange)` -> `first(::UnitRange)` -> `convert` when `interp` is abstract
+# and packages have defined additional `AbstractInterpreter`s.
+for Interp in (:WorldAgeInterp1, :WorldAgeInterp2, :WorldAgeInterp3, :WorldAgeInterp4)
+    @eval struct $Interp <: Compiler.AbstractInterpreter
+        world::UInt
+    end
+    @eval Compiler.get_inference_world(interp::$Interp) = interp.world
+    @eval Compiler.cache_owner(::$Interp) = nothing
+end
+let
+    function has_call(src::Core.CodeInfo, target; include_invoke::Bool=false)
+        gr = GlobalRef(Compiler, nameof(target))
+        base_gr = GlobalRef(Base, nameof(target))
+        return any(src.code) do stmt
+            if Meta.isexpr(stmt, :call)
+                return stmt.args[1] === gr || stmt.args[1] === base_gr || stmt.args[1] === target
+            elseif include_invoke && Meta.isexpr(stmt, :invoke)
+                return stmt.args[2] === gr || stmt.args[2] === base_gr || stmt.args[2] === target
+            end
+            return false
+        end
+    end
+    typed = code_typed(Compiler.code_cache, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+        @test !has_call(src, Compiler.InternalCodeCache)
+    end
+    typed = code_typed(Compiler.method_table, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.InternalMethodTable)
+    end
+    typed = code_typed(Compiler.typeinf_ext, (Compiler.AbstractInterpreter, Core.MethodInstance, UInt8))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+    end
+    @test Compiler.WorldRange(UInt(1):UInt(5)) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(1:5) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(5:3) === Compiler.WorldRange(UInt(5), UInt(4))
+    src = only(code_typed(Compiler.WorldRange, (UnitRange,)))[1]
+    @test !has_call(src, first; include_invoke=true)
+    @test !has_call(src, last; include_invoke=true)
+end
+
+# a method of a module with inference disabled is cached without being inferred
+module NoInferModule
+Base.Experimental.@compiler_options infer=false
+f(x::Int) = x + 1
+end
+@newinterp NoInferInterp
+let interp = NoInferInterp()
+    mi = Base.method_instance(NoInferModule.f, (Int,))
+    ci = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_ABI)
+    @test ci.rettype === Any
+    @test ci.max_world == typemax(UInt)
+    @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end

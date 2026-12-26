@@ -111,6 +111,7 @@ end
 
         # clamp should not allocate a BigInt for typemax(Int16)
         let x = big(2) ^ 100
+            clamp(x, Int16) # the first call looks up GMP's functions, which can allocate
             @test (@allocated clamp(x, Int16)) == 0
         end
 
@@ -1358,6 +1359,12 @@ end
     end
     @test tanh(18.0) ≈ tanh(big(18.0)) rtol=eps(Float64)
     @test tanh(8.0) ≈ tanh(big(8.0)) rtol=eps(Float32)
+end
+
+@testset "tanh Float32 monotonicity" begin
+    x, y = -4.99999046f-1, -4.99999017f-1
+    @test tanh(x) <= tanh(y)
+    @test tanh(-y) <= tanh(-x)
 end
 
 @testset "asinh" begin

@@ -258,6 +258,8 @@ const PARTITION_KIND_DECLARED           = 0x8
 const PARTITION_KIND_GUARD              = 0x9
 const PARTITION_KIND_UNDEF_CONST        = 0xa
 const PARTITION_KIND_BACKDATED_CONST    = 0xb
+const PARTITION_KIND_CYCLIC_EXPLICIT    = 0xc
+const PARTITION_KIND_CYCLIC_IMPORTED    = 0xd
 
 const PARTITION_FLAG_EXPORTED     = 0x10
 const PARTITION_FLAG_DEPRECATED   = 0x20
@@ -271,14 +273,19 @@ const PARTITION_MASK_FLAG         = 0x1f0
 const BINDING_FLAG_ANY_IMPLICIT_EDGES = 0x8
 
 const JL_MODULE_USING_REEXPORT = 0x1
+const JL_MODULE_IMPORT_ALLOW_CYCLE = 0x1
 
 is_defined_const_binding(kind::UInt8) = (kind == PARTITION_KIND_CONST || kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_BACKDATED_CONST)
 is_some_const_binding(kind::UInt8) = (is_defined_const_binding(kind) || kind == PARTITION_KIND_UNDEF_CONST)
-is_some_imported(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED)
+is_some_imported(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED || is_some_cyclic_imported(kind))
 is_some_implicit(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED)
+# An explicit import that lookups follow, which excludes cyclic ones
 is_some_explicit_imported(kind::UInt8) = (kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED)
 is_some_binding_imported(kind::UInt8) = is_some_explicit_imported(kind) || kind == PARTITION_KIND_IMPLICIT_GLOBAL
-is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED || kind == PARTITION_KIND_UNDEF_CONST)
+# An explicit import that is undefined because it is part of a cycle of imports
+is_some_cyclic_imported(kind::UInt8) = (kind == PARTITION_KIND_CYCLIC_EXPLICIT || kind == PARTITION_KIND_CYCLIC_IMPORTED)
+# A binding that is known to have no value
+is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED || kind == PARTITION_KIND_UNDEF_CONST || is_some_cyclic_imported(kind))
 # A global variable: accessed through the binding's own value slot (typed, or `Any` if weakly declared).
 is_some_global(kind::UInt8) = (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED)
 
@@ -316,7 +323,10 @@ binding_kind(m::Module, s::Symbol) = binding_kind(lookup_binding_partition(tls_w
 """
     delete_binding(mod::Module, sym::Symbol)
 
-Force the binding `mod.sym` to be undefined again, allowing it be redefined.
+Delete the definition or explicit import of `mod.sym`, allowing it to be redefined.
+Unless a module that `mod` is `using` provides a binding of the same name, this makes
+`mod.sym` undefined.
+
 Note that this operation is very expensive, requiring a full scan of all code in the system,
 as well as potential recompilation of any methods that (may) have used binding
 information.
@@ -1841,8 +1851,9 @@ end
 hasgenerator(m::Method) = isdefined(m, :generator)
 hasgenerator(m::Core.MethodInstance) = hasgenerator(m.def::Method)
 
-function _uncompressed_ir(m::Method)
-    s = m.source
+# The result must not be modified: it can be the method's own source, since the interpreter
+# replaces `m.source` by the uncompressed code (see `jl_code_or_ci_for_interpreter`).
+function _uncompressed_ir(m::Method, @nospecialize(s = m.source))
     if s isa String
         s = ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Ptr{Cvoid}, Any), m, C_NULL, s)
     end
@@ -2138,8 +2149,15 @@ function length(mt::Core.MethodTable)
 end
 isempty(mt::Core.MethodTable) = (mt.defs === nothing)
 
-uncompressed_ir(m::Method) = isdefined(m, :source) ? _uncompressed_ir(m) :
-                             isdefined(m, :generator) ? error("Method is @generated; try `code_lowered` instead.") :
-                             error("Code for this Method is not available.")
+# This is always a new object. The caller may modify it and its statements, but not the
+# constants in them (such as quoted expressions), which the method still uses.
+function uncompressed_ir(m::Method)
+    if isdefined(m, :source)
+        s = m.source
+        return s isa CodeInfo ? copy(s) : _uncompressed_ir(m, s)
+    end
+    isdefined(m, :generator) && error("Method is @generated; try `code_lowered` instead.")
+    error("Code for this Method is not available.")
+end
 
 has_image_globalref(m::Method) = ccall(:jl_ir_flag_has_image_globalref, Bool, (Any,), m.source)

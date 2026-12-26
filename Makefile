@@ -312,6 +312,13 @@ endif
 endif
 endif
 
+# libunwind for LibUnwind_jll, when the runtime does not link it
+ifneq ($(OS),WINNT)
+ifeq ($(LIBUNWIND),)
+JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
+endif
+endif
+
 # the runtime's libraries, listed in Make.inc
 JL_PRIVATE_LIBS-0 += $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-0)
 JL_PRIVATE_LIBS-1 += $(JL_RUNTIME_LIBS-1) $(JL_RUNTIME_CODEGEN_LIBS-1)

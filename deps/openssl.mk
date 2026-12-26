@@ -47,6 +47,11 @@ else
 OPENSSL_TARGET := unknown
 endif
 
+ifeq ($(SANITIZE_MEMORY),1)
+# This disables the assembly, which msan can't track
+OPENSSL_CONFIGURE_FLAGS += enable-msan
+endif
+
 $(SRCCACHE)/openssl-$(OPENSSL_VER).tar.gz: | $(SRCCACHE)
 	$(JLDOWNLOAD) $@ https://www.openssl.org/source/$(notdir $@)
 

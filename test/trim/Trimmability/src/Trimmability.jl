@@ -68,6 +68,8 @@ fin_inline_escaping(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 @noinline fin_call_local(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 @noinline fin_call_escaping(x::Base.RefValue{Int}) = (fin_total[] += x[]; nothing)
 fin_throws_escaping(x::Base.RefValue{Int}) = (push!(fin_log, x[]); nothing)
+# only compiled for its declared (abstract) signature, which the finalizer has to use
+@noinline fin_nospecialize(@nospecialize(x::Base.RefValue)) = (fin_total[] += x[]::Int; nothing)
 
 @noinline function local_finalizers()
     a = Base.RefValue{Int}(1)
@@ -91,6 +93,10 @@ const escapee = Base.RefValue{Any}(nothing)
     finalizer(fin_throws_escaping, t)
     escapee[] = t
     finalize(t)
+    u = Base.RefValue{Int}(64)
+    finalizer(fin_nospecialize, u)
+    escapee[] = u
+    finalize(u)
     escapee[] = nothing
     return nothing
 end
@@ -220,6 +226,38 @@ end
     return s
 end
 
+# `BigInt` uses GMP
+function _test_gmp()
+    x = parse(BigInt, "123456789012345678901234567890")
+    y = div(big(3)^100 + 1, big(7))
+    product = x * y
+    divisor = gcd(x, big(10)^20)
+    power = powermod(x, 65537, big(1000003))
+    hex = string(x; base = 16)
+    println(Core.stdout, "gmp: ", product, " ", divisor, " ", power, " ", hex)
+end
+
+# `BigFloat` uses MPFR
+function _test_mpfr()
+    root = sqrt(big(2.0))
+    e = exp(big(1.0))
+    third = round(BigInt, big(10.0)^20 / 3)
+    println(Core.stdout, "mpfr: ", Float64(root), " ", Float64(e), " ", third)
+end
+
+# `Regex` uses PCRE2
+function _test_regex()
+    m = match(r"(?<num>\d+)-(?<tag>\w+)", "version 12-beta")
+    words = String[]
+    for w in eachmatch(r"[a-z]+", "one two3three")
+        push!(words, w.match)
+    end
+    replaced = replace("a1b22c333", r"\d+" => "#")
+    found = occursin(r"^v\d", "v1.2")
+    print(Core.stdout, "regex: ", m[:num], " ", m[:tag], " ")
+    println(Core.stdout, join(words, ","), " ", replaced, " ", found)
+end
+
 function _test_threads()
     v = zeros(Int, 64)
     Threads.@threads for i in eachindex(v)
@@ -230,6 +268,14 @@ function _test_threads()
         w[i] = i^2
     end
     println(Core.stdout, "threads: ", sum(v), " ", sum(w))
+end
+
+# Test that the functions passed to `disable_sigint` and `reenable_sigint` are specialized on
+@noinline function _test_sigint(x::Int)
+    y = disable_sigint() do
+        reenable_sigint(() -> x + 1)
+    end
+    println(Core.stdout, "sigint: ", y)
 end
 
 function @main(args::Vector{String})::Cint
@@ -291,6 +337,10 @@ function @main(args::Vector{String})::Cint
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))
     _test_dates()
+    _test_gmp()
+    _test_mpfr()
+    _test_regex()
+    _test_sigint(length(args))
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 

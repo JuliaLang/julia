@@ -838,8 +838,22 @@ endif
 ifeq ($(SANITIZE),1)
 SANITIZE_OPTS :=
 SANITIZE_LDFLAGS :=
+# MSAN with and without origin tracking are different ABIs, as every library has to agree on
+# it: `sanitize+memory_retval_origins` and `sanitize+memory_retval` in platform triplets.
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+override SANITIZE_MEMORY := 1
+endif
 ifeq ($(SANITIZE_MEMORY),1)
-SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-track-origins -fno-omit-frame-pointer
+# How parameters and return values pass their shadow is also part of the ABI (the `retval` in
+# the platform tags). This is the default since clang 16, and must match what
+# `addSanitizerPasses` in src/pipeline.cpp does.
+SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-param-retval -fno-omit-frame-pointer
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+SANITIZE_OPTS += -fsanitize-memory-track-origins
+# clang has no macro for this
+JCFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+JCXXFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+endif
 SANITIZE_LDFLAGS += $(SANITIZE_OPTS)
 ifneq ($(findstring $(OS),Linux FreeBSD OpenBSD),)
 SANITIZE_LDFLAGS += -Wl,--warn-unresolved-symbols
@@ -1341,11 +1355,11 @@ ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
 LIBUNWIND:=
+else ifeq ($(USE_FRAMEHOP), 1)
+LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
-ifeq ($(USE_FRAMEHOP), 1)
-# only used to capture registers: framehop unwinds
-else ifneq ($(findstring $(OS),Darwin OpenBSD),)
+ifneq ($(findstring $(OS),Darwin OpenBSD),)
 JCPPFLAGS_COMMON+=-DLLVMLIBUNWIND
 else ifeq ($(USE_SYSTEM_LIBUNWIND), 1)
 # Only for linux and freebsd since we want to use not yet released gnu libunwind features
@@ -1632,7 +1646,7 @@ endif
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
 ifeq ($(FC_VERSION),)
-ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
+ifeq ($(or $(filter 1,$(SANITIZE_MEMORY)),$(filter 11,$(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE))),)
 $(error "Attempting to build OpenBLAS or SuiteSparse without a functioning fortran compiler!")
 endif
 endif
@@ -1771,7 +1785,7 @@ WIN_LD_DLL_ENTRY := _DllMainCRTStartup
 WIN_LD_EXE_ENTRY := _mainCRTStartup
 endif
 WIN_LD_SHARED_FLAGS := -m $(WIN_LD_EMULATION) -shared -Bdynamic -e $(WIN_LD_DLL_ENTRY) --enable-auto-image-base --allow-multiple-definition
-WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console -e $(WIN_LD_EXE_ENTRY)
+WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console --tsaware -e $(WIN_LD_EXE_ENTRY)
 WIN_CRT_LIB := -lmsvcrt-os
 # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
 # libmingw32.a/libmingwex.a; keep the selected CRT last.
@@ -2130,7 +2144,7 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_GMP) += libgmp
 JL_RUNTIME_LIBS-$(USE_SYSTEM_MPFR) += libmpfr
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
-ifneq ($(OS),WINNT)
+ifneq ($(LIBUNWIND),)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
 endif
 # compiler support libraries

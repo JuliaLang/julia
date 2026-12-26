@@ -733,8 +733,8 @@ end
 Matches the [`git_index_time`](https://libgit2.org/libgit2/#HEAD/type/git_index_time) struct.
 """
 struct IndexTime
-    seconds::Int64
-    nanoseconds::Cuint
+    seconds::Int32
+    nanoseconds::UInt32
 end
 
 """
@@ -752,7 +752,7 @@ struct IndexEntry
     mode::UInt32
     uid::UInt32
     gid::UInt32
-    file_size::Int64
+    file_size::UInt32
 
     id::GitHash
 
@@ -781,6 +781,14 @@ The fields represent:
      Only present on libgit2 versions newer than or equal to 0.24.0.
   * `checkout_opts`: checkout options for writing files when initializing the rebase, stepping
     through it, and aborting it. See [`CheckoutOptions`](@ref) for more information.
+  * `commit_create_cb`: optional callback that will be used to create the rebased commits.
+    Only present on libgit2 versions newer than or equal to 1.2.0.
+  * `signing_cb`: optional callback that will be used to sign the rebased commits. Deprecated
+    by libgit2 in favor of `commit_create_cb`. Only present on libgit2 versions newer than or
+    equal to 0.99.0.
+  * `payload`: the payload for the callback functions. Only present on libgit2 versions newer
+    than or equal to 0.99.0. It is used for as long as the rebase is in progress, so the caller
+    has to keep it alive until then.
 """
 @kwdef struct RebaseOptions
     version::Cuint                 = Cuint(1)
@@ -793,6 +801,13 @@ The fields represent:
         merge_opts::MergeOptions   = MergeOptions()
     end
     checkout_opts::CheckoutOptions = CheckoutOptions()
+    @static if LibGit2.VERSION >= v"1.2.0"
+        commit_create_cb::Ptr{Cvoid} = C_NULL
+    end
+    @static if LibGit2.VERSION >= v"0.99.0"
+        signing_cb::Ptr{Cvoid}     = C_NULL
+        payload::Any               = nothing
+    end
 end
 @assert Base.allocatedinline(RebaseOptions)
 
@@ -833,7 +848,7 @@ end
     LibGit2.StatusOptions
 
 Options to control how `git_status_foreach_ext()` will issue callbacks.
-Matches the [`git_status_opt_t`](https://libgit2.org/libgit2/#HEAD/type/git_status_opt_t) struct.
+Matches the [`git_status_options`](https://libgit2.org/libgit2/#HEAD/type/git_status_options) struct.
 
 The fields represent:
   * `version`: version of the struct in use, in case this changes later. For now, always `1`.
@@ -844,6 +859,9 @@ The fields represent:
     will vary depending on the values of `show` and `flags`.
   * The `baseline` is the tree to be used for comparison to the working directory and
     index; defaults to HEAD.
+  * `rename_threshold`: how similar two files must be to consider one a rename of the other,
+    as a percentage. The default is `0`, which selects libgit2's own default of 50. Only
+    present on libgit2 versions newer than or equal to 1.4.0.
 """
 @kwdef struct StatusOptions
     version::Cuint           = Cuint(1)
@@ -855,6 +873,9 @@ The fields represent:
     pathspec::StrArrayStruct = StrArrayStruct()
     @static if LibGit2.VERSION >= v"0.27.0"
         baseline::Ptr{Cvoid} = C_NULL
+    end
+    @static if LibGit2.VERSION >= v"1.4.0"
+        rename_threshold::UInt16 = UInt16(0)
     end
 end
 @assert Base.allocatedinline(StatusOptions)
@@ -1190,8 +1211,8 @@ The fields represent:
     * `orig_committer`: the signature of the committer who introduced this hunk. You will
        need to pass this to `Signature` to access its fields.
     * `summary`: a string summary.
-    * `boundary`: `'1'` if the original commit is a "boundary" commit (for instance, if it's
-       equal to an oldest commit set in `options`).
+    * `boundary`: `1` if the original commit is a "boundary" commit (for instance, if it's
+       equal to an oldest commit set in `options`), `0` otherwise.
 """
 @kwdef struct BlameHunk
     lines_in_hunk::Csize_t                = Csize_t(0)
@@ -1214,7 +1235,7 @@ The fields represent:
     @static if LibGit2.VERSION >= v"1.9.0"
         summary::Cstring                      = Cstring(C_NULL)
     end
-    boundary::Char                        = '\0'
+    boundary::Cchar                       = Cchar(0)
 end
 @assert Base.allocatedinline(BlameHunk)
 

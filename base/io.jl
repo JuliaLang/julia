@@ -140,7 +140,8 @@ julia> bytesavailable(io)
 ```
 """
 function bytesavailable end
-typeof(bytesavailable).name.max_methods = UInt8(1)
+# 2, not 1: a `LibuvStream` of unknown type matches its own method and that of `BufferStream`
+typeof(bytesavailable).name.max_methods = UInt8(2)
 
 """
     readavailable(stream)

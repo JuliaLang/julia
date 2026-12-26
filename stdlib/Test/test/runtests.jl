@@ -1474,6 +1474,12 @@ erronce() = @error "an error" maxlog=1
 
     # Respect `maxlog` (#41625). We check we only find one logging message.
     @test_logs (:error, "an error") (erronce(); erronce())
+    # Non-positive `maxlog` (#65914)
+    for m in (0, -1, typemin(Int))
+        @test_logs for i in 1:3
+            @info "suppressed" maxlog=m
+        end
+    end
 
     # Test `respect_maxlog=false`:
     test_logger = Test.TestLogger(; respect_maxlog=false)
@@ -2659,6 +2665,24 @@ end
         # Should not contain verbose messages
         @test !occursin("Starting testset:", output)
         @test !occursin("Finished testset:", output)
+    end
+end
+
+@testset "non-boolean JULIA_TEST_* environment variables" begin
+    script = """
+        using Test
+        @testset "a" begin
+            @test true
+        end
+        """
+    for var in ("JULIA_TEST_VERBOSE", "JULIA_TEST_FAILFAST", "JULIA_TEST_RECORD_PASSES")
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script`, var => "on")
+        buf = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd), stdout=buf, stderr=buf))
+        @test !success(proc)
+        output = String(take!(buf))
+        @test occursin("Value for environment variable `$var` could not be parsed as Boolean: \"on\"", output)
+        @test !occursin("non-boolean (Nothing)", output)
     end
 end
 

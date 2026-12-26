@@ -991,7 +991,7 @@ JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method
 void jl_method_table_activate(jl_method_t *method) JL_CANSAFEPOINT;
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT;
 jl_method_t *jl_mk_builtin_func(jl_datatype_t *dt, jl_sym_t *name, jl_fptr_args_t fptr) JL_CANSAFEPOINT JL_GC_DISABLED;
-int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
+JL_DLLEXPORT int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
 int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_array_t *jl_find_free_typevars(jl_value_t *v) JL_CANSAFEPOINT;
 int jl_has_fixed_layout(jl_datatype_t *t) JL_CANSAFEPOINT;
@@ -1074,6 +1074,7 @@ jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt) JL_CANSAFEPOINT;
 jl_svec_t *jl_publish_fieldtypes(jl_datatype_t *st JL_PROPAGATES_ROOT, jl_svec_t *types) JL_NOTSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 void jl_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
+void jl_cache_new_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_svec_t *cache_rehash_set(jl_svec_t *a, size_t newsz) JL_CANSAFEPOINT;
 void set_nth_field(jl_datatype_t *st, jl_value_t *v, size_t i, jl_value_t *rhs, int isatomic) JL_NOTSAFEPOINT;
 jl_value_t *swap_nth_field(jl_datatype_t *st, jl_value_t *v, size_t i, jl_value_t *rhs, int isatomic) JL_CANSAFEPOINT;
@@ -1239,10 +1240,15 @@ jl_method_t *jl_make_opaque_closure_method(jl_module_t *module, jl_value_t *name
     int nargs, jl_value_t *functionloc, jl_code_info_t *ci, int isva, int isinferred) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_is_valid_oc_argtype(jl_tupletype_t *argt, jl_method_t *source);
 
-STATIC_INLINE int jl_bkind_is_some_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
-    return kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED;
+STATIC_INLINE int jl_bkind_is_some_cyclic_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
+    return kind == PARTITION_KIND_CYCLIC_EXPLICIT || kind == PARTITION_KIND_CYCLIC_IMPORTED;
 }
 
+STATIC_INLINE int jl_bkind_is_some_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
+    return kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED || jl_bkind_is_some_cyclic_import(kind);
+}
+
+// Whether this is an explicit import that lookups follow, which excludes cyclic ones.
 STATIC_INLINE int jl_bkind_is_some_explicit_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED;
 }
@@ -1250,7 +1256,7 @@ STATIC_INLINE int jl_bkind_is_some_explicit_import(enum jl_partition_kind kind) 
 // Whether the partition's restriction is another `jl_binding_t` that an access must still
 // walk to. Its negation is a leaf partition: one whose restriction is the binding's own value or declared type,
 // so an access needs no further resolution.
-// Equivalently, this is `jl_bkind_is_some_import(kind) && !jl_bkind_is_some_constant(kind)`.
+// Equivalently, this is any `jl_bkind_is_some_import(kind)` other than a constant or a cyclic import.
 STATIC_INLINE int jl_bkind_is_some_binding_import(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_IMPLICIT_GLOBAL || jl_bkind_is_some_explicit_import(kind);
 }
@@ -1261,7 +1267,8 @@ STATIC_INLINE int jl_bkind_is_some_guard(enum jl_partition_kind kind) JL_NOTSAFE
 
 // Whether the partition is a global variable: one accessed through the binding's own value
 // slot (typed for PARTITION_KIND_GLOBAL, `Any` for a weakly-declared one). Every other kind
-// has its value stored on the partition itself (a constant, a guard) or by another binding (an import).
+// has its value stored on the partition itself (a constant), by another binding (an import), or
+// has none (a guard, a cyclic import).
 STATIC_INLINE int jl_bkind_is_some_global(enum jl_partition_kind kind) JL_NOTSAFEPOINT {
     return kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED;
 }
@@ -2069,6 +2076,23 @@ typedef struct {
 extern JL_DLLEXPORT uv_mutex_t jl_dll_notify_lock;
 extern JL_DLLEXPORT uv_mutex_t jl_in_stackwalk;
 JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
+#elif defined(JL_USE_FRAMEHOP)
+#pragma GCC visibility push(default)
+#  include "framehopunwind.h"
+#pragma GCC visibility pop
+#  ifdef _OS_DARWIN_
+#    include <mach/thread_status.h>
+#    ifdef _CPU_AARCH64_
+typedef arm_thread_state64_t bt_context_t;
+#    else
+typedef x86_thread_state64_t bt_context_t;
+#    endif
+#  else
+#    include <ucontext.h>
+typedef ucontext_t bt_context_t;
+#  endif
+typedef fh_cursor bt_cursor_t;
+void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
 #elif !defined(JL_DISABLE_LIBUNWIND)
 // This gives unwind only local unwinding options ==> faster code
 #  define UNW_LOCAL_ONLY
@@ -2076,15 +2100,7 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include <libunwind.h>
 #pragma GCC visibility pop
 typedef unw_context_t bt_context_t;
-#  ifdef JL_USE_FRAMEHOP
-#    pragma GCC visibility push(default)
-#    include "framehopunwind.h"
-#    pragma GCC visibility pop
-void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
-typedef fh_cursor bt_cursor_t;
-#  else
 typedef unw_cursor_t bt_cursor_t;
-#  endif
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
 // Enable our memory manager only for libunwind with our patch or
@@ -2216,6 +2232,17 @@ JL_DLLEXPORT void jl_srand(uint64_t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
+#ifdef _OS_DARWIN_
+#include <dlfcn.h>
+// jl_macho_dlopen takes native RTLD_* flags. Its handles also work with
+// the runtime's library lookup and close functions.
+void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT;
+void *jl_macho_dlsym(void *handle, const char *symbol) JL_NOTSAFEPOINT;
+int jl_macho_dlclose(void *handle) JL_NOTSAFEPOINT;
+int jl_macho_is_handle(void *handle) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_macho_dladdr(const void *addr, Dl_info *info) JL_NOTSAFEPOINT;
+#endif
+
 JL_DLLEXPORT extern void *jl_libjulia_handle;
 JL_DLLEXPORT extern void *jl_libjulia_internal_handle;
 JL_DLLEXPORT extern void *jl_RTLD_DEFAULT_handle;

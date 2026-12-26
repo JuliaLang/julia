@@ -366,6 +366,15 @@ void *native_functions;   // opaque jl_native_code_desc_t blob used for fetching
 static jl_value_t *image_code; // svec(codeinfos, ci_order, ...) collected for the image (see `Compiler.collect_and_infer_code`)
 static jl_image_options_t image_options; // of the image being serialized
 
+// Trimming can remove the methods needed for inference. Leave its entry point unset, so
+// that the runtime falls back to code that was already compiled.
+static jl_value_t *image_special(size_t i) JL_NOTSAFEPOINT
+{
+    if (image_options.trim && jl_image_specials[i] == &jl_typeinf_func)
+        return NULL;
+    return *jl_image_specials[i];
+}
+
 // table of struct field addresses to rewrite during saving
 static htable_t object_replace;
 static htable_t field_replace;
@@ -1205,7 +1214,6 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
                 if (!jl_typetagis(cache, jl_typemap_entry_type) || ((jl_typemap_entry_t*)cache)->sig != jl_tuple_type) { // aka Builtins (maybe sometimes OpaqueClosure too)
                     record_field_change((jl_value_t*)mc, (jl_value_t **)&mc->cache, jl_nothing);
                 }
-                record_field_change((jl_value_t*)mc, (jl_value_t **)&mc->leafcache, jl_an_empty_memory_any);
             }
             // TODO: prune any partitions and partition data that has been deleted in the current world
             //else if (jl_is_binding(v)) {
@@ -3127,7 +3135,6 @@ static int jl_prune_internal_mtable(jl_methtable_t *mt, void *env)
     record_field_change((jl_value_t*)mt, (jl_value_t**)&mt->defs, jl_nothing);
     jl_methcache_t *mc = mt->cache;
     record_field_change((jl_value_t*)mc, (jl_value_t**)&mc->cache, jl_nothing);
-    record_field_change((jl_value_t*)mc, (jl_value_t**)&mc->leafcache, jl_an_empty_memory_any);
     return 1;
 }
 
@@ -3350,7 +3357,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                 record_object_change((jl_value_t*)args, (jl_value_t*)jl_alloc_array_1d(jl_typeof(args), 0));
             record_object_change((jl_value_t*)jl_module_init_order, (jl_value_t*)module_init_order);
             for (i = 0; i < sizeof(jl_image_specials) / sizeof(jl_image_specials[0]); i++)
-                jl_queue_for_serialization(&s, *jl_image_specials[i]);
+                jl_queue_for_serialization(&s, image_special(i));
             jl_queue_for_serialization(&s, s.ptls->root_task->tls);
         }
         else {
@@ -3460,6 +3467,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             htable_free(&visited);
         }
         jl_write_values(&s);
+        // values that were never assigned are written as they are, and LLVM hashes the image
+        msan_unpoison(sysimg.buf, sysimg.size);
+        msan_unpoison(bits.buf, bits.size);
 
         write_padding(&sysimg, LLT_ALIGN(sysimg.size, JL_CACHE_BYTE_ALIGNMENT) - sysimg.size);
         s.bits_start = sysimg.size;
@@ -3468,7 +3478,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         if (worklist == NULL) {
             size_t i;
             for (i = 0; i < sizeof(jl_image_specials) / sizeof(jl_image_specials[0]); i++)
-                write_reloc(&s, &specials, *jl_image_specials[i]);
+                write_reloc(&s, &specials, image_special(i));
             write_reloc(&s, &specials, (jl_value_t*)global_roots_list);
             write_reloc(&s, &specials, (jl_value_t*)global_roots_keyset);
             write_reloc(&s, &specials, (jl_value_t*)s.ptls->root_task->tls);
@@ -4136,6 +4146,10 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
     return (intptr_t)jl_find_dynamic_library_by_addr((void*)addr, /* throw_err */ 0, /* close */ 0);
 #else
     Dl_info dlinfo;
+#ifdef _OS_DARWIN_
+    if (jl_macho_dladdr(addr, &dlinfo))
+        return (intptr_t)dlinfo.dli_fbase;
+#endif
     if (dladdr((void*)addr, &dlinfo) != 0)
         return (intptr_t)dlinfo.dli_fbase;
     return 0;
@@ -4449,12 +4463,21 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     }
     { JL_TRY {
         jl_typecache_region_end(&region, 1);
+        // these have a parameter new to the process, so none is cached yet.
+        // Cache them all before any is compared: a comparison may compute the
+        // lazy supertype of one, which instantiates another
         for (size_t i = 0; i < nfixup_types; i++) {
             uintptr_t item = fixup_types[i];
             jl_value_t *obj = (jl_value_t*)(image_base + item);
             assert(jl_is_datatype(obj));
-            jl_cache_type_((jl_datatype_t*)obj);
+            jl_cache_new_type_((jl_datatype_t*)obj);
         }
+#ifndef NDEBUG
+        for (size_t i = 0; i < nfixup_types; i++) {
+            jl_datatype_t *dt = (jl_datatype_t*)(image_base + fixup_types[i]);
+            assert(jl_lookup_cache_type_(dt) == dt); // type cache keys must be unique
+        }
+#endif
     }
     JL_CATCH {
         JL_UNLOCK(&typecache_lock);
@@ -4788,10 +4811,25 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
     JL_SIGATOMIC_END();
 }
 
+static void *jl_dlopen_pkgimage(const char *fname) JL_CANSAFEPOINT
+{
+#ifdef _OS_DARWIN_
+    const char *env = getenv("JULIA_PKGIMAGE_DLOPEN");
+    if (!env || !env[0] || strcmp(env, "0") == 0) {
+        char err[256];
+        void *handle = jl_macho_dlopen(fname, RTLD_LAZY, err, sizeof(err));
+        if (!handle)
+            jl_errorf("could not load package image \"%s\"\n%s", fname, err);
+        return handle;
+    }
+#endif
+    return jl_dlopen_e(fname, JL_RTLD_LAZY);
+}
+
 // `fname` is the native image of a split incremental image and `ji_fname` its heap image
 JL_DLLEXPORT jl_value_t *jl_restore_package_image_from_file(const char *fname, const char *ji_fname, jl_array_t *depmods, int completeinfo, const char *pkgname, int ignore_native) JL_CANSAFEPOINT
 {
-    void *pkgimg_handle = jl_dlopen_e(fname, JL_RTLD_LAZY);
+    void *pkgimg_handle = jl_dlopen_pkgimage(fname);
     jl_image_buf_t buf = get_image_buf(pkgimg_handle, ji_fname);
     if (buf.header == NULL) {
         // unload it, so that a recompiled image at the same path is not served this handle

@@ -136,14 +136,14 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
             continue;
         }
         else {
-            jl_datatype_t *ft = (jl_datatype_t*)jl_field_type_concrete(dt, f);
+            jl_datatype_t *ft = (jl_datatype_t*)normalize_typeofbottom_layout_alias(jl_field_type_concrete(dt, f));
             if (jl_is_uniontype(ft)) {
                 size_t idx = jl_field_size(dt, f) - 1;
                 uint8_t asel = ((uint8_t*)ao)[idx];
                 uint8_t bsel = ((uint8_t*)bo)[idx];
                 if (asel != bsel)
                     return 0;
-                ft = (jl_datatype_t*)jl_nth_union_component((jl_value_t*)ft, asel);
+                ft = (jl_datatype_t*)normalize_typeofbottom_layout_alias(jl_nth_union_component((jl_value_t*)ft, asel));
             }
             else if (ft->layout->first_ptr >= 0) {
                 // If the field is a inline immutable that can be undef
@@ -525,10 +525,10 @@ static uintptr_t immut_id_(jl_datatype_t *dt, jl_value_t *v, uintptr_t h) JL_NOT
             u = (f == NULL) ? 0 : jl_object_id(f);
         }
         else {
-            jl_datatype_t *fieldtype = (jl_datatype_t*)jl_field_type_concrete(dt, f);
+            jl_datatype_t *fieldtype = (jl_datatype_t*)normalize_typeofbottom_layout_alias(jl_field_type_concrete(dt, f));
             if (jl_is_uniontype(fieldtype)) {
                 uint8_t sel = ((uint8_t*)vo)[jl_field_size(dt, f) - 1];
-                fieldtype = (jl_datatype_t*)jl_nth_union_component((jl_value_t*)fieldtype, sel);
+                fieldtype = (jl_datatype_t*)normalize_typeofbottom_layout_alias(jl_nth_union_component((jl_value_t*)fieldtype, sel));
             }
             assert(jl_is_datatype(fieldtype) && !fieldtype->name->abstract && !fieldtype->name->mutabl);
             int32_t first_ptr = fieldtype->layout->first_ptr;
@@ -2021,13 +2021,13 @@ JL_CALLABLE(jl_f_define_method)
 // import, using --------------------------------------------------------------
 
 // Import binding `from.sym` as `asname` into `to`:
-//     _import(to::Module, from::Module, asname::Symbol, sym::Symbol, imported::Bool)
+//     _import(to::Module, from::Module, asname::Symbol, sym::Symbol, imported::Bool, flags::UInt8=0x00)
 //
 // Create const binding to `mod` in `to` with name `asname`:
 //     _import(to::Module, mod::Module, asname::Symbol)
 JL_CALLABLE(jl_f__import)
 {
-    JL_NARGS(_import, 3, 5);
+    JL_NARGS(_import, 3, 6);
     JL_TYPECHK(_import, module, args[0]);
     JL_TYPECHK(_import, module, args[1]);
     JL_TYPECHK(_import, symbol, args[2]);
@@ -2038,11 +2038,16 @@ JL_CALLABLE(jl_f__import)
     else if (nargs == 4) {
         jl_too_few_args("_import", 5);
     }
-    else if (nargs == 5) {
+    else {
         JL_TYPECHK(_import, symbol, args[3]);
         JL_TYPECHK(_import, bool, args[4]);
+        size_t flags = 0;
+        if (nargs == 6) {
+            JL_TYPECHK(_import, uint8, args[5]);
+            flags = jl_unbox_uint8(args[5]);
+        }
         jl_module_import((jl_module_t *)args[0], (jl_module_t *)args[1],
-                         (jl_sym_t *)args[2], (jl_sym_t *)args[3], args[4] == jl_true);
+                         (jl_sym_t *)args[2], (jl_sym_t *)args[3], args[4] == jl_true, flags);
     }
     return jl_nothing;
 }

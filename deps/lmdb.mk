@@ -10,7 +10,7 @@ $(eval $(call git-external,lmdb,LMDB,,,$(BUILDDIR)))
 LMDB_SRC_SUBDIR := libraries/liblmdb
 LMDB_BUILD_OPTS := CC="$(CC)" AR="$(AR)" prefix=$(abspath $(build_prefix))
 # -fPIC so the static archive can be linked into the libjulia-codegen shared library
-LMDB_BUILD_OPTS += XCFLAGS="$(CFLAGS) $(fPIC)"
+LMDB_BUILD_OPTS += XCFLAGS="$(CFLAGS) $(fPIC) $(SANITIZE_OPTS)"
 # we pass our flags to LMDB via XCFLAGS, but this only works as long as
 # nothing overrides CFLAGS; so restore the default LMDB CFLAGS here
 # (this is important for libjulia_jll)

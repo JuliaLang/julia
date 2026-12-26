@@ -66,6 +66,11 @@ Codegen applies the policy of a `ForeignCallID` to every function of the image w
 contains a statement with that [ID](@ref foreign-call-id): it emits a direct call or takes
 the address of a global, instead of looking up the symbol when it is first used.
 
+Under `--trim`, the on-load callbacks of all `LazyLibrary`s are compiled, whether or not their
+libraries are used. Foreign calls that appear exclusively within callback code are identified
+by `info.in_callback` so that library filtering can retain libraries based only on the foreign
+calls that appear outside of on-load callbacks.
+
 ### `jl_dump_native`
 
 `jl_dump_native` is responsible for serializing the LLVM module containing the native code to a file. In addition to the module, the system image data produced by `jl_create_system_image` is compiled as a global variable. The output of this method is bitcode, object, and/or assembly archives containing the code and system image data.

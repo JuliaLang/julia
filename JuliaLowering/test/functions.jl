@@ -593,7 +593,7 @@ end
     # 0-arg @nospecialize sets all bits (-1 == typemax(Int32) for nospecialize)
     @test only(methods(test_mod.f_nospecialize_zero_body)).nospecialize == -1
 
-    # @nospecialize with exceptions: what should this do?
+    # @nospecialize with exceptions
     @test JuliaLowering.include_string(test_mod, """
     begin
         function f_nospecialize_body_exceptions(a, @specialize(b), c)
@@ -604,7 +604,20 @@ end
         f_nospecialize_body_exceptions(1, 2, 3)
     end
     """) == (1, 2, 3)
-    @test_broken only(methods(test_mod.f_nospecialize_body_exceptions)).nospecialize == 0b100
+    @test only(methods(test_mod.f_nospecialize_body_exceptions)).nospecialize & 0b111 == 0b001
+
+    # Annotations in the body apply in order
+    @testset for (body, flags) in [
+            :(@nospecialize; @specialize a) => 0b10
+            :(@specialize a; @nospecialize) => 0b11
+            :(@specialize; @nospecialize a) => 0b01
+            :(@nospecialize a; @specialize) => 0b00
+        ]
+        f = jl_eval(test_mod, :(function (a, b); $(body.args...); a; end);
+                    edition=JL_NEW_EDITION)
+        Core.@latestworld
+        @test only(methods(f)).nospecialize & 0b11 == flags
+    end
 
     # @nospecialize with default value in signature
     @test JuliaLowering.include_string(test_mod, """
@@ -782,6 +795,7 @@ end
         Core.@latestworld
         @test f(1, kw=2) == (1,2) && f(3) == (3,1)
         test_arg_specialized(f, 1)
+        @test only(methods(Core.kwcall, (NamedTuple,typeof(f),Any))).nospecialize == 1
 
         # kw... nospecialize (same TODO)
         @test (f = jl_eval(test_mod, expander(
@@ -793,6 +807,7 @@ end
         Core.@latestworld
         @test f(1, kw=2, a=3) == (1,:kw=>2,:a=>3)
         test_arg_specialized(f, 1)
+        @test only(methods(Core.kwcall, (NamedTuple,typeof(f),Any))).nospecialize == 1
     end
 
     # A closure stores a captured nospecialized argument in an `Any` field
@@ -1727,6 +1742,9 @@ end
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(1)") == (1,2)
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(;b=3)") == (0,3)
     @test JL.include_string(test_mod, "((a=0;b=2)->(a,b))(1;b=3)") == (1,3)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b=2))->(a,b))(1)") == (1,2)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b))->(a,b))(1;b=3)") == (1,3)
+    @test JL.include_string(test_mod, "((a;@nospecialize(b...))->(a,b[:c]))(1;c=3)") == (1,3)
     @test_throws LoweringError JL.include_string(test_mod, "(a=0;b=2;c=3)->nothing")
 
     # try again with `where`

@@ -467,6 +467,16 @@ end
     @test !platforms_match(msan, P("x86_64", "linux"; sanitize="thread"))
     @test !platforms_match(HostPlatform(msan), linux)
     @test platforms_match(HostPlatform(P("x86_64", "linux"; sanitize="memory")), msan)
+    # The MSAN ABIs don't match each other (JLLs for the older `memory` don't agree on one)
+    msan_tags = ("memory", "memory_retval", "memory_retval_origins")
+    for a in msan_tags, b in msan_tags
+        @test platforms_match(P("x86_64", "linux"; sanitize=a), P("x86_64", "linux"; sanitize=b)) == (a == b)
+    end
+    msan_origins = P("x86_64", "linux"; sanitize="memory_retval_origins")
+    @test triplet(msan_origins) == "x86_64-linux-gnu-sanitize+memory_retval_origins"
+    @test parse(Platform, triplet(msan_origins)) == msan_origins
+    @test !platforms_match(msan_origins, linux)
+    @test platforms_match(HostPlatform(msan_origins), msan_origins)
     # Other extended tags are still wildcards
     @test platforms_match(P("x86_64", "linux"; cuda="10.1"), linux)
 end
@@ -576,9 +586,11 @@ end
     platforms = Dict(
         P("x86_64", "linux") => "normal",
         P("x86_64", "linux"; sanitize="memory") => "sanitized",
+        P("x86_64", "linux"; sanitize="memory_retval_origins") => "sanitized with origins",
     )
     @test select_platform(platforms, P("x86_64", "linux")) == "normal"
     @test select_platform(platforms, P("x86_64", "linux"; sanitize="memory")) == "sanitized"
+    @test select_platform(platforms, P("x86_64", "linux"; sanitize="memory_retval_origins")) == "sanitized with origins"
     # Sanitized and unsanitized platforms never stand in for one another
     @test select_platform(Dict(P("x86_64", "linux"; sanitize="memory") => "sanitized"), P("x86_64", "linux")) === nothing
     @test select_platform(Dict(P("x86_64", "linux") => "normal"), P("x86_64", "linux"; sanitize="memory")) === nothing

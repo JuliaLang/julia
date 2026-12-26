@@ -100,7 +100,9 @@ function ld(; strict_definitions::Bool = false)
     elseif Sys.isapple()
         flavor = "darwin"
         arch = Sys.ARCH == :aarch64 ? :arm64 : Sys.ARCH
-        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION)`
+        # `-fixup_chains` is needed because Julia's package image loader does not support
+        # the older LC_DYLD_INFO format (default in LLD for macOS ≤12)
+        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION) -fixup_chains`
         if !strict_definitions
             default_args = `$default_args -undefined dynamic_lookup`
         end

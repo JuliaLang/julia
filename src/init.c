@@ -167,9 +167,9 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_PROCESS:
         // cause Julia to forget about the Process object
         handle->data = NULL;
-        // and make libuv think it is already dead
-        ((uv_process_t*)handle)->pid = 0;
-        // fall-through
+        // and close it without waiting for the child to exit
+        jl_forceclose_uv(handle);
+        break;
     case UV_TTY:
     case UV_UDP:
     case UV_TCP:
@@ -178,7 +178,6 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_TIMER:
     case UV_ASYNC:
     case UV_FS_EVENT:
-    case UV_FS_POLL:
     case UV_IDLE:
     case UV_PREPARE:
     case UV_CHECK:
@@ -314,7 +313,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         struct uv_shutdown_queue queue = {NULL, NULL};
         JL_UV_LOCK();
         uv_walk(loop, jl_uv_exitcleanup_walk, &queue);
-        struct uv_shutdown_queue_item *item = queue.first;
+        struct uv_shutdown_queue_item *volatile item = queue.first;
         if (ct) {
             while (item) {
                 JL_TRY {
@@ -683,6 +682,11 @@ JL_DLLEXPORT jl_cgparams_t jl_default_cgparams = {
         /* sanitize_memory */ 1,
 #else
         /* sanitize_memory */ 0,
+#endif
+#ifdef _COMPILER_MSAN_ORIGINS_ENABLED_
+        /* sanitize_memory_origins */ 1,
+#else
+        /* sanitize_memory_origins */ 0,
 #endif
 #ifdef _COMPILER_TSAN_ENABLED_
         /* sanitize_thread */ 1,
