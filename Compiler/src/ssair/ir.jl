@@ -408,10 +408,14 @@ struct NewNodeInfo
     # Place the new instruction after this instruction (but in the same BB if this is an implicit terminator)
     attach_after::Bool
 end
-# Sort key giving the order in which new nodes are placed when materialized:
+# Sort key giving the order in which the new nodes of an `IRCode` are placed when materialized:
 # by position, with `attach_after` nodes after the statement at that position,
-# and by insertion index `idx` among nodes with the same position.
-new_node_order(info::NewNodeInfo, idx::Int) = (2info.pos + info.attach_after, idx)
+# and by insertion index `idx` among nodes with the same position. But a `PhiNode` goes
+# before the other nodes with its position, even if it was inserted later, because it has
+# to be at the start of its block. (This is not done for the `pending_nodes` of an
+# `IncrementalCompact`.)
+new_node_order(info::NewNodeInfo, @nospecialize(stmt), idx::Int) =
+    (2info.pos + info.attach_after, !isa(stmt, PhiNode), idx)
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -885,8 +889,8 @@ mutable struct IncrementalCompact
     renamed_new_nodes::Bool
 
     function IncrementalCompact(code::IRCode, cfg_transform::CFGTransformState)
-        info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
+        (; info, stmts) = code.new_nodes
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], stmts[i][:stmt], i))
         new_len = length(code.stmts) + length(info)
         result = InstructionStream(new_len)
         code.debuginfo.codelocs = result.line
@@ -1033,7 +1037,8 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
             if xinfo !== nothing && yinfo !== nothing
                 # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
                 # which are placed in `new_node_order` by the next compaction.
-                return new_node_order(xinfo, -x.id) < new_node_order(yinfo, -y.id)
+                return new_node_order(xinfo, compact[x][:stmt], -x.id) <
+                    new_node_order(yinfo, compact[y][:stmt], -y.id)
             elseif xinfo !== nothing
                 return !xinfo.attach_after
             elseif yinfo !== nothing
