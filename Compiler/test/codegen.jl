@@ -1931,6 +1931,19 @@ end
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
 
+# LLVM hoists `julia.gc_loaded` out of the loop, to where `r` may be unassigned
+function hoisted_gc_loaded(c, m, use)
+    c && (r = memoryref(m))
+    s = 0
+    for i in 1:3
+        if @inbounds use[i]
+            s += @inbounds r[]
+        end
+    end
+    return c ? s : -1
+end
+@test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
+
 # MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
 # along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
 # values `noundef` as Clang does.
