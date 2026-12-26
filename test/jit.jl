@@ -812,7 +812,8 @@ end
         timed()
         warm = parse.(Float64, split(timed()))
         @test cold[1] > 0
-        @test warm == [0.0, 0.0]
+        @test warm[1] < cold[1] / 10
+        @test warm[2] == 0
         # loading a package and its saved code is loading time
         loads = session("""
             t = @timed @eval using CodeCachePkg

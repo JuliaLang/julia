@@ -123,7 +123,7 @@ New library features
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
 * `@time` and `@timev` now show the time spent loading packages, and code saved by earlier
   sessions, as a percentage, and `@timed` returns it as `load_time`. Compilation during a load
-  is still counted as compilation time.
+  is only counted as compilation time.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.

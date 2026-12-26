@@ -123,10 +123,6 @@ function cumulative_compile_time_ns()
     return comp, recomp
 end
 
-# Cumulative total time spent loading packages and saved code, in nanoseconds. Only counted
-# while compile time is measured, and without the compilation that happens during a load.
-cumulative_load_time_ns() = ccall(:jl_cumulative_load_time_ns, UInt64, ())
-
 function cumulative_compile_timing(b::Bool)
     if b
         ccall(:jl_cumulative_compile_timing_enable, Cvoid, ())
@@ -357,8 +353,8 @@ end
 A macro to execute an expression, printing the time it took to execute, the number of
 allocations, and the total number of bytes its execution caused to be allocated, before
 returning the value of the expression. Any time spent garbage collecting (gc), compiling
-new code, or recompiling invalidated code is shown as a percentage, as is any time spent
-loading packages and code saved by earlier sessions. Any lock conflicts
+new code, recompiling invalidated code, or loading packages is shown as a percentage.
+Compilation while a package loads is counted as compilation time only. Any lock conflicts
 where a [`ReentrantLock`](@ref) had to wait are shown as a count.
 
 Optionally provide a description string to print before the time report.
@@ -710,9 +706,8 @@ end
 
 A macro to execute an expression, and return the value of the expression, elapsed time in seconds,
 total bytes allocated, garbage collection time, an object with various memory allocation
-counters, compilation time in seconds, recompilation time in seconds, and the time in seconds
-spent loading packages and code saved by earlier sessions. Any lock conflicts
-where a [`ReentrantLock`](@ref) had to wait are shown as a count.
+counters, compilation time in seconds, recompilation time in seconds, and time spent loading
+packages in seconds, which leaves out any compilation. Any lock conflicts where a [`ReentrantLock`](@ref) had to wait are shown as a count.
 
 In some cases the system will look inside the `@timed` expression and compile some of the
 called code before execution of the top-level expression begins. When that happens, some
@@ -765,12 +760,12 @@ macro timed(ex)
         local elapsedtime = time_ns()
         cumulative_compile_timing(true)
         local compile_elapsedtimes = cumulative_compile_time_ns()
-        local load_elapsedtime = cumulative_load_time_ns()
+        local load_elapsedtime = LOAD_TIME_NS[]
         local val = @__tryfinally($(esc(ex)),
             (elapsedtime = time_ns() -% elapsedtime;
             cumulative_compile_timing(false);
             compile_elapsedtimes = map(-%, cumulative_compile_time_ns(), compile_elapsedtimes);
-            load_elapsedtime = cumulative_load_time_ns() -% load_elapsedtime;
+            load_elapsedtime = LOAD_TIME_NS[] -% load_elapsedtime;
             lock_conflicts = Threads.LOCK_CONFLICT_COUNT[] - lock_conflicts;
             Threads.lock_profiling(false))
         )
@@ -784,8 +779,7 @@ macro timed(ex)
             lock_conflicts=lock_conflicts,
             compile_time=compile_elapsedtimes[1]/1e9,
             recompile_time=compile_elapsedtimes[2]/1e9,
-            # negative while another task is in the middle of a load
-            load_time=max(load_elapsedtime % Int64, 0)/1e9
+            load_time=load_elapsedtime/1e9
         )
     end
 end

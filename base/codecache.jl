@@ -267,11 +267,18 @@ function load_image(s::Session, image::SavedImage)
 end
 
 function timed_load(f)
-    t = ccall(:jl_load_timing_begin, UInt64, ())
+    before = Base.LOAD_TIME_NS[]
     try
-        return f()
+        return Base.@time_load f()
     finally
-        ccall(:jl_load_timing_end, Cvoid, (UInt64,), t)
+        start = ccall(:jl_typeinf_timing_begin, UInt64, ())
+        if start != 0
+            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start, 0)
+        elseif unsafe_load(cglobal(:jl_measure_compile_time_enabled, UInt8), :monotonic) != 0
+            # inference is waiting for this, and will count all of its time as compilation
+            unsafe_modify!(cglobal(:jl_cumulative_compile_time, UInt64), -%,
+                           Base.LOAD_TIME_NS[] -% before, :monotonic)
+        end
     end
 end
 

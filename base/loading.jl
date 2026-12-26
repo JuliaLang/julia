@@ -3101,14 +3101,21 @@ See also: [Command-line Interface](@ref cli) for the `--trace-eval` option.
 """
 TRACE_EVAL::Union{Symbol,Nothing} = nothing
 
-# Count the time `ex` takes as loading time; nested uses count once.
+# cumulative total time spent loading packages, in nanoseconds
+const LOAD_TIME_NS = Threads.Atomic{UInt64}(0)
+
+# Count the time `ex` takes as loading time, without the time counted meanwhile as
+# compilation or for a nested load.
 macro time_load(ex)
     quote
-        local t = ccall(:jl_load_timing_begin, UInt64, ())
+        local counted() = LOAD_TIME_NS[] + first(cumulative_compile_time_ns())
+        local t0, counted0 = time_ns(), counted()
         try
             $(esc(ex))
         finally
-            ccall(:jl_load_timing_end, Cvoid, (UInt64,), t)
+            local t = time_ns() - t0
+            local c = counted() - counted0
+            c < t && Threads.atomic_add!(LOAD_TIME_NS, t - c)
         end
     end
 end
@@ -3118,7 +3125,7 @@ function require(into::Module, mod::Symbol)
     if world == typemax(UInt)
         world = get_world_counter()
     end
-    @time_load return Compiler.@zone "LOAD_Require" invoke_in_world(world, __require, into, mod)
+    return @time_load Compiler.@zone "LOAD_Require" invoke_in_world(world, __require, into, mod)
 end
 
 function check_for_hint(into, mod)
@@ -3252,7 +3259,7 @@ function require(uuidkey::PkgId)
     if world == typemax(UInt)
         world = get_world_counter()
     end
-    @time_load return invoke_in_world(world, __require, uuidkey)
+    return @time_load invoke_in_world(world, __require, uuidkey)
 end
 function __require(uuidkey::PkgId)
     @lock require_lock begin
@@ -3265,43 +3272,24 @@ function __require(uuidkey::PkgId)
     end
     end
 end
-# Enabled by `include_package_for_output` so the precompile worker can attribute
-# wall-clock time spent loading dependencies from disk. Only outermost (depth==0)
-# calls accumulate to avoid double-counting transitive `require`s.
-const _precompile_track_dep_load = Ref{Bool}(false)
-const _precompile_dep_load_ns = Ref{UInt64}(0)
-const _precompile_dep_load_depth = Ref{Int}(0)
 function _require_prelocked(uuidkey::PkgId, env=nothing)
     assert_havelock(require_lock)
-    track = _precompile_track_dep_load[]
-    t0 = UInt64(0)
-    if track
-        _precompile_dep_load_depth[] == 0 && (t0 = time_ns())
-        _precompile_dep_load_depth[] += 1
-    end
-    try
-        m = start_loading(uuidkey, UInt128(0), true)
-        if m === nothing
-            last = toplevel_load[]
-            try
-                toplevel_load[] = false
-                m = __require_prelocked(uuidkey, env)
-                m isa Module || check_package_module_loaded_error(uuidkey)
-            finally
-                toplevel_load[] = last
-                end_loading(uuidkey, m)
-            end
-            insert_extension_triggers(uuidkey)
-            # After successfully loading, notify downstream consumers
-            run_package_callbacks(uuidkey)
+    m = start_loading(uuidkey, UInt128(0), true)
+    if m === nothing
+        last = toplevel_load[]
+        try
+            toplevel_load[] = false
+            m = __require_prelocked(uuidkey, env)
+            m isa Module || check_package_module_loaded_error(uuidkey)
+        finally
+            toplevel_load[] = last
+            end_loading(uuidkey, m)
         end
-        return m
-    finally
-        if track
-            _precompile_dep_load_depth[] -= 1
-            _precompile_dep_load_depth[] == 0 && (_precompile_dep_load_ns[] = _precompile_dep_load_ns[] +% (time_ns() -% t0))
-        end
+        insert_extension_triggers(uuidkey)
+        # After successfully loading, notify downstream consumers
+        run_package_callbacks(uuidkey)
     end
+    return m
 end
 
 mutable struct PkgOrigin
@@ -3655,14 +3643,14 @@ function require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, fro
     if world == typemax(UInt)
         world = get_world_counter()
     end
-    return invoke_in_world(world, __require_stdlib, package_uuidkey, ext, from)
+    return @time_load invoke_in_world(world, __require_stdlib, package_uuidkey, ext, from)
 end
 function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, from::Module)
     if generating_output(#=incremental=#true)
         # Otherwise this would lead to awkward dependency issues by loading a package that isn't in the Project/Manifest
         error("This interactive function requires a stdlib to be loaded, and package code should instead use it directly from that stdlib.")
     end
-    @time_load @lock require_lock begin
+    @lock require_lock begin
     # the PkgId of the ext, or package if not an ext
     this_uuidkey = ext isa String ? PkgId(uuid5(package_uuidkey.uuid, ext), ext) : package_uuidkey
     env = Sys.STDLIB
@@ -3907,9 +3895,7 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
     # This one is the compatibility marker for cache loading
     __toplevel__._internal_syntax_version = cache_edition(edition)
     cumulative_compile_timing(true)
-    _precompile_dep_load_ns[] = 0
-    _precompile_dep_load_depth[] = 0
-    _precompile_track_dep_load[] = true
+    t_load_before = LOAD_TIME_NS[]
     t_include_start = time_ns()
     t_comp_before, _ = cumulative_compile_time_ns()
     try
@@ -3922,11 +3908,10 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
         t_comp_after, _ = cumulative_compile_time_ns()
         t_include_end = time_ns()
         cumulative_compile_timing(false)
-        _precompile_track_dep_load[] = false
         if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
             println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
                     " include_ns=", t_include_end -% t_include_start,
-                    " deps_ns=", _precompile_dep_load_ns[],
+                    " deps_ns=", LOAD_TIME_NS[] - t_load_before,
                     " compilation_ns=", t_comp_after -% t_comp_before,
                     " methods=", length(newly_inferred))
         end
