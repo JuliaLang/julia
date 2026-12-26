@@ -197,6 +197,27 @@ end
     end
 end
 
+module CandidatesTypeVars
+    f_eltype(x::Vector{T}, y::T, z::T) where {T} = 1
+    # the intersection of these signatures with copies of themselves takes exponential time
+    f_unions(x::Vector{NTuple{2,NTuple{2,Union{Nothing,T}}}}, y::T, z::Vector{T}) where {T} = 1
+    f_lengths(x::Vector{NTuple{N,NTuple{M,Union{Nothing,T}}}}, y::T, z::Vector{T}) where {N,M,T} = 1
+end
+@testset "arguments after a mismatch in a signature with type variables" begin
+    candidates(f, args...) = sprint(Base.show_method_candidates, MethodError(f, args))
+    f_eltype = CandidatesTypeVars.f_eltype
+    @test occursin("f_eltype(!Matched::Vector{T}, ::T, ::T) where T\n", candidates(f_eltype, 1, 2, "a"))
+    @test occursin("f_eltype(::Vector{T}, ::T, !Matched::T) where T\n", candidates(f_eltype, [1], 2, "a"))
+    @test occursin("f_eltype(::Vector{T}, !Matched::T, ::T) where T\n", candidates(f_eltype, [1], "a", 2))
+    f_unions = CandidatesTypeVars.f_unions
+    x = "f_unions(!Matched::Vector{Tuple{Tuple{Union{Nothing, T}, Union{Nothing, T}}, Tuple{Union{Nothing, T}, Union{Nothing, T}}}}, "
+    @test occursin(x * "::T, ::Vector{T}) where T\n", candidates(f_unions, 1, 2, [2]))
+    @test occursin(x * "::T, ::Vector{!Matched{T}}) where T\n", candidates(f_unions, 1, 2, ["a"]))
+    f_lengths = CandidatesTypeVars.f_lengths
+    x = "f_lengths(!Matched::Vector{NTuple{N, NTuple{M, Union{Nothing, T}}}}, "
+    @test occursin(x * "::T, ::Vector{T}) where {N, M, T}\n", candidates(f_lengths, 1, 2, [2]))
+end
+
 mutable struct Test_type end
 test_type = Test_type()
 for f in [getindex, setindex!]
