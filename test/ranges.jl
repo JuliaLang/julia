@@ -2535,6 +2535,26 @@ end
     @test typeof(step(r)) === Int8
 end
 
+@testset "dividing a range of rationals whose start or step is an integer" begin
+    @testset "$(typeof(r))" for r in (0//1:1:3//1, 5//2:-2:0//1, 2 .* (0//1:1:3//1),
+            range(1, step=1//2, length=3), StepRangeLen(1, -1//2, 5, 2),
+            (typemax(Int)÷4)//1:1:(typemax(Int)÷4 + 2)//1, big(0)//1:1:big(3)//1,
+            range(1//1 + 0im, step=1, length=4), range(1//1 + 0im, step=1 + 1im, length=4))
+        v = collect(r)
+        for x in (3, -7, 0x03, big(3), true, 2//3, 1 + 2im)
+            @test (r ./ x)::AbstractRange == r / x == v ./ x
+            @test (x .\ r)::AbstractRange == v ./ x
+            @test eltype(r ./ x) === eltype(x .\ r) === eltype(v ./ x)
+        end
+        @test @inferred(r / 3) == v / 3
+        @test r ./ 0.3 ≈ 0.3 .\ r ≈ v ./ 0.3
+    end
+    # The new step doesn't fit in the type of the old one
+    @test (big(0)//1:1:big(3)//1) / typemax(Int) / typemax(Int) == (0:3) .// big(typemax(Int))^2
+    # The quotients of integers are still floats
+    @test (0:3) / 2 === 0.0:0.5:1.5
+end
+
 @testset "length(StepRange()) type stability" begin
     for SR in (StepRange{Int,Int128}, StepRange{Int8,Int128})
         r1, r2 = SR(1, 1, 1), SR(1, 1, 0)

@@ -1230,15 +1230,23 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::LinRange, x::Number) = LinRa
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::OrdinalRange, x::AbstractFloat) =
     Base.range_start_step_length(first(r)*x, wide_step(r)*x, length(r))
 
+# The step of a range of rationals and the reference value of a `StepRangeLen` can be integers.
+# Convert them before a division, because the quotient of two integers is a float.
+dividend(r::AbstractRange, y) = y
+dividend(r::AbstractRange{T}, y::Union{Integer,Complex{<:Integer}}) where {T<:Union{Rational,Complex{<:Rational}}} =
+    convert(promote_type(real(T), typeof(y)), y)
+
 #broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, last(r)/x, length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, step=wide_step(r)/x, length=length(r))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) =
+    range(first(r)/x, step=dividend(r, wide_step(r))/x, length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::StepRangeLen{T}, x::Number) where {T} =
-    StepRangeLen{typeof(T(r.ref)/x)}(r.ref/x, wide_step(r, r.step)/x, length(r), r.offset)
+    StepRangeLen{typeof(T(r.ref)/x)}(dividend(r, r.ref)/x, dividend(r, wide_step(r, r.step))/x, length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::LinRange, x::Number) = LinRange(r.start / x, r.stop / x, r.len)
 
-broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) = range(x\first(r), step=x\wide_step(r), length=length(r))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) =
+    range(x\first(r), step=x\dividend(r, wide_step(r)), length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen) =
-    StepRangeLen(x\r.ref, x\wide_step(r, r.step), length(r), r.offset)
+    StepRangeLen(x\dividend(r, r.ref), x\dividend(r, wide_step(r, r.step)), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::LinRange) = LinRange(x \ r.start, x \ r.stop, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen{T}) where {T<:AbstractFloat} =
     StepRangeLen{typeof(x\T(r.ref))}(x\r.ref, x\wide_step(r, r.step), length(r), r.offset)
