@@ -1008,6 +1008,7 @@ JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **en
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow) JL_CANSAFEPOINT;
+int jl_substitute_var_in_bounds(jl_value_t **lb, jl_value_t **ub, jl_tvar_t *var, jl_value_t *val) JL_CANSAFEPOINT;
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_rewrap_unionall(jl_value_t *t, jl_value_t *u) JL_CANSAFEPOINT;
@@ -1465,6 +1466,12 @@ STATIC_INLINE int jl_is_typeapp(jl_value_t *v) JL_NOTSAFEPOINT
 {
     // TypeApp has no small type tag, so its tag is the type pointer itself
     return jl_typetagis(v, jl_typeapp_type) && jl_typeapp_type != NULL;
+}
+
+// Whether `jl_new_typevar` accepts `v` as a bound
+STATIC_INLINE int jl_is_typevar_bound(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return jl_is_type(v) || jl_is_typevar(v) || jl_is_typeapp(v);
 }
 
 // Structural traversal of a type term, shared by the predicates that look for

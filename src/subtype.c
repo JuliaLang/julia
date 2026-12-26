@@ -2069,6 +2069,10 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     if (vb.lb == vb.ub) {
         new_tvar = vb.lb;
     }
+    else if (!jl_is_typevar_bound(vb.ub)) {
+        // A value that isn't a type can't be a bound of a result typevar, either.
+        vb.ub = (jl_value_t*)jl_any_type;
+    }
 
     // It is possible for bounds of outer existential vars to refer to universally qualified
     // inner vars. In this case, we should treat this variable as universally qualified over
@@ -5017,6 +5021,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         }
     }
 
+    if (!varval) {
+        // A bound can be a value that isn't a type, such as 1 for `T<:N` with `N = 1`, but not in a
+        // type variable. Leave it out, also for the variables that take over the bounds of this one.
+        if (!jl_is_typevar_bound(vb->lb))
+            vb->lb = jl_bottom_type;
+        if (!jl_is_typevar_bound(vb->ub))
+            vb->ub = (jl_value_t*)jl_any_type;
+    }
+
     // TODO: this can prevent us from matching typevar identities later
     if (!varval && (vb->lb != vb->var->lb || vb->ub != vb->var->ub))
         newvar = jl_new_typevar(vb->var->name, vb->lb, vb->ub);
@@ -5087,7 +5100,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     int8_t *checked = (int8_t *)alloca(vcount);
     for (jl_ivarbinding_t *btemp = allvars, *pbtemp = NULL; btemp != NULL; btemp = btemp->next) {
         int bdepth0 = btemp->root->depth0;
-        int innerflag = 0;
+        int innerflag = 0, substitute = 0;
         ivar = *btemp->var;
         ilb = *btemp->lb;
         iub = *btemp->ub;
@@ -5099,12 +5112,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 return jl_bottom_type;
             }
             if (varval) {
-                JL_TRY {
-                    set_ivar_slot(btemp, btemp->lb, jl_substitute_var(ilb, vb->var, varval));
-                }
-                JL_CATCH {
-                    res = jl_bottom_type;
-                }
+                substitute = 1;
             }
             else if (ilb == (jl_value_t*)vb->var) {
                 set_ivar_slot(btemp, btemp->lb, vb->lb);
@@ -5124,11 +5132,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 }
             }
             if (varval) {
-                iub = jl_substitute_var_nothrow(iub, vb->var, varval, 2);
-                if (iub == NULL)
-                    res = jl_bottom_type;
-                else
-                    set_ivar_slot(btemp, btemp->ub, iub);
+                substitute = 1;
             }
             else if (iub == (jl_value_t*)vb->var) {
                 // TODO: this loses some constraints, such as in this test, where we replace T4<:S3 (e.g. T4==S3 since T4 only appears covariantly once) with T4<:Any
@@ -5139,6 +5143,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             else {
                 innerflag |= 2;
+            }
+        }
+        if (substitute) {
+            if (jl_substitute_var_in_bounds(&ilb, &iub, vb->var, varval)) {
+                set_ivar_slot(btemp, btemp->lb, ilb);
+                set_ivar_slot(btemp, btemp->ub, iub);
+            }
+            else {
+                res = jl_bottom_type;
             }
         }
         if (innerflag) {
