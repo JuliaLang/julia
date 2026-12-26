@@ -973,6 +973,23 @@ end
     @test serialize_roundtrip(Some(missing)) === Some(missing)
 end
 
+@testset "numbers given to objects on several threads" begin
+    # each thread has a serializer of its own, but all of them take numbers from the same table
+    script = """
+        using Serialization
+        objects = [Ref(0) for _ in 1:10_000, _ in 1:Threads.nthreads()]
+        numbers = zeros(UInt64, size(objects))
+        Threads.@threads :static for i in axes(objects, 2)
+            s = Serializer(IOBuffer())
+            for j in axes(objects, 1)
+                numbers[j, i] = Serialization.object_number(s, objects[j, i])
+            end
+        end
+        print(length(numbers) - length(unique(numbers)))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --threads=4 -e $script`) == "0"
+end
+
 module SerializeMethodFields
 @generated sergen(x) = :(x + 1)
 serrec(x) = x
