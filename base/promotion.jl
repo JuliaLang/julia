@@ -456,9 +456,16 @@ not_sametype(x, y) = nothing
 
 function sametype_error(input)
     @noinline
-    error("promotion of types ",
-          join(map(x->string(typeof(x)), input), ", ", " and "),
-          " failed to change any arguments")
+    n = length(input)
+    parts = Any["promotion of types "]
+    for i in 1:n
+        if i > 1
+            push!(parts, i == n ? " and " : ", ")
+        end
+        push!(parts, typeof(input[i]))
+    end
+    push!(parts, " failed to change any arguments")
+    error(LazyString(parts...))
 end
 
 +(x::Number, y::Number) = +(promote(x,y)...)
