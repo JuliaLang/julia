@@ -3097,6 +3097,18 @@ end
                     NTuple{2,<:Union{Type{<:Val}, DataType}}) == (Tuple{S, S} where S <: Union{Type{Val}, DataType})
 @test typeintersect(Tuple{Union{Type{Val}, Type{Int64}}, DataType},
                     Tuple{S, S} where S) === Tuple{Type{Int64}, DataType}
+# `T` is `DataType`, although that is not within its bound
+let f(x::T, y::T) where {T<:Type{<:Real}} = T === DataType,
+    g(x::T, y::T) where {S<:Type{<:Real}, T<:Union{Int,S}} = T === DataType,
+    u(x::T, y::T) where {T<:(Union{Int,Type{S}} where S<:Real)} = T === DataType,
+    h(x::Vector{T}) where {T<:Type{<:Real}} = T,
+    k(x::T) where {T<:Type{<:Any}} = T
+    @test f(Int8, Int) && g(Int8, Int) && u(Int8, Int)
+    @test (r -> f(r[1], r[2]) && g(r[1], r[2]) && u(r[1], r[2]))(Any[Int8, Int])
+    # here, it is within the bound
+    @test Base.infer_return_type(r -> h(r[]), (Base.RefValue{Any},)) <: Type{<:Type{<:Real}}
+    @test Base.infer_return_type(r -> k(r[]), (Base.RefValue{Any},)) <: Type{<:Type}
+end
 
 let
     A = Tuple{Union{Type{Vector}, Type{Int64}}, Union{Type{Matrix}, Type{Float64}}}

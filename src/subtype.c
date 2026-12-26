@@ -6782,6 +6782,27 @@ static int might_intersect_concrete(jl_value_t *a) JL_NOTSAFEPOINT
     return 0;
 }
 
+// An argument `x::T` can be a type that satisfies the bound `ub` of `T`, while the value
+// of `T` is the kind of `x`. Can it be outside of `ub`, as `DataType` is for `Type{<:Real}`?
+static int kind_violates_bound(jl_value_t *ub) JL_CANSAFEPOINT
+{
+    jl_value_t *t = jl_unwrap_unionall(ub);
+    if (jl_is_typevar(t))
+        return kind_violates_bound(((jl_tvar_t*)t)->ub);
+    if (jl_is_uniontype(t)) {
+        jl_value_t *member = jl_rewrap_unionall(((jl_uniontype_t*)t)->a, ub);
+        JL_GC_PUSH1(&member);
+        int violates = kind_violates_bound(member);
+        if (!violates) {
+            member = jl_rewrap_unionall(((jl_uniontype_t*)t)->b, ub);
+            violates = kind_violates_bound(member);
+        }
+        JL_GC_POP();
+        return violates;
+    }
+    return jl_is_some_Type(t) && !jl_types_equal(ub, (jl_value_t*)jl_type_type);
+}
+
 // sets *issubty to 1 iff `a` is a subtype of `b`
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
@@ -6877,7 +6898,10 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         jl_unionall_t *ub = (jl_unionall_t*)b;
         while (jl_is_unionall(ub)) {
             int constrained = constrains_param_static(ub->var, ub->body, 1);
-            env[i++] = wrap_tvar_env((jl_value_t*)ub->var, constrained);
+            // if the value can violate the bound, use a variable without one
+            jl_tvar_t *v = !unionall_body_occurs_inv(ub) && kind_violates_bound(ub->var->ub) ?
+                           ((jl_unionall_t*)jl_type_type)->var : ub->var;
+            env[i++] = wrap_tvar_env((jl_value_t*)v, constrained);
             ub = (jl_unionall_t*)ub->body;
         }
         sz = szb;
