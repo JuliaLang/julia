@@ -1120,6 +1120,36 @@ let src = code_typed1(flag -> noop_branch_empty(flag, false), (Bool,))
     @test !any(x -> isa(x, GotoIfNot) || iscall((src, typeassert), x), src.code)
 end
 
+# Issue #66077: `cfg_simplify!` must keep a block of an empty endless loop
+@noinline cfg_simplify_ask(x::Bool) = Base.inferencebarrier(x)::Bool
+@inline function empty_loop_one_block(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto dead
+    cfg_simplify_ask(b) && @goto dead
+    return n + 1
+    @label dead
+    @goto dead
+end
+@inline function empty_loop_two_blocks(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto x
+    cfg_simplify_ask(b) && @goto y
+    return n + 1
+    @label x
+    @goto y
+    @label y
+    @goto x
+end
+for f in (empty_loop_one_block, empty_loop_two_blocks)
+    ir = only(Base.code_ircode(f, (Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test any(((i, bb),) -> i in bb.succs, enumerate(ir.cfg.blocks))
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+empty_loop_caller1(a::Bool, b::Bool) = empty_loop_one_block(a, b, 3)
+empty_loop_caller2(a::Bool, b::Bool) = empty_loop_two_blocks(a, b, 3)
+@test empty_loop_caller1(false, false) == 4
+@test empty_loop_caller2(false, false) == 4
+
 # Issue #29213
 function f_29213()
     while true

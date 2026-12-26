@@ -2487,6 +2487,13 @@ function cfg_simplify!(ir::IRCode)
                     merged_succ[idx] = succ
                 end
             elseif merge_into[idx] == 0 && is_bb_empty(ir, bb) && is_legal_bb_drop(ir, idx, bb)
+                # A cycle of empty blocks is an endless loop. Keep one of its blocks.
+                target = succ
+                while target != idx && !isempty(searchsorted(dropped_bbs, target))
+                    target = bbs[target].succs[1]
+                end
+                target == idx && continue
+
                 # If this BB is empty, we can still merge it as long as none of our successor's phi nodes
                 # reference our predecessors.
                 #
