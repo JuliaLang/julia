@@ -369,12 +369,22 @@ endif
 # differences in emitted code (stack protector) are part of the module.
 # The preprocessor also writes the list of files it read to $@.d, so the hash is
 # regenerated when any of them changes.
-$(BUILDDIR)/jl_codegen_hash.inc: $(CODEGEN_SRCS_HASH) $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
+# The LLVM libraries are hashed too: an LLVM rebuild can fix a miscompile without
+# changing its version or headers.
+ifneq ($(USE_SYSTEM_LLVM),0)
+LLVM_HASH_LIBS = $(firstword $(shell $(LLVM_CONFIG_HOST) --libfiles --link-shared))
+else ifneq ($(USE_LLVM_SHLIB),1)
+LLVM_HASH_LIBS = $(shell $(LLVM_CONFIG_HOST) --libfiles --link-static)
+else
+LLVM_HASH_LIBS = $(build_shlibdir)/$(LLVM_SHARED_LIB_NAME).$(SHLIB_EXT)
+endif
+$(BUILDDIR)/jl_codegen_hash.inc: $(CODEGEN_SRCS_HASH) $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) $(wildcard $(build_prefix)/manifest/llvm) | $(BUILDDIR)
 	@$(call PRINT_CC, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	for f in $(CODEGEN_SRCS_HASH); do \
 	    $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -E -P -MD -MP -MT $@ -MF $$TMPFILE.d.tmp $$f >> $$TMPFILE.i || exit 1; \
 	    cat $$TMPFILE.d.tmp >> $$TMPFILE.d; \
 	done; \
+	cat /dev/null $(LLVM_HASH_LIBS) >> $$TMPFILE.i || exit 1; \
 	$(SHA256SUM) < $$TMPFILE.i | sed -E 's/^([0-9a-f]+).*/#define JL_CODEGEN_SRC_HASH "\1"/g' > $$TMPFILE; \
 	rm -f $$TMPFILE.i $$TMPFILE.d.tmp; \
 	mv $$TMPFILE.d $@.d; \
