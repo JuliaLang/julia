@@ -3488,6 +3488,14 @@ let rejects(@nospecialize(x), @nospecialize(y)) =
     @test rejects(String, Type{Int})
 end
 
+struct ReusedTypeVar{T}
+    a::Tuple{Vararg{T}}
+    b::Tuple{Ref{T},Vararg{T}}
+end
+@testset "typevar bound in two places" begin
+    @test Tuple{Tuple{Int}, Tuple{Ref{Any},Any,Any}} <: Tuple{fieldtype(ReusedTypeVar, :a), fieldtype(ReusedTypeVar, :b)}
+end
+
 # `TypeEgal{T}`: the egality-based dual of `Type{T}`, whose only instance is `T`
 # itself (`===`); free typevars are disallowed
 _typeegal_id(::Type{T}) where {T} = T
