@@ -461,6 +461,16 @@ scope_stmts_block(ex, scope) =
 
 function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                          @nospecialize(scope::Union{Nothing, ScopeInfo}))
+    # Calls can be nested deeply, as in a long sum. Don't use the large stack frame of
+    # `_resolve_scopes_form` for each level.
+    if head(ex) === :call && scope isa ScopeInfo && needs_resolution(ex)
+        return mapchildren(e->_resolve_scopes(ctx, e, scope), ex)
+    end
+    return _resolve_scopes_form(ctx, ex, scope)
+end
+
+@noinline function _resolve_scopes_form(ctx::ScopeResolutionContext, ex::SyntaxTree,
+                                        @nospecialize(scope::Union{Nothing, ScopeInfo}))
     k = head(ex)
     @jl_assert scope isa ScopeInfo || k === :lambda ||
         k === :toplevel_lambda || k === :generated_lambda ex
