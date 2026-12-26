@@ -150,7 +150,9 @@ function make_fastmath_escaped(@nospecialize(expr), scopes::Int)
         scopes -= 1
         scopes == 0 && return Expr(:escape, make_fastmath(expr.args[1]))
     end
-    Base.exprarray(expr.head, Base.mapany(arg -> make_fastmath_escaped(arg, scopes), expr.args))
+    let scopes = scopes # a closure that captures the reassigned argument needs a `Box`
+        Base.exprarray(expr.head, Base.mapany(arg -> make_fastmath_escaped(arg, scopes), expr.args))
+    end
 end
 
 # Apply `make_fastmath` to the argument of each `@.` in `expr`. This has to be done before the
