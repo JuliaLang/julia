@@ -3759,7 +3759,7 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow)
 {
     size_t i;
-    if (jl_is_typeapp(t))
+    if (jl_is_typeapp(t) || jl_is_known_closed(t))
         return t;
     if (jl_is_typevar(t)) {
         jl_typeenv_t *e = env;
