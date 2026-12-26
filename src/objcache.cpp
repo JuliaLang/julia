@@ -7,6 +7,7 @@
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SHA1.h>
+#include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/xxhash.h>
 
 #include <jl_codegen_hash.inc>
@@ -25,7 +26,7 @@ using endianness = llvm::endianness;
 static constexpr int OBJCACHE_SCHEMA = 1;
 
 // part of every key, so that builds with another value format can share the database
-static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
+static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 2;
 
 // Skip atime refreshes when the existing access time is within this many
 // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
@@ -421,6 +422,13 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
  *   ObjKey(Hash1) => <data><checksum>
  *   ObjKey(Hash2) => <data><checksum>
  *
+ * LMDB needs contiguous pages for a large value. Once the file can't grow any more, its
+ * free pages are scattered, so a large value is then stored in pieces of one page each:
+ *   ObjKey(Hash3)           => <tag><big endian size><checksum>
+ *   ObjKey(piece hash 0)    => <data><checksum>
+ *   ObjKey(piece hash 1)    => <data><checksum>
+ * Each piece has its own access time, and may be evicted without the others.
+ *
  * objmeta
  *   MetaKey(ATime2, Hash2)
  *   MetaKey(ATime1, Hash1)
@@ -463,19 +471,65 @@ static std::pair<int64_t, ObjCache::Hash> fromMetaKey(const char *Key) JL_NOTSAF
     return {Time, Hash};
 }
 
-int ObjCache::lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT
+int ObjCache::lookup(MDBTxn &Txn, const Hash &H, llvm::StringRef &Data) JL_NOTSAFEPOINT
 {
     auto ObjKey = toObjKey(H);
     MDB_val Key = mdbVal(ObjKey);
-    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data))
+    MDB_val Val;
+    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Val))
         return Err;
     uint64_t Sum;
-    if (Data.mv_size < sizeof Sum)
+    if (Val.mv_size < sizeof Sum)
         return MDB_NOTFOUND;
-    Data.mv_size -= sizeof Sum;
-    memcpy(&Sum, (const char *)Data.mv_data + Data.mv_size, sizeof Sum);
-    llvm::StringRef Value((const char *)Data.mv_data, Data.mv_size);
-    return llvm::xxh3_64bits(Value) == Sum ? 0 : MDB_NOTFOUND;
+    Data = {(const char *)Val.mv_data, Val.mv_size - sizeof Sum};
+    memcpy(&Sum, Data.end(), sizeof Sum);
+    return llvm::xxh3_64bits(Data) == Sum ? 0 : MDB_NOTFOUND;
+}
+
+static ObjCache::Hash hashPiece(const ObjCache::Hash &H, uint64_t Index) JL_NOTSAFEPOINT
+{
+    llvm::SHA1 Hasher;
+    Hasher.update(llvm::StringRef("JLPC\0", 5));
+    Hasher.update(H);
+    uint8_t I[sizeof Index];
+    endian::write(I, Index, endianness::big);
+    Hasher.update(I);
+    return Hasher.final();
+}
+
+namespace {
+// stored under the key of a value that is in pieces
+struct PiecesHead {
+    ObjCache::Hash Tag; // specific to this key, so no other value starts with it
+    uint8_t Size[sizeof(uint64_t)];
+    PiecesHead(const ObjCache::Hash &H, uint64_t Len) JL_NOTSAFEPOINT : Tag(hashPiece(H, UINT64_MAX))
+    {
+        endian::write(Size, Len, endianness::big);
+    }
+};
+} // anonymous namespace
+
+int ObjCache::readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFEPOINT
+{
+    if (int Err = lookup(Txn, H, Val.Data))
+        return Err;
+    PiecesHead Head(H, 0);
+    if (Val.Data.size() != sizeof Head || memcmp(Val.Data.data(), &Head.Tag, sizeof Head.Tag))
+        return 0;
+    uint64_t Size = endian::read<uint64_t>(Val.Data.data() + sizeof Head.Tag, endianness::big);
+    while (Val.Joined.size() < Size) {
+        Val.Pieces.push_back(hashPiece(H, Val.Pieces.size()));
+        llvm::StringRef Piece;
+        if (int Err = lookup(Txn, Val.Pieces.back(), Piece))
+            return Err;
+        if (Piece.empty())
+            return MDB_NOTFOUND;
+        Val.Joined.append(Piece.begin(), Piece.end());
+    }
+    if (Val.Joined.size() != Size)
+        return MDB_NOTFOUND;
+    Val.Data = {Val.Joined.data(), Val.Joined.size()};
+    return 0;
 }
 
 ObjCache::Hash ObjCache::envDigest(llvm::StringRef CPU, llvm::StringRef Features)
@@ -588,7 +642,8 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     if (Val.Pieces.empty())
         Buf = std::make_unique<MDBMemoryBuffer>(std::move(Txn), Val.Data);
     else
-        Buf = llvm::MemoryBuffer::getMemBufferCopy(Val.Data);
+        Buf = std::make_unique<llvm::SmallVectorMemoryBuffer>(std::move(Val.Joined),
+                                                              /*RequiresNullTerminator=*/false);
     NHit.fetch_add(1, memory_order_relaxed);
     NRead.fetch_add(Buf->getBufferSize(), memory_order_relaxed);
 
@@ -617,112 +672,6 @@ static ObjCache::Hash hashKVKey(const char *Ns, const uint8_t *Key,
     Hasher.update(llvm::StringRef(Ns, NsLen));
     Hasher.update({Key, KeyLen});
     return Hasher.final();
-}
-
-static ObjCache::Hash hashPiece(const ObjCache::Hash &H, uint64_t Index) JL_NOTSAFEPOINT
-{
-    llvm::SHA1 Hasher;
-    Hasher.update(llvm::StringRef("JLKP\0", 5));
-    Hasher.update(H);
-    uint8_t I[sizeof Index];
-    endian::write(I, Index, endianness::big);
-    Hasher.update(I);
-    return Hasher.final();
-}
-
-namespace {
-// stored under the key of a value that is in pieces
-struct PiecesHead {
-    ObjCache::Hash Tag; // a hash made for this key only, so no other value starts with it
-    uint8_t Size[sizeof(uint64_t)];
-    PiecesHead(const ObjCache::Hash &H, uint64_t Len) JL_NOTSAFEPOINT : Tag(hashPiece(H, UINT64_MAX))
-    {
-        endian::write(Size, Len, endianness::big);
-    }
-};
-} // anonymous namespace
-
-// a value of one page, with its header
-size_t ObjCache::maxPieceSize() const
-{
-    return PageSize - 64;
-}
-
-// Whether the file can still grow by enough for a value of this size
-bool ObjCache::canGrowBy(size_t Size)
-{
-    MDB_envinfo Info;
-    if (checkMDB(mdb_env_info(Env, &Info)))
-        return false;
-    return (Info.me_last_pgno + 1 + objectPageEstimate(Size, PageSize)) * PageSize <= Info.me_mapsize;
-}
-
-int ObjCache::readValue(MDBTxn &Txn, const Hash &H, StoredValue &V)
-{
-    auto &[Val, Joined, Pieces] = V;
-    auto Get = [&](const Hash &Hash, llvm::StringRef &Ret) JL_NOTSAFEPOINT {
-        MDB_val Data;
-        int Err = lookup(Txn, Hash, Data);
-        if (Err == 0)
-            Ret = {(const char *)Data.mv_data, Data.mv_size};
-        return Err;
-    };
-    if (int Err = Get(H, Val))
-        return Err;
-    PiecesHead Head(H, 0);
-    if (Val.size() != sizeof Head || memcmp(Val.data(), &Head.Tag, sizeof Head.Tag) != 0)
-        return 0;
-    uint64_t Size = endian::read<uint64_t>(Val.data() + sizeof Head.Tag, endianness::big);
-    while (Joined.size() < Size) {
-        Pieces.push_back(hashPiece(H, Pieces.size()));
-        llvm::StringRef Piece;
-        // pieces are evicted one by one
-        if (int Err = Get(Pieces.back(), Piece))
-            return Err;
-        if (Piece.empty())
-            return MDB_NOTFOUND;
-        Joined.append(Piece.begin(), Piece.end());
-    }
-    if (Joined.size() != Size)
-        return MDB_NOTFOUND;
-    Val = {Joined.data(), Joined.size()};
-    return 0;
-}
-
-bool ObjCache::writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
-{
-    auto ObjKey = toObjKey(H);
-    MDB_val Key = mdbVal(ObjKey);
-    uint64_t Sum = llvm::xxh3_64bits(Val);
-    MDB_val Data{Val.size() + sizeof Sum, nullptr};
-    if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
-        // If this fails because of MDB_MAP_FULL, we can't find
-        // enough contiguous pages in the database.  Skip it.
-        if (Err != MDB_MAP_FULL)
-            checkMDB(Err);
-        return false;
-    }
-    memcpy(Data.mv_data, Val.data(), Val.size());
-    memcpy((char *)Data.mv_data + Val.size(), &Sum, sizeof Sum);
-    return updateATime(Txn, H, Time, true);
-}
-
-// LMDB needs contiguous pages for a large value, but in a file that can't grow any more the
-// free pages are scattered. So the value is then stored in pieces that fit in any page.
-// Leaves the extra pieces of a longer old value to be evicted.
-bool ObjCache::writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
-{
-    if (Val.size() <= maxPieceSize() || canGrowBy(Val.size()))
-        return writeEntry(Txn, H, Val, Time);
-    PiecesHead Head(H, Val.size());
-    if (!writeEntry(Txn, H, {(const char *)&Head, sizeof Head}, Time))
-        return false;
-    for (uint64_t I = 0; !Val.empty(); I++) {
-        if (!writeEntry(Txn, hashPiece(H, I), Val.take_front(maxPieceSize()), Time))
-            return false;
-        Val = Val.drop_front(std::min(Val.size(), maxPieceSize()));
-    }
-    return true;
 }
 
 jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
@@ -1135,6 +1084,53 @@ abort:;
             return;
         std::move(++I, LocalQueue.end(), std::back_inserter(ObjQueue));
     }
+}
+
+bool ObjCache::writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Data, int64_t Time)
+{
+    auto ObjKey = toObjKey(H);
+    MDB_val Key = mdbVal(ObjKey);
+    uint64_t Sum = llvm::xxh3_64bits(Data);
+    MDB_val Val{Data.size() + sizeof Sum, nullptr};
+    if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Val, MDB_RESERVE)) {
+        // If this fails because of MDB_MAP_FULL, we can't find
+        // enough contiguous pages in the database.  Skip it.
+        if (Err != MDB_MAP_FULL)
+            checkMDB(Err);
+        return false;
+    }
+    memcpy(Val.mv_data, Data.data(), Data.size());
+    memcpy((char *)Val.mv_data + Data.size(), &Sum, sizeof Sum);
+    return updateATime(Txn, H, Time, true);
+}
+
+// leaves room in the page for its header and the checksum
+size_t ObjCache::maxPieceSize() const
+{
+    return PageSize - 64;
+}
+
+bool ObjCache::canGrowBy(size_t Size)
+{
+    MDB_envinfo Info;
+    if (checkMDB(mdb_env_info(Env, &Info)))
+        return false;
+    return (Info.me_last_pgno + 1 + objectPageEstimate(Size, PageSize)) * PageSize <= Info.me_mapsize;
+}
+
+bool ObjCache::writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
+{
+    if (Val.size() <= maxPieceSize() || canGrowBy(Val.size()))
+        return writeEntry(Txn, H, Val, Time);
+    PiecesHead Head(H, Val.size());
+    if (!writeEntry(Txn, H, {(const char *)&Head, sizeof Head}, Time))
+        return false;
+    for (uint64_t I = 0; !Val.empty(); I++) {
+        if (!writeEntry(Txn, hashPiece(H, I), Val.take_front(maxPieceSize()), Time))
+            return false;
+        Val = Val.substr(maxPieceSize());
+    }
+    return true;
 }
 
 bool ObjCache::updateATime(MDBTxn &Txn, const Hash &Hash, int64_t Time, bool Fresh)
