@@ -1006,7 +1006,7 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
         sⱼ = sigtypes[j]
         if isType(sⱼ) && type_parameter(sⱼ) === vᵢ
             # `arg::Type{T}` pins the sparam to the arg's type
-            return fieldtype(specTypes, j)
+            return signature_argtype(specTypes, j)
         elseif (va = va_from_vatuple(sⱼ)) !== nothing
             # `::Tuple{.., Vararg{_,vᵢ}}` means `vᵢ` is the Int length
             if isdefined(va, :N) && va.N === vᵢ
@@ -1036,10 +1036,10 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
         # `X <: T <: X` pins the var to `X` up to type equality: an `S == X` rep
         # argument also matches this MethodInstance and would bind the var to `S`
         # (#61323)
-        ty = rewrap_free_typevars(TypeEq{lb}, find_free_typevars(specTypes))
+        ty = rewrap_sparam_type(TypeEq{lb}, specTypes)
         return v_egal ? type_value_to_egal(lb, ty) : ty
     end
-    return rewrap_free_typevars(TypeEq{output_tvar}, find_free_typevars(specTypes))
+    return rewrap_sparam_type(TypeEq{output_tvar}, specTypes)
 end
 
 function type_arg_parameter(@nospecialize(t))
@@ -1102,6 +1102,16 @@ function is_free_typevar_in_spec(v::TypeVar, @nospecialize(specTypes))
     return false
 end
 
+# Wrap `t`, a type that contains static parameters, in the type variables that are not free in
+# `specTypes`. A variable that occurs only in tuples in `t` need not be diagonal in the signature:
+# with `x::P, v::Vector{T}`, `T` can be any type, but in `Type{P} where {T, P<:Tuple{T,T}}` it
+# has to be concrete. So use the upper bounds of such variables instead (see `rewrap_fieldtype`).
+function rewrap_sparam_type(@nospecialize(t), @nospecialize(specTypes))
+    wrapped = rewrap_free_typevars(t, find_free_typevars(specTypes))
+    wrapped === t && return t
+    return rewrap_fieldtype(unwrap_unionall(wrapped), wrapped)
+end
+
 function sptypes_from_meth_instance(mi::MethodInstance)
     def = mi.def
     isa(def, Method) || return EMPTY_SPTYPES # toplevel
@@ -1149,7 +1159,7 @@ function sptypes_from_meth_instance(mi::MethodInstance)
                 v_egal = sparam_definitely_egal_from_spec(vᵢ, sigtypes, mi.specTypes)
                 ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes, v_egal)
             else
-                ty = rewrap_free_typevars(TypeEq{v}, find_free_typevars(mi.specTypes))
+                ty = rewrap_sparam_type(TypeEq{v}, mi.specTypes)
                 v_egal = false
             end
             undef = !v_constrained && !constrains_var(vᵢ, temp.body, MATCH_TYPEOF)

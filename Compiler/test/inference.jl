@@ -7299,6 +7299,57 @@ let m = only(methods(pinnedstaged62001))
     @test any(v -> v === X, retvals)
 end
 
+# The bound of a static parameter `P<:Tuple{T,T}` does not tell that `T` is concrete if the
+# method has a `v::Vector{T}` too
+struct DiagonalSparams; x; v; end
+diagonal_sparam_same(::Tuple{T,T}) where {T} = true
+diagonal_sparam_same(::Tuple) = false
+diagonal_sparam(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P
+diagonal_sparam_egal(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Int,Float64}
+diagonal_sparam_assert(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P::Type{Tuple{Int,Float64}}
+diagonal_sparam_type(::Type{P}, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Any,Any}
+diagonal_sparam_nested(x::Q, v::Vector{T}) where {T,P<:Tuple{T,T},Q<:Vector{P}} = Q === Vector{Tuple{Int,Float64}}
+diagonal_sparam_lower(x::P, y::T) where {T>:Int,P<:Tuple{T,Vararg{T}}} = P === Tuple{Int}
+diagonal_sparam_ccall(x, v::Vector{T}) where {T} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x))
+diagonal_sparam_ccall_bound(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{P}, (Any, Any), identity, x))
+diagonal_sparam_float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+diagonal_sparam_ccall_chain(x, v::Vector{T}, w::Vector{W}) where {T,V<:T,W>:V} =
+    diagonal_sparam_float_int_vector(ccall(:jl_call1, Ref{Tuple{Float64,T,Vector{W}}}, (Any, Any), identity, x))
+let x = DiagonalSparams((1, 2.0), Any[])
+    f1(x) = diagonal_sparam_egal(x.x, x.v)
+    @test f1(x)
+    f2(x) = diagonal_sparam_assert(x.x, x.v)
+    @test f2(x) === Tuple{Int,Float64} # was compiled as unreachable
+    f3(x) = diagonal_sparam_type(x.x, x.v)
+    @test f3(DiagonalSparams(Tuple{Any,Any}, Any[]))
+    f4(x) = diagonal_sparam_nested(x.x, x.v)
+    @test f4(DiagonalSparams([(1, 2.0)], Any[]))
+    f5(x) = diagonal_sparam_ccall(x.x, x.v)
+    @test !f5(x)
+    f6(x) = diagonal_sparam_ccall_bound(x.x, x.v)
+    @test !f6(x)
+    # type intersection returns the bounds `Int<:T<:Tuple` for this call
+    f7(x) = diagonal_sparam_lower(x.x::Tuple, x.v::Tuple)
+    @test f7(DiagonalSparams((1,), (1, 2)))
+    # `T` is not in the lower bound of `W` itself
+    f8(x) = diagonal_sparam_ccall_chain(x.x, x.v, x.v)
+    @test f8(DiagonalSparams((1.0, 1, [1]), Int[]))
+end
+@test Base.infer_return_type(diagonal_sparam, (Any, Any)) == Type{P} where P<:Tuple{Any,Any}
+# `T` can also be a variable of the argument types
+diagonal_sparam_any(x::P, v) where {P} = P
+@test Base.infer_return_type(diagonal_sparam_any, Tuple{Tuple{T,T},Vector{T}} where T) == Type{P} where P<:Tuple{Any,Any}
+diagonal_sparam_bound(x::P, v::Vector{T}) where {T<:Integer,P<:Tuple{T,Vararg{T}}} = P
+@test Base.infer_return_type(diagonal_sparam_bound, (Any, Any)) == Type{P} where P<:Tuple{Integer,Vararg{Integer}}
+# `T` has to be concrete here
+diagonal_sparam_really(::Type{P}, i::Int) where {T,P<:Tuple{T,T}} = P
+@test Base.infer_return_type(diagonal_sparam_really, (Any, Int)) == Type{P} where {T,P<:Tuple{T,T}}
+# `T` is not repeated in the signature, but in the type of the `ccall`
+diagonal_sparam_ccall_once(::Tuple{T,S}, x) where {T,S<:T} = ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x)
+@test Base.infer_return_type(diagonal_sparam_ccall_once, (Any, Any)) === Tuple{Any,Any}
+
 # Closed type-valued arguments should make `Core.Typeof` infer the `TypeEgal` branch.
 @test @inferred(Core.has_free_typevars(Pair)) === false
 @test @inferred(Core.Typeof(Pair)) === Core.TypeEgal{Pair}

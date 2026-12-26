@@ -3307,12 +3307,11 @@ function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)
             if !isempty(mi.sparam_vals)
                 sparam_vals = Any[isvarargtype(v) ? TypeVar(:N, Union{}, Any) :
                                   v for v in  mi.sparam_vals]
-                free_sps_before = find_free_typevars(mi.specTypes)
                 T = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, spsig, sparam_vals)
                 isref && isreturn && T === Any && return Bottom # catch invalid return Ref{T} where T = Any
-                T = rewrap_free_typevars(T, free_sps_before)
+                T = rewrap_sparam_type(T, mi.specTypes)
             else
-                T = rewrap_unionall(T, spsig)
+                T = rewrap_sparam_type(T, spsig)
             end
         end
     end
