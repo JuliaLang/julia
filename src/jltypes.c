@@ -2388,6 +2388,7 @@ jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt)
 }
 
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT;
+static int inst_bounds(jl_value_t **lb, jl_value_t **ub, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT;
 static jl_vararg_t *wrap_vararg_(jl_value_t *t, jl_value_t *n, int check, int nothrow,
                                  jl_typestack_t *stack) JL_CANSAFEPOINT;
 static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable, int *failed) JL_CANSAFEPOINT;
@@ -2430,6 +2431,14 @@ static jl_value_t *substitute_var_(jl_value_t *t, jl_tvar_t *var, jl_value_t *va
 jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow)
 {
     return substitute_var_(t, var, val, nothrow, NULL);
+}
+
+// Replace `var` in the bounds of another type variable as `jl_substitute_var_nothrow` does with
+// `nothrow` == 2. Return 0 if nothing can be between them then.
+int jl_substitute_var_in_bounds(jl_value_t **lb, jl_value_t **ub, jl_tvar_t *var, jl_value_t *val)
+{
+    jl_typeenv_t env = { var, val, NULL };
+    return inst_bounds(lb, ub, &env, NULL, 1, jl_is_typevar(val) ? 0 : 2);
 }
 
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val)
@@ -2855,7 +2864,7 @@ static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, siz
                 // `nothrow == 2` or `nothrow == 0`. If `nothrow` is initially set to 1
                 // then we might miss some inner error, perhaps the normal path should
                 // also follow this rule？
-                jl_value_t *nb = substitute_var_(bj, tv, params[i], nothrow ? (isub ? 2 : 1) : 0, stack);
+                jl_value_t *nb = substitute_var_(bj, tv, params[i], nothrow ? (isub ? 3 : 1) : 0, stack);
                 if (nb == NULL) {
                     assert(nothrow);
                     JL_GC_POP();
@@ -2997,7 +3006,7 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
         check = 0; // remember that checks are already done now
     }
     p = (jl_value_t*)jl_svec_fill(n, t);
-    p = inst_datatype_inner(jl_anytuple_type, (jl_svec_t*)p, jl_svec_data((jl_svec_t*)p), n, stack, NULL, check, 0);
+    p = inst_datatype_inner(jl_anytuple_type, (jl_svec_t*)p, jl_svec_data((jl_svec_t*)p), n, stack, NULL, check, nothrow);
     JL_GC_POP();
     return p;
 }
@@ -3747,10 +3756,62 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
     return t;
 }
 
+// Whether `env` replaces a member of the union `t`, or `t` itself, by a value that isn't a type
+static int has_value_member(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(t))
+        return has_value_member(((jl_uniontype_t*)t)->a, env) || has_value_member(((jl_uniontype_t*)t)->b, env);
+    for (; jl_is_typevar(t) && env != NULL; env = env->prev) {
+        if (env->var == (jl_tvar_t*)t)
+            return !jl_is_typevar_bound(env->val);
+    }
+    return 0;
+}
+
+// Instantiate the bounds of a type variable. Return 0 if a bound is invalid and can't be replaced,
+// and 2 if `Union{}` replaced an invalid upper bound.
+static int inst_bounds(jl_value_t **lb, jl_value_t **ub, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT
+{
+    // set nothrow <= 1 to ensure lb's accuracy.
+    *lb = inst_type_w_(*lb, env, stack, check, nothrow ? 1 : 0);
+    int badlb = nothrow && (*lb == NULL || !jl_is_typevar_bound(*lb));
+    if (badlb) {
+        if (nothrow != 2)
+            return 0;
+        *lb = jl_bottom_type;
+    }
+    if (nothrow == 2 && *lb == jl_bottom_type && has_value_member(*ub, env)) {
+        // The type variable can also have that value.
+        *ub = (jl_value_t*)jl_any_type;
+        return 1;
+    }
+    *ub = inst_type_w_(*ub, env, stack, check, nothrow);
+    if (nothrow && (*ub == NULL || !jl_is_typevar_bound(*ub))) {
+        if (*lb != jl_bottom_type || nothrow == 3)
+            return 0;
+        // only `Union{}` is below another invalid bound
+        *ub = jl_bottom_type;
+        if (!badlb)
+            return 2;
+    }
+    if (badlb) {
+        // `Union{}` isn't above an invalid bound, so it must not become the only type that is left,
+        // not even when another type variable in `ub` is replaced later.
+        if (*ub == jl_bottom_type)
+            return 0;
+        if (jl_has_free_typevars(*ub))
+            *ub = (jl_value_t*)jl_any_type;
+    }
+    return 1;
+}
+
 // `nothrow` means that when type checking fails, the type instantiation should
 // return `NULL` instead of immediately throwing an error. If `nothrow` == 2 then
 // we further assume that the imprecise instantiation for non invariant parameters
-// is acceptable, and inner error (`NULL`) would be ignored.
+// is acceptable, and inner error (`NULL`) would be ignored. This includes an invalid
+// lower bound of a type variable, which `subtype` can match, but no type can express.
+// `nothrow` == 3 is for the upper bounds that parameters are checked against. It only ignores
+// invalid members of a `Union`: a larger bound would allow types that can't exist.
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow)
 {
     size_t i;
@@ -3773,28 +3834,21 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
         jl_value_t *var = NULL;
         jl_value_t *newbody = NULL;
         JL_GC_PUSH3(&lb, &var, &newbody);
-        // set nothrow <= 1 to ensure lb's accuracy.
-        lb = inst_type_w_(ua->var->lb, env, stack, check, nothrow ? 1 : 0);
-        if (lb == NULL) {
-            assert(nothrow);
+        lb = ua->var->lb;
+        var = ua->var->ub;
+        int valid = inst_bounds(&lb, &var, env, stack, check, nothrow);
+        if (!valid) {
             t = NULL;
         }
-        if (t != NULL) {
-            var = inst_type_w_(ua->var->ub, env, stack, check, nothrow);
-            if (var == NULL) {
-                if (lb == jl_bottom_type)
-                    var = jl_bottom_type;
-                else
-                    t = NULL;
-            }
-            else if (lb != ua->var->lb || var != ua->var->ub) {
-                var = (jl_value_t*)jl_new_typevar(ua->var->name, lb, var);
-            }
-            else {
+        else {
+            if (lb == ua->var->lb && var == ua->var->ub)
                 var = (jl_value_t*)ua->var;
-            }
-        }
-        if (t != NULL) {
+            // If the upper bound was invalid, `Union{}` itself takes the place of the variable, and
+            // the `where` is dropped below. But an unused `where` is kept there, so it needs a
+            // variable. A valid bound can be `Union{}`, too, but `Tuple{T} where T<:Union{}` is a
+            // type.
+            else if (nothrow != 2 || valid != 2 || !jl_has_typevar(ua->body, ua->var))
+                var = (jl_value_t*)jl_new_typevar(ua->var->name, lb, var);
             jl_typeenv_t newenv = { ua->var, var, env };
             newbody = inst_type_w_(ua->body, &newenv, stack, check, nothrow);
             if (newbody == NULL) {
