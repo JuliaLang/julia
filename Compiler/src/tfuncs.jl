@@ -3886,6 +3886,7 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
         max_methods = get_max_methods(interp, max_methods_callee(singleton_type(argtypes[1]), argtypes), sv)
         matches = find_method_matches(interp, argtypes, atype; max_methods)
         if isa(matches, FailedMethodMatch)
+            note_too_many_methods(interp, sv, matches)
             rt = Bool # too many matches to analyze
         else
             (; valid_worlds, applicable) = matches

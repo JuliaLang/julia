@@ -355,12 +355,21 @@ static inline uint64_t cycleclock(void) JL_NOTSAFEPOINT
 #include "timing.h"
 
 JL_DLLEXPORT uint64_t jl_typeinf_timing_begin(void) JL_NOTSAFEPOINT;
+// Time is only counted if this is called while it is measured, so not if it only went into
+// loading code from a cache.
+STATIC_INLINE void jl_typeinf_timing_compiles(void) JL_NOTSAFEPOINT
+{
+    jl_current_task->reentrant_timing |= 0b10000;
+}
 JL_DLLEXPORT void jl_typeinf_timing_end(uint64_t start, int is_recompile) JL_NOTSAFEPOINT;
 
 // Global *atomic* integers controlling *process-wide* measurement of compilation time.
 extern JL_DLLEXPORT _Atomic(uint8_t) jl_measure_compile_time_enabled;
 extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_time;
 extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_recompile_time;
+extern _Atomic(uint64_t) jl_cumulative_load_time;
+JL_DLLEXPORT uint64_t jl_load_timing_begin(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_load_timing_end(uint64_t start) JL_NOTSAFEPOINT;
 
 // Global *atomic* integer controlling *process-wide* task timing.
 extern JL_DLLEXPORT _Atomic(uint8_t) jl_task_metrics_enabled;
@@ -1190,6 +1199,7 @@ jl_value_t *jl_gf_invoke(jl_value_t *types, jl_value_t *f, jl_value_t **args, si
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup_worlds(jl_value_t *types, jl_value_t *mt, size_t world, size_t *min_world, size_t *max_world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_matching_methods(jl_tupletype_t *types, jl_value_t *mt, int lim, int include_ambiguous,
                                              size_t world, size_t *min_valid, size_t *max_valid, int *ambig) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_excess_matching_methods(jl_tupletype_t *types, int lim, size_t world) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup_worlds(jl_value_t *types, jl_value_t *mt, size_t world, size_t *min_world, size_t *max_world);
 JL_DLLEXPORT jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_invoke_modify(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *op_target) JL_CANSAFEPOINT;
@@ -1226,6 +1236,12 @@ JL_DLLEXPORT void jl_update_loaded_bpart(jl_binding_t *b, jl_binding_partition_t
 extern jl_array_t *jl_module_init_order JL_GLOBALLY_ROOTED;
 extern htable_t jl_current_modules JL_GLOBALLY_ROOTED;
 extern jl_module_t *jl_precompile_toplevel_module JL_GLOBALLY_ROOTED;
+// The module that will own the code this session saves to the code cache, or NULL
+extern _Atomic(jl_module_t*) jl_live_image_module JL_GLOBALLY_ROOTED;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v, uint8_t *used) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_has_address(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_codecache_record(jl_value_t *records) JL_CANSAFEPOINT;
+int jl_safepoint_try_suspend_all_threads(uint64_t timeout) JL_CANSAFEPOINT;
 extern jl_genericmemory_t *jl_global_roots_list JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_global_roots_keyset JL_GLOBALLY_ROOTED;
 JL_DLLEXPORT extern size_t jl_require_world;
@@ -1877,6 +1893,7 @@ extern uintptr_t jl_pkgimage_range_start;
 extern uintptr_t jl_pkgimage_range_size;
 // The linkage blob (image) owning `v`, or -1 for an object of no image.
 JL_DLLEXPORT size_t jl_external_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT size_t jl_worker_blob_index(jl_value_t *v) JL_NOTSAFEPOINT;
 // The world in which `blob` activated its methods if it is `image`, the sysimage, or a dependency of `image`, else 0.
 JL_DLLEXPORT size_t jl_linkage_blob_dep_world(size_t image, size_t blob) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_linkage_blob_deps_replaced(size_t image) JL_NOTSAFEPOINT;
@@ -2876,6 +2893,7 @@ typedef struct {
     int8_t emit_split;      // the native code is written to a separate file
     int8_t no_native;       // a split package image has no native code, so none is written
     int8_t compress;        // compress the serialized data
+    int8_t live;            // the code of a running session: a value that can't be saved is not an error
     const char *cpu_target; // the targets of the native code, for a split package image
 } jl_image_options_t;
 ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *opts, jl_array_t *mod_array, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;

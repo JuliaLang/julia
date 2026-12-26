@@ -55,6 +55,7 @@ extern "C" {
 JL_DLLEXPORT _Atomic(uint8_t) jl_measure_compile_time_enabled = 0;
 JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_time = 0;
 JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_recompile_time = 0;
+_Atomic(uint64_t) jl_cumulative_load_time = 0;
 
 JL_DLLEXPORT _Atomic(uint8_t) jl_task_metrics_enabled = 0;
 
@@ -591,7 +592,7 @@ JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_E
     return jl_adopt_thread();
 }
 
-void jl_safepoint_suspend_all_threads(jl_task_t *ct)
+static void suspend_all_threads(jl_task_t *ct, int waitstate) JL_CANSAFEPOINT
 {
     // TODO: prevent jl_n_threads changing or jl_safepoint_resume_thread calls on another thread
     //uv_mutex_lock(&tls_lock);
@@ -599,8 +600,13 @@ void jl_safepoint_suspend_all_threads(jl_task_t *ct)
     //uv_mutex_unlock(&tls_lock);
     for (int16_t tid = 0; tid < jl_atomic_load_relaxed(&jl_n_threads); tid++) {
         if (tid != jl_atomic_load_relaxed(&ct->tid))
-            jl_safepoint_suspend_thread(tid, 1);
+            jl_safepoint_suspend_thread(tid, waitstate);
     };
+}
+
+void jl_safepoint_suspend_all_threads(jl_task_t *ct)
+{
+    suspend_all_threads(ct, 1);
 }
 
 void jl_safepoint_resume_all_threads(jl_task_t *ct)
@@ -612,6 +618,42 @@ void jl_safepoint_resume_all_threads(jl_task_t *ct)
         if (tid != jl_atomic_load_relaxed(&ct->tid))
             jl_safepoint_resume_thread(tid);
     };
+}
+
+// Suspend all the other threads, unless one holds a runtime lock, which the caller may need, or
+// doesn't reach a safepoint within `timeout` ns. Returns whether they are suspended.
+int jl_safepoint_try_suspend_all_threads(uint64_t timeout)
+{
+    jl_task_t *ct = jl_current_task;
+    if (ct->ptls->locks.len)
+        return 0;
+    int16_t self = jl_atomic_load_relaxed(&ct->tid);
+    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+    suspend_all_threads(ct, 0);
+    uint64_t deadline = jl_hrtime() + timeout;
+    int ok = 1;
+    for (int16_t tid = 0; ok && tid < nthreads; tid++) {
+        jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
+        if (tid == self || ptls2 == NULL || jl_atomic_load_relaxed(&ptls2->current_task) == NULL)
+            continue;
+        // a collection that already started has to finish first
+        while (jl_atomic_load_acquire(&ptls2->gc_state) == JL_GC_STATE_UNSAFE ||
+               jl_atomic_load_acquire(&jl_gc_running)) {
+            jl_gc_safepoint_(ct->ptls);
+            if (jl_hrtime() > deadline) {
+                ok = 0;
+                break;
+            }
+            jl_cpu_pause();
+        }
+        if (ptls2->locks.len)
+            ok = 0;
+    }
+    if (!ok || jl_atomic_load_acquire(&jl_n_threads) != nthreads) {
+        jl_safepoint_resume_all_threads(ct);
+        return 0;
+    }
+    return 1;
 }
 
 static void jl_delete_thread(void *value)
