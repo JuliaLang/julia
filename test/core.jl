@@ -524,6 +524,21 @@ is_RefAlphaRenamed(t) = t === RefAlphaRenamed
 @test RefAlphaRenamed !== Ref
 @test is_RefAlphaRenamed(RefAlphaRenamed)
 
+# compiled code uses the object that it refers to, not one that is `===` but has other `TypeVar`s
+const DictAlias = Dict{K,V} where {K,V}
+const RealRef1 = Ref{T} where T<:Real
+const RealRef2 = Ref{T} where T<:Real
+let samevar1() = Base.inferencebarrier(DictAlias).var === DictAlias.var,
+    samevar2() = (Base.inferencebarrier(RealRef1).var === RealRef1.var,
+                  Base.inferencebarrier(RealRef2).var === RealRef2.var)
+    @test samevar1()
+    @test samevar2() === (true, true)
+end
+let a = Ref{T} where T<:Integer, b = Ref{T} where T<:Integer
+    vars = @eval () -> (Base.inferencebarrier($a).var, Base.inferencebarrier($b).var)
+    @test vars() === (a.var, b.var)
+end
+
 # a `Type{Union{}}` dispatch slot is an exact equality key (the bottom object is
 # the unique instance of its `Type`), so it must remain a compileable spelling
 # even when the method does not declare the slot as a concrete `Type{X}`

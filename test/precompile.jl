@@ -5804,6 +5804,23 @@ precompile_test_harness("pkgimage value parameters of new types") do dir
     end
 end
 
+precompile_test_harness("pkgimage objects with TypeVars") do dir
+    # types that are `===` can have different `TypeVar`s, which must not change in an image
+    write(joinpath(dir, "BoundTypeVars.jl"),
+          """
+          module BoundTypeVars
+              const DictAlias = Dict{K,V} where {K,V}
+              samevar() = Base.inferencebarrier(DictAlias).var === DictAlias.var
+              precompile(samevar, ())
+          end
+          """)
+    Base.compilecache(Base.PkgId("BoundTypeVars"))
+    @eval using BoundTypeVars
+    invokelatest() do
+        @test BoundTypeVars.samevar()
+    end
+end
+
 precompile_test_harness("pkgimage type lookup that instantiates a supertype") do dir
     # Looking up `Y` compares it with `X`, which an assertions build does by
     # renaming a `UnionAll` parameter. That instantiates `Lvl{Info{1},(2,),T}`,

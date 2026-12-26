@@ -176,12 +176,12 @@ static void jl_promote_method_roots(jl_codegen_output_t &out, jl_method_instance
                 size_t j, len = jl_array_dim0(m->roots);
                 for (j = 0; j < len; j++) {
                     jl_value_t *mval = jl_array_ptr_ref(m->roots, j);
-                    if (jl_egal(mval, val)) {
+                    if (jl_interchangeable(mval, val)) {
                         return mval;
                     }
                 }
             }
-            return jl_as_global_root(val, 1);
+            return jl_literal_as_global_root(val);
         };
         jl_value_t *mval = get_global_root();
         if (mval != val) {

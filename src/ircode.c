@@ -142,7 +142,7 @@ static void literal_val_id(rle_reference *rr, jl_ircode_state *s, jl_value_t *v)
     }
     else {
         for (i = 0; i < l; i++) {
-            if (jl_egal(jl_array_ptr_ref(rs, i), v))
+            if (jl_interchangeable(jl_array_ptr_ref(rs, i), v))
                 return tagged_root(rr, s, i);
         }
     }
