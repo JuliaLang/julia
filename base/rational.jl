@@ -231,6 +231,8 @@ promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:Integer} = Rat
 promote_rule(::Type{Rational{T}}, ::Type{Rational{S}}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
 promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:AbstractFloat} = promote_type(T,S)
 
+_wide_step(::Type{Rational{T}}, st::Integer) where {T<:Integer} = _wide_step(T, st)
+
 widen(::Type{Rational{T}}) where {T} = Rational{widen(T)}
 
 @noinline __throw_negate_unsigned() = throw(OverflowError("cannot negate unsigned number"))

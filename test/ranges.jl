@@ -2729,6 +2729,46 @@ end
     @test 0.2 * (-2:2:2) == [-0.4, 0, 0.4]
 end
 
+@testset "arithmetic on ranges with a step of a narrower type than the elements" begin
+    # The new steps don't fit in the type of the old ones, but all new elements fit in theirs
+    @testset "$(typeof(r))" for r in (0:Int8(100):300, 0:0xc8:600, 300:Int8(-128):0,
+            0x0400:Int8(-100):0x0200, big(0):typemax(Int):4*big(typemax(Int)), 0//1:Int8(100):300//1,
+            range(UInt(0), step=0xc8, length=4), StepRangeLen(300, Int8(-128), 4, 2),
+            StepRangeLen(0 + 1im, Int8(100), 4))
+        v = collect(r)
+        for x in (Int8(3), 0x03, 3, Int8(3)//Int8(1), Complex{Int8}(3, 0))
+            @test x .* r == x * r == x .* v
+            @test r .* x == r * x == v .* x
+            @test eltype(x .* r) === eltype(r .* x) === eltype(x .* v)
+        end
+        x = Int8(1)//Int8(3)
+        @test r ./ x == r / x == x .\ r == v ./ x
+        @test @inferred(r + r) == v + v
+        @test @inferred(r - 2 .* r) == v - 2 .* v
+        @test typeof(r + r) === typeof(@inferred(Int8(2) .* r))
+        if r isa StepRangeLen
+            @test -r == .-r == .-v
+            @test 1 .- r == 1 .- v
+        end
+    end
+    @test (0:Int8(100):300) - (300:Int8(-100):0) == -300:200:300
+
+    # A step of type `Int` must not lead to a `Float64` in place of a `BigFloat`
+    r = big(0):3:big(9)
+    @test r ./ 7 ≈ collect(r) ./ 7
+    @test 0.1 .* r ≈ 0.1 .* collect(r)
+
+    # The second range must not be negated in its own type
+    @test 0x0002 .* (0x0001:0x0003) - 0x02 .* (0x01:0x03) == [0, 0, 0]
+    # An unsigned step that wrapped around is a negative one
+    for r in ((UInt(2) .* (1:3))[3:-1:1], UInt(2) .* (4 .- (1:3))), x in (0.5, big(0.5), big(10), big(1)//2)
+        r2 = StepRangeLen(x, 1, 3)
+        @test r - r2 == [6, 4, 2] - collect(r2)
+        @test r2 - r == collect(r2) - [6, 4, 2]
+    end
+    @test reverse(StepRangeLen(0, Int8(-128), 3)) == [-256, -128, 0]
+end
+
 @testset "IdentityUnitRange indexing" begin
     @testset "Indexing into an IdentityUnitRange" begin
         @testset for r in Any[-1:20, Base.OneTo(20)]

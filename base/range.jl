@@ -823,6 +823,17 @@ function _unwrapped_step(::Type{T}, r::StepRangeLen{U}, part::F) where {T, U, F}
     return signed(st) < 0 && part(last(r)) <= part(first(r)) ? -convert(W, -st) : convert(W, st)
 end
 
+# The step `st` of `r`, to compute the step of another range from it. Arithmetic on a step with
+# a narrower integer type than the elements could overflow although the new elements all fit in
+# theirs. So convert such a step to an integer type as wide as that of the elements, which is
+# signed even if the elements are not, because the new step can be negative.
+wide_step(r::AbstractRange, st=step(r)) = _wide_step(eltype(r), st)
+_wide_step(::Type, st) = st
+_wide_step(::Type{T}, st::Integer) where {T<:Signed} =
+    promote_type(T, typeof(st)) === T ? convert(T, st) : st
+_wide_step(::Type{T}, st::_RangeWrappingInteger) where {T<:Union{UInt8, UInt16, UInt32, UInt64, UInt128}} =
+    sizeof(st) < sizeof(T) ? st % signed(T) : st
+
 # Needed to ensure `has_offset_axes` can constant-fold.
 has_offset_axes(::StepRange) = false
 
@@ -1414,8 +1425,10 @@ issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
 ## linear operations on ranges ##
 
 -(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
--(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} =
-    StepRangeLen{T,R,S,L}(-r.ref, -r.step, r.len, r.offset)
+function -(r::StepRangeLen{T,R,<:Any,L}) where {T,R,L}
+    step = -wide_step(r, r.step)
+    return StepRangeLen{T,R,typeof(step),L}(-r.ref, step, r.len, r.offset)
+end
 function -(r::LinRange)
     start = -r.start
     LinRange{typeof(start)}(start, -r.stop, length(r))
@@ -1542,7 +1555,7 @@ function _reverse(r::StepRangeLen{T,R,<:Any,L}, ::Colon) where {T,R,L}
     # invalid. As `reverse(r)` is also empty, any offset would work so we keep
     # `r.offset`
     offset = isempty(r) ? r.offset : length(r)-r.offset+1
-    step = negate(r.step)
+    step = negate(wide_step(r, r.step))
     return StepRangeLen{T,R,typeof(step),L}(r.ref, step, length(r), offset)
 end
 _reverse(r::LinRange{T}, ::Colon) where {T} = typeof(r)(r.stop, r.start, length(r))
@@ -1602,7 +1615,7 @@ function _define_range_op(@nospecialize f)
             r1l = length(r1)
             (r1l == length(r2) ||
              throw(DimensionMismatch("argument dimensions must match: length of r1 is $r1l, length of r2 is $(length(r2))")))
-            StepRangeLen($f(first(r1), first(r2)), $f(step(r1), step(r2)), r1l)
+            StepRangeLen($f(first(r1), first(r2)), $f(wide_step(r1), wide_step(r2)), r1l)
         end
 
         function $f(r1::LinRange{T}, r2::LinRange{T}) where T
@@ -1625,10 +1638,19 @@ function +(r1::StepRangeLen{T,S}, r2::StepRangeLen{T,S}) where {T,S}
     len = length(r1)
     (len == length(r2) ||
      throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
-    StepRangeLen(first(r1)+first(r2), step(r1)+step(r2), len)
+    StepRangeLen(first(r1)+first(r2), wide_step(r1)+wide_step(r2), len)
 end
 
--(r1::StepRangeLen, r2::StepRangeLen) = +(r1, -r2)
+function -(r1::StepRangeLen, r2::StepRangeLen)
+    # `-r2` could wrap around in a narrower type than that of the result
+    r1.step isa Integer && r2.step isa Integer || return +(r1, -r2)
+    len = length(r1)
+    (len == length(r2) ||
+     throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
+    d = first(r1) - first(r2)
+    st1, st2 = unwrapped_step(typeof(d), r1), unwrapped_step(typeof(d), r2)
+    StepRangeLen(d, wide_step(r1, st1) - wide_step(r2, st2), len)
+end
 
 # Modular arithmetic on ranges
 
