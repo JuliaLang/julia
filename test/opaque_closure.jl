@@ -127,6 +127,15 @@ function uses_frontend_opaque(x)
 end
 @test uses_frontend_opaque(10)(8) == 18
 
+# a condition on a captured variable says nothing about the closure itself
+function oc_captured_condition(v)
+    x = Base.inferencebarrier(v)
+    oc = @opaque () -> x isa Int
+    return Core.ifelse(oc(), oc, nothing)
+end
+@test oc_captured_condition(1) isa Core.OpaqueClosure
+@test oc_captured_condition(1.0) === nothing
+
 # `Core.Compiler.return_type` on OpaqueClosure values observes the return type
 # declared by the OC type without inspecting the OC source.
 let oc = @opaque Tuple{Int}->Real x -> 2x
