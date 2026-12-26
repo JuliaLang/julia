@@ -995,6 +995,37 @@ function type_value_to_egal(@nospecialize(v), @nospecialize(fallback))
     return Core.TypeEgal{v}
 end
 
+# Whether every type that is `==` to a member of `t` is a member of `t` too.
+function is_type_eq_closed(@nospecialize(t))
+    t = unwrap_unionall(t)
+    isa(t, Union) && return is_type_eq_closed(t.a) && is_type_eq_closed(t.b)
+    return isTypeEq(t) || !hasintersect(t, Type)
+end
+
+# Whether `v` occurs in `t`, directly or in the bounds of the free typevars of `t`.
+function occurs_through_bounds(v::TypeVar, @nospecialize(t))
+    has_typevar(t, v) && return true
+    for tv in find_free_typevars(t)
+        tv = tv::TypeVar
+        (occurs_through_bounds(v, tv.lb) || occurs_through_bounds(v, tv.ub)) && return true
+    end
+    return false
+end
+
+# Whether an argument other than the `j`-th one may bind `v`.
+function occurs_in_other_slot(v::TypeVar, sigtypes::Core.SimpleVector, j::Int)
+    for i = 1:length(sigtypes)
+        i == j && continue
+        t = sigtypes[i]
+        if isvarargtype(t)
+            isdefined(t, :N) && occurs_through_bounds(v, t.N) && return true
+            t = unwrapva(t)
+        end
+        occurs_through_bounds(v, t) && return true
+    end
+    return false
+end
+
 # Compute the abstract value `ty` for a sparam whose inferred env entry carries
 # a TypeVar (either the sig's own `vᵢ` for unspecialized MIs, or a possibly
 # narrowed `output_tvar` from subtyping). First try to sharpen via
@@ -1002,11 +1033,18 @@ end
 # to `Type{output_tvar}` rewrapped against free typevars of `specTypes`.
 function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.SimpleVector,
                          @nospecialize(specTypes), v_egal::Bool=false)
+    is_type = false
     for j = 1:length(sigtypes)
         sⱼ = sigtypes[j]
         if isType(sⱼ) && type_parameter(sⱼ) === vᵢ
-            # `arg::Type{T}` pins the sparam to the arg's type
-            return fieldtype(specTypes, j)
+            # `arg::Type{T}` pins the sparam to the arg's type, but only up to `==`:
+            # where another argument binds the var too, its spelling may win, which
+            # need not have the kind of this argument, nor be this very type
+            argt = fieldtype(specTypes, j)
+            if is_type_eq_closed(argt) || !occurs_in_other_slot(vᵢ, sigtypes, j)
+                return argt
+            end
+            is_type = true
         elseif (va = va_from_vatuple(sⱼ)) !== nothing
             # `::Tuple{.., Vararg{_,vᵢ}}` means `vᵢ` is the Int length
             if isdefined(va, :N) && va.N === vᵢ
@@ -1016,7 +1054,7 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
     end
     if Any === output_tvar.ub && Bottom === output_tvar.lb
         # `Bottom <: T <: Any` additionally allows non-Type tvars
-        return Any
+        return is_type ? Type : Any
     end
     if output_tvar.lb === output_tvar.ub
         lb = output_tvar.lb
@@ -1042,59 +1080,6 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
     return rewrap_free_typevars(TypeEq{output_tvar}, find_free_typevars(specTypes))
 end
 
-function type_arg_parameter(@nospecialize(t))
-    t = unwrap_unionall(t)
-    isType(t) || return nothing
-    return type_parameter(t)
-end
-
-function has_invariant_sparam_occurrence(@nospecialize(t), v::TypeVar)
-    t = unwrap_unionall(t)
-    t isa DataType || return false
-    t.name === Tuple.name && return false
-    for p in t.parameters
-        has_typevar(p, v) && return true
-    end
-    return false
-end
-
-# TODO: This analysis should move into subtyping, which already has this
-# information when it computes the env: it knows for each binding whether the
-# matched position determines the value by identity. Propagate that outwards
-# (alongside the `svec(tvar, constrained)` markers) instead of re-deriving it
-# syntactically here.
-function sparam_definitely_egal_from_spec(v::TypeVar, sigtypes::Core.SimpleVector,
-                                          @nospecialize(specTypes))
-    spec = unwrap_unionall(specTypes)
-    spec isa DataType || return false
-    for i = 1:min(length(sigtypes), length(spec.parameters))
-        sigarg = sigtypes[i]
-        specarg = spec.parameters[i]
-        sigarg_unwrapped = unwrap_unionall(sigarg)
-        if sigarg_unwrapped === v
-            isdispatchelem(specarg) && return true
-            continue
-        end
-        if sigarg_unwrapped isa TypeVar && has_invariant_sparam_occurrence(sigarg_unwrapped.ub, v)
-            return true
-        end
-        if has_invariant_sparam_occurrence(sigarg, v)
-            return true
-        end
-        sig_type_arg = type_arg_parameter(sigarg)
-        sig_type_arg === nothing && continue
-        if sig_type_arg === v
-            specarg isa Core.TypeEgal && return true
-            continue
-        end
-        if sig_type_arg isa TypeVar && has_invariant_sparam_occurrence(sig_type_arg.ub, v)
-            return true
-        end
-        has_invariant_sparam_occurrence(sig_type_arg, v) && return true
-    end
-    return false
-end
-
 function is_free_typevar_in_spec(v::TypeVar, @nospecialize(specTypes))
     for tv in find_free_typevars(specTypes)
         tv === v && return true
@@ -1107,7 +1092,7 @@ function sptypes_from_meth_instance(mi::MethodInstance)
     isa(def, Method) || return EMPTY_SPTYPES # toplevel
     sig = def.sig
     # mi is unspecialized: no subtyping has run, so we don't have the
-    # `svec(tvar, constrained)` markers that specialized env entries carry.
+    # `svec(tvar, constrained, egal)` markers that specialized env entries carry.
     isempty(mi.sparam_vals) && return sptypes_from_unspecialized(sig)
     sigtypes = (unwrap_unionall(sig)::DataType).parameters
     spvals = mi.sparam_vals
@@ -1116,17 +1101,22 @@ function sptypes_from_meth_instance(mi::MethodInstance)
     temp = sig
     for i = 1:nvals
         v = spvals[i]
-        # An `svec(inner, constrained)` marker from subtyping/intersection
+        # An `svec(inner, constrained, egal)` marker from subtyping/intersection
         # means the sparam value is uncertain; `inner` is either the env
         # TypeVar (carrying identity and bounds) or a DataType with free
         # typevars (when the var got pinned to a value that still contains
         # call-site tvars). `constrained` is true iff every concrete subtype
-        # of the call site will pin this var to a definite value.
+        # of the call site will pin this var to a definite value. `egal` is
+        # true iff `inner` is a pinned TypeVar whose value every concrete
+        # subtype that defines the var binds it to by identity, so that a
+        # type value is `TypeEgal`- rather than only `==`-known.
         v_tvar = nothing
         v_constrained = false
+        v_marker_egal = false
         if isa(v, SimpleVector)
             v_inner = v[1]
             v_constrained = v[2]::Bool
+            v_marker_egal = v[3]::Bool
             if isa(v_inner, TypeVar)
                 v_tvar = v_inner
             else
@@ -1146,7 +1136,7 @@ function sptypes_from_meth_instance(mi::MethodInstance)
         elseif v_tvar !== nothing || has_free_typevars(v)
             vᵢ = (temp::UnionAll).var
             if v_tvar !== nothing
-                v_egal = sparam_definitely_egal_from_spec(vᵢ, sigtypes, mi.specTypes)
+                v_egal = v_marker_egal
                 ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes, v_egal)
             else
                 ty = rewrap_free_typevars(TypeEq{v}, find_free_typevars(mi.specTypes))
