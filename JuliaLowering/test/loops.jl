@@ -256,6 +256,54 @@ end
 end
 """)
 
+# A variable can be undefined after a block if a `break` skips its assignment. This only
+# tests the flisp lowering, since JuliaLowering needs the fix for issue #37690 to see that.
+@testset "flisp: `break` skips an assignment: $body" for (body, result) in [
+        "@label l begin; skip && break l; y = 1; end; (y, 2)"       => (1, 2)
+        "@label l begin; skip && break l; y = 1; end; (() -> y)()"  => 1
+        "@label begin; skip && break; y = 1; end; (() -> y)()"      => 1
+        "z = @label l begin; skip && break l 2; y = 1; end; (y, z)" => (1, 1)
+        # `break` leaves two blocks
+        "@label l begin; @label k begin; skip && break l; end; y = 1; end; (() -> y)()" => 1
+        # with a target of `@goto` in the block
+        """
+        n = 0
+        @label l begin
+            @label again
+            n += 1
+            n < 2 && @goto again
+            skip && break l
+            y = 1
+        end
+        (() -> y)()""" => 1
+        # no `@label`, but the iterator is in the block that `break` leaves
+        "for _ in (skip && break; y = 1; y); end; (() -> y)()" => 1
+    ]
+    mod = @newmod()
+    fl_eval(mod, "function f(skip)\n$body\nend")
+    @test fl_eval(mod, "f(false)") == result
+    @test_throws UndefVarError(:y, :local) fl_eval(mod, "f(true)")
+end
+
+# `x` is assigned in each iteration, and `y` is new, so closures get the value of `x` itself
+let fs = fl_eval(@newmod(), """
+    let fs = []
+        for i in 1:3
+            x = i
+            local y
+            @label l begin
+                i == 2 && break l
+                y = i
+            end
+            push!(fs, () -> x, () -> @isdefined(y))
+        end
+        fs
+    end
+    """)
+    @test [f() for f in fs] == [1, true, 2, false, 3, true]
+    @test fs[1].x === 1
+end
+
 # Values of labeled breaks are scope-resolved: variables (not just
 # literals) work as break values, including from inside nested scopes
 @test JuliaLowering.include_string(test_mod, """
