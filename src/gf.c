@@ -645,11 +645,10 @@ JL_DLLEXPORT void jl_ci_replace_nulldebuginfo(jl_code_instance_t *ci, jl_debugin
     jl_atomic_cmpswap_release(&ci->debuginfo, &debuginfo, di);
 }
 
-JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
-        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *rettype,
-        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges)
+static jl_code_instance_t *lookup_method_uninferred(
+        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *owner, jl_value_t *rettype,
+        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges) JL_CANSAFEPOINT
 {
-    jl_value_t *owner = jl_nothing; // TODO: owner should be arg
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
@@ -671,10 +670,34 @@ JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
                 return codeinst;
         }
     }
+    return NULL;
+}
+
+JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
+        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *rettype,
+        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges)
+{
+    jl_value_t *owner = jl_nothing; // TODO: owner should be arg
+    jl_code_instance_t *codeinst = lookup_method_uninferred(mi, owner, rettype, min_world, max_world, di, edges);
+    if (codeinst)
+        return codeinst;
     codeinst = jl_new_codeinst(
         mi, owner, rettype, (jl_value_t*)jl_any_type, NULL, NULL,
         0, min_world, max_world, 0, NULL, di, edges);
-    jl_mi_cache_insert(mi, codeinst);
+    JL_GC_PUSH1(&codeinst);
+    // Threads that race to get here must agree on one CodeInstance: the JIT only
+    // drops redundant copies of the same one, and would add the code for each.
+    jl_method_t *def = mi->def.method;
+    if (jl_is_method(def))
+        JL_LOCK(&def->writelock);
+    jl_code_instance_t *existing = lookup_method_uninferred(mi, owner, rettype, min_world, max_world, di, edges);
+    if (existing)
+        codeinst = existing;
+    else
+        jl_mi_cache_insert(mi, codeinst);
+    if (jl_is_method(def))
+        JL_UNLOCK(&def->writelock);
+    JL_GC_POP();
     return codeinst;
 }
 

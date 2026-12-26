@@ -405,12 +405,8 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
     return (void*)Addr;
 }
 
-  // lock for places where only single threaded behavior is implemented, so we need GC support
-static jl_mutex_t jitlock;
-
 // Lock hierarchy here:
-//   jitlock is outermost, can contain others and allows GC
-//   ThreadSafeContext locks are next, they should not be nested
+//   ThreadSafeContext locks are outermost, they should not be nested
 //   jl_ExecutionEngine internal locks are exclusive to this list, since OrcJIT promises to never hold a lock over a materialization unit:
 //        construct a query object from a query set and query handler
 //        lock the session
@@ -620,8 +616,10 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         assert(src);
     }
     if (src) {
-        // TODO: first prepare recursive_compile_graph(unspec, src) before taking this lock to avoid recursion?
-        JL_LOCK(&jitlock); // TODO: use a better lock
+        // Abandoning this task while it holds one of the native mutexes of
+        // codegen or the JIT would leave that locked. Defer that until done, as
+        // jl_type_infer does for the specialized code that it emits.
+        JL_SIGATOMIC_BEGIN();
         if (!jl_is_compiled_codeinst(unspec)) {
             assert(jl_is_code_info(src));
             ++UnspecFPtrCount;
@@ -634,7 +632,7 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
             jl_emit_codeinsts_to_jit(&unspec, &src, 1);
             jl_ExecutionEngine->publishCIs(unspec, true);
         }
-        JL_UNLOCK(&jitlock); // Might GC
+        JL_SIGATOMIC_END();
     }
     JL_GC_POP();
     jl_callptr_t null = nullptr;
@@ -1073,6 +1071,17 @@ public:
 };
 } // namespace anonymous
 
+// Turn the definition of G into a declaration, to be resolved by the linker.
+static void dropDefinition(GlobalObject &G) JL_NOTSAFEPOINT
+{
+    if (auto *F = dyn_cast<Function>(&G))
+        F->deleteBody();
+    else
+        cast<GlobalVariable>(G).setInitializer(nullptr);
+    G.setComdat(nullptr);
+    G.setDSOLocal(false);
+}
+
 class JLMaterializationUnit : public orc::MaterializationUnit {
 public:
     // Must hold LinkerMutex when calling Create and until the
@@ -1083,6 +1092,7 @@ public:
         Interface I;
         auto &Syms = I.SymbolFlags;
         SmallSet<SymbolStringPtr, 2> CISyms;
+        bool LostCI = false;
         for (auto &[CI, Funcs] : Out.linker_info->ci_funcs) {
             if (Funcs.invoke)
                 CISyms.insert(Funcs.invoke);
@@ -1098,11 +1108,20 @@ public:
             if (jl_atomic_cmpswap_relaxed(&CI->invoke, &Expected,
                                           jl_fptr_wait_for_compiled_addr))
                 Unique = JIT.makeUniqueCIName(CI, Funcs);
+            else
+                LostCI = true;
             if (Unique.invoke)
                 Syms[Unique.invoke] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
             if (Unique.specptr)
                 Syms[Unique.specptr] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
         }
+
+        // If other emissions claimed every CI, nothing will use this module.
+        // Leave the interface empty, so that ORC discards it: exporting the
+        // globals its llvmcalls define would duplicate those of the winning
+        // copy. Modules without CIs (e.g. ABI converters) do need their exports.
+        if (LostCI && Syms.empty())
+            return JLMaterializationUnit{JIT, OL, std::move(Out), std::move(I)};
 
         // Tell ORC about all the other definition in this module.  When
         // linker_info contains enough information to produce the full
@@ -1117,6 +1136,13 @@ public:
             auto S = JIT.mangle(G.getName());
             if (CISyms.contains(S))
                 continue;
+            // The module that claimed a CI we lost also defines the globals of
+            // its llvmcalls. Our remaining code may use them, through its local
+            // copy of that CI, and must share the winner's.
+            if (LostCI && JIT.isDefined(S)) {
+                dropDefinition(G);
+                continue;
+            }
             Syms[S] = Flags;
         }
 
@@ -2273,6 +2299,15 @@ orc::SymbolStringPtr JuliaOJIT::mangle(StringRef Name)
 {
     std::string MangleName = getMangledName(Name);
     return ES.intern(MangleName);
+}
+
+bool JuliaOJIT::isDefined(const orc::SymbolStringPtr &Name)
+{
+    return !cantFail(ES.lookupFlags(orc::LookupKind::Static,
+                                    orc::makeJITDylibSearchOrder(ArrayRef(&JD)),
+                                    orc::SymbolLookupSet(
+                                        Name, orc::SymbolLookupFlags::WeaklyReferencedSymbol)))
+                .empty();
 }
 
 void JuliaOJIT::addGlobalMapping(StringRef Name, uint64_t Addr)

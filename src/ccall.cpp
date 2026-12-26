@@ -1124,10 +1124,15 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
 
             // ensure we only depwarn once per method
             // TODO: lift this into a reusable codegen-level depwarn utility
+            static std::mutex depwarn_mutex;
             static std::set<jl_method_t*> llvmcall_depwarns;
             jl_method_t *m = ctx.linfo->def.method;
-            if (llvmcall_depwarns.find(m) == llvmcall_depwarns.end()) {
-                llvmcall_depwarns.insert(m);
+            bool warn;
+            {
+                std::lock_guard<std::mutex> guard(depwarn_mutex);
+                warn = llvmcall_depwarns.insert(m).second;
+            }
+            if (warn) {
                 jl_printf(JL_STDERR,
                         "WARNING: llvmcall with integer pointers is deprecated.\n"
                         "Use actual pointers instead, replacing i32 or i64 with i8* or ptr\n"
