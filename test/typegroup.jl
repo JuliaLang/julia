@@ -461,6 +461,20 @@ using Test
         end
     end
 
+    @testset "types dropped with one that can't be made" begin
+        abstract type TG_DropAbs{X} end
+        abstract type TG_DropBounded{X<:TG_DropAbs{<:Vector}} end
+        struct TG_DropFails{X} <: TG_DropBounded{X} end
+        struct TG_DropField{X}; a::TG_DropFails{X}; end
+        # `TG_DropB{Int}`, made for the supertype of `TG_DropA{Int}`
+        typegroup
+            struct TG_DropA{T} <: TG_DropAbs{Tuple{TG_DropA{Int}, TG_DropB{T}}} end
+            struct TG_DropC <: TG_DropAbs{TG_DropField{TG_DropA{Int}}} end
+            struct TG_DropB{T} end
+        end
+        @test supertype(TG_DropA{Int}).parameters[1].parameters[2] === TG_DropB{Int}
+    end
+
     @testset "self-referential supertype parameter" begin
         # Node{T} <: AbstractVector{Node{T}} -- type references itself in supertype params
         typegroup

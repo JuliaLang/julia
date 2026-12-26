@@ -4256,11 +4256,17 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
         env[i].prev = i == 0 ? NULL : &env[i - 1];
     }
 
+    jl_deferred_typecache_t *region = typecache_region_held();
     for (j = 0; j < jl_array_nrows(partial); j++) {
         jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
         if (ndt == NULL)
             continue;
         assert(jl_unwrap_unionall(ndt->name->wrapper) == (jl_value_t*)t);
+        // one made for an instantiation that failed was dropped with it
+        if (region != NULL && ndt->isconcretetype && ptrhash_get(&region->pending, ndt) == HT_NOTFOUND) {
+            jl_array_ptr_set(partial, j, NULL);
+            continue;
+        }
         // one computed lazily since step 3 set the declaration is kept: it
         // came from that declaration
         if (jl_atomic_load_relaxed(&ndt->super) == NULL) {
@@ -4272,7 +4278,6 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
     }
 
     assert(t->types != jl_emptysvec || jl_field_names(t) == jl_emptysvec);
-    jl_deferred_typecache_t *region = typecache_region_held();
     for (j = 0; j < jl_array_nrows(partial); j++) {
         jl_datatype_t *ndt = (jl_datatype_t*)jl_array_ptr_ref(partial, j);
         if (ndt == NULL)
