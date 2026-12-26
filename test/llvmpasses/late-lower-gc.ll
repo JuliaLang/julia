@@ -578,6 +578,33 @@ top:
   ret ptr addrspace(10) %aboxed
 }
 
+; `julia.objref_slot` is replaced by its argument before the roots are placed. So the object is
+; known to be in use as long as something is loaded from the result.
+define void @objref_slot(i64 %a) {
+top:
+; CHECK-LABEL: @objref_slot
+; CHECK: call ptr @julia.new_gc_frame(i32 1)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %data
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %aboxed = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+  %data = addrspacecast ptr addrspace(10) %aboxed to ptr addrspace(11)
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  call void @jl_safepoint()
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  call void @boxed_simple(ptr addrspace(10) %x, ptr addrspace(10) %x)
+  ret void
+}
+
+define ptr addrspace(10) @objref_slot_no_pgcstack(ptr addrspace(11) %data) {
+; CHECK-LABEL: @objref_slot_no_pgcstack
+; CHECK-NEXT: load ptr addrspace(10), ptr addrspace(11) %data
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  ret ptr addrspace(10) %x
+}
+
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11))
+
 ; An object used only by an identity comparison must stay rooted across the
 ; safepoint, or its address can be reused by the next allocation (#65412).
 define i1 @root_icmp_use(i64 %a) {

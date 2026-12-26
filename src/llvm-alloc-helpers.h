@@ -92,6 +92,8 @@ namespace jl_alloc {
         // This is a weaker form of `addrescaped` since `hasload` can still be used
         // to see if the memory is actually being used
         bool hasunknownmem:1;
+        // There are memsets with a value that may not be 0. They write numbers, but aren't in `memops`.
+        bool hasnonzeromemset:1;
         // The object is returned
         bool returned:1;
         // The object is used in an error function
@@ -117,6 +119,7 @@ namespace jl_alloc {
             refstore = false;
             hastypeof = false;
             hasunknownmem = false;
+            hasnonzeromemset = false;
             returned = false;
             haserror = false;
             allockind = llvm::AllocFnKind::Unknown;

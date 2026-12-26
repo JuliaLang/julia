@@ -94,6 +94,61 @@ declare void @escape_alloc(ptr addrspace(10))
 
 declare ptr addrspace(10) @julia.typeof(ptr addrspace(10))
 
+; `julia.objref_slot` doesn't keep an object on the heap, nor does a memset with 0.
+; CHECK-LABEL: @objref_slot(
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: ret ptr addrspace(10) %ref
+define ptr addrspace(10) @objref_slot(ptr %ptls, ptr addrspace(10) %ref) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 0, i64 16, i1 false)
+  %field = getelementptr inbounds i8, ptr addrspace(11) %data, i64 8
+  store ptr addrspace(10) %ref, ptr addrspace(11) %field, align 8
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %field)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  ret ptr addrspace(10) %x
+}
+
+; These objects have numbers where another type has a reference. On the stack, or without the call,
+; LLVM would know that it can load the reference in front of the check.
+; CHECK-LABEL: @objref_slot_store(
+; CHECK: @julia.gc_alloc_obj
+; CHECK: %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %slot
+define ptr addrspace(10) @objref_slot_store(ptr %ptls, i64 %n, i1 %check) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  store i64 %n, ptr addrspace(11) %data, align 8
+  br i1 %check, label %other, label %exit
+other:
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  br label %exit
+exit:
+  %y = phi ptr addrspace(10) [ %x, %other ], [ null, %0 ]
+  ret ptr addrspace(10) %y
+}
+
+; CHECK-LABEL: @objref_slot_memset(
+; CHECK: @julia.gc_alloc_obj
+; CHECK: %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %slot
+define ptr addrspace(10) @objref_slot_memset(ptr %ptls, i8 %n, i1 %check) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 32, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 %n, i64 32, i1 false)
+  br i1 %check, label %other, label %exit
+other:
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  br label %exit
+exit:
+  %y = phi ptr addrspace(10) [ %x, %other ], [ null, %0 ]
+  ret ptr addrspace(10) %y
+}
+
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11))
+
 
 ; CHECK-LABEL: @legal_int_types
 ; Test that allocations use i64 chunks (capped at 64 bits for backend compatibility)

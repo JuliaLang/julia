@@ -290,6 +290,8 @@ void Optimizer::optimizeAll()
                 }
             }
         }
+        if (has_ref && use_info.hasnonzeromemset)
+            has_refaggr = true;
         if (has_refaggr) {
             REMARK([&]() {
                 std::string str;
@@ -362,6 +364,7 @@ bool Optimizer::isSafepoint(Instruction *inst)
         // Known functions emitted in codegen that are not safepoints
         if (callee == pass.pointer_from_objref_func
             || callee == pass.pointer_to_objref_func
+            || pass.isObjrefSlotFunc(callee)
             || callee == pass.gc_loaded_func
             || callee->getName() == "memcmp") {
             return false;
@@ -756,6 +759,9 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
                 if (callee == pass.pointer_from_objref_func || callee == pass.pointer_to_objref_func) {
                     worklist.push_back({call, offset});
                 }
+                else if (pass.isObjrefSlotFunc(callee)) {
+                    worklist.push_back({call, offset});
+                }
                 else if (callee == pass.gc_loaded_func) {
                     // The parent operand only roots the object; the result aliases the derived one.
                     if (use.getOperandNo() == 1)
@@ -925,6 +931,10 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
                 call->eraseFromParent();
                 return;
             }
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call, new_i);
+                return;
+            }
             if (pass.gc_loaded_func == callee) {
                 // TODO: handle data pointer forwarding, length forwarding, and fence removal
                 user->replaceUsesOfWith(orig_i, Constant::getNullValue(orig_i->getType()));
@@ -1037,6 +1047,10 @@ void Optimizer::removeAlloc(CallInst *orig_inst)
         }
         else if (auto call = dyn_cast<CallInst>(user)) {
             auto callee = call->getCalledOperand();
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call);
+                return;
+            }
             if (pass.gc_preserve_begin_func == callee) {
                 removeGCPreserve(call, orig_i);
                 return;
@@ -1325,7 +1339,6 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                         IRBuilder<> builder(call);
                         auto val_arg = cast<ConstantInt>(call->getArgOperand(1));
                         auto size_arg = cast<ConstantInt>(call->getArgOperand(2));
-                        uint8_t val = val_arg->getLimitedValue();
                         uint32_t size = size_arg->getLimitedValue();
                         for (unsigned idx = find_slot(offset); idx < nslots; idx++) {
                             auto &slot = slots[idx];
@@ -1335,20 +1348,9 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                             if (slot.offset >= offset + size)
                                 break;
                             if (slot.isref) {
-                                assert(slot.offset >= offset &&
+                                assert(val_arg->isZero() && slot.offset >= offset &&
                                        slot.offset + slot.size <= offset + size);
-                                Constant *ptr;
-                                if (val == 0) {
-                                    ptr = Constant::getNullValue(pass.T_prjlvalue);
-                                }
-                                else {
-                                    uint64_t intval;
-                                    memset(&intval, val, 8);
-                                    Constant *val = ConstantInt::get(pass.DL->getIntPtrType(builder.getContext(), pass.T_prjlvalue->getAddressSpace()), intval, /*IsSigned=*/false, /*ImplicitTrunc=*/true);
-                                    val = ConstantExpr::getIntToPtr(val, JuliaType::get_pjlvalue_ty(builder.getContext()));
-                                    ptr = ConstantExpr::getAddrSpaceCast(val, pass.T_prjlvalue);
-                                }
-                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, Align(sizeof(void*)));
+                                StoreInst *store = builder.CreateAlignedStore(Constant::getNullValue(pass.T_prjlvalue), slot.slot, Align(sizeof(void*)));
                                 store->setOrdering(AtomicOrdering::NotAtomic);
                                 continue;
                             }
@@ -1367,6 +1369,10 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                     call->eraseFromParent();
                     return;
                 }
+            }
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call, offset);
+                return;
             }
             if (pass.typeof_func == callee) {
                 ++RemovedTypeofs;
