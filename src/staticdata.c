@@ -1698,6 +1698,8 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
 }
 
 static void record_memoryref(jl_serializer_state *s, size_t reloc_offset, jl_genericmemoryref_t ref) {
+    if (ref.mem == NULL)
+        return; // in an inline field or element that is undefined
     jl_genericmemoryref_t *newref = (jl_genericmemoryref_t*)&s->s->buf[reloc_offset];
     const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(ref.mem))->layout;
     if (layout->flags.arrayelem_isunion || layout->size == 0)
@@ -1713,9 +1715,14 @@ static void record_memoryref(jl_serializer_state *s, size_t reloc_offset, jl_gen
     }
 }
 
+// Record each MemoryRef stored inline in the value of type `t` at `data`, which may be one itself
 static void record_memoryrefs_inside(jl_serializer_state *s, jl_datatype_t *t, size_t reloc_offset, const char *data)
 {
     assert(jl_is_datatype(t));
+    if (jl_is_genericmemoryref_type(t)) {
+        record_memoryref(s, reloc_offset, *(jl_genericmemoryref_t*)data);
+        return;
+    }
     size_t i, nf = jl_datatype_nfields(t);
     for (i = 0; i < nf; i++) {
         size_t offset = jl_field_offset(t, i);
@@ -1727,10 +1734,7 @@ static void record_memoryrefs_inside(jl_serializer_state *s, jl_datatype_t *t, s
         // a `Type{Union{}}` field is laid out as the singleton `typeof(Union{})`,
         // so normalize it before recursing (it is otherwise a non-`DataType` kind)
         ft = normalize_typeofbottom_layout_alias(ft);
-        if (jl_is_genericmemoryref_type(ft))
-            record_memoryref(s, reloc_offset + offset, *(jl_genericmemoryref_t*)(data + offset));
-        else
-            record_memoryrefs_inside(s, (jl_datatype_t*)ft, reloc_offset + offset, data + offset);
+        record_memoryrefs_inside(s, (jl_datatype_t*)ft, reloc_offset + offset, data + offset);
     }
 }
 
@@ -1952,6 +1956,9 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         uint16_t elsz = layout->size;
                         size_t j, np = layout->first_ptr < 0 ? 0 : layout->npointers;
                         size_t i;
+                        jl_datatype_t *et = (jl_datatype_t*)jl_tparam1(t);
+                        size_t lock_size = layout->flags.arrayelem_islocked ?
+                            LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT) : 0;
                         for (i = 0; i < len; i++) {
                             for (j = 0; j < np; j++) {
                                 size_t offset = i * elsz + jl_ptr_offset(t, j) * sizeof(jl_value_t*);
@@ -1960,6 +1967,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                                 record_pointerfield(s, fld, fld_pos);
                                 memset(&f->buf[fld_pos], 0, sizeof(fld)); // relocation offset (none)
                             }
+                            size_t el_offset = i * elsz + lock_size;
+                            record_memoryrefs_inside(s, et, reloc_offset + headersize + el_offset, data + el_offset);
                         }
                     }
                     else {
@@ -2234,10 +2243,6 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                     record_reloc(s, reloc_offset + offsetof(jl_typename_t, constfields), bits_alloc(s, sizeof(void*)));
                     ios_write(s->bits, (char*)tn->constfields, nb);
                 }
-            }
-            else if (jl_is_genericmemoryref(v)) {
-                assert(f == s->s);
-                record_memoryref(s, reloc_offset, *(jl_genericmemoryref_t*)v);
             }
             else {
                 write_padding(f, jl_datatype_size(t) - tot);
