@@ -567,6 +567,8 @@ static void jl_get_genericmemory_layout(jl_datatype_t *st) JL_CANSAFEPOINT
         else {
             assert(jl_is_datatype(eltype));
             zi = ((jl_datatype_t*)eltype)->zeroinit;
+            if (kind == (jl_value_t*)jl_atomic_sym && elsz != jl_datatype_size(eltype))
+                zi = 1; // cmpswap expects the excess bytes to be zero
             el_layout = ((jl_datatype_t*)eltype)->layout;
             if (el_layout->first_ptr >= 0) {
                 first_ptr = el_layout->first_ptr;
@@ -828,8 +830,12 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             }
             if (isatomic && fsz > MAX_ATOMIC_SIZE)
                 needlock = 1;
-            if (isatomic && fsz <= MAX_ATOMIC_SIZE)
-                al = fsz = next_power_of_two(fsz);
+            if (isatomic && fsz <= MAX_ATOMIC_SIZE) {
+                al = next_power_of_two(fsz);
+                if (al != fsz)
+                    haspadding = 1; // the excess bytes of the field
+                fsz = al;
+            }
             if (al != 0) {
                 size_t alsz = LLT_ALIGN(sz, al);
                 if (alsz != sz)
@@ -2032,6 +2038,10 @@ inline void set_nth_field(jl_datatype_t *st, jl_value_t *v, size_t i, jl_value_t
         }
         else {
             memassign_safe(hasptr, (char*)v + offs, rhs, fsz);
+            // this is the initial store of an atomic field:
+            // zero the excess bytes, like jl_atomic_store_bits does, since cmpswap expects that
+            if (jl_field_isatomic(st, i) && jl_field_size(st, i) > fsz)
+                memset((char*)v + offs + fsz, 0, jl_field_size(st, i) - fsz);
         }
     }
 }

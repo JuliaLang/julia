@@ -145,6 +145,71 @@ test_field_operators(ARefxy{Complex{Real}}(123_10, 123_20))
 test_field_operators(ARefxy{PadIntA}(123_10, 123_20))
 test_field_operators(ARefxy{PadIntB}(123_10, 123_20))
 #FIXME: test_field_operators(ARefxy{Int24}(123_10, 123_20))
+
+# The excess bytes of an atomic field or element whose size is not a power of two must be zero,
+# also in memory that was used before, since a compare-and-swap includes them
+mutable struct AtomicFields{T}
+    @atomic x::T
+    @atomic y::T
+    AtomicFields{T}(x, y) where {T} = new{T}(x, y)
+    AtomicFields{T}() where {T} = new{T}()
+end
+@test Base.datatype_haspadding(AtomicFields{NTuple{3,UInt8}})
+@test !Base.datatype_haspadding(AtomicFields{NTuple{4,UInt8}})
+mutable struct FilledBytes{N}
+    x::NTuple{N,UInt8}
+end
+@noinline function fill_free_memory(sz)
+    v = Any[FilledBytes(ntuple(Returns(0xff), Val(sz))) for _ in 1:10_000]
+    n = count(x -> x.x[1] == 0xff, v)
+    empty!(v)
+    GC.gc()
+    return n
+end
+function count_nonzero_excess(objs, offsets, sz, padded)
+    return count(objs) do obj
+        GC.@preserve obj begin
+            p = obj isa Memory || obj isa AtomicMemory ? Ptr{UInt8}(pointer(obj)) : Ptr{UInt8}(pointer_from_objref(obj))
+            any(offs -> any(i -> unsafe_load(p, offs + i) != 0, sz+1:padded), offsets)
+        end
+    end
+end
+@noinline new_compiled(x::T) where {T} = AtomicFields{T}(x, x)
+@noinline new_compiled_undef(::Type{T}) where {T} = AtomicFields{T}()
+@noinline new_compiled_memory(::Type{T}) where {T} = AtomicMemory{T}(undef, 2)
+new_structv(x::T) where {T} = ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), AtomicFields{T}, Any[x, x], 2)
+new_structt(x::T) where {T} = ccall(:jl_new_structt, Any, (Any, Any), AtomicFields{T}, (x, x))
+new_memory(::Type{T}) where {T} = ccall(:jl_alloc_genericmemory, Any, (Any, Csize_t), AtomicMemory{T}, 2)
+@noinline replace_first(r, x, y) = replacefield!(r, :x, x, y, :sequentially_consistent)
+@noinline modify_first(@nospecialize(modify), r, y) = modify(r, :x, swap, y, :sequentially_consistent)
+function test_excess_bytes(x::T, y::T) where {T}
+    sz = sizeof(T)
+    padded = nextpow(2, sz)
+    offsets = (Int(fieldoffset(AtomicFields{T}, 1)), Int(fieldoffset(AtomicFields{T}, 2)))
+    @assert offsets[2] - offsets[1] == padded
+    for new in (new_compiled, new_structv, new_structt, _ -> new_compiled_undef(T))
+        @test fill_free_memory(sizeof(AtomicFields{T})) == 10_000
+        objs = Any[new(x) for _ in 1:1000]
+        @test count_nonzero_excess(objs, offsets, sz, padded) == 0
+    end
+    for new in (new_compiled_memory, new_memory)
+        # the header of a `Memory` is two words
+        @test fill_free_memory(2 * sizeof(Int) + 2 * padded) == 10_000
+        objs = Any[new(T) for _ in 1:1000]
+        @test count_nonzero_excess(objs, (0, padded), sz, padded) == 0
+    end
+    fill_free_memory(sizeof(AtomicFields{T}))
+    objs = Any[new_compiled(x) for _ in 1:1000]
+    @test all(r -> replace_first(r, x, y) === (old = x, success = true), objs)
+    fill_free_memory(sizeof(AtomicFields{T}))
+    objs = Any[new_compiled(x) for _ in 1:1000]
+    @test all(r -> modify_first(modifyfield!, r, y) === Pair(x, y), objs)
+end
+test_excess_bytes(ntuple(UInt8, 3), ntuple(i -> 0x10 * i % UInt8, 3))
+test_excess_bytes(ntuple(UInt8, 5), ntuple(i -> 0x10 * i % UInt8, 5))
+test_excess_bytes(ntuple(UInt16, 3), ntuple(i -> 0x10 * i % UInt16, 3))
+Sys.WORD_SIZE == 64 && test_excess_bytes(ntuple(UInt32, 3), ntuple(i -> 0x10 * i % UInt32, 3))
+
 test_field_operators(ARefxy{Float64}(123_10, 123_20))
 
 @noinline function _test_field_orderings(r, x, y)

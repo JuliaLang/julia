@@ -4940,6 +4940,17 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
             else if (jl_is_uniontype(ft))
                 ai.decorateInst(ctx.builder.CreateAlignedStore(zero, emit_ptrgep(ctx, strct, offset + fsz - 1), Align(1)));
         }
+        // Atomic operations expect the excess bytes of a field, after the end of its type, to be zero
+        for (size_t i = 0; i < nf; i++) {
+            if (jl_field_isptr(sty, i) || !jl_field_isatomic(sty, i))
+                continue;
+            size_t nb = jl_datatype_size(normalize_typeofbottom_layout_alias(jl_field_type(sty, i)));
+            size_t fsz = jl_field_size(sty, i);
+            if (fsz > nb)
+                strctinfo.aliasinfo.decorateInst(ctx.builder.CreateMemSet(
+                    emit_ptrgep(ctx, strct, jl_field_offset(sty, i) + nb),
+                    ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0), fsz - nb, Align(1)));
+        }
         // TODO: verify that nargs <= nf (currently handled by front-end)
         for (size_t i = 0; i < nargs; i++) {
             jl_cgval_t rhs = argv[i];
