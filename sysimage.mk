@@ -221,8 +221,10 @@ $$(build_private_libdir)/sys$1-o.a $$(build_private_libdir)/sys$1-bc.a : $$(buil
 $$(build_private_libdir)/sys$1-o.a: $$(split_sysimage_stamp)
 ifneq ($$(split_sysimage),)
 # The .ji is written by the rule for sys$1-o.a; if it has gone missing, rebuild both.
-$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji: $$(build_private_libdir)/sys$1-o.a
-	@test -f $$@ || { rm -f $$<; $$(MAKE) -f $$(SRCDIR)/sysimage.mk $$<; }
+$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji: $$(build_private_libdir)/sys$1-o.a ;
+ifeq ($$(wildcard $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji),)
+.PHONY: $$(build_private_libdir)/sys$1-o.a
+endif
 $$(build_private_libdir)/sys$1.$$(SHLIB_EXT): $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji
 endif
 .SECONDARY: $$(build_private_libdir)/sys$1-o.a $(build_private_libdir)/sys$1-bc.a # request Make to keep these files around
