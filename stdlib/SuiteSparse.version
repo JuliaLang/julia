@@ -1,4 +1,4 @@
 SUITESPARSE_BRANCH = master
-SUITESPARSE_SHA1 = 3276936f4a8390d6f226b5a8a6439ff0d4130a95
+SUITESPARSE_SHA1 = 8e20cd91cbd3ff8c8992787c85ca4edff1121ef0
 SUITESPARSE_GIT_URL := https://github.com/JuliaSparse/SuiteSparse.jl.git
 SUITESPARSE_TAR_URL = https://api.github.com/repos/JuliaSparse/SuiteSparse.jl/tarball/$1

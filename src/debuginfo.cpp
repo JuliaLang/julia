@@ -436,6 +436,8 @@ void JITDebugInfoRegistry::registerJITObject(
         uint64_t SectionAddr = Section->getAddress();
         StringRef secName = cantFail(Section->getName());
         uint64_t SectionLoadAddr = getLoadAddress(secName);
+        if (SectionLoadAddr == 0)
+            continue; // the linker dropped it, for example because nothing uses it
         Addr += SectionLoadAddr - SectionAddr;
         StringRef sName = cantFail(sym_iter.getName());
         uint64_t SectionSize = Section->getSize();
@@ -834,6 +836,7 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
         }
 #elif (defined(_OS_LINUX_) || defined(_OS_FREEBSD_)) && !defined(JL_DISABLE_LIBUNWIND)
         unw_proc_info_t pip;
+        msan_unpoison(&pip, sizeof(pip)); // libunwind is not instrumented
         // Seems that libunwind may return NULL IP depending on what info it finds...
         if (unw_get_proc_info_by_ip(unw_local_addr_space, pointer,
                                     &pip, NULL) == 0 && pip.start_ip) {

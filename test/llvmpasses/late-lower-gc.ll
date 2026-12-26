@@ -53,7 +53,7 @@ top:
 ; CHECK: %current_task = getelementptr inbounds ptr, ptr %0, i64 -12
 ; CHECK-NEXT: [[ptls_field:%.*]] = getelementptr inbounds i8, ptr %current_task,
 ; CHECK-NEXT: [[ptls_load:%.*]] = load ptr, ptr [[ptls_field]], align 8, !tbaa !0
-; CHECK-NEXT: %v = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
+; CHECK-NEXT: %v = call noalias noundef nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
     %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
 ; CHECK-NEXT: ret ptr addrspace(10) %v
     ret {} addrspace(10)* %v
@@ -73,7 +73,7 @@ top:
 alloc:
 ; FINAL-DSE-LABEL: @gc_alloc_phi_cmp(
 ; FINAL-DSE: alloc:
-; FINAL-DSE: [[V:%.*]] = call noalias nonnull {{.*}} @ijl_gc_small_alloc(ptr {{.*}}, i32 {{[0-9]+}}, i32 16, i64 {{.*}} @tag {{.*}})
+; FINAL-DSE: [[V:%.*]] = call noalias noundef nonnull {{.*}} @ijl_gc_small_alloc(ptr {{.*}}, i32 {{[0-9]+}}, i32 16, i64 {{.*}} @tag {{.*}})
 ; FINAL-DSE-NOT: store atomic
 ; FINAL-DSE: br label %merge
     %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
@@ -107,7 +107,7 @@ top:
 ; CHECK: %current_task = getelementptr inbounds ptr, ptr %0, i64 -12
 ; CHECK-NEXT: [[ptls_field:%.*]] = getelementptr inbounds i8, ptr %current_task,
 ; CHECK-NEXT: [[ptls_load:%.*]] = load ptr, ptr [[ptls_field]], align 8, !tbaa !0
-; CHECK-NEXT: %v = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
+; CHECK-NEXT: %v = call noalias noundef nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
     %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
 ; CHECK-NEXT: %v64 = bitcast ptr addrspace(10) %v to ptr addrspace(10)
     %v64 = bitcast {} addrspace(10)* %v to i64 addrspace(10)*
@@ -651,11 +651,11 @@ attributes #12 = { nounwind willreturn memory(argmem: read) }
 ; The allocators return pointers that start after the hidden header, which
 ; generated code reads through them, so they must not carry allocsize. The
 ; physical allocator sizes also include that header.
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[ALLOC_ATTRS:[0-9]+]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[ALLOC_ATTRS]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed(ptr, i64, i64) #[[ALLOC_ATTRS]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed_reset_safe(ptr, i64, i64) #[[RESET_SAFE_ALLOC_ATTRS:[0-9]+]]
-; FINAL: declare noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias noundef nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias noundef nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias noundef nonnull ptr addrspace(10) @ijl_gc_alloc_typed(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias noundef nonnull ptr addrspace(10) @ijl_gc_alloc_typed_reset_safe(ptr, i64, i64) #[[RESET_SAFE_ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias noundef nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr, i64, i64) #[[ALLOC_ATTRS]]
 ; FINAL: attributes #[[ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
 ; FINAL: attributes #[[RESET_SAFE_ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") }
 

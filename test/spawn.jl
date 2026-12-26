@@ -281,6 +281,27 @@ let out = Pipe(),
     @test_throws Base.IOError getpid(proc)
 end
 
+@testset "closing the write end of a pipe" begin
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    write(p.in, "ab")
+    @test read(p.out, Char) == 'a'
+    # On systems with duplex pipes (e.g. FreeBSD), close the designated
+    # writer through Pipe. Only a write-only endpoint can be closed in full.
+    if isreadable(p.in)
+        closewrite(p)
+    else
+        @test closewrite(p.in) === nothing
+    end
+    @test !isopen(p.in)
+    # the hangup arrives while nobody is reading, and must not close the reader
+    sleep(0.1)
+    @test isopen(p.out)
+    @test read(p.out, String) == "b"
+    @test eof(p.out)
+    close(p)
+end
+
 # issue #5904
 @test run(pipeline(ignorestatus(falsecmd), truecmd)) isa Base.AbstractPipe
 

@@ -365,7 +365,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                                     local mi = get_ci_mi(edge)
                                     local vw = valid_worlds
                                     ccall(:jl_recache_method_by_type, Cvoid, (Any, Any, Any, Any, UInt, UInt, UInt, UInt),
-                                            sig, match.sparams, mi, mi.specTypes, get_inference_world(interp),
+                                            sig, match.sparams, mi, mi.specTypes, get_inference_world(interp)::UInt,
                                             first(vw), last(vw), current_world)
                                 end
                                 return true
@@ -1551,7 +1551,7 @@ function const_prop_call(interp::AbstractInterpreter,
         @assert callstack[end] === frame && length(callstack) == frame.frameid
         pop!(callstack)
         # add to the cache to record that this will always fail
-        inf_result.cache_world = get_inference_world(interp)
+        inf_result.cache_world = get_inference_world(interp)::UInt
         push!(get_inference_cache(interp), inf_result)
         return nothing
     end
@@ -2479,6 +2479,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     fldidx === nothing && return nothing
     if isa(obj, PartialStruct)
         _getundefs(obj)[fldidx] === false && return nothing
+        obj.fields[fldidx] === Union{} && return nothing # `Union{}` field never transitions to be defined
         newundefs = copy(_getundefs(obj))
         newundefs[fldidx] = false
         return PartialStruct(𝕃ᵢ, obj.typ, newundefs, copy(obj.fields))
@@ -2569,7 +2570,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     ft = widenconst(ft′)
     ft === Bottom && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
     types = argtype_by_index(argtypes, 3)
-    our_world = get_inference_world(interp)
+    our_world = get_inference_world(interp)::UInt
     if types isa Const && types.val isa Union{Method, CodeInstance}
         method_or_ci = types.val
         if isa(method_or_ci, CodeInstance)
@@ -3596,7 +3597,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                         push!(ats, ft)
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
-                        elseif isconcretetype(ft) && datatype_pointerfree(ft) # this check is probably incomplete
+                        elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
                             push!(undefs, false)
                         # TODO If we can implement the query such that it accurately
                         #      identifies fields that never be `#undef'd, we can make the
@@ -4670,7 +4671,7 @@ end
 end
 
 function handle_control_backedge!(interp::AbstractInterpreter, frame::InferenceState, from::Int, to::Int)
-    if from > to
+    if from >= to
         if is_effect_overridden(frame, :terminates_locally)
             # this backedge is known to terminate
         else

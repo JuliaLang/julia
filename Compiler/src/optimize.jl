@@ -394,11 +394,9 @@ function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src:
     typ, isexact = instanceof_tfunc(atyp, true)
     if !isexact
         atyp = unwrap_unionall(widenconst(atyp))
-        if isType(atyp) && isTypeDataType(type_parameter(atyp))
-            typ = type_parameter(atyp)
-        else
-            return (false, false, false)
-        end
+        isType(atyp) || return (false, false, false)
+        typ = type_parameter(atyp)
+        isa(typ, DataType) && typ.name !== Tuple.name || return (false, false, false)
         isabstracttype(typ) && return (false, false, false)
     else
         isconcretedispatch(typ) || return (false, false, false)

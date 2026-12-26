@@ -728,6 +728,7 @@ compilesig_typetypeT(::Type{Type{T}}) where {T} = 1
 compilesig_typeTtype(::Type{T}) where {T<:Type} = 1
 compilesig_typetypes(x::Union{Type{Type{Int}},Type{Type{Float64}}}) = 1
 compilesig_kind(x::Union{DataType,Int}) = 1
+compilesig_va(y::Int, x::Type{T}...) where {T} = 1
 let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)[2],
     compsig(m, sig) = ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint), sig, sparams(m, sig), m, 0),
     iscompileable(m, sig) = ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, sparams(m, sig), m) == 1
@@ -760,6 +761,12 @@ let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig
     S = Tuple{typeof(compilesig_kind), Type{Tuple{Union{Int,String}}}}
     @test compsig(m, S) == S
     @test !iscompileable(m, S)
+    # a limited vararg tail stays within the declared one, which shares `T` here
+    m = only(methods(compilesig_va))
+    S = compsig(m, Tuple{typeof(compilesig_va), Int, Core.TypeEgal{Type{Int}}, Core.TypeEgal{Type{Int}}})
+    @test S == Tuple{typeof(compilesig_va), Int, Core.TypeEgal{Type{Int}}, Vararg{Type{Type{Int}}}}
+    @test iscompileable(m, S)
+    @test compsig(m, ccall(:jl_type_intersection_with_env, Any, (Any, Any), S, m.sig)[1]) == S
 end
 
 @test promote_type(Bool,Bottom) === Bool
@@ -6990,6 +6997,39 @@ let x = UnionFieldInlineStruct(1, 3.14)
     @test CInlineUnion[end] == x
 end
 
+# The selectors of unions are initialized by `new` even if they are in a nested struct and the
+# field is not defined, since it is legal to read the field
+struct NestedUnionSelector{T}
+    a::T
+    u::Union{Nothing,Int64}
+end
+mutable struct PartiallyDefinedUnions
+    a::Int64
+    x::NestedUnionSelector{Int8}
+    y::Union{NestedUnionSelector{Int8},NestedUnionSelector{UInt8}}
+    PartiallyDefinedUnions(a) = new(a)
+end
+@noinline new_nested_union_selector() = Ref{NestedUnionSelector{Int8}}()
+@noinline new_partially_defined_unions() = PartiallyDefinedUnions(1)
+@noinline new_nested_union_selector_tuple() = Ref{NTuple{10,NTuple{12,NestedUnionSelector{Int8}}}}()
+let selector = Int(fieldoffset(NestedUnionSelector{Int8}, 2)) + 8
+    @noinline function max_byte(new, offsets)
+        # leave garbage in the memory that is allocated from next
+        T = typeof(new())
+        garbage = ntuple(_ -> typemax(UInt), sizeof(T) ÷ sizeof(UInt))
+        foreach(_ -> Base.donotdelete(Ref(garbage)), 1:10_000)
+        GC.gc()
+        return maximum(1:10_000) do _
+            r = new()
+            GC.@preserve r maximum(o -> unsafe_load(Ptr{UInt8}(pointer_from_objref(r)), o + 1), offsets)
+        end
+    end
+    @test max_byte(new_nested_union_selector, [selector]) <= 1
+    x, y = Int(fieldoffset(PartiallyDefinedUnions, 2)), Int(fieldoffset(PartiallyDefinedUnions, 3))
+    @test max_byte(new_partially_defined_unions, [x + selector, y + selector, y + sizeof(NestedUnionSelector{Int8})]) <= 1
+    @test max_byte(new_nested_union_selector_tuple, range(selector; step=sizeof(NestedUnionSelector{Int8}), length=120)) <= 1
+end
+
 # issue 33709
 struct A33709
     a::Union{Nothing,A33709}
@@ -9754,6 +9794,52 @@ let v = Vector{Type{Union{}}}()
     @test u[1] === 3 && u[2] === Union{}
 end
 
+# Reading and updating `Type{Union{}}` elements, fields and union members, in compiled code
+# and through the runtime builtins. This needs a new process, since `Memory{Type{Union{}}}`
+# is the same object as `Memory{typeof(Union{})}` if that one was instantiated first.
+let script = """
+    mutable struct BottomFields
+        @atomic a::Type{Union{}}
+        b::Type{Union{}}
+        u::Union{Type{Union{}},Int32}
+        g::Union{Type{Union{}},Nothing}
+    end
+    second(_, x) = x
+    function update_all(r, x, order)
+        return (Core.memoryrefget(r, order, true),
+                Core.memoryrefset!(r, x, order, true),
+                Core.memoryrefswap!(r, x, order, true),
+                Core.memoryrefmodify!(r, second, x, order, true)...,
+                Core.memoryrefreplace!(r, x, x, order, order, true).old)
+    end
+    function update_all(s, name, x, order)
+        return (setfield!(s, name, x, order),
+                swapfield!(s, name, x, order),
+                modifyfield!(s, name, second, x, order)...,
+                replacefield!(s, name, x, x, order, order).old)
+    end
+    function check(m, am, um, gm, s, t)
+        x, i, n, sc = Union{}, Int32(1), nothing, :sequentially_consistent
+        return update_all(memoryref(m), x, :not_atomic) === (x, x, x, x, x, x) &&
+            update_all(Core.memoryrefnew(am), x, sc) === (x, x, x, x, x, x) &&
+            update_all(memoryref(um), i, :not_atomic) === (x, i, i, i, i, i) &&
+            update_all(memoryref(gm), n, :not_atomic) === (x, n, n, n, n, n) &&
+            update_all(s, :a, x, sc) === (x, x, x, x, x) &&
+            update_all(s, :b, x, :not_atomic) === (x, x, x, x, x) &&
+            s.u === t.u && s.g === t.g && typeof(s.u) === typeof(s.g) === typeof(x) &&
+            update_all(s, :u, i, :not_atomic) === (i, i, i, i, i) && s.u !== t.u
+    end
+    exit(check(Memory{Type{Union{}}}(undef, 1), AtomicMemory{Type{Union{}}}(undef, 1),
+               fill!(Memory{Union{Type{Union{}},Int32}}(undef, 1), Union{}),
+               fill!(Memory{Union{Type{Union{}},Nothing}}(undef, 1), Union{}),
+               BottomFields(Union{}, Union{}, Union{}, Union{}),
+               BottomFields(Union{}, Union{}, Union{}, Union{})) ? 0 : 1)
+    """
+    for compile in ("yes", "min")
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no --compile=$compile -e $script`; stderr))
+    end
+end
+
 # Pinned static-parameter uncertainty markers (`==`-only bindings) must be
 # defined and read as their `==`-representative in every runtime consumer
 # (compiled sparam loads, the inlined `_compute_sparams` path, generated
@@ -9798,6 +9884,157 @@ pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}
 end
 for a in (missing, Union{}), c1 in (true, false), c2 in (true, false)
     @test catch_selector(a, c1, c2) === (c2 ? a : nothing)
+end
+
+# The `isa` makes the type of the PhiC slot narrower than that of the value stored to it.
+function phic_narrowed(c::Bool, r::Ref{AbstractFloat})
+    x = c ? 1 : r[]
+    try
+        x isa Float64 || return
+        error()
+    catch
+        return x
+    end
+end
+@test phic_narrowed(false, Ref{AbstractFloat}(1.5)) === 1.5
+@test phic_narrowed(true, Ref{AbstractFloat}(1.5)) === nothing
+
+# The value of a variable that is undefined on entry to a `try` may be copied through the
+# PhiC slot and by phi nodes, but nothing may look at its type or its fields.
+@noinline throw_if(c::Bool) = c && error()
+function undef_phic_union(c::Bool, d::Bool)
+    if c
+        x = d ? "a" : ("b", "c") # the slot holds a box, the phi after the `try` is split
+    end
+    try
+        throw_if(!c)
+    catch
+    end
+    return x
+end
+@test undef_phic_union(true, true) === "a"
+@test undef_phic_union(true, false) === ("b", "c")
+@test_throws UndefVarError(:x, :local) undef_phic_union(false, true)
+function undef_phic_field(c::Bool, n::Int)
+    if c
+        x = Ref(n) # LLVM must not move the read of its field out of the loop
+    end
+    s = 0
+    try
+        throw_if(true)
+    catch
+        for _ in 1:n
+            if @isdefined(x)
+                s += x[]
+            end
+        end
+    end
+    return s
+end
+@test undef_phic_field(true, 3) == 9
+@test undef_phic_field(false, 3) == 0
+function undef_phic_unread(c::Bool, n::Int)
+    if c
+        x = n > 1 ? (n, "a") : big(n)
+    end
+    try
+        x = n > 2 # so the slot is a Bool, and does not hold the value from above
+        throw_if(true)
+    catch
+    end
+    return x
+end
+@test undef_phic_unread(true, 1) === false
+@test undef_phic_unread(true, 3) === true
+@test undef_phic_unread(false, 3) === true
+@noinline opaque_bool(c::Bool) = Base.inferencebarrier(c)::Bool
+function undef_phic_unboxed(c::Bool, d::Bool, a, b, @nospecialize(y))
+    if opaque_bool(c)
+        x = a # the slot is a union that never has a box
+        if opaque_bool(d)
+            x = b
+        end
+    end
+    try
+        throw_if(true)
+    catch
+        if opaque_bool(d)
+            x = y
+        end
+    end
+    return x
+end
+for (a, b) in ((nothing, missing), (5, 1.5)) # without and with bits
+    @test undef_phic_unboxed(true, false, a, b, 1) === a
+    @test undef_phic_unboxed(true, true, a, b, 1) === 1
+    @test undef_phic_unboxed(false, true, a, b, 1) === 1
+    @test_throws UndefVarError(:x, :local) undef_phic_unboxed(false, false, a, b, 1)
+end
+@noinline opaque_ghost(x) = Base.inferencebarrier(x)::Union{Missing,Nothing}
+function undef_phic_loop(d::Bool, @nospecialize(y))
+    local x # a phi node at the top of the loop has the undefined value on one edge
+    r = []
+    try
+        throw_if(true)
+    catch
+        for _ in 1:2
+            if opaque_bool(d)
+                x = y
+            end
+            push!(r, @isdefined(x) ? x : :undef)
+            x = opaque_ghost(nothing)
+        end
+    end
+    return r
+end
+@test undef_phic_loop(true, 1.5) == [1.5, 1.5]
+@test undef_phic_loop(false, 1.5) == [:undef, nothing]
+# The same for boxes that are picked by the bits of the value: these are what the register held,
+# so the calls to `use_ints` leave a large integer in as many registers as possible.
+@noinline use_ints(a::Int, b::Int, c::Int, d::Int, e::Int, f::Int) = Base.inferencebarrier(a)::Int
+@noinline opaque_uint8(x) = Base.inferencebarrier(x)::UInt8
+@noinline sink_any(@nospecialize(x)) = Base.inferencebarrier(x)
+function undef_phi_uint8(c::Bool, d::Bool, @nospecialize(y), n::Int)
+    c = opaque_bool(c)
+    use_ints(n, n + 1, n + 2, n + 3, n + 4, n + 5)
+    if c
+        x = opaque_uint8(0x03)
+    end
+    if opaque_bool(d) # `x` is boxed if this is false
+        x = y
+    end
+    opaque_bool(true)
+    @isdefined(x) && sink_any(x)
+    opaque_bool(true)
+    return x
+end
+@noinline gc_bool(c::Bool) = (GC.gc(false); opaque_bool(c))
+function undef_phi_bool(c::Bool, d::Bool, @nospecialize(y), n::Int)
+    local z
+    for i in 1:2
+        local x
+        p, q, r, s = n + i, n + 2i, n + 3i, n + 4i
+        c1 = opaque_bool(c)
+        use_ints(p, q, r, s, 0, 0)
+        if c1
+            x = opaque_bool(true)
+        end
+        opaque_bool(true)
+        while gc_bool(d) # the box is a gc root here
+            x = y
+            d = false
+        end
+        z = @isdefined(x) ? x : missing
+    end
+    return z
+end
+let n = typemax(Int) - typemax(Int) >> 3
+    @test undef_phi_uint8(true, false, 1.5, n) === 0x03
+    @test undef_phi_uint8(false, true, 1.5, n) === 1.5
+    @test_throws UndefVarError(:x, :local) undef_phi_uint8(false, false, 1.5, n)
+    @test undef_phi_bool(true, false, 1.5, n) === true
+    @test undef_phi_bool(false, true, 1.5, n) === missing
+    @test undef_phi_bool(false, false, 1.5, n) === missing
 end
 
 # issue #52533: an unrelated try/catch should not keep values rooted in its PhiC

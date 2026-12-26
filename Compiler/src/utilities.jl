@@ -59,11 +59,13 @@ function count_const_size(@nospecialize(x), count_self::Bool = true)
     dtfd = DataTypeFieldDesc(dt)
     for i = 1:Int(datatype_nfields(dt))
         isdefined(x, i) || continue
-        f = getfield(x, i)
-        if !dtfd[i].isptr && datatype_pointerfree(typeof(f))
-            continue
+        isptr = dtfd[i].isptr
+        if !isptr
+            # Don't read inline fields without pointers, since they may never have been assigned
+            ft = fieldtype(dt, i)
+            isa(ft, DataType) && !datatype_pointerfree(ft) || continue
         end
-        sz += count_const_size(f, dtfd[i].isptr)
+        sz += count_const_size(getfield(x, i), isptr)
         sz > MAX_INLINE_CONST_SIZE && return MAX_INLINE_CONST_SIZE + 1
     end
     return sz

@@ -2562,7 +2562,26 @@ g23024(TT::Tuple{DataType}) = f23024(TT[1], v23024)
 @test g23024((UInt8,)) === 2
 
 @test !Compiler.isconstType(Type{typeof(Union{})}) # could be Core.TypeofBottom or Type{Union{}} at runtime
-@test !isa(Compiler.getfield_tfunc(Compiler.fallback_lattice, Type{Core.TypeofBottom}, Compiler.Const(:name)), Compiler.Const)
+let 𝕃 = Compiler.fallback_lattice, t = Type{Core.TypeofBottom}
+    # only `Core.TypeofBottom` has a `name`, and only `Type{Union{}}` has a `T`
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Compiler.Const(Core.TypeofBottom.name)
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Compiler.Const(Union{})
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Union{}
+    @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:name), true)
+    @test !Compiler.getfield_nothrow(𝕃, t, Compiler.Const(:T), true)
+end
+@noinline call_type_bottom(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type{Core.TypeofBottom})
+let getT(x) = getfield(x, :T), getname(x) = getfield(x, :name), getfield1(x) = getfield(x, 1)
+    @test call_type_bottom(getT, Type{Union{}}) === Union{}
+    @test call_type_bottom(getfield1, Type{Union{}}) === Union{}
+    @test_throws FieldError call_type_bottom(getname, Type{Union{}})
+    @test_throws FieldError call_type_bottom(getT, Core.TypeofBottom)
+    @test call_type_bottom(getfield1, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getname, Core.TypeofBottom) === Core.TypeofBottom.name
+    @test call_type_bottom(getfield1, Type{S} where S<:Union{}) isa TypeVar
+end
 # values of `Type{typeof(Union{})}` include `UnionAll` spellings (#33136) and the
 # `TypeEq` `Type{Union{}}`, so `supertype(::UnionAll)` and `supertype(::TypeEq)` are
 # applicable too; the egal-pinned type stays precise
@@ -3065,9 +3084,85 @@ let S = (Union{T, U} where {T<:Int, U<:Int})
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:name)) === Compiler.Const(Int.name)
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:super)) === Type{Signed}
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:foo)) === Union{}
+        # only tuples may be `==` to a `Union`
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(:a)) === Union{}
+        @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1)) == Union{Core.TypeName, TypeVar}
+        @test Compiler.getfield_tfunc(𝕃, Type{Tuple{Any}}, Compiler.Const(:a)) === Any
         @test Compiler.getfield_tfunc(𝕃, Type{Int}, Compiler.Const(1.0)) === Union{}
     end
+    let 𝕃 = Compiler.fallback_lattice
+        # if the parameter isn't a `DataType`, the value may be a type of any kind
+        for t in Any[Type, Type{<:Tuple}, Type{Vector}, Type{Union{Int,String}}, Type{Type{T}} where T]
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:parameters)) === Core.SimpleVector
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:name)) === Core.TypeName
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:var)) === TypeVar
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:a)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:T)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1)) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(:foo)) === Union{}
+            @test Compiler.getfield_tfunc(𝕃, t, Compiler.Const(1.0)) === Union{}
+        end
+        # and if the name isn't known, it may be any field
+        for t in Any[Type, Type{<:Tuple}, Type{Tuple{Any}}, Type{Int}, Type{Core.TypeofBottom}]
+            @test Compiler.getfield_tfunc(𝕃, t, Symbol) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Int) === Any
+            @test Compiler.getfield_tfunc(𝕃, t, Float64) === Union{}
+        end
+    end
     @test Base.infer_return_type(x -> getfield(x, 1.0), (Type{Int},)) == Union{}
+end
+
+# a `Type{<:Tuple}` value may also be a `Union`, since tuples are covariant
+@noinline call_type_tuple61323(f, @nospecialize(x)) =
+    f(Base.inferencebarrier(x)::Type{Tuple{Union{Int,Float64}}})
+let T = Tuple{Union{Int,Float64}},
+    U = Union{Tuple{Int},Tuple{Float64}},
+    A = Tuple{S} where S<:Union{Int,Float64}
+    @test T == U == A && U isa Union && A isa UnionAll
+    getname61323(x) = getfield(x, :name)
+    geta61323(x) = getfield(x, :a)
+    getvar61323(x) = getfield(x, :var)
+    getfield1_61323(x) = getfield(x, 1)
+    # before the calls, which would cache the results of the sysimage's compiler
+    @test Base.infer_return_type(getname61323, (Type{T},)) == Core.TypeName
+    @test !Compiler.is_nothrow(Base.infer_effects(getname61323, (Type{T},)))
+    @test Base.infer_return_type(getvar61323, (Type{T},)) == TypeVar
+    @test call_type_tuple61323(getname61323, T) === Tuple.name
+    @test_throws FieldError call_type_tuple61323(getname61323, U)
+    @test_throws FieldError call_type_tuple61323(getname61323, A)
+    @test call_type_tuple61323(geta61323, U) === U.a
+    @test call_type_tuple61323(getvar61323, A) === A.var
+    @test call_type_tuple61323(getfield1_61323, T) === Tuple.name
+    @test call_type_tuple61323(getfield1_61323, U) === U.a
+    @test call_type_tuple61323(getfield1_61323, A) === A.var
+end
+
+# a `Type` value may be a type of any kind
+@noinline call_type61323(f, @nospecialize(x)) = f(Base.inferencebarrier(x)::Type)
+let getT61323(x) = getfield(x, :T), getfield1_61323(x) = getfield(x, 1)
+    @test Base.infer_return_type(x -> getfield(x, :parameters), (Type,)) == Core.SimpleVector
+    for (x, y) in Any[(Type{Int}, Int), (Core.TypeEgal{Int}, Int), (Type{Union{}}, Union{})]
+        @test call_type61323(getT61323, x) === y
+        @test call_type61323(getfield1_61323, x) === y
+    end
+    @test_throws FieldError call_type61323(getT61323, Int)
+    @test_throws FieldError call_type61323(getT61323, Vector)
+    @test_throws FieldError call_type61323(getT61323, Union{Int,String})
+end
+
+# the only value of `TypeEgal{T}` is `T`, also if it is wrapped in a `MustAlias`
+struct EgalField{T}
+    x::T
+end
+let 𝕃 = Compiler.fallback_lattice
+    for (T, name) in Any[(Int, :name), (Tuple{Int}, :name), (Vector, :var), (Union{Int,String}, :a)]
+        t = Core.TypeEgal{T}
+        alias = Compiler.MustAlias(Compiler.SlotNumber(2), 0, EgalField{t}, 1, t)
+        for x in Any[t, alias]
+            @test Compiler.getfield_nothrow(𝕃, x, Compiler.Const(name), true)
+            @test !Compiler.getfield_nothrow(𝕃, x, Compiler.Const(:foo), true)
+        end
+    end
 end
 
 # Defined type-valued static parameters should retain egality so DataType
@@ -3426,6 +3521,8 @@ let 𝕃ᵢ = Compiler.InferenceLattice(Compiler.MustAliasesLattice(Compiler.Bas
     @test isa_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Int), Type{Bool}) === Const(false)
     @test ifelse_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Bool), Int, Int) === Int
     @test ifelse_tfunc(MustAlias(2, 0, AliasableField{Any}, 1, Int), Int, Int) === Union{}
+    @test Compiler.getfield_nothrow(𝕃ᵢ, MustAlias(2, 0, AliasableField{Any}, 1, Core.TypeEgal{Union{Int,Float64}}),
+                                    Const(:a), true)
 
     # `tmeet` with a type narrows the field type and keeps the alias, or gives `Union{}` if
     # they are disjoint, or just the field type if it is already constant
@@ -6118,6 +6215,69 @@ let x = Tuple{Int,Any}[
     @test map(x->x[1] == 0 ? 0 : Compiler.get_enter_idx(handlers[x[1]]), handler_at) == first.(x)
 end
 
+# Every way to get to a statement has to lead to the same handler and exception
+for code in Vector{Any}[
+        # by a goto that leaves the `try` without a :leave
+        [EnterNode(3), Core.GotoNode(1), Core.ReturnNode(1)],
+        # by a gotoifnot that leaves the `catch` block without a :pop_exception
+        [EnterNode(4), Expr(:leave, Core.SSAValue(1)), Core.ReturnNode(1),
+         Core.GotoIfNot(Core.SlotNumber(2), 3), Core.ReturnNode(1)],
+        # into a catch block, and into a try block
+        [Core.GotoIfNot(Core.SlotNumber(2), 4), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+        [Core.GotoIfNot(Core.SlotNumber(2), 3), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+    ]
+    @test_throws "unbalanced try/catch" Compiler.compute_trycatch(code)
+end
+
+# A block can end with a call that throws, without any successors. Block 2 doesn't lead to the
+# `:leave` that follows it.
+let ir = make_ircode(Any[
+        #= 1=# Core.GotoIfNot(Core.Argument(2), 5),
+        #= 2=# Expr(:call, GlobalRef(Core, :throw), 1),
+        #= 3=# Expr(:leave, Core.SSAValue(5)),
+        #= 4=# Core.ReturnNode(1),
+        #= 5=# EnterNode(7),
+        #= 6=# Core.GotoNode(3),
+        #= 7=# Expr(:pop_exception, Core.SSAValue(5)),
+        #= 8=# Core.ReturnNode(2)
+    ]; verify=false)
+    ir.stmts[2][:type] = Union{}
+    Compiler.kill_edge!(ir.cfg.blocks, 2, 3)
+    Compiler.verify_ir(ir)
+    (;handler_at) = Compiler.compute_trycatch(ir)
+    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 1), (0, 0)]
+end
+
+# With `@goto`, the code of a `try` can precede the code that leads to its `:enter`. The outer
+# `catch` block has to see what is assigned after the inner `try`.
+function assign_after_nested_try(stop)
+    x = 1
+    try
+        @goto check
+        @label work
+        try; yield(); catch; end
+        x = "new"
+        error()
+        @label check
+        yield()
+        stop && return nothing
+        @goto work
+    catch
+        return x
+    end
+end
+@test Base.infer_return_type(assign_after_nested_try, (Bool,)) === Union{Nothing,Int,String}
+@test assign_after_nested_try(false) == "new"
+# a `try` in dead code
+@test Base.infer_return_type((Int,)) do x
+    try
+        return x
+        try; yield(); finally; yield(); end
+    catch
+        return 0
+    end
+end === Int
+
 @test only(Base.return_types((Bool,)) do y
         x = 1
         try
@@ -6608,6 +6768,36 @@ end == Val{true}
     Val(isdefined(StrictUndefXY1(42,nothing), :y))
 end == Val{true}
 
+# a field that isn't stored inline can be undefined, even if its type contains no references
+struct StrictUndefSelfRef{N} # not stored inline since it refers to itself
+    x::Int
+    y::NTuple{N,StrictUndefSelfRef{0}}
+end
+struct StrictUndefBoxed{Y}
+    x
+    y::Y
+    StrictUndefBoxed{Y}(x) where Y = new{Y}(x)
+end
+isdefined_strict_undef(::Type{Y}, x) where Y = Val(isdefined(StrictUndefBoxed{Y}(x), :y))
+getfield_strict_undef(::Type{Y}, x) where Y = StrictUndefBoxed{Y}(x).y
+for Y in (Base.RefValue{Int}, BigInt, StrictUndefSelfRef{0})
+    @test Base.datatype_pointerfree(Y) && !Base.allocatedinline(Y)
+    @test Base.infer_return_type(isdefined_strict_undef, (Type{Y},Int)) >: Val{false}
+    @test !Compiler.is_nothrow(Base.infer_effects(getfield_strict_undef, (Type{Y},Int)))
+    @test isdefined_strict_undef(Y, 42) === Val(false)
+    @test (try; getfield_strict_undef(Y, 42); catch; :caught; end) === :caught
+end
+mutable struct StrictUndefLazy
+    const f
+    value::BigInt
+    StrictUndefLazy(f) = new(f)
+end
+function make_strict_undef_lazy(f)
+    l = StrictUndefLazy(f)
+    return isdefined(l, :value) ? l.value : (l.value = f())
+end
+@test make_strict_undef_lazy(() -> big(42)) == 42
+
 mutable struct StrictUndefXY2{X,Y}
     const x::X
     y::Y
@@ -6620,6 +6810,21 @@ end == Val{false}
 @test Base.infer_return_type() do
     Val(isdefined(StrictUndefXY2{Bool}(42), :y))
 end == Val{true}
+# `isdefined` on a variable whose field is never defined
+@test Base.infer_return_type() do
+    xy = StrictUndefXY2{Union{}}(42)
+    Val(isdefined(xy, :y))
+end == Val{false}
+struct StrictUndefXY3
+    x
+    y
+    StrictUndefXY3(x) = new(x)
+end
+const strict_undef_xy3 = (StrictUndefXY3(1), StrictUndefXY3(2))
+@test Base.infer_return_type((Bool,)) do b
+    xy = b ? strict_undef_xy3[1] : strict_undef_xy3[2]
+    Val(isdefined(xy, :y))
+end == Val{false}
 let rt = Base.infer_return_type((Bool,)) do b
         xy = StrictUndefXY2{Any}(42)
         if b
@@ -7219,6 +7424,18 @@ function nt_splat_partial(x::Int)
     Val{tuple(nt...)[2]}()
 end
 @test @inferred(nt_splat_partial(42)) == Val{2}()
+
+# `div(x, 0)` always throws, so irinterp deletes the loop's back edge. The φ-node of `n` must lose its
+# value for this edge, although the φ-node of `x` before it is already replaced by the constant 3.
+Base.@assume_effects :foldable function irinterp_loop_throws(x, n, d)
+    while n < 100
+        n += div(x, d)
+        x = 3
+    end
+    return n
+end
+irinterp_loop_throws(n, verbose) = (verbose && println(n); irinterp_loop_throws(3, n, 0))
+@test map(n -> 2irinterp_loop_throws(n, false), [200]) == [400]
 
 # Test that irinterp refines based on discovered errors
 Base.@assume_effects :foldable Base.@constprop :aggressive function kill_error_edge(b1, b2, xs, x)
@@ -8406,6 +8623,53 @@ A58257.B58257.get!    # Creates binding partition in A.B, N+1:∞
 Base.invoke_in_world(A58257.B58257.age, getglobal, A58257, :get!) # Expands binding partition in A through <N
 @test Base.infer_return_type(A58257.f) == typeof(Base.get!) # Attempt to lookup A.B in world age N hangs
 
+# global builtins with arguments of the wrong type, or the wrong number of arguments
+let VS = Tuple{Vararg{Symbol}}, VI = Tuple{Vararg{Int}}
+    CVE = ConcurrencyViolationError
+    for (f, argtypes, rt, exct) in Any[
+        (() -> getglobal(1, :x), (), Union{}, TypeError),
+        ((x, s) -> getglobal(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> getglobal(m, s), (Any, Symbol), Any, Union{TypeError, UndefVarError}),
+        ((m, s) -> getglobal(m, s, :monotonic, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> getglobal(m, :x, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> getglobal(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, TypeError, UndefVarError}),
+        (() -> Core.get_binding_type(1, :x), (), Union{}, TypeError),
+        (() -> Core.get_binding_type(Base, :pi), (), Core.TypeEgal{Any}, Union{}),
+        ((x, s) -> Core.get_binding_type(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> Core.get_binding_type(m, s), (Any, Symbol), Type, TypeError),
+        ((m, s) -> Core.get_binding_type(m, s, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> Core.get_binding_type(m, :x, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> Core.get_binding_type(m, xs...), (Module, VS), Type, Union{ArgumentError, TypeError}),
+        (v -> setglobal!(1, :x, v), (Int,), Union{}, Union{ErrorException, TypeError}),
+        ((x, s, v) -> setglobal!(x, s, v), (Int, Symbol, Int), Union{}, TypeError),
+        ((m, s, v) -> setglobal!(m, s, v, :monotonic, 1), (Module, Symbol, Int), Union{}, ArgumentError),
+        ((m, xs) -> setglobal!(m, :x, 1, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> setglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError}),
+        (v -> swapglobal!(1, :x, v), (Int,), Union{}, TypeError),
+        ((x, s, v) -> swapglobal!(x, s, v), (Int, Symbol, Int), Union{}, TypeError),
+        ((m, s) -> swapglobal!(m, s), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> swapglobal!(m, :x, 1, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> swapglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError, UndefVarError}),
+        ((m, s) -> setglobalonce!(m, s), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> setglobalonce!(m, :x, 1, :monotonic, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> setglobalonce!(m, xs...), (Module, VS), Bool, Union{ArgumentError, CVE, ErrorException, TypeError}),
+        ((m, s) -> replaceglobal!(m, s, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> replaceglobal!(m, :x, 1, 2, :monotonic, :monotonic, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> replaceglobal!(m, xs...), (Module, VS), Any, Union{ArgumentError, CVE, ErrorException, TypeError, UndefVarError}),
+        (() -> isdefinedglobal(1, :x), (), Union{}, TypeError),
+        ((x, s) -> isdefinedglobal(x, s), (Int, Symbol), Union{}, TypeError),
+        ((m, s) -> isdefinedglobal(m, s), (Any, Symbol), Bool, Union{TypeError, UndefVarError}),
+        ((m, s, o) -> isdefinedglobal(m, s, true, o), (Module, Symbol, Symbol), Bool, Union{CVE, UndefVarError}),
+        ((m, s) -> isdefinedglobal(m, s, true, :not_an_order), (Module, Symbol), Bool, Union{CVE, UndefVarError}),
+        ((m, s) -> isdefinedglobal(m, s, true, :unordered, 1), (Module, Symbol), Union{}, ArgumentError),
+        ((m, xs) -> isdefinedglobal(m, :x, true, :unordered, 1, xs...), (Module, VI), Union{}, ArgumentError),
+        ((m, xs) -> isdefinedglobal(m, xs...), (Module, VS), Bool, Union{CVE, TypeError, UndefVarError}),
+    ]
+        @test Base.infer_return_type(f, argtypes) === rt
+        @test Base.infer_exception_type(f, argtypes) === exct
+    end
+end
+
 # Tests for `reformulate_globals_pass!`.
 module ReformGlobals
     global g::Int = 0
@@ -9170,6 +9434,24 @@ irinterp_scan_d1(t) = irinterp_scan_derivative(irinterp_scan_square, t)
 irinterp_scan_d2(t) = irinterp_scan_derivative(irinterp_scan_d1, t)
 @test Base.infer_return_type(irinterp_scan_d2, (Int,)) === Int
 @test irinterp_scan_d2(2) == 2
+
+# irinterp removes one of the two entries of a loop that contains a `catch` block
+@noinline irinterp_loop_op(n::Int) = n > 100 ? throw(DomainError(n)) : n - 1
+Base.@assume_effects :terminates_locally @inline function irinterp_two_entry_loop(b::Bool, n::Int)
+    b && @goto body
+    @goto check
+    @label body
+    try
+        n = irinterp_loop_op(n)
+    catch
+        n = 3
+    end
+    @label check
+    n -= 1
+    n > 0 && @goto body
+    return n
+end
+@test Base.infer_return_type(n -> irinterp_two_entry_loop(false, n), (Int,)) === Int
 
 # irinterp must keep splats precise after the optimizer turns them into `Core.svec` calls
 const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)

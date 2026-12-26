@@ -372,6 +372,17 @@ end
     @test shouldlog(logger, Info, Base, :group, :asdf) === false
     @test catch_exceptions(logger) === false
 
+    # Non-positive maxlog (#65914)
+    for m in (0, -1, typemin(Int))
+        buf = IOBuffer()
+        with_logger(SimpleLogger(buf)) do
+            for i in 1:3
+                @info "msg" maxlog=m
+            end
+        end
+        @test String(take!(buf)) == ""
+    end
+
     # Log formatting
     function genmsg(level, message, _module, filepath, line; kws...)
         io = IOBuffer()

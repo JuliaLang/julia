@@ -175,6 +175,10 @@ struct CodegenParams
     """
     sanitize_memory::Cint
     """
+    When enabled together with `sanitize_memory`, track the origins of uninitialized values.
+    """
+    sanitize_memory_origins::Cint
+    """
     When enabled, run the ThreadSanitizer pass.
     """
     sanitize_thread::Cint
@@ -203,7 +207,8 @@ struct CodegenParams
                    gnu_pubnames::Bool=true, debug_info_kind::Cint = default_debug_info_kind(),
                    debug_info_level::Cint = Cint(JLOptions().debug_level), safepoint_on_entry::Bool=true,
                    gcstack_arg::Bool=true, use_jlplt::Bool=true, force_emit_all::Bool=false,
-                   sanitize_memory::Bool=false, sanitize_thread::Bool=false, sanitize_address::Bool=false,
+                   sanitize_memory::Bool=false, sanitize_memory_origins::Bool=false,
+                   sanitize_thread::Bool=false, sanitize_address::Bool=false,
                    unique_names::Bool=false,
                    debug_info_inline_scopes::Bool=true)
         return new(
@@ -212,7 +217,8 @@ struct CodegenParams
             Cint(gnu_pubnames), debug_info_kind,
             debug_info_level, Cint(safepoint_on_entry),
             Cint(gcstack_arg), Cint(use_jlplt), Cint(force_emit_all),
-            Cint(sanitize_memory), Cint(sanitize_thread), Cint(sanitize_address),
+            Cint(sanitize_memory), Cint(sanitize_memory_origins),
+            Cint(sanitize_thread), Cint(sanitize_address),
             Cint(unique_names), Cint(debug_info_inline_scopes))
     end
 end
@@ -421,14 +427,14 @@ function get_oc_code_rt(passed_interp, oc::Core.OpaqueClosure, types, optimize::
                 end
                 error("inference not successful")
             else
-                code = _uncompressed_ir(m)
+                code = uncompressed_ir(m)
                 return Pair{CodeInfo, Any}(code, typeof(oc).parameters[2])
             end
         else
             # OC constructed from optimized IR
             codeinst = m.specializations.cache
             # XXX: the inferred field is not normally a CodeInfo, but this assumes it is guaranteed to be always
-            return Pair{CodeInfo, Any}(codeinst.inferred, codeinst.rettype)
+            return Pair{CodeInfo, Any}(copy(codeinst.inferred::CodeInfo), codeinst.rettype)
         end
     else
         error("encountered invalid Core.OpaqueClosure object")

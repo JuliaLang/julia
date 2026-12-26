@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include "gc-page-profiler.h"
+#include "gc-heap-snapshot.h"
 #include "julia.h"
 
 #ifdef __cplusplus
@@ -23,6 +24,7 @@ gc_page_profiler_serializer_t gc_page_serializer_create(void) JL_NOTSAFEPOINT
         arraylist_new(&serializer.typestrs, GC_PAGE_SZ);
         serializer.buffers = (char *)malloc_s(GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY);
         serializer.cursor = 0;
+        serializer.capacity = GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY;
     }
     else {
         serializer.typestrs.len = 0;
@@ -38,7 +40,6 @@ void gc_page_serializer_init(gc_page_profiler_serializer_t *serializer,
         serializer->data = (char *)pg->data;
         serializer->osize = pg->osize;
         serializer->cursor = 0;
-        serializer->capacity = GC_PAGE_PROFILER_SERIALIZER_INIT_CAPACITY;
     }
 }
 
@@ -51,10 +52,10 @@ void gc_page_serializer_destroy(gc_page_profiler_serializer_t *serializer) JL_NO
 }
 
 void gc_page_serializer_write(gc_page_profiler_serializer_t *serializer,
-                              const char *str) JL_NOTSAFEPOINT
+                              size_t offset) JL_NOTSAFEPOINT
 {
     if (__unlikely(page_profile_enabled)) {
-        arraylist_push(&serializer->typestrs, (void *)str);
+        arraylist_push(&serializer->typestrs, (void *)offset);
     }
 }
 
@@ -108,35 +109,27 @@ static void gc_page_profile_write_comma(gc_page_profiler_serializer_t *serialize
 void gc_page_profile_write_to_file(gc_page_profiler_serializer_t *serializer)
     JL_NOTSAFEPOINT
 {
-    size_t large_enough_str_size = 4096;
     if (__unlikely(page_profile_enabled)) {
         // write to file
         uv_mutex_lock(&page_profile_lock);
         gc_page_profile_write_comma(serializer);
         gc_page_profile_write_preamble(serializer);
-        char *str = (char *)malloc_s(large_enough_str_size);
         for (size_t i = 0; i < serializer->typestrs.len; i++) {
-            const char *name = (const char *)serializer->typestrs.items[i];
-            if (name == GC_SERIALIZER_EMPTY) {
-                snprintf(str, large_enough_str_size, "\"empty\",");
+            size_t offset = (size_t)serializer->typestrs.items[i];
+            if (i > 0) {
+                ios_putc(',', page_profile_stream);
             }
-            else if (name == GC_SERIALIZER_GARBAGE) {
-                snprintf(str, large_enough_str_size, "\"garbage\",");
+            if (offset == GC_SERIALIZER_EMPTY) {
+                ios_puts("\"empty\"", page_profile_stream);
+            }
+            else if (offset == GC_SERIALIZER_GARBAGE) {
+                ios_puts("\"garbage\"", page_profile_stream);
             }
             else {
-                while ((strlen(name) + 1) > large_enough_str_size) {
-                    large_enough_str_size *= 2;
-                    str = (char *)realloc_s(str, large_enough_str_size);
-                }
-                snprintf(str, large_enough_str_size, "\"%s\",", name);
+                const char *name = &serializer->buffers[offset];
+                print_str_escape_json(page_profile_stream, name, strlen(name));
             }
-            // remove trailing comma for last element
-            if (i == serializer->typestrs.len - 1) {
-                str[strlen(str) - 1] = '\0';
-            }
-            ios_write(page_profile_stream, str, strlen(str));
         }
-        free(str);
         gc_page_profile_write_epilogue(serializer);
         page_profile_pages_written++;
         uv_mutex_unlock(&page_profile_lock);

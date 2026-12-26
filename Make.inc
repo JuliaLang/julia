@@ -838,8 +838,22 @@ endif
 ifeq ($(SANITIZE),1)
 SANITIZE_OPTS :=
 SANITIZE_LDFLAGS :=
+# MSAN with and without origin tracking are different ABIs, as every library has to agree on
+# it: `sanitize+memory_retval_origins` and `sanitize+memory_retval` in platform triplets.
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+override SANITIZE_MEMORY := 1
+endif
 ifeq ($(SANITIZE_MEMORY),1)
-SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-track-origins -fno-omit-frame-pointer
+# How parameters and return values pass their shadow is also part of the ABI (the `retval` in
+# the platform tags). This is the default since clang 16, and must match what
+# `addSanitizerPasses` in src/pipeline.cpp does.
+SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-param-retval -fno-omit-frame-pointer
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+SANITIZE_OPTS += -fsanitize-memory-track-origins
+# clang has no macro for this
+JCFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+JCXXFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+endif
 SANITIZE_LDFLAGS += $(SANITIZE_OPTS)
 ifneq ($(findstring $(OS),Linux FreeBSD OpenBSD),)
 SANITIZE_LDFLAGS += -Wl,--warn-unresolved-symbols
@@ -1632,7 +1646,7 @@ endif
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
 ifeq ($(FC_VERSION),)
-ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
+ifeq ($(or $(filter 1,$(SANITIZE_MEMORY)),$(filter 11,$(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE))),)
 $(error "Attempting to build OpenBLAS or SuiteSparse without a functioning fortran compiler!")
 endif
 endif

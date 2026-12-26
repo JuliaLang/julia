@@ -6,7 +6,7 @@ struct WorldRange
 end
 WorldRange() = WorldRange(typemin(UInt), typemax(UInt))
 WorldRange(w::UInt) = WorldRange(w, w)
-WorldRange(r::UnitRange) = WorldRange(first(r), last(r))
+WorldRange(r::UnitRange) = WorldRange(r.start, r.stop)
 first(wr::WorldRange) = wr.min_world
 last(wr::WorldRange) = wr.max_world
 in(world::UInt, wr::WorldRange) = wr.min_world <= world <= wr.max_world

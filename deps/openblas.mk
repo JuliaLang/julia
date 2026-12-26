@@ -22,7 +22,8 @@ OPENBLAS_BUILD_OPTS += NO_AFFINITY=1
 
 # Build for all architectures - required for distribution
 ifeq ($(SANITIZE_MEMORY),1)
-OPENBLAS_BUILD_OPTS += TARGET=GENERIC
+# gfortran doesn't support msan, so build the C translation of LAPACK
+OPENBLAS_BUILD_OPTS += TARGET=GENERIC NOFORTRAN=1
 else
 OPENBLAS_BUILD_OPTS += TARGET=$(OPENBLAS_TARGET_ARCH)
 ifeq ($(OPENBLAS_DYNAMIC_ARCH), 1)
@@ -100,7 +101,12 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied: $(BUIL
 		patch -p1 -f < $(SRCDIR)/patches/openblas-default-allocator.patch
 	echo 1 > $@
 
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-msan.patch-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-default-allocator.patch-applied
+	cd $(BUILDDIR)/$(OPENBLAS_SRC_DIR) && \
+		patch -p1 -f < $(SRCDIR)/patches/openblas-msan.patch
+	echo 1 > $@
+
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/openblas-msan.patch-applied
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured

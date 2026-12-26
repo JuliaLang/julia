@@ -11,24 +11,6 @@
 # exception, since the bottom object is unique.
 isconstType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
 
-"""
-    isTypeDataType(@nospecialize t)::Bool
-
-For a type `t` test whether ∀S s.t. `isa(S, rewrap_unionall(Core.TypeEgal{t}, ...))`,
-we have `isa(S, DataType)`. In particular, if a statement is typed as `Core.TypeEgal{t}`
-(potentially wrapped in some `UnionAll`), then we are guaranteed that this statement
-will be a `DataType` at runtime. Note that this does not hold for a statement typed as
-`Type{t}`, which may also be a `Union` or `UnionAll` rep that is `==` to `t` (#61323).
-"""
-function isTypeDataType(@nospecialize t)
-    isType(t) && return false
-    isa(t, DataType) || return false
-    # Could be Union{} at runtime
-    t === Core.TypeofBottom && return false
-    # Return true if `t` is not covariant
-    return t.name !== Tuple.name
-end
-
 has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isType(x)
 
 # Subtyping currently intentionally answers certain queries incorrectly for kind types. For

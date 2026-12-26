@@ -3651,6 +3651,13 @@ If the bundled depot cache is unavailable, it falls back to normal package loadi
 """
 require_stdlib(package_uuidkey::PkgId) = require_stdlib(package_uuidkey, nothing, Base)
 function require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, from::Module)
+    world = _require_world_age[]
+    if world == typemax(UInt)
+        world = get_world_counter()
+    end
+    return invoke_in_world(world, __require_stdlib, package_uuidkey, ext, from)
+end
+function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, from::Module)
     if generating_output(#=incremental=#true)
         # Otherwise this would lead to awkward dependency issues by loading a package that isn't in the Project/Manifest
         error("This interactive function requires a stdlib to be loaded, and package code should instead use it directly from that stdlib.")

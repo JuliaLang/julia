@@ -418,6 +418,18 @@ let st = try f_wrapped4()() catch; stacktrace(catch_backtrace()) end
     @test sf.linfo.def === only(methods(f_wrapped4()))
 end
 
+# Compiled code that knows the type of an interpreted opaque closure calls it through a wrapper,
+# whose CodeInstance has no `debuginfo`. This closure is interpreted: the code compiled for it
+# returns `Int`, and Julia does not compile it again for the declared return type `Real`.
+interpreted_oc = Base.Experimental.@opaque Tuple{Int}->Real x -> x == 1 ? error("boom") : x
+@noinline call_interpreted_oc(oc) = oc(1)
+let bt = try call_interpreted_oc(interpreted_oc) catch; catch_backtrace() end
+    @test any(sf -> sf.linfo isa Core.CodeInstance && !isdefined(sf.linfo, :debuginfo), stacktrace(bt, true))
+    st = stacktrace(bt)
+    @test st[1].func === :error
+    @test any(sf -> sf.func === :call_interpreted_oc, st)
+end
+
 @testset "first lookups in a library from several threads" begin
     script = """
         ips = unique(backtrace())

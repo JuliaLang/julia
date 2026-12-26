@@ -1567,7 +1567,6 @@ namespace {
         //options.PrintMachineCode = true; //Print machine code produced during JIT compiling
 #if defined(MSAN_EMUTLS_WORKAROUND)
         options.EmulatedTLS = true;
-        options.ExplicitEmulatedTLS = true;
 #endif
 #if defined(_CPU_RISCV64_)
         // we set these manually to avoid LLVM defaulting to soft-float

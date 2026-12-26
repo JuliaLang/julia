@@ -46,6 +46,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
 @inline function basic_blocks_starts(stmts::Vector{Any})
     jump_dests = BitSet()
     push!(jump_dests, 1) # function entry point
+    phis_start = 1 # with only φ-nodes and deleted statements (`nothing`) from here to `idx`
     # First go through and compute jump destinations
     for idx in 1:length(stmts)
         stmt = stmts[idx]
@@ -74,11 +75,13 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
             end
         end
         if isa(stmt, PhiNode)
+            # An edge names the last statement of its block. If that block falls through, nothing
+            # else shows where the block of the φ-node starts.
             for edge in stmt.edges
-                if edge == idx - 1
-                    push!(jump_dests, idx)
-                end
+                phis_start <= edge+1 <= idx && push!(jump_dests, Int(edge)+1)
             end
+        elseif stmt !== nothing
+            phis_start = idx+1
         end
     end
     # and add one more basic block start after the last statement
@@ -2046,19 +2049,15 @@ function iterate_compact(compact::IncrementalCompact)
     if cfg_transforms_enabled && active_bb > 1 && active_bb <= length(bb_rename_succ) && bb_rename_succ[active_bb] <= -1
         # Dead block, so kill the entire block.
         compact.idx = last(bb.stmts)
-        # Pop any remaining insertion nodes
+        # Pop any remaining insertion nodes, also those attached after the last statement
         while compact.new_nodes_idx <= length(compact.perm)
             entry = compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]]
-            if !(entry.attach_after ? entry.pos <= compact.idx - 1 : entry.pos <= compact.idx)
-                break
-            end
+            entry.pos <= compact.idx || break
             compact.new_nodes_idx += 1
         end
         while !isempty(compact.pending_perm)
             info = compact.pending_nodes.info[compact.pending_perm[1]];
-            if !(info.attach_after ? info.pos <= compact.idx - 1 : info.pos <= compact.idx)
-                break
-            end
+            info.pos <= compact.idx || break
             heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
         end
         # Move to next block

@@ -3560,6 +3560,10 @@ function print_partition(io::IO, partition::Core.BindingPartition)
         print(io, "undefined binding - guard entry")
     elseif kind == PARTITION_KIND_FAILED
         print(io, "ambiguous binding - guard entry")
+    elseif is_some_cyclic_imported(kind)
+        print(io, "undefined binding - explicit ", kind == PARTITION_KIND_CYCLIC_IMPORTED ? "`import`" : "`using`", " from ")
+        print(io, partition_restriction(partition).globalref)
+        print(io, ", which forms a cycle")
     elseif kind == PARTITION_KIND_DECLARED
         print(io, "weak global binding declared using `global` (implicit type Any)")
     elseif kind == PARTITION_KIND_IMPLICIT_GLOBAL

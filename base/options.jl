@@ -71,6 +71,7 @@ struct JLOptions
     compress_sysimage::Int8
     alert_on_critical_error::Int8
     target_sanitize_memory::Int8
+    target_sanitize_memory_origins::Int8
     target_sanitize_thread::Int8
     target_sanitize_address::Int8
     coverage_exclude::Ptr{UInt8}

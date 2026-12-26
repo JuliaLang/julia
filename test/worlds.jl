@@ -918,3 +918,12 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+# a new method invalidates callers that it overlaps through a nested `Union`
+const NestedUnionRef = Ref{Union{Int,Tuple{T}}} where T
+nestedunion_f(::NestedUnionRef) = 1
+nestedunion_caller(xs) = nestedunion_f(xs[1]::NestedUnionRef)
+const nestedunion_args = Any[Ref{Union{Int,Tuple{Int}}}(1)]
+@test nestedunion_caller(nestedunion_args) === 1
+nestedunion_f(::Ref{K}) where {K<:Union{Int,Tuple{Int}}} = 2
+@test nestedunion_caller(nestedunion_args) === 2

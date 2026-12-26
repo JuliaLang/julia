@@ -679,6 +679,7 @@ rm(file)
 file = tempname()
 primitive type PrimType9Bytes 9*8 end
 arr = Vector{PrimType9Bytes}(undef, 2)
+GC.@preserve arr Base.memset(pointer(arr), 0x5a, sizeof(arr)) # includes the padding
 write(file, arr)
 m = mmap(file, Vector{PrimType9Bytes})
 @test length(m) == 2

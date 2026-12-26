@@ -1945,6 +1945,39 @@ end
 
 end
 
+@testset "rst and LaTeX rendering of strikethrough and raw HTML" begin
+    # Strikethrough and raw HTML are parsed into their own nodes, which the rst and
+    # LaTeX renderers must handle instead of throwing a MethodError
+    for (input, output) in (
+        "a ~~b~~ c"                  => "a ~~\\ b\\ ~~ c\n",
+        "~~a *b*~~"                  => "~~\\ a *b*\\ ~~\n",
+        "a ~s~ b"                    => "a ~~\\ s\\ ~~ b\n",
+        "~~a\\\\b~~"             => "~~\\ a\\\\b\\ ~~\n",
+        # markup nested directly inside strikethrough is still recognized
+        "~~*b*~~"                    => "~~\\ *b*\\ ~~\n",
+        "~~**b**~~"                  => "~~\\ **b**\\ ~~\n",
+        "~~`c`~~"                    => "~~\\ ``c``\\ ~~\n",
+        "~~[l](http://x)~~"           => "~~\\ `l <http://x>`_\\ ~~\n",
+        "text <span>x</span> end"    => "text <span>x</span> end\n",
+        "<div>\nblock\n</div>"      => "<div>\nblock\n</div>\n",
+        "# head ~~s~~ <i>x</i>"      => "head ~~\\ s\\ ~~ <i>x</i>\n***********************\n\n",
+        )
+        @test Markdown.rst(Markdown.parse(input)) == output
+    end
+    for (input, output) in (
+        "text <span>x</span> end"         => "text <span>x</span> end\n\n",
+        "text <b class=\"x_y\">a_b</b>" => "text <b class=\"x\\_y\">a\\_b</b>\n\n",
+        "<div>\nblock_1\n</div>"        => "<div>\nblock\\_1\n</div>\n\n",
+        "# head ~~s~~ <i>x</i>"           => "\\section{head \\sout{s} <i>x</i>}\n",
+        )
+        @test Markdown.latex(Markdown.parse(input)) == output
+    end
+    # nested in other blocks, such as tables
+    table = Markdown.parse("| a | b |\n|---|---|\n| ~~s~~ | <b>x</b> |")
+    @test Markdown.rst(table) == "+-----------+----------+\n| a         | b        |\n+===========+==========+\n| ~~\\ s\\ ~~ | <b>x</b> |\n+-----------+----------+\n"
+    @test Markdown.latex(table) == "\\begin{tabular}\n{l | l}\na & b \\\\\n\\hline\n\\sout{s} & <b>x</b> \\\\\n\\end{tabular}\n"
+end
+
 @testset "only spaces and tabs separate thematic breaks and end HTML blocks" begin
     # other Unicode whitespace is ordinary text in block structure, unlike `Base.isspace`
     for sp in (" ", "\t")

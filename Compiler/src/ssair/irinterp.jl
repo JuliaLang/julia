@@ -118,8 +118,9 @@ function update_phi!(irsv::IRInterpretationState, from::Int, to::Int)
     end
     for sidx = ir.cfg.blocks[to].stmts
         stmt = ir[SSAValue(sidx)][:stmt]
-        isa(stmt, Nothing) && continue # allowed between `PhiNode`s
-        isa(stmt, PhiNode) || break
+        # irinterp may already have replaced an earlier `PhiNode` by its constant value
+        is_valid_phiblock_stmt(stmt) || break
+        isa(stmt, PhiNode) || continue
         for (eidx, edge) in enumerate(stmt.edges)
             if edge == from
                 deleteat!(stmt.edges, eidx)
