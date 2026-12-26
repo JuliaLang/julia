@@ -1587,9 +1587,12 @@ sortperm(r::AbstractRange) = issorted(r) ? (firstindex(r):1:lastindex(r)) : (las
 
 function sum(r::AbstractRange{<:Real})
     l = length(r)
+    a, st = first(r), step(r)
+    # the step of a `LinRange` of integers is a float, and `l * a` could wrap around
+    st isa AbstractFloat && (a = float(a))
     # note that a little care is required to avoid overflow in l*(l-1)/2
-    s = l * first(r) + (iseven(l) ? (step(r) * (l-1)) * (l>>1)
-                                  : (step(r) * l) * ((l-1)>>1))
+    s = l * a + (iseven(l) ? (st * (l-1)) * (l>>1)
+                           : (st * l) * ((l-1)>>1))
     # if only the step is unsigned, the sum is too, and wraps around if it is below zero
     return eltype(r) <: Signed && s isa Unsigned ? signed(s) : s
 end

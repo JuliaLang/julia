@@ -957,9 +957,63 @@ end
             @test sum(StepRangeLen(a, st, L(5))) ≈ 5big(a) + 10st
         end
     end
-    # the sum of integers still wraps around
+    # the sum of integers wraps around
     @test sum(StepRangeLen(typemax(Int), 0, 2)) === -2
     @test sum(StepRangeLen(typemax(UInt), UInt(0), UInt(2))) === typemax(UInt) - 1
+end
+@testset "sums of ranges with overflow in the start or step times the length" begin
+    # The sum of integers wraps around, but an overflow on the way to it doesn't matter
+    for T in (Int32, Int64, Int128), L in (Int, UInt)
+        x = typemax(T) ÷ T(16)
+        for r in (StepRangeLen(-10x, x, L(21)), StepRangeLen(-10x, x, L(20)), StepRangeLen(0, x, L(17)),
+                  StepRangeLen(typemax(T), -one(T), L(100)), StepRangeLen(x, x, L(21), L(11)),
+                  StepRangeLen(typemin(T), one(T), L(100)), StepRangeLen{T}(x, 1, L(100)),
+                  StepRangeLen(x + 0im, x*im, L(10)), StepRangeLen(x, x*im, L(10)),
+                  StepRangeLen(x + 0im, 1, L(100)))
+            @test (@inferred sum(r)) === sum(collect(r))
+        end
+    end
+    y = typemax(Int) ÷ 16
+    @test (@inferred sum(y .* (-10:10))) === 0
+    # rational numbers don't wrap around, but the sum fits here
+    for a in (-10y//1, -10y), L in (Int, UInt)
+        @test (@inferred sum(StepRangeLen(a, y//1, L(21)))) == 0
+    end
+    @test sum(StepRangeLen(UInt(5), -1//3, 3)) == 14
+    @test sum(StepRangeLen(UInt(5), typemax(UInt) ÷ 9, UInt(100))) ===
+        sum(collect(StepRangeLen(UInt(5), typemax(UInt) ÷ 9, UInt(100))))
+    @test sum(StepRangeLen(typemax(Int64), Int128(1), 100)) === 100*Int128(typemax(Int64)) + 4950
+    # the sum of small integers is an `Int` or a `UInt`
+    for T in (Int8, UInt8, Int16, UInt16)
+        r = StepRangeLen{T}(1, 1, 100)
+        @test (@inferred sum(r)) === sum(collect(r)) == 5050
+        @test sum(StepRangeLen{T}(1, 1, 0)) === sum(T[])
+    end
+
+    # other elements don't wrap around
+    n = typemax(Int) ÷ 4
+    for a in (0.5, big(0.5), 0.5im, big(0.5)*im, pi, big(1)//2, big(1)),
+            st in (typemax(Int), typemin(Int), typemax(Int)*im), L in (Int, UInt)
+        r = StepRangeLen(a, st, L(n))
+        @test (@inferred sum(r)) ≈ n*big(a) + st*(big(n)*(n - 1) ÷ 2)
+        @test sum(r) isa eltype(r)
+    end
+    @test sum(range(big(0.5); step=10^9, length=2*10^5)) == 19999900000000100000
+    for a in (0.5f0, big(0.5), 0.5im), st in (UInt(2), typemax(UInt), Complex(typemax(UInt), UInt(1)))
+        r = StepRangeLen(a, st, 3)
+        @test (@inferred sum(r)) ≈ sum(collect(r)) ≈ 3a + 3big(st)
+    end
+    @test sum(StepRangeLen(Float16(0), Float16(0.01), 1000)) === Float16(499500 * Float64(Float16(0.01)))
+    for T in (Int, UInt)
+        @test sum(LinRange{Int}(-5, -1, T(5))) === -15.0
+        @test sum(LinRange{Int}(typemax(Int), typemax(Int), T(100))) ≈ 100.0*typemax(Int)
+    end
+end
+@testset "sum(::StepRangeLen) with a start that is less precise than the elements" begin
+    for a in (pi, 0.1), st in (big(0.5), big(0.5)*im), n in (3, UInt(3))
+        r = StepRangeLen(a, st, n)
+        @test sum(r) ≈ sum(collect(r)) rtol=4eps(BigFloat)
+    end
 end
 @testset "sum(::StepRangeLen) includes the low word of the step contribution" begin
     # the low part `s_lo` of the step sum used to be dropped, giving a 1-2 ULP error

@@ -590,7 +590,34 @@ function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where 
     StepRangeLen{T,R,S,L}(R(first(r)), S(step(r)), L(length(r)))
 end
 
+# The start or the step of a range with elements of type `T`, to be multiplied by a number of
+# elements for their sum. The product of two integers can overflow, and `pi * 3` is only a `Float64`,
+# so if the elements are floats or have no fixed size, then multiply numbers like them. Use at least
+# a `Float64`, because the number of elements can be too large for `Float16` and `Float32`.
+function _range_sum_factor(::Type{T}, x) where {T}
+    if isconcretetype(T) && T <: Union{Real, Complex} && x isa Union{Real, Complex}
+        R = real(T)
+        R <: AbstractFloat && return convert(promote_type(typeof(x), R, Float64), x)
+        R <: Union{BigInt, Rational{BigInt}} && return convert(promote_type(typeof(x), R), x)
+    end
+    return x
+end
+
+# The sum `s` of a range with elements of type `T`, as `sum` returns it for a `Vector{T}`:
+# fixed-size integers wrap around, and the sum of small ones is an `Int` or a `UInt`
+function _range_sum_convert(::Type{T}, s) where {T}
+    if T <: _RangeWrappingInteger
+        P = typeof(add_sum(zero(T), zero(T)))
+        return s isa Integer ? s % P : convert(P, s)
+    elseif isconcretetype(T) && T <: Complex && real(T) <: _RangeWrappingInteger
+        x, y = real(s), imag(s)
+        x isa Integer && y isa Integer && return T(x % real(T), y % real(T))
+    end
+    return convert(T, s)
+end
+
 function sum(r::StepRangeLen)
+    T = eltype(r)
     l = length(r)
     # Compute the contribution of step over all indices.
     # Indexes on opposite side of r.offset contribute with opposite sign,
@@ -598,14 +625,14 @@ function sum(r::StepRangeLen)
     np, nn = l - r.offset, r.offset - 1  # positive, negative
     # To prevent overflow in sum(1:n), multiply its factors by the step
     sp, sn = sumpair(np), sumpair(nn)
-    W = typeof(signed(widen(l)))
+    # `W` is signed, and at least as wide as the elements if they are integers that wrap around
+    W = typeof(signed(T <: _RangeWrappingInteger ? widen(l) + zero(T) : widen(l)))
     Δn = W(sp[1]) * W(sp[2]) - W(sn[1]) * W(sn[2])
-    s = r.step * Δn
-    # Add in contributions of ref. If the product doesn't have the type of the elements, because
-    # only they are floats, or only `l` is unsigned, then it needs a wider signed type.
-    T = eltype(r)
-    ref = r.ref * (promote_type(typeof(r.ref), typeof(l)) === T ? l : W(l))
-    convert(T, s + ref)
+    s = _range_sum_factor(T, r.step) * Δn
+    # Add in contributions of ref. A float doesn't need the wide type, which is slower to convert.
+    x = _range_sum_factor(T, r.ref)
+    ref = x * (x isa AbstractFloat ? l : W(l))
+    return _range_sum_convert(T, s + ref)
 end
 function sum(r::StepRangeLen{<:Any,<:TwicePrecision,<:TwicePrecision})
     l = length(r)
