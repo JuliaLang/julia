@@ -826,13 +826,17 @@ end
 # The step `st` of `r`, to compute the step of another range from it. Arithmetic on a step with
 # a narrower integer type than the elements could overflow although the new elements all fit in
 # theirs. So convert such a step to an integer type as wide as that of the elements, which is
-# signed even if the elements are not, because the new step can be negative.
+# signed even if the elements are not, because the new step can be negative. If the elements
+# are floats, convert an integer step to a float. That is a `Float64` even if the elements are
+# narrower, as in ranges made with `a:b:c`, because they may not represent the integer.
 wide_step(r::AbstractRange, st=step(r)) = _wide_step(eltype(r), st)
 _wide_step(::Type, st) = st
 _wide_step(::Type{T}, st::Integer) where {T<:Signed} =
     promote_type(T, typeof(st)) === T ? convert(T, st) : st
 _wide_step(::Type{T}, st::_RangeWrappingInteger) where {T<:Union{UInt8, UInt16, UInt32, UInt64, UInt128}} =
     sizeof(st) < sizeof(T) ? st % signed(T) : st
+_wide_step(::Type{T}, st::Integer) where {T<:AbstractFloat} =
+    convert(promote_type(T, Float64) === Float64 ? Float64 : T, st)
 
 # Needed to ensure `has_offset_axes` can constant-fold.
 has_offset_axes(::StepRange) = false

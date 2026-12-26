@@ -1180,6 +1180,9 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) = range(-first
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) =
     StepRangeLen(-r.ref, negate(wide_step(r, r.step)), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange) = LinRange(-r.start, -r.stop, length(r))
+# the step can be a wider float than the elements
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}) where {T<:AbstractFloat} =
+    StepRangeLen{T}(-r.ref, negate(wide_step(r, r.step)), length(r), r.offset)
 
 # For #18336 we need to prevent promotion of the step type:
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange, x::Number) = range(first(r) + x, step=step(r), length=length(r))
@@ -1237,6 +1240,8 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) = 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen) =
     StepRangeLen(x\r.ref, x\wide_step(r, r.step), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::LinRange) = LinRange(x \ r.start, x \ r.stop, r.len)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen{T}) where {T<:AbstractFloat} =
+    StepRangeLen{typeof(x\T(r.ref))}(x\r.ref, x\wide_step(r, r.step), length(r), r.offset)
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::UnitRange) = big(r.start):big(last(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::StepRange) = big(r.start):big(r.step):big(last(r))

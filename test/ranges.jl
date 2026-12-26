@@ -2717,6 +2717,55 @@ end
         end
     end
 end
+@testset "arithmetic on ranges of floats with an integer step" begin
+    # The new steps don't fit in the type of the old ones, but the elements are floats
+    i16 = Int16(2) .* (Int16(0):Int16(100):Int16(1000))
+    @testset "$(typeof(r))" for r in (i16 .+ 0.5, i16 .+ 0.5f0, i16 .+ 0.5im, i16 .+ 0.5f0im,
+            im .* i16 .+ 0.5, im .* i16 .+ 0.5f0,
+            0.5 .+ 0x02 .* (0x01:0x03), StepRangeLen(0.5, UInt(2), UInt(3)),
+            StepRangeLen(0.5, Int8(-128), 4, 2), StepRangeLen(0.5, true, 4),
+            StepRangeLen(0.5, -(typemax(Int) >> 2), 4), range(big(0.5), step=typemax(Int) >> 2, length=4))
+        @test r.step isa Union{Integer, Complex{<:Integer}}
+        v = collect(r)
+        for x in (Int16(200), 0xc8, 100, Int16(200)//Int16(1), Complex{Int16}(200, 0))
+            @test @inferred(x .* r) == x * r == x .* v
+            @test @inferred(r .* x) == r * x == v .* x
+            @test eltype(x .* r) === eltype(r .* x) === eltype(x .* v)
+        end
+        x = Int16(1)//Int16(200)
+        @test @inferred(r ./ x) == r / x == @inferred(x .\ r) == v ./ x
+        @test eltype(r ./ x) === eltype(x .\ r) === eltype(v ./ x)
+        @test @inferred(-r) == @inferred(.-r) == -v
+        @test eltype(-r) === eltype(.-r) === eltype(v)
+        @test @inferred(1 .- r) == 1 .- v
+        @test @inferred(r + r) == v + v
+        @test eltype(r + r) === eltype(v)
+        @test @inferred(r - 2 .* r) == v - 2 .* v
+        eltype(r) <: Base.IEEEFloat && @test (0.5:length(r)) - r == (0.5:length(r)) - v
+    end
+
+    # Float16 and Float32 can't represent these steps
+    @test -StepRangeLen(0.5f0, 2^24 + 1, 4) == Float32[-0.5 - i*(2^24 + 1) for i in 0:3]
+    @test .-StepRangeLen(Float16(-60000), 100000, 2) == Float16[60000, -40000]
+
+    @test reverse(StepRangeLen(0.5, Int8(-128), 3)) == [-255.5, -127.5, 0.5]
+
+    # An unsigned step that wrapped around becomes a negative one, but others are positive
+    for r in ((UInt(2) .* (1:3))[3:-1:1] .+ 0.5, UInt(2) .* reverse(1 .* (1:3)) .+ 0.5)
+        @test 10 .* r == [65, 45, 25]
+        @test -r == [-6.5, -4.5, -2.5]
+    end
+    @test -StepRangeLen(0.5, typemax(UInt), 2) == [-0.5, -0.5 - typemax(UInt)]
+
+    # The new step must be as precise as the elements
+    r = 0.5 .+ 3 .* (0:3)
+    @test 0.1f0 .* r ≈ 0.1f0 .* collect(r) rtol=4eps()
+    r = range(big(0.5), step=1, length=4)
+    @test r ./ 3 ≈ collect(r) ./ 3
+
+    @test eltype(.-(0.5f0:3.5f0)) === eltype(2 .\ (0.5f0:3.5f0)) === Float32
+end
+
 @testset "PR 40320 fixes" begin
     # found by nanosoldier
     @test 0.2 * (-2:2) == -0.4:0.2:0.4  # from tests of AbstractFFTs, needs Base.TwicePrecision

@@ -52,6 +52,9 @@ promote_rule(::Type{Complex{T}}, ::Type{Complex{S}}) where {T<:Real,S<:Real} =
     Complex{promote_type(T,S)}
 
 _wide_step(::Type{Complex{T}}, st::Integer) where {T<:Real} = _wide_step(T, st)
+# not a `Float64` for a narrower `T`, which would widen the elements of a sum of two ranges
+_wide_step(::Type{Complex{T}}, st::Integer) where {T<:AbstractFloat} = convert(T, st)
+_wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:AbstractFloat} = convert(Complex{T}, st)
 
 widen(::Type{Complex{T}}) where {T} = Complex{widen(T)}
 
