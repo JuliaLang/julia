@@ -346,6 +346,14 @@ let
     @test isa(stats.compile_time, Real) && stats.compile_time >= 0
     @test isa(stats.recompile_time, Real) && stats.recompile_time >= 0
     @test stats.compile_time <= stats.time
+    @test stats.load_time == 0
+    # no package is loaded, but looking for one counts
+    stats = @timed try
+        Base.require(@__MODULE__, :NotAPackage)
+    catch
+    end
+    @test 0 < stats.load_time
+    @test stats.load_time + stats.compile_time <= stats.time
 
     # The return type of gcstats was changed in Julia 1.4 (# 34147)
     # Test that the 1.0 API still works
@@ -404,6 +412,8 @@ end
 @test sprint(Base.time_print, 1e9, 0, 0, 0, 333) == "  1.000000 seconds (333 lock conflicts)"
 @test sprint(Base.time_print, 1e9, 111, 0, 222, 333, 0.25e9) == "  1.000000 seconds (222 allocations: 111 bytes, 333 lock conflicts, 25.00% compilation time)"
 @test sprint(Base.time_print, 1e9, 111, 0.5e9, 222, 333, 0.25e9, 0.175e9) == "  1.000000 seconds (222 allocations: 111 bytes, 50.00% gc time, 333 lock conflicts, 25.00% compilation time: 70% of which was recompilation)"
+@test sprint(io -> Base.time_print(io, 1e9, 0, 0, 0, 0, 0.25e9; load_time=0.5e9)) == "  1.000000 seconds (25.00% compilation time, 50.00% loading time)"
+@test sprint(io -> Base.time_print(io, 1e9; load_time=0.5e9)) == "  1.000000 seconds (50.00% loading time)"
 @test sprint(Base.time_print, 1e9, 1024, 0, 1000) == "  1.000000 seconds (1.00 k allocations: 1.000 KiB)"
 @test sprint(Base.time_print, 1e9, -111, 0, -222) == "  1.000000 seconds (-222 allocations: -111 bytes)"
 
