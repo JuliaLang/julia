@@ -3974,3 +3974,7 @@ struct XInvalidLower{A, B<:(Ref{>:Complex{A}})} end
 struct XInvalidUpper{A, B<:(Ref{<:Complex{A}})} end
 @test typeintersect(Tuple{Vector{A}, XInvalidLower{A,Ref{Any}}} where A, Tuple{Vector{String}, XInvalidLower}) === Union{}
 @test typeintersect(Tuple{Vector{A}, XInvalidUpper{A,Ref{Union{}}}} where A, Tuple{Vector{String}, XInvalidUpper}) === Union{}
+
+# A value that isn't a type can't be in a `Union`
+@test typeintersect(Tuple{Any, Any, Val{:q}}, Tuple{Union{T,Int}, Union{T,Type}, Val{T}} where T) == Tuple{Int, Type, Val{:q}}
+@test _type_intersect(Tuple{Val{:q}, Union{T,S}} where {T, S}, Tuple{Val{T}, T} where T) == Tuple{Val{:q}, :q}
