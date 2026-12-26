@@ -8039,6 +8039,112 @@ end == Val{1}
 f52168(x, t::Type) = x::NTuple{2, Base.inferencebarrier(t)::Type}
 @test f52168((1, 2.), Any) === (1, 2.)
 
+# A field or element of type `Tuple{T,T}` does not tell that `T` is concrete
+struct DiagonalField{T}
+    x
+    y::Tuple{T,T}
+    z
+    DiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+mutable struct MutableDiagonalField{T}
+    const x
+    y::Tuple{T,T}
+    MutableDiagonalField{T}(x) where T = new{T}(x)
+    MutableDiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+struct DiagonalFieldBound{T,S<:Tuple{T,T}}; y::Vector{S}; end
+struct DiagonalFieldLowerBound{T,S>:T}; y::Tuple{T,T,Vector{S}}; end
+struct DiagonalUnionField{T}; y::Union{Tuple{T,T},Vector{T}}; end
+struct DiagonalNestedUnionField{T,S<:T}; y::Tuple{Tuple{S,T},Union{Nothing,Vector{T}}}; end
+struct DiagonalTupleBoundField{T,S<:Tuple{T}}; y::Tuple{S,T,Union{Nothing,Vector{T}}}; end
+struct DiagonalVectorBoundField{T,S<:Vector{T}}; y::Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}; end
+struct DiagonalChainedBoundField{T,S<:Tuple{T,T},V<:Union{S,Vector{T}}}; y::Tuple{V,Int}; end
+struct DiagonalFieldInt{T<:Int}; x; y::Tuple{T,T}; DiagonalFieldInt{T}(x) where T = new{T}(x); end
+is_diagonal(::Tuple{T,T}) where T = true
+is_diagonal(::Tuple) = false
+@eval new_diagonal_field(T, x, y) = $(Expr(:new, :(DiagonalField{T}), :x, :y))
+@eval new_undef_diagonal_field(T, x) = $(Expr(:new, :(MutableDiagonalField{T}), :x))
+@eval isdefined_diagonal_field(T, x) = isdefined($(Expr(:new, :(DiagonalFieldInt{T}), :x)), :y)
+let AnyTuple = Tuple{Any,Any}, OC = Core.OpaqueClosure{Tuple{},Tuple{T,T}} where T
+    # fields
+    @test Base.infer_return_type(x -> x.y, (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.y, (DiagonalField{<:Real},)) === Tuple{Real,Real}
+    @test AnyTuple <: Base.infer_return_type(getfield, (Pair{Tuple{T,T},Int} where T, Int))
+    @test Vector{Tuple{Int,Float64}} <: Base.infer_return_type(x -> x.y, (DiagonalFieldBound,))
+    @test Base.infer_return_type(first, (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.a, (@NamedTuple{a::Tuple{T,T}} where T,)) === AnyTuple
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{T}}},Int} where T<:Union{},
+        Const(1)) <: Tuple # a variable bounded by `Union{}`
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{S}}},T} where {T<:Union{},S<:T},
+        Const(1)) <: Tuple
+    @test Tuple{Int,Int,Tuple{Int,Float64}} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{T,T,Tuple{A,B}},A} where {T,B,A<:B}, Const(1)) # a variable bounded by another one
+    @test Tuple{Int,Int,Int,Float64} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{Union{T,Vector{S}},T,S,S},S} where {T,S}, Const(1)) # `S` is diagonal once `T` is `Any`
+    # each part of a `Union` must be right on its own
+    @test Tuple{Int,Float64} <: Base.infer_return_type(x -> x.y::Tuple, (DiagonalUnionField,))
+    # the type must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Int,Vector{Int}}} <: Tuple{Base.infer_return_type(x -> x.y, (DiagonalFieldLowerBound,))}
+    @test Tuple{Vector{Int}} <: Tuple{Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Union{Tuple{T},Vector{S}},T} where {T,S>:T}, Const(1))}
+    # type intersection can return bounds that exclude each other
+    @test Tuple{Int} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Tuple{Tuple{T,Vararg{T}},T} where Int<:T<:Tuple, Const(1))
+    # variables that are not diagonal and those that the type of the field binds itself stay
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{T,T,Vector{T}},T} where T, Const(1)) ==
+        Tuple{T,T,Vector{T}} where T
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{S,S,Vector{T}} where S,T} where T, Const(1)) ==
+        Tuple{S,S,Vector{T}} where {S,T}
+    # elements of a `Memory`
+    @test Base.infer_return_type(x -> x[1], (Memory{Union{Nothing,Tuple{T,T}}} where T,)) === Union{Nothing,AnyTuple}
+    @test Base.infer_return_type(x -> x[1], (Vector{NTuple{N,T}} where {N,T},)) == Tuple
+    # fields of a `PartialStruct`
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Any)) === AnyTuple
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Tuple{Int,Float64})) ===
+        Tuple{Int,Float64}
+    @test Base.infer_return_type((Type, Bool)) do T, c
+        x = c ? new_diagonal_field(T, 1, (1, 2.0)) : new_diagonal_field(T, 1, (2.0, 1))
+        return x.y
+    end === AnyTuple
+    @test Base.infer_return_type((T, x) -> new_undef_diagonal_field(T, x).y, (Type, Int)) === AnyTuple
+    @test Base.infer_return_type(x -> isdefined(x, :z) ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.x isa Int ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    # splatting
+    @test Base.infer_return_type(x -> tuple(x...)[1], (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test AnyTuple <: Base.infer_return_type(x -> tuple(x...)[1],
+        (Union{Tuple{Tuple{T,T},Int},Tuple{Vector{T},Int}} where T,))
+    # opaque closures
+    @test Base.infer_return_type(f -> f(), (OC,)) === AnyTuple
+    @test Type{AnyTuple} <: Base.infer_return_type(f -> Compiler.return_type(f, Tuple{}), (OC,))
+    @test Base.infer_return_type(f -> Compiler.return_type(f, Tuple{Int,Float64}),
+        (Core.OpaqueClosure{Tuple{T,T},Bool} where T,)) !== Core.TypeofBottom
+end
+let v = Any[DiagonalField{Any}(1, (1, 2.0)), MutableDiagonalField{Any}(1, (1, 1))]
+    f(v) = (y = (v[1]::DiagonalField).y; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test f(v) === (true, false)
+    g(v) = (x = v[2]::MutableDiagonalField; setfield!(x, :y, (1, 2.0)); x.y)
+    @test g(v) === (1, 2.0) # was compiled as unreachable
+    @test !isdefined_diagonal_field(Union{}, 1) # the type of the field is `Union{}`, not `Tuple{Int,Int}`
+end
+let v = Any[DiagonalFieldLowerBound{Int,Int}((1, 1, [1])), DiagonalUnionField{Any}((1, 2.0))]
+    two_ints(::Tuple{Int,Int,Vector{Int}}) = true
+    f(v) = two_ints((v[1]::DiagonalFieldLowerBound).y)
+    @test f(v)
+    g(v) = (y = (v[2]::DiagonalUnionField).y::Tuple; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test g(v) === (true, false)
+    # no bound adds another `T`, which would be wrong once a type check excludes the `Vector{T}`
+    k(v) = (y = (v[1]::DiagonalNestedUnionField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test k(Any[DiagonalNestedUnionField{Any,Int}(((1, 2.0), nothing))])
+    l(v) = (y = (v[1]::DiagonalTupleBoundField).y; y isa Tuple{Any,Any,Nothing} && y isa Tuple{Tuple{Int},Float64,Nothing})
+    @test l(Any[DiagonalTupleBoundField{Any,Tuple{Any}}(((1,), 2.0, nothing))])
+    # the `Vector{T}` in the bound of `S` does not keep `T` from being diagonal once the `Vector{S}` is excluded
+    m(v) = (y = (v[1]::DiagonalVectorBoundField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test m(Any[DiagonalVectorBoundField{Any,Vector{Any}}(((1, 2.0), nothing))])
+    # the bound of `S`, which the one of `V` contains, adds no `T` either
+    n(v) = (y = (v[1]::DiagonalChainedBoundField).y; y isa Tuple{Tuple,Int} && y isa Tuple{Tuple{Int,Float64},Int})
+    @test n(Any[DiagonalChainedBoundField{Any,Tuple{Int,Float64},Tuple{Int,Float64}}(((1, 2.0), 3))])
+end
+
 # Issue #27031
 let x = 1, _Any = Any
     @noinline bar27031(tt::Tuple{T,T}, ::Type{Val{T}}) where {T} = notsame27031(tt)

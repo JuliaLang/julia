@@ -348,7 +348,7 @@ end
         vartyp_widened = widenconst(vartyp)
         fields = Any[]
         for i in 1:fieldcount(vartyp_widened)
-            push!(fields, i == fldidx ? newtyp : fieldtype(vartyp_widened, i))
+            push!(fields, i == fldidx ? newtyp : widened_fieldtype(vartyp_widened, i))
         end
         undefs = partialstruct_init_undefs(vartyp_widened, fields)
         undefs === nothing && return nothing

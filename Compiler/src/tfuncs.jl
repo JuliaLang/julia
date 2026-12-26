@@ -1423,7 +1423,7 @@ end
                 _ft = unwrapva(ftypes[i])
                 valid_as_lattice(_ft, true) || continue
                 setfield && isconst(s, i) && continue
-                t = tmerge(t, rewrap_unionall(_ft, s00))
+                t = tmerge(t, rewrap_fieldtype(_ft, s00))
                 t === Any && break
             end
             return t
@@ -1446,7 +1446,7 @@ end
             return R
         end
     end
-    return rewrap_unionall(R, s00)
+    return rewrap_fieldtype(R, s00)
 end
 
 @nospecs function setfield!_tfunc(𝕃::AbstractLattice, o, f, v, order)
@@ -2555,7 +2555,7 @@ end
         if isa(m, DataType)
             T = m.parameters[2]
             valid_as_lattice(T, true) || return Bottom
-            return rewrap_unionall(T, m0)
+            return rewrap_fieldtype(T, m0)
         end
     end
     return Any
@@ -3808,11 +3808,11 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
         # declared by the OC type without inspecting the opaque closure source.
         uaft = unwrap_unionall(aftw)
         if isa(uaft, DataType) && aftw <: Core.OpaqueClosure
-            ocargt = rewrap_unionall(uaft.parameters[1], aftw)
+            ocargt = rewrap_fieldtype(uaft.parameters[1], aftw)
             if !hasintersect(af_argtype, ocargt)
                 return Future(CallMeta(Const(Union{}), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             end
-            ocrt = rewrap_unionall(uaft.parameters[2], aftw)
+            ocrt = rewrap_fieldtype(uaft.parameters[2], aftw)
             if aftw isa DataType
                 return Future(CallMeta(Const(ocrt), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             else

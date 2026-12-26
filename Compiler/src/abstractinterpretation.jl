@@ -1759,7 +1759,7 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
                 tps = (t::DataType).parameters
                 for j in 1:ltp
                     @assert valid_as_lattice(tps[j], true)
-                    result[j] = tmerge(result[j], rewrap_unionall(tps[j], tti0))
+                    result[j] = tmerge(result[j], rewrap_fieldtype(tps[j], tti0))
                 end
             end
             return Future(AbstractIterationResult(result, nothing))
@@ -1774,7 +1774,7 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
             len = length(tti.parameters)
             last = tti.parameters[len]
             va = isvarargtype(last)
-            elts = Any[ fieldtype(tti0, i) for i = 1:len ]
+            elts = Any[ widened_fieldtype(tti0, i) for i = 1:len ]
             if va
                 if elts[len] === Union{}
                     pop!(elts)
@@ -2468,7 +2468,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     nminfld = datatype_min_ninitialized(objt)
     fldidx ≤ nminfld && return nothing
     fldcnt = fieldcount_noerror(objt)::Int
-    fields = Any[fieldtype(objt0, i) for i = 1:fldcnt]
+    fields = Any[widened_fieldtype(objt0, i) for i = 1:fldcnt]
     if fields[fldidx] === Union{}
         return nothing # `Union{}` field never transitions to be defined
     end
@@ -3259,7 +3259,7 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
     elseif hasintersect(wft, Core.OpaqueClosure)
         uft = unwrap_unionall(wft)
         if isa(uft, DataType)
-            return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
+            return Future(CallMeta(rewrap_fieldtype(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
@@ -3545,7 +3545,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
             local allconst = isconcretedispatch(rt)
             for i = 1:nargs
                 at = widenslotwrapper(abstract_eval_value(interp, e.args[i+1], sstate, sv))
-                ft = fieldtype(rt, i)
+                ft = widened_fieldtype(rt, i)
                 nothrow && (nothrow = ⊑(𝕃ᵢ, at, ft))
                 at = tmeet(𝕃ᵢ, at, ft)
                 at === Bottom && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
@@ -3575,7 +3575,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                 if nargs < fcount # fill in uninitialized fields
                     for i = (nargs+1):fcount
                         ft = fieldtype(rt, i)
-                        push!(ats, ft)
+                        push!(ats, widened_fieldtype(rt, i))
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
                         elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
@@ -4619,7 +4619,7 @@ end
             a = isvarargtype(a) ? a : widenreturn_noslotwrapper(𝕃, a, info)
             if !anyrefine
                 # TODO: consider adding && const_prop_profitable(a) here?
-                anyrefine = has_extended_info(a) || a ⊏ fieldtype(rt.typ, i)
+                anyrefine = has_extended_info(a) || a ⊏ widened_fieldtype(rt.typ, i)
             end
             fields[i] = a
         end
