@@ -1225,7 +1225,8 @@ end
 function shared_buffer!(s::LibuvStream)
     if s.buffer.seekable # only a temporary buffer is
         buf = PipeBuffer()
-        write(buf, s.buffer)
+        # shielded, since e.g. `mark` must also work if the token of this task has been cancelled
+        write(buf, view(s.buffer.data, s.buffer.ptr:s.buffer.size); cancel=nothing)
         s.buffer = buf
     end
     return s.buffer

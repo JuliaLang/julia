@@ -735,6 +735,38 @@ end
         end
     end
 
+    # what does not wait, or is shielded, also works in a cancelled scope
+    @testset "cancelled task" for large in (read_new!, read_nb)
+        source = Base.CancellationTokenSource()
+        Base.cancel!(source)
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                mark(s)
+                @test read(s, 5; cancel=nothing) == data[1:5]
+                reset(s)
+            end
+            write(w, data[11:nb])
+            @test fetch(t) == data[1:nb]
+        end
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                @test read(s, 5; cancel=nothing) == data[1:5]
+            end
+            write(w, data[11:nb+5])
+            @test fetch(t) == data[6:nb+5]
+        end
+    end
+
     @testset "read of the data that have arrived" for large in (read_new!, read_nb),
             small in (s -> read(s, 10), s -> [read(s, UInt8)], readavailable,
                       s -> readuntil(s, data[10]; keep=true))
