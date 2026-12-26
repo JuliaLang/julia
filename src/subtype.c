@@ -7174,14 +7174,10 @@ static int count_missing_wrap(jl_value_t *x, jl_typeenv_t *env)
     for (jl_typeenv_t *env2 = env; env2 != NULL; env2 = env2->prev) {
         int need_wrap = 0;
         for (jl_typeenv_t *env3 = wrapped; env3 != NULL && need_wrap == 0; env3 = env3->prev) {
-            if (env3->var == env2->var)
-                need_wrap = -1;
-            else if (jl_has_typevar(env3->var->lb, env2->var) || jl_has_typevar(env3->var->ub, env2->var))
+            if (jl_has_typevar(env3->var->lb, env2->var) || jl_has_typevar(env3->var->ub, env2->var))
                 need_wrap = 1;
         }
-        need_wrap = need_wrap == 0 ? jl_has_typevar(x, env2->var) :
-                    need_wrap == -1 ? 0 : 1;
-        if (need_wrap) {
+        if (need_wrap || jl_has_typevar(x, env2->var)) {
             count++;
             jl_typeenv_t *newenv = (jl_typeenv_t*)alloca(sizeof(jl_typeenv_t));
             newenv->var = env2->var;
@@ -7586,15 +7582,25 @@ static int tuple_cmp_typeofbottom(jl_datatype_t *a, jl_datatype_t *b)
 
 #define HANDLE_UNIONALL_A                                               \
     jl_unionall_t *ua = (jl_unionall_t*)a;                              \
+    JL_GC_PUSH1(&ua);                                                   \
+    if (jl_has_bound_typevars((jl_value_t*)ua->var, env))               \
+        ua = jl_rename_unionall(ua);                                    \
     jl_typeenv_t newenv = { ua->var, 0x0, env };                        \
     newenv.val = (jl_value_t*)(intptr_t)count_occurs(ua->body, ua->var); \
-    return type_morespecific_(ua->body, b, invariant, &newenv)
+    int ans = type_morespecific_(ua->body, b, invariant, &newenv);      \
+    JL_GC_POP();                                                        \
+    return ans
 
 #define HANDLE_UNIONALL_B                                               \
     jl_unionall_t *ub = (jl_unionall_t*)b;                              \
+    JL_GC_PUSH1(&ub);                                                   \
+    if (jl_has_bound_typevars((jl_value_t*)ub->var, env))               \
+        ub = jl_rename_unionall(ub);                                    \
     jl_typeenv_t newenv = { ub->var, 0x0, env };                        \
     newenv.val = (jl_value_t*)(intptr_t)count_occurs(ub->body, ub->var); \
-    return type_morespecific_(a, ub->body, invariant, &newenv)
+    int ans = type_morespecific_(a, ub->body, invariant, &newenv);      \
+    JL_GC_POP();                                                        \
+    return ans
 
 static int type_morespecific_(jl_value_t *a, jl_value_t *b, int invariant, jl_typeenv_t *env)
 {
