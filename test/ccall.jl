@@ -1800,6 +1800,20 @@ end
              @eval ccall(:fn, Int, (Nothing,), nothing))
 @test_throws(ErrorException("ccall return type struct fields cannot contain a reference"),
              @eval ccall(:fn, typeof(Ref("")), ()))
+# also if a field is only a reference (to nothing) for some parameters, since its type is `Union{}`
+struct RetBounded{T<:Integer}
+    x::Int
+end
+struct RetField{T}
+    x::RetBounded{T}
+end
+struct RetNested{T}
+    x::RetField{T}
+end
+ret_nested(::Type{T}) where {T} = ccall(:uv_os_getpid, RetNested{T}, ())
+@test_throws ErrorException("ccall return type struct fields cannot contain a reference") ret_nested(String)
+# the code for this call doesn't know `T`, so it checks after the call
+@test_throws ErrorException("ccall: return type struct fields cannot contain a reference") ret_nested(Type{Type{Int}})
 
 fn45187() = nothing
 

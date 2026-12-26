@@ -88,6 +88,8 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     tn->mutabl = mutabl;
     tn->mayinlinealloc = 0;
     tn->hiddenfields = 0;
+    tn->layoutunlessbottom = 0;
+    tn->layoutpending = 0;
     tn->partial = NULL;
     tn->atomicfields = NULL;
     tn->constfields = NULL;
@@ -372,11 +374,12 @@ STATIC_INLINE void jl_maybe_allocate_singleton_instance(jl_datatype_t *st) JL_NO
 // return whether all concrete subtypes of this type have the same layout
 int jl_struct_try_layout(jl_datatype_t *dt)
 {
-    if (dt->layout || jl_is_genericmemory_type(dt))
+    // acquire, for the flags that belong to the layout (see `publish_layout`)
+    if (jl_atomic_load_acquire((_Atomic(const jl_datatype_layout_t*)*)&dt->layout) != NULL || jl_is_genericmemory_type(dt))
         return 1;
     else if (!jl_has_fixed_layout(dt))
         return 0;
-    // jl_has_fixed_layout also ensured that dt->types is assigned now
+    // jl_has_fixed_layout also ensured that dt->types is assigned now, unless dt shares the layout of the primary type
     jl_compute_field_offsets(dt);
     assert(dt->layout);
     return 1;
@@ -655,6 +658,48 @@ static size_t hidden_struct_size(jl_datatype_t *st) JL_NOTSAFEPOINT
     return 0;
 }
 
+// The layouts of the types in a field of type `t` (and thus their flags) may not have been
+// computed yet, e.g. for instantiations deferred during typegroup resolution; compute them now
+// so the flags of those that are stored inline are accurate. The mayinlinealloc check breaks
+// self-reference cycles: a type whose layout recursion reaches itself is boxed and never isbits.
+// If its `ismutationfree` and `isidentityfree` are not computed yet, they are 0 (conservative).
+static void layout_inline_types(jl_value_t *t) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(t)) {
+        layout_inline_types(((jl_uniontype_t*)t)->a);
+        layout_inline_types(((jl_uniontype_t*)t)->b);
+    }
+    else if (jl_is_datatype(t) && ((jl_datatype_t*)t)->layout == NULL && ((jl_datatype_t*)t)->name->mayinlinealloc) {
+        jl_struct_try_layout((jl_datatype_t*)t);
+    }
+}
+
+// Other threads may ask for the layout of a type at the same time. They use the flags that belong
+// to it once `jl_struct_try_layout` sees it, so these have to be stored before. (That is not enough
+// if two threads lay out the same partial instantiation: the flags share a word, so one thread can
+// undo what the other one stored.)
+static void publish_layout(jl_datatype_t *st, const jl_datatype_layout_t *layout) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_release((_Atomic(const jl_datatype_layout_t*)*)&st->layout, layout);
+}
+
+// Give `st` the layout of `from`, the primary type or a type equal to `st`
+void jl_copy_layout(jl_datatype_t *st, jl_datatype_t *from)
+{
+    int opaque = jl_is_layout_opaque(from->layout); // e.g. jl_simplevector_type
+    st->zeroinit = from->zeroinit;
+    st->has_concrete_subtype = from->has_concrete_subtype;
+    // `st` may have been made before `from` had its flags
+    st->ismutationfree = from->ismutationfree;
+    st->isidentityfree = from->isidentityfree;
+    if (!opaque)
+        st->isbitstype = st->isconcretetype && st->name->mayinlinealloc && from->layout->npointers == 0;
+    publish_layout(st, from->layout);
+    if (!opaque)
+        jl_maybe_allocate_singleton_instance(st);
+}
+
+// For the primary type of a parametric struct, `jl_decide_shared_layouts` must have been called.
 void jl_compute_field_offsets(jl_datatype_t *st)
 {
     const uint64_t max_offset = (((uint64_t)1) << 32) - 1;
@@ -664,8 +709,11 @@ void jl_compute_field_offsets(jl_datatype_t *st)
         return; // we got called too early--we'll be back
     jl_datatype_t *w = (jl_datatype_t*)jl_unwrap_unionall(st->name->wrapper);
     if (st == w && st->layout) {
+        if (jl_main_module != NULL)
+            return; // another thread may have been faster, and others may use it already
         // this check allows us to force re-computation of the layout for some types during init
         st->layout = NULL;
+        st->name->layoutpending = jl_has_free_typevars((jl_value_t*)st);
         st->zeroinit = 0;
         st->has_concrete_subtype = 1;
     }
@@ -673,23 +721,17 @@ void jl_compute_field_offsets(jl_datatype_t *st)
         jl_get_genericmemory_layout(st);
         return;
     }
-    int isbitstype = st->isconcretetype && st->name->mayinlinealloc;
     // If layout doesn't depend on type parameters, it's stored in st->name->wrapper
-    // and reused by all subtypes.
+    // and reused by all subtypes. While `w` is being defined, it may be asked for first here.
+    if (st != w && w->name->layoutpending)
+        jl_compute_field_offsets(w);
     if (w->layout) {
-        st->layout = w->layout;
-        st->zeroinit = w->zeroinit;
-        st->has_concrete_subtype = w->has_concrete_subtype;
-        // `st` may have been made before `w` had its flags
-        st->ismutationfree = w->ismutationfree;
-        st->isidentityfree = w->isidentityfree;
-        if (!jl_is_layout_opaque(st->layout)) { // e.g. jl_simplevector_type
-            st->isbitstype = isbitstype && st->layout->npointers == 0;
-            jl_maybe_allocate_singleton_instance(st);
-        }
+        jl_copy_layout(st, w);
         return;
     }
     assert(st->types && w->types);
+    const jl_datatype_layout_t *layout = NULL;
+    int isbitstype = st->isconcretetype && st->name->mayinlinealloc;
     int ismutationfree = 1;
     int isidentityfree = !st->name->mutabl;
     size_t i, nfields = jl_svec_len(st->types);
@@ -709,7 +751,7 @@ void jl_compute_field_offsets(jl_datatype_t *st)
         }
         else {
             static const jl_datatype_layout_t singleton_layout = {0, 0, 0, -1, 1, { .isbitsegal=1 }};
-            st->layout = &singleton_layout;
+            layout = &singleton_layout;
         }
     }
     else {
@@ -721,34 +763,20 @@ void jl_compute_field_offsets(jl_datatype_t *st)
             else
                 st->has_concrete_subtype = !jl_is_datatype(fld) || ((jl_datatype_t *)fld)->has_concrete_subtype;
         }
-        // compute layout for the wrapper object if the field types have no free variables
-        // During typegroup resolution, isconcretetype may be temporarily 0, but we should
-        // still compute the layout if the type doesn't actually have free type vars.
-        // jl_has_fixed_layout may return 0 due to conservative checks on Tuple fields.
-        if (!st->isconcretetype && !jl_has_fixed_layout(st) && jl_has_free_typevars((jl_value_t*)st)) {
-            assert(st == w); // otherwise caller should not have requested this layout
-            return;
-        }
+        if (st == w && jl_has_free_typevars((jl_value_t*)st) && !st->name->layoutpending)
+            return; // the instantiations don't share a layout
     }
 
     for (i = 0; (isbitstype || isidentityfree || ismutationfree) && i < nfields; i++) {
         jl_value_t *fld = jl_field_type(st, i);
-        if (isbitstype && jl_is_datatype(fld) && ((jl_datatype_t*)fld)->layout == NULL &&
-            ((jl_datatype_t*)fld)->name->mayinlinealloc) {
-            // The field's layout (and thus its isbitstype flag) may not have
-            // been computed yet, e.g. for instantiations deferred during
-            // typegroup resolution; compute it now so the flag is accurate.
-            // The mayinlinealloc check breaks self-reference cycles: a type
-            // whose layout recursion reaches itself is boxed and never isbits.
-            jl_struct_try_layout((jl_datatype_t*)fld);
-        }
+        layout_inline_types(fld);
         isbitstype &= jl_isbits(fld);
         ismutationfree &= (!st->name->mutabl || jl_field_isconst(st, i)) && is_type_mutationfree(fld);
         isidentityfree &= is_type_identityfree(fld);
     }
 
     // if we didn't reuse the layout above, compute it now
-    if (st->layout == NULL) {
+    if (layout == NULL) {
         size_t descsz = nfields * sizeof(jl_fielddesc32_t);
         jl_fielddesc32_t *desc;
         uint32_t *pointers;
@@ -897,7 +925,7 @@ void jl_compute_field_offsets(jl_datatype_t *st)
         }
         assert(ptr_i == npointers);
 
-        st->layout = jl_get_layout(sz, nfields, npointers, alignm, haspadding, isbitsegal, 0, 0, desc, pointers);
+        layout = jl_get_layout(sz, nfields, npointers, alignm, haspadding, isbitsegal, 0, 0, desc, pointers);
         if (should_malloc) {
             free(desc);
             if (npointers)
@@ -906,10 +934,16 @@ void jl_compute_field_offsets(jl_datatype_t *st)
         st->zeroinit = zeroinit;
     }
     // now finish deciding if this instantiation qualifies for special properties
-    assert(!isbitstype || st->layout->npointers == 0); // the definition of isbits
+    if (st->name->layoutunlessbottom)
+        // the same answer as with the layout of the primary type (see above), whether that has one or not
+        isbitstype = st->isconcretetype && st->name->mayinlinealloc && layout->npointers == 0;
+    assert(!isbitstype || layout->npointers == 0); // the definition of isbits
     st->isbitstype = isbitstype;
     st->ismutationfree = ismutationfree;
     st->isidentityfree = isidentityfree;
+    publish_layout(st, layout);
+    if (st == w)
+        st->name->layoutpending = 0;
     jl_maybe_allocate_singleton_instance(st);
     return;
 }
@@ -1034,8 +1068,10 @@ JL_DLLEXPORT jl_datatype_t *jl_new_datatype(
     }
     jl_precompute_memoized_dt(t, 0);
 
-    if (!abstract && t->types != NULL)
+    if (!abstract && t->types != NULL) {
+        jl_decide_shared_layouts((jl_value_t**)&t, 1);
         jl_compute_field_offsets(t);
+    }
 
     JL_GC_POP();
     return t;
@@ -3182,10 +3218,12 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
         }
 
         // Step 6: Compute layouts
+        dcache.complete = 1;
+        jl_decide_shared_layouts(results, n);
         for (size_t i = 0; i < n; i++) {
             jl_datatype_t *dt = unwrap_to_datatype(results[i]);
             JL_GC_PUSH1(&dt);
-            if (dt->types != NULL) {
+            if (dt->types != NULL && dt->layout == NULL) { // else a field of another member needed it
                 jl_compute_field_offsets(dt);
             }
             jl_finish_inner_types(dt);

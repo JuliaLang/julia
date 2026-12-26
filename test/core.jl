@@ -8486,6 +8486,133 @@ mutable struct UnsetBottomSuper{A,T}
 end
 @test fieldtype(UnsetBottomSuper{Int8,String}, 2) === Union{}
 @test_throws ErrorException sizeof(UnsetBottomSuper{Int8}.body)
+# all fields count for the layout that the instantiations share, also those that `new` always sets
+struct BottomShared{T,X}
+    x::Int
+    y::BottomTag{X}
+end
+@test sizeof(BottomShared{Int,String}) == sizeof(Int) + sizeof(Ptr{Cvoid})
+# an unused union member can have a field of type `Union{}`, although the same type in `x` can not
+struct BottomModes{T}
+    x::BottomShared{Int,T}
+    y::Union{Nothing,BottomShared{Int,T}}
+end
+@test_throws ErrorException sizeof(BottomModes{TypeVar(:T)})
+# a bound that depends on another parameter can fail, also if the struct has the same one, since the
+# order of the parameters matters
+struct BottomDep{A,B>:BottomTag{A}}
+    x::Int
+end
+struct BottomDepField{T}
+    x::BottomDep{T,Any}
+end
+@test_throws ErrorException sizeof(BottomDepField)
+struct BottomOrder{A,B,C<:Union{B,BottomTag{A}}} end
+struct BottomOrderField{B,A,C<:Union{B,BottomTag{A}}}
+    x::Int
+    y::BottomOrder{A,B,C}
+end
+@test fieldtype(BottomOrderField{Any,String,Int}, 2) === Union{}
+@test !isassigned(Vector{BottomOrderField{Any,String,Int}}(undef, 1), 1)
+# so can a check that is not a bound
+struct BottomKind{K}
+    x::Ptr{GenericMemory{K,Int,Core.CPU}}
+end
+@test_throws ErrorException sizeof(BottomKind)
+# but a union with a reference is always a reference
+mutable struct BottomRef{T<:Integer} end
+struct BottomRefUnion{T}
+    x::Union{Nothing,BottomRef{T}}
+end
+@test sizeof(BottomRefUnion) == sizeof(Ptr{Cvoid})
+primitive type BottomLarge 8388600 end
+struct BottomLargeField{T}
+    x::Ptr{Some{T}}
+end
+let T = NTuple{2048,BottomLarge} # `Some{T}` is too large for a struct
+    @test fieldtype(BottomLargeField{T}, 1) === Union{}
+    @test !isassigned(Vector{BottomLargeField{T}}(undef, 1), 1)
+end
+struct BottomKiB2
+    x::NTuple{2048,Int8}
+end
+struct BottomMiB4
+    x::NTuple{2048,BottomKiB2}
+end
+struct BottomFull{T} # 4 GiB without the size of a pointer, so that one does not fit
+    v::NTuple{511,BottomMiB4}
+    w::NTuple{511,BottomMiB4}
+    x::BottomMiB4
+    y::NTuple{2047,BottomKiB2}
+    z::NTuple{2048 - sizeof(Ptr{Cvoid}),Int8}
+    tag::BottomTag{T}
+end
+struct BottomFullField{T}
+    x::Ptr{BottomFull{T}}
+end
+@test fieldtype(BottomFullField{Int}, 1) === Ptr{BottomFull{Int}}
+@test fieldtype(BottomFullField{String}, 1) === Union{}
+@test !isassigned(Vector{BottomFullField{String}}(undef, 1), 1)
+# whether the layout is shared, and since when, makes no difference for `isbitstype`
+struct BottomUnion{T}
+    x::Union{Nothing,Int}
+    y::BottomTag{T}
+end
+@test isbitstype(BottomUnion{Int}) && !isbitstype(BottomUnion{String})
+struct BottomSlice{P}
+    x::P
+    y::Int
+end
+struct BottomNode{T}
+    x::Union{Nothing,Int}
+    y::BottomSlice{Ptr{BottomNode{T}}} # its field types are not stored during the definition
+end
+# the layout is there before any other thread can ask for it
+@test Base.unwrap_unionall(BottomNode).layout != C_NULL
+struct BottomNodeParam{T}
+    x::BottomNode{BottomNodeParam{T}}
+end
+@test isbitstype(BottomNode{Int})
+@test sizeof(BottomNode) == sizeof(BottomNode{Int}) == sizeof(BottomNodeParam) == 4 * sizeof(Int)
+# nor for whether a type can be stored inline that is a parameter of the type of its own field
+struct BottomNodeSelf
+    x::BottomNode{BottomNodeSelf}
+end
+struct BottomNodeUnion
+    x::Union{Nothing,BottomNodeSelf}
+end
+@test isbitstype(BottomNodeSelf)
+let x = BottomNodeSelf(BottomNode{BottomNodeSelf}(1, BottomSlice(Ptr{BottomNode{BottomNodeSelf}}(2), 3)))
+    @test Base.elsize([x]) == sizeof(BottomNode) && [x][1] === x
+    @test sizeof(BottomNodeUnion) > sizeof(BottomNode) && BottomNodeUnion(x).x === x
+end
+struct BottomPtr{T,S}
+    x::Union{Nothing,Ptr{NTuple{2,T}}}
+    y::S
+end
+struct BottomPtrField{T}
+    x::BottomPtr{T,Int}
+end
+struct BottomPtrSelf
+    x::BottomPtrField{BottomPtrSelf}
+end
+@test isbitstype(BottomPtrSelf)
+# the time does not double with each level of nesting, to define a struct and to lay out a type
+# with free typevars
+struct BottomNested0{T}
+    x::BottomTag{T}
+end
+for i in 1:50
+    S, F = Symbol(:BottomNested, i), Symbol(:BottomNested, i - 1)
+    @eval struct $S{T}
+        x::$F{T}
+        y::$F{T}
+    end
+end
+struct BottomNestedField{T<:Integer}
+    x::BottomNested50{T}
+end
+@test sizeof(BottomNestedField{Int}) == sizeof(BottomNested50{TypeVar(:T, Integer)}) == 0
 
 # Issue #34206/34207
 function mre34206(a, n)
