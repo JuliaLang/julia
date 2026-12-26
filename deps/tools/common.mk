@@ -249,7 +249,6 @@ clean-$1: uninstall-$1
 install-$1: $$(build_prefix)/manifest/$1
 reinstall-$1:
 	+$$(MAKE) uninstall-$1
-	+$$(MAKE) stage-$1
 	+$$(MAKE) install-$1
 .PHONY: $(addsuffix -$1,clean install reinstall)
 
