@@ -1150,6 +1150,53 @@ empty_loop_caller2(a::Bool, b::Bool) = empty_loop_two_blocks(a, b, 3)
 @test empty_loop_caller1(false, false) == 4
 @test empty_loop_caller2(false, false) == 4
 
+# `cfg_simplify!` must look through the empty blocks it already dropped: here the φ-node at `j`
+# takes different values from the `if ask(d)` block, directly and through `e1` and `e2`
+@inline function drop_two_empty_blocks(a::Bool, b::Bool, c::Bool, d::Bool, n::Int)
+    r = 1
+    if cfg_simplify_ask(a)
+        cfg_simplify_ask(b) && @goto e1
+        cfg_simplify_ask(c) && @goto e2
+        return 0
+    end
+    if cfg_simplify_ask(d)
+        @label j
+        return r + n
+    else
+        @label e1
+        n + 1 # unused, so this block becomes empty
+        @label e2
+        r = 2
+        @goto j
+    end
+end
+let ir = only(Base.code_ircode(drop_two_empty_blocks, (Bool, Bool, Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# the same if there is a constant before the φ-node
+let ir = make_ircode(Any[
+        GotoIfNot(Argument(2), 5),
+        # block 2
+        1,
+        PhiNode(Int32[1, 5], Any[true, false]),
+        ReturnNode(SSAValue(3)),
+        # block 3, empty
+        GotoNode(2),
+    ]; slottypes=Any[Any, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+drop_two_empty_blocks_caller(a::Bool, b::Bool, c::Bool, d::Bool) = drop_two_empty_blocks(a, b, c, d, 3)
+@test drop_two_empty_blocks_caller(false, false, false, true) == 4
+@test drop_two_empty_blocks_caller(false, false, false, false) == 5
+@test drop_two_empty_blocks_caller(true, true, false, false) == 5
+
 # Issue #29213
 function f_29213()
     while true
