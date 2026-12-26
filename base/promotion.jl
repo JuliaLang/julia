@@ -61,8 +61,11 @@ function typejoin(@nospecialize(a), @nospecialize(b))
     elseif b <: a
         return a
     elseif isa(a, UnionAll) || isa(b, UnionAll)
+        # Inference doesn't know that `b` is a `UnionAll` in the second case. Without the assertions,
+        # `b.var` could call any method, also one of an overlay method table. Then interpreters
+        # that have such a table, as GPUCompiler's does, could not evaluate `typejoin` any more.
         c = isa(a, UnionAll) ? UnionAll(a.var, typejoin(a.body, b)) :
-                               UnionAll(b.var, typejoin(a, b.body))
+                               UnionAll((b::UnionAll).var, typejoin(a, (b::UnionAll).body))
         # The recursive call sees the variable as a free TypeVar, and cannot know whether it
         # is diagonal, i.e. stands for concrete types only. So a variable of `c` may have
         # become diagonal although it has to cover the values of one that is not. Only the
