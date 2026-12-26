@@ -190,6 +190,50 @@ end
 # inferred return types
 @test typeof(@inferred(reduce(+, ones(3,3,3), dims=1, init=0.0))) == Array{Float64, 3}
 
+@testset "slices of $n elements that accumulate in the type of `init`" for n in (16, 17, 2000)
+    a = fill(Int8(100), n)
+    unknown(x) = Base.inferencebarrier(x)
+    for (f, op, v, init) in Any[
+            (identity, +, a, 0),
+            (identity, +, a, 0.0),
+            (identity, +, a, big(0)),
+            (identity, +, Vector{Any}(a), 0),
+            (identity, +, Any[0.5; a[2:end]], 0.0),
+            (identity, +, Vector{Union{Missing,Int8}}(a), 0),
+            (identity, +, view(a, :), 0),
+            (abs, +, a, 0),
+            (unknown, +, a, 0),
+            (identity, *, fill(Int32(2), n), 1),
+            (identity, Base.mul_prod, fill(0xff, n), 1),
+            (identity, +, fill(typemax(Int), n), 0.0),
+            (identity, +, fill(1f38, n), 0.0),
+            (identity, (m, s) -> m + length(s), fill("ab", n), 0)]
+        expected = mapreduce(f, op, v; init)
+        A = [v v]
+        @test mapreduce(f, op, v; dims=1, init) == [expected]
+        @test mapreduce(f, op, A; dims=1, init) == [expected expected]
+        @test mapreduce(f, op, PermutedDimsArray(A, (2, 1)); dims=2, init) == [expected; expected;;]
+        @test mapreduce(f, op, reshape(A, 1, n, 2); dims=(1, 2), init) == [expected;;; expected]
+    end
+    bc = Broadcast.instantiate(Broadcast.broadcasted(+, a, Int8(1)))
+    @test reduce(+, bc; dims=1, init=0) == [101n]
+    # in-place reductions start with the values in the output
+    @test sum!([0.0], fill(1f38, n)) == [n * Float64(1f38)]
+    @test sum!([0.0], fill(typemax(Int), n)) == [n * Float64(typemax(Int))]
+    @test Base.reducedim!(+, [1], a) == [100n + 1]
+end
+
+@testset "pairwise summation of long slices" begin
+    x = fill(0.1f0, 10^6)
+    unknown(x) = Base.inferencebarrier(x)
+    for T in (Float32, Union{Missing,Float32}, Real, Any), f in (identity, unknown)
+        v = Vector{T}(x)
+        @test sum(f, v; dims=1) ≈ [10^5]
+        @test sum(f, v; dims=1, init=0f0) ≈ [10^5]
+        @test sum!(f, [0f0], v) ≈ [10^5]
+    end
+end
+
 @testset "empty cases" begin
     A = Matrix{Int}(undef, 0,1)
     @test sum(A) === 0
