@@ -1152,9 +1152,57 @@ static void drop_all_methcache(jl_methcache_t *mc) JL_CANSAFEPOINT
     JL_UNLOCK(&mc->writelock);
 }
 
+static void end_uninferred(jl_method_instance_t *mi, size_t max_world) JL_NOTSAFEPOINT
+{
+    jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
+    for (; ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0)
+            jl_atomic_store_relaxed(&ci->max_world, max_world);
+    }
+}
+
+static int end_uninferred_method(jl_typemap_entry_t *entry, void *closure) JL_CANSAFEPOINT
+{
+    jl_method_t *m = entry->func.method;
+    size_t max_world = *(size_t*)closure;
+    if (m->source == NULL)
+        return 1; // builtin
+    jl_method_instance_t *unspec = jl_atomic_load_relaxed(&m->unspecialized);
+    if (unspec)
+        end_uninferred(unspec, max_world);
+    jl_value_t *specs = jl_atomic_load_relaxed(&m->specializations);
+    if (!jl_is_svec(specs)) {
+        end_uninferred((jl_method_instance_t*)specs, max_world);
+        return 1;
+    }
+    for (size_t i = 0; i < jl_svec_len(specs); i++) {
+        jl_value_t *mi = jl_svecref(specs, i);
+        if (mi != jl_nothing)
+            end_uninferred((jl_method_instance_t*)mi, max_world);
+    }
+    return 1;
+}
+
+// the world that the compiler is being bootstrapped in, or 0 (only set while single-threaded)
+static size_t bootstrap_world = 0;
+
+// Start bootstrapping the compiler in the current world. Code compiled before this could not
+// resolve globals, so compile it again on its next use.
+JL_DLLEXPORT void jl_start_bootstrap(void) JL_CANSAFEPOINT
+{
+    if (jl_typeinf_func != NULL)
+        return; // replacing the compiler of a running session
+    size_t world = jl_get_tls_world_age();
+    size_t max_world = world - 1;
+    jl_typemap_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), end_uninferred_method, &max_world);
+    drop_all_methcache(jl_method_table->cache);
+    bootstrap_world = world;
+}
+
 JL_DLLEXPORT void jl_set_typeinf_func(jl_value_t *f) JL_CANSAFEPOINT
 {
     if (jl_typeinf_func == NULL) {
+        bootstrap_world = 0;
         // drop the major caches, so that their structure can now be inferred
         drop_all_methcache(jl_method_table->cache);
     }
@@ -4467,8 +4515,8 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
-                codeinst = jl_atomic_load_relaxed(&unspec->cache);
-                if (codeinst && jl_atomic_load_acquire(&codeinst->invoke) != NULL) {
+                codeinst = jl_method_compiled(unspec, world);
+                if (codeinst) {
                     if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
                         codeinst = copy_to_mi_cache(mi, codeinst);
                         mi2 = mi;
@@ -4479,7 +4527,6 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                     promote_cache_method(F, args, nargs, world, mi2, mi == mi2 ? mi->specTypes : normalize_to_cacheable_sig(mi), cause);
                     return codeinst;
                 }
-                codeinst = NULL;
             }
         }
     }
@@ -4595,7 +4642,10 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                 else
                     codeinst = jl_method_compiled(unspec, world);
                 if (!codeinst || jl_atomic_load_relaxed(&codeinst->invoke) == NULL) {
-                    codeinst = jl_get_method_uninferred(unspec, (jl_value_t*)jl_any_type, 1, ~(size_t)0, NULL, NULL);
+                    // while bootstrapping, compile for this world only, so that global reads can be resolved
+                    int only_world = world == bootstrap_world && jl_is_method(def);
+                    codeinst = jl_get_method_uninferred(unspec, (jl_value_t*)jl_any_type,
+                        only_world ? world : 1, only_world ? world : ~(size_t)0, NULL, NULL);
                     // ask codegen to make the fptr for unspec
                     jl_callptr_t ucache_invoke = jl_atomic_load_acquire(&codeinst->invoke);
                     if (ucache_invoke == NULL) {
