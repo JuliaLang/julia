@@ -5408,9 +5408,14 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
         else {
             JL_GC_PUSH1(&res);
             vb->ub = omit_bad_union(vb->ub, u->var);
+            if (vb->ub == jl_bottom_type) {
+                // `T` can still be `Union{}` if its lower bound can, such as `S` in `S<:T`
+                if (cov_count(vb) || !subtype_in_env_existential(vb->lb, jl_bottom_type, e))
+                    res = jl_bottom_type;
+                else
+                    vb->lb = jl_bottom_type;
+            }
             JL_GC_POP();
-            if (vb->ub == jl_bottom_type && (cov_count(vb) || vb->ub != vb->lb))
-                res = jl_bottom_type;
         }
     }
     if (res != jl_bottom_type)
