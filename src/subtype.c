@@ -2046,7 +2046,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         else if (jl_is_typevar(vb.lb)) {
             jl_tvar_t *v = (jl_tvar_t*)vb.lb;
             jl_varbinding_t *vlb = lookup(e, v);
-            if (vlb)
+            if (vlb && !e->intersection && !vlb->existential && vb_body_occurs_inv(vlb) && !is_leaf_bound(vlb->ub))
+                ans = 0;
+            else if (vlb)
                 vlb->concrete = 1;
         }
         else if (!is_leaf_bound(concrete_lb)) {
