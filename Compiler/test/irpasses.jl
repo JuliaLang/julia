@@ -2568,3 +2568,28 @@ end
              stmt.args[1] === (>=))
     end
 end
+
+# A single-valued φ-node that SROA inserts can have a value that is a `NewSSAValue`. The dead loop
+# leaves the φ-node that gets lifted here.
+@inline function dead_loop_identity(@nospecialize x)
+    y = x
+    while Ref(false)[]
+        y = nothing
+    end
+    return y
+end
+function lift_single_value_phi(n)
+    x = nothing
+    y = 1
+    for i in 1:n
+        Base.inferencebarrier(y === nothing)
+        x === nothing || Base.inferencebarrier(1)
+        x = dead_loop_identity(y)
+        y = iseven(i) ? 3 : nothing
+    end
+    return x
+end
+@test code_typed1(lift_single_value_phi, (Int,)) isa Core.CodeInfo
+@test lift_single_value_phi(1) === 1
+@test lift_single_value_phi(2) === nothing
+@test lift_single_value_phi(3) === 3
