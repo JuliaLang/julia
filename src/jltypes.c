@@ -1894,13 +1894,16 @@ static jl_deferred_typecache_t *typecache_region_held(void) JL_NOTSAFEPOINT
 // What an uncommitted type depends on is a level: 0 for the members of a
 // typegroup, `i + 1` for frame `i` of the region. A type is committed (cached,
 // or its pending write performed) when the frame of the lowest level it
-// depends on completes, and dropped when that frame fails.
+// depends on completes, and dropped when that frame fails. One of level
+// `REGION_NONE` depends on none of them. It only waits for field types, its own
+// or those of a type it mentions (see `region_late_begin`).
 #define REGION_NONE INT_MAX
 #define region_encode(level) ((void*)(uintptr_t)(2 + (uintptr_t)(level)))
 #define region_decode_level(v) ((int)((uintptr_t)(v) - 2))
 #define region_entry_level(r, i) ((int)(uintptr_t)(r)->lows.items[i])
 
 #define region_clean(r) ((r)->dirty == REGION_NONE)
+#define region_waits(r) ((r) != NULL && (r)->waiting != SIZE_MAX)
 
 // An uncommitted type of `level` was handed out: until that level completes,
 // what a new type references decides whether it may be committed. The frames
@@ -2008,6 +2011,8 @@ static void region_init(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
     r->indexsz = r->nindexed = r->indexgen = 0;
     arraylist_new(&r->lows, 0);
     arraylist_new(&r->frames, 0);
+    r->late_level = -1;
+    r->waiting = SIZE_MAX;
 }
 
 static void region_free(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
@@ -2086,6 +2091,8 @@ static void region_defer(jl_deferred_typecache_t *r, jl_value_t *v, int low) JL_
         r->list = jl_typecache_region_list = jl_alloc_vec_any(0);
     jl_array_ptr_1d_push(r->list, v);
     arraylist_push(&r->lows, (void*)(uintptr_t)low);
+    if (low == REGION_NONE && r->waiting == SIZE_MAX)
+        r->waiting = r->lows.len - 1;
     if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
         ptrhash_put(&r->pending, v, region_encode(low));
@@ -2147,8 +2154,9 @@ static jl_value_t *region_pending_write(jl_deferred_typecache_t *r, jl_datatype_
 
 // Whether the lazily computed supertype or field types `v` of `t` must wait in
 // the region instead of being published now: they mention a type that may
-// still fail. Those of a frame's own type are not kept at all: the frame sets
-// its own, and nothing (such as a layout) may be computed from them meanwhile
+// still fail, or may mention one that waits. Those of a frame's own type are not
+// kept at all: the frame sets its own, and nothing (such as a layout) may be
+// computed from them meanwhile
 static int region_hold_write(jl_deferred_typecache_t *r, jl_datatype_t *t, jl_value_t *v) JL_CANSAFEPOINT
 {
     if (r == NULL || region_clean(r))
@@ -2156,7 +2164,7 @@ static int region_hold_write(jl_deferred_typecache_t *r, jl_datatype_t *t, jl_va
     if (region_frame_level(r, t))
         return 1;
     int low = region_low(r, v, REGION_NONE);
-    if (low == REGION_NONE)
+    if (low == REGION_NONE && r->waiting == SIZE_MAX)
         return 0;
     jl_value_t *w = NULL;
     JL_GC_PUSH2(&v, &w);
@@ -2209,35 +2217,39 @@ static void region_publish(jl_value_t *e) JL_CANSAFEPOINT
     }
 }
 
-// Remove the entries from `mark` on at `level` or above (all of them for 0:
-// their frame failed), publishing them first if `publish`, so that a lookup
-// nested in the publication still finds each in the region or in the cache.
-// What the publication adds at that level depends on them: it goes with them
-static void region_remove(jl_deferred_typecache_t *r, size_t mark, int level, int publish) JL_CANSAFEPOINT
+// Remove the entries from `mark` on at the levels `min` to `max`, publishing
+// them first if `publish`, so that a lookup nested in the publication still
+// finds each in the region or in the cache. What the publication adds at that
+// level depends on them: it goes with them
+static void region_remove(jl_deferred_typecache_t *r, size_t mark, int min, int max, int publish) JL_CANSAFEPOINT
 {
     if (region_clean(r) || r->lows.len == mark)
         return;
-    size_t i, j;
+    size_t i, j, waiting = r->waiting < mark ? r->waiting : SIZE_MAX;
     if (publish) {
         for (i = mark; i < r->lows.len; i++) {
             jl_value_t *e = jl_array_ptr_ref(r->list, i);
-            if (e != NULL && region_entry_level(r, i) >= level)
+            if (e != NULL && region_entry_level(r, i) >= min && region_entry_level(r, i) <= max)
                 region_publish(e);
         }
     }
     for (i = j = mark; i < r->lows.len; i++) {
         jl_value_t *e = jl_array_ptr_ref(r->list, i);
-        if (region_entry_level(r, i) >= level) {
+        int level = region_entry_level(r, i);
+        if (level >= min && level <= max) {
             if (e != NULL)
                 region_forget(r, e);
             continue;
         }
+        if (level == REGION_NONE && waiting == SIZE_MAX)
+            waiting = j;
         jl_array_ptr_set(r->list, j, e);
         r->lows.items[j] = r->lows.items[i];
         j++;
     }
     jl_array_del_end(r->list, r->lows.len - j);
     r->lows.len = j;
+    r->waiting = waiting;
     if (j == 0)
         region_unindex(r);
 }
@@ -2250,6 +2262,87 @@ static void region_layouts(jl_deferred_typecache_t *r, size_t mark, int level) J
         jl_datatype_t *t = (jl_datatype_t*)jl_array_ptr_ref(r->list, i);
         if (t != NULL && jl_is_datatype(t) && region_entry_level(r, i) >= level)
             region_layout(t);
+    }
+}
+
+// Move the entries from `mark` on at the levels `min` to `max` to `level`
+static void region_move(jl_deferred_typecache_t *r, size_t mark, int min, int max, int level) JL_NOTSAFEPOINT
+{
+    if (max == REGION_NONE && r->waiting != SIZE_MAX && r->waiting >= mark)
+        r->waiting = SIZE_MAX;
+    for (size_t i = mark; i < r->lows.len; i++) {
+        if (region_entry_level(r, i) >= min && region_entry_level(r, i) <= max) {
+            r->lows.items[i] = (void*)(uintptr_t)level;
+            jl_value_t *e = jl_array_ptr_ref(r->list, i);
+            if (jl_is_datatype(e))
+                ptrhash_put(&r->pending, e, region_encode(level));
+            if (level == REGION_NONE && r->waiting == SIZE_MAX)
+                r->waiting = i;
+        }
+    }
+}
+
+// The bound of a field's type may ask for a supertype that is being computed: with
+// `struct S{T} <: A{C{S{T}}} end`, that of `S{Int}`, if a field of `C{X}` has the type `B{X}` and
+// `B{X<:A}`. So a type begun while a supertype is computed gets its field types only after that is
+// set (`region_late_end`), and waits for them in the region. Returns 0 if the types begun now
+// already wait for an outer supertype
+static int region_late_begin(jl_deferred_typecache_t *r) JL_NOTSAFEPOINT
+{
+    if (r->late_level != -1)
+        return 0;
+    r->late_level = r->frames.len;
+    return 1;
+}
+
+// The supertype is set: give the types that waited for it, entries from `mark` on, their field
+// types. Then commit what depends on no type in progress
+static void region_late_end(jl_deferred_typecache_t *r, size_t mark) JL_CANSAFEPOINT
+{
+    int low = REGION_NONE;
+    r->late_level = -1;
+    for (size_t i = mark, end = r->lows.len; i < end; i++) {
+        jl_datatype_t *t = (jl_datatype_t*)jl_array_ptr_ref(r->list, i);
+        // the definition of its typename gives them to one in `partial`
+        if (!jl_is_datatype(t) || t->types != NULL ||
+                ((jl_datatype_t*)jl_unwrap_unionall(t->name->wrapper))->types == NULL)
+            continue;
+        low = region_low(r, (jl_value_t*)jl_publish_fieldtypes(t, inst_fieldtypes(t, typecache_stack, 1, NULL)), low);
+    }
+    if (low != REGION_NONE) {
+        // the others may mention one that depends on `low` now
+        region_move(r, mark, low + 1, REGION_NONE, low);
+    }
+    else if (r->waiting == SIZE_MAX || r->waiting >= mark) { // else they may mention an outer one that waits
+        region_layouts(r, mark, REGION_NONE);
+        region_remove(r, mark, REGION_NONE, REGION_NONE, 1);
+    }
+}
+
+// The frame at `level` whose entries start at `mark` failed, or a supertype computed at that level.
+// Drop the entries that depend on a type in progress. The ones that only wait are valid, and the
+// exception `exc` may mention them. So complete them, unless they still wait for an outer supertype
+// or there may be no stack or memory for it
+static void region_fail(jl_deferred_typecache_t *r, size_t mark, int level, jl_value_t *exc) JL_CANSAFEPOINT
+{
+    region_remove(r, mark, 0, REGION_NONE - 1, 0);
+    if (r->late_level != -1 && r->late_level < level)
+        return;
+    r->late_level = -1;
+    if (r->lows.len == mark)
+        return;
+    volatile int drop = exc != NULL && (exc == jl_stackovf_exception || exc == jl_memory_exception);
+    if (!drop) {
+        JL_TRY {
+            region_late_end(r, mark);
+        }
+        JL_CATCH {
+            drop = 1;
+        }
+    }
+    if (drop) {
+        r->late_level = -1;
+        region_remove(r, mark, 0, REGION_NONE, 0);
     }
 }
 
@@ -2267,25 +2360,25 @@ static void region_finish(jl_deferred_typecache_t *r, jl_datatype_t *ndt, int le
         low = region_low(r, (jl_value_t*)jl_atomic_load_relaxed(&ndt->super), low);
         low = region_low(r, (jl_value_t*)ndt->types, low);
     }
-    if (low >= level) {
+    if (low < level) {
+        // the entries at its level may mention it
+        region_move(r, mark, level, REGION_NONE - 1, low);
+        region_defer(r, (jl_value_t*)ndt, low);
+    }
+    else if (r->waiting != SIZE_MAX || (r->late_level != -1 && ndt->types == NULL)) {
+        // it waits for its field types, or may mention one that does
+        if (r->late_level != -1)
+            region_dirty(r, r->late_level);
+        region_move(r, mark, level, REGION_NONE, REGION_NONE);
+        region_defer(r, (jl_value_t*)ndt, REGION_NONE);
+    }
+    else {
         // laid out only when it is cached: until what it depends on is complete,
         // a layout would bake in wrong assumptions about it (cf. #40050)
         region_layout(ndt);
         region_layouts(r, mark, level);
         jl_cache_type_(ndt);
-        region_remove(r, mark, level, 1);
-    }
-    else {
-        // the entries at its level may mention it
-        for (size_t i = mark; i < r->lows.len; i++) {
-            if (region_entry_level(r, i) >= level) {
-                r->lows.items[i] = (void*)(uintptr_t)low;
-                jl_value_t *e = jl_array_ptr_ref(r->list, i);
-                if (jl_is_datatype(e))
-                    ptrhash_put(&r->pending, e, region_encode(low));
-            }
-        }
-        region_defer(r, (jl_value_t*)ndt, low);
+        region_remove(r, mark, level, REGION_NONE, 1);
     }
 }
 
@@ -2295,7 +2388,16 @@ void jl_typecache_region_begin(jl_deferred_typecache_t *r)
     assert(typecache_region == NULL);
     region_init(r);
     region_dirty(r, 0);
+    region_late_begin(r);
     typecache_region = r;
+}
+
+// Compute the field types of the types begun since `jl_typecache_region_begin`, once the members
+// of the typegroup have their supertypes, or the image loader has looked up its types
+void jl_typecache_region_fieldtypes(jl_deferred_typecache_t *r)
+{
+    assert(typecache_region == r && r->frames.len == 0);
+    region_late_end(r, 0);
 }
 
 void jl_typegroup_region_member(jl_deferred_typecache_t *r, jl_datatype_t *dt)
@@ -2329,6 +2431,8 @@ void jl_typecache_region_layouts(jl_deferred_typecache_t *r)
 void jl_typecache_region_end(jl_deferred_typecache_t *r, int publish)
 {
     assert(typecache_region == r && r->frames.len == 0);
+    if (!publish)
+        region_fail(r, 0, 0, jl_current_exception(jl_current_task));
     JL_TRY {
         for (size_t i = 0; publish && i < r->lows.len; i++) {
             jl_value_t *e = jl_array_ptr_ref(r->list, i);
@@ -3313,7 +3417,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         for (size_t i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
             if (cacheable || !jl_has_free_typevars(pi)) {
-                pi = jl_as_global_root(pi, cacheable && low == REGION_NONE);
+                pi = jl_as_global_root(pi, cacheable && low == REGION_NONE && !region_waits(region));
                 if (pi != NULL) {
                     jl_gc_write(p, iparams[i], jl_value_t, pi);
                 }
@@ -3462,7 +3566,8 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
             region_finish(region, ndt, level, mark);
         }
         else { // a `nothrow` failure, or a duplicate of a cached type: what mentions it goes with it
-            region_remove(region, mark, 0, 0);
+            typecache_stack = saved;
+            region_fail(region, mark, level, NULL);
         }
         region_pop(region, level);
     }
@@ -3472,9 +3577,9 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
             if (!region_clean(region))
                 ptrhash_remove(&region->pending, ndt);
         }
-        region_remove(region, mark, 0, 0);
-        region_pop(region, level);
         typecache_stack = saved;
+        region_fail(region, mark, level, jl_current_exception(jl_current_task));
+        region_pop(region, level);
         typecache_region = region == &local ? NULL : region;
         region_free(&local);
         jl_rethrow();
@@ -3503,6 +3608,74 @@ static jl_value_t *inst_declared_super(jl_datatype_t *primarydt, jl_datatype_t *
                         stack, check, nothrow);
 }
 
+// Whether computing the supertype of an instantiation of `dt` can begin a type with fields. It
+// only begins the supertypes themselves if each of their parameters is one of `dt` or has no free
+// typevars
+static int super_applies_types(jl_datatype_t *dt) JL_CANSAFEPOINT
+{
+    while (dt != jl_any_type) {
+        dt = jl_get_super(dt);
+        if (dt == NULL)
+            return 1;
+        for (size_t i = 0; i < jl_nparams(dt); i++) {
+            jl_value_t *p = jl_tparam(dt, i);
+            if (!jl_is_typevar(p) && jl_has_free_typevars(p))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+// Compute the supertype of `ndt`, on top of `stack`, and set it. If it mentions an uncommitted
+// type, it waits for that in the region instead. Returns NULL for a `nothrow` failure
+static jl_value_t *inst_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_typestack_t *stack,
+                              int check, int nothrow) JL_CANSAFEPOINT
+{
+    JL_LOCK(&typecache_lock); // Might GC
+    jl_deferred_typecache_t local, *r = typecache_region;
+    if (r == NULL) {
+        region_init(&local);
+        typecache_region = r = &local;
+    }
+    jl_typestack_t *saved = typecache_stack;
+    assert(typestack_extends(stack, saved));
+    typecache_stack = stack;
+    int late = region_late_begin(r);
+    size_t mark = r->lows.len;
+    jl_value_t *super = NULL;
+    JL_GC_PUSH1(&super);
+    JL_TRY {
+        super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
+        typecache_stack = saved;
+        if (super != NULL && !region_hold_write(r, ndt, super)) {
+            // concurrent first queries compute equal values; the compare-and-swap
+            // keeps a single winner
+            jl_datatype_t *unset = NULL;
+            jl_gc_wb(ndt, (void*)&ndt->super, super);
+            if (!jl_atomic_cmpswap(&ndt->super, &unset, (jl_datatype_t*)super))
+                super = (jl_value_t*)unset;
+        }
+        if (late)
+            region_late_end(r, mark);
+        if (r == &local)
+            jl_typecache_region_layouts(r);
+    }
+    JL_CATCH {
+        typecache_stack = saved;
+        if (late)
+            region_fail(r, mark, r->frames.len, jl_current_exception(jl_current_task));
+        if (r == &local)
+            jl_typecache_region_end(r, 0);
+        jl_rethrow();
+    }
+    if (r == &local)
+        jl_typecache_region_end(r, 1);
+    else
+        JL_UNLOCK(&typecache_lock);
+    JL_GC_POP();
+    return super;
+}
+
 // Finish `ndt`, which has its name, parameters and memoized flags and sits on
 // top of `stack`: look the key up once more under `typecache_lock` (it was
 // taken for a cacheable, non-deferred type), then compute the layout, the
@@ -3516,11 +3689,15 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
     jl_typename_t *tn = ndt->name;
     int istuple = (tn == jl_tuple_typename);
     int isnamedtuple = (tn == jl_namedtuple_typename);
+    jl_deferred_typecache_t *region = cacheable ? typecache_region : NULL;
+    // from the lookup on: that can already begin types that mention `ndt`
+    int late = cacheable && region_late_begin(region);
+    size_t mark = cacheable ? region->lows.len : 0;
     if (cacheable) {
         jl_svec_t *p = ndt->parameters;
         jl_value_t *lkup = defer ? NULL : (jl_value_t*)lookup_type(tn, jl_svec_data(p), jl_svec_len(p));
         if (lkup == NULL)
-            lkup = lookup_deferred_type(typecache_region_held(), tn, jl_svec_data(p), jl_svec_len(p));
+            lkup = lookup_deferred_type(region, tn, jl_svec_data(p), jl_svec_len(p));
         if (lkup)
             return lkup;
     }
@@ -3555,14 +3732,22 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
         }
         // from the declaration, not from `dt`: it may be a template loaded from an
         // image, with its supertype unset
-        jl_value_t *super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
-        if (nothrow && super == NULL)
-            return NULL;
-        // on the lent stack, a cacheable `ndt` is never given one lazily meanwhile
-        // (`jl_datatype_compute_super`); one that is not may be, and ours replaces it
-        assert(!cacheable || jl_atomic_load_relaxed(&ndt->super) == NULL);
-        jl_gc_write_atomic(ndt, ndt->super, jl_datatype_t, (jl_datatype_t*)super, release);
+        if (!cacheable && super_applies_types(primarydt)) {
+            if (inst_super(primarydt, ndt, stack, check, nothrow) == NULL)
+                return NULL;
+        }
+        else {
+            jl_value_t *super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
+            if (nothrow && super == NULL)
+                return NULL;
+            // on the lent stack, a cacheable `ndt` is never given one lazily meanwhile
+            // (`jl_datatype_compute_super`); one that is not may be, and ours replaces it
+            assert(!cacheable || jl_atomic_load_relaxed(&ndt->super) == NULL);
+            jl_gc_write_atomic(ndt, ndt->super, jl_datatype_t, (jl_datatype_t*)super, release);
+        }
     }
+    if (late)
+        region_late_end(region, mark);
     jl_svec_t *ftypes = dt->types;
     if (ftypes == NULL)
         ftypes = primarydt->types;
@@ -3583,7 +3768,7 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
         if (ftypes == jl_emptysvec) {
             jl_publish_fieldtypes(ndt, ftypes);
         }
-        else if (cacheable) {
+        else if (cacheable && region->late_level == -1) { // else `region_late_end` does this
             // recursively instantiate the types of the fields
             // a lazy query does not publish the field types of a frame
             // (`region_hold_write`), so this sets them
@@ -3673,7 +3858,7 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
         }
         // one that mentions a type that may still fail is not made a global root
         int root = cacheable && (region == NULL || region_clean(region) ||
-                                 region_low(region, pi, REGION_NONE) == REGION_NONE);
+                                 (!region_waits(region) && region_low(region, pi, REGION_NONE) == REGION_NONE));
         jl_value_t *globalpi = jl_as_global_root(pi, root);
         jl_svecset(np, i, globalpi ? globalpi : pi);
     }
@@ -4169,7 +4354,7 @@ JL_DLLEXPORT jl_svec_t *jl_compute_fieldtypes(jl_datatype_t *st, void *stack, in
 JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROPAGATES_ROOT)
 {
     // one-time lazy initialization; the acquire pairs with the releasing
-    // compare-and-swap below and makes the computed object graph visible
+    // compare-and-swap in `inst_super` and makes the computed object graph visible
     _Atomic(jl_datatype_t*) *superp = &ndt->super;
     jl_datatype_t *super = jl_atomic_load_acquire(superp);
     if (super != NULL)
@@ -4204,31 +4389,10 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
     // lookup made for this declaration asks subtyping for this very supertype,
     // and the computation begins again, without end
     jl_typestack_t stop = { ndt, stack };
-    typecache_stack = &stop;
-    jl_value_t *s = NULL;
-    JL_GC_PUSH1(&s);
-    JL_TRY {
-        s = inst_declared_super(primarydt, ndt, &stop, 1, 0);
-    }
-    JL_CATCH {
-        typecache_stack = stack;
-        jl_rethrow();
-    }
-    typecache_stack = stack;
-    // one that mentions a type the instantiation may still fail to make waits
-    // for it in the region
-    int waits = region_hold_write(typecache_region, ndt, s);
+    JL_GC_PUSH1(&super);
+    super = (jl_datatype_t*)inst_super(primarydt, ndt, &stop, 1, 0);
     JL_UNLOCK(&typecache_lock);
     JL_GC_POP();
-    if (waits)
-        return (jl_datatype_t*)s;
-    // concurrent first queries compute equal values; the compare-and-swap
-    // keeps a single winner
-    super = NULL;
-    jl_gc_wb(ndt, (void*)superp, s);
-    if (jl_atomic_cmpswap(superp, &super, (jl_datatype_t*)s)) {
-        super = (jl_datatype_t*)s;
-    }
     return super;
 }
 

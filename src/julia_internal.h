@@ -1033,7 +1033,10 @@ jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow
 typedef struct {
     jl_array_t *list;   // deferred types and pending writes `svec(type, super or types)`, in creation order
     arraylist_t lows;   // the level each entry of `list` depends on
+    size_t waiting;     // the first entry that depends on none, but waits for field types, or `SIZE_MAX`
     arraylist_t frames; // the types the region is building; frame `i` is level `i + 1`
+    int late_level;     // while a supertype is computed, the level that does it: the types begun
+                        // meanwhile wait for their field types (see `region_late_begin`). Else -1
     htable_t pending;   // uncommitted type -> its level (see `region_low`), while `dirty` is set
     htable_t writes;    // `t` (or `t + 1`) -> the pending write of its supertype (or field types)
     void **index;       // the datatypes of a long `list` by hash, open-addressed
@@ -1042,6 +1045,7 @@ typedef struct {
                         // `INT_MAX` if none was: nothing can depend on one
 } jl_deferred_typecache_t;
 void jl_typecache_region_begin(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
+void jl_typecache_region_fieldtypes(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typegroup_region_member(jl_deferred_typecache_t *region, jl_datatype_t *dt) JL_NOTSAFEPOINT;
 void jl_typegroup_region_drop(jl_deferred_typecache_t *region, size_t i) JL_NOTSAFEPOINT;
 void jl_typecache_region_layouts(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;

@@ -10156,6 +10156,49 @@ struct S{T} <: A{B{S{T}}} end
 end
 @test_throws "circular type parameter constraint" SuperSeesItself.S{Int}
 
+# but a field of a type it mentions can have that bound (#65229)
+module SuperInField
+abstract type A{X} end
+struct B{X<:A} end
+struct C{X,I}; b::B{X}; end
+struct S{T} <: A{C{S{T},1}} end
+struct Q <: A{C{Q,1}} end
+@eval struct Many{T} <: A{Tuple{$((:(C{Many{T},$i}) for i in 1:2000)...)}} end
+# `W{U,1}` below the `where` is not cached
+struct W{T,N} <: A{C{W{U,N} where U,1}} end
+# the bounds of `D` and `F` depend on each other
+abstract type D{X<:A} end
+struct E{X} <: D{X} end
+abstract type F{X<:D} <: A{X} end
+struct R{T} <: F{E{R{T}}} end
+end
+let M = SuperInField
+    @test fieldtype(M.C{M.S{Int},1}, :b) === M.B{M.S{Int}}
+    @test fieldtype(M.C{M.Q,1}, :b) === M.B{M.Q}
+    many = supertype(M.Many{Int}).parameters[1]
+    @test all(T -> fieldtype(T, :b) === M.B{M.Many{Int}}, fieldtypes(many))
+    W1 = M.W{<:Any,1}
+    @test fieldtype(supertype(M.W{Int,1}).parameters[1], :b) === M.B{W1}
+    @test_throws "circular type parameter constraint" M.R{Int}
+end
+
+# if a supertype can't be made, the types that waited for it are completed
+module SuperFails
+abstract type A{X} end
+struct B{X<:Integer} end
+struct C{X}; x::X; end
+struct K{X,T} <: A{C{T}} end
+struct S{T} <: A{Tuple{K{S{T},T}, B{C{T}}}} end
+struct U{T,X} <: A{Tuple{C{Tuple{T}}, B{T}}} end
+struct F{T}; u::U{T,X} where X; end
+end
+let M = SuperFails
+    err = try M.S{Int} catch e; e end
+    @test err.got === M.C{Int}
+    @test fieldtype(M.F{String}, :u) === Union{}
+    @test M.C{Tuple{String}}.layout != C_NULL
+end
+
 # A type cached while another one is being built, and which mentions it, is
 # cached only once that one is complete: a failed construction leaves nothing
 # behind that mentions the type it did not make
