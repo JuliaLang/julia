@@ -1065,10 +1065,10 @@ static Type *_julia_struct_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, 
                 size_t fsz1 = jl_field_size(jst, i) - 1;
                 if (fsz1 > 0) {
                     if (al > MAX_ALIGN) {
+                        // LLVM aligns an integer of this size to less than `al`, but not a vector
                         Type *AlignmentType;
                         AlignmentType = ArrayType::get(FixedVectorType::get(getInt8Ty(ctxt), al), 0);
                         latypes.push_back(AlignmentType);
-                        al = MAX_ALIGN;
                     }
                     Type *AlignmentType = IntegerType::get(ctxt, 8 * al);
                     unsigned NumATy = fsz1 / al;
