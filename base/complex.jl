@@ -56,6 +56,12 @@ widen(::Type{Complex{T}}) where {T} = Complex{widen(T)}
 float(::Type{Complex{T}}) where {T<:AbstractFloat} = Complex{T}
 float(::Type{Complex{T}}) where {T} = Complex{float(T)}
 
+# see range.jl
+_range_offset(::Type, i::L, j::L, step::Complex{<:AbstractFloat}) where {L<:Integer} =
+    _range_offset(i, j, step)
+unwrapped_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Complex{<:Union{UInt32,UInt64,UInt128}}}) where {T} =
+    Complex(_unwrapped_step(T, r, real), _unwrapped_step(T, r, imag))
+
 """
     real(z)
 

@@ -2335,6 +2335,74 @@ end
     @test @inferred(intersect(3, big(1):big(5))) == 3:3
 end
 
+@testset "negative steps with an unsigned length" begin
+    for L in (UInt8, UInt32, UInt64, UInt128)
+        for (x, st) in ((big(0.5), -1), (big(0.5), Int8(-1)), (big(0.5), -1//2), (big(0.5), big(-0.5)),
+                        (pi, -1), (1.0im, -1), (1.0im, -1im), (1.0f0im, -1//2), (1.0im, -0.5im),
+                        (big(0), -1), (big(1)//2, -1), (Int128(9), -1), (UInt128(9), -1), ('z', -1))
+            for f in (n -> range(x; step=st, length=n), n -> range(; stop=x, step=st, length=n))
+                r, u = f(5), f(L(5))
+                @test length(u) == 5
+                @test (first(u), last(u)) == (first(r), last(r))
+                @test (@inferred collect(u)) == collect(r)
+                @test collect(reverse(u)) == reverse(collect(r))
+                x isa Char || @test sum(u) == sum(r)
+                @test isempty(f(L(0)))
+            end
+        end
+        @test eltype(range(pi; step=-1, length=L(3))) == Float64
+        @test eltype(range(1.0f0im; step=-1, length=L(3))) == ComplexF32
+        # an irrational step makes the elements floats, although it is no float itself
+        @test range(-1//2; step=pi, length=L(3)) == range(-1//2; step=pi, length=3)
+        r = L(1):L(3)
+        @test big(1.0) .- r == [0, -1, -2]
+        @test 1.0im .- r == [-1 + 1im, -2 + 1im, -3 + 1im]
+        # the first element is before the reference
+        @test StepRangeLen(0.0, -1, L(3), 2) == [1, 0, -1]
+        @test StepRangeLen(0.0, 1, L(3), 2) == [-1, 0, 1]
+        @test StepRangeLen(0.0, 0.5, L(3), 2) == [-0.5, 0, 0.5]
+        @test StepRangeLen(0, -1, L(3)) == [0, -1, -2]
+        @test (@inferred StepRangeLen(0, -1, L(5))[2:3]) == [-1, -2]
+        # unsigned indices must not make the step unsigned
+        @test StepRangeLen(98, -2, 5)[L(1):L(2):L(5)] == [98, 94, 90]
+        @test StepRangeLen(2, -2, 5)[L(2):L(4)] == [0, -2, -4]
+    end
+    # index differences that don't fit in an `Int`
+    n = big(typemax(UInt)) - 1
+    @test last(range(big(0.0); step=1, length=typemax(UInt))) == n
+    @test last(range(big(0.0); step=-2, length=typemax(UInt))) == -2n
+    @test first(range(; stop=big(0.0), step=-2, length=typemax(UInt))) == 2n
+    # if the length makes the elements unsigned, they wrap around
+    @test range(5; step=-1, length=UInt(3)) == UInt[5, 4, 3]
+    @test range(; stop=0, step=1, length=UInt(3)) == UInt[typemax(UInt)-1, typemax(UInt), 0]
+    @test range(; stop=0im, step=1, length=UInt(3)) == Complex{UInt}[typemax(UInt)-1, typemax(UInt), 0]
+end
+
+@testset "negative steps that wrapped around in an unsigned type" begin
+    for L in (Int, UInt), T in (UInt, UInt128, Complex{UInt})
+        s = L(1):L(3)
+        # these store the last and the first element
+        for r in ((T(2) .* s)[StepRange(L(3), -1, L(1))], T(2) .* (4 .- s))
+            @test r == [6, 4, 2]
+            @test real(r.step) === -real(T)(2)
+            for x in (0.5, 0.5f0, big(0.5), big(1), big(1)//2, 0.5im)
+                @test (@inferred broadcast(+, r, x)) == [6, 4, 2] .+ x
+                @test (@inferred broadcast(+, x, r)) == x .+ [6, 4, 2]
+                @test (@inferred broadcast(-, r, x)) == [6, 4, 2] .- x
+                @test sum(r .+ x) == 12 + 3x
+            end
+            # the step is still unsigned if the elements are
+            @test (r .+ 1).step === r.step
+            @test r .+ 1 == [7, 5, 3]
+        end
+        @test 0.5 .+ (T(2) .* s) == [2.5, 4.5, 6.5]
+    end
+    @test (Complex{UInt}(2, 1) .* (1:3))[3:-1:1] .+ 0.5 == [6.5 + 3im, 4.5 + 2im, 2.5 + 1im]
+    # this step is positive
+    @test typemax(UInt) .* (0:1) .+ 0.5 == [0.5, typemax(UInt) + 0.5]
+    @test typemax(UInt) .* (0:1) .+ big(1) == [1, big(typemax(UInt)) + 1]
+end
+
 @testset "eltype of range(::Integer; step::Rational, length) (#37295)" begin
     r = range(1, step=1//2, length=3)
     @test r == [1//1, 3//2, 2//1]
