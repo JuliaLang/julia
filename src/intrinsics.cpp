@@ -118,7 +118,7 @@ const auto &float_func() {
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
-uint32_t jl_get_LLVM_VERSION_impl(void)
+uint32_t jl_get_LLVM_VERSION_impl(void) JL_NOTSAFEPOINT
 {
     return 10000 * LLVM_VERSION_MAJOR + 100 * LLVM_VERSION_MINOR + LLVM_VERSION_PATCH;
 }

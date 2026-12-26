@@ -34,6 +34,36 @@ static const size_t default_collect_interval = 5600 * 1024 * sizeof(void*); // ~
 #else
 static const size_t default_collect_interval = 3200 * 1024 * sizeof(void*); // ~12 MiB
 #endif
+static const size_t default_aot_collect_interval = 4 * 1024 * 1024; // 4 MiB
+static const size_t min_collect_interval_floor = 1 * 1024 * 1024; // 1 MiB
+static size_t gc_min_collect_interval;
+
+// Use the same floor at startup, for the allocation heuristic, and when
+// deciding how many empty pages to keep for the next allocation interval.
+static size_t gc_heap_floor(uint64_t user_max, size_t live) JL_NOTSAFEPOINT
+{
+    // Give a growing heap room to double up to the usual collection
+    // interval. Check the cap first to avoid overflowing 2 * live.
+    size_t interval = gc_min_collect_interval;
+    if (live > interval / 2)
+        interval = live >= default_collect_interval / 2 ? default_collect_interval : 2 * live;
+    if (user_max < min_collect_interval_floor)
+        return min_collect_interval_floor;
+    return user_max < interval ? (size_t)user_max : interval;
+}
+
+// An explicit increment starts at the live heap size. Never schedule the
+// next check past a hard limit or wrap the target on a 32-bit host.
+static size_t gc_fixed_target(size_t live) JL_NOTSAFEPOINT
+{
+    uint64_t limit = jl_options.hard_heap_limit;
+    if (!limit || limit > SIZE_MAX)
+        limit = SIZE_MAX;
+    uint64_t increment = jl_options.heap_target_increment;
+    if (!increment || live >= limit || increment >= limit - live)
+        return (size_t)limit;
+    return live + (size_t)increment;
+}
 
 // ID of first GC thread
 int gc_first_tid;
@@ -1945,14 +1975,13 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     uint64_t t_page_walk_end = jl_hrtime();
     gc_num.total_sweep_page_walk_time += t_page_walk_end - t_page_walk_start;
 
-    // Keep the pages the mutator will need before the next collection: one
-    // allocation interval, as set by the last collection (but at least
-    // `default_collect_interval`). Releasing them would only make the mutator
-    // fault them back in.
-    uint64_t interval = default_collect_interval;
-    uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
-    if (target > old_heap_size && target - old_heap_size > interval)
-        interval = target - old_heap_size;
+    // Reuse one allocation interval of empty pages. The previous target
+    // already includes any explicit increment and hard limit.
+    size_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+    size_t interval = target > old_heap_size ? target - old_heap_size : 0;
+    size_t floor = gc_heap_floor(max_total_memory * 0.8, old_heap_size);
+    if (!jl_options.heap_target_increment && !jl_options.hard_heap_limit && interval < floor)
+        interval = floor;
     jl_atomic_store_relaxed(&gc_free_pages_keep, interval / GC_PAGE_SZ);
 
 #ifdef _P64 // only enable concurrent sweeping on 64bit
@@ -3941,7 +3970,13 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     uint64_t target_heap;
     const char *reason = ""; (void)reason; // for GC_TIME output stats
     old_heap_size = heap_size; // TODO: Update these values dynamically instead of just during the GC
-    if (collection == JL_GC_AUTO && jl_options.hard_heap_limit == 0) {
+    int small_intervals = gc_min_collect_interval < default_collect_interval;
+    // A forced full sweep can trigger a second pass without any allocations
+    // in between. Keep the previous target in that case. Otherwise changing
+    // the initial sweep cadence can inflate the target long after startup.
+    int forced_recollect = prev_collection_forced && alloc_diff == 0;
+    if (collection == JL_GC_AUTO && jl_options.hard_heap_limit == 0 &&
+        !(small_intervals && forced_recollect)) {
         // update any heuristics only when the user does not force the GC
         // but still update the timings, since GC was run and reset, even if it was too early
         uint64_t target_allocs = 0.0;
@@ -3952,10 +3987,16 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         uint64_t alloc_time = jl_gc_smooth(old_mut_time, mutator_time, alloc_smooth_factor); // TODO: subtract estimated finalizer time?
         uint64_t gc_mem = jl_gc_smooth(old_freed_diff, freed_diff, collect_smooth_factor);
         uint64_t gc_time = jl_gc_smooth(old_pause_time, pause - sweep_time, collect_smooth_factor);
-        old_alloc_diff = alloc_mem;
-        old_mut_time = alloc_time;
-        old_freed_diff = gc_mem;
-        old_pause_time = gc_time;
+        // Early collections while building a live heap can reclaim almost
+        // nothing. Feeding each of them into the moving average depresses
+        // the estimated reclaim rate and inflates later allocation targets.
+        if (!small_intervals || before_free_heap_size >= default_collect_interval ||
+            freed_diff >= alloc_diff / 2) {
+            old_alloc_diff = alloc_mem;
+            old_mut_time = alloc_time;
+            old_freed_diff = gc_mem;
+            old_pause_time = gc_time;
+        }
         // thrashing estimator: if GC time more than 50% of the runtime
         if (pause > mutator_time && thrash_counter <= 4)
             thrash_counter += 1;
@@ -3982,9 +4023,10 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         //   target_heap = jl_gc_smooth(jl_atomic_load_relaxed(&gc_heap_stats.heap_target), target_heap, alloc_smooth_factor);
 
         // compute some guardrails values
+        size_t min_heap = gc_heap_floor(user_max, heap_size);
         uint64_t min_target_allocs = heap_size / 20; // minimum 5% of current heap
-        if (min_target_allocs < default_collect_interval / 8) // unless the heap is small
-            min_target_allocs = default_collect_interval / 8;
+        if (min_target_allocs < min_heap / 8) // unless the heap is small
+            min_target_allocs = min_heap / 8;
         uint64_t max_target_allocs = overallocation(before_free_heap_size, heap_size, user_max);
         if (max_target_allocs < min_target_allocs)
             max_target_allocs = min_target_allocs;
@@ -4012,8 +4054,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
         // and set the heap detection threshold
         target_heap = target_allocs + heap_size;
-        if (target_heap < default_collect_interval) {
-            target_heap = default_collect_interval;
+        if (target_heap < min_heap) {
+            target_heap = min_heap;
             reason = " min heap";
         }
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
@@ -4032,14 +4074,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             abort();
         }
     }
-    // Ignore heap limit computation from MemBalancer-like heuristics
-    // if the heap target increment goes above the value specified through
-    // `--heap-target-increment`.
-    // Note that if we reach this code, we can guarantee that the heap size
-    // is less than the hard limit, so there will be some room to grow the heap
-    // until the next GC without hitting the hard limit.
     if (jl_options.heap_target_increment != 0) {
-        target_heap = heap_size + jl_options.heap_target_increment;
+        target_heap = gc_fixed_target(heap_size);
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
     }
     if (sweep_full || !have_full_gc_baseline) {
@@ -4547,18 +4583,13 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_big_sweep_lock);
     arraylist_new(&remset_weak_refs, 0);
     jl_init_shared_free_stacks();
-    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
-    if (jl_options.hard_heap_limit != 0) {
-        jl_atomic_store_relaxed(&gc_heap_stats.heap_target, jl_options.hard_heap_limit);
-    }
-    gc_num.interval = default_collect_interval;
-    gc_num.allocd = 0;
-    jl_atomic_fetch_add_relaxed(&foreign_gc_num.allocd, -(int64_t)gc_num.interval);
-    gc_num.max_pause = 0;
-    gc_num.max_memory = 0;
+    // The codegen fallback reports version zero. Without LLVM the non-GC
+    // reserve only needs to account for the runtime and other libraries.
+    int has_codegen = jl_get_LLVM_VERSION() != 0;
+    gc_min_collect_interval = has_codegen ? default_collect_interval : default_aot_collect_interval;
 
-    uint64_t mem_reserve = 250*1024*1024; // LLVM + other libraries need some amount of memory
-    uint64_t min_heap_size_hint = mem_reserve + 1*1024*1024;
+    uint64_t mem_reserve = has_codegen ? 250 * 1024 * 1024 : 8 * 1024 * 1024;
+    uint64_t min_heap_size_hint = mem_reserve + min_collect_interval_floor;
     uint64_t hint = jl_options.heap_size_hint;
 
     // check if heap size specified on command line
@@ -4580,6 +4611,15 @@ void jl_gc_init(void)
             hint = min_heap_size_hint;
         jl_gc_set_max_memory(hint - mem_reserve);
     }
+
+    size_t initial_target = (jl_options.heap_target_increment || jl_options.hard_heap_limit)
+        ? gc_fixed_target(0) : gc_heap_floor(max_total_memory * 0.8, 0);
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, initial_target);
+    gc_num.interval = gc_min_collect_interval;
+    gc_num.allocd = 0;
+    jl_atomic_fetch_add_relaxed(&foreign_gc_num.allocd, -(int64_t)gc_num.interval);
+    gc_num.max_pause = 0;
+    gc_num.max_memory = 0;
 }
 
 JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem)

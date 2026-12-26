@@ -370,3 +370,50 @@ GC.enable(true); GC.gc(false) # incremental collection
         Libc.free(p)
     end
 end
+
+@static if Base.USING_STOCK_GC
+@testset "small heap budgets" begin
+    # Keep one buffer alive so the allocation loop cannot be optimized away.
+    # Count collections rather than relying on OS-specific RSS accounting.
+    prog = """
+        const sink = Ref{Vector{UInt8}}()
+        function churn(n)
+            before = Base.gc_num().pause
+            for _ in 1:n
+                sink[] = Vector{UInt8}(undef, 4096)
+            end
+            return Base.gc_num().pause - before
+        end
+        println(churn(5000))
+        println(churn(20000))
+    """
+    cmd = `$(Base.julia_cmd()) --startup-file=no`
+    for flag in ("--heap-target-increment=2M", "--heap-size-hint=258M")
+        startup, steady = parse.(Int, readlines(`$cmd $flag -e $prog`))
+        @test startup >= 2
+        @test steady >= 8
+    end
+    # A large increment cannot postpone the next check past the hard limit.
+    both = `$cmd --heap-target-increment=128M --hard-heap-limit=32M`
+    @test last(parse.(Int, readlines(`$both -e $prog`))) >= 2
+
+    if Sys.isunix()
+        # Repeat the same allocation loop with 8 MiB of live buffers.
+        # On 64-bit builds the floor can double that heap and still fit
+        # below the usual collection interval.
+        aot_prog = """
+            println(Base.gc_num().interval)
+            $prog
+            const keep = [fill(UInt8(1), 4096) for _ in 1:2048]
+            println(churn(20000))
+        """
+        aot = addenv(`$cmd -e $aot_prog`, "JULIA_LOAD_CODEGEN_LIB" => "0")
+        interval, startup, empty_heap, live_heap = parse.(Int, readlines(aot))
+        @test interval == 4 * 1024^2
+        @test startup > 0
+        if Sys.WORD_SIZE == 64
+            @test live_heap < empty_heap
+        end
+    end
+end
+end
