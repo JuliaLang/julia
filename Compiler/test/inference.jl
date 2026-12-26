@@ -6720,6 +6720,9 @@ let ⊑ = Compiler.partialorder(Compiler.fallback_lattice)
         @test c ⋢ t1 && t1 ⋢ c && c ⊑ t2 && t2 ⋢ c
         t3 = PartialStruct(𝕃, Partial4, Union{Nothing,Bool}[false,false,nothing], Any[Const(1), Const("x"), Float64])
         @test c ⋢ t3 && t3 ⋢ c
+        # `t3` doesn't say that the `Float64` field is defined. If the merge did, inference of a loop
+        # might never end.
+        @test t3 ⊑ t3 ⊔ c
     end
 
     let c = Const(Ref{Any}(1))
@@ -6749,6 +6752,8 @@ let ⊑ = Compiler.partialorder(Compiler.fallback_lattice)
         c = a ⊔ b
         @test c isa PartialStruct && Compiler.n_initialized(c) == 1
     end
+    # nothing is known about the writable field, so there is no need for a `PartialStruct`
+    @test Const(Ref{Any}(1)) ⊔ Const(Ref{Any}(2)) === Base.RefValue{Any}
 end
 
 # strict undef information of `PartialStruct`
@@ -6833,6 +6838,26 @@ let rt = Base.infer_return_type((Bool,)) do b
         Val(isdefined(xy, :y))
     end
     @test rt >: Val{false} && rt >: Val{true}
+end
+
+# whether a writable field of a constant is defined can change after inference
+mutable struct StrictUndefConst
+    x # always set by the constructor
+    const y
+    z
+    w::Union{}
+    StrictUndefConst(x) = new(x)
+end
+let 𝕃 = Compiler.fallback_lattice, ⊔ = Compiler.join(𝕃)
+    a, b = Const(StrictUndefConst(1)), Const(StrictUndefConst(2))
+    undefs = [false, true, nothing, true]
+    @test (a ⊔ b).undefs == undefs
+    a.val.z = b.val.z = 1
+    @test (a ⊔ b).undefs == undefs
+    # an object for which `z` is known to be defined
+    c = PartialStruct(𝕃, StrictUndefConst, Union{Nothing,Bool}[false, true, false, true],
+        Any[Any, Union{}, Any, Union{}])
+    @test (a ⊔ c).undefs == undefs
 end
 
 # Test that a function-wise `@max_methods` works as expected
