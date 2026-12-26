@@ -644,6 +644,9 @@ struct DataTypeLayout
 end
 
 function DataTypeLayout(dt::DataType)
+    # The layout of a type with free type variables may not have been computed yet. The callers
+    # are foldable, so whether this throws must not depend on that.
+    ccall(:jl_struct_try_layout, Cint, (Any,), dt)
     layout = dt.layout::Ptr{Cvoid}
     layout == C_NULL && throw(UndefRefError())
     return unsafe_load(convert(Ptr{DataTypeLayout}, layout))
