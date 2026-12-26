@@ -5812,12 +5812,16 @@ precompile_test_harness("pkgimage objects with TypeVars") do dir
               const DictAlias = Dict{K,V} where {K,V}
               samevar() = Base.inferencebarrier(DictAlias).var === DictAlias.var
               precompile(samevar, ())
+              const nt1 = (; type = Ref{T} where T<:Real)
+              const nt2 = (; type = Ref{T} where T<:Real)
+              const var2 = nt2.type.var
           end
           """)
     Base.compilecache(Base.PkgId("BoundTypeVars"))
     @eval using BoundTypeVars
     invokelatest() do
         @test BoundTypeVars.samevar()
+        @test BoundTypeVars.nt2.type.var === BoundTypeVars.var2
     end
 end
 

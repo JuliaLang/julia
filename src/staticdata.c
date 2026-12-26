@@ -389,13 +389,13 @@ static int queueing_done;
 // internal arrays whose memory is written only up to the array length (memory => array)
 static htable_t memory_trims;
 
-// queued objects whose identity does not matter, keyed by content (idset uses egal),
-// so only one object per distinct content is serialized
+// queued objects whose identity does not matter, keyed by content, so only one of several
+// objects that are `jl_interchangeable` is serialized
 static jl_genericmemory_t *content_dedup_list;
 static jl_genericmemory_t *content_dedup_keyset;
 static size_t content_dedup_max;
 
-// Strings and plain immutables are interchangeable with any egal copy. Types and
+// Strings and plain immutables can be replaced, if `jl_interchangeable` allows it. Types and
 // singletons are excluded, since the runtime relies on their identity.
 static int dedup_by_content(jl_value_t *v, jl_datatype_t *t) JL_NOTSAFEPOINT
 {
@@ -1273,7 +1273,7 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
         jl_error("Cannot serialize instances of foreign datatypes");
     }
     if (dedup_by_content(v, t)) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup == NULL) {
             ssize_t idx;
             content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
@@ -1456,7 +1456,7 @@ static jl_value_t *written_object(jl_value_t *v) JL_NOTSAFEPOINT
     if (replacement != HT_NOTFOUND)
         return written_object(replacement);
     if (dedup_by_content(v, (jl_datatype_t*)jl_typeof(v))) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup != NULL)
             return dup;
     }
