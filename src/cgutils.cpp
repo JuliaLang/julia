@@ -1357,17 +1357,17 @@ static unsigned get_box_tindex(jl_datatype_t *jt, jl_value_t *ut)
 
 // --- generating various field accessors ---
 
+// Copy `sz` bytes of data without references: a value of type `dt`, or a part of one.
 static bool try_emit_typed_copy(jl_codectx_t &ctx, Value *dst, const jl_aliasinfo_t &dst_ai,
-                                Value *src, const jl_aliasinfo_t &src_ai, jl_value_t *typ,
+                                Value *src, const jl_aliasinfo_t &src_ai, jl_datatype_t *dt,
                                 uint64_t sz, Align align_dst, Align align_src, bool is_volatile) JL_CANSAFEPOINT
 {
     // A memcpy cannot carry separate source and destination alias metadata.
     // Limit aggregate scalarization to small values commonly carried in registers.
     constexpr uint64_t max_typed_copy_size = 16;
-    if (sz == 0 || is_volatile || sz > max_typed_copy_size || !jl_is_pointerfree(typ))
+    if (sz == 0 || is_volatile || sz > max_typed_copy_size)
         return false;
-    jl_datatype_t *dt = (jl_datatype_t*)typ;
-    if (dt->layout->flags.haspadding || sz != jl_datatype_size(dt))
+    if (dt->layout->flags.haspadding || sz > jl_datatype_size(dt))
         return false;
     const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
     unsigned copy_bits = sz * 8;
@@ -1427,10 +1427,23 @@ static void emit_memcpy(jl_codectx_t &ctx, Value *dst, jl_aliasinfo_t const &dst
                         T1 &&sz, Align align_dst, Align align_src, bool is_volatile=false) JL_CANSAFEPOINT
 {
     auto [src_ptr, src_ai] = data_pointer_ai(ctx, src);
-    if (try_emit_typed_copy(ctx, dst, dst_ai, src_ptr, src_ai, src.typ, sz,
+    if (jl_is_pointerfree(src.typ) && sz == jl_datatype_size(src.typ) &&
+        try_emit_typed_copy(ctx, dst, dst_ai, src_ptr, src_ai, (jl_datatype_t*)src.typ, sz,
                             align_dst, align_src, is_volatile))
         return;
     emit_memcpy_llvm(ctx, dst, dst_ai, src_ptr, src_ai, sz, align_dst, align_src, is_volatile);
+}
+
+// Copy `sz` bytes of a value of type `dt` that are between its references, or that are left after these were split off.
+// With a memcpy, a copy from or to a field of a mutable object could overlap with all other fields for LLVM.
+static void emit_data_copy(jl_codectx_t &ctx, Value *dst, jl_aliasinfo_t const &dst_ai, Value *src,
+                           jl_aliasinfo_t const &src_ai, jl_datatype_t *dt, uint64_t sz, Align align_dst,
+                           Align align_src, bool is_volatile) JL_CANSAFEPOINT
+{
+    if ((is_mutable_field(dst_ai) || is_mutable_field(src_ai)) &&
+        try_emit_typed_copy(ctx, dst, dst_ai, src, src_ai, dt, sz, align_dst, align_src, is_volatile))
+        return;
+    emit_memcpy_llvm(ctx, dst, dst_ai, src, src_ai, sz, align_dst, align_src, is_volatile);
 }
 
 // compute the space required by split_value_into, by simulating it
@@ -1479,7 +1492,7 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     if (!x.inline_roots.empty()) {
         auto sizes = split_value_size(typ);
         if (sizes.first > 0)
-            emit_memcpy(ctx, dst, dst_ai, x.V, src_ai, sizes.first, align_dst, align_src, isVolatileStore);
+            emit_data_copy(ctx, dst, dst_ai, x.V, src_ai, typ, sizes.first, align_dst, align_src, isVolatileStore);
         assert(x.inline_roots.size() <= sizes.second);
         store_all_roots(ctx, x.inline_roots, inline_roots_ptr, roots_ai, isVolatileStore);
         return;
@@ -1500,11 +1513,12 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
         size_t ptr = last ? jl_datatype_size(typ) : (jl_ptr_offset(typ, i) * sizeof(void*));
         if (ptr > off) {
             assert(off < shrunken_size && ptr <= shrunken_size);
-            emit_memcpy(ctx,
+            emit_data_copy(ctx,
                 emit_ptrgep(ctx, dst, off),
                 dst_ai,
                 emit_ptrgep(ctx, src, off),
                 src_ai,
+                typ,
                 ptr - off,
                 align_dst,
                 align_src,
@@ -1540,7 +1554,7 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     if (!x.inline_roots.empty()) {
         auto sizes = split_value_size(typ);
         if (sizes.first > 0)
-            emit_memcpy(ctx, dst, dst_ai, x.V, src_ai, sizes.first, align_dst, align_src, isVolatileStore);
+            emit_data_copy(ctx, dst, dst_ai, x.V, src_ai, typ, sizes.first, align_dst, align_src, isVolatileStore);
         return;
     }
     if (x.V == nullptr && x.constant == nullptr)
@@ -1556,11 +1570,12 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
         size_t ptr = last ? jl_datatype_size(typ) : (jl_ptr_offset(typ, i) * sizeof(void*));
         if (ptr > off) {
             assert(off < shrunken_size && ptr <= shrunken_size);
-            emit_memcpy(ctx,
+            emit_data_copy(ctx,
                 emit_ptrgep(ctx, dst, off),
                 dst_ai,
                 emit_ptrgep(ctx, src, off),
                 src_ai,
+                typ,
                 ptr - off,
                 align_dst,
                 align_src,
@@ -1653,11 +1668,12 @@ static void recombine_value(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dst, 
         size_t ptr = last ? jl_datatype_size(typ) : (jl_ptr_offset(typ, i) * sizeof(void*));
         if (ptr > off && off < shrunken_size) {
             size_t copy_end = std::min(ptr, shrunken_size);
-            emit_memcpy(ctx,
+            emit_data_copy(ctx,
                 emit_ptrgep(ctx, dst, off),
                 dst_ai,
                 emit_ptrgep(ctx, src, off),
                 src_ai,
+                typ,
                 copy_end - off,
                 align_dst,
                 align_src,
@@ -3703,6 +3719,10 @@ static jl_aliasinfo_t best_field_aliasinfo(jl_codectx_t &ctx, const jl_cgval_t &
     // same reason -- there is no store here for a reader to be reordered against.
     if (strct.V && jl_field_isconst(jt, idx) && isLoadFromConstGV(strct.V))
         return ctx.alias().constant;
+    if (ai.tbaa == ctx.tbaa().tbaa_field && ai.region == jl_aliasinfo_t::Region::mutfields) {
+        MDBuilder mbuilder(ctx.builder.getContext());
+        ai.tbaa = ctx.tbaa().mutable_field(mbuilder, jt, idx);
+    }
     // Specify if this specific field is const or not, which helps with later refinements (especially gc-root-lowering).
     if (ai.region == jl_aliasinfo_t::Region::mutfields)
         return ai.withRegion(ctx, jl_field_isconst(jt, idx)
