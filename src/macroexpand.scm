@@ -55,12 +55,12 @@
    ;; function with static parameters
    (pattern-lambda
     (function (call (curly name . sparams) . argl) body)
-    (cons 'varlist (append (safe-llist-positional-args (fix-arglist argl))
+    (cons 'varlist (append (safe-llist-args (fix-arglist argl))
                            (typevar-names sparams))))
 
    ;; function definition
    (pattern-lambda (function (-$ (call name . argl) (|::| (call name . argl) _t)) body)
-                   (cons 'varlist (safe-llist-positional-args (fix-arglist (append (self-argname name) argl)))))
+                   (cons 'varlist (safe-llist-args (fix-arglist (append (self-argname name) argl)))))
    (pattern-lambda (function (where callspec . wheres) body)
                    (let ((others (pattern-expand1 vars-introduced-by-patterns `(function ,callspec ,body))))
                      (cons 'varlist (append (if (and (pair? others) (eq? (car others) 'varlist))
@@ -69,7 +69,9 @@
                                             (typevar-names wheres)))))
 
    (pattern-lambda (function (tuple . args) body)
-                   `(-> (tuple ,@args) ,body))
+                   (cons 'varlist (safe-llist-args (fix-arglist args))))
+   (pattern-lambda (function (... arg) body)
+                   `(function (tuple (... ,arg)) ,body))
 
    ;; expression form function definition
    (pattern-lambda (= (call (curly name . sparams) . argl) body)
@@ -81,11 +83,10 @@
 
    ;; anonymous function
    (pattern-lambda (-> a b)
-                   (let ((a (if (and (pair? a)
-                                     (eq? (car a) 'tuple))
-                                (cdr a)
-                                (list a))))
-                     (cons 'varlist (safe-llist-positional-args (fix-arglist a)))))
+                   (let ((sig (tuple-wrap-arrow-sig a)))
+                     (if (eq? (car sig) 'escape)
+                         '(varlist) ; only the variables of the body
+                         `(function ,sig ,b))))
 
    ;; where
    (pattern-lambda (where ex . vars)
@@ -167,10 +168,10 @@
 (define keywords-introduced-by-patterns
   (pattern-set
    (pattern-lambda (function (call (curly name . sparams) . argl) body)
-                   (cons 'varlist (safe-llist-keyword-args (fix-arglist argl))))
+                   (cons 'varlist (safe-llist-escaped-args (fix-arglist argl))))
 
    (pattern-lambda (function (-$ (call name . argl) (|::| (call name . argl) _t)) body)
-                   (cons 'varlist (safe-llist-keyword-args (fix-arglist argl))))
+                   (cons 'varlist (safe-llist-escaped-args (fix-arglist argl))))
    (pattern-lambda (function (where callspec . wheres) body)
                    `(function ,callspec ,body))
 
@@ -263,19 +264,24 @@
                                params)))
     escaped)))
 
-;; arg names from keyword arguments, and positional arguments with escaped names
-(define (safe-llist-keyword-args lst)
-  (let* ((kwargs (apply nconc
-                        (map cdr
-                             (filter (lambda (a) (and (pair? a) (eq? (car a) 'parameters)))
-                                     lst))))
-         ;; rest keywords name is not a keyword
-         (kwargs (filter (lambda (x) (not (vararg? x))) kwargs)))
-    (append
-     (safe-arg-names kwargs #f)
-     (safe-arg-names kwargs #t)
-     ;; count escaped argument names as "keywords" to prevent renaming
-     (safe-llist-positional-args lst #t))))
+;; keyword arguments in a formal argument list; rest keywords name is not a keyword
+(define (llist-keyword-args lst)
+  (filter (lambda (x) (not (vararg? x)))
+          (apply append
+                 (map cdr
+                      (filter (lambda (a) (and (pair? a) (eq? (car a) 'parameters)))
+                              lst)))))
+
+;; vars introduced by a formal argument list. Those of keyword arguments are `(name . name)`: they
+;; keep their names, which are part of the interface, even if the function assigns to them.
+(define (safe-llist-args lst)
+  (append (safe-llist-positional-args lst)
+          (map (lambda (k) (cons k k)) (safe-arg-names (llist-keyword-args lst)))))
+
+;; escaped arg names: count these as "keywords" to prevent renaming
+(define (safe-llist-escaped-args lst)
+  (append (safe-arg-names (llist-keyword-args lst) #t)
+          (safe-llist-positional-args lst #t)))
 
 ;; argument name for the function itself given `function (f::T)(...)`, otherwise ()
 (define (self-argname name)
@@ -289,25 +295,43 @@
 (define (resolve-in-lhs e env m lno parent-scope inarg)
   (define (recur x) (resolve-in-lhs x env m lno parent-scope inarg))
   (define (other x) (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))
+  (define (arg x)
+    (if (and (pair? x) (eq? (car x) 'parameters))
+        (cons 'parameters (keyword-args (cdr x)))
+        (resolve-expansion-vars-with-new-env x env m lno parent-scope #t)))
+  ;; The default value of a keyword argument does not see its own name, nor those after it. If it assigns
+  ;; to such a name, then this is another variable.
+  (define (env-for-default lst)
+    (let ((names (safe-arg-names (filter (lambda (x) (not (vararg? x))) lst))))
+      (new-expansion-env-for (car lst) (foldl remove-from-env env names) #t)))
+  (define (keyword-args lst)
+    (if (null? lst)
+        '()
+        (cons (resolve-expansion-vars- (car lst) (if (kwarg? (car lst)) (env-for-default lst) env)
+                                       m lno parent-scope #f)
+              (keyword-args (cdr lst)))))
   (case (and (pair? e) (car e))
     ((where) `(where ,(recur (cadr e)) ,@(map other (cddr e))))
     ((|::|)  `(|::| ,(recur (cadr e)) ,(other (caddr e))))
-    ((call)  `(call ,(other (cadr e))
-                    ,@(map (lambda (x)
-                             (resolve-expansion-vars-with-new-env x env m lno parent-scope #t))
-                           (cddr e))))
-    ((tuple) `(tuple ,@(map (lambda (x)
-                              (resolve-expansion-vars-with-new-env x env m lno parent-scope #t))
-                            (cdr e))))
+    ((call)  `(call ,(other (cadr e)) ,@(map arg (cddr e))))
+    ((tuple) `(tuple ,@(map arg (cdr e))))
     (else (other e))))
 
 ;; given the LHS of e.g. `x::Int -> y`, wrap the signature in `tuple` to normalize
 (define (tuple-wrap-arrow-sig e)
   (cond ((atom? e)             `(tuple ,e))
+        ;; `(x; y = 1) -> z`
+        ((eq? (car e) 'block)  `(tuple ,@(tuple-to-arglist (filter (lambda (x) (not (linenum? x))) e))))
         ((eq? (car e) 'where)  `(where ,(tuple-wrap-arrow-sig (cadr e)) ,@(cddr e)))
         ((eq? (car e) 'tuple)  e)
         ((eq? (car e) 'escape) `(escape ,(tuple-wrap-arrow-sig (cadr e))))
         (else                  `(tuple ,e))))
+
+;; remove the innermost variable called `name`
+(define (remove-from-env name env)
+  (cond ((null? env)              '())
+        ((eq? (caar env) name)    (cdr env))
+        (else                     (cons (car env) (remove-from-env name (cdr env))))))
 
 (define (new-expansion-env-for x env (outermost #f))
   (let ((introduced (pattern-expand1 vars-introduced-by-patterns x)))
@@ -325,7 +349,7 @@
                            (append! (find-declared-vars-in-expansion x 'local)
                                     (find-assigned-vars-in-expansion x)
                                     vnames))
-                          globals)))
+                          (append (map car pairs) globals))))
              (append!
               pairs
               (filter (lambda (v) (not (assq (car v) env)))
@@ -364,16 +388,16 @@
          (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg)))))
 
 (define (resolve-letlike-assign bind env newenv m lno parent-scope inarg)
-  (if (assignment? bind)
+  (if (and (assignment? bind) (not (function-def? bind))) ; `f(x) = y` is not an assignment
     (make-assignment
       ;; expand binds in newenv with dummy RHS
       (cadr (resolve-expansion-vars- (make-assignment (cadr bind) 0)
                                     newenv m lno parent-scope inarg))
       ;; expand initial values in old env
-      (resolve-expansion-vars- (caddr bind) env m lno parent-scope inarg))
+      (resolve-expansion-vars-with-new-env (caddr bind) env m lno parent-scope inarg))
     ;; Just expand everything else that's not an assignment. N.B.: This includes
     ;; assignments inside escapes, which probably need special handling (TODO).
-    (resolve-expansion-vars- bind newenv m lno parent-scope inarg)))
+    (resolve-expansion-vars-with-new-env bind newenv m lno parent-scope inarg)))
 
 (define (for-ranges-list ranges)
   (if (eq? (car ranges) 'escape)
@@ -517,7 +541,7 @@
                 `(for (block ,@expanded-ranges) ,body)))
            ((generator)
             (let* ((newenv (new-expansion-env-for e env))
-                   (body   (resolve-expansion-vars- (cadr e) newenv m lno parent-scope inarg))
+                   (body   (resolve-expansion-vars-with-new-env (cadr e) newenv m lno parent-scope inarg))
                    (filt? (eq? (car (caddr e)) 'filter))
                    (range-exprs (if filt? (cddr (caddr e)) (cddr e)))
                    (filt (if filt? (resolve-expansion-vars- (cadr (caddr e)) newenv m lno parent-scope inarg)))
