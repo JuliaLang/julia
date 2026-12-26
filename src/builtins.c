@@ -194,7 +194,7 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
 
 static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
 {
-    if (a == b)
+    if (a == b && (env == NULL || !jl_has_free_typevars((jl_value_t*)a)))
         return 1;
     uintptr_t dtag = jl_typetagof(a);
     if (dtag != jl_typetagof(b))
@@ -216,11 +216,11 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
     if (dtag == jl_tvar_tag << 4) {
         jl_typeenv_t *pe = env;
         while (pe != NULL) {
-            if (pe->var == (jl_tvar_t*)a)
-                return pe->val == b;
+            if (pe->var == (jl_tvar_t*)a || pe->val == b)
+                return pe->var == (jl_tvar_t*)a && pe->val == b;
             pe = pe->prev;
         }
-        return 0;
+        return a == b;
     }
     if (dtag == jl_unionall_tag << 4) {
         jl_unionall_t *ua = (jl_unionall_t*)a;
@@ -229,6 +229,8 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
             return 0;
         if (!(egal_types(ua->var->lb, ub->var->lb, env, tvar_names) && egal_types(ua->var->ub, ub->var->ub, env, tvar_names)))
             return 0;
+        if (env == NULL && ua->var == ub->var)
+            return egal_types(ua->body, ub->body, NULL, tvar_names);
         jl_typeenv_t e = { ua->var, (jl_value_t*)ub->var, env };
         return egal_types(ua->body, ub->body, &e, tvar_names);
     }
