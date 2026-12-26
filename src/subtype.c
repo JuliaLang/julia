@@ -4984,6 +4984,48 @@ static int has_typevar_via_flatten_env(jl_value_t *x, jl_tvar_t *t, jl_ivarbindi
     return 0;
 }
 
+// Go through the inner variables that the bounds of `ib` lead to. If they lead back to a variable,
+// no order of the `UnionAll`s is right. Take that variable out of the bound that closes the circle
+// then, so that the bound allows more types. `state` is 1 for the variables on the way to `ib`, and
+// 2 for those that are done. `ind` is the position of `ib` in `allvars`.
+static void break_circular_bounds(jl_ivarbinding_t *ib, size_t ind, jl_ivarbinding_t *allvars, int8_t *state) JL_CANSAFEPOINT
+{
+    if (!jl_has_free_typevars(*ib->lb) && !jl_has_free_typevars(*ib->ub)) {
+        // not part of a circle; there can be hundreds of such variables
+        state[ind] = 2;
+        return;
+    }
+    state[ind] = 1;
+    size_t i = 0;
+    for (jl_ivarbinding_t *b = allvars; b != NULL; b = b->next, i++) {
+        jl_tvar_t *var = *b->var;
+        if (b->root->var == var || state[i] == 2)
+            continue;
+        int inlb = jl_has_typevar(*ib->lb, var), inub = jl_has_typevar(*ib->ub, var);
+        if (state[i] == 0) {
+            if (inlb || inub)
+                break_circular_bounds(b, i, allvars, state);
+            continue;
+        }
+        if (inlb)
+            set_ivar_slot(ib, ib->lb, omit_bad_union(*ib->lb, var));
+        if (inub) {
+            jl_value_t *any = NULL, *ub = (jl_value_t*)jl_any_type;
+            JL_GC_PUSH2(&any, &ub);
+            // Let a new variable stand for any type. If it only occurred in covariant positions of
+            // a tuple, it could be diagonal, so use `Any` as the bound then.
+            if (!var_occurs_inside(*ib->ub, var, 0) || var_occurs_invariant(*ib->ub, var)) {
+                any = (jl_value_t*)jl_new_typevar(var->name, jl_bottom_type, (jl_value_t*)jl_any_type);
+                ub = jl_substitute_var(*ib->ub, var, any);
+                ub = jl_type_unionall((jl_tvar_t*)any, ub);
+            }
+            set_ivar_slot(ib, ib->ub, ub);
+            JL_GC_POP();
+        }
+    }
+    state[ind] = 2;
+}
+
 // Caller might not have rooted `res`
 static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbinding_t *vb, jl_unionall_t *u, jl_stenv_t *e) JL_CANSAFEPOINT
 {
@@ -5193,6 +5235,16 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         vcount++;
     }
 
+    if (icount > 0) {
+        int8_t *state = (int8_t*)alloca(vcount);
+        memset(state, 0, vcount);
+        size_t i = 0;
+        for (jl_ivarbinding_t *btemp = allvars; btemp != NULL; btemp = btemp->next, i++) {
+            if (btemp->root->var != *btemp->var && state[i] == 0)
+                break_circular_bounds(btemp, i, allvars, state);
+        }
+    }
+
     // Re-sort the innervar inside the (reversed) var list.
     // `jl_has_typevar` is used as the partial-ordering predicate.
     // If this is slow, we could possibly switch to a simpler graph sort, such as Tarjan's SCC.
@@ -5252,12 +5304,14 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 if (jl_has_typevar(iub, ivar))
                     set_ivar_slot(btemp2, btemp2->ub, jl_substitute_var(iub, ivar, nivar));
             }
-            if (!wrapped && !varval) {
-                // newvar also needs bounds substitution.
+            if (!wrapped) {
+                // newvar and varval also need bounds substitution.
                 if (jl_has_typevar(vb->lb, ivar))
                     vb->lb = jl_substitute_var(vb->lb, ivar, nivar);
                 if (jl_has_typevar(vb->ub, ivar))
                     vb->ub = jl_substitute_var(vb->ub, ivar, nivar);
+                if (varval)
+                    varval = vb->ub;
             }
             set_ivar_slot(btemp1, btemp1->var, (jl_value_t*)nivar);
         }
@@ -5313,8 +5367,9 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 res = jl_bottom_type;
         }
         else {
-            // re-fresh newvar if bounds changed.
-            if (vb->lb != newvar->lb || vb->ub != newvar->ub)
+            // re-fresh newvar if bounds changed. If wrapped, this was done with the other
+            // innervars.
+            if (!wrapped && (vb->lb != newvar->lb || vb->ub != newvar->ub))
                 newvar = jl_new_typevar(newvar->name, vb->lb, vb->ub);
             if (newvar != vb->var)
                 res = jl_substitute_var(res, vb->var, (jl_value_t*)newvar);
