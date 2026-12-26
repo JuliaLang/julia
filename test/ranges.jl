@@ -3227,6 +3227,58 @@ end
     @test r2[begin:end] == [Time(0), Time(9), Time(18)]  # can be indexed
 end
 
+@testset "ranges of floats that span more than the type of an integer step" begin
+    s = 1 << (8sizeof(Int) - 4) # 20 of these steps don't fit in a `UInt`
+    @testset "$(typeof(x)), $(repr(st))" for x in (0.5f0, 0.5, big(0.5), 0.5f0im, 0.5im, big(0.5)*im, pi),
+                                          st in (s, -s, unsigned(s), s*im)
+        r = StepRangeLen(x, st, 20)
+        T = eltype(r)
+        v = T[x + i*T(st) for i in 0:19]
+        @test r.step === st
+        @test isequal(@inferred(r[20]), v[20])
+        @test collect(r) == v
+        @test collect(reverse(r)) == reverse(v)
+        @test all(r[3:20] .≈ v[3:20])
+        @test r[20:-1:1] == v[20:-1:1]
+        @test sum(r) ≈ sum(v)
+        r = StepRangeLen(x, st, UInt(20))
+        @test collect(r) == v
+        @test collect(reverse(r)) == reverse(v)
+
+        x isa Union{BigFloat, Complex} && !(st isa Complex) || continue
+        r = range(x; step=st, length=20)
+        @test eltype(r) === T
+        @test collect(r) == v
+        r = range(; stop=x, step=st, length=20)
+        @test eltype(r) === T
+        @test collect(r) == T[x - i*T(st) for i in 19:-1:0]
+    end
+
+    # an unsigned step
+    @test StepRangeLen(0.5, 0x01, 3, 2) == [-0.5, 0.5, 1.5]
+    @test StepRangeLen(0.5, UInt(1), 3, 2) == [-0.5, 0.5, 1.5]
+    for x in (0.5, big(0.5), 0.5im), st in (typemax(UInt), Complex(typemax(UInt), UInt(1)))
+        @test StepRangeLen(x, st, 4, 2) ≈ [x + i*big(st) for i in -1:2]
+    end
+    for S in (UInt8, UInt, UInt128), x in (Float16(0.5), 0.5f0, 0.5, big(0.5), 0.5im)
+        @test StepRangeLen(x, S(2), 3)[3:-1:1] == [x + 4, x + 2, x]
+    end
+    # `Float16` can't represent the step
+    @test StepRangeLen(Float16(0.5), 10^5, 2) == Float16[0.5, Inf]
+    @test StepRangeLen(Float16(-60000), 10^5, 2) == Float16[-60000, 40000]
+    # the elements are rounded only once
+    for T in (Float16, Float32, ComplexF32), x in (1, 0.5, T(0.5), big(0.5))
+        st = T === Float16 ? 1 : 2^20 + 1
+        r = StepRangeLen{T}(x, st, 5000)
+        v = T[Float64(real(x)) + i*Float64(st) for i in 0:4999]
+        @test collect(r) == v
+        @test r[4000:4000] == v[4000:4000]
+        x isa Int || @test typeof(r[2:3]) === typeof(r)
+    end
+    # a slice still stores a reference that is as wide as the step
+    @test StepRangeLen{Float32}(0.5f0, 0.1, 5)[2:3].ref === 0.5f0 + 0.1
+end
+
 @testset "StepRange(::StepRangeLen)" begin
     ind = StepRangeLen(2, -1, 2)
     @test StepRange(ind) == ind

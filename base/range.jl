@@ -60,6 +60,10 @@ end
 function _range_offset(::Type{T}, i::L, j::L, step::S) where {T, L<:Integer, S}
     if S <: AbstractFloat
         return _range_offset(i, j, step)
+    elseif S <: Integer && T <: AbstractFloat
+        # Multiply floats. Use at least a `Float64`, as in ranges made with `a:b:c`, because
+        # `Float16` and `Float32` can be too narrow for the step or the number of steps.
+        return _range_offset(i, j, _wide_step(T, step))
     end
     if !(L <: Unsigned) || T <: Union{L, Rational{L}, Complex{L}, Complex{Rational{L}}}
         # If the elements are unsigned like the indices, they wrap around in the same way
@@ -257,6 +261,7 @@ range_stop(stop::Integer) = range_length(stop)
 function range_step_stop_length(step, a, len::Integer)
     T = promote_type(typeof(a), typeof(step), typeof(len))
     start = _range_wrapping_sub(a, _range_offset(T, len, oneunit(len), step))
+    T <: Union{AbstractFloat, Complex} && (start = convert(T, start)) # the offset can be wider
     if start isa Signed
         # overflow in recomputing length from stop is okay
         return StepRange{typeof(start),typeof(step)}(start, step, convert(typeof(start), a))
@@ -291,6 +296,7 @@ range_start_stop(start, stop) = start:stop
 function range_start_step_length(a, step, len::Integer)
     T = promote_type(typeof(a), typeof(step), typeof(len))
     stop = _range_wrapping_add(a, _range_offset(T, len, oneunit(len), step))
+    T <: Union{AbstractFloat, Complex} && (stop = convert(T, stop)) # the offset can be wider
     if stop isa Signed
         # overflow in recomputing length from stop is okay
         return StepRange{typeof(stop),typeof(step)}(convert(typeof(stop), a), step, stop)
@@ -1081,7 +1087,7 @@ unsafe_getindex(v::OneTo{T}, i::Integer) where T = convert(T, i)
 unsafe_getindex(v::AbstractRange{T}, i::Integer) where T = convert(T, first(v) + (i - oneunit(i))*step_hp(v))
 function unsafe_getindex(r::StepRangeLen{T}, i::Integer) where T
     offset = _range_offset(T, oftype(r.offset, i), r.offset, r.step)
-    convert(T, _range_wrapping_add(r.ref, offset))
+    convert(T, _range_wrapping_add(r.ref, offset)) # round only the sum to `T`
 end
 unsafe_getindex(r::LinRange, i::Integer) = lerpi(i-oneunit(i), r.lendiv, r.start, r.stop)
 # the product of a machine integer index and step can overflow, or be unsigned

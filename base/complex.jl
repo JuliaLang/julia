@@ -64,6 +64,10 @@ float(::Type{Complex{T}}) where {T} = Complex{float(T)}
 # see range.jl
 _range_offset(::Type, i::L, j::L, step::Complex{<:AbstractFloat}) where {L<:Integer} =
     _range_offset(i, j, step)
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Integer) where {T<:AbstractFloat, L<:Integer} =
+    _range_offset(T, i, j, step)
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Complex{<:Integer}) where {T<:AbstractFloat, L<:Integer} =
+    _range_offset(i, j, convert(Complex{promote_type(T, Float64)}, step))
 unwrapped_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Complex{<:Union{UInt32,UInt64,UInt128}}}) where {T} =
     Complex(_unwrapped_step(T, r, real), _unwrapped_step(T, r, imag))
 
