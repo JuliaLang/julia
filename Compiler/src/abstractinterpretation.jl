@@ -2578,9 +2578,10 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 exct_ci = Union{exct_ci, ErrorException}
             end
             update_valid_age!(sv, our_world, callee_valid_range)
-            effects = decode_effects(method_or_ci.ipo_purity_bits)
-            nothrow = exct_ci === Bottom || (effects.nothrow && exct_ci === ReadOnlyMemoryError)
-            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(effects; nothrow),
+            # not called `effects`, because the closure below assigns that
+            ci_effects = decode_effects(method_or_ci.ipo_purity_bits)
+            nothrow = exct_ci === Bottom || (ci_effects.nothrow && exct_ci === ReadOnlyMemoryError)
+            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(ci_effects; nothrow),
                 InvokeCICallInfo(method_or_ci)))
         else
             method = method_or_ci::Method
