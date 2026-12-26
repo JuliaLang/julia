@@ -406,12 +406,8 @@ void *jl_jit_abi_converter_impl(jl_task_t *ct, jl_abi_t from_abi,
     return (void*)Addr;
 }
 
-  // lock for places where only single threaded behavior is implemented, so we need GC support
-static jl_mutex_t jitlock;
-
 // Lock hierarchy here:
-//   jitlock is outermost, can contain others and allows GC
-//   ThreadSafeContext locks are next, they should not be nested
+//   ThreadSafeContext locks are outermost, they should not be nested
 //   jl_ExecutionEngine internal locks are exclusive to this list, since OrcJIT promises to never hold a lock over a materialization unit:
 //        construct a query object from a query set and query handler
 //        lock the session
@@ -621,8 +617,6 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         assert(src);
     }
     if (src) {
-        // TODO: first prepare recursive_compile_graph(unspec, src) before taking this lock to avoid recursion?
-        JL_LOCK(&jitlock); // TODO: use a better lock
         if (!jl_is_compiled_codeinst(unspec)) {
             assert(jl_is_code_info(src));
             ++UnspecFPtrCount;
@@ -635,7 +629,6 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
             jl_emit_codeinsts_to_jit(&unspec, &src, 1);
             jl_ExecutionEngine->publishCIs(unspec, true);
         }
-        JL_UNLOCK(&jitlock); // Might GC
     }
     JL_GC_POP();
     jl_callptr_t null = nullptr;
