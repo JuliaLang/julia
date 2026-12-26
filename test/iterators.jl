@@ -746,6 +746,9 @@ end
     @test_throws err [x^2 for x in countfrom(1)]
     @test_throws err [x + y for x in 1:2, y in countfrom(1)]
     @test_throws err Int[x^2 for x in countfrom(1)]
+    # inference still knows the type of a comprehension if the size of the iterator is unknown
+    @test Base.infer_return_type(itr -> Int[x for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) == Vector{Int}
+    @test Base.infer_return_type(itr -> [string(x) for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) <: Vector
 end
 
 @testset "product iterator infinite loop" begin

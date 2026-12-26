@@ -695,10 +695,14 @@ _collect(::Type{T}, itr, isz::IsInfinite) where {T} = _similar_shape(itr, isz) #
 # make a collection similar to `c` and appropriate for collecting `itr`
 _similar_for(c, ::Type{T}, itr, isz, shp) where {T} = similar(c, T)
 
-_similar_shape(itr, ::SizeUnknown) = nothing
+# This is one method for both, since inference looks at no more than three methods. With a fourth
+# one, it would not know the type of a comprehension if the `IteratorSize` is not known.
+function _similar_shape(itr, isz::Union{SizeUnknown,IsInfinite})
+    isz isa IsInfinite && throw(ArgumentError("cannot collect an infinite iterator"))
+    return nothing
+end
 _similar_shape(itr, ::HasLength) = length(itr)::Integer
 _similar_shape(itr, ::HasShape) = axes(itr)
-_similar_shape(itr, ::IsInfinite) = throw(ArgumentError("cannot collect an infinite iterator"))
 
 _similar_for(c::AbstractArray, ::Type{T}, itr, ::SizeUnknown, ::Nothing) where {T} =
     similar(c, T, 0)
