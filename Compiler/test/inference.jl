@@ -7263,7 +7263,7 @@ let x = TypeVar(:x)
     @test only(Base.return_types(applytypevar62001, (TypeVar,))) == Type
     @test only(Base.return_types(applytypevar62001c, (TypeVar,))) == Core.TypeofVararg
 end
-# A pinned-TypeVar env marker (`svec(TypeVar(name, w, w), constrained)`) keeps
+# A pinned-TypeVar env marker (`svec(TypeVar(name, w, w), constrained, egal)`) keeps
 # `Const` identity only when `w` is free in `specTypes`: there the object is
 # part of the call's own types. A pinned var that is not free in `specTypes`
 # gets rewrapped and stands for a different binding per instantiation, so it is
@@ -7272,13 +7272,13 @@ pinnedtv62001(::Type{Vector{T}}) where T = T
 let m = only(methods(pinnedtv62001))
     tv = TypeVar(:tv)
     atype = Tuple{typeof(pinnedtv62001), Type{Vector{tv}}}
-    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:T, tv, tv), true)))
+    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:T, tv, tv), true, false)))
     st = only(Compiler.sptypes_from_meth_instance(mi))
     @test st.typ isa Core.Const && st.typ.val === tv
 
     S = TypeVar(:S)
     atype = UnionAll(S, Tuple{typeof(pinnedtv62001), Type{Vector{S}}})
-    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:T, S, S), true)))
+    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:T, S, S), true, false)))
     st = only(Compiler.sptypes_from_meth_instance(mi))
     @test !(st.typ isa Core.Const)
     @test st.typ == (Core.TypeEq{X} where X)
@@ -7286,12 +7286,12 @@ end
 
 # Expanding a generated function whose MethodInstance carries a pinned sparam
 # uncertainty marker must hand the generator the marker's `==`-representative,
-# not the raw `svec(tvar, constrained)` env entry.
+# not the raw `svec(tvar, constrained, egal)` env entry.
 @generated pinnedstaged62001(::Type{Val{S}}) where {S} = QuoteNode(S)
 let m = only(methods(pinnedstaged62001))
     X = Tuple{Tuple{Int}}
     atype = Tuple{typeof(pinnedstaged62001), Core.TypeEgal{Val{X}}}
-    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:S, X, X), true)))
+    mi = Compiler.specialize_method(m, atype, Core.svec(Core.svec(TypeVar(:S, X, X), true, false)))
     src = ccall(:jl_code_for_staged, Any, (Any, UInt, Ptr{Cvoid}), mi, Base.get_world_counter(), C_NULL)
     @test src isa Core.CodeInfo
     retvals = Any[v isa QuoteNode ? v.value : v for v in
@@ -9605,5 +9605,26 @@ function reassigned_load_assigned_copy(x)
 end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
+
+# A static parameter read from a `Vararg` slot is known up to egality if the tail has
+# an argument, or if no other slot can bind it. A tail that may be empty does not
+# tell that for a parameter which another slot binds up to type equality only.
+vararg_tail_only_sp(x::S...) where {S} = S
+@test Base.infer_return_type(v -> vararg_tail_only_sp(v...), (Vector{Int},)) == Core.TypeEgal{Int}
+vararg_tail_type_sp(::Type{T}, xs::Vector{T}...) where {T} = T
+@test Base.infer_return_type((r, xs) -> vararg_tail_type_sp(r[], xs...),
+    (Base.RefValue{Type{Tuple{Int}}}, Vector{Vector{Tuple{Int}}})) == Type{Tuple{Int}}
+@test Base.infer_return_type((r, x, xs) -> vararg_tail_type_sp(r[], x, xs...),
+    (Base.RefValue{Type{Tuple{Int}}}, Vector{Tuple{Int}}, Vector{Vector{Tuple{Int}}})) == Core.TypeEgal{Tuple{Int}}
+
+# `arg::Type{T}` binds `T` only up to `==` where another argument has the spelling that wins
+typearg_spelling1(::Type{T}, ::Type{Vector{T}}) where {T} = T === Int
+typearg_spelling2(::Vector{T}, ::Type{T}) where {T} = T === Int
+let W = Union{A,B} where {A<:Int,B<:Int} # W == Int, but W !== Int
+    @test typearg_spelling1(W, Vector{Int})
+    @test (r -> typearg_spelling1(r[1]::UnionAll, r[2]::DataType))(Any[W, Vector{Int}])
+    @test typearg_spelling2([1], W)
+    @test (r -> typearg_spelling2(r[1]::Vector, r[2]::UnionAll))(Any[[1], W])
+end
 
 end # module inference
