@@ -209,6 +209,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // binding (see `jl_varbinding_t.lb_spell`)
     int intersection;         // true iff subtype is being called from intersection
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
+    int in_bound;             // when intersecting the bound of a variable
     int ignore_lb_required;   // true while checking a variable's declared bound
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
                               // UnionAll var can only alias one already in `vars`;
@@ -3656,6 +3657,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->value_descent = 0;
     e->intersection = 0;
     e->triangular = 0;
+    e->in_bound = 0;
     e->ignore_lb_required = 0;
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
@@ -4447,10 +4449,12 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
         }
     }
     jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
-    int savedepth = e->invdepth;
+    int savedepth = e->invdepth, save_in_bound = e->in_bound;
     e->invdepth = depth;
+    e->in_bound = 1;
     jl_value_t *res = intersect_all(x, y, e, 0);
     e->invdepth = savedepth;
+    e->in_bound = save_in_bound;
     pop_unionstate(&e->Runions, &oldRunions);
     if (bbprev) e->vars->prev = bbprev;
     if (vars) e->vars = vars;
@@ -5940,6 +5944,17 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     }
     restore_env(e, &se, 1);
     free_env(&se);
+    if (ii != NULL && e->Loffset == 0 && !e->in_bound && !jl_has_free_typevars(ii)) {
+        // `x` and `y` can be equal, so if one of them has no free variables, the intersection can
+        // only be that type. Keep an `ii` with free variables: this could be the only invariant
+        // occurrence of one of them, without which the diagonal rule could apply to it. The bound of
+        // a variable can be narrower than it should be after an earlier intersection. Then `x` or `y`
+        // isn't the only type that is possible.
+        if (!jl_has_free_typevars(x))
+            ii = x;
+        else if (!jl_has_free_typevars(y))
+            ii = y;
+    }
     JL_GC_POP();
     return ii;
 }
