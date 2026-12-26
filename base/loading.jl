@@ -2997,8 +2997,15 @@ function _dependency_srctext(dep::Tuple{Module,String,UInt64,UInt32,Float64})
     text = get(_include_srctexts, (path, fsize, hash), nothing)
     text === nothing || return text
     # Entries not recorded by `_read_include`, such as those of the Compiler stub image
-    isfile(path) || return nothing
-    text = read(path, String)
+    text = try
+        isfile(path) || return nothing
+        read(path, String)
+    catch ex
+        # `isfile` throws an `IOError` if `path` cannot be examined, and may return `true` for a
+        # file that cannot be read
+        ex isa Union{SystemError,IOError} || rethrow()
+        return nothing
+    end
     return sizeof(text) == fsize && _crc32c(text) == hash ? text : nothing
 end
 

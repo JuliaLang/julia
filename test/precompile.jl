@@ -5505,6 +5505,35 @@ precompile_test_harness("source text of files edited during precompilation") do 
     @test inc.hash == Base._crc32c(text)
 end
 
+# A dependency that cannot be read when the cache is written loses its source text, but the cache
+# is still usable. `_include_dependency` records a dependency without keeping its text.
+if !Sys.iswindows() && Libc.geteuid() != 0 # `chmod` does not block reads on Windows or by root
+    precompile_test_harness("source text of files that become unreadable during precompilation") do dir
+        @testset "unreadable $what" for (what, Pkg, target) in (("file", :SrctextUnreadableFile7c1e, "dep.jl"),
+                                                               ("directory", :SrctextUnreadableDir7c1e, "."))
+            depdir = mkdir(joinpath(dir, "$(Pkg)_deps"))
+            dep = joinpath(depdir, "dep.jl")
+            write(dep, "f() = 1\n")
+            locked = normpath(joinpath(depdir, target))
+            pkgfile = joinpath(dir, "$Pkg.jl")
+            write(pkgfile,
+                  """
+                  module $Pkg
+                      Base._include_dependency(@__MODULE__, $(repr(dep)))
+                      chmod($(repr(locked)), 0o000)
+                  end
+                  """)
+            try
+                cachefile, _ = @test_warn "could not cache source text for \"$dep\"" Base.compilecache(Base.PkgId(string(Pkg)))
+                @test Base.read_dependency_src(cachefile, pkgfile) == read(pkgfile, String)
+                @test_throws "is not stored in the source-text cache" Base.read_dependency_src(cachefile, dep)
+            finally
+                chmod(locked, 0o700)
+            end
+        end
+    end
+end
+
 # `include(mapexpr, …)` records its non-identity `mapexpr` into a per-root-module side-table
 # (`Base.include_mapexprs`) that is serialized into the package image, so the exact transform
 # used at precompile time is recoverable after load (used by revision tools such as Revise).
