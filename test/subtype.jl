@@ -3089,12 +3089,11 @@ end
 @test typeintersect(Tuple{Union{Type{Int64}, Ref{Int64}}, Ref{Int64}},
                     Tuple{S, S} where S) === Tuple{S, S} where S<:Ref{Int64}
 # the diagonal `T` can be `UnionAll` (both slots have `UnionAll`-tagged members
-# under `==`-class semantics), so the `Type{Int64}` component contributes too and
-# the result widens accordingly
+# under `==`-class semantics), so the `Type{Int64}` component contributes too
 @test typeintersect(Tuple{Union{Type{Val},Type{Int64}}, Type{Vector}},
-                    Tuple{T, T} where T<:Union{UnionAll,Type{<:Number}}) === Tuple{UnionAll, Type{Vector}}
+                    Tuple{T, T} where T<:Union{UnionAll,Type{<:Number}}) == Tuple{Union{Type{Val},Type{Int64}}, Type{Vector}}
 @test typeintersect(Tuple{Union{Type{Val}, Type{Int8}}, Union{Type{Val}, Type{Int64}}},
-                    NTuple{2,<:Union{Type{<:Val}, DataType}}) == (Tuple{S, S} where S <: Union{Type{Val}, DataType})
+                    NTuple{2,<:Union{Type{<:Val}, DataType}}) == Tuple{Union{Type{Val}, Type{Int8}}, Union{Type{Val}, Type{Int64}}}
 @test typeintersect(Tuple{Union{Type{Val}, Type{Int64}}, DataType},
                     Tuple{S, S} where S) === Tuple{Type{Int64}, DataType}
 # `T` is `DataType`, although that is not within its bound
@@ -3108,6 +3107,30 @@ let f(x::T, y::T) where {T<:Type{<:Real}} = T === DataType,
     # here, it is within the bound
     @test Base.infer_return_type(r -> h(r[]), (Base.RefValue{Any},)) <: Type{<:Type{<:Real}}
     @test Base.infer_return_type(r -> k(r[]), (Base.RefValue{Any},)) <: Type{<:Type}
+end
+# `S` can be the kind of both arguments, although the kind of `Type{<:Signed}` is
+# not fixed, and that of `Type{Int8}` is not within the bound `Type{<:Real}`
+let D = Tuple{S, S} where S
+    for A in (Tuple{Type{<:Signed}, Type{String}}, Tuple{Type{<:Signed}, DataType},
+              Tuple{Type{Union{Int,T}} where T<:Real, Type{String}})
+        @test typeintersect(A, D) == typeintersect(D, A) == A
+    end
+    @test typeintersect(Tuple{Union{Int,Type{<:Signed}}, Type{String}}, D) == Tuple{Type{<:Signed}, Type{String}}
+    @test typeintersect(Tuple{Type, Type{Int8}}, Tuple{Vararg{Union{S, Int}}} where S) == Tuple{DataType, Type{Int8}}
+    for B in (D, Tuple{S, S} where S>:DataType, Tuple{S, S} where S>:Type{Int})
+        @test typeintersect(Tuple{Type{<:Signed}, Real}, B) === Union{}
+    end
+    @test typeintersect(Tuple{Type{Int8}, Type{String}, Vector{<:Type{Int8}}}, Tuple{S, S, Vector{R}} where {R, S<:R}) === Union{}
+    A = Tuple{Type{Int8}, Type{Int}}
+    @test typeintersect(A, Tuple{S, S} where S<:Type{<:Real}) == A
+    # `S` can also be `Type{Int}`, if another variable is bounded by it
+    for X in (Type{Int}, DataType), B in (Tuple{S, S, Vector{<:S}} where S, Tuple{S, S, Vector{R}} where {S<:DataType, R>:S})
+        @test Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Vector{Type{Int}}} <: typeintersect(Tuple{Type{<:Signed}, X, Any}, B)
+    end
+    # but not if it is `Type{Union{}}`, which is `==` to its kind
+    @test typeintersect(Tuple{Type, Type{Union{}}, Any}, Tuple{S, S, Vector{<:S}} where S) == Tuple{Type{Union{}}, Type{Union{}}, Vector{<:Type{Union{}}}}
+    # the lower bound of `S` isn't within `Type`
+    @test 1 isa fieldtype(typeintersect(Tuple{Type{<:Signed}, Any}, Tuple{S, Union{S,Int}} where S>:Int), 2)
 end
 
 let
