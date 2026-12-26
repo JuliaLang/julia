@@ -3930,3 +3930,11 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# a `Vararg` can have an argument for each component of a union, unless its length is limited
+let V(T) = Tuple{Vararg{T}}, IS = Union{Int,String}, IN = Union{Int,Nothing}, SN = Union{String,Nothing}, ISN = Union{IS,Nothing}
+    @test !(V(ISN) <: Union{V(IS),V(IN),V(SN)})
+    @test !((Tuple{Vararg{ISN,N}} where N) <: Union{V(IS),V(IN),V(SN)})
+    @test !(Tuple{ISN,ISN,Vararg{ISN}} <: Union{Tuple{IS,IS,Vararg{IS}},Tuple{IN,IN,Vararg{IN}},Tuple{SN,SN,Vararg{SN}}})
+    @test Tuple{Val{2},Ref{Union{V(IS),V(IN),V(SN)}}} <: Tuple{Val{N},Ref{>:Tuple{Vararg{ISN,N}}}} where N
+end
