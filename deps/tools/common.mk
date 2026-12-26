@@ -263,7 +263,7 @@ else ifneq (,$$(findstring CYGWIN,$$(BUILD_OS)))
 else ifdef JULIA_VAGRANT_BUILD
 	cp -R $$(BUILDDIR)/$2 $3/$1
 else
-	ln -sf $$(abspath $$(BUILDDIR)/$2) $3/$1
+	ln -sfn $$(call rel_path,$$(dir $3/$1),$$(abspath $$(BUILDDIR)/$2)) $3/$1
 endif
 	echo '$$(UNINSTALL_$(strip $1))' > $$@
 endef
