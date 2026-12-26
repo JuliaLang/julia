@@ -747,6 +747,26 @@ if !is_debug_build && opt_level >= 2 && !coverage
     @test !occursin("phi", get_llvm(count_units, Tuple{UnitCounter,Int}, false))
 end
 
+# LLVM knows that a store to a field leaves the other fields of the object alone. Otherwise, the loop would remain.
+mutable struct UnitCounter2; s::String; n::Int; last::Tuple{String,Int}; end
+count_units2(cs, s, k) = (c = cs[1]; for i in 1:k; c.n += ncodeunits(c.s); c.last = (s, i); end)
+if !is_debug_build && opt_level >= 2 && !coverage
+    @test !occursin("phi", get_llvm(count_units2, Tuple{Vector{UnitCounter2},String,Int}, false))
+end
+
+# Values that go from a field of one object to a field of another one, over a copy on the stack
+mutable struct FieldsA; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+mutable struct FieldsB; k::Int; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+function swap_fields!(a, b)
+    x, y, z = b.x, b.y, b.z
+    b.x, b.y, b.z = a.x, a.y, a.z
+    a.x, a.y, a.z = x, y, z
+    return a.x, a.y, a.z, b.x, b.y, b.z
+end
+let v = ((1, 2, 3, 4), ("a", 5), (6, "b", 7, 8)), w = ((9, 10, 11, 12), ("c", 13), (14, "d", 15, 16))
+    @test swap_fields!(FieldsA(v...), FieldsB(0, w...)) === (w..., v...)
+end
+
 # test sret pointing into a struct containing a tracked pointer
 # reduced from TerminalLoggers/ProgressLogging
 const _PROGRESS_LOGGING_UUID_NS_test = Base.UUID("1e962757-ea70-431a-b9f6-aadf988dcb7f")

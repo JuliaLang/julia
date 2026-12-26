@@ -407,6 +407,7 @@ struct jl_tbaacache_t {
     MDNode *tbaa_memoryown = nullptr;            // The owner in a foreign jl_genericmemory_t
     MDNode *tbaa_const = nullptr;        // Memory that is immutable by the time this compile unit can access it
     MDNode *tbaa_coverage = nullptr;     // Coverage and malloc-log counters; disjoint from all user-visible memory
+    DenseMap<jl_datatype_t*, MDNode*> mutable_types; // see `mutable_field`
     bool initialized = false;
 
     jl_tbaacache_t() = default;
@@ -451,6 +452,23 @@ struct jl_tbaacache_t {
         tbaa_memoryown = tbaa_make_child(mbuilder, "jtbaa_memoryown", tbaa_memory_scalar).first;
         tbaa_const = tbaa_make_child(mbuilder, "jtbaa_const", nullptr, true).first;
         tbaa_coverage = tbaa_make_child(mbuilder, "jtbaa_coverage").first;
+    }
+
+    // The tag for a field of a mutable object, described by its type and offset. LLVM concludes that the field can
+    // only overlap with accesses that have the same tag, or `tbaa_field` or one of its parents. So this tag is only
+    // for the memory of the object: a copy can be written from one field, and stored to another one.
+    MDNode *mutable_field(MDBuilder &mbuilder, jl_datatype_t *dt, size_t idx) {
+        MDNode *field = cast<MDNode>(tbaa_field->getOperand(1));
+        MDNode *&type = mutable_types[dt];
+        if (!type) {
+            // If only a `UnionAll` is known, `dt` is its body. It has the same name and offsets, so this is the same node.
+            SmallVector<std::pair<MDNode*, uint64_t>, 8> fields;
+            for (size_t i = 0; i < jl_datatype_nfields(dt); i++)
+                if (jl_field_size(dt, i) > 0)
+                    fields.push_back({field, jl_field_offset(dt, i)});
+            type = mbuilder.createTBAAStructTypeNode(jl_symbol_name(dt->name->name), fields);
+        }
+        return mbuilder.createTBAAStructTagNode(type, field, jl_field_offset(dt, idx));
     }
 };
 }  // anonymous namespace
@@ -1872,7 +1890,9 @@ static void union_alloca_type(jl_uniontype_t *ut,
 //  - *how* it is stored: which kind of slot it is, emitted as a struct-path '!tbaa'
 //    access tag from the jl_tbaacache_t tree. This describes the containing object,
 //    not the field's own type: a `memcpy` has one tag for both of its operands, so a
-//    tag that varied with the data could not survive a copy.
+//    tag that varied with the data could not survive a copy. For a field of a mutable
+//    object, the tag also describes which field it is (see `mutable_field`), so it
+//    must not be used for a copy.
 namespace {
 struct jl_aliasinfo_t {
     // The set of memory regions an access may touch: each region in the set is one
@@ -2515,12 +2535,21 @@ static jl_aliasinfo_t union_slot_aliasinfo(jl_codectx_t &ctx, jl_value_t *typ)
     return ctx.alias().immut;
 }
 
+// Whether `ai` has the tag of a field of a mutable object, see `jl_tbaacache_t::mutable_field`
+static bool is_mutable_field(const jl_aliasinfo_t &ai)
+{
+    return ai.tbaa && ai.tbaa->getOperand(0) != ai.tbaa->getOperand(1);
+}
+
 // Alias info for a private, write-once copy of the data `src_ai` describes: the same
 // access tag, re-homed in `immutdata`.
 static jl_aliasinfo_t private_copy_aliasinfo(jl_codectx_t &ctx, const jl_aliasinfo_t &src_ai, jl_value_t *typ)
 {
     // Fall back to the type when there is no tag to inherit (a register aggregate) or
     // it is `jtbaa_const`, which would claim the stores filling this copy cannot exist.
+    // The tag of a field is only for the field itself, see `jl_tbaacache_t::mutable_field`.
+    if (is_mutable_field(src_ai))
+        return ctx.alias().immut;
     return (src_ai && !src_ai.isConstant() ? src_ai : best_aliasinfo(ctx, typ))
         .withRegion(ctx, jl_aliasinfo_t::Region::immutdata);
 }
