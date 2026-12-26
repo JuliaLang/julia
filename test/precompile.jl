@@ -5742,6 +5742,7 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
               struct S{T} <: A{Vector{T}} end
               const V{T} = S{Vector{T}}
               const P0 = S{Tuple{Int}}
+              const P1 = S{Tuple{Char}}
           end
           """)
     write(joinpath(dir, "UnsetSuperUser.jl"),
@@ -5759,6 +5760,11 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @test !isdefined(T, :super)
     # a raw read of the unset slot is not folded to a throw
     @test invokelatest(() -> Base.infer_return_type(() -> getfield(UnsetSuperDep.P0, :super))) !== Union{}
+    # nor is it moved out of a loop, in front of the call that fills the slot
+    last_supertype(t::DataType, n) = (s = nothing; for _ in 1:n; s = supertype(t); end; s)
+    P1 = invokelatest(() -> UnsetSuperDep.P1)
+    @test !isdefined(P1, :super)
+    @test invokelatest(last_supertype, P1, 1) === supertype(P1)
     @eval using UnsetSuperUser
     invokelatest() do
         @test UnsetSuperUser.P[2] === T

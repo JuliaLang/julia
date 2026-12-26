@@ -3552,12 +3552,12 @@ static bool isLoadFromConstGV(LoadInst *LI)
 }
 
 
-static jl_aliasinfo_t best_field_aliasinfo(jl_codectx_t &ctx, const jl_cgval_t &strct, jl_datatype_t *jt, unsigned idx, size_t byte_offset)
+static jl_aliasinfo_t best_field_aliasinfo(jl_codectx_t &ctx, const jl_cgval_t &strct, jl_datatype_t *jt, unsigned idx)
 {
     jl_aliasinfo_t ai = strct.aliasinfo;
-    if (ai.tbaa == ctx.tbaa().tbaa_datatype)
-        if (byte_offset != offsetof(jl_datatype_t, types))
-            return ctx.alias().constant;
+    // The runtime can still set `super`, `types`, `layout` and `flags` when the type is already visible to code.
+    if (ai.tbaa == ctx.tbaa().tbaa_datatype && jl_field_isconst(jt, idx))
+        return ctx.alias().constant;
     if (ai.tbaa == ctx.tbaa().tbaa_memory && jl_is_genericmemory_type(jt)) {
         if (idx == 0)
             return ctx.alias().memorylen;
@@ -3620,7 +3620,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
     size_t byte_offset = jl_field_offset(jt, idx);
     if (!strct.inline_roots.empty()) {
         assert(!isatomic && !needlock);
-        auto ai = best_field_aliasinfo(ctx, strct, jt, idx, byte_offset);
+        auto ai = best_field_aliasinfo(ctx, strct, jt, idx);
         auto offsets = split_value_field(jt, idx);
         bool hasptr = offsets.second >= 0;
         assert(hasptr == jl_field_isptr(jt, idx) || jl_type_hasptr(jfty));
@@ -3660,7 +3660,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             Value *ptr = emit_genericmemoryptr(ctx, boxed(ctx, strct), jt->layout, 0);
             return mark_julia_type(ctx, ptr, false, jfty);
         }
-        auto ai = best_field_aliasinfo(ctx, strct, jt, idx, byte_offset);
+        auto ai = best_field_aliasinfo(ctx, strct, jt, idx);
         Value *staddr = data_pointer(ctx, strct);
         Value *addr = (byte_offset == 0 ? staddr : emit_ptrgep(ctx, staddr, byte_offset));
         if (addr != staddr)
@@ -4627,7 +4627,7 @@ static jl_cgval_t emit_setfield(jl_codectx_t &ctx,
     ++EmittedSetfield;
     assert(strct.ispointer());
     size_t byte_offset = jl_field_offset(sty, idx0);
-    auto ai = best_field_aliasinfo(ctx, strct, sty, idx0, byte_offset);
+    auto ai = best_field_aliasinfo(ctx, strct, sty, idx0);
     Value *addr = data_pointer(ctx, strct);
     if (byte_offset > 0) {
         addr = emit_ptrgep(ctx, addr, byte_offset);

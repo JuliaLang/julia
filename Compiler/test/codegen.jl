@@ -1330,6 +1330,16 @@ let io = IOBuffer()
     @test !occursin("jtbaa_unionselbyte", str)
 end
 
+# The runtime computes the field types and the layout of a type with free type variables when
+# they are first needed, so a load of them isn't constant
+struct LazyTypeFields{T,N}; x::NTuple{N,Int}; y::Vector{T}; end
+function lazy_type_fields(T::DataType)
+    before = isdefined(T, :types), getfield(T, :layout) === C_NULL
+    fieldoffset(T, 1)
+    return before, (isdefined(T, :types), getfield(T, :layout) === C_NULL)
+end
+@test lazy_type_fields(Core.apply_type(LazyTypeFields, TypeVar(:T), 2)) === ((false, true), (true, false))
+
 # JIT-compiled code refers to the installed Base sources in its debug info,
 # while relative file names of user code are left alone
 let ir = replace(sprint(io -> code_llvm(io, sum, Tuple{Vector{Int}}, dump_module=true, raw=true)), "\\5C" => "\\")

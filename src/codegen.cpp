@@ -6032,7 +6032,7 @@ isdefined_unknown_idx:
                 fldv = obj.inline_roots.get(ctx, offsets.second);
             }
             else if (obj.ispointer()) {
-                auto ai = best_field_aliasinfo(ctx, obj, stt, fieldidx, offs);
+                auto ai = best_field_aliasinfo(ctx, obj, stt, fieldidx);
                 if (!jl_field_isptr(stt, fieldidx))
                     offs += ((jl_datatype_t*)jl_field_type(stt, fieldidx))->layout->first_ptr;
                 Value *ptr = data_pointer(ctx, obj);
