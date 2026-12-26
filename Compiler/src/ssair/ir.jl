@@ -1668,10 +1668,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 compact.ir.cfg.blocks[active_bb], idx) && argextype(values[1], compact) === inst[:type]
             # There's only one predecessor left - just replace it
             v = values[1]
-            @assert !isa(v, NewSSAValue)
-            if isa(v, SSAValue)
-                used_ssas[v.id] -= 1
-            end
+            kill_current_use!(compact, v)
             ssa_rename[idx] = v
         else
             result[result_idx][:stmt] = PhiNode(edges, values)
