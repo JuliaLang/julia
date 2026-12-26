@@ -1653,7 +1653,7 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
-    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type))
         jl_safe_printf("ERROR: target does not support generation of %s files\n",
                        asm_ ? "assembly" : "object");
     emitter.run(M);
