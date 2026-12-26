@@ -29,6 +29,7 @@ JuliaPassContext::JuliaPassContext()
         pgcstack_getter(nullptr), adoptthread_func(nullptr), gcroot_flush_func(nullptr),
         gc_preserve_begin_func(nullptr), gc_preserve_end_func(nullptr),
         pointer_from_objref_func(nullptr), pointer_to_objref_func(nullptr),
+        narrowed_objref_func(nullptr),
         gc_loaded_func(nullptr), alloc_obj_func(nullptr),
         alloc_memory_func(nullptr),
         typeof_func(nullptr), blackbox_func(nullptr), object_write_barrier_func(nullptr),
@@ -56,6 +57,7 @@ void JuliaPassContext::initFunctions(Module &M)
     gc_preserve_end_func = M.getFunction("llvm.julia.gc_preserve_end");
     pointer_from_objref_func = M.getFunction("julia.pointer_from_objref");
     pointer_to_objref_func = M.getFunction("julia.pointer_to_objref");
+    narrowed_objref_func = M.getFunction("julia.narrowed_objref");
     gc_loaded_func = M.getFunction("julia.gc_loaded");
     typeof_func = M.getFunction("julia.typeof");
     blackbox_func = M.getFunction("julia.blackbox");

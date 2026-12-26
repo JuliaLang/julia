@@ -1312,8 +1312,14 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     if (t2 == jl_bottom_type)
         return x;
     if (t1 != t2) {
-        x = mark_julia_type(ctx, boxed(ctx, x), true, rt_hint);
-        y = mark_julia_type(ctx, boxed(ctx, y), true, rt_hint);
+        auto narrow = [&] (const jl_cgval_t &v) JL_CANSAFEPOINT {
+            Value *box = boxed(ctx, v);
+            if (!jl_subtype(v.typ, rt_hint)) // only known to be a rt_hint if it is selected
+                box = emit_narrowed_objref(ctx, box, rt_hint);
+            return mark_julia_type(ctx, box, true, rt_hint);
+        };
+        x = narrow(x);
+        y = narrow(y);
         t1 = x.typ;
         t2 = y.typ;
         if (t1 == jl_bottom_type)

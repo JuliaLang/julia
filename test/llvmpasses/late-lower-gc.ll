@@ -578,6 +578,29 @@ top:
   ret ptr addrspace(10) %aboxed
 }
 
+; `julia.narrowed_objref` is replaced by its argument before the roots are placed, so that the
+; object needs only one
+define void @narrowed_objref(i64 %a) {
+top:
+; CHECK-LABEL: @narrowed_objref
+; CHECK: call ptr @julia.new_gc_frame(i32 1)
+; CHECK: call void @boxed_simple(ptr addrspace(10) %aboxed, ptr addrspace(10) %aboxed)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %aboxed = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+  %typed = call ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %aboxed, ptr addrspace(10) null)
+  call void @boxed_simple(ptr addrspace(10) %aboxed, ptr addrspace(10) %typed)
+  ret void
+}
+
+define ptr addrspace(10) @narrowed_objref_no_pgcstack(ptr addrspace(10) %obj) {
+; CHECK-LABEL: @narrowed_objref_no_pgcstack
+; CHECK-NEXT: ret ptr addrspace(10) %obj
+  %typed = call ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10) %obj, ptr addrspace(10) null)
+  ret ptr addrspace(10) %typed
+}
+
+declare ptr addrspace(10) @julia.narrowed_objref(ptr addrspace(10), ptr addrspace(10))
+
 ; An object used only by an identity comparison must stay rooted across the
 ; safepoint, or its address can be reused by the next allocation (#65412).
 define i1 @root_icmp_use(i64 %a) {

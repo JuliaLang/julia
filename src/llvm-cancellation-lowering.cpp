@@ -579,14 +579,17 @@ bool CancellationLowering::runOnFunction(Function &F) {
                     if (Callee && (Callee->getName() == jl_setjmp_name ||
                                    Callee->getName() == "julia.safepoint"))
                         continue;
-                    // Known-safe julia runtime intrinsics: pure address
-                    // computations that neither observe nor publish state a
-                    // reset could tear. These commonly appear as ccall
-                    // argument-conversion glue (unsafe_convert of a mutable
-                    // object), and must not invalidate a reset region
-                    // published across an adjacent reset-safe foreign call.
+                    // Known-safe julia runtime intrinsics: they neither observe
+                    // nor publish state a reset could tear. The address
+                    // conversions commonly appear as ccall argument-conversion
+                    // glue (unsafe_convert of a mutable object), and
+                    // `julia.narrowed_objref` where a type check narrows the
+                    // type of an object. They must not invalidate a reset
+                    // region published across an adjacent reset-safe foreign
+                    // call.
                     if (Callee && (Callee == pointer_from_objref_func ||
-                                   Callee == pointer_to_objref_func || Callee == gc_loaded_func))
+                                   Callee == pointer_to_objref_func ||
+                                   Callee == narrowed_objref_func || Callee == gc_loaded_func))
                         continue;
                     // Allocations and write barriers are safe to span:
                     // FinalLowerGC (stock and MMTk) lowers annotated sites
