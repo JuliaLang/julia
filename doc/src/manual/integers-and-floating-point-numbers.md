@@ -30,7 +30,7 @@ The following are Julia's primitive numeric types:
 | [`UInt64`](@ref)  |         | 64             | 0              | 2^64 - 1      |
 | [`Int128`](@ref)  | ✓       | 128            | -2^127         | 2^127 - 1     |
 | [`UInt128`](@ref) |         | 128            | 0              | 2^128 - 1     |
-| [`Bool`](@ref)    | N/A     | 8              | `false` (0)    | `true` (1)    |
+| [`Bool`](@ref)    | N/A     | 1              | `false` (0)    | `true` (1)    |
 
   * **Floating-point types:**
 
