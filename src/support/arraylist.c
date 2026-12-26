@@ -63,16 +63,12 @@ void arraylist_grow(arraylist_t *a, size_t n)
 
 void arraylist_push(arraylist_t *a, void *elt)
 {
-    arraylist_grow(a, 1);
-    a->items[a->len - 1] = elt;
+    arraylist_push_inline(a, elt);
 }
 
 void *arraylist_pop(arraylist_t *a)
 {
-    if (a->len == 0) return NULL;
-    void *p = a->items[--a->len];
-    a->items[a->len] = NULL;
-    return p;
+    return arraylist_pop_inline(a);
 }
 
 // small arraylist
