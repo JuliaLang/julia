@@ -3930,3 +3930,30 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# A type with `where` in an invariant parameter can be equal to one without it
+abstract type XInvariantWhere{N,T} end # with a different `N`, one isn't replaced by an equal one
+for (N, S) in enumerate((Tuple{Union{Vector{X},X},X} where X, Tuple{X,X} where X>:Real))
+    c = Tuple{Vector{Any}, Vector{Any}, XInvariantWhere{N,S}}
+    A = Tuple{Vector, Vector, XInvariantWhere{N,S}}
+    B = Tuple{Vector{T}, Vector{U}, XInvariantWhere{N,Tuple{U,T}}} where {T, U<:T}
+    @test c <: typeintersect(A, B)
+    @test c <: typeintersect(B, A)
+end
+let S = XInvariantWhere{3,Tuple{X,X,X} where X>:Real}
+    B = Tuple{Vector{T}, XInvariantWhere{3,Tuple{Union{Int,T},Union{Vector{T},T},T}}} where T
+    @test Tuple{Vector{Any}, S} <: typeintersect(Tuple{Vector, S}, B)
+end
+# but not if `X` is diagonal
+@test typeintersect(Tuple{Vector, Ref{Tuple{X,Union{Int,X}} where X<:AbstractString}}, Tuple{Vector{T}, Ref{Tuple{T,Union{Int,T}}}} where T) === Union{}
+# If there is no element, `T` can be anything
+let c = Tuple{Vector{Int}, Vector{Tuple{}}},
+    A = Tuple{Vector, Vector{NTuple{N,X} where X>:Real}} where N, B = Tuple{Vector{T}, Vector{NTuple{N,T}}} where {N,T}
+    @test c <: typeintersect(A, B)
+    @test c <: typeintersect(B, A)
+end
+let A = Tuple{Vector, Vararg{XInvariantWhere{4,Tuple{X,X} where X>:Real}}},
+    B = Tuple{Vector{T}, Vararg{XInvariantWhere{4,Tuple{T,T}}}} where T
+    @test Tuple{Vector{Int}} <: typeintersect(A, B)
+    @test Tuple{Vector{Int}} <: typeintersect(B, A)
+end
