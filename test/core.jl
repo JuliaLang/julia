@@ -7082,6 +7082,10 @@ let
         @test m == a
         @test m isa Memory{Int}
     end
+    # The data pointer of an empty `Memory` can be null
+    m = unsafe_wrap(Memory{Int}, Ptr{Int}(C_NULL), 0)
+    @test (m -> pointer(m) == C_NULL)(m)
+    @test (m -> pointer(memoryref(m)) == C_NULL)(m)
 end
 
 # copyto!
