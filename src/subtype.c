@@ -1964,6 +1964,22 @@ static int may_capture_free_var(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_N
     return !e->closed_inputs && jl_has_typevar(t, v);
 }
 
+// Replace `var` in the bound `t` by `*val`. If that makes an invalid type, `*val` becomes a new variable.
+static jl_value_t *substitute_bound(jl_value_t *t, jl_tvar_t *var, jl_value_t **val JL_REQUIRE_ROOTED_SLOT,
+                                    jl_varbinding_t *outermost) JL_CANSAFEPOINT
+{
+    jl_value_t *res = NULL;
+    JL_TRY {
+        res = jl_substitute_var(t, var, *val);
+    }
+    JL_CATCH {
+        *val = (jl_value_t*)jl_new_typevar(var->name, *val, *val);
+        push_innervar(outermost, *val);
+        res = jl_substitute_var(t, var, *val);
+    }
+    return res;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
@@ -2096,9 +2112,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                     push_innervar(outermost, new_tvar);
             }
             if (ub_has_var)
-                btemp->ub = jl_substitute_var(btemp->ub, old_tvar, (jl_value_t*)new_tvar);
+                btemp->ub = substitute_bound(btemp->ub, old_tvar, &new_tvar, outermost);
             if (lb_has_var)
-                btemp->lb = jl_substitute_var(btemp->lb, old_tvar, (jl_value_t*)new_tvar);
+                btemp->lb = substitute_bound(btemp->lb, old_tvar, &new_tvar, outermost);
         }
 
         if (new_tvar && btemp->innervars != NULL) {
@@ -2111,12 +2127,12 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                 JL_GC_PUSH2(&lb, &ub);
                 if (jl_has_typevar(ivar->lb, old_tvar)) {
                     lb = ivar->lb;
-                    lb = jl_substitute_var(lb, old_tvar, (jl_value_t*)new_tvar);
+                    lb = substitute_bound(lb, old_tvar, &new_tvar, outermost);
                     jl_gc_write((jl_value_t*)ivar, ivar->lb, jl_value_t, lb);
                 }
                 if (jl_has_typevar(ivar->ub, old_tvar)) {
                     ub = ivar->ub;
-                    ub = jl_substitute_var(ub, old_tvar, (jl_value_t*)new_tvar);
+                    ub = substitute_bound(ub, old_tvar, &new_tvar, outermost);
                     jl_gc_write((jl_value_t*)ivar, ivar->ub, jl_value_t, ub);
                 }
                 JL_GC_POP();
