@@ -125,8 +125,13 @@ RefArray(x::AbstractArray{T}, i::Integer, roots::Any) where {T} = RefArray{T,typ
 RefArray(x::AbstractArray{T}, i::Integer, roots::Nothing=nothing) where {T} = RefArray{T,typeof(x),Nothing}(x, Int(i), nothing)
 convert(::Type{Ref{T}}, x::AbstractArray{T}) where {T} = RefArray(x, 1)
 
+# `AtomicMemory` stores a `Union` as a reference, even if `T` is `allocatedinline`
+_is_atomicmemory(x::AtomicMemory) = true
+_is_atomicmemory(x::DenseArray) = false
+_is_atomicmemory(x::AbstractArray) = (p = parent(x); p !== x && _is_atomicmemory(p))
+
 function unsafe_convert(P::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefArray{T})::P where T
-    if allocatedinline(T)
+    if allocatedinline(T) && !(T isa Union && _is_atomicmemory(b.x))
         p = pointer(b.x, b.i)
     elseif isconcretetype(T) && ismutabletype(T)
         p = pointer_from_objref(b.x[b.i])

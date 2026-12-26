@@ -1417,6 +1417,15 @@ test_memory_unset_multiptr(ThreeInlinePtr, AtomicMemory{ThreeInlinePtr}, Val(:un
     @test_throws CanonicalIndexError read!(IOBuffer(data), mem)
 end
 
+@testset "Ref to a Union in AtomicMemory" begin
+    U = Union{Nothing,Int}
+    mem = AtomicMemory{U}(undef, 2)
+    @atomic mem[2] = 20
+    for r in (Ref(mem, 2), Ref(view(mem, 2:2), 1))
+        @test GC.@preserve r unsafe_load(Ptr{Int}(Base.unsafe_convert(Ptr{U}, r))) == 20
+    end
+end
+
 # Test the public atomic unsetindex! overloads for memory references and memory.
 @testset "unsetindex_atomic!" begin
     for (T, value) in Any[(Any, "value"), (Float32, 1.0f0)]
