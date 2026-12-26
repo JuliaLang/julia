@@ -1197,3 +1197,26 @@ let code = """
     # JULIA_COPY_STACKS is broken on Windows (#35147)
     @test read(cmd, String) == "75025" skip=Sys.iswindows()
 end
+
+# The code of a top-level block is unregistered from the JIT before it runs, which may be before
+# another thread gets to the second of the two requests to publish it.
+@testset "top-level code compiled while other threads use the JIT" begin
+    script = """
+        struct Tag{N} end
+        f(::Tag{N}, x) where {N} = x + N
+        const counter = Threads.Atomic{Int}(0)
+        Threads.@threads :static for t in 1:6
+            for _ in 1:150
+                n = Threads.atomic_add!(counter, 1)
+                if isodd(t)
+                    Core.eval(Main, :(let s = 0; for i in 1:\$n; s += i; end; s; end))
+                else
+                    Base.invokelatest(f, Tag{n}(), n)
+                end
+            end
+        end
+        """
+    cmd = addenv(`$(Base.julia_cmd()) --compile=yes --depwarn=error --startup-file=no -t6 -e $script`,
+                 "JULIA_OBJCACHE" => "0")
+    @test success(pipeline(cmd; stdout, stderr))
+end
