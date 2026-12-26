@@ -40,7 +40,11 @@ function Base.showerror(io::IO, exc::LoweringError)
                 print(io, "$msg\n    ")
             end
             print(io, "Expression: ")
-            show(io, MIME"text/x.sexpression"(), prov_end(st))
+            # For an interpolated Expr, `prov_end(st)` is not a part of it
+            while st.source isa SyntaxTree && head(st.source) !== :interpolated
+                st = st.source::SyntaxTree
+            end
+            show(io, MIME"text/x.sexpression"(), st)
         else
             highlight(io, src; note=msg)
         end

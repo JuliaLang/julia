@@ -242,6 +242,15 @@ end
             ]
         ]
         @test let lnn = st_shortfunc_2[1][1].source; lnn isa LineNumberNode && lnn.line === 22; end
+
+        # LineNumberNodes in quoted code don't apply to the code after it
+        for quoted in (Expr(:quote, Expr(:block, LineNumberNode(22), :x)),
+                       QuoteNode(Expr(:block, LineNumberNode(22), :x)),
+                       QuoteNode(Expr(:call, :x)))
+            st_quoted = JuliaLowering.expr_to_est(
+                Expr(:block, LineNumberNode(11), Expr(:call, :f, quoted, :y)))
+            @test st_quoted[1][3].source === LineNumberNode(11)
+        end
     end
 
     @testset "linenodes equal (modules and functions have extra)" begin
