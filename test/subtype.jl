@@ -3344,6 +3344,22 @@ let
     @test C <: B
     @test X <: Y
 end
+# The bounds of inner variables can lead back to each other, also through the value of another variable.
+# `W` is in both types, and `N` isn't.
+for (X, Y, W, N) in (
+    (Tuple{Ref{A}, Type{Type{B}}} where {A, B<:Type{A}}, Tuple{Ref{B}, Type{A}} where {A, B<:A},
+     Tuple{Ref{Union{}}, Type{Type{Type{Union{}}}}}, Tuple{Ref{Union{}}, Type{Type{Int}}}),
+    (Tuple{Ref{B}, Ref{A}} where {A, B>:Type{A}}, Tuple{Ref{A}, Ref{Ref{B}}} where {A, B>:A},
+     Tuple{Ref{Any}, Ref{Ref{Any}}}, Tuple{Ref{Any}, Ref{Int}}),
+    (Tuple{Ref{B}, Ref{A}} where {A, B<:Type{A}}, Tuple{Ref{A}, Ref{Ref{B}}} where {A, B<:A},
+     Tuple{Ref{Type{Ref{Union{}}}}, Ref{Ref{Union{}}}}, Tuple{Ref{Union{}}, Ref{Ref{Int}}}),
+    (Tuple{Type{A}, Ref{Ref{Ref{Type{B}}}}} where {A, B>:Ref{A}},
+     Tuple{Type{C}, Ref{Ref{B}}} where {A, B<:Union{Int,Ref{A}}, C<:Ref{<:B}},
+     Tuple{Type{Ref{Union{}}}, Ref{Ref{Ref{Type{Any}}}}}, Tuple{Type{Int}, Ref{Ref{Ref{Type{Any}}}}}))
+    I = typeintersect(X, Y)
+    @test W <: I && !(N <: I)
+    @test !Base.has_free_typevars(I)
+end
 
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in
