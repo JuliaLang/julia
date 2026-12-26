@@ -3379,6 +3379,27 @@ for (X, Y, W, N) in (
     @test W <: I && !(N <: I)
     @test !Base.has_free_typevars(I)
 end
+# in an intersection, a check of bounds can lead back to itself
+let X = Tuple{Ref{A}, Ref{B}} where {A, A<:B<:Ref{A}}, Y = Tuple{Ref{A}, Ref{B}} where {A, A<:B<:Ref{Ref{A}}},
+    W = Tuple{Ref{Union{}}, Ref{Union{}}}
+    @test W <: typeintersect(Tuple{Ref{B}, Ref{A}} where {A, A<:B<:Ref{A}}, X)
+    # inside of a bound, too
+    @test Tuple{Tuple{W}, Ref{Int}} <: typeintersect(Tuple{Tuple{Union{Ref{Int},Y}}, Ref{Int}},
+                                                     Tuple{Tuple{S}, Ref{T}} where {T, S<:Union{Ref{T},X}})
+end
+# also an intersection of a var with a type, in an invariant position or in a check of bounds
+for (X, Y, T) in (
+    (Tuple{Ref{Union{Int,B}}, Ref{A}, Ref{B}} where {A, Int<:B<:Union{Int,Ref{Ref{A}}}},
+     Tuple{Ref{A}, Ref{Union{Int,C}}, Ref{Union{Int,B}}} where {A, A<:B<:Union{Int,Ref{A}}, A<:C<:Ref{B}}, Int),
+    (Tuple{Ref{A}, Ref{C}, Ref{B}} where {A, A<:B<:Ref{A}, C<:Ref{>:A}},
+     Tuple{C, Ref{A}, Ref{B}} where {A, A<:B<:Ref{A}, B<:C<:Ref{<:B}}, Union{}))
+    @test NTuple{3, Ref{T}} <: typeintersect(Y, X)
+end
+# the result is the second type then
+let X = Tuple{Ref{A}, B, Ref{A}} where {A, B<:Ref{A}}, Y = Tuple{A, B, Ref{Ref{B}}} where {A, A<:B<:Ref{A}}
+    @test typeintersect(X, Y) == Y
+    @test ccall(:jl_has_empty_intersection, Cint, (Any, Any), X, Y) == 0
+end
 
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in

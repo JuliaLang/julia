@@ -170,6 +170,17 @@ static void set_ivar_slot(jl_ivarbinding_t *b, void *slot, jl_value_t *val) JL_N
     *(jl_value_t**)slot = val;
 }
 
+// an unfinished check of `x <: y`, or intersection of the var `x` with `y`
+typedef struct JL_GC_TRACKED_TYPE jl_ccheck_t {
+    jl_value_t *x;
+    jl_value_t *y;
+    // 0 and 1: a check, 1 if it's local, see `subtype_unless_unfinished`. A local one can start one
+    // of kind 0 with the same types, which isn't a repetition.
+    // 2: an intersection.
+    int kind;
+    struct jl_ccheck_t *prev;
+} jl_ccheck_t;
+
 // subtype algorithm state
 typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // N.B.: varbindings are created on the stack and rooted there
@@ -215,6 +226,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // -1 until computed from `inputs` (see `may_capture_free_var`)
     jl_value_t *inputs[2];    // the top-level inputs (rooted by the caller)
     jl_typeenv_t *intersecting; // (var, type) pairs whose bound intersection is in progress
+    int gave_up;              // has a check led back to itself? Then the intersection returns `y`
+    jl_ccheck_t *cchecks;     // unfinished checks, innermost first
     // Used to represent the length difference between 2 vararg.
     // intersect(X, Y) ==> X = Y + Loffset
     int Loffset;
@@ -1064,6 +1077,7 @@ static jl_value_t *widen_intersect(jl_value_t *t) JL_CANSAFEPOINT
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
 
 static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow) JL_CANSAFEPOINT;
+static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
 
 static int is_leaf_typevar(jl_tvar_t *v) JL_NOTSAFEPOINT;
 
@@ -1100,6 +1114,36 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
 
 static int push_consistency_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT;
 static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved) JL_NOTSAFEPOINT;
+
+// Vars can be bounds of each other, so a check can lead back to itself, and go on forever. So give
+// up the whole intersection, even if a bound has changed since then and this could end.
+static int give_up_if_unfinished(jl_value_t *x, jl_value_t *y, int kind, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (jl_ccheck_t *c = e->cchecks; c != NULL; c = c->prev) {
+        if (c->kind == kind && obviously_egal(c->x, x) && obviously_egal(c->y, y)) {
+            e->gave_up = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Check `x <: y` with `local_forall_exists_subtype` if `local`, otherwise with
+// `forall_exists_subtype`. In an intersection, give up if the same check is still unfinished.
+static int subtype_unless_unfinished(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int local) JL_CANSAFEPOINT
+{
+    // `<:` alone can't give up, since neither yes nor no is always safe
+    if (!e->intersection)
+        return local ? local_forall_exists_subtype(x, y, e, param, 1) : forall_exists_subtype(x, y, e, param);
+    // After giving up, all answers are yes, to get to the end soon
+    if (e->gave_up || give_up_if_unfinished(x, y, local, e))
+        return 1;
+    jl_ccheck_t check = { x, y, local, e->cchecks };
+    e->cchecks = &check;
+    int sub = local ? local_forall_exists_subtype(x, y, e, param, 1) : forall_exists_subtype(x, y, e, param);
+    e->cchecks = check.prev;
+    return sub;
+}
 
 // subtype for variable bounds consistency check. needs its own forall/exists environment.
 static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
@@ -1145,7 +1189,7 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     else {
         e->value_descent = 1;
     }
-    int sub = local_forall_exists_subtype(x, y, e, PARAM_COVARIANT, 1);
+    int sub = subtype_unless_unfinished(x, y, e, PARAM_COVARIANT, 1);
     e->bound_channel = saved_channel;
     e->spell_channel = saved_spell;
     e->value_descent = saved_descent;
@@ -3391,8 +3435,6 @@ static int is_existential_typevar(jl_value_t *x, jl_stenv_t *e)
     return vb && vb->existential;
 }
 
-static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
-
 static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow)
 {
     int16_t oldRmore = e->Runions.more;
@@ -3414,7 +3456,7 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         e->Lunions.used = e->Runions.used = 0;
         e->Lunions.depth = e->Runions.depth = 0;
         e->Lunions.more = e->Runions.more = 0;
-        sub = forall_exists_subtype(x, y, e, param);
+        sub = subtype_unless_unfinished(x, y, e, param, 0);
         pop_unionstate(&e->Runions, &oldRunions);
         pop_unionstate(&e->Lunions, &oldLunions);
         return sub;
@@ -3681,6 +3723,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;
+    e->gave_up = 0;
+    e->cchecks = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
@@ -4176,7 +4220,11 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.inputs[0] = e->inputs[0];
     e2.inputs[1] = e->inputs[1];
     e2.Loffset = e->Loffset;
-    return forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    e2.cchecks = e->cchecks;
+    e2.gave_up = e->gave_up;
+    int sub = subtype_unless_unfinished(x, y, &e2, PARAM_NONE, 0);
+    e->gave_up = e2.gave_up;
+    return sub;
 }
 
 JL_DLLEXPORT int jl_subtype(jl_value_t *x, jl_value_t *y)
@@ -4733,6 +4781,9 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         if (f->var == b && obviously_egal(f->val, a))
             return a;
     }
+    // If this isn't only for an upper bound, `a` could be too large
+    if (give_up_if_unfinished((jl_value_t*)b, a, 2, e))
+        return a;
     if (bb->lb == bb->ub && jl_is_typevar(bb->lb))
         return R ? intersect(a, bb->lb, e, param) : intersect(bb->lb, a, e, param);
     if (!jl_is_type(a) && !jl_is_typevar(a))
@@ -4758,7 +4809,10 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                 int old_triangular = e->triangular;
                 // Memorize the side we meet the triangular intersection on.
                 e->triangular = R + 1;
+                jl_ccheck_t check = { (jl_value_t*)b, a, 2, e->cchecks };
+                e->cchecks = &check;
                 ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
+                e->cchecks = check.prev;
                 e->triangular = old_triangular;
             }
             jl_savedenv_t se;
@@ -4792,9 +4846,14 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         JL_GC_POP();
         return ub;
     }
+    // This intersection is for an upper bound. But `subtype_in_env` can also lead back here, and it
+    // only knows `cchecks`.
     jl_typeenv_t frame = { b, a, e->intersecting };
     e->intersecting = &frame;
+    jl_ccheck_t check = { (jl_value_t*)b, a, 2, e->cchecks };
+    e->cchecks = &check;
     jl_value_t *ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
+    e->cchecks = check.prev;
     e->intersecting = frame.prev;
     if (ub == jl_bottom_type)
         return jl_bottom_type;
@@ -5392,6 +5451,8 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
 
 static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param, jl_varbinding_t *vb) JL_CANSAFEPOINT
 {
+    if (e->gave_up)
+        return t;
     jl_varbinding_t *btemp = e->vars;
     int envsize = 0;
     while (btemp != NULL) {
@@ -6609,7 +6670,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
         restore_env(e, &se, 1);
     }
     while (next_union_state(e, 1)) {
-        if (emptiness_only && is[0] != jl_bottom_type)
+        if (e->gave_up || (emptiness_only && is[0] != jl_bottom_type))
             break;
         e->Runions.depth = 0;
         e->Runions.more = 0;
@@ -6649,6 +6710,10 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
     }
     free_env(&se);
     e->vararg_elements = vararg_elements;
+    // An upper bound for the whole intersection. If this is a nested call, its result can be
+    // anything, since `gave_up` stays set.
+    if (e->gave_up)
+        is[0] = y;
     JL_GC_POP();
     return is[0];
 }
