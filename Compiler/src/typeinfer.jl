@@ -969,6 +969,7 @@ function Base.iterate(it::ForwardToBackedgeIterator, i::Int = 1)
             invokesig = item
             callee = edges[i+1]
             isa(callee, Method) && (i += 2; continue) # ignore `Method`-edges (from e.g. failed `abstract_call_method`)
+            isa(callee, TooManyMatches) && (i += 2; continue) # only checked when loading an image
             if isa(callee, MethodTable)
                 # abstract dispatch (legacy style edges)
                 return ((invokesig, callee), i + 2)
@@ -1096,7 +1097,7 @@ function compute_edges!(sv::InferenceState)
             _add_edges_impl(edges, info, #=mi_edge=#false, seen)
         else
             # Other CallInfos may add lookups without updating seen.
-            seen = nothing
+            info isa FailedMethodMatch || (seen = nothing)
             add_edges!(edges, info)
         end
     end

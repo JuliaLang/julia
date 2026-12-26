@@ -332,9 +332,8 @@ function note_results(s::Session)
     s.nnoted += length(added)
     for x in added
         x isa SimpleVector || continue
-        for note in x
-            note isa InferenceRun && (s.results[run_key(note)] = note.result)
-        end
+        run = x[2]::InferenceRun
+        s.results[run_key(run)] = run.result
     end
 end
 
@@ -454,10 +453,9 @@ function asserts_consistent(m::Method)
     return any(flag -> Base.decode_effects_override((flag >> NUM_IR_FLAGS) % UInt16).consistent, _uncompressed_ir(m).ssaflags)
 end
 
-# What inference noted about the code it inferred: the methods because of which it gave up on
-# a call, and the code it ran
+# What inference noted about the code it inferred: the code it ran
 struct Notes
-    of::IdDict{MethodInstance,Vector{Any}}
+    of::IdDict{MethodInstance,Vector{InferenceRun}}
     results::IdDict{SimpleVector,Any}      # of each run, or `missing` if they differ
     order::IdDict{SimpleVector,Int}        # which run was first
     stable::IdDict{SimpleVector,Bool}      # whether it gives the same again
@@ -465,20 +463,17 @@ struct Notes
 end
 
 function Notes(inferred::Vector{Any})
-    notes = Notes(IdDict{MethodInstance,Vector{Any}}(), IdDict{SimpleVector,Any}(), IdDict{SimpleVector,Int}(),
+    notes = Notes(IdDict{MethodInstance,Vector{InferenceRun}}(), IdDict{SimpleVector,Any}(), IdDict{SimpleVector,Int}(),
         IdDict{SimpleVector,Bool}(), IdDict{CodeInstance,Bool}())
     for x in inferred
-        x isa SimpleVector && x[1] isa MethodInstance || continue
-        of = get!(Vector{Any}, notes.of, x[1])
-        for note in Iterators.drop(x, 1)
-            if note isa InferenceRun
-                key = run_key(note)
-                get!(notes.order, key, length(notes.order) + 1)
-                haskey(notes.results, key) && notes.results[key] !== note.result && (notes.results[key] = missing)
-                get!(notes.results, key, note.result)
-            end
-            push!(of, note)
-        end
+        x isa SimpleVector || continue
+        mi, run = x
+        run = run::InferenceRun
+        key = run_key(run)
+        get!(notes.order, key, length(notes.order) + 1)
+        haskey(notes.results, key) && notes.results[key] !== run.result && (notes.results[key] = missing)
+        get!(notes.results, key, run.result)
+        push!(get!(Vector{InferenceRun}, notes.of, mi::MethodInstance), run)
     end
     return notes
 end
@@ -506,13 +501,12 @@ function each_note(f::F, ci::CodeInstance, notes::Notes) where {F}
     end
 end
 
-function can_save_note(@nospecialize(note), uses::Uses, notes::Notes)
-    note isa InferenceRun || return can_save(note, uses)
-    needs_rerun(note, notes) || return true
-    stable = get!(() -> run_again(note) === note.result, notes.stable, run_key(note))
+function can_save_run(run::InferenceRun, uses::Uses, notes::Notes)
+    needs_rerun(run, notes) || return true
+    stable = get!(() -> run_again(run) === run.result, notes.stable, run_key(run))
     uses[end] |= stable ? RUNS : UNSTABLE_RUNS
-    return notes.results[run_key(note)] !== missing &&
-        can_save(note.f, uses) && can_save_parts(note.args, uses) && can_save_parts(note.result, uses)
+    return notes.results[run_key(run)] !== missing &&
+        can_save(run.f, uses) && can_save_parts(run.args, uses) && can_save_parts(run.result, uses)
 end
 
 # What to run again before `cis` can be used, or the code that `records` name
@@ -528,9 +522,9 @@ function runs_to_check(cis::Vector{Any}, records::Vector{Any}, notes::Notes)
         ci in seen && continue
         push!(seen, ci)
         append!(work, new_callees(ci))
-        each_note(ci, notes) do @nospecialize note
-            if note isa InferenceRun && needs_rerun(note, notes)
-                runs[run_key(note)] = InferenceRun(note.f, note.args, note.result, nothing)
+        each_note(ci, notes) do run
+            if needs_rerun(run, notes)
+                runs[run_key(run)] = InferenceRun(run.f, run.args, run.result, nothing)
             end
             true
         end
@@ -553,7 +547,7 @@ function can_save_alone(ci::CodeInstance, uses::Uses, debuginfos::DebugInfoUses,
             can_save(c, uses) || return false
         end
     end
-    each_note(@nospecialize(note) -> can_save_note(note, uses, notes), ci, notes) || return false
+    each_note(run -> can_save_run(run, uses, notes), ci, notes) || return false
     for e in ci.edges
         e isa CodeInstance && !in_image(e) && continue
         can_save(e, uses) || return false

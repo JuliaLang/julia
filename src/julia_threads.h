@@ -300,8 +300,6 @@ typedef struct _jl_tls_states_t {
     // currently-held locks, to be released when an exception is thrown
     small_arraylist_t locks;
     size_t engine_nqueued;
-    // time spent loading code since this thread began timing a compilation
-    uint64_t load_time_compiling;
 
     JULIA_DEBUG_SLEEPWAKE(
         uint64_t uv_run_enter;
@@ -561,8 +559,6 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // Bit 0: 1 if we are currently running inference/codegen
     // Bit 1-2: 0-3 counter of how many times we've reentered inference
     // Bit 3: 1 if we are writing the image and inference is illegal
-    // Bit 4: 1 if anything was inferred or compiled since bit 0 was set
-    // Bit 5: 1 if we are currently timing a load of code
     uint8_t reentrant_timing;
     // 2 bytes of padding on 32-bit, 6 bytes on 64-bit
     // uint16_t padding2_32;

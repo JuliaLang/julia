@@ -121,7 +121,6 @@
     XX(jl_errorf) \
     XX(jl_eval_string) \
     XX(jl_exceptionf) \
-    XX(jl_excess_matching_methods) \
     XX(jl_exception_clear) \
     XX(jl_exception_occurred) \
     XX(jl_excstack_state) \
@@ -486,8 +485,6 @@
     XX(jl_try_substrtof) \
     XX(jl_tty_set_mode) \
     XX(jl_typeassert) \
-    XX(jl_load_timing_begin) \
-    XX(jl_load_timing_end) \
     XX(jl_typeinf_timing_begin) \
     XX(jl_typeinf_timing_end) \
     XX(jl_typename_str) \

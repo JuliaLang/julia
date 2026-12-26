@@ -46,23 +46,15 @@ end
 getindex(box::SafeBox) = box.x
 setindex!(box::SafeBox{T}, x::T) where T = setfield!(box, :x, x)
 
-struct FailedMethodMatch
+struct FailedMethodMatch <: CallInfo
     reason::String
     atype # ::Type
     max_methods::Int
     FailedMethodMatch(reason::String, @nospecialize(atype), max_methods::Int) = new(reason, atype, max_methods)
 end
-
-# No edge says that too many methods matched, since methods are normally only added. But code
-# saved for other sessions may be used without some of them, so note which ones made it too many.
-function note_too_many_methods(interp::AbstractInterpreter, sv::AbsIntState, failed::FailedMethodMatch)
-    ccall(:jl_saving_live_image, Cint, ()) == 0 && return
-    (; atype, max_methods) = failed
-    findall(atype, InternalMethodTable(get_require_world()); limit = max_methods) === nothing && return
-    matches = ccall(:jl_excess_matching_methods, Any, (Any, Cint, UInt),
-        atype, max_methods, get_inference_world(interp))::Vector{Any}
-    note = Any[(match::MethodMatch).method for match in matches]
-    ccall(:jl_push_newly_inferred, Cvoid, (Any,), Core.svec(frame_instance(sv), note...))
+function add_edges_impl(edges::Vector{Any}, info::FailedMethodMatch)
+    target = TooManyMatches(info.max_methods)
+    has_paired_edge(edges, info.atype, target) || push!(edges, info.atype, target)
     nothing
 end
 
@@ -149,8 +141,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         find_method_matches(interp, argtypes, atype; max_methods, fargs)
     if isa(matches, FailedMethodMatch)
         add_remark!(interp, sv, matches.reason)
-        note_too_many_methods(interp, sv, matches)
-        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+        return Future(CallMeta(Any, Any, Effects(), matches))
     end
 
     (; valid_worlds, applicable) = matches
@@ -442,7 +433,7 @@ function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(a
     matches = findall(atype, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
     if matches === nothing
         # this means too many methods matched
-        # (assume this will always be true, so we don't compute / update valid age in this case)
+        # (the result stays correct if this changes, so we don't compute / update valid age in this case)
         return FailedMethodMatch("Too many methods matched", atype, max_methods)
     end
     fullmatch = any(match::MethodMatch->match.fully_covers, matches)

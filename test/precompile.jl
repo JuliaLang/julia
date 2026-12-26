@@ -1650,7 +1650,7 @@ precompile_test_harness("delete_method") do dir
           """
           module $A_module
 
-          export apc, anopc, apcnc, anopcnc
+          export apc, anopc, apcnc, anopcnc, amany, amany_kept
 
           # Infer to a const
           apc(::Int, ::Int) = 1
@@ -1666,6 +1666,11 @@ precompile_test_harness("delete_method") do dir
           anopcnc(::Int, ::Int) = rand() - 1
           anopcnc(::Any, ::Any) = rand() + 1
 
+          # Too many methods to infer a call with an abstract argument
+          for f in (:amany, :amany_kept), T in (Int8, Int16, Int32, Int64, Int128)
+              @eval \$f(::\$T) = 1
+          end
+
           end
           """)
     write(B_file,
@@ -1678,7 +1683,15 @@ precompile_test_harness("delete_method") do dir
           bnopc(x) = anopc(x, x)
           bpcnc(x) = apcnc(x, x)
           bnopcnc(x) = anopcnc(x, x)
+          bmany(r) = amany(r[])
+          bmany_split(r) = amany(r[])
+          bmany_applicable(r) = applicable(amany, r[])
+          bmany_kept(r) = amany_kept(r[])
 
+          precompile(bmany, (Base.RefValue{Any},))
+          precompile(bmany_split, (Base.RefValue{Union{Nothing,Signed}},))
+          precompile(bmany_applicable, (Base.RefValue{Any},))
+          precompile(bmany_kept, (Base.RefValue{Any},))
           precompile(bpc, (Int,))
           precompile(bpc, (Float64,))
           precompile(bpcnc, (Int,))
@@ -1691,11 +1704,22 @@ precompile_test_harness("delete_method") do dir
         idx = findfirst(m -> m.sig.parameters[end] === Int, mths)
         Base.delete_method(mths[idx])
     end
+    foreach(Base.delete_method, filter(m -> m.sig !== Tuple{typeof(A.amany), Int}, collect(methods(A.amany))))
+    # leaves more methods than the limit
+    Base.delete_method(which(A.amany_kept, (Int8,)))
     B = Base.require(Main, B_module)
     for f in (B.bpc, B.bnopc, B.bpcnc, B.bnopcnc)
         @test Base.invokelatest(f, 1) > 1
         @test Base.invokelatest(f, 1.0) > 1
     end
+    # code that a call with too many matches left dynamic is rejected once fewer match
+    for (f, T, valid) in ((B.bmany, Any, false), (B.bmany_split, Union{Nothing,Signed}, false),
+                          (B.bmany_applicable, Any, false), (B.bmany_kept, Any, true))
+        ci = Base.method_instance(f, (Base.RefValue{T},)).cache
+        @test (ci.max_world == typemax(UInt)) == valid
+        @test Base.invokelatest(f, Base.RefValue{T}(1)) == 1
+    end
+    @test only(Base.return_types(B.bmany, (Base.RefValue{Any},))) === Int
 end
 
 precompile_test_harness("serialization leaves the heap unchanged") do dir
