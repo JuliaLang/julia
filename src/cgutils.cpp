@@ -2786,6 +2786,13 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             FailOrder = AtomicOrdering::Monotonic;
         nb = isboxed ? sizeof(void*) : jl_datatype_size(jltype);
         tracked_pointers = isboxed || CountTrackedPointers(elty).count > 0;
+        // A thread that reads the new reference must also see the object that it refers to.
+        if (tracked_pointers) {
+            if (Order == AtomicOrdering::Unordered || Order == AtomicOrdering::Monotonic)
+                Order = AtomicOrdering::Release;
+            else if (Order == AtomicOrdering::Acquire)
+                Order = AtomicOrdering::AcquireRelease;
+        }
         if (!isboxed && Order != AtomicOrdering::NotAtomic && !elty->isIntOrPtrTy()) {
             intcast_eltyp = elty;
             elty = Type::getIntNTy(ctx.builder.getContext(), 8 * nb);
@@ -3135,7 +3142,8 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                 store_union(rhs, rhs_union);
             }
             else if (r) {
-                emit_aliased_store(ctx, r, ptr, Align(alignment), ai, aliasscope, AtomicOrdering::NotAtomic);
+                emit_aliased_store(ctx, r, ptr, Align(alignment), ai, aliasscope,
+                                   isboxed ? AtomicOrdering::Release : AtomicOrdering::NotAtomic);
             }
             else {
                 assert(!isboxed && rhs.typ == jltype);
@@ -3147,8 +3155,6 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             assert(!is_union && r); // union requires NotAtomic
             if (Order == AtomicOrdering::Unordered)
                 Order = AtomicOrdering::Monotonic;
-            if (Order == AtomicOrdering::Monotonic && isboxed)
-                Order = AtomicOrdering::Release;
             if (op != StoreKind::Replace && op != StoreKind::SetOnce)
                 FailOrder = AtomicOrdering::Monotonic;
             else if (FailOrder == AtomicOrdering::Unordered)

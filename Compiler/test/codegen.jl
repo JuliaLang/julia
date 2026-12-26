@@ -1347,6 +1347,26 @@ let io = IOBuffer()
     @test occursin("julia.field_write_barrier", str)
 end
 
+# A thread that reads a new reference must also see the object, so the store is at least `release`
+mutable struct AtomicRefField{T}; @atomic x::T; end
+@testset "order of stores of references" begin
+    atomic_ops = ((r, x) -> (@atomic :unordered r.x = x; nothing),
+                  (r, x) -> (@atomic :monotonic r.x = x; nothing),
+                  (r, x) -> @atomicswap(:monotonic, r.x = x),
+                  (r, x) -> @atomicswap(:acquire, r.x = x),
+                  (r, x) -> @atomicreplace(:monotonic, r.x, x => x),
+                  (r, x) -> @atomicreplace(:acquire, r.x, x => x))
+    plain_ops = ((r, x) -> replacefield!(r, :x, x, x),)
+    for (R, ops) in ((AtomicRefField{Any}, atomic_ops), (AtomicRefField{Some{Any}}, atomic_ops),
+                     (Base.RefValue{Any}, plain_ops)), op in ops
+        ir = get_llvm(op, Tuple{R,fieldtype(R, :x)}, true, false, false)
+        stores = filter(contains(r"(store|atomicrmw|cmpxchg) .*ptr addrspace\(11\)"), split(ir, '\n'))
+        @test length(stores) == 1
+        # for `cmpxchg`, the order without success follows
+        @test all(contains(r" (release|acq_rel)( \w+)?, align"), stores)
+    end
+end
+
 # No write barrier on an object allocated since the last safepoint
 mutable struct FreshBarrierBox
     x::Any
