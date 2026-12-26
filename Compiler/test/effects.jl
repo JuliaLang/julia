@@ -1719,6 +1719,23 @@ let; Base.Experimental.@force_compile; func52843(); end
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (UnitRange{Int},Int)))
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (Base.OneTo{Int},Int)))
 
+# the only inconsistent statement reaches the return value through a loop phi
+const post_opt_loop_ref = Ref(1)
+Base.@assume_effects :terminates_locally function post_opt_loop_read(n::Int)
+    r = 0
+    i = 0
+    while i < n
+        r = post_opt_loop_ref[]
+        i += 1
+    end
+    return r
+end
+post_opt_loop_const() = post_opt_loop_read(3)
+@test !Compiler.is_consistent(Base.infer_effects(post_opt_loop_read, (Int,)))
+@test post_opt_loop_const() == 1
+post_opt_loop_ref[] = 2
+@test post_opt_loop_const() == 2
+
 @noinline f53613() = @assert isdefined(@__MODULE__, :v53613)
 g53613() = f53613()
 h53613() = g53613()
