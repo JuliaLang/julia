@@ -3438,8 +3438,10 @@ function __require_prelocked(pkg::PkgId, env)
     # perform the search operation to select the module file require intends to load
     spec = locate_package_load_spec(pkg, env)
     if spec === nothing
-        triggers = get(EXT_PRIMED, pkg, nothing)
-        parent = triggers === nothing ? nothing : triggers[1]
+        # `let`, because a closure below has a variable `triggers` of its own
+        parent = let triggers = get(EXT_PRIMED, pkg, nothing)
+            triggers === nothing ? nothing : triggers[1]
+        end
         throw(ArgumentError(package_not_found_message(pkg, env, parent)))
     end
     path = spec.path
