@@ -4337,6 +4337,9 @@ static Value *emit_bits_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, const
     }
 
     if (at->isVectorTy()) {
+        // in LLVM, a `VecElement` of a tuple that is a vector is the vector itself
+        while (jl_is_vecelement_type(argty))
+            argty = jl_svecref(((jl_datatype_t*)argty)->types, 0);
         jl_svec_t *types = ((jl_datatype_t*)argty)->types;
         Value *answer = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 1);
         Value *varg1 = emit_unbox(ctx, at, arg1);

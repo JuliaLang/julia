@@ -44,6 +44,14 @@ let b = Bunch((VecElement(1.0), VecElement(2.0)))
     @test rewrap(b) === VecElement(1.0)
 end
 
+# `===` for a `VecElement` that contains a vector
+egal(x, y) = x === y
+let v = VecElement((VecElement(1.0), VecElement(2.0))), w = VecElement((VecElement(1.0), VecElement(3.0)))
+    @test egal(v, v)
+    @test !egal(v, w)
+    @test egal(VecElement(v), VecElement(v))
+end
+
 struct Herd{N,T}
     elts::NTuple{N,Base.VecElement{T}}
     Herd{N,T}(elts::NTuple{N,T}) where {N,T} = new(ntuple(i->Base.VecElement{T}(elts[i]), N))
