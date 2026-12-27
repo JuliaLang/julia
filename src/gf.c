@@ -3769,8 +3769,18 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     JL_GC_PUSH1(&shadowed);
     for (size_t j = 0, n = jl_array_nrows(shadowed); j < n; j++) {
         jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(shadowed, j);
-        if (!jl_type_morespecific(m->sig, type)) // otherwise m wins wherever both match
-            invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, NULL);
+        if (jl_type_morespecific(m->sig, type)) {
+            // m wins wherever both match, unless a method that beats m was ambiguous with `deleted`
+            size_t k;
+            for (k = 0; k < n; k++) {
+                jl_method_t *m2 = (jl_method_t*)jl_array_ptr_ref(shadowed, k);
+                if (method_morespecific_recorded(m2, m) && !method_morespecific_recorded(m2, method))
+                    break;
+            }
+            if (k == n)
+                continue;
+        }
+        invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, NULL);
     }
     JL_GC_POP();
     return env.invalidated;

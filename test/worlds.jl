@@ -580,6 +580,19 @@ end
 Base.delete_method(which(AmbiguousDeletionFallback.f, (Symbol, AmbiguousDeletionFallback.I)))
 @test AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I()) === false
 
+# The fallback can also be more specific than the deleted method, while the other ambiguous
+# method is more specific than the fallback.
+module AmbiguousDeletionCycle
+abstract type X end; abstract type Y <: X end; struct N <: Y end
+f(::Y) = :fallback
+f(::X, ::Int...) = 1
+f(::N, ::Any...) = 2
+g(@nospecialize(a::Y)) = f(a) isa Symbol
+end
+@test_throws "is ambiguous" AmbiguousDeletionCycle.g(AmbiguousDeletionCycle.N())
+Base.delete_method(which(AmbiguousDeletionCycle.f, (AmbiguousDeletionCycle.X,)))
+@test AmbiguousDeletionCycle.g(AmbiguousDeletionCycle.N()) === false
+
 # Generated functions without edges must have min_world = 1.
 # N.B.: If changing this, move this test to precompile and make sure
 # that the specialization survives revalidation.
