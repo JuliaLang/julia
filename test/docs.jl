@@ -194,11 +194,13 @@ end
 "R(::Int64)"
 (::Type{T})(::Int64) where {T<:R}
 
-# these stay with `Type` and `typeof`, because there is no single name to use instead
+# These stay with `Type` and `typeof`, because there is no single name to use instead. The first two
+# must not define methods: these would be ambiguous with the constructors of other types if the type of
+# the argument is unknown, so in this process such calls would not be inlined, which other tests rely on.
 "all types"
-(::Type{T})(x::S{Int8}) where {T} = 1
+(::Type{T})(x::S{Int8}) where {T}
 "supertypes"
-(::Type{T})(x::S{Int16}) where {T>:R} = 1
+(::Type{T})(x::S{Int16}) where {T>:R}
 "union"
 (::Type{T})(x::S{Int32}) where {T<:Union{R, S}} = 1
 "computed type"
