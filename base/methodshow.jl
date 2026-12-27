@@ -149,22 +149,25 @@ end
 #    f(m::Method)::Tuple{Union{Symbol,String}, Union{Int32,Int64}}
 const methodloc_callback = Ref{Union{Function, Nothing}}(nothing)
 
+# The Compiler, JuliaSyntax and JuliaLowering are included from this data directory of the
+# build tree. Like `DATAROOT`, it is relative to the `base` directory there.
+const BUILD_SHARE_PATH = normpath(DATAROOT, "julia", "")
+
 function fixup_stdlib_path(path::String)
     # The file defining Base.Sys gets included after this file is included so make sure
     # this function is valid even in this intermediary state
     if isdefined(@__MODULE__, :Sys)
+        npath = normpath(path)
         if Sys.BUILD_STDLIB_PATH != Sys.STDLIB
             # BUILD_STDLIB_PATH gets defined in sysinfo.jl
-            npath = normpath(path)
             npath′ = replace(npath, normpath(Sys.BUILD_STDLIB_PATH) => normpath(Sys.STDLIB))
-            path = npath == npath′ ? path : npath′
+            if npath != npath′
+                path = npath′
+                npath = normpath(path)
+            end
         end
-        # The Compiler, JuliaSyntax and JuliaLowering are included from the data directory
-        # of the build tree, `DATAROOT`, which is relative to its `base` directory
-        npath = normpath(path)
-        build_share = normpath(DATAROOT, "julia", "")
-        if startswith(npath, build_share)
-            return abspath(Sys.BINDIR, DATAROOTDIR, "julia", chopprefix(npath, build_share))
+        if startswith(npath, BUILD_SHARE_PATH)
+            return abspath(Sys.BINDIR, DATAROOTDIR, "julia", chopprefix(npath, BUILD_SHARE_PATH))
         end
     end
     return path
