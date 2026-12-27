@@ -22,6 +22,14 @@ using Test, Printf
     #40318
     @test @sprintf("%p", 0xfffffffffffe0000) == "0xfffffffffffe0000"
 
+    # the sign flags and the minimum number of digits need room in the buffer
+    @test @sprintf("%+p", 0xfffffffffffe1234) == "+0xfffffffffffe1234"
+    @test @sprintf("% p", 0xfffffffffffe1234) == " 0xfffffffffffe1234"
+    @test @sprintf("%+p", 0xfffe1234) == "+0xfffe1234"
+    @test @sprintf("%p", 0x12) == "0x00000012"
+    @test @sprintf("%p", 0x1234) == "0x00001234"
+    @test @sprintf("%-12p|", true) == "0x00000001  |"
+
 end
 
 @testset "%a" begin
