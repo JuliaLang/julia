@@ -269,6 +269,10 @@ end
 
     # zero-width splits
     @test split("", "") == rsplit("", "") == [""]
+    @test split("", ""; keepempty=false) == rsplit("", ""; keepempty=false) == []
+    @test rsplit("", ""; limit=2, keepempty=false) == []
+    @test collect(eachrsplit("", ""; keepempty=false)) == []
+    @test rsplit(SubString("abc", 2, 1), ""; keepempty=false) == []
     @test split("abc", "") == rsplit("abc", "") == ["a","b","c"]
     @test rsplit("abc", "", limit=2) == ["ab","c"]
     @test rsplit("", "//") == [""]
