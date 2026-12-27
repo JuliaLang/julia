@@ -221,6 +221,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Nesting depth of Vararg element intersections, where disjoint types admit empty tuples.
     // Each intersect_all starts a new scope.
     int vararg_elements;
+    unsigned nchoices; // how often a union was intersected, or Varargs were taken as empty
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -3678,6 +3679,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->intersecting = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
+    e->nchoices = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -4450,6 +4452,7 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
 
 static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
+    e->nchoices++;
     int no_free = !jl_has_free_typevars(x) && !jl_has_free_typevars((jl_value_t*)u);
     if (param == PARAM_INVARIANT || no_free) {
         jl_value_t *a=NULL, *b=NULL;
@@ -5645,12 +5648,33 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     // Vararg: covariant in first parameter, invariant in second
     jl_value_t *xp1=jl_unwrap_vararg(vmx), *xp2=jl_unwrap_vararg_num(vmx),
                 *yp1=jl_unwrap_vararg(vmy), *yp2=jl_unwrap_vararg_num(vmy);
+    unsigned nchoices = e->nchoices;
+    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param);
     // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
     // simulate the possibility of multiple arguments, which is needed
-    // to implement the diagonal rule correctly.
-    if (intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
-        return jl_bottom_type;
-    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    // to implement the diagonal rule correctly. This includes the Varargs
+    // in T1 and T2, so doing it again for them would only take exponential time,
+    // unless there was a choice: two arguments of the same inner Vararg can be of
+    // different members of a union, and each of the two calls only takes one. If
+    // Varargs were taken as empty, their lengths are known the second time.
+    if (ii != jl_bottom_type && (e->vararg_elements == 1 || e->nchoices != nchoices)) {
+        int i = 0;
+        int8_t *occurs = (int8_t*)alloca(2 * current_env_length(e));
+        for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+            occurs[i++] = v->occurs;
+            occurs[i++] = v->occurs_inv;
+        }
+        ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+        // Without a choice, the lengths in T1 and T2 are the same ones as before. If they were
+        // counted twice, `intersect_unionall` would repeat the intersection for each of them.
+        i = 0;
+        for (jl_varbinding_t *v = e->vars; v != NULL && e->nchoices == nchoices; v = v->prev, i += 2) {
+            if (v->intvalued) {
+                v->occurs = occurs[i];
+                v->occurs_inv = occurs[i + 1];
+            }
+        }
+    }
     if (ii == jl_bottom_type)
         return jl_bottom_type;
     if (!xp2 && !yp2) {
@@ -5839,6 +5863,7 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                     res = jl_bottom_type;
                 }
                 else {
+                    e->nchoices++;
                     np = len;
                     p = NULL;
                 }

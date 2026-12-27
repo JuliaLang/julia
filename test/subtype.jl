@@ -3936,6 +3936,15 @@ end
 # `L` is equal to `M` and known when the intersection is repeated
 @test typeintersect(Tuple{NTuple{M,Int}, Vararg{NTuple{N,String},N}} where {N,M}, NTuple{L,NTuple{L,Int}} where L) == Tuple{Tuple{Int}}
 
+# This would take hours if the elements of nested `Vararg`s were intersected twice at each level
+let Ns = [TypeVar(:N) for _ in 1:12], T = foldl((T, N) -> NTuple{N,T}, Ns; init = Int), S(ps...) = foldr(UnionAll, Ns; init = Tuple{Ref{T}, ps...})
+    @test typeintersect(S(Int, Any), S(Any, Int)) == S(Int, Int)
+end
+# but the elements of an inner one can be of different members of a union, or it can be empty
+@test Tuple{Val{1}, Tuple{String,Missing}} <: typeintersect(Tuple{Val{N}, Vararg{Tuple{Vararg{Union{Missing,S}}}}} where {S,N},
+                                                            Tuple{Any, Vararg{Tuple{Vararg{Union{Missing,String}}}}})
+@test typeintersect(Ref{NTuple{M,NTuple{M,Tuple{Vararg{Vector{S}}}}}} where {M,S}, Ref{NTuple{M,Tuple{Any,Vararg{NTuple{M,Vector{T}},N}}}} where {M,N,T}) === Ref{Tuple{}}
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
