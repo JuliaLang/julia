@@ -1533,6 +1533,20 @@ end
     @test_throws ArgumentError LinRange{Int}(1, 5, 4)
 end
 
+@testset "LinRange{<:Integer} with ends whose difference doesn't fit in their type" begin
+    for r in (LinRange{UInt}(5, 1, 5), LinRange{UInt}(5, 2, 4), LinRange{UInt8}(200, 20, 4), LinRange{Int8}(-100, 100, 5),
+              LinRange{Int8}(100, -100, UInt(5)), LinRange{Int}(typemin(Int), 0, 3), LinRange{UInt128}(4, 0, 2))
+        v = big.(collect(r))
+        @test diff(v) == fill(v[2] - v[1], length(r) - 1)
+        @test (@inferred step(r)) === Float64(v[2] - v[1])
+        @test (@inferred sum(r)) === Float64(sum(v))
+        @test issorted(r) == issorted(v)
+        @test sort(r) == sort(v)
+        @test all(in(r), v)
+    end
+    @test_throws ArgumentError LinRange{UInt}(5, 1, 4)
+end
+
 @testset "LinRange ops" begin
     @test 2*LinRange(0,3,4) == LinRange(0,6,4)
     @test LinRange(0,3,4)*2 == LinRange(0,6,4)

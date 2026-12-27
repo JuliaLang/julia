@@ -45,6 +45,12 @@ _range_wrapping_sub(x, y) = x - y
 _range_wrapping_convert(::Type{T}, x::_RangeWrappingInteger) where {T<:_RangeWrappingInteger} = x % T
 _range_wrapping_convert(::Type{T}, x) where {T} = convert(T, x)
 
+# The absolute value of `x - y`. For integers of a fixed size, it always fits in the unsigned type
+# of that size, but `x - y` can overflow, or be negative if they are unsigned.
+_range_distance(x::T, y::T) where {T<:_RangeWrappingInteger} =
+    x < y ? unsigned(y) -% unsigned(x) : unsigned(x) -% unsigned(y)
+_range_distance(x, y) = x < y ? y - x : x - y
+
 # `(i - j) * step` for two indices `i` and `j` of a range. An unsigned type can't represent a
 # negative difference, so negate the product instead. (For floats, this compiles to code
 # without branches, so that loops can be vectorized.)
@@ -673,7 +679,7 @@ struct LinRange{T,L<:Integer} <: AbstractRange{T}
             return new(start, stop, len, len)
         end
         lendiv = max(len - onelen, onelen)
-        if T <: Integer && !iszero(mod(stop-start, lendiv))
+        if T <: Integer && !iszero(mod(_range_distance(start, stop), lendiv))
             throw(ArgumentError("LinRange{<:Integer} cannot have non-integer step"))
         end
         return new(start, stop, len, lendiv)
@@ -809,6 +815,10 @@ step(r::AbstractUnitRange{Bool}) = true
 step(r::StepRangeLen) = r.step
 step(r::StepRangeLen{T}) where {T<:AbstractFloat} = T(r.step)
 step(r::LinRange) = (last(r)-first(r))/r.lendiv
+function step(r::LinRange{<:_RangeWrappingInteger})
+    st = _range_distance(first(r), last(r))/r.lendiv
+    return last(r) < first(r) ? -st : st
+end
 
 # high-precision step
 step_hp(r::StepRangeLen) = r.step
