@@ -3925,6 +3925,11 @@ struct Q61645{T,S} end
     end
 end
 
+# `B<:Tuple{A}` doesn't need a value of type `A`
+let X = Tuple{Vector{B}, Vector{A}} where {A, B<:Tuple{A}}, Y = Tuple{Vector{<:Tuple}, Vector{Union{}}}
+    @test typeintersect(X, Y) == typeintersect(Y, X) == Tuple{Vector{Union{}}, Vector{Union{}}}
+end
+
 @testset "intersection requiring T == Tuple{T}" begin
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
