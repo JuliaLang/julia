@@ -30,9 +30,12 @@ if Sys.islinux()
         # pwrite fails with EBADF
         raw"""open("/dev/null")""",
         # pwrite returns 0, because the process is gone (as in a forked child without its parent)
-        raw"""let p = run(`sleep 1000`; wait=false)
+        raw"""let p = open(`cat`, "r+")
+            # A new process still shares our memory until `exec` is done, so wait for its output
+            println(p, "ready")
+            readline(p)
             io = open("/proc/$(getpid(p))/mem", "r+")
-            kill(p)
+            close(p)
             wait(p)
             io
         end"""
