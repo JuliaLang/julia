@@ -923,6 +923,45 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test occursin("precompile(Tuple{typeof(Main.foo), Int", _stderr)
     end
 
+    # a blocked write to the trace file doesn't block GC on other threads
+    if Sys.isunix()
+        mktempdir() do dir
+            testfile = joinpath(dir, "test.jl")
+            write(testfile, raw"""
+                warmup() = time_ns()
+                traced() = time_ns()
+                function test(@nospecialize(f), fd::Cint, fill::Bool)
+                    byte = Ref(0x00)
+                    while fill && @ccall(write(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t) == 1
+                    end
+                    started = Threads.Atomic{Bool}(false)
+                    task = Threads.@spawn begin
+                        started[] = true
+                        Base.invokelatest(f)
+                    end
+                    while !started[]
+                        Libc.systemsleep(0.001)
+                    end
+                    for _ in 1:20
+                        Libc.systemsleep(0.01)
+                        GC.gc(false)
+                    end
+                    blocked = !istaskdone(task)
+                    while !istaskdone(task) # drain the pipe
+                        @ccall read(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t
+                    end
+                    return blocked
+                end
+                const fd = @ccall open(ARGS[1]::Cstring, (Base.JL_O_RDWR | Base.JL_O_NONBLOCK)::Cint)::Cint
+                test(warmup, fd, false) # compile everything else before the pipe is full
+                exit(test(traced, fd, true) ? 0 : 1)
+                """)
+            fifo = joinpath(dir, "fifo")
+            run(`mkfifo $fifo`)
+            @test success(pipeline(`$exename --threads=2,0 --trace-compile=$fifo $testfile $fifo`; stderr))
+        end
+    end
+
     # --trace-eval
     let
         # Test --trace-eval=loc (location only)

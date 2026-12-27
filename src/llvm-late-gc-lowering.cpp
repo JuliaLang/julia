@@ -1487,7 +1487,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                 NoteOperandUses(S, BBS, I);
                 if (MaybeTrackStore(S, SI))
                     BBS.FirstSafepointAfterFirstDef = BBS.FirstSafepoint;
-            } else if (isa<ReturnInst>(&I)) {
+            } else if (isa<ReturnInst>(&I) || isa<ICmpInst>(&I)) {
                 NoteOperandUses(S, BBS, I);
             } else if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
                 if (isTrackedValue(ASCI)) {

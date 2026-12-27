@@ -2886,6 +2886,14 @@ let s = "kwtest6(123; som|) do x; x + 3 end"
     @test r == 14:16
 end
 
+# `unlock` of a global lock shouldn't be inferred to throw because the lock isn't held now
+global_completion_lock = ReentrantLock()
+let t = REPLCompletions.repl_eval_ex(
+        :(lock(global_completion_lock); unlock(global_completion_lock); Some(1)), @__MODULE__)
+    @test t === Core.Const(Some(1))
+end
+@test REPLCompletions.repl_eval_ex(:(unlock(global_completion_lock)), @__MODULE__) !== nothing
+
 # Test that `jl_resolve_definition_effects_in_ir` is called correctly and inference doesn't pass unexpected toplevel code
 let s = "(@ccall strlen(\"foo\"::Cstring)::Csize_t).|"
     _, _, res  = test_complete_pos(s)

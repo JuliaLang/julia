@@ -1,6 +1,8 @@
 # -*- makefile -*-
 ## jll artifact
 PCRE_JLL_NAME := PCRE2
+# Built with BinaryBuilder2, whose macOS and FreeBSD tarballs are named with the OS version they target
+PCRE_JLL_OS_VERSIONS := x86_64-darwin=14 aarch64-darwin=20 freebsd=14.1
 
 ## source build
-PCRE_VER := 10.49
+PCRE_VER := 10.50
