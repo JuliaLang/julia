@@ -1513,14 +1513,16 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
         dirs = [joinpath(tmpdir, "src"), joinpath(tmpdir, "abs_dirlink"), joinpath(tmpdir, "rel_dirlink")]
         for src in dirs
             for dst in dirs
-                # cptree
-                @test_throws ArgumentError Base.cptree(src, dst; force=true, follow_symlinks=false)
-                @test_throws ArgumentError Base.cptree(src, dst; force=true, follow_symlinks=true)
-                # cp
-                @test_throws ArgumentError cp(src, dst; force=true, follow_symlinks=false)
-                @test_throws ArgumentError cp(src, dst; force=true, follow_symlinks=true)
-                # mv
-                @test_throws ArgumentError mv(src, dst; force=true)
+                for force in (false, true)
+                    # cptree
+                    @test_throws ArgumentError Base.cptree(src, dst; force, follow_symlinks=false)
+                    @test_throws ArgumentError Base.cptree(src, dst; force, follow_symlinks=true)
+                    # cp
+                    @test_throws ArgumentError cp(src, dst; force, follow_symlinks=false)
+                    @test_throws ArgumentError cp(src, dst; force, follow_symlinks=true)
+                    # mv
+                    @test_throws ArgumentError mv(src, dst; force)
+                end
             end
         end
     end
@@ -1741,14 +1743,16 @@ if !Sys.iswindows()
         files = [joinpath(tmpdir, "srcfile.txt"), joinpath(tmpdir, "abs_filelink"), joinpath(tmpdir, "rel_filelink")]
         for src in files
             for dst in files
-                # cptree
-                @test_throws ArgumentError Base.cptree(src, dst; force=true, follow_symlinks=false)
-                @test_throws ArgumentError Base.cptree(src, dst; force=true, follow_symlinks=true)
-                # cp
-                @test_throws ArgumentError cp(src, dst; force=true, follow_symlinks=false)
-                @test_throws ArgumentError cp(src, dst; force=true, follow_symlinks=true)
-                # mv
-                @test_throws ArgumentError mv(src, dst; force=true)
+                for force in (false, true)
+                    # cptree
+                    @test_throws ArgumentError Base.cptree(src, dst; force, follow_symlinks=false)
+                    @test_throws ArgumentError Base.cptree(src, dst; force, follow_symlinks=true)
+                    # cp
+                    @test_throws ArgumentError cp(src, dst; force, follow_symlinks=false)
+                    @test_throws ArgumentError cp(src, dst; force, follow_symlinks=true)
+                    # mv
+                    @test_throws ArgumentError mv(src, dst; force)
+                end
             end
         end
     end
@@ -2035,6 +2039,22 @@ end
         @test_throws ArgumentError mv(src, pkg; force=true)
         @test_throws ArgumentError cp(src, pkg; force=true)
         @test read(joinpath(src, "src", "a.jl"), String) == "code"
+
+        f = joinpath(dir, "same_file")
+        other = joinpath(dir, "other_file")
+        missing_src = joinpath(dir, "missing_file")
+        write(f, "same")
+        write(other, "other")
+        for force in (false, true)
+            @test_throws "same file/dir" mv(f, f; force)
+            @test_throws "same file/dir" cp(f, f; force)
+            @test_throws "same file/dir" mv(pkg, pkg; force)
+            @test_throws "same file/dir" Base.cptree(pkg, pkg; force)
+        end
+        @test_throws "`force=true`" mv(f, other)
+        @test_throws "`force=true`" mv(missing_src, f)
+        @test read(f, String) == "same"
+        @test read(other, String) == "other"
 
         # a directory is not moved or copied into itself
         q = joinpath(dir, "q")
