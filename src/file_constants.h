@@ -6,7 +6,10 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#if defined(__linux__) && !defined(O_TMPFILE) // added in glibc 2.19
+// O_TMPFILE was added in glibc 2.19. Until 2.21 it had the value for x86 on all architectures, but
+// O_DIRECTORY, which is a part of it, has another value on ARM and PowerPC.
+#if defined(__linux__) && (!defined(O_TMPFILE) || (O_TMPFILE & O_DIRECTORY) != O_DIRECTORY)
+#undef O_TMPFILE
 #define O_TMPFILE (020000000 | O_DIRECTORY)
 #endif
 const JL_O_WRONLY      = O_WRONLY
