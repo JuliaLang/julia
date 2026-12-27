@@ -639,7 +639,10 @@ void CloneCtx::prepare_slots()
             GlobalVariable *GV = new GlobalVariable(M, F->getType(), false, GlobalValue::ExternalLinkage, nullptr, F->getName() + ".reloc_slot");
             GV->setVisibility(GlobalValue::HiddenVisibility);
             GV->setDSOLocal(true);
-            if (F->isDeclaration()) {
+            // An `available_externally` copy of a function of another part of the image (see
+            // `materializePreserved`) can be inlined, but only the part that owns the function
+            // has its id and defines its slot.
+            if (F->isDeclarationForLinker()) {
                 extern_relocs[F] = GV;
             }
             else {
@@ -873,7 +876,7 @@ void CloneCtx::finalize_orig_clone_attr()
 
 std::pair<uint32_t,GlobalVariable*> CloneCtx::get_reloc_slot(Function *F) const
 {
-    if (F->isDeclaration()) {
+    if (F->isDeclarationForLinker()) {
         auto extern_decl = extern_relocs.find(F);
         assert(extern_decl != extern_relocs.end() && "Missing extern relocation slot!");
         return {UINT32_MAX, extern_decl->second};
