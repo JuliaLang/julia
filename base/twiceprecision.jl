@@ -589,6 +589,8 @@ function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where 
 end
 
 function sum(r::StepRangeLen)
+    # the formula below could overflow, and the result has a wider type
+    eltype(r) <: BitIntegerSmall && return sum(identity, r)
     l = length(r)
     # Compute the contribution of step over all indices.
     # Indexes on opposite side of r.offset contribute with opposite sign,
