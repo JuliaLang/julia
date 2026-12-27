@@ -41,12 +41,13 @@ function get_updated_dict(p::TOML.Parser, f::CachedTOMLDict)
         content = read(f.path)
         new_hash = _crc32c(content)
         if new_hash != f.hash
+            TOML.reinit!(p, String(content); filepath=f.path)
+            # This can throw, so only update `f` afterwards.
+            f.d = TOML.parse(p)
             f.inode = s.inode
             f.mtime = s.mtime
             f.size = s.size
             f.hash = new_hash
-            TOML.reinit!(p, String(content); filepath=f.path)
-            return f.d = TOML.parse(p)
         end
     end
     return f.d
