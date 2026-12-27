@@ -187,13 +187,11 @@ end
 
 cmp(::Irrational{s}, ::Irrational{s}) where {s} = 0
 cmp(x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(x::Real, y::AbstractIrrational) = x < y ? -1 : 1
+cmp(x::AbstractIrrational, y::Real) = isnan(y) || x < y ? -1 : 1
+cmp(x::Real, y::AbstractIrrational) = !isnan(x) && x < y ? -1 : 1
 
 cmp(<, ::Irrational{s}, ::Irrational{s}) where {s} = 0
 cmp(<, x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(<, x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(<, x::Real, y::AbstractIrrational) = x < y ? -1 : 1
 
 isfinite(::AbstractIrrational) = true
 isinteger(::AbstractIrrational) = false
