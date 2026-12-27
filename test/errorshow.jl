@@ -1800,6 +1800,12 @@ end
     end
 end
 
+@testset "InexactError for a type without a name" begin
+    for T in (Union{Int, Float32}, Union{}, Union{Ref{S}, Vector{S}} where S)
+        @test sprint(showerror, InexactError(:convert, T, 1.5)) == "InexactError: convert($T, 1.5)"
+    end
+end
+
 # error message hint from PR #22647
 @test_throws "Many shells" cd("~")
 @test occursin("Many shells", sprint(showerror, Base.IOError("~", Base.UV_ENOENT)))
