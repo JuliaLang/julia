@@ -819,6 +819,15 @@ function step(r::LinRange{<:_RangeWrappingInteger})
     st = _range_distance(first(r), last(r))/r.lendiv
     return last(r) < first(r) ? -st : st
 end
+step(r::LinRange{Float16}) = Float16(_first_and_step(r)[2])
+
+# `(first(r), step(r))`, to find an element or to add up all of them. A `Float16` can't represent
+# large indices, and the step of a long `LinRange` isn't precise enough in one, so use `Float64`s.
+_first_and_step(r::AbstractRange) = (first(r), step(r))
+function _first_and_step(r::LinRange{Float16})
+    a, b = Float64(first(r)), Float64(last(r))
+    return (a, (b - a)/r.lendiv)
+end
 
 # high-precision step
 step_hp(r::StepRangeLen) = r.step
@@ -1627,14 +1636,15 @@ sortperm(r::AbstractRange) = issorted(r) ? (firstindex(r):1:lastindex(r)) : (las
 
 function sum(r::AbstractRange{<:Real})
     l = length(r)
-    a, st = first(r), step(r)
+    a, st = _first_and_step(r)
     # the step of a `LinRange` of integers is a float, and `l * a` could wrap around
     st isa AbstractFloat && (a = float(a))
     # note that a little care is required to avoid overflow in l*(l-1)/2
     s = l * a + (iseven(l) ? (st * (l-1)) * (l>>1)
                            : (st * l) * ((l-1)>>1))
     # if only the step is unsigned, the sum is too, and wraps around if it is below zero
-    return eltype(r) <: Signed && s isa Unsigned ? signed(s) : s
+    eltype(r) <: Signed && s isa Unsigned && return signed(s)
+    return eltype(r) === Float16 ? Float16(s) : s
 end
 
 function _in_range(x, r::AbstractRange)
@@ -1642,8 +1652,9 @@ function _in_range(x, r::AbstractRange)
     f, l = first(r), last(r)
     # check for NaN, Inf, and large x that may overflow in the next calculation
     f <= x <= l || l <= x <= f || return false
-    iszero(step(r)) && return true
-    n = round(Integer, (x - f) / step(r)) + 1
+    f, st = _first_and_step(r)
+    iszero(st) && return true
+    n = round(Integer, (x - f) / st) + 1
     n >= 1 && n <= length(r) && r[n] == x
 end
 in(x::Real, r::AbstractRange{<:Real}) = _in_range(x, r)

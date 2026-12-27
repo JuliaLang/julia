@@ -1547,6 +1547,25 @@ end
     @test_throws ArgumentError LinRange{UInt}(5, 1, 4)
 end
 
+@testset "long LinRange{Float16}" begin
+    r = LinRange(Float16(0), Float16(1), 100001)
+    @test (@inferred step(r)) === Float16(1.0e-5)
+    @test (@inferred sum(r)) === Float16(50000.5)
+    @test Float16(0.3) in r
+    @test !(Float16(1.05e-5) in r)
+    @test sum(LinRange(Float16(1), Float16(-1), 100001)) === Float16(0)
+    @test sum(LinRange(Float16(0), Float16(1), 200000)) === Inf16
+    @test sum(LinRange(Float16(1), Float16(2), 0)) === Float16(0)
+    # the index of an element is more precise than a `Float16`, too
+    r = LinRange(Float16(0), Float16(1), 5000)
+    @test all(in(r), r)
+    # the difference of the ends can overflow
+    r = LinRange(Float16(-60000), Float16(60000), 3)
+    @test step(r) === Float16(60000)
+    @test sum(r) === Float16(0)
+    @test Float16(0) in r
+end
+
 @testset "LinRange ops" begin
     @test 2*LinRange(0,3,4) == LinRange(0,6,4)
     @test LinRange(0,3,4)*2 == LinRange(0,6,4)
