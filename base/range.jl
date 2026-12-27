@@ -1202,6 +1202,16 @@ function ==(r::StepRange{T,S}, s::StepRangeLen{T,T,S}) where {T<:Integer,S<:Inte
 end
 ==(r::StepRangeLen{T,T,S}, s::StepRange{T,S}) where {T<:Integer,S<:Integer} = s == r
 
+# Other ranges have the same elements if they compute them from the same numbers. Only compare the
+# elements if those differ, since there can be billions, for example in a range of dates.
+function ==(r::StepRange{T,S}, s::StepRangeLen{T,T,S}) where {T,S}
+    if isone(s.offset) && length(r) == length(s) && first(r) == s.ref && step(r) == step(s)
+        return true
+    end
+    return invoke(==, Tuple{AbstractRange,AbstractRange}, r, s)
+end
+==(r::StepRangeLen{T,T,S}, s::StepRange{T,S}) where {T,S} = s == r
+
 _has_length_one(r::OrdinalRange) = first(r) == last(r)
 _has_length_one(r::AbstractRange) = isone(length(r))
 
