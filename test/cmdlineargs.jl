@@ -1204,7 +1204,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !occursin("SF:" * bodyfile, read(outfile, String))
             rm(outfile)
             cachedir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "CovScope")
-            caches() = Dict(f => read(joinpath(cachedir, f)) for f in readdir(cachedir))
+            # on macOS, there is also a directory with debug info
+            caches() = Dict(f => read(joinpath(cachedir, f)) for f in readdir(cachedir) if isfile(joinpath(cachedir, f)))
             original = caches()
             @test any(endswith(".ji"), keys(original))
             @test any(endswith("." * Libdl.dlext), keys(original))
