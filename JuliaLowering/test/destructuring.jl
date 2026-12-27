@@ -214,6 +214,46 @@ let x, y, a
 end
 """) == false
 
+# A splat is iterated before any assignment which can affect it
+@test JuliaLowering.include_string(test_mod, """
+let a = [1,2,3]
+    (a[1], b...) = (7, a...)
+    (a, b)
+end
+""") == ([7,2,3], (1,2,3))
+
+@test JuliaLowering.include_string(test_mod, """
+let a = [1,2,3]
+    (a[1], bs..., c) = (7, a...)
+    (bs, c)
+end
+""") == ((1,2), 3)
+
+@test JuliaLowering.include_string(test_mod, """
+let x = [5,6]
+    (x[1], y) = (1, x...)
+    y
+end
+""") == 5
+
+# The value does not iterate the splat again
+@test JuliaLowering.include_string(test_mod, """
+let itr = Iterators.Stateful(1:3)
+    z = begin
+        (a, bs...) = (0, itr...)
+    end
+    (bs, z)
+end
+""") == ((1,2,3), (0,1,2,3))
+
+# Nested splat
+@test JuliaLowering.include_string(test_mod, """
+let xs = [[1,2]]
+    (a, b) = ((xs...)...,)
+    (a, b)
+end
+""") == (1, 2)
+
 end
 
 

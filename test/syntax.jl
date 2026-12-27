@@ -3189,6 +3189,18 @@ end
     x = [1, 2, 3]
     x[3], x[1:2]... = x
     @test x == [2, 3, 1]
+
+    x = [1, 2, 3]
+    (x[1], y...) = (7, x...)
+    @test y == (1, 2, 3)
+
+    x = [5, 6]
+    (x[1], y) = (1, x...)
+    @test y == 5
+
+    xs = [[1, 2]]
+    (a, b) = ((xs...)...,)
+    @test (a, b) == (1, 2)
 end
 
 @testset "escaping newlines inside strings" begin

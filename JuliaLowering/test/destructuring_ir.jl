@@ -238,9 +238,9 @@ end
 1   TestMod.a
 2   TestMod.b
 3   TestMod.c
-4   (= slot₁/x %₁)
-5   (call core.tuple %₂ %₃)
-6   (= slot₂/ys %₅)
+4   (call core.tuple %₂ %₃)
+5   (= slot₁/x %₁)
+6   (= slot₂/ys %₄)
 7   (call core.tuple %₁ %₂ %₃)
 8   (return %₇)
 
@@ -250,9 +250,9 @@ let
     (x, ys...) = (1,2,3)
 end
 #---------------------
-1   (= slot₁/x 1)
-2   (call core.tuple 2 3)
-3   (= slot₂/ys %₂)
+1   (call core.tuple 2 3)
+2   (= slot₁/x 1)
+3   (= slot₂/ys %₁)
 4   (call core.tuple 1 2 3)
 5   (return %₄)
 
@@ -265,9 +265,9 @@ end
 1   TestMod.a
 2   TestMod.b
 3   TestMod.c
-4   (= slot₁/x %₁)
-5   (call core.tuple %₂)
-6   (= slot₂/ys %₅)
+4   (call core.tuple %₂)
+5   (= slot₁/x %₁)
+6   (= slot₂/ys %₄)
 7   (= slot₃/z %₃)
 8   (call core.tuple %₁ %₂ %₃)
 9   (return %₈)
@@ -301,9 +301,9 @@ end
 1   TestMod.a
 2   TestMod.b
 3   TestMod.c
-4   (= slot₁/x %₁)
-5   (call core.tuple %₂ %₃)
-6   (= slot₂/ys %₅)
+4   (call core.tuple %₂ %₃)
+5   (= slot₁/x %₁)
+6   (= slot₂/ys %₄)
 7   TestMod.nothing
 8   (return %₇)
 

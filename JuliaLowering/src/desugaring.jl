@@ -198,12 +198,16 @@ function tuple_to_assignments(ctx, ex, is_const)
             # Example rhs which need a temporary
             # * `f()` - arbitrary side effects to any binding
             # * `z`   - might throw UndefVarError
-            tmp = emit_assign_tmp(stmts, ctx, r)
+            # * `xs...` - nested splat, which can only appear in a tuple or call
+            tmp = emit_assign_tmp(stmts, ctx,
+                head(r) == :... ? @ast(ctx, rh, [:tuple rh]) : r)
             rh = head(rh) == :... ? @ast(ctx, rh, [:... tmp]) : tmp
         end
         push!(rhs_tmps, rh)
     end
 
+    # Assignments go after `stmts`, which iterates any splat that they can affect
+    assigns = SyntaxList()
     il = 0
     ir = 0
     while il < n_lhs
@@ -238,12 +242,16 @@ function tuple_to_assignments(ctx, ex, is_const)
                 # (x, ys...) = (a,b,c)
                 # (x, ys...) = (a,bs...)
                 # (ys...)    = ()
-                push!(stmts, wrap(@ast ctx ex [:(=) lh[1] middle]))
+                push!(assigns, wrap(@ast ctx ex [:(=) lh[1] middle]))
             else
                 # (x, ys..., z) = (a, b, c, d)
                 # (x, ys..., z) = (a, bs...)
                 # (xs..., y)    = (a, bs...)
-                push!(stmts, wrap(@ast ctx ex [:(=) [:tuple lhs[il:jl]...] middle]))
+                push!(assigns, wrap(@ast ctx ex [:(=) [:tuple lhs[il:jl]...] middle]))
+            end
+            if any(rh -> head(rh) == :..., rhs_tmps[ir:jr])
+                splice!(rhs_tmps, ir:jr, [@ast ctx rhs [:... middle]])
+                jr = ir
             end
             # Continue with the remainder of the list of non-splat terms
             il = jl
@@ -251,16 +259,21 @@ function tuple_to_assignments(ctx, ex, is_const)
         else
             rh = rhs_tmps[ir]
             if head(rh) == :...
-                push!(stmts, wrap(@ast ctx ex [:(=) [:tuple lhs[il:end]...] rh[1]]))
+                if !all(l -> is_identifier_like(head(l) == :... ? l[1] : l), children(lhs))
+                    tmp = emit_assign_tmp(stmts, ctx, @ast(ctx, rh, [:tuple rh]))
+                    rh = rhs_tmps[ir] = @ast(ctx, rh, [:... tmp])
+                end
+                push!(assigns, wrap(@ast ctx ex [:(=) [:tuple lhs[il:end]...] rh[1]]))
                 break
             else
-                push!(stmts, wrap(@ast ctx ex [:(=) lh rh]))
+                push!(assigns, wrap(@ast ctx ex [:(=) lh rh]))
             end
         end
     end
 
     @ast ctx ex [:block
         stmts...
+        assigns...
         [:removable [:tuple rhs_tmps...]]
     ]
 end
