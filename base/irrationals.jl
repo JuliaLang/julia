@@ -301,12 +301,12 @@ function irrational(sym, val, def)
             Base.Float64(::Irrational{$qsym}) = v64
             Base.Float32(::Irrational{$qsym}) = v32
         end
-        let tp64 = _irrational_to_twiceprecision(Float64, $esym)
-            (::Type{TwicePrecision{Float64}})(::Irrational{$qsym}) = tp64
-        end
         @assert isa(big($esym), BigFloat)
         @assert Float64($esym) == Float64(big($esym))
         @assert Float32($esym) == Float32(big($esym))
+        let tp64 = _irrational_to_twiceprecision(Float64, $esym)
+            (::Type{TwicePrecision{Float64}})(::Irrational{$qsym}) = tp64
+        end
     end
 end
 
