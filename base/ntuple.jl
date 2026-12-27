@@ -67,9 +67,15 @@ julia> ntuple(i -> 2*i, Val(4))
     if @generated
         :(@ntuple $N i -> f(i))
     else
-        Tuple(f(i) for i = 1:(N::Int))
+        _ntuple_generic(f(i) for i = 1:(N::Int))::Tuple
     end
 end
+
+# Inference looks at this instead of the generated code if `F` or `N` is unknown. If that makes the
+# type of `gen` abstract, there is not more to find out than that the result is a `Tuple`, but it
+# would take long to infer the iteration. So don't infer such a call.
+_ntuple_generic(gen) = Tuple(gen)
+typeof(_ntuple_generic).name.concrete_only = true
 
 @inline function fill_to_length(t::Tuple, val, ::Val{_N}) where {_N}
     M = length(t)
