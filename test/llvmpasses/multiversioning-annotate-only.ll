@@ -165,6 +165,15 @@ define noundef i32 @uncloned(i32 noundef %0) {
   ret i32 %4
 }
 
+; COM: a load from a constant may become a use by an instruction before the functions are cloned
+@cloned_const = private unnamed_addr constant { i64, ptr } { i64 1, ptr @cloned_in_const }, align 8
+
+; CHECK: @cloned_in_const{{.*}}#[[CLONED_RELOC_ATTRS]]
+define noundef float @cloned_in_const(float noundef %0, float noundef %1) {
+  %3 = fadd fast float %0, %1
+  ret float %3
+}
+
 ; COM: Note that these strings are hex-encoded bits of the target indices that will be cloned
 ; CHECK-DAG: attributes #[[BORING_ATTRS]] = { "julia.mv.clones"="2" }
 ; CHECK-DAG: attributes #[[FASTMATH_TEST_ATTRS]] = { "julia.mv.clones"="6" }
