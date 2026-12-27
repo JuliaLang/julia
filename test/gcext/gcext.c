@@ -559,9 +559,17 @@ uintptr_t mark_stack_data(jl_ptls_t ptls, jl_value_t *p)
     }
 }
 
+// Bitwise complements of pointers, so that they don't look like references.
+static uintptr_t dead_stack = 0;
+static uintptr_t dead_stack_data = 0;
+static int dead_stack_data_swept = 0;
+static int dead_stack_found = 0;
+
 void sweep_stack_data(jl_value_t *p)
 {
     obj_sweeps++;
+    if (~(uintptr_t)p == dead_stack_data)
+        dead_stack_data_swept = 1;
     dynstack_t *stk = (dynstack_t *)p;
     if (stk->size > stk->capacity) {
         assert(0 && "internal error during sweeping");
@@ -666,6 +674,35 @@ static void test_tagged_immediate_roots(void)
     check_fins_ran(1, "after JL_GC_PUSH frame was popped");
 }
 
+static void dead_stack_scanner(int full)
+{
+    if (jl_gc_internal_obj_base_ptr((void *)~dead_stack))
+        dead_stack_found = 1;
+}
+
+// A conservative scan must not find a dead object after a quick sweep has freed
+// what the object references.
+static void test_dead_object_not_found(void)
+{
+    // Keep other objects on the same page alive.
+    for (size_t i = 0; i < NAUXROOTS; i++)
+        aux_roots[i] = stk_make();
+    size_t n = NAUXROOTS / 2;
+    dead_stack = ~(uintptr_t)aux_roots[n];
+    dead_stack_data = ~(uintptr_t)stk_blob(aux_roots[n]);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    aux_roots[n] = NULL;
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_stack_scanner, 1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_stack_scanner, 0);
+    if (!dead_stack_data_swept || dead_stack_found) {
+        fprintf(stderr, "dead object: data swept %d, found %d\n",
+                dead_stack_data_swept, dead_stack_found);
+        exit(1);
+    }
+}
+
 int main()
 {
     // Install callbacks. This should happen before `jl_init()` and
@@ -739,6 +776,7 @@ int main()
     // itself and keep their objects alive, so disable it for this test.
     jl_gc_set_cb_task_scanner(task_scanner, 0);
     test_tagged_immediate_roots();
+    test_dead_object_not_found();
     jl_gc_set_cb_task_scanner(task_scanner, 1);
 }
 
