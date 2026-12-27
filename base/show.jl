@@ -2264,7 +2264,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         # scalar multiplication (i.e. "100x")
         elseif (func === :* &&
             length(func_args) == 2 && isa(func_args[1], Union{Int, Int64, Float32, Float64}) &&
-            isa(func_args[2], Symbol) &&
+            isfinite(func_args[1]) &&
+            isa(func_args[2], Symbol) && isidentifier(func_args[2]::Symbol) &&
+            # don't juxtapose with a word operator, or with `_1`, which continues the number
+            !in(func_args[2]::Symbol, (:in, :isa, :where)) &&
+            !occursin(r"^_[0-9]", string(func_args[2]::Symbol)) &&
             !in(string(func_args[2]::Symbol)[1], ('e', 'E', 'f', (func_args[1] == 0 && func_args[1] isa Integer ?
                                                                   # don't juxtapose 0 with b, o, x
                                                                   ('b', 'o', 'x') : ())...)))
