@@ -114,9 +114,10 @@ same argument.
 This is only available on Windows.
 """
 function cwstring(s::AbstractString)
-    bytes = codeunits(String(s))
-    0 in bytes && throw(ArgumentError("embedded NULs are not allowed in C strings: $(repr(s))"))
-    return push!(transcode(UInt16, bytes), 0)
+    # Check the UTF-16 data, since overlong UTF-8 encodings of NUL also become 0.
+    v = transcode(UInt16, codeunits(String(s)))
+    0 in v && throw(ArgumentError("embedded NULs are not allowed in C strings: $(repr(s))"))
+    return push!(v, 0)
 end
 end
 
