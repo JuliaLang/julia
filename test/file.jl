@@ -675,6 +675,36 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     @test readlink(dirlink) == subdir
 end
 
+@testset "recursive rm of a link with a trailing separator keeps the target's contents" begin
+    mktempdir() do dir
+        target = mkdir(joinpath(dir, "target"))
+        child = touch(joinpath(target, "child"))
+        for suffix in (("",), (".",), (".", ""), (".", "."))
+            dirlink = tempname(dir)
+            symlink(target, dirlink; dir_target=true)
+            path = joinpath(dirlink, suffix...)
+            if Sys.iswindows()
+                # The link itself may be removed here
+                try rm(path; recursive=true) catch e; e isa Base.IOError || rethrow() end
+            else
+                @test_throws Base.IOError rm(path; recursive=true)
+                @test islink(dirlink)
+            end
+            @test isfile(child)
+        end
+        rm(joinpath(target, ""); recursive=true)
+        @test !ispath(target)
+        if !Sys.iswindows()
+            # On macOS a trailing slash can remove the empty target itself.
+            mkdir(target)
+            dirlink = joinpath(dir, "emptylink")
+            symlink(target, dirlink; dir_target=true)
+            @test_throws Base.IOError rm(joinpath(dirlink, ""); recursive=true)
+            @test isdir(target)
+        end
+    end
+end
+
 # rm recursive TODO add links
 newfile = joinpath(dir, "bfile.txt")
 mv(file, newfile)

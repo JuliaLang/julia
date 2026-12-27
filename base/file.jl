@@ -298,6 +298,16 @@ function rm(path::AbstractString; force::Bool=false, recursive::Bool=false, allo
             rethrow()
         end
     else
+        # Trailing separators and dots can hide a directory symlink.
+        candidate = path
+        while true
+            parent, name = splitdir(candidate)
+            name in ("", ".") && parent != candidate || break
+            candidate = parent
+        end
+        if candidate != path && islink(candidate)
+            uv_error("rm($(repr(path)))", Base.UV_ENOTDIR)
+        end
         if recursive
             try
                 for p in readdir(path)
