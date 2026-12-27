@@ -494,6 +494,14 @@ end
     end
     """) == (Complex(1), Complex(2))
 
+    # defaults using a static param that only appears in another's bounds
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        f_optarg_sp_in_bounds(x, v::V=[1], t=S) where {S, V<:Vector{S}} = (v, t)
+        f_optarg_sp_in_bounds(0), f_optarg_sp_in_bounds(0, [0x1])
+    end
+    """) == (([1], Int), ([0x1], UInt8))
+
     # flisp will evaluate the sparam bound multiple times
     let res = JuliaLowering.include_string(test_mod, """
         let eval_spbounds_counter = 0

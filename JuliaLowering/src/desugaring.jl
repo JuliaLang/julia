@@ -2689,15 +2689,11 @@ function optional_positional_defs(ctx, src, mtable, sparams, argl, body, rett)
     opt_names = mapindex(opt_decls, 1)
     opt_defaults = mapindex(opt, 2)
 
-    # the final optarg (index into `opt`) that might reference `sp` in its type
+    # the final optarg (index into `opt`) that might reference `sp` in its type,
+    # or in the bounds of another static param in its type
     sp_known_by = zeros(Int, length(sparams))
-    for sp_i in eachindex(sparams)
-        for (i, arg) in Iterators.reverse(enumerate(opt_decls))
-            if contains_identifier(arg[2], sparams[sp_i][1])
-                sp_known_by[sp_i] = i
-                break
-            end
-        end
+    for (i, arg) in enumerate(opt_decls)
+        sp_known_by[select_used_typevars(SyntaxList(arg[2]), sparams)] .= i
     end
     # `deps[i] = j` is the largest `j<i` such that `opt_decls[j]` may affect the
     # value of `opt_defaults[i]`

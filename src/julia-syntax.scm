@@ -693,6 +693,8 @@
                       (sp     (filter-sparams (cons 'list passed) sparams))
                       (vals   (list-tail dfl n))
                       (absent (list-tail opt n)) ;; absent arguments
+                      ;; and the static parameters that their types may determine
+                      (absent (append absent (map car (filter-sparams (cons 'list absent) sparams))))
                       (body
                        (if (any vararg? (butlast vals))
                            ;; Forbid splat in all but the final default value

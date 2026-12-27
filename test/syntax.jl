@@ -3830,6 +3830,12 @@ end)
     end
 end
 
+# Default value using a static parameter that only appears in the bounds of another one
+let f(x, v::V=[1], t=S) where {S, V<:Vector{S}} = (v, t)
+    @test f(0) == ([1], Int)
+    @test f(0, [0x1]) == ([0x1], UInt8)
+end
+
 # Test that bad lowering does not segfault (ref #50518)
 @test_throws "syntax:" @eval function funused50518(::Float64)
     $(Symbol("#unused#"))
