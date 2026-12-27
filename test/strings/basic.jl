@@ -1298,6 +1298,8 @@ end
     let i=49248
         @test String(lazy"PR n°$i") == "PR n°49248"
     end
+    @test_throws "\$ right before end of string" @macroexpand lazy"cost$"
+    @test_throws "\$ right before end of string" @macroexpand lazy"cost$ "
 
     @test lazy"$(Float64(pi))"c == "3.14159" # :compact=>true
     @test lazy"$(collect(1:1000))"c == repr(collect(1:1000), context=:limit=>true) # :limit=>true

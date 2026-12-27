@@ -80,6 +80,7 @@ macro lazy_str(text, flags...)
         idx += 1
         expr, idx = Meta.parseatom(text, idx; filename=string(__source__.file),
                                    mod=__module__)
+        expr === nothing && error("\$ right before end of string")
         push!(parts, esc(expr))
         lastidx = idx
     end
