@@ -27,6 +27,17 @@ function is_same_identifier_like(ex::SyntaxTree, name::AbstractString)
     return head(ex) == :identifier && syntax_name(ex) == name
 end
 
+# Return true if assigning to `lhs`, or to any target in the chain `lhs = ... = rhs`,
+# sets the variable `id`
+function assigns_identifier(lhs::SyntaxTree, id::SyntaxTree)
+    k = head(lhs)
+    k === :(=) ? assigns_identifier(lhs[1], id) ||
+            (head(lhs[2]) === :(=) && assigns_identifier(lhs[2], id)) :
+        k in (:tuple, :parameters) ? any(l -> assigns_identifier(l, id), children(lhs)) :
+        k in (:..., :(::)) ? assigns_identifier(lhs[1], id) :
+        is_same_identifier_like(lhs, id)
+end
+
 # Hack.  Scopes aren't resolved, so only use this where a false positive is
 # still a correct answer.
 function contains_identifier(ex::SyntaxTree, idents::AbstractVector{<:SyntaxTree})
@@ -499,9 +510,7 @@ function expand_tuple_destruct(ctx, ex, is_const)
 
     stmts = SyntaxList()
     rhs1 = if is_ssa(ctx, rhs) ||
-            (is_identifier_like(rhs) &&
-             !any(is_same_identifier_like(head(l) == :... ? l[1] : l, rhs)
-                  for l in children(lhs)))
+            (is_identifier_like(rhs) && !assigns_identifier(lhs, rhs))
         rhs
     else
         emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
@@ -1388,7 +1397,7 @@ function expand_assignment(ctx, ex, is_const=false)
         rhs_end = rhs; while head(rhs_end) === :(=)
             rhs_end = rhs_end[2]
         end
-        if !is_identifier_like(rhs_end)
+        if !is_identifier_like(rhs_end) || assigns_identifier(ex, rhs_end)
             rr = ssavar(ctx, rhs_end, "rhs")
             assign_rr = @ast ctx rhs_end [:(=) rr rhs_end]
         else

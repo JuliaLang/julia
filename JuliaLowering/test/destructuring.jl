@@ -73,6 +73,26 @@ end
 
 @test JuliaLowering.include_string(test_mod, """
 let
+    x = ((1,2), 3)
+    z = begin
+        ((x,y), _) = x
+    end
+    (x,y,z)
+end
+""") == (1, 2, ((1,2), 3))
+
+@test JuliaLowering.include_string(test_mod, """
+let
+    x = (1,2)
+    z = begin
+        (x::Any,y) = x
+    end
+    (x,y,z)
+end
+""") == (1, 2, (1,2))
+
+@test JuliaLowering.include_string(test_mod, """
+let
     zs = [(1,2), (3,(4,5))]
     ((a,b), (c,(d,e))) = zs
     (a,b,c,d,e)

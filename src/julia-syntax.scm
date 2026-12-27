@@ -1668,7 +1668,9 @@
                (rhs  (caddr e)))
       (if (and (assignment? rhs) (not (eventually-call? (cadr rhs))))
           (loop (cons (cadr rhs) lhss) (caddr rhs))
-          (let* ((rr (if (symbol-like? rhs) rhs (make-ssavalue)))
+          (let* ((rr (if (and (symbol-like? rhs) (not (in-lhs? rhs lhss)))
+                         rhs
+                         (make-ssavalue)))
                  (lhss (reverse lhss))
                  (lhs0 (car lhss))
                  (lhss (cdr lhss))
@@ -2484,7 +2486,16 @@
                      `(call ,@hvncat ,dims ,(tf is-row-first) ,@aflat))
                     `(call ,@hvncat ,(tuplize shape) ,(tf is-row-first) ,@aflat))))))))
 
-(define (maybe-ssavalue lhss x in-lhs?)
+;; does assigning to any of `lhss` set the variable `x`
+(define (in-lhs? x lhss)
+  (any (lambda (l)
+         (cond ((atom? l) (eq? l x))
+               ((memq (car l) '(|...| |::|)) (in-lhs? x (list (cadr l))))
+               ((memq (car l) '(tuple parameters)) (in-lhs? x (cdr l)))
+               (else #f)))
+       lhss))
+
+(define (maybe-ssavalue lhss x)
   (cond ((or (and (not (in-lhs? x lhss)) (symbol? x))
              (ssavalue? x))
           x)
@@ -2497,7 +2508,7 @@
   (if (not (length= lhs 1))
       (error (string "invalid assignment location \"" (deparse `(tuple ,lhs)) "\"")))
   (let* ((lhss (cdar lhs))
-         (xx   (maybe-ssavalue lhss x memq))
+         (xx   (maybe-ssavalue lhss x))
          (ini  (if (eq? x xx) '() (list (sink-assignment xx (expand-forms x))))))
     `(block
        ,@ini
@@ -2587,17 +2598,7 @@
        (tuple-to-assignments lhss x wrap))
       ;; (a, b, ...) = other
       (begin
-        ;; like memq, but if lhs is (... sym), check against sym instead
-        (define (in-lhs? x lhss)
-          (if (null? lhss)
-              #f
-              (let ((l (car lhss)))
-                (cond ((and (pair? l) (eq? (car l) '|...|))
-                       (eq? (cadr l) x))
-                      ((eq? l x) #t)
-                      (else (in-lhs? x (cdr lhss)))))))
-        ;; in-lhs? also checks for invalid syntax, so always call it first
-        (let* ((xx  (maybe-ssavalue lhss x in-lhs?))
+        (let* ((xx  (maybe-ssavalue lhss x))
                (ini (if (eq? x xx) '() (list (sink-assignment xx (expand-forms x)))))
                (n   (length lhss))
                (st  (gensy))

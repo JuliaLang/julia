@@ -3538,6 +3538,33 @@ end
     @test res == Foo44013(1, 2)
     @test x == 1
     @test f == 2
+
+    f = Foo44013(1, 2)
+    res = begin (; f::Any, x) = f end
+    @test res == Foo44013(1, 2)
+    @test x == 1
+    @test f == 2
+end
+
+@testset "assignment to a variable on the right hand side" begin
+    x = (1, 2)
+    res = begin (x::Any, y) = x end
+    @test res == (1, 2)
+    @test (x, y) == (1, 2)
+
+    x = ((1, 2), 3)
+    res = begin ((x, y), z) = x end
+    @test res == ((1, 2), 3)
+
+    x = (1, 2)
+    res = (x, y) = x
+    @test res == (1, 2)
+    @test (x, y) == (1, 2)
+
+    x = (1, 2)
+    y = (x, _...) = z = x
+    @test x == 1
+    @test y == z == (1, 2)
 end
 
 @testset "typed globals" begin
