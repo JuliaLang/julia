@@ -1500,6 +1500,23 @@ mktempdir() do dir
         end
     end
 
+    @testset "Use closed repo" begin
+        # These must throw, not crash
+        repo = LibGit2.GitRepo(cache_repo)
+        tree = LibGit2.GitTree(repo, "HEAD^{tree}")
+        close(repo)
+        @test_throws AssertionError LibGit2.GitConfig(repo)
+        @test_throws AssertionError LibGit2.default_signature(repo)
+        @test_throws AssertionError LibGit2.Signature(repo)
+        @test_throws AssertionError LibGit2.GitReference(repo, commit_oid1, "refs/heads/closed")
+        @test_throws AssertionError LibGit2.GitObject(tree[1])
+        LibGit2.with(LibGit2.GitRemoteDetached(repo_url)) do remote
+            refspec = "refs/heads/$default_branch"
+            @test_throws AssertionError LibGit2.add_fetch!(repo, remote, refspec)
+            @test_throws AssertionError LibGit2.add_push!(repo, remote, refspec)
+        end
+    end
+
     @testset "Show closed repo" begin
         # Make sure this doesn't crash
         buf = IOBuffer()
