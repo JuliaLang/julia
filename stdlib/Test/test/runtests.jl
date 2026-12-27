@@ -30,6 +30,9 @@ import Logging: Debug, Info, Warn, AboveMaxLevel, with_logger, @logmsg
     ..(x, y) = x == y
     @test 'a' .. 'a'
     @test !('a' .. 'b')
+    @test 1 .< 2 .< 3
+    @test 1 < 2 .== 2
+    @test !(1 .< 2 .< 2)
 end
 
 

@@ -772,7 +772,8 @@ function get_test_result(ex, source)
         Base.operator_precedence(ex.head) == comparison_prec
         ex = Expr(:comparison, ex.args[1], ex.head, ex.args[2])
     end
-    if isa(ex, Expr) && ex.head === :comparison
+    # A dotted operator in a chain, as in `a .< b .< c`, is not a function that can be passed on
+    if isa(ex, Expr) && ex.head === :comparison && all(op -> first(string(op)) != '.', ex.args[2:2:end])
         # pass all terms of the comparison to `eval_test_comparison`, as a list
         escaped_terms = Any[esc(arg) for arg in ex.args]
         testret = :(eval_test_comparison(
