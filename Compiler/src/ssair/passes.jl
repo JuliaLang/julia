@@ -2415,6 +2415,18 @@ function ascend_eliminated_preds(bbs::Vector{BasicBlock}, pred::Int)
     return pred
 end
 
+# Collect the blocks that lead to `bb` once the blocks in `dropped_bbs` are gone
+function undropped_preds!(preds::Vector{Int}, bbs::Vector{BasicBlock}, dropped_bbs::Vector{Int}, bb::Int)
+    if isempty(searchsorted(dropped_bbs, bb))
+        push!(preds, ascend_eliminated_preds(bbs, bb))
+    else
+        for pred in bbs[bb].preds
+            undropped_preds!(preds, bbs, dropped_bbs, pred)
+        end
+    end
+    return preds
+end
+
 # Compute (renamed) successors and predecessors given (renamed) block
 function compute_succs(merged_succ::Vector{Int}, bbs::Vector{BasicBlock}, result_bbs::Vector{Int}, bb_rename_succ::Vector{Int}, i::Int)
     orig_bb = follow_map(merged_succ, result_bbs[i])
@@ -2485,6 +2497,13 @@ function cfg_simplify!(ir::IRCode)
                     merged_succ[idx] = succ
                 end
             elseif merge_into[idx] == 0 && is_bb_empty(ir, bb) && is_legal_bb_drop(ir, idx, bb)
+                # A cycle of empty blocks is an endless loop. Keep one of its blocks.
+                target = succ
+                while target != idx && !isempty(searchsorted(dropped_bbs, target))
+                    target = bbs[target].succs[1]
+                end
+                target == idx && continue
+
                 # If this BB is empty, we can still merge it as long as none of our successor's phi nodes
                 # reference our predecessors.
                 #
@@ -2497,15 +2516,20 @@ function cfg_simplify!(ir::IRCode)
                 # where we rely on the empty basic block to disambiguate the ϕ-node's value
 
                 found_interference = false
-                preds = Int[ascend_eliminated_preds(bbs, pred) for pred in bb.preds]
-                for idx in bbs[succ].stmts
+                preds = Int[]
+                edge_preds = Int[]
+                for idx in bbs[target].stmts
                     stmt = ir[SSAValue(idx)][:stmt]
-                    stmt === nothing && continue
-                    isa(stmt, PhiNode) || break
+                    is_valid_phiblock_stmt(stmt) || break
+                    isa(stmt, PhiNode) || continue
+                    if isempty(preds) # collecting them can be slow, so only do it for a φ-node
+                        for pred in bb.preds
+                            undropped_preds!(preds, bbs, dropped_bbs, pred)
+                        end
+                    end
                     for edge in stmt.edges
-                        edge = ascend_eliminated_preds(bbs, Int(edge))
-                        for pred in preds
-                            if pred == edge
+                        for edge in undropped_preds!(empty!(edge_preds), bbs, dropped_bbs, Int(edge))
+                            if edge in preds
                                 found_interference = true
                                 @goto done
                             end
