@@ -2319,6 +2319,14 @@ f38650() = 0
 end
 @test f38650() == 0
 
+# a typed comprehension is a hard scope, like an untyped one
+@eval begin
+    $(Expr(:softscope, true))
+    z28789 = 42
+    Int[(z28789 = i; z28789) for i = 1:2]
+end
+@test z28789 == 42
+
 # issue #37126
 @test isempty(Test.collect_test_logs() do
     include_string(@__MODULE__, """

@@ -996,7 +996,7 @@ function expand_comprehension_to_loops(ctx, ex)
     element_type = ex[1]
     gen = ex[2]
     @jl_assert head(gen) == :generator ex
-    body = gen[1]
+    body = @ast ctx gen[1] [:let [:block] gen[1]]
     check_no_return(body)
     # TODO: check_no_break_continue
     iterspecs = gen[2]

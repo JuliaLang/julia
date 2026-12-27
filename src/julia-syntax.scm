@@ -3184,7 +3184,7 @@
     ;; construct loops over all iterators
     (define (construct-loops itrs iv)
       (if (null? itrs)
-          `(block (= ,oneresult ,expr)
+          `(block (= ,oneresult (let (block) ,expr))
                   (inbounds (true))
                   (if ,szunk
                       (call (top push!) ,result ,oneresult)
