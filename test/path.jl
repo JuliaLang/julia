@@ -2,6 +2,8 @@
 using Random: randstring
 isdefined(Main, :samepath) || @eval Main include("testhelpers/samepath.jl")
 using Main: samepath
+isdefined(Main, :OffsetArrays) || @eval Main include("testhelpers/OffsetArrays.jl")
+using .Main.OffsetArrays: OffsetArray
 
 @testset "basic path functions for $S" for S in (String, SubString, GenericString)
     dir = pwd()
@@ -117,6 +119,8 @@ using Main: samepath
         @test joinpath(S("foo"), S(""), S("baz")) == "foo$(sep)baz"
         @test joinpath(S("foo"), S(""), S("")) == "foo$(sep)"
         @test joinpath(S("foo"), S(""), S(""), S("bar")) == "foo$(sep)bar"
+
+        @test joinpath(OffsetArray([S("foo"), S("bar")], -1)) == "foo$(sep)bar"
 
         @test joinpath(S("foo"), S(homedir())) == homedir()
         @test joinpath(S(abspath("foo")), S(homedir())) == homedir()

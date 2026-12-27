@@ -418,8 +418,8 @@ function joinpath(paths::Union{Tuple, AbstractVector})::String
     assertstring(x) = x isa AbstractString || throw(ArgumentError("path component is not a string: $(repr(x))"))
 
     isempty(paths) && throw(ArgumentError("collection of path components must be non-empty"))
-    assertstring(paths[1])
-    result_drive, result_path = splitdrive(paths[1])
+    assertstring(first(paths))
+    result_drive, result_path = splitdrive(first(paths))
 
     p_path = ""
     for i in firstindex(paths)+1:lastindex(paths)
@@ -468,8 +468,8 @@ function joinpath(paths::Union{Tuple, AbstractVector})::String
     assertstring(x) = x isa AbstractString || throw(ArgumentError("path component is not a string: $(repr(x))"))
 
     isempty(paths) && throw(ArgumentError("collection of path components must be non-empty"))
-    assertstring(paths[1])
-    path = paths[1]
+    assertstring(first(paths))
+    path = first(paths)
     for i in firstindex(paths)+1:lastindex(paths)
         p = paths[i]
         assertstring(p)
