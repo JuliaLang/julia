@@ -226,6 +226,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     jl_value_t *inputs[2];    // the top-level inputs (rooted by the caller)
     jl_typeenv_t *intersecting; // (var, type) pairs whose bound intersection is in progress
     int gave_up;              // has a check led back to itself? Then the intersection returns `y`
+    int may_have_missed;      // did a check fail that could be right for other values of the variables?
+                              // Then the intersection returns `y` instead of `Union{}`
     jl_ccheck_t *cchecks;     // unfinished checks, innermost first
     // Used to represent the length difference between 2 vararg.
     // intersect(X, Y) ==> X = Y + Loffset
@@ -2212,6 +2214,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                 // take the full range. However, the `∃` qualifier needs a single value, so unless `T` is similarly
                 // constrained, this is unsatisfiable.
                 if (vb.lb != vb.ub) {
+                    // With only one of the two bounds, or if there is a type between them, a single value can be
+                    // right for all `T`. For example, `S>:Ref{T}` allows `Ref{T} where T`. This isn't checked.
+                    e->may_have_missed = 1;
                     JL_GC_POP();
                     return 0;
                 }
@@ -3790,6 +3795,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;
     e->gave_up = 0;
+    e->may_have_missed = 0;
     e->cchecks = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
@@ -4317,6 +4323,7 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.gave_up = e->gave_up;
     int sub = subtype_unless_unfinished(x, y, &e2, PARAM_NONE, 0);
     e->gave_up = e2.gave_up;
+    e->may_have_missed |= e2.may_have_missed;
     return sub;
 }
 
@@ -6832,6 +6839,12 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
 
 // type intersection entry points
 
+static jl_value_t *intersect_outermost(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only) JL_CANSAFEPOINT
+{
+    jl_value_t *ans = intersect_all(x, y, e, emptiness_only);
+    return ans == jl_bottom_type && e->may_have_missed ? y : ans;
+}
+
 static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_only) JL_CANSAFEPOINT
 {
     jl_stenv_t e;
@@ -6850,7 +6863,7 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
     e.closed_inputs = -1;
     e.inputs[0] = x;
     e.inputs[1] = y;
-    jl_value_t *ans = intersect_all(x, y, &e, emptiness_only);
+    jl_value_t *ans = intersect_outermost(x, y, &e, emptiness_only);
     free_stenv(&e);
     return ans;
 }
@@ -7038,7 +7051,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         if (szb)
             memset(env, 0, szb*sizeof(void*));
         e.envsz = szb;
-        *ans = intersect_all(a, b, &e, 0);
+        *ans = intersect_outermost(a, b, &e, 0);
         free_stenv(&e);
         if (*ans == jl_bottom_type) goto bot;
         // TODO: code dealing with method signatures is not able to handle unions, so if
