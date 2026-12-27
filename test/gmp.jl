@@ -229,6 +229,18 @@ end
         @test iszero(big(0) >> n)
         @test iszero(big(0) >>> n)
     end
+    # counts that fit in a `UInt`, but not in the `Culong` that GMP takes on Windows
+    for n in (typemax(UInt), typemax(UInt) >> 1, UInt(typemax(UInt32)) + (Sys.WORD_SIZE == 64))
+        for x in (big(5), big(-5), big(2)^70, -big(2)^70)
+            @test x >> n == x >>> n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+    end
+    if Sys.WORD_SIZE == 64
+        @test_throws OutOfMemoryError big(5) << typemax(UInt)
+        @test_throws OutOfMemoryError big(5) << (UInt(1) << 40)
+    end
     # types of fixed width still shift out all bits
     for x in (Int8(5), Int8(-5), 0x05, Int128(-5), true), n in (big(2)^70, typemax(UInt128))
         S = typeof(x << 0)
