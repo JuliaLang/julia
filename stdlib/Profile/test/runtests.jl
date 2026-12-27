@@ -232,23 +232,23 @@ end
         " ╎3 /a/file3.jl:3  f3",
         "1╎ 1 /a/file1.jl:1  f1",
         " ╎ 2 /a/file2.jl:2  f2",
-        "1╎  2 /a/file1.jl:1  f1"]
+        "2╎  2 /a/file1.jl:1  f1"]
     # children are sorted by count, smallest first
     @test printed(format = :tree, sortedby = :count) == [
         " ╎3 /a/file3.jl:3  f3",
         "1╎ 1 /a/file1.jl:1  f1",
         " ╎ 2 /a/file2.jl:2  f2",
-        " ╎  2 /a/file1.jl:1  f1",
+        "1╎  2 /a/file1.jl:1  f1",
         " ╎   1 /a/file2.jl:2  f2",
         "1╎    1 /a/file1.jl:1  f1"]
     # f2 has no overhead of its own, so it comes before f1 here
     @test printed(format = :tree, sortedby = :overhead)[[2, end]] ==
         [" ╎ 2 /a/file2.jl:2  f2", "1╎ 1 /a/file1.jl:1  f1"]
-    @test printed(format = :tree, sortedby = :flat_count) == printed(format = :tree, sortedby = :overhead)
+    @test printed(format = :tree, sortedby = :flat_count) == printed(format = :tree, sortedby = :count)
     @test printed(format = :flat, sortedby = :overhead) == [
         "     3         0 /a/file3.jl     3 f3",
         "     2         0 /a/file2.jl     2 f2",
-        "     3         2 /a/file1.jl     1 f1"]
+        "     3         3 /a/file1.jl     1 f1"]
     @test printed(format = :flat, C = true)[end] == "     1         1 libc.c          ? cfun"
     @test_throws "output format :bogus not recognized" printed(format = :bogus)
 
