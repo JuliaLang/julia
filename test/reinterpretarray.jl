@@ -199,6 +199,8 @@ test_many_wrappers((A, Ars, B)) do (A, Ars, B)
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9-5im]
         Brrs[last(eachindex(Brrs))] = 22
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9+22im]
+        @test replace(Brrs, 22 => 0) == [5 7 9; 6 8 0]
+        @test replace(x -> x + 1, Brrs, count=1) == [6 7 9; 6 8 22]
 
         A1 = reinterpret(Float64, _A)
         A2 = reinterpret(ComplexF64, _A)
