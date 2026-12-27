@@ -724,6 +724,54 @@ end
 
         """
         @test Markdown.plain(result) == expected
+        @test Markdown.latex(result) ==
+            "1\n\n\\footnotetext[1]{1\n\n}\n" *
+            "\\begin{quote}\n\\textbf{note}\n\nNote\n\n\\end{quote}\n" *
+            "1\n\n\\begin{quote}\n1\n\n\\end{quote}\n"
+        @test Markdown.rst(result) ==
+            "1\n\n.. [1] 1\n\n.. note::\n\n\n\n1\n\n    1\n\n"
+        sym = :b_c
+        @test Markdown.latex(md"a $sym") == "a :b\\_c\n\n"
+        @test Markdown.rst(md"a $sym") == "a \\:b\\_c\n"
+        text = Base.Docs.Text("*a* `b`")
+        @test Markdown.rst(md"a $text") == "a \\*a\\* \\`b\\`\n"
+        m = zeros(1000, 2)
+        for f in (Markdown.latex, Markdown.rst)
+            for doc in (md"a $m", md"# $m", md"- $m", md"> $m", md"[^1]: $m", md"""
+                    a | b
+                    --|--
+                    1 | $m
+                    """)
+                @test length(sprint(f, doc; context=:limit => true)) < 5000
+            end
+        end
+        @test_throws ArgumentError Markdown.rst(md"![plot](plot.png)")
+        # a value with its own method for the format is shown with that
+        inner = md"_b_"
+        @test Markdown.latex(md"a $inner") == "a \\emph{b}\n\n"
+        @test Markdown.rst(md"a $inner") == "a *b*\n\n"
+        @test Markdown.latex(md"[a $inner c](https://julialang.org)") ==
+            "\\href{https://julialang.org}{a \\emph{b} c}\n\n"
+        inner = md"""
+            b
+
+            c
+            """
+        @test Markdown.latex(md"[a $inner d](https://julialang.org)") ==
+            "\\href{https://julialang.org}{a b\nc d}\n\n"
+        n = 42
+        inner = md"$n"
+        @test Markdown.latex(md"[a $inner c](https://julialang.org)") ==
+            "\\href{https://julialang.org}{a 42 c}\n\n"
+        # text that would start or end a block
+        for (s, r) in (".. a" => "\\.. a", "- a" => "\\- a", "1. a" => "\\1. a", "a::" => "a:\\:")
+            text = Base.Docs.Text(s)
+            @test Markdown.rst(md"$text") == r * "\n"
+        end
+        # a value with several lines
+        text = Base.Docs.Text("a\n b")
+        @test Markdown.rst(md"$text") == "::\n\n    a\n     b\n"
+        @test Markdown.rst(md"c $text") == "c a b\n"
     end
 
     mutable struct Reference2

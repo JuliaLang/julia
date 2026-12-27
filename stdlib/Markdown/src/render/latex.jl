@@ -126,6 +126,8 @@ function latex(io::IO, ::HorizontalRule)
     println(io, "\\rule{\\textwidth}{1pt}")
 end
 
+latex(io::IO, x) = latex(io, Paragraph(Any[x]))
+
 # Inline elements
 
 function latexinline(io::IO, md::Vector)
@@ -186,6 +188,19 @@ function latexinline(io::IO, md::Link)
     print(io, "{")
     latexinline(io, md.text)
     print(io, "}")
+end
+
+# a paragraph break is an error inside most commands
+function latexinline(io::IO, md::MD)
+    for (i, block) in enumerate(md.content)
+        i > 1 && println(io)
+        print(io, chopsuffix(sprint(latex, block; context=io), "\n\n"))
+    end
+end
+
+function latexinline(io::IO, x)
+    m = MIME"text/latex"()
+    showable(m, x) ? show(io, m, x) : latexesc(io, sprint(show, MIME"text/plain"(), x; context=io))
 end
 
 const _latexescape_chars = Dict{Char, AbstractString}(

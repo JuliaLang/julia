@@ -14,7 +14,7 @@ end
 rst(io::IO, md::MD) = rst(io, md.content)
 
 function rst(io::IO, header::Header{l}) where l
-    s = sprint(rstinline, header.text)
+    s = sprint(rstinline, header.text; context=io)
     println(io, s)
     println(io, string("*=-~:.^"[l])^length(s))
     println(io)
@@ -46,7 +46,7 @@ function rst(io::IO, list::List)
     for (i, item) in enumerate(list.items)
         list_marker = isordered(list) ? "$(i + list.ordered - 1). " : "* "
         print(io, list_marker)
-        lines = split(rstrip(sprint(rst, item)), '\n')
+        lines = split(rstrip(sprint(rst, item; context=io)), '\n')
         for (n, line) in enumerate(lines)
             print(io, (n == 1 || isempty(line)) ? "" : " "^length(list_marker), line)
             n < length(lines) && println(io)
@@ -56,7 +56,7 @@ function rst(io::IO, list::List)
 end
 
 function rst(io::IO, q::BlockQuote)
-    s = sprint(rst, q.content)
+    s = sprint(rst, q.content; context=io)
     for line in split(rstrip(s), "\n")
         println(io, "    ", line)
     end
@@ -65,7 +65,7 @@ end
 
 function rst(io::IO, f::Footnote)
     print(io, ".. [", f.id, "]")
-    s = sprint(rst, f.text)
+    s = sprint(rst, f.text; context=io)
     lines = split(rstrip(s), "\n")
     # Single line footnotes are printed on the same line as their label
     # rather than taking up an additional line.
@@ -81,7 +81,7 @@ function rst(io::IO, f::Footnote)
 end
 
 function rst(io::IO, md::Admonition)
-    s = sprint(rst, md.content)
+    s = sprint(rst, md.content; context=io)
     title = md.title == uppercasefirst(md.category) ? "" : md.title
     println(io, ".. ", md.category, "::", isempty(title) ? "" : " $title")
     for line in split(rstrip(s), "\n")
@@ -107,7 +107,13 @@ function rst(io::IO, l::LaTeX)
     end
 end
 
-rst(io::IO, md) = show(io, "text/rst", md)
+function rst(io::IO, x)
+    m = MIME"text/rst"()
+    showable(m, x) && return show(io, m, x)
+    s = sprint(show, MIME"text/plain"(), x; context=io)
+    # a literal block keeps the lines
+    rst(io, '\n' in s ? Code("text", s) : Paragraph(Any[x]))
+end
 
 # Inline elements
 
@@ -123,8 +129,6 @@ function rstinline(io::IO, md...)
 end
 
 rstinline(io::IO, md::Vector) = !isempty(md) && rstinline(io, md...)
-
-# rstinline(io::IO, md::Image) = rstinline(io, ".. image:: ", md.url)
 
 function rstinline(io::IO, md::Link)
     if occursin(r":(func|obj|ref|exc|class|const|data):`\.*", md.url)
@@ -160,7 +164,16 @@ rstinline(io::IO, md::HTMLInline) = print(io, md.content)
 
 rstinline(io::IO, l::LaTeX) = print(io, ":math:`", l.formula, "`")
 
-rstinline(io::IO, x) = show(io, MIME"text/rst"(), x)
+rstinline(io::IO, ::Image) = throw(ArgumentError("images are not supported in rst output"))
+
+function rstinline(io::IO, x)
+    m = MIME"text/rst"()
+    showable(m, x) && return show(io, m, x)
+    s = strip(sprint(show, MIME"text/plain"(), x; context=io))
+    s = replace(s, r"\s*\n\s*" => " ")
+    # also escape the start of a comment, list or other block, and a final `::`
+    print(io, replace(s, r"^[^\w\s]|^\w+[.)](?=\s|$)|[\\*`|_]|(?<=:):$" => s"\\\0"))
+end
 
 # show
 
