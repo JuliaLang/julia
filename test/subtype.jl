@@ -3327,6 +3327,32 @@ typeintersect(Tuple{typeof(convert),
         Ref{Union{Tuple{Ref{Union{}}, T}, Tuple{Ref{L}, Union{Int, Tuple{L}}} where L}} where T
 end
 
+# a value for `X`, whose bound `S` can then be the same value or `Any`
+@testintersect(Tuple{Any,Val{1}}, Tuple{Vector,Val{<:S}} where S, Tuple{Vector,Val{1}})
+@testintersect(Tuple{Val{Int}, Val{:q}, Any}, Tuple{Val{S}, Val{X}, Any} where {S, X<:S}, Union{})
+let A = Tuple{Val{X}, Val{S}, Val{S}} where {S, X<:S}
+    @testintersect(Tuple{Val{3}, Val{3}, Any}, A, Tuple{Val{3}, Val{3}, Val{3}})
+    @testintersect(Tuple{Val{:q}, Val{T}, Any} where T, A, Tuple{Val{:q}, Val{S}, Val{S}} where S)
+end
+# with two values below `S`, it can only be `Any`
+@testintersect(Tuple{Ref{Val{1}}, Ref{Tuple{Vararg{Val{2}}}}, Any}, Tuple{Ref{Val{X}}, Ref{Tuple{Vararg{Val{Y}}}}, Val{S}} where {S, X<:S, Y<:S}, Tuple{Ref{Val{1}}, Ref{Tuple{Vararg{Val{2}}}}, Val})
+# `S <: 2` and `S <: X` don't make `2` a lower bound of `X`
+@testintersect(Tuple{Val{S}, Val{T}, Val{Union{}}, Val{2}} where {T, S<:T}, Tuple{Val{<:X}, Val{Y}, Val{X}, Val{Y}} where {Y, X<:Y}, Tuple{Val{Union{}}, Val{2}, Val{Union{}}, Val{2}})
+# `3` is only a member of the union, so `T` can be `Union{}`
+@testintersect(Tuple{Type{3}, Val}, Tuple{Type{Union{T,S}}, Val{T}} where {T, S}, Tuple{Type{3}, Val{T}} where T)
+# an element of a tuple in a bound: `X` would have to be both `:q` and `Int`
+@testintersect(Tuple{Val{<:Tuple{:q,Int}}}, Tuple{Val{Tuple{X,X}}} where X, Union{})
+# a length can't be `Any`
+@testintersect(Tuple{Val{3}, NTuple{N,Int}} where N, Tuple{Val{X}, NTuple{S,Int}} where {T, S<:T, X<:S}, Tuple{Val{3}, NTuple{3,Int}})
+@testintersect(Tuple{Val{3}, Vararg{Int}}, Tuple{Any, Vararg{Int,N}} where {S, T, S<:N<:T}, Tuple{Val{3}, Vararg{Int}})
+# if the `Vararg`s are empty, no variable has to be `:q`
+@testintersect(Tuple{Val{:q}, Tuple{Vararg{Val{:q}}}, Val{Any}}, Tuple{Val{X}, Tuple{Vararg{Val{S}}}, Val{S}} where {S, X<:S}, Tuple{Val{:q}, Tuple{}, Val{Any}})
+@testintersect(Tuple{Tuple{Vararg{Ref{Union{Nothing,Val{:q}}}}}, Val{:r}}, Tuple{Tuple{Vararg{Ref{Union{Nothing,Val{X}}}}}, Val{S}} where {S, X<:S}, Tuple{Tuple{}, Val{:r}})
+@testintersect(Tuple{Vararg{Val{:q}}}, Tuple{Vararg{Val{N},N}} where {T, N<:T}, Tuple{Vararg{Val{:q}}})
+@testintersect(Tuple{Tuple{Vararg{Val{:q}}}, Val}, Tuple{Tuple{Vararg{Val{X}}}, Val{X}} where {T, S>:T, X<:S}, Tuple{Tuple{Vararg{Val{:q}}}, Val{X}} where X)
+@testintersect(Tuple{Tuple{Vararg{Val{:q}}}, Any}, Tuple{NTuple{S,Int}, NTuple{X,Int}} where {T, S<:T, X<:S}, Tuple{Tuple{}, NTuple{X,Int}} where {T, S<:T, X<:S})
+@testintersect(Tuple{NTuple{N,Val{T}}, Val{N}} where {N, T}, Tuple{Tuple{Val{X},Vararg{Val{0}}}, Val{1}} where {S, X<:S}, Tuple{Tuple{Val{X}}, Val{1}} where X)
+
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
 # inhabits the LHS but not the RHS, so the `UnionAll`s are not in a subtype relation.
