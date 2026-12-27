@@ -1942,10 +1942,27 @@
           (cons (cons (car e) (map arg-to-temp (cdr e)))
                 (reverse a))))))
 
+;; wrap variables that later arguments or keywords may assign to, so they are read first
+(define (protect-variable-args args para)
+  (define (has-effects? x)
+    (if (or (kwarg? x) (vararg? x))
+        (has-effects? (last x))
+        (not (effect-free? x))))
+  (define (protect x)
+    (cond ((symbol? x) `(block ,x))
+          ((or (kwarg? x) (vararg? x)) `(,@(butlast x) ,(protect (last x))))
+          (else x)))
+  (let loop ((args args))
+    (cond ((null? args) '())
+          ((any has-effects? (append (cdr args) para))
+           (cons (protect (car args)) (loop (cdr args))))
+          (else args))))
+
 (define (lower-kw-call f args)
   (let* ((para (if (has-parameters? args) (cdar args) '()))
-         (args (if (has-parameters? args) (cdr args) args)))
-    (let* ((parg-stmts (remove-argument-side-effects `(call ,f ,@args)))
+         (args (if (has-parameters? args) (cdr args) args))
+         (f-args (protect-variable-args (cons f args) para)))
+    (let* ((parg-stmts (remove-argument-side-effects `(call ,@f-args)))
            (call-ex    (car parg-stmts))
            (fexpr      (cadr call-ex))
            (cargs      (cddr call-ex)))
@@ -1953,9 +1970,9 @@
         ,.(cdr parg-stmts)
         ,(receive
           (kws pargs) (separate kwarg? cargs)
-          (lower-kw-call- fexpr (append! kws para) pargs))))))
+          (lower-kw-call- fexpr (append! kws para) pargs f))))))
 
-(define (lower-kw-call- fexpr kw pa)
+(define (lower-kw-call- fexpr kw pa (name fexpr))
   (define (kwcall-unless-empty f pa kw-container-test kw-container)
     `(if (call (top isempty) ,kw-container-test)
          (call ,f ,@pa)
@@ -1966,8 +1983,8 @@
     `(block
       ,@(if (eq? f fexpr) '() `((= ,f, fexpr)))
       (= ,kw-container ,(lower-named-tuple kw
-                                           (lambda (name) (string "keyword argument \"" name
-                                                                  "\" repeated in call to \"" (deparse fexpr) "\""))
+                                           (lambda (kwname) (string "keyword argument \"" kwname
+                                                                  "\" repeated in call to \"" (deparse name) "\""))
                                            "keyword argument"
                                            "keyword argument syntax"
                                            #t))

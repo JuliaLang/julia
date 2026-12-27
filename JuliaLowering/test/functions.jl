@@ -126,6 +126,29 @@ let
 end
 """) == 1:8
 
+@test jl_eval(test_mod, """
+let
+    n = 0
+    next() = (n += 1)
+    g(args...; kws...) = (args, values(kws))
+    xs = (1, 2)
+    (g(n, next(), n; a = 1),
+     g(n; a = next(), b = n),
+     g(a = n, next(); b = n),
+     g(xs..., (xs = (3, 4); 0); a = 1))
+end
+""") == (((0, 1, 1), (a=1,)), ((1,), (a=2, b=2)), ((3,), (a=2, b=3)), ((1, 2, 0), (a=1,)))
+
+# So is the function
+@test jl_eval(test_mod, """
+let
+    old(x; k) = :old
+    new(x; k) = :new
+    f = old
+    f((f = new; 0); k = 1)
+end
+""") === :old
+
 # literal_pow
 @test JuliaLowering.include_string(test_mod, """
 2^4

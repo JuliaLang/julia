@@ -653,14 +653,14 @@ end
 
 #-------------------------------------------------------------------------------
 # Expansion of array indexing
-function _arg_to_temp(ctx, stmts, ex)
+function _arg_to_temp(ctx, stmts, ex, copy_vars=false)
     k = head(ex)
-    if is_effect_free(ex)
+    if is_effect_free(ex) && !(copy_vars && is_identifier_like(ex))
         ex
     elseif k == :...
-        @ast ctx ex [k _arg_to_temp(ctx, stmts, ex[1])]
+        @ast ctx ex [k _arg_to_temp(ctx, stmts, ex[1], copy_vars)]
     elseif k == :kw
-        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2])]
+        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2], copy_vars)]
     elseif k === :parameters
         ex
     else
@@ -1784,11 +1784,18 @@ end
 #-------------------------------------------------------------------------------
 # Call expansion
 
+_arg_has_effects(ex) = head(ex) in (:kw, :..., :parameters) ?
+    any(_arg_has_effects, children(ex)) : !is_effect_free(ex)
+
 function expand_kw_call(ctx, st)
     stmts = Syntax[]
-    st = remove_argument_side_effects(ctx, stmts, st)
-    args = copy(st[2:end])
-    func = setmeta(st[1], :is_called, true)
+    last_effect = something(findlast(_arg_has_effects, children(st)), 0)
+    args = SyntaxList()
+    for (i, arg) in enumerate(children(st))
+        # Read a variable now if a later argument or keyword may assign to it.
+        push!(args, _arg_to_temp(ctx, stmts, arg, i < last_effect))
+    end
+    func = setmeta(popfirst!(args), :is_called, true)
     kws = remove_kw_args!(ctx, args)
     @ast ctx st [:block
         stmts...
